@@ -1,0 +1,73 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const MAX_WASM_BYTES = 150 * 1024;
+const repoRoot = path.resolve(import.meta.dirname, '..');
+const cargoBin = path.join(os.homedir(), '.cargo', 'bin');
+const envPath = process.env.PATH ?? process.env.Path ?? '';
+const enrichedEnv = {
+  ...process.env,
+  PATH: `${cargoBin}${path.delimiter}${envPath}`,
+};
+
+function run(cmd, args) {
+  console.log(`> ${cmd} ${args.join(' ')}`);
+  execFileSync(cmd, args, {
+    cwd: repoRoot,
+    env: enrichedEnv,
+    stdio: 'inherit',
+  });
+}
+
+function hasCommand(cmd) {
+  try {
+    execFileSync(cmd, ['--version'], {
+      cwd: repoRoot,
+      env: enrichedEnv,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+run('cargo', ['build', '-p', 'xcad-core', '--lib', '--release', '--target', 'wasm32-unknown-unknown']);
+
+const outDir = path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'pkg');
+fs.mkdirSync(outDir, { recursive: true });
+
+const inputWasm = path.join(
+  repoRoot,
+  'target',
+  'wasm32-unknown-unknown',
+  'release',
+  'xcad_core.wasm',
+);
+
+run('wasm-bindgen', [
+  '--target',
+  'web',
+  '--out-dir',
+  outDir,
+  inputWasm,
+]);
+
+const outputWasm = path.join(outDir, 'xcad_core_bg.wasm');
+if (hasCommand('wasm-opt')) {
+  run('wasm-opt', ['-Oz', outputWasm, '-o', outputWasm]);
+} else {
+  console.log('wasm-opt not found on PATH; skipping optional post-optimization.');
+}
+
+const stat = fs.statSync(outputWasm);
+const kib = (stat.size / 1024).toFixed(2);
+console.log(`xcad_core_bg.wasm size: ${stat.size} bytes (${kib} KiB, limit ${MAX_WASM_BYTES} bytes)`);
+
+if (stat.size >= MAX_WASM_BYTES) {
+  console.error(`ERROR: WASM bundle size ${stat.size} exceeds ${MAX_WASM_BYTES} bytes.`);
+  process.exit(1);
+}

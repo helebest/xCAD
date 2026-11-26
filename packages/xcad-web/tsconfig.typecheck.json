@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@xcad/sdk": ["../xcad-sdk/src/index.ts"],
+      "xcad-wasm-worker": ["../xcad-wasm-worker/src/index.ts"]
+    }
+  }
+}

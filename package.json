@@ -1,0 +1,25 @@
+{
+  "name": "xcad-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@11.18.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "build:wasm": "node scripts/build-wasm.mjs",
+    "dev": "node scripts/dev.mjs",
+    "verify:test": "node scripts/verify-test.mjs",
+    "verify:triggers": "node .verify/triggers.mjs",
+    "test:gates": "node scripts/test-gates.mjs",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

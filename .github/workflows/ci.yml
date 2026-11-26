@@ -1,0 +1,150 @@
+name: xCAD CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-metadata:
+    name: Commit Trailer & Diff Triggers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Check Verified-by commit trailers
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$PR_HEAD_SHA"
+            fi
+            RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          else
+            RANGE="${PUSH_SHA}"
+          fi
+          export RANGE
+
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const eventName = process.env.EVENT_NAME;
+            const range = process.env.RANGE;
+            const shas = eventName === "pull_request"
+              ? execFileSync("git", ["rev-list", range], { encoding: "utf8" }).trim().split(/\r?\n/).filter(Boolean)
+              : [range];
+            if (shas.length === 0) {
+              console.error("ERROR: No commits found to verify in range", range);
+              process.exit(1);
+            }
+            for (const sha of shas) {
+              const msg = execFileSync("git", ["log", "-1", "--pretty=%B", sha], { encoding: "utf8" });
+              console.log(`Checking commit ${sha}:`);
+              console.log(msg);
+              const lines = msg.split(/\r?\n/);
+              const hasValid = lines.some((line) => {
+                const m = line.match(/^Verified-by:[ \t]*(.*)$/);
+                if (!m) return false;
+                const val = m[1].trim();
+                if (!val) return false;
+                if (/^none\b/i.test(val)) {
+                  return /^none[ \t]*-[ \t]*\S+/i.test(val);
+                }
+                return true;
+              });
+              if (!hasValid) {
+                console.error(`ERROR: Commit ${sha} is missing a valid Verified-by: trailer.`);
+                process.exit(1);
+              }
+            }
+          '
+
+      - name: Run triggers.mjs & gate self-tests
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            export XCAD_VERIFY_BASE="origin/${PR_BASE_REF}"
+            node .verify/triggers.mjs
+          elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            export XCAD_VERIFY_BASE="HEAD~1"
+            node .verify/triggers.mjs
+          else
+            # Initial root commit push: diff against canonical Git empty tree with --allow-locked
+            # so bootstrap files are permitted while full secret scanning runs across all files.
+            export XCAD_VERIFY_BASE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+            node .verify/triggers.mjs --allow-locked
+          fi
+          node scripts/test-gates.mjs
+
+  build-and-test:
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+
+      - name: Resolve wasm-bindgen version from Cargo.lock
+        id: wb
+        shell: bash
+        run: |
+          WB_VER=$(node -e '
+            const fs = require("node:fs");
+            const lock = fs.readFileSync("Cargo.lock", "utf8");
+            const m = lock.match(/\[\[package\]\]\r?\nname = "wasm-bindgen"\r?\nversion = "([^"]+)"/);
+            if (!m) {
+              console.error("Could not locate wasm-bindgen version in Cargo.lock");
+              process.exit(1);
+            }
+            process.stdout.write(m[1]);
+          ')
+          echo "version=$WB_VER" >> "$GITHUB_OUTPUT"
+          echo "Pinned wasm-bindgen-cli version: $WB_VER"
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest,cargo-binstall
+
+      - name: Install pinned wasm-bindgen-cli
+        shell: bash
+        run: cargo binstall --no-confirm "wasm-bindgen-cli@${{ steps.wb.outputs.version }}"
+
+      - name: Install pnpm dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build WASM core (< 150 KiB)
+        run: pnpm build:wasm
+
+      - name: Run Rust & Web tests, clippy, fmt, typecheck
+        run: pnpm verify:test
+
+      - name: Build all frontend packages
+        run: pnpm -r build

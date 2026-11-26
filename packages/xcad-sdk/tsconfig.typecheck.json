@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "noEmit": true,
+    "paths": {
+      "xcad-wasm-worker": ["../xcad-wasm-worker/src/index.ts"]
+    }
+  }
+}

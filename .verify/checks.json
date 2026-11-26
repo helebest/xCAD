@@ -1,0 +1,48 @@
+{
+  "checks": [
+    {
+      "id": "secrets",
+      "when": ["*"],
+      "check": "No API keys, private keys, JWT secrets, or .env credentials appear in the diff",
+      "why": "Prevent accidental credential leakage into Git history"
+    },
+    {
+      "id": "deps-clean-build",
+      "when": [
+        "Cargo.toml",
+        "Cargo.lock",
+        "**/Cargo.toml",
+        "package.json",
+        "pnpm-lock.yaml",
+        "**/package.json",
+        "rust-toolchain.toml"
+      ],
+      "check": "Workspace builds cleanly (pnpm build:wasm && cargo check --workspace --all-targets && pnpm -r build) with permissive-only dependency licenses",
+      "why": "Dependency changes can break cross-platform builds, WASM targets, or license compliance"
+    },
+    {
+      "id": "xcf-wire-compat",
+      "when": ["crates/xcad-core/**", "packages/xcad-wasm-worker/**"],
+      "check": "XCF1 binary frame alignment (8-byte boundary), little-endian round-trip tests, and wasm32 optimized bundle size (< 150 KB) all pass",
+      "why": "Shared Rust/WASM struct layout drift corrupts zero-copy WebGL/Worker decoding"
+    },
+    {
+      "id": "storage-backward-compat",
+      "when": ["crates/xcad-storage/**", "**/*schema*", "**/*migration*"],
+      "check": "Open an existing SQLite WAL DB and Pack Volume slice created before this change without crash or missing column error",
+      "why": "Schema or Pack slice header changes must remain backward-compatible with existing drawings"
+    },
+    {
+      "id": "api-error-and-auth",
+      "when": ["crates/xcad-server/**"],
+      "check": "Exercise touched HTTP/WS endpoint with happy path plus malformed payload (400) and unauthorized/expired token (401/403) cases",
+      "why": "Server route refactors previously silently bypassed input validation or auth guards"
+    },
+    {
+      "id": "webgl-resource-hygiene",
+      "when": ["packages/xcad-sdk/**"],
+      "check": "Verify framework-free imports (zero Vue/React deps in @xcad/sdk) and explicit GPU VAO/VBO/FBO/Texture disposal on destroy()",
+      "why": "Multi-tab CAD viewing leaks GPU memory rapidly if WebGL2 handles are orphaned"
+    }
+  ]
+}

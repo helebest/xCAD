@@ -1,0 +1,24 @@
+{
+  "xcad-verify-gate": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ../.verify/commit_gate.mjs",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ../.verify/stop_gate.mjs",
+        "timeout": 15
+      }
+    ]
+  }
+}

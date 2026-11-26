@@ -1,0 +1,12 @@
+[package]
+name = "xcad-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytemuck.workspace = true
+wasm-bindgen.workspace = true

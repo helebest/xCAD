@@ -1,0 +1,42 @@
+# Rust / Cargo (keep Cargo.lock committed for deterministic CI)
+/target/
+**/*.rs.bk
+
+# Node / pnpm / Frontend (keep pnpm-lock.yaml committed for deterministic CI)
+node_modules/
+dist/
+dist-ssr/
+*.local
+.pnpm-debug.log*
+
+# WASM build outputs (generated from crates/xcad-core)
+packages/xcad-wasm-worker/pkg/
+packages/xcad-sdk/wasm/
+
+# Runtime Data, Pack Volumes, SQLite WAL & Temp Files
+/data/
+*.db*
+*.pack
+/tmp/
+/logs/
+
+# Verify runtime artifacts (generated fresh per change, never committed)
+/.verify/evidence.md
+/.verify/proof/
+/.verify/gate.log
+/.verify/.tries*
+/.verify/NEEDS-HUMAN.md
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Secrets & Environment
+.env
+.env*
+!.env.example
+*.pem
+*.key

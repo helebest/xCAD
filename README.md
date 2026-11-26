@@ -1,0 +1,49 @@
+# xCAD — 新一代高性能网页端 CAD 读图与协同批注系统
+
+**xCAD** 是一套自主研发、100% 原创知识产权与开源合规的轻量级企业私有云 CAD 在线读图、精准测量与多角色协同审图系统，同时提供零框架依赖的前端嵌入式 SDK（`@xcad/sdk`）与标准化业务集成 OpenAPI。
+
+## 核心特性与技术亮点
+
+- **100 MB 大图秒级渐进流式加载（`XCF v1`）**：独创自适应双级流式容器协议——常规图纸单流直出秒开；超大图纸（百万图元 / 100 MB DWG）后端优先提取 `LOD0` 主干概览包 `< 300 ms` 下发亮屏，随后按二维 Hilbert 空间瓦片渐进流式补齐细节。
+- **Rust 高性能原生后端 + 同源前端 WASM 引擎**：
+  - 服务端采用 **Rust (`Axum` + `Tokio` + `Wasmtime` AOT 沙箱 + `Rayon`)**，零 GC 停顿承载 DWG/DXF/DWF 与专业建筑/工业实体解析、高密填充防爆裁剪及 `64 MiB` Pack 分卷并发直读直写；
+  - 核心几何与空间索引库 `xcad-core` 同源编译为后端原生库与 **`< 150 KB` 前端 WebAssembly Worker**，实现百万图元 **`< 0.05 ms`** 七级解析对象捕捉（OSnap）。
+- **WebGL2 (`#version 300 es`) 硬件保序与真矢量渲染**：基于 `DEPTH24_STENCIL8` 24 位硬件深度实现精确 `DRAWORDER` 与 **`0.00 ms` 零重传图层显隐切换**，支持 GPU 实例化物理线宽（LWT）、千万米级大地坐标双精度防抖动、多视口 Stencil 裁剪及跨比例/旋转双 FBO 叠图对比。
+- **全流程工程审图与开放集成闭环**：支持多图纸页签与宫格总览切换、8 类双精度真尺度测量、16 类夹点可编辑批注、跨版本实体漂移自动检测、批注安全写回 CAD 图纸（R2000 `.dwg` 回读自检 + 标准 `.dxf`）、图框自动识别批量打印、轻量 RBAC 与带有效期分享链接，以及三期 2D/3D 双引擎扩展架构。
+
+## 跨平台环境要求与快速启动（Windows / macOS / Linux）
+
+### 前置依赖
+
+- **Rust 工具链**：`stable`（自动读取 [rust-toolchain.toml](rust-toolchain.toml)），需包含 `rustfmt`、`clippy` 与 `wasm32-unknown-unknown` target
+- **WASM 工具**：`wasm-bindgen-cli`（建议额外安装 `wasm-opt` 以获得最优 `< 150 KiB` 产物体积）
+- **测试运行器**：`cargo-nextest`
+- **Node.js & 包管理器**：Node.js `>= 22`（推荐 `24.x`）与 `pnpm >= 10`
+
+### 常用开发与验证命令
+
+```bash
+# 1. 安装前端依赖
+pnpm install
+
+# 2. 编译共享 Rust WASM 核心并校验产物体积 < 150 KiB
+pnpm build:wasm
+
+# 3. 启动前后端联合开发环境
+#    - xcad-server: http://127.0.0.1:8090
+#    - @xcad/web:   http://127.0.0.1:5173
+pnpm dev
+
+# 4. 运行全仓格式化检查、Clippy 零警告、Rust/Web 单元测试与类型检查
+pnpm verify:test
+
+# 5. 运行 Verify 质量门禁脚本自检
+pnpm test:gates
+```
+
+## 文档导航
+
+- **业务功能需求基线**：[docs/CAD读图与批注软件功能需求文档.docx](docs/CAD读图与批注软件功能需求文档.docx)
+- **系统总体架构与三期工程规范**：[docs/xcad_architecture_and_roadmap.md](docs/xcad_architecture_and_roadmap.md)
+- **工作区开发与验证完成定义（DoD）**：[AGENTS.md](AGENTS.md)
+- **原创知识产权与开源合规准则**：[.agents/rules/clean_room_guides.md](.agents/rules/clean_room_guides.md)
