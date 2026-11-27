@@ -46,14 +46,31 @@ function relPosixInRepo(repoRoot, targetPath, baseCwd) {
   return toPosixPath(path.relative(repoRoot, resolved));
 }
 
-function readGateMode(repoRoot) {
+function readGateConfig(repoRoot) {
   const gatePath = path.join(repoRoot, '.verify', 'gate.json');
-  if (!fs.existsSync(gatePath)) return 'observe';
+  if (!fs.existsSync(gatePath)) {
+    return { mode: 'observe', protectMain: true };
+  }
   try {
     const parsed = JSON.parse(fs.readFileSync(gatePath, 'utf8'));
-    return parsed.mode ?? 'observe';
+    return {
+      mode: parsed.mode ?? 'observe',
+      protectMain: parsed.protectMain !== false,
+    };
   } catch {
-    return 'observe';
+    return { mode: 'observe', protectMain: true };
+  }
+}
+
+function getActiveBranch(cwd) {
+  try {
+    return execFileSync('git', ['symbolic-ref', '--short', '-q', 'HEAD'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+  } catch {
+    return null;
   }
 }
 
@@ -459,6 +476,14 @@ const GIT_GLOBAL_OPTS_WITH_ARG = new Set([
   '--list-cmds',
 ]);
 
+const GIT_PUSH_OPTS_WITH_ARG = new Set([
+  '--repo',
+  '--receive-pack',
+  '--exec',
+  '-o',
+  '--push-option',
+]);
+
 function resolveShellPath(baseDir, rawPath, dialect) {
   const cleaned = dialect === 'powershell' ? rawPath.replace(/\\/g, '/') : rawPath;
   return path.resolve(baseDir, cleaned);
@@ -497,20 +522,135 @@ function extractDirectoryChange(tokens, currentDir, dialect) {
   return null;
 }
 
-function parseGitCommitInvocations(commandLine, initialDir, repoRoot, dialect) {
+function isMainBranchName(refName) {
+  return (
+    refName === 'main' ||
+    refName === 'master' ||
+    refName === 'refs/heads/main' ||
+    refName === 'refs/heads/master'
+  );
+}
+
+function refspecTargetsMain(refspec, currentBranch) {
+  const clean = refspec.replace(/^\+/, '');
+  const colonIdx = clean.indexOf(':');
+  if (colonIdx !== -1) {
+    const src = clean.slice(0, colonIdx);
+    const dst = clean.slice(colonIdx + 1);
+    if (dst) {
+      return isMainBranchName(dst);
+    }
+    if (src === 'HEAD') {
+      return currentBranch === 'main' || currentBranch === 'master';
+    }
+    return isMainBranchName(src);
+  }
+  if (clean === 'HEAD') {
+    return currentBranch === 'main' || currentBranch === 'master';
+  }
+  return isMainBranchName(clean);
+}
+
+const ENV_OPTS_WITH_ARG = new Set([
+  '-u',
+  '--unset',
+  '-S',
+  '--split-string',
+  '--block-signal',
+  '--default-signal',
+  '--ignore-signal',
+  '-C',
+  '--chdir',
+]);
+
+function unwrapEnvAndAssignments(rawTokens, currentDir, dialect) {
+  let idx = 0;
+  let nextDir = currentDir;
+  let setsAllowMainPush = false;
+
+  while (idx < rawTokens.length) {
+    const tok = rawTokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tok)) {
+      if (/^XCAD_ALLOW_MAIN_PUSH=/.test(tok)) {
+        setsAllowMainPush = true;
+      }
+      idx += 1;
+      continue;
+    }
+
+    const binName = path.basename(tok.replace(/\\/g, '/')).toLowerCase();
+    if (binName !== 'env') {
+      break;
+    }
+
+    idx += 1;
+    while (idx < rawTokens.length) {
+      const opt = rawTokens[idx];
+      if (opt === '--') {
+        idx += 1;
+        break;
+      }
+      if (opt === '-') {
+        idx += 1;
+        continue;
+      }
+      if (ENV_OPTS_WITH_ARG.has(opt)) {
+        const val = idx + 1 < rawTokens.length ? rawTokens[idx + 1] : '';
+        if ((opt === '-C' || opt === '--chdir') && val) {
+          nextDir = resolveShellPath(nextDir, val, dialect);
+        }
+        idx += 2;
+        continue;
+      }
+      if (opt.startsWith('--chdir=')) {
+        nextDir = resolveShellPath(nextDir, opt.slice('--chdir='.length), dialect);
+        idx += 1;
+        continue;
+      }
+      if (opt.startsWith('-C') && opt.length > 2) {
+        nextDir = resolveShellPath(nextDir, opt.slice(2), dialect);
+        idx += 1;
+        continue;
+      }
+      if (opt.startsWith('-')) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+  }
+
+  return {
+    tokens: rawTokens.slice(idx),
+    nextDir,
+    setsAllowMainPush,
+  };
+}
+
+function parseGitInvocations(commandLine, initialDir, repoRoot, dialect) {
   const segments = splitCommandSegments(commandLine, dialect);
   let currentDir = initialDir;
   const commits = [];
+  const pushes = [];
+  let setsAllowMainPush = false;
+  let allowMainPushTargetsRepo = false;
 
   for (const segment of segments) {
     const rawTokens = tokenizeSegment(segment, dialect);
     if (rawTokens.length === 0) continue;
 
-    let idx = 0;
-    while (idx < rawTokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(rawTokens[idx])) {
-      idx += 1;
+    const unwrapped = unwrapEnvAndAssignments(rawTokens, currentDir, dialect);
+    currentDir = unwrapped.nextDir;
+    const segmentHasAllowMainPush =
+      unwrapped.setsAllowMainPush || /\bXCAD_ALLOW_MAIN_PUSH\b/.test(segment);
+    if (segmentHasAllowMainPush) {
+      setsAllowMainPush = true;
+      if (isInsideRepo(repoRoot, currentDir, initialDir)) {
+        allowMainPushTargetsRepo = true;
+      }
     }
-    const tokens = rawTokens.slice(idx);
+
+    const tokens = unwrapped.tokens;
     if (tokens.length === 0) continue;
 
     const changedDir = extractDirectoryChange(tokens, currentDir, dialect);
@@ -573,81 +713,124 @@ function parseGitCommitInvocations(commandLine, initialDir, repoRoot, dialect) {
       break;
     }
 
-    if (subcommand !== 'commit') {
-      continue;
-    }
-
-    const commitTokens = tokens.slice(subIdx + 1);
-    const messages = [];
-    const messageFileAbsPaths = [];
-
-    for (let i = 0; i < commitTokens.length; i += 1) {
-      const tok = commitTokens[i];
-      if (tok === '--') break;
-
-      if (tok === '-m' || tok === '--message' || /^-[apvqsnioNeS]+m$/.test(tok)) {
-        if (i + 1 < commitTokens.length) {
-          messages.push(commitTokens[i + 1]);
-          i += 1;
-        }
-        continue;
-      }
-
-      if (tok.startsWith('--message=')) {
-        messages.push(tok.slice('--message='.length));
-        continue;
-      }
-
-      const inlineMsgMatch = tok.match(/^-[apvqsnioNeS]*m(.+)$/s);
-      if (inlineMsgMatch) {
-        messages.push(inlineMsgMatch[1]);
-        continue;
-      }
-
-      if (tok === '-F' || tok === '--file' || /^-[apvqsnioNeS]+F$/.test(tok)) {
-        if (i + 1 < commitTokens.length) {
-          const filePath = resolveShellPath(gitWorkingDir, commitTokens[i + 1], dialect);
-          messageFileAbsPaths.push(normalizeForCompare(filePath));
-          if (fs.existsSync(filePath)) {
-            messages.push(fs.readFileSync(filePath, 'utf8'));
-          }
-          i += 1;
-        }
-        continue;
-      }
-
-      if (tok.startsWith('--file=')) {
-        const filePath = resolveShellPath(gitWorkingDir, tok.slice('--file='.length), dialect);
-        messageFileAbsPaths.push(normalizeForCompare(filePath));
-        if (fs.existsSync(filePath)) {
-          messages.push(fs.readFileSync(filePath, 'utf8'));
-        }
-        continue;
-      }
-
-      const inlineFileMatch = tok.match(/^-[apvqsnioNeS]*F(.+)$/s);
-      if (inlineFileMatch) {
-        const filePath = resolveShellPath(gitWorkingDir, inlineFileMatch[1], dialect);
-        messageFileAbsPaths.push(normalizeForCompare(filePath));
-        if (fs.existsSync(filePath)) {
-          messages.push(fs.readFileSync(filePath, 'utf8'));
-        }
-      }
-    }
-
     const targetsRepo =
       isInsideRepo(repoRoot, gitWorkingDir, currentDir) ||
       (gitDirTarget !== null && isInsideRepo(repoRoot, gitDirTarget, currentDir));
 
-    commits.push({
-      targetsRepo,
-      gitWorkingDir,
-      messageText: messages.join('\n\n'),
-      messageFileAbsPaths,
-    });
+    if (subcommand === 'commit') {
+      const commitTokens = tokens.slice(subIdx + 1);
+      const messages = [];
+      const messageFileAbsPaths = [];
+      let hasNoVerify = false;
+
+      let endOfOpts = false;
+      for (let i = 0; i < commitTokens.length; i += 1) {
+        const tok = commitTokens[i];
+        if (!endOfOpts && tok === '--') {
+          endOfOpts = true;
+          continue;
+        }
+        if (endOfOpts) continue;
+
+        if (tok === '--no-verify' || /^-[apvqsoNeS]*n[apvqsoNeS]*(?:[mF].*)?$/s.test(tok)) {
+          hasNoVerify = true;
+        }
+
+        if (tok === '-m' || tok === '--message' || /^-[apvqsnioNeS]+m$/.test(tok)) {
+          if (i + 1 < commitTokens.length) {
+            messages.push(commitTokens[i + 1]);
+            i += 1;
+          }
+          continue;
+        }
+
+        if (tok.startsWith('--message=')) {
+          messages.push(tok.slice('--message='.length));
+          continue;
+        }
+
+        const inlineMsgMatch = tok.match(/^-[apvqsnioNeS]*m(.+)$/s);
+        if (inlineMsgMatch) {
+          messages.push(inlineMsgMatch[1]);
+          continue;
+        }
+
+        if (tok === '-F' || tok === '--file' || /^-[apvqsnioNeS]+F$/.test(tok)) {
+          if (i + 1 < commitTokens.length) {
+            const filePath = resolveShellPath(gitWorkingDir, commitTokens[i + 1], dialect);
+            messageFileAbsPaths.push(normalizeForCompare(filePath));
+            if (fs.existsSync(filePath)) {
+              messages.push(fs.readFileSync(filePath, 'utf8'));
+            }
+            i += 1;
+          }
+          continue;
+        }
+
+        if (tok.startsWith('--file=')) {
+          const filePath = resolveShellPath(gitWorkingDir, tok.slice('--file='.length), dialect);
+          messageFileAbsPaths.push(normalizeForCompare(filePath));
+          if (fs.existsSync(filePath)) {
+            messages.push(fs.readFileSync(filePath, 'utf8'));
+          }
+          continue;
+        }
+
+        const inlineFileMatch = tok.match(/^-[apvqsnioNeS]*F(.+)$/s);
+        if (inlineFileMatch) {
+          const filePath = resolveShellPath(gitWorkingDir, inlineFileMatch[1], dialect);
+          messageFileAbsPaths.push(normalizeForCompare(filePath));
+          if (fs.existsSync(filePath)) {
+            messages.push(fs.readFileSync(filePath, 'utf8'));
+          }
+        }
+      }
+
+      commits.push({
+        targetsRepo,
+        gitWorkingDir,
+        hasNoVerify,
+        messageText: messages.join('\n\n'),
+        messageFileAbsPaths,
+      });
+    } else if (subcommand === 'push') {
+      const pushTokens = tokens.slice(subIdx + 1);
+      let hasNoVerify = false;
+      let hasAllOrMirror = false;
+      let hasRepoOpt = false;
+      const positionals = [];
+
+      let endOfOpts = false;
+      for (let i = 0; i < pushTokens.length; i += 1) {
+        const tok = pushTokens[i];
+        if (!endOfOpts && tok === '--') {
+          endOfOpts = true;
+          continue;
+        }
+        if (!endOfOpts && tok.startsWith('-')) {
+          if (tok === '--no-verify') hasNoVerify = true;
+          if (tok === '--all' || tok === '--mirror') hasAllOrMirror = true;
+          if (tok === '--repo' || tok.startsWith('--repo=')) hasRepoOpt = true;
+          if (GIT_PUSH_OPTS_WITH_ARG.has(tok) && i + 1 < pushTokens.length) {
+            i += 1;
+          }
+          continue;
+        }
+        positionals.push(tok);
+      }
+
+      const refspecs = hasRepoOpt ? positionals : positionals.slice(1);
+      pushes.push({
+        targetsRepo,
+        gitWorkingDir,
+        hasNoVerify,
+        hasAllOrMirror,
+        refspecs,
+      });
+    }
   }
 
-  return commits;
+  return { commits, pushes, setsAllowMainPush, allowMainPushTargetsRepo };
 }
 
 function parseVerifiedByLines(text) {
@@ -684,7 +867,7 @@ function hasValidRegularTrailer(text) {
 }
 
 export function evaluateCommitGate(payload, repoRoot) {
-  const mode = readGateMode(repoRoot);
+  const { mode, protectMain } = readGateConfig(repoRoot);
   if (mode === 'off') {
     return { decision: 'allow' };
   }
@@ -733,9 +916,94 @@ export function evaluateCommitGate(payload, repoRoot) {
 
   const dialect = getShellDialect();
   const initialDir = cwd ? path.resolve(cwd) : repoRoot;
-  const repoCommits = parseGitCommitInvocations(commandLine, initialDir, repoRoot, dialect).filter(
-    (c) => c.targetsRepo,
-  );
+  const parsed = parseGitInvocations(commandLine, initialDir, repoRoot, dialect);
+  const repoCommits = parsed.commits.filter((c) => c.targetsRepo);
+  const repoPushes = parsed.pushes.filter((p) => p.targetsRepo);
+
+  if (
+    protectMain &&
+    parsed.setsAllowMainPush &&
+    (repoCommits.length > 0 || repoPushes.length > 0 || parsed.allowMainPushTargetsRepo)
+  ) {
+    appendGateLog(
+      repoRoot,
+      mode,
+      'protect-main blocked',
+      conversationId,
+      'XCAD_ALLOW_MAIN_PUSH override attempt in command',
+    );
+    return {
+      decision: 'deny',
+      reason:
+        "Direct git push to 'main' (or --no-verify bypass) is forbidden. Push a topic branch and merge via GitHub Pull Request (gh pr create -> CI green -> gh pr merge).",
+    };
+  }
+
+  if (repoCommits.length === 0 && repoPushes.length === 0) {
+    return { decision: 'allow' };
+  }
+
+  if (protectMain) {
+    const activeBranch = getActiveBranch(repoRoot);
+
+    for (const commit of repoCommits) {
+      const commitBranch = getActiveBranch(commit.gitWorkingDir) ?? activeBranch;
+      if (commitBranch === 'main' || commitBranch === 'master') {
+        appendGateLog(
+          repoRoot,
+          mode,
+          'protect-main blocked',
+          conversationId,
+          `direct git commit on ${commitBranch}`,
+        );
+        return {
+          decision: 'deny',
+          reason:
+            "Direct commits on 'main' are forbidden. Switch to a topic branch (e.g. git switch -c feat/<name>), commit there, and open a Pull Request.",
+        };
+      }
+      if (commit.hasNoVerify) {
+        appendGateLog(
+          repoRoot,
+          mode,
+          'protect-main blocked',
+          conversationId,
+          'git commit --no-verify is forbidden',
+        );
+        return {
+          decision: 'deny',
+          reason:
+            "Direct git push to 'main' (or --no-verify bypass) is forbidden. Push a topic branch and merge via GitHub Pull Request (gh pr create -> CI green -> gh pr merge).",
+        };
+      }
+    }
+
+    for (const push of repoPushes) {
+      const pushBranch = getActiveBranch(push.gitWorkingDir) ?? activeBranch;
+      const targetsMain =
+        push.hasAllOrMirror ||
+        push.hasNoVerify ||
+        (push.refspecs.length === 0
+          ? pushBranch === 'main' || pushBranch === 'master'
+          : push.refspecs.some((r) => refspecTargetsMain(r, pushBranch)));
+
+      if (targetsMain) {
+        appendGateLog(
+          repoRoot,
+          mode,
+          'protect-main blocked',
+          conversationId,
+          `git push targeting main/master or --no-verify (branch=${pushBranch ?? 'unknown'}, refspecs=${push.refspecs.join(',') || '<default>'})`,
+        );
+        return {
+          decision: 'deny',
+          reason:
+            "Direct git push to 'main' (or --no-verify bypass) is forbidden. Push a topic branch and merge via GitHub Pull Request (gh pr create -> CI green -> gh pr merge).",
+        };
+      }
+    }
+  }
+
   if (repoCommits.length === 0) {
     return { decision: 'allow' };
   }

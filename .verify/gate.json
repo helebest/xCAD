@@ -1,3 +1,4 @@
 {
-  "mode": "observe"
+  "mode": "observe",
+  "protectMain": true
 }

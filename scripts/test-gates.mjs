@@ -14,12 +14,31 @@ const VERIFY_FILES = [
   'stop_gate.mjs',
 ];
 
-function git(cwd, args) {
+function git(cwd, args, extraEnv = {}) {
   return execFileSync('git', args, {
     cwd,
     encoding: 'utf8',
+    env: { ...process.env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   }).trim();
+}
+
+function tryGit(cwd, args, extraEnv = {}) {
+  try {
+    const stdout = execFileSync('git', args, {
+      cwd,
+      encoding: 'utf8',
+      env: { ...process.env, ...extraEnv },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { status: 0, stdout, stderr: '' };
+  } catch (err) {
+    return {
+      status: err.status ?? 1,
+      stdout: err.stdout ?? '',
+      stderr: err.stderr ?? '',
+    };
+  }
 }
 
 function runNodeScript(cwd, relScript, args = [], stdinJson = null, envOverride = {}) {
@@ -53,6 +72,23 @@ function initTempVerifyRepo(name) {
   for (const file of VERIFY_FILES) {
     fs.copyFileSync(path.join(SOURCE_REPO, '.verify', file), path.join(verifyDir, file));
   }
+
+  fs.mkdirSync(path.join(tmpDir, '.githooks'), { recursive: true });
+  for (const hook of ['pre-commit', 'pre-push']) {
+    const dest = path.join(tmpDir, '.githooks', hook);
+    fs.copyFileSync(path.join(SOURCE_REPO, '.githooks', hook), dest);
+    try {
+      fs.chmodSync(dest, 0o755);
+    } catch {
+      // Ignore on platforms without POSIX chmod
+    }
+  }
+  fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
+  fs.copyFileSync(
+    path.join(SOURCE_REPO, 'scripts', 'git-main-guard.mjs'),
+    path.join(tmpDir, 'scripts', 'git-main-guard.mjs'),
+  );
+
   fs.mkdirSync(path.join(tmpDir, '.agents', 'skills', 'verify'), { recursive: true });
   fs.writeFileSync(path.join(tmpDir, '.agents', 'hooks.json'), '{}\n', 'utf8');
   fs.writeFileSync(path.join(tmpDir, '.agents', 'skills', 'verify', 'SKILL.md'), '# verify\n', 'utf8');
@@ -69,10 +105,10 @@ function initTempVerifyRepo(name) {
   return tmpDir;
 }
 
-function setGateMode(repoDir, mode) {
+function setGateConfig(repoDir, mode, protectMain = true) {
   fs.writeFileSync(
     path.join(repoDir, '.verify', 'gate.json'),
-    JSON.stringify({ mode }, null, 2),
+    JSON.stringify({ mode, protectMain }, null, 2),
     'utf8',
   );
 }
@@ -85,8 +121,6 @@ function testTriggersAndStaleMain() {
     git(repoDir, ['remote', 'add', 'origin', bareRemote]);
     git(repoDir, ['push', '-u', 'origin', 'main']);
 
-    // Advance origin/main via a second clone so local `main` becomes stale,
-    // and modify checks.json legitimately on origin/main.
     const upstreamClone = fs.mkdtempSync(path.join(os.tmpdir(), 'xcad-upstream-'));
     try {
       git(upstreamClone, ['clone', '-b', 'main', bareRemote, '.']);
@@ -108,7 +142,6 @@ function testTriggersAndStaleMain() {
       fs.rmSync(upstreamClone, { recursive: true, force: true });
     }
 
-    // Fetch origin/main in repoDir WITHOUT updating local `main`, then branch from origin/main
     git(repoDir, ['fetch', 'origin']);
     git(repoDir, ['checkout', '-b', 'feat/core-edit', 'origin/main']);
     fs.writeFileSync(
@@ -129,7 +162,6 @@ function testTriggersAndStaleMain() {
     assert.ok(ids.includes('xcf-wire-compat'), 'xcf-wire-compat check must trigger');
     assert.ok(ids.includes('upstream-custom-check'), 'upstream check from origin/main must trigger');
 
-    // Locked file tamper detection
     fs.appendFileSync(path.join(repoDir, '.verify', 'checks.json'), '\n', 'utf8');
     const lockedRes = runNodeScript(repoDir, '.verify/triggers.mjs', [], null, {
       XCAD_VERIFY_BASE: '',
@@ -143,7 +175,6 @@ function testTriggersAndStaleMain() {
     assert.equal(allowedRes.status, 0, '--allow-locked must allow locked file edit');
     git(repoDir, ['checkout', '--', '.verify/checks.json']);
 
-    // Secret detection on added diff line (construct synthetic token dynamically)
     const fakeToken = ['ghp', 'ABCDEF1234567890abcdef123456'].join('_');
     fs.writeFileSync(
       path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs'),
@@ -156,7 +187,6 @@ function testTriggersAndStaleMain() {
     assert.equal(secretRes.status, 1, 'secret in diff must fail triggers.mjs');
     assert.match(secretRes.stdout, /FAIL secret detected/);
 
-    // Empty-tree base check (4b825dc642cb6eb9a060e54bf8d69288fbee4904) scans all files in root commit
     const emptyTree = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
     const emptyTreeSecretRes = runNodeScript(
       repoDir,
@@ -199,10 +229,12 @@ function testTriggersAndStaleMain() {
 function testCommitGateModes() {
   const repoDir = initTempVerifyRepo('commit-gate');
   try {
+    // Switch to topic branch for normal commit gate tests
+    git(repoDir, ['checkout', '-b', 'feat/test']);
     fs.writeFileSync(path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs'), 'pub fn b() {}\n', 'utf8');
 
     // 1. off mode allows unverified commit
-    setGateMode(repoDir, 'off');
+    setGateConfig(repoDir, 'off');
     let out = JSON.parse(
       runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
         conversationId: 'conv-1',
@@ -211,8 +243,8 @@ function testCommitGateModes() {
     );
     assert.equal(out.decision, 'allow');
 
-    // 2. observe mode logs would-block but allows
-    setGateMode(repoDir, 'observe');
+    // 2. observe mode logs would-block but allows on topic branch
+    setGateConfig(repoDir, 'observe');
     out = JSON.parse(
       runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
         conversationId: 'conv-1',
@@ -223,7 +255,7 @@ function testCommitGateModes() {
     assert.match(fs.readFileSync(path.join(repoDir, '.verify', 'gate.log'), 'utf8'), /would-block/);
 
     // 3. enforce mode denies locked file edits & unverified commits twice, allows on 3rd try
-    setGateMode(repoDir, 'enforce');
+    setGateConfig(repoDir, 'enforce');
     const lockedEdit = JSON.parse(
       runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
         conversationId: 'conv-lock',
@@ -232,7 +264,6 @@ function testCommitGateModes() {
     );
     assert.equal(lockedEdit.decision, 'deny');
 
-    // Outside repo operation must be allowed even on a locked-sounding path
     const outsideEdit = JSON.parse(
       runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
         conversationId: 'conv-outside',
@@ -432,7 +463,7 @@ function testCommitGateModes() {
     );
     assert.equal(posixEscapedQuoteAndChain.decision, 'deny');
 
-    // 11. Regression: combined short flags (-am / -sm / -vam) and PowerShell `n newlines
+    // 11. Regression: combined short flags (-am / -sm) and PowerShell `n newlines
     fs.writeFileSync(
       psEvidencePath,
       'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: e2e,unit,checks(1)\n',
@@ -543,7 +574,6 @@ function testCommitGateModes() {
     );
     assert.equal(inlineMultilineSm.decision, 'allow');
 
-    // -F <msgFile> inside repo newer than evidence.md must not falsely mark evidence stale
     const msgFilePath = path.join(repoDir, 'COMMIT_MSG_TMP.txt');
     fs.writeFileSync(msgFilePath, 'feat: from file\n\nVerified-by: unit\n', 'utf8');
     const fileFlagAllow = JSON.parse(
@@ -567,13 +597,166 @@ function testCommitGateModes() {
   }
 }
 
+function testMainProtectionAndGitHooks() {
+  const repoDir = initTempVerifyRepo('protect-main');
+  const bareRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'xcad-pm-remote-'));
+  try {
+    git(bareRemote, ['init', '--bare', '-b', 'main']);
+    git(repoDir, ['remote', 'add', 'origin', bareRemote]);
+    git(repoDir, ['push', '-u', 'origin', 'main']);
+
+    // Activate .githooks via core.hooksPath inside temp repo
+    git(repoDir, ['config', 'core.hooksPath', '.githooks']);
+
+    // Even in observe mode + PASS evidence, direct commit on `main` is denied (with no 3rd-try bypass)
+    setGateConfig(repoDir, 'observe', true);
+    fs.writeFileSync(
+      path.join(repoDir, '.verify', 'evidence.md'),
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: e2e\n',
+      'utf8',
+    );
+    fs.writeFileSync(path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs'), 'pub fn m() {}\n', 'utf8');
+
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      const commitOnMain = JSON.parse(
+        runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+          conversationId: 'conv-pm-main',
+          toolCall: {
+            name: 'run_command',
+            input: { CommandLine: 'git commit -am "feat: direct on main\n\nVerified-by: e2e"' },
+          },
+        }).stdout,
+      );
+      assert.equal(commitOnMain.decision, 'deny', `commit on main attempt ${attempt} must deny`);
+    }
+
+    // Bare `git push` while on `main` is denied
+    const barePushOnMain = JSON.parse(
+      runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+        conversationId: 'conv-pm-push',
+        toolCall: { name: 'run_command', input: { CommandLine: 'git push' } },
+      }).stdout,
+    );
+    assert.equal(barePushOnMain.decision, 'deny');
+
+    // Real git pre-commit hook blocks commit on `main`
+    const realCommitOnMain = tryGit(repoDir, ['commit', '-am', 'feat: direct on main']);
+    assert.notEqual(realCommitOnMain.status, 0, '.githooks/pre-commit must block commit on main');
+    assert.match(realCommitOnMain.stderr, /Direct commits on 'main' are forbidden/);
+
+    // Switch to topic branch `feat/test`
+    git(repoDir, ['checkout', '-b', 'feat/test']);
+
+    // commit_gate blocks direct pushes targeting main/master or --no-verify
+    const blockedPushCmds = [
+      'git push origin main',
+      'git push origin HEAD:main',
+      'git push origin feat/test:main',
+      'git push origin +HEAD:refs/heads/main',
+      'git push --no-verify origin feat/test',
+      'XCAD_ALLOW_MAIN_PUSH=1 git push origin feat/test',
+      'git push --repo origin main',
+      'git push --repo=origin main',
+      'env XCAD_ALLOW_MAIN_PUSH=1 git push origin feat/test',
+      'env -i XCAD_ALLOW_MAIN_PUSH=1 git push origin main',
+    ];
+    for (const cmd of blockedPushCmds) {
+      const dialectEnv = cmd.startsWith('env ') ? { XCAD_SHELL_DIALECT: 'posix' } : {};
+      const res = JSON.parse(
+        runNodeScript(
+          repoDir,
+          '.verify/commit_gate.mjs',
+          [],
+          {
+            conversationId: 'conv-pm-push-blocked',
+            toolCall: { name: 'run_command', input: { CommandLine: cmd } },
+          },
+          dialectEnv,
+        ).stdout,
+      );
+      assert.equal(res.decision, 'deny', `expected deny for: ${cmd}`);
+    }
+
+    // commit_gate blocks combined -nm / -nm<msg> (--no-verify) without conflating -m"son..."
+    for (const cmd of [
+      'git commit -nm "wip"',
+      'git commit -nm"feat: ok\n\nVerified-by: e2e"',
+    ]) {
+      const res = JSON.parse(
+        runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+          conversationId: 'conv-pm-nm-blocked',
+          toolCall: { name: 'run_command', input: { CommandLine: cmd } },
+        }).stdout,
+      );
+      assert.equal(res.decision, 'deny', `expected deny for: ${cmd}`);
+    }
+
+    const nonFlagNInsideMsg = JSON.parse(
+      runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+        conversationId: 'conv-pm-msg-son',
+        toolCall: {
+          name: 'run_command',
+          input: { CommandLine: 'git commit -m"son\n\nVerified-by: e2e"' },
+        },
+      }).stdout,
+    );
+    assert.equal(
+      nonFlagNInsideMsg.decision,
+      'allow',
+      'message containing "n" after -m must NOT be misclassified as -n/--no-verify',
+    );
+
+    // commit_gate allows topic branch push on feat/test
+    for (const allowedCmd of [
+      'git push -u origin feat/test',
+      'git push origin HEAD',
+      'git push --repo=origin feat/test',
+    ]) {
+      const res = JSON.parse(
+        runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+          conversationId: 'conv-pm-push-ok',
+          toolCall: { name: 'run_command', input: { CommandLine: allowedCmd } },
+        }).stdout,
+      );
+      assert.equal(res.decision, 'allow', `expected allow for: ${allowedCmd}`);
+    }
+
+    // Real git pre-commit allows commit on `feat/test`
+    const realCommitOnTopic = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'feat: topic commit\n\nVerified-by: unit',
+    ]);
+    assert.equal(
+      realCommitOnTopic.status,
+      0,
+      `.githooks/pre-commit should allow topic commit: ${realCommitOnTopic.stderr}`,
+    );
+
+    // Real git pre-push blocks `git push origin feat/test:main`
+    const realPushToMain = tryGit(repoDir, ['push', 'origin', 'feat/test:main']);
+    assert.notEqual(realPushToMain.status, 0, '.githooks/pre-push must block push to refs/heads/main');
+    assert.match(realPushToMain.stderr, /refs\/heads\/main/);
+
+    // Real git pre-push allows `git push -u origin feat/test`
+    const realPushTopic = tryGit(repoDir, ['push', '-u', 'origin', 'feat/test']);
+    assert.equal(
+      realPushTopic.status,
+      0,
+      `.githooks/pre-push should allow topic branch push: ${realPushTopic.stderr}`,
+    );
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(bareRemote, { recursive: true, force: true });
+  }
+}
+
 function testStopGateModes() {
   const repoDir = initTempVerifyRepo('stop-gate');
   try {
     fs.writeFileSync(path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs'), 'pub fn c() {}\n', 'utf8');
 
-    // Non-NO_TOOL_CALL or not fullyIdle must always allow stop
-    setGateMode(repoDir, 'enforce');
+    setGateConfig(repoDir, 'enforce');
     let out = JSON.parse(
       runNodeScript(repoDir, '.verify/stop_gate.mjs', [], {
         conversationId: 's-1',
@@ -592,8 +775,7 @@ function testStopGateModes() {
     );
     assert.equal(out.decision, 'stop');
 
-    // observe mode logs and stops
-    setGateMode(repoDir, 'observe');
+    setGateConfig(repoDir, 'observe');
     out = JSON.parse(
       runNodeScript(repoDir, '.verify/stop_gate.mjs', [], {
         conversationId: 's-obs',
@@ -603,8 +785,7 @@ function testStopGateModes() {
     );
     assert.equal(out.decision, 'stop');
 
-    // enforce mode blocks up to 3 tries, then writes NEEDS-HUMAN.md and stops on 4th
-    setGateMode(repoDir, 'enforce');
+    setGateConfig(repoDir, 'enforce');
     for (let i = 1; i <= 3; i += 1) {
       const res = JSON.parse(
         runNodeScript(repoDir, '.verify/stop_gate.mjs', [], {
@@ -625,7 +806,6 @@ function testStopGateModes() {
     assert.equal(res4.decision, 'stop', '4th attempt after 3 blocks must escalate and stop');
     assert.ok(fs.existsSync(path.join(repoDir, '.verify', 'NEEDS-HUMAN.md')));
 
-    // Fresh VERDICT: PASS allows stop immediately
     fs.writeFileSync(
       path.join(repoDir, '.verify', 'evidence.md'),
       'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
@@ -646,5 +826,6 @@ function testStopGateModes() {
 
 testTriggersAndStaleMain();
 testCommitGateModes();
+testMainProtectionAndGitHooks();
 testStopGateModes();
-console.log('ALL VERIFY GATE TESTS PASSED (triggers, commit_gate, stop_gate)');
+console.log('ALL VERIFY GATE TESTS PASSED (triggers, commit_gate, protect_main, git_hooks, stop_gate)');

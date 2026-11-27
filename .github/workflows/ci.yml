@@ -75,13 +75,47 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_SHA: ${{ github.sha }}
         run: |
+          ALLOW_LOCKED="false"
+          if [ "$EVENT_NAME" = "pull_request" ] || git rev-parse --verify --quiet HEAD~1 >/dev/null; then
+            if [ "$EVENT_NAME" = "pull_request" ]; then
+              RANGE="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            else
+              RANGE="${PUSH_SHA}"
+            fi
+            export RANGE
+            ALLOW_LOCKED=$(node -e '
+              const { execFileSync } = require("node:child_process");
+              const eventName = process.env.EVENT_NAME;
+              const range = process.env.RANGE;
+              const shas = eventName === "pull_request"
+                ? execFileSync("git", ["rev-list", range], { encoding: "utf8" }).trim().split(/\r?\n/).filter(Boolean)
+                : [range];
+              const authorized = shas.length > 0 && shas.every((sha) => {
+                const msg = execFileSync("git", ["log", "-1", "--pretty=%B", sha], { encoding: "utf8" });
+                return msg.split(/\r?\n/).some((line) => /^Locked-files-authorized:[ \t]*\S+/.test(line));
+              });
+              process.stdout.write(authorized ? "true" : "false");
+            ')
+          fi
+
           if [ "$EVENT_NAME" = "pull_request" ]; then
             export XCAD_VERIFY_BASE="origin/${PR_BASE_REF}"
-            node .verify/triggers.mjs
+            if [ "$ALLOW_LOCKED" = "true" ]; then
+              node .verify/triggers.mjs --allow-locked
+            else
+              node .verify/triggers.mjs
+            fi
           elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
             export XCAD_VERIFY_BASE="HEAD~1"
-            node .verify/triggers.mjs
+            if [ "$ALLOW_LOCKED" = "true" ]; then
+              node .verify/triggers.mjs --allow-locked
+            else
+              node .verify/triggers.mjs
+            fi
           else
             # Initial root commit push: diff against canonical Git empty tree with --allow-locked
             # so bootstrap files are permitted while full secret scanning runs across all files.

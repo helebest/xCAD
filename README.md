@@ -41,6 +41,10 @@ pnpm verify:test
 pnpm test:gates
 ```
 
+### 分支与 Pull Request 规范
+
+本仓库已通过 `.githooks/`（`pnpm install` 自动配置 `git config core.hooksPath .githooks`）与 `.verify/commit_gate.mjs` 启用 `main` 分支强保护：禁止直接在 `main` 分支提交或直接推送至 `main`。所有修改请在独立特性分支（如 `feat/*`、`fix/*`）完成并提交 Pull Request，经 GitHub Actions 跨平台 CI 全绿后合并。
+
 ## 文档导航
 
 - **业务功能需求基线**：[docs/CAD读图与批注软件功能需求文档.docx](docs/CAD读图与批注软件功能需求文档.docx)
