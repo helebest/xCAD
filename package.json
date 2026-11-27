@@ -8,6 +8,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
+    "prepare": "node scripts/setup-git-hooks.mjs",
     "build:wasm": "node scripts/build-wasm.mjs",
     "dev": "node scripts/dev.mjs",
     "verify:test": "node scripts/verify-test.mjs",

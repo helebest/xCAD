@@ -23,3 +23,9 @@
 - A skipped test is a failed test (`skipped` count must be `0`). Say which one and why.
 - If verify fails 3 times, stop and write what blocks you in `.verify/NEEDS-HUMAN.md`.
 - Every commit message MUST end with the `Verified-by:` trailer line from `.verify/evidence.md` (or `Verified-by: none - <explicit reason>` when explicitly authorized).
+
+## 3. Branch & Pull Request Policy
+
+- **Never commit directly on `main` and never `git push` directly to `main` (or use `--no-verify`)**. Both Antigravity's `PreToolUse` gate (`.verify/commit_gate.mjs`) and Git's local hooks (`.githooks/` via `core.hooksPath`) enforce this policy.
+- Always work on a dedicated topic branch (`feat/*`, `fix/*`, `docs/*`, `chore/*`), push that branch to `origin`, open a Pull Request (`gh pr create`), wait for GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) to pass, and merge via PR (`gh pr merge`).
+
