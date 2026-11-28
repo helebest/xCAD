@@ -8,6 +8,8 @@ dist/
 dist-ssr/
 *.local
 .pnpm-debug.log*
+/test-results/
+/playwright-report/
 
 # WASM build outputs (generated from crates/xcad-core)
 packages/xcad-wasm-worker/pkg/

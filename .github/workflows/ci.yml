@@ -219,3 +219,56 @@ jobs:
 
       - name: Build all frontend packages
         run: pnpm -r build
+
+      - name: Resolve Playwright version from pnpm-lock.yaml
+        id: pw
+        shell: bash
+        run: |
+          PW_VER=$(node -e '
+            const fs = require("node:fs");
+            const lock = fs.readFileSync("pnpm-lock.yaml", "utf8");
+            const m = lock.match(/@playwright\/test@([0-9]+\.[0-9]+\.[0-9]+)/);
+            if (!m) {
+              console.error("Could not locate @playwright/test version in pnpm-lock.yaml");
+              process.exit(1);
+            }
+            process.stdout.write(m[1]);
+          ')
+          echo "version=$PW_VER" >> "$GITHUB_OUTPUT"
+          echo "Pinned Playwright version: $PW_VER"
+
+      - name: Resolve Playwright browser cache path
+        id: pw-cache-path
+        shell: bash
+        run: |
+          case "${RUNNER_OS}" in
+            Linux)   CACHE_DIR="${HOME}/.cache/ms-playwright" ;;
+            macOS)   CACHE_DIR="${HOME}/Library/Caches/ms-playwright" ;;
+            Windows) CACHE_DIR="${LOCALAPPDATA}\\ms-playwright" ;;
+            *)       CACHE_DIR="${HOME}/.cache/ms-playwright" ;;
+          esac
+          echo "path=${CACHE_DIR}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.pw-cache-path.outputs.path }}
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.pw.outputs.version }}
+
+      - name: Install Playwright Chromium & Ubuntu CJK fonts
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+            pnpm exec playwright install --with-deps chromium
+          else
+            pnpm exec playwright install chromium
+          fi
+
+      - name: Build xcad-server binary for E2E
+        run: cargo build -p xcad-server
+
+      - name: Run real browser WebGL2 E2E tests (0 failed, 0 skipped)
+        run: pnpm test:e2e

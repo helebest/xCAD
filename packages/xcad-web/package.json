@@ -10,6 +10,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@remixicon/vue": "4.8.0",
     "@xcad/sdk": "workspace:*",
     "vue": "^3.5.13"
   },

@@ -1,9 +1,23 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>xCAD Workbench</title>
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        var savedScheme = localStorage.getItem('xcad-color-scheme');
+        var meta = document.querySelector('meta[name="color-scheme"]');
+        if (savedScheme === 'dark' || savedScheme === 'light') {
+          if (meta) meta.setAttribute('content', savedScheme);
+          document.documentElement.setAttribute('data-theme', savedScheme);
+        } else if (savedScheme === 'system') {
+          if (meta) meta.setAttribute('content', 'light dark');
+          document.documentElement.removeAttribute('data-theme');
+        }
+      } catch (e) {}
+    </script>
+    <title>xCAD v0.1 — 浏览器 CAD 工作台</title>
   </head>
   <body>
     <div id="app"></div>

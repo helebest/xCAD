@@ -1,0 +1,232 @@
+/* ============================================================================
+ * xCAD Single Semantic Token Foundation (packages/xcad-web/src/styles/foundation.css)
+ * All concrete colors, font-family stacks, pixel type scales, radii, and elevation
+ * shadows live exclusively in this file.
+ * ============================================================================ */
+
+@font-face {
+  font-family: 'NotoSansSC-xCAD';
+  src: url('../../../../assets/fonts-open/xcad-cjk-subset.ttf') format('truetype');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  /* Palette primitives (light & dark pairs) */
+  --raw-bg-light: #f8f9fa;
+  --raw-bg-dark: #111318;
+  --raw-surface-light: rgba(255, 255, 255, 0.92);
+  --raw-surface-dark: rgba(24, 27, 34, 0.9);
+  --raw-surface-elevated-light: rgba(255, 255, 255, 0.97);
+  --raw-surface-elevated-dark: rgba(30, 34, 43, 0.96);
+  --raw-surface-hover-light: #eceff3;
+  --raw-surface-hover-dark: #252a35;
+  --raw-fg-light: #14171f;
+  --raw-fg-dark: #f2f4f8;
+  --raw-text-secondary-light: #5c6474;
+  --raw-text-secondary-dark: #9aa3b2;
+  --raw-border-light: #d8dde6;
+  --raw-border-dark: #2d3340;
+  --raw-accent-light: #14171f;
+  --raw-accent-dark: #f2f4f8;
+  --raw-accent-fg-light: #ffffff;
+  --raw-accent-fg-dark: #111318;
+  --raw-success-light: #15803d;
+  --raw-success-dark: #4ade80;
+  --raw-warning-light: #b45309;
+  --raw-warning-dark: #fbbf24;
+  --raw-danger-light: #b91c1c;
+  --raw-danger-dark: #f87171;
+  --raw-scrim: rgba(10, 12, 16, 0.48);
+
+  /* Semantic Color Tokens (default light fallback before light-dark() / media override) */
+  --color-background: var(--raw-bg-light);
+  --color-surface: var(--raw-surface-light);
+  --color-surface-elevated: var(--raw-surface-elevated-light);
+  --color-surface-hover: var(--raw-surface-hover-light);
+  --color-foreground: var(--raw-fg-light);
+  --color-text-secondary: var(--raw-text-secondary-light);
+  --color-border: var(--raw-border-light);
+  --color-accent: var(--raw-accent-light);
+  --color-accent-foreground: var(--raw-accent-fg-light);
+  --color-status-success: var(--raw-success-light);
+  --color-status-warning: var(--raw-warning-light);
+  --color-status-danger: var(--raw-danger-light);
+
+  /* Floating elevation shadows (used ONLY on detached capsules, windows, menus, dialogs) */
+  --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.18);
+  --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.26);
+  --backdrop-scrim: var(--raw-scrim);
+
+  /* Typography Tokens (Regular 400 & Medium 500 ONLY) */
+  --font-sans: 'NotoSansSC-xCAD', 'Inter', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui, -apple-system, sans-serif;
+  --font-mono: 'JetBrains Mono', 'SFMono-Regular', ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  --text-title: 16px;
+  --text-section: 14px;
+  --text-body: 13px;
+  --text-control: 12px;
+  --text-meta: 11px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+
+  /* 3-step Discrete Radius Scale */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+
+  /* Motion (< 300ms, no bounce) */
+  --transition-fast: 150ms ease-out;
+
+  /* Follow system preference by default per modern-web-guidance dark-mode */
+  color-scheme: light dark;
+  accent-color: var(--color-accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --color-background: var(--raw-bg-dark);
+    --color-surface: var(--raw-surface-dark);
+    --color-surface-elevated: var(--raw-surface-elevated-dark);
+    --color-surface-hover: var(--raw-surface-hover-dark);
+    --color-foreground: var(--raw-fg-dark);
+    --color-text-secondary: var(--raw-text-secondary-dark);
+    --color-border: var(--raw-border-dark);
+    --color-accent: var(--raw-accent-dark);
+    --color-accent-foreground: var(--raw-accent-fg-dark);
+    --color-status-success: var(--raw-success-dark);
+    --color-status-warning: var(--raw-warning-dark);
+    --color-status-danger: var(--raw-danger-dark);
+    --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
+    --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --color-background: light-dark(var(--raw-bg-light), var(--raw-bg-dark));
+    --color-surface: light-dark(var(--raw-surface-light), var(--raw-surface-dark));
+    --color-surface-elevated: light-dark(var(--raw-surface-elevated-light), var(--raw-surface-elevated-dark));
+    --color-surface-hover: light-dark(var(--raw-surface-hover-light), var(--raw-surface-hover-dark));
+    --color-foreground: light-dark(var(--raw-fg-light), var(--raw-fg-dark));
+    --color-text-secondary: light-dark(var(--raw-text-secondary-light), var(--raw-text-secondary-dark));
+    --color-border: light-dark(var(--raw-border-light), var(--raw-border-dark));
+    --color-accent: light-dark(var(--raw-accent-light), var(--raw-accent-dark));
+    --color-accent-foreground: light-dark(var(--raw-accent-fg-light), var(--raw-accent-fg-dark));
+    --color-status-success: light-dark(var(--raw-success-light), var(--raw-success-dark));
+    --color-status-warning: light-dark(var(--raw-warning-light), var(--raw-warning-dark));
+    --color-status-danger: light-dark(var(--raw-danger-light), var(--raw-danger-dark));
+  }
+}
+
+/* Reflect explicit <meta name="color-scheme"> or data-theme overrides */
+:root:has(> head > meta[name='color-scheme'][content='dark']),
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --color-background: var(--raw-bg-dark);
+  --color-surface: var(--raw-surface-dark);
+  --color-surface-elevated: var(--raw-surface-elevated-dark);
+  --color-surface-hover: var(--raw-surface-hover-dark);
+  --color-foreground: var(--raw-fg-dark);
+  --color-text-secondary: var(--raw-text-secondary-dark);
+  --color-border: var(--raw-border-dark);
+  --color-accent: var(--raw-accent-dark);
+  --color-accent-foreground: var(--raw-accent-fg-dark);
+  --color-status-success: var(--raw-success-dark);
+  --color-status-warning: var(--raw-warning-dark);
+  --color-status-danger: var(--raw-danger-dark);
+  --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
+  --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
+}
+
+:root:has(> head > meta[name='color-scheme'][content='light']),
+:root[data-theme='light'] {
+  color-scheme: light;
+  --color-background: var(--raw-bg-light);
+  --color-surface: var(--raw-surface-light);
+  --color-surface-elevated: var(--raw-surface-elevated-light);
+  --color-surface-hover: var(--raw-surface-hover-light);
+  --color-foreground: var(--raw-fg-light);
+  --color-text-secondary: var(--raw-text-secondary-light);
+  --color-border: var(--raw-border-light);
+  --color-accent: var(--raw-accent-light);
+  --color-accent-foreground: var(--raw-accent-fg-light);
+  --color-status-success: var(--raw-success-light);
+  --color-status-warning: var(--raw-warning-light);
+  --color-status-danger: var(--raw-danger-light);
+  --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.18);
+  --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.26);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background-color: var(--color-background);
+  color: var(--color-foreground);
+  font-family: var(--font-sans);
+  font-size: var(--text-control);
+  font-weight: var(--weight-regular);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Reset all browser default bolding to maintain 400 / 500 discipline */
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+strong,
+b,
+button,
+th,
+input,
+select {
+  font-family: inherit;
+  font-weight: var(--weight-regular);
+}
+
+:where(button, input, select, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* Native modal scroll containment per modern-web-guidance `dialog` */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: var(--backdrop-scrim);
+  backdrop-filter: blur(2px);
+}
+
+dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
