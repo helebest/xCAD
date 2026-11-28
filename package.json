@@ -15,11 +15,13 @@
     "verify:triggers": "node .verify/triggers.mjs",
     "check:licenses": "node scripts/check-licenses.mjs",
     "test:gates": "node scripts/test-gates.mjs",
+    "test:e2e": "node e2e/run-e2e.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "build": "pnpm -r build"
   },
   "devDependencies": {
+    "@playwright/test": "^1.51.1",
     "@types/node": "^22.13.0",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"

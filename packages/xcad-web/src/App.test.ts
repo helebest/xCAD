@@ -3,44 +3,300 @@ import { describe, expect, it, vi } from 'vitest';
 import { XCadClient } from '@xcad/sdk';
 import App from './App.vue';
 
-describe('@xcad/web App', () => {
-  it('displays SDK status, real xcad-core WASM handshake, and healthy backend status', async () => {
-    const client = new XCadClient({
-      fetchImpl: async () =>
-        new Response(
+function createDeferred<T>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function createMockClient(handlers: {
+  healthOk?: boolean;
+  uploadFail?: boolean;
+  onHealthCall?: () => void;
+} = {}): XCadClient {
+  return new XCadClient({
+    baseUrl: 'http://127.0.0.1:8090',
+    fetchImpl: async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/health')) {
+        handlers.onHealthCall?.();
+        if (handlers.healthOk === false) {
+          throw new Error('ECONNREFUSED');
+        }
+        return new Response(
           JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
-        ),
-    });
+        );
+      }
+      if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+        if (handlers.uploadFail) {
+          return new Response(
+            JSON.stringify({ error: 'bad_request', message: 'Unsupported CAD format' }),
+            { status: 400, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            docId: 'doc-1',
+            title: 'sample.dxf',
+            revId: 'rev-1',
+            revNo: 1,
+            sourceSha256: 'abc',
+            sourceFormat: 'dxf',
+            status: 'ready',
+            createdAtMs: 1,
+            layouts: [
+              {
+                layoutId: 'lay-model',
+                layoutIndex: 0,
+                name: 'Model',
+                isPaper: false,
+                primCount: 12,
+                xcfRawLen: 512,
+                xcfStoredLen: 256,
+                etag: 'e1',
+                xcfUrl: '/api/v1/drawings/doc-1/layouts/lay-model/xcf',
+              },
+              {
+                layoutId: 'lay-paper',
+                layoutIndex: 1,
+                name: 'Layout1',
+                isPaper: true,
+                primCount: 4,
+                xcfRawLen: 512,
+                xcfStoredLen: 256,
+                etag: 'e2',
+                xcfUrl: '/api/v1/drawings/doc-1/layouts/lay-paper/xcf',
+              },
+            ],
+          }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/xcf')) {
+        return new Response(new Uint8Array(64), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+}
 
+describe('@xcad/web Workbench App', () => {
+  it('mounts M1 detached capsule layout, refreshes diagnostics on open, and persists theme states including system', async () => {
+    let healthCalls = 0;
+    const client = createMockClient({
+      healthOk: true,
+      onHealthCall: () => {
+        healthCalls += 1;
+      },
+    });
     const wrapper = mount(App, { props: { client } });
 
+    // Only M1 implemented controls exist on the left tool rail (3 tools, zero placeholders).
+    const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
+    expect(railButtons.length).toBe(3);
+
+    // Explicit accessible names exist even when responsive labels collapse at < 640px.
+    expect(wrapper.get('[data-testid="btn-layer-manager"]').attributes('aria-label')).toBe('图层管理');
+    expect(wrapper.get('[data-testid="btn-display-settings"]').attributes('aria-label')).toBe('显示设置');
+
     await vi.waitFor(() => {
-      expect(wrapper.get('[data-testid="sdk-card"]').text()).toContain('0.1.0');
-      expect(wrapper.get('[data-testid="sdk-card"]').text()).toContain('active');
-      expect(wrapper.get('[data-testid="wasm-card"]').text()).toContain('XCF1:v1');
-      expect(wrapper.get('[data-testid="server-card"]').text()).toContain('ok');
-      expect(wrapper.get('[data-testid="server-card"]').text()).toContain('XCF v1');
+      expect(healthCalls).toBeGreaterThanOrEqual(1);
     });
+    const callsBeforeOpen = healthCalls;
+
+    // Open Display Settings native <dialog> -> refreshes diagnostics and exposes WASM + server + WebGL status.
+    await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(healthCalls).toBeGreaterThan(callsBeforeOpen);
+      expect(wrapper.get('[data-testid="diag-sdk"]').text()).toContain('0.1.0');
+      expect(wrapper.get('[data-testid="diag-wasm"]').text()).toContain('XCF1:v1');
+      expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('ok');
+      expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('XCF v1');
+      expect(wrapper.get('[data-testid="diag-webgl"]').text().length).toBeGreaterThan(0);
+    });
+
+    // Switch theme across light / system / dark and verify explicit persistence in localStorage.
+    await wrapper.get('[data-testid="theme-option-light"]').trigger('click');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(localStorage.getItem('xcad-color-scheme')).toBe('light');
+
+    await wrapper.get('[data-testid="theme-option-system"]').trigger('click');
+    expect(document.documentElement.getAttribute('data-theme')).toBeNull();
+    expect(localStorage.getItem('xcad-color-scheme')).toBe('system');
+
+    await wrapper.get('[data-testid="theme-option-dark"]').trigger('click');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
+    expect(localStorage.getItem('xcad-color-scheme')).toBe('dark');
 
     wrapper.unmount();
     client.dispose();
   });
 
-  it('gracefully displays offline error state when health fetch fails', async () => {
+  it('guards against async drawing/layout races and preserves active tab when a switch fails', async () => {
+    const slowLayout1 = createDeferred<Response>();
+    let uploadCounter = 0;
+
     const client = new XCadClient({
-      fetchImpl: async () => {
-        throw new Error('ECONNREFUSED');
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+          uploadCounter += 1;
+          const id = `doc-${uploadCounter}`;
+          return new Response(
+            JSON.stringify({
+              docId: id,
+              title: `plan-${uploadCounter}.dxf`,
+              revId: `rev-${uploadCounter}`,
+              revNo: 1,
+              sourceSha256: 'abc',
+              sourceFormat: 'dxf',
+              status: 'ready',
+              createdAtMs: uploadCounter,
+              layouts: [
+                {
+                  layoutId: `${id}-model`,
+                  layoutIndex: 0,
+                  name: 'Model',
+                  isPaper: false,
+                  primCount: 5,
+                  xcfRawLen: 64,
+                  xcfStoredLen: 64,
+                  etag: 'e1',
+                  xcfUrl: `/api/v1/drawings/${id}/layouts/${id}-model/xcf`,
+                },
+                {
+                  layoutId: `${id}-slow`,
+                  layoutIndex: 1,
+                  name: 'SlowLayout',
+                  isPaper: true,
+                  primCount: 5,
+                  xcfRawLen: 64,
+                  xcfStoredLen: 64,
+                  etag: 'e2',
+                  xcfUrl: `/api/v1/drawings/${id}/layouts/${id}-slow/xcf`,
+                },
+                {
+                  layoutId: `${id}-fail`,
+                  layoutIndex: 2,
+                  name: 'BrokenLayout',
+                  isPaper: true,
+                  primCount: 5,
+                  xcfRawLen: 64,
+                  xcfStoredLen: 64,
+                  etag: 'e3',
+                  xcfUrl: `/api/v1/drawings/${id}/layouts/${id}-fail/xcf`,
+                },
+              ],
+            }),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('-slow/xcf')) {
+          return slowLayout1.promise;
+        }
+        if (url.includes('-fail/xcf')) {
+          return new Response(JSON.stringify({ message: 'XCF stream unavailable' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(new Uint8Array(64), { status: 200 });
       },
     });
 
     const wrapper = mount(App, { props: { client } });
 
+    // Upload doc-1 and wait until Model is active.
+    const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
+    Object.defineProperty(inputEl, 'files', {
+      value: [new File(['0\nEOF\n'], 'plan-1.dxf')],
+      configurable: true,
+    });
+    await wrapper.get('[data-testid="file-input"]').trigger('change');
     await vi.waitFor(() => {
-      expect(wrapper.get('[data-testid="wasm-card"]').text()).toContain('XCF1:v1');
-      const serverText = wrapper.get('[data-testid="server-card"]').text();
-      expect(serverText).toContain('Offline / Unavailable');
-      expect(serverText).toContain('ECONNREFUSED');
+      expect(wrapper.get('[data-testid="layout-readout"]').text()).toBe('Model');
+    });
+
+    // Click BrokenLayout (HTTP 500) -> error banner shows, active layout MUST remain Model!
+    await wrapper.get('[data-testid="layout-btn-BrokenLayout"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="error-banner"]').text()).toContain('XCF stream unavailable');
+    });
+    expect(wrapper.get('[data-testid="layout-readout"]').text()).toBe('Model');
+
+    // Trigger slow SlowLayout, then immediately upload doc-2 (fast).
+    // Even after SlowLayout finally resolves, doc-2's Model MUST stay active!
+    await wrapper.get('[data-testid="layout-btn-SlowLayout"]').trigger('click');
+    Object.defineProperty(inputEl, 'files', {
+      value: [new File(['0\nEOF\n'], 'plan-2.dxf')],
+      configurable: true,
+    });
+    await wrapper.get('[data-testid="file-input"]').trigger('change');
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="doc-tab-doc-2"]').attributes('aria-selected')).toBe('true');
+    });
+
+    slowLayout1.resolve(new Response(new Uint8Array(64), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(wrapper.get('[data-testid="doc-tab-doc-2"]').attributes('aria-selected')).toBe('true');
+    expect(wrapper.get('[data-testid="layout-readout"]').text()).toBe('Model');
+
+    wrapper.unmount();
+    client.dispose();
+  });
+
+  it('gracefully reports offline server health and malformed upload error banner', async () => {
+    const client = createMockClient({ healthOk: false, uploadFail: true });
+    const wrapper = mount(App, { props: { client } });
+
+    await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="diag-wasm"]').text()).toContain('XCF1:v1');
+      expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('ECONNREFUSED');
+    });
+
+    const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
+    const badFile = new File(['not-a-cad-file'], 'broken.dwg', { type: 'application/octet-stream' });
+    Object.defineProperty(inputEl, 'files', { value: [badFile], configurable: true });
+    await wrapper.get('[data-testid="file-input"]').trigger('change');
+
+    await vi.waitFor(() => {
+      const banner = wrapper.get('[data-testid="error-banner"]');
+      expect(banner.text()).toContain('Unsupported CAD format');
+    });
+
+    await wrapper.get('[data-testid="error-dismiss"]').trigger('click');
+    expect(wrapper.find('[data-testid="error-banner"]').exists()).toBe(false);
+
+    wrapper.unmount();
+    client.dispose();
+  });
+
+  it('opens canvas context menu on right-click and closes on Escape', async () => {
+    const client = createMockClient({ healthOk: true });
+    const wrapper = mount(App, { props: { client } });
+
+    await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', {
+      clientX: 200,
+      clientY: 180,
+    });
+    expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(true);
+
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
     });
 
     wrapper.unmount();

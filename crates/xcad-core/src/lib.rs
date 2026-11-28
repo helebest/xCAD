@@ -3,6 +3,7 @@ compile_error!("XCF v1 requires little-endian target");
 
 pub mod aci;
 pub mod math;
+pub mod stream;
 pub mod xcf;
 
 pub use aci::{
@@ -11,6 +12,9 @@ pub use aci::{
 pub use math::{
     arbitrary_axis_basis, compute_rte_origin, rte_to_wcs, wcs_to_rte, Mat3d, Mat4d,
     ViewportProjection,
+};
+pub use stream::{
+    decompress_frame_to_raw, IndexRange, IndexedChunk, XcfStreamIndex, XcfStreamValidator,
 };
 pub use xcf::{
     compute_xcf_checksum, decode_header_and_raw_chunks, pack_order_and_flags, parse_chunks,
@@ -43,6 +47,73 @@ pub fn xcad_core_handshake() -> String {
 #[must_use]
 pub fn xcf_validate_frame(bytes: &[u8]) -> bool {
     XcfScene::decode(bytes).is_ok()
+}
+
+/// Computes the canonical streaming XXH3-64 checksum for a normalized 32-byte header and raw chunk bytes.
+/// Returns two `u32` words `[lo, hi]` to avoid BigInt conversion overhead across JS runtimes.
+#[wasm_bindgen]
+pub fn xcf_compute_raw_checksum_parts(
+    header_32: &[u8],
+    raw_chunks: &[u8],
+) -> Result<Vec<u32>, JsValue> {
+    if header_32.len() != 32 {
+        return Err(JsValue::from_str("header must be exactly 32 bytes"));
+    }
+    let header: XcfHeader = bytemuck::pod_read_unaligned(header_32);
+    let digest = compute_xcf_checksum(&header, raw_chunks);
+    Ok(vec![digest as u32, (digest >> 32) as u32])
+}
+
+/// Validates and decompresses a `Deflate(1)` (or `Raw(0)`) XCF v1 frame into a canonical `Raw(0)` frame.
+#[wasm_bindgen]
+pub fn xcf_decompress_to_raw(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
+    decompress_frame_to_raw(bytes).map_err(|e| JsValue::from_str(&e.to_string()))
+}
+
+/// Streaming O(1)-memory XCF v1 validator and chunk/range indexer exposed to `xcad-wasm-worker`.
+#[wasm_bindgen]
+pub struct WasmXcfStreamValidator {
+    inner: Option<XcfStreamValidator>,
+}
+
+#[wasm_bindgen]
+impl WasmXcfStreamValidator {
+    #[wasm_bindgen(constructor)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Some(XcfStreamValidator::new()),
+        }
+    }
+
+    /// Feeds a slice (e.g. 64 KiB) of an `XCF Raw(0)` frame into the validator.
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), JsValue> {
+        let inner = self
+            .inner
+            .as_mut()
+            .ok_or_else(|| JsValue::from_str("validator already finalized"))?;
+        inner
+            .push(chunk)
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Finalizes validation and returns a compact flat `u32` chunk directory + range index table.
+    pub fn finish(&mut self) -> Result<Vec<u32>, JsValue> {
+        let inner = self
+            .inner
+            .take()
+            .ok_or_else(|| JsValue::from_str("validator already finalized"))?;
+        inner
+            .finish()
+            .map(|idx| idx.to_flat_u32())
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}
+
+impl Default for WasmXcfStreamValidator {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]

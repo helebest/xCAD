@@ -1,13 +1,343 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { SDK_VERSION, XCadClient } from './index.js';
+import {
+  LAYER_FLAG_VISIBLE,
+  XCF_HEADER_BYTES,
+  XCF_LIN0_RECORD_BYTES,
+  XCF_LYR0_RECORD_BYTES,
+  XCF_MAX_DRAW_ORDER,
+  XCF_TRI0_RECORD_BYTES,
+  computeXcfRawChecksumParts,
+  validateAndIndexXcf,
+} from 'xcad-wasm-worker';
+import {
+  CadCamera,
+  LAYER_UBO_BYTE_LENGTH,
+  SDK_VERSION,
+  XCadClient,
+  XCadWebGL2Renderer,
+  selectQuantizedFontBucket,
+} from './index.js';
 
-describe('@xcad/sdk XCadClient', () => {
-  it('returns real WASM handshake from xcad-core', async () => {
+interface MockGlTracker {
+  gl: WebGL2RenderingContext;
+  liveCounts: {
+    programs: number;
+    vaos: number;
+    buffers: number;
+    fbos: number;
+    renderbuffers: number;
+    textures: number;
+  };
+  totalLive(): number;
+  calls: string[];
+  uboUpdates: Array<{ offset: number; byteLength: number }>;
+  arrayBufferSubDataCount: number;
+  renderbufferFormats: number[];
+}
+
+function createMockWebGL2Context(): MockGlTracker {
+  const liveCounts = {
+    programs: 0,
+    vaos: 0,
+    buffers: 0,
+    fbos: 0,
+    renderbuffers: 0,
+    textures: 0,
+  };
+  const calls: string[] = [];
+  const uboUpdates: Array<{ offset: number; byteLength: number }> = [];
+  let arrayBufferSubDataCount = 0;
+  const renderbufferFormats: number[] = [];
+
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    INVALID_INDEX: 0xffffffff,
+    MAX_SAMPLES: 0x8d57,
+    ARRAY_BUFFER: 0x8892,
+    UNIFORM_BUFFER: 0x8a11,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_INT: 0x1405,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    RENDERBUFFER: 0x8d41,
+    RGBA8: 0x8058,
+    DEPTH24_STENCIL8: 0x88f0,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_STENCIL_ATTACHMENT: 0x821a,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE0: 0x84c0,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    NEAREST: 0x2600,
+    CLAMP_TO_EDGE: 0x812f,
+    R8: 0x8229,
+    RED: 0x1903,
+    SCISSOR_TEST: 0x0c11,
+    STENCIL_TEST: 0x0b90,
+    DEPTH_TEST: 0x0b71,
+    BLEND: 0x0be2,
+    LEQUAL: 0x0203,
+    ALWAYS: 0x0207,
+    EQUAL: 0x0202,
+    KEEP: 0x1e00,
+    INVERT: 0x150a,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    ONE: 1,
+    TRIANGLES: 0x0004,
+    TRIANGLE_FAN: 0x0006,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    STENCIL_BUFFER_BIT: 0x0400,
+
+    getParameter(p: number) {
+      if (p === 0x8d57) return 4;
+      return 0;
+    },
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    deleteShader: () => {},
+    createProgram: () => {
+      liveCounts.programs += 1;
+      return {};
+    },
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
+    deleteProgram: () => {
+      liveCounts.programs -= 1;
+    },
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    getUniformLocation: () => ({}),
+    createBuffer: () => {
+      liveCounts.buffers += 1;
+      return {};
+    },
+    deleteBuffer: () => {
+      liveCounts.buffers -= 1;
+    },
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bufferData: () => {},
+    bufferSubData: (target: number, offset: number, data: ArrayBufferView) => {
+      if (target === 0x8a11) {
+        uboUpdates.push({ offset, byteLength: data.byteLength });
+      } else if (target === 0x8892) {
+        arrayBufferSubDataCount += 1;
+      }
+    },
+    createVertexArray: () => {
+      liveCounts.vaos += 1;
+      return {};
+    },
+    deleteVertexArray: () => {
+      liveCounts.vaos -= 1;
+    },
+    bindVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribIPointer: () => {},
+    vertexAttribDivisor: () => {},
+    createFramebuffer: () => {
+      liveCounts.fbos += 1;
+      return {};
+    },
+    deleteFramebuffer: () => {
+      liveCounts.fbos -= 1;
+    },
+    bindFramebuffer: () => {},
+    framebufferRenderbuffer: () => {},
+    createRenderbuffer: () => {
+      liveCounts.renderbuffers += 1;
+      return {};
+    },
+    deleteRenderbuffer: () => {
+      liveCounts.renderbuffers -= 1;
+    },
+    bindRenderbuffer: () => {},
+    renderbufferStorageMultisample: (_t: number, _s: number, format: number) => {
+      renderbufferFormats.push(format);
+    },
+    renderbufferStorage: (_t: number, format: number) => {
+      renderbufferFormats.push(format);
+    },
+    createTexture: () => {
+      liveCounts.textures += 1;
+      return {};
+    },
+    deleteTexture: () => {
+      liveCounts.textures -= 1;
+    },
+    activeTexture: () => {},
+    bindTexture: () => {},
+    pixelStorei: () => {},
+    texParameteri: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    viewport: () => {},
+    enable: (cap: number) => calls.push(`enable:${cap}`),
+    disable: (cap: number) => calls.push(`disable:${cap}`),
+    colorMask: () => {},
+    depthMask: () => {},
+    depthFunc: () => {},
+    stencilMask: () => {},
+    stencilFunc: () => {},
+    stencilOp: () => {},
+    clearColor: () => {},
+    clearDepth: () => {},
+    clearStencil: () => {},
+    clear: (mask: number) => calls.push(`clear:${mask}`),
+    scissor: () => calls.push('scissor'),
+    blendFuncSeparate: () => {},
+    useProgram: (p: unknown) => calls.push(`useProgram:${p === null ? 'null' : 'obj'}`),
+    uniformMatrix3fv: () => {},
+    uniform1i: () => {},
+    uniform1ui: () => {},
+    uniform1f: () => {},
+    uniform2f: () => {},
+    uniform4f: () => {},
+    drawArrays: () => calls.push('drawArrays'),
+    drawArraysInstanced: () => calls.push('drawArraysInstanced'),
+    blitFramebuffer: () => calls.push('blitFramebuffer'),
+  } as unknown as WebGL2RenderingContext;
+
+  return {
+    gl,
+    liveCounts,
+    totalLive: () =>
+      liveCounts.programs +
+      liveCounts.vaos +
+      liveCounts.buffers +
+      liveCounts.fbos +
+      liveCounts.renderbuffers +
+      liveCounts.textures,
+    calls,
+    uboUpdates,
+    get arrayBufferSubDataCount() {
+      return arrayBufferSubDataCount;
+    },
+    renderbufferFormats,
+  };
+}
+
+async function buildMinimalRawXcf(): Promise<ArrayBuffer> {
+  const chunks: Uint8Array[] = [];
+  const push = (tag: string, payload: Uint8Array) => {
+    const padded = (payload.byteLength + 7) & ~7;
+    const b = new Uint8Array(8 + padded);
+    for (let i = 0; i < 4; i += 1) b[i] = tag.charCodeAt(i);
+    new DataView(b.buffer).setUint32(4, payload.byteLength, true);
+    b.set(payload, 8);
+    chunks.push(b);
+  };
+
+  const head = new Uint8Array(64);
+  const hdv = new DataView(head.buffer);
+  hdv.setFloat64(0, 0, true);
+  hdv.setFloat64(8, 0, true);
+  hdv.setFloat64(16, 100, true);
+  hdv.setFloat64(24, 100, true);
+  push('HEAD', head);
+
+  push('STR0', new TextEncoder().encode('0'));
+
+  const lyr = new Uint8Array(XCF_LYR0_RECORD_BYTES);
+  const ldv = new DataView(lyr.buffer);
+  ldv.setUint32(0, 0, true);
+  ldv.setUint32(4, 1, true);
+  ldv.setUint16(16, 0, true);
+  ldv.setUint16(18, LAYER_FLAG_VISIBLE, true);
+  push('LYR0', lyr);
+
+  const lin = new Uint8Array(XCF_LIN0_RECORD_BYTES);
+  const linedv = new DataView(lin.buffer);
+  linedv.setFloat32(8, 100, true);
+  linedv.setFloat32(12, 100, true);
+  linedv.setUint32(24, 1 & XCF_MAX_DRAW_ORDER, true);
+  push('LIN0', lin);
+
+  const tri = new Uint8Array(XCF_TRI0_RECORD_BYTES);
+  const tridv = new DataView(tri.buffer);
+  tridv.setFloat32(8, 50, true);
+  tridv.setFloat32(20, 50, true);
+  tri[27] = 255;
+  tridv.setUint32(32, 2 & XCF_MAX_DRAW_ORDER, true);
+  push('TRI0', tri);
+
+  const rawLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+  const raw = new Uint8Array(rawLen);
+  let off = 0;
+  for (const c of chunks) {
+    raw.set(c, off);
+    off += c.byteLength;
+  }
+
+  const hdr = new Uint8Array(XCF_HEADER_BYTES);
+  hdr[0] = 'X'.charCodeAt(0);
+  hdr[1] = 'C'.charCodeAt(0);
+  hdr[2] = 'F'.charCodeAt(0);
+  hdr[3] = '1'.charCodeAt(0);
+  const dv = new DataView(hdr.buffer);
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, 0, true);
+  dv.setUint32(8, chunks.length, true);
+  dv.setUint32(12, rawLen, true);
+  const [lo, hi] = await computeXcfRawChecksumParts(hdr, raw);
+  dv.setUint32(16, lo, true);
+  dv.setUint32(20, hi, true);
+
+  const frame = new Uint8Array(XCF_HEADER_BYTES + rawLen);
+  frame.set(hdr, 0);
+  frame.set(raw, XCF_HEADER_BYTES);
+  return frame.buffer;
+}
+
+describe('@xcad/sdk', () => {
+  it('enforces zero framework dependencies in package.json and src/', () => {
+    const pkgDir = path.resolve(import.meta.dirname, '..');
+    const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>;
+      peerDependencies?: Record<string, string>;
+    };
+    const deps = Object.keys({ ...pkg.dependencies, ...pkg.peerDependencies });
+    for (const forbidden of ['vue', 'react', 'react-dom', 'svelte', 'angular']) {
+      expect(deps).not.toContain(forbidden);
+    }
+
+    const srcDir = path.join(pkgDir, 'src');
+    for (const file of fs.readdirSync(srcDir)) {
+      if (!file.endsWith('.ts') || file.endsWith('.test.ts')) continue;
+      const content = fs.readFileSync(path.join(srcDir, file), 'utf8');
+      expect(content).not.toMatch(/from\s+['"](vue|react|svelte)['"]/);
+    }
+  });
+
+  it('returns real WASM handshake from xcad-core and exposes dispose()/destroy() alias', async () => {
     const client = new XCadClient();
     expect(SDK_VERSION).toBe('0.1.0');
     expect(client.isDisposed()).toBe(false);
     await expect(client.getCoreHandshake()).resolves.toBe('XCF1:v1');
-    client.dispose();
+    client.destroy();
+    expect(client.isDisposed()).toBe(true);
+    await expect(client.getCoreHandshake()).rejects.toThrow(/disposed/);
   });
 
   it('checks server health and throws on HTTP error or invalid payload', async () => {
@@ -35,12 +365,207 @@ describe('@xcad/sdk XCadClient', () => {
     failClient.dispose();
   });
 
-  it('rejects operations after dispose()', async () => {
-    const client = new XCadClient();
+  it('attaches Authorization Bearer token ONLY on same-origin fetchLayoutXcf requests', async () => {
+    const seenHeaders: Array<{ url: string; auth: string | null }> = [];
+    const client = new XCadClient({
+      baseUrl: 'https://cad.example.com:8443',
+      authToken: 'secret-token-123',
+      fetchImpl: async (input, init) => {
+        const hdrs = new Headers(init?.headers);
+        seenHeaders.push({ url: String(input), auth: hdrs.get('Authorization') });
+        return new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 });
+      },
+    });
+
+    await client.fetchLayoutXcf('/api/v1/drawings/d1/layouts/l1/xcf');
+    await client.fetchLayoutXcf('https://cad.example.com:8443/api/v1/drawings/d1/layouts/l2/xcf');
+    await client.fetchLayoutXcf('https://evil.example.net/steal/xcf');
+    await client.fetchLayoutXcf('//evil.example.net/steal/xcf');
+
+    expect(seenHeaders).toEqual([
+      {
+        url: 'https://cad.example.com:8443/api/v1/drawings/d1/layouts/l1/xcf',
+        auth: 'Bearer secret-token-123',
+      },
+      {
+        url: 'https://cad.example.com:8443/api/v1/drawings/d1/layouts/l2/xcf',
+        auth: 'Bearer secret-token-123',
+      },
+      {
+        url: 'https://evil.example.net/steal/xcf',
+        auth: null,
+      },
+      {
+        url: '//evil.example.net/steal/xcf',
+        auth: null,
+      },
+    ]);
     client.dispose();
-    client.dispose(); // idempotent
-    expect(client.isDisposed()).toBe(true);
-    await expect(client.getCoreHandshake()).rejects.toThrow(/disposed/);
-    await expect(client.checkServerHealth()).rejects.toThrow(/disposed/);
+  });
+
+  it('maintains Float64 precision for geodetic coordinates and cursor-centered zoom', () => {
+    const cam = new CadCamera();
+    cam.setViewport(1000, 800, 2);
+    cam.setOrigin([50000000, 40000000]);
+    cam.fitExtents([50000000, 40000000, 50000100, 40000100], 0.0);
+
+    // Cursor-centered zoom keeps the exact Float64 world point stationary under cursor.
+    const cursorX = 320;
+    const cursorY = 210;
+    const before = cam.screenToWorld(cursorX, cursorY);
+    cam.zoomAtScreenPoint(2.5, cursorX, cursorY);
+    const after = cam.screenToWorld(cursorX, cursorY);
+    expect(Math.abs(after.x - before.x)).toBeLessThan(1e-9);
+    expect(Math.abs(after.y - before.y)).toBeLessThan(1e-9);
+
+    // Roundtrip world <-> screen preserves Float64 coordinates accurately.
+    const [sx, sy] = cam.worldToScreen(50000042.125, 40000073.5);
+    const rt = cam.screenToWorld(sx, sy);
+    expect(Math.abs(rt.x - 50000042.125)).toBeLessThan(1e-9);
+    expect(Math.abs(rt.y - 40000073.5)).toBeLessThan(1e-9);
+  });
+
+  it('quantizes GlyphAtlas font buckets strictly to 32 / 64 / 128 px', () => {
+    expect(selectQuantizedFontBucket(12)).toBe(32);
+    expect(selectQuantizedFontBucket(36)).toBe(32);
+    expect(selectQuantizedFontBucket(48)).toBe(64);
+    expect(selectQuantizedFontBucket(120)).toBe(128);
+  });
+
+  it('allocates DEPTH24_STENCIL8, toggles 8 KiB Layer UBO in O(1), disables scissor/stencil before clear/blit, and frees 100% of GL handles on destroy()', async () => {
+    const mock = createMockWebGL2Context();
+    const renderer = new XCadWebGL2Renderer(mock.gl);
+    expect(LAYER_UBO_BYTE_LENGTH).toBe(8192);
+    expect(renderer.getAllocatedResourceCount()).toBeGreaterThan(0);
+    expect(mock.totalLive()).toBe(renderer.getAllocatedResourceCount());
+
+    const rawFrame = await buildMinimalRawXcf();
+    const indexed = await validateAndIndexXcf(rawFrame);
+    renderer.uploadScene(indexed);
+
+    // O(1) layer toggle updates exactly 4 bytes inside the 8 KiB UBO.
+    mock.uboUpdates.length = 0;
+    renderer.setLayerVisibility(0, false);
+    expect(mock.uboUpdates).toEqual([{ offset: 0, byteLength: 4 }]);
+    renderer.setLayerVisibility(65535, false);
+    expect(mock.uboUpdates[1]).toEqual({ offset: 8188, byteLength: 4 });
+
+    const cam = new CadCamera();
+    cam.setViewport(640, 480, 1);
+    cam.fitExtents([0, 0, 100, 100]);
+    renderer.render(cam, 640, 480);
+
+    // Verify DEPTH24_STENCIL8 renderbuffer was allocated on fboMsaa.
+    expect(mock.renderbufferFormats).toContain(mock.gl.DEPTH24_STENCIL8);
+    expect(mock.renderbufferFormats).toContain(mock.gl.RGBA8);
+
+    // Verify SCISSOR_TEST & STENCIL_TEST were explicitly disabled before clear and blitFramebuffer.
+    const clearIdx = mock.calls.findIndex((c) => c.startsWith('clear:'));
+    expect(clearIdx).toBeGreaterThanOrEqual(2);
+    expect(mock.calls.slice(clearIdx - 2, clearIdx)).toEqual([
+      `disable:${mock.gl.SCISSOR_TEST}`,
+      `disable:${mock.gl.STENCIL_TEST}`,
+    ]);
+    const blitIdx = mock.calls.indexOf('blitFramebuffer');
+    expect(blitIdx).toBeGreaterThanOrEqual(2);
+    expect(mock.calls.slice(blitIdx - 2, blitIdx)).toEqual([
+      `disable:${mock.gl.SCISSOR_TEST}`,
+      `disable:${mock.gl.STENCIL_TEST}`,
+    ]);
+
+    // destroy() alias unbinds active GL program and returns GL handle count strictly to 0.
+    renderer.destroy();
+    expect(mock.calls).toContain('useProgram:null');
+    expect(renderer.isDisposed()).toBe(true);
+    expect(renderer.getAllocatedResourceCount()).toBe(0);
+    expect(mock.totalLive()).toBe(0);
+  });
+
+  it('caches Pass-2 text VBO across setLayerVisibility toggles with zero ARRAY_BUFFER re-upload', async () => {
+    const chunks: Uint8Array[] = [];
+    const push = (tag: string, payload: Uint8Array) => {
+      const padded = (payload.byteLength + 7) & ~7;
+      const b = new Uint8Array(8 + padded);
+      for (let i = 0; i < 4; i += 1) b[i] = tag.charCodeAt(i);
+      new DataView(b.buffer).setUint32(4, payload.byteLength, true);
+      b.set(payload, 8);
+      chunks.push(b);
+    };
+
+    const head = new Uint8Array(64);
+    const hdv = new DataView(head.buffer);
+    hdv.setFloat64(16, 100, true);
+    hdv.setFloat64(24, 100, true);
+    push('HEAD', head);
+    push('STR0', new TextEncoder().encode('0AB'));
+
+    const lyr = new Uint8Array(XCF_LYR0_RECORD_BYTES);
+    const ldv = new DataView(lyr.buffer);
+    ldv.setUint32(0, 0, true);
+    ldv.setUint32(4, 1, true);
+    ldv.setUint16(16, 0, true);
+    ldv.setUint16(18, LAYER_FLAG_VISIBLE, true);
+    push('LYR0', lyr);
+
+    const txt = new Uint8Array(56);
+    const tdv = new DataView(txt.buffer);
+    tdv.setFloat32(8, 10, true); // basis_u = (10, 0)
+    tdv.setFloat32(20, 10, true); // basis_v = (0, 10)
+    txt[24] = 255;
+    txt[25] = 255;
+    txt[26] = 255;
+    txt[27] = 255;
+    tdv.setUint32(32, 1, true);
+    tdv.setUint32(36, 1, true); // "AB"
+    tdv.setUint32(40, 2, true);
+    tdv.setUint32(44, 0, true);
+    tdv.setUint32(48, 1, true);
+    push('TXT0', txt);
+
+    const rawLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+    const raw = new Uint8Array(rawLen);
+    let off = 0;
+    for (const c of chunks) {
+      raw.set(c, off);
+      off += c.byteLength;
+    }
+
+    const hdr = new Uint8Array(XCF_HEADER_BYTES);
+    hdr[0] = 'X'.charCodeAt(0);
+    hdr[1] = 'C'.charCodeAt(0);
+    hdr[2] = 'F'.charCodeAt(0);
+    hdr[3] = '1'.charCodeAt(0);
+    const dv = new DataView(hdr.buffer);
+    dv.setUint16(4, 1, true);
+    dv.setUint16(6, 0, true);
+    dv.setUint32(8, chunks.length, true);
+    dv.setUint32(12, rawLen, true);
+    const [lo, hi] = await computeXcfRawChecksumParts(hdr, raw);
+    dv.setUint32(16, lo, true);
+    dv.setUint32(20, hi, true);
+    const frame = new Uint8Array(XCF_HEADER_BYTES + rawLen);
+    frame.set(hdr, 0);
+    frame.set(raw, XCF_HEADER_BYTES);
+
+    const mock = createMockWebGL2Context();
+    const renderer = new XCadWebGL2Renderer(mock.gl);
+    const indexed = await validateAndIndexXcf(frame.buffer);
+    renderer.uploadScene(indexed);
+
+    const cam = new CadCamera();
+    cam.setViewport(640, 480, 1);
+    cam.fitExtents([0, 0, 100, 100]);
+
+    renderer.render(cam, 640, 480);
+    const uploadsAfterFirstRender = mock.arrayBufferSubDataCount;
+    expect(uploadsAfterFirstRender).toBe(1);
+
+    // Toggling layer visibility must reuse cached textVbo with ZERO ARRAY_BUFFER re-uploads!
+    renderer.setLayerVisibility(0, false);
+    renderer.render(cam, 640, 480);
+    expect(mock.arrayBufferSubDataCount).toBe(uploadsAfterFirstRender);
+
+    renderer.dispose();
+    expect(mock.totalLive()).toBe(0);
   });
 });
