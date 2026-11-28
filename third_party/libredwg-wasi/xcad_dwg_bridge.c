@@ -1,0 +1,1394 @@
+/*
+ * xCAD WASI Bridge for LibreDWG (GPL-3.0-or-later)
+ *
+ * This bridge is compiled together with LibreDWG into the standalone WASI module
+ * `bin/libredwg_wasi.wasm`, which is loaded dynamically at runtime inside a
+ * memory- and time-bounded Wasmtime sandbox (never statically linked or embedded
+ * via `include_bytes!` into Apache-2.0 crates).
+ *
+ * Text encoding contract:
+ *   - For R2007+ drawings (`from_version >= R_2007`), `BITCODE_T` fields are
+ *     UTF-16LE (`BITCODE_TU`) and are converted to UTF-8 (encoding tag = 1).
+ *   - For pre-R2007 drawings (`from_version < R_2007`), `BITCODE_T` / `BITCODE_TV`
+ *     bytes are forwarded verbatim (encoding tag = 0) together with
+ *     `HEADER.DWGCODEPAGE` and `header.codepage` so the host decodes legacy
+ *     codepages (e.g. CP936/GB18030) losslessly without garbling CJK text.
+ */
+
+#include "config.h"
+#include "dwg.h"
+#include "bits.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define XDW_MAGIC_0 'X'
+#define XDW_MAGIC_1 'D'
+#define XDW_MAGIC_2 'W'
+#define XDW_MAGIC_3 '1'
+#define XDW_VERSION 1
+
+#define ENC_RAW_CODEPAGE 0
+#define ENC_UTF8 1
+
+#define ENT_LINE 1
+#define ENT_LWPOLYLINE 2
+#define ENT_POLYLINE_2D 3
+#define ENT_CIRCLE 4
+#define ENT_ARC 5
+#define ENT_ELLIPSE 6
+#define ENT_SPLINE 7
+#define ENT_TEXT 8
+#define ENT_MTEXT 9
+#define ENT_INSERT 10
+#define ENT_MINSERT 11
+#define ENT_SOLID 12
+#define ENT_HATCH 13
+#define ENT_WIPEOUT 14
+#define ENT_VIEWPORT 15
+#define ENT_POINT 16
+
+typedef struct
+{
+  uint8_t *data;
+  size_t len;
+  size_t cap;
+  int oom;
+} ByteBuf;
+
+static int
+bb_reserve (ByteBuf *b, size_t extra)
+{
+  if (b->oom)
+    return 0;
+  if (extra > SIZE_MAX - b->len)
+    {
+      b->oom = 1;
+      return 0;
+    }
+  size_t need = b->len + extra;
+  if (need <= b->cap)
+    return 1;
+  size_t new_cap = b->cap ? b->cap : 4096;
+  while (new_cap < need)
+    {
+      if (new_cap > SIZE_MAX / 2)
+        {
+          new_cap = need;
+          break;
+        }
+      new_cap *= 2;
+    }
+  uint8_t *p = (uint8_t *)realloc (b->data, new_cap);
+  if (!p)
+    {
+      b->oom = 1;
+      return 0;
+    }
+  b->data = p;
+  b->cap = new_cap;
+  return 1;
+}
+
+static void
+bb_u8 (ByteBuf *b, uint8_t v)
+{
+  if (bb_reserve (b, 1))
+    b->data[b->len++] = v;
+}
+
+static void
+bb_u16 (ByteBuf *b, uint16_t v)
+{
+  if (bb_reserve (b, 2))
+    {
+      b->data[b->len++] = (uint8_t)(v & 0xFFu);
+      b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+    }
+}
+
+static void
+bb_i16 (ByteBuf *b, int16_t v)
+{
+  bb_u16 (b, (uint16_t)v);
+}
+
+static void
+bb_u32 (ByteBuf *b, uint32_t v)
+{
+  if (bb_reserve (b, 4))
+    {
+      b->data[b->len++] = (uint8_t)(v & 0xFFu);
+      b->data[b->len++] = (uint8_t)((v >> 8) & 0xFFu);
+      b->data[b->len++] = (uint8_t)((v >> 16) & 0xFFu);
+      b->data[b->len++] = (uint8_t)((v >> 24) & 0xFFu);
+    }
+}
+
+static void
+bb_patch_u32 (ByteBuf *b, size_t offset, uint32_t v)
+{
+  if (!b->oom && offset + 4 <= b->len)
+    {
+      b->data[offset + 0] = (uint8_t)(v & 0xFFu);
+      b->data[offset + 1] = (uint8_t)((v >> 8) & 0xFFu);
+      b->data[offset + 2] = (uint8_t)((v >> 16) & 0xFFu);
+      b->data[offset + 3] = (uint8_t)((v >> 24) & 0xFFu);
+    }
+}
+
+static void
+bb_u64 (ByteBuf *b, uint64_t v)
+{
+  if (bb_reserve (b, 8))
+    {
+      for (int i = 0; i < 8; i++)
+        b->data[b->len++] = (uint8_t)((v >> (i * 8)) & 0xFFu);
+    }
+}
+
+static void
+bb_f64 (ByteBuf *b, double v)
+{
+  uint64_t bits = 0;
+  if (!isfinite (v))
+    v = 0.0;
+  memcpy (&bits, &v, sizeof (bits));
+  bb_u64 (b, bits);
+}
+
+static void
+bb_bytes (ByteBuf *b, uint8_t enc, const uint8_t *ptr, size_t len)
+{
+  if (!ptr || len == 0)
+    {
+      bb_u8 (b, enc);
+      bb_u32 (b, 0);
+      return;
+    }
+  if (len > 16u * 1024u * 1024u)
+    len = 16u * 1024u * 1024u;
+  bb_u8 (b, enc);
+  bb_u32 (b, (uint32_t)len);
+  if (bb_reserve (b, len))
+    {
+      memcpy (b->data + b->len, ptr, len);
+      b->len += len;
+    }
+}
+
+static void
+bb_cstr_raw (ByteBuf *b, const char *s)
+{
+  if (!s)
+    bb_bytes (b, ENC_RAW_CODEPAGE, NULL, 0);
+  else
+    bb_bytes (b, ENC_RAW_CODEPAGE, (const uint8_t *)s, strlen (s));
+}
+
+static void
+bb_cstr_utf8 (ByteBuf *b, const char *s)
+{
+  if (!s)
+    bb_bytes (b, ENC_UTF8, NULL, 0);
+  else
+    bb_bytes (b, ENC_UTF8, (const uint8_t *)s, strlen (s));
+}
+
+static int
+is_r2007_plus (const Dwg_Data *dwg)
+{
+  return dwg->header.from_version >= R_2007;
+}
+
+static void
+bb_dwg_text (ByteBuf *b, const Dwg_Data *dwg, const BITCODE_T t)
+{
+  if (!t)
+    {
+      bb_bytes (b, ENC_UTF8, NULL, 0);
+      return;
+    }
+  if (is_r2007_plus (dwg))
+    {
+      char *utf8 = bit_convert_TU ((BITCODE_TU)t);
+      if (utf8)
+        {
+          bb_cstr_utf8 (b, utf8);
+          free (utf8);
+        }
+      else
+        {
+          bb_bytes (b, ENC_UTF8, NULL, 0);
+        }
+    }
+  else
+    {
+      bb_cstr_raw (b, (const char *)t);
+    }
+}
+
+static void
+bb_dwg_tv (ByteBuf *b, const Dwg_Data *dwg, const BITCODE_TV tv)
+{
+  (void)dwg;
+  if (!tv)
+    bb_bytes (b, ENC_RAW_CODEPAGE, NULL, 0);
+  else
+    bb_cstr_raw (b, tv);
+}
+
+static uint32_t
+extract_true_color (const Dwg_Color *c)
+{
+  if (!c)
+    return 0;
+  /* DWG true color uses method 0xC2 (ByColor) or rgb upper byte 0xC2/0xC3. */
+  if (c->method == 0xC2 || ((c->rgb >> 24) & 0xFFu) == 0xC2u)
+    return 0x01000000u | (c->rgb & 0x00FFFFFFu);
+  return 0;
+}
+
+static uint8_t
+extract_alpha (const Dwg_Color *c)
+{
+  if (!c)
+    return 255;
+  if (c->alpha_type == 3)
+    return (uint8_t)(c->alpha & 0xFFu);
+  return 255;
+}
+
+static int16_t
+convert_linewt_01mm (int raw_lw)
+{
+  int dxf_lw = dxf_cvt_lweight (raw_lw);
+  if (dxf_lw < 0)
+    return (int16_t)dxf_lw; /* -1 ByLayer, -2 ByBlock, -3 Default */
+  if (dxf_lw > 255)
+    dxf_lw = 255;
+  return (int16_t)dxf_lw; /* dxf_cvt_lweight already returns 0.01 mm units (25 = 0.25 mm) */
+}
+
+static void
+resolve_layer_name (ByteBuf *b, Dwg_Data *dwg, BITCODE_H ref)
+{
+  if (!ref)
+    {
+      bb_cstr_utf8 (b, "0");
+      return;
+    }
+  Dwg_Object *obj = dwg_ref_object_silent (dwg, ref);
+  if (obj && obj->supertype == DWG_SUPERTYPE_OBJECT
+      && obj->fixedtype == DWG_TYPE_LAYER && obj->tio.object
+      && obj->tio.object->tio.LAYER && obj->tio.object->tio.LAYER->name)
+    {
+      bb_dwg_text (b, dwg, obj->tio.object->tio.LAYER->name);
+      return;
+    }
+  bb_cstr_utf8 (b, "0");
+}
+
+static void
+resolve_ltype_name (ByteBuf *b, Dwg_Data *dwg, BITCODE_H ref, uint8_t ltype_flags)
+{
+  if (ltype_flags == 0)
+    {
+      bb_cstr_utf8 (b, "BYLAYER");
+      return;
+    }
+  if (ltype_flags == 1)
+    {
+      bb_cstr_utf8 (b, "BYBLOCK");
+      return;
+    }
+  if (ltype_flags == 2)
+    {
+      bb_cstr_utf8 (b, "CONTINUOUS");
+      return;
+    }
+  if (ref)
+    {
+      Dwg_Object *obj = dwg_ref_object_silent (dwg, ref);
+      if (obj && obj->supertype == DWG_SUPERTYPE_OBJECT
+          && obj->fixedtype == DWG_TYPE_LTYPE && obj->tio.object
+          && obj->tio.object->tio.LTYPE && obj->tio.object->tio.LTYPE->name)
+        {
+          bb_dwg_text (b, dwg, obj->tio.object->tio.LTYPE->name);
+          return;
+        }
+    }
+  bb_cstr_utf8 (b, "BYLAYER");
+}
+
+static void
+resolve_style_name (ByteBuf *b, Dwg_Data *dwg, BITCODE_H ref)
+{
+  if (ref)
+    {
+      Dwg_Object *obj = dwg_ref_object_silent (dwg, ref);
+      if (obj && obj->supertype == DWG_SUPERTYPE_OBJECT
+          && obj->fixedtype == DWG_TYPE_STYLE && obj->tio.object
+          && obj->tio.object->tio.STYLE && obj->tio.object->tio.STYLE->name)
+        {
+          bb_dwg_text (b, dwg, obj->tio.object->tio.STYLE->name);
+          return;
+        }
+    }
+  bb_cstr_utf8 (b, "Standard");
+}
+
+static void
+resolve_block_name (ByteBuf *b, Dwg_Data *dwg, BITCODE_H ref, const char *fallback_tv)
+{
+  if (ref)
+    {
+      Dwg_Object *obj = dwg_ref_object_silent (dwg, ref);
+      if (obj && obj->supertype == DWG_SUPERTYPE_OBJECT
+          && obj->fixedtype == DWG_TYPE_BLOCK_HEADER && obj->tio.object
+          && obj->tio.object->tio.BLOCK_HEADER
+          && obj->tio.object->tio.BLOCK_HEADER->name)
+        {
+          bb_dwg_text (b, dwg, obj->tio.object->tio.BLOCK_HEADER->name);
+          return;
+        }
+    }
+  if (fallback_tv)
+    bb_cstr_raw (b, fallback_tv);
+  else
+    bb_bytes (b, ENC_UTF8, NULL, 0);
+}
+
+static void
+write_entity_common (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj,
+                     uint8_t kind, double ex, double ey, double ez)
+{
+  const Dwg_Object_Entity *ent = obj->tio.entity;
+  bb_u8 (b, kind);
+  bb_u64 (b, (uint64_t)obj->handle.value);
+  resolve_layer_name (b, dwg, ent->layer);
+  resolve_ltype_name (b, dwg, ent->ltype, (uint8_t)ent->ltype_flags);
+  bb_i16 (b, (int16_t)ent->color.index);
+  bb_u32 (b, extract_true_color (&ent->color));
+  bb_u8 (b, extract_alpha (&ent->color));
+  bb_i16 (b, convert_linewt_01mm (ent->linewt));
+  bb_f64 (b, ent->ltype_scale > 0.0 ? ent->ltype_scale : 1.0);
+  bb_u8 (b, (uint8_t)(ent->invisible ? 1 : 0));
+  bb_f64 (b, ex);
+  bb_f64 (b, ey);
+  bb_f64 (b, ez);
+}
+
+static void
+write_viewport_clip_boundary (ByteBuf *b, Dwg_Data *dwg, BITCODE_H clip_ref)
+{
+  if (!clip_ref)
+    {
+      bb_u32 (b, 0);
+      return;
+    }
+  Dwg_Object *clip_obj = dwg_ref_object_silent (dwg, clip_ref);
+  if (!clip_obj || clip_obj->supertype != DWG_SUPERTYPE_ENTITY
+      || !clip_obj->tio.entity)
+    {
+      bb_u32 (b, 0);
+      return;
+    }
+  if (clip_obj->fixedtype == DWG_TYPE_LWPOLYLINE
+      && clip_obj->tio.entity->tio.LWPOLYLINE)
+    {
+      const Dwg_Entity_LWPOLYLINE *lw = clip_obj->tio.entity->tio.LWPOLYLINE;
+      uint32_t n = lw->num_points;
+      if (n > 4096)
+        n = 4096;
+      bb_u32 (b, n);
+      for (uint32_t i = 0; i < n; i++)
+        {
+          bb_f64 (b, lw->points[i].x);
+          bb_f64 (b, lw->points[i].y);
+        }
+      return;
+    }
+  if (clip_obj->fixedtype == DWG_TYPE_CIRCLE && clip_obj->tio.entity->tio.CIRCLE)
+    {
+      const Dwg_Entity_CIRCLE *c = clip_obj->tio.entity->tio.CIRCLE;
+      const uint32_t segs = 32;
+      bb_u32 (b, segs);
+      for (uint32_t i = 0; i < segs; i++)
+        {
+          double a = (2.0 * M_PI * (double)i) / (double)segs;
+          bb_f64 (b, c->center.x + c->radius * cos (a));
+          bb_f64 (b, c->center.y + c->radius * sin (a));
+        }
+      return;
+    }
+  bb_u32 (b, 0);
+}
+
+static int
+emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_block,
+             int16_t *vp_seq)
+{
+  if (!obj || obj->supertype != DWG_SUPERTYPE_ENTITY || !obj->tio.entity)
+    return 0;
+  const Dwg_Object_Entity *ent = obj->tio.entity;
+
+  switch (obj->fixedtype)
+    {
+    case DWG_TYPE_LINE:
+      {
+        const Dwg_Entity_LINE *e = ent->tio.LINE;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_LINE, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->start.x);
+        bb_f64 (b, e->start.y);
+        bb_f64 (b, e->start.z);
+        bb_f64 (b, e->end.x);
+        bb_f64 (b, e->end.y);
+        bb_f64 (b, e->end.z);
+        return 1;
+      }
+    case DWG_TYPE_LWPOLYLINE:
+      {
+        const Dwg_Entity_LWPOLYLINE *e = ent->tio.LWPOLYLINE;
+        if (!e || e->num_points == 0 || !e->points)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_LWPOLYLINE, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_u16 (b, (uint16_t)e->flag);
+        bb_f64 (b, e->elevation);
+        bb_f64 (b, e->const_width);
+        uint32_t n = e->num_points;
+        if (n > 200000)
+          n = 200000;
+        bb_u32 (b, n);
+        for (uint32_t i = 0; i < n; i++)
+          {
+            double bulge = (e->bulges && i < e->num_bulges) ? e->bulges[i] : 0.0;
+            bb_f64 (b, e->points[i].x);
+            bb_f64 (b, e->points[i].y);
+            bb_f64 (b, bulge);
+          }
+        return 1;
+      }
+    case DWG_TYPE_POLYLINE_2D:
+      {
+        const Dwg_Entity_POLYLINE_2D *e = ent->tio.POLYLINE_2D;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_POLYLINE_2D, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_u16 (b, (uint16_t)e->flag);
+        bb_f64 (b, e->elevation);
+        size_t count_pos = b->len;
+        bb_u32 (b, 0);
+        uint32_t count = 0;
+        if (e->num_owned > 0 && e->vertex)
+          {
+            for (BITCODE_BL i = 0; i < e->num_owned && count < 200000; i++)
+              {
+                Dwg_Object *vo = dwg_ref_object_silent (dwg, e->vertex[i]);
+                if (vo && vo->supertype == DWG_SUPERTYPE_ENTITY
+                    && vo->fixedtype == DWG_TYPE_VERTEX_2D && vo->tio.entity
+                    && vo->tio.entity->tio.VERTEX_2D)
+                  {
+                    const Dwg_Entity_VERTEX_2D *v = vo->tio.entity->tio.VERTEX_2D;
+                    bb_f64 (b, v->point.x);
+                    bb_f64 (b, v->point.y);
+                    bb_f64 (b, v->bulge);
+                    count++;
+                  }
+              }
+          }
+        else if (e->first_vertex)
+          {
+            Dwg_Object *vo = dwg_ref_object_silent (dwg, e->first_vertex);
+            Dwg_Object *last_vo = e->last_vertex
+                                      ? dwg_ref_object_silent (dwg, e->last_vertex)
+                                      : NULL;
+            uint32_t guard = 0;
+            while (vo && guard < 200000)
+              {
+                guard++;
+                if (vo->supertype == DWG_SUPERTYPE_ENTITY
+                    && vo->fixedtype == DWG_TYPE_VERTEX_2D && vo->tio.entity
+                    && vo->tio.entity->tio.VERTEX_2D)
+                  {
+                    const Dwg_Entity_VERTEX_2D *v = vo->tio.entity->tio.VERTEX_2D;
+                    bb_f64 (b, v->point.x);
+                    bb_f64 (b, v->point.y);
+                    bb_f64 (b, v->bulge);
+                    count++;
+                  }
+                if (vo->fixedtype == DWG_TYPE_SEQEND
+                    || (last_vo && vo->index == last_vo->index))
+                  break;
+                if (vo->supertype == DWG_SUPERTYPE_ENTITY && vo->tio.entity
+                    && vo->tio.entity->next_entity)
+                  {
+                    vo = dwg_ref_object_silent (dwg, vo->tio.entity->next_entity);
+                  }
+                else if (vo->index + 1 < dwg->num_objects
+                         && (!last_vo || vo->index < last_vo->index))
+                  {
+                    /* R13-R2000 nolinks fallback: walk sequential object indices until last_vertex / SEQEND. */
+                    vo = &dwg->object[vo->index + 1];
+                  }
+                else
+                  break;
+              }
+          }
+        bb_patch_u32 (b, count_pos, count);
+        return 1;
+      }
+    case DWG_TYPE_CIRCLE:
+      {
+        const Dwg_Entity_CIRCLE *e = ent->tio.CIRCLE;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_CIRCLE, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->center.x);
+        bb_f64 (b, e->center.y);
+        bb_f64 (b, e->center.z);
+        bb_f64 (b, e->radius);
+        return 1;
+      }
+    case DWG_TYPE_ARC:
+      {
+        const Dwg_Entity_ARC *e = ent->tio.ARC;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_ARC, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->center.x);
+        bb_f64 (b, e->center.y);
+        bb_f64 (b, e->center.z);
+        bb_f64 (b, e->radius);
+        bb_f64 (b, e->start_angle);
+        bb_f64 (b, e->end_angle);
+        return 1;
+      }
+    case DWG_TYPE_ELLIPSE:
+      {
+        const Dwg_Entity_ELLIPSE *e = ent->tio.ELLIPSE;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_ELLIPSE, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->center.x);
+        bb_f64 (b, e->center.y);
+        bb_f64 (b, e->center.z);
+        bb_f64 (b, e->sm_axis.x);
+        bb_f64 (b, e->sm_axis.y);
+        bb_f64 (b, e->sm_axis.z);
+        bb_f64 (b, e->axis_ratio);
+        bb_f64 (b, e->start_angle);
+        bb_f64 (b, e->end_angle);
+        return 1;
+      }
+    case DWG_TYPE_SPLINE:
+      {
+        const Dwg_Entity_SPLINE *e = ent->tio.SPLINE;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_SPLINE, 0.0, 0.0, 1.0);
+        bb_u16 (b, (uint16_t)e->degree);
+        bb_u8 (b, (uint8_t)(e->closed_b ? 1 : 0));
+        uint32_t nk = (e->knots && e->num_knots <= 100000) ? e->num_knots : 0;
+        bb_u32 (b, nk);
+        for (uint32_t i = 0; i < nk; i++)
+          bb_f64 (b, e->knots[i]);
+        uint32_t nc = (e->ctrl_pts && e->num_ctrl_pts <= 100000) ? e->num_ctrl_pts : 0;
+        bb_u32 (b, nc);
+        for (uint32_t i = 0; i < nc; i++)
+          {
+            bb_f64 (b, e->ctrl_pts[i].x);
+            bb_f64 (b, e->ctrl_pts[i].y);
+            bb_f64 (b, e->ctrl_pts[i].z);
+            bb_f64 (b, e->weighted ? e->ctrl_pts[i].w : 1.0);
+          }
+        uint32_t nf = (e->fit_pts && e->num_fit_pts <= 100000) ? e->num_fit_pts : 0;
+        bb_u32 (b, nf);
+        for (uint32_t i = 0; i < nf; i++)
+          {
+            bb_f64 (b, e->fit_pts[i].x);
+            bb_f64 (b, e->fit_pts[i].y);
+            bb_f64 (b, e->fit_pts[i].z);
+          }
+        return 1;
+      }
+    case DWG_TYPE_TEXT:
+      {
+        const Dwg_Entity_TEXT *e = ent->tio.TEXT;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_TEXT, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->ins_pt.x);
+        bb_f64 (b, e->ins_pt.y);
+        bb_f64 (b, e->alignment_pt.x);
+        bb_f64 (b, e->alignment_pt.y);
+        bb_f64 (b, e->elevation);
+        bb_f64 (b, e->height);
+        bb_f64 (b, e->rotation);
+        bb_f64 (b, e->width_factor > 0.0 ? e->width_factor : 1.0);
+        bb_f64 (b, e->oblique_angle);
+        bb_u16 (b, (uint16_t)e->horiz_alignment);
+        bb_u16 (b, (uint16_t)e->vert_alignment);
+        resolve_style_name (b, dwg, e->style);
+        bb_dwg_text (b, dwg, e->text_value);
+        return 1;
+      }
+    case DWG_TYPE_MTEXT:
+      {
+        const Dwg_Entity_MTEXT *e = ent->tio.MTEXT;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_MTEXT, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->ins_pt.x);
+        bb_f64 (b, e->ins_pt.y);
+        bb_f64 (b, e->ins_pt.z);
+        bb_f64 (b, e->x_axis_dir.x);
+        bb_f64 (b, e->x_axis_dir.y);
+        bb_f64 (b, e->x_axis_dir.z);
+        bb_f64 (b, e->text_height);
+        bb_f64 (b, e->rect_width);
+        bb_u16 (b, (uint16_t)e->attachment);
+        resolve_style_name (b, dwg, e->style);
+        bb_dwg_text (b, dwg, e->text);
+        return 1;
+      }
+    case DWG_TYPE_INSERT:
+      {
+        const Dwg_Entity_INSERT *e = ent->tio.INSERT;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_INSERT, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        resolve_block_name (b, dwg, e->block_header, e->block_name);
+        bb_f64 (b, e->ins_pt.x);
+        bb_f64 (b, e->ins_pt.y);
+        bb_f64 (b, e->ins_pt.z);
+        bb_f64 (b, e->scale.x);
+        bb_f64 (b, e->scale.y);
+        bb_f64 (b, e->scale.z);
+        bb_f64 (b, e->rotation);
+        bb_u16 (b, e->num_cols ? (uint16_t)e->num_cols : 1);
+        bb_u16 (b, e->num_rows ? (uint16_t)e->num_rows : 1);
+        bb_f64 (b, e->col_spacing);
+        bb_f64 (b, e->row_spacing);
+        return 1;
+      }
+    case DWG_TYPE_MINSERT:
+      {
+        const Dwg_Entity_MINSERT *e = ent->tio.MINSERT;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_MINSERT, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        resolve_block_name (b, dwg, e->block_header, NULL);
+        bb_f64 (b, e->ins_pt.x);
+        bb_f64 (b, e->ins_pt.y);
+        bb_f64 (b, e->ins_pt.z);
+        bb_f64 (b, e->scale.x);
+        bb_f64 (b, e->scale.y);
+        bb_f64 (b, e->scale.z);
+        bb_f64 (b, e->rotation);
+        bb_u16 (b, e->num_cols ? (uint16_t)e->num_cols : 1);
+        bb_u16 (b, e->num_rows ? (uint16_t)e->num_rows : 1);
+        bb_f64 (b, e->col_spacing);
+        bb_f64 (b, e->row_spacing);
+        return 1;
+      }
+    case DWG_TYPE_SOLID:
+      {
+        const Dwg_Entity_SOLID *e = ent->tio.SOLID;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_SOLID, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->elevation);
+        bb_f64 (b, e->corner1.x);
+        bb_f64 (b, e->corner1.y);
+        bb_f64 (b, e->corner2.x);
+        bb_f64 (b, e->corner2.y);
+        bb_f64 (b, e->corner3.x);
+        bb_f64 (b, e->corner3.y);
+        bb_f64 (b, e->corner4.x);
+        bb_f64 (b, e->corner4.y);
+        return 1;
+      }
+    case DWG_TYPE_HATCH:
+      {
+        const Dwg_Entity_HATCH *e = ent->tio.HATCH;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_HATCH, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_u8 (b, (uint8_t)(e->is_solid_fill ? 1 : 0));
+        bb_f64 (b, e->elevation);
+        bb_dwg_tv (b, dwg, e->name);
+        uint32_t np = (e->paths && e->num_paths <= 4096) ? e->num_paths : 0;
+        bb_u32 (b, np);
+        for (uint32_t pi = 0; pi < np; pi++)
+          {
+            const Dwg_HATCH_Path *p = &e->paths[pi];
+            int is_poly = (p->flag & 2u) != 0;
+            bb_u8 (b, (uint8_t)(is_poly ? 1 : 0));
+            bb_u8 (b, (uint8_t)(p->closed ? 1 : 0));
+            if (is_poly && p->polyline_paths)
+              {
+                uint32_t nv = p->num_segs_or_paths;
+                if (nv > 100000)
+                  nv = 100000;
+                bb_u32 (b, nv);
+                for (uint32_t vi = 0; vi < nv; vi++)
+                  {
+                    bb_f64 (b, p->polyline_paths[vi].point.x);
+                    bb_f64 (b, p->polyline_paths[vi].point.y);
+                    bb_f64 (b, p->bulges_present ? p->polyline_paths[vi].bulge : 0.0);
+                  }
+              }
+            else if (!is_poly && p->segs)
+              {
+                size_t cnt_pos = b->len;
+                bb_u32 (b, 0);
+                uint32_t out_pts = 0;
+                uint32_t ns = p->num_segs_or_paths;
+                if (ns > 20000)
+                  ns = 20000;
+                for (uint32_t si = 0; si < ns; si++)
+                  {
+                    const Dwg_HATCH_PathSeg *s = &p->segs[si];
+                    if (s->curve_type == 1)
+                      {
+                        bb_f64 (b, s->first_endpoint.x);
+                        bb_f64 (b, s->first_endpoint.y);
+                        bb_f64 (b, 0.0);
+                        out_pts++;
+                      }
+                    else if (s->curve_type == 2)
+                      {
+                        double sa = s->start_angle;
+                        double ea = s->end_angle;
+                        if (s->is_ccw)
+                          {
+                            if (ea <= sa)
+                              ea += 2.0 * M_PI;
+                          }
+                        else
+                          {
+                            sa = 2.0 * M_PI - sa;
+                            ea = 2.0 * M_PI - ea;
+                            if (ea >= sa)
+                              ea -= 2.0 * M_PI;
+                          }
+                        const int steps = 16;
+                        for (int k = 0; k < steps; k++)
+                          {
+                            double a = sa + (ea - sa) * ((double)k / (double)steps);
+                            bb_f64 (b, s->center.x + s->radius * cos (a));
+                            bb_f64 (b, s->center.y + s->radius * sin (a));
+                            bb_f64 (b, 0.0);
+                            out_pts++;
+                          }
+                      }
+                  }
+                bb_patch_u32 (b, cnt_pos, out_pts);
+              }
+            else
+              {
+                bb_u32 (b, 0);
+              }
+          }
+        return 1;
+      }
+    case DWG_TYPE_WIPEOUT:
+      {
+        const Dwg_Entity_WIPEOUT *e = ent->tio.WIPEOUT;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_WIPEOUT, 0.0, 0.0, 1.0);
+        bb_f64 (b, e->pt0.x);
+        bb_f64 (b, e->pt0.y);
+        bb_f64 (b, e->pt0.z);
+        bb_f64 (b, e->uvec.x);
+        bb_f64 (b, e->uvec.y);
+        bb_f64 (b, e->uvec.z);
+        bb_f64 (b, e->vvec.x);
+        bb_f64 (b, e->vvec.y);
+        bb_f64 (b, e->vvec.z);
+        bb_f64 (b, e->image_size.x);
+        bb_f64 (b, e->image_size.y);
+        bb_u16 (b, (uint16_t)e->clip_boundary_type);
+        uint32_t nv = (e->clip_verts && e->num_clip_verts <= 4096) ? e->num_clip_verts : 0;
+        bb_u32 (b, nv);
+        for (uint32_t i = 0; i < nv; i++)
+          {
+            bb_f64 (b, e->clip_verts[i].x);
+            bb_f64 (b, e->clip_verts[i].y);
+          }
+        return 1;
+      }
+    case DWG_TYPE_VIEWPORT:
+      {
+        const Dwg_Entity_VIEWPORT *e = ent->tio.VIEWPORT;
+        if (!e)
+          return 0;
+        /* LibreDWG dwg_decode() leaves VIEWPORT.id == 0 and on_off == 0 (fixup only runs in dwg_read_file).
+           Assign sequential per-layout viewport ids (1, 2, ...) and on_off = 1 for owned/active viewports. */
+        int16_t vp_id = (int16_t)e->id;
+        int16_t vp_on_off = (int16_t)e->on_off;
+        if (vp_id == 0 && vp_on_off == 0)
+          {
+            if (ent->entmode == 0 && !is_layout_block)
+              {
+                vp_id = 0;
+                vp_on_off = 0;
+              }
+            else if (vp_seq)
+              {
+                (*vp_seq)++;
+                vp_id = *vp_seq;
+                vp_on_off = 1;
+              }
+          }
+        write_entity_common (b, dwg, obj, ENT_VIEWPORT, 0.0, 0.0, 1.0);
+        bb_i16 (b, vp_id);
+        bb_i16 (b, vp_on_off);
+        bb_u32 (b, (uint32_t)e->status_flag);
+        bb_f64 (b, e->center.x);
+        bb_f64 (b, e->center.y);
+        bb_f64 (b, e->center.z);
+        bb_f64 (b, e->width);
+        bb_f64 (b, e->height);
+        bb_f64 (b, e->view_target.x);
+        bb_f64 (b, e->view_target.y);
+        bb_f64 (b, e->view_target.z);
+        bb_f64 (b, e->VIEWDIR.x);
+        bb_f64 (b, e->VIEWDIR.y);
+        bb_f64 (b, e->VIEWDIR.z);
+        bb_f64 (b, e->VIEWCTR.x);
+        bb_f64 (b, e->VIEWCTR.y);
+        bb_f64 (b, e->VIEWTWIST);
+        bb_f64 (b, e->VIEWSIZE);
+        uint32_t nf = (e->frozen_layers && e->num_frozen_layers <= 4096) ? e->num_frozen_layers : 0;
+        bb_u32 (b, nf);
+        for (uint32_t i = 0; i < nf; i++)
+          resolve_layer_name (b, dwg, e->frozen_layers[i]);
+        write_viewport_clip_boundary (b, dwg, e->clip_boundary);
+        return 1;
+      }
+    case DWG_TYPE_POINT:
+      {
+        const Dwg_Entity_POINT *e = ent->tio.POINT;
+        if (!e)
+          return 0;
+        write_entity_common (b, dwg, obj, ENT_POINT, e->extrusion.x,
+                             e->extrusion.y, e->extrusion.z);
+        bb_f64 (b, e->x);
+        bb_f64 (b, e->y);
+        bb_f64 (b, e->z);
+        return 1;
+      }
+    default:
+      return 0;
+    }
+}
+
+static int
+cstr_eq_ascii_ci (const char *a, const char *b)
+{
+  if (!a || !b)
+    return 0;
+  while (*a && *b)
+    {
+      unsigned char ca = (unsigned char)*a++;
+      unsigned char cb = (unsigned char)*b++;
+      if (ca >= 'A' && ca <= 'Z')
+        ca = (unsigned char)(ca - 'A' + 'a');
+      if (cb >= 'A' && cb <= 'Z')
+        cb = (unsigned char)(cb - 'A' + 'a');
+      if (ca != cb)
+        return 0;
+    }
+  return *a == 0 && *b == 0;
+}
+
+static int
+block_header_name_eq (const Dwg_Data *dwg, const Dwg_Object_BLOCK_HEADER *bh,
+                      const char *target)
+{
+  if (!bh || !bh->name)
+    return 0;
+  if (is_r2007_plus (dwg))
+    {
+      char *utf8 = bit_convert_TU ((BITCODE_TU)bh->name);
+      if (!utf8)
+        return 0;
+      int eq = cstr_eq_ascii_ci (utf8, target);
+      free (utf8);
+      return eq;
+    }
+  return cstr_eq_ascii_ci ((const char *)bh->name, target);
+}
+
+/* One-pass O(N) entity-to-owner index so block emission never rescans dwg->object[] per block. */
+typedef struct
+{
+  uint64_t owner_handle;
+  BITCODE_BL obj_index;
+} OwnerEntry;
+
+typedef struct
+{
+  OwnerEntry *by_owner;
+  size_t by_owner_len;
+  BITCODE_BL *mspace_nolink;
+  size_t mspace_len;
+  BITCODE_BL *pspace_nolink;
+  size_t pspace_len;
+} OwnerIndex;
+
+static int
+cmp_owner_entry (const void *a, const void *b)
+{
+  const OwnerEntry *ea = (const OwnerEntry *)a;
+  const OwnerEntry *eb = (const OwnerEntry *)b;
+  if (ea->owner_handle < eb->owner_handle)
+    return -1;
+  if (ea->owner_handle > eb->owner_handle)
+    return 1;
+  if (ea->obj_index < eb->obj_index)
+    return -1;
+  if (ea->obj_index > eb->obj_index)
+    return 1;
+  return 0;
+}
+
+static void
+owner_index_build (OwnerIndex *idx, const Dwg_Data *dwg)
+{
+  memset (idx, 0, sizeof (*idx));
+  if (dwg->num_objects == 0)
+    return;
+
+  size_t n_owner = 0, n_ms = 0, n_ps = 0;
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype != DWG_SUPERTYPE_ENTITY || !o->tio.entity)
+        continue;
+      const Dwg_Object_Entity *e = o->tio.entity;
+      if (e->ownerhandle && e->ownerhandle->absolute_ref != 0)
+        n_owner++;
+      else if (e->entmode == 2)
+        n_ms++;
+      else if (e->entmode == 1)
+        n_ps++;
+    }
+
+  if (n_owner > 0)
+    idx->by_owner = (OwnerEntry *)malloc (n_owner * sizeof (OwnerEntry));
+  if (n_ms > 0)
+    idx->mspace_nolink = (BITCODE_BL *)malloc (n_ms * sizeof (BITCODE_BL));
+  if (n_ps > 0)
+    idx->pspace_nolink = (BITCODE_BL *)malloc (n_ps * sizeof (BITCODE_BL));
+
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype != DWG_SUPERTYPE_ENTITY || !o->tio.entity)
+        continue;
+      const Dwg_Object_Entity *e = o->tio.entity;
+      if (e->ownerhandle && e->ownerhandle->absolute_ref != 0)
+        {
+          if (idx->by_owner && idx->by_owner_len < n_owner)
+            {
+              idx->by_owner[idx->by_owner_len].owner_handle
+                  = (uint64_t)e->ownerhandle->absolute_ref;
+              idx->by_owner[idx->by_owner_len].obj_index = i;
+              idx->by_owner_len++;
+            }
+        }
+      else if (e->entmode == 2)
+        {
+          if (idx->mspace_nolink && idx->mspace_len < n_ms)
+            idx->mspace_nolink[idx->mspace_len++] = i;
+        }
+      else if (e->entmode == 1)
+        {
+          if (idx->pspace_nolink && idx->pspace_len < n_ps)
+            idx->pspace_nolink[idx->pspace_len++] = i;
+        }
+    }
+
+  if (idx->by_owner && idx->by_owner_len > 1)
+    qsort (idx->by_owner, idx->by_owner_len, sizeof (OwnerEntry), cmp_owner_entry);
+}
+
+static void
+owner_index_free (OwnerIndex *idx)
+{
+  free (idx->by_owner);
+  free (idx->mspace_nolink);
+  free (idx->pspace_nolink);
+  memset (idx, 0, sizeof (*idx));
+}
+
+static size_t
+owner_index_lower_bound (const OwnerIndex *idx, uint64_t handle)
+{
+  size_t lo = 0, hi = idx->by_owner_len;
+  while (lo < hi)
+    {
+      size_t mid = lo + (hi - lo) / 2;
+      if (idx->by_owner[mid].owner_handle < handle)
+        lo = mid + 1;
+      else
+        hi = mid;
+    }
+  return lo;
+}
+
+static void
+emit_block_entities (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *bh_obj,
+                     const OwnerIndex *oidx, uint8_t *seen, int is_layout_block)
+{
+  const Dwg_Object_BLOCK_HEADER *bh = bh_obj->tio.object->tio.BLOCK_HEADER;
+  size_t count_pos = b->len;
+  bb_u32 (b, 0);
+  uint32_t emitted = 0;
+  int16_t vp_seq = 0;
+
+  if (bh->num_owned > 0 && bh->entities)
+    {
+      /* R2004+ blocks carry explicit entity handle arrays; skip O(N) fallback scan. */
+      for (BITCODE_BL i = 0; i < bh->num_owned; i++)
+        {
+          Dwg_Object *eobj = dwg_ref_object_silent (dwg, bh->entities[i]);
+          if (eobj && (!seen || (eobj->index < dwg->num_objects && !seen[eobj->index])))
+            {
+              if (seen && eobj->index < dwg->num_objects)
+                seen[eobj->index] = 1;
+              if (emit_entity (b, dwg, eobj, is_layout_block, &vp_seq))
+                emitted++;
+            }
+        }
+      bb_patch_u32 (b, count_pos, emitted);
+      return;
+    }
+
+  if (bh->first_entity)
+    {
+      Dwg_Object *eobj = dwg_ref_object_silent (dwg, bh->first_entity);
+      uint32_t guard = 0;
+      while (eobj && guard < 500000)
+        {
+          guard++;
+          if (!seen || (eobj->index < dwg->num_objects && !seen[eobj->index]))
+            {
+              if (seen && eobj->index < dwg->num_objects)
+                seen[eobj->index] = 1;
+              if (emit_entity (b, dwg, eobj, is_layout_block, &vp_seq))
+                emitted++;
+            }
+          if (bh->last_entity
+              && eobj->handle.value == bh->last_entity->absolute_ref)
+            break;
+          if (eobj->supertype == DWG_SUPERTYPE_ENTITY && eobj->tio.entity
+              && eobj->tio.entity->next_entity)
+            eobj = dwg_ref_object_silent (dwg, eobj->tio.entity->next_entity);
+          else
+            break;
+        }
+    }
+
+  /* O(log N + K) lookup via prebuilt OwnerIndex for R13-R2000 ownerhandle / nolinks entities. */
+  uint64_t bh_handle = (uint64_t)bh_obj->handle.value;
+  if (oidx->by_owner && oidx->by_owner_len > 0)
+    {
+      size_t pos = owner_index_lower_bound (oidx, bh_handle);
+      while (pos < oidx->by_owner_len && oidx->by_owner[pos].owner_handle == bh_handle)
+        {
+          BITCODE_BL oi = oidx->by_owner[pos].obj_index;
+          if (!seen || (oi < dwg->num_objects && !seen[oi]))
+            {
+              if (seen && oi < dwg->num_objects)
+                seen[oi] = 1;
+              if (emit_entity (b, dwg, &dwg->object[oi], is_layout_block, &vp_seq))
+                emitted++;
+            }
+          pos++;
+        }
+    }
+
+  if (block_header_name_eq (dwg, bh, "*Model_Space") && oidx->mspace_nolink)
+    {
+      for (size_t k = 0; k < oidx->mspace_len; k++)
+        {
+          BITCODE_BL oi = oidx->mspace_nolink[k];
+          if (!seen || (oi < dwg->num_objects && !seen[oi]))
+            {
+              if (seen && oi < dwg->num_objects)
+                seen[oi] = 1;
+              if (emit_entity (b, dwg, &dwg->object[oi], is_layout_block, &vp_seq))
+                emitted++;
+            }
+        }
+    }
+  else if (block_header_name_eq (dwg, bh, "*Paper_Space") && oidx->pspace_nolink)
+    {
+      for (size_t k = 0; k < oidx->pspace_len; k++)
+        {
+          BITCODE_BL oi = oidx->pspace_nolink[k];
+          if (!seen || (oi < dwg->num_objects && !seen[oi]))
+            {
+              if (seen && oi < dwg->num_objects)
+                seen[oi] = 1;
+              if (emit_entity (b, dwg, &dwg->object[oi], is_layout_block, &vp_seq))
+                emitted++;
+            }
+        }
+    }
+
+  bb_patch_u32 (b, count_pos, emitted);
+}
+
+static int
+serialize_dwg (Dwg_Data *dwg, ByteBuf *b)
+{
+  bb_u8 (b, XDW_MAGIC_0);
+  bb_u8 (b, XDW_MAGIC_1);
+  bb_u8 (b, XDW_MAGIC_2);
+  bb_u8 (b, XDW_MAGIC_3);
+  bb_u16 (b, XDW_VERSION);
+  bb_u16 (b, (uint16_t)dwg->header.from_version);
+  bb_u16 (b, (uint16_t)dwg->header.codepage);
+  bb_u8 (b, (uint8_t)(is_r2007_plus (dwg) ? 1 : 0));
+  bb_u8 (b, (uint8_t)(dwg->header_vars.PSLTSCALE ? 1 : 0));
+  bb_u8 (b, (uint8_t)(dwg->header_vars.MEASUREMENT ? 1 : 0));
+  bb_u8 (b, 0);
+  bb_u16 (b, (uint16_t)dwg->header_vars.INSUNITS);
+  bb_f64 (b, dwg->header_vars.LTSCALE > 0.0 ? dwg->header_vars.LTSCALE : 1.0);
+  bb_f64 (b, dwg->header_vars.EXTMIN.x);
+  bb_f64 (b, dwg->header_vars.EXTMIN.y);
+  bb_f64 (b, dwg->header_vars.EXTMIN.z);
+  bb_f64 (b, dwg->header_vars.EXTMAX.x);
+  bb_f64 (b, dwg->header_vars.EXTMAX.y);
+  bb_f64 (b, dwg->header_vars.EXTMAX.z);
+  bb_dwg_tv (b, dwg, dwg->header_vars.DWGCODEPAGE);
+
+  /* 1. Layers */
+  size_t lyr_cnt_pos = b->len;
+  bb_u32 (b, 0);
+  uint32_t lyr_cnt = 0;
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype == DWG_SUPERTYPE_OBJECT && o->fixedtype == DWG_TYPE_LAYER
+          && o->tio.object && o->tio.object->tio.LAYER)
+        {
+          const Dwg_Object_LAYER *l = o->tio.object->tio.LAYER;
+          bb_u64 (b, (uint64_t)o->handle.value);
+          bb_dwg_text (b, dwg, l->name);
+          uint16_t flags = 0;
+          if (l->off || l->color.index < 0)
+            flags |= 1u;
+          if (l->frozen)
+            flags |= 2u;
+          if (l->locked)
+            flags |= 4u;
+          if (l->plotflag)
+            flags |= 8u;
+          bb_u16 (b, flags);
+          bb_i16 (b, (int16_t)l->color.index);
+          bb_u32 (b, extract_true_color (&l->color));
+          bb_i16 (b, convert_linewt_01mm (l->linewt));
+          resolve_ltype_name (b, dwg, l->ltype, 3);
+          lyr_cnt++;
+        }
+    }
+  bb_patch_u32 (b, lyr_cnt_pos, lyr_cnt);
+
+  /* 2. Linetypes */
+  size_t lt_cnt_pos = b->len;
+  bb_u32 (b, 0);
+  uint32_t lt_cnt = 0;
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype == DWG_SUPERTYPE_OBJECT && o->fixedtype == DWG_TYPE_LTYPE
+          && o->tio.object && o->tio.object->tio.LTYPE)
+        {
+          const Dwg_Object_LTYPE *lt = o->tio.object->tio.LTYPE;
+          bb_u64 (b, (uint64_t)o->handle.value);
+          bb_dwg_text (b, dwg, lt->name);
+          bb_f64 (b, lt->pattern_len);
+          uint32_t nd = (lt->dashes && lt->numdashes <= 64) ? lt->numdashes : 0;
+          bb_u32 (b, nd);
+          for (uint32_t d = 0; d < nd; d++)
+            {
+              bb_f64 (b, lt->dashes[d].length);
+              bb_u16 (b, (uint16_t)lt->dashes[d].shape_flag);
+            }
+          lt_cnt++;
+        }
+    }
+  bb_patch_u32 (b, lt_cnt_pos, lt_cnt);
+
+  /* 3. Text Styles */
+  size_t st_cnt_pos = b->len;
+  bb_u32 (b, 0);
+  uint32_t st_cnt = 0;
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype == DWG_SUPERTYPE_OBJECT && o->fixedtype == DWG_TYPE_STYLE
+          && o->tio.object && o->tio.object->tio.STYLE)
+        {
+          const Dwg_Object_STYLE *st = o->tio.object->tio.STYLE;
+          bb_u64 (b, (uint64_t)o->handle.value);
+          bb_dwg_text (b, dwg, st->name);
+          bb_dwg_text (b, dwg, st->font_file);
+          bb_dwg_text (b, dwg, st->bigfont_file);
+          bb_f64 (b, st->width_factor > 0.0 ? st->width_factor : 1.0);
+          bb_f64 (b, st->oblique_angle);
+          st_cnt++;
+        }
+    }
+  bb_patch_u32 (b, st_cnt_pos, st_cnt);
+
+  /* 4. Block headers (Model, Paper layouts, and user blocks) */
+  OwnerIndex oidx;
+  owner_index_build (&oidx, dwg);
+  uint8_t *seen = dwg->num_objects > 0 ? (uint8_t *)calloc (dwg->num_objects, 1) : NULL;
+
+  size_t blk_cnt_pos = b->len;
+  bb_u32 (b, 0);
+  uint32_t blk_cnt = 0;
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype == DWG_SUPERTYPE_OBJECT
+          && o->fixedtype == DWG_TYPE_BLOCK_HEADER && o->tio.object
+          && o->tio.object->tio.BLOCK_HEADER)
+        {
+          const Dwg_Object_BLOCK_HEADER *bh = o->tio.object->tio.BLOCK_HEADER;
+          bb_u64 (b, (uint64_t)o->handle.value);
+          bb_dwg_text (b, dwg, bh->name);
+          bb_f64 (b, bh->base_pt.x);
+          bb_f64 (b, bh->base_pt.y);
+          bb_f64 (b, bh->base_pt.z);
+
+          const Dwg_Object_LAYOUT *lay = NULL;
+          if (bh->layout)
+            {
+              Dwg_Object *lo = dwg_ref_object_silent (dwg, bh->layout);
+              if (lo && lo->supertype == DWG_SUPERTYPE_OBJECT
+                  && lo->fixedtype == DWG_TYPE_LAYOUT && lo->tio.object)
+                lay = lo->tio.object->tio.LAYOUT;
+            }
+          int is_layout_blk = 0;
+          if (lay)
+            {
+              is_layout_blk = 1;
+              bb_u8 (b, 1);
+              bb_dwg_text (b, dwg, lay->layout_name);
+              int is_paper = (lay->tab_order != 0);
+              bb_u8 (b, (uint8_t)(is_paper ? 1 : 0));
+              bb_i16 (b, (int16_t)lay->tab_order);
+            }
+          else
+            {
+              is_layout_blk = block_header_name_eq (dwg, bh, "*Model_Space")
+                              || block_header_name_eq (dwg, bh, "*Paper_Space");
+              bb_u8 (b, 0);
+              bb_bytes (b, ENC_UTF8, NULL, 0);
+              bb_u8 (b, 0);
+              bb_i16 (b, 0);
+            }
+
+          emit_block_entities (b, dwg, o, &oidx, seen, is_layout_blk);
+          blk_cnt++;
+        }
+    }
+  bb_patch_u32 (b, blk_cnt_pos, blk_cnt);
+  free (seen);
+  owner_index_free (&oidx);
+  return b->oom ? -2 : 0;
+}
+
+__attribute__ ((export_name ("xcad_alloc"))) uint8_t *
+xcad_alloc (uint32_t size)
+{
+  if (size > 256u * 1024u * 1024u)
+    return NULL;
+  if (size == 0)
+    size = 1;
+  return (uint8_t *)malloc (size);
+}
+
+__attribute__ ((export_name ("xcad_free"))) void
+xcad_free (uint8_t *ptr)
+{
+  free (ptr);
+}
+
+/*
+ * Decodes an in-memory DWG buffer and writes an XDW1 binary IR stream into a
+ * freshly allocated buffer whose pointer and length are stored in `out_ptr`
+ * and `out_len`. Returns 0 on success, non-zero error code on failure.
+ */
+__attribute__ ((export_name ("xcad_parse_dwg"))) int32_t
+xcad_parse_dwg (const uint8_t *dwg_ptr, uint32_t dwg_len, uint32_t *out_ptr,
+                uint32_t *out_len)
+{
+  if (!dwg_ptr || dwg_len < 6 || !out_ptr || !out_len)
+    return -1;
+  *out_ptr = 0;
+  *out_len = 0;
+
+  Dwg_Data dwg;
+  memset (&dwg, 0, sizeof (dwg));
+  dwg.opts = 0; /* quiet logging inside sandbox */
+
+  Bit_Chain dat;
+  memset (&dat, 0, sizeof (dat));
+  dat.chain = (unsigned char *)dwg_ptr;
+  dat.size = (size_t)dwg_len;
+  dat.byte = 0;
+  dat.bit = 0;
+
+  int err = dwg_decode (&dat, &dwg);
+  if (err >= DWG_ERR_CRITICAL)
+    {
+      dwg_free (&dwg);
+      return (int32_t)err;
+    }
+
+  ByteBuf out;
+  memset (&out, 0, sizeof (out));
+  int ser_err = serialize_dwg (&dwg, &out);
+  dwg_free (&dwg);
+
+  if (ser_err != 0 || !out.data)
+    {
+      free (out.data);
+      return ser_err ? ser_err : -3;
+    }
+
+  *out_ptr = (uint32_t)(uintptr_t)out.data;
+  *out_len = (uint32_t)out.len;
+  return 0;
+}

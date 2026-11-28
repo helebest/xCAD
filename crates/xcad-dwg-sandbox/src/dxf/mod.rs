@@ -1,0 +1,2363 @@
+//! Pure-Rust zero-copy streaming DXF state machine over `&[u8]`.
+//!
+//! Supports ASCII DXF (UTF-8, UTF-16LE/BE, GB18030/CP936, Windows-125x) and Binary DXF
+//! (both R13+ 2-byte codes and pre-R13 1-byte codes with `0xFF` escape + XDATA `1004`),
+//! `MTEXT` concatenated group `3`+`1`, per-viewport `frozen_layers` and
+//! `view_center_dcs`/`view_height_dcs`/angle-to-radians normalization, multi-sheet
+//! paper layout ownership (`330`/`410`), and resilient skipping of malformed values (`B-14`).
+
+use crate::ir::{
+    CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
+    CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex,
+    CadTextStyle, CadViewport, SandboxError,
+};
+use crate::sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC};
+use encoding_rs::{
+    Encoding, BIG5, EUC_KR, GB18030, SHIFT_JIS, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1250,
+    WINDOWS_1251, WINDOWS_1252, WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256,
+    WINDOWS_1257, WINDOWS_1258, WINDOWS_874,
+};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::f64::consts::TAU;
+
+const MAX_DXF_PAIRS: usize = 5_000_000;
+
+/// A single decoded DXF group `(code, value)`.
+#[derive(Debug)]
+enum DxfToken<'a> {
+    Text(i32, Cow<'a, [u8]>),
+    Float(i32, f64),
+    Int(i32, i64),
+}
+
+impl<'a> DxfToken<'a> {
+    fn code(&self) -> i32 {
+        match *self {
+            Self::Text(c, _) | Self::Float(c, _) | Self::Int(c, _) => c,
+        }
+    }
+
+    fn as_str(&self, enc: &'static Encoding) -> String {
+        match self {
+            Self::Text(_, bytes) => decode_bytes(bytes, enc),
+            Self::Float(_, v) => format!("{v}"),
+            Self::Int(_, v) => format!("{v}"),
+        }
+    }
+
+    fn as_ascii_upper(&self) -> String {
+        match self {
+            Self::Text(_, bytes) => String::from_utf8_lossy(bytes).trim().to_ascii_uppercase(),
+            Self::Float(_, v) => format!("{v}"),
+            Self::Int(_, v) => format!("{v}"),
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        let v = match self {
+            Self::Float(_, f) => *f,
+            Self::Int(_, i) => *i as f64,
+            Self::Text(_, bytes) => core::str::from_utf8(bytes)
+                .ok()?
+                .trim()
+                .parse::<f64>()
+                .ok()?,
+        };
+        if v.is_finite() {
+            Some(v)
+        } else {
+            None
+        }
+    }
+
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Int(_, i) => Some(*i),
+            Self::Float(_, f) if f.is_finite() => Some(*f as i64),
+            Self::Text(_, bytes) => {
+                let s = core::str::from_utf8(bytes).ok()?.trim();
+                s.parse::<i64>().ok().or_else(|| {
+                    s.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite())
+                        .map(|f| f as i64)
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn as_hex_u64(&self) -> Option<u64> {
+        match self {
+            Self::Int(_, i) => u64::try_from(*i).ok(),
+            Self::Text(_, bytes) => {
+                let s = core::str::from_utf8(bytes).ok()?.trim();
+                u64::from_str_radix(s, 16).ok()
+            }
+            Self::Float(_, _) => None,
+        }
+    }
+}
+
+fn decode_bytes(bytes: &[u8], enc: &'static Encoding) -> String {
+    if enc == UTF_8 {
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            return s.to_string();
+        }
+        // Fallback to GB18030 if an unlabeled file actually carries GBK/CP936 bytes.
+        let (cow, _, _) = GB18030.decode(bytes);
+        return cow.into_owned();
+    }
+    let (cow, _, _) = enc.decode(bytes);
+    cow.into_owned()
+}
+
+/// Maps CAD `$DWGCODEPAGE` names (e.g. `ANSI_936`, `GB2312`, `ANSI_1251`) to `encoding_rs::Encoding`.
+#[must_use]
+pub fn encoding_from_dwgcodepage(codepage: &str) -> &'static Encoding {
+    let upper = codepage.trim().to_ascii_uppercase();
+    if upper.contains("936") || upper.contains("GB") || upper.contains("EUC-CN") {
+        GB18030
+    } else if upper.contains("950") || upper.contains("BIG5") {
+        BIG5
+    } else if upper.contains("932") || upper.contains("SJIS") || upper.contains("SHIFT") {
+        SHIFT_JIS
+    } else if upper.contains("949")
+        || upper.contains("KSC")
+        || upper.contains("EUC-KR")
+        || upper.contains("1361")
+    {
+        EUC_KR
+    } else if upper.contains("1250") {
+        WINDOWS_1250
+    } else if upper.contains("1251") {
+        WINDOWS_1251
+    } else if upper.contains("1253") {
+        WINDOWS_1253
+    } else if upper.contains("1254") {
+        WINDOWS_1254
+    } else if upper.contains("1255") {
+        WINDOWS_1255
+    } else if upper.contains("1256") {
+        WINDOWS_1256
+    } else if upper.contains("1257") {
+        WINDOWS_1257
+    } else if upper.contains("1258") {
+        WINDOWS_1258
+    } else if upper.contains("874") {
+        WINDOWS_874
+    } else if upper.contains("UTF-8") || upper.contains("UTF8") {
+        UTF_8
+    } else {
+        WINDOWS_1252
+    }
+}
+
+fn is_acad_r2007_or_newer(ver: &str) -> bool {
+    let v = ver.trim().to_ascii_uppercase();
+    if let Some(num_str) = v.strip_prefix("AC") {
+        if let Ok(num) = num_str.parse::<u32>() {
+            return num >= 1021;
+        }
+    }
+    false
+}
+
+/// Zero-copy streaming iterator over ASCII DXF `&[u8]`.
+struct AsciiDxfCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    pairs_read: usize,
+    limit_exceeded: bool,
+}
+
+impl<'a> AsciiDxfCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        let stripped = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+        Self {
+            data: stripped,
+            pos: 0,
+            pairs_read: 0,
+            limit_exceeded: false,
+        }
+    }
+
+    fn next_line(&mut self) -> Option<&'a [u8]> {
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        let start = self.pos;
+        let rem = &self.data[start..];
+        let end = match rem.iter().position(|&b| b == b'\n') {
+            Some(nl) => {
+                self.pos = start + nl + 1;
+                start + nl
+            }
+            None => {
+                self.pos = self.data.len();
+                self.data.len()
+            }
+        };
+        let line = &self.data[start..end];
+        Some(line.strip_suffix(b"\r").unwrap_or(line))
+    }
+
+    fn next_token(&mut self) -> Option<DxfToken<'a>> {
+        loop {
+            if self.pairs_read >= MAX_DXF_PAIRS {
+                self.limit_exceeded = true;
+                return None;
+            }
+            let code_line = self.next_line()?;
+            let trimmed = trim_ascii_ws(code_line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val_line = self.next_line()?;
+            self.pairs_read += 1;
+            if let Ok(code_str) = core::str::from_utf8(trimmed) {
+                if let Ok(code) = code_str.parse::<i32>() {
+                    return Some(DxfToken::Text(code, Cow::Borrowed(val_line)));
+                }
+            }
+            // Malformed group code line: skip resiliently and keep streaming (B-14).
+        }
+    }
+}
+
+/// Streaming cursor over Binary DXF (`AutoCAD Binary DXF\r\n\x1a\x00`), supporting both
+/// R13+ 2-byte group codes and pre-R13 (R12) 1-byte group codes with `0xFF` 2-byte escape.
+struct BinaryDxfCursor<'a> {
+    data: &'a [u8],
+    pos: usize,
+    pairs_read: usize,
+    is_one_byte_codes: bool,
+    limit_exceeded: bool,
+}
+
+impl<'a> BinaryDxfCursor<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        let pos = if data.starts_with(BINARY_DXF_MAGIC) {
+            BINARY_DXF_MAGIC.len()
+        } else {
+            0
+        };
+        // Detect pre-R13 1-byte binary DXF codes (`0x00 'S'` vs R13+ `0x00 0x00 'S'`).
+        let is_one_byte_codes = data.get(pos..pos + 2).is_some_and(|pair| {
+            pair[0] == 0x00 && pair[1] != 0x00 && pair[1].is_ascii_alphabetic()
+        });
+        Self {
+            data,
+            pos,
+            pairs_read: 0,
+            is_one_byte_codes,
+            limit_exceeded: false,
+        }
+    }
+
+    fn read_bytes(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_cstr(&mut self) -> Option<&'a [u8]> {
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        let rem = &self.data[self.pos..];
+        let nul = rem.iter().position(|&b| b == 0)?;
+        let out = &rem[..nul];
+        self.pos += nul + 1;
+        Some(out)
+    }
+
+    fn read_group_code(&mut self) -> Option<i32> {
+        if self.is_one_byte_codes {
+            let b0 = self.read_bytes(1)?[0];
+            if b0 == 0xFF {
+                let b = self.read_bytes(2)?;
+                Some(i16::from_le_bytes([b[0], b[1]]) as i32)
+            } else {
+                Some(i32::from(b0))
+            }
+        } else {
+            let b = self.read_bytes(2)?;
+            Some(i16::from_le_bytes([b[0], b[1]]) as i32)
+        }
+    }
+
+    fn next_token(&mut self) -> Option<DxfToken<'a>> {
+        if self.pairs_read >= MAX_DXF_PAIRS {
+            self.limit_exceeded = true;
+            return None;
+        }
+        if self.pos >= self.data.len() {
+            return None;
+        }
+        let code = self.read_group_code()?;
+        self.pairs_read += 1;
+
+        match code {
+            // Double-precision IEEE-754 floats
+            10..=59 | 110..=149 | 210..=239 | 460..=469 | 1010..=1059 => {
+                let b = self.read_bytes(8)?;
+                let val = f64::from_le_bytes(b.try_into().ok()?);
+                Some(DxfToken::Float(code, val))
+            }
+            // 16-bit integers
+            60..=79 | 170..=179 | 270..=289 | 370..=389 | 400..=409 | 1060..=1070 => {
+                let b = self.read_bytes(2)?;
+                let val = i16::from_le_bytes([b[0], b[1]]) as i64;
+                Some(DxfToken::Int(code, val))
+            }
+            // 32-bit integers
+            90..=99 | 420..=429 | 440..=459 | 1071 => {
+                let b = self.read_bytes(4)?;
+                let val = i32::from_le_bytes(b.try_into().ok()?) as i64;
+                Some(DxfToken::Int(code, val))
+            }
+            // 64-bit integers
+            160..=169 => {
+                let b = self.read_bytes(8)?;
+                let val = i64::from_le_bytes(b.try_into().ok()?);
+                Some(DxfToken::Int(code, val))
+            }
+            // Boolean byte
+            290..=299 => {
+                let b = self.read_bytes(1)?;
+                Some(DxfToken::Int(code, b[0] as i64))
+            }
+            // Binary chunk (1-byte length prefix): groups 310..=319 AND XDATA 1004
+            310..=319 | 1004 => {
+                let len = self.read_bytes(1)?[0] as usize;
+                let payload = self.read_bytes(len)?;
+                Some(DxfToken::Text(code, Cow::Borrowed(payload)))
+            }
+            // NUL-terminated string
+            _ => {
+                let s = self.read_cstr()?;
+                Some(DxfToken::Text(code, Cow::Borrowed(s)))
+            }
+        }
+    }
+}
+
+enum DxfStream<'a> {
+    Ascii(AsciiDxfCursor<'a>),
+    Binary(BinaryDxfCursor<'a>),
+}
+
+impl<'a> DxfStream<'a> {
+    fn next_token(&mut self) -> Option<DxfToken<'a>> {
+        match self {
+            Self::Ascii(c) => c.next_token(),
+            Self::Binary(c) => c.next_token(),
+        }
+    }
+
+    fn limit_exceeded(&self) -> bool {
+        match self {
+            Self::Ascii(c) => c.limit_exceeded,
+            Self::Binary(c) => c.limit_exceeded,
+        }
+    }
+}
+
+fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = s.split_first() {
+        if b == b' ' || b == b'\t' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = s.split_last() {
+        if b == b' ' || b == b'\t' {
+            s = rest;
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+/// Parses an ASCII (UTF-8 / UTF-16 / GB18030) or Binary DXF byte slice into a normalized `CadDocument`.
+pub fn parse_dxf_bytes(bytes: &[u8]) -> Result<CadDocument, SandboxError> {
+    let format = sniff_container(bytes);
+    match format {
+        ContainerFormat::BinaryDxf => {
+            let mut stream = DxfStream::Binary(BinaryDxfCursor::new(bytes));
+            parse_dxf_stream(&mut stream, UTF_8, false)
+        }
+        ContainerFormat::AsciiDxf { encoding } => match encoding {
+            TextEncoding::Utf16Le => {
+                let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
+                let (decoded, _, _) = UTF_16LE.decode(body);
+                let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(decoded.as_bytes()));
+                parse_dxf_stream(&mut stream, UTF_8, true)
+            }
+            TextEncoding::Utf16Be => {
+                let body = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
+                let (decoded, _, _) = UTF_16BE.decode(body);
+                let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(decoded.as_bytes()));
+                parse_dxf_stream(&mut stream, UTF_8, true)
+            }
+            TextEncoding::Gb18030 => {
+                let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(bytes));
+                parse_dxf_stream(&mut stream, GB18030, false)
+            }
+            TextEncoding::Utf8 => {
+                let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+                let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(bytes));
+                parse_dxf_stream(&mut stream, UTF_8, has_utf8_bom)
+            }
+        },
+        ContainerFormat::Dwg { version } => Err(SandboxError::UnsupportedFormat(format!(
+            "binary DWG ({version}) passed to DXF parser"
+        ))),
+        ContainerFormat::Unknown => Err(SandboxError::MalformedInput(
+            "input bytes do not match ASCII or Binary DXF container".to_string(),
+        )),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PendingLayout {
+    name: String,
+    tab_order: i16,
+    block_handle: Option<u64>,
+}
+
+fn parse_dxf_stream(
+    stream: &mut DxfStream<'_>,
+    initial_encoding: &'static Encoding,
+    force_unicode: bool,
+) -> Result<CadDocument, SandboxError> {
+    let mut doc = CadDocument::new("dxf");
+    doc.layers.clear();
+    doc.styles.clear();
+
+    let mut active_enc = initial_encoding;
+    let mut layer_handles: HashMap<u64, String> = HashMap::new();
+    let mut entity_clip_polys: HashMap<u64, Vec<[f64; 2]>> = HashMap::new();
+    let mut pending_layouts: Vec<PendingLayout> = Vec::new();
+    let mut model_entities: Vec<CadEntity> = Vec::new();
+    let mut paper_entities: Vec<CadEntity> = Vec::new();
+    let mut block_handles: HashMap<u64, String> = HashMap::new();
+
+    let mut lookahead: Option<DxfToken<'_>> = stream.next_token();
+    while let Some(tok) = lookahead.take() {
+        if tok.code() == 0 {
+            let tag = tok.as_ascii_upper();
+            if tag == "EOF" {
+                break;
+            }
+            if tag == "SECTION" {
+                let Some(sec_tok) = stream.next_token() else {
+                    break;
+                };
+                if sec_tok.code() == 2 {
+                    let sec_name = sec_tok.as_ascii_upper();
+                    match sec_name.as_str() {
+                        "HEADER" => {
+                            parse_header_section(stream, &mut doc, &mut active_enc, force_unicode);
+                        }
+                        "TABLES" => {
+                            parse_tables_section(stream, &mut doc, active_enc, &mut layer_handles);
+                        }
+                        "BLOCKS" => {
+                            parse_blocks_section(
+                                stream,
+                                &mut doc,
+                                active_enc,
+                                &mut block_handles,
+                                &mut entity_clip_polys,
+                            );
+                        }
+                        "ENTITIES" => {
+                            let ents = parse_entities_until(
+                                stream,
+                                active_enc,
+                                "ENDSEC",
+                                &mut entity_clip_polys,
+                            );
+                            for ent in ents {
+                                if ent.common.in_paper_space {
+                                    paper_entities.push(ent);
+                                } else {
+                                    model_entities.push(ent);
+                                }
+                            }
+                        }
+                        "OBJECTS" => {
+                            parse_objects_section(stream, active_enc, &mut pending_layouts);
+                        }
+                        _ => skip_until_endsec(stream),
+                    }
+                } else {
+                    skip_until_endsec(stream);
+                }
+            }
+        }
+        lookahead = stream.next_token();
+    }
+
+    if stream.limit_exceeded() {
+        return Err(SandboxError::MalformedInput(format!(
+            "DXF stream exceeded maximum pair budget ({MAX_DXF_PAIRS})"
+        )));
+    }
+
+    // Ensure layer "0" and style "Standard" exist.
+    if !doc.layers.iter().any(|l| l.name.eq_ignore_ascii_case("0")) {
+        doc.layers.insert(0, CadLayer::default());
+    }
+    if !doc
+        .styles
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case("Standard"))
+    {
+        doc.styles.insert(0, CadTextStyle::default());
+    }
+
+    // Post-resolve viewport frozen layer handles (331/341) and non-rectangular clip boundaries (340).
+    let resolve_vp = |entities: &mut [CadEntity]| {
+        for ent in entities {
+            if let CadEntityKind::Viewport(vp) = &mut ent.kind {
+                let mut resolved_frozen = Vec::with_capacity(vp.frozen_layers.len());
+                for item in &vp.frozen_layers {
+                    if let Some(hex_str) = item.strip_prefix("#HANDLE:") {
+                        if let Ok(h) = u64::from_str_radix(hex_str, 16) {
+                            if let Some(layer_name) = layer_handles.get(&h) {
+                                resolved_frozen.push(layer_name.clone());
+                                continue;
+                            }
+                        }
+                    } else if let Some(hex_str) = item.strip_prefix("#CLIP:") {
+                        if let Ok(h) = u64::from_str_radix(hex_str, 16) {
+                            if let Some(poly) = entity_clip_polys.get(&h) {
+                                vp.clip_polygon = poly.clone();
+                            }
+                        }
+                        continue;
+                    }
+                    resolved_frozen.push(item.clone());
+                }
+                vp.frozen_layers = resolved_frozen;
+            }
+        }
+    };
+
+    resolve_vp(&mut model_entities);
+    resolve_vp(&mut paper_entities);
+    for blk in doc.blocks.values_mut() {
+        resolve_vp(&mut blk.entities);
+    }
+
+    // Assemble layouts: Model + multi-sheet Paper layouts routed by `330` owner handle / `410` layout name.
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: model_entities,
+    });
+
+    pending_layouts.sort_by_key(|l| l.tab_order);
+    let paper_defs: Vec<PendingLayout> = pending_layouts
+        .into_iter()
+        .filter(|pl| pl.tab_order != 0 && !pl.name.eq_ignore_ascii_case("Model"))
+        .collect();
+
+    if !paper_defs.is_empty() {
+        let mut buckets: Vec<Vec<CadEntity>> = vec![Vec::new(); paper_defs.len()];
+        let primary_paper_idx = paper_defs
+            .iter()
+            .position(|pl| {
+                pl.block_handle
+                    .and_then(|h| block_handles.get(&h))
+                    .is_some_and(|b| b.eq_ignore_ascii_case("*Paper_Space"))
+            })
+            .unwrap_or(0);
+
+        for ent in paper_entities {
+            // 1. Match by explicit group `330` owner handle.
+            let matched = ent
+                .common
+                .owner_handle
+                .and_then(|oh| paper_defs.iter().position(|pl| pl.block_handle == Some(oh)))
+                // 2. Match by explicit group `410` layout tab name.
+                .or_else(|| {
+                    if ent.common.layout_name.is_empty() {
+                        None
+                    } else {
+                        paper_defs
+                            .iter()
+                            .position(|pl| pl.name.eq_ignore_ascii_case(&ent.common.layout_name))
+                    }
+                })
+                // 3. Fallback to primary `*Paper_Space` layout.
+                .unwrap_or(primary_paper_idx);
+            buckets[matched].push(ent);
+        }
+
+        for (pl, mut ents) in paper_defs.into_iter().zip(buckets) {
+            let blk_name = pl
+                .block_handle
+                .and_then(|h| block_handles.get(&h).cloned())
+                .unwrap_or_else(|| "*Paper_Space".to_string());
+            if let Some(blk) = doc.blocks.get(&blk_name) {
+                if !blk.entities.is_empty() && ents.is_empty() {
+                    ents = blk.entities.clone();
+                }
+            }
+            doc.layouts.push(CadLayout {
+                name: if pl.name.is_empty() {
+                    "Layout1".to_string()
+                } else {
+                    pl.name
+                },
+                block_name: blk_name,
+                is_paper: true,
+                tab_order: pl.tab_order,
+                entities: ents,
+            });
+        }
+    } else if !paper_entities.is_empty() {
+        // Group paper entities by explicit `410` layout name if present, else single "Layout1".
+        let mut by_name: Vec<(String, Vec<CadEntity>)> = Vec::new();
+        for ent in paper_entities {
+            let key = if ent.common.layout_name.is_empty() {
+                "Layout1".to_string()
+            } else {
+                ent.common.layout_name.clone()
+            };
+            if let Some((_, list)) = by_name
+                .iter_mut()
+                .find(|(n, _)| n.eq_ignore_ascii_case(&key))
+            {
+                list.push(ent);
+            } else {
+                by_name.push((key, vec![ent]));
+            }
+        }
+        for (idx, (name, ents)) in by_name.into_iter().enumerate() {
+            doc.layouts.push(CadLayout {
+                name,
+                block_name: if idx == 0 {
+                    "*Paper_Space".to_string()
+                } else {
+                    format!("*Paper_Space{idx}")
+                },
+                is_paper: true,
+                tab_order: (idx + 1) as i16,
+                entities: ents,
+            });
+        }
+    }
+
+    Ok(doc)
+}
+
+fn skip_until_endsec(stream: &mut DxfStream<'_>) {
+    while let Some(tok) = stream.next_token() {
+        if tok.code() == 0 && (tok.as_ascii_upper() == "ENDSEC" || tok.as_ascii_upper() == "EOF") {
+            break;
+        }
+    }
+}
+
+fn parse_header_section(
+    stream: &mut DxfStream<'_>,
+    doc: &mut CadDocument,
+    active_enc: &mut &'static Encoding,
+    force_unicode: bool,
+) {
+    let mut current_var = String::new();
+    let mut seen_codepage: Option<String> = None;
+    let mut seen_version: Option<String> = None;
+
+    while let Some(tok) = stream.next_token() {
+        let code = tok.code();
+        if code == 0 {
+            let tag = tok.as_ascii_upper();
+            if tag == "ENDSEC" || tag == "EOF" {
+                break;
+            }
+            continue;
+        }
+        if code == 9 {
+            current_var = tok.as_ascii_upper();
+            continue;
+        }
+        match current_var.as_str() {
+            "$ACADVER" if code == 1 => {
+                let ver = tok.as_ascii_upper();
+                doc.header.version = ver.clone();
+                seen_version = Some(ver);
+            }
+            "$DWGCODEPAGE" if code == 3 => {
+                let cp = tok.as_ascii_upper();
+                doc.header.codepage = cp.clone();
+                seen_codepage = Some(cp);
+            }
+            "$LTSCALE" if code == 40 => {
+                if let Some(v) = tok.as_f64() {
+                    if v > 0.0 {
+                        doc.header.ltscale = v;
+                    }
+                }
+            }
+            "$PSLTSCALE" if code == 70 => {
+                if let Some(v) = tok.as_i64() {
+                    doc.header.psltscale = v != 0;
+                }
+            }
+            "$INSUNITS" if code == 70 => {
+                if let Some(v) = tok.as_i64() {
+                    doc.header.ins_units = v.clamp(0, u16::MAX as i64) as u16;
+                }
+            }
+            "$MEASUREMENT" if code == 70 => {
+                if let Some(v) = tok.as_i64() {
+                    doc.header.measurement = if v == 0 { 0 } else { 1 };
+                }
+            }
+            "$EXTMIN" => match code {
+                10 => {
+                    if let Some(v) = tok.as_f64() {
+                        doc.header.extmin[0] = v;
+                    }
+                }
+                20 => {
+                    if let Some(v) = tok.as_f64() {
+                        doc.header.extmin[1] = v;
+                    }
+                }
+                30 => {
+                    if let Some(v) = tok.as_f64() {
+                        doc.header.extmin[2] = v;
+                    }
+                }
+                _ => {}
+            },
+            "$EXTMAX" => match code {
+                10 => {
+                    if let Some(v) = tok.as_f64() {
+                        doc.header.extmax[0] = v;
+                    }
+                }
+                20 => {
+                    if let Some(v) = tok.as_f64() {
+                        doc.header.extmax[1] = v;
+                    }
+                }
+                30 => {
+                    if let Some(v) = tok.as_f64() {
+                        doc.header.extmax[2] = v;
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    // R2007+ (`$ACADVER >= AC1021`), UTF-8 BOM, and UTF-16 transcoded streams are strictly UTF-8
+    // even when `$DWGCODEPAGE` says `ANSI_936`. Legacy pre-R2007 8-bit DXFs honor `$DWGCODEPAGE`.
+    if force_unicode || seen_version.as_deref().is_some_and(is_acad_r2007_or_newer) {
+        *active_enc = UTF_8;
+    } else if let Some(cp) = seen_codepage {
+        *active_enc = encoding_from_dwgcodepage(&cp);
+    }
+}
+
+fn parse_tables_section(
+    stream: &mut DxfStream<'_>,
+    doc: &mut CadDocument,
+    enc: &'static Encoding,
+    layer_handles: &mut HashMap<u64, String>,
+) {
+    let mut current_record: Option<String> = None;
+    let mut cur_layer: Option<(Option<u64>, CadLayer, Option<u32>)> = None;
+    let mut cur_ltype: Option<CadLinetype> = None;
+    let mut cur_style: Option<CadTextStyle> = None;
+
+    let flush_record = |doc: &mut CadDocument,
+                        layer_handles: &mut HashMap<u64, String>,
+                        cur_layer: &mut Option<(Option<u64>, CadLayer, Option<u32>)>,
+                        cur_ltype: &mut Option<CadLinetype>,
+                        cur_style: &mut Option<CadTextStyle>| {
+        if let Some((handle, mut layer, true_rgb)) = cur_layer.take() {
+            if let Some(rgb) = true_rgb {
+                layer.color = CadColor::from_cad_values(7, Some(rgb));
+            }
+            if !layer.name.is_empty() {
+                if let Some(h) = handle {
+                    layer_handles.insert(h, layer.name.clone());
+                }
+                doc.layers.push(layer);
+            }
+        }
+        if let Some(lt) = cur_ltype.take() {
+            if !lt.name.is_empty() {
+                doc.linetypes.push(lt);
+            }
+        }
+        if let Some(st) = cur_style.take() {
+            if !st.name.is_empty() {
+                doc.styles.push(st);
+            }
+        }
+    };
+
+    while let Some(tok) = stream.next_token() {
+        let code = tok.code();
+        if code == 0 {
+            flush_record(
+                doc,
+                layer_handles,
+                &mut cur_layer,
+                &mut cur_ltype,
+                &mut cur_style,
+            );
+            let tag = tok.as_ascii_upper();
+            if tag == "ENDSEC" || tag == "EOF" {
+                break;
+            }
+            match tag.as_str() {
+                "LAYER" => {
+                    current_record = Some("LAYER".to_string());
+                    cur_layer = Some((None, CadLayer::default(), None));
+                }
+                "LTYPE" => {
+                    current_record = Some("LTYPE".to_string());
+                    cur_ltype = Some(CadLinetype {
+                        name: String::new(),
+                        pattern_length: 0.0,
+                        elements: Vec::new(),
+                    });
+                }
+                "STYLE" => {
+                    current_record = Some("STYLE".to_string());
+                    cur_style = Some(CadTextStyle::default());
+                }
+                _ => {
+                    current_record = None;
+                }
+            }
+            continue;
+        }
+
+        match current_record.as_deref() {
+            Some("LAYER") => {
+                if let Some((handle, layer, true_rgb)) = &mut cur_layer {
+                    match code {
+                        5 => *handle = tok.as_hex_u64(),
+                        2 => layer.name = tok.as_str(enc).trim().to_string(),
+                        6 => layer.linetype = tok.as_str(enc).trim().to_string(),
+                        62 => {
+                            if let Some(c) = tok.as_i64() {
+                                if c < 0 {
+                                    layer.visible = false;
+                                }
+                                let aci = c.unsigned_abs().clamp(1, 255) as u8;
+                                layer.color = CadColor::Aci(aci);
+                            }
+                        }
+                        420 => {
+                            if let Some(v) = tok.as_i64() {
+                                *true_rgb = Some((v as u32) & 0x00FF_FFFF);
+                            }
+                        }
+                        70 => {
+                            if let Some(f) = tok.as_i64() {
+                                layer.frozen = (f & 1) != 0;
+                                layer.locked = (f & 4) != 0;
+                            }
+                        }
+                        290 => {
+                            if let Some(p) = tok.as_i64() {
+                                layer.plottable = p != 0;
+                            }
+                        }
+                        370 => {
+                            if let Some(lw) = tok.as_i64() {
+                                layer.lineweight = CadLineweight::from_dxf_370(lw as i16);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("LTYPE") => {
+                if let Some(lt) = &mut cur_ltype {
+                    match code {
+                        2 => lt.name = tok.as_str(enc).trim().to_string(),
+                        40 => {
+                            if let Some(v) = tok.as_f64() {
+                                lt.pattern_length = v.abs();
+                            }
+                        }
+                        49 => {
+                            if let Some(v) = tok.as_f64() {
+                                lt.elements.push(CadLinetypeElement {
+                                    length: v,
+                                    complex_flag: 0,
+                                });
+                            }
+                        }
+                        74 => {
+                            if let Some(f) = tok.as_i64() {
+                                if let Some(last) = lt.elements.last_mut() {
+                                    last.complex_flag = f.clamp(0, u16::MAX as i64) as u16;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("STYLE") => {
+                if let Some(st) = &mut cur_style {
+                    match code {
+                        2 => st.name = tok.as_str(enc).trim().to_string(),
+                        3 => st.font_file = tok.as_str(enc).trim().to_string(),
+                        4 => st.bigfont_file = tok.as_str(enc).trim().to_string(),
+                        41 => {
+                            if let Some(v) = tok.as_f64() {
+                                if v > 0.0 {
+                                    st.width_factor = v;
+                                }
+                            }
+                        }
+                        50 => {
+                            if let Some(v) = tok.as_f64() {
+                                st.oblique_rad = v.to_radians();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    flush_record(
+        doc,
+        layer_handles,
+        &mut cur_layer,
+        &mut cur_ltype,
+        &mut cur_style,
+    );
+}
+
+fn parse_blocks_section(
+    stream: &mut DxfStream<'_>,
+    doc: &mut CadDocument,
+    enc: &'static Encoding,
+    block_handles: &mut HashMap<u64, String>,
+    entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
+) {
+    while let Some(tok) = stream.next_token() {
+        if tok.code() != 0 {
+            continue;
+        }
+        let tag = tok.as_ascii_upper();
+        if tag == "ENDSEC" || tag == "EOF" {
+            break;
+        }
+        if tag == "BLOCK" {
+            let mut blk = CadBlock {
+                name: String::new(),
+                base_pt: [0.0; 3],
+                entities: Vec::new(),
+            };
+            let mut owner_handle: Option<u64> = None;
+            let mut first_entity_tag: Option<String> = None;
+
+            while let Some(bt) = stream.next_token() {
+                let code = bt.code();
+                if code == 0 {
+                    let next_tag = bt.as_ascii_upper();
+                    if next_tag != "ENDBLK" && next_tag != "ENDSEC" && next_tag != "EOF" {
+                        first_entity_tag = Some(next_tag);
+                    }
+                    break;
+                }
+                match code {
+                    2 | 3 if blk.name.is_empty() => blk.name = bt.as_str(enc).trim().to_string(),
+                    5 => {
+                        if owner_handle.is_none() {
+                            owner_handle = bt.as_hex_u64();
+                        }
+                    }
+                    330 => owner_handle = bt.as_hex_u64(),
+                    10 => {
+                        if let Some(v) = bt.as_f64() {
+                            blk.base_pt[0] = v;
+                        }
+                    }
+                    20 => {
+                        if let Some(v) = bt.as_f64() {
+                            blk.base_pt[1] = v;
+                        }
+                    }
+                    30 => {
+                        if let Some(v) = bt.as_f64() {
+                            blk.base_pt[2] = v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(first_tag) = first_entity_tag {
+                blk.entities = parse_entities_starting_with(
+                    stream,
+                    enc,
+                    first_tag,
+                    "ENDBLK",
+                    entity_clip_polys,
+                );
+            }
+
+            if !blk.name.is_empty() {
+                if let Some(h) = owner_handle {
+                    block_handles.insert(h, blk.name.clone());
+                }
+                doc.blocks.insert(blk.name.clone(), blk);
+            }
+        }
+    }
+}
+
+fn parse_objects_section(
+    stream: &mut DxfStream<'_>,
+    enc: &'static Encoding,
+    layouts: &mut Vec<PendingLayout>,
+) {
+    let mut in_layout = false;
+    let mut cur = PendingLayout {
+        name: String::new(),
+        tab_order: 0,
+        block_handle: None,
+    };
+    let mut in_acdb_layout = false;
+
+    while let Some(tok) = stream.next_token() {
+        let code = tok.code();
+        if code == 0 {
+            if in_layout && !cur.name.is_empty() {
+                layouts.push(cur.clone());
+            }
+            let tag = tok.as_ascii_upper();
+            if tag == "ENDSEC" || tag == "EOF" {
+                break;
+            }
+            in_layout = tag == "LAYOUT";
+            in_acdb_layout = false;
+            cur = PendingLayout {
+                name: String::new(),
+                tab_order: 0,
+                block_handle: None,
+            };
+            continue;
+        }
+        if !in_layout {
+            continue;
+        }
+        match code {
+            100 => {
+                if tok.as_ascii_upper() == "ACDBLAYOUT" {
+                    in_acdb_layout = true;
+                }
+            }
+            1 if in_acdb_layout || cur.name.is_empty() => {
+                cur.name = tok.as_str(enc).trim().to_string();
+            }
+            71 if in_acdb_layout => {
+                if let Some(v) = tok.as_i64() {
+                    cur.tab_order = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                }
+            }
+            330 if in_acdb_layout => {
+                cur.block_handle = tok.as_hex_u64();
+            }
+            _ => {}
+        }
+    }
+    if in_layout && !cur.name.is_empty() {
+        layouts.push(cur);
+    }
+}
+
+fn parse_entities_until(
+    stream: &mut DxfStream<'_>,
+    enc: &'static Encoding,
+    stop_tag: &str,
+    entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
+) -> Vec<CadEntity> {
+    let mut entities = Vec::new();
+    while let Some(tok) = stream.next_token() {
+        if tok.code() != 0 {
+            continue;
+        }
+        let tag = tok.as_ascii_upper();
+        if tag == stop_tag || tag == "ENDSEC" || tag == "EOF" {
+            break;
+        }
+        let mut batch = parse_entities_starting_with(stream, enc, tag, stop_tag, entity_clip_polys);
+        entities.append(&mut batch);
+        break;
+    }
+    entities
+}
+
+#[derive(Default)]
+struct HatchEdgeAcc {
+    edge_type: i64,
+    p10: [f64; 2],
+    p11: [f64; 2],
+    has_p10: bool,
+    has_p11: bool,
+    d40: f64,
+    d50: f64,
+    d51: f64,
+    ccw: bool,
+    spline_pts: Vec<[f64; 2]>,
+    cur_sx: Option<f64>,
+}
+
+impl HatchEdgeAcc {
+    fn reset(&mut self, edge_type: i64) {
+        *self = Self {
+            edge_type,
+            ccw: true,
+            ..Self::default()
+        };
+    }
+
+    fn flush_into(&mut self, out: &mut Vec<CadPolylineVertex>) {
+        if self.edge_type == 0 {
+            return;
+        }
+        match self.edge_type {
+            1 => {
+                // Line edge: `(10,20) -> (11,21)`
+                if self.has_p10 {
+                    out.push(CadPolylineVertex {
+                        x: self.p10[0],
+                        y: self.p10[1],
+                        bulge: 0.0,
+                    });
+                }
+                if self.has_p11 {
+                    out.push(CadPolylineVertex {
+                        x: self.p11[0],
+                        y: self.p11[1],
+                        bulge: 0.0,
+                    });
+                }
+            }
+            2 => {
+                // Circular arc edge: center (10,20), radius 40, start 50 deg, end 51 deg, ccw 73.
+                if self.has_p10 && self.d40.abs() > 1.0e-9 {
+                    let r = self.d40.abs();
+                    let sa = self.d50.to_radians();
+                    let ea = self.d51.to_radians();
+                    let sweep = if self.ccw {
+                        let mut d = ea - sa;
+                        if d <= 0.0 {
+                            d += TAU;
+                        }
+                        d
+                    } else {
+                        let mut d = sa - ea;
+                        if d <= 0.0 {
+                            d += TAU;
+                        }
+                        -d
+                    };
+                    let steps = 16usize;
+                    for i in 0..=steps {
+                        let a = sa + sweep * (i as f64) / (steps as f64);
+                        out.push(CadPolylineVertex {
+                            x: self.p10[0] + r * a.cos(),
+                            y: self.p10[1] + r * a.sin(),
+                            bulge: 0.0,
+                        });
+                    }
+                }
+            }
+            3 => {
+                // Elliptical arc edge
+                if self.has_p10 && self.has_p11 {
+                    let a_len = (self.p11[0].powi(2) + self.p11[1].powi(2)).sqrt();
+                    if a_len > 1.0e-9 {
+                        let b_len = a_len * self.d40.abs().max(1.0e-6);
+                        let rot = self.p11[1].atan2(self.p11[0]);
+                        let (sr, cr) = rot.sin_cos();
+                        let sa = self.d50.to_radians();
+                        let ea = self.d51.to_radians();
+                        let sweep = if self.ccw {
+                            let mut d = ea - sa;
+                            if d <= 0.0 {
+                                d += TAU;
+                            }
+                            d
+                        } else {
+                            let mut d = sa - ea;
+                            if d <= 0.0 {
+                                d += TAU;
+                            }
+                            -d
+                        };
+                        let steps = 16usize;
+                        for i in 0..=steps {
+                            let t = sa + sweep * (i as f64) / (steps as f64);
+                            let lx = a_len * t.cos();
+                            let ly = b_len * t.sin();
+                            out.push(CadPolylineVertex {
+                                x: self.p10[0] + lx * cr - ly * sr,
+                                y: self.p10[1] + lx * sr + ly * cr,
+                                bulge: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
+            4 => {
+                for p in &self.spline_pts {
+                    out.push(CadPolylineVertex {
+                        x: p[0],
+                        y: p[1],
+                        bulge: 0.0,
+                    });
+                }
+            }
+            _ => {}
+        }
+        self.edge_type = 0;
+    }
+}
+
+#[derive(Default)]
+struct RawEntityAcc {
+    kind_name: String,
+    common: CadEntityCommon,
+    aci_color: i16,
+    true_color_rgb: Option<u32>,
+    // Common coordinate & scalar slots
+    p10: [f64; 3],
+    p11: [f64; 3],
+    p12: [f64; 3],
+    p13: [f64; 3],
+    p14: [f64; 2],
+    p16: [f64; 3],
+    p17: [f64; 3],
+    has_p11: bool,
+    has_p13: bool,
+    has_p16: bool,
+    d38: f64,
+    d40: f64,
+    d41: Option<f64>,
+    d42: Option<f64>,
+    d43: Option<f64>,
+    d44: f64,
+    d45: f64,
+    d50: f64,
+    d51: f64,
+    i68: i16,
+    i69: i16,
+    i70: i64,
+    i71: i64,
+    i72: i64,
+    i73: i64,
+    i90: i64,
+    has_i68: bool,
+    str1: String,
+    str2: String,
+    str3_parts: String,
+    str7: String,
+    // Polyline / Hatch / Spline / Wipeout / Viewport collections
+    poly_verts: Vec<CadPolylineVertex>,
+    cur_vx: Option<f64>,
+    cur_vy: Option<f64>,
+    cur_bulge: f64,
+    knots: Vec<f64>,
+    ctrl_pts: Vec<[f64; 4]>,
+    spline_weights: Vec<f64>,
+    fit_pts: Vec<[f64; 3]>,
+    wipeout_verts: Vec<[f64; 2]>,
+    cur_wx: Option<f64>,
+    frozen_layers: Vec<String>,
+    clip_handle: Option<u64>,
+    // Structured HATCH loop parser state (polyline vs edge paths + 93 count + stop at 75/98)
+    hatch_loops: Vec<CadHatchLoop>,
+    hatch_in_loop: bool,
+    hatch_loop_is_poly: bool,
+    hatch_loop_closed: bool,
+    hatch_expected_items: Option<usize>,
+    hatch_poly_count: usize,
+    hatch_edge_count: usize,
+    hatch_cur_verts: Vec<CadPolylineVertex>,
+    hatch_edge: HatchEdgeAcc,
+}
+
+impl RawEntityAcc {
+    fn new(kind_name: String) -> Self {
+        Self {
+            kind_name,
+            common: CadEntityCommon::default(),
+            aci_color: 256,
+            i68: 1,
+            i69: 2,
+            ..Self::default()
+        }
+    }
+
+    fn flush_poly_vertex(&mut self) {
+        if let (Some(x), Some(y)) = (self.cur_vx.take(), self.cur_vy.take()) {
+            let v = CadPolylineVertex {
+                x,
+                y,
+                bulge: self.cur_bulge,
+            };
+            if self.kind_name == "HATCH" && self.hatch_in_loop && self.hatch_loop_is_poly {
+                if self
+                    .hatch_expected_items
+                    .is_none_or(|max| self.hatch_poly_count < max)
+                {
+                    self.hatch_cur_verts.push(v);
+                    self.hatch_poly_count += 1;
+                }
+            } else {
+                self.poly_verts.push(v);
+            }
+            self.cur_bulge = 0.0;
+        }
+    }
+
+    fn flush_hatch_loop(&mut self) {
+        if self.hatch_loop_is_poly {
+            self.flush_poly_vertex();
+        } else {
+            self.hatch_edge.flush_into(&mut self.hatch_cur_verts);
+        }
+        if !self.hatch_cur_verts.is_empty() {
+            self.hatch_loops.push(CadHatchLoop {
+                closed: self.hatch_loop_closed,
+                vertices: core::mem::take(&mut self.hatch_cur_verts),
+            });
+        }
+        self.hatch_in_loop = false;
+        self.hatch_expected_items = None;
+        self.hatch_poly_count = 0;
+        self.hatch_edge_count = 0;
+    }
+
+    fn feed(&mut self, tok: &DxfToken<'_>, enc: &'static Encoding) {
+        let code = tok.code();
+
+        // Dedicated HATCH boundary loop state machine so seed points (after 98/75/76) and arc
+        // centers are never misinterpreted as polyline vertices.
+        if self.kind_name == "HATCH" && self.hatch_in_loop {
+            match code {
+                92 => {
+                    self.flush_hatch_loop();
+                    if let Some(flag) = tok.as_i64() {
+                        self.hatch_in_loop = true;
+                        self.hatch_loop_is_poly = (flag & 2) != 0;
+                        self.hatch_loop_closed = true;
+                        self.hatch_edge.edge_type = 0;
+                    }
+                    return;
+                }
+                75 | 76 | 97 | 98 | 78 | 52 | 41 => {
+                    self.flush_hatch_loop();
+                    // Fall through for non-loop HATCH header/trailer fields.
+                }
+                93 => {
+                    if let Some(n) = tok.as_i64() {
+                        self.hatch_expected_items = Some(n.clamp(0, 100_000) as usize);
+                    }
+                    return;
+                }
+                72 if !self.hatch_loop_is_poly => {
+                    self.hatch_edge.flush_into(&mut self.hatch_cur_verts);
+                    if let Some(et) = tok.as_i64() {
+                        if self
+                            .hatch_expected_items
+                            .is_none_or(|max| self.hatch_edge_count < max)
+                        {
+                            self.hatch_edge.reset(et);
+                            self.hatch_edge_count += 1;
+                        }
+                    }
+                    return;
+                }
+                73 => {
+                    if self.hatch_loop_is_poly {
+                        if let Some(v) = tok.as_i64() {
+                            self.hatch_loop_closed = v != 0;
+                        }
+                    } else if let Some(v) = tok.as_i64() {
+                        self.hatch_edge.ccw = v != 0;
+                    }
+                    return;
+                }
+                10 => {
+                    if let Some(v) = tok.as_f64() {
+                        if self.hatch_loop_is_poly {
+                            self.flush_poly_vertex();
+                            self.cur_vx = Some(v);
+                        } else if self.hatch_edge.edge_type == 4 {
+                            self.hatch_edge.cur_sx = Some(v);
+                        } else {
+                            self.hatch_edge.p10[0] = v;
+                            self.hatch_edge.has_p10 = true;
+                        }
+                    }
+                    return;
+                }
+                20 => {
+                    if let Some(v) = tok.as_f64() {
+                        if self.hatch_loop_is_poly {
+                            self.cur_vy = Some(v);
+                        } else if self.hatch_edge.edge_type == 4 {
+                            if let Some(sx) = self.hatch_edge.cur_sx.take() {
+                                self.hatch_edge.spline_pts.push([sx, v]);
+                            }
+                        } else {
+                            self.hatch_edge.p10[1] = v;
+                        }
+                    }
+                    return;
+                }
+                11 if !self.hatch_loop_is_poly => {
+                    if let Some(v) = tok.as_f64() {
+                        self.hatch_edge.p11[0] = v;
+                        self.hatch_edge.has_p11 = true;
+                    }
+                    return;
+                }
+                21 if !self.hatch_loop_is_poly => {
+                    if let Some(v) = tok.as_f64() {
+                        self.hatch_edge.p11[1] = v;
+                    }
+                    return;
+                }
+                40 if !self.hatch_loop_is_poly => {
+                    if let Some(v) = tok.as_f64() {
+                        self.hatch_edge.d40 = v;
+                    }
+                    return;
+                }
+                42 if self.hatch_loop_is_poly => {
+                    if let Some(v) = tok.as_f64() {
+                        self.cur_bulge = v;
+                    }
+                    return;
+                }
+                50 if !self.hatch_loop_is_poly => {
+                    if let Some(v) = tok.as_f64() {
+                        self.hatch_edge.d50 = v;
+                    }
+                    return;
+                }
+                51 if !self.hatch_loop_is_poly => {
+                    if let Some(v) = tok.as_f64() {
+                        self.hatch_edge.d51 = v;
+                    }
+                    return;
+                }
+                _ => {
+                    // Ignore auxiliary boundary tags (e.g. 72 has_bulge for polyline, 330 source handles).
+                    if matches!(code, 72 | 330 | 94 | 95 | 96) {
+                        return;
+                    }
+                }
+            }
+        }
+
+        match code {
+            5 => {
+                if let Some(h) = tok.as_hex_u64() {
+                    self.common.handle = h;
+                }
+            }
+            6 => self.common.linetype = tok.as_str(enc).trim().to_string(),
+            8 => self.common.layer = tok.as_str(enc).trim().to_string(),
+            48 => {
+                if let Some(v) = tok.as_f64() {
+                    if v > 0.0 {
+                        self.common.ltscale = v;
+                    }
+                }
+            }
+            60 => {
+                if let Some(v) = tok.as_i64() {
+                    self.common.invisible = v != 0;
+                }
+            }
+            62 => {
+                if let Some(v) = tok.as_i64() {
+                    self.aci_color = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                }
+            }
+            67 => {
+                if let Some(v) = tok.as_i64() {
+                    self.common.in_paper_space = v != 0;
+                }
+            }
+            330 => {
+                self.common.owner_handle = tok.as_hex_u64();
+            }
+            370 => {
+                if let Some(v) = tok.as_i64() {
+                    self.common.lineweight = CadLineweight::from_dxf_370(v as i16);
+                }
+            }
+            410 => {
+                self.common.layout_name = tok.as_str(enc).trim().to_string();
+            }
+            420 => {
+                if let Some(v) = tok.as_i64() {
+                    self.true_color_rgb = Some((v as u32) & 0x00FF_FFFF);
+                }
+            }
+            440 => {
+                // DXF group 440: 0x0200_0000 = explicit alpha (low byte), 0x0100_0000 = ByBlock,
+                // 0x0000_0000 = ByLayer (opaque default 255).
+                if let Some(v) = tok.as_i64() {
+                    let raw = v as u32;
+                    let kind = raw & 0xFF00_0000;
+                    if kind == 0x0200_0000 {
+                        self.common.alpha = (raw & 0xFF) as u8;
+                        self.common.alpha_by_block = false;
+                    } else if kind == 0x0100_0000 {
+                        self.common.alpha_by_block = true;
+                        self.common.alpha = 255;
+                    } else {
+                        self.common.alpha = 255;
+                        self.common.alpha_by_block = false;
+                    }
+                }
+            }
+            210 => {
+                if let Some(v) = tok.as_f64() {
+                    self.common.extrusion[0] = v;
+                }
+            }
+            220 => {
+                if let Some(v) = tok.as_f64() {
+                    self.common.extrusion[1] = v;
+                }
+            }
+            230 => {
+                if let Some(v) = tok.as_f64() {
+                    self.common.extrusion[2] = v;
+                }
+            }
+            1 => self.str1.push_str(&tok.as_str(enc)),
+            2 => self.str2 = tok.as_str(enc).trim().to_string(),
+            3 => self.str3_parts.push_str(&tok.as_str(enc)),
+            7 => self.str7 = tok.as_str(enc).trim().to_string(),
+            10 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "LWPOLYLINE" {
+                        self.flush_poly_vertex();
+                        self.cur_vx = Some(v);
+                    } else if self.kind_name == "SPLINE" {
+                        self.ctrl_pts.push([v, 0.0, 0.0, 1.0]);
+                    } else {
+                        self.p10[0] = v;
+                    }
+                }
+            }
+            20 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "LWPOLYLINE" {
+                        self.cur_vy = Some(v);
+                    } else if self.kind_name == "SPLINE" {
+                        if let Some(last) = self.ctrl_pts.last_mut() {
+                            last[1] = v;
+                        }
+                    } else {
+                        self.p10[1] = v;
+                    }
+                }
+            }
+            30 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "SPLINE" {
+                        if let Some(last) = self.ctrl_pts.last_mut() {
+                            last[2] = v;
+                        }
+                    } else {
+                        self.p10[2] = v;
+                    }
+                }
+            }
+            11 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "SPLINE" {
+                        self.fit_pts.push([v, 0.0, 0.0]);
+                    } else {
+                        self.p11[0] = v;
+                        self.has_p11 = true;
+                    }
+                }
+            }
+            21 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "SPLINE" {
+                        if let Some(last) = self.fit_pts.last_mut() {
+                            last[1] = v;
+                        }
+                    } else {
+                        self.p11[1] = v;
+                        self.has_p11 = true;
+                    }
+                }
+            }
+            31 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "SPLINE" {
+                        if let Some(last) = self.fit_pts.last_mut() {
+                            last[2] = v;
+                        }
+                    } else {
+                        self.p11[2] = v;
+                    }
+                }
+            }
+            12 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p12[0] = v;
+                }
+            }
+            22 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p12[1] = v;
+                }
+            }
+            32 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p12[2] = v;
+                }
+            }
+            13 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p13[0] = v;
+                    self.has_p13 = true;
+                }
+            }
+            23 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p13[1] = v;
+                    self.has_p13 = true;
+                }
+            }
+            33 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p13[2] = v;
+                }
+            }
+            14 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "WIPEOUT" {
+                        self.cur_wx = Some(v);
+                    } else {
+                        self.p14[0] = v;
+                    }
+                }
+            }
+            24 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "WIPEOUT" {
+                        if let Some(wx) = self.cur_wx.take() {
+                            self.wipeout_verts.push([wx, v]);
+                        }
+                    } else {
+                        self.p14[1] = v;
+                    }
+                }
+            }
+            16 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p16[0] = v;
+                    self.has_p16 = true;
+                }
+            }
+            26 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p16[1] = v;
+                    self.has_p16 = true;
+                }
+            }
+            36 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p16[2] = v;
+                    self.has_p16 = true;
+                }
+            }
+            17 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p17[0] = v;
+                }
+            }
+            27 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p17[1] = v;
+                }
+            }
+            37 => {
+                if let Some(v) = tok.as_f64() {
+                    self.p17[2] = v;
+                }
+            }
+            38 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d38 = v;
+                }
+            }
+            40 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "SPLINE" {
+                        self.knots.push(v);
+                    } else {
+                        self.d40 = v;
+                    }
+                }
+            }
+            41 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "SPLINE" {
+                        self.spline_weights.push(v);
+                    } else {
+                        self.d41 = Some(v);
+                    }
+                }
+            }
+            42 => {
+                if let Some(v) = tok.as_f64() {
+                    if self.kind_name == "LWPOLYLINE" || self.kind_name == "VERTEX" {
+                        self.cur_bulge = v;
+                    } else {
+                        self.d42 = Some(v);
+                    }
+                }
+            }
+            43 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d43 = Some(v);
+                }
+            }
+            44 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d44 = v;
+                }
+            }
+            45 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d45 = v;
+                }
+            }
+            50 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d50 = v;
+                }
+            }
+            51 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d51 = v;
+                }
+            }
+            68 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i68 = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                    self.has_i68 = true;
+                }
+            }
+            69 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i69 = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                }
+            }
+            70 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i70 = v;
+                }
+            }
+            71 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i71 = v;
+                }
+            }
+            72 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i72 = v;
+                }
+            }
+            73 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i73 = v;
+                }
+            }
+            90 => {
+                if let Some(v) = tok.as_i64() {
+                    self.i90 = v;
+                }
+            }
+            92 if self.kind_name == "HATCH" => {
+                self.flush_hatch_loop();
+                if let Some(flag) = tok.as_i64() {
+                    self.hatch_in_loop = true;
+                    self.hatch_loop_is_poly = (flag & 2) != 0;
+                    self.hatch_loop_closed = true;
+                    self.hatch_edge.edge_type = 0;
+                }
+            }
+            331 | 341 if self.kind_name == "VIEWPORT" => {
+                let s = tok.as_str(enc).trim().to_string();
+                if !s.is_empty() {
+                    if code == 331 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                        self.frozen_layers.push(format!("#HANDLE:{s}"));
+                    } else {
+                        self.frozen_layers.push(s);
+                    }
+                }
+            }
+            340 if self.kind_name == "VIEWPORT" => {
+                self.clip_handle = tok.as_hex_u64();
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self, entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>) -> Option<CadEntity> {
+        self.common.color = CadColor::from_cad_values(self.aci_color, self.true_color_rgb);
+        let handle = self.common.handle;
+
+        let kind = match self.kind_name.as_str() {
+            "LINE" => CadEntityKind::Line {
+                start: self.p10,
+                end: self.p11,
+            },
+            "LWPOLYLINE" => {
+                self.flush_poly_vertex();
+                if self.poly_verts.is_empty() {
+                    return None;
+                }
+                if handle != 0 {
+                    let poly: Vec<[f64; 2]> = self.poly_verts.iter().map(|v| [v.x, v.y]).collect();
+                    entity_clip_polys.insert(handle, poly);
+                }
+                let (closed, plinegen) = CadDocument::decode_dxf_lwpolyline_flags(self.i70 as u16);
+                CadEntityKind::LwPolyline {
+                    closed,
+                    plinegen,
+                    elevation: self.d38,
+                    const_width: self.d43.unwrap_or(0.0),
+                    vertices: self.poly_verts,
+                }
+            }
+            "CIRCLE" => {
+                if handle != 0 && self.d40 > 0.0 {
+                    let mut poly = Vec::with_capacity(32);
+                    for i in 0..32 {
+                        let a = TAU * (i as f64) / 32.0;
+                        poly.push([
+                            self.p10[0] + self.d40 * a.cos(),
+                            self.p10[1] + self.d40 * a.sin(),
+                        ]);
+                    }
+                    entity_clip_polys.insert(handle, poly);
+                }
+                CadEntityKind::Circle {
+                    center: self.p10,
+                    radius: self.d40.abs(),
+                }
+            }
+            "ARC" => CadEntityKind::Arc {
+                center: self.p10,
+                radius: self.d40.abs(),
+                start_angle_rad: self.d50.to_radians(),
+                end_angle_rad: self.d51.to_radians(),
+            },
+            "ELLIPSE" => CadEntityKind::Ellipse {
+                center: self.p10,
+                major_axis: self.p11,
+                axis_ratio: if self.d40 > 0.0 { self.d40 } else { 1.0 },
+                start_param: self.d41.unwrap_or(0.0),
+                end_param: self.d42.filter(|&v| v != 0.0).unwrap_or(TAU),
+            },
+            "SPLINE" => {
+                // Apply group `41` weights by index regardless of whether they appeared before or after `10`.
+                for (pt, &w) in self.ctrl_pts.iter_mut().zip(self.spline_weights.iter()) {
+                    if w.is_finite() && w > 0.0 {
+                        pt[3] = w;
+                    }
+                }
+                CadEntityKind::Spline {
+                    degree: self.i71.clamp(1, 10) as u16,
+                    closed: (self.i70 & 1) != 0,
+                    knots: self.knots,
+                    control_points: self.ctrl_pts,
+                    fit_points: self.fit_pts,
+                }
+            }
+            "TEXT" => CadEntityKind::Text {
+                ins_pt: self.p10,
+                align_pt: [self.p11[0], self.p11[1]],
+                height: if self.d40 > 0.0 { self.d40 } else { 2.5 },
+                rotation_rad: self.d50.to_radians(),
+                width_factor: self.d41.filter(|&v| v > 0.0).unwrap_or(1.0),
+                oblique_rad: self.d51.to_radians(),
+                horiz_align: self.i72.clamp(0, 5) as u16,
+                vert_align: self.i73.clamp(0, 3) as u16,
+                style: if self.str7.is_empty() {
+                    "Standard".to_string()
+                } else {
+                    self.str7
+                },
+                raw_text: self.str1,
+            },
+            "MTEXT" => {
+                // Concatenate DXF group `3` chunks followed by final group `1`.
+                let mut full_text = self.str3_parts;
+                full_text.push_str(&self.str1);
+                let x_axis_dir = if self.has_p11 {
+                    self.p11
+                } else {
+                    let rad = self.d50.to_radians();
+                    [rad.cos(), rad.sin(), 0.0]
+                };
+                CadEntityKind::MText {
+                    ins_pt: self.p10,
+                    x_axis_dir,
+                    height: if self.d40 > 0.0 { self.d40 } else { 2.5 },
+                    rect_width: self.d41.unwrap_or(0.0).max(0.0),
+                    attachment: self.i71.clamp(1, 9) as u16,
+                    style: if self.str7.is_empty() {
+                        "Standard".to_string()
+                    } else {
+                        self.str7
+                    },
+                    raw_text: full_text,
+                }
+            }
+            "INSERT" => CadEntityKind::Insert {
+                block_name: self.str2,
+                ins_pt: self.p10,
+                scale: [
+                    self.d41.unwrap_or(1.0),
+                    self.d42.unwrap_or(1.0),
+                    self.d43.unwrap_or(1.0),
+                ],
+                rotation_rad: self.d50.to_radians(),
+                num_cols: self.i70.clamp(1, 1000) as u16,
+                num_rows: self.i71.clamp(1, 1000) as u16,
+                col_spacing: self.d44,
+                row_spacing: self.d45,
+            },
+            "SOLID" | "TRACE" => {
+                let c3 = [self.p12[0], self.p12[1]];
+                let c4 = if self.has_p13 {
+                    [self.p13[0], self.p13[1]]
+                } else {
+                    c3
+                };
+                CadEntityKind::Solid {
+                    elevation: self.p10[2],
+                    corners: [
+                        [self.p10[0], self.p10[1]],
+                        [self.p11[0], self.p11[1]],
+                        c3,
+                        c4,
+                    ],
+                }
+            }
+            "HATCH" => {
+                self.flush_hatch_loop();
+                CadEntityKind::Hatch {
+                    is_solid: self.i70 != 0,
+                    elevation: self.p10[2],
+                    pattern_name: self.str2,
+                    loops: self.hatch_loops,
+                }
+            }
+            "WIPEOUT" => {
+                // Transform canonical clip vertices `[cx, cy]` in `[-0.5, 0.5]` to world coordinates.
+                let mut boundary = Vec::new();
+                if self.wipeout_verts.len() >= 2 {
+                    let verts = if self.i71 == 1 && self.wipeout_verts.len() == 2 {
+                        let a = self.wipeout_verts[0];
+                        let b = self.wipeout_verts[1];
+                        vec![[a[0], a[1]], [b[0], a[1]], [b[0], b[1]], [a[0], b[1]]]
+                    } else {
+                        self.wipeout_verts
+                    };
+                    for cv in verts {
+                        let ux = cv[0] + 0.5;
+                        let vy = 0.5 - cv[1];
+                        let wx = self.p10[0] + ux * self.p11[0] + vy * self.p12[0];
+                        let wy = self.p10[1] + ux * self.p11[1] + vy * self.p12[1];
+                        boundary.push([wx, wy]);
+                    }
+                }
+                CadEntityKind::Wipeout {
+                    boundary,
+                    elevation: self.p10[2],
+                }
+            }
+            "VIEWPORT" => {
+                let mut frozen = self.frozen_layers;
+                if let Some(ch) = self.clip_handle {
+                    frozen.push(format!("#CLIP:{ch:x}"));
+                }
+                let view_dir = if self.has_p16 {
+                    self.p16
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                let active = if self.has_i68 {
+                    self.i68 > 0
+                } else {
+                    (self.i90 & 0x20000) == 0
+                };
+                let paper_h = self.d41.unwrap_or(0.0).abs();
+                CadEntityKind::Viewport(CadViewport {
+                    id: self.i69,
+                    active,
+                    status_flags: self.i90.max(0) as u32,
+                    paper_center: [self.p10[0], self.p10[1]],
+                    paper_size: [self.d40.abs(), paper_h],
+                    model_target: self.p17,
+                    view_dir,
+                    view_center_dcs: [self.p12[0], self.p12[1]],
+                    view_height_dcs: if self.d45 > 0.0 {
+                        self.d45
+                    } else {
+                        paper_h.max(1.0)
+                    },
+                    // DXF group 51 is in degrees; normalize strictly to radians!
+                    view_twist_rad: self.d51.to_radians(),
+                    frozen_layers: frozen,
+                    clip_polygon: Vec::new(),
+                })
+            }
+            "POINT" => CadEntityKind::Point { pos: self.p10 },
+            _ => return None,
+        };
+
+        Some(CadEntity {
+            common: self.common,
+            kind,
+        })
+    }
+}
+
+fn parse_entities_starting_with(
+    stream: &mut DxfStream<'_>,
+    enc: &'static Encoding,
+    first_tag: String,
+    stop_tag: &str,
+    entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
+) -> Vec<CadEntity> {
+    let mut entities = Vec::new();
+    let mut cur = RawEntityAcc::new(first_tag);
+    // Track legacy POLYLINE + VERTEX .. SEQEND sequences.
+    let mut active_polyline: Option<(CadEntityCommon, u16, f64, Vec<CadPolylineVertex>)> = None;
+
+    let finalize_one =
+        |acc: RawEntityAcc,
+         entities: &mut Vec<CadEntity>,
+         active_polyline: &mut Option<(CadEntityCommon, u16, f64, Vec<CadPolylineVertex>)>,
+         entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>| {
+            match acc.kind_name.as_str() {
+                "POLYLINE" => {
+                    let mut common = acc.common;
+                    common.color = CadColor::from_cad_values(acc.aci_color, acc.true_color_rgb);
+                    *active_polyline = Some((common, acc.i70 as u16, acc.p10[2], Vec::new()));
+                }
+                "VERTEX" => {
+                    if let Some((_, _, _, verts)) = active_polyline.as_mut() {
+                        verts.push(CadPolylineVertex {
+                            x: acc.p10[0],
+                            y: acc.p10[1],
+                            bulge: acc.cur_bulge,
+                        });
+                    }
+                }
+                "SEQEND" => {
+                    if let Some((common, flag, elevation, vertices)) = active_polyline.take() {
+                        if !vertices.is_empty() {
+                            if common.handle != 0 {
+                                entity_clip_polys.insert(
+                                    common.handle,
+                                    vertices.iter().map(|v| [v.x, v.y]).collect(),
+                                );
+                            }
+                            let (closed, plinegen) = CadDocument::decode_dxf_lwpolyline_flags(flag);
+                            entities.push(CadEntity {
+                                common,
+                                kind: CadEntityKind::LwPolyline {
+                                    closed,
+                                    plinegen,
+                                    elevation,
+                                    const_width: 0.0,
+                                    vertices,
+                                },
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(ent) = acc.finish(entity_clip_polys) {
+                        entities.push(ent);
+                    }
+                }
+            }
+        };
+
+    while let Some(tok) = stream.next_token() {
+        if tok.code() == 0 {
+            let next_tag = tok.as_ascii_upper();
+            finalize_one(cur, &mut entities, &mut active_polyline, entity_clip_polys);
+            if next_tag == stop_tag || next_tag == "ENDSEC" || next_tag == "EOF" {
+                return entities;
+            }
+            cur = RawEntityAcc::new(next_tag);
+        } else {
+            cur.feed(&tok, enc);
+        }
+    }
+
+    finalize_one(cur, &mut entities, &mut active_polyline, entity_clip_polys);
+    entities
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ascii_dxf_with_mtext_concat_viewport_and_malformed_numbers() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$LTSCALE\r\n40\r\n2.5\r\n9\r\n$PSLTSCALE\r\n70\r\n1\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nTABLES\r\n0\r\nTABLE\r\n2\r\nLAYER\r\n\
+0\r\nLAYER\r\n5\r\n1A\r\n2\r\nA-WALL\r\n62\r\n1\r\n70\r\n0\r\n\
+0\r\nLAYER\r\n5\r\n1B\r\n2\r\nA-HIDE\r\n62\r\n3\r\n70\r\n0\r\n\
+0\r\nENDTAB\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLWPOLYLINE\r\n8\r\nA-WALL\r\n70\r\n129\r\n10\r\n0.0\r\n20\r\n0.0\r\n10\r\n100.0\r\n20\r\nNaN_BAD\r\n10\r\n100.0\r\n20\r\n50.0\r\n\
+0\r\nMTEXT\r\n8\r\nA-WALL\r\n10\r\n10.0\r\n20\r\n20.0\r\n40\r\n5.0\r\n41\r\n80.0\r\n3\r\nPart1 \r\n3\r\nPart2 \r\n1\r\nPart3\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n2\r\n69\r\n2\r\n10\r\n150.0\r\n20\r\n100.0\r\n40\r\n200.0\r\n41\r\n120.0\r\n12\r\n50.0\r\n22\r\n25.0\r\n45\r\n600.0\r\n51\r\n90.0\r\n331\r\n1B\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        assert!((doc.header.ltscale - 2.5).abs() < 1e-9);
+        assert_eq!(doc.layouts.len(), 2);
+        let model = &doc.layouts[0];
+        assert_eq!(model.entities.len(), 2);
+        if let CadEntityKind::LwPolyline {
+            closed,
+            plinegen,
+            const_width,
+            ..
+        } = &model.entities[0].kind
+        {
+            assert!(*closed);
+            assert!(*plinegen);
+            assert!((*const_width - 0.0).abs() < 1e-9);
+        } else {
+            panic!("expected LwPolyline");
+        }
+        if let CadEntityKind::MText {
+            raw_text,
+            rect_width,
+            ..
+        } = &model.entities[1].kind
+        {
+            assert_eq!(raw_text, "Part1 Part2 Part3");
+            assert!((rect_width - 80.0).abs() < 1e-9);
+        } else {
+            panic!("expected MText");
+        }
+
+        let paper = &doc.layouts[1];
+        assert!(paper.is_paper);
+        if let CadEntityKind::Viewport(vp) = &paper.entities[0].kind {
+            assert_eq!(vp.id, 2);
+            assert!(vp.active);
+            assert_eq!(vp.view_center_dcs, [50.0, 25.0]);
+            assert!((vp.view_height_dcs - 600.0).abs() < 1e-9);
+            assert!((vp.view_twist_rad - core::f64::consts::FRAC_PI_2).abs() < 1e-9);
+            assert_eq!(vp.frozen_layers, vec!["A-HIDE".to_string()]);
+        } else {
+            panic!("expected Viewport");
+        }
+    }
+
+    #[test]
+    fn r2007_utf8_dxf_ignores_ansi_936_codepage_while_r2000_honors_it() {
+        // R2007+ (AC1021) UTF-8 DXF with $DWGCODEPAGE=ANSI_936 must remain UTF-8 (no garbling!).
+        let r2007_dxf = "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1021\r\n9\r\n$DWGCODEPAGE\r\n3\r\nANSI_936\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nTEXT\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n40\r\n10\r\n1\r\n建筑平面图\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+        let doc = parse_dxf_bytes(r2007_dxf.as_bytes()).unwrap();
+        if let CadEntityKind::Text { raw_text, .. } = &doc.layouts[0].entities[0].kind {
+            assert_eq!(raw_text, "建筑平面图");
+        } else {
+            panic!("expected TEXT");
+        }
+
+        // R2000 (AC1015) ANSI_1251 (Cyrillic) without BOM must decode via WINDOWS_1251!
+        let mut r2000_ru = b"0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1015\r\n9\r\n$DWGCODEPAGE\r\n3\r\nANSI_1251\r\n0\r\nENDSEC\r\n0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nTEXT\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n40\r\n10\r\n1\r\n".to_vec();
+        // "План" in Windows-1251: 0xCF 0xEB 0xE0 0xED
+        r2000_ru.extend_from_slice(&[0xCF, 0xEB, 0xE0, 0xED]);
+        r2000_ru.extend_from_slice(b"\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n");
+        let doc_ru = parse_dxf_bytes(&r2000_ru).unwrap();
+        if let CadEntityKind::Text { raw_text, .. } = &doc_ru.layouts[0].entities[0].kind {
+            assert_eq!(raw_text, "План");
+        } else {
+            panic!("expected Cyrillic TEXT");
+        }
+    }
+
+    #[test]
+    fn dxf_defaults_440_solid_origin_spline_weights_hatch_seeds_and_multi_sheet() {
+        // Tests:
+        // - MTEXT without group 41 defaults rect_width to 0.0 (not 1.0)
+        // - Group 440 ByBlock (0x01000000) does NOT produce alpha=0
+        // - SOLID with 4th corner at (0.0, 0.0) preserves (0.0, 0.0)
+        // - SPLINE weights (41) appearing before control points (10) are preserved
+        // - HATCH with seed points after 98 does NOT append seed points to loop vertices
+        // - Multi-sheet paper entities routed via group 410 layout name
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nMTEXT\r\n8\r\n0\r\n440\r\n16777216\r\n10\r\n0\r\n20\r\n0\r\n40\r\n10\r\n1\r\nHello World\r\n\
+0\r\nSOLID\r\n8\r\n0\r\n10\r\n10\r\n20\r\n0\r\n11\r\n10\r\n21\r\n10\r\n12\r\n0\r\n22\r\n10\r\n13\r\n0\r\n23\r\n0\r\n\
+0\r\nSPLINE\r\n8\r\n0\r\n71\r\n2\r\n41\r\n2.5\r\n41\r\n1.5\r\n41\r\n3.0\r\n10\r\n0\r\n20\r\n0\r\n10\r\n5\r\n20\r\n10\r\n10\r\n10\r\n20\r\n0\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n70\r\n1\r\n91\r\n1\r\n92\r\n2\r\n73\r\n1\r\n93\r\n3\r\n10\r\n0\r\n20\r\n0\r\n10\r\n10\r\n20\r\n0\r\n10\r\n5\r\n20\r\n10\r\n98\r\n1\r\n10\r\n999\r\n20\r\n999\r\n\
+0\r\nLINE\r\n67\r\n1\r\n410\r\nSheetA\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n10\r\n21\r\n0\r\n\
+0\r\nLINE\r\n67\r\n1\r\n410\r\nSheetB\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n20\r\n21\r\n0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        let m = &doc.layouts[0].entities;
+        assert_eq!(m[0].common.alpha, 255);
+        assert!(m[0].common.alpha_by_block);
+        if let CadEntityKind::MText { rect_width, .. } = &m[0].kind {
+            assert_eq!(*rect_width, 0.0);
+        } else {
+            panic!("expected MTEXT");
+        }
+        if let CadEntityKind::Solid { corners, .. } = &m[1].kind {
+            assert_eq!(corners[3], [0.0, 0.0]);
+        } else {
+            panic!("expected SOLID");
+        }
+        if let CadEntityKind::Spline { control_points, .. } = &m[2].kind {
+            assert!((control_points[0][3] - 2.5).abs() < 1e-9);
+            assert!((control_points[2][3] - 3.0).abs() < 1e-9);
+        } else {
+            panic!("expected SPLINE");
+        }
+        if let CadEntityKind::Hatch { loops, .. } = &m[3].kind {
+            assert_eq!(loops.len(), 1);
+            assert_eq!(
+                loops[0].vertices.len(),
+                3,
+                "seed point (999,999) must not enter loop"
+            );
+        } else {
+            panic!("expected HATCH");
+        }
+        // Multi-sheet paper layouts SheetA and SheetB separated cleanly!
+        assert_eq!(doc.layouts.len(), 3);
+        assert_eq!(doc.layouts[1].name, "SheetA");
+        assert_eq!(doc.layouts[2].name, "SheetB");
+    }
+
+    #[test]
+    fn parses_binary_dxf_line_with_xdata_1004_and_r12_1byte_codes() {
+        // 1. R13+ 2-byte Binary DXF with XDATA group 1004 binary chunk.
+        let mut buf = BINARY_DXF_MAGIC.to_vec();
+        let push_str = |b: &mut Vec<u8>, code: i16, s: &str| {
+            b.extend_from_slice(&code.to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        };
+        let push_f64 = |b: &mut Vec<u8>, code: i16, v: f64| {
+            b.extend_from_slice(&code.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        push_str(&mut buf, 0, "SECTION");
+        push_str(&mut buf, 2, "ENTITIES");
+        push_str(&mut buf, 0, "LINE");
+        push_str(&mut buf, 8, "0");
+        push_f64(&mut buf, 10, 1.5);
+        push_f64(&mut buf, 20, 2.5);
+        push_f64(&mut buf, 11, 10.5);
+        push_f64(&mut buf, 21, 20.5);
+        // XDATA 1004 binary chunk (length=3, payload=[0xAA, 0xBB, 0xCC])
+        buf.extend_from_slice(&1004i16.to_le_bytes());
+        buf.push(3);
+        buf.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
+        push_str(&mut buf, 0, "ENDSEC");
+        push_str(&mut buf, 0, "EOF");
+
+        let doc = parse_dxf_bytes(&buf).unwrap();
+        assert_eq!(doc.layouts[0].entities.len(), 1);
+        assert_eq!(
+            doc.layouts[0].entities[0].kind,
+            CadEntityKind::Line {
+                start: [1.5, 2.5, 0.0],
+                end: [10.5, 20.5, 0.0]
+            }
+        );
+
+        // 2. Pre-R13 (R12) 1-byte Binary DXF with `0xFF` 2-byte escape.
+        let mut r12 = BINARY_DXF_MAGIC.to_vec();
+        let p1_str = |b: &mut Vec<u8>, code: u8, s: &str| {
+            b.push(code);
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+        };
+        let p1_f64 = |b: &mut Vec<u8>, code: u8, v: f64| {
+            b.push(code);
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        p1_str(&mut r12, 0, "SECTION");
+        p1_str(&mut r12, 2, "ENTITIES");
+        p1_str(&mut r12, 0, "LINE");
+        p1_str(&mut r12, 8, "0");
+        p1_f64(&mut r12, 10, 3.0);
+        p1_f64(&mut r12, 20, 4.0);
+        p1_f64(&mut r12, 11, 30.0);
+        p1_f64(&mut r12, 21, 40.0);
+        // 0xFF escape for 16-bit code 1004 (XDATA binary chunk)
+        r12.push(0xFF);
+        r12.extend_from_slice(&1004i16.to_le_bytes());
+        r12.push(2);
+        r12.extend_from_slice(&[0x01, 0x02]);
+        p1_str(&mut r12, 0, "ENDSEC");
+        p1_str(&mut r12, 0, "EOF");
+
+        let doc_r12 = parse_dxf_bytes(&r12).unwrap();
+        assert_eq!(doc_r12.layouts[0].entities.len(), 1);
+        assert_eq!(
+            doc_r12.layouts[0].entities[0].kind,
+            CadEntityKind::Line {
+                start: [3.0, 4.0, 0.0],
+                end: [30.0, 40.0, 0.0]
+            }
+        );
+    }
+}

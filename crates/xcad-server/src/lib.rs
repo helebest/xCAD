@@ -2,7 +2,7 @@ pub mod auth;
 pub mod converter;
 
 use crate::auth::{authorize_header, now_unix_secs, AuthMode};
-use crate::converter::{ConvertError, DrawingConverter, SyntheticConverter};
+use crate::converter::{ConvertError, DrawingConverter, SandboxVectorizerConverter};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State},
@@ -709,9 +709,9 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         .with_state(state)
 }
 
-/// Builds the Axum router from `ServerConfig` using the M1a `SyntheticConverter`.
+/// Builds the Axum router from `ServerConfig` using the real `SandboxVectorizerConverter`.
 pub fn build_app_router_with_config(config: ServerConfig) -> Result<Router, StorageError> {
-    let state = AppState::from_config(config, Arc::new(SyntheticConverter))?;
+    let state = AppState::from_config(config, Arc::new(SandboxVectorizerConverter::default()))?;
     Ok(build_app_router_with_state(state))
 }
 
@@ -724,7 +724,7 @@ pub fn build_app_router() -> Router {
             .layer(middleware::from_fn(cors_layer));
     };
     let config = ServerConfig::new(tmp_dir.path());
-    match AppState::from_config(config, Arc::new(SyntheticConverter)) {
+    match AppState::from_config(config, Arc::new(SandboxVectorizerConverter::default())) {
         Ok(mut state) => {
             state._ephemeral_dir = Some(Arc::new(tmp_dir));
             build_app_router_with_state(state)

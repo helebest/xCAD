@@ -5,4 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+earcutr.workspace = true
+ttf-parser.workspace = true
 xcad-core = { path = "../xcad-core" }
+xcad-dwg-sandbox = { path = "../xcad-dwg-sandbox" }
+
+[dev-dependencies]
+proptest.workspace = true

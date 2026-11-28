@@ -1,0 +1,711 @@
+//! CAD `LTYPE` pattern loader and symmetric dash/gap/dot expander.
+//!
+//! Honors `$LTSCALE`, `entity.ltscale`, `PSLTSCALE == 1`, and `PLINEGEN`.
+//! Marks zero-length dot elements with `is_dot = true` (`LINE_FLAG_DOT_POINT`),
+//! safely skips complex embedded shapes/text (`74 != 0`) while preserving total
+//! pattern period `40`, and enforces a segment safety valve.
+
+use std::collections::HashMap;
+use std::path::Path;
+use xcad_dwg_sandbox::{CadLinetype, CadLinetypeElement};
+
+/// Maximum number of line segments emitted by linetype expansion for a single polyline.
+pub const MAX_LTYPE_SEGMENTS: usize = 16_384;
+
+/// A single expanded line or dot segment produced by linetype expansion.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StyledSegment {
+    pub p0: [f64; 2],
+    pub p1: [f64; 2],
+    /// `true` for zero-length dot elements (`LINE_FLAG_DOT_POINT`).
+    pub is_dot: bool,
+}
+
+/// Registry of named CAD linetypes (merged from open `.lin` defaults and drawing table).
+#[derive(Clone, Debug, Default)]
+pub struct LinetypeTable {
+    entries: HashMap<String, CadLinetype>,
+}
+
+impl LinetypeTable {
+    /// Creates a table pre-populated with built-in/open standard linetypes.
+    #[must_use]
+    pub fn with_defaults() -> Self {
+        let mut tbl = Self::default();
+        if let Some(lin_text) = load_default_lin_text() {
+            tbl.load_lin_str(&lin_text);
+        }
+        // Guarantee core patterns exist even if running outside repo working directory.
+        tbl.entries
+            .entry("CONTINUOUS".to_string())
+            .or_insert_with(|| CadLinetype {
+                name: "CONTINUOUS".to_string(),
+                pattern_length: 0.0,
+                elements: Vec::new(),
+            });
+        tbl.entries
+            .entry("DASHED".to_string())
+            .or_insert_with(|| CadLinetype {
+                name: "DASHED".to_string(),
+                pattern_length: 19.05,
+                elements: vec![
+                    CadLinetypeElement {
+                        length: 12.7,
+                        complex_flag: 0,
+                    },
+                    CadLinetypeElement {
+                        length: -6.35,
+                        complex_flag: 0,
+                    },
+                ],
+            });
+        tbl
+    }
+
+    /// Inserts or overrides linetypes from a drawing's `LTYPE` table.
+    pub fn extend_from_doc(&mut self, linetypes: &[CadLinetype]) {
+        for lt in linetypes {
+            if !lt.name.trim().is_empty() {
+                self.entries
+                    .insert(lt.name.trim().to_ascii_uppercase(), lt.clone());
+            }
+        }
+    }
+
+    /// Parses standard `.lin` definitions into this table.
+    pub fn load_lin_str(&mut self, content: &str) {
+        let mut pending_name: Option<String> = None;
+        for raw_line in content.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(';') {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('*') {
+                let name = rest
+                    .split(',')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_uppercase();
+                pending_name = if name.is_empty() { None } else { Some(name) };
+            } else if let Some(name) = pending_name.take() {
+                if let Some(rest) = line.strip_prefix("A,").or_else(|| line.strip_prefix("a,")) {
+                    let mut elements = Vec::new();
+                    let mut total_len = 0.0f64;
+                    for token in rest.split(',') {
+                        let t = token.trim();
+                        if t.starts_with('[') || t.ends_with(']') {
+                            // Complex embedded shape/text token: skip safely.
+                            continue;
+                        }
+                        if let Ok(v) = t.parse::<f64>() {
+                            if v.is_finite() {
+                                total_len += v.abs();
+                                elements.push(CadLinetypeElement {
+                                    length: v,
+                                    complex_flag: 0,
+                                });
+                            }
+                        }
+                    }
+                    self.entries.insert(
+                        name.clone(),
+                        CadLinetype {
+                            name,
+                            pattern_length: total_len,
+                            elements,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    /// Looks up a linetype definition by case-insensitive name.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<&CadLinetype> {
+        self.entries.get(&name.trim().to_ascii_uppercase())
+    }
+}
+
+fn load_default_lin_text() -> Option<String> {
+    let rel = Path::new("assets")
+        .join("patterns-open")
+        .join("xcad-standard.lin");
+    let mut roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd);
+    }
+    roots.push(Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf());
+    for root in roots {
+        let mut cur = Some(root.as_path());
+        for _ in 0..5 {
+            let Some(dir) = cur else {
+                break;
+            };
+            let cand = dir.join(&rel);
+            if cand.is_file() {
+                if let Ok(text) = std::fs::read_to_string(&cand) {
+                    return Some(text);
+                }
+            }
+            cur = dir.parent();
+        }
+    }
+    None
+}
+
+/// Computes the effective linetype scale factor honoring `$LTSCALE`, `entity.ltscale`,
+/// and `PSLTSCALE` inside a paper-space viewport.
+#[must_use]
+pub fn compute_effective_ltscale(
+    doc_ltscale: f64,
+    entity_ltscale: f64,
+    in_paper_viewport: bool,
+    psltscale: bool,
+    viewport_scale_f64: f64,
+) -> f64 {
+    let base = (if doc_ltscale.is_finite() && doc_ltscale > 0.0 {
+        doc_ltscale
+    } else {
+        1.0
+    }) * (if entity_ltscale.is_finite() && entity_ltscale > 0.0 {
+        entity_ltscale
+    } else {
+        1.0
+    });
+    if in_paper_viewport {
+        if psltscale {
+            // PSLTSCALE == 1: pattern units stay constant in paper space, i.e. model period scaled by 1/viewport_scale.
+            base
+        } else {
+            // PSLTSCALE == 0: pattern scales proportionally with model geometry in paper space.
+            let s = if viewport_scale_f64.is_finite() && viewport_scale_f64 > 1.0e-9 {
+                viewport_scale_f64
+            } else {
+                1.0
+            };
+            base * s
+        }
+    } else {
+        base
+    }
+}
+
+/// Sanitizes linetype elements:
+/// - Safely skips embedded shapes/text (`complex_flag != 0`) while preserving declared total period `40`.
+/// - Returns `None` if the linetype is effectively continuous.
+fn prepare_pattern(lt: &CadLinetype, scale: f64) -> Option<(Vec<f64>, f64)> {
+    if !scale.is_finite() || scale <= 1.0e-9 || lt.elements.is_empty() {
+        return None;
+    }
+    let mut elems = Vec::with_capacity(lt.elements.len());
+    let mut has_gap_or_dot = false;
+    let mut elem_sum = 0.0f64;
+
+    for e in &lt.elements {
+        if !e.length.is_finite() {
+            continue;
+        }
+        let scaled = e.length * scale;
+        if e.complex_flag != 0 {
+            // Skip embedded shape/text graphics (74 != 0) while preserving its advance as a gap
+            // so total pattern period `40` is strictly conserved.
+            if scaled.abs() > 1.0e-12 {
+                elems.push(-scaled.abs());
+                elem_sum += scaled.abs();
+                has_gap_or_dot = true;
+            }
+            continue;
+        }
+        if scaled <= 0.0 {
+            has_gap_or_dot = true;
+        }
+        elems.push(scaled);
+        elem_sum += scaled.abs();
+    }
+
+    if !has_gap_or_dot || elems.is_empty() {
+        return None;
+    }
+
+    let declared_period = if lt.pattern_length.is_finite() && lt.pattern_length > 0.0 {
+        lt.pattern_length * scale
+    } else {
+        elem_sum
+    };
+
+    // Preserve declared total period `40` if skipped complex elements left a shortfall.
+    if declared_period > elem_sum + 1.0e-9 {
+        elems.push(-(declared_period - elem_sum));
+    }
+
+    let period = declared_period.max(elem_sum);
+    if !period.is_finite() || period <= 1.0e-9 {
+        return None;
+    }
+    Some((elems, period))
+}
+
+/// Expands a 2D polyline according to a CAD linetype definition.
+///
+/// - When `plinegen == true`, pattern progresses continuously across the entire polyline.
+/// - When `plinegen == false`, each edge is symmetrically balanced independently.
+/// - Guarantees finite segment count `<= MAX_LTYPE_SEGMENTS` and endpoint conservation.
+#[must_use]
+pub fn expand_linetype_polyline(
+    points: &[[f64; 2]],
+    linetype: Option<&CadLinetype>,
+    effective_scale: f64,
+    plinegen: bool,
+) -> Vec<StyledSegment> {
+    if points.len() < 2 {
+        return Vec::new();
+    }
+    let continuous = || -> Vec<StyledSegment> {
+        points
+            .windows(2)
+            .filter_map(|w| {
+                if w[0][0].is_finite()
+                    && w[0][1].is_finite()
+                    && w[1][0].is_finite()
+                    && w[1][1].is_finite()
+                {
+                    Some(StyledSegment {
+                        p0: w[0],
+                        p1: w[1],
+                        is_dot: false,
+                    })
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    let Some(lt) = linetype else {
+        return continuous();
+    };
+    let Some((elems, period)) = prepare_pattern(lt, effective_scale) else {
+        return continuous();
+    };
+
+    if plinegen {
+        expand_continuous_path(points, &elems, period)
+    } else {
+        let mut out = Vec::new();
+        let edge_count = points.len() - 1;
+        for (edge_idx, w) in points.windows(2).enumerate() {
+            let remaining_edges = edge_count - edge_idx;
+            if out.len() + remaining_edges >= MAX_LTYPE_SEGMENTS {
+                // Safety valve: emit all remaining edges as continuous segments so the polyline
+                // tail is never silently dropped.
+                for tail in points[edge_idx..].windows(2) {
+                    if tail[0][0].is_finite()
+                        && tail[0][1].is_finite()
+                        && tail[1][0].is_finite()
+                        && tail[1][1].is_finite()
+                    {
+                        out.push(StyledSegment {
+                            p0: tail[0],
+                            p1: tail[1],
+                            is_dot: false,
+                        });
+                    }
+                }
+                break;
+            }
+            let budget = MAX_LTYPE_SEGMENTS.saturating_sub(out.len() + remaining_edges - 1);
+            let segs = expand_single_segment(w[0], w[1], &elems, period, budget.max(1));
+            out.extend(segs);
+        }
+        out
+    }
+}
+
+/// Expands a single straight segment `[p0, p1]` with AutoCAD `'A'` symmetric endpoint balance.
+fn expand_single_segment(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    elems: &[f64],
+    period: f64,
+    budget: usize,
+) -> Vec<StyledSegment> {
+    if !p0[0].is_finite() || !p0[1].is_finite() || !p1[0].is_finite() || !p1[1].is_finite() {
+        return Vec::new();
+    }
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let total_len = (dx * dx + dy * dy).sqrt();
+    if !total_len.is_finite() || total_len <= 1.0e-12 {
+        return Vec::new();
+    }
+
+    // If segment is shorter than one pattern period or would blow the segment safety valve,
+    // emit a single continuous segment conserving exact endpoints.
+    let est_cycles = (total_len / period).ceil();
+    let est_segs = est_cycles * (elems.len().max(1) as f64) + 2.0;
+    if total_len < period
+        || !est_segs.is_finite()
+        || est_segs > (budget.min(MAX_LTYPE_SEGMENTS) as f64)
+    {
+        return vec![StyledSegment {
+            p0,
+            p1,
+            is_dot: false,
+        }];
+    }
+
+    let first_dash = elems.first().copied().unwrap_or(0.0).max(0.0);
+    // Pattern interior repeats `(n_cycles)` full periods plus a trailing first_dash;
+    // split the leftover symmetrically into equal end caps so both ends match identically.
+    let usable = (total_len - first_dash).max(0.0);
+    let n_cycles = (usable / period).floor() as usize;
+    if n_cycles == 0 {
+        return vec![StyledSegment {
+            p0,
+            p1,
+            is_dot: false,
+        }];
+    }
+
+    let interior_len = (n_cycles as f64) * period + first_dash;
+    let end_pad = ((total_len - interior_len) * 0.5).max(0.0);
+
+    let sample = |t: f64| -> [f64; 2] {
+        let u = (t / total_len).clamp(0.0, 1.0);
+        [p0[0] + dx * u, p0[1] + dy * u]
+    };
+
+    let mut out = Vec::new();
+    let mut cursor = 0.0f64;
+
+    // Leading symmetric cap + first dash merged cleanly into one continuous dash if first_dash > 0.
+    let lead_dash_end = (end_pad + first_dash).min(total_len);
+    if lead_dash_end > 1.0e-12 {
+        out.push(StyledSegment {
+            p0,
+            p1: sample(lead_dash_end),
+            is_dot: false,
+        });
+        cursor = lead_dash_end;
+    } else if end_pad > 0.0 {
+        out.push(StyledSegment {
+            p0,
+            p1: sample(end_pad),
+            is_dot: false,
+        });
+        cursor = end_pad;
+    }
+
+    // Emit `n_cycles` interior cycles starting from element index 1 (since index 0 was merged into lead).
+    for cycle in 0..n_cycles {
+        let start_idx = if cycle == 0 && first_dash > 0.0 { 1 } else { 0 };
+        for &e in &elems[start_idx..] {
+            if out.len() + 1 >= budget {
+                // Safety valve: close cleanly to `p1`.
+                out.push(StyledSegment {
+                    p0: sample(cursor),
+                    p1,
+                    is_dot: false,
+                });
+                return out;
+            }
+            if e > 0.0 {
+                let next = (cursor + e).min(total_len);
+                out.push(StyledSegment {
+                    p0: sample(cursor),
+                    p1: sample(next),
+                    is_dot: false,
+                });
+                cursor = next;
+            } else if e == 0.0 {
+                let pt = sample(cursor);
+                out.push(StyledSegment {
+                    p0: pt,
+                    p1: pt,
+                    is_dot: true,
+                });
+            } else {
+                cursor = (cursor + (-e)).min(total_len);
+            }
+        }
+        // On last cycle, append final dash + trailing end_pad merged cleanly to exact `p1`.
+        if cycle + 1 == n_cycles && first_dash > 0.0 {
+            let tail_start = cursor.min(total_len);
+            if total_len - tail_start > 1.0e-12 {
+                out.push(StyledSegment {
+                    p0: sample(tail_start),
+                    p1,
+                    is_dot: false,
+                });
+                cursor = total_len;
+            }
+        }
+    }
+
+    // Trailing symmetric cap when first element was not a positive dash.
+    if total_len - cursor > 1.0e-12 && end_pad > 1.0e-12 {
+        out.push(StyledSegment {
+            p0: sample(cursor),
+            p1,
+            is_dot: false,
+        });
+    }
+
+    if out.is_empty() {
+        out.push(StyledSegment {
+            p0,
+            p1,
+            is_dot: false,
+        });
+    }
+    out
+}
+
+/// Expands a multi-vertex polyline continuously (`PLINEGEN == 1`) with symmetric endpoint balance.
+fn expand_continuous_path(points: &[[f64; 2]], elems: &[f64], period: f64) -> Vec<StyledSegment> {
+    let mut cum_len = Vec::with_capacity(points.len());
+    cum_len.push(0.0f64);
+    let mut total_len = 0.0f64;
+    for w in points.windows(2) {
+        if !w[0][0].is_finite()
+            || !w[0][1].is_finite()
+            || !w[1][0].is_finite()
+            || !w[1][1].is_finite()
+        {
+            return Vec::new();
+        }
+        let d = ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+        total_len += d;
+        cum_len.push(total_len);
+    }
+    if !total_len.is_finite() || total_len <= 1.0e-12 {
+        return Vec::new();
+    }
+
+    let est_segs =
+        (total_len / period).ceil() * (elems.len().max(1) as f64) + (points.len() as f64);
+    if total_len < period || !est_segs.is_finite() || est_segs > (MAX_LTYPE_SEGMENTS as f64) {
+        return points
+            .windows(2)
+            .map(|w| StyledSegment {
+                p0: w[0],
+                p1: w[1],
+                is_dot: false,
+            })
+            .collect();
+    }
+
+    let sample_at = |dist: f64| -> [f64; 2] {
+        let d = dist.clamp(0.0, total_len);
+        let idx = match cum_len.binary_search_by(|v| v.total_cmp(&d)) {
+            Ok(i) => i.min(points.len() - 1),
+            Err(i) => i.saturating_sub(1).min(points.len() - 2),
+        };
+        if idx + 1 >= points.len() {
+            return points[points.len() - 1];
+        }
+        let seg_start = cum_len[idx];
+        let seg_len = (cum_len[idx + 1] - seg_start).max(1.0e-12);
+        let t = ((d - seg_start) / seg_len).clamp(0.0, 1.0);
+        [
+            points[idx][0] + (points[idx + 1][0] - points[idx][0]) * t,
+            points[idx][1] + (points[idx + 1][1] - points[idx][1]) * t,
+        ]
+    };
+
+    let emit_span = |out: &mut Vec<StyledSegment>, s0: f64, s1: f64| {
+        if s1 <= s0 + 1.0e-12 {
+            return;
+        }
+        let mut cur = s0;
+        for idx in 0..points.len() - 1 {
+            let e0 = cum_len[idx];
+            let e1 = cum_len[idx + 1];
+            if e1 <= cur + 1.0e-12 {
+                continue;
+            }
+            if e0 >= s1 - 1.0e-12 {
+                break;
+            }
+            let a = cur.max(e0);
+            let b = s1.min(e1);
+            if b > a + 1.0e-12 && out.len() < MAX_LTYPE_SEGMENTS {
+                out.push(StyledSegment {
+                    p0: sample_at(a),
+                    p1: sample_at(b),
+                    is_dot: false,
+                });
+            }
+            cur = b;
+            if cur >= s1 - 1.0e-12 {
+                break;
+            }
+        }
+    };
+
+    let first_dash = elems.first().copied().unwrap_or(0.0).max(0.0);
+    let n_cycles = ((total_len - first_dash).max(0.0) / period).floor() as usize;
+    if n_cycles == 0 {
+        return points
+            .windows(2)
+            .map(|w| StyledSegment {
+                p0: w[0],
+                p1: w[1],
+                is_dot: false,
+            })
+            .collect();
+    }
+    let interior_len = (n_cycles as f64) * period + first_dash;
+    let end_pad = ((total_len - interior_len) * 0.5).max(0.0);
+
+    let mut out = Vec::new();
+    let mut cursor = 0.0f64;
+
+    let lead_end = (end_pad + first_dash).min(total_len);
+    if lead_end > 1.0e-12 {
+        emit_span(&mut out, 0.0, lead_end);
+        cursor = lead_end;
+    }
+
+    for cycle in 0..n_cycles {
+        let start_idx = if cycle == 0 && first_dash > 0.0 { 1 } else { 0 };
+        for &e in &elems[start_idx..] {
+            if out.len() >= MAX_LTYPE_SEGMENTS {
+                return out;
+            }
+            if e > 0.0 {
+                let next = (cursor + e).min(total_len);
+                emit_span(&mut out, cursor, next);
+                cursor = next;
+            } else if e == 0.0 {
+                let pt = sample_at(cursor);
+                out.push(StyledSegment {
+                    p0: pt,
+                    p1: pt,
+                    is_dot: true,
+                });
+            } else {
+                cursor = (cursor + (-e)).min(total_len);
+            }
+        }
+        if cycle + 1 == n_cycles && first_dash > 0.0 {
+            emit_span(&mut out, cursor, total_len);
+            cursor = total_len;
+        }
+    }
+
+    if total_len - cursor > 1.0e-12 && end_pad > 1.0e-12 {
+        emit_span(&mut out, cursor, total_len);
+    }
+
+    if out.is_empty() {
+        return points
+            .windows(2)
+            .map(|w| StyledSegment {
+                p0: w[0],
+                p1: w[1],
+                is_dot: false,
+            })
+            .collect();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn loads_standard_lin_and_expands_dots_and_complex_elements() {
+        let tbl = LinetypeTable::with_defaults();
+        let dashdot = tbl.get("DASHDOT").expect("DASHDOT must be loaded");
+        let segs = expand_linetype_polyline(&[[0.0, 0.0], [100.0, 0.0]], Some(dashdot), 1.0, false);
+        assert!(
+            segs.iter().any(|s| s.is_dot),
+            "DASHDOT must emit dot segments"
+        );
+        assert!((segs.first().unwrap().p0[0] - 0.0).abs() < 1e-9);
+        assert!((segs.last().unwrap().p1[0] - 100.0).abs() < 1e-9);
+
+        // Complex linetype element (74 != 0) skipped while preserving total pattern period 40.
+        let complex_lt = CadLinetype {
+            name: "GAS_LINE".to_string(),
+            pattern_length: 20.0,
+            elements: vec![
+                CadLinetypeElement {
+                    length: 10.0,
+                    complex_flag: 0,
+                },
+                CadLinetypeElement {
+                    length: -5.0,
+                    complex_flag: 2, // embedded text (74 = 2)
+                },
+                CadLinetypeElement {
+                    length: -5.0,
+                    complex_flag: 0,
+                },
+            ],
+        };
+        let csegs =
+            expand_linetype_polyline(&[[0.0, 0.0], [100.0, 0.0]], Some(&complex_lt), 1.0, false);
+        assert!(csegs.len() >= 4);
+        assert!((csegs.first().unwrap().p0[0] - 0.0).abs() < 1e-9);
+        assert!((csegs.last().unwrap().p1[0] - 100.0).abs() < 1e-9);
+    }
+
+    // P-04: LTYPE symmetry, endpoint conservation, and segment safety valve.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn p04_linetype_symmetry_endpoint_conservation_and_safety_valve(
+            len in 0.1f64..100_000.0f64,
+            dash in 0.5f64..50.0f64,
+            gap in 0.5f64..50.0f64,
+            scale in 0.001f64..100.0f64,
+            with_dot in any::<bool>(),
+            plinegen in any::<bool>(),
+        ) {
+            let mut elems = vec![
+                CadLinetypeElement { length: dash, complex_flag: 0 },
+                CadLinetypeElement { length: -gap, complex_flag: 0 },
+            ];
+            let mut period = dash + gap;
+            if with_dot {
+                elems.push(CadLinetypeElement { length: 0.0, complex_flag: 0 });
+                elems.push(CadLinetypeElement { length: -gap, complex_flag: 0 });
+                period += gap;
+            }
+            let lt = CadLinetype {
+                name: "PROP_TEST".to_string(),
+                pattern_length: period,
+                elements: elems,
+            };
+            let segs = expand_linetype_polyline(&[[0.0, 0.0], [len, 0.0]], Some(&lt), scale, plinegen);
+            prop_assert!(!segs.is_empty());
+            prop_assert!(segs.len() <= MAX_LTYPE_SEGMENTS);
+
+            // Endpoint conservation: first segment starts at 0.0, last ends at len.
+            let first = segs.first().unwrap();
+            let last = segs.last().unwrap();
+            prop_assert!((first.p0[0] - 0.0).abs() < 1e-6);
+            prop_assert!((last.p1[0] - len).abs() < 1e-6);
+
+            // Symmetry check: leading and trailing dash lengths match within tolerance.
+            let lead_len = (first.p1[0] - first.p0[0]).abs();
+            let trail_len = (last.p1[0] - last.p0[0]).abs();
+            prop_assert!(
+                (lead_len - trail_len).abs() <= 1e-4 * len.max(1.0),
+                "asymmetric end caps: lead={lead_len}, trail={trail_len}, len={len}"
+            );
+
+            for s in &segs {
+                prop_assert!(s.p0[0].is_finite() && s.p0[1].is_finite());
+                prop_assert!(s.p1[0].is_finite() && s.p1[1].is_finite());
+            }
+        }
+    }
+}

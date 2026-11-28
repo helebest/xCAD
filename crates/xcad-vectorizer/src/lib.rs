@@ -1,4 +1,31 @@
-use xcad_core::XCF_PROTOCOL_VERSION;
+//! xCAD vectorization pipeline: block expansion with safety budgets, OCS (`extrusion`)
+//! transforms, scale-aware adaptive curve tessellation, linetype expansion, `WIPEOUT`/`HATCH`
+//! ear-clipping triangulation, paper-space viewport double-precision baking, compact
+//! layer/pass batch ordering, and `LIN0 ⊕ TXT0` text routing.
+
+pub mod linetype;
+pub mod text_layout;
+pub mod triangulate;
+
+use crate::linetype::{compute_effective_ltscale, expand_linetype_polyline, LinetypeTable};
+use crate::text_layout::{route_mtext, route_single_line_text_aligned, TextFontResources};
+use crate::triangulate::{triangulate_hatch_loops, triangulate_single_ring};
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::{PI, TAU};
+use std::fmt;
+use xcad_core::{
+    aci_to_rgba, arbitrary_axis_basis, compute_rte_origin, pack_order_and_flags, unpack_draw_order,
+    unpack_order_flags, wcs_to_rte, Mat3d, ViewportProjection, XcfCompression, XcfEntityRecord,
+    XcfLayerRecord, XcfLayoutEntry, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfStringPool,
+    XcfTextRecord, XcfTriRecord, XcfViewportRecord, LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN,
+    LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7,
+    LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER,
+    TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
+};
+use xcad_dwg_sandbox::{
+    CadColor, CadDocument, CadEntity, CadEntityKind, CadLayer, CadLayout, CadLineweight,
+    CadPolylineVertex, CadViewport,
+};
 
 /// Threshold above which drawings switch from single-stream compact mode
 /// to progressive LOD0 + Hilbert spatial tile streaming.
@@ -27,14 +54,2325 @@ pub const fn select_output_mode(primitive_count: usize) -> OutputMode {
     }
 }
 
+/// Maximum nested `INSERT` / `MINSERT` block expansion depth.
+pub const MAX_BLOCK_DEPTH: usize = 32;
+/// Hard safety budget on total emitted primitives per layout (guards against MINSERT bombs).
+pub const MAX_LAYOUT_PRIMITIVES: usize = 2_000_000;
+/// Hard safety budget on total expanded block instances per layout.
+pub const MAX_EXPANDED_BLOCKS: usize = 100_000;
+/// Default CAD lineweight (`0.25 mm` = `25` in 0.01 mm units).
+const DEFAULT_LWT_01MM: u8 = 25;
+/// Base target chord-height tolerance in output units for adaptive curve tessellation.
+const DEFAULT_CHORD_TOL: f64 = 0.05;
+
+/// Structured error returned by `vectorize_document`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VectorizeError {
+    /// Input exceeded host safety budgets (e.g. MINSERT expansion or primitive bomb).
+    BudgetExceeded(String),
+    /// Internal XCF encoding failure.
+    Encode(String),
+}
+
+impl fmt::Display for VectorizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BudgetExceeded(m) => write!(f, "vectorization safety budget exceeded: {m}"),
+            Self::Encode(m) => write!(f, "vectorization encode error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for VectorizeError {}
+
+/// Output of vectorizing a single CAD layout into an `XCF v1` `Raw(0)` frame.
+#[derive(Clone, Debug)]
+pub struct VectorizedLayout {
+    pub name: String,
+    pub is_paper: bool,
+    pub scene: XcfScene,
+    pub xcf_raw_bytes: Vec<u8>,
+    pub prim_count: u32,
+}
+
+#[derive(Clone, Debug)]
+struct InheritedProps {
+    layer: String,
+    color: CadColor,
+    alpha: u8,
+    lineweight: CadLineweight,
+    linetype: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResolvedStyle {
+    rgba: [u8; 4],
+    is_aci7: bool,
+    lwt_01mm: u8,
+    layer_id: u16,
+    layer_frozen: bool,
+    layer_visible: bool,
+}
+
+#[derive(Clone, Debug)]
+struct RawLinePrim {
+    p0: [f64; 2],
+    p1: [f64; 2],
+    rgba: [u8; 4],
+    layer_id: u16,
+    viewport_id: u8,
+    lwt_01mm: u8,
+    raw_order: u64,
+    flags: u8,
+    entity_idx: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RawTriPrim {
+    v0: [f64; 2],
+    v1: [f64; 2],
+    v2: [f64; 2],
+    rgba: [u8; 4],
+    layer_id: u16,
+    viewport_id: u8,
+    raw_order: u64,
+    flags: u8,
+    entity_idx: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RawTextPrim {
+    anchor: [f64; 2],
+    basis_u: [f64; 2],
+    basis_v: [f64; 2],
+    advance_units: f64,
+    rgba: [u8; 4],
+    is_aci7: bool,
+    layer_id: u16,
+    viewport_id: u8,
+    decor_flags: u8,
+    raw_order: u64,
+    text: String,
+    font: String,
+    entity_idx: u32,
+}
+
+#[derive(Clone, Debug)]
+struct RawEntityMeta {
+    handle: u64,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    has_bounds: bool,
+    geom_hash32: u32,
+    layer_id: u16,
+    entity_kind: u8,
+    viewport_id: u8,
+}
+
+impl RawEntityMeta {
+    fn include_pt(&mut self, p: [f64; 2]) {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return;
+        }
+        if !self.has_bounds {
+            self.min_x = p[0];
+            self.max_x = p[0];
+            self.min_y = p[1];
+            self.max_y = p[1];
+            self.has_bounds = true;
+        } else {
+            self.min_x = self.min_x.min(p[0]);
+            self.max_x = self.max_x.max(p[0]);
+            self.min_y = self.min_y.min(p[1]);
+            self.max_y = self.max_y.max(p[1]);
+        }
+    }
+
+    fn mix_f64(&mut self, v: f64) {
+        // Quantize to 1e-4 to keep hash deterministic across minor FP rounding.
+        let q = (v * 10_000.0).round() as i64 as u64;
+        self.mix_u64(q);
+    }
+
+    fn mix_u64(&mut self, v: u64) {
+        for b in v.to_le_bytes() {
+            self.geom_hash32 ^= u32::from(b);
+            self.geom_hash32 = self.geom_hash32.wrapping_mul(16_777_619);
+        }
+    }
+
+    fn mix_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.geom_hash32 ^= u32::from(b);
+            self.geom_hash32 = self.geom_hash32.wrapping_mul(16_777_619);
+        }
+    }
+}
+
+struct LayoutCollector {
+    lines: Vec<RawLinePrim>,
+    tris: Vec<RawTriPrim>,
+    texts: Vec<RawTextPrim>,
+    entities: Vec<RawEntityMeta>,
+    next_order: u64,
+    expanded_blocks: usize,
+    max_primitives: usize,
+    max_blocks: usize,
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    has_extents: bool,
+}
+
+impl LayoutCollector {
+    fn new(max_primitives: usize, max_blocks: usize) -> Self {
+        Self {
+            lines: Vec::new(),
+            tris: Vec::new(),
+            texts: Vec::new(),
+            entities: Vec::new(),
+            next_order: 1,
+            expanded_blocks: 0,
+            max_primitives,
+            max_blocks,
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 0.0,
+            max_y: 0.0,
+            has_extents: false,
+        }
+    }
+
+    fn total_prims(&self) -> usize {
+        self.lines.len() + self.tris.len() + self.texts.len()
+    }
+
+    fn check_prim_budget(&self, extra: usize) -> Result<(), VectorizeError> {
+        if self.total_prims().saturating_add(extra) > self.max_primitives {
+            return Err(VectorizeError::BudgetExceeded(format!(
+                "layout primitive count exceeded safety cap ({})",
+                self.max_primitives
+            )));
+        }
+        Ok(())
+    }
+
+    fn record_block_instance(&mut self) -> Result<(), VectorizeError> {
+        self.expanded_blocks = self.expanded_blocks.saturating_add(1);
+        if self.expanded_blocks > self.max_blocks {
+            return Err(VectorizeError::BudgetExceeded(format!(
+                "block expansion instance count exceeded safety cap ({})",
+                self.max_blocks
+            )));
+        }
+        Ok(())
+    }
+
+    fn alloc_order(&mut self) -> u64 {
+        let cur = self.next_order;
+        self.next_order = self.next_order.saturating_add(1);
+        cur
+    }
+
+    fn include_layout_pt(&mut self, p: [f64; 2]) {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return;
+        }
+        if !self.has_extents {
+            self.min_x = p[0];
+            self.max_x = p[0];
+            self.min_y = p[1];
+            self.max_y = p[1];
+            self.has_extents = true;
+        } else {
+            self.min_x = self.min_x.min(p[0]);
+            self.max_x = self.max_x.max(p[0]);
+            self.min_y = self.min_y.min(p[1]);
+            self.max_y = self.max_y.max(p[1]);
+        }
+    }
+
+    fn begin_entity(
+        &mut self,
+        handle: u64,
+        layer_id: u16,
+        entity_kind: u8,
+        viewport_id: u8,
+    ) -> u32 {
+        let idx = self.entities.len() as u32;
+        // FNV-1a 32-bit seed combined deterministically with entity kind & layer (NOT traversal idx!).
+        let mut h: u32 = 2_166_136_261;
+        for b in [
+            entity_kind,
+            viewport_id,
+            (layer_id & 0xFF) as u8,
+            (layer_id >> 8) as u8,
+        ] {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(16_777_619);
+        }
+        self.entities.push(RawEntityMeta {
+            handle,
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 0.0,
+            max_y: 0.0,
+            has_bounds: false,
+            geom_hash32: h,
+            layer_id,
+            entity_kind,
+            viewport_id,
+        });
+        idx
+    }
+
+    fn push_line(&mut self, prim: RawLinePrim) -> Result<(), VectorizeError> {
+        if !prim.p0[0].is_finite()
+            || !prim.p0[1].is_finite()
+            || !prim.p1[0].is_finite()
+            || !prim.p1[1].is_finite()
+        {
+            return Ok(());
+        }
+        self.check_prim_budget(1)?;
+        // Off-viewport baked model points (`viewport_id > 0`) must NOT expand paper layout extents.
+        if prim.viewport_id == 0 {
+            self.include_layout_pt(prim.p0);
+            self.include_layout_pt(prim.p1);
+        }
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            ent.include_pt(prim.p0);
+            ent.include_pt(prim.p1);
+            ent.mix_f64(prim.p0[0]);
+            ent.mix_f64(prim.p0[1]);
+            ent.mix_f64(prim.p1[0]);
+            ent.mix_f64(prim.p1[1]);
+        }
+        self.lines.push(prim);
+        Ok(())
+    }
+
+    fn push_tri(&mut self, prim: RawTriPrim) -> Result<(), VectorizeError> {
+        if !prim.v0[0].is_finite()
+            || !prim.v0[1].is_finite()
+            || !prim.v1[0].is_finite()
+            || !prim.v1[1].is_finite()
+            || !prim.v2[0].is_finite()
+            || !prim.v2[1].is_finite()
+        {
+            return Ok(());
+        }
+        self.check_prim_budget(1)?;
+        if prim.viewport_id == 0 {
+            self.include_layout_pt(prim.v0);
+            self.include_layout_pt(prim.v1);
+            self.include_layout_pt(prim.v2);
+        }
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            ent.include_pt(prim.v0);
+            ent.include_pt(prim.v1);
+            ent.include_pt(prim.v2);
+            ent.mix_f64(prim.v0[0]);
+            ent.mix_f64(prim.v0[1]);
+            ent.mix_f64(prim.v1[0]);
+            ent.mix_f64(prim.v1[1]);
+            ent.mix_f64(prim.v2[0]);
+            ent.mix_f64(prim.v2[1]);
+        }
+        self.tris.push(prim);
+        Ok(())
+    }
+
+    fn push_text(&mut self, prim: RawTextPrim) -> Result<(), VectorizeError> {
+        if !prim.anchor[0].is_finite() || !prim.anchor[1].is_finite() {
+            return Ok(());
+        }
+        self.check_prim_budget(1)?;
+        // Compute accurate bounding box from all 4 transformed corners of the text run.
+        let adv = prim.advance_units.max(0.1);
+        let u_vec = [prim.basis_u[0] * adv, prim.basis_u[1] * adv];
+        let v_vec = prim.basis_v;
+        let corners = [
+            prim.anchor,
+            [prim.anchor[0] + u_vec[0], prim.anchor[1] + u_vec[1]],
+            [prim.anchor[0] + v_vec[0], prim.anchor[1] + v_vec[1]],
+            [
+                prim.anchor[0] + u_vec[0] + v_vec[0],
+                prim.anchor[1] + u_vec[1] + v_vec[1],
+            ],
+        ];
+        if prim.viewport_id == 0 {
+            for c in corners {
+                self.include_layout_pt(c);
+            }
+        }
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            for c in corners {
+                ent.include_pt(c);
+            }
+            ent.mix_f64(prim.anchor[0]);
+            ent.mix_f64(prim.anchor[1]);
+            ent.mix_bytes(prim.text.as_bytes());
+        }
+        self.texts.push(prim);
+        Ok(())
+    }
+}
+
+/// Rank-compresses raw 64-bit draw orders into `0..=MAX_DRAW_ORDER` whenever any value exceeds
+/// `MAX_DRAW_ORDER = (1 << 22) - 1`, preserving strict relative ordering.
+#[must_use]
+pub fn compress_draw_orders(raw_orders: &[u64]) -> Vec<u32> {
+    let max_seen = raw_orders.iter().copied().max().unwrap_or(0);
+    if max_seen <= u64::from(MAX_DRAW_ORDER) {
+        return raw_orders.iter().map(|&v| v as u32).collect();
+    }
+
+    let mut unique: Vec<u64> = raw_orders.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+
+    let denom = (unique.len().saturating_sub(1)).max(1) as u128;
+    let max_u128 = u128::from(MAX_DRAW_ORDER);
+    raw_orders
+        .iter()
+        .map(|v| {
+            let rank = unique.binary_search(v).unwrap_or(0) as u128;
+            if unique.len() <= (MAX_DRAW_ORDER as usize) + 1 {
+                rank as u32
+            } else {
+                ((rank * max_u128) / denom) as u32
+            }
+        })
+        .collect()
+}
+
+/// Transforms an Object Coordinate System (OCS) point `[ox, oy, elev]` into WCS `[wx, wy, wz]`
+/// using the AutoCAD Arbitrary Axis Algorithm (`extrusion`).
+#[must_use]
+pub fn ocs_to_wcs(pt_ocs: [f64; 3], extrusion: [f64; 3]) -> [f64; 3] {
+    if (extrusion[0]).abs() < 1.0e-9
+        && (extrusion[1]).abs() < 1.0e-9
+        && (extrusion[2] - 1.0).abs() < 1.0e-9
+    {
+        return pt_ocs;
+    }
+    let (ax, ay, az) = arbitrary_axis_basis(extrusion);
+    [
+        pt_ocs[0] * ax[0] + pt_ocs[1] * ay[0] + pt_ocs[2] * az[0],
+        pt_ocs[0] * ax[1] + pt_ocs[1] * ay[1] + pt_ocs[2] * az[1],
+        pt_ocs[0] * ax[2] + pt_ocs[1] * ay[2] + pt_ocs[2] * az[2],
+    ]
+}
+
+fn mat3_max_scale(m: Mat3d) -> f64 {
+    let sx = (m.rows[0][0] * m.rows[0][0] + m.rows[1][0] * m.rows[1][0]).sqrt();
+    let sy = (m.rows[0][1] * m.rows[0][1] + m.rows[1][1] * m.rows[1][1]).sqrt();
+    sx.max(sy).max(1.0e-6)
+}
+
+/// Computes scale-aware local chord-height tolerance so small-radius circles in meter plans
+/// tessellate smoothly rather than collapsing into 4-sided polygons.
+fn effective_chord_tol(radius: f64, total_scale: f64) -> f64 {
+    let scaled_tol = DEFAULT_CHORD_TOL / total_scale.max(1.0e-6);
+    scaled_tol
+        .min(radius.abs() * 0.02)
+        .max(radius.abs() * 1.0e-4)
+}
+
+/// Vectorizes all layouts of a normalized `CadDocument` into `XCF v1` `Raw(0)` streams.
+pub fn vectorize_document(doc: &CadDocument) -> Result<Vec<VectorizedLayout>, VectorizeError> {
+    vectorize_document_with_budgets(doc, MAX_LAYOUT_PRIMITIVES, MAX_EXPANDED_BLOCKS)
+}
+
+/// Vectorizes all layouts of a `CadDocument` with explicit host safety budgets (for testing & tuning).
+pub fn vectorize_document_with_budgets(
+    doc: &CadDocument,
+    max_primitives: usize,
+    max_blocks: usize,
+) -> Result<Vec<VectorizedLayout>, VectorizeError> {
+    let fonts = TextFontResources::load_open_assets();
+    let mut ltypes = LinetypeTable::with_defaults();
+    ltypes.extend_from_doc(&doc.linetypes);
+
+    let mut layer_index: HashMap<String, (u16, CadLayer)> = HashMap::new();
+    let mut ordered_layers: Vec<CadLayer> = Vec::new();
+    for lyr in &doc.layers {
+        let key = lyr.name.to_ascii_uppercase();
+        if !layer_index.contains_key(&key) && ordered_layers.len() < u16::MAX as usize {
+            let id = ordered_layers.len() as u16;
+            layer_index.insert(key, (id, lyr.clone()));
+            ordered_layers.push(lyr.clone());
+        }
+    }
+    if ordered_layers.is_empty() {
+        let def = CadLayer::default();
+        layer_index.insert("0".to_string(), (0, def.clone()));
+        ordered_layers.push(def);
+    }
+
+    let style_map: HashMap<String, &xcad_dwg_sandbox::CadTextStyle> = doc
+        .styles
+        .iter()
+        .map(|s| (s.name.to_ascii_uppercase(), s))
+        .collect();
+
+    let model_entities: &[CadEntity] = doc
+        .layouts
+        .iter()
+        .find(|l| !l.is_paper)
+        .map(|l| l.entities.as_slice())
+        .unwrap_or(&[]);
+
+    let layouts_to_build: Vec<&CadLayout> = doc.layouts.iter().collect();
+
+    let mut results = Vec::new();
+    for (layout_idx, layout) in layouts_to_build.iter().enumerate() {
+        let vec_layout = vectorize_single_layout(
+            doc,
+            layout,
+            layout_idx as u16,
+            model_entities,
+            &ordered_layers,
+            &layer_index,
+            &ltypes,
+            &style_map,
+            &fonts,
+            max_primitives,
+            max_blocks,
+        )?;
+        results.push(vec_layout);
+    }
+
+    if results.is_empty() {
+        let empty = CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: Vec::new(),
+        };
+        results.push(vectorize_single_layout(
+            doc,
+            &empty,
+            0,
+            &[],
+            &ordered_layers,
+            &layer_index,
+            &ltypes,
+            &style_map,
+            &fonts,
+            max_primitives,
+            max_blocks,
+        )?);
+    }
+
+    Ok(results)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vectorize_single_layout(
+    doc: &CadDocument,
+    layout: &CadLayout,
+    layout_id: u16,
+    model_entities: &[CadEntity],
+    ordered_layers: &[CadLayer],
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+    ltypes: &LinetypeTable,
+    style_map: &HashMap<String, &xcad_dwg_sandbox::CadTextStyle>,
+    fonts: &TextFontResources,
+    max_primitives: usize,
+    max_blocks: usize,
+) -> Result<VectorizedLayout, VectorizeError> {
+    let mut collector = LayoutCollector::new(max_primitives, max_blocks);
+    let mut active_viewports: Vec<(u8, &CadViewport, ViewportProjection)> = Vec::new();
+    let no_frozen: HashSet<String> = HashSet::new();
+
+    if layout.is_paper {
+        // 1. Collect active paper-space viewports, strictly skipping overall paper viewport (`id == 1`) and inactive/off viewports.
+        let mut next_vp_id: u8 = 1;
+        for ent in &layout.entities {
+            if let CadEntityKind::Viewport(vp) = &ent.kind {
+                if vp.id == 1
+                    || !vp.active
+                    || vp.paper_size[0] <= 1.0e-6
+                    || vp.paper_size[1] <= 1.0e-6
+                {
+                    continue;
+                }
+                if next_vp_id == u8::MAX {
+                    break;
+                }
+                let vh = if vp.view_height_dcs.is_finite() && vp.view_height_dcs > 1.0e-9 {
+                    vp.view_height_dcs
+                } else {
+                    vp.paper_size[1].max(1.0)
+                };
+                let scale_f64 = vp.paper_size[1] / vh;
+                let proj = ViewportProjection::new(
+                    vp.model_target,
+                    vp.view_dir,
+                    vp.view_center_dcs,
+                    vp.view_twist_rad,
+                    scale_f64,
+                    vp.paper_center,
+                );
+                // Expand paper layout extents strictly from the viewport's paper clip frame (NOT off-viewport model points!).
+                if vp.clip_polygon.len() >= 3 {
+                    for &pt in &vp.clip_polygon {
+                        collector.include_layout_pt(pt);
+                    }
+                } else {
+                    let hw = vp.paper_size[0] * 0.5;
+                    let hh = vp.paper_size[1] * 0.5;
+                    collector.include_layout_pt([vp.paper_center[0] - hw, vp.paper_center[1] - hh]);
+                    collector.include_layout_pt([vp.paper_center[0] + hw, vp.paper_center[1] + hh]);
+                }
+                active_viewports.push((next_vp_id, vp, proj));
+                next_vp_id = next_vp_id.saturating_add(1);
+            }
+        }
+
+        // 2. Bake visible model-space geometry per active viewport in `f64` (`WCS -> DCS -> Paper`)
+        //    with per-viewport `frozen_layers` filtering and `viewport_id (1..=255)`.
+        for (vp_id, vp, proj) in &active_viewports {
+            let vp_frozen: HashSet<String> = vp
+                .frozen_layers
+                .iter()
+                .map(|s| s.trim().to_ascii_uppercase())
+                .collect();
+            let ctx = EmitContext {
+                doc,
+                layer_index,
+                ltypes,
+                style_map,
+                fonts,
+                viewport_id: *vp_id,
+                projection: Some(*proj),
+                frozen_layers: &vp_frozen,
+            };
+            let inherited = InheritedProps {
+                layer: "0".to_string(),
+                color: CadColor::Aci(7),
+                alpha: 255,
+                lineweight: CadLineweight::Default,
+                linetype: "CONTINUOUS".to_string(),
+            };
+            for ent in model_entities {
+                emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
+            }
+        }
+
+        // 3. Emit direct paper-space entities (`viewport_id = 0`, skipping Viewport markers themselves).
+        let ctx = EmitContext {
+            doc,
+            layer_index,
+            ltypes,
+            style_map,
+            fonts,
+            viewport_id: 0,
+            projection: None,
+            frozen_layers: &no_frozen,
+        };
+        let inherited = InheritedProps {
+            layer: "0".to_string(),
+            color: CadColor::Aci(7),
+            alpha: 255,
+            lineweight: CadLineweight::Default,
+            linetype: "CONTINUOUS".to_string(),
+        };
+        for ent in &layout.entities {
+            if matches!(ent.kind, CadEntityKind::Viewport(_)) {
+                continue;
+            }
+            emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
+        }
+    } else {
+        // Model space (`layout_kind == 0`, `viewport_id = 0`).
+        let ctx = EmitContext {
+            doc,
+            layer_index,
+            ltypes,
+            style_map,
+            fonts,
+            viewport_id: 0,
+            projection: None,
+            frozen_layers: &no_frozen,
+        };
+        let inherited = InheritedProps {
+            layer: "0".to_string(),
+            color: CadColor::Aci(7),
+            alpha: 255,
+            lineweight: CadLineweight::Default,
+            linetype: "CONTINUOUS".to_string(),
+        };
+        for ent in &layout.entities {
+            emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
+        }
+    }
+
+    let extents = if collector.has_extents {
+        [
+            collector.min_x,
+            collector.min_y,
+            collector.max_x,
+            collector.max_y,
+        ]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
+    let origin = compute_rte_origin(extents);
+
+    // Order-preserving draw_order rank compression when > MAX_DRAW_ORDER.
+    let mut all_orders =
+        Vec::with_capacity(collector.lines.len() + collector.tris.len() + collector.texts.len());
+    all_orders.extend(collector.lines.iter().map(|p| p.raw_order));
+    all_orders.extend(collector.tris.iter().map(|p| p.raw_order));
+    all_orders.extend(collector.texts.iter().map(|p| p.raw_order));
+    let compressed = compress_draw_orders(&all_orders);
+    let n_lines = collector.lines.len();
+    let n_tris = collector.tris.len();
+
+    let mut pool = XcfStringPool::new();
+    let (lay_name_off, lay_name_len) = pool
+        .push(&layout.name)
+        .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+
+    let mut layer_prim_counts = vec![0u32; ordered_layers.len()];
+
+    let mut xcf_lines = Vec::with_capacity(n_lines);
+    for (i, l) in collector.lines.into_iter().enumerate() {
+        if let Some(c) = layer_prim_counts.get_mut(l.layer_id as usize) {
+            *c = c.saturating_add(1);
+        }
+        xcf_lines.push(XcfLineRecord {
+            p0: wcs_to_rte(l.p0, origin),
+            p1: wcs_to_rte(l.p1, origin),
+            rgba: l.rgba,
+            layer_id: l.layer_id,
+            viewport_id: l.viewport_id,
+            lwt_01mm: l.lwt_01mm,
+            order_and_flags: pack_order_and_flags(compressed[i], l.flags),
+            entity_idx: l.entity_idx,
+        });
+    }
+    // Compact XCF1 batch ordering: group LIN0 stably by `layer_id`.
+    xcf_lines.sort_by_key(|l| l.layer_id);
+
+    let mut xcf_tris = Vec::with_capacity(n_tris);
+    for (i, t) in collector.tris.into_iter().enumerate() {
+        if let Some(c) = layer_prim_counts.get_mut(t.layer_id as usize) {
+            *c = c.saturating_add(1);
+        }
+        xcf_tris.push(XcfTriRecord {
+            v0: wcs_to_rte(t.v0, origin),
+            v1: wcs_to_rte(t.v1, origin),
+            v2: wcs_to_rte(t.v2, origin),
+            rgba: t.rgba,
+            layer_id: t.layer_id,
+            viewport_id: t.viewport_id,
+            reserved: 0,
+            order_and_flags: pack_order_and_flags(compressed[n_lines + i], t.flags),
+            entity_idx: t.entity_idx,
+        });
+    }
+    // Compact XCF1 Pass 1 / Pass 2 ordering: opaque triangles (grouped stably by `layer_id`)
+    // strictly precede translucent triangles (sorted stably by `draw_order` ascending).
+    xcf_tris.sort_by_key(|t| {
+        let flags = unpack_order_flags(t.order_and_flags);
+        let is_translucent = (flags & TRI_FLAG_TRANSLUCENT) != 0;
+        if is_translucent {
+            (1u8, 0u16, unpack_draw_order(t.order_and_flags))
+        } else {
+            (0u8, t.layer_id, 0u32)
+        }
+    });
+
+    let mut xcf_texts = Vec::with_capacity(collector.texts.len());
+    for (i, txt) in collector.texts.into_iter().enumerate() {
+        if let Some(c) = layer_prim_counts.get_mut(txt.layer_id as usize) {
+            *c = c.saturating_add(1);
+        }
+        let (text_off, text_len) = pool
+            .push(&txt.text)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let (font_off, font_len) = pool
+            .push(&txt.font)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let text_flags = if txt.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        xcf_texts.push(XcfTextRecord {
+            anchor_rte: wcs_to_rte(txt.anchor, origin),
+            basis_u: [txt.basis_u[0] as f32, txt.basis_u[1] as f32],
+            basis_v: [txt.basis_v[0] as f32, txt.basis_v[1] as f32],
+            rgba: txt.rgba,
+            layer_id: txt.layer_id,
+            viewport_id: txt.viewport_id,
+            decor_flags: txt.decor_flags,
+            order_and_flags: pack_order_and_flags(compressed[n_lines + n_tris + i], text_flags),
+            text_off,
+            text_len,
+            font_off,
+            font_len,
+            entity_idx: txt.entity_idx,
+        });
+    }
+
+    let mut xcf_layers = Vec::with_capacity(ordered_layers.len());
+    for (idx, lyr) in ordered_layers.iter().enumerate() {
+        let (name_off, name_len) = pool
+            .push(&lyr.name)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let (rgba, aci_idx, is_aci7) = match lyr.color {
+            CadColor::Aci(a) => (aci_to_rgba(a, 255), a, a == 7),
+            CadColor::TrueColor([r, g, b]) => ([r, g, b, 255], 7, false),
+            _ => ([255, 255, 255, 255], 7, true),
+        };
+        let mut flags = 0u16;
+        if lyr.visible {
+            flags |= LAYER_FLAG_VISIBLE;
+        }
+        if lyr.frozen {
+            flags |= LAYER_FLAG_FROZEN;
+        }
+        if lyr.locked {
+            flags |= LAYER_FLAG_LOCKED;
+        }
+        if lyr.plottable {
+            flags |= LAYER_FLAG_PLOTTABLE;
+        }
+        if is_aci7 {
+            flags |= LAYER_FLAG_ACI7;
+        }
+        let default_lwt_01mm = match lyr.lineweight {
+            CadLineweight::Mm100(v) => v,
+            _ => DEFAULT_LWT_01MM,
+        };
+        xcf_layers.push(XcfLayerRecord {
+            name_off,
+            name_len,
+            prim_count: layer_prim_counts[idx],
+            rgba,
+            layer_id: idx as u16,
+            flags,
+            default_lwt_01mm,
+            aci_index: aci_idx,
+            reserved: [0; 2],
+        });
+    }
+
+    let mut xcf_viewports = Vec::with_capacity(active_viewports.len());
+    let mut xcf_clip_verts: Vec<[f32; 2]> = Vec::new();
+    for (vp_id, vp, proj) in &active_viewports {
+        let clip_start = xcf_clip_verts.len() as u32;
+        let clip_count = if vp.clip_polygon.len() >= 3 {
+            for &pt in &vp.clip_polygon {
+                xcf_clip_verts.push(wcs_to_rte(pt, origin));
+            }
+            vp.clip_polygon.len() as u32
+        } else {
+            0
+        };
+        xcf_viewports.push(XcfViewportRecord {
+            model_target_f64: vp.model_target,
+            view_dir_f64: vp.view_dir,
+            view_center_dcs: vp.view_center_dcs,
+            view_twist_rad: vp.view_twist_rad,
+            scale_f64: proj.scale_f64,
+            paper_center_rte: wcs_to_rte(vp.paper_center, origin),
+            paper_size: [vp.paper_size[0] as f32, vp.paper_size[1] as f32],
+            clip_vert_start: clip_start,
+            clip_vert_count: clip_count,
+            viewport_id: *vp_id,
+            flags: if clip_count >= 3 { 1 } else { 0 },
+            reserved: [0; 6],
+        });
+    }
+
+    let xcf_entities: Vec<XcfEntityRecord> = collector
+        .entities
+        .into_iter()
+        .map(|e| {
+            let bbox_rte = if e.has_bounds {
+                let p0 = wcs_to_rte([e.min_x, e.min_y], origin);
+                let p1 = wcs_to_rte([e.max_x, e.max_y], origin);
+                [p0[0], p0[1], p1[0], p1[1]]
+            } else {
+                [0.0; 4]
+            };
+            XcfEntityRecord {
+                handle: e.handle,
+                bbox_rte,
+                geom_hash32: e.geom_hash32,
+                layer_id: e.layer_id,
+                entity_kind: e.entity_kind,
+                viewport_id: e.viewport_id,
+            }
+        })
+        .collect();
+
+    let prim_count =
+        u32::try_from(xcf_lines.len() + xcf_tris.len() + xcf_texts.len()).unwrap_or(u32::MAX);
+
+    let scene = XcfScene {
+        head: XcfSceneHead {
+            wcs_extents: extents,
+            origin_f64: origin,
+            ltscale: doc.header.ltscale as f32,
+            ins_units: doc.header.ins_units,
+            measurement: doc.header.measurement,
+            layout_kind: u8::from(layout.is_paper),
+            psltscale: u8::from(doc.header.psltscale),
+            bg_hint: 0,
+            reserved: [0; 6],
+        },
+        strings: pool.into_bytes(),
+        layouts: vec![XcfLayoutEntry {
+            extents_f64: extents,
+            name_off: lay_name_off,
+            name_len: lay_name_len,
+            prim_count,
+            layout_id,
+            is_paper: u8::from(layout.is_paper),
+            flags: 0,
+        }],
+        layers: xcf_layers,
+        viewports: xcf_viewports,
+        clip_verts: xcf_clip_verts,
+        lines: xcf_lines,
+        tris: xcf_tris,
+        texts: xcf_texts,
+        entities: xcf_entities,
+    };
+
+    let xcf_raw_bytes = scene
+        .encode(XcfMode::Compact, XcfCompression::Raw)
+        .map_err(|e| {
+            VectorizeError::Encode(format!(
+                "failed encoding XCF v1 layout '{}': {e}",
+                layout.name
+            ))
+        })?;
+
+    Ok(VectorizedLayout {
+        name: layout.name.clone(),
+        is_paper: layout.is_paper,
+        scene,
+        xcf_raw_bytes,
+        prim_count,
+    })
+}
+
+struct EmitContext<'a> {
+    doc: &'a CadDocument,
+    layer_index: &'a HashMap<String, (u16, CadLayer)>,
+    ltypes: &'a LinetypeTable,
+    style_map: &'a HashMap<String, &'a xcad_dwg_sandbox::CadTextStyle>,
+    fonts: &'a TextFontResources,
+    viewport_id: u8,
+    projection: Option<ViewportProjection>,
+    frozen_layers: &'a HashSet<String>,
+}
+
+impl<'a> EmitContext<'a> {
+    fn project_pt(&self, p2: [f64; 2], z: f64) -> [f64; 2] {
+        if let Some(proj) = self.projection {
+            proj.wcs_to_layout([p2[0], p2[1], z])
+        } else {
+            p2
+        }
+    }
+
+    fn resolve_layer_and_style(
+        &self,
+        ent: &CadEntity,
+        inherited: &InheritedProps,
+    ) -> Option<(ResolvedStyle, String)> {
+        let eff_layer_name = if ent.common.layer.eq_ignore_ascii_case("0")
+            && !inherited.layer.eq_ignore_ascii_case("0")
+        {
+            inherited.layer.as_str()
+        } else {
+            ent.common.layer.as_str()
+        };
+        let layer_key = eff_layer_name.trim().to_ascii_uppercase();
+
+        if self.frozen_layers.contains(&layer_key) {
+            return None;
+        }
+
+        let (layer_id, layer_rec) = self
+            .layer_index
+            .get(&layer_key)
+            .or_else(|| self.layer_index.get("0"))
+            .map(|(id, l)| (*id, l))?;
+
+        if self.viewport_id > 0 && (layer_rec.frozen || !layer_rec.visible) {
+            return None;
+        }
+
+        let alpha = if ent.common.alpha_by_block {
+            inherited.alpha
+        } else {
+            ent.common.alpha
+        };
+        let resolved_color = match ent.common.color {
+            CadColor::ByLayer => layer_rec.color,
+            CadColor::ByBlock => inherited.color,
+            other => other,
+        };
+        let (rgba, is_aci7) = match resolved_color {
+            CadColor::Aci(a) => (aci_to_rgba(a, alpha), a == 7),
+            CadColor::TrueColor([r, g, b]) => ([r, g, b, alpha], false),
+            _ => ([255, 255, 255, alpha], true),
+        };
+
+        let resolved_lw = match ent.common.lineweight {
+            CadLineweight::ByLayer => layer_rec.lineweight,
+            CadLineweight::ByBlock => inherited.lineweight,
+            other => other,
+        };
+        let lwt_01mm = match resolved_lw {
+            CadLineweight::Mm100(v) => v,
+            _ => DEFAULT_LWT_01MM,
+        };
+
+        let lt_upper = ent.common.linetype.trim().to_ascii_uppercase();
+        let resolved_lt = if lt_upper.is_empty() || lt_upper == "BYLAYER" {
+            layer_rec.linetype.clone()
+        } else if lt_upper == "BYBLOCK" {
+            inherited.linetype.clone()
+        } else {
+            ent.common.linetype.clone()
+        };
+
+        Some((
+            ResolvedStyle {
+                rgba,
+                is_aci7,
+                lwt_01mm,
+                layer_id,
+                layer_frozen: layer_rec.frozen,
+                layer_visible: layer_rec.visible,
+            },
+            resolved_lt,
+        ))
+    }
+}
+
+fn emit_entity(
+    ctx: &EmitContext<'_>,
+    ent: &CadEntity,
+    xform: Mat3d,
+    inherited: &InheritedProps,
+    depth: usize,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
+    if ent.common.invisible || depth > MAX_BLOCK_DEPTH {
+        return Ok(());
+    }
+    let Some((style, resolved_lt_name)) = ctx.resolve_layer_and_style(ent, inherited) else {
+        return Ok(());
+    };
+
+    let vp_scale = ctx.projection.map(|p| p.scale_f64).unwrap_or(1.0);
+    let total_scale = mat3_max_scale(xform) * vp_scale;
+    let eff_ltscale = compute_effective_ltscale(
+        ctx.doc.header.ltscale,
+        ent.common.ltscale,
+        ctx.projection.is_some(),
+        ctx.doc.header.psltscale,
+        vp_scale,
+    );
+    let lt_def = ctx.ltypes.get(&resolved_lt_name);
+    let extrusion = ent.common.extrusion;
+
+    // WCS 3D point -> block 2D affine -> viewport 3D projection.
+    let to_out_wcs = |pt_wcs: [f64; 3]| -> [f64; 2] {
+        let w = xform.transform_point2([pt_wcs[0], pt_wcs[1]]);
+        ctx.project_pt(w, pt_wcs[2])
+    };
+    // OCS 2D+elev point -> AAA OCS->WCS -> block 2D affine -> viewport 3D projection.
+    let to_out_ocs = |pt_ocs: [f64; 2], elev: f64| -> [f64; 2] {
+        let wcs = ocs_to_wcs([pt_ocs[0], pt_ocs[1], elev], extrusion);
+        to_out_wcs(wcs)
+    };
+
+    match &ent.kind {
+        CadEntityKind::Insert {
+            block_name,
+            ins_pt,
+            scale,
+            rotation_rad,
+            num_cols,
+            num_rows,
+            col_spacing,
+            row_spacing,
+        } => {
+            if depth >= MAX_BLOCK_DEPTH {
+                return Ok(());
+            }
+            // Skip expanding INSERT subtrees when INSERT's resolved layer is frozen or off/hidden.
+            if style.layer_frozen || !style.layer_visible {
+                return Ok(());
+            }
+            let Some(block) = ctx.doc.blocks.get(block_name).or_else(|| {
+                ctx.doc
+                    .blocks
+                    .values()
+                    .find(|b| b.name.eq_ignore_ascii_case(block_name))
+            }) else {
+                return Ok(());
+            };
+            let next_inherited = InheritedProps {
+                layer: if ent.common.layer.eq_ignore_ascii_case("0") {
+                    inherited.layer.clone()
+                } else {
+                    ent.common.layer.clone()
+                },
+                color: match ent.common.color {
+                    CadColor::ByBlock => inherited.color,
+                    CadColor::ByLayer => {
+                        if style.is_aci7 {
+                            CadColor::Aci(7)
+                        } else {
+                            CadColor::TrueColor([style.rgba[0], style.rgba[1], style.rgba[2]])
+                        }
+                    }
+                    c => c,
+                },
+                alpha: style.rgba[3],
+                lineweight: CadLineweight::Mm100(style.lwt_01mm),
+                linetype: resolved_lt_name,
+            };
+            let cols = (*num_cols).clamp(1, 1000);
+            let rows = (*num_rows).clamp(1, 1000);
+            let sx = if scale[0].is_finite() && scale[0].abs() > 1e-9 {
+                scale[0]
+            } else {
+                1.0
+            };
+            let sy = if scale[1].is_finite() && scale[1].abs() > 1e-9 {
+                scale[1]
+            } else {
+                1.0
+            };
+            let (sin_r, cos_r) = rotation_rad.sin_cos();
+
+            // Build OCS-to-WCS 2D linear matrix for mirrored/rotated extrusion (e.g. [0, 0, -1]).
+            let (ax, ay, az) = arbitrary_axis_basis(extrusion);
+            let ocs_m = Mat3d::from_rows([
+                [ax[0], ay[0], ins_pt[2] * az[0]],
+                [ax[1], ay[1], ins_pt[2] * az[1]],
+                [0.0, 0.0, 1.0],
+            ]);
+
+            for r in 0..rows {
+                for c in 0..cols {
+                    out.record_block_instance()?;
+                    let gx = f64::from(c) * col_spacing;
+                    let gy = f64::from(r) * row_spacing;
+                    let tx = ins_pt[0] + gx * cos_r - gy * sin_r;
+                    let ty = ins_pt[1] + gx * sin_r + gy * cos_r;
+                    let local_m = ocs_m
+                        * Mat3d::from_translation_2d(tx, ty)
+                        * Mat3d::from_rotation_2d(*rotation_rad)
+                        * Mat3d::from_scale_2d(sx, sy)
+                        * Mat3d::from_translation_2d(-block.base_pt[0], -block.base_pt[1]);
+                    let child_xform = xform * local_m;
+                    for child in &block.entities {
+                        emit_entity(ctx, child, child_xform, &next_inherited, depth + 1, out)?;
+                    }
+                }
+            }
+        }
+        CadEntityKind::Line { start, end } => {
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 1, ctx.viewport_id);
+            let order = out.alloc_order();
+            let p0 = to_out_wcs(*start);
+            let p1 = to_out_wcs(*end);
+            emit_styled_polyline(
+                &[p0, p1],
+                lt_def,
+                eff_ltscale,
+                false,
+                style,
+                ctx.viewport_id,
+                order,
+                entity_idx,
+                out,
+            )?;
+        }
+        CadEntityKind::LwPolyline {
+            closed,
+            plinegen,
+            elevation,
+            vertices,
+            ..
+        } => {
+            if vertices.len() < 2 {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 2, ctx.viewport_id);
+            let order = out.alloc_order();
+            let edge_count = if *closed {
+                vertices.len()
+            } else {
+                vertices.len().saturating_sub(1)
+            };
+            if *plinegen {
+                let mut full_pts = Vec::with_capacity(vertices.len());
+                for i in 0..edge_count {
+                    let edge_pts = tessellate_lwpolyline_edge(
+                        vertices[i],
+                        vertices[(i + 1) % vertices.len()],
+                        total_scale,
+                    );
+                    let start_idx = usize::from(i > 0);
+                    for p in edge_pts.into_iter().skip(start_idx) {
+                        full_pts.push(to_out_ocs(p, *elevation));
+                    }
+                }
+                emit_styled_polyline(
+                    &full_pts,
+                    lt_def,
+                    eff_ltscale,
+                    true,
+                    style,
+                    ctx.viewport_id,
+                    order,
+                    entity_idx,
+                    out,
+                )?;
+            } else {
+                // `PLINEGEN == 0`: expand linetype per CAD edge (continuously across all chords of
+                // each bulged arc so linetypes never restart on every tessellated chord!).
+                for i in 0..edge_count {
+                    let edge_pts: Vec<[f64; 2]> = tessellate_lwpolyline_edge(
+                        vertices[i],
+                        vertices[(i + 1) % vertices.len()],
+                        total_scale,
+                    )
+                    .into_iter()
+                    .map(|p| to_out_ocs(p, *elevation))
+                    .collect();
+                    let is_curved_edge = edge_pts.len() > 2;
+                    emit_styled_polyline(
+                        &edge_pts,
+                        lt_def,
+                        eff_ltscale,
+                        is_curved_edge,
+                        style,
+                        ctx.viewport_id,
+                        order,
+                        entity_idx,
+                        out,
+                    )?;
+                }
+            }
+        }
+        CadEntityKind::Circle { center, radius } => {
+            if *radius <= 1.0e-9 {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 3, ctx.viewport_id);
+            let order = out.alloc_order();
+            let tol = effective_chord_tol(*radius, total_scale);
+            let pts = tessellate_arc([center[0], center[1]], *radius, 0.0, TAU, tol);
+            let projected: Vec<[f64; 2]> =
+                pts.into_iter().map(|p| to_out_ocs(p, center[2])).collect();
+            emit_styled_polyline(
+                &projected,
+                lt_def,
+                eff_ltscale,
+                true,
+                style,
+                ctx.viewport_id,
+                order,
+                entity_idx,
+                out,
+            )?;
+        }
+        CadEntityKind::Arc {
+            center,
+            radius,
+            start_angle_rad,
+            end_angle_rad,
+        } => {
+            if *radius <= 1.0e-9 {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 4, ctx.viewport_id);
+            let order = out.alloc_order();
+            let mut sweep = end_angle_rad - start_angle_rad;
+            if sweep <= 0.0 {
+                sweep += TAU;
+            }
+            let tol = effective_chord_tol(*radius, total_scale);
+            let pts = tessellate_arc(
+                [center[0], center[1]],
+                *radius,
+                *start_angle_rad,
+                sweep,
+                tol,
+            );
+            let projected: Vec<[f64; 2]> =
+                pts.into_iter().map(|p| to_out_ocs(p, center[2])).collect();
+            emit_styled_polyline(
+                &projected,
+                lt_def,
+                eff_ltscale,
+                true,
+                style,
+                ctx.viewport_id,
+                order,
+                entity_idx,
+                out,
+            )?;
+        }
+        CadEntityKind::Ellipse {
+            center,
+            major_axis,
+            axis_ratio,
+            start_param,
+            end_param,
+        } => {
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 5, ctx.viewport_id);
+            let order = out.alloc_order();
+            let a = (major_axis[0] * major_axis[0] + major_axis[1] * major_axis[1]).sqrt();
+            let tol = effective_chord_tol(a.max(1e-6), total_scale);
+            let pts = tessellate_ellipse(
+                [center[0], center[1]],
+                [major_axis[0], major_axis[1]],
+                *axis_ratio,
+                *start_param,
+                *end_param,
+                tol,
+            );
+            let projected: Vec<[f64; 2]> = pts
+                .into_iter()
+                .map(|p| to_out_wcs([p[0], p[1], center[2]]))
+                .collect();
+            emit_styled_polyline(
+                &projected,
+                lt_def,
+                eff_ltscale,
+                true,
+                style,
+                ctx.viewport_id,
+                order,
+                entity_idx,
+                out,
+            )?;
+        }
+        CadEntityKind::Spline {
+            degree,
+            closed,
+            knots,
+            control_points,
+            fit_points,
+        } => {
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 6, ctx.viewport_id);
+            let order = out.alloc_order();
+            let pts = tessellate_spline(*degree, *closed, knots, control_points, fit_points);
+            let projected: Vec<[f64; 2]> = pts
+                .into_iter()
+                .map(|p| to_out_wcs([p[0], p[1], 0.0]))
+                .collect();
+            emit_styled_polyline(
+                &projected,
+                lt_def,
+                eff_ltscale,
+                true,
+                style,
+                ctx.viewport_id,
+                order,
+                entity_idx,
+                out,
+            )?;
+        }
+        CadEntityKind::Solid { elevation, corners } => {
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 7, ctx.viewport_id);
+            let order = out.alloc_order();
+            let ring = [
+                to_out_ocs(corners[0], *elevation),
+                to_out_ocs(corners[1], *elevation),
+                to_out_ocs(corners[3], *elevation),
+                to_out_ocs(corners[2], *elevation),
+            ];
+            let tris = triangulate_single_ring(&ring);
+            let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+            if style.rgba[3] < 255 {
+                flags |= TRI_FLAG_TRANSLUCENT;
+            }
+            for [v0, v1, v2] in tris {
+                out.push_tri(RawTriPrim {
+                    v0,
+                    v1,
+                    v2,
+                    rgba: style.rgba,
+                    layer_id: style.layer_id,
+                    viewport_id: ctx.viewport_id,
+                    raw_order: order,
+                    flags,
+                    entity_idx,
+                })?;
+            }
+        }
+        CadEntityKind::Hatch {
+            is_solid,
+            elevation,
+            loops,
+            ..
+        } => {
+            if loops.is_empty() {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 8, ctx.viewport_id);
+            let order = out.alloc_order();
+            let mut poly_loops: Vec<Vec<[f64; 2]>> = Vec::with_capacity(loops.len());
+            for lp in loops {
+                let tess = tessellate_lwpolyline(&lp.vertices, true, total_scale);
+                let proj: Vec<[f64; 2]> = tess
+                    .into_iter()
+                    .map(|p| to_out_ocs(p, *elevation))
+                    .collect();
+                if proj.len() >= 3 {
+                    poly_loops.push(proj);
+                }
+            }
+            if *is_solid {
+                let tris = triangulate_hatch_loops(&poly_loops);
+                let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                if style.rgba[3] < 255 {
+                    flags |= TRI_FLAG_TRANSLUCENT;
+                }
+                for [v0, v1, v2] in tris {
+                    out.push_tri(RawTriPrim {
+                        v0,
+                        v1,
+                        v2,
+                        rgba: style.rgba,
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        raw_order: order,
+                        flags,
+                        entity_idx,
+                    })?;
+                }
+            } else {
+                for lp in &poly_loops {
+                    let mut closed_lp = lp.clone();
+                    if let Some(&first) = lp.first() {
+                        closed_lp.push(first);
+                    }
+                    emit_styled_polyline(
+                        &closed_lp,
+                        None,
+                        1.0,
+                        true,
+                        style,
+                        ctx.viewport_id,
+                        order,
+                        entity_idx,
+                        out,
+                    )?;
+                }
+            }
+        }
+        CadEntityKind::Wipeout {
+            boundary,
+            elevation,
+        } => {
+            if boundary.len() < 3 {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 9, ctx.viewport_id);
+            let order = out.alloc_order();
+            let proj: Vec<[f64; 2]> = boundary
+                .iter()
+                .map(|&p| to_out_wcs([p[0], p[1], *elevation]))
+                .collect();
+            let tris = triangulate_single_ring(&proj);
+            for [v0, v1, v2] in tris {
+                out.push_tri(RawTriPrim {
+                    v0,
+                    v1,
+                    v2,
+                    rgba: [0, 0, 0, 255],
+                    layer_id: style.layer_id,
+                    viewport_id: ctx.viewport_id,
+                    raw_order: order,
+                    flags: TRI_FLAG_WIPEOUT_MASK,
+                    entity_idx,
+                })?;
+            }
+            let frame_order = out.alloc_order();
+            for i in 0..proj.len() {
+                let p0 = proj[i];
+                let p1 = proj[(i + 1) % proj.len()];
+                out.push_line(RawLinePrim {
+                    p0,
+                    p1,
+                    rgba: style.rgba,
+                    layer_id: style.layer_id,
+                    viewport_id: ctx.viewport_id,
+                    lwt_01mm: style.lwt_01mm,
+                    raw_order: frame_order,
+                    flags: LINE_FLAG_WIPEOUT_FRAME | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                    entity_idx,
+                })?;
+            }
+        }
+        CadEntityKind::Text {
+            ins_pt,
+            align_pt,
+            height,
+            rotation_rad,
+            width_factor,
+            oblique_rad,
+            horiz_align,
+            vert_align,
+            style: style_name,
+            raw_text,
+        } => {
+            if raw_text.is_empty() {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 10, ctx.viewport_id);
+            let order = out.alloc_order();
+            let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
+            let eff_wf = *width_factor * ts.map(|s| s.width_factor).unwrap_or(1.0);
+            let eff_obl = *oblique_rad + ts.map(|s| s.oblique_rad).unwrap_or(0.0);
+            let routed = route_single_line_text_aligned(
+                ctx.fonts,
+                raw_text,
+                [ins_pt[0], ins_pt[1]],
+                *align_pt,
+                *height,
+                *rotation_rad,
+                eff_wf,
+                eff_obl,
+                *horiz_align,
+                *vert_align,
+            );
+            emit_routed_text(
+                ctx,
+                &routed,
+                ins_pt[2],
+                Some(extrusion),
+                xform,
+                style,
+                order,
+                entity_idx,
+                out,
+            )?;
+        }
+        CadEntityKind::MText {
+            ins_pt,
+            x_axis_dir,
+            height,
+            rect_width,
+            attachment,
+            style: style_name,
+            raw_text,
+        } => {
+            if raw_text.is_empty() {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 11, ctx.viewport_id);
+            let order = out.alloc_order();
+            let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
+            let rot = x_axis_dir[1].atan2(x_axis_dir[0]);
+            let routed = route_mtext(
+                ctx.fonts,
+                raw_text,
+                [ins_pt[0], ins_pt[1]],
+                *height,
+                *rect_width,
+                rot,
+                ts.map(|s| s.width_factor).unwrap_or(1.0),
+                ts.map(|s| s.oblique_rad).unwrap_or(0.0),
+                *attachment,
+            );
+            emit_routed_text(
+                ctx, &routed, ins_pt[2], None, xform, style, order, entity_idx, out,
+            )?;
+        }
+        CadEntityKind::Point { pos } => {
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 12, ctx.viewport_id);
+            let order = out.alloc_order();
+            let p = to_out_wcs(*pos);
+            out.push_line(RawLinePrim {
+                p0: p,
+                p1: p,
+                rgba: style.rgba,
+                layer_id: style.layer_id,
+                viewport_id: ctx.viewport_id,
+                lwt_01mm: style.lwt_01mm,
+                raw_order: order,
+                flags: LINE_FLAG_DOT_POINT | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                entity_idx,
+            })?;
+        }
+        CadEntityKind::Viewport(_) => {}
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_styled_polyline(
+    pts: &[[f64; 2]],
+    lt_def: Option<&xcad_dwg_sandbox::CadLinetype>,
+    eff_ltscale: f64,
+    plinegen: bool,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
+    let segs = expand_linetype_polyline(pts, lt_def, eff_ltscale, plinegen);
+    let base_flags = if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+    for seg in segs {
+        let flags = base_flags | if seg.is_dot { LINE_FLAG_DOT_POINT } else { 0 };
+        out.push_line(RawLinePrim {
+            p0: seg.p0,
+            p1: seg.p1,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            lwt_01mm: style.lwt_01mm,
+            raw_order: order,
+            flags,
+            entity_idx,
+        })?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_routed_text(
+    ctx: &EmitContext<'_>,
+    routed: &text_layout::RoutedTextOutput,
+    z: f64,
+    ocs_extrusion: Option<[f64; 3]>,
+    xform: Mat3d,
+    style: ResolvedStyle,
+    order: u64,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
+    let map_pt = |p: [f64; 2]| -> [f64; 2] {
+        let wcs = if let Some(ext) = ocs_extrusion {
+            ocs_to_wcs([p[0], p[1], z], ext)
+        } else {
+            [p[0], p[1], z]
+        };
+        let w = xform.transform_point2([wcs[0], wcs[1]]);
+        ctx.project_pt(w, wcs[2])
+    };
+
+    for s in &routed.shx_strokes {
+        let (rgba, is_aci7) = match s.color_aci_override {
+            Some(a) => (aci_to_rgba(a, style.rgba[3]), a == 7),
+            None => (style.rgba, style.is_aci7),
+        };
+        out.push_line(RawLinePrim {
+            p0: map_pt(s.p0),
+            p1: map_pt(s.p1),
+            rgba,
+            layer_id: style.layer_id,
+            viewport_id: ctx.viewport_id,
+            lwt_01mm: style.lwt_01mm,
+            raw_order: order,
+            flags: LINE_FLAG_GLYPH_STROKE | if is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+            entity_idx,
+        })?;
+    }
+
+    for run in &routed.ttf_runs {
+        let p0 = map_pt(run.anchor);
+        let pu = map_pt([
+            run.anchor[0] + run.basis_u[0],
+            run.anchor[1] + run.basis_u[1],
+        ]);
+        let pv = map_pt([
+            run.anchor[0] + run.basis_v[0],
+            run.anchor[1] + run.basis_v[1],
+        ]);
+        let (rgba, is_aci7) = match run.color_aci_override {
+            Some(a) => (aci_to_rgba(a, style.rgba[3]), a == 7),
+            None => (style.rgba, style.is_aci7),
+        };
+        out.push_text(RawTextPrim {
+            anchor: p0,
+            basis_u: [pu[0] - p0[0], pu[1] - p0[1]],
+            basis_v: [pv[0] - p0[0], pv[1] - p0[1]],
+            advance_units: run.advance_units,
+            rgba,
+            is_aci7,
+            layer_id: style.layer_id,
+            viewport_id: ctx.viewport_id,
+            decor_flags: run.decor_flags,
+            raw_order: order,
+            text: run.text.clone(),
+            font: run.font_name.clone(),
+            entity_idx,
+        })?;
+    }
+    Ok(())
+}
+
+/// Adaptive chord-height circular arc tessellation.
+fn tessellate_arc(
+    center: [f64; 2],
+    radius: f64,
+    start_angle: f64,
+    sweep: f64,
+    chord_tol: f64,
+) -> Vec<[f64; 2]> {
+    let r = radius.abs();
+    if r <= 1.0e-9 || !sweep.is_finite() || sweep.abs() <= 1.0e-12 {
+        return Vec::new();
+    }
+    let tol = chord_tol.max(r * 1.0e-4);
+    let cos_arg = (1.0 - tol / r).clamp(-1.0, 1.0);
+    let max_step = (2.0 * cos_arg.acos()).max(PI / 90.0);
+    let segs = ((sweep.abs() / max_step).ceil() as usize).clamp(4, 256);
+
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = start_angle + sweep * (i as f64) / (segs as f64);
+        pts.push([center[0] + r * a.cos(), center[1] + r * a.sin()]);
+    }
+    pts
+}
+
+/// Tessellates a single `LWPOLYLINE` edge `(a -> b)` honoring `a.bulge` and `total_scale`.
+fn tessellate_lwpolyline_edge(
+    a: CadPolylineVertex,
+    b: CadPolylineVertex,
+    total_scale: f64,
+) -> Vec<[f64; 2]> {
+    let mut out = vec![[a.x, a.y]];
+    if a.bulge.is_finite() && a.bulge.abs() > 1.0e-5 {
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let chord = (dx * dx + dy * dy).sqrt();
+        if chord > 1.0e-9 {
+            let theta = 4.0 * a.bulge.atan();
+            let half_sin = (theta * 0.5).sin();
+            if half_sin.abs() > 1.0e-9 {
+                let radius = (chord * 0.5 / half_sin).abs();
+                let mid_x = 0.5 * (a.x + b.x);
+                let mid_y = 0.5 * (a.y + b.y);
+                let sag = chord * 0.5 / (theta * 0.5).tan();
+                let cx = mid_x + (-dy / chord) * sag;
+                let cy = mid_y + (dx / chord) * sag;
+                let start_a = (a.y - cy).atan2(a.x - cx);
+                let tol = effective_chord_tol(radius, total_scale);
+                let arc_pts = tessellate_arc([cx, cy], radius, start_a, theta, tol);
+                if arc_pts.len() > 2 {
+                    out.extend_from_slice(&arc_pts[1..arc_pts.len() - 1]);
+                }
+            }
+        }
+    }
+    out.push([b.x, b.y]);
+    out
+}
+
+/// Tessellates an `LWPOLYLINE` with optional per-vertex bulges (`tan(theta/4)`).
+fn tessellate_lwpolyline(
+    vertices: &[CadPolylineVertex],
+    closed: bool,
+    total_scale: f64,
+) -> Vec<[f64; 2]> {
+    if vertices.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(vertices.len());
+    let edge_count = if closed {
+        vertices.len()
+    } else {
+        vertices.len().saturating_sub(1)
+    };
+    for i in 0..edge_count {
+        let edge = tessellate_lwpolyline_edge(
+            vertices[i],
+            vertices[(i + 1) % vertices.len()],
+            total_scale,
+        );
+        let skip = usize::from(i > 0);
+        out.extend_from_slice(&edge[skip..]);
+    }
+    out
+}
+
+/// Adaptive chord-height ellipse tessellation.
+fn tessellate_ellipse(
+    center: [f64; 2],
+    major: [f64; 2],
+    ratio: f64,
+    start_param: f64,
+    end_param: f64,
+    chord_tol: f64,
+) -> Vec<[f64; 2]> {
+    let a = (major[0] * major[0] + major[1] * major[1]).sqrt();
+    if a <= 1.0e-9 {
+        return Vec::new();
+    }
+    let b = (a * ratio.abs()).max(1.0e-9);
+    let rot = major[1].atan2(major[0]);
+    let (sin_r, cos_r) = rot.sin_cos();
+
+    let mut sweep = end_param - start_param;
+    if sweep <= 0.0 {
+        sweep += TAU;
+    }
+    let tol = chord_tol.max(a * 1.0e-4);
+    let cos_arg = (1.0 - tol / a.max(b)).clamp(-1.0, 1.0);
+    let max_step = (2.0 * cos_arg.acos()).max(PI / 90.0);
+    let segs = ((sweep / max_step).ceil() as usize).clamp(8, 256);
+
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = start_param + sweep * (i as f64) / (segs as f64);
+        let lx = a * t.cos();
+        let ly = b * t.sin();
+        pts.push([
+            center[0] + lx * cos_r - ly * sin_r,
+            center[1] + lx * sin_r + ly * cos_r,
+        ]);
+    }
+    pts
+}
+
+/// Evaluates a B-spline (NURBS / rational De Boor) or falls back cleanly to fit/control polyline.
+fn tessellate_spline(
+    degree: u16,
+    closed: bool,
+    knots: &[f64],
+    ctrl: &[[f64; 4]],
+    fit: &[[f64; 3]],
+) -> Vec<[f64; 2]> {
+    let p = usize::from(degree.clamp(1, 7));
+    if ctrl.len() > p && knots.len() > ctrl.len() + p {
+        let n = ctrl.len() - 1;
+        let t_min = knots[p];
+        let t_max = knots[n + 1];
+        if t_max > t_min && t_min.is_finite() && t_max.is_finite() {
+            let steps = (ctrl.len() * 8).clamp(16, 256);
+            let mut out = Vec::with_capacity(steps + 1);
+            for i in 0..=steps {
+                let t = if i == steps {
+                    t_max
+                } else {
+                    t_min + (t_max - t_min) * (i as f64) / (steps as f64)
+                };
+                if let Some(pt) = eval_nurbs_point(p, knots, ctrl, t) {
+                    out.push(pt);
+                }
+            }
+            if closed && out.len() >= 2 {
+                out.push(out[0]);
+            }
+            if out.len() >= 2 {
+                return out;
+            }
+        }
+    }
+    let mut fallback: Vec<[f64; 2]> = if fit.len() >= 2 {
+        fit.iter().map(|p| [p[0], p[1]]).collect()
+    } else {
+        ctrl.iter().map(|p| [p[0], p[1]]).collect()
+    };
+    if closed && fallback.len() >= 2 {
+        fallback.push(fallback[0]);
+    }
+    fallback
+}
+
+fn eval_nurbs_point(p: usize, knots: &[f64], ctrl: &[[f64; 4]], t: f64) -> Option<[f64; 2]> {
+    let n = ctrl.len() - 1;
+    let mut k = p;
+    if t >= knots[n + 1] {
+        k = n;
+    } else {
+        for idx in p..=n {
+            if t >= knots[idx] && t < knots[idx + 1] {
+                k = idx;
+                break;
+            }
+        }
+    }
+    let mut d: Vec<[f64; 3]> = (0..=p)
+        .map(|j| {
+            let c = ctrl[k - p + j];
+            let w = if c[3].is_finite() && c[3] > 1.0e-9 {
+                c[3]
+            } else {
+                1.0
+            };
+            [c[0] * w, c[1] * w, w]
+        })
+        .collect();
+
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let i = k - p + j;
+            let denom = knots[i + p + 1 - r] - knots[i];
+            let alpha = if denom.abs() > 1.0e-12 {
+                (t - knots[i]) / denom
+            } else {
+                0.0
+            };
+            for c in 0..3 {
+                d[j][c] = (1.0 - alpha) * d[j - 1][c] + alpha * d[j][c];
+            }
+        }
+    }
+    let w = d[p][2];
+    if w.abs() <= 1.0e-12 || !w.is_finite() {
+        return None;
+    }
+    Some([d[p][0] / w, d[p][1] / w])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use xcad_core::XcfScene;
+    use xcad_dwg_sandbox::{parse_dxf_bytes, CadBlock, CadEntityCommon};
 
     #[test]
     fn threshold_switches_at_300k_primitives() {
+        assert_eq!(target_xcf_version(), XCF_PROTOCOL_VERSION);
         assert_eq!(select_output_mode(0), OutputMode::Compact);
-        assert_eq!(select_output_mode(300_000), OutputMode::Compact);
-        assert_eq!(select_output_mode(300_001), OutputMode::ProgressiveLod);
+        assert_eq!(
+            select_output_mode(COMPACT_PRIMITIVE_THRESHOLD),
+            OutputMode::Compact
+        );
+        assert_eq!(
+            select_output_mode(COMPACT_PRIMITIVE_THRESHOLD + 1),
+            OutputMode::ProgressiveLod
+        );
+    }
+
+    #[test]
+    fn paper_space_skips_viewport_id1_filters_frozen_layers_and_keeps_paper_extents() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![
+            CadLayer::default(),
+            CadLayer {
+                name: "A-VISIBLE".to_string(),
+                color: CadColor::Aci(1),
+                ..CadLayer::default()
+            },
+            CadLayer {
+                name: "A-FROZEN".to_string(),
+                color: CadColor::Aci(3),
+                ..CadLayer::default()
+            },
+        ];
+
+        let model_ents = vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 10,
+                    layer: "A-VISIBLE".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [39_500_000.0, 4_200_000.0, 0.0],
+                    end: [39_501_000.0, 4_200_000.0, 0.0],
+                },
+            },
+            // Far off-viewport model entity (must NOT pull paper layout extents to 1e6!).
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 12,
+                    layer: "A-VISIBLE".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [49_500_000.0, 4_200_000.0, 0.0],
+                    end: [49_501_000.0, 4_200_000.0, 0.0],
+                },
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 11,
+                    layer: "A-FROZEN".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [39_500_000.0, 4_200_500.0, 0.0],
+                    end: [39_501_000.0, 4_200_500.0, 0.0],
+                },
+            },
+        ];
+
+        let paper_ents = vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 20,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 1,
+                    active: true,
+                    paper_center: [148.5, 105.0],
+                    paper_size: [297.0, 210.0],
+                    ..CadViewport::default()
+                }),
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 21,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 3,
+                    active: false,
+                    paper_center: [50.0, 50.0],
+                    paper_size: [40.0, 40.0],
+                    ..CadViewport::default()
+                }),
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 22,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 2,
+                    active: true,
+                    paper_center: [150.0, 100.0],
+                    paper_size: [200.0, 100.0],
+                    model_target: [39_500_500.0, 4_200_000.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 1000.0,
+                    view_twist_rad: 0.0,
+                    frozen_layers: vec!["A-FROZEN".to_string()],
+                    clip_polygon: vec![[50.0, 50.0], [250.0, 50.0], [250.0, 150.0], [50.0, 150.0]],
+                    status_flags: 0,
+                }),
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 23,
+                    layer: "0".to_string(),
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [297.0, 0.0, 0.0],
+                },
+            },
+        ];
+
+        doc.layouts = vec![
+            CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: model_ents,
+            },
+            CadLayout {
+                name: "Layout1".to_string(),
+                block_name: "*Paper_Space".to_string(),
+                is_paper: true,
+                tab_order: 1,
+                entities: paper_ents,
+            },
+        ];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let paper = &layouts[1];
+        let (_, decoded) = XcfScene::decode(&paper.xcf_raw_bytes).unwrap();
+        assert_eq!(decoded.head.layout_kind, 1);
+        assert_eq!(decoded.viewports.len(), 1);
+        assert_eq!(decoded.viewports[0].viewport_id, 1);
+        assert_eq!(decoded.viewports[0].clip_vert_count, 4);
+
+        // Paper layout extents must remain bounded to the paper sheet/viewport clip frame (`[0..297, 0..150]`),
+        // NOT expanded to 1_000_000 by the off-viewport model entity!
+        assert!(
+            decoded.head.wcs_extents[2] <= 300.0,
+            "paper extents leaked off-viewport coords: {:?}",
+            decoded.head.wcs_extents
+        );
+
+        let vp_lines: Vec<_> = decoded
+            .lines
+            .iter()
+            .filter(|l| l.viewport_id == 1)
+            .collect();
+        let paper_lines: Vec<_> = decoded
+            .lines
+            .iter()
+            .filter(|l| l.viewport_id == 0)
+            .collect();
+        assert_eq!(
+            vp_lines.len(),
+            2,
+            "A-FROZEN must be filtered out of active viewport"
+        );
+        assert_eq!(paper_lines.len(), 1);
+    }
+
+    #[test]
+    fn ocs_mirrored_extrusion_small_circle_batching_and_minsert_budget() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![
+            CadLayer::default(),
+            CadLayer {
+                name: "L1".to_string(),
+                color: CadColor::Aci(1),
+                ..CadLayer::default()
+            },
+            CadLayer {
+                name: "L_FROZEN".to_string(),
+                frozen: true,
+                ..CadLayer::default()
+            },
+        ];
+        doc.blocks.insert(
+            "UNIT".to_string(),
+            CadBlock {
+                name: "UNIT".to_string(),
+                base_pt: [0.0; 3],
+                entities: vec![CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [1.0, 0.0, 0.0],
+                    },
+                }],
+            },
+        );
+
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                // Mirrored OCS circle (extrusion = [0, 0, -1], center.x = +10 -> WCS x = -10) with small radius 0.15
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 1,
+                        layer: "L1".to_string(),
+                        extrusion: [0.0, 0.0, -1.0],
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Circle {
+                        center: [10.0, 5.0, 0.0],
+                        radius: 0.15,
+                    },
+                },
+                // Translucent triangle emitted BEFORE opaque triangle: compact batching must place opaque first!
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 2,
+                        layer: "L1".to_string(),
+                        alpha: 128,
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Solid {
+                        elevation: 0.0,
+                        corners: [[0.0, 0.0], [10.0, 0.0], [0.0, 10.0], [10.0, 10.0]],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 3,
+                        layer: "0".to_string(),
+                        alpha: 255,
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Solid {
+                        elevation: 0.0,
+                        corners: [[20.0, 0.0], [30.0, 0.0], [20.0, 10.0], [30.0, 10.0]],
+                    },
+                },
+                // ACI 7 Chinese text must set LINE_FLAG_ACI7 in TXT0 order_and_flags
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 4,
+                        layer: "0".to_string(),
+                        color: CadColor::Aci(7),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Text {
+                        ins_pt: [0.0, 0.0, 0.0],
+                        align_pt: [0.0, 0.0],
+                        height: 5.0,
+                        rotation_rad: core::f64::consts::FRAC_PI_2,
+                        width_factor: 1.0,
+                        oblique_rad: 0.0,
+                        horiz_align: 0,
+                        vert_align: 0,
+                        style: "Standard".to_string(),
+                        raw_text: "建筑".to_string(),
+                    },
+                },
+                // INSERT on frozen layer must NOT expand its children!
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 5,
+                        layer: "L_FROZEN".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Insert {
+                        block_name: "UNIT".to_string(),
+                        ins_pt: [500.0, 500.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        rotation_rad: 0.0,
+                        num_cols: 1,
+                        num_rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                    },
+                },
+            ],
+        }];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let scene = &layouts[0].scene;
+        // Small r=0.15 circle must tessellate smoothly (>= 16 segments, not 4!) and mirror to x ~ -10.
+        assert!(
+            scene.lines.len() >= 16,
+            "small r=0.15 circle should have >= 16 segments, got {}",
+            scene.lines.len()
+        );
+        let circle_bbox = scene.entities[0].bbox_rte;
+        let cx_wcs = scene.head.origin_f64[0] + 0.5 * f64::from(circle_bbox[0] + circle_bbox[2]);
+        assert!(
+            (cx_wcs - (-10.0)).abs() < 0.1,
+            "mirrored OCS extrusion [0,0,-1] must map x=+10 to x=-10, got {cx_wcs}"
+        );
+
+        // Opaque triangles must strictly precede translucent triangles in TRI0.
+        assert_eq!(scene.tris.len(), 4);
+        assert_eq!(
+            unpack_order_flags(scene.tris[0].order_and_flags) & TRI_FLAG_TRANSLUCENT,
+            0
+        );
+        assert_eq!(
+            unpack_order_flags(scene.tris[1].order_and_flags) & TRI_FLAG_TRANSLUCENT,
+            0
+        );
+        assert_ne!(
+            unpack_order_flags(scene.tris[2].order_and_flags) & TRI_FLAG_TRANSLUCENT,
+            0
+        );
+        assert_ne!(
+            unpack_order_flags(scene.tris[3].order_and_flags) & TRI_FLAG_TRANSLUCENT,
+            0
+        );
+
+        // TXT0 ACI 7 flag must be set.
+        assert_eq!(scene.texts.len(), 1);
+        assert_ne!(
+            unpack_order_flags(scene.texts[0].order_and_flags) & LINE_FLAG_ACI7,
+            0
+        );
+
+        // Frozen INSERT at (500, 500) must not have been expanded.
+        assert!(scene.head.wcs_extents[2] < 100.0);
+
+        // MINSERT bomb budget check must return BudgetExceeded rather than OOM!
+        let mut bomb = CadDocument::new("dxf");
+        bomb.blocks.insert(
+            "CELL".to_string(),
+            CadBlock {
+                name: "CELL".to_string(),
+                base_pt: [0.0; 3],
+                entities: vec![CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [1.0, 0.0, 0.0],
+                    },
+                }],
+            },
+        );
+        bomb.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::Insert {
+                    block_name: "CELL".to_string(),
+                    ins_pt: [0.0; 3],
+                    scale: [1.0; 3],
+                    rotation_rad: 0.0,
+                    num_cols: 100,
+                    num_rows: 100,
+                    col_spacing: 2.0,
+                    row_spacing: 2.0,
+                },
+            }],
+        }];
+        let err = vectorize_document_with_budgets(&bomb, 500, 500).unwrap_err();
+        assert!(matches!(err, VectorizeError::BudgetExceeded(_)));
+    }
+
+    #[test]
+    fn rank_compresses_draw_order_above_22bit_limit() {
+        let huge = vec![
+            10u64,
+            1_000_000,
+            u64::from(MAX_DRAW_ORDER) + 50,
+            u64::from(MAX_DRAW_ORDER) + 5000,
+        ];
+        let compressed = compress_draw_orders(&huge);
+        assert_eq!(compressed.len(), 4);
+        for w in compressed.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        assert!(compressed.iter().all(|&v| v <= MAX_DRAW_ORDER));
+    }
+
+    #[test]
+    fn block_recursion_depth_cap_terminates_safely() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n2\r\nSELF_BLK\r\n10\r\n0\r\n20\r\n0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n10\r\n21\r\n0\r\n\
+0\r\nINSERT\r\n8\r\n0\r\n2\r\nSELF_BLK\r\n10\r\n5\r\n20\r\n0\r\n\
+0\r\nENDBLK\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nINSERT\r\n8\r\n0\r\n2\r\nSELF_BLK\r\n10\r\n0\r\n20\r\n0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        let layouts = vectorize_document(&doc).unwrap();
+        assert_eq!(layouts[0].scene.lines.len(), MAX_BLOCK_DEPTH);
     }
 }
