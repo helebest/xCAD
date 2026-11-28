@@ -1,6 +1,9 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use tokio::net::TcpListener;
-use xcad_server::build_app_router;
+use xcad_server::{
+    auth::AuthMode, build_app_router_with_config, ServerConfig, DEFAULT_MAX_CONCURRENCY,
+};
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -31,9 +34,24 @@ async fn shutdown_signal() {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr_str = std::env::var("XCAD_ADDR").unwrap_or_else(|_| String::from("127.0.0.1:8090"));
     let addr: SocketAddr = addr_str.parse()?;
+
+    let data_dir = std::env::var("XCAD_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("./data"));
+    let auth_mode = AuthMode::from_env().map_err(std::io::Error::other)?;
+    let max_concurrency = std::env::var("XCAD_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_CONCURRENCY);
+
+    let mut config = ServerConfig::new(data_dir);
+    config.auth_mode = auth_mode;
+    config.max_concurrent_conversions = max_concurrency;
+
+    let app = build_app_router_with_config(config)?;
     let listener = TcpListener::bind(addr).await?;
     println!("xcad-server listening on http://{addr}");
-    axum::serve(listener, build_app_router())
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())

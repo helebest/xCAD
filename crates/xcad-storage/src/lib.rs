@@ -1,64 +1,64 @@
-/// Maximum size of a single Pack Volume slice (64 MiB).
-pub const PACK_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub mod pack;
+pub mod repo;
 
-/// Six standard logical Pack storage volumes in xCAD.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum VolumeKind {
-    Source = 1,
-    Xcf2d = 2,
-    ReviewMedia = 3,
-    FontsXref = 4,
-    Xcf3d = 5,
-    Exports = 6,
+pub use pack::{
+    PackStore, VolumeKind, XcpkCodec, XcpkSliceHeader, XcpkSliceRef, MAX_SINGLE_SLICE_BYTES,
+    PACK_MAX_BYTES, XCPK_MAGIC, XCPK_VERSION,
+};
+pub use repo::{
+    DocumentDetail, DocumentSummary, LayoutRecord, NewDocumentInput, NewLayoutInput,
+    NewRevisionInput, RevisionRecord, StorageRepo, XCAD_SCHEMA_VERSION,
+};
+
+use std::fmt;
+
+/// Unified error type for `xcad-storage` pack and SQLite operations.
+#[derive(Debug)]
+pub enum StorageError {
+    Io(std::io::Error),
+    Sqlite(rusqlite::Error),
+    InvalidVolumeKind(u8),
+    InvalidCodec(u8),
+    SliceTooLarge { len: u64, max: u64 },
+    InvalidSliceHeader(&'static str),
+    ChecksumMismatch { expected: u64, actual: u64 },
+    DecompressionFailed(String),
+    LockPoisoned(&'static str),
 }
 
-impl VolumeKind {
-    /// Returns all six logical volumes in numeric order.
-    #[must_use]
-    pub const fn all() -> [Self; 6] {
-        [
-            Self::Source,
-            Self::Xcf2d,
-            Self::ReviewMedia,
-            Self::FontsXref,
-            Self::Xcf3d,
-            Self::Exports,
-        ]
-    }
-
-    /// Returns the numeric volume identifier (1..=6).
-    #[must_use]
-    pub const fn volume_id(self) -> u8 {
-        self as u8
-    }
-
-    /// Returns the canonical directory/prefix label for this volume.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Source => "source",
-            Self::Xcf2d => "xcf2d",
-            Self::ReviewMedia => "review_media",
-            Self::FontsXref => "fonts_xref",
-            Self::Xcf3d => "xcf3d",
-            Self::Exports => "exports",
+            Self::Io(e) => write!(f, "storage I/O error: {e}"),
+            Self::Sqlite(e) => write!(f, "storage SQLite error: {e}"),
+            Self::InvalidVolumeKind(v) => write!(f, "invalid pack volume kind: {v}"),
+            Self::InvalidCodec(c) => write!(f, "invalid pack codec: {c}"),
+            Self::SliceTooLarge { len, max } => {
+                write!(f, "pack slice length {len} exceeds maximum {max}")
+            }
+            Self::InvalidSliceHeader(msg) => write!(f, "invalid XCPK slice header: {msg}"),
+            Self::ChecksumMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "XCPK slice checksum mismatch: expected {expected:#018x}, got {actual:#018x}"
+                )
+            }
+            Self::DecompressionFailed(msg) => write!(f, "XCPK decompression failed: {msg}"),
+            Self::LockPoisoned(label) => write!(f, "storage lock poisoned: {label}"),
         }
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl std::error::Error for StorageError {}
 
-    #[test]
-    fn pack_limit_and_volumes_match_spec() {
-        assert_eq!(PACK_MAX_BYTES, 64 * 1024 * 1024);
-        let all = VolumeKind::all();
-        assert_eq!(all.len(), 6);
-        assert_eq!(all[0].volume_id(), 1);
-        assert_eq!(all[0].label(), "source");
-        assert_eq!(all[5].volume_id(), 6);
-        assert_eq!(all[5].label(), "exports");
+impl From<std::io::Error> for StorageError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<rusqlite::Error> for StorageError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Sqlite(value)
     }
 }

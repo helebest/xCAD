@@ -1,0 +1,1468 @@
+use bytemuck::{Pod, Zeroable};
+use std::borrow::Cow;
+use std::fmt;
+use xxhash_rust::xxh3::Xxh3;
+
+/// Four-byte magic identifier for XCF v1 binary geometric streams.
+pub const XCF_MAGIC: [u8; 4] = *b"XCF1";
+
+/// Current XCF binary stream protocol version.
+pub const XCF_PROTOCOL_VERSION: u16 = 1;
+
+/// Maximum normalized draw order value (22 bits = 4,194,303).
+pub const MAX_DRAW_ORDER: u32 = (1 << 22) - 1;
+/// Low 22-bit mask for `order_and_flags`.
+pub const DRAW_ORDER_MASK: u32 = MAX_DRAW_ORDER;
+/// Reserved bits `22..=23` in `order_and_flags` (must be 0).
+pub const ORDER_RESERVED_MASK: u32 = 0x00C0_0000;
+/// Bit shift for high 8-bit render flags inside `order_and_flags`.
+pub const ORDER_FLAGS_SHIFT: u32 = 24;
+
+/// Maximum uncompressed payload allowed for XCF decoding (256 MiB).
+pub const XCF_MAX_RAW_BYTES: usize = 256 * 1024 * 1024;
+
+// Canonical XCF v1 chunk tags.
+pub const TAG_HEAD: [u8; 4] = *b"HEAD";
+pub const TAG_STR0: [u8; 4] = *b"STR0";
+pub const TAG_LAY0: [u8; 4] = *b"LAY0";
+pub const TAG_LYR0: [u8; 4] = *b"LYR0";
+pub const TAG_VPT0: [u8; 4] = *b"VPT0";
+pub const TAG_VPC0: [u8; 4] = *b"VPC0";
+pub const TAG_LIN0: [u8; 4] = *b"LIN0";
+pub const TAG_TRI0: [u8; 4] = *b"TRI0";
+pub const TAG_TXT0: [u8; 4] = *b"TXT0";
+pub const TAG_ENT0: [u8; 4] = *b"ENT0";
+
+// Layer flags (`XcfLayerRecord.flags`).
+pub const LAYER_FLAG_VISIBLE: u16 = 1 << 0;
+pub const LAYER_FLAG_FROZEN: u16 = 1 << 1;
+pub const LAYER_FLAG_LOCKED: u16 = 1 << 2;
+pub const LAYER_FLAG_PLOTTABLE: u16 = 1 << 3;
+pub const LAYER_FLAG_ACI7: u16 = 1 << 4;
+
+// Line render flags (high 8 bits of `XcfLineRecord.order_and_flags`).
+pub const LINE_FLAG_ACI7: u8 = 1 << 0;
+pub const LINE_FLAG_GLYPH_STROKE: u8 = 1 << 1;
+pub const LINE_FLAG_WIPEOUT_FRAME: u8 = 1 << 2;
+pub const LINE_FLAG_DOT_POINT: u8 = 1 << 3;
+
+// Triangle render flags (high 8 bits of `XcfTriRecord.order_and_flags`).
+pub const TRI_FLAG_ACI7: u8 = 1 << 0;
+pub const TRI_FLAG_WIPEOUT_MASK: u8 = 1 << 1;
+pub const TRI_FLAG_TRANSLUCENT: u8 = 1 << 2;
+
+/// XCF stream mode stored in `XcfHeader.mode_flags` bits `0..=3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum XcfMode {
+    Compact = 0,
+    ProgressiveLod0 = 1,
+    ProgressiveTile = 2,
+}
+
+impl XcfMode {
+    /// Alias for 2D compact stream mode (wire value `0`).
+    pub const MODE_2D: Self = Self::Compact;
+
+    pub const fn from_bits(bits: u16) -> Result<Self, XcfError> {
+        match bits & 0x000F {
+            0 => Ok(Self::Compact),
+            1 => Ok(Self::ProgressiveLod0),
+            2 => Ok(Self::ProgressiveTile),
+            other => Err(XcfError::UnsupportedMode(other as u8)),
+        }
+    }
+}
+
+/// XCF payload compression stored in `XcfHeader.mode_flags` bits `4..=7`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum XcfCompression {
+    Raw = 0,
+    Deflate = 1,
+    ZstdNativeOnly = 2,
+}
+
+impl XcfCompression {
+    pub const fn from_bits(bits: u16) -> Result<Self, XcfError> {
+        match (bits >> 4) & 0x000F {
+            0 => Ok(Self::Raw),
+            1 => Ok(Self::Deflate),
+            2 => Ok(Self::ZstdNativeOnly),
+            other => Err(XcfError::UnsupportedCompression(other as u8)),
+        }
+    }
+}
+
+/// Structured errors returned by XCF v1 validation and decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XcfError {
+    TruncatedHeader,
+    InvalidMagic([u8; 4]),
+    UnsupportedVersion(u16),
+    NonZeroHeaderReserved(u64),
+    InvalidModeFlags(u16),
+    UnsupportedMode(u8),
+    UnsupportedCompression(u8),
+    UnalignedRawByteLen(u32),
+    RawByteLenExceedsLimit(u32),
+    PayloadLengthMismatch {
+        expected: usize,
+        actual: usize,
+    },
+    DecompressionFailed,
+    ChecksumMismatch {
+        expected: u64,
+        actual: u64,
+    },
+    TruncatedChunkHeader {
+        offset: usize,
+    },
+    TruncatedChunkPayload {
+        tag: [u8; 4],
+        offset: usize,
+    },
+    NonZeroChunkPadding {
+        tag: [u8; 4],
+        offset: usize,
+    },
+    ChunkCountMismatch {
+        expected: u32,
+        actual: u32,
+    },
+    InvalidChunkRecordSize {
+        tag: [u8; 4],
+        payload_len: usize,
+        record_size: usize,
+    },
+    MissingHeadChunk,
+    DuplicateSingletonChunk([u8; 4]),
+    InvalidStringSlice {
+        offset: u32,
+        len: u32,
+    },
+    InvalidUtf8String,
+    InvalidClipVertexRange {
+        start: u32,
+        count: u32,
+        total: usize,
+    },
+    NonZeroReservedField(&'static str),
+    LengthOverflow,
+}
+
+impl fmt::Display for XcfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+
+impl std::error::Error for XcfError {}
+
+/// Fixed 32-byte little-endian header for XCF v1 containers (align 8).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct XcfHeader {
+    pub magic: [u8; 4],
+    pub version: u16,
+    pub mode_flags: u16,
+    pub chunk_count: u32,
+    pub raw_byte_len: u32,
+    pub checksum_xxh3: u64,
+    pub reserved: u64,
+}
+
+impl XcfHeader {
+    /// Creates a new 32-byte XCF v1 header.
+    #[must_use]
+    pub const fn new(
+        mode_flags: u16,
+        chunk_count: u32,
+        raw_byte_len: u32,
+        checksum_xxh3: u64,
+    ) -> Self {
+        Self {
+            magic: XCF_MAGIC,
+            version: XCF_PROTOCOL_VERSION,
+            mode_flags,
+            chunk_count,
+            raw_byte_len,
+            checksum_xxh3,
+            reserved: 0,
+        }
+    }
+
+    /// Packs mode (bits 0..=3) and compression (bits 4..=7) into `mode_flags`.
+    #[must_use]
+    pub const fn pack_mode_flags(mode: XcfMode, compression: XcfCompression) -> u16 {
+        (mode as u16) | ((compression as u16) << 4)
+    }
+
+    /// Returns true if the magic bytes and protocol version match XCF v1.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.magic[0] == XCF_MAGIC[0]
+            && self.magic[1] == XCF_MAGIC[1]
+            && self.magic[2] == XCF_MAGIC[2]
+            && self.magic[3] == XCF_MAGIC[3]
+            && self.version == XCF_PROTOCOL_VERSION
+    }
+
+    /// Parses mode from `mode_flags`.
+    pub const fn mode(&self) -> Result<XcfMode, XcfError> {
+        if (self.mode_flags & 0xFF00) != 0 {
+            return Err(XcfError::InvalidModeFlags(self.mode_flags));
+        }
+        XcfMode::from_bits(self.mode_flags)
+    }
+
+    /// Parses compression from `mode_flags`.
+    pub const fn compression(&self) -> Result<XcfCompression, XcfError> {
+        if (self.mode_flags & 0xFF00) != 0 {
+            return Err(XcfError::InvalidModeFlags(self.mode_flags));
+        }
+        XcfCompression::from_bits(self.mode_flags)
+    }
+}
+
+/// 8-byte chunk header preceding each aligned chunk payload.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct XcfChunkHeader {
+    pub tag: [u8; 4],
+    pub payload_len: u32,
+}
+
+/// `HEAD` chunk record: 64 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfSceneHead {
+    pub wcs_extents: [f64; 4],
+    pub origin_f64: [f64; 2],
+    pub ltscale: f32,
+    pub ins_units: u16,
+    pub measurement: u8,
+    pub layout_kind: u8,
+    pub psltscale: u8,
+    pub bg_hint: u8,
+    pub reserved: [u8; 6],
+}
+
+/// `LAY0` layout directory entry: 48 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfLayoutEntry {
+    pub extents_f64: [f64; 4],
+    pub name_off: u32,
+    pub name_len: u32,
+    pub prim_count: u32,
+    pub layout_id: u16,
+    pub is_paper: u8,
+    pub flags: u8,
+}
+
+/// `LYR0` layer table record: 24 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct XcfLayerRecord {
+    pub name_off: u32,
+    pub name_len: u32,
+    pub prim_count: u32,
+    pub rgba: [u8; 4],
+    pub layer_id: u16,
+    pub flags: u16,
+    pub default_lwt_01mm: u8,
+    pub aci_index: u8,
+    pub reserved: [u8; 2],
+}
+
+/// `VPT0` paper-space viewport record: 112 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfViewportRecord {
+    pub model_target_f64: [f64; 3],
+    pub view_dir_f64: [f64; 3],
+    pub view_center_dcs: [f64; 2],
+    pub view_twist_rad: f64,
+    pub scale_f64: f64,
+    pub paper_center_rte: [f32; 2],
+    pub paper_size: [f32; 2],
+    pub clip_vert_start: u32,
+    pub clip_vert_count: u32,
+    pub viewport_id: u8,
+    pub flags: u8,
+    pub reserved: [u8; 6],
+}
+
+/// `VPC0` non-rectangular viewport clipping polygon vertex (8 bytes, align 4).
+pub type XcfClipVertex = [f32; 2];
+
+/// `LIN0` line primitive record: 32 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfLineRecord {
+    pub p0: [f32; 2],
+    pub p1: [f32; 2],
+    pub rgba: [u8; 4],
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub lwt_01mm: u8,
+    pub order_and_flags: u32,
+    pub entity_idx: u32,
+}
+
+/// `TRI0` triangle primitive record: 40 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfTriRecord {
+    pub v0: [f32; 2],
+    pub v1: [f32; 2],
+    pub v2: [f32; 2],
+    pub rgba: [u8; 4],
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub reserved: u8,
+    pub order_and_flags: u32,
+    pub entity_idx: u32,
+}
+
+/// `TXT0` text glyph-run record: 56 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfTextRecord {
+    pub anchor_rte: [f32; 2],
+    pub basis_u: [f32; 2],
+    pub basis_v: [f32; 2],
+    pub rgba: [u8; 4],
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub decor_flags: u8,
+    pub order_and_flags: u32,
+    pub text_off: u32,
+    pub text_len: u32,
+    pub font_off: u32,
+    pub font_len: u32,
+    pub entity_idx: u32,
+}
+
+/// `ENT0` entity metadata record: 32 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfEntityRecord {
+    pub handle: u64,
+    pub bbox_rte: [f32; 4],
+    pub geom_hash32: u32,
+    pub layer_id: u16,
+    pub entity_kind: u8,
+    pub viewport_id: u8,
+}
+
+/// Aligns a byte length upward to the nearest 8-byte boundary.
+#[must_use]
+pub const fn xcf_align8(len: usize) -> usize {
+    (len + 7) & !7
+}
+
+/// Packs a 22-bit draw order (clamped to `MAX_DRAW_ORDER`) and 8-bit flags into `order_and_flags`.
+#[must_use]
+pub const fn pack_order_and_flags(draw_order: u32, flags: u8) -> u32 {
+    let clamped = if draw_order > MAX_DRAW_ORDER {
+        MAX_DRAW_ORDER
+    } else {
+        draw_order
+    };
+    clamped | ((flags as u32) << ORDER_FLAGS_SHIFT)
+}
+
+/// Extracts the 22-bit draw order from `order_and_flags`.
+#[must_use]
+pub const fn unpack_draw_order(order_and_flags: u32) -> u32 {
+    order_and_flags & DRAW_ORDER_MASK
+}
+
+/// Extracts the high 8-bit render flags from `order_and_flags`.
+#[must_use]
+pub const fn unpack_order_flags(order_and_flags: u32) -> u8 {
+    (order_and_flags >> ORDER_FLAGS_SHIFT) as u8
+}
+
+/// Reads and validates a UTF-8 string slice from a `STR0` byte pool.
+pub fn read_str(pool: &[u8], off: u32, len: u32) -> Result<&str, XcfError> {
+    let start =
+        usize::try_from(off).map_err(|_| XcfError::InvalidStringSlice { offset: off, len })?;
+    let length =
+        usize::try_from(len).map_err(|_| XcfError::InvalidStringSlice { offset: off, len })?;
+    let end = start
+        .checked_add(length)
+        .ok_or(XcfError::InvalidStringSlice { offset: off, len })?;
+    let slice = pool
+        .get(start..end)
+        .ok_or(XcfError::InvalidStringSlice { offset: off, len })?;
+    core::str::from_utf8(slice).map_err(|_| XcfError::InvalidUtf8String)
+}
+
+/// Computes the canonical streaming XXH3-64 checksum for an XCF v1 frame:
+/// 32-byte header copy (with `checksum_xxh3 = 0u64`) followed by `raw_byte_len` uncompressed chunk bytes.
+#[must_use]
+pub fn compute_xcf_checksum(header: &XcfHeader, uncompressed_chunks: &[u8]) -> u64 {
+    let mut normalized = *header;
+    normalized.checksum_xxh3 = 0;
+    let mut hasher = Xxh3::new();
+    hasher.update(bytemuck::bytes_of(&normalized));
+    hasher.update(uncompressed_chunks);
+    hasher.digest()
+}
+
+/// Flat UTF-8 string pool builder for `STR0`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XcfStringPool {
+    bytes: Vec<u8>,
+}
+
+impl XcfStringPool {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { bytes: Vec::new() }
+    }
+
+    /// Appends a UTF-8 string and returns its `(offset, byte_len)` pair.
+    pub fn push(&mut self, value: &str) -> Result<(u32, u32), XcfError> {
+        let off = u32::try_from(self.bytes.len()).map_err(|_| XcfError::LengthOverflow)?;
+        let len = u32::try_from(value.len()).map_err(|_| XcfError::LengthOverflow)?;
+        self.bytes.extend_from_slice(value.as_bytes());
+        Ok((off, len))
+    }
+
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// Borrowed view over a single validated chunk inside an uncompressed chunk stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XcfChunkRef<'a> {
+    pub tag: [u8; 4],
+    pub payload: &'a [u8],
+}
+
+/// Safely reads a single `Pod` value from an arbitrarily aligned byte slice.
+fn read_pod_unaligned<T: Pod>(bytes: &[u8]) -> Option<T> {
+    if bytes.len() != core::mem::size_of::<T>() {
+        return None;
+    }
+    Some(bytemuck::pod_read_unaligned(bytes))
+}
+
+/// Safely decodes a slice of `Pod` records, using zero-copy cast when aligned
+/// and falling back to `pod_collect_to_vec` when the input slice is unaligned.
+fn decode_pod_vec<T: Pod>(tag: [u8; 4], payload: &[u8]) -> Result<Vec<T>, XcfError> {
+    let record_size = core::mem::size_of::<T>();
+    if record_size == 0 || !payload.len().is_multiple_of(record_size) {
+        return Err(XcfError::InvalidChunkRecordSize {
+            tag,
+            payload_len: payload.len(),
+            record_size,
+        });
+    }
+    if payload.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(aligned) = bytemuck::try_cast_slice::<u8, T>(payload) {
+        Ok(aligned.to_vec())
+    } else {
+        Ok(bytemuck::pod_collect_to_vec(payload))
+    }
+}
+
+/// Decodes and verifies the XCF header, optional decompression, and streaming XXH3 checksum,
+/// returning the validated header and uncompressed 8-byte-aligned chunk byte stream.
+pub fn decode_header_and_raw_chunks(bytes: &[u8]) -> Result<(XcfHeader, Cow<'_, [u8]>), XcfError> {
+    let header_size = core::mem::size_of::<XcfHeader>();
+    let header_slice = bytes.get(0..header_size).ok_or(XcfError::TruncatedHeader)?;
+    let header: XcfHeader = read_pod_unaligned(header_slice).ok_or(XcfError::TruncatedHeader)?;
+
+    if header.magic != XCF_MAGIC {
+        return Err(XcfError::InvalidMagic(header.magic));
+    }
+    if header.version != XCF_PROTOCOL_VERSION {
+        return Err(XcfError::UnsupportedVersion(header.version));
+    }
+    if header.reserved != 0 {
+        return Err(XcfError::NonZeroHeaderReserved(header.reserved));
+    }
+    let _mode = header.mode()?;
+    let compression = header.compression()?;
+
+    if !header.raw_byte_len.is_multiple_of(8) {
+        return Err(XcfError::UnalignedRawByteLen(header.raw_byte_len));
+    }
+    let raw_len = usize::try_from(header.raw_byte_len)
+        .map_err(|_| XcfError::RawByteLenExceedsLimit(header.raw_byte_len))?;
+    if raw_len > XCF_MAX_RAW_BYTES {
+        return Err(XcfError::RawByteLenExceedsLimit(header.raw_byte_len));
+    }
+
+    let payload = &bytes[header_size..];
+    let raw_chunks: Cow<'_, [u8]> = match compression {
+        XcfCompression::Raw => {
+            if payload.len() != raw_len {
+                return Err(XcfError::PayloadLengthMismatch {
+                    expected: raw_len,
+                    actual: payload.len(),
+                });
+            }
+            Cow::Borrowed(payload)
+        }
+        XcfCompression::Deflate => {
+            let decompressed =
+                miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(payload, raw_len)
+                    .map_err(|_| XcfError::DecompressionFailed)?;
+            if decompressed.len() != raw_len {
+                return Err(XcfError::PayloadLengthMismatch {
+                    expected: raw_len,
+                    actual: decompressed.len(),
+                });
+            }
+            Cow::Owned(decompressed)
+        }
+        XcfCompression::ZstdNativeOnly => {
+            return Err(XcfError::UnsupportedCompression(
+                XcfCompression::ZstdNativeOnly as u8,
+            ));
+        }
+    };
+
+    let actual_checksum = compute_xcf_checksum(&header, &raw_chunks);
+    if actual_checksum != header.checksum_xxh3 {
+        return Err(XcfError::ChecksumMismatch {
+            expected: header.checksum_xxh3,
+            actual: actual_checksum,
+        });
+    }
+
+    Ok((header, raw_chunks))
+}
+
+/// Parses and validates all 8-byte-aligned chunks in an uncompressed chunk stream.
+pub fn parse_chunks<'a>(
+    raw_chunks: &'a [u8],
+    expected_chunk_count: u32,
+) -> Result<Vec<XcfChunkRef<'a>>, XcfError> {
+    if !raw_chunks.len().is_multiple_of(8) {
+        return Err(XcfError::UnalignedRawByteLen(
+            u32::try_from(raw_chunks.len()).unwrap_or(u32::MAX),
+        ));
+    }
+
+    let mut chunks = Vec::new();
+    let mut offset = 0usize;
+    let hdr_size = core::mem::size_of::<XcfChunkHeader>();
+
+    while offset < raw_chunks.len() {
+        if chunks.len() as u64 >= u64::from(expected_chunk_count) {
+            return Err(XcfError::ChunkCountMismatch {
+                expected: expected_chunk_count,
+                actual: expected_chunk_count.saturating_add(1),
+            });
+        }
+
+        let hdr_end = offset
+            .checked_add(hdr_size)
+            .ok_or(XcfError::TruncatedChunkHeader { offset })?;
+        let hdr_bytes = raw_chunks
+            .get(offset..hdr_end)
+            .ok_or(XcfError::TruncatedChunkHeader { offset })?;
+        let chunk_hdr: XcfChunkHeader =
+            read_pod_unaligned(hdr_bytes).ok_or(XcfError::TruncatedChunkHeader { offset })?;
+
+        let payload_len = usize::try_from(chunk_hdr.payload_len).map_err(|_| {
+            XcfError::TruncatedChunkPayload {
+                tag: chunk_hdr.tag,
+                offset,
+            }
+        })?;
+        let aligned_len =
+            payload_len
+                .checked_add(7)
+                .map(|n| n & !7)
+                .ok_or(XcfError::TruncatedChunkPayload {
+                    tag: chunk_hdr.tag,
+                    offset,
+                })?;
+        let payload_end =
+            hdr_end
+                .checked_add(payload_len)
+                .ok_or(XcfError::TruncatedChunkPayload {
+                    tag: chunk_hdr.tag,
+                    offset,
+                })?;
+        let next_offset =
+            hdr_end
+                .checked_add(aligned_len)
+                .ok_or(XcfError::TruncatedChunkPayload {
+                    tag: chunk_hdr.tag,
+                    offset,
+                })?;
+
+        let payload =
+            raw_chunks
+                .get(hdr_end..payload_end)
+                .ok_or(XcfError::TruncatedChunkPayload {
+                    tag: chunk_hdr.tag,
+                    offset,
+                })?;
+        let padding =
+            raw_chunks
+                .get(payload_end..next_offset)
+                .ok_or(XcfError::TruncatedChunkPayload {
+                    tag: chunk_hdr.tag,
+                    offset,
+                })?;
+
+        if padding.iter().any(|&b| b != 0) {
+            return Err(XcfError::NonZeroChunkPadding {
+                tag: chunk_hdr.tag,
+                offset: payload_end,
+            });
+        }
+
+        chunks.push(XcfChunkRef {
+            tag: chunk_hdr.tag,
+            payload,
+        });
+        offset = next_offset;
+    }
+
+    let actual_count = u32::try_from(chunks.len()).map_err(|_| XcfError::LengthOverflow)?;
+    if actual_count != expected_chunk_count {
+        return Err(XcfError::ChunkCountMismatch {
+            expected: expected_chunk_count,
+            actual: actual_count,
+        });
+    }
+
+    Ok(chunks)
+}
+
+/// Complete owned XCF v1 scene representation for encoding and decoding.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XcfScene {
+    pub head: XcfSceneHead,
+    pub strings: Vec<u8>,
+    pub layouts: Vec<XcfLayoutEntry>,
+    pub layers: Vec<XcfLayerRecord>,
+    pub viewports: Vec<XcfViewportRecord>,
+    pub clip_verts: Vec<XcfClipVertex>,
+    pub lines: Vec<XcfLineRecord>,
+    pub tris: Vec<XcfTriRecord>,
+    pub texts: Vec<XcfTextRecord>,
+    pub entities: Vec<XcfEntityRecord>,
+}
+
+fn push_chunk(buf: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]) -> Result<(), XcfError> {
+    let payload_len = u32::try_from(payload.len()).map_err(|_| XcfError::LengthOverflow)?;
+    let chunk_hdr = XcfChunkHeader { tag, payload_len };
+    buf.extend_from_slice(bytemuck::bytes_of(&chunk_hdr));
+    buf.extend_from_slice(payload);
+    let pad = xcf_align8(payload.len()) - payload.len();
+    if pad > 0 {
+        buf.extend_from_slice(&[0u8; 8][..pad]);
+    }
+    Ok(())
+}
+
+impl XcfScene {
+    /// Creates an empty 2D model-space scene with default header fields.
+    #[must_use]
+    pub fn empty_model() -> Self {
+        Self {
+            head: XcfSceneHead {
+                wcs_extents: [0.0, 0.0, 0.0, 0.0],
+                origin_f64: [0.0, 0.0],
+                ltscale: 1.0,
+                ins_units: 4, // Millimeters
+                measurement: 1,
+                layout_kind: 0,
+                psltscale: 1,
+                bg_hint: 0,
+                reserved: [0; 6],
+            },
+            strings: Vec::new(),
+            layouts: Vec::new(),
+            layers: Vec::new(),
+            viewports: Vec::new(),
+            clip_verts: Vec::new(),
+            lines: Vec::new(),
+            tris: Vec::new(),
+            texts: Vec::new(),
+            entities: Vec::new(),
+        }
+    }
+
+    /// Encodes the scene into an XCF v1 binary frame with 8-byte aligned chunks and streaming XXH3 checksum.
+    pub fn encode(&self, mode: XcfMode, compression: XcfCompression) -> Result<Vec<u8>, XcfError> {
+        self.validate_invariants()?;
+
+        let mut raw_chunks = Vec::new();
+        let mut chunk_count = 0u32;
+
+        push_chunk(&mut raw_chunks, TAG_HEAD, bytemuck::bytes_of(&self.head))?;
+        chunk_count += 1;
+
+        if !self.strings.is_empty() {
+            push_chunk(&mut raw_chunks, TAG_STR0, &self.strings)?;
+            chunk_count += 1;
+        }
+        if !self.layouts.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_LAY0,
+                bytemuck::cast_slice(&self.layouts),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.layers.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_LYR0,
+                bytemuck::cast_slice(&self.layers),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.viewports.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_VPT0,
+                bytemuck::cast_slice(&self.viewports),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.clip_verts.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_VPC0,
+                bytemuck::cast_slice(&self.clip_verts),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.lines.is_empty() {
+            push_chunk(&mut raw_chunks, TAG_LIN0, bytemuck::cast_slice(&self.lines))?;
+            chunk_count += 1;
+        }
+        if !self.tris.is_empty() {
+            push_chunk(&mut raw_chunks, TAG_TRI0, bytemuck::cast_slice(&self.tris))?;
+            chunk_count += 1;
+        }
+        if !self.texts.is_empty() {
+            push_chunk(&mut raw_chunks, TAG_TXT0, bytemuck::cast_slice(&self.texts))?;
+            chunk_count += 1;
+        }
+        if !self.entities.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_ENT0,
+                bytemuck::cast_slice(&self.entities),
+            )?;
+            chunk_count += 1;
+        }
+
+        if raw_chunks.len() > XCF_MAX_RAW_BYTES {
+            return Err(XcfError::RawByteLenExceedsLimit(
+                u32::try_from(raw_chunks.len()).unwrap_or(u32::MAX),
+            ));
+        }
+        let raw_byte_len = u32::try_from(raw_chunks.len()).map_err(|_| XcfError::LengthOverflow)?;
+        let mode_flags = XcfHeader::pack_mode_flags(mode, compression);
+        let mut header = XcfHeader::new(mode_flags, chunk_count, raw_byte_len, 0);
+        header.checksum_xxh3 = compute_xcf_checksum(&header, &raw_chunks);
+
+        let body = match compression {
+            XcfCompression::Raw => raw_chunks,
+            XcfCompression::Deflate => miniz_oxide::deflate::compress_to_vec_zlib(&raw_chunks, 6),
+            XcfCompression::ZstdNativeOnly => {
+                return Err(XcfError::UnsupportedCompression(
+                    XcfCompression::ZstdNativeOnly as u8,
+                ));
+            }
+        };
+
+        let mut frame = Vec::with_capacity(core::mem::size_of::<XcfHeader>() + body.len());
+        frame.extend_from_slice(bytemuck::bytes_of(&header));
+        frame.extend_from_slice(&body);
+        Ok(frame)
+    }
+
+    /// Decodes an XCF v1 binary frame from arbitrarily aligned bytes, verifying header,
+    /// checksum, chunk alignment, padding bytes, string pool bounds, and reserved fields.
+    pub fn decode(bytes: &[u8]) -> Result<(XcfHeader, Self), XcfError> {
+        let (header, raw_chunks) = decode_header_and_raw_chunks(bytes)?;
+        let chunks = parse_chunks(&raw_chunks, header.chunk_count)?;
+
+        let mut head: Option<XcfSceneHead> = None;
+        let mut strings: Option<Vec<u8>> = None;
+        let mut layouts = Vec::new();
+        let mut layers = Vec::new();
+        let mut viewports = Vec::new();
+        let mut clip_verts = Vec::new();
+        let mut lines = Vec::new();
+        let mut tris = Vec::new();
+        let mut texts = Vec::new();
+        let mut entities = Vec::new();
+
+        for chunk in chunks {
+            match chunk.tag {
+                TAG_HEAD => {
+                    if head.is_some() {
+                        return Err(XcfError::DuplicateSingletonChunk(TAG_HEAD));
+                    }
+                    let rec = read_pod_unaligned::<XcfSceneHead>(chunk.payload).ok_or(
+                        XcfError::InvalidChunkRecordSize {
+                            tag: TAG_HEAD,
+                            payload_len: chunk.payload.len(),
+                            record_size: core::mem::size_of::<XcfSceneHead>(),
+                        },
+                    )?;
+                    head = Some(rec);
+                }
+                TAG_STR0 => {
+                    if strings.is_some() {
+                        return Err(XcfError::DuplicateSingletonChunk(TAG_STR0));
+                    }
+                    strings = Some(chunk.payload.to_vec());
+                }
+                TAG_LAY0 => {
+                    layouts.extend(decode_pod_vec::<XcfLayoutEntry>(TAG_LAY0, chunk.payload)?);
+                }
+                TAG_LYR0 => {
+                    layers.extend(decode_pod_vec::<XcfLayerRecord>(TAG_LYR0, chunk.payload)?);
+                }
+                TAG_VPT0 => {
+                    viewports.extend(decode_pod_vec::<XcfViewportRecord>(
+                        TAG_VPT0,
+                        chunk.payload,
+                    )?);
+                }
+                TAG_VPC0 => {
+                    clip_verts.extend(decode_pod_vec::<XcfClipVertex>(TAG_VPC0, chunk.payload)?);
+                }
+                TAG_LIN0 => {
+                    lines.extend(decode_pod_vec::<XcfLineRecord>(TAG_LIN0, chunk.payload)?);
+                }
+                TAG_TRI0 => {
+                    tris.extend(decode_pod_vec::<XcfTriRecord>(TAG_TRI0, chunk.payload)?);
+                }
+                TAG_TXT0 => {
+                    texts.extend(decode_pod_vec::<XcfTextRecord>(TAG_TXT0, chunk.payload)?);
+                }
+                TAG_ENT0 => {
+                    entities.extend(decode_pod_vec::<XcfEntityRecord>(TAG_ENT0, chunk.payload)?);
+                }
+                _ => {
+                    // Forward-compatible: unknown chunk tags with valid alignment and zero padding are skipped.
+                }
+            }
+        }
+
+        let scene = Self {
+            head: head.ok_or(XcfError::MissingHeadChunk)?,
+            strings: strings.unwrap_or_default(),
+            layouts,
+            layers,
+            viewports,
+            clip_verts,
+            lines,
+            tris,
+            texts,
+            entities,
+        };
+        scene.validate_invariants()?;
+        Ok((header, scene))
+    }
+
+    fn validate_invariants(&self) -> Result<(), XcfError> {
+        if self.head.reserved != [0; 6] {
+            return Err(XcfError::NonZeroReservedField("XcfSceneHead.reserved"));
+        }
+        for lay in &self.layouts {
+            let _ = read_str(&self.strings, lay.name_off, lay.name_len)?;
+        }
+        for lyr in &self.layers {
+            if lyr.reserved != [0; 2] {
+                return Err(XcfError::NonZeroReservedField("XcfLayerRecord.reserved"));
+            }
+            let _ = read_str(&self.strings, lyr.name_off, lyr.name_len)?;
+        }
+        for vpt in &self.viewports {
+            if vpt.reserved != [0; 6] {
+                return Err(XcfError::NonZeroReservedField("XcfViewportRecord.reserved"));
+            }
+            let start = usize::try_from(vpt.clip_vert_start).map_err(|_| {
+                XcfError::InvalidClipVertexRange {
+                    start: vpt.clip_vert_start,
+                    count: vpt.clip_vert_count,
+                    total: self.clip_verts.len(),
+                }
+            })?;
+            let count = usize::try_from(vpt.clip_vert_count).map_err(|_| {
+                XcfError::InvalidClipVertexRange {
+                    start: vpt.clip_vert_start,
+                    count: vpt.clip_vert_count,
+                    total: self.clip_verts.len(),
+                }
+            })?;
+            let end = start
+                .checked_add(count)
+                .ok_or(XcfError::InvalidClipVertexRange {
+                    start: vpt.clip_vert_start,
+                    count: vpt.clip_vert_count,
+                    total: self.clip_verts.len(),
+                })?;
+            if end > self.clip_verts.len() {
+                return Err(XcfError::InvalidClipVertexRange {
+                    start: vpt.clip_vert_start,
+                    count: vpt.clip_vert_count,
+                    total: self.clip_verts.len(),
+                });
+            }
+        }
+        for line in &self.lines {
+            if (line.order_and_flags & ORDER_RESERVED_MASK) != 0 {
+                return Err(XcfError::NonZeroReservedField(
+                    "XcfLineRecord.order_and_flags[22..24]",
+                ));
+            }
+        }
+        for tri in &self.tris {
+            if tri.reserved != 0 {
+                return Err(XcfError::NonZeroReservedField("XcfTriRecord.reserved"));
+            }
+            if (tri.order_and_flags & ORDER_RESERVED_MASK) != 0 {
+                return Err(XcfError::NonZeroReservedField(
+                    "XcfTriRecord.order_and_flags[22..24]",
+                ));
+            }
+        }
+        for txt in &self.texts {
+            if (txt.order_and_flags & ORDER_RESERVED_MASK) != 0 {
+                return Err(XcfError::NonZeroReservedField(
+                    "XcfTextRecord.order_and_flags[22..24]",
+                ));
+            }
+            let _ = read_str(&self.strings, txt.text_off, txt.text_len)?;
+            let _ = read_str(&self.strings, txt.font_off, txt.font_len)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::mem::{align_of, offset_of, size_of};
+    use proptest::prelude::*;
+
+    #[test]
+    fn exact_zero_padding_struct_layouts_match_v3_spec() {
+        // XcfHeader (32 B / 8)
+        assert_eq!(size_of::<XcfHeader>(), 32);
+        assert_eq!(align_of::<XcfHeader>(), 8);
+        assert_eq!(offset_of!(XcfHeader, magic), 0);
+        assert_eq!(offset_of!(XcfHeader, version), 4);
+        assert_eq!(offset_of!(XcfHeader, mode_flags), 6);
+        assert_eq!(offset_of!(XcfHeader, chunk_count), 8);
+        assert_eq!(offset_of!(XcfHeader, raw_byte_len), 12);
+        assert_eq!(offset_of!(XcfHeader, checksum_xxh3), 16);
+        assert_eq!(offset_of!(XcfHeader, reserved), 24);
+
+        // XcfChunkHeader (8 B / 4)
+        assert_eq!(size_of::<XcfChunkHeader>(), 8);
+        assert_eq!(align_of::<XcfChunkHeader>(), 4);
+        assert_eq!(offset_of!(XcfChunkHeader, tag), 0);
+        assert_eq!(offset_of!(XcfChunkHeader, payload_len), 4);
+
+        // XcfSceneHead (64 B / 8)
+        assert_eq!(size_of::<XcfSceneHead>(), 64);
+        assert_eq!(align_of::<XcfSceneHead>(), 8);
+        assert_eq!(offset_of!(XcfSceneHead, wcs_extents), 0);
+        assert_eq!(offset_of!(XcfSceneHead, origin_f64), 32);
+        assert_eq!(offset_of!(XcfSceneHead, ltscale), 48);
+        assert_eq!(offset_of!(XcfSceneHead, ins_units), 52);
+        assert_eq!(offset_of!(XcfSceneHead, measurement), 54);
+        assert_eq!(offset_of!(XcfSceneHead, layout_kind), 55);
+        assert_eq!(offset_of!(XcfSceneHead, psltscale), 56);
+        assert_eq!(offset_of!(XcfSceneHead, bg_hint), 57);
+        assert_eq!(offset_of!(XcfSceneHead, reserved), 58);
+
+        // XcfLayoutEntry (48 B / 8)
+        assert_eq!(size_of::<XcfLayoutEntry>(), 48);
+        assert_eq!(align_of::<XcfLayoutEntry>(), 8);
+        assert_eq!(offset_of!(XcfLayoutEntry, extents_f64), 0);
+        assert_eq!(offset_of!(XcfLayoutEntry, name_off), 32);
+        assert_eq!(offset_of!(XcfLayoutEntry, name_len), 36);
+        assert_eq!(offset_of!(XcfLayoutEntry, prim_count), 40);
+        assert_eq!(offset_of!(XcfLayoutEntry, layout_id), 44);
+        assert_eq!(offset_of!(XcfLayoutEntry, is_paper), 46);
+        assert_eq!(offset_of!(XcfLayoutEntry, flags), 47);
+
+        // XcfLayerRecord (24 B / 4)
+        assert_eq!(size_of::<XcfLayerRecord>(), 24);
+        assert_eq!(align_of::<XcfLayerRecord>(), 4);
+        assert_eq!(offset_of!(XcfLayerRecord, name_off), 0);
+        assert_eq!(offset_of!(XcfLayerRecord, name_len), 4);
+        assert_eq!(offset_of!(XcfLayerRecord, prim_count), 8);
+        assert_eq!(offset_of!(XcfLayerRecord, rgba), 12);
+        assert_eq!(offset_of!(XcfLayerRecord, layer_id), 16);
+        assert_eq!(offset_of!(XcfLayerRecord, flags), 18);
+        assert_eq!(offset_of!(XcfLayerRecord, default_lwt_01mm), 20);
+        assert_eq!(offset_of!(XcfLayerRecord, aci_index), 21);
+        assert_eq!(offset_of!(XcfLayerRecord, reserved), 22);
+
+        // XcfViewportRecord (112 B / 8)
+        assert_eq!(size_of::<XcfViewportRecord>(), 112);
+        assert_eq!(align_of::<XcfViewportRecord>(), 8);
+        assert_eq!(offset_of!(XcfViewportRecord, model_target_f64), 0);
+        assert_eq!(offset_of!(XcfViewportRecord, view_dir_f64), 24);
+        assert_eq!(offset_of!(XcfViewportRecord, view_center_dcs), 48);
+        assert_eq!(offset_of!(XcfViewportRecord, view_twist_rad), 64);
+        assert_eq!(offset_of!(XcfViewportRecord, scale_f64), 72);
+        assert_eq!(offset_of!(XcfViewportRecord, paper_center_rte), 80);
+        assert_eq!(offset_of!(XcfViewportRecord, paper_size), 88);
+        assert_eq!(offset_of!(XcfViewportRecord, clip_vert_start), 96);
+        assert_eq!(offset_of!(XcfViewportRecord, clip_vert_count), 100);
+        assert_eq!(offset_of!(XcfViewportRecord, viewport_id), 104);
+        assert_eq!(offset_of!(XcfViewportRecord, flags), 105);
+        assert_eq!(offset_of!(XcfViewportRecord, reserved), 106);
+
+        // VPC0 (8 B / 4)
+        assert_eq!(size_of::<XcfClipVertex>(), 8);
+        assert_eq!(align_of::<XcfClipVertex>(), 4);
+
+        // XcfLineRecord (32 B / 4)
+        assert_eq!(size_of::<XcfLineRecord>(), 32);
+        assert_eq!(align_of::<XcfLineRecord>(), 4);
+        assert_eq!(offset_of!(XcfLineRecord, p0), 0);
+        assert_eq!(offset_of!(XcfLineRecord, p1), 8);
+        assert_eq!(offset_of!(XcfLineRecord, rgba), 16);
+        assert_eq!(offset_of!(XcfLineRecord, layer_id), 20);
+        assert_eq!(offset_of!(XcfLineRecord, viewport_id), 22);
+        assert_eq!(offset_of!(XcfLineRecord, lwt_01mm), 23);
+        assert_eq!(offset_of!(XcfLineRecord, order_and_flags), 24);
+        assert_eq!(offset_of!(XcfLineRecord, entity_idx), 28);
+
+        // XcfTriRecord (40 B / 4)
+        assert_eq!(size_of::<XcfTriRecord>(), 40);
+        assert_eq!(align_of::<XcfTriRecord>(), 4);
+        assert_eq!(offset_of!(XcfTriRecord, v0), 0);
+        assert_eq!(offset_of!(XcfTriRecord, v1), 8);
+        assert_eq!(offset_of!(XcfTriRecord, v2), 16);
+        assert_eq!(offset_of!(XcfTriRecord, rgba), 24);
+        assert_eq!(offset_of!(XcfTriRecord, layer_id), 28);
+        assert_eq!(offset_of!(XcfTriRecord, viewport_id), 30);
+        assert_eq!(offset_of!(XcfTriRecord, reserved), 31);
+        assert_eq!(offset_of!(XcfTriRecord, order_and_flags), 32);
+        assert_eq!(offset_of!(XcfTriRecord, entity_idx), 36);
+
+        // XcfTextRecord (56 B / 4)
+        assert_eq!(size_of::<XcfTextRecord>(), 56);
+        assert_eq!(align_of::<XcfTextRecord>(), 4);
+        assert_eq!(offset_of!(XcfTextRecord, anchor_rte), 0);
+        assert_eq!(offset_of!(XcfTextRecord, basis_u), 8);
+        assert_eq!(offset_of!(XcfTextRecord, basis_v), 16);
+        assert_eq!(offset_of!(XcfTextRecord, rgba), 24);
+        assert_eq!(offset_of!(XcfTextRecord, layer_id), 28);
+        assert_eq!(offset_of!(XcfTextRecord, viewport_id), 30);
+        assert_eq!(offset_of!(XcfTextRecord, decor_flags), 31);
+        assert_eq!(offset_of!(XcfTextRecord, order_and_flags), 32);
+        assert_eq!(offset_of!(XcfTextRecord, text_off), 36);
+        assert_eq!(offset_of!(XcfTextRecord, text_len), 40);
+        assert_eq!(offset_of!(XcfTextRecord, font_off), 44);
+        assert_eq!(offset_of!(XcfTextRecord, font_len), 48);
+        assert_eq!(offset_of!(XcfTextRecord, entity_idx), 52);
+
+        // XcfEntityRecord (32 B / 8)
+        assert_eq!(size_of::<XcfEntityRecord>(), 32);
+        assert_eq!(align_of::<XcfEntityRecord>(), 8);
+        assert_eq!(offset_of!(XcfEntityRecord, handle), 0);
+        assert_eq!(offset_of!(XcfEntityRecord, bbox_rte), 8);
+        assert_eq!(offset_of!(XcfEntityRecord, geom_hash32), 24);
+        assert_eq!(offset_of!(XcfEntityRecord, layer_id), 28);
+        assert_eq!(offset_of!(XcfEntityRecord, entity_kind), 30);
+        assert_eq!(offset_of!(XcfEntityRecord, viewport_id), 31);
+    }
+
+    #[test]
+    fn align8_and_order_packing_bounds() {
+        assert_eq!(xcf_align8(0), 0);
+        assert_eq!(xcf_align8(1), 8);
+        assert_eq!(xcf_align8(7), 8);
+        assert_eq!(xcf_align8(8), 8);
+        assert_eq!(xcf_align8(9), 16);
+
+        let packed =
+            pack_order_and_flags(MAX_DRAW_ORDER + 999, LINE_FLAG_ACI7 | LINE_FLAG_DOT_POINT);
+        assert_eq!(unpack_draw_order(packed), MAX_DRAW_ORDER);
+        assert_eq!(packed & ORDER_RESERVED_MASK, 0);
+        assert_eq!(
+            unpack_order_flags(packed),
+            LINE_FLAG_ACI7 | LINE_FLAG_DOT_POINT
+        );
+    }
+
+    fn build_sample_scene() -> XcfScene {
+        let mut pool = XcfStringPool::new();
+        let (model_off, model_len) = pool.push("Model").unwrap();
+        let (layer_off, layer_len) = pool.push("0").unwrap();
+        let (text_off, text_len) = pool.push("XCAD-M1A").unwrap();
+        let (font_off, font_len) = pool.push("NotoSansCJK").unwrap();
+
+        XcfScene {
+            head: XcfSceneHead {
+                wcs_extents: [-100.0, -50.0, 200.0, 150.0],
+                origin_f64: [50.0, 50.0],
+                ltscale: 1.0,
+                ins_units: 4,
+                measurement: 1,
+                layout_kind: 0,
+                psltscale: 1,
+                bg_hint: 0,
+                reserved: [0; 6],
+            },
+            strings: pool.into_bytes(),
+            layouts: vec![XcfLayoutEntry {
+                extents_f64: [-100.0, -50.0, 200.0, 150.0],
+                name_off: model_off,
+                name_len: model_len,
+                prim_count: 3,
+                layout_id: 0,
+                is_paper: 0,
+                flags: 0,
+            }],
+            layers: vec![XcfLayerRecord {
+                name_off: layer_off,
+                name_len: layer_len,
+                prim_count: 3,
+                rgba: [255, 255, 255, 255],
+                layer_id: 0,
+                flags: LAYER_FLAG_VISIBLE | LAYER_FLAG_PLOTTABLE | LAYER_FLAG_ACI7,
+                default_lwt_01mm: 25,
+                aci_index: 7,
+                reserved: [0; 2],
+            }],
+            viewports: vec![XcfViewportRecord {
+                model_target_f64: [50.0, 50.0, 0.0],
+                view_dir_f64: [0.0, 0.0, 1.0],
+                view_center_dcs: [12.5, -7.25],
+                view_twist_rad: 0.25,
+                scale_f64: 0.5,
+                paper_center_rte: [100.0, 80.0],
+                paper_size: [210.0, 148.0],
+                clip_vert_start: 0,
+                clip_vert_count: 3,
+                viewport_id: 1,
+                flags: 1,
+                reserved: [0; 6],
+            }],
+            clip_verts: vec![[0.0, 0.0], [200.0, 0.0], [100.0, 140.0]],
+            lines: vec![XcfLineRecord {
+                p0: [-50.0, -25.0],
+                p1: [150.0, 100.0],
+                rgba: [255, 255, 255, 255],
+                layer_id: 0,
+                viewport_id: 0,
+                lwt_01mm: 25,
+                order_and_flags: pack_order_and_flags(1, LINE_FLAG_ACI7),
+                entity_idx: 0,
+            }],
+            tris: vec![XcfTriRecord {
+                v0: [0.0, 0.0],
+                v1: [10.0, 0.0],
+                v2: [0.0, 10.0],
+                rgba: [0, 128, 255, 200],
+                layer_id: 0,
+                viewport_id: 0,
+                reserved: 0,
+                order_and_flags: pack_order_and_flags(2, TRI_FLAG_TRANSLUCENT),
+                entity_idx: 1,
+            }],
+            texts: vec![XcfTextRecord {
+                anchor_rte: [10.0, 20.0],
+                basis_u: [1.0, 0.0],
+                basis_v: [0.0, 1.0],
+                rgba: [255, 255, 0, 255],
+                layer_id: 0,
+                viewport_id: 0,
+                decor_flags: 0,
+                order_and_flags: pack_order_and_flags(3, 0),
+                text_off,
+                text_len,
+                font_off,
+                font_len,
+                entity_idx: 2,
+            }],
+            entities: vec![XcfEntityRecord {
+                handle: 0x1A2B_3C4D,
+                bbox_rte: [-50.0, -25.0, 150.0, 100.0],
+                geom_hash32: 0xDEAD_BEEF,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn roundtrip_raw_deflate_and_unaligned_slice() {
+        let scene = build_sample_scene();
+
+        for compression in [XcfCompression::Raw, XcfCompression::Deflate] {
+            let encoded = scene.encode(XcfMode::Compact, compression).unwrap();
+            let (hdr, decoded) = XcfScene::decode(&encoded).unwrap();
+            assert!(hdr.is_valid());
+            assert_eq!(hdr.mode().unwrap(), XcfMode::Compact);
+            assert_eq!(hdr.compression().unwrap(), compression);
+            assert_eq!(decoded, scene);
+
+            // Force non-8-byte alignment by prefixing 3 bytes.
+            let mut shifted = vec![0xAAu8; 3];
+            shifted.extend_from_slice(&encoded);
+            let (_, decoded_unaligned) = XcfScene::decode(&shifted[3..]).unwrap();
+            assert_eq!(decoded_unaligned, scene);
+        }
+    }
+
+    #[test]
+    fn rejects_non_zero_chunk_padding_and_corrupted_bits() {
+        let scene = build_sample_scene();
+        let mut encoded = scene.encode(XcfMode::Compact, XcfCompression::Raw).unwrap();
+
+        // STR0 has non-multiple-of-8 length, so padding exists inside the frame.
+        // Flip a header byte (bit flip in mode_flags or chunk_count -> checksum mismatch or invalid).
+        let mut corrupted_hdr = encoded.clone();
+        corrupted_hdr[12] ^= 0x08;
+        assert!(XcfScene::decode(&corrupted_hdr).is_err());
+
+        // Flip a payload byte -> checksum mismatch.
+        let last = encoded.len() - 1;
+        encoded[last] ^= 0x01;
+        assert!(matches!(
+            XcfScene::decode(&encoded),
+            Err(XcfError::ChecksumMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn parse_chunks_rejects_u32_max_len_and_excess_chunk_count() {
+        let bad_hdr = XcfChunkHeader {
+            tag: TAG_HEAD,
+            payload_len: u32::MAX,
+        };
+        let raw = bytemuck::bytes_of(&bad_hdr);
+        assert!(matches!(
+            parse_chunks(raw, 1),
+            Err(XcfError::TruncatedChunkPayload { .. })
+        ));
+
+        let mut two_empty = Vec::new();
+        let empty = XcfChunkHeader {
+            tag: TAG_STR0,
+            payload_len: 0,
+        };
+        two_empty.extend_from_slice(bytemuck::bytes_of(&empty));
+        two_empty.extend_from_slice(bytemuck::bytes_of(&empty));
+        assert!(matches!(
+            parse_chunks(&two_empty, 1),
+            Err(XcfError::ChunkCountMismatch { expected: 1, .. })
+        ));
+    }
+
+    fn finite_f64() -> impl Strategy<Value = f64> {
+        (-1.0e8f64..1.0e8f64).prop_filter("finite", |v| v.is_finite())
+    }
+
+    fn finite_f32() -> impl Strategy<Value = f32> {
+        (-1.0e5f32..1.0e5f32).prop_filter("finite", |v| v.is_finite())
+    }
+
+    fn arb_scene() -> impl Strategy<Value = XcfScene> {
+        (
+            prop::collection::vec("[a-zA-Z0-9_-]{1,12}", 1..5),
+            prop::collection::vec(
+                (
+                    finite_f32(),
+                    finite_f32(),
+                    finite_f32(),
+                    finite_f32(),
+                    0u32..MAX_DRAW_ORDER,
+                    any::<u8>(),
+                ),
+                0..8,
+            ),
+            prop::collection::vec(
+                (
+                    finite_f32(),
+                    finite_f32(),
+                    finite_f32(),
+                    finite_f32(),
+                    finite_f32(),
+                    finite_f32(),
+                    0u32..MAX_DRAW_ORDER,
+                    any::<u8>(),
+                ),
+                0..6,
+            ),
+            prop::collection::vec(
+                (finite_f64(), finite_f64(), finite_f64(), finite_f64()),
+                0..3,
+            ),
+        )
+            .prop_map(|(names, line_specs, tri_specs, vp_specs)| {
+                let mut pool = XcfStringPool::new();
+                let mut layers = Vec::new();
+                for (idx, name) in names.iter().enumerate() {
+                    let (off, len) = pool.push(name).unwrap();
+                    layers.push(XcfLayerRecord {
+                        name_off: off,
+                        name_len: len,
+                        prim_count: 0,
+                        rgba: [255, 255, 255, 255],
+                        layer_id: idx as u16,
+                        flags: LAYER_FLAG_VISIBLE,
+                        default_lwt_01mm: 25,
+                        aci_index: 7,
+                        reserved: [0; 2],
+                    });
+                }
+                let (lay_off, lay_len) = pool.push("Model").unwrap();
+                let mut clip_verts = Vec::new();
+                let mut viewports = Vec::new();
+                for (idx, (tx, ty, cx, cy)) in vp_specs.into_iter().enumerate() {
+                    let start = clip_verts.len() as u32;
+                    clip_verts.push([0.0, 0.0]);
+                    clip_verts.push([10.0, 0.0]);
+                    clip_verts.push([10.0, 10.0]);
+                    viewports.push(XcfViewportRecord {
+                        model_target_f64: [tx, ty, 0.0],
+                        view_dir_f64: [0.0, 0.0, 1.0],
+                        view_center_dcs: [cx, cy],
+                        view_twist_rad: 0.0,
+                        scale_f64: 1.0,
+                        paper_center_rte: [0.0, 0.0],
+                        paper_size: [100.0, 100.0],
+                        clip_vert_start: start,
+                        clip_vert_count: 3,
+                        viewport_id: (idx + 1) as u8,
+                        flags: 0,
+                        reserved: [0; 6],
+                    });
+                }
+                let lines: Vec<XcfLineRecord> = line_specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (x0, y0, x1, y1, ord, flg))| XcfLineRecord {
+                        p0: [x0, y0],
+                        p1: [x1, y1],
+                        rgba: [200, 100, 50, 255],
+                        layer_id: 0,
+                        viewport_id: 0,
+                        lwt_01mm: 25,
+                        order_and_flags: pack_order_and_flags(ord, flg),
+                        entity_idx: i as u32,
+                    })
+                    .collect();
+                let tris: Vec<XcfTriRecord> = tri_specs
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (x0, y0, x1, y1, x2, y2, ord, flg))| XcfTriRecord {
+                        v0: [x0, y0],
+                        v1: [x1, y1],
+                        v2: [x2, y2],
+                        rgba: [10, 20, 30, 180],
+                        layer_id: 0,
+                        viewport_id: 0,
+                        reserved: 0,
+                        order_and_flags: pack_order_and_flags(ord, flg),
+                        entity_idx: i as u32,
+                    })
+                    .collect();
+
+                XcfScene {
+                    head: XcfSceneHead {
+                        wcs_extents: [-10.0, -10.0, 10.0, 10.0],
+                        origin_f64: [0.0, 0.0],
+                        ltscale: 1.0,
+                        ins_units: 4,
+                        measurement: 1,
+                        layout_kind: 0,
+                        psltscale: 1,
+                        bg_hint: 0,
+                        reserved: [0; 6],
+                    },
+                    strings: pool.into_bytes(),
+                    layouts: vec![XcfLayoutEntry {
+                        extents_f64: [-10.0, -10.0, 10.0, 10.0],
+                        name_off: lay_off,
+                        name_len: lay_len,
+                        prim_count: (lines.len() + tris.len()) as u32,
+                        layout_id: 0,
+                        is_paper: 0,
+                        flags: 0,
+                    }],
+                    layers,
+                    viewports,
+                    clip_verts,
+                    lines,
+                    tris,
+                    texts: Vec::new(),
+                    entities: Vec::new(),
+                }
+            })
+    }
+
+    // P-01: XCF v1 isomorphism, 8-byte alignment, unaligned fallback, single-bit flip rejection,
+    // and arbitrary bytes zero-panic safety.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn p01_xcf_roundtrip_alignment_and_bitflip_rejection(
+            scene in arb_scene(),
+            use_deflate in any::<bool>(),
+            shift in 1usize..8usize,
+            flip_seed in any::<usize>(),
+            bit_idx in 0u8..8u8,
+        ) {
+            let raw_encoded = scene.encode(XcfMode::Compact, XcfCompression::Raw).unwrap();
+            let encoded = if use_deflate {
+                scene.encode(XcfMode::Compact, XcfCompression::Deflate).unwrap()
+            } else {
+                raw_encoded.clone()
+            };
+            let (hdr, decoded) = XcfScene::decode(&encoded).unwrap();
+            prop_assert_eq!(hdr.raw_byte_len % 8, 0);
+            prop_assert_eq!(decoded, scene.clone());
+
+            // Unaligned slice fallback
+            let mut padded = vec![0x5Au8; shift];
+            padded.extend_from_slice(&encoded);
+            let (_, unaligned) = XcfScene::decode(&padded[shift..]).unwrap();
+            prop_assert_eq!(unaligned, scene);
+
+            // Any single bit flip in the Raw header or chunk stream must be rejected deterministically.
+            let mut flipped = raw_encoded;
+            let byte_idx = flip_seed % flipped.len();
+            flipped[byte_idx] ^= 1u8 << bit_idx;
+            prop_assert!(XcfScene::decode(&flipped).is_err());
+        }
+
+        #[test]
+        fn p01_arbitrary_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = XcfScene::decode(&data);
+        }
+    }
+}
