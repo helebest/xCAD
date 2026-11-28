@@ -13,3 +13,5 @@
 *.png binary
 *.ttf binary
 *.otf binary
+*.shx binary
+*.xz binary

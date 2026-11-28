@@ -58,9 +58,15 @@ async fn healthz_and_upload_download_negotiation_and_etag_304() {
     assert_eq!(json["status"], "ok");
     assert_eq!(json["xcfVersion"], 1);
 
-    // POST /api/v1/drawings
+    // POST /api/v1/drawings (real 4-line DXF)
     let boundary = "xcad-test-boundary-001";
-    let dxf_bytes = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    let dxf_bytes = b"\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n1000.0\r\n21\r\n0.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n1000.0\r\n20\r\n0.0\r\n11\r\n1000.0\r\n21\r\n600.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n1000.0\r\n20\r\n600.0\r\n11\r\n0.0\r\n21\r\n600.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n600.0\r\n11\r\n0.0\r\n21\r\n0.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
     let mp = build_multipart_body(boundary, "file", "sample-plan.dxf", dxf_bytes);
     let upload_resp = app
         .clone()
@@ -629,4 +635,206 @@ async fn bearer_auth_cors_preflight_and_error_paths_cover_200_304_400_401_403_40
         .await
         .unwrap();
     assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn real_dwg_wrong_extension_paper_viewports_and_malformed_resilience() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    // 1. Real R2000 CP936 DWG fixture uploaded with mismatched `.bin` and `.dxf` extensions.
+    let dwg_fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("xcad-dwg-sandbox")
+        .join("tests")
+        .join("fixtures")
+        .join("sample_r2000_cp936.dwg");
+    let dwg_bytes = std::fs::read(&dwg_fixture).expect("sample_r2000_cp936.dwg must exist");
+
+    for wrong_name in ["sample_r2000_cp936.dwg", "disguised.dxf", "opaque.bin"] {
+        let boundary = "xcad-dwg-real-boundary";
+        let mp = build_multipart_body(boundary, "file", wrong_name, &dwg_bytes);
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/drawings")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(Body::from(mp))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::CREATED,
+            "failed uploading {wrong_name}"
+        );
+        let json: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 1024 * 64).await.unwrap()).unwrap();
+        assert_eq!(
+            json["sourceFormat"], "dwg",
+            "magic sniff must classify {wrong_name} as dwg"
+        );
+
+        let xcf_url = json["layouts"][0]["xcfUrl"].as_str().unwrap();
+        let xcf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(xcf_url)
+                    .header(header::ACCEPT_ENCODING, "identity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(xcf_resp.status(), StatusCode::OK);
+        let xcf_bytes = to_bytes(xcf_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        let (_, scene) = XcfScene::decode(&xcf_bytes).unwrap();
+        assert!(
+            !scene.lines.is_empty(),
+            "DWG must vectorize lines/circle/polyline/SHX strokes"
+        );
+        assert!(
+            !scene.texts.is_empty(),
+            "CP936 Chinese text must route into TXT0"
+        );
+        let chinese_found = scene.texts.iter().any(|t| {
+            xcad_core::read_str(&scene.strings, t.text_off, t.text_len)
+                .map(|s| s.contains("建筑平面图"))
+                .unwrap_or(false)
+        });
+        assert!(
+            chinese_found,
+            "TXT0 must contain decoded CP936 Chinese text '建筑平面图'"
+        );
+    }
+
+    // 2. Real DXF uploaded with mismatched `.dwg` extension + paper-space multi-viewport & frozen layer filtering.
+    let multi_vp_dxf = b"\
+0\r\nSECTION\r\n2\r\nTABLES\r\n0\r\nTABLE\r\n2\r\nLAYER\r\n\
+0\r\nLAYER\r\n5\r\n1A\r\n2\r\nA-KEEP\r\n62\r\n1\r\n70\r\n0\r\n\
+0\r\nLAYER\r\n5\r\n1B\r\n2\r\nA-HIDE\r\n62\r\n3\r\n70\r\n0\r\n\
+0\r\nENDTAB\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\nA-KEEP\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n200.0\r\n21\r\n0.0\r\n\
+0\r\nLINE\r\n8\r\nA-HIDE\r\n10\r\n0.0\r\n20\r\n50.0\r\n11\r\n200.0\r\n21\r\n50.0\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n1\r\n69\r\n1\r\n10\r\n100.0\r\n20\r\n100.0\r\n40\r\n297.0\r\n41\r\n210.0\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n2\r\n69\r\n2\r\n10\r\n120.0\r\n20\r\n90.0\r\n40\r\n100.0\r\n41\r\n80.0\r\n12\r\n100.0\r\n22\r\n25.0\r\n45\r\n400.0\r\n51\r\n0.0\r\n331\r\n1B\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n3\r\n69\r\n3\r\n10\r\n220.0\r\n20\r\n90.0\r\n40\r\n60.0\r\n41\r\n60.0\r\n12\r\n100.0\r\n22\r\n25.0\r\n45\r\n300.0\r\n51\r\n0.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let mp_dxf = build_multipart_body("xcad-vp-boundary", "file", "actually_dxf.dwg", multi_vp_dxf);
+    let vp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=xcad-vp-boundary",
+                )
+                .body(Body::from(mp_dxf))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(vp_resp.status(), StatusCode::CREATED);
+    let vp_json: Value =
+        serde_json::from_slice(&to_bytes(vp_resp.into_body(), 1024 * 64).await.unwrap()).unwrap();
+    assert_eq!(vp_json["sourceFormat"], "dxf");
+    let layouts = vp_json["layouts"].as_array().unwrap();
+    assert_eq!(layouts.len(), 2, "must emit Model + Paper layout");
+    let paper_layout = layouts.iter().find(|l| l["isPaper"] == true).unwrap();
+    let paper_xcf_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(paper_layout["xcfUrl"].as_str().unwrap())
+                .header(header::ACCEPT_ENCODING, "identity")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(paper_xcf_resp.status(), StatusCode::OK);
+    let paper_bytes = to_bytes(paper_xcf_resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .unwrap();
+    let (_, paper_scene) = XcfScene::decode(&paper_bytes).unwrap();
+    assert_eq!(paper_scene.head.layout_kind, 1);
+    // Overall paper viewport id=1 skipped; two active viewports (id=2 and id=3) emitted as viewport_id=1 and 2.
+    assert_eq!(paper_scene.viewports.len(), 2);
+    let vp1_lines = paper_scene
+        .lines
+        .iter()
+        .filter(|l| l.viewport_id == 1)
+        .count();
+    let vp2_lines = paper_scene
+        .lines
+        .iter()
+        .filter(|l| l.viewport_id == 2)
+        .count();
+    assert_eq!(
+        vp1_lines, 1,
+        "viewport 1 freezes A-HIDE so only A-KEEP is baked"
+    );
+    assert_eq!(
+        vp2_lines, 2,
+        "viewport 2 freezes nothing so both model lines are baked"
+    );
+
+    // 3. Malformed drawing resilience (B-14): corrupt bytes and truncated AC1015 return 400 cleanly, server stays healthy.
+    for (bad_name, bad_payload) in [
+        (
+            "garbage.dxf",
+            b"NOT_A_VALID_CAD_FILE_AT_ALL_0xDEADBEEF".as_slice(),
+        ),
+        (
+            "corrupt.dwg",
+            b"AC1015\x00\xFF\xFE\x01\x02\x03\x04\x05".as_slice(),
+        ),
+    ] {
+        let mp_bad = build_multipart_body("xcad-bad-cad", "file", bad_name, bad_payload);
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/drawings")
+                    .header(
+                        header::CONTENT_TYPE,
+                        "multipart/form-data; boundary=xcad-bad-cad",
+                    )
+                    .body(Body::from(mp_bad))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad_name} must fail with 400 without crashing server"
+        );
+    }
+
+    // Confirm server remains responsive after malformed uploads.
+    let health = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/health")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
 }

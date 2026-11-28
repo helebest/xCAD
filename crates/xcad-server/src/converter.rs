@@ -10,6 +10,9 @@ use xcad_core::{
     LINE_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, XCF_MAGIC,
 };
 
+use xcad_dwg_sandbox::{parse_cad_bytes, DwgSandboxConfig, SandboxError};
+use xcad_vectorizer::{vectorize_document, VectorizeError};
+
 /// Output for a single converted CAD layout ready for XCPK storage.
 #[derive(Clone, Debug)]
 pub struct ConvertedLayout {
@@ -48,6 +51,114 @@ impl std::error::Error for ConvertError {}
 pub trait DrawingConverter: Send + Sync + 'static {
     fn convert(&self, filename: &str, source_path: &Path)
         -> Result<ConversionOutput, ConvertError>;
+}
+
+/// Real M1b converter combining `xcad-dwg-sandbox` (magic sniff + DXF + Wasmtime LibreDWG WASI)
+/// with `xcad-vectorizer` (block expansion, linetypes, SHX/TTF XOR text, viewport baking)
+/// plus `XCF1` passthrough support.
+#[derive(Clone, Debug, Default)]
+pub struct SandboxVectorizerConverter {
+    pub sandbox_config: DwgSandboxConfig,
+}
+
+impl SandboxVectorizerConverter {
+    #[must_use]
+    pub fn new(sandbox_config: DwgSandboxConfig) -> Self {
+        Self { sandbox_config }
+    }
+}
+
+impl DrawingConverter for SandboxVectorizerConverter {
+    fn convert(
+        &self,
+        _filename: &str,
+        source_path: &Path,
+    ) -> Result<ConversionOutput, ConvertError> {
+        let meta = fs::metadata(source_path)
+            .map_err(|e| ConvertError::Internal(format!("failed to stat temp upload: {e}")))?;
+        if meta.len() == 0 {
+            return Err(ConvertError::BadInput(
+                "uploaded drawing file is empty".to_string(),
+            ));
+        }
+
+        let bytes = fs::read(source_path)
+            .map_err(|e| ConvertError::Internal(format!("failed reading uploaded drawing: {e}")))?;
+
+        // Preserve M1a XCF1 passthrough behavior (validates & normalizes to Raw(0) preserving forward chunks).
+        if bytes.len() >= 4 && bytes[0..4] == XCF_MAGIC {
+            return passthrough_xcf(&bytes);
+        }
+
+        // Magic-byte sniffing + WASI DWG / pure-Rust DXF parsing (never relies on filename extension).
+        let doc = parse_cad_bytes(&bytes, &self.sandbox_config).map_err(|err| match err {
+            SandboxError::UnsupportedFormat(m) | SandboxError::MalformedInput(m) => {
+                ConvertError::BadInput(m)
+            }
+            SandboxError::Timeout(m)
+            | SandboxError::MemoryLimitExceeded(m)
+            | SandboxError::WasmNotFound(m)
+            | SandboxError::WasmRuntime(m)
+            | SandboxError::Io(m) => ConvertError::Internal(m),
+        })?;
+
+        let source_format = doc.source_format.clone();
+        let vectorized = vectorize_document(&doc).map_err(|err| match err {
+            VectorizeError::BudgetExceeded(m) => ConvertError::BadInput(m),
+            VectorizeError::Encode(m) => ConvertError::Internal(m),
+        })?;
+        let layouts = vectorized
+            .into_iter()
+            .map(|lay| ConvertedLayout {
+                name: lay.name,
+                is_paper: lay.is_paper,
+                xcf_raw_bytes: lay.xcf_raw_bytes,
+                prim_count: lay.prim_count,
+            })
+            .collect();
+
+        Ok(ConversionOutput {
+            source_format,
+            layouts,
+        })
+    }
+}
+
+fn passthrough_xcf(bytes: &[u8]) -> Result<ConversionOutput, ConvertError> {
+    let (hdr, scene) = XcfScene::decode(bytes)
+        .map_err(|e| ConvertError::BadInput(format!("malformed XCF1 stream: {e}")))?;
+    let (_, raw_chunks) = decode_header_and_raw_chunks(bytes)
+        .map_err(|e| ConvertError::BadInput(format!("malformed XCF1 chunks: {e}")))?;
+    let mode = hdr
+        .mode()
+        .map_err(|e| ConvertError::BadInput(format!("invalid XCF mode: {e}")))?;
+
+    let mut raw_hdr = hdr;
+    raw_hdr.mode_flags = XcfHeader::pack_mode_flags(mode, XcfCompression::Raw);
+    raw_hdr.checksum_xxh3 = compute_xcf_checksum(&raw_hdr, &raw_chunks);
+
+    let mut xcf_raw = Vec::with_capacity(core::mem::size_of::<XcfHeader>() + raw_chunks.len());
+    xcf_raw.extend_from_slice(bytemuck::bytes_of(&raw_hdr));
+    xcf_raw.extend_from_slice(&raw_chunks);
+
+    let layout_name = scene
+        .layouts
+        .first()
+        .and_then(|lay| read_str(&scene.strings, lay.name_off, lay.name_len).ok())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Model")
+        .to_string();
+    let prim_count =
+        u32::try_from(scene.lines.len() + scene.tris.len() + scene.texts.len()).unwrap_or(u32::MAX);
+    Ok(ConversionOutput {
+        source_format: "xcf".to_string(),
+        layouts: vec![ConvertedLayout {
+            name: layout_name,
+            is_paper: scene.head.layout_kind != 0,
+            xcf_raw_bytes: xcf_raw,
+            prim_count,
+        }],
+    })
 }
 
 /// M1a synthetic & XCF-passthrough converter producing valid `XCF v1` `Raw(0)` streams.

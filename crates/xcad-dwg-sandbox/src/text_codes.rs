@@ -1,0 +1,790 @@
+//! Shared CAD text escape, single-line control code (`%%`), and `MTEXT` inline format decoder.
+//!
+//! Shared by both the DWG WASI sandbox and the pure-Rust DXF parser.
+
+use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS, WINDOWS_1252};
+
+/// Private Use Area base for GB structural steel rebar symbols (`%%130..%%133`).
+pub const REBAR_PUA_BASE: u32 = 0xE130;
+pub const REBAR_GRADE1_CHAR: char = '\u{E130}'; // %%130 HPB300 (Grade I)
+pub const REBAR_GRADE2_CHAR: char = '\u{E131}'; // %%131 HRB335 (Grade II)
+pub const REBAR_GRADE3_CHAR: char = '\u{E132}'; // %%132 HRB400 (Grade III)
+pub const REBAR_GRADE4_CHAR: char = '\u{E133}'; // %%133 HRB500 (Grade IV)
+
+/// Maximum `{ ... }` nesting depth in `MTEXT` scope stack.
+pub const MAX_SCOPE_DEPTH: usize = 64;
+
+/// Active inline formatting state inside an `MTEXT` or `TEXT` span.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InlineStyle {
+    pub font: Option<String>,
+    pub height_factor: f64,
+    pub abs_height: Option<f64>,
+    pub width_factor: f64,
+    pub oblique_deg: f64,
+    pub tracking: f64,
+    /// Vertical alignment (`0` = bottom, `1` = center, `2` = top).
+    pub alignment: u8,
+    /// Optional ACI color override (`1..=255`).
+    pub color_aci: Option<u8>,
+    pub underline: bool,
+    pub overline: bool,
+    pub strikethrough: bool,
+}
+
+impl Default for InlineStyle {
+    fn default() -> Self {
+        Self {
+            font: None,
+            height_factor: 1.0,
+            abs_height: None,
+            width_factor: 1.0,
+            oblique_deg: 0.0,
+            tracking: 1.0,
+            alignment: 0,
+            color_aci: None,
+            underline: false,
+            overline: false,
+            strikethrough: false,
+        }
+    }
+}
+
+/// Stacked fraction style in `MTEXT` (`\S...;`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackStyle {
+    /// Horizontal bar (`/`).
+    Horizontal,
+    /// Diagonal bar (`#`).
+    Diagonal,
+    /// Tolerance stack without bar (`^`).
+    Tolerance,
+}
+
+/// A single styled run inside a decoded paragraph line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedTextSpan {
+    pub text: String,
+    pub style: InlineStyle,
+    /// Optional stacked fraction payload `(numerator, denominator, style)`.
+    pub stacked: Option<(String, String, StackStyle)>,
+}
+
+/// A decoded CAD text block organized into paragraphs (lines).
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedTextBlock {
+    pub paragraphs: Vec<Vec<DecodedTextSpan>>,
+}
+
+impl DecodedTextBlock {
+    /// Flattens all paragraphs into plain Unicode text separated by `\n`.
+    #[must_use]
+    pub fn plain_text(&self) -> String {
+        let mut out = String::new();
+        for (i, para) in self.paragraphs.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+            }
+            for span in para {
+                if let Some((num, den, kind)) = &span.stacked {
+                    out.push_str(num);
+                    match kind {
+                        StackStyle::Horizontal => out.push('/'),
+                        StackStyle::Diagonal => out.push('/'),
+                        StackStyle::Tolerance => out.push(' '),
+                    }
+                    out.push_str(den);
+                } else {
+                    out.push_str(&span.text);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Decodes `\U+XXXX` and `\M+nXXXX` Unicode/MBCS escapes (used in both DWG and DXF strings).
+#[must_use]
+pub fn decode_unicode_and_mif_escapes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'\\' && i + 2 < len {
+            // \U+XXXX or \u+XXXX
+            if (bytes[i + 1] == b'U' || bytes[i + 1] == b'u')
+                && bytes[i + 2] == b'+'
+                && i + 7 <= len
+            {
+                if let Ok(hex_str) = core::str::from_utf8(&bytes[i + 3..i + 7]) {
+                    if let Ok(code) = u32::from_str_radix(hex_str, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            i += 7;
+                            continue;
+                        }
+                    }
+                }
+            }
+            // \M+nXXXX (CIF / MIF multibyte escape)
+            if (bytes[i + 1] == b'M' || bytes[i + 1] == b'm')
+                && bytes[i + 2] == b'+'
+                && i + 8 <= len
+            {
+                let cp_digit = bytes[i + 3];
+                if let Ok(hex_str) = core::str::from_utf8(&bytes[i + 4..i + 8]) {
+                    if let Ok(val) = u16::from_str_radix(hex_str, 16) {
+                        if let Some(decoded) = decode_mif_code(cp_digit, val) {
+                            out.push_str(&decoded);
+                            i += 8;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        // Advance by one UTF-8 char safely.
+        let ch = input[i..].chars().next().unwrap_or('\u{FFFD}');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_mif_code(cp_digit: u8, val: u16) -> Option<String> {
+    let encoding = match cp_digit {
+        b'1' => SHIFT_JIS,
+        b'2' => BIG5,
+        b'3' | b'4' => EUC_KR,
+        b'5' => GB18030,
+        _ => WINDOWS_1252,
+    };
+    let raw = if val > 0xFF {
+        vec![(val >> 8) as u8, (val & 0xFF) as u8]
+    } else {
+        vec![val as u8]
+    };
+    let (decoded, _, _) = encoding.decode(&raw);
+    Some(decoded.into_owned())
+}
+
+/// Decodes a single-line CAD `TEXT` string (`\U+XXXX`, `\M+nXXXX`, and `%%` control codes).
+#[must_use]
+pub fn decode_single_line_text(raw: &str) -> DecodedTextBlock {
+    let pre = decode_unicode_and_mif_escapes(raw);
+    let mut style = InlineStyle::default();
+    let mut spans = Vec::new();
+    let mut cur = String::new();
+
+    let bytes = pre.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'%' && i + 2 < len && bytes[i + 1] == b'%' {
+            let next = bytes[i + 2];
+            match next {
+                b'c' | b'C' => {
+                    cur.push('⌀');
+                    i += 3;
+                    continue;
+                }
+                b'd' | b'D' => {
+                    cur.push('°');
+                    i += 3;
+                    continue;
+                }
+                b'p' | b'P' => {
+                    cur.push('±');
+                    i += 3;
+                    continue;
+                }
+                b'%' => {
+                    cur.push('%');
+                    i += 3;
+                    continue;
+                }
+                b'u' | b'U' => {
+                    if !cur.is_empty() {
+                        spans.push(DecodedTextSpan {
+                            text: core::mem::take(&mut cur),
+                            style: style.clone(),
+                            stacked: None,
+                        });
+                    }
+                    style.underline = !style.underline;
+                    i += 3;
+                    continue;
+                }
+                b'o' | b'O' => {
+                    if !cur.is_empty() {
+                        spans.push(DecodedTextSpan {
+                            text: core::mem::take(&mut cur),
+                            style: style.clone(),
+                            stacked: None,
+                        });
+                    }
+                    style.overline = !style.overline;
+                    i += 3;
+                    continue;
+                }
+                b'k' | b'K' => {
+                    if !cur.is_empty() {
+                        spans.push(DecodedTextSpan {
+                            text: core::mem::take(&mut cur),
+                            style: style.clone(),
+                            stacked: None,
+                        });
+                    }
+                    style.strikethrough = !style.strikethrough;
+                    i += 3;
+                    continue;
+                }
+                b'0'..=b'9' => {
+                    // Up to 3 decimal digits (`%%130..%%133` rebar symbols, or `%%nnn`).
+                    let mut end = i + 2;
+                    while end < len && end < i + 5 && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if let Ok(num_str) = core::str::from_utf8(&bytes[i + 2..end]) {
+                        if let Ok(code) = num_str.parse::<u32>() {
+                            if let Some(mapped) = map_percent_numeric_code(code) {
+                                cur.push(mapped);
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = pre[i..].chars().next().unwrap_or('\u{FFFD}');
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !cur.is_empty() || spans.is_empty() {
+        spans.push(DecodedTextSpan {
+            text: cur,
+            style,
+            stacked: None,
+        });
+    }
+
+    DecodedTextBlock {
+        paragraphs: vec![spans],
+    }
+}
+
+/// Maps numeric `%%nnn` codes, including GB structural steel rebar codes `%%130..%%133`.
+#[must_use]
+pub fn map_percent_numeric_code(code: u32) -> Option<char> {
+    match code {
+        130 => Some(REBAR_GRADE1_CHAR),
+        131 => Some(REBAR_GRADE2_CHAR),
+        132 => Some(REBAR_GRADE3_CHAR),
+        133 => Some(REBAR_GRADE4_CHAR),
+        32..=126 => char::from_u32(code),
+        127..=255 => char::from_u32(code),
+        _ => None,
+    }
+}
+
+/// Decodes an `MTEXT` formatted string with `{...}` scope stack, `\P`, `\~`, `\S`,
+/// `\f`, `\H`, `\W`, `\Q`, `\T`, `\A`, `\C`, `\L`, `\O`, `\U+`, `\M+`, and `%%` codes.
+#[must_use]
+pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
+    let pre = decode_unicode_and_mif_escapes(raw);
+    let mut paragraphs: Vec<Vec<DecodedTextSpan>> = Vec::new();
+    let mut cur_para: Vec<DecodedTextSpan> = Vec::new();
+    let mut cur_text = String::new();
+    let mut style = InlineStyle::default();
+    let mut stack: Vec<InlineStyle> = Vec::new();
+
+    let flush =
+        |cur_text: &mut String, cur_para: &mut Vec<DecodedTextSpan>, style: &InlineStyle| {
+            if !cur_text.is_empty() {
+                cur_para.push(DecodedTextSpan {
+                    text: core::mem::take(cur_text),
+                    style: style.clone(),
+                    stacked: None,
+                });
+            }
+        };
+
+    let bytes = pre.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        let b = bytes[i];
+        match b {
+            b'{' => {
+                flush(&mut cur_text, &mut cur_para, &style);
+                if stack.len() < MAX_SCOPE_DEPTH {
+                    stack.push(style.clone());
+                }
+                i += 1;
+            }
+            b'}' => {
+                flush(&mut cur_text, &mut cur_para, &style);
+                if let Some(prev) = stack.pop() {
+                    style = prev;
+                }
+                i += 1;
+            }
+            b'\r' => {
+                i += 1;
+            }
+            b'\n' => {
+                flush(&mut cur_text, &mut cur_para, &style);
+                paragraphs.push(core::mem::take(&mut cur_para));
+                i += 1;
+            }
+            b'%' if i + 2 < len && bytes[i + 1] == b'%' => {
+                // Handle %%c/%%d/%%p/%%%/%%130..%%133 inside MTEXT too.
+                let next = bytes[i + 2];
+                match next {
+                    b'c' | b'C' => {
+                        cur_text.push('⌀');
+                        i += 3;
+                    }
+                    b'd' | b'D' => {
+                        cur_text.push('°');
+                        i += 3;
+                    }
+                    b'p' | b'P' => {
+                        cur_text.push('±');
+                        i += 3;
+                    }
+                    b'%' => {
+                        cur_text.push('%');
+                        i += 3;
+                    }
+                    b'0'..=b'9' => {
+                        let mut end = i + 2;
+                        while end < len && end < i + 5 && bytes[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                        if let Some(ch) = core::str::from_utf8(&bytes[i + 2..end])
+                            .ok()
+                            .and_then(|s| s.parse::<u32>().ok())
+                            .and_then(map_percent_numeric_code)
+                        {
+                            cur_text.push(ch);
+                            i = end;
+                        } else {
+                            cur_text.push('%');
+                            i += 1;
+                        }
+                    }
+                    _ => {
+                        cur_text.push('%');
+                        i += 1;
+                    }
+                }
+            }
+            b'\\' if i + 1 < len => {
+                let code = bytes[i + 1];
+                match code {
+                    b'\\' | b'{' | b'}' => {
+                        cur_text.push(code as char);
+                        i += 2;
+                    }
+                    b'~' => {
+                        cur_text.push(' ');
+                        i += 2;
+                    }
+                    b'P' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        paragraphs.push(core::mem::take(&mut cur_para));
+                        i += 2;
+                    }
+                    b'L' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        style.underline = true;
+                        i += 2;
+                    }
+                    b'l' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        style.underline = false;
+                        i += 2;
+                    }
+                    b'O' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        style.overline = true;
+                        i += 2;
+                    }
+                    b'o' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        style.overline = false;
+                        i += 2;
+                    }
+                    b'K' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        style.strikethrough = true;
+                        i += 2;
+                    }
+                    b'k' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        style.strikethrough = false;
+                        i += 2;
+                    }
+                    b'S' | b's' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            let (num, den, kind) = parse_stacked_arg(arg);
+                            cur_para.push(DecodedTextSpan {
+                                text: format!("{num}/{den}"),
+                                style: style.clone(),
+                                stacked: Some((num, den, kind)),
+                            });
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'f' | b'F' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            let family = arg.split('|').next().unwrap_or("").trim();
+                            if !family.is_empty() {
+                                style.font = Some(family.to_string());
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'H' | b'h' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            let trimmed = arg.trim();
+                            if let Some(rel) = trimmed
+                                .strip_suffix('x')
+                                .or_else(|| trimmed.strip_suffix('X'))
+                            {
+                                if let Ok(v) = rel.parse::<f64>() {
+                                    if v.is_finite() && v > 0.0 {
+                                        style.height_factor =
+                                            (style.height_factor * v).clamp(0.05, 50.0);
+                                    }
+                                }
+                            } else if let Ok(v) = trimmed.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    style.abs_height = Some(v);
+                                }
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'W' | b'w' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            let trimmed = arg.trim().trim_end_matches(['x', 'X']);
+                            if let Ok(v) = trimmed.parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    style.width_factor = v.clamp(0.05, 20.0);
+                                }
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'Q' | b'q' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            if let Ok(v) = arg.trim().parse::<f64>() {
+                                if v.is_finite() {
+                                    style.oblique_deg = v.clamp(-85.0, 85.0);
+                                }
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'T' | b't' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            if let Ok(v) = arg.trim().parse::<f64>() {
+                                if v.is_finite() && v > 0.0 {
+                                    style.tracking = v.clamp(0.25, 10.0);
+                                }
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'A' | b'a' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            if let Ok(v) = arg.trim().parse::<u8>() {
+                                style.alignment = v.min(2);
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'C' | b'c' => {
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            if let Ok(v) = arg.trim().parse::<u16>() {
+                                style.color_aci = if v == 0 || v >= 256 {
+                                    None
+                                } else {
+                                    Some(v as u8)
+                                };
+                            }
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    b'p' => {
+                        // Paragraph properties (`\pxq...;`) - skip cleanly until semicolon.
+                        if let Some((_, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            i = next_idx;
+                        } else {
+                            i += 2;
+                        }
+                    }
+                    _ => {
+                        // Unknown escape: preserve literal character after backslash or advance safely.
+                        let ch = pre[i + 1..].chars().next().unwrap_or('\u{FFFD}');
+                        cur_text.push(ch);
+                        i += 1 + ch.len_utf8();
+                    }
+                }
+            }
+            _ => {
+                let ch = pre[i..].chars().next().unwrap_or('\u{FFFD}');
+                cur_text.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    flush(&mut cur_text, &mut cur_para, &style);
+    if !cur_para.is_empty() || paragraphs.is_empty() {
+        paragraphs.push(cur_para);
+    }
+
+    DecodedTextBlock { paragraphs }
+}
+
+fn read_until_semicolon(s: &str, start: usize) -> Option<(&str, usize)> {
+    let rest = s.get(start..)?;
+    let rel_end = rest.find(';')?;
+    Some((&rest[..rel_end], start + rel_end + 1))
+}
+
+fn parse_stacked_arg(arg: &str) -> (String, String, StackStyle) {
+    if let Some((a, b)) = arg.split_once('/') {
+        (a.to_string(), b.to_string(), StackStyle::Horizontal)
+    } else if let Some((a, b)) = arg.split_once('#') {
+        (a.to_string(), b.to_string(), StackStyle::Diagonal)
+    } else if let Some((a, b)) = arg.split_once('^') {
+        (a.to_string(), b.to_string(), StackStyle::Tolerance)
+    } else {
+        (arg.to_string(), String::new(), StackStyle::Horizontal)
+    }
+}
+
+/// Returns true if a Unicode scalar value is a CJK ideograph or fullwidth character
+/// eligible for per-character line wrapping in `MTEXT`.
+#[must_use]
+pub fn is_cjk_char(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x2E80..=0x2EFF
+            | 0x3000..=0x303F
+            | 0x3040..=0x30FF
+            | 0x31C0..=0x31EF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2A6DF
+    )
+}
+
+/// Wraps a decoded `MTEXT` block to a fixed reference width (`group 41`), using
+/// word-boundary breaks for Latin words and per-character wrapping for CJK text.
+#[must_use]
+pub fn wrap_mtext_block(
+    block: &DecodedTextBlock,
+    base_height: f64,
+    rect_width: f64,
+) -> DecodedTextBlock {
+    if !rect_width.is_finite()
+        || rect_width <= 0.0
+        || !base_height.is_finite()
+        || base_height <= 0.0
+    {
+        return block.clone();
+    }
+
+    let mut out_paragraphs: Vec<Vec<DecodedTextSpan>> = Vec::new();
+    for para in &block.paragraphs {
+        let mut cur_line: Vec<DecodedTextSpan> = Vec::new();
+        let mut cur_width = 0.0f64;
+
+        for span in para {
+            let eff_h = span.style.abs_height.unwrap_or(base_height) * span.style.height_factor;
+            let eff_wf = span.style.width_factor.max(0.05) * span.style.tracking.max(0.25);
+
+            if span.stacked.is_some() {
+                let sw = eff_h * 0.8 * eff_wf;
+                if cur_width > 0.0 && cur_width + sw > rect_width {
+                    out_paragraphs.push(core::mem::take(&mut cur_line));
+                    cur_width = 0.0;
+                }
+                cur_line.push(span.clone());
+                cur_width += sw;
+                continue;
+            }
+
+            let tokens = tokenize_for_wrap(&span.text);
+            let mut acc = String::new();
+            for tok in tokens {
+                let tok_w: f64 = tok
+                    .chars()
+                    .map(|c| {
+                        let unit = if is_cjk_char(c) { 1.0 } else { 0.62 };
+                        eff_h * unit * eff_wf
+                    })
+                    .sum();
+
+                if cur_width > 0.0 && cur_width + tok_w > rect_width {
+                    if !acc.is_empty() {
+                        cur_line.push(DecodedTextSpan {
+                            text: core::mem::take(&mut acc),
+                            style: span.style.clone(),
+                            stacked: None,
+                        });
+                    }
+                    out_paragraphs.push(core::mem::take(&mut cur_line));
+                    cur_width = 0.0;
+                    // Drop leading whitespace after a soft wrap.
+                    let trimmed = tok.trim_start();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let tw: f64 = trimmed
+                        .chars()
+                        .map(|c| {
+                            let unit = if is_cjk_char(c) { 1.0 } else { 0.62 };
+                            eff_h * unit * eff_wf
+                        })
+                        .sum();
+                    acc.push_str(trimmed);
+                    cur_width += tw;
+                } else {
+                    acc.push_str(&tok);
+                    cur_width += tok_w;
+                }
+            }
+            if !acc.is_empty() {
+                cur_line.push(DecodedTextSpan {
+                    text: acc,
+                    style: span.style.clone(),
+                    stacked: None,
+                });
+            }
+        }
+        out_paragraphs.push(cur_line);
+    }
+
+    if out_paragraphs.is_empty() {
+        out_paragraphs.push(Vec::new());
+    }
+    DecodedTextBlock {
+        paragraphs: out_paragraphs,
+    }
+}
+
+fn tokenize_for_wrap(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if is_cjk_char(ch) || ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(core::mem::take(&mut cur));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_single_line_control_and_rebar_codes() {
+        let block = decode_single_line_text("%%c25 %%p0.5 45%%d 100%%% %%130%%131%%132%%133");
+        let plain = block.plain_text();
+        assert_eq!(
+            plain,
+            format!(
+                "⌀25 ±0.5 45° 100% {}{}{}{}",
+                REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR
+            )
+        );
+    }
+
+    #[test]
+    fn decodes_unicode_and_mif_gb18030_escapes() {
+        // \U+4E2D = '中', \M+5CEC4 = GB18030 0xCE 0xC4 = '文'
+        let decoded = decode_unicode_and_mif_escapes(r"\U+4E2D\M+5CEC4");
+        assert_eq!(decoded, "中文");
+    }
+
+    #[test]
+    fn decodes_mtext_scope_stack_and_formatting_codes() {
+        let mtext = r"{\fSimSun|b0;{\H2x;\Q15;\C1;\L建筑\l}\~平面}\P{\S+0.5^-0.2;}";
+        let block = decode_mtext(mtext);
+        assert_eq!(block.paragraphs.len(), 2);
+        assert_eq!(block.paragraphs[0][0].text, "建筑");
+        assert!(block.paragraphs[0][0].style.underline);
+        assert_eq!(block.paragraphs[0][0].style.color_aci, Some(1));
+        assert!((block.paragraphs[0][0].style.oblique_deg - 15.0).abs() < 1e-9);
+        assert!((block.paragraphs[0][0].style.height_factor - 2.0).abs() < 1e-9);
+        // After closing inner brace, color & oblique reset to outer scope.
+        assert_eq!(block.paragraphs[0][1].text, " 平面");
+        assert_eq!(block.paragraphs[0][1].style.color_aci, None);
+        assert!((block.paragraphs[0][1].style.oblique_deg - 0.0).abs() < 1e-9);
+        assert_eq!(
+            block.paragraphs[1][0].stacked,
+            Some((
+                "+0.5".to_string(),
+                "-0.2".to_string(),
+                StackStyle::Tolerance
+            ))
+        );
+    }
+
+    #[test]
+    fn wraps_cjk_per_character_for_fixed_width() {
+        let block = decode_mtext("钢筋混凝土结构平面图");
+        let wrapped = wrap_mtext_block(&block, 10.0, 35.0);
+        assert!(wrapped.paragraphs.len() >= 3);
+    }
+}

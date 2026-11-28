@@ -1,70 +1,261 @@
-use core::fmt;
+//! xCAD CAD container sniffer, pure-Rust DXF parser, Wasmtime WASI LibreDWG sandbox,
+//! shared text control code decoder, and safe SHX/BigFont vector font VM.
 
-/// Lightweight summary produced by a CAD format parser adapter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ParsedCadSummary {
-    pub format: &'static str,
-    pub byte_len: usize,
-}
+pub mod dwg_wasi;
+pub mod dxf;
+pub mod ir;
+pub mod shx;
+pub mod sniff;
+pub mod text_codes;
 
-/// Errors emitted by sandboxed or native CAD parsing adapters.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SandboxError {
-    EmptyInput,
-    UnsupportedFormat(&'static str),
-}
+pub use dwg_wasi::{
+    compute_cwasm_cache_key, resolve_libredwg_wasm_path, DwgSandboxConfig, WasiDwgSandbox,
+    DEFAULT_WASM_MEMORY_CAP_BYTES, DEFAULT_WASM_TIMEOUT, MAX_WASM_MEMORY_CAP_BYTES,
+};
+pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
+pub use ir::{
+    CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
+    CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex,
+    CadTextStyle, CadViewport, SandboxError,
+};
+pub use shx::{
+    build_xcad_simplex_shx, ShxFont, ShxFormat, ShxGlyph, ShxStroke, MAX_SUBSHAPE_DEPTH,
+};
+pub use sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC};
+pub use text_codes::{
+    decode_mtext, decode_single_line_text, decode_unicode_and_mif_escapes, is_cjk_char,
+    map_percent_numeric_code, wrap_mtext_block, DecodedTextBlock, DecodedTextSpan, InlineStyle,
+    StackStyle, REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR,
+    REBAR_PUA_BASE,
+};
 
-impl fmt::Display for SandboxError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyInput => write!(f, "input drawing payload is empty"),
-            Self::UnsupportedFormat(fmt_name) => write!(f, "unsupported CAD format: {fmt_name}"),
-        }
-    }
-}
-
-impl std::error::Error for SandboxError {}
-
-/// Clean-boundary adapter contract for sandboxed and native CAD decoders.
-pub trait CadParseAdapter {
-    /// Returns the short format identifier handled by this adapter (e.g., `"dwg"`, `"dxf"`).
-    fn format_name(&self) -> &'static str;
-
-    /// Parses raw CAD bytes into a normalized summary or returns a structured error.
-    fn parse_bytes(&self, bytes: &[u8]) -> Result<ParsedCadSummary, SandboxError>;
-}
-
-/// Minimal DXF adapter stub used by workspace scaffolding tests.
-#[derive(Default, Debug)]
-pub struct DxfStubAdapter;
-
-impl CadParseAdapter for DxfStubAdapter {
-    fn format_name(&self) -> &'static str {
-        "dxf"
-    }
-
-    fn parse_bytes(&self, bytes: &[u8]) -> Result<ParsedCadSummary, SandboxError> {
-        if bytes.is_empty() {
-            return Err(SandboxError::EmptyInput);
-        }
-        Ok(ParsedCadSummary {
-            format: self.format_name(),
-            byte_len: bytes.len(),
-        })
+/// Parses arbitrary CAD bytes (DWG, Binary DXF, or ASCII DXF) purely by magic-byte sniffing,
+/// completely ignoring filename extensions.
+pub fn parse_cad_bytes(
+    bytes: &[u8],
+    config: &DwgSandboxConfig,
+) -> Result<CadDocument, SandboxError> {
+    match sniff_container(bytes) {
+        ContainerFormat::Dwg { .. } => WasiDwgSandbox::new(config.clone()).parse_dwg_bytes(bytes),
+        ContainerFormat::BinaryDxf | ContainerFormat::AsciiDxf { .. } => parse_dxf_bytes(bytes),
+        ContainerFormat::Unknown => Err(SandboxError::UnsupportedFormat(
+            "unrecognized CAD container magic".to_string(),
+        )),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::path::Path;
+    use tempfile::TempDir;
 
     #[test]
-    fn dxf_stub_handles_valid_and_empty_inputs() {
-        let adapter = DxfStubAdapter;
-        assert_eq!(adapter.format_name(), "dxf");
-        assert_eq!(adapter.parse_bytes(&[]), Err(SandboxError::EmptyInput));
-        let ok = adapter.parse_bytes(b"0\nSECTION\n").unwrap();
-        assert_eq!(ok.format, "dxf");
-        assert_eq!(ok.byte_len, 10);
+    fn real_wasmtime_parses_r2000_cp936_dwg_and_wrong_extension_magic_sniff() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sample_r2000_cp936.dwg");
+        let bytes = std::fs::read(&fixture).expect("sample_r2000_cp936.dwg fixture must exist");
+        assert_eq!(
+            sniff_container(&bytes),
+            ContainerFormat::Dwg {
+                version: "AC1015".to_string()
+            }
+        );
+
+        let cache_dir = TempDir::new().unwrap();
+        let cfg = DwgSandboxConfig {
+            cache_dir: Some(cache_dir.path().to_path_buf()),
+            ..DwgSandboxConfig::default()
+        };
+
+        // First call compiles & atomically caches `.cwasm`.
+        let doc1 = parse_cad_bytes(&bytes, &cfg).expect("Wasmtime WASI DWG decode must succeed");
+        let cached_files: Vec<_> = std::fs::read_dir(cache_dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("cwasm"))
+            .collect();
+        assert_eq!(
+            cached_files.len(),
+            1,
+            "expected exactly 1 atomic .cwasm cache file"
+        );
+
+        // Clear the in-memory `Arc<Module>` map so the 2nd call genuinely exercises
+        // `Module::deserialize_file` against the `.cwasm` artifact on disk!
+        crate::dwg_wasi::clear_in_memory_module_cache();
+        let doc2 = parse_cad_bytes(&bytes, &cfg)
+            .expect("disk .cwasm deserialization + DWG decode must succeed");
+        assert_eq!(doc1.source_format, "dwg");
+        assert_eq!(doc2.source_format, "dwg");
+        assert_eq!(doc1.header.version, "AC1015");
+
+        let model = doc1
+            .layouts
+            .iter()
+            .find(|l| !l.is_paper)
+            .expect("model layout must exist");
+
+        let mut saw_line = false;
+        let mut saw_circle = false;
+        let mut saw_closed_poly = false;
+        let mut saw_chinese_text = false;
+
+        for ent in &model.entities {
+            match &ent.kind {
+                CadEntityKind::Line { .. } => saw_line = true,
+                CadEntityKind::Circle { radius, .. } => {
+                    assert!((*radius - 100.0).abs() < 1e-6);
+                    saw_circle = true;
+                }
+                CadEntityKind::LwPolyline {
+                    closed, vertices, ..
+                } => {
+                    assert!(
+                        *closed,
+                        "DWG LWPOLYLINE 0x200 flag must normalize to closed=true"
+                    );
+                    assert_eq!(vertices.len(), 4);
+                    saw_closed_poly = true;
+                }
+                CadEntityKind::Text { raw_text, .. } => {
+                    let decoded = decode_single_line_text(raw_text).plain_text();
+                    assert!(
+                        decoded.contains("建筑平面图"),
+                        "pre-R2007 CP936 Chinese text must decode cleanly, got: {decoded:?} (raw={raw_text:?})"
+                    );
+                    assert!(
+                        decoded.contains("⌀25"),
+                        "%%c must decode to diameter symbol"
+                    );
+                    assert!(
+                        decoded.contains(REBAR_GRADE3_CHAR),
+                        "%%132 must decode to rebar Grade III PUA glyph"
+                    );
+                    saw_chinese_text = true;
+                }
+                _ => {}
+            }
+        }
+
+        assert!(saw_line, "expected LINE entity from DWG");
+        assert!(saw_circle, "expected CIRCLE entity from DWG");
+        assert!(
+            saw_closed_poly,
+            "expected closed LWPOLYLINE entity from DWG"
+        );
+        assert!(
+            saw_chinese_text,
+            "expected CP936 Chinese TEXT entity from DWG"
+        );
+
+        // Verify DWG LWPOLYLINE PLINEGEN flag bit 0x100 (256), NOT 0x80.
+        assert_eq!(
+            CadDocument::decode_dwg_lwpolyline_flags(0x0200),
+            (true, false)
+        );
+        assert_eq!(
+            CadDocument::decode_dwg_lwpolyline_flags(0x0100),
+            (false, true)
+        );
+        assert_eq!(
+            CadDocument::decode_dwg_lwpolyline_flags(0x0300),
+            (true, true)
+        );
+        assert_eq!(
+            CadDocument::decode_dwg_lwpolyline_flags(0x0080),
+            (false, false)
+        );
+
+        // Verify real binary DWG paper-space viewport fixup (id=1, 2, active=true) and exact 0.01 mm lineweights.
+        let vp_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("sample_r2000_paper_vp.dwg");
+        let vp_bytes = std::fs::read(&vp_fixture).expect("sample_r2000_paper_vp.dwg must exist");
+        let vp_doc =
+            parse_cad_bytes(&vp_bytes, &cfg).expect("DWG paper viewport decode must succeed");
+
+        let model_vp = vp_doc
+            .layouts
+            .iter()
+            .find(|l| !l.is_paper)
+            .expect("model layout");
+        let line_ent = model_vp
+            .entities
+            .iter()
+            .find(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+            .expect("model line must exist");
+        assert_eq!(
+            line_ent.common.lineweight,
+            CadLineweight::Mm100(35),
+            "DWG lineweight 0.35 mm must stay 35 (0.01 mm units), not divided by 10"
+        );
+
+        let paper_vp = vp_doc
+            .layouts
+            .iter()
+            .find(|l| l.is_paper)
+            .expect("paper layout");
+        let vps: Vec<&CadViewport> = paper_vp
+            .entities
+            .iter()
+            .filter_map(|e| match &e.kind {
+                CadEntityKind::Viewport(vp) => Some(vp),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            vps.len() >= 2,
+            "expected overall paper viewport (id=1) + model viewport (id=2), got {}",
+            vps.len()
+        );
+        assert!(
+            vps.iter().any(|vp| vp.id >= 2 && vp.active),
+            "binary DWG paper viewport id>=2 must be active (not dropped with id=0/on_off=0): {vps:?}"
+        );
+    }
+
+    // P-03: Container sniffer, DXF state machine, text_codes.rs, and SHX VM must terminate
+    // in finite steps with zero panics or arithmetic overflows on arbitrary mutated bytes.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn p03_total_safety_on_arbitrary_bytes(
+            raw in prop::collection::vec(any::<u8>(), 0..2048),
+            text in ".*",
+            glyph_code in 0u32..512u32,
+        ) {
+            let _ = sniff_container(&raw);
+            let _ = parse_dxf_bytes(&raw);
+
+            let single = decode_single_line_text(&text);
+            let _ = single.plain_text();
+            let mtext = decode_mtext(&text);
+            let wrapped = wrap_mtext_block(&mtext, 10.0, 40.0);
+            let _ = wrapped.plain_text();
+
+            // Mutate arbitrary bytes directly as SHX and with valid SHX headers to exercise all VM opcodes.
+            if let Ok(font) = ShxFont::parse(&raw) {
+                let _ = font.eval_glyph(glyph_code);
+            }
+            let mut unifont_mut = b"AutoCAD-86 unifont 1.0\r\n\x1a\x01\x00\x00\x00\x08\x00F\0\x06\x02\x00\x00\x00\x00\x41\x00".to_vec();
+            let bc_len = (raw.len().min(512)) as u16;
+            unifont_mut.extend_from_slice(&bc_len.to_le_bytes());
+            unifont_mut.extend_from_slice(&raw[..bc_len as usize]);
+            if let Ok(font) = ShxFont::parse(&unifont_mut) {
+                if let Some(g) = font.eval_glyph(0x41) {
+                    prop_assert!(g.advance.is_finite());
+                    for s in &g.strokes {
+                        prop_assert!(s.p0[0].is_finite() && s.p0[1].is_finite());
+                        prop_assert!(s.p1[0].is_finite() && s.p1[1].is_finite());
+                    }
+                }
+            }
+        }
     }
 }
