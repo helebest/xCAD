@@ -13,6 +13,7 @@
     "dev": "node scripts/dev.mjs",
     "verify:test": "node scripts/verify-test.mjs",
     "verify:triggers": "node .verify/triggers.mjs",
+    "check:licenses": "node scripts/check-licenses.mjs",
     "test:gates": "node scripts/test-gates.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",

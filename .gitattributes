@@ -1,0 +1,15 @@
+# Preserve exact line endings for CAD text formats
+*.dxf -text
+*.lin -text
+*.pat -text
+*.shp -text
+
+# Binary CAD, pack volume, XCF, SQLite, WASM, image, and font formats
+*.dwg binary
+*.xcpk binary
+*.xcf binary
+*.sqlite3 binary
+*.wasm binary
+*.png binary
+*.ttf binary
+*.otf binary

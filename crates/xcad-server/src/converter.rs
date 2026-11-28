@@ -1,0 +1,366 @@
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
+use xcad_core::{
+    aci_to_rgba, compute_rte_origin, compute_xcf_checksum, decode_header_and_raw_chunks,
+    pack_order_and_flags, read_str, wcs_to_rte, XcfCompression, XcfEntityRecord, XcfHeader,
+    XcfLayerRecord, XcfLayoutEntry, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfStringPool,
+    XcfTextRecord, XcfTriRecord, LAYER_FLAG_ACI7, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE,
+    LINE_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, XCF_MAGIC,
+};
+
+/// Output for a single converted CAD layout ready for XCPK storage.
+#[derive(Clone, Debug)]
+pub struct ConvertedLayout {
+    pub name: String,
+    pub is_paper: bool,
+    pub xcf_raw_bytes: Vec<u8>,
+    pub prim_count: u32,
+}
+
+/// Output of `DrawingConverter::convert`.
+#[derive(Clone, Debug)]
+pub struct ConversionOutput {
+    pub source_format: String,
+    pub layouts: Vec<ConvertedLayout>,
+}
+
+/// Error returned by a `DrawingConverter` implementation.
+#[derive(Clone, Debug)]
+pub enum ConvertError {
+    BadInput(String),
+    Internal(String),
+}
+
+impl fmt::Display for ConvertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadInput(msg) => write!(f, "invalid drawing input: {msg}"),
+            Self::Internal(msg) => write!(f, "drawing conversion error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ConvertError {}
+
+/// Pluggable CAD-to-XCF conversion contract (`M1a` synthetic/passthrough, `M1b` sandbox+vectorizer).
+pub trait DrawingConverter: Send + Sync + 'static {
+    fn convert(&self, filename: &str, source_path: &Path)
+        -> Result<ConversionOutput, ConvertError>;
+}
+
+/// M1a synthetic & XCF-passthrough converter producing valid `XCF v1` `Raw(0)` streams.
+#[derive(Clone, Debug, Default)]
+pub struct SyntheticConverter;
+
+impl DrawingConverter for SyntheticConverter {
+    fn convert(
+        &self,
+        filename: &str,
+        source_path: &Path,
+    ) -> Result<ConversionOutput, ConvertError> {
+        let meta = fs::metadata(source_path)
+            .map_err(|e| ConvertError::Internal(format!("failed to stat temp upload: {e}")))?;
+        if meta.len() == 0 {
+            return Err(ConvertError::BadInput(
+                "uploaded drawing file is empty".to_string(),
+            ));
+        }
+
+        // Read only an 8-byte header probe first to avoid loading large non-XCF files into RAM.
+        let mut probe_buf = [0u8; 8];
+        let probe_len = {
+            let mut file = File::open(source_path)
+                .map_err(|e| ConvertError::Internal(format!("failed to open temp upload: {e}")))?;
+            file.read(&mut probe_buf).map_err(|e| {
+                ConvertError::Internal(format!("failed to sniff temp upload header: {e}"))
+            })?
+        };
+        let header_probe = &probe_buf[..probe_len];
+
+        // Passthrough mode: if the uploaded payload starts with XCF1 magic, validate and normalize to Raw(0)
+        // while preserving any unrecognized forward-compatible chunks verbatim.
+        if header_probe.len() >= 4 && header_probe[0..4] == XCF_MAGIC {
+            let bytes = fs::read(source_path)
+                .map_err(|e| ConvertError::Internal(format!("failed to read XCF upload: {e}")))?;
+            let (hdr, scene) = XcfScene::decode(&bytes)
+                .map_err(|e| ConvertError::BadInput(format!("malformed XCF1 stream: {e}")))?;
+            let (_, raw_chunks) = decode_header_and_raw_chunks(&bytes)
+                .map_err(|e| ConvertError::BadInput(format!("malformed XCF1 chunks: {e}")))?;
+            let mode = hdr
+                .mode()
+                .map_err(|e| ConvertError::BadInput(format!("invalid XCF mode: {e}")))?;
+
+            let mut raw_hdr = hdr;
+            raw_hdr.mode_flags = XcfHeader::pack_mode_flags(mode, XcfCompression::Raw);
+            raw_hdr.checksum_xxh3 = compute_xcf_checksum(&raw_hdr, &raw_chunks);
+
+            let mut xcf_raw =
+                Vec::with_capacity(core::mem::size_of::<XcfHeader>() + raw_chunks.len());
+            xcf_raw.extend_from_slice(bytemuck::bytes_of(&raw_hdr));
+            xcf_raw.extend_from_slice(&raw_chunks);
+
+            let layout_name = scene
+                .layouts
+                .first()
+                .and_then(|lay| read_str(&scene.strings, lay.name_off, lay.name_len).ok())
+                .filter(|name| !name.is_empty())
+                .unwrap_or("Model")
+                .to_string();
+            let prim_count =
+                u32::try_from(scene.lines.len() + scene.tris.len() + scene.texts.len())
+                    .unwrap_or(u32::MAX);
+            return Ok(ConversionOutput {
+                source_format: "xcf".to_string(),
+                layouts: vec![ConvertedLayout {
+                    name: layout_name,
+                    is_paper: scene.head.layout_kind != 0,
+                    xcf_raw_bytes: xcf_raw,
+                    prim_count,
+                }],
+            });
+        }
+
+        let source_format = detect_format_label(filename, header_probe);
+        let extents = [0.0, 0.0, 1000.0, 600.0];
+        let origin = compute_rte_origin(extents);
+
+        let mut pool = XcfStringPool::new();
+        let (model_off, model_len) = pool
+            .push("Model")
+            .map_err(|e| ConvertError::Internal(e.to_string()))?;
+        let (lyr0_off, lyr0_len) = pool
+            .push("0")
+            .map_err(|e| ConvertError::Internal(e.to_string()))?;
+        let (lyr1_off, lyr1_len) = pool
+            .push("A-WALL")
+            .map_err(|e| ConvertError::Internal(e.to_string()))?;
+        let (txt_off, txt_len) = pool
+            .push(filename)
+            .map_err(|e| ConvertError::Internal(e.to_string()))?;
+        let (font_off, font_len) = pool
+            .push("NotoSansCJK")
+            .map_err(|e| ConvertError::Internal(e.to_string()))?;
+
+        let p00 = wcs_to_rte([0.0, 0.0], origin);
+        let p10 = wcs_to_rte([1000.0, 0.0], origin);
+        let p11 = wcs_to_rte([1000.0, 600.0], origin);
+        let p01 = wcs_to_rte([0.0, 600.0], origin);
+
+        let wall_rgba = aci_to_rgba(1, 255);
+        let lines = vec![
+            XcfLineRecord {
+                p0: p00,
+                p1: p10,
+                rgba: [255, 255, 255, 255],
+                layer_id: 0,
+                viewport_id: 0,
+                lwt_01mm: 25,
+                order_and_flags: pack_order_and_flags(1, LINE_FLAG_ACI7),
+                entity_idx: 0,
+            },
+            XcfLineRecord {
+                p0: p10,
+                p1: p11,
+                rgba: wall_rgba,
+                layer_id: 1,
+                viewport_id: 0,
+                lwt_01mm: 35,
+                order_and_flags: pack_order_and_flags(2, 0),
+                entity_idx: 1,
+            },
+            XcfLineRecord {
+                p0: p11,
+                p1: p01,
+                rgba: wall_rgba,
+                layer_id: 1,
+                viewport_id: 0,
+                lwt_01mm: 35,
+                order_and_flags: pack_order_and_flags(3, 0),
+                entity_idx: 2,
+            },
+            XcfLineRecord {
+                p0: p01,
+                p1: p00,
+                rgba: [255, 255, 255, 255],
+                layer_id: 0,
+                viewport_id: 0,
+                lwt_01mm: 25,
+                order_and_flags: pack_order_and_flags(4, LINE_FLAG_ACI7),
+                entity_idx: 3,
+            },
+        ];
+
+        let t0 = wcs_to_rte([100.0, 100.0], origin);
+        let t1 = wcs_to_rte([300.0, 100.0], origin);
+        let t2 = wcs_to_rte([200.0, 260.0], origin);
+        let tris = vec![XcfTriRecord {
+            v0: t0,
+            v1: t1,
+            v2: t2,
+            rgba: aci_to_rgba(4, 180),
+            layer_id: 1,
+            viewport_id: 0,
+            reserved: 0,
+            order_and_flags: pack_order_and_flags(5, TRI_FLAG_TRANSLUCENT),
+            entity_idx: 4,
+        }];
+
+        let text_anchor = wcs_to_rte([120.0, 420.0], origin);
+        let texts = vec![XcfTextRecord {
+            anchor_rte: text_anchor,
+            basis_u: [24.0, 0.0],
+            basis_v: [0.0, 24.0],
+            rgba: aci_to_rgba(2, 255),
+            layer_id: 0,
+            viewport_id: 0,
+            decor_flags: 0,
+            order_and_flags: pack_order_and_flags(6, 0),
+            text_off: txt_off,
+            text_len: txt_len,
+            font_off,
+            font_len,
+            entity_idx: 5,
+        }];
+
+        let entities = vec![
+            XcfEntityRecord {
+                handle: 1,
+                bbox_rte: [p00[0], p00[1], p10[0], p10[1]],
+                geom_hash32: 0x0001_0001,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 2,
+                bbox_rte: [p10[0], p10[1], p11[0], p11[1]],
+                geom_hash32: 0x0001_0002,
+                layer_id: 1,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 3,
+                bbox_rte: [p01[0], p01[1], p11[0], p11[1]],
+                geom_hash32: 0x0001_0003,
+                layer_id: 1,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 4,
+                bbox_rte: [p00[0], p00[1], p01[0], p01[1]],
+                geom_hash32: 0x0001_0004,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 5,
+                bbox_rte: [t0[0], t0[1], t1[0], t2[1]],
+                geom_hash32: 0x0002_0005,
+                layer_id: 1,
+                entity_kind: 2,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 6,
+                bbox_rte: [
+                    text_anchor[0],
+                    text_anchor[1],
+                    text_anchor[0] + 240.0,
+                    text_anchor[1] + 24.0,
+                ],
+                geom_hash32: 0x0003_0006,
+                layer_id: 0,
+                entity_kind: 3,
+                viewport_id: 0,
+            },
+        ];
+
+        let prim_count = (lines.len() + tris.len() + texts.len()) as u32;
+        let scene = XcfScene {
+            head: XcfSceneHead {
+                wcs_extents: extents,
+                origin_f64: origin,
+                ltscale: 1.0,
+                ins_units: 4,
+                measurement: 1,
+                layout_kind: 0,
+                psltscale: 1,
+                bg_hint: 0,
+                reserved: [0; 6],
+            },
+            strings: pool.into_bytes(),
+            layouts: vec![XcfLayoutEntry {
+                extents_f64: extents,
+                name_off: model_off,
+                name_len: model_len,
+                prim_count,
+                layout_id: 0,
+                is_paper: 0,
+                flags: 0,
+            }],
+            layers: vec![
+                XcfLayerRecord {
+                    name_off: lyr0_off,
+                    name_len: lyr0_len,
+                    prim_count: 3,
+                    rgba: [255, 255, 255, 255],
+                    layer_id: 0,
+                    flags: LAYER_FLAG_VISIBLE | LAYER_FLAG_PLOTTABLE | LAYER_FLAG_ACI7,
+                    default_lwt_01mm: 25,
+                    aci_index: 7,
+                    reserved: [0; 2],
+                },
+                XcfLayerRecord {
+                    name_off: lyr1_off,
+                    name_len: lyr1_len,
+                    prim_count: 3,
+                    rgba: wall_rgba,
+                    layer_id: 1,
+                    flags: LAYER_FLAG_VISIBLE | LAYER_FLAG_PLOTTABLE,
+                    default_lwt_01mm: 35,
+                    aci_index: 1,
+                    reserved: [0; 2],
+                },
+            ],
+            viewports: Vec::new(),
+            clip_verts: Vec::new(),
+            lines,
+            tris,
+            texts,
+            entities,
+        };
+
+        let xcf_raw = scene
+            .encode(XcfMode::Compact, XcfCompression::Raw)
+            .map_err(|e| ConvertError::Internal(format!("failed to encode synthetic XCF: {e}")))?;
+
+        Ok(ConversionOutput {
+            source_format,
+            layouts: vec![ConvertedLayout {
+                name: "Model".to_string(),
+                is_paper: false,
+                xcf_raw_bytes: xcf_raw,
+                prim_count,
+            }],
+        })
+    }
+}
+
+fn detect_format_label(filename: &str, bytes: &[u8]) -> String {
+    if bytes.len() >= 6 && &bytes[0..4] == b"AC10" {
+        return "dwg".to_string();
+    }
+    let lower = filename.to_ascii_lowercase();
+    if lower.ends_with(".dwg") {
+        "dwg".to_string()
+    } else if lower.ends_with(".dxf") {
+        "dxf".to_string()
+    } else {
+        "cad".to_string()
+    }
+}

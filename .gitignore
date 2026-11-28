@@ -17,6 +17,7 @@ packages/xcad-sdk/wasm/
 /data/
 *.db*
 *.pack
+!crates/xcad-storage/tests/fixtures/**
 /tmp/
 /logs/
 
@@ -27,9 +28,10 @@ packages/xcad-sdk/wasm/
 /.verify/.tries*
 /.verify/NEEDS-HUMAN.md
 
-# OS & Editor
+# OS, Office Lock Files & Editor
 .DS_Store
 Thumbs.db
+~$*
 .vscode/*
 !.vscode/extensions.json
 .idea/

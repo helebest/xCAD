@@ -35,7 +35,23 @@ function hasCommand(cmd) {
   }
 }
 
-run('cargo', ['build', '-p', 'xcad-core', '--lib', '--release', '--target', 'wasm32-unknown-unknown']);
+if (!hasCommand('wasm-opt')) {
+  console.error(
+    'ERROR: required tool `wasm-opt` (Binaryen) was not found on PATH. Install Binaryen and ensure `wasm-opt` is executable.',
+  );
+  process.exit(1);
+}
+
+run('cargo', [
+  'build',
+  '-p',
+  'xcad-core',
+  '--lib',
+  '--profile',
+  'wasm-release',
+  '--target',
+  'wasm32-unknown-unknown',
+]);
 
 const outDir = path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'pkg');
 fs.mkdirSync(outDir, { recursive: true });
@@ -44,7 +60,7 @@ const inputWasm = path.join(
   repoRoot,
   'target',
   'wasm32-unknown-unknown',
-  'release',
+  'wasm-release',
   'xcad_core.wasm',
 );
 
@@ -57,11 +73,16 @@ run('wasm-bindgen', [
 ]);
 
 const outputWasm = path.join(outDir, 'xcad_core_bg.wasm');
-if (hasCommand('wasm-opt')) {
-  run('wasm-opt', ['-Oz', outputWasm, '-o', outputWasm]);
-} else {
-  console.log('wasm-opt not found on PATH; skipping optional post-optimization.');
-}
+run('wasm-opt', [
+  '-Oz',
+  '--enable-bulk-memory',
+  '--enable-nontrapping-float-to-int',
+  '--enable-sign-ext',
+  '--enable-mutable-globals',
+  outputWasm,
+  '-o',
+  outputWasm,
+]);
 
 const stat = fs.statSync(outputWasm);
 const kib = (stat.size / 1024).toFixed(2);
