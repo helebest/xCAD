@@ -516,10 +516,14 @@ async function activateDrawingLayout(
   forceReload = false,
 ): Promise<boolean> {
   const sceneKey = makeSceneKey(doc.docId, layout.layoutId);
+  const isDocStillOpen = () =>
+    !closedDocIds.has(doc.docId) && drawings.value.some((d) => d.docId === doc.docId);
+
+  if (!isDocStillOpen()) return false;
 
   if (!forceReload && viewer && !viewer.isDisposed() && loadedSceneKeys.has(sceneKey)) {
     const cached = viewer.switchScene(sceneKey);
-    if (cached && reqId === loadRequestSeq) {
+    if (cached && reqId === loadRequestSeq && isDocStillOpen()) {
       activeDocId.value = doc.docId;
       activeLayoutId.value = layout.layoutId;
       docLastLayoutMap.set(doc.docId, layout.layoutId);
@@ -544,7 +548,7 @@ async function activateDrawingLayout(
   }
 
   const xcfBuffer = await client.fetchLayoutXcf(layout.xcfUrl);
-  if (reqId !== loadRequestSeq) return false;
+  if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
 
   if (viewer && !viewer.isDisposed()) {
     const summary = await viewer.loadSceneBuffer(sceneKey, xcfBuffer, {
@@ -553,6 +557,10 @@ async function activateDrawingLayout(
       ...(doc.rasterBindings ? { rasterBindings: doc.rasterBindings } : {}),
       client,
     });
+    if (!isDocStillOpen()) {
+      viewer.closeScene(sceneKey);
+      return false;
+    }
     if (reqId !== loadRequestSeq) return false;
     loadedSceneKeys.add(sceneKey);
     completedThumbnailScenes.delete(sceneKey);
@@ -575,7 +583,7 @@ async function activateDrawingLayout(
   }
 
   // Headless / no-WebGL2 fallback: still commit selection atomically after fetch succeeds.
-  if (reqId !== loadRequestSeq) return false;
+  if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
   activeDocId.value = doc.docId;
   activeLayoutId.value = layout.layoutId;
   docLastLayoutMap.set(doc.docId, layout.layoutId);

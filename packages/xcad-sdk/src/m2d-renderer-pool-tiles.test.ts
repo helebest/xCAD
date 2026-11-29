@@ -33,6 +33,7 @@ import {
   XCadWebGL2Renderer,
   computeHairlineCutoff01mm,
   computeImageClipStencilFunc,
+  type SceneGpuResident,
 } from './index.js';
 
 function align8(n: number): number {
@@ -885,6 +886,103 @@ describe('M2d @xcad/sdk SharedGpuContext, GpuResourcePool, Stencil 0x01/0x02, Ti
 
     renderer.dispose();
     pool.dispose();
+    sharedCtx.dispose();
+    expect(sharedCtx.getAllocatedResourceCount()).toBe(0);
+  });
+
+  it('replays unflushed streaming text chunk on 4->8 GlyphAtlas expansion with zero dropped glyphs', async () => {
+    const mock = createFullMockWebGL2();
+    const sharedCtx = new SharedGpuContext(mock.gl);
+    const renderer = new XCadWebGL2Renderer(sharedCtx, { sharedContext: sharedCtx });
+
+    // Stub glyphAtlas to simulate a 4->8 layer expansion on the 3rd glyph lookup of a 5-char run.
+    let gen = 1;
+    let layers = 4;
+    let calls = 0;
+    const atlas = sharedCtx.glyphAtlas;
+    const origGetGen = atlas.getGeneration.bind(atlas);
+    const origGetLayers = atlas.getLayerCount.bind(atlas);
+    const origLookup = atlas.lookupOrRasterize.bind(atlas);
+    const fakeMetrics = {
+      u0: 0,
+      v0: 0,
+      u1: 0.1,
+      v1: 0.1,
+      atlasPage: 0,
+      widthNorm: 0.6,
+      heightNorm: 1.0,
+      offsetXNorm: 0,
+      offsetYNorm: 0,
+      advanceNorm: 0.7,
+    };
+    atlas.getGeneration = () => gen;
+    atlas.getLayerCount = () => layers;
+    atlas.lookupOrRasterize = (_ch, _bucket) => {
+      calls += 1;
+      if (calls === 3) {
+        // Trigger 4->8 expansion mid-chunk!
+        layers = 8;
+        gen += 1;
+      }
+      return { status: 'ok', metrics: fakeMetrics };
+    };
+
+    const cam = new CadCamera();
+    cam.setViewport(800, 600, 1);
+    cam.scale = 2;
+    const runs = [
+      {
+        anchorX: 0,
+        anchorY: 0,
+        basisUx: 12,
+        basisUy: 0,
+        basisVx: 0,
+        basisVy: 12,
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+        layerId: 0,
+        viewportId: 0,
+        orderAndFlags: 1,
+        drawOrder: 1,
+        text: 'ABCDE',
+      },
+    ];
+
+    mock.drawCalls.length = 0;
+    (
+      renderer as unknown as {
+        drawTextBatchStreaming: (
+          scene: SceneGpuResident,
+          r: typeof runs,
+          mat: Float32Array,
+          bg: readonly [number, number, number, number],
+          lightBg: number,
+          enforceContrast: number,
+          camera: CadCamera,
+        ) => void;
+      }
+    ).drawTextBatchStreaming(
+      renderer.getActiveScene(),
+      runs,
+      cam.getRteToClipMatrix3(),
+      GRAY_BG_RGBA,
+      0,
+      1,
+      cam,
+    );
+
+    // Must replay from chunk start after 4->8 expansion and draw ALL 5 chars * 6 verts = 30 vertices!
+    const textDraws = mock.drawCalls.filter((c) => c.kind === 'drawArrays' && c.mode === mock.gl.TRIANGLES);
+    const totalVerts = textDraws.reduce((acc, c) => acc + c.count, 0);
+    expect(layers).toBe(8);
+    expect(totalVerts).toBe(30);
+
+    atlas.getGeneration = origGetGen;
+    atlas.getLayerCount = origGetLayers;
+    atlas.lookupOrRasterize = origLookup;
+    renderer.dispose();
     sharedCtx.dispose();
     expect(sharedCtx.getAllocatedResourceCount()).toBe(0);
   });

@@ -523,4 +523,68 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
     wrapper.unmount();
     client.dispose();
   });
+
+  it('does not commit or resurrect an inactive tab that is closed while its XCF fetch is still in flight', async () => {
+    let resolveTabBFetch!: (res: Response) => void;
+    const tabBFetchPromise = new Promise<Response>((res) => {
+      resolveTabBFetch = res;
+    });
+    let uploadSeq = 0;
+
+    const client = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+          uploadSeq += 1;
+          const id = uploadSeq === 1 ? 'tab-b' : 'tab-a';
+          return new Response(
+            JSON.stringify(makeDoc(id, `${id}.dxf`)),
+            { status: 201, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/tab-b/layouts/')) {
+          return tabBFetchPromise;
+        }
+        if (url.includes('/xcf')) {
+          return new Response(new Uint8Array(64), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+
+    const wrapper = mount(App, { props: { client } });
+    const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
+    // Batch upload [tab-b, tab-a] -> last uploaded (`tab-a`) becomes active immediately; `tab-b` is cold!
+    Object.defineProperty(inputEl, 'files', {
+      value: [new File(['0\nEOF\n'], 'tab-b.dxf'), new File(['0\nEOF\n'], 'tab-a.dxf')],
+      configurable: true,
+    });
+    await wrapper.get('[data-testid="file-input"]').trigger('change');
+
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="doc-tab-tab-a"]').attributes('aria-selected')).toBe('true');
+      expect(wrapper.find('[data-testid="doc-tab-tab-b"]').exists()).toBe(true);
+    });
+
+    // Click cold `tab-b` (starts slow fetch), then close `tab-b` BEFORE its fetch completes!
+    await wrapper.get('[data-testid="doc-tab-tab-b"]').trigger('click');
+    await wrapper.get('[data-testid="doc-tab-close-tab-b"]').trigger('click');
+    expect(wrapper.find('[data-testid="doc-tab-tab-b"]').exists()).toBe(false);
+
+    // Resolve `tab-b`'s late fetch -> `tab-a` MUST stay active and `tab-b` MUST NOT commit!
+    resolveTabBFetch(new Response(new Uint8Array(64), { status: 200 }));
+    await new Promise((r) => setTimeout(r, 25));
+    expect(wrapper.find('[data-testid="doc-tab-tab-b"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="doc-tab-tab-a"]').attributes('aria-selected')).toBe('true');
+
+    wrapper.unmount();
+    client.dispose();
+  });
 });

@@ -2547,15 +2547,14 @@ export class XCadWebGL2Renderer {
 
       const ch = entry.chars[charIdx]!;
       const prevGen = atlas.getGeneration();
-      const prevLayers = atlas.getLayerCount();
       let res = atlas.lookupOrRasterize(ch, entry.bucket);
 
       if (atlas.getGeneration() !== prevGen) {
         scene.textCacheKey = null;
         scene.textCacheSlices.clear();
-        const expandedOnly = atlas.getLayerCount() > prevLayers;
-        if (!expandedOnly && vertCount > 0 && chunkReplays < 2) {
-          // 8-page LRU eviction invalidated an earlier page in this unflushed chunk: replay from chunk start.
+        if (vertCount > 0 && chunkReplays < 2) {
+          // Both 4->8 layer expansion (re-creates cleared 8-layer texture) and 8-page LRU eviction
+          // invalidate buffered quads in this unflushed chunk: replay cleanly from chunk start.
           vertCount = 0;
           runIdx = chunkStartRunIdx;
           charIdx = chunkStartCharIdx;
