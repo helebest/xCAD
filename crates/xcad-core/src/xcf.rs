@@ -20,6 +20,9 @@ pub const ORDER_FLAGS_SHIFT: u32 = 24;
 
 /// Maximum uncompressed payload allowed for XCF decoding (256 MiB).
 pub const XCF_MAX_RAW_BYTES: usize = 256 * 1024 * 1024;
+/// Cumulative `SRH0` scanned-byte cap (64 MiB) preventing quadratic validation amplification
+/// from overlapping `SRH0` slices into `STR0`.
+pub const MAX_SEARCH_SCAN_BYTES: usize = 64 * 1024 * 1024;
 
 // Canonical XCF v1 chunk tags.
 pub const TAG_HEAD: [u8; 4] = *b"HEAD";
@@ -32,6 +35,10 @@ pub const TAG_LIN0: [u8; 4] = *b"LIN0";
 pub const TAG_TRI0: [u8; 4] = *b"TRI0";
 pub const TAG_TXT0: [u8; 4] = *b"TXT0";
 pub const TAG_ENT0: [u8; 4] = *b"ENT0";
+pub const TAG_SRH0: [u8; 4] = *b"SRH0";
+pub const TAG_CHR0: [u8; 4] = *b"CHR0";
+pub const TAG_IMG0: [u8; 4] = *b"IMG0";
+pub const TAG_TIL0: [u8; 4] = *b"TIL0";
 
 // Layer flags (`XcfLayerRecord.flags`).
 pub const LAYER_FLAG_VISIBLE: u16 = 1 << 0;
@@ -51,6 +58,35 @@ pub const TRI_FLAG_ACI7: u8 = 1 << 0;
 pub const TRI_FLAG_WIPEOUT_MASK: u8 = 1 << 1;
 pub const TRI_FLAG_TRANSLUCENT: u8 = 1 << 2;
 
+// Raster image render flags (high 8 bits of `XcfImageRecord.order_and_flags`).
+pub const IMG_FLAG_ACI7: u8 = 1 << 0;
+pub const IMG_FLAG_TRANSPARENT: u8 = 1 << 1;
+pub const IMG_FLAG_CLIP_INVERTED: u8 = 1 << 2;
+
+/// Sentinel value for unbound `XcfSearchRun.entity_ref`.
+pub const ENTITY_REF_NONE: u32 = u32::MAX;
+
+/// Packs a frame-scoped entity reference `(frame_id << 24) | local_entity_idx`.
+/// `frame_id = 0` for `Compact`/`ProgressiveLod0`, `frame_id = tile_idx + 1` for `ProgressiveTile`.
+#[must_use]
+pub const fn pack_entity_ref(frame_id: u8, local_entity_idx: u32) -> u32 {
+    if local_entity_idx > 0x00FF_FFFF {
+        ENTITY_REF_NONE
+    } else {
+        ((frame_id as u32) << 24) | local_entity_idx
+    }
+}
+
+/// Unpacks a frame-scoped entity reference into `(frame_id, local_entity_idx)`, or `None` if unbound.
+#[must_use]
+pub const fn unpack_entity_ref(entity_ref: u32) -> Option<(u8, u32)> {
+    if entity_ref == ENTITY_REF_NONE {
+        None
+    } else {
+        Some(((entity_ref >> 24) as u8, entity_ref & 0x00FF_FFFF))
+    }
+}
+
 /// XCF stream mode stored in `XcfHeader.mode_flags` bits `0..=3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -58,6 +94,7 @@ pub enum XcfMode {
     Compact = 0,
     ProgressiveLod0 = 1,
     ProgressiveTile = 2,
+    SearchIndex = 3,
 }
 
 impl XcfMode {
@@ -69,8 +106,36 @@ impl XcfMode {
             0 => Ok(Self::Compact),
             1 => Ok(Self::ProgressiveLod0),
             2 => Ok(Self::ProgressiveTile),
+            3 => Ok(Self::SearchIndex),
             other => Err(XcfError::UnsupportedMode(other as u8)),
         }
+    }
+}
+
+/// Checks whether a known XCF v1 chunk tag is permitted in the given stream `mode`.
+/// Unknown future tags return `true` for forward compatibility.
+#[must_use]
+pub const fn is_chunk_allowed_for_mode(mode: XcfMode, tag: [u8; 4]) -> bool {
+    match mode {
+        XcfMode::Compact => !matches!(tag, TAG_TIL0 | TAG_SRH0 | TAG_CHR0),
+        XcfMode::ProgressiveLod0 => !matches!(tag, TAG_SRH0 | TAG_CHR0),
+        XcfMode::ProgressiveTile => !matches!(
+            tag,
+            TAG_LAY0 | TAG_LYR0 | TAG_VPT0 | TAG_VPC0 | TAG_IMG0 | TAG_TIL0 | TAG_SRH0 | TAG_CHR0
+        ),
+        XcfMode::SearchIndex => !matches!(
+            tag,
+            TAG_LAY0
+                | TAG_LYR0
+                | TAG_VPT0
+                | TAG_VPC0
+                | TAG_IMG0
+                | TAG_TIL0
+                | TAG_LIN0
+                | TAG_TRI0
+                | TAG_TXT0
+                | TAG_ENT0
+        ),
     }
 }
 
@@ -147,13 +212,29 @@ pub enum XcfError {
         count: u32,
         total: usize,
     },
+    InvalidCharBoxRange {
+        start: u32,
+        count: u32,
+        total: usize,
+    },
+    SearchCharCountMismatch {
+        expected: u32,
+        actual: usize,
+    },
+    DisallowedChunkForMode {
+        mode: u8,
+        tag: [u8; 4],
+    },
     NonZeroReservedField(&'static str),
     LengthOverflow,
 }
 
 impl fmt::Display for XcfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::InvalidUtf8String => f.write_str("Invalid UTF-8 string in STR0"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 
@@ -355,6 +436,69 @@ pub struct XcfEntityRecord {
     pub layer_id: u16,
     pub entity_kind: u8,
     pub viewport_id: u8,
+}
+
+/// `SRH0` searchable text paragraph run record: 40 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfSearchRun {
+    pub bbox_rte: [f32; 4],
+    pub text_off: u32,
+    pub text_len: u32,
+    pub chr_start: u32,
+    pub chr_count: u32,
+    pub entity_ref: u32,
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub flags: u8,
+}
+
+/// `CHR0` per-character oriented parallelogram box: 24 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfCharBox {
+    pub origin_rte: [f32; 2],
+    pub adv_u: [f32; 2],
+    pub height_v: [f32; 2],
+}
+
+/// `IMG0` raster image placement record: 64 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfImageRecord {
+    pub origin_rte: [f32; 2],
+    pub u_extent: [f32; 2],
+    pub v_extent: [f32; 2],
+    pub asset_hash64: u64,
+    pub clip_vert_start: u32,
+    pub clip_vert_count: u32,
+    pub order_and_flags: u32,
+    pub entity_idx: u32,
+    pub name_off: u32,
+    pub name_len: u32,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub alpha: u8,
+}
+
+/// `TIL0` spatial Hilbert tile directory entry: 48 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfTileEntry {
+    pub bbox_rte: [f32; 4],
+    pub hilbert_code: u32,
+    pub prim_count: u32,
+    pub raw_byte_len: u32,
+    pub entity_count: u32,
+    pub etag_xxh3: u64,
+    pub tile_id: u16,
+    pub grid_x: u8,
+    pub grid_y: u8,
+    pub grid_order: u8,
+    pub flags: u8,
+    pub reserved: [u8; 2],
 }
 
 /// Aligns a byte length upward to the nearest 8-byte boundary.
@@ -663,6 +807,10 @@ pub struct XcfScene {
     pub tris: Vec<XcfTriRecord>,
     pub texts: Vec<XcfTextRecord>,
     pub entities: Vec<XcfEntityRecord>,
+    pub images: Vec<XcfImageRecord>,
+    pub tiles: Vec<XcfTileEntry>,
+    pub search_runs: Vec<XcfSearchRun>,
+    pub char_boxes: Vec<XcfCharBox>,
 }
 
 fn push_chunk(buf: &mut Vec<u8>, tag: [u8; 4], payload: &[u8]) -> Result<(), XcfError> {
@@ -702,12 +850,16 @@ impl XcfScene {
             tris: Vec::new(),
             texts: Vec::new(),
             entities: Vec::new(),
+            images: Vec::new(),
+            tiles: Vec::new(),
+            search_runs: Vec::new(),
+            char_boxes: Vec::new(),
         }
     }
 
     /// Encodes the scene into an XCF v1 binary frame with 8-byte aligned chunks and streaming XXH3 checksum.
     pub fn encode(&self, mode: XcfMode, compression: XcfCompression) -> Result<Vec<u8>, XcfError> {
-        self.validate_invariants()?;
+        self.validate_invariants_for_mode(mode)?;
 
         let mut raw_chunks = Vec::new();
         let mut chunk_count = 0u32;
@@ -751,6 +903,18 @@ impl XcfScene {
             )?;
             chunk_count += 1;
         }
+        if !self.images.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_IMG0,
+                bytemuck::cast_slice(&self.images),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.tiles.is_empty() {
+            push_chunk(&mut raw_chunks, TAG_TIL0, bytemuck::cast_slice(&self.tiles))?;
+            chunk_count += 1;
+        }
         if !self.lines.is_empty() {
             push_chunk(&mut raw_chunks, TAG_LIN0, bytemuck::cast_slice(&self.lines))?;
             chunk_count += 1;
@@ -768,6 +932,22 @@ impl XcfScene {
                 &mut raw_chunks,
                 TAG_ENT0,
                 bytemuck::cast_slice(&self.entities),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.search_runs.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_SRH0,
+                bytemuck::cast_slice(&self.search_runs),
+            )?;
+            chunk_count += 1;
+        }
+        if !self.char_boxes.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_CHR0,
+                bytemuck::cast_slice(&self.char_boxes),
             )?;
             chunk_count += 1;
         }
@@ -802,6 +982,7 @@ impl XcfScene {
     /// checksum, chunk alignment, padding bytes, string pool bounds, and reserved fields.
     pub fn decode(bytes: &[u8]) -> Result<(XcfHeader, Self), XcfError> {
         let (header, raw_chunks) = decode_header_and_raw_chunks(bytes)?;
+        let mode = header.mode()?;
         let chunks = parse_chunks(&raw_chunks, header.chunk_count)?;
 
         let mut head: Option<XcfSceneHead> = None;
@@ -814,8 +995,18 @@ impl XcfScene {
         let mut tris = Vec::new();
         let mut texts = Vec::new();
         let mut entities = Vec::new();
+        let mut images = Vec::new();
+        let mut tiles = Vec::new();
+        let mut search_runs = Vec::new();
+        let mut char_boxes = Vec::new();
 
         for chunk in chunks {
+            if !is_chunk_allowed_for_mode(mode, chunk.tag) {
+                return Err(XcfError::DisallowedChunkForMode {
+                    mode: mode as u8,
+                    tag: chunk.tag,
+                });
+            }
             match chunk.tag {
                 TAG_HEAD => {
                     if head.is_some() {
@@ -863,6 +1054,18 @@ impl XcfScene {
                 TAG_ENT0 => {
                     entities.extend(decode_pod_vec::<XcfEntityRecord>(TAG_ENT0, chunk.payload)?);
                 }
+                TAG_IMG0 => {
+                    images.extend(decode_pod_vec::<XcfImageRecord>(TAG_IMG0, chunk.payload)?);
+                }
+                TAG_TIL0 => {
+                    tiles.extend(decode_pod_vec::<XcfTileEntry>(TAG_TIL0, chunk.payload)?);
+                }
+                TAG_SRH0 => {
+                    search_runs.extend(decode_pod_vec::<XcfSearchRun>(TAG_SRH0, chunk.payload)?);
+                }
+                TAG_CHR0 => {
+                    char_boxes.extend(decode_pod_vec::<XcfCharBox>(TAG_CHR0, chunk.payload)?);
+                }
                 _ => {
                     // Forward-compatible: unknown chunk tags with valid alignment and zero padding are skipped.
                 }
@@ -880,12 +1083,42 @@ impl XcfScene {
             tris,
             texts,
             entities,
+            images,
+            tiles,
+            search_runs,
+            char_boxes,
         };
-        scene.validate_invariants()?;
+        scene.validate_invariants_for_mode(mode)?;
         Ok((header, scene))
     }
 
-    fn validate_invariants(&self) -> Result<(), XcfError> {
+    fn validate_invariants_for_mode(&self, mode: XcfMode) -> Result<(), XcfError> {
+        let present_tags: &[(bool, [u8; 4])] = &[
+            (!self.layouts.is_empty(), TAG_LAY0),
+            (!self.layers.is_empty(), TAG_LYR0),
+            (!self.viewports.is_empty(), TAG_VPT0),
+            (!self.clip_verts.is_empty(), TAG_VPC0),
+            (!self.images.is_empty(), TAG_IMG0),
+            (!self.tiles.is_empty(), TAG_TIL0),
+            (!self.lines.is_empty(), TAG_LIN0),
+            (!self.tris.is_empty(), TAG_TRI0),
+            (!self.texts.is_empty(), TAG_TXT0),
+            (!self.entities.is_empty(), TAG_ENT0),
+            (!self.search_runs.is_empty(), TAG_SRH0),
+            (!self.char_boxes.is_empty(), TAG_CHR0),
+        ];
+        for &(present, tag) in present_tags {
+            if present && !is_chunk_allowed_for_mode(mode, tag) {
+                return Err(XcfError::DisallowedChunkForMode {
+                    mode: mode as u8,
+                    tag,
+                });
+            }
+        }
+        self.validate_invariants()
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), XcfError> {
         if self.head.reserved != [0; 6] {
             return Err(XcfError::NonZeroReservedField("XcfSceneHead.reserved"));
         }
@@ -931,6 +1164,54 @@ impl XcfScene {
                 });
             }
         }
+        for img in &self.images {
+            if (img.order_and_flags & ORDER_RESERVED_MASK) != 0 {
+                return Err(XcfError::NonZeroReservedField(
+                    "XcfImageRecord.order_and_flags[22..24]",
+                ));
+            }
+            let _ = read_str(&self.strings, img.name_off, img.name_len)?;
+            if img.clip_vert_count != 0 && img.clip_vert_count < 3 {
+                return Err(XcfError::InvalidClipVertexRange {
+                    start: img.clip_vert_start,
+                    count: img.clip_vert_count,
+                    total: self.clip_verts.len(),
+                });
+            }
+            let start = usize::try_from(img.clip_vert_start).map_err(|_| {
+                XcfError::InvalidClipVertexRange {
+                    start: img.clip_vert_start,
+                    count: img.clip_vert_count,
+                    total: self.clip_verts.len(),
+                }
+            })?;
+            let count = usize::try_from(img.clip_vert_count).map_err(|_| {
+                XcfError::InvalidClipVertexRange {
+                    start: img.clip_vert_start,
+                    count: img.clip_vert_count,
+                    total: self.clip_verts.len(),
+                }
+            })?;
+            let end = start
+                .checked_add(count)
+                .ok_or(XcfError::InvalidClipVertexRange {
+                    start: img.clip_vert_start,
+                    count: img.clip_vert_count,
+                    total: self.clip_verts.len(),
+                })?;
+            if end > self.clip_verts.len() {
+                return Err(XcfError::InvalidClipVertexRange {
+                    start: img.clip_vert_start,
+                    count: img.clip_vert_count,
+                    total: self.clip_verts.len(),
+                });
+            }
+        }
+        for tile in &self.tiles {
+            if tile.reserved != [0; 2] {
+                return Err(XcfError::NonZeroReservedField("XcfTileEntry.reserved"));
+            }
+        }
         for line in &self.lines {
             if (line.order_and_flags & ORDER_RESERVED_MASK) != 0 {
                 return Err(XcfError::NonZeroReservedField(
@@ -956,6 +1237,51 @@ impl XcfScene {
             }
             let _ = read_str(&self.strings, txt.text_off, txt.text_len)?;
             let _ = read_str(&self.strings, txt.font_off, txt.font_len)?;
+        }
+        let mut total_srh_bytes: usize = 0;
+        for srh in &self.search_runs {
+            total_srh_bytes = total_srh_bytes
+                .checked_add(srh.text_len as usize)
+                .ok_or(XcfError::LengthOverflow)?;
+            if total_srh_bytes > MAX_SEARCH_SCAN_BYTES {
+                return Err(XcfError::LengthOverflow);
+            }
+        }
+        for srh in &self.search_runs {
+            let text = read_str(&self.strings, srh.text_off, srh.text_len)?;
+            let actual_chars = text.chars().count();
+            if actual_chars != srh.chr_count as usize {
+                return Err(XcfError::SearchCharCountMismatch {
+                    expected: srh.chr_count,
+                    actual: actual_chars,
+                });
+            }
+            let start =
+                usize::try_from(srh.chr_start).map_err(|_| XcfError::InvalidCharBoxRange {
+                    start: srh.chr_start,
+                    count: srh.chr_count,
+                    total: self.char_boxes.len(),
+                })?;
+            let count =
+                usize::try_from(srh.chr_count).map_err(|_| XcfError::InvalidCharBoxRange {
+                    start: srh.chr_start,
+                    count: srh.chr_count,
+                    total: self.char_boxes.len(),
+                })?;
+            let end = start
+                .checked_add(count)
+                .ok_or(XcfError::InvalidCharBoxRange {
+                    start: srh.chr_start,
+                    count: srh.chr_count,
+                    total: self.char_boxes.len(),
+                })?;
+            if end > self.char_boxes.len() {
+                return Err(XcfError::InvalidCharBoxRange {
+                    start: srh.chr_start,
+                    count: srh.chr_count,
+                    total: self.char_boxes.len(),
+                });
+            }
         }
         Ok(())
     }
@@ -1213,6 +1539,10 @@ mod tests {
                 entity_kind: 1,
                 viewport_id: 0,
             }],
+            images: Vec::new(),
+            tiles: Vec::new(),
+            search_runs: Vec::new(),
+            char_boxes: Vec::new(),
         }
     }
 
@@ -1420,6 +1750,10 @@ mod tests {
                     tris,
                     texts: Vec::new(),
                     entities: Vec::new(),
+                    images: Vec::new(),
+                    tiles: Vec::new(),
+                    search_runs: Vec::new(),
+                    char_boxes: Vec::new(),
                 }
             })
     }
@@ -1464,5 +1798,228 @@ mod tests {
         fn p01_arbitrary_bytes_never_panic(data in prop::collection::vec(any::<u8>(), 0..512)) {
             let _ = XcfScene::decode(&data);
         }
+    }
+
+    #[test]
+    fn exact_zero_padding_m2c_extension_struct_layouts() {
+        // XcfSearchRun (40 B / 4)
+        assert_eq!(size_of::<XcfSearchRun>(), 40);
+        assert_eq!(align_of::<XcfSearchRun>(), 4);
+        assert_eq!(offset_of!(XcfSearchRun, bbox_rte), 0);
+        assert_eq!(offset_of!(XcfSearchRun, text_off), 16);
+        assert_eq!(offset_of!(XcfSearchRun, text_len), 20);
+        assert_eq!(offset_of!(XcfSearchRun, chr_start), 24);
+        assert_eq!(offset_of!(XcfSearchRun, chr_count), 28);
+        assert_eq!(offset_of!(XcfSearchRun, entity_ref), 32);
+        assert_eq!(offset_of!(XcfSearchRun, layer_id), 36);
+        assert_eq!(offset_of!(XcfSearchRun, viewport_id), 38);
+        assert_eq!(offset_of!(XcfSearchRun, flags), 39);
+
+        // XcfCharBox (24 B / 4)
+        assert_eq!(size_of::<XcfCharBox>(), 24);
+        assert_eq!(align_of::<XcfCharBox>(), 4);
+        assert_eq!(offset_of!(XcfCharBox, origin_rte), 0);
+        assert_eq!(offset_of!(XcfCharBox, adv_u), 8);
+        assert_eq!(offset_of!(XcfCharBox, height_v), 16);
+
+        // XcfImageRecord (64 B / 8)
+        assert_eq!(size_of::<XcfImageRecord>(), 64);
+        assert_eq!(align_of::<XcfImageRecord>(), 8);
+        assert_eq!(offset_of!(XcfImageRecord, origin_rte), 0);
+        assert_eq!(offset_of!(XcfImageRecord, u_extent), 8);
+        assert_eq!(offset_of!(XcfImageRecord, v_extent), 16);
+        assert_eq!(offset_of!(XcfImageRecord, asset_hash64), 24);
+        assert_eq!(offset_of!(XcfImageRecord, clip_vert_start), 32);
+        assert_eq!(offset_of!(XcfImageRecord, clip_vert_count), 36);
+        assert_eq!(offset_of!(XcfImageRecord, order_and_flags), 40);
+        assert_eq!(offset_of!(XcfImageRecord, entity_idx), 44);
+        assert_eq!(offset_of!(XcfImageRecord, name_off), 48);
+        assert_eq!(offset_of!(XcfImageRecord, name_len), 52);
+        assert_eq!(offset_of!(XcfImageRecord, pixel_width), 56);
+        assert_eq!(offset_of!(XcfImageRecord, pixel_height), 58);
+        assert_eq!(offset_of!(XcfImageRecord, layer_id), 60);
+        assert_eq!(offset_of!(XcfImageRecord, viewport_id), 62);
+        assert_eq!(offset_of!(XcfImageRecord, alpha), 63);
+
+        // XcfTileEntry (48 B / 8)
+        assert_eq!(size_of::<XcfTileEntry>(), 48);
+        assert_eq!(align_of::<XcfTileEntry>(), 8);
+        assert_eq!(offset_of!(XcfTileEntry, bbox_rte), 0);
+        assert_eq!(offset_of!(XcfTileEntry, hilbert_code), 16);
+        assert_eq!(offset_of!(XcfTileEntry, prim_count), 20);
+        assert_eq!(offset_of!(XcfTileEntry, raw_byte_len), 24);
+        assert_eq!(offset_of!(XcfTileEntry, entity_count), 28);
+        assert_eq!(offset_of!(XcfTileEntry, etag_xxh3), 32);
+        assert_eq!(offset_of!(XcfTileEntry, tile_id), 40);
+        assert_eq!(offset_of!(XcfTileEntry, grid_x), 42);
+        assert_eq!(offset_of!(XcfTileEntry, grid_y), 43);
+        assert_eq!(offset_of!(XcfTileEntry, grid_order), 44);
+        assert_eq!(offset_of!(XcfTileEntry, flags), 45);
+        assert_eq!(offset_of!(XcfTileEntry, reserved), 46);
+
+        // Frame-scoped entity_ref packing
+        assert_eq!(unpack_entity_ref(ENTITY_REF_NONE), None);
+        assert_eq!(unpack_entity_ref(pack_entity_ref(0, 42)), Some((0, 42)));
+        assert_eq!(
+            unpack_entity_ref(pack_entity_ref(5, 123_456)),
+            Some((5, 123_456))
+        );
+    }
+
+    #[test]
+    fn m2c_chunks_roundtrip_and_reject_invalid_invariants() {
+        // 1. Valid SearchIndex round-trip (SRH0 + CHR0 + STR0 + HEAD).
+        let mut pool = XcfStringPool::new();
+        let (txt_off, txt_len) = pool.push("轴A1").unwrap();
+        let mut srh_scene = XcfScene::empty_model();
+        srh_scene.strings = pool.into_bytes();
+        srh_scene.search_runs = vec![XcfSearchRun {
+            bbox_rte: [0.0, 0.0, 30.0, 10.0],
+            text_off: txt_off,
+            text_len: txt_len,
+            chr_start: 0,
+            chr_count: 3, // '轴', 'A', '1' -> 3 Unicode scalar chars (5 UTF-8 bytes!)
+            entity_ref: pack_entity_ref(2, 17),
+            layer_id: 1,
+            viewport_id: 0,
+            flags: 0,
+        }];
+        srh_scene.char_boxes = vec![
+            XcfCharBox {
+                origin_rte: [0.0, 0.0],
+                adv_u: [10.0, 0.0],
+                height_v: [0.0, 10.0],
+            },
+            XcfCharBox {
+                origin_rte: [10.0, 0.0],
+                adv_u: [10.0, 0.0],
+                height_v: [0.0, 10.0],
+            },
+            XcfCharBox {
+                origin_rte: [20.0, 0.0],
+                adv_u: [10.0, 0.0],
+                height_v: [0.0, 10.0],
+            },
+        ];
+        let encoded_srh = srh_scene
+            .encode(XcfMode::SearchIndex, XcfCompression::Raw)
+            .unwrap();
+        let (hdr, decoded_srh) = XcfScene::decode(&encoded_srh).unwrap();
+        assert_eq!(hdr.mode().unwrap(), XcfMode::SearchIndex);
+        assert_eq!(decoded_srh, srh_scene);
+
+        // Reject mismatched chr_count != chars().count().
+        let mut bad_chr_count = srh_scene.clone();
+        bad_chr_count.search_runs[0].chr_count = 2;
+        assert!(matches!(
+            bad_chr_count.encode(XcfMode::SearchIndex, XcfCompression::Raw),
+            Err(XcfError::SearchCharCountMismatch {
+                expected: 2,
+                actual: 3
+            })
+        ));
+
+        // Reject out-of-bounds CHR0 range.
+        let mut bad_chr_range = srh_scene.clone();
+        bad_chr_range.search_runs[0].chr_start = 1;
+        assert!(matches!(
+            bad_chr_range.encode(XcfMode::SearchIndex, XcfCompression::Raw),
+            Err(XcfError::InvalidCharBoxRange { .. })
+        ));
+
+        // Reject geometry chunks inside SearchIndex.
+        let mut bad_srh_mode = srh_scene.clone();
+        bad_srh_mode.lines.push(XcfLineRecord {
+            p0: [0.0, 0.0],
+            p1: [1.0, 1.0],
+            rgba: [255; 4],
+            layer_id: 0,
+            viewport_id: 0,
+            lwt_01mm: 25,
+            order_and_flags: pack_order_and_flags(1, 0),
+            entity_idx: 0,
+        });
+        assert!(matches!(
+            bad_srh_mode.encode(XcfMode::SearchIndex, XcfCompression::Raw),
+            Err(XcfError::DisallowedChunkForMode { tag: TAG_LIN0, .. })
+        ));
+
+        // 2. Valid ProgressiveLod0 round-trip with IMG0 + VPC0 + TIL0.
+        let mut lod_pool = XcfStringPool::new();
+        let (img_name_off, img_name_len) = lod_pool.push("plan.png").unwrap();
+        let mut lod0 = XcfScene::empty_model();
+        lod0.strings = lod_pool.into_bytes();
+        lod0.clip_verts = vec![[0.0, 0.0], [100.0, 0.0], [100.0, 80.0], [0.0, 80.0]];
+        lod0.images = vec![XcfImageRecord {
+            origin_rte: [0.0, 0.0],
+            u_extent: [100.0, 0.0],
+            v_extent: [0.0, 80.0],
+            asset_hash64: 0xDEAD_BEEF_CAFE_BABE,
+            clip_vert_start: 0,
+            clip_vert_count: 4,
+            order_and_flags: pack_order_and_flags(1, IMG_FLAG_TRANSPARENT | IMG_FLAG_CLIP_INVERTED),
+            entity_idx: 0,
+            name_off: img_name_off,
+            name_len: img_name_len,
+            pixel_width: 1024,
+            pixel_height: 768,
+            layer_id: 0,
+            viewport_id: 0,
+            alpha: 200,
+        }];
+        lod0.tiles = vec![XcfTileEntry {
+            bbox_rte: [0.0, 0.0, 50.0, 50.0],
+            hilbert_code: 3,
+            prim_count: 100,
+            raw_byte_len: 4096,
+            entity_count: 12,
+            etag_xxh3: 0x1122_3344_5566_7788,
+            tile_id: 0,
+            grid_x: 1,
+            grid_y: 2,
+            grid_order: 2,
+            flags: 0,
+            reserved: [0; 2],
+        }];
+        let enc_lod0 = lod0
+            .encode(XcfMode::ProgressiveLod0, XcfCompression::Raw)
+            .unwrap();
+        let (lod_hdr, dec_lod0) = XcfScene::decode(&enc_lod0).unwrap();
+        assert_eq!(lod_hdr.mode().unwrap(), XcfMode::ProgressiveLod0);
+        assert_eq!(dec_lod0, lod0);
+
+        // Reject TIL0 in Compact and ProgressiveTile modes.
+        assert!(matches!(
+            lod0.encode(XcfMode::Compact, XcfCompression::Raw),
+            Err(XcfError::DisallowedChunkForMode { tag: TAG_TIL0, .. })
+        ));
+        assert!(matches!(
+            lod0.encode(XcfMode::ProgressiveTile, XcfCompression::Raw),
+            Err(XcfError::DisallowedChunkForMode { .. })
+        ));
+
+        // Reject IMG0 clip_vert_count == 2 (must be 0 or >= 3).
+        let mut bad_img_clip = lod0.clone();
+        bad_img_clip.images[0].clip_vert_count = 2;
+        assert!(matches!(
+            bad_img_clip.encode(XcfMode::ProgressiveLod0, XcfCompression::Raw),
+            Err(XcfError::InvalidClipVertexRange { count: 2, .. })
+        ));
+
+        // Reject IMG0 non-zero reserved order bits.
+        let mut bad_img_ord = lod0.clone();
+        bad_img_ord.images[0].order_and_flags |= ORDER_RESERVED_MASK;
+        assert!(matches!(
+            bad_img_ord.encode(XcfMode::ProgressiveLod0, XcfCompression::Raw),
+            Err(XcfError::NonZeroReservedField(_))
+        ));
+
+        // Reject TIL0 non-zero reserved bytes.
+        let mut bad_til_res = lod0.clone();
+        bad_til_res.tiles[0].reserved = [0, 1];
+        assert!(matches!(
+            bad_til_res.encode(XcfMode::ProgressiveLod0, XcfCompression::Raw),
+            Err(XcfError::NonZeroReservedField("XcfTileEntry.reserved"))
+        ));
     }
 }

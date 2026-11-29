@@ -174,19 +174,45 @@ export class XCadClient {
     return (await response.json()) as DrawingDetailDto;
   }
 
-  /** Downloads a layout's binary `XCF v1` stream as a standalone JS `ArrayBuffer`. */
-  async fetchLayoutXcf(xcfUrl: string): Promise<ArrayBuffer> {
+  /**
+   * Downloads a layout's binary `XCF v1` stream as a standalone JS `ArrayBuffer`.
+   * Automatically polls/retries on HTTP `202 Accepted` (honoring `Retry-After` with bounded retries).
+   */
+  async fetchLayoutXcf(xcfUrl: string, maxRetries = 20): Promise<ArrayBuffer> {
     this.assertActive();
     const resolved = this.resolveUrl(xcfUrl);
     const sameOrigin = this.isSameApiOrigin(xcfUrl);
-    const response = await this.fetchFn(resolved, {
-      method: 'GET',
-      headers: this.buildHeaders({ Accept: 'application/octet-stream' }, sameOrigin),
-    });
-    if (!response.ok) {
-      throw new Error(await readApiErrorMessage(response, 'Failed to download XCF stream'));
+    const attempts = Math.max(1, maxRetries);
+
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      this.assertActive();
+      const response = await this.fetchFn(resolved, {
+        method: 'GET',
+        headers: this.buildHeaders({ Accept: 'application/octet-stream' }, sameOrigin),
+      });
+      if (response.status === 202) {
+        if (attempt + 1 >= attempts) {
+          throw new Error('Layout XCF conversion is still in progress (HTTP 202)');
+        }
+        const retryHeader = response.headers?.get?.('Retry-After') ?? null;
+        const parsedSec = retryHeader !== null ? Number.parseFloat(retryHeader) : Number.NaN;
+        const delayMs =
+          Number.isFinite(parsedSec) && parsedSec >= 0
+            ? Math.min(Math.round(parsedSec * 1000), 5000)
+            : 250;
+        if (delayMs > 0) {
+          await new Promise<void>((resolve) => {
+            setTimeout(resolve, delayMs);
+          });
+        }
+        continue;
+      }
+      if (!response.ok) {
+        throw new Error(await readApiErrorMessage(response, 'Failed to download XCF stream'));
+      }
+      return response.arrayBuffer();
     }
-    return response.arrayBuffer();
+    throw new Error('Layout XCF conversion is still in progress (HTTP 202)');
   }
 
   /** Releases client resources and prevents subsequent operations. */

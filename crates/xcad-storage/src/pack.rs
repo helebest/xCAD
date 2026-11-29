@@ -36,6 +36,9 @@ pub enum VolumeKind {
 }
 
 impl VolumeKind {
+    /// Logical volume `4` (`vol_4_*.xcpk`) used for fonts, xrefs, and companion raster assets.
+    pub const RASTER: Self = Self::FontsXref;
+
     /// Returns all six logical volumes in numeric order.
     #[must_use]
     pub const fn all() -> [Self; 6] {

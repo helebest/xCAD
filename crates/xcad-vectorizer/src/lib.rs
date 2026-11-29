@@ -3,8 +3,10 @@
 //! ear-clipping triangulation, paper-space viewport double-precision baking, compact
 //! layer/pass batch ordering, and `LIN0 ⊕ TXT0` text routing.
 
+pub mod cjk_metrics_table;
 pub mod linetype;
 pub mod pat;
+pub mod progressive;
 pub mod text_layout;
 pub mod triangulate;
 
@@ -13,27 +15,41 @@ use crate::linetype::{
     StyledSegment,
 };
 use crate::pat::{clip_hatch_pattern_ocs_filtered, HatchClipOutcome, PatLibrary, ResolvedPattern};
-use crate::text_layout::{route_mtext, route_single_line_text_for_style, TextFontResources};
+use crate::progressive::{
+    build_search_index_scene, partition_progressive_layout, sort_lines_and_tris, PartitionInput,
+    ResolvedTextItem,
+};
+pub use crate::progressive::{
+    normalize_raster_basename, xy_to_hilbert, LOD0_BACKBONE_BUDGET_PRIMS,
+    LOD0_TIER0_HARD_CAP_PRIMS, TILE_GRID_8X8_THRESHOLD_PRIMS,
+};
+use crate::text_layout::{
+    route_mtext, route_single_line_text_for_style, RoutedCharBox, TextFontResources,
+};
 use crate::triangulate::{
     normalize_hatch_rings_for_pattern, triangulate_hatch_loops_styled, triangulate_single_ring,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::fmt;
 use xcad_core::{
-    aci_to_rgba, arbitrary_axis_basis, compute_rte_origin, pack_order_and_flags, unpack_draw_order,
-    unpack_order_flags, wcs_to_rte, Mat3d, ViewportProjection, XcfCompression, XcfEntityRecord,
-    XcfLayerRecord, XcfLayoutEntry, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfStringPool,
-    XcfTextRecord, XcfTriRecord, XcfViewportRecord, LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN,
-    LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7,
-    LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER,
-    TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
+    aci_to_rgba, arbitrary_axis_basis, compute_rte_origin, pack_order_and_flags, wcs_to_rte, Mat3d,
+    ViewportProjection, XcfCompression, XcfEntityRecord, XcfImageRecord, XcfLayerRecord,
+    XcfLayoutEntry, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfStringPool, XcfTextRecord,
+    XcfTriRecord, XcfViewportRecord, IMG_FLAG_ACI7, IMG_FLAG_CLIP_INVERTED, IMG_FLAG_TRANSPARENT,
+    LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN, LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE,
+    LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7, LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE,
+    LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER, TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT,
+    TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
 };
 use xcad_dwg_sandbox::{
     encoding_from_dwgcodepage, is_engineering_rebar_font, CadColor, CadDocument, CadEntity,
     CadEntityKind, CadHatchDefLine, CadLayer, CadLayout, CadLineweight, CadPolylineVertex,
     CadViewport, ProxyGraphicsDecoder,
 };
+
+#[cfg(test)]
+use xcad_core::unpack_order_flags;
 
 /// Threshold above which drawings switch from single-stream compact mode
 /// to progressive LOD0 + Hilbert spatial tile streaming.
@@ -68,6 +84,8 @@ pub const MAX_BLOCK_DEPTH: usize = 32;
 pub const MAX_LAYOUT_PRIMITIVES: usize = 4_000_000;
 /// Hard safety budget on total expanded block instances per layout.
 pub const MAX_EXPANDED_BLOCKS: usize = 100_000;
+/// Hard safety budget on total `CHR0` character boxes per layout (guards against MINSERT text bombs).
+pub const MAX_SEARCH_CHAR_BOXES: usize = 2_000_000;
 /// Default CAD lineweight (`0.25 mm` = `25` in 0.01 mm units).
 const DEFAULT_LWT_01MM: u8 = 25;
 /// Base target chord-height tolerance in output units for adaptive curve tessellation.
@@ -92,6 +110,58 @@ impl fmt::Display for VectorizeError {
 }
 
 impl std::error::Error for VectorizeError {}
+
+/// Options controlling progressive LOD0 + Hilbert tile partitioning and raster image hash binding.
+#[derive(Clone, Debug)]
+pub struct VectorizeOptions {
+    pub progressive_threshold_prims: usize,
+    pub raster_hashes: HashMap<String, u64>,
+}
+
+impl Default for VectorizeOptions {
+    fn default() -> Self {
+        Self {
+            progressive_threshold_prims: COMPACT_PRIMITIVE_THRESHOLD,
+            raster_hashes: HashMap::new(),
+        }
+    }
+}
+
+/// A single self-contained Hilbert spatial tile (`XcfMode::ProgressiveTile`) produced by
+/// progressive entity-granularity partitioning.
+#[derive(Clone, Debug)]
+pub struct VectorizedTile {
+    pub tile_id: u16,
+    pub grid_x: u8,
+    pub grid_y: u8,
+    pub grid_order: u8,
+    pub hilbert_code: u32,
+    pub bbox_rte: [f32; 4],
+    pub prim_count: u32,
+    pub entity_count: u32,
+    pub etag_xxh3: u64,
+    pub scene: XcfScene,
+    pub xcf_raw_bytes: Vec<u8>,
+}
+
+/// Complete M2c vectorized bundle for a single CAD layout:
+/// - `primary_scene` (`XcfMode::Compact` or `XcfMode::ProgressiveLod0`)
+/// - `tiles` (empty in `Compact`; `K` Hilbert-sorted `ProgressiveTile` frames in `Progressive`)
+/// - `search_scene` (always emitted as `XcfMode::SearchIndex`: `HEAD + STR0 + SRH0 + CHR0`)
+/// - `referenced_rasters` (sorted, deduplicated normalized basenames referenced by `RasterImage`)
+#[derive(Clone, Debug)]
+pub struct VectorizedLayoutBundle {
+    pub name: String,
+    pub is_paper: bool,
+    pub primary_mode: XcfMode,
+    pub primary_scene: XcfScene,
+    pub primary_xcf_raw_bytes: Vec<u8>,
+    pub prim_count: u32,
+    pub tiles: Vec<VectorizedTile>,
+    pub search_scene: XcfScene,
+    pub search_xcf_raw_bytes: Vec<u8>,
+    pub referenced_rasters: Vec<String>,
+}
 
 /// Output of vectorizing a single CAD layout into an `XCF v1` `Raw(0)` frame.
 #[derive(Clone, Debug)]
@@ -166,17 +236,45 @@ struct RawTextPrim {
 }
 
 #[derive(Clone, Debug)]
-struct RawEntityMeta {
-    handle: u64,
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    has_bounds: bool,
-    geom_hash32: u32,
+struct RawImagePrim {
+    origin: [f64; 2],
+    u_extent: [f64; 2],
+    v_extent: [f64; 2],
+    asset_hash64: u64,
+    clip_polygon: Vec<[f64; 2]>,
+    raw_order: u64,
+    flags: u8,
+    entity_idx: u32,
+    name: String,
+    pixel_width: u16,
+    pixel_height: u16,
     layer_id: u16,
-    entity_kind: u8,
     viewport_id: u8,
+    alpha: u8,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RawSearchRun {
+    pub text: String,
+    pub char_boxes: Vec<RoutedCharBox>,
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub entity_idx: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RawEntityMeta {
+    pub handle: u64,
+    pub min_x: f64,
+    pub min_y: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub has_bounds: bool,
+    pub geom_hash32: u32,
+    pub layer_id: u16,
+    pub entity_kind: u8,
+    pub viewport_id: u8,
+    pub max_text_height: f64,
 }
 
 impl RawEntityMeta {
@@ -223,6 +321,9 @@ struct LayoutCollector {
     lines: Vec<RawLinePrim>,
     tris: Vec<RawTriPrim>,
     texts: Vec<RawTextPrim>,
+    images: Vec<RawImagePrim>,
+    search_runs: Vec<RawSearchRun>,
+    referenced_rasters: BTreeSet<String>,
     entities: Vec<RawEntityMeta>,
     next_order: u64,
     expanded_blocks: usize,
@@ -242,6 +343,8 @@ struct LayoutCollector {
     /// Cache of `(proxy_graphics.as_ptr() as usize, len)` stubs that decoded to 0 entities,
     /// preventing repeated decoding of unrenderable proxy stubs on every `INSERT`.
     empty_proxy_stubs: HashSet<(usize, usize)>,
+    /// Cumulative `CHR0` character box counter enforcing `MAX_SEARCH_CHAR_BOXES`.
+    total_search_char_boxes: usize,
 }
 
 impl LayoutCollector {
@@ -250,6 +353,9 @@ impl LayoutCollector {
             lines: Vec::new(),
             tris: Vec::new(),
             texts: Vec::new(),
+            images: Vec::new(),
+            search_runs: Vec::new(),
+            referenced_rasters: BTreeSet::new(),
             entities: Vec::new(),
             next_order: 1,
             expanded_blocks: 0,
@@ -263,6 +369,7 @@ impl LayoutCollector {
             active_cull_aabb: None,
             cumulative_hatch_segments: 0,
             empty_proxy_stubs: HashSet::new(),
+            total_search_char_boxes: 0,
         }
     }
 
@@ -276,7 +383,7 @@ impl LayoutCollector {
     }
 
     fn total_prims(&self) -> usize {
-        self.lines.len() + self.tris.len() + self.texts.len()
+        self.lines.len() + self.tris.len() + self.texts.len() + self.images.len()
     }
 
     fn check_prim_budget(&self, extra: usize) -> Result<(), VectorizeError> {
@@ -354,6 +461,7 @@ impl LayoutCollector {
             layer_id,
             entity_kind,
             viewport_id,
+            max_text_height: 0.0,
         });
         idx
     }
@@ -361,6 +469,14 @@ impl LayoutCollector {
     fn prune_empty_entity(&mut self, expected_idx: usize) {
         if self.entities.len() == expected_idx + 1 && !self.entities[expected_idx].has_bounds {
             self.entities.pop();
+            let pruned = expected_idx as u32;
+            for run in self.search_runs.iter_mut().rev() {
+                if run.entity_idx == pruned {
+                    run.entity_idx = u32::MAX;
+                } else {
+                    break;
+                }
+            }
         }
     }
 
@@ -510,6 +626,69 @@ impl LayoutCollector {
         self.texts.push(prim);
         Ok(())
     }
+
+    fn push_image(&mut self, prim: RawImagePrim) -> Result<(), VectorizeError> {
+        if !prim.origin[0].is_finite()
+            || !prim.origin[1].is_finite()
+            || !prim.u_extent[0].is_finite()
+            || !prim.u_extent[1].is_finite()
+            || !prim.v_extent[0].is_finite()
+            || !prim.v_extent[1].is_finite()
+        {
+            return Ok(());
+        }
+        let corners = [
+            prim.origin,
+            [
+                prim.origin[0] + prim.u_extent[0],
+                prim.origin[1] + prim.u_extent[1],
+            ],
+            [
+                prim.origin[0] + prim.v_extent[0],
+                prim.origin[1] + prim.v_extent[1],
+            ],
+            [
+                prim.origin[0] + prim.u_extent[0] + prim.v_extent[0],
+                prim.origin[1] + prim.u_extent[1] + prim.v_extent[1],
+            ],
+        ];
+        let min_x = corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+        let min_y = corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min);
+        let max_x = corners
+            .iter()
+            .map(|c| c[0])
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_y = corners
+            .iter()
+            .map(|c| c[1])
+            .fold(f64::NEG_INFINITY, f64::max);
+        if self.culled_by_viewport(min_x, min_y, max_x, max_y) {
+            return Ok(());
+        }
+        self.check_prim_budget(1)?;
+        if prim.viewport_id == 0 {
+            for c in corners {
+                self.include_layout_pt(c);
+            }
+        }
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            for c in corners {
+                ent.include_pt(c);
+            }
+            ent.mix_f64(prim.origin[0]);
+            ent.mix_f64(prim.origin[1]);
+            ent.mix_f64(prim.u_extent[0]);
+            ent.mix_f64(prim.u_extent[1]);
+            ent.mix_f64(prim.v_extent[0]);
+            ent.mix_f64(prim.v_extent[1]);
+            ent.mix_bytes(prim.name.as_bytes());
+        }
+        if !prim.name.is_empty() {
+            self.referenced_rasters.insert(prim.name.clone());
+        }
+        self.images.push(prim);
+        Ok(())
+    }
 }
 
 /// Rank-compresses raw 64-bit draw orders into `0..=MAX_DRAW_ORDER` whenever any value exceeds
@@ -576,6 +755,34 @@ fn effective_chord_tol(radius: f64, total_scale: f64, in_paper_viewport: bool) -
         .max(radius.abs() * floor_ratio)
 }
 
+/// Collects all unique normalized raster image basenames referenced by `RasterImage` entities
+/// across all layouts and block definitions in a `CadDocument`, sorted deterministically.
+#[must_use]
+pub fn collect_referenced_rasters(doc: &CadDocument) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    let mut visit = |ent: &CadEntity| {
+        if let CadEntityKind::RasterImage(img) = &ent.kind {
+            if let Some(raw_path) = doc.image_defs.get(&img.imagedef_handle) {
+                let norm = normalize_raster_basename(raw_path);
+                if !norm.is_empty() {
+                    set.insert(norm);
+                }
+            }
+        }
+    };
+    for layout in &doc.layouts {
+        for ent in &layout.entities {
+            visit(ent);
+        }
+    }
+    for block in doc.blocks.values() {
+        for ent in &block.entities {
+            visit(ent);
+        }
+    }
+    set.into_iter().collect()
+}
+
 /// Vectorizes all layouts of a normalized `CadDocument` into `XCF v1` `Raw(0)` streams.
 pub fn vectorize_document(doc: &CadDocument) -> Result<Vec<VectorizedLayout>, VectorizeError> {
     vectorize_document_with_budgets(doc, MAX_LAYOUT_PRIMITIVES, MAX_EXPANDED_BLOCKS)
@@ -587,11 +794,89 @@ pub fn vectorize_document_with_budgets(
     max_primitives: usize,
     max_blocks: usize,
 ) -> Result<Vec<VectorizedLayout>, VectorizeError> {
+    let opts = VectorizeOptions {
+        progressive_threshold_prims: usize::MAX,
+        raster_hashes: HashMap::new(),
+    };
+    let bundles = vectorize_document_bundles_with_budgets(doc, &opts, max_primitives, max_blocks)?;
+    Ok(bundles
+        .into_iter()
+        .map(|b| VectorizedLayout {
+            name: b.name,
+            is_paper: b.is_paper,
+            scene: b.primary_scene,
+            xcf_raw_bytes: b.primary_xcf_raw_bytes,
+            prim_count: b.prim_count,
+        })
+        .collect())
+}
+
+/// Vectorizes all layouts of a `CadDocument` into full M2c bundles (`Compact` or `ProgressiveLod0`
+/// + Hilbert `ProgressiveTile` frames + standalone `SearchIndex` + referenced rasters).
+pub fn vectorize_document_bundles(
+    doc: &CadDocument,
+    opts: &VectorizeOptions,
+) -> Result<Vec<VectorizedLayoutBundle>, VectorizeError> {
+    vectorize_document_bundles_with_budgets(doc, opts, MAX_LAYOUT_PRIMITIVES, MAX_EXPANDED_BLOCKS)
+}
+
+/// Vectorizes a single layout (by index in `doc.layouts`) into a `VectorizedLayoutBundle`.
+pub fn vectorize_single_layout_bundle(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let fonts = TextFontResources::load_open_assets();
     let pat_lib = PatLibrary::with_defaults();
     let mut ltypes = LinetypeTable::with_defaults();
     ltypes.extend_from_doc(&doc.linetypes);
+    let (ordered_layers, layer_index) = build_layer_table(doc);
+    let style_map: HashMap<String, &xcad_dwg_sandbox::CadTextStyle> = doc
+        .styles
+        .iter()
+        .map(|s| (s.name.to_ascii_uppercase(), s))
+        .collect();
+    let model_entities: &[CadEntity] = doc
+        .layouts
+        .iter()
+        .find(|l| !l.is_paper)
+        .map(|l| l.entities.as_slice())
+        .unwrap_or(&[]);
+    let empty_fallback = CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: Vec::new(),
+    };
+    let layout = if let Some(l) = doc.layouts.get(layout_idx) {
+        l
+    } else if doc.layouts.is_empty() && layout_idx == 0 {
+        &empty_fallback
+    } else {
+        return Err(VectorizeError::Encode(format!(
+            "layout index {layout_idx} out of bounds (document has {} layouts)",
+            doc.layouts.len()
+        )));
+    };
+    vectorize_single_layout_bundle_inner(
+        doc,
+        layout,
+        layout_idx as u16,
+        model_entities,
+        &ordered_layers,
+        &layer_index,
+        &ltypes,
+        &pat_lib,
+        &style_map,
+        &fonts,
+        opts,
+        MAX_LAYOUT_PRIMITIVES,
+        MAX_EXPANDED_BLOCKS,
+    )
+}
 
+fn build_layer_table(doc: &CadDocument) -> (Vec<CadLayer>, HashMap<String, (u16, CadLayer)>) {
     let mut layer_index: HashMap<String, (u16, CadLayer)> = HashMap::new();
     let mut ordered_layers: Vec<CadLayer> = Vec::new();
     for lyr in &doc.layers {
@@ -607,6 +892,22 @@ pub fn vectorize_document_with_budgets(
         layer_index.insert("0".to_string(), (0, def.clone()));
         ordered_layers.push(def);
     }
+    (ordered_layers, layer_index)
+}
+
+/// Vectorizes all layouts of a `CadDocument` into `VectorizedLayoutBundle`s with explicit safety budgets.
+pub fn vectorize_document_bundles_with_budgets(
+    doc: &CadDocument,
+    opts: &VectorizeOptions,
+    max_primitives: usize,
+    max_blocks: usize,
+) -> Result<Vec<VectorizedLayoutBundle>, VectorizeError> {
+    let fonts = TextFontResources::load_open_assets();
+    let pat_lib = PatLibrary::with_defaults();
+    let mut ltypes = LinetypeTable::with_defaults();
+    ltypes.extend_from_doc(&doc.linetypes);
+
+    let (ordered_layers, layer_index) = build_layer_table(doc);
 
     let style_map: HashMap<String, &xcad_dwg_sandbox::CadTextStyle> = doc
         .styles
@@ -625,7 +926,7 @@ pub fn vectorize_document_with_budgets(
 
     let mut results = Vec::new();
     for (layout_idx, layout) in layouts_to_build.iter().enumerate() {
-        let vec_layout = vectorize_single_layout(
+        let bundle = vectorize_single_layout_bundle_inner(
             doc,
             layout,
             layout_idx as u16,
@@ -636,10 +937,11 @@ pub fn vectorize_document_with_budgets(
             &pat_lib,
             &style_map,
             &fonts,
+            opts,
             max_primitives,
             max_blocks,
         )?;
-        results.push(vec_layout);
+        results.push(bundle);
     }
 
     if results.is_empty() {
@@ -650,7 +952,7 @@ pub fn vectorize_document_with_budgets(
             tab_order: 0,
             entities: Vec::new(),
         };
-        results.push(vectorize_single_layout(
+        results.push(vectorize_single_layout_bundle_inner(
             doc,
             &empty,
             0,
@@ -661,6 +963,7 @@ pub fn vectorize_document_with_budgets(
             &pat_lib,
             &style_map,
             &fonts,
+            opts,
             max_primitives,
             max_blocks,
         )?);
@@ -670,7 +973,7 @@ pub fn vectorize_document_with_budgets(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn vectorize_single_layout(
+fn vectorize_single_layout_bundle_inner(
     doc: &CadDocument,
     layout: &CadLayout,
     layout_id: u16,
@@ -681,9 +984,10 @@ fn vectorize_single_layout(
     pat_lib: &PatLibrary,
     style_map: &HashMap<String, &xcad_dwg_sandbox::CadTextStyle>,
     fonts: &TextFontResources,
+    opts: &VectorizeOptions,
     max_primitives: usize,
     max_blocks: usize,
-) -> Result<VectorizedLayout, VectorizeError> {
+) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let mut collector = LayoutCollector::new(max_primitives, max_blocks);
     let mut active_viewports: Vec<(u8, &CadViewport, ViewportProjection)> = Vec::new();
     let no_frozen: HashSet<String> = HashSet::new();
@@ -788,6 +1092,7 @@ fn vectorize_single_layout(
                 pat_lib,
                 style_map,
                 fonts,
+                raster_hashes: &opts.raster_hashes,
                 is_paper_layout: true,
                 viewport_id: *vp_id,
                 projection: Some(*proj),
@@ -816,6 +1121,7 @@ fn vectorize_single_layout(
             pat_lib,
             style_map,
             fonts,
+            raster_hashes: &opts.raster_hashes,
             is_paper_layout: true,
             viewport_id: 0,
             projection: None,
@@ -849,6 +1155,7 @@ fn vectorize_single_layout(
             pat_lib,
             style_map,
             fonts,
+            raster_hashes: &opts.raster_hashes,
             is_paper_layout: false,
             viewport_id: 0,
             projection: None,
@@ -878,15 +1185,32 @@ fn vectorize_single_layout(
     };
     let origin = compute_rte_origin(extents);
 
-    // Order-preserving draw_order rank compression when > MAX_DRAW_ORDER.
-    let mut all_orders =
-        Vec::with_capacity(collector.lines.len() + collector.tris.len() + collector.texts.len());
+    let head = XcfSceneHead {
+        wcs_extents: extents,
+        origin_f64: origin,
+        ltscale: doc.header.ltscale as f32,
+        ins_units: doc.header.ins_units,
+        measurement: doc.header.measurement,
+        layout_kind: u8::from(layout.is_paper),
+        psltscale: u8::from(doc.header.psltscale),
+        bg_hint: 0,
+        reserved: [0; 6],
+    };
+
+    // Freeze global monotonic 22-bit `draw_order` across ALL primitives (`LIN0`, `TRI0`, `TXT0`, `IMG0`)
+    // BEFORE any `LOD0` / tile partitioning so draw order matches `Compact` mode bit-for-bit.
+    let n_lines = collector.lines.len();
+    let n_tris = collector.tris.len();
+    let n_texts = collector.texts.len();
+    let n_images = collector.images.len();
+    let total_prims = n_lines + n_tris + n_texts + n_images;
+
+    let mut all_orders = Vec::with_capacity(total_prims);
     all_orders.extend(collector.lines.iter().map(|p| p.raw_order));
     all_orders.extend(collector.tris.iter().map(|p| p.raw_order));
     all_orders.extend(collector.texts.iter().map(|p| p.raw_order));
+    all_orders.extend(collector.images.iter().map(|p| p.raw_order));
     let compressed = compress_draw_orders(&all_orders);
-    let n_lines = collector.lines.len();
-    let n_tris = collector.tris.len();
 
     let mut pool = XcfStringPool::new();
     let (lay_name_off, lay_name_len) = pool
@@ -895,12 +1219,12 @@ fn vectorize_single_layout(
 
     let mut layer_prim_counts = vec![0u32; ordered_layers.len()];
 
-    let mut xcf_lines = Vec::with_capacity(n_lines);
+    let mut all_xcf_lines = Vec::with_capacity(n_lines);
     for (i, l) in collector.lines.into_iter().enumerate() {
         if let Some(c) = layer_prim_counts.get_mut(l.layer_id as usize) {
             *c = c.saturating_add(1);
         }
-        xcf_lines.push(XcfLineRecord {
+        all_xcf_lines.push(XcfLineRecord {
             p0: wcs_to_rte(l.p0, origin),
             p1: wcs_to_rte(l.p1, origin),
             rgba: l.rgba,
@@ -911,15 +1235,13 @@ fn vectorize_single_layout(
             entity_idx: l.entity_idx,
         });
     }
-    // Compact XCF1 batch ordering: group LIN0 stably by `layer_id`.
-    xcf_lines.sort_by_key(|l| l.layer_id);
 
-    let mut xcf_tris = Vec::with_capacity(n_tris);
+    let mut all_xcf_tris = Vec::with_capacity(n_tris);
     for (i, t) in collector.tris.into_iter().enumerate() {
         if let Some(c) = layer_prim_counts.get_mut(t.layer_id as usize) {
             *c = c.saturating_add(1);
         }
-        xcf_tris.push(XcfTriRecord {
+        all_xcf_tris.push(XcfTriRecord {
             v0: wcs_to_rte(t.v0, origin),
             v1: wcs_to_rte(t.v1, origin),
             v2: wcs_to_rte(t.v2, origin),
@@ -931,49 +1253,100 @@ fn vectorize_single_layout(
             entity_idx: t.entity_idx,
         });
     }
-    // Compact XCF1 Pass 1 / Pass 2 ordering: opaque triangles (grouped stably by `layer_id`)
-    // strictly precede translucent triangles (sorted stably by `draw_order` ascending).
-    xcf_tris.sort_by_key(|t| {
-        let flags = unpack_order_flags(t.order_and_flags);
-        let is_translucent = (flags & TRI_FLAG_TRANSLUCENT) != 0;
-        if is_translucent {
-            (1u8, 0u16, unpack_draw_order(t.order_and_flags))
-        } else {
-            (0u8, t.layer_id, 0u32)
-        }
-    });
 
-    let mut xcf_texts = Vec::with_capacity(collector.texts.len());
+    let mut all_text_items = Vec::with_capacity(n_texts);
     for (i, txt) in collector.texts.into_iter().enumerate() {
         if let Some(c) = layer_prim_counts.get_mut(txt.layer_id as usize) {
             *c = c.saturating_add(1);
         }
-        let (text_off, text_len) = pool
-            .push(&txt.text)
-            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-        let (font_off, font_len) = pool
-            .push(&txt.font)
-            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
         let text_flags = if txt.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
-        xcf_texts.push(XcfTextRecord {
+        all_text_items.push(ResolvedTextItem {
             anchor_rte: wcs_to_rte(txt.anchor, origin),
             basis_u: [txt.basis_u[0] as f32, txt.basis_u[1] as f32],
             basis_v: [txt.basis_v[0] as f32, txt.basis_v[1] as f32],
+            advance_units: txt.advance_units as f32,
             rgba: txt.rgba,
             layer_id: txt.layer_id,
             viewport_id: txt.viewport_id,
             decor_flags: txt.decor_flags,
             order_and_flags: pack_order_and_flags(compressed[n_lines + n_tris + i], text_flags),
-            text_off,
-            text_len,
-            font_off,
-            font_len,
+            text: txt.text,
+            font: txt.font,
             entity_idx: txt.entity_idx,
         });
     }
 
+    let mut xcf_viewports = Vec::with_capacity(active_viewports.len());
+    let mut xcf_clip_verts: Vec<[f32; 2]> = Vec::new();
+    for (vp_id, vp, proj) in &active_viewports {
+        let clip_start = xcf_clip_verts.len() as u32;
+        let clip_count = if vp.clip_polygon.len() >= 3 {
+            for &pt in &vp.clip_polygon {
+                xcf_clip_verts.push(wcs_to_rte(pt, origin));
+            }
+            vp.clip_polygon.len() as u32
+        } else {
+            0
+        };
+        xcf_viewports.push(XcfViewportRecord {
+            model_target_f64: vp.model_target,
+            view_dir_f64: vp.view_dir,
+            view_center_dcs: vp.view_center_dcs,
+            view_twist_rad: vp.view_twist_rad,
+            scale_f64: proj.scale_f64,
+            paper_center_rte: wcs_to_rte(vp.paper_center, origin),
+            paper_size: [vp.paper_size[0] as f32, vp.paper_size[1] as f32],
+            clip_vert_start: clip_start,
+            clip_vert_count: clip_count,
+            viewport_id: *vp_id,
+            flags: if clip_count >= 3 { 1 } else { 0 },
+            reserved: [0; 6],
+        });
+    }
+
+    let mut all_xcf_images = Vec::with_capacity(n_images);
+    for (i, img) in collector.images.into_iter().enumerate() {
+        if let Some(c) = layer_prim_counts.get_mut(img.layer_id as usize) {
+            *c = c.saturating_add(1);
+        }
+        let (name_off, name_len) = pool
+            .push(&img.name)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let (clip_vert_start, clip_vert_count) = if img.clip_polygon.len() >= 3 {
+            let start = xcf_clip_verts.len() as u32;
+            for &pt in &img.clip_polygon {
+                xcf_clip_verts.push(wcs_to_rte(pt, origin));
+            }
+            (start, img.clip_polygon.len() as u32)
+        } else {
+            (0, 0)
+        };
+        all_xcf_images.push(XcfImageRecord {
+            origin_rte: wcs_to_rte(img.origin, origin),
+            u_extent: [img.u_extent[0] as f32, img.u_extent[1] as f32],
+            v_extent: [img.v_extent[0] as f32, img.v_extent[1] as f32],
+            asset_hash64: img.asset_hash64,
+            clip_vert_start,
+            clip_vert_count,
+            order_and_flags: pack_order_and_flags(
+                compressed[n_lines + n_tris + n_texts + i],
+                img.flags,
+            ),
+            entity_idx: img.entity_idx,
+            name_off,
+            name_len,
+            pixel_width: img.pixel_width,
+            pixel_height: img.pixel_height,
+            layer_id: img.layer_id,
+            viewport_id: img.viewport_id,
+            alpha: img.alpha,
+        });
+    }
+
     let mut xcf_layers = Vec::with_capacity(ordered_layers.len());
+    let mut layer_names = Vec::with_capacity(ordered_layers.len());
     for (idx, lyr) in ordered_layers.iter().enumerate() {
+        layer_names.push(lyr.name.clone());
         let (name_off, name_len) = pool
             .push(&lyr.name)
             .map_err(|e| VectorizeError::Encode(e.to_string()))?;
@@ -1015,37 +1388,9 @@ fn vectorize_single_layout(
         });
     }
 
-    let mut xcf_viewports = Vec::with_capacity(active_viewports.len());
-    let mut xcf_clip_verts: Vec<[f32; 2]> = Vec::new();
-    for (vp_id, vp, proj) in &active_viewports {
-        let clip_start = xcf_clip_verts.len() as u32;
-        let clip_count = if vp.clip_polygon.len() >= 3 {
-            for &pt in &vp.clip_polygon {
-                xcf_clip_verts.push(wcs_to_rte(pt, origin));
-            }
-            vp.clip_polygon.len() as u32
-        } else {
-            0
-        };
-        xcf_viewports.push(XcfViewportRecord {
-            model_target_f64: vp.model_target,
-            view_dir_f64: vp.view_dir,
-            view_center_dcs: vp.view_center_dcs,
-            view_twist_rad: vp.view_twist_rad,
-            scale_f64: proj.scale_f64,
-            paper_center_rte: wcs_to_rte(vp.paper_center, origin),
-            paper_size: [vp.paper_size[0] as f32, vp.paper_size[1] as f32],
-            clip_vert_start: clip_start,
-            clip_vert_count: clip_count,
-            viewport_id: *vp_id,
-            flags: if clip_count >= 3 { 1 } else { 0 },
-            reserved: [0; 6],
-        });
-    }
-
-    let xcf_entities: Vec<XcfEntityRecord> = collector
+    let all_xcf_entities: Vec<XcfEntityRecord> = collector
         .entities
-        .into_iter()
+        .iter()
         .map(|e| {
             let bbox_rte = if e.has_bounds {
                 let p0 = wcs_to_rte([e.min_x, e.min_y], origin);
@@ -1065,21 +1410,87 @@ fn vectorize_single_layout(
         })
         .collect();
 
-    let prim_count =
-        u32::try_from(xcf_lines.len() + xcf_tris.len() + xcf_texts.len()).unwrap_or(u32::MAX);
+    let prim_count = u32::try_from(total_prims).unwrap_or(u32::MAX);
 
-    let scene = XcfScene {
-        head: XcfSceneHead {
-            wcs_extents: extents,
-            origin_f64: origin,
-            ltscale: doc.header.ltscale as f32,
-            ins_units: doc.header.ins_units,
-            measurement: doc.header.measurement,
-            layout_kind: u8::from(layout.is_paper),
-            psltscale: u8::from(doc.header.psltscale),
-            bg_hint: 0,
-            reserved: [0; 6],
-        },
+    let (
+        primary_mode,
+        primary_lines,
+        primary_tris,
+        primary_text_items,
+        primary_images,
+        primary_entities,
+        primary_tile_entries,
+        tiles,
+        entity_remap,
+    ) = if total_prims <= opts.progressive_threshold_prims {
+        sort_lines_and_tris(&mut all_xcf_lines, &mut all_xcf_tris);
+        let remap: Vec<Option<(u8, u32)>> = (0..all_xcf_entities.len())
+            .map(|i| Some((0u8, i as u32)))
+            .collect();
+        (
+            XcfMode::Compact,
+            all_xcf_lines,
+            all_xcf_tris,
+            all_text_items,
+            all_xcf_images,
+            all_xcf_entities,
+            Vec::new(),
+            Vec::new(),
+            remap,
+        )
+    } else {
+        let part = partition_progressive_layout(PartitionInput {
+            head,
+            extents,
+            layer_names: &layer_names,
+            raw_entities: &collector.entities,
+            xcf_entities: all_xcf_entities,
+            lines: all_xcf_lines,
+            tris: all_xcf_tris,
+            texts: all_text_items,
+            images: all_xcf_images,
+            progressive_threshold_prims: opts.progressive_threshold_prims,
+        })?;
+        (
+            XcfMode::ProgressiveLod0,
+            part.lod0_lines,
+            part.lod0_tris,
+            part.lod0_texts,
+            part.lod0_images,
+            part.lod0_entities,
+            part.lod0_tile_entries,
+            part.tiles,
+            part.entity_remap,
+        )
+    };
+
+    let mut primary_texts = Vec::with_capacity(primary_text_items.len());
+    for txt in primary_text_items {
+        let (text_off, text_len) = pool
+            .push(&txt.text)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let (font_off, font_len) = pool
+            .push(&txt.font)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        primary_texts.push(XcfTextRecord {
+            anchor_rte: txt.anchor_rte,
+            basis_u: txt.basis_u,
+            basis_v: txt.basis_v,
+            rgba: txt.rgba,
+            layer_id: txt.layer_id,
+            viewport_id: txt.viewport_id,
+            decor_flags: txt.decor_flags,
+            order_and_flags: txt.order_and_flags,
+            text_off,
+            text_len,
+            font_off,
+            font_len,
+            entity_idx: txt.entity_idx,
+        });
+    }
+
+    let primary_scene = XcfScene {
+        head,
         strings: pool.into_bytes(),
         layouts: vec![XcfLayoutEntry {
             extents_f64: extents,
@@ -1093,14 +1504,18 @@ fn vectorize_single_layout(
         layers: xcf_layers,
         viewports: xcf_viewports,
         clip_verts: xcf_clip_verts,
-        lines: xcf_lines,
-        tris: xcf_tris,
-        texts: xcf_texts,
-        entities: xcf_entities,
+        lines: primary_lines,
+        tris: primary_tris,
+        texts: primary_texts,
+        entities: primary_entities,
+        images: primary_images,
+        tiles: primary_tile_entries,
+        search_runs: Vec::new(),
+        char_boxes: Vec::new(),
     };
 
-    let xcf_raw_bytes = scene
-        .encode(XcfMode::Compact, XcfCompression::Raw)
+    let primary_xcf_raw_bytes = primary_scene
+        .encode(primary_mode, XcfCompression::Raw)
         .map_err(|e| {
             VectorizeError::Encode(format!(
                 "failed encoding XCF v1 layout '{}': {e}",
@@ -1108,12 +1523,20 @@ fn vectorize_single_layout(
             ))
         })?;
 
-    Ok(VectorizedLayout {
+    let (search_scene, search_xcf_raw_bytes) =
+        build_search_index_scene(head, origin, &collector.search_runs, &entity_remap)?;
+
+    Ok(VectorizedLayoutBundle {
         name: layout.name.clone(),
         is_paper: layout.is_paper,
-        scene,
-        xcf_raw_bytes,
+        primary_mode,
+        primary_scene,
+        primary_xcf_raw_bytes,
         prim_count,
+        tiles,
+        search_scene,
+        search_xcf_raw_bytes,
+        referenced_rasters: collector.referenced_rasters.into_iter().collect(),
     })
 }
 
@@ -1124,6 +1547,7 @@ struct EmitContext<'a> {
     pat_lib: &'a PatLibrary,
     style_map: &'a HashMap<String, &'a xcad_dwg_sandbox::CadTextStyle>,
     fonts: &'a TextFontResources,
+    raster_hashes: &'a HashMap<String, u64>,
     is_paper_layout: bool,
     viewport_id: u8,
     projection: Option<ViewportProjection>,
@@ -1900,6 +2324,14 @@ fn emit_entity(
             }
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 10, ctx.viewport_id);
+            if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                let eff_h = if height.is_finite() && *height > 0.0 {
+                    *height * total_scale
+                } else {
+                    2.5 * total_scale
+                };
+                meta.max_text_height = meta.max_text_height.max(eff_h);
+            }
             let order = out.alloc_order();
             let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
             let style_font = ts
@@ -1956,6 +2388,14 @@ fn emit_entity(
             }
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 11, ctx.viewport_id);
+            if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                let eff_h = if height.is_finite() && *height > 0.0 {
+                    *height * total_scale
+                } else {
+                    2.5 * total_scale
+                };
+                meta.max_text_height = meta.max_text_height.max(eff_h);
+            }
             let order = out.alloc_order();
             let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
             let rot = x_axis_dir[1].atan2(x_axis_dir[0]);
@@ -2061,8 +2501,107 @@ fn emit_entity(
                 emit_entity(ctx, child, xform, inherited, depth + 1, out)?;
             }
         }
-        CadEntityKind::RasterImage(_) => {
-            // RasterImage IMG0 emission is wired in M2c.
+        CadEntityKind::RasterImage(img) => {
+            let w_px = img.image_size[0];
+            let h_px = img.image_size[1];
+            if !w_px.is_finite() || !h_px.is_finite() || w_px <= 1.0e-6 || h_px <= 1.0e-6 {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 14, ctx.viewport_id);
+            let order = out.alloc_order();
+
+            // Whole-image world extent vectors (`u_vec * width_px`, `v_vec * height_px`)
+            // so server downsampling or >65535px originals preserve 100% world geometry.
+            let u_end_wcs = [
+                img.ins_pt[0] + img.u_vec[0] * w_px,
+                img.ins_pt[1] + img.u_vec[1] * w_px,
+                img.ins_pt[2] + img.u_vec[2] * w_px,
+            ];
+            let v_end_wcs = [
+                img.ins_pt[0] + img.v_vec[0] * h_px,
+                img.ins_pt[1] + img.v_vec[1] * h_px,
+                img.ins_pt[2] + img.v_vec[2] * h_px,
+            ];
+            let p0 = to_out_wcs(img.ins_pt);
+            let pu = to_out_wcs(u_end_wcs);
+            let pv = to_out_wcs(v_end_wcs);
+            let u_extent = [pu[0] - p0[0], pu[1] - p0[1]];
+            let v_extent = [pv[0] - p0[0], pv[1] - p0[1]];
+
+            let mut clip_polygon = Vec::new();
+            let clip_active = img.clipping_enabled || (img.display_flags & 0x04) != 0;
+            if clip_active && !img.clip_verts.is_empty() {
+                let px_to_out = |cx: f64, cy: f64| -> [f64; 2] {
+                    let u_px = cx + 0.5;
+                    let v_px = h_px - 0.5 - cy;
+                    to_out_wcs([
+                        img.ins_pt[0] + img.u_vec[0] * u_px + img.v_vec[0] * v_px,
+                        img.ins_pt[1] + img.u_vec[1] * u_px + img.v_vec[1] * v_px,
+                        img.ins_pt[2] + img.u_vec[2] * u_px + img.v_vec[2] * v_px,
+                    ])
+                };
+                if img.clip_boundary_type == 1 && img.clip_verts.len() >= 2 {
+                    let c0 = img.clip_verts[0];
+                    let c1 = img.clip_verts[1];
+                    clip_polygon.push(px_to_out(c0[0], c0[1]));
+                    clip_polygon.push(px_to_out(c1[0], c0[1]));
+                    clip_polygon.push(px_to_out(c1[0], c1[1]));
+                    clip_polygon.push(px_to_out(c0[0], c1[1]));
+                } else if img.clip_verts.len() >= 3 {
+                    for &pt in &img.clip_verts {
+                        clip_polygon.push(px_to_out(pt[0], pt[1]));
+                    }
+                }
+            }
+
+            let raw_name = ctx
+                .doc
+                .image_defs
+                .get(&img.imagedef_handle)
+                .map(String::as_str)
+                .unwrap_or("");
+            let normalized_name = normalize_raster_basename(raw_name);
+            let asset_hash64 = ctx
+                .raster_hashes
+                .get(&normalized_name)
+                .copied()
+                .unwrap_or(0);
+
+            let fade_clamped = img.fade.min(100);
+            let fade_alpha = ((100u16 - u16::from(fade_clamped)) * 255 / 100) as u8;
+            let alpha = ((u16::from(style.rgba[3]) * u16::from(fade_alpha) + 127) / 255) as u8;
+
+            let mut img_flags = 0u8;
+            if style.is_aci7 {
+                img_flags |= IMG_FLAG_ACI7;
+            }
+            if (img.display_flags & 0x08) != 0 || alpha < 255 {
+                img_flags |= IMG_FLAG_TRANSPARENT;
+            }
+            if img.clip_inverted && clip_polygon.len() >= 3 {
+                img_flags |= IMG_FLAG_CLIP_INVERTED;
+            }
+
+            let pixel_width = w_px.round().clamp(1.0, f64::from(u16::MAX)) as u16;
+            let pixel_height = h_px.round().clamp(1.0, f64::from(u16::MAX)) as u16;
+
+            out.push_image(RawImagePrim {
+                origin: p0,
+                u_extent,
+                v_extent,
+                asset_hash64,
+                clip_polygon,
+                raw_order: order,
+                flags: img_flags,
+                entity_idx,
+                name: normalized_name,
+                pixel_width,
+                pixel_height,
+                layer_id: style.layer_id,
+                viewport_id: ctx.viewport_id,
+                alpha,
+            })?;
         }
     }
 
@@ -2473,6 +3012,61 @@ fn emit_routed_text(
             font: run.font_name.clone(),
             entity_idx,
         })?;
+    }
+
+    for srun in &routed.search_runs {
+        if srun.text.is_empty() || srun.char_boxes.is_empty() {
+            continue;
+        }
+        let mut mapped_boxes = Vec::with_capacity(srun.char_boxes.len());
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for cb in &srun.char_boxes {
+            let o = map_pt(cb.origin);
+            let ou = map_pt([cb.origin[0] + cb.adv_u[0], cb.origin[1] + cb.adv_u[1]]);
+            let ov = map_pt([cb.origin[0] + cb.height_v[0], cb.origin[1] + cb.height_v[1]]);
+            let adv_u = [ou[0] - o[0], ou[1] - o[1]];
+            let height_v = [ov[0] - o[0], ov[1] - o[1]];
+            let corners = [
+                o,
+                ou,
+                ov,
+                [o[0] + adv_u[0] + height_v[0], o[1] + adv_u[1] + height_v[1]],
+            ];
+            for c in corners {
+                if c[0].is_finite() && c[1].is_finite() {
+                    min_x = min_x.min(c[0]);
+                    min_y = min_y.min(c[1]);
+                    max_x = max_x.max(c[0]);
+                    max_y = max_y.max(c[1]);
+                }
+            }
+            mapped_boxes.push(RoutedCharBox {
+                origin: o,
+                adv_u,
+                height_v,
+            });
+        }
+        if min_x.is_finite() && !out.culled_by_viewport(min_x, min_y, max_x, max_y) {
+            let next_chr = out
+                .total_search_char_boxes
+                .saturating_add(mapped_boxes.len());
+            if next_chr > MAX_SEARCH_CHAR_BOXES {
+                return Err(VectorizeError::BudgetExceeded(format!(
+                    "layout search CHR0 char box count exceeded safety cap ({MAX_SEARCH_CHAR_BOXES})"
+                )));
+            }
+            out.total_search_char_boxes = next_chr;
+            out.search_runs.push(RawSearchRun {
+                text: srun.text.clone(),
+                char_boxes: mapped_boxes,
+                layer_id: style.layer_id,
+                viewport_id: ctx.viewport_id,
+                entity_idx,
+            });
+        }
     }
     Ok(())
 }

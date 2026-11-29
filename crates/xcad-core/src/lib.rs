@@ -17,16 +17,19 @@ pub use stream::{
     decompress_frame_to_raw, IndexRange, IndexedChunk, XcfStreamIndex, XcfStreamValidator,
 };
 pub use xcf::{
-    compute_xcf_checksum, decode_header_and_raw_chunks, pack_order_and_flags, parse_chunks,
-    read_str, unpack_draw_order, unpack_order_flags, xcf_align8, XcfChunkHeader, XcfChunkRef,
-    XcfClipVertex, XcfCompression, XcfEntityRecord, XcfError, XcfHeader, XcfLayerRecord,
-    XcfLayoutEntry, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfStringPool, XcfTextRecord,
-    XcfTriRecord, XcfViewportRecord, DRAW_ORDER_MASK, LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN,
-    LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7,
+    compute_xcf_checksum, decode_header_and_raw_chunks, is_chunk_allowed_for_mode, pack_entity_ref,
+    pack_order_and_flags, parse_chunks, read_str, unpack_draw_order, unpack_entity_ref,
+    unpack_order_flags, xcf_align8, XcfCharBox, XcfChunkHeader, XcfChunkRef, XcfClipVertex,
+    XcfCompression, XcfEntityRecord, XcfError, XcfHeader, XcfImageRecord, XcfLayerRecord,
+    XcfLayoutEntry, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfSearchRun, XcfStringPool,
+    XcfTextRecord, XcfTileEntry, XcfTriRecord, XcfViewportRecord, DRAW_ORDER_MASK, ENTITY_REF_NONE,
+    IMG_FLAG_ACI7, IMG_FLAG_CLIP_INVERTED, IMG_FLAG_TRANSPARENT, LAYER_FLAG_ACI7,
+    LAYER_FLAG_FROZEN, LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7,
     LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER,
-    ORDER_FLAGS_SHIFT, ORDER_RESERVED_MASK, TAG_ENT0, TAG_HEAD, TAG_LAY0, TAG_LIN0, TAG_LYR0,
-    TAG_STR0, TAG_TRI0, TAG_TXT0, TAG_VPC0, TAG_VPT0, TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT,
-    TRI_FLAG_WIPEOUT_MASK, XCF_MAGIC, XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
+    ORDER_FLAGS_SHIFT, ORDER_RESERVED_MASK, TAG_CHR0, TAG_ENT0, TAG_HEAD, TAG_IMG0, TAG_LAY0,
+    TAG_LIN0, TAG_LYR0, TAG_SRH0, TAG_STR0, TAG_TIL0, TAG_TRI0, TAG_TXT0, TAG_VPC0, TAG_VPT0,
+    TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, TRI_FLAG_WIPEOUT_MASK, XCF_MAGIC, XCF_MAX_RAW_BYTES,
+    XCF_PROTOCOL_VERSION,
 };
 
 use wasm_bindgen::prelude::*;

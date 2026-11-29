@@ -17,6 +17,7 @@ import {
 import {
   CadCamera,
   DEFAULT_GLYPH_FONT_FAMILY,
+  GlyphAtlas,
   LAYER_UBO_BYTE_LENGTH,
   SDK_VERSION,
   XCadClient,
@@ -715,5 +716,170 @@ describe('@xcad/sdk', () => {
     renderer.destroy();
     expect(renderer.getAllocatedResourceCount()).toBe(0);
     expect(mock.totalLive()).toBe(0);
+  });
+
+  it('tracks provisional fallback glyphs for lazy CJK slices, evicts on loadingdone, increments generation, and cleans up listener on dispose', () => {
+    const mock = createMockWebGL2Context();
+    const listeners = new Map<string, Set<EventListener>>();
+    const loadCalls: Array<{ font: string; text?: string }> = [];
+    let sliceLoaded = false;
+
+    const fakeFonts = {
+      check(_font: string, text?: string): boolean {
+        if (text === '渝') return sliceLoaded;
+        return true;
+      },
+      load(font: string, text?: string): Promise<FontFace[]> {
+        loadCalls.push({ font, text });
+        return Promise.resolve([]);
+      },
+      addEventListener(type: string, fn: EventListener): void {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: EventListener): void {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+
+    const prevDoc = (globalThis as Record<string, unknown>)['document'];
+    (globalThis as Record<string, unknown>)['document'] = {
+      fonts: fakeFonts,
+      createElement: () => ({
+        width: 256,
+        height: 256,
+        getContext: () => null,
+      }),
+    };
+
+    try {
+      let invalidationCount = 0;
+      const atlas = new GlyphAtlas(mock.gl, DEFAULT_GLYPH_FONT_FAMILY, () => {
+        invalidationCount += 1;
+      });
+      expect(listeners.get('loadingdone')?.size).toBe(1);
+      const gen0 = atlas.getGeneration();
+
+      // 1. Before slice finishes loading: rasterizes provisionally and triggers document.fonts.load.
+      const r1 = atlas.lookupOrRasterize('渝', 32);
+      expect(r1.status).toBe('ok');
+      expect(atlas.getGlyphCount()).toBe(1);
+      expect(atlas.getProvisionalFallbackCount()).toBe(1);
+      expect(loadCalls).toEqual([{ font: '400 32px NotoSansSC-xCAD', text: '渝' }]);
+
+      // 2. When loadingdone fires, provisional fallback keys are evicted, generation increments, and callback fires.
+      sliceLoaded = true;
+      for (const fn of listeners.get('loadingdone') ?? []) {
+        fn({} as Event);
+      }
+      expect(atlas.getProvisionalFallbackCount()).toBe(0);
+      expect(atlas.getGlyphCount()).toBe(0);
+      expect(atlas.getGeneration()).toBe(gen0 + 1);
+      expect(invalidationCount).toBe(1);
+
+      // 3. Re-rasterizing now that slice is loaded does NOT mark provisional or trigger another load.
+      const r2 = atlas.lookupOrRasterize('渝', 32);
+      expect(r2.status).toBe('ok');
+      expect(atlas.getProvisionalFallbackCount()).toBe(0);
+      expect(loadCalls.length).toBe(1);
+
+      // 4. dispose() removes the loadingdone event listener cleanly.
+      atlas.dispose();
+      expect(listeners.get('loadingdone')?.size).toBe(0);
+    } finally {
+      if (prevDoc === undefined) {
+        delete (globalThis as Record<string, unknown>)['document'];
+      } else {
+        (globalThis as Record<string, unknown>)['document'] = prevDoc;
+      }
+    }
+  });
+
+  it('evicts only provisional glyphs whose font slice is ready and polls HTTP 202 in fetchLayoutXcf', async () => {
+    // 1. Selective provisional eviction per character on loadingdone.
+    const mock = createMockWebGL2Context();
+    const listeners = new Map<string, Set<EventListener>>();
+    const loadedChars = new Set<string>();
+    const fakeFonts = {
+      check(_font: string, text?: string): boolean {
+        if (text === '渝' || text === '师') return loadedChars.has(text);
+        return true;
+      },
+      load(): Promise<FontFace[]> {
+        return Promise.resolve([]);
+      },
+      addEventListener(type: string, fn: EventListener): void {
+        let set = listeners.get(type);
+        if (!set) {
+          set = new Set();
+          listeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: EventListener): void {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const prevDoc = (globalThis as Record<string, unknown>)['document'];
+    (globalThis as Record<string, unknown>)['document'] = {
+      fonts: fakeFonts,
+      createElement: () => ({ width: 256, height: 256, getContext: () => null }),
+    };
+    try {
+      const atlas = new GlyphAtlas(mock.gl, DEFAULT_GLYPH_FONT_FAMILY);
+      atlas.lookupOrRasterize('渝', 32);
+      atlas.lookupOrRasterize('师', 32);
+      expect(atlas.getProvisionalFallbackCount()).toBe(2);
+      expect(atlas.getGlyphCount()).toBe(2);
+
+      // Only '渝' finishes loading; '师' must stay cached and provisional.
+      loadedChars.add('渝');
+      for (const fn of listeners.get('loadingdone') ?? []) {
+        fn({} as Event);
+      }
+      expect(atlas.getProvisionalFallbackCount()).toBe(1);
+      expect(atlas.getGlyphCount()).toBe(1);
+
+      // When '师' finishes loading, the remaining provisional key evicts.
+      loadedChars.add('师');
+      for (const fn of listeners.get('loadingdone') ?? []) {
+        fn({} as Event);
+      }
+      expect(atlas.getProvisionalFallbackCount()).toBe(0);
+      expect(atlas.getGlyphCount()).toBe(0);
+      atlas.dispose();
+    } finally {
+      if (prevDoc === undefined) {
+        delete (globalThis as Record<string, unknown>)['document'];
+      } else {
+        (globalThis as Record<string, unknown>)['document'] = prevDoc;
+      }
+    }
+
+    // 2. XCadClient.fetchLayoutXcf polls HTTP 202 (honoring Retry-After) until 200 OK.
+    let callCount = 0;
+    const xcfBytes = new Uint8Array([0x58, 0x43, 0x46, 0x31]);
+    const mockFetch: typeof fetch = async () => {
+      callCount += 1;
+      if (callCount < 3) {
+        return new Response(JSON.stringify({ status: 'building' }), {
+          status: 202,
+          headers: { 'Retry-After': '0.01', 'Cache-Control': 'no-store' },
+        });
+      }
+      return new Response(xcfBytes, {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      });
+    };
+    const client = new XCadClient({ baseUrl: 'http://127.0.0.1:8090', fetchImpl: mockFetch });
+    const buf = await client.fetchLayoutXcf('/api/v1/drawings/d1/layouts/l1/xcf');
+    expect(callCount).toBe(3);
+    expect(new Uint8Array(buf)).toEqual(xcfBytes);
+    client.dispose();
   });
 });

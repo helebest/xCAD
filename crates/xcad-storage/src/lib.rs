@@ -6,8 +6,10 @@ pub use pack::{
     PACK_MAX_BYTES, XCPK_MAGIC, XCPK_VERSION,
 };
 pub use repo::{
-    DocumentDetail, DocumentSummary, LayoutRecord, NewDocumentInput, NewLayoutInput,
-    NewRevisionInput, RevisionRecord, StorageRepo, XCAD_SCHEMA_VERSION,
+    sql_i64_to_u64, u64_to_sql_i64, DocumentDetail, DocumentSummary, IncompleteLayoutRecord,
+    LayoutRecord, LayoutTileRecord, NewDocumentInput, NewLayoutInput, NewLayoutTileInput,
+    NewLayoutV2Input, NewRevisionInput, RasterAssetRecord, RevisionRecord, StorageRepo,
+    XCAD_SCHEMA_VERSION,
 };
 
 use std::fmt;
