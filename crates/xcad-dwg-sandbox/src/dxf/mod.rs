@@ -6,11 +6,12 @@
 //! `view_center_dcs`/`view_height_dcs`/angle-to-radians normalization, multi-sheet
 //! paper layout ownership (`330`/`410`), and resilient skipping of malformed values (`B-14`).
 
+use crate::dwg_wasi::locate_r2007_string_stream;
 use crate::ir::{
-    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor, CadDocument,
-    CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
-    CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport,
-    SandboxError,
+    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
+    CadCustomEntity, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine,
+    CadHatchLoop, CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight,
+    CadPolylineVertex, CadRasterImage, CadTextStyle, CadViewport, SandboxError,
 };
 use crate::sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC};
 use encoding_rs::{
@@ -98,6 +99,33 @@ impl<'a> DxfToken<'a> {
             }
             Self::Float(_, _) => None,
         }
+    }
+
+    fn decode_binary_chunk(&self, is_binary_dxf: bool) -> Vec<u8> {
+        let Self::Text(_, bytes) = self else {
+            return Vec::new();
+        };
+        if is_binary_dxf {
+            return bytes.to_vec();
+        }
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        let mut hi: Option<u8> = None;
+        for &b in bytes.as_ref() {
+            let nibble = match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let Some(n) = nibble {
+                if let Some(h) = hi.take() {
+                    out.push((h << 4) | n);
+                } else {
+                    hi = Some(n);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -393,6 +421,10 @@ impl<'a> DxfStream<'a> {
             Self::Binary(c) => c.limit_exceeded,
         }
     }
+
+    fn is_binary(&self) -> bool {
+        matches!(self, Self::Binary(_))
+    }
 }
 
 fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
@@ -460,6 +492,12 @@ struct PendingLayout {
     block_handle: Option<u64>,
 }
 
+struct DxfEntityContext<'a> {
+    classes_by_id: &'a HashMap<i32, String>,
+    default_dwg_version_code: u16,
+    is_binary: bool,
+}
+
 fn parse_dxf_stream(
     stream: &mut DxfStream<'_>,
     initial_encoding: &'static Encoding,
@@ -470,6 +508,8 @@ fn parse_dxf_stream(
     doc.styles.clear();
 
     let mut active_enc = initial_encoding;
+    let is_binary = stream.is_binary();
+    let mut classes_by_id: HashMap<i32, String> = HashMap::new();
     let mut layer_handles: HashMap<u64, String> = HashMap::new();
     let mut entity_clip_polys: HashMap<u64, Vec<[f64; 2]>> = HashMap::new();
     let mut pending_layouts: Vec<PendingLayout> = Vec::new();
@@ -494,22 +534,41 @@ fn parse_dxf_stream(
                         "HEADER" => {
                             parse_header_section(stream, &mut doc, &mut active_enc, force_unicode);
                         }
+                        "CLASSES" => {
+                            parse_classes_section(stream, active_enc, &mut classes_by_id);
+                        }
                         "TABLES" => {
                             parse_tables_section(stream, &mut doc, active_enc, &mut layer_handles);
                         }
                         "BLOCKS" => {
+                            let ctx = DxfEntityContext {
+                                classes_by_id: &classes_by_id,
+                                default_dwg_version_code: CadDocument::acad_version_to_dwg_code(
+                                    &doc.header.version,
+                                ),
+                                is_binary,
+                            };
                             parse_blocks_section(
                                 stream,
                                 &mut doc,
                                 active_enc,
+                                &ctx,
                                 &mut block_handles,
                                 &mut entity_clip_polys,
                             );
                         }
                         "ENTITIES" => {
+                            let ctx = DxfEntityContext {
+                                classes_by_id: &classes_by_id,
+                                default_dwg_version_code: CadDocument::acad_version_to_dwg_code(
+                                    &doc.header.version,
+                                ),
+                                is_binary,
+                            };
                             let ents = parse_entities_until(
                                 stream,
                                 active_enc,
+                                &ctx,
                                 "ENDSEC",
                                 &mut entity_clip_polys,
                             );
@@ -522,7 +581,12 @@ fn parse_dxf_stream(
                             }
                         }
                         "OBJECTS" => {
-                            parse_objects_section(stream, active_enc, &mut pending_layouts);
+                            parse_objects_section(
+                                stream,
+                                active_enc,
+                                &mut pending_layouts,
+                                &mut doc.image_defs,
+                            );
                         }
                         _ => skip_until_endsec(stream),
                     }
@@ -550,6 +614,25 @@ fn parse_dxf_stream(
         .any(|s| s.name.eq_ignore_ascii_case("Standard"))
     {
         doc.styles.insert(0, CadTextStyle::default());
+    }
+    if doc.layer_table_order.is_empty() {
+        doc.layer_table_order = doc.layers.iter().map(|l| l.name.clone()).collect();
+    }
+    if doc.linetype_table_order.is_empty() {
+        doc.linetype_table_order.push("BYBLOCK".to_string());
+        doc.linetype_table_order.push("BYLAYER".to_string());
+        for lt in &doc.linetypes {
+            if !lt.name.eq_ignore_ascii_case("BYBLOCK") && !lt.name.eq_ignore_ascii_case("BYLAYER")
+            {
+                doc.linetype_table_order.push(lt.name.clone());
+            }
+        }
+    }
+    for (&h, name) in &layer_handles {
+        doc.layer_handle_names.insert(h, name.clone());
+    }
+    for (&h, name) in &block_handles {
+        doc.block_handle_names.insert(h, name.clone());
     }
 
     // Post-resolve viewport frozen layer handles (331/341) and non-rectangular clip boundaries (340).
@@ -688,6 +771,7 @@ fn parse_dxf_stream(
         }
     }
 
+    crate::aec::expand_document_custom_entities(&mut doc);
     Ok(doc)
 }
 
@@ -804,6 +888,42 @@ fn parse_header_section(
     }
 }
 
+fn parse_classes_section(
+    stream: &mut DxfStream<'_>,
+    enc: &'static Encoding,
+    classes_by_id: &mut HashMap<i32, String>,
+) {
+    let mut in_class = false;
+    let mut class_idx: i32 = 0;
+    let mut cur_dxf_name = String::new();
+
+    while let Some(tok) = stream.next_token() {
+        let code = tok.code();
+        if code == 0 {
+            if in_class {
+                // DXF class IDs are strictly sequential `500 + k` (group 91 is instance count).
+                if !cur_dxf_name.is_empty() {
+                    classes_by_id.insert(500 + class_idx, cur_dxf_name.clone());
+                }
+                class_idx = class_idx.saturating_add(1);
+                cur_dxf_name.clear();
+            }
+            let tag = tok.as_ascii_upper();
+            if tag == "ENDSEC" || tag == "EOF" {
+                return;
+            }
+            in_class = tag == "CLASS";
+            continue;
+        }
+        if in_class && code == 1 {
+            cur_dxf_name = tok.as_str(enc).trim().to_string();
+        }
+    }
+    if in_class && !cur_dxf_name.is_empty() {
+        classes_by_id.insert(500 + class_idx, cur_dxf_name);
+    }
+}
+
 fn parse_tables_section(
     stream: &mut DxfStream<'_>,
     doc: &mut CadDocument,
@@ -813,35 +933,54 @@ fn parse_tables_section(
     let mut current_record: Option<String> = None;
     let mut cur_layer: Option<(Option<u64>, CadLayer, Option<u32>)> = None;
     let mut cur_ltype: Option<CadLinetype> = None;
-    let mut cur_style: Option<CadTextStyle> = None;
+    let mut cur_style: Option<(Option<u64>, CadTextStyle)> = None;
+    let mut ltype_record_idx: usize = 0;
+    doc.linetype_table_order.clear();
+    doc.linetype_table_order.push("BYBLOCK".to_string());
+    doc.linetype_table_order.push("BYLAYER".to_string());
 
-    let flush_record = |doc: &mut CadDocument,
-                        layer_handles: &mut HashMap<u64, String>,
-                        cur_layer: &mut Option<(Option<u64>, CadLayer, Option<u32>)>,
-                        cur_ltype: &mut Option<CadLinetype>,
-                        cur_style: &mut Option<CadTextStyle>| {
-        if let Some((handle, mut layer, true_rgb)) = cur_layer.take() {
-            if let Some(rgb) = true_rgb {
-                layer.color = CadColor::from_cad_values(7, Some(rgb));
-            }
-            if !layer.name.is_empty() {
-                if let Some(h) = handle {
-                    layer_handles.insert(h, layer.name.clone());
+    let flush_record =
+        |doc: &mut CadDocument,
+         layer_handles: &mut HashMap<u64, String>,
+         ltype_record_idx: &mut usize,
+         cur_layer: &mut Option<(Option<u64>, CadLayer, Option<u32>)>,
+         cur_ltype: &mut Option<CadLinetype>,
+         cur_style: &mut Option<(Option<u64>, CadTextStyle)>| {
+            if let Some((handle, mut layer, true_rgb)) = cur_layer.take() {
+                if let Some(rgb) = true_rgb {
+                    layer.color = CadColor::from_cad_values(7, Some(rgb));
                 }
-                doc.layers.push(layer);
+                if !layer.name.is_empty() {
+                    if let Some(h) = handle {
+                        layer_handles.insert(h, layer.name.clone());
+                    }
+                    doc.layer_table_order.push(layer.name.clone());
+                    doc.layers.push(layer);
+                }
             }
-        }
-        if let Some(lt) = cur_ltype.take() {
-            if !lt.name.is_empty() {
-                doc.linetypes.push(lt);
+            if let Some(lt) = cur_ltype.take() {
+                if !lt.name.is_empty() {
+                    let dup_head = *ltype_record_idx < 2
+                        && (lt.name.eq_ignore_ascii_case("BYBLOCK")
+                            || lt.name.eq_ignore_ascii_case("BYLAYER"));
+                    if !dup_head {
+                        doc.linetype_table_order.push(lt.name.clone());
+                    }
+                    *ltype_record_idx += 1;
+                    doc.linetypes.push(lt);
+                }
             }
-        }
-        if let Some(st) = cur_style.take() {
-            if !st.name.is_empty() {
-                doc.styles.push(st);
+            if let Some((handle, st)) = cur_style.take() {
+                if !st.name.is_empty() {
+                    if let Some(h) = handle {
+                        if h != 0 {
+                            doc.style_handle_names.insert(h, st.name.clone());
+                        }
+                    }
+                    doc.styles.push(st);
+                }
             }
-        }
-    };
+        };
 
     while let Some(tok) = stream.next_token() {
         let code = tok.code();
@@ -849,6 +988,7 @@ fn parse_tables_section(
             flush_record(
                 doc,
                 layer_handles,
+                &mut ltype_record_idx,
                 &mut cur_layer,
                 &mut cur_ltype,
                 &mut cur_style,
@@ -872,7 +1012,7 @@ fn parse_tables_section(
                 }
                 "STYLE" => {
                     current_record = Some("STYLE".to_string());
-                    cur_style = Some(CadTextStyle::default());
+                    cur_style = Some((None, CadTextStyle::default()));
                 }
                 _ => {
                     current_record = None;
@@ -951,8 +1091,9 @@ fn parse_tables_section(
                 }
             }
             Some("STYLE") => {
-                if let Some(st) = &mut cur_style {
+                if let Some((handle, st)) = &mut cur_style {
                     match code {
+                        5 => *handle = tok.as_hex_u64(),
                         2 => st.name = tok.as_str(enc).trim().to_string(),
                         3 => st.font_file = tok.as_str(enc).trim().to_string(),
                         4 => st.bigfont_file = tok.as_str(enc).trim().to_string(),
@@ -978,6 +1119,7 @@ fn parse_tables_section(
     flush_record(
         doc,
         layer_handles,
+        &mut ltype_record_idx,
         &mut cur_layer,
         &mut cur_ltype,
         &mut cur_style,
@@ -988,6 +1130,7 @@ fn parse_blocks_section(
     stream: &mut DxfStream<'_>,
     doc: &mut CadDocument,
     enc: &'static Encoding,
+    ctx: &DxfEntityContext<'_>,
     block_handles: &mut HashMap<u64, String>,
     entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
 ) {
@@ -1005,6 +1148,7 @@ fn parse_blocks_section(
                 base_pt: [0.0; 3],
                 entities: Vec::new(),
             };
+            let mut block_entity_handle: Option<u64> = None;
             let mut owner_handle: Option<u64> = None;
             let mut first_entity_tag: Option<String> = None;
 
@@ -1019,11 +1163,7 @@ fn parse_blocks_section(
                 }
                 match code {
                     2 | 3 if blk.name.is_empty() => blk.name = bt.as_str(enc).trim().to_string(),
-                    5 => {
-                        if owner_handle.is_none() {
-                            owner_handle = bt.as_hex_u64();
-                        }
-                    }
+                    5 => block_entity_handle = bt.as_hex_u64(),
                     330 => owner_handle = bt.as_hex_u64(),
                     10 => {
                         if let Some(v) = bt.as_f64() {
@@ -1048,6 +1188,7 @@ fn parse_blocks_section(
                 blk.entities = parse_entities_starting_with(
                     stream,
                     enc,
+                    ctx,
                     first_tag,
                     "ENDBLK",
                     entity_clip_polys,
@@ -1055,8 +1196,11 @@ fn parse_blocks_section(
             }
 
             if !blk.name.is_empty() {
-                if let Some(h) = owner_handle {
+                if let Some(h) = owner_handle.filter(|&v| v != 0) {
                     block_handles.insert(h, blk.name.clone());
+                }
+                if let Some(h) = block_entity_handle.filter(|&v| v != 0) {
+                    block_handles.entry(h).or_insert_with(|| blk.name.clone());
                 }
                 doc.blocks.insert(blk.name.clone(), blk);
             }
@@ -1068,65 +1212,101 @@ fn parse_objects_section(
     stream: &mut DxfStream<'_>,
     enc: &'static Encoding,
     layouts: &mut Vec<PendingLayout>,
+    image_defs: &mut std::collections::BTreeMap<u64, String>,
 ) {
-    let mut in_layout = false;
+    let mut active_obj = String::new();
     let mut cur = PendingLayout {
         name: String::new(),
         tab_order: 0,
         block_handle: None,
     };
     let mut in_acdb_layout = false;
+    let mut cur_imagedef_handle: Option<u64> = None;
+    let mut cur_imagedef_path = String::new();
+
+    let flush_obj = |active_obj: &str,
+                     cur: &PendingLayout,
+                     cur_imagedef_handle: Option<u64>,
+                     cur_imagedef_path: &str,
+                     layouts: &mut Vec<PendingLayout>,
+                     image_defs: &mut std::collections::BTreeMap<u64, String>| {
+        if active_obj == "LAYOUT" && !cur.name.is_empty() {
+            layouts.push(cur.clone());
+        } else if active_obj == "IMAGEDEF" {
+            if let Some(h) = cur_imagedef_handle.filter(|&v| v != 0) {
+                image_defs.insert(h, cur_imagedef_path.to_string());
+            }
+        }
+    };
 
     while let Some(tok) = stream.next_token() {
         let code = tok.code();
         if code == 0 {
-            if in_layout && !cur.name.is_empty() {
-                layouts.push(cur.clone());
-            }
+            flush_obj(
+                &active_obj,
+                &cur,
+                cur_imagedef_handle,
+                &cur_imagedef_path,
+                layouts,
+                image_defs,
+            );
             let tag = tok.as_ascii_upper();
             if tag == "ENDSEC" || tag == "EOF" {
-                break;
+                return;
             }
-            in_layout = tag == "LAYOUT";
+            active_obj = tag;
             in_acdb_layout = false;
             cur = PendingLayout {
                 name: String::new(),
                 tab_order: 0,
                 block_handle: None,
             };
+            cur_imagedef_handle = None;
+            cur_imagedef_path.clear();
             continue;
         }
-        if !in_layout {
-            continue;
-        }
-        match code {
-            100 => {
-                if tok.as_ascii_upper() == "ACDBLAYOUT" {
-                    in_acdb_layout = true;
+        match active_obj.as_str() {
+            "LAYOUT" => match code {
+                100 => {
+                    if tok.as_ascii_upper() == "ACDBLAYOUT" {
+                        in_acdb_layout = true;
+                    }
                 }
-            }
-            1 if in_acdb_layout || cur.name.is_empty() => {
-                cur.name = tok.as_str(enc).trim().to_string();
-            }
-            71 if in_acdb_layout => {
-                if let Some(v) = tok.as_i64() {
-                    cur.tab_order = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                1 if in_acdb_layout || cur.name.is_empty() => {
+                    cur.name = tok.as_str(enc).trim().to_string();
                 }
-            }
-            330 if in_acdb_layout => {
-                cur.block_handle = tok.as_hex_u64();
-            }
+                71 if in_acdb_layout => {
+                    if let Some(v) = tok.as_i64() {
+                        cur.tab_order = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+                    }
+                }
+                330 if in_acdb_layout => {
+                    cur.block_handle = tok.as_hex_u64();
+                }
+                _ => {}
+            },
+            "IMAGEDEF" => match code {
+                5 => cur_imagedef_handle = tok.as_hex_u64(),
+                1 => cur_imagedef_path = tok.as_str(enc).trim().to_string(),
+                _ => {}
+            },
             _ => {}
         }
     }
-    if in_layout && !cur.name.is_empty() {
-        layouts.push(cur);
-    }
+    flush_obj(
+        &active_obj,
+        &cur,
+        cur_imagedef_handle,
+        &cur_imagedef_path,
+        layouts,
+        image_defs,
+    );
 }
 
 fn parse_entities_until(
     stream: &mut DxfStream<'_>,
     enc: &'static Encoding,
+    ctx: &DxfEntityContext<'_>,
     stop_tag: &str,
     entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
 ) -> Vec<CadEntity> {
@@ -1139,7 +1319,8 @@ fn parse_entities_until(
         if tag == stop_tag || tag == "ENDSEC" || tag == "EOF" {
             break;
         }
-        let mut batch = parse_entities_starting_with(stream, enc, tag, stop_tag, entity_clip_polys);
+        let mut batch =
+            parse_entities_starting_with(stream, enc, ctx, tag, stop_tag, entity_clip_polys);
         entities.append(&mut batch);
         break;
     }
@@ -1329,6 +1510,17 @@ impl HatchEdgeAcc {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProxyParsePhase {
+    #[default]
+    BeforeSubclass,
+    Header,
+    ProxyGraphics,
+    EntityBits,
+    LinkedHandles,
+    FinishedHandles,
+}
+
 #[derive(Default)]
 struct RawEntityAcc {
     kind_name: String,
@@ -1383,6 +1575,21 @@ struct RawEntityAcc {
     cur_wx: Option<f64>,
     frozen_layers: Vec<String>,
     clip_handle: Option<u64>,
+    // IMAGE entity fields
+    image_clipping: bool,
+    image_clip_inverted: bool,
+    image_fade: u8,
+    // ACAD_PROXY_ENTITY strict section-gated state machine
+    proxy_phase: ProxyParsePhase,
+    proxy_class_id: i32,
+    proxy_version_code: u16,
+    proxy_original_data_format: u8,
+    proxy_graphics: Vec<u8>,
+    proxy_graphics_overflow: bool,
+    proxy_entity_bits: Vec<u8>,
+    proxy_entity_bits_overflow: bool,
+    proxy_num_entity_bits: u32,
+    proxy_linked_handles: Vec<u64>,
     // Structured HATCH loop & pattern defline parser state (polyline vs edge paths + 93/78 counts)
     hatch_loops: Vec<CadHatchLoop>,
     hatch_in_loop: bool,
@@ -1522,8 +1729,125 @@ impl RawEntityAcc {
         self.hatch_edge_count = 0;
     }
 
-    fn feed(&mut self, tok: &DxfToken<'_>, enc: &'static Encoding) {
+    fn feed(&mut self, tok: &DxfToken<'_>, enc: &'static Encoding, ctx: &DxfEntityContext<'_>) {
         let code = tok.code();
+
+        // Dedicated ACAD_PROXY_ENTITY strict section-gated state machine:
+        //   - Before `100: AcDbProxyEntity`: `330` goes ONLY to `common.owner_handle`.
+        //   - After `100: AcDbProxyEntity`: parse 91/95/70, `92|160` + `310*` -> proxy_graphics,
+        //     `93|161` + `310*` -> entity_bits + num_entity_bits, and STRICTLY AFTER `93|161`
+        //     collect `330..=360` -> linked_handles (preserving `0`) until `94: 0`.
+        if self.kind_name == "ACAD_PROXY_ENTITY" {
+            if code == 100 {
+                let sc = tok.as_str(enc).trim().to_string();
+                if sc.eq_ignore_ascii_case("AcDbProxyEntity") {
+                    self.proxy_phase = ProxyParsePhase::Header;
+                }
+                self.subclass = sc;
+                return;
+            }
+            if self.proxy_phase != ProxyParsePhase::BeforeSubclass {
+                const MAX_PROXY_BYTES: usize = 4 * 1024 * 1024;
+                match code {
+                    // AutoCAD DXF may emit 95 and 70 AFTER `94: 0`; accept 91/95/70 in any
+                    // AcDbProxyEntity phase.
+                    91 => {
+                        if let Some(v) = tok.as_i64() {
+                            self.proxy_class_id = v.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                        }
+                        return;
+                    }
+                    95 => {
+                        // Group 95 packs `(maint_version << 8) | dwg_version` (e.g. `0x0117` -> R2000 `23`).
+                        if let Some(v) = tok.as_i64() {
+                            self.proxy_version_code = ((v as u64) & 0x00FF) as u16;
+                        }
+                        return;
+                    }
+                    70 => {
+                        if let Some(v) = tok.as_i64() {
+                            self.proxy_original_data_format = if v != 0 { 1 } else { 0 };
+                        }
+                        return;
+                    }
+                    92 | 160
+                        if matches!(
+                            self.proxy_phase,
+                            ProxyParsePhase::Header | ProxyParsePhase::ProxyGraphics
+                        ) =>
+                    {
+                        self.proxy_phase = ProxyParsePhase::ProxyGraphics;
+                        return;
+                    }
+                    93 | 161
+                        if matches!(
+                            self.proxy_phase,
+                            ProxyParsePhase::Header
+                                | ProxyParsePhase::ProxyGraphics
+                                | ProxyParsePhase::EntityBits
+                        ) =>
+                    {
+                        if let Some(v) = tok.as_i64() {
+                            self.proxy_num_entity_bits = v.clamp(0, u32::MAX as i64) as u32;
+                        }
+                        self.proxy_phase = ProxyParsePhase::EntityBits;
+                        return;
+                    }
+                    310 => {
+                        let chunk = tok.decode_binary_chunk(ctx.is_binary);
+                        match self.proxy_phase {
+                            ProxyParsePhase::ProxyGraphics if !self.proxy_graphics_overflow => {
+                                if self.proxy_graphics.len().saturating_add(chunk.len())
+                                    <= MAX_PROXY_BYTES
+                                {
+                                    self.proxy_graphics.extend_from_slice(&chunk);
+                                } else {
+                                    self.proxy_graphics_overflow = true;
+                                    self.proxy_graphics.clear();
+                                }
+                            }
+                            ProxyParsePhase::EntityBits if !self.proxy_entity_bits_overflow => {
+                                if self.proxy_entity_bits.len().saturating_add(chunk.len())
+                                    <= MAX_PROXY_BYTES
+                                {
+                                    self.proxy_entity_bits.extend_from_slice(&chunk);
+                                } else {
+                                    self.proxy_entity_bits_overflow = true;
+                                    self.proxy_entity_bits.clear();
+                                    self.proxy_num_entity_bits = 0;
+                                }
+                            }
+                            _ => {}
+                        }
+                        return;
+                    }
+                    330 | 340 | 350 | 360 => {
+                        if matches!(
+                            self.proxy_phase,
+                            ProxyParsePhase::EntityBits | ProxyParsePhase::LinkedHandles
+                        ) {
+                            self.proxy_phase = ProxyParsePhase::LinkedHandles;
+                            if self.proxy_linked_handles.len() < 65_536 {
+                                self.proxy_linked_handles
+                                    .push(tok.as_hex_u64().unwrap_or(0));
+                            }
+                        }
+                        return;
+                    }
+                    94 => {
+                        if matches!(
+                            self.proxy_phase,
+                            ProxyParsePhase::EntityBits | ProxyParsePhase::LinkedHandles
+                        ) {
+                            self.proxy_phase = ProxyParsePhase::FinishedHandles;
+                        }
+                        return;
+                    }
+                    // Ignore any trailing subclass metadata inside AcDbProxyEntity so it never mutates AcDbEntity fields.
+                    _ => return,
+                }
+            }
+        }
 
         // Dedicated HATCH boundary loop state machine so seed points (after 98/75/76) and arc
         // centers are never misinterpreted as polyline vertices.
@@ -1923,7 +2247,7 @@ impl RawEntityAcc {
             }
             14 => {
                 if let Some(v) = tok.as_f64() {
-                    if self.kind_name == "WIPEOUT" {
+                    if self.kind_name == "WIPEOUT" || self.kind_name == "IMAGE" {
                         self.cur_wx = Some(v);
                     } else {
                         self.p14[0] = v;
@@ -1932,7 +2256,7 @@ impl RawEntityAcc {
             }
             24 => {
                 if let Some(v) = tok.as_f64() {
-                    if self.kind_name == "WIPEOUT" {
+                    if self.kind_name == "WIPEOUT" || self.kind_name == "IMAGE" {
                         if let Some(wx) = self.cur_wx.take() {
                             self.wipeout_verts.push([wx, v]);
                         }
@@ -2121,14 +2445,33 @@ impl RawEntityAcc {
                     }
                 }
             }
-            340 if self.kind_name == "VIEWPORT" => {
+            280 if self.kind_name == "IMAGE" => {
+                if let Some(v) = tok.as_i64() {
+                    self.image_clipping = v != 0;
+                }
+            }
+            283 if self.kind_name == "IMAGE" => {
+                if let Some(v) = tok.as_i64() {
+                    self.image_fade = v.clamp(0, 100) as u8;
+                }
+            }
+            290 if self.kind_name == "IMAGE" => {
+                if let Some(v) = tok.as_i64() {
+                    self.image_clip_inverted = v != 0;
+                }
+            }
+            340 if self.kind_name == "VIEWPORT" || self.kind_name == "IMAGE" => {
                 self.clip_handle = tok.as_hex_u64();
             }
             _ => {}
         }
     }
 
-    fn finish(mut self, entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>) -> Option<CadEntity> {
+    fn finish(
+        mut self,
+        ctx: &DxfEntityContext<'_>,
+        entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
+    ) -> Option<CadEntity> {
         self.common.color = CadColor::from_cad_values(self.aci_color, self.true_color_rgb);
         let handle = self.common.handle;
 
@@ -2420,6 +2763,56 @@ impl RawEntityAcc {
                 }
             }
             "POINT" => CadEntityKind::Point { pos: self.p10 },
+            "ACAD_PROXY_ENTITY" => {
+                let dxf_class_name = ctx
+                    .classes_by_id
+                    .get(&self.proxy_class_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let dwg_version_code = if self.proxy_version_code != 0 {
+                    self.proxy_version_code
+                } else {
+                    ctx.default_dwg_version_code
+                };
+                let (has_string_stream, str_start_bit, str_end_bit) = if dwg_version_code >= 27
+                    && self.proxy_original_data_format == 0
+                    && self.proxy_num_entity_bits > 0
+                    && !self.proxy_entity_bits.is_empty()
+                {
+                    locate_r2007_string_stream(
+                        &self.proxy_entity_bits,
+                        self.proxy_num_entity_bits,
+                        true,
+                    )
+                } else {
+                    (false, 0, 0)
+                };
+                CadEntityKind::CustomProxy(CadCustomEntity {
+                    dxf_class_name,
+                    dwg_version_code,
+                    original_data_format: self.proxy_original_data_format,
+                    proxy_graphics: self.proxy_graphics,
+                    entity_bits: self.proxy_entity_bits,
+                    num_entity_bits: self.proxy_num_entity_bits,
+                    has_string_stream,
+                    str_start_bit,
+                    str_end_bit,
+                    linked_handles: self.proxy_linked_handles,
+                })
+            }
+            "IMAGE" => CadEntityKind::RasterImage(CadRasterImage {
+                ins_pt: self.p10,
+                u_vec: self.p11,
+                v_vec: self.p12,
+                image_size: [self.p13[0], self.p13[1]],
+                imagedef_handle: self.clip_handle.unwrap_or(0),
+                display_flags: self.i70.clamp(0, u16::MAX as i64) as u16,
+                clipping_enabled: self.image_clipping,
+                clip_boundary_type: self.i71.clamp(0, u8::MAX as i64) as u8,
+                clip_inverted: self.image_clip_inverted,
+                fade: self.image_fade,
+                clip_verts: self.wipeout_verts,
+            }),
             _ => return None,
         };
 
@@ -2433,6 +2826,7 @@ impl RawEntityAcc {
 fn parse_entities_starting_with(
     stream: &mut DxfStream<'_>,
     enc: &'static Encoding,
+    ctx: &DxfEntityContext<'_>,
     first_tag: String,
     stop_tag: &str,
     entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>,
@@ -2466,7 +2860,7 @@ fn parse_entities_starting_with(
                     }
                 }
                 "ATTRIB" => {
-                    if let Some(attr) = acc.finish(entity_clip_polys) {
+                    if let Some(attr) = acc.finish(ctx, entity_clip_polys) {
                         if let Some(ins_idx) = *active_insert_idx {
                             if let Some(CadEntity {
                                 kind: CadEntityKind::Insert { attribs, .. },
@@ -2553,7 +2947,7 @@ fn parse_entities_starting_with(
                     *active_insert_idx = None;
                     let expects_attribs = acc.has_attribs_follow
                         && matches!(acc.kind_name.as_str(), "INSERT" | "ACAD_TABLE");
-                    if let Some(ent) = acc.finish(entity_clip_polys) {
+                    if let Some(ent) = acc.finish(ctx, entity_clip_polys) {
                         entities.push(ent);
                         if expects_attribs {
                             *active_insert_idx = Some(entities.len() - 1);
@@ -2578,7 +2972,7 @@ fn parse_entities_starting_with(
             }
             cur = RawEntityAcc::new(next_tag);
         } else {
-            cur.feed(&tok, enc);
+            cur.feed(&tok, enc, ctx);
         }
     }
 
@@ -3195,5 +3589,168 @@ mod tests {
             .collect();
         let chained = chain_hatch_loop_edges(ordered_edges);
         assert_eq!(chained.len(), 3001);
+    }
+
+    #[test]
+    fn dxf_classes_proxy_state_machine_isolates_owner_330_and_parses_image_and_imagedef() {
+        // Tests:
+        // 1. CLASSES assigns sequential class IDs 500, 501 (ignoring group 91 instance counts 42, 7!).
+        // 2. ACAD_PROXY_ENTITY #1 (70=0 DWG bitstream, 92+310 proxy graphics, 93+310 entity bits,
+        //    330 owner handle in AcDbEntity isolated from 330/340/350/360 linked_handles preserving 0).
+        // 3. ACAD_PROXY_ENTITY #2 (70=1 DXF payload, 160+310 proxy graphics, 161+310 entity bits).
+        // 4. IMAGE + IMAGEDEF + handle maps (layer_handle_names, style_handle_names, block_handle_names).
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1024\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nCLASSES\r\n\
+0\r\nCLASS\r\n1\r\nXCAD_PROXY_ALPHA\r\n91\r\n42\r\n\
+0\r\nCLASS\r\n1\r\nXCAD_PROXY_BETA\r\n91\r\n7\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nLAYER\r\n\
+0\r\nLAYER\r\n5\r\n1A\r\n2\r\n0\r\n62\r\n7\r\n\
+0\r\nLAYER\r\n5\r\n1B\r\n2\r\nA-WALL\r\n62\r\n1\r\n\
+0\r\nENDTAB\r\n\
+0\r\nTABLE\r\n2\r\nLTYPE\r\n\
+0\r\nLTYPE\r\n2\r\nBYBLOCK\r\n40\r\n0.0\r\n\
+0\r\nLTYPE\r\n2\r\nBYLAYER\r\n40\r\n0.0\r\n\
+0\r\nLTYPE\r\n2\r\nDASHED\r\n40\r\n1.0\r\n\
+0\r\nENDTAB\r\n\
+0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+0\r\nSTYLE\r\n5\r\n2C\r\n2\r\nEngText\r\n3\r\nsimplex.shx\r\n\
+0\r\nENDTAB\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n5\r\n3D\r\n330\r\n3E\r\n2\r\nDoorLeaf\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nENDBLK\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nACAD_PROXY_ENTITY\r\n5\r\nAA\r\n330\r\n1F\r\n100\r\nAcDbEntity\r\n8\r\nA-WALL\r\n\
+100\r\nAcDbProxyEntity\r\n90\r\n498\r\n91\r\n501\r\n95\r\n29\r\n70\r\n0\r\n\
+92\r\n16\r\n310\r\n1000000001000000\r\n310\r\n0800000000000000\r\n\
+93\r\n16\r\n310\r\nCAFE\r\n\
+330\r\n201\r\n340\r\n0\r\n350\r\n203\r\n360\r\n204\r\n94\r\n0\r\n\
+0\r\nACAD_PROXY_ENTITY\r\n5\r\nAB\r\n330\r\n1F\r\n100\r\nAcDbEntity\r\n8\r\n0\r\n\
+100\r\nAcDbProxyEntity\r\n90\r\n498\r\n91\r\n500\r\n95\r\n0\r\n70\r\n1\r\n\
+160\r\n8\r\n310\r\n0800000000000000\r\n\
+161\r\n8\r\n310\r\n42\r\n94\r\n0\r\n\
+0\r\nIMAGE\r\n5\r\nAC\r\n8\r\n0\r\n\
+10\r\n100.0\r\n20\r\n200.0\r\n30\r\n0.0\r\n\
+11\r\n2.0\r\n21\r\n0.0\r\n31\r\n0.0\r\n\
+12\r\n0.0\r\n22\r\n2.0\r\n32\r\n0.0\r\n\
+13\r\n640.0\r\n23\r\n480.0\r\n\
+340\r\n777\r\n70\r\n12\r\n280\r\n1\r\n283\r\n25\r\n290\r\n1\r\n71\r\n1\r\n91\r\n2\r\n\
+14\r\n0.0\r\n24\r\n0.0\r\n14\r\n640.0\r\n24\r\n480.0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+0\r\nIMAGEDEF\r\n5\r\n777\r\n1\r\nassets/site.png\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(doc.layer_table_order, vec!["0", "A-WALL"]);
+        assert_eq!(
+            doc.linetype_table_order,
+            vec!["BYBLOCK", "BYLAYER", "DASHED"]
+        );
+        assert_eq!(
+            doc.layer_handle_names.get(&0x1B).map(String::as_str),
+            Some("A-WALL")
+        );
+        assert_eq!(
+            doc.style_handle_names.get(&0x2C).map(String::as_str),
+            Some("EngText")
+        );
+        assert_eq!(
+            doc.block_handle_names.get(&0x3E).map(String::as_str),
+            Some("DoorLeaf")
+        );
+        assert_eq!(
+            doc.image_defs.get(&0x777).map(String::as_str),
+            Some("assets/site.png")
+        );
+
+        let ents = &doc.layouts[0].entities;
+        assert_eq!(ents.len(), 3);
+
+        // Proxy #1: AcDbEntity 330 (0x1F) stayed in owner_handle ONLY and did NOT shift linked_handles!
+        assert_eq!(ents[0].common.owner_handle, Some(0x1F));
+        match &ents[0].kind {
+            CadEntityKind::CustomProxy(p) => {
+                assert_eq!(p.dxf_class_name, "XCAD_PROXY_BETA"); // sequential 501, NOT group 91=7!
+                assert_eq!(p.dwg_version_code, 29);
+                assert_eq!(p.original_data_format, 0);
+                assert_eq!(p.proxy_graphics.len(), 16);
+                assert_eq!(p.num_entity_bits, 16);
+                assert_eq!(p.entity_bits, vec![0xCA, 0xFE]);
+                assert_eq!(p.linked_handles, vec![0x201, 0, 0x203, 0x204]);
+            }
+            other => panic!("expected CustomProxy #1, got {other:?}"),
+        }
+
+        // Proxy #2: group 70 == 1 (DXF format), 95 == 0 falls back to $ACADVER AC1024 -> 29, 160/161 tags work!
+        match &ents[1].kind {
+            CadEntityKind::CustomProxy(p) => {
+                assert_eq!(p.dxf_class_name, "XCAD_PROXY_ALPHA");
+                assert_eq!(p.dwg_version_code, 29);
+                assert_eq!(p.original_data_format, 1);
+                assert_eq!(p.proxy_graphics.len(), 8);
+                assert_eq!(p.num_entity_bits, 8);
+                assert_eq!(p.entity_bits, vec![0x42]);
+                assert!(p.linked_handles.is_empty());
+            }
+            other => panic!("expected CustomProxy #2, got {other:?}"),
+        }
+
+        // IMAGE entity
+        match &ents[2].kind {
+            CadEntityKind::RasterImage(img) => {
+                assert_eq!(img.ins_pt, [100.0, 200.0, 0.0]);
+                assert_eq!(img.u_vec, [2.0, 0.0, 0.0]);
+                assert_eq!(img.v_vec, [0.0, 2.0, 0.0]);
+                assert_eq!(img.image_size, [640.0, 480.0]);
+                assert_eq!(img.imagedef_handle, 0x777);
+                assert_eq!(img.display_flags, 12);
+                assert!(img.clipping_enabled);
+                assert_eq!(img.fade, 25);
+                assert!(img.clip_inverted);
+                assert_eq!(img.clip_boundary_type, 1);
+                assert_eq!(img.clip_verts, vec![[0.0, 0.0], [640.0, 480.0]]);
+            }
+            other => panic!("expected RasterImage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dxf_proxy_accepts_post_94_group_95_masked_low_byte_and_group_70() {
+        // AutoCAD DXF often emits group 95 (packed `(maint << 8) | dwg_ver`, e.g. `0x0117 = 279` -> R2000 `23`)
+        // and group 70 (`1` = DXF format) AFTER `94: 0`!
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nCLASSES\r\n\
+0\r\nCLASS\r\n1\r\nXCAD_POST94_PROXY\r\n91\r\n1\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nACAD_PROXY_ENTITY\r\n5\r\nD1\r\n100\r\nAcDbEntity\r\n8\r\n0\r\n\
+100\r\nAcDbProxyEntity\r\n90\r\n498\r\n91\r\n500\r\n\
+93\r\n8\r\n310\r\n42\r\n\
+330\r\n10\r\n94\r\n0\r\n\
+95\r\n279\r\n70\r\n1\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(doc.layouts[0].entities.len(), 1);
+        match &doc.layouts[0].entities[0].kind {
+            CadEntityKind::CustomProxy(p) => {
+                assert_eq!(p.dxf_class_name, "XCAD_POST94_PROXY");
+                assert_eq!(
+                    p.dwg_version_code, 23,
+                    "0x0117 must mask to low byte R2000 (23)"
+                );
+                assert_eq!(
+                    p.original_data_format, 1,
+                    "post-94 group 70=1 must be parsed"
+                );
+                assert_eq!(p.linked_handles, vec![0x10]);
+            }
+            other => panic!("expected CustomProxy, got {other:?}"),
+        }
     }
 }

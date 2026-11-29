@@ -415,6 +415,45 @@ impl Default for CadViewport {
     }
 }
 
+/// Custom/proxy CAD entity payload captured from DWG (`PROXY_ENTITY` / `UNKNOWN_ENT`)
+/// or DXF (`ACAD_PROXY_ENTITY`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CadCustomEntity {
+    pub dxf_class_name: String,
+    pub dwg_version_code: u16,
+    /// `0` = DWG bitstream payload, `1` = DXF payload.
+    pub original_data_format: u8,
+    pub proxy_graphics: Vec<u8>,
+    pub entity_bits: Vec<u8>,
+    pub num_entity_bits: u32,
+    pub has_string_stream: bool,
+    pub str_start_bit: u32,
+    pub str_end_bit: u32,
+    /// Ordered custom handle slots resolved to 64-bit absolute handles (preserving `0` slots).
+    pub linked_handles: Vec<u64>,
+}
+
+/// Normalized raster image entity (`IMAGE`) referencing an `IMAGEDEF` handle.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CadRasterImage {
+    pub ins_pt: [f64; 3],
+    pub u_vec: [f64; 3],
+    pub v_vec: [f64; 3],
+    /// Image pixel dimensions `[width_px, height_px]`.
+    pub image_size: [f64; 2],
+    pub imagedef_handle: u64,
+    /// Display flags (`0x04` = use clipping, `0x08` = transparency on).
+    pub display_flags: u16,
+    pub clipping_enabled: bool,
+    /// `1` = rectangular (2 pts), `2` = polygonal (`N` pts).
+    pub clip_boundary_type: u8,
+    pub clip_inverted: bool,
+    /// Fade percentage (`0..=100`).
+    pub fade: u8,
+    /// Raw pixel-space clip boundary vertices.
+    pub clip_verts: Vec<[f64; 2]>,
+}
+
 /// Normalized geometry variants across DWG and DXF.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CadEntityKind {
@@ -511,6 +550,8 @@ pub enum CadEntityKind {
     Point {
         pos: [f64; 3],
     },
+    CustomProxy(CadCustomEntity),
+    RasterImage(CadRasterImage),
 }
 
 /// Applies AutoCAD user-defined `HATCH` synthesis & `double_flag` perpendicular line expansion
@@ -588,6 +629,18 @@ pub struct CadDocument {
     pub styles: Vec<CadTextStyle>,
     pub blocks: BTreeMap<String, CadBlock>,
     pub layouts: Vec<CadLayout>,
+    /// 0-based symbol table order (`LAYER_CONTROL.entries`), preserving `"0"` placeholders for null/erased slots.
+    pub layer_table_order: Vec<String>,
+    /// 0-based symbol table order (`["BYBLOCK", "BYLAYER"]` + `LTYPE_CONTROL.entries`), preserving `"BYLAYER"` placeholders.
+    pub linetype_table_order: Vec<String>,
+    /// 64-bit `BLOCK_HEADER` handle -> canonical block name.
+    pub block_handle_names: BTreeMap<u64, String>,
+    /// 64-bit `STYLE` handle -> text style name.
+    pub style_handle_names: BTreeMap<u64, String>,
+    /// 64-bit `LAYER` handle -> layer name.
+    pub layer_handle_names: BTreeMap<u64, String>,
+    /// 64-bit `IMAGEDEF` handle -> image file path.
+    pub image_defs: BTreeMap<u64, String>,
 }
 
 impl CadDocument {
@@ -601,7 +654,33 @@ impl CadDocument {
             styles: vec![CadTextStyle::default()],
             blocks: BTreeMap::new(),
             layouts: Vec::new(),
+            layer_table_order: Vec::new(),
+            linetype_table_order: Vec::new(),
+            block_handle_names: BTreeMap::new(),
+            style_handle_names: BTreeMap::new(),
+            layer_handle_names: BTreeMap::new(),
+            image_defs: BTreeMap::new(),
         }
+    }
+
+    /// Maps an AutoCAD `$ACADVER` tag (e.g. `"AC1027"`) to the numeric DWG version code (`21..=33`).
+    #[must_use]
+    pub fn acad_version_to_dwg_code(ver: &str) -> u16 {
+        let v = ver.trim().to_ascii_uppercase();
+        if let Some(num_str) = v.strip_prefix("AC") {
+            if let Ok(num) = num_str.parse::<u32>() {
+                return match num {
+                    ..=1014 => 21,
+                    1015..=1017 => 23,
+                    1018..=1020 => 25,
+                    1021..=1023 => 27,
+                    1024..=1026 => 29,
+                    1027..=1031 => 31,
+                    _ => 33,
+                };
+            }
+        }
+        23
     }
 
     /// Normalizes DWG `LWPOLYLINE` flag (`0x200` = closed, `0x100` = plinegen).

@@ -1,23 +1,36 @@
 //! xCAD CAD container sniffer, pure-Rust DXF parser, Wasmtime WASI LibreDWG sandbox,
 //! shared text control code decoder, and safe SHX/BigFont vector font VM.
 
+pub mod aec;
 pub mod dwg_wasi;
 pub mod dxf;
 pub mod ir;
+pub mod proxy_graphics;
 pub mod shx;
 pub mod sniff;
 pub mod text_codes;
 
+pub use aec::{
+    expand_custom_entity, expand_document_custom_entities, AecBitStreamReader, AecCipherCursor,
+    AecClassKind, AecEntityHeader, AecExpandOutput,
+};
 pub use dwg_wasi::{
-    compute_cwasm_cache_key, resolve_libredwg_wasm_path, DwgSandboxConfig, WasiDwgSandbox,
-    DEFAULT_WASM_MEMORY_CAP_BYTES, DEFAULT_WASM_TIMEOUT, MAX_WASM_MEMORY_CAP_BYTES,
+    compute_cwasm_cache_key, count_common_entity_handles, effective_sandbox_budget,
+    extract_unknown_entity_custom_handles, locate_r2007_string_stream, resolve_libredwg_wasm_path,
+    CommonEntityHandleFlags, DwgSandboxConfig, WasiDwgSandbox, DEFAULT_WASM_MEMORY_CAP_BYTES,
+    DEFAULT_WASM_TIMEOUT, LARGE_DWG_THRESHOLD_BYTES, LARGE_DWG_WASM_MEMORY_CAP_BYTES,
+    LARGE_DWG_WASM_TIMEOUT, MAX_WASM_MEMORY_CAP_BYTES, MAX_XDW_HOST_BYTES,
 };
 pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
 pub use encoding_rs::Encoding;
 pub use ir::{
-    chain_hatch_loop_edges, CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon,
-    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLinetype,
-    CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport, SandboxError,
+    chain_hatch_loop_edges, CadBlock, CadColor, CadCustomEntity, CadDocument, CadEntity,
+    CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
+    CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadRasterImage,
+    CadTextStyle, CadViewport, SandboxError,
+};
+pub use proxy_graphics::{
+    expand_custom_proxies_fallback, ProxyGraphicsDecoder, ProxyGraphicsOutput,
 };
 pub use shx::{
     build_xcad_simplex_shx, ShxEvalState, ShxFont, ShxFormat, ShxGlyph, ShxStroke,
