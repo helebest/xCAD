@@ -1,4 +1,6 @@
 import {
+  LINE_FLAG_DOT_POINT,
+  LINE_FLAG_GLYPH_STROKE,
   TRI_FLAG_TRANSLUCENT,
   TRI_FLAG_WIPEOUT_MASK,
   XCF_DRAW_ORDER_MASK,
@@ -19,6 +21,9 @@ import {
 import {
   CLIP_FRAG_SRC,
   CLIP_VERT_SRC,
+  DOT_FRAG_SRC,
+  DOT_VERT_SRC,
+  FLAT_VERT_SRC,
   LINE_FRAG_SRC,
   LINE_VERT_SRC,
   TEXT_FRAG_SRC,
@@ -31,6 +36,14 @@ import type { BackgroundTheme, RendererOptions } from './types.js';
 /** 8 KiB Layer UBO: `uvec4[512]` = `2,048` uint32 words = `65,536` bits (`layer_id: u16`). */
 export const LAYER_UBO_BYTE_LENGTH = 8192;
 const LAYER_UBO_WORDS = LAYER_UBO_BYTE_LENGTH / 4;
+
+/** Non-instanced flat vertex stride (`vec2 pos` + `rgba8` + `u32 layerVpLwt` + `u32 orderAndFlags` = 20 B = 5 u32). */
+const FLAT_VERTEX_STRIDE = 20;
+const FLAT_VERTEX_U32S = 5;
+const LIN0_U32S = XCF_LIN0_RECORD_BYTES / 4;
+const TRI0_U32S = XCF_TRI0_RECORD_BYTES / 4;
+/** Lineweight threshold in 0.01 mm: `<= 25` (0.25 mm) renders as crisp 1px `gl.LINES` hairline. */
+const HAIRLINE_LWT_MAX_01MM = 25;
 
 /** Bounded glyph vertex chunk size (4,096 quads × 6 verts × 28 B = 688,128 B). */
 const TEXT_VERTEX_STRIDE = 28;
@@ -169,6 +182,8 @@ export class XCadWebGL2Renderer {
   private theme: BackgroundTheme;
   private showLineweight: boolean;
 
+  private readonly flatProg: ProgramInfo;
+  private readonly dotProg: ProgramInfo;
   private readonly triProg: ProgramInfo;
   private readonly lineProg: ProgramInfo;
   private readonly textProg: ProgramInfo;
@@ -184,6 +199,14 @@ export class XCadWebGL2Renderer {
   private readonly transTriVao: WebGLVertexArrayObject;
   private readonly transTriVbo: WebGLBuffer;
   private transTriCount = 0;
+
+  private readonly opaqueHairlineVao: WebGLVertexArrayObject;
+  private readonly opaqueHairlineVbo: WebGLBuffer;
+  private opaqueHairlineRanges = new Map<number, ViewportSlice>();
+
+  private readonly opaqueDotVao: WebGLVertexArrayObject;
+  private readonly opaqueDotVbo: WebGLBuffer;
+  private opaqueDotRanges = new Map<number, ViewportSlice>();
 
   private readonly opaqueLineVao: WebGLVertexArrayObject;
   private readonly opaqueLineVbo: WebGLBuffer;
@@ -243,6 +266,34 @@ export class XCadWebGL2Renderer {
 
     this.layerMaskWords.fill(0xffffffff);
 
+    this.flatProg = createProgram(
+      gl,
+      FLAT_VERT_SRC,
+      TRI_FRAG_SRC,
+      [
+        'u_rteToClip',
+        'u_lightBg',
+        'u_bgColor',
+        'u_activeViewportId',
+        'u_allowWipeout',
+        'u_forceOpaque',
+      ],
+      true,
+    );
+    this.dotProg = createProgram(
+      gl,
+      DOT_VERT_SRC,
+      DOT_FRAG_SRC,
+      [
+        'u_rteToClip',
+        'u_dpr',
+        'u_lightBg',
+        'u_showLineweight',
+        'u_activeViewportId',
+        'u_forceOpaque',
+      ],
+      true,
+    );
     this.triProg = createProgram(
       gl,
       TRI_VERT_SRC,
@@ -274,6 +325,8 @@ export class XCadWebGL2Renderer {
     );
     this.clipProg = createProgram(gl, CLIP_VERT_SRC, CLIP_FRAG_SRC, ['u_rteToClip'], false);
 
+    this.livePrograms.add(this.flatProg.program);
+    this.livePrograms.add(this.dotProg.program);
     this.livePrograms.add(this.triProg.program);
     this.livePrograms.add(this.lineProg.program);
     this.livePrograms.add(this.textProg.program);
@@ -286,16 +339,25 @@ export class XCadWebGL2Renderer {
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.layerUbo);
     gl.bindBuffer(gl.UNIFORM_BUFFER, null);
 
-    // Opaque & Translucent TRI0 VAOs/VBOs (40 bytes per instanced triangle)
+    // Opaque TRI0 (non-instanced 20 B/vert) & Translucent TRI0 (instanced 40 B/tri) VAOs/VBOs
     this.opaqueTriVbo = this.allocBuffer();
     this.opaqueTriVao = this.allocVao();
-    this.configureTriVao(this.opaqueTriVao, this.opaqueTriVbo);
+    this.configureFlatVao(this.opaqueTriVao, this.opaqueTriVbo);
 
     this.transTriVbo = this.allocBuffer();
     this.transTriVao = this.allocVao();
     this.configureTriVao(this.transTriVao, this.transTriVbo);
 
-    // Opaque & Translucent LIN0 VAOs/VBOs (32 bytes per instanced line quad)
+    // Opaque hairline LIN0 (non-instanced gl.LINES, 20 B/vert) & DOT_POINT (non-instanced gl.POINTS, 20 B/vert)
+    this.opaqueHairlineVbo = this.allocBuffer();
+    this.opaqueHairlineVao = this.allocVao();
+    this.configureFlatVao(this.opaqueHairlineVao, this.opaqueHairlineVbo);
+
+    this.opaqueDotVbo = this.allocBuffer();
+    this.opaqueDotVao = this.allocVao();
+    this.configureFlatVao(this.opaqueDotVao, this.opaqueDotVbo);
+
+    // Opaque heavy-lineweight (>0.25mm) & Translucent LIN0 VAOs/VBOs (32 bytes per instanced line quad)
     this.opaqueLineVbo = this.allocBuffer();
     this.opaqueLineVao = this.allocVao();
     this.configureLineVao(this.opaqueLineVao, this.opaqueLineVbo);
@@ -355,6 +417,28 @@ export class XCadWebGL2Renderer {
     if (!r) throw new Error('Failed to create WebGLRenderbuffer');
     this.liveRenderbuffers.add(r);
     return r;
+  }
+
+  private configureFlatVao(vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void {
+    const gl = this.gl;
+    const stride = FLAT_VERTEX_STRIDE;
+    gl.bindVertexArray(vao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
+
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 4, gl.UNSIGNED_BYTE, true, stride, 8);
+
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribIPointer(2, 1, gl.UNSIGNED_INT, stride, 12);
+
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribIPointer(3, 1, gl.UNSIGNED_INT, stride, 16);
+
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
   }
 
   private configureTriVao(vao: WebGLVertexArrayObject, vbo: WebGLBuffer): void {
@@ -530,6 +614,13 @@ export class XCadWebGL2Renderer {
     return this.showLineweight;
   }
 
+  hasTextContent(): boolean {
+    for (const b of this.pass2Batches) {
+      if (b.kind === 'text' && b.runs.length > 0) return true;
+    }
+    return false;
+  }
+
   resetGlyphAtlas(): void {
     if (!this.disposed) {
       this.glyphAtlas.reset();
@@ -627,53 +718,264 @@ export class XCadWebGL2Renderer {
       this.clipVertCount = 0;
     }
 
-    // 3. Coalesce all LIN0 chunks, partition opaque (Pass 1 grouped by viewportId) vs translucent (Pass 2 sorted by drawOrder).
+    // 3. Coalesce all LIN0 chunks with zero per-record subarray allocations using 2-pass Uint32Array packing:
+    //    - Opaque hairlines (lwt <= 0.25mm or SHX GLYPH_STROKE, !DOT_POINT) -> non-instanced gl.LINES (20 B/vert)
+    //    - Opaque DOT_POINT -> non-instanced gl.POINTS (20 B/vert)
+    //    - Opaque heavy lineweights (lwt > 0.25mm, !GLYPH_STROKE, !DOT_POINT) -> instanced 32 B/line quads
+    //    - Translucent lines (alpha < 255) -> Pass 2 sorted by drawOrder
     const linSlices = getAllSlices(indexed, 'LIN0');
-    const opaqueLineByVp = new Map<number, number[]>();
+    const srcU32 = (buf.byteLength & 3) === 0 ? new Uint32Array(buf) : null;
+    const hairCounts = new Uint32Array(256);
+    const heavyCounts = new Uint32Array(256);
+    const dotCounts = new Uint32Array(256);
     const transLines: Array<{ byteOff: number; drawOrder: number; viewportId: number }> = [];
+    let totalHair = 0;
+    let totalHeavy = 0;
+    let totalDot = 0;
 
     for (const s of linSlices) {
       const count = Math.floor(s.byteLength / XCF_LIN0_RECORD_BYTES);
-      for (let i = 0; i < count; i += 1) {
-        const o = s.byteOffset + i * XCF_LIN0_RECORD_BYTES;
-        const alpha = dv.getUint8(o + 19);
-        const viewportId = dv.getUint8(o + 22);
-        const orderAndFlags = dv.getUint32(o + 24, true);
-        const drawOrder = orderAndFlags & XCF_DRAW_ORDER_MASK;
-        if (alpha < 255) {
-          transLines.push({ byteOff: o, drawOrder, viewportId });
-        } else {
-          let list = opaqueLineByVp.get(viewportId);
-          if (!list) {
-            list = [];
-            opaqueLineByVp.set(viewportId, list);
+      if (srcU32 && (s.byteOffset & 3) === 0) {
+        let base = s.byteOffset >>> 2;
+        for (let i = 0; i < count; i += 1, base += LIN0_U32S) {
+          const rgbaWord = srcU32[base + 4]!;
+          const alpha = (rgbaWord >>> 24) & 0xff;
+          const metaWord = srcU32[base + 5]!;
+          const viewportId = (metaWord >>> 16) & 0xff;
+          const orderAndFlags = srcU32[base + 6]!;
+          if (alpha < 255) {
+            transLines.push({
+              byteOff: base << 2,
+              drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+              viewportId,
+            });
+          } else {
+            const p0x = srcU32[base]!;
+            const p0y = srcU32[base + 1]!;
+            const p1x = srcU32[base + 2]!;
+            const p1y = srcU32[base + 3]!;
+            const isZeroLen =
+              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
+              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
+            const lwt01mm = (metaWord >>> 24) & 0xff;
+            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
+              dotCounts[viewportId] = (dotCounts[viewportId] ?? 0) + 1;
+              totalDot += 1;
+            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= HAIRLINE_LWT_MAX_01MM) {
+              hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
+              totalHair += 1;
+            } else {
+              heavyCounts[viewportId] = (heavyCounts[viewportId] ?? 0) + 1;
+              totalHeavy += 1;
+            }
           }
-          list.push(o);
+        }
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          const o = s.byteOffset + i * XCF_LIN0_RECORD_BYTES;
+          const alpha = dv.getUint8(o + 19);
+          const viewportId = dv.getUint8(o + 22);
+          const lwt01mm = dv.getUint8(o + 23);
+          const orderAndFlags = dv.getUint32(o + 24, true);
+          if (alpha < 255) {
+            transLines.push({
+              byteOff: o,
+              drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+              viewportId,
+            });
+          } else {
+            const p0x = dv.getUint32(o, true);
+            const p0y = dv.getUint32(o + 4, true);
+            const p1x = dv.getUint32(o + 8, true);
+            const p1y = dv.getUint32(o + 12, true);
+            const isZeroLen =
+              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
+              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
+            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
+              dotCounts[viewportId] = (dotCounts[viewportId] ?? 0) + 1;
+              totalDot += 1;
+            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= HAIRLINE_LWT_MAX_01MM) {
+              hairCounts[viewportId] = (hairCounts[viewportId] ?? 0) + 1;
+              totalHair += 1;
+            } else {
+              heavyCounts[viewportId] = (heavyCounts[viewportId] ?? 0) + 1;
+              totalHeavy += 1;
+            }
+          }
         }
       }
     }
 
+    this.opaqueHairlineRanges.clear();
     this.opaqueLineRanges.clear();
-    let totalOpaqueLines = 0;
-    for (const list of opaqueLineByVp.values()) totalOpaqueLines += list.length;
-    if (totalOpaqueLines > 0) {
-      const packed = new Uint8Array(totalOpaqueLines * XCF_LIN0_RECORD_BYTES);
-      let cursor = 0;
-      for (const [vpId, offsets] of opaqueLineByVp.entries()) {
-        this.opaqueLineRanges.set(vpId, { start: cursor, count: offsets.length });
-        for (const srcOff of offsets) {
-          packed.set(
-            fullBytes.subarray(srcOff, srcOff + XCF_LIN0_RECORD_BYTES),
-            cursor * XCF_LIN0_RECORD_BYTES,
-          );
-          cursor += 1;
+    this.opaqueDotRanges.clear();
+
+    const hairWrite = new Uint32Array(256);
+    const heavyWrite = new Uint32Array(256);
+    const dotWrite = new Uint32Array(256);
+    let hairCursor = 0;
+    let heavyCursor = 0;
+    let dotCursor = 0;
+    for (let vp = 0; vp < 256; vp += 1) {
+      const hc = hairCounts[vp]!;
+      if (hc > 0) {
+        this.opaqueHairlineRanges.set(vp, { start: hairCursor, count: hc });
+        hairWrite[vp] = hairCursor * (FLAT_VERTEX_U32S * 2);
+        hairCursor += hc;
+      }
+      const lc = heavyCounts[vp]!;
+      if (lc > 0) {
+        this.opaqueLineRanges.set(vp, { start: heavyCursor, count: lc });
+        heavyWrite[vp] = heavyCursor * LIN0_U32S;
+        heavyCursor += lc;
+      }
+      const dc = dotCounts[vp]!;
+      if (dc > 0) {
+        this.opaqueDotRanges.set(vp, { start: dotCursor, count: dc });
+        dotWrite[vp] = dotCursor * FLAT_VERTEX_U32S;
+        dotCursor += dc;
+      }
+    }
+
+    const packedHair = totalHair > 0 ? new Uint32Array(totalHair * FLAT_VERTEX_U32S * 2) : null;
+    const packedHeavy = totalHeavy > 0 ? new Uint32Array(totalHeavy * LIN0_U32S) : null;
+    const packedDot = totalDot > 0 ? new Uint32Array(totalDot * FLAT_VERTEX_U32S) : null;
+
+    if (packedHair || packedHeavy || packedDot) {
+      for (const s of linSlices) {
+        const count = Math.floor(s.byteLength / XCF_LIN0_RECORD_BYTES);
+        if (srcU32 && (s.byteOffset & 3) === 0) {
+          let base = s.byteOffset >>> 2;
+          for (let i = 0; i < count; i += 1, base += LIN0_U32S) {
+            const rgbaWord = srcU32[base + 4]!;
+            if (((rgbaWord >>> 24) & 0xff) < 255) continue;
+            const metaWord = srcU32[base + 5]!;
+            const viewportId = (metaWord >>> 16) & 0xff;
+            const lwt01mm = (metaWord >>> 24) & 0xff;
+            const orderAndFlags = srcU32[base + 6]!;
+            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+
+            const p0x = srcU32[base]!;
+            const p0y = srcU32[base + 1]!;
+            const p1x = srcU32[base + 2]!;
+            const p1y = srcU32[base + 3]!;
+            const isZeroLen =
+              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
+              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
+
+            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
+              let w = dotWrite[viewportId]!;
+              packedDot![w] = p0x;
+              packedDot![w + 1] = p0y;
+              packedDot![w + 2] = rgbaWord;
+              packedDot![w + 3] = metaWord;
+              packedDot![w + 4] = orderAndFlags;
+              dotWrite[viewportId] = w + FLAT_VERTEX_U32S;
+            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= HAIRLINE_LWT_MAX_01MM) {
+              let w = hairWrite[viewportId]!;
+              packedHair![w] = p0x;
+              packedHair![w + 1] = p0y;
+              packedHair![w + 2] = rgbaWord;
+              packedHair![w + 3] = metaWord;
+              packedHair![w + 4] = orderAndFlags;
+              packedHair![w + 5] = p1x;
+              packedHair![w + 6] = p1y;
+              packedHair![w + 7] = rgbaWord;
+              packedHair![w + 8] = metaWord;
+              packedHair![w + 9] = orderAndFlags;
+              hairWrite[viewportId] = w + FLAT_VERTEX_U32S * 2;
+            } else {
+              let w = heavyWrite[viewportId]!;
+              packedHeavy![w] = p0x;
+              packedHeavy![w + 1] = p0y;
+              packedHeavy![w + 2] = p1x;
+              packedHeavy![w + 3] = p1y;
+              packedHeavy![w + 4] = rgbaWord;
+              packedHeavy![w + 5] = metaWord;
+              packedHeavy![w + 6] = orderAndFlags;
+              packedHeavy![w + 7] = srcU32[base + 7]!;
+              heavyWrite[viewportId] = w + LIN0_U32S;
+            }
+          }
+        } else {
+          for (let i = 0; i < count; i += 1) {
+            const o = s.byteOffset + i * XCF_LIN0_RECORD_BYTES;
+            const rgbaWord = dv.getUint32(o + 16, true);
+            if (((rgbaWord >>> 24) & 0xff) < 255) continue;
+            const metaWord = dv.getUint32(o + 20, true);
+            const viewportId = (metaWord >>> 16) & 0xff;
+            const lwt01mm = (metaWord >>> 24) & 0xff;
+            const orderAndFlags = dv.getUint32(o + 24, true);
+            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+            const p0x = dv.getUint32(o, true);
+            const p0y = dv.getUint32(o + 4, true);
+            const p1x = dv.getUint32(o + 8, true);
+            const p1y = dv.getUint32(o + 12, true);
+            const isZeroLen =
+              (p0x === p1x || ((p0x | p1x) & 0x7fffffff) === 0) &&
+              (p0y === p1y || ((p0y | p1y) & 0x7fffffff) === 0);
+
+            if ((flags & LINE_FLAG_DOT_POINT) !== 0 || isZeroLen) {
+              const w = dotWrite[viewportId]!;
+              packedDot![w] = p0x;
+              packedDot![w + 1] = p0y;
+              packedDot![w + 2] = rgbaWord;
+              packedDot![w + 3] = metaWord;
+              packedDot![w + 4] = orderAndFlags;
+              dotWrite[viewportId] = w + FLAT_VERTEX_U32S;
+            } else if ((flags & LINE_FLAG_GLYPH_STROKE) !== 0 || lwt01mm <= HAIRLINE_LWT_MAX_01MM) {
+              const w = hairWrite[viewportId]!;
+              packedHair![w] = p0x;
+              packedHair![w + 1] = p0y;
+              packedHair![w + 2] = rgbaWord;
+              packedHair![w + 3] = metaWord;
+              packedHair![w + 4] = orderAndFlags;
+              packedHair![w + 5] = p1x;
+              packedHair![w + 6] = p1y;
+              packedHair![w + 7] = rgbaWord;
+              packedHair![w + 8] = metaWord;
+              packedHair![w + 9] = orderAndFlags;
+              hairWrite[viewportId] = w + FLAT_VERTEX_U32S * 2;
+            } else {
+              const w = heavyWrite[viewportId]!;
+              packedHeavy![w] = p0x;
+              packedHeavy![w + 1] = p0y;
+              packedHeavy![w + 2] = p1x;
+              packedHeavy![w + 3] = p1y;
+              packedHeavy![w + 4] = rgbaWord;
+              packedHeavy![w + 5] = metaWord;
+              packedHeavy![w + 6] = orderAndFlags;
+              packedHeavy![w + 7] = dv.getUint32(o + 28, true);
+              heavyWrite[viewportId] = w + LIN0_U32S;
+            }
+          }
         }
       }
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.opaqueLineVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, packed, gl.STATIC_DRAW);
+    }
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.opaqueHairlineVbo);
+    if (packedHair) {
+      gl.bufferData(gl.ARRAY_BUFFER, packedHair, gl.STATIC_DRAW);
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.opaqueLineVbo);
+    if (packedHeavy) {
+      gl.bufferData(gl.ARRAY_BUFFER, packedHeavy, gl.STATIC_DRAW);
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.opaqueDotVbo);
+    if (packedDot) {
+      gl.bufferData(gl.ARRAY_BUFFER, packedDot, gl.STATIC_DRAW);
+    } else {
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
     }
 
     transLines.sort((a, b) => a.drawOrder - b.drawOrder);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.transLineVbo);
     if (transLines.length > 0) {
       const packedTrans = new Uint8Array(transLines.length * XCF_LIN0_RECORD_BYTES);
       for (let i = 0; i < transLines.length; i += 1) {
@@ -684,62 +986,158 @@ export class XCadWebGL2Renderer {
         );
       }
       this.transLineCount = transLines.length;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.transLineVbo);
       gl.bufferData(gl.ARRAY_BUFFER, packedTrans, gl.STATIC_DRAW);
     } else {
       this.transLineCount = 0;
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
     }
 
-    // 4. Coalesce all TRI0 chunks, partition opaque (Pass 1 grouped by viewportId) vs translucent (Pass 2 sorted by drawOrder).
+    // 4. Coalesce all TRI0 chunks using fast 2-pass Uint32Array packing:
+    //    - Opaque triangles -> non-instanced gl.TRIANGLES (3 verts × 20 B = 60 B/tri, grouped by viewportId)
+    //    - Translucent triangles -> Pass 2 sorted by drawOrder
     const triSlices = getAllSlices(indexed, 'TRI0');
-    const opaqueTriByVp = new Map<number, number[]>();
+    const triCounts = new Uint32Array(256);
     const transTris: Array<{ byteOff: number; drawOrder: number; viewportId: number }> = [];
+    let totalOpaqueTris = 0;
 
     for (const s of triSlices) {
       const count = Math.floor(s.byteLength / XCF_TRI0_RECORD_BYTES);
-      for (let i = 0; i < count; i += 1) {
-        const o = s.byteOffset + i * XCF_TRI0_RECORD_BYTES;
-        const alpha = dv.getUint8(o + 27);
-        const viewportId = dv.getUint8(o + 30);
-        const orderAndFlags = dv.getUint32(o + 32, true);
-        const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
-        const drawOrder = orderAndFlags & XCF_DRAW_ORDER_MASK;
-        const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
-        const isTranslucent = !isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255);
-        if (isTranslucent) {
-          transTris.push({ byteOff: o, drawOrder, viewportId });
-        } else {
-          let list = opaqueTriByVp.get(viewportId);
-          if (!list) {
-            list = [];
-            opaqueTriByVp.set(viewportId, list);
+      if (srcU32 && (s.byteOffset & 3) === 0) {
+        let base = s.byteOffset >>> 2;
+        for (let i = 0; i < count; i += 1, base += TRI0_U32S) {
+          const rgbaWord = srcU32[base + 6]!;
+          const alpha = (rgbaWord >>> 24) & 0xff;
+          const metaWord = srcU32[base + 7]!;
+          const viewportId = (metaWord >>> 16) & 0xff;
+          const orderAndFlags = srcU32[base + 8]!;
+          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+          const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
+          const isTranslucent = !isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255);
+          if (isTranslucent) {
+            transTris.push({
+              byteOff: base << 2,
+              drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+              viewportId,
+            });
+          } else {
+            triCounts[viewportId] = (triCounts[viewportId] ?? 0) + 1;
+            totalOpaqueTris += 1;
           }
-          list.push(o);
+        }
+      } else {
+        for (let i = 0; i < count; i += 1) {
+          const o = s.byteOffset + i * XCF_TRI0_RECORD_BYTES;
+          const alpha = dv.getUint8(o + 27);
+          const viewportId = dv.getUint8(o + 30);
+          const orderAndFlags = dv.getUint32(o + 32, true);
+          const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+          const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
+          const isTranslucent = !isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255);
+          if (isTranslucent) {
+            transTris.push({
+              byteOff: o,
+              drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+              viewportId,
+            });
+          } else {
+            triCounts[viewportId] = (triCounts[viewportId] ?? 0) + 1;
+            totalOpaqueTris += 1;
+          }
         }
       }
     }
 
     this.opaqueTriRanges.clear();
-    let totalOpaqueTris = 0;
-    for (const list of opaqueTriByVp.values()) totalOpaqueTris += list.length;
+    const triWrite = new Uint32Array(256);
+    let triCursor = 0;
+    for (let vp = 0; vp < 256; vp += 1) {
+      const tc = triCounts[vp]!;
+      if (tc > 0) {
+        this.opaqueTriRanges.set(vp, { start: triCursor, count: tc });
+        triWrite[vp] = triCursor * (FLAT_VERTEX_U32S * 3);
+        triCursor += tc;
+      }
+    }
+
     if (totalOpaqueTris > 0) {
-      const packed = new Uint8Array(totalOpaqueTris * XCF_TRI0_RECORD_BYTES);
-      let cursor = 0;
-      for (const [vpId, offsets] of opaqueTriByVp.entries()) {
-        this.opaqueTriRanges.set(vpId, { start: cursor, count: offsets.length });
-        for (const srcOff of offsets) {
-          packed.set(
-            fullBytes.subarray(srcOff, srcOff + XCF_TRI0_RECORD_BYTES),
-            cursor * XCF_TRI0_RECORD_BYTES,
-          );
-          cursor += 1;
+      const packedTris = new Uint32Array(totalOpaqueTris * FLAT_VERTEX_U32S * 3);
+      for (const s of triSlices) {
+        const count = Math.floor(s.byteLength / XCF_TRI0_RECORD_BYTES);
+        if (srcU32 && (s.byteOffset & 3) === 0) {
+          let base = s.byteOffset >>> 2;
+          for (let i = 0; i < count; i += 1, base += TRI0_U32S) {
+            const rgbaWord = srcU32[base + 6]!;
+            const alpha = (rgbaWord >>> 24) & 0xff;
+            const metaWord = srcU32[base + 7]!;
+            const viewportId = (metaWord >>> 16) & 0xff;
+            const orderAndFlags = srcU32[base + 8]!;
+            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+            const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
+            if (!isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255)) continue;
+
+            const w = triWrite[viewportId]!;
+            packedTris[w] = srcU32[base]!;
+            packedTris[w + 1] = srcU32[base + 1]!;
+            packedTris[w + 2] = rgbaWord;
+            packedTris[w + 3] = metaWord;
+            packedTris[w + 4] = orderAndFlags;
+
+            packedTris[w + 5] = srcU32[base + 2]!;
+            packedTris[w + 6] = srcU32[base + 3]!;
+            packedTris[w + 7] = rgbaWord;
+            packedTris[w + 8] = metaWord;
+            packedTris[w + 9] = orderAndFlags;
+
+            packedTris[w + 10] = srcU32[base + 4]!;
+            packedTris[w + 11] = srcU32[base + 5]!;
+            packedTris[w + 12] = rgbaWord;
+            packedTris[w + 13] = metaWord;
+            packedTris[w + 14] = orderAndFlags;
+            triWrite[viewportId] = w + FLAT_VERTEX_U32S * 3;
+          }
+        } else {
+          for (let i = 0; i < count; i += 1) {
+            const o = s.byteOffset + i * XCF_TRI0_RECORD_BYTES;
+            const rgbaWord = dv.getUint32(o + 24, true);
+            const alpha = (rgbaWord >>> 24) & 0xff;
+            const metaWord = dv.getUint32(o + 28, true);
+            const viewportId = (metaWord >>> 16) & 0xff;
+            const orderAndFlags = dv.getUint32(o + 32, true);
+            const flags = (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff;
+            const isWipeout = (flags & TRI_FLAG_WIPEOUT_MASK) !== 0;
+            if (!isWipeout && ((flags & TRI_FLAG_TRANSLUCENT) !== 0 || alpha < 255)) continue;
+
+            const w = triWrite[viewportId]!;
+            packedTris[w] = dv.getUint32(o, true);
+            packedTris[w + 1] = dv.getUint32(o + 4, true);
+            packedTris[w + 2] = rgbaWord;
+            packedTris[w + 3] = metaWord;
+            packedTris[w + 4] = orderAndFlags;
+
+            packedTris[w + 5] = dv.getUint32(o + 8, true);
+            packedTris[w + 6] = dv.getUint32(o + 12, true);
+            packedTris[w + 7] = rgbaWord;
+            packedTris[w + 8] = metaWord;
+            packedTris[w + 9] = orderAndFlags;
+
+            packedTris[w + 10] = dv.getUint32(o + 16, true);
+            packedTris[w + 11] = dv.getUint32(o + 20, true);
+            packedTris[w + 12] = rgbaWord;
+            packedTris[w + 13] = metaWord;
+            packedTris[w + 14] = orderAndFlags;
+            triWrite[viewportId] = w + FLAT_VERTEX_U32S * 3;
+          }
         }
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, this.opaqueTriVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, packed, gl.STATIC_DRAW);
+      gl.bufferData(gl.ARRAY_BUFFER, packedTris, gl.STATIC_DRAW);
+    } else {
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.opaqueTriVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
     }
 
     transTris.sort((a, b) => a.drawOrder - b.drawOrder);
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.transTriVbo);
     if (transTris.length > 0) {
       const packedTrans = new Uint8Array(transTris.length * XCF_TRI0_RECORD_BYTES);
       for (let i = 0; i < transTris.length; i += 1) {
@@ -750,10 +1148,10 @@ export class XCadWebGL2Renderer {
         );
       }
       this.transTriCount = transTris.length;
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.transTriVbo);
       gl.bufferData(gl.ARRAY_BUFFER, packedTrans, gl.STATIC_DRAW);
     } else {
       this.transTriCount = 0;
+      gl.bufferData(gl.ARRAY_BUFFER, 0, gl.STATIC_DRAW);
     }
 
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
@@ -897,22 +1295,45 @@ export class XCadWebGL2Renderer {
     const gl = this.gl;
 
     const triSlice = this.opaqueTriRanges.get(viewportId);
-    if (triSlice && triSlice.count > 0) {
-      gl.useProgram(this.triProg.program);
-      gl.uniformMatrix3fv(this.triProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
-      gl.uniform1i(this.triProg.uniforms['u_lightBg'] ?? null, lightBg);
-      gl.uniform4f(this.triProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
-      gl.uniform1ui(this.triProg.uniforms['u_activeViewportId'] ?? null, viewportId);
-      gl.uniform1i(this.triProg.uniforms['u_forceOpaque'] ?? null, 1);
+    const hairSlice = this.opaqueHairlineRanges.get(viewportId);
+    if ((triSlice && triSlice.count > 0) || (hairSlice && hairSlice.count > 0)) {
+      gl.useProgram(this.flatProg.program);
+      gl.uniformMatrix3fv(this.flatProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+      gl.uniform1i(this.flatProg.uniforms['u_lightBg'] ?? null, lightBg);
+      gl.uniform4f(this.flatProg.uniforms['u_bgColor'] ?? null, bg[0], bg[1], bg[2], bg[3]);
+      gl.uniform1ui(this.flatProg.uniforms['u_activeViewportId'] ?? null, viewportId);
+      gl.uniform1i(this.flatProg.uniforms['u_forceOpaque'] ?? null, 1);
 
-      gl.bindVertexArray(this.opaqueTriVao);
-      if (triSlice.start > 0) {
-        this.rebindTriOffset(this.opaqueTriVbo, triSlice.start * XCF_TRI0_RECORD_BYTES);
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, triSlice.count);
-        this.rebindTriOffset(this.opaqueTriVbo, 0);
-      } else {
-        gl.drawArraysInstanced(gl.TRIANGLES, 0, 3, triSlice.count);
+      if (triSlice && triSlice.count > 0) {
+        gl.uniform1i(this.flatProg.uniforms['u_allowWipeout'] ?? null, 1);
+        gl.bindVertexArray(this.opaqueTriVao);
+        gl.drawArrays(gl.TRIANGLES, triSlice.start * 3, triSlice.count * 3);
+        gl.bindVertexArray(null);
       }
+
+      if (hairSlice && hairSlice.count > 0) {
+        gl.uniform1i(this.flatProg.uniforms['u_allowWipeout'] ?? null, 0);
+        gl.bindVertexArray(this.opaqueHairlineVao);
+        gl.drawArrays(gl.LINES ?? 0x0001, hairSlice.start * 2, hairSlice.count * 2);
+        gl.bindVertexArray(null);
+      }
+    }
+
+    const dotSlice = this.opaqueDotRanges.get(viewportId);
+    if (dotSlice && dotSlice.count > 0) {
+      gl.useProgram(this.dotProg.program);
+      gl.uniformMatrix3fv(this.dotProg.uniforms['u_rteToClip'] ?? null, false, rteToClip);
+      gl.uniform1f(this.dotProg.uniforms['u_dpr'] ?? null, camera.dpr);
+      gl.uniform1i(this.dotProg.uniforms['u_lightBg'] ?? null, lightBg);
+      gl.uniform1i(
+        this.dotProg.uniforms['u_showLineweight'] ?? null,
+        this.showLineweight ? 1 : 0,
+      );
+      gl.uniform1ui(this.dotProg.uniforms['u_activeViewportId'] ?? null, viewportId);
+      gl.uniform1i(this.dotProg.uniforms['u_forceOpaque'] ?? null, 1);
+
+      gl.bindVertexArray(this.opaqueDotVao);
+      gl.drawArrays(gl.POINTS ?? 0x0000, dotSlice.start, dotSlice.count);
       gl.bindVertexArray(null);
     }
 
@@ -1360,6 +1781,8 @@ export class XCadWebGL2Renderer {
     this.viewportById.clear();
     this.pass2Batches = [];
     this.opaqueTriRanges.clear();
+    this.opaqueHairlineRanges.clear();
+    this.opaqueDotRanges.clear();
     this.opaqueLineRanges.clear();
     this.textCacheKey = null;
     this.textCacheSlices.clear();

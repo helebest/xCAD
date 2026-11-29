@@ -1311,6 +1311,51 @@ struct RawEntityAcc {
     hatch_edge: HatchEdgeAcc,
 }
 
+/// Tessellates a closed `LWPOLYLINE` clip boundary honoring per-vertex bulges (`tan(theta/4)`).
+fn tessellate_clip_polyline(verts: &[CadPolylineVertex]) -> Vec<[f64; 2]> {
+    const MAX_CLIP_VERTS: usize = 4096;
+    if verts.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(verts.len());
+    let n = verts.len();
+    for i in 0..n {
+        if out.len() >= MAX_CLIP_VERTS {
+            break;
+        }
+        let a = verts[i];
+        let b = verts[(i + 1) % n];
+        out.push([a.x, a.y]);
+        if a.bulge.is_finite() && a.bulge.abs() > 1.0e-5 {
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let chord = (dx * dx + dy * dy).sqrt();
+            if chord > 1.0e-9 {
+                let theta = 4.0 * a.bulge.atan();
+                let half_sin = (theta * 0.5).sin();
+                if half_sin.abs() > 1.0e-9 {
+                    let radius = (chord * 0.5 / half_sin).abs();
+                    let mid_x = 0.5 * (a.x + b.x);
+                    let mid_y = 0.5 * (a.y + b.y);
+                    let sag = chord * 0.5 / (theta * 0.5).tan();
+                    let cx = mid_x + (-dy / chord) * sag;
+                    let cy = mid_y + (dx / chord) * sag;
+                    let start_a = (a.y - cy).atan2(a.x - cx);
+                    let steps = ((theta.abs() / (TAU / 32.0)).ceil() as usize).clamp(4, 64);
+                    for k in 1..steps {
+                        if out.len() >= MAX_CLIP_VERTS {
+                            break;
+                        }
+                        let ang = start_a + theta * (k as f64) / (steps as f64);
+                        out.push([cx + radius * ang.cos(), cy + radius * ang.sin()]);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 impl RawEntityAcc {
     fn new(kind_name: String) -> Self {
         Self {
@@ -1893,7 +1938,7 @@ impl RawEntityAcc {
                     return None;
                 }
                 if handle != 0 {
-                    let poly: Vec<[f64; 2]> = self.poly_verts.iter().map(|v| [v.x, v.y]).collect();
+                    let poly = tessellate_clip_polyline(&self.poly_verts);
                     entity_clip_polys.insert(handle, poly);
                 }
                 let (closed, plinegen) = CadDocument::decode_dxf_lwpolyline_flags(self.i70 as u16);
@@ -2218,10 +2263,8 @@ fn parse_entities_starting_with(
                     if let Some((common, flag, elevation, vertices)) = active_polyline.take() {
                         if !vertices.is_empty() {
                             if common.handle != 0 {
-                                entity_clip_polys.insert(
-                                    common.handle,
-                                    vertices.iter().map(|v| [v.x, v.y]).collect(),
-                                );
+                                entity_clip_polys
+                                    .insert(common.handle, tessellate_clip_polyline(&vertices));
                             }
                             let (closed, plinegen) = CadDocument::decode_dxf_lwpolyline_flags(flag);
                             entities.push(CadEntity {
@@ -2678,6 +2721,40 @@ mod tests {
                 }
             }
             other => panic!("expected Paper Insert with owned attribs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn viewport_bulged_lwpolyline_clip_boundary_tessellates_arcs() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLWPOLYLINE\r\n5\r\nC1\r\n67\r\n1\r\n8\r\n0\r\n70\r\n1\r\n\
+10\r\n0.0\r\n20\r\n50.0\r\n42\r\n1.0\r\n\
+10\r\n100.0\r\n20\r\n50.0\r\n42\r\n1.0\r\n\
+0\r\nVIEWPORT\r\n5\r\nC2\r\n67\r\n1\r\n68\r\n2\r\n69\r\n2\r\n10\r\n50.0\r\n20\r\n50.0\r\n40\r\n100.0\r\n41\r\n100.0\r\n45\r\n100.0\r\n340\r\nC1\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        let paper = &doc.layouts[1].entities;
+        let vp = paper
+            .iter()
+            .find_map(|e| match &e.kind {
+                CadEntityKind::Viewport(v) => Some(v),
+                _ => None,
+            })
+            .expect("viewport entity");
+        assert!(
+            vp.clip_polygon.len() >= 16,
+            "2-vertex bulged circular clip polyline must tessellate into >= 16 vertices, got {}",
+            vp.clip_polygon.len()
+        );
+        // Circle centered at (50, 50) radius 50: all vertices should lie on radius ~50.
+        for pt in &vp.clip_polygon {
+            let r = ((pt[0] - 50.0).powi(2) + (pt[1] - 50.0).powi(2)).sqrt();
+            assert!(
+                (r - 50.0).abs() < 1e-3,
+                "clip point {pt:?} off circle r={r}"
+            );
         }
     }
 }

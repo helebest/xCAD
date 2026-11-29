@@ -247,6 +247,12 @@ fn prepare_pattern(lt: &CadLinetype, scale: f64) -> Option<(Vec<f64>, f64)> {
     Some((elems, period))
 }
 
+/// Returns `true` if the linetype has an active dash/gap/dot pattern at `effective_scale`.
+#[must_use]
+pub fn is_patterned_linetype(linetype: Option<&CadLinetype>, effective_scale: f64) -> bool {
+    linetype.is_some_and(|lt| prepare_pattern(lt, effective_scale).is_some())
+}
+
 /// Expands a 2D polyline according to a CAD linetype definition.
 ///
 /// - When `plinegen == true`, pattern progresses continuously across the entire polyline.

@@ -500,6 +500,40 @@ describe('xcad-wasm-worker', () => {
     );
   });
 
+  it('validates >64 KiB streaming STR0 pool with multi-byte UTF-8 across chunk boundary', async () => {
+    // Pad STR0 past 64 KiB so a 3-byte CJK character straddles the exact 65536-byte streaming boundary.
+    const filler = 'A'.repeat(65535);
+    const boundaryText = `${filler}建筑图`;
+    const buf = await encodeSyntheticXcf(
+      {
+        layers: [{ id: 0, name: '0', rgba: [255, 255, 255, 255], aci7: true }],
+        lines: [],
+        tris: [],
+        texts: [{ anchor: [0, 0], text: boundaryText, layerId: 0, viewportId: 0, drawOrder: 1 }],
+      },
+      'raw',
+    );
+    const indexed = await validateAndIndexXcf(buf);
+    expect(indexed.counts.texts).toBe(1);
+    expect(indexed.chunkMap.STR0!.byteLength).toBeGreaterThan(65536);
+
+    // Corrupt a TXT0 slice offset so it lands on a UTF-8 continuation byte and re-sign header checksum.
+    const mutated = new Uint8Array(buf.slice(0));
+    const txtOff = indexed.chunkMap.TXT0!.byteOffset;
+    const dv = new DataView(mutated.buffer);
+    const origStrOff = dv.getUint32(txtOff + 36, true);
+    const origStrLen = dv.getUint32(txtOff + 40, true);
+    // Shift start into the middle of the 3-byte CJK character at offset (origStrOff + 65536)
+    dv.setUint32(txtOff + 36, origStrOff + 65536, true);
+    dv.setUint32(txtOff + 40, origStrLen - 65536, true);
+    const hdr = mutated.subarray(0, XCF_HEADER_BYTES);
+    const payload = mutated.subarray(XCF_HEADER_BYTES);
+    const [lo, hi] = await computeXcfRawChecksumParts(hdr, payload);
+    dv.setUint32(16, lo, true);
+    dv.setUint32(20, hi, true);
+    await expect(validateAndIndexXcf(mutated.buffer)).rejects.toThrow(/UTF-8/);
+  });
+
   it('property test (256 cases): arbitrary random byte buffers reject cleanly without crashing', async () => {
     await fc.assert(
       fc.asyncProperty(fc.uint8Array({ minLength: 0, maxLength: 256 }), async (bytes) => {

@@ -7,7 +7,10 @@ pub mod linetype;
 pub mod text_layout;
 pub mod triangulate;
 
-use crate::linetype::{compute_effective_ltscale, expand_linetype_polyline, LinetypeTable};
+use crate::linetype::{
+    compute_effective_ltscale, expand_linetype_polyline, is_patterned_linetype, LinetypeTable,
+    StyledSegment,
+};
 use crate::text_layout::{route_mtext, route_single_line_text_aligned, TextFontResources};
 use crate::triangulate::{triangulate_hatch_loops, triangulate_single_ring};
 use std::collections::{HashMap, HashSet};
@@ -767,6 +770,7 @@ fn vectorize_single_layout(
                 ltypes,
                 style_map,
                 fonts,
+                is_paper_layout: true,
                 viewport_id: *vp_id,
                 projection: Some(*proj),
                 frozen_layers: &vp_frozen,
@@ -784,13 +788,16 @@ fn vectorize_single_layout(
         }
         collector.active_cull_aabb = None;
 
-        // 3. Emit direct paper-space entities (`viewport_id = 0`, skipping Viewport markers themselves).
+        // 3. Emit direct paper-space entities (`viewport_id = 0`), including active Paper Space
+        //    VIEWPORT border frames (VPC0 clip polygon outline or rectangular frame) on each
+        //    viewport's own layer & color so they respect layer visibility/off/frozen state.
         let ctx = EmitContext {
             doc,
             layer_index,
             ltypes,
             style_map,
             fonts,
+            is_paper_layout: true,
             viewport_id: 0,
             projection: None,
             frozen_layers: &no_frozen,
@@ -803,8 +810,14 @@ fn vectorize_single_layout(
             linetype: "CONTINUOUS".to_string(),
         };
         for ent in &layout.entities {
-            if matches!(ent.kind, CadEntityKind::Viewport(_)) {
-                continue;
+            if let CadEntityKind::Viewport(vp) = &ent.kind {
+                if vp.id == 1
+                    || !vp.active
+                    || vp.paper_size[0] <= 1.0e-6
+                    || vp.paper_size[1] <= 1.0e-6
+                {
+                    continue;
+                }
             }
             emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
         }
@@ -816,6 +829,7 @@ fn vectorize_single_layout(
             ltypes,
             style_map,
             fonts,
+            is_paper_layout: false,
             viewport_id: 0,
             projection: None,
             frozen_layers: &no_frozen,
@@ -1089,6 +1103,7 @@ struct EmitContext<'a> {
     ltypes: &'a LinetypeTable,
     style_map: &'a HashMap<String, &'a xcad_dwg_sandbox::CadTextStyle>,
     fonts: &'a TextFontResources,
+    is_paper_layout: bool,
     viewport_id: u8,
     projection: Option<ViewportProjection>,
     frozen_layers: &'a HashSet<String>,
@@ -1335,8 +1350,8 @@ fn emit_entity(
             closed,
             plinegen,
             elevation,
+            const_width,
             vertices,
-            ..
         } => {
             if vertices.len() < 2 {
                 return Ok(());
@@ -1349,7 +1364,82 @@ fn emit_entity(
             } else {
                 vertices.len().saturating_sub(1)
             };
-            if *plinegen {
+            if const_width.is_finite() && *const_width > 1.0e-6 {
+                let hw = *const_width * 0.5;
+                let mut tri_flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                if style.rgba[3] < 255 {
+                    tri_flags |= TRI_FLAG_TRANSLUCENT;
+                }
+                let ocs_ltscale = eff_ltscale / total_scale.max(1.0e-9);
+                let map_ocs = |p: [f64; 2]| to_out_ocs(p, *elevation);
+                if !is_patterned_linetype(lt_def, ocs_ltscale) {
+                    // Continuous wide polyline fast path: stream edge-by-edge in O(1) join state
+                    // without materializing all tessellated chords or segment quads in memory.
+                    let mut emitter = WideRibbonEmitter::new(
+                        *closed,
+                        hw,
+                        style,
+                        ctx.viewport_id,
+                        order,
+                        tri_flags,
+                        entity_idx,
+                    );
+                    for i in 0..edge_count {
+                        let edge_pts = tessellate_lwpolyline_edge(
+                            vertices[i],
+                            vertices[(i + 1) % vertices.len()],
+                            total_scale,
+                            in_paper_viewport,
+                        );
+                        for w in edge_pts.windows(2) {
+                            emitter.push_segment(w[0], w[1], &map_ocs, out)?;
+                        }
+                    }
+                    emitter.finish(&map_ocs, out)?;
+                } else if *plinegen {
+                    let ocs_pts =
+                        tessellate_lwpolyline(vertices, *closed, total_scale, in_paper_viewport);
+                    let segs = expand_linetype_polyline(&ocs_pts, lt_def, ocs_ltscale, true);
+                    emit_wide_styled_segments(
+                        &segs,
+                        hw,
+                        &map_ocs,
+                        style,
+                        ctx.viewport_id,
+                        order,
+                        tri_flags,
+                        entity_idx,
+                        out,
+                    )?;
+                } else {
+                    for i in 0..edge_count {
+                        let edge_pts = tessellate_lwpolyline_edge(
+                            vertices[i],
+                            vertices[(i + 1) % vertices.len()],
+                            total_scale,
+                            in_paper_viewport,
+                        );
+                        let is_curved_edge = edge_pts.len() > 2;
+                        let segs = expand_linetype_polyline(
+                            &edge_pts,
+                            lt_def,
+                            ocs_ltscale,
+                            is_curved_edge,
+                        );
+                        emit_wide_styled_segments(
+                            &segs,
+                            hw,
+                            &map_ocs,
+                            style,
+                            ctx.viewport_id,
+                            order,
+                            tri_flags,
+                            entity_idx,
+                            out,
+                        )?;
+                    }
+                }
+            } else if *plinegen {
                 let mut full_pts = Vec::with_capacity(vertices.len());
                 for i in 0..edge_count {
                     let edge_pts = tessellate_lwpolyline_edge(
@@ -1766,11 +1856,359 @@ fn emit_entity(
                 entity_idx,
             })?;
         }
-        CadEntityKind::Viewport(_) => {}
+        CadEntityKind::Viewport(vp) => {
+            // Only emit paper-space border frames for top-level Paper Space VIEWPORT entities
+            // (never inside Model Space or nested INSERT block expansions).
+            if !ctx.is_paper_layout
+                || depth != 0
+                || ctx.viewport_id != 0
+                || vp.id == 1
+                || !vp.active
+                || vp.paper_size[0] <= 1.0e-6
+                || vp.paper_size[1] <= 1.0e-6
+            {
+                return Ok(());
+            }
+            let entity_idx =
+                out.begin_entity(ent.common.handle, style.layer_id, 13, ctx.viewport_id);
+            let order = out.alloc_order();
+            let mut border_pts: Vec<[f64; 2]> = if vp.clip_polygon.len() >= 3 {
+                let mut pts = Vec::with_capacity(vp.clip_polygon.len() + 1);
+                for &pt in &vp.clip_polygon {
+                    pts.push(to_out_wcs([pt[0], pt[1], 0.0]));
+                }
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
+                pts
+            } else {
+                let hw = vp.paper_size[0] * 0.5;
+                let hh = vp.paper_size[1] * 0.5;
+                let c0 = to_out_wcs([vp.paper_center[0] - hw, vp.paper_center[1] - hh, 0.0]);
+                let c1 = to_out_wcs([vp.paper_center[0] + hw, vp.paper_center[1] - hh, 0.0]);
+                let c2 = to_out_wcs([vp.paper_center[0] + hw, vp.paper_center[1] + hh, 0.0]);
+                let c3 = to_out_wcs([vp.paper_center[0] - hw, vp.paper_center[1] + hh, 0.0]);
+                vec![c0, c1, c2, c3, c0]
+            };
+            if border_pts.len() >= 2 {
+                // Keep viewport border continuous unless an explicit non-continuous linetype is set.
+                emit_styled_polyline(
+                    &border_pts,
+                    lt_def,
+                    eff_ltscale,
+                    true,
+                    style,
+                    ctx.viewport_id,
+                    order,
+                    entity_idx,
+                    out,
+                )?;
+                border_pts.clear();
+            }
+        }
     }
 
     // Drop trailing ENT0 metadata record when every primitive of this entity was viewport-culled.
     out.prune_empty_entity(start_ent_len);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct RibbonSeg {
+    a_left: [f64; 2],
+    a_right: [f64; 2],
+    b_left: [f64; 2],
+    b_right: [f64; 2],
+    b_mid: [f64; 2],
+    dir: [f64; 2],
+    len: f64,
+}
+
+/// Streaming wide-polyline ribbon emitter using `O(1)` join state (`first_seg` + `prev_seg`).
+///
+/// Trims inner corners to their exact offset-line miter intersection (with safe fallback on
+/// sharp/hairpin bends) and emits only the single outer bevel triangle so translucent wide
+/// polylines never double-blend at inner corners.
+struct WideRibbonEmitter {
+    closed: bool,
+    half_width: f64,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    flags: u8,
+    entity_idx: u32,
+    first_seg: Option<RibbonSeg>,
+    prev_seg: Option<RibbonSeg>,
+}
+
+impl WideRibbonEmitter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        closed: bool,
+        half_width: f64,
+        style: ResolvedStyle,
+        viewport_id: u8,
+        order: u64,
+        flags: u8,
+        entity_idx: u32,
+    ) -> Self {
+        Self {
+            closed,
+            half_width,
+            style,
+            viewport_id,
+            order,
+            flags,
+            entity_idx,
+            first_seg: None,
+            prev_seg: None,
+        }
+    }
+
+    fn emit_tri<F>(
+        &self,
+        v0: [f64; 2],
+        v1: [f64; 2],
+        v2: [f64; 2],
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        out.push_tri(RawTriPrim {
+            v0: to_out(v0),
+            v1: to_out(v1),
+            v2: to_out(v2),
+            rgba: self.style.rgba,
+            layer_id: self.style.layer_id,
+            viewport_id: self.viewport_id,
+            raw_order: self.order,
+            flags: self.flags,
+            entity_idx: self.entity_idx,
+        })
+    }
+
+    fn emit_seg_quad<F>(
+        &self,
+        seg: &RibbonSeg,
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        self.emit_tri(seg.a_right, seg.b_right, seg.b_left, to_out, out)?;
+        self.emit_tri(seg.a_right, seg.b_left, seg.a_left, to_out, out)
+    }
+
+    fn resolve_and_emit_join<F>(
+        &self,
+        prev: &mut RibbonSeg,
+        next: &mut RibbonSeg,
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        let cross = prev.dir[0] * next.dir[1] - prev.dir[1] * next.dir[0];
+        let dot = prev.dir[0] * next.dir[0] + prev.dir[1] * next.dir[1];
+        if cross.abs() <= 1.0e-6 {
+            return Ok(());
+        }
+        let trim = self.half_width * (1.0 - dot) / cross.abs();
+        let can_trim = trim.is_finite()
+            && dot > -0.95
+            && trim <= prev.len * 0.5
+            && trim <= next.len * 0.5
+            && trim <= self.half_width * 4.0;
+        if cross > 0.0 {
+            // Left turn: left side is inner corner, right side is outer corner.
+            let pivot = if can_trim {
+                let m_in = [
+                    prev.b_left[0] - prev.dir[0] * trim,
+                    prev.b_left[1] - prev.dir[1] * trim,
+                ];
+                prev.b_left = m_in;
+                next.a_left = m_in;
+                m_in
+            } else {
+                prev.b_mid
+            };
+            self.emit_tri(pivot, prev.b_right, next.a_right, to_out, out)?;
+        } else {
+            // Right turn: right side is inner corner, left side is outer corner.
+            let pivot = if can_trim {
+                let m_in = [
+                    prev.b_right[0] - prev.dir[0] * trim,
+                    prev.b_right[1] - prev.dir[1] * trim,
+                ];
+                prev.b_right = m_in;
+                next.a_right = m_in;
+                m_in
+            } else {
+                prev.b_mid
+            };
+            self.emit_tri(pivot, next.a_left, prev.b_left, to_out, out)?;
+        }
+        Ok(())
+    }
+
+    fn push_segment<F>(
+        &mut self,
+        a: [f64; 2],
+        b: [f64; 2],
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if !len.is_finite() || len <= 1.0e-9 {
+            return Ok(());
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        let nx = -ty * self.half_width;
+        let ny = tx * self.half_width;
+        let mut curr = RibbonSeg {
+            a_left: [a[0] + nx, a[1] + ny],
+            a_right: [a[0] - nx, a[1] - ny],
+            b_left: [b[0] + nx, b[1] + ny],
+            b_right: [b[0] - nx, b[1] - ny],
+            b_mid: b,
+            dir: [tx, ty],
+            len,
+        };
+
+        if self.closed {
+            if let Some(mut prev) = self.prev_seg.take() {
+                self.resolve_and_emit_join(&mut prev, &mut curr, to_out, out)?;
+                self.emit_seg_quad(&prev, to_out, out)?;
+                self.prev_seg = Some(curr);
+            } else if let Some(mut first) = self.first_seg.take() {
+                self.resolve_and_emit_join(&mut first, &mut curr, to_out, out)?;
+                self.first_seg = Some(first);
+                self.prev_seg = Some(curr);
+            } else {
+                self.first_seg = Some(curr);
+            }
+        } else if let Some(mut prev) = self.prev_seg.take() {
+            self.resolve_and_emit_join(&mut prev, &mut curr, to_out, out)?;
+            self.emit_seg_quad(&prev, to_out, out)?;
+            self.prev_seg = Some(curr);
+        } else {
+            self.prev_seg = Some(curr);
+        }
+        Ok(())
+    }
+
+    fn finish<F>(mut self, to_out: &F, out: &mut LayoutCollector) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        if self.closed {
+            match (self.first_seg.take(), self.prev_seg.take()) {
+                (Some(mut first), Some(mut last)) => {
+                    self.resolve_and_emit_join(&mut last, &mut first, to_out, out)?;
+                    self.emit_seg_quad(&last, to_out, out)?;
+                    self.emit_seg_quad(&first, to_out, out)?;
+                }
+                (Some(first), None) => {
+                    self.emit_seg_quad(&first, to_out, out)?;
+                }
+                _ => {}
+            }
+        } else if let Some(last) = self.prev_seg.take() {
+            self.emit_seg_quad(&last, to_out, out)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wide_styled_segments<F>(
+    segs: &[StyledSegment],
+    half_width: f64,
+    to_out: &F,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    flags: u8,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError>
+where
+    F: Fn([f64; 2]) -> [f64; 2],
+{
+    let mut active: Option<(WideRibbonEmitter, [f64; 2])> = None;
+    for seg in segs {
+        if seg.is_dot {
+            if let Some((em, _)) = active.take() {
+                em.finish(to_out, out)?;
+            }
+            let cx = seg.p0[0];
+            let cy = seg.p0[1];
+            let c0 = to_out([cx - half_width, cy - half_width]);
+            let c1 = to_out([cx + half_width, cy - half_width]);
+            let c2 = to_out([cx + half_width, cy + half_width]);
+            let c3 = to_out([cx - half_width, cy + half_width]);
+            out.push_tri(RawTriPrim {
+                v0: c0,
+                v1: c1,
+                v2: c2,
+                rgba: style.rgba,
+                layer_id: style.layer_id,
+                viewport_id,
+                raw_order: order,
+                flags,
+                entity_idx,
+            })?;
+            out.push_tri(RawTriPrim {
+                v0: c0,
+                v1: c2,
+                v2: c3,
+                rgba: style.rgba,
+                layer_id: style.layer_id,
+                viewport_id,
+                raw_order: order,
+                flags,
+                entity_idx,
+            })?;
+            continue;
+        }
+        let connected = active.as_ref().is_some_and(|(_, prev_end)| {
+            (prev_end[0] - seg.p0[0]).abs() <= 1.0e-6 && (prev_end[1] - seg.p0[1]).abs() <= 1.0e-6
+        });
+        if !connected {
+            if let Some((em, _)) = active.take() {
+                em.finish(to_out, out)?;
+            }
+            active = Some((
+                WideRibbonEmitter::new(
+                    false,
+                    half_width,
+                    style,
+                    viewport_id,
+                    order,
+                    flags,
+                    entity_idx,
+                ),
+                seg.p0,
+            ));
+        }
+        if let Some((ref mut em, ref mut last_end)) = active {
+            em.push_segment(seg.p0, seg.p1, to_out, out)?;
+            *last_end = seg.p1;
+        }
+    }
+    if let Some((em, _)) = active.take() {
+        em.finish(to_out, out)?;
+    }
     Ok(())
 }
 
@@ -2296,7 +2734,372 @@ mod tests {
             2,
             "A-FROZEN must be filtered out of active viewport"
         );
-        assert_eq!(paper_lines.len(), 1);
+        assert_eq!(
+            paper_lines.len(),
+            5,
+            "paper space should contain 1 direct line + 4 border edges for active viewport id=2 (and 0 for id=1 or inactive id=3)"
+        );
+    }
+
+    #[test]
+    fn paper_space_viewport_border_emits_rect_and_clip_poly_on_viewport_layer_and_color() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![
+            CadLayer::default(),
+            CadLayer {
+                name: "VP-BORDER".to_string(),
+                color: CadColor::Aci(1), // Red
+                ..CadLayer::default()
+            },
+            CadLayer {
+                name: "VP-HIDDEN".to_string(),
+                visible: false,
+                color: CadColor::Aci(3),
+                ..CadLayer::default()
+            },
+        ];
+        doc.layouts = vec![
+            CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: Vec::new(),
+            },
+            CadLayout {
+                name: "Sheet1".to_string(),
+                block_name: "*Paper_Space".to_string(),
+                is_paper: true,
+                tab_order: 1,
+                entities: vec![
+                    CadEntity {
+                        common: CadEntityCommon {
+                            handle: 100,
+                            layer: "VP-BORDER".to_string(),
+                            in_paper_space: true,
+                            ..CadEntityCommon::default()
+                        },
+                        kind: CadEntityKind::Viewport(CadViewport {
+                            id: 2,
+                            active: true,
+                            paper_center: [50.0, 40.0],
+                            paper_size: [80.0, 60.0],
+                            ..CadViewport::default()
+                        }),
+                    },
+                    CadEntity {
+                        common: CadEntityCommon {
+                            handle: 101,
+                            layer: "VP-HIDDEN".to_string(),
+                            in_paper_space: true,
+                            ..CadEntityCommon::default()
+                        },
+                        kind: CadEntityKind::Viewport(CadViewport {
+                            id: 3,
+                            active: true,
+                            paper_center: [200.0, 40.0],
+                            paper_size: [60.0, 60.0],
+                            clip_polygon: vec![[170.0, 10.0], [230.0, 10.0], [200.0, 70.0]],
+                            ..CadViewport::default()
+                        }),
+                    },
+                ],
+            },
+        ];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let (_, decoded) = XcfScene::decode(&layouts[1].xcf_raw_bytes).unwrap();
+        let vp_border_lines: Vec<_> = decoded
+            .lines
+            .iter()
+            .filter(|l| l.viewport_id == 0 && l.layer_id == 1)
+            .collect();
+        assert_eq!(vp_border_lines.len(), 4);
+        assert!(vp_border_lines.iter().all(|l| l.rgba == [255, 0, 0, 255]));
+
+        let tri_border_lines: Vec<_> = decoded
+            .lines
+            .iter()
+            .filter(|l| l.viewport_id == 0 && l.layer_id == 2)
+            .collect();
+        assert_eq!(tri_border_lines.len(), 3);
+        assert_eq!(decoded.layers[2].flags & LAYER_FLAG_VISIBLE, 0);
+    }
+
+    #[test]
+    fn lwpolyline_const_width_emits_solid_ribbon_and_hatch_gray_never_sets_aci7() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![CadLayer::default()];
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 201,
+                        color: CadColor::Aci(1),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::LwPolyline {
+                        closed: false,
+                        plinegen: false,
+                        elevation: 0.0,
+                        const_width: 4.0,
+                        vertices: vec![
+                            CadPolylineVertex {
+                                x: 0.0,
+                                y: 0.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20.0,
+                                y: 0.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20.0,
+                                y: 20.0,
+                                bulge: 0.0,
+                            },
+                        ],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 202,
+                        color: CadColor::Aci(251),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: true,
+                        elevation: 0.0,
+                        pattern_name: "SOLID".to_string(),
+                        loops: vec![xcad_dwg_sandbox::CadHatchLoop {
+                            closed: true,
+                            vertices: vec![
+                                CadPolylineVertex {
+                                    x: 30.0,
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 50.0,
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 50.0,
+                                    y: 20.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 30.0,
+                                    y: 20.0,
+                                    bulge: 0.0,
+                                },
+                            ],
+                        }],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 203,
+                        color: CadColor::TrueColor([100, 110, 120]),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: true,
+                        elevation: 0.0,
+                        pattern_name: "SOLID".to_string(),
+                        loops: vec![xcad_dwg_sandbox::CadHatchLoop {
+                            closed: true,
+                            vertices: vec![
+                                CadPolylineVertex {
+                                    x: 60.0,
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 80.0,
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 80.0,
+                                    y: 20.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 60.0,
+                                    y: 20.0,
+                                    bulge: 0.0,
+                                },
+                            ],
+                        }],
+                    },
+                },
+            ],
+        }];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let (_, decoded) = XcfScene::decode(&layouts[0].xcf_raw_bytes).unwrap();
+        // Wide LWPOLYLINE emitted non-overlapping ribbon triangles:
+        // 2 segments * 2 tris + 1 single outer bevel join tri = 5 red tris (no inner overlap!).
+        let red_tris: Vec<_> = decoded
+            .tris
+            .iter()
+            .filter(|t| t.rgba == [255, 0, 0, 255])
+            .collect();
+        assert_eq!(red_tris.len(), 5);
+        assert!(decoded.lines.is_empty());
+
+        // ACI 251 gray hatch preserves exact [91, 91, 91] RGB and does NOT set TRI_FLAG_ACI7
+        let gray_tris: Vec<_> = decoded
+            .tris
+            .iter()
+            .filter(|t| t.rgba == [91, 91, 91, 255])
+            .collect();
+        assert_eq!(gray_tris.len(), 2);
+        assert!(gray_tris
+            .iter()
+            .all(|t| (unpack_order_flags(t.order_and_flags) & TRI_FLAG_ACI7) == 0));
+
+        // TrueColor hatch preserves exact [100, 110, 120] RGB and does NOT set TRI_FLAG_ACI7
+        let tc_tris: Vec<_> = decoded
+            .tris
+            .iter()
+            .filter(|t| t.rgba == [100, 110, 120, 255])
+            .collect();
+        assert_eq!(tc_tris.len(), 2);
+        assert!(tc_tris
+            .iter()
+            .all(|t| (unpack_order_flags(t.order_and_flags) & TRI_FLAG_ACI7) == 0));
+    }
+
+    #[test]
+    fn dashed_wide_lwpolyline_preserves_gaps_and_model_or_insert_viewport_emits_no_border() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![CadLayer::default()];
+        doc.blocks.insert(
+            "VP_WRAP".to_string(),
+            CadBlock {
+                name: "VP_WRAP".to_string(),
+                base_pt: [0.0; 3],
+                entities: vec![CadEntity {
+                    common: CadEntityCommon {
+                        handle: 90,
+                        layer: "0".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Viewport(CadViewport {
+                        id: 5,
+                        active: true,
+                        paper_center: [5000.0, 5000.0],
+                        paper_size: [200.0, 100.0],
+                        ..CadViewport::default()
+                    }),
+                }],
+            },
+        );
+        doc.layouts = vec![
+            CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: vec![
+                    // Dashed wide LWPOLYLINE (100 units long, DASHED period = 19.05 -> multiple dashes!)
+                    CadEntity {
+                        common: CadEntityCommon {
+                            handle: 1,
+                            layer: "0".to_string(),
+                            color: CadColor::Aci(3),
+                            linetype: "DASHED".to_string(),
+                            ..CadEntityCommon::default()
+                        },
+                        kind: CadEntityKind::LwPolyline {
+                            closed: false,
+                            plinegen: false,
+                            elevation: 0.0,
+                            const_width: 2.0,
+                            vertices: vec![
+                                CadPolylineVertex {
+                                    x: 0.0,
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                },
+                                CadPolylineVertex {
+                                    x: 100.0,
+                                    y: 0.0,
+                                    bulge: 0.0,
+                                },
+                            ],
+                        },
+                    },
+                    // Direct VIEWPORT in Model Space must NOT emit a border frame or pull fitExtents!
+                    CadEntity {
+                        common: CadEntityCommon {
+                            handle: 2,
+                            layer: "0".to_string(),
+                            ..CadEntityCommon::default()
+                        },
+                        kind: CadEntityKind::Viewport(CadViewport {
+                            id: 2,
+                            active: true,
+                            paper_center: [9000.0, 9000.0],
+                            paper_size: [400.0, 300.0],
+                            ..CadViewport::default()
+                        }),
+                    },
+                ],
+            },
+            CadLayout {
+                name: "Paper1".to_string(),
+                block_name: "*Paper_Space".to_string(),
+                is_paper: true,
+                tab_order: 1,
+                entities: vec![
+                    // INSERT containing a VIEWPORT (depth > 0) must NOT emit a border frame!
+                    CadEntity {
+                        common: CadEntityCommon {
+                            handle: 3,
+                            layer: "0".to_string(),
+                            in_paper_space: true,
+                            ..CadEntityCommon::default()
+                        },
+                        kind: CadEntityKind::Insert {
+                            block_name: "VP_WRAP".to_string(),
+                            ins_pt: [0.0, 0.0, 0.0],
+                            scale: [1.0, 1.0, 1.0],
+                            rotation_rad: 0.0,
+                            num_cols: 1,
+                            num_rows: 1,
+                            col_spacing: 0.0,
+                            row_spacing: 0.0,
+                            attribs: Vec::new(),
+                        },
+                    },
+                ],
+            },
+        ];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let (_, model) = XcfScene::decode(&layouts[0].xcf_raw_bytes).unwrap();
+        // Dashed wide polyline produces >= 4 separate dashes (>= 8 ribbon tris), NOT 1 continuous 2-tri quad!
+        assert!(
+            model.tris.len() >= 8,
+            "expected dashed wide polyline to emit >= 8 ribbon tris, got {}",
+            model.tris.len()
+        );
+        // Model VIEWPORT at (9000, 9000) emitted 0 lines and did NOT pull model extents.
+        assert!(model.lines.is_empty());
+        assert!(model.head.wcs_extents[2] <= 105.0);
+
+        let (_, paper) = XcfScene::decode(&layouts[1].xcf_raw_bytes).unwrap();
+        // Nested INSERT VIEWPORT (depth > 0) emitted 0 lines.
+        assert!(paper.lines.is_empty());
     }
 
     #[test]
@@ -2629,13 +3432,31 @@ mod tests {
             1,
             "VP2 must cull off-viewport line at x=10..90"
         );
-        // Culled entities must NOT leak empty ENT0 metadata records.
+        // Culled model entities must NOT leak empty ENT0 metadata records:
+        // expect 2 retained baked model entities (viewport_id > 0) + 2 paper-space viewport border entities (viewport_id == 0).
+        let baked_model_entities: Vec<_> = paper
+            .entities
+            .iter()
+            .filter(|e| e.viewport_id > 0)
+            .collect();
+        let vp_border_entities: Vec<_> = paper
+            .entities
+            .iter()
+            .filter(|e| e.viewport_id == 0 && e.entity_kind == 13)
+            .collect();
         assert_eq!(
-            paper.entities.len(),
+            baked_model_entities.len(),
             2,
-            "expected exactly 2 retained ENT0 records (1 per viewport), got {}",
-            paper.entities.len()
+            "expected exactly 2 retained baked model ENT0 records (1 per viewport), got {}",
+            baked_model_entities.len()
         );
+        assert_eq!(
+            vp_border_entities.len(),
+            2,
+            "expected 2 paper-space viewport border ENT0 records, got {}",
+            vp_border_entities.len()
+        );
+        assert_eq!(paper.entities.len(), 4);
     }
 
     #[test]
@@ -2748,8 +3569,21 @@ mod tests {
             1,
             "edge TXT0 run with overlapping descender must be retained in VP1"
         );
-        // Only the retained VP1 edge text should have an ENT0 record (far text and VP2 empty text pruned).
-        assert_eq!(paper.entities.len(), 1);
+        // Only the retained VP1 edge text should have a baked model ENT0 record (`viewport_id > 0`),
+        // alongside the 2 paper-space viewport border ENT0 records (`viewport_id == 0`).
+        let baked_model_entities: Vec<_> = paper
+            .entities
+            .iter()
+            .filter(|e| e.viewport_id > 0)
+            .collect();
+        let vp_border_entities: Vec<_> = paper
+            .entities
+            .iter()
+            .filter(|e| e.viewport_id == 0 && e.entity_kind == 13)
+            .collect();
+        assert_eq!(baked_model_entities.len(), 1);
+        assert_eq!(vp_border_entities.len(), 2);
+        assert_eq!(paper.entities.len(), 3);
     }
 
     #[test]
