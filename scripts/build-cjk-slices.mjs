@@ -303,10 +303,15 @@ export function formatRustMetricsTable({ ascii, runs }) {
   lines.push(
     '/// default `1.0 em` CJK blocks across Latin-1, Greek, Cyrillic, Punctuation, Math, Geometric, Enclosed & Halfwidth.',
   );
+  lines.push('#[rustfmt::skip]');
   lines.push('pub const NON_FULLWIDTH_RUNS: &[(u16, u16, u16)] = &[');
 
-  for (const [s, e, pm] of runs) {
-    lines.push(`    (0x${s.toString(16).toUpperCase()}, 0x${e.toString(16).toUpperCase()}, ${pm}),`);
+  for (let i = 0; i < runs.length; i += 4) {
+    const chunk = runs
+      .slice(i, i + 4)
+      .map(([s, e, pm]) => `(0x${s.toString(16).toUpperCase()}, 0x${e.toString(16).toUpperCase()}, ${pm})`)
+      .join(', ');
+    lines.push(`    ${chunk},`);
   }
   lines.push('];');
   lines.push('');

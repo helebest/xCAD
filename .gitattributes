@@ -4,10 +4,11 @@
 *.pat -text
 *.shp -text
 
-# Enforce LF line endings for hashed font slice manifests, licenses, and stylesheets
+# Enforce LF line endings for hashed font slice manifests, licenses, stylesheets, and generated metrics
 *.css text eol=lf
 assets/fonts-open/**/OFL.txt text eol=lf
 assets/fonts-open/**/SHA256SUMS text eol=lf
+crates/xcad-vectorizer/src/cjk_metrics_table.rs text eol=lf
 
 # Binary CAD, pack volume, XCF, SQLite, WASM, image, and font formats
 *.dwg binary
