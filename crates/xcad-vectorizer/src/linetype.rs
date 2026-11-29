@@ -10,7 +10,7 @@ use std::path::Path;
 use xcad_dwg_sandbox::{CadLinetype, CadLinetypeElement};
 
 /// Maximum number of line segments emitted by linetype expansion for a single polyline.
-pub const MAX_LTYPE_SEGMENTS: usize = 16_384;
+pub const MAX_LTYPE_SEGMENTS: usize = 2_048;
 
 /// A single expanded line or dot segment produced by linetype expansion.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -343,8 +343,9 @@ fn expand_single_segment(
 
     // If segment is shorter than one pattern period or would blow the segment safety valve,
     // emit a single continuous segment conserving exact endpoints.
+    let drawn_per_cycle = elems.iter().filter(|&&e| e >= 0.0).count().max(1);
     let est_cycles = (total_len / period).ceil();
-    let est_segs = est_cycles * (elems.len().max(1) as f64) + 2.0;
+    let est_segs = est_cycles * (drawn_per_cycle as f64) + 2.0;
     if total_len < period
         || !est_segs.is_finite()
         || est_segs > (budget.min(MAX_LTYPE_SEGMENTS) as f64)
@@ -484,8 +485,8 @@ fn expand_continuous_path(points: &[[f64; 2]], elems: &[f64], period: f64) -> Ve
         return Vec::new();
     }
 
-    let est_segs =
-        (total_len / period).ceil() * (elems.len().max(1) as f64) + (points.len() as f64);
+    let drawn_per_cycle = elems.iter().filter(|&&e| e >= 0.0).count().max(1);
+    let est_segs = (total_len / period).ceil() * (drawn_per_cycle as f64) + (points.len() as f64);
     if total_len < period || !est_segs.is_finite() || est_segs > (MAX_LTYPE_SEGMENTS as f64) {
         return points
             .windows(2)
@@ -654,6 +655,27 @@ mod tests {
         assert!(csegs.len() >= 4);
         assert!((csegs.first().unwrap().p0[0] - 0.0).abs() < 1e-9);
         assert!((csegs.last().unwrap().p1[0] - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn long_dashed_grid_line_remains_dashed_under_segment_cap() {
+        let tbl = LinetypeTable::with_defaults();
+        let dashed = tbl.get("DASHED").expect("DASHED must be loaded");
+        // 10,000-unit grid line with DASHED period 19.05 (~525 dashes) must NOT collapse to solid.
+        let segs =
+            expand_linetype_polyline(&[[0.0, 0.0], [10_000.0, 0.0]], Some(dashed), 1.0, false);
+        assert!(
+            segs.len() > 400 && segs.len() <= MAX_LTYPE_SEGMENTS,
+            "expected ~525 dashes, got {}",
+            segs.len()
+        );
+        let segs_cont =
+            expand_linetype_polyline(&[[0.0, 0.0], [10_000.0, 0.0]], Some(dashed), 1.0, true);
+        assert!(
+            segs_cont.len() > 400 && segs_cont.len() <= MAX_LTYPE_SEGMENTS,
+            "expected ~525 dashes in PLINEGEN mode, got {}",
+            segs_cont.len()
+        );
     }
 
     // P-04: LTYPE symmetry, endpoint conservation, and segment safety valve.

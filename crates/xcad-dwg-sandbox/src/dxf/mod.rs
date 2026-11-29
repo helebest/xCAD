@@ -1279,12 +1279,15 @@ struct RawEntityAcc {
     i73: i64,
     i90: i64,
     has_i68: bool,
+    has_attribs_follow: bool,
+    subclass: String,
     str1: String,
     str2: String,
     str3_parts: String,
     str7: String,
-    // Polyline / Hatch / Spline / Wipeout / Viewport collections
+    // Polyline / Hatch / Spline / Wipeout / Viewport / Leader collections
     poly_verts: Vec<CadPolylineVertex>,
+    leader_pts: Vec<[f64; 3]>,
     cur_vx: Option<f64>,
     cur_vy: Option<f64>,
     cur_bulge: f64,
@@ -1318,6 +1321,10 @@ impl RawEntityAcc {
             i69: 2,
             ..Self::default()
         }
+    }
+
+    fn in_acad_table_body(&self) -> bool {
+        self.kind_name == "ACAD_TABLE" && self.subclass.eq_ignore_ascii_case("AcDbTable")
     }
 
     fn flush_poly_vertex(&mut self) {
@@ -1563,8 +1570,18 @@ impl RawEntityAcc {
                     self.common.extrusion[2] = v;
                 }
             }
+            100 => self.subclass = tok.as_str(enc).trim().to_string(),
+            66 => {
+                if let Some(v) = tok.as_i64() {
+                    self.has_attribs_follow = v != 0;
+                }
+            }
             1 => self.str1.push_str(&tok.as_str(enc)),
-            2 => self.str2 = tok.as_str(enc).trim().to_string(),
+            2 => {
+                if !self.in_acad_table_body() {
+                    self.str2 = tok.as_str(enc).trim().to_string();
+                }
+            }
             3 => self.str3_parts.push_str(&tok.as_str(enc)),
             7 => self.str7 = tok.as_str(enc).trim().to_string(),
             10 => {
@@ -1572,9 +1589,11 @@ impl RawEntityAcc {
                     if self.kind_name == "LWPOLYLINE" {
                         self.flush_poly_vertex();
                         self.cur_vx = Some(v);
+                    } else if self.kind_name == "LEADER" {
+                        self.leader_pts.push([v, 0.0, 0.0]);
                     } else if self.kind_name == "SPLINE" {
                         self.ctrl_pts.push([v, 0.0, 0.0, 1.0]);
-                    } else {
+                    } else if !self.in_acad_table_body() {
                         self.p10[0] = v;
                     }
                 }
@@ -1583,22 +1602,30 @@ impl RawEntityAcc {
                 if let Some(v) = tok.as_f64() {
                     if self.kind_name == "LWPOLYLINE" {
                         self.cur_vy = Some(v);
+                    } else if self.kind_name == "LEADER" {
+                        if let Some(last) = self.leader_pts.last_mut() {
+                            last[1] = v;
+                        }
                     } else if self.kind_name == "SPLINE" {
                         if let Some(last) = self.ctrl_pts.last_mut() {
                             last[1] = v;
                         }
-                    } else {
+                    } else if !self.in_acad_table_body() {
                         self.p10[1] = v;
                     }
                 }
             }
             30 => {
                 if let Some(v) = tok.as_f64() {
-                    if self.kind_name == "SPLINE" {
+                    if self.kind_name == "LEADER" {
+                        if let Some(last) = self.leader_pts.last_mut() {
+                            last[2] = v;
+                        }
+                    } else if self.kind_name == "SPLINE" {
                         if let Some(last) = self.ctrl_pts.last_mut() {
                             last[2] = v;
                         }
-                    } else {
+                    } else if !self.in_acad_table_body() {
                         self.p10[2] = v;
                     }
                 }
@@ -1739,7 +1766,7 @@ impl RawEntityAcc {
                 if let Some(v) = tok.as_f64() {
                     if self.kind_name == "SPLINE" {
                         self.spline_weights.push(v);
-                    } else {
+                    } else if !self.in_acad_table_body() {
                         self.d41 = Some(v);
                     }
                 }
@@ -1748,14 +1775,16 @@ impl RawEntityAcc {
                 if let Some(v) = tok.as_f64() {
                     if self.kind_name == "LWPOLYLINE" || self.kind_name == "VERTEX" {
                         self.cur_bulge = v;
-                    } else {
+                    } else if !self.in_acad_table_body() {
                         self.d42 = Some(v);
                     }
                 }
             }
             43 => {
                 if let Some(v) = tok.as_f64() {
-                    self.d43 = Some(v);
+                    if !self.in_acad_table_body() {
+                        self.d43 = Some(v);
+                    }
                 }
             }
             44 => {
@@ -1770,7 +1799,9 @@ impl RawEntityAcc {
             }
             50 => {
                 if let Some(v) = tok.as_f64() {
-                    self.d50 = v;
+                    if !self.in_acad_table_body() {
+                        self.d50 = v;
+                    }
                 }
             }
             51 => {
@@ -1805,6 +1836,13 @@ impl RawEntityAcc {
                 }
             }
             73 => {
+                if self.kind_name != "ATTRIB" {
+                    if let Some(v) = tok.as_i64() {
+                        self.i73 = v;
+                    }
+                }
+            }
+            74 if self.kind_name == "ATTRIB" => {
                 if let Some(v) = tok.as_i64() {
                     self.i73 = v;
                 }
@@ -1928,6 +1966,27 @@ impl RawEntityAcc {
                 },
                 raw_text: self.str1,
             },
+            "ATTRIB" => {
+                if (self.i70 & 1) != 0 || self.str1.is_empty() {
+                    return None;
+                }
+                CadEntityKind::Text {
+                    ins_pt: self.p10,
+                    align_pt: [self.p11[0], self.p11[1]],
+                    height: if self.d40 > 0.0 { self.d40 } else { 2.5 },
+                    rotation_rad: self.d50.to_radians(),
+                    width_factor: self.d41.filter(|&v| v > 0.0).unwrap_or(1.0),
+                    oblique_rad: self.d51.to_radians(),
+                    horiz_align: self.i72.clamp(0, 5) as u16,
+                    vert_align: self.i73.clamp(0, 3) as u16,
+                    style: if self.str7.is_empty() {
+                        "Standard".to_string()
+                    } else {
+                        self.str7
+                    },
+                    raw_text: self.str1,
+                }
+            }
             "MTEXT" => {
                 // Concatenate DXF group `3` chunks followed by final group `1`.
                 let mut full_text = self.str3_parts;
@@ -1965,6 +2024,7 @@ impl RawEntityAcc {
                 num_rows: self.i71.clamp(1, 1000) as u16,
                 col_spacing: self.d44,
                 row_spacing: self.d45,
+                attribs: Vec::new(),
             },
             "SOLID" | "TRACE" => {
                 let c3 = [self.p12[0], self.p12[1]];
@@ -2026,8 +2086,10 @@ impl RawEntityAcc {
                 } else {
                     [0.0, 0.0, 1.0]
                 };
+                // Per DXF spec, group 68 == 0 is OFF, -1 is ON (off-screen / beyond $MAXACTVP),
+                // and > 0 is ON and active. Bit 0x20000 in status_flags (90) also indicates OFF.
                 let active = if self.has_i68 {
-                    self.i68 > 0
+                    self.i68 != 0 && (self.i90 & 0x20000) == 0
                 } else {
                     (self.i90 & 0x20000) == 0
                 };
@@ -2052,6 +2114,44 @@ impl RawEntityAcc {
                     clip_polygon: Vec::new(),
                 })
             }
+            "DIMENSION" => {
+                if self.str2.is_empty() {
+                    return None;
+                }
+                // Anonymous *D... dimension blocks are already authored in WCS (normal +Z).
+                self.common.extrusion = [0.0, 0.0, 1.0];
+                CadEntityKind::Insert {
+                    block_name: self.str2,
+                    ins_pt: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                }
+            }
+            "ACAD_TABLE" => {
+                if self.str2.is_empty() {
+                    return None;
+                }
+                CadEntityKind::Insert {
+                    block_name: self.str2,
+                    ins_pt: self.p10,
+                    scale: [
+                        self.d41.unwrap_or(1.0),
+                        self.d42.unwrap_or(1.0),
+                        self.d43.unwrap_or(1.0),
+                    ],
+                    rotation_rad: self.d50.to_radians(),
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                }
+            }
             "POINT" => CadEntityKind::Point { pos: self.p10 },
             _ => return None,
         };
@@ -2072,16 +2172,19 @@ fn parse_entities_starting_with(
 ) -> Vec<CadEntity> {
     let mut entities = Vec::new();
     let mut cur = RawEntityAcc::new(first_tag);
-    // Track legacy POLYLINE + VERTEX .. SEQEND sequences.
+    // Track legacy POLYLINE + VERTEX .. SEQEND sequences and INSERT/ACAD_TABLE + ATTRIB .. SEQEND.
     let mut active_polyline: Option<(CadEntityCommon, u16, f64, Vec<CadPolylineVertex>)> = None;
+    let mut active_insert_idx: Option<usize> = None;
 
     let finalize_one =
         |acc: RawEntityAcc,
          entities: &mut Vec<CadEntity>,
          active_polyline: &mut Option<(CadEntityCommon, u16, f64, Vec<CadPolylineVertex>)>,
+         active_insert_idx: &mut Option<usize>,
          entity_clip_polys: &mut HashMap<u64, Vec<[f64; 2]>>| {
             match acc.kind_name.as_str() {
                 "POLYLINE" => {
+                    *active_insert_idx = None;
                     let mut common = acc.common;
                     common.color = CadColor::from_cad_values(acc.aci_color, acc.true_color_rgb);
                     *active_polyline = Some((common, acc.i70 as u16, acc.p10[2], Vec::new()));
@@ -2095,7 +2198,23 @@ fn parse_entities_starting_with(
                         });
                     }
                 }
+                "ATTRIB" => {
+                    if let Some(attr) = acc.finish(entity_clip_polys) {
+                        if let Some(ins_idx) = *active_insert_idx {
+                            if let Some(CadEntity {
+                                kind: CadEntityKind::Insert { attribs, .. },
+                                ..
+                            }) = entities.get_mut(ins_idx)
+                            {
+                                attribs.push(attr);
+                                return;
+                            }
+                        }
+                        entities.push(attr);
+                    }
+                }
                 "SEQEND" => {
+                    *active_insert_idx = None;
                     if let Some((common, flag, elevation, vertices)) = active_polyline.take() {
                         if !vertices.is_empty() {
                             if common.handle != 0 {
@@ -2118,9 +2237,62 @@ fn parse_entities_starting_with(
                         }
                     }
                 }
+                "LEADER" => {
+                    *active_insert_idx = None;
+                    if acc.leader_pts.len() >= 2 {
+                        let mut common = acc.common;
+                        common.color = CadColor::from_cad_values(acc.aci_color, acc.true_color_rgb);
+                        common.extrusion = [0.0, 0.0, 1.0];
+                        for w in acc.leader_pts.windows(2) {
+                            entities.push(CadEntity {
+                                common: common.clone(),
+                                kind: CadEntityKind::Line {
+                                    start: w[0],
+                                    end: w[1],
+                                },
+                            });
+                        }
+                    }
+                }
+                "3DFACE" => {
+                    *active_insert_idx = None;
+                    let mut common = acc.common;
+                    common.color = CadColor::from_cad_values(acc.aci_color, acc.true_color_rgb);
+                    common.extrusion = [0.0, 0.0, 1.0];
+                    let pts = [acc.p10, acc.p11, acc.p12, acc.p13];
+                    let has4 = acc.has_p13
+                        && ((acc.p13[0] - acc.p12[0]).abs() > 1e-9
+                            || (acc.p13[1] - acc.p12[1]).abs() > 1e-9
+                            || (acc.p13[2] - acc.p12[2]).abs() > 1e-9);
+                    let edge_count = if has4 { 4usize } else { 3usize };
+                    let invis_flags = acc.i70.max(0) as u32;
+                    for ei in 0..edge_count {
+                        if (invis_flags & (1u32 << ei)) != 0 {
+                            continue;
+                        }
+                        let a = pts[ei];
+                        let b = pts[(ei + 1) % edge_count];
+                        if (b[0] - a[0]).abs() <= 1e-12
+                            && (b[1] - a[1]).abs() <= 1e-12
+                            && (b[2] - a[2]).abs() <= 1e-12
+                        {
+                            continue;
+                        }
+                        entities.push(CadEntity {
+                            common: common.clone(),
+                            kind: CadEntityKind::Line { start: a, end: b },
+                        });
+                    }
+                }
                 _ => {
+                    *active_insert_idx = None;
+                    let expects_attribs = acc.has_attribs_follow
+                        && matches!(acc.kind_name.as_str(), "INSERT" | "ACAD_TABLE");
                     if let Some(ent) = acc.finish(entity_clip_polys) {
                         entities.push(ent);
+                        if expects_attribs {
+                            *active_insert_idx = Some(entities.len() - 1);
+                        }
                     }
                 }
             }
@@ -2129,7 +2301,13 @@ fn parse_entities_starting_with(
     while let Some(tok) = stream.next_token() {
         if tok.code() == 0 {
             let next_tag = tok.as_ascii_upper();
-            finalize_one(cur, &mut entities, &mut active_polyline, entity_clip_polys);
+            finalize_one(
+                cur,
+                &mut entities,
+                &mut active_polyline,
+                &mut active_insert_idx,
+                entity_clip_polys,
+            );
             if next_tag == stop_tag || next_tag == "ENDSEC" || next_tag == "EOF" {
                 return entities;
             }
@@ -2139,7 +2317,13 @@ fn parse_entities_starting_with(
         }
     }
 
-    finalize_one(cur, &mut entities, &mut active_polyline, entity_clip_polys);
+    finalize_one(
+        cur,
+        &mut entities,
+        &mut active_polyline,
+        &mut active_insert_idx,
+        entity_clip_polys,
+    );
     entities
 }
 
@@ -2359,5 +2543,141 @@ mod tests {
                 end: [30.0, 40.0, 0.0]
             }
         );
+    }
+
+    #[test]
+    fn parses_viewport_group68_minus_one_and_attrib_dimension_leader_3dface() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nATTRIB\r\n8\r\n0\r\n10\r\n10.0\r\n20\r\n20.0\r\n40\r\n5.0\r\n1\r\nA-01\r\n70\r\n0\r\n72\r\n1\r\n74\r\n2\r\n\
+0\r\nATTRIB\r\n8\r\n0\r\n10\r\n10.0\r\n20\r\n20.0\r\n40\r\n5.0\r\n1\r\nHIDDEN\r\n70\r\n1\r\n\
+0\r\nDIMENSION\r\n8\r\n0\r\n2\r\n*D1\r\n12\r\n999.0\r\n22\r\n888.0\r\n210\r\n0.0\r\n220\r\n0.0\r\n230\r\n-1.0\r\n\
+0\r\nLEADER\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n1.0\r\n10\r\n10.0\r\n20\r\n5.0\r\n30\r\n2.0\r\n10\r\n20.0\r\n20\r\n5.0\r\n30\r\n3.0\r\n\
+0\r\n3DFACE\r\n8\r\n0\r\n70\r\n5\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n1.0\r\n11\r\n10.0\r\n21\r\n0.0\r\n31\r\n2.0\r\n12\r\n10.0\r\n22\r\n10.0\r\n32\r\n3.0\r\n13\r\n0.0\r\n23\r\n10.0\r\n33\r\n4.0\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n-1\r\n69\r\n5\r\n90\r\n835680\r\n10\r\n100.0\r\n20\r\n100.0\r\n40\r\n200.0\r\n41\r\n100.0\r\n45\r\n500.0\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n0\r\n69\r\n6\r\n90\r\n835680\r\n10\r\n100.0\r\n20\r\n100.0\r\n40\r\n200.0\r\n41\r\n100.0\r\n45\r\n500.0\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n68\r\n-1\r\n69\r\n7\r\n90\r\n131072\r\n10\r\n100.0\r\n20\r\n100.0\r\n40\r\n200.0\r\n41\r\n100.0\r\n45\r\n500.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        let model = &doc.layouts[0].entities;
+        // 1 standalone ATTRIB + 1 DIMENSION + 2 3D LEADER Line segments + 2 visible 3DFACE edges (invis_flags=5 hides edges 0 and 2) = 6
+        assert_eq!(model.len(), 6);
+        match &model[0].kind {
+            CadEntityKind::Text {
+                raw_text,
+                horiz_align,
+                vert_align,
+                ..
+            } => {
+                assert_eq!(raw_text, "A-01");
+                assert_eq!(*horiz_align, 1);
+                assert_eq!(*vert_align, 2);
+            }
+            other => panic!("expected Text from ATTRIB, got {other:?}"),
+        }
+        assert_eq!(model[1].common.extrusion, [0.0, 0.0, 1.0]);
+        match &model[1].kind {
+            CadEntityKind::Insert {
+                block_name, ins_pt, ..
+            } => {
+                assert_eq!(block_name, "*D1");
+                assert_eq!(*ins_pt, [0.0, 0.0, 0.0]);
+            }
+            other => panic!("expected Insert from DIMENSION, got {other:?}"),
+        }
+        assert_eq!(
+            model[2].kind,
+            CadEntityKind::Line {
+                start: [0.0, 0.0, 1.0],
+                end: [10.0, 5.0, 2.0],
+            }
+        );
+        assert_eq!(
+            model[3].kind,
+            CadEntityKind::Line {
+                start: [10.0, 5.0, 2.0],
+                end: [20.0, 5.0, 3.0],
+            }
+        );
+        // 3DFACE with invis_flags=5 (bits 1 and 4 set) keeps only edge 1 (p11->p12) and edge 3 (p13->p10).
+        assert_eq!(
+            model[4].kind,
+            CadEntityKind::Line {
+                start: [10.0, 0.0, 2.0],
+                end: [10.0, 10.0, 3.0],
+            }
+        );
+        assert_eq!(
+            model[5].kind,
+            CadEntityKind::Line {
+                start: [0.0, 10.0, 4.0],
+                end: [0.0, 0.0, 1.0],
+            }
+        );
+
+        let paper = &doc.layouts[1].entities;
+        assert_eq!(paper.len(), 3);
+        let vp_states: Vec<(i16, bool)> = paper
+            .iter()
+            .filter_map(|e| match &e.kind {
+                CadEntityKind::Viewport(v) => Some((v.id, v.active)),
+                _ => None,
+            })
+            .collect();
+        // 68=-1 with 0x20000 clear => active; 68=0 => inactive; 0x20000 set => inactive.
+        assert_eq!(vp_states, vec![(5, true), (6, false), (7, false)]);
+    }
+
+    #[test]
+    fn acad_table_ignores_acdbtable_41_42_43_and_insert_owns_attrib_sequence() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nACAD_TABLE\r\n8\r\n0\r\n100\r\nAcDbBlockReference\r\n2\r\n*T1\r\n10\r\n50.0\r\n20\r\n60.0\r\n30\r\n0.0\r\n41\r\n2.0\r\n42\r\n3.0\r\n43\r\n1.0\r\n50\r\n0.0\r\n\
+100\r\nAcDbTable\r\n10\r\n999.0\r\n20\r\n999.0\r\n41\r\n140.0\r\n42\r\n120.0\r\n43\r\n18.0\r\n50\r\n45.0\r\n\
+0\r\nINSERT\r\n67\r\n1\r\n410\r\nSheet1\r\n8\r\nTITLE\r\n66\r\n1\r\n2\r\nTB_BLK\r\n10\r\n10.0\r\n20\r\n20.0\r\n\
+0\r\nATTRIB\r\n8\r\n0\r\n62\r\n0\r\n10\r\n15.0\r\n20\r\n25.0\r\n40\r\n3.5\r\n1\r\nREV-A\r\n70\r\n0\r\n\
+0\r\nSEQEND\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        // Model space has only the ACAD_TABLE (Paper INSERT's ATTRIB did NOT leak into Model!).
+        let model = &doc.layouts[0].entities;
+        assert_eq!(model.len(), 1);
+        match &model[0].kind {
+            CadEntityKind::Insert {
+                block_name,
+                ins_pt,
+                scale,
+                rotation_rad,
+                ..
+            } => {
+                assert_eq!(block_name, "*T1");
+                assert_eq!(*ins_pt, [50.0, 60.0, 0.0]);
+                assert_eq!(*scale, [2.0, 3.0, 1.0]);
+                assert!((*rotation_rad - 0.0).abs() < 1e-9);
+            }
+            other => panic!("expected Insert from ACAD_TABLE, got {other:?}"),
+        }
+
+        // Paper space Sheet1 holds the INSERT with its owned ATTRIB attached inside `attribs`.
+        assert_eq!(doc.layouts.len(), 2);
+        let paper = &doc.layouts[1].entities;
+        assert_eq!(paper.len(), 1);
+        match &paper[0].kind {
+            CadEntityKind::Insert {
+                block_name,
+                attribs,
+                ..
+            } => {
+                assert_eq!(block_name, "TB_BLK");
+                assert_eq!(attribs.len(), 1);
+                match &attribs[0].kind {
+                    CadEntityKind::Text { raw_text, .. } => assert_eq!(raw_text, "REV-A"),
+                    other => panic!("expected Text in Insert.attribs, got {other:?}"),
+                }
+            }
+            other => panic!("expected Paper Insert with owned attribs, got {other:?}"),
+        }
     }
 }

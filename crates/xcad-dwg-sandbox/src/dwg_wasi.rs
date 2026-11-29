@@ -43,7 +43,7 @@ pub const DEFAULT_WASM_TIMEOUT: Duration = Duration::from_secs(30);
 const EPOCH_TICK_MS: u64 = 250;
 
 const XDW_MAGIC: &[u8; 4] = b"XDW1";
-const XDW_VERSION: u16 = 1;
+const XDW_VERSION: u16 = 2;
 const ENGINE_CONFIG_SALT: &str = "xcad-wasi-v1:cranelift:epoch=true:bulk-memory=true";
 /// Hard upper bound on XDW1 payload read back from WASI linear memory (`128 MiB`).
 const MAX_XDW_HOST_BYTES: usize = 128 * 1024 * 1024;
@@ -885,7 +885,7 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
 
         let mut entities = Vec::with_capacity(r.bounded_capacity(num_entities, 32));
         for _ in 0..num_entities {
-            if let Some(ent) = read_xdw_entity(&mut r, is_paper, &blk_name)? {
+            if let Some(ent) = read_xdw_entity(&mut r, is_paper, &blk_name, 0)? {
                 entities.push(ent);
             }
         }
@@ -944,7 +944,13 @@ fn read_xdw_entity(
     r: &mut XdwReader<'_>,
     in_paper_space: bool,
     owner_block: &str,
+    depth: u8,
 ) -> Result<Option<CadEntity>, SandboxError> {
+    if depth > 4 {
+        return Err(SandboxError::MalformedInput(
+            "XDW1 nested entity depth exceeded".into(),
+        ));
+    }
     let kind_code = r.u8()?;
     let handle = r.u64()?;
     let layer = r.read_string()?;
@@ -1138,6 +1144,13 @@ fn read_xdw_entity(
             let num_rows = r.u16()?.max(1);
             let col_spacing = r.f64()?;
             let row_spacing = r.f64()?;
+            let num_attribs = r.u32()?;
+            let mut attribs = Vec::with_capacity(r.bounded_capacity(num_attribs, 32));
+            for _ in 0..num_attribs {
+                if let Some(attr) = read_xdw_entity(r, in_paper_space, owner_block, depth + 1)? {
+                    attribs.push(attr);
+                }
+            }
             CadEntityKind::Insert {
                 block_name,
                 ins_pt,
@@ -1147,6 +1160,7 @@ fn read_xdw_entity(
                 num_rows,
                 col_spacing,
                 row_spacing,
+                attribs,
             }
         }
         12 => {

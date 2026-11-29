@@ -364,6 +364,7 @@ pub enum CadEntityKind {
         num_rows: u16,
         col_spacing: f64,
         row_spacing: f64,
+        attribs: Vec<CadEntity>,
     },
     Solid {
         elevation: f64,
