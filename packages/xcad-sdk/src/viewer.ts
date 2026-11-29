@@ -88,18 +88,22 @@ export class XCadViewer {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        this.syncCanvasSize();
-        this.scheduleRender();
+        if (this.syncCanvasSize()) {
+          this.scheduleRender();
+        }
       });
       this.resizeObserver.observe(canvas);
     }
 
-    // Re-rasterize glyph atlas automatically once `@font-face` fonts finish loading.
+    // Re-rasterize glyph atlas automatically once `@font-face` fonts finish loading,
+    // skipping redundant full-scene re-renders when no TXT0 runs exist.
     if (typeof document !== 'undefined' && document.fonts && 'ready' in document.fonts) {
       void document.fonts.ready.then(() => {
         if (!this.disposed) {
           this.renderer.resetGlyphAtlas();
-          this.scheduleRender();
+          if (this.renderer.hasTextContent()) {
+            this.scheduleRender();
+          }
         }
       });
     }
@@ -271,7 +275,7 @@ export class XCadViewer {
     return this.sceneSummary;
   }
 
-  syncCanvasSize(): void {
+  syncCanvasSize(): boolean {
     const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
     const rect = this.canvas.getBoundingClientRect();
     const cssW = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || this.canvas.width || 640));
@@ -279,9 +283,17 @@ export class XCadViewer {
     const pxW = Math.max(1, Math.round(cssW * dpr));
     const pxH = Math.max(1, Math.round(cssH * dpr));
 
+    const changed =
+      this.canvas.width !== pxW ||
+      this.canvas.height !== pxH ||
+      this.camera.viewportWidth !== cssW ||
+      this.camera.viewportHeight !== cssH ||
+      this.camera.dpr !== dpr;
+
     if (this.canvas.width !== pxW) this.canvas.width = pxW;
     if (this.canvas.height !== pxH) this.canvas.height = pxH;
     this.camera.setViewport(cssW, cssH, dpr);
+    return changed;
   }
 
   scheduleRender(): void {

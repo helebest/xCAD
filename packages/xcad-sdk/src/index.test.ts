@@ -3,10 +3,13 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   LAYER_FLAG_VISIBLE,
+  LINE_FLAG_DOT_POINT,
+  LINE_FLAG_GLYPH_STROKE,
   XCF_HEADER_BYTES,
   XCF_LIN0_RECORD_BYTES,
   XCF_LYR0_RECORD_BYTES,
   XCF_MAX_DRAW_ORDER,
+  XCF_ORDER_FLAGS_SHIFT,
   XCF_TRI0_RECORD_BYTES,
   computeXcfRawChecksumParts,
   validateAndIndexXcf,
@@ -566,6 +569,139 @@ describe('@xcad/sdk', () => {
     expect(mock.arrayBufferSubDataCount).toBe(uploadsAfterFirstRender);
 
     renderer.dispose();
+    expect(mock.totalLive()).toBe(0);
+  });
+
+  it('partitions opaque hairlines/SHX glyphs (gl.LINES), zero-length & DOT_POINT (gl.POINTS), heavy lineweights, and shrinks empty VBOs on replacement', async () => {
+    const buildFrame = async (includeLines: boolean): Promise<ArrayBuffer> => {
+      const chunks: Uint8Array[] = [];
+      const push = (tag: string, payload: Uint8Array) => {
+        const padded = (payload.byteLength + 7) & ~7;
+        const b = new Uint8Array(8 + padded);
+        for (let i = 0; i < 4; i += 1) b[i] = tag.charCodeAt(i);
+        new DataView(b.buffer).setUint32(4, payload.byteLength, true);
+        b.set(payload, 8);
+        chunks.push(b);
+      };
+
+      const head = new Uint8Array(64);
+      const hdv = new DataView(head.buffer);
+      hdv.setFloat64(16, 100, true);
+      hdv.setFloat64(24, 100, true);
+      push('HEAD', head);
+      push('STR0', new TextEncoder().encode('0'));
+
+      const lyr = new Uint8Array(XCF_LYR0_RECORD_BYTES);
+      const ldv = new DataView(lyr.buffer);
+      ldv.setUint32(0, 0, true);
+      ldv.setUint32(4, 1, true);
+      ldv.setUint16(16, 0, true);
+      ldv.setUint16(18, LAYER_FLAG_VISIBLE, true);
+      push('LYR0', lyr);
+
+      if (includeLines) {
+        // 5 LIN0 records: (0) thin hairline lwt=25, (1) SHX glyph stroke with lwt=100 (hairline),
+        // (2) DOT_POINT, (3) zero-length projected line p0==p1 without DOT_POINT flag (must route to gl.POINTS!),
+        // (4) heavy explicit lineweight lwt=50 (instanced quad).
+        const lin = new Uint8Array(5 * XCF_LIN0_RECORD_BYTES);
+        const linedv = new DataView(lin.buffer);
+        const writeLin = (idx: number, x0: number, y0: number, x1: number, y1: number, lwt: number, flags: number, order: number) => {
+          const o = idx * XCF_LIN0_RECORD_BYTES;
+          linedv.setFloat32(o, x0, true);
+          linedv.setFloat32(o + 4, y0, true);
+          linedv.setFloat32(o + 8, x1, true);
+          linedv.setFloat32(o + 12, y1, true);
+          lin[o + 16] = 255;
+          lin[o + 17] = 255;
+          lin[o + 18] = 255;
+          lin[o + 19] = 255;
+          lin[o + 23] = lwt;
+          linedv.setUint32(o + 24, ((order & XCF_MAX_DRAW_ORDER) | (flags << XCF_ORDER_FLAGS_SHIFT)) >>> 0, true);
+        };
+        writeLin(0, 0, 0, 50, 0, 25, 0, 1);
+        writeLin(1, 0, 10, 50, 10, 100, LINE_FLAG_GLYPH_STROKE, 2);
+        writeLin(2, 10, 10, 10, 10, 25, LINE_FLAG_DOT_POINT, 3);
+        writeLin(3, 25, 25, 25, 25, 25, 0, 4);
+        writeLin(4, 0, 20, 50, 20, 50, 0, 5);
+        push('LIN0', lin);
+      }
+
+      const rawLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+      const raw = new Uint8Array(rawLen);
+      let off = 0;
+      for (const c of chunks) {
+        raw.set(c, off);
+        off += c.byteLength;
+      }
+
+      const hdr = new Uint8Array(XCF_HEADER_BYTES);
+      hdr[0] = 'X'.charCodeAt(0);
+      hdr[1] = 'C'.charCodeAt(0);
+      hdr[2] = 'F'.charCodeAt(0);
+      hdr[3] = '1'.charCodeAt(0);
+      const dv = new DataView(hdr.buffer);
+      dv.setUint16(4, 1, true);
+      dv.setUint16(6, 0, true);
+      dv.setUint32(8, chunks.length, true);
+      dv.setUint32(12, rawLen, true);
+      const [lo, hi] = await computeXcfRawChecksumParts(hdr, raw);
+      dv.setUint32(16, lo, true);
+      dv.setUint32(20, hi, true);
+      const frame = new Uint8Array(XCF_HEADER_BYTES + rawLen);
+      frame.set(hdr, 0);
+      frame.set(raw, XCF_HEADER_BYTES);
+      return frame.buffer;
+    };
+
+    const mock = createMockWebGL2Context();
+    const drawModes: Array<{ mode: number; count: number; instanced: boolean }> = [];
+    const bufferSizes = new Map<unknown, number>();
+    let boundArrayBuffer: unknown = null;
+    const glAny = mock.gl as unknown as Record<string, unknown>;
+    glAny['LINES'] = 0x0001;
+    glAny['POINTS'] = 0x0000;
+    glAny['bindBuffer'] = (target: number, buf: unknown) => {
+      if (target === 0x8892) boundArrayBuffer = buf;
+    };
+    glAny['bufferData'] = (target: number, data: number | ArrayBufferView | null) => {
+      if (target === 0x8892 && boundArrayBuffer) {
+        const size = typeof data === 'number' ? data : data ? data.byteLength : 0;
+        bufferSizes.set(boundArrayBuffer, size);
+      }
+    };
+    glAny['drawArrays'] = (mode: number, _first: number, count: number) => {
+      drawModes.push({ mode, count, instanced: false });
+      mock.calls.push('drawArrays');
+    };
+    glAny['drawArraysInstanced'] = (mode: number, _first: number, _count: number, primCount: number) => {
+      drawModes.push({ mode, count: primCount, instanced: true });
+      mock.calls.push('drawArraysInstanced');
+    };
+
+    const renderer = new XCadWebGL2Renderer(mock.gl);
+    const fullScene = await validateAndIndexXcf(await buildFrame(true));
+    renderer.uploadScene(fullScene);
+
+    const cam = new CadCamera();
+    cam.setViewport(640, 480, 1);
+    cam.fitExtents([0, 0, 100, 100]);
+    renderer.render(cam, 640, 480);
+
+    // 2 hairline segments -> 4 vertices in gl.LINES; 2 dots (DOT_POINT + zero-length) -> 2 vertices in gl.POINTS; 1 heavy -> 1 instanced quad.
+    expect(drawModes).toContainEqual({ mode: 0x0001, count: 4, instanced: false });
+    expect(drawModes).toContainEqual({ mode: 0x0000, count: 2, instanced: false });
+    expect(drawModes).toContainEqual({ mode: 0x0004, count: 1, instanced: true });
+    expect([...bufferSizes.values()].some((s) => s > 0)).toBe(true);
+
+    // Replacing with an empty scene must shrink all scene VBOs back to 0 bytes (no stale GPU memory!).
+    const emptyScene = await validateAndIndexXcf(await buildFrame(false));
+    renderer.uploadScene(emptyScene);
+    for (const sz of bufferSizes.values()) {
+      expect(sz).toBe(0);
+    }
+
+    renderer.destroy();
+    expect(renderer.getAllocatedResourceCount()).toBe(0);
     expect(mock.totalLive()).toBe(0);
   });
 });

@@ -6,6 +6,8 @@
  * - 22-bit normalized `draw_order` depth mapping (`0..4,194,303` -> `[+0.9999, -0.9999]`),
  *   giving ~4 depth buffer steps per adjacent `draw_order` (`k` vs `k+1`) in 24-bit depth.
  * - ACI 7 dark/light auto-inversion and `WIPEOUT` background mask fill.
+ * - Crisp 1.0 physical pixel hairlines (`gl.LINES`) for default/thin lines and all SHX `GLYPH_STROKE`
+ *   strokes, proportional `gl.POINTS` round dots, and screen-space quads strictly for heavy lineweights.
  */
 
 const COMMON_HEADER = `#version 300 es
@@ -34,6 +36,48 @@ float drawOrderToNdcZ(uint orderAndFlags) {
 vec3 resolveAci7Color(vec3 rgb, bool isAci7, int lightBg) {
   if (!isAci7) return rgb;
   return (lightBg != 0) ? vec3(0.0, 0.0, 0.0) : vec3(1.0, 1.0, 1.0);
+}
+`;
+
+/**
+ * Non-instanced 20-byte vertex shader shared by opaque `TRI0` (`gl.TRIANGLES`) and
+ * opaque hairline `LIN0` (`gl.LINES`), avoiding per-instance vertex-fetch overhead on large scenes.
+ */
+export const FLAT_VERT_SRC = `${COMMON_HEADER}
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_rgba;
+layout(location = 2) in uint a_layerVp;
+layout(location = 3) in uint a_orderAndFlags;
+
+uniform mat3 u_rteToClip;
+uniform int u_lightBg;
+uniform vec4 u_bgColor;
+uniform uint u_activeViewportId;
+uniform int u_allowWipeout;
+
+out vec4 v_color;
+
+void main() {
+  uint layerId = a_layerVp & 65535u;
+  uint viewportId = (a_layerVp >> 16u) & 255u;
+  if (viewportId != u_activeViewportId || !isLayerVisible(layerId)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_color = vec4(0.0);
+    return;
+  }
+
+  vec3 clip = u_rteToClip * vec3(a_pos, 1.0);
+  float z = drawOrderToNdcZ(a_orderAndFlags);
+  gl_Position = vec4(clip.xy, z, 1.0);
+
+  uint flags = (a_orderAndFlags >> 24u) & 255u;
+  bool isAci7 = (flags & 1u) != 0u;
+  bool isWipeout = (u_allowWipeout != 0) && ((flags & 2u) != 0u);
+  if (isWipeout) {
+    v_color = vec4(u_bgColor.rgb, 1.0);
+  } else {
+    v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+  }
 }
 `;
 
@@ -94,6 +138,73 @@ void main() {
 }
 `;
 
+/** Non-instanced crisp round point shader for `LINE_FLAG_DOT_POINT` (`gl.POINTS`). */
+export const DOT_VERT_SRC = `${COMMON_HEADER}
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec4 a_rgba;
+layout(location = 2) in uint a_layerVpLwt;
+layout(location = 3) in uint a_orderAndFlags;
+
+uniform mat3 u_rteToClip;
+uniform float u_dpr;
+uniform int u_lightBg;
+uniform int u_showLineweight;
+uniform uint u_activeViewportId;
+
+out vec4 v_color;
+
+void main() {
+  uint layerId = a_layerVpLwt & 65535u;
+  uint viewportId = (a_layerVpLwt >> 16u) & 255u;
+  uint lwt01mm = (a_layerVpLwt >> 24u) & 255u;
+
+  if (viewportId != u_activeViewportId || !isLayerVisible(layerId)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    gl_PointSize = 0.0;
+    v_color = vec4(0.0);
+    return;
+  }
+
+  vec3 clip = u_rteToClip * vec3(a_pos, 1.0);
+  float z = drawOrderToNdcZ(a_orderAndFlags);
+  gl_Position = vec4(clip.xy, z, 1.0);
+
+  uint flags = (a_orderAndFlags >> 24u) & 255u;
+  bool isAci7 = (flags & 1u) != 0u;
+  bool isGlyphStroke = (flags & 2u) != 0u;
+
+  float sizePx = clamp(1.25 * u_dpr, 1.25, 2.5);
+  if (!isGlyphStroke && u_showLineweight != 0 && lwt01mm > 25u) {
+    float lwtPx = float(lwt01mm) * 0.0378 * u_dpr;
+    sizePx = clamp(max(sizePx, lwtPx), sizePx, 5.0 * u_dpr);
+  }
+  gl_PointSize = sizePx;
+
+  v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+}
+`;
+
+export const DOT_FRAG_SRC = `#version 300 es
+precision highp float;
+
+in vec4 v_color;
+uniform int u_forceOpaque;
+out vec4 outColor;
+
+void main() {
+  vec2 d = gl_PointCoord - vec2(0.5);
+  if (dot(d, d) > 0.25) {
+    discard;
+  }
+  if (u_forceOpaque != 0) {
+    outColor = vec4(v_color.rgb, 1.0);
+  } else {
+    if (v_color.a <= 0.001) discard;
+    outColor = v_color;
+  }
+}
+`;
+
 export const LINE_VERT_SRC = `${COMMON_HEADER}
 layout(location = 0) in vec2 a_p0;
 layout(location = 1) in vec2 a_p1;
@@ -133,19 +244,19 @@ void main() {
 
   uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
+  bool isGlyphStroke = (flags & 2u) != 0u;
   bool isDotFlag = (flags & 8u) != 0u;
 
-  float baseWidthPx = max(1.35 * u_dpr, 1.5);
-  float widthPx = baseWidthPx;
-  if (u_showLineweight != 0) {
-    // Physical CAD lineweight: 1 mm ~ 3.78 CSS px at 96 DPI -> 0.01 mm * 0.0378 * dpr.
+  // Crisp 1.0 physical pixel hairline for default/thin lines and all SHX glyph strokes;
+  // scale explicit heavy lineweights (> 0.25mm) cleanly when showLineweight is enabled.
+  float widthPx = 1.0;
+  if (!isGlyphStroke && u_showLineweight != 0 && lwt01mm > 25u) {
     float lwtPx = float(lwt01mm) * 0.0378 * u_dpr;
-    widthPx = clamp(max(baseWidthPx, lwtPx), baseWidthPx, 24.0 * u_dpr);
+    widthPx = clamp(lwtPx, 1.0, 12.0 * u_dpr);
   }
 
   vec2 delta = s1 - s0;
   float segLen = length(delta);
-  bool renderAsDot = isDotFlag || segLen < 0.25;
 
   // 6 vertices forming 2 triangles for a quad:
   // 0: (-1,-1), 1: (+1,-1), 2: (+1,+1), 3: (-1,-1), 4: (+1,+1), 5: (-1,+1)
@@ -161,16 +272,26 @@ void main() {
   }
 
   vec2 screenPos;
-  if (renderAsDot) {
-    float radius = max(widthPx * 0.65, 1.6 * u_dpr);
+  if (isDotFlag) {
+    float dotDiamPx = clamp(1.25 * u_dpr, 1.25, 2.5);
+    if (!isGlyphStroke && u_showLineweight != 0 && lwt01mm > 25u) {
+      float lwtPx = float(lwt01mm) * 0.0378 * u_dpr;
+      dotDiamPx = clamp(max(dotDiamPx, lwtPx), dotDiamPx, 5.0 * u_dpr);
+    }
+    float radius = dotDiamPx * 0.5;
     screenPos = s0 + corner * radius;
     v_dotUv = corner;
     v_isDot = 1;
+  } else if (segLen < 0.001) {
+    // Subpixel degenerate segment: keep strictly 1px instead of inflating to a polka dot.
+    screenPos = s0 + corner * (widthPx * 0.5);
+    v_dotUv = vec2(0.0);
+    v_isDot = 0;
   } else {
     vec2 dir = delta / segLen;
     vec2 normal = vec2(-dir.y, dir.x);
     float halfW = widthPx * 0.5;
-    float capExt = halfW * 0.35;
+    float capExt = (widthPx > 1.5) ? (halfW * 0.25) : 0.0;
     vec2 basePt = (corner.x < 0.0) ? (s0 - dir * capExt) : (s1 + dir * capExt);
     screenPos = basePt + normal * (corner.y * halfW);
     v_dotUv = vec2(0.0);

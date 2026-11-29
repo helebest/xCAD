@@ -80,8 +80,8 @@ const showLineweight = ref<boolean>(true);
 const windowZoomRect = ref<ScreenRect | null>(null);
 const contextMenu = ref<{ open: boolean; x: number; y: number }>({ open: false, x: 0, y: 0 });
 
-// Telemetry
-const pointerWorld = ref<WorldCoords>({ x: 0, y: 0 });
+// Telemetry (`null` before pointer enters canvas -> renders `X -- · Y --`)
+const pointerWorld = ref<WorldCoords | null>(null);
 const zoomPercent = ref<number>(100);
 
 // Color scheme state (persists explicit 'dark' | 'light' | 'system' in localStorage)
@@ -676,7 +676,10 @@ onUnmounted(() => {
     <!-- Bottom Floating Coordinate & Telemetry Capsule -->
     <footer class="bottom-capsule" data-testid="status-capsule">
       <span class="telemetry-item tabular-nums" data-testid="coord-readout">
-        X {{ pointerWorld.x.toFixed(2) }} · Y {{ pointerWorld.y.toFixed(2) }}
+        <template v-if="pointerWorld">
+          X {{ pointerWorld.x.toFixed(2) }} · Y {{ pointerWorld.y.toFixed(2) }}
+        </template>
+        <template v-else>X -- · Y --</template>
       </span>
       <span class="hairline-v" aria-hidden="true"></span>
       <span class="telemetry-item tabular-nums" data-testid="zoom-readout">

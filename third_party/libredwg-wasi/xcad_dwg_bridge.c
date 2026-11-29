@@ -542,6 +542,93 @@ write_entity_common (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj,
   bb_f64 (b, ez);
 }
 
+static int
+hatch_adaptive_arc_steps (double radius, double sweep)
+{
+  double r = fabs (radius);
+  double sw = fabs (sweep);
+  if (!isfinite (r) || !isfinite (sw) || sw <= 1e-9)
+    return 16;
+  double tol = fmax (r * 0.0005, 0.05);
+  if (r > 1e-9 && tol > r * 0.02)
+    tol = r * 0.02;
+  double cos_arg = 1.0 - (r > 1e-9 ? tol / r : 0.01);
+  if (cos_arg < -1.0)
+    cos_arg = -1.0;
+  if (cos_arg > 1.0)
+    cos_arg = 1.0;
+  double max_step = 2.0 * acos (cos_arg);
+  if (!isfinite (max_step) || max_step < (2.0 * M_PI / 64.0))
+    max_step = 2.0 * M_PI / 64.0;
+  int steps = (int)ceil (sw / max_step);
+  if (steps < 16)
+    steps = 16;
+  if (steps > 64)
+    steps = 64;
+  return steps;
+}
+
+static int
+eval_hatch_nurbs_point (int degree, const BITCODE_BD *knots,
+                        const Dwg_HATCH_ControlPoint *ctrl, uint32_t nc,
+                        int is_rational, double t, double *ox, double *oy)
+{
+  if (degree < 1 || degree > 7 || nc <= (uint32_t)degree)
+    return 0;
+  uint32_t n = nc - 1;
+  uint32_t k = (uint32_t)degree;
+  if (t >= knots[n + 1])
+    {
+      k = n;
+    }
+  else
+    {
+      for (uint32_t idx = (uint32_t)degree; idx <= n; idx++)
+        {
+          if (t >= knots[idx] && t < knots[idx + 1])
+            {
+              k = idx;
+              break;
+            }
+        }
+    }
+
+  double d[8][3];
+  for (int j = 0; j <= degree; j++)
+    {
+      const Dwg_HATCH_ControlPoint *cp = &ctrl[k - (uint32_t)degree + (uint32_t)j];
+      double w = (is_rational && isfinite (cp->weight) && cp->weight > 1e-9)
+                     ? cp->weight
+                     : 1.0;
+      d[j][0] = cp->point.x * w;
+      d[j][1] = cp->point.y * w;
+      d[j][2] = w;
+    }
+
+  for (int r = 1; r <= degree; r++)
+    {
+      for (int j = degree; j >= r; j--)
+        {
+          uint32_t i = k - (uint32_t)degree + (uint32_t)j;
+          double denom = knots[i + (uint32_t)degree + 1 - (uint32_t)r] - knots[i];
+          double alpha = (fabs (denom) > 1e-12) ? ((t - knots[i]) / denom) : 0.0;
+          for (int c = 0; c < 3; c++)
+            d[j][c] = (1.0 - alpha) * d[j - 1][c] + alpha * d[j][c];
+        }
+    }
+
+  double w = d[degree][2];
+  if (!isfinite (w) || fabs (w) <= 1e-12)
+    return 0;
+  double x = d[degree][0] / w;
+  double y = d[degree][1] / w;
+  if (!isfinite (x) || !isfinite (y))
+    return 0;
+  *ox = x;
+  *oy = y;
+  return 1;
+}
+
 static void
 write_viewport_clip_boundary (ByteBuf *b, Dwg_Data *dwg, BITCODE_H clip_ref)
 {
@@ -562,14 +649,61 @@ write_viewport_clip_boundary (ByteBuf *b, Dwg_Data *dwg, BITCODE_H clip_ref)
     {
       const Dwg_Entity_LWPOLYLINE *lw = clip_obj->tio.entity->tio.LWPOLYLINE;
       uint32_t n = lw->num_points;
+      if (n == 0)
+        {
+          bb_u32 (b, 0);
+          return;
+        }
       if (n > 4096)
         n = 4096;
-      bb_u32 (b, n);
-      for (uint32_t i = 0; i < n; i++)
+      size_t cnt_pos = b->len;
+      bb_u32 (b, 0);
+      uint32_t out_pts = 0;
+      for (uint32_t i = 0; i < n && out_pts < 4096; i++)
         {
-          bb_f64 (b, lw->points[i].x);
-          bb_f64 (b, lw->points[i].y);
+          double ax = lw->points[i].x;
+          double ay = lw->points[i].y;
+          double bx = lw->points[(i + 1) % n].x;
+          double by = lw->points[(i + 1) % n].y;
+          bb_f64 (b, ax);
+          bb_f64 (b, ay);
+          out_pts++;
+          if (lw->bulges && i < lw->num_bulges && isfinite (lw->bulges[i])
+              && fabs (lw->bulges[i]) > 1e-5)
+            {
+              double dx = bx - ax;
+              double dy = by - ay;
+              double chord = hypot (dx, dy);
+              if (chord > 1e-9)
+                {
+                  double theta = 4.0 * atan (lw->bulges[i]);
+                  double half_sin = sin (theta * 0.5);
+                  if (fabs (half_sin) > 1e-9)
+                    {
+                      double radius = fabs (chord * 0.5 / half_sin);
+                      double mid_x = 0.5 * (ax + bx);
+                      double mid_y = 0.5 * (ay + by);
+                      double sag = chord * 0.5 / tan (theta * 0.5);
+                      double cx = mid_x + (-dy / chord) * sag;
+                      double cy = mid_y + (dx / chord) * sag;
+                      double start_a = atan2 (ay - cy, ax - cx);
+                      int steps = (int)ceil (fabs (theta) / (2.0 * M_PI / 32.0));
+                      if (steps < 4)
+                        steps = 4;
+                      if (steps > 64)
+                        steps = 64;
+                      for (int k = 1; k < steps && out_pts < 4096; k++)
+                        {
+                          double ang = start_a + theta * ((double)k / (double)steps);
+                          bb_f64 (b, cx + radius * cos (ang));
+                          bb_f64 (b, cy + radius * sin (ang));
+                          out_pts++;
+                        }
+                    }
+                }
+            }
         }
+      bb_patch_u32 (b, cnt_pos, out_pts);
       return;
     }
   if (clip_obj->fixedtype == DWG_TYPE_CIRCLE && clip_obj->tio.entity->tio.CIRCLE)
@@ -1189,32 +1323,136 @@ emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_blo
                         bb_f64 (b, 0.0);
                         out_pts++;
                       }
-                    else if (s->curve_type == 2)
-                      {
-                        double sa = s->start_angle;
-                        double ea = s->end_angle;
-                        if (s->is_ccw)
-                          {
-                            if (ea <= sa)
-                              ea += 2.0 * M_PI;
-                          }
-                        else
-                          {
-                            sa = 2.0 * M_PI - sa;
-                            ea = 2.0 * M_PI - ea;
-                            if (ea >= sa)
-                              ea -= 2.0 * M_PI;
-                          }
-                        const int steps = 16;
-                        for (int k = 0; k < steps; k++)
-                          {
-                            double a = sa + (ea - sa) * ((double)k / (double)steps);
-                            bb_f64 (b, s->center.x + s->radius * cos (a));
-                            bb_f64 (b, s->center.y + s->radius * sin (a));
-                            bb_f64 (b, 0.0);
-                            out_pts++;
-                          }
-                      }
+                      else if (s->curve_type == 2)
+                        {
+                          double sa = s->start_angle;
+                          double ea = s->end_angle;
+                          if (s->is_ccw)
+                            {
+                              if (ea <= sa)
+                                ea += 2.0 * M_PI;
+                            }
+                          else
+                            {
+                              sa = 2.0 * M_PI - sa;
+                              ea = 2.0 * M_PI - ea;
+                              if (ea >= sa)
+                                ea -= 2.0 * M_PI;
+                            }
+                          int steps = hatch_adaptive_arc_steps (s->radius, ea - sa);
+                          for (int k = 0; k < steps; k++)
+                            {
+                              double a = sa + (ea - sa) * ((double)k / (double)steps);
+                              bb_f64 (b, s->center.x + s->radius * cos (a));
+                              bb_f64 (b, s->center.y + s->radius * sin (a));
+                              bb_f64 (b, 0.0);
+                              out_pts++;
+                            }
+                        }
+                      else if (s->curve_type == 3)
+                        {
+                          double a_len = hypot (s->endpoint.x, s->endpoint.y);
+                          if (a_len > 1e-9)
+                            {
+                              double b_len = a_len * fabs (s->minor_major_ratio);
+                              if (b_len < 1e-9)
+                                b_len = 1e-9;
+                              double rot = atan2 (s->endpoint.y, s->endpoint.x);
+                              double cr = cos (rot), sr = sin (rot);
+                              double sa = s->start_angle;
+                              double ea = s->end_angle;
+                              if (s->is_ccw)
+                                {
+                                  if (ea <= sa)
+                                    ea += 2.0 * M_PI;
+                                }
+                              else
+                                {
+                                  sa = 2.0 * M_PI - sa;
+                                  ea = 2.0 * M_PI - ea;
+                                  if (ea >= sa)
+                                    ea -= 2.0 * M_PI;
+                                }
+                              int steps = hatch_adaptive_arc_steps (fmax (a_len, b_len), ea - sa);
+                              for (int k = 0; k < steps; k++)
+                                {
+                                  double t = sa + (ea - sa) * ((double)k / (double)steps);
+                                  double lx = a_len * cos (t);
+                                  double ly = b_len * sin (t);
+                                  bb_f64 (b, s->center.x + lx * cr - ly * sr);
+                                  bb_f64 (b, s->center.y + lx * sr + ly * cr);
+                                  bb_f64 (b, 0.0);
+                                  out_pts++;
+                                }
+                            }
+                        }
+                      else if (s->curve_type == 4)
+                        {
+                          int evaluated = 0;
+                          if (s->control_points && s->num_control_points >= 2 && s->knots)
+                            {
+                              uint32_t nc = s->num_control_points;
+                              if (nc > 4096)
+                                nc = 4096;
+                              int deg = (int)s->degree;
+                              if (deg < 1)
+                                deg = 1;
+                              if (deg > 7)
+                                deg = 7;
+                              if (nc > (uint32_t)deg && s->num_knots > nc + (uint32_t)deg)
+                                {
+                                  double t_min = s->knots[deg];
+                                  double t_max = s->knots[nc];
+                                  if (isfinite (t_min) && isfinite (t_max) && t_max > t_min)
+                                    {
+                                      int steps = (int)(nc * 4);
+                                      if (steps < 16)
+                                        steps = 16;
+                                      if (steps > 128)
+                                        steps = 128;
+                                      for (int k = 0; k < steps; k++)
+                                        {
+                                          double t = t_min
+                                                     + (t_max - t_min)
+                                                           * ((double)k / (double)steps);
+                                          double ox = 0.0, oy = 0.0;
+                                          if (eval_hatch_nurbs_point (
+                                                  deg, s->knots, s->control_points, nc,
+                                                  s->is_rational ? 1 : 0, t, &ox, &oy))
+                                            {
+                                              bb_f64 (b, ox);
+                                              bb_f64 (b, oy);
+                                              bb_f64 (b, 0.0);
+                                              out_pts++;
+                                              evaluated = 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                          if (!evaluated && s->fitpts && s->num_fitpts > 0)
+                            {
+                              uint32_t nf = s->num_fitpts > 4096 ? 4096 : s->num_fitpts;
+                              for (uint32_t fi = 0; fi < nf; fi++)
+                                {
+                                  bb_f64 (b, s->fitpts[fi].x);
+                                  bb_f64 (b, s->fitpts[fi].y);
+                                  bb_f64 (b, 0.0);
+                                  out_pts++;
+                                }
+                            }
+                          else if (!evaluated && s->control_points && s->num_control_points > 0)
+                            {
+                              uint32_t nc = s->num_control_points > 4096 ? 4096 : s->num_control_points;
+                              for (uint32_t ci = 0; ci < nc; ci++)
+                                {
+                                  bb_f64 (b, s->control_points[ci].point.x);
+                                  bb_f64 (b, s->control_points[ci].point.y);
+                                  bb_f64 (b, 0.0);
+                                  out_pts++;
+                                }
+                            }
+                        }
                   }
                 bb_patch_u32 (b, cnt_pos, out_pts);
               }

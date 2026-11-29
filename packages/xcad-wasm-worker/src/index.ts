@@ -35,8 +35,8 @@ import {
 
 export * from './xcf-types.js';
 
-/** Default chunk size (64 KiB) for streaming JS ArrayBuffers into WASM without full-frame copy. */
-export const DEFAULT_STREAM_CHUNK_BYTES = 64 * 1024;
+/** Default chunk size (256 KiB) for streaming JS ArrayBuffers into WASM without full-frame copy. */
+export const DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024;
 
 let initPromise: Promise<void> | null = null;
 let wasmLinearMemory: WebAssembly.Memory | null = null;
@@ -465,16 +465,6 @@ export async function validateAndIndexXcf(
   const layers = parseLayersMeta(view, chunksByTag.LYR0, strPool);
   const viewports = parseViewportsMeta(view, chunksByTag.VPT0);
 
-  // Ensure all TXT0 string references across all repeated TXT0 chunks are valid UTF-8.
-  for (const txtChunk of chunksByTag.TXT0 ?? []) {
-    const txtCount = Math.floor(txtChunk.byteLength / XCF_TXT0_RECORD_BYTES);
-    for (let i = 0; i < txtCount; i += 1) {
-      const o = txtChunk.byteOffset + i * XCF_TXT0_RECORD_BYTES;
-      readPoolString(strPool, view.getUint32(o + 36, true), view.getUint32(o + 40, true));
-      readPoolString(strPool, view.getUint32(o + 44, true), view.getUint32(o + 48, true));
-    }
-  }
-
   const counts = {
     lines: sumChunkRecords(chunksByTag.LIN0, XCF_LIN0_RECORD_BYTES),
     tris: sumChunkRecords(chunksByTag.TRI0, XCF_TRI0_RECORD_BYTES),
@@ -482,6 +472,50 @@ export async function validateAndIndexXcf(
     entities: sumChunkRecords(chunksByTag.ENT0, XCF_ENT0_RECORD_BYTES),
     clipVerts: sumChunkRecords(chunksByTag.VPC0, XCF_VPC0_RECORD_BYTES),
   };
+
+  // Ensure all TXT0 string references across all repeated TXT0 chunks are valid UTF-8.
+  // Fast path: stream-validate STR0 in bounded 64 KiB chunks (without allocating a single
+  // pool-sized JS string) and verify slice bounds + UTF-8 char boundaries.
+  const txtChunks = chunksByTag.TXT0 ?? [];
+  if (counts.texts > 0) {
+    const STR0_VALIDATE_CHUNK_BYTES = 64 * 1024;
+    let wholePoolValidUtf8 = true;
+    if (strPool.byteLength > 0) {
+      const streamDecoder = new TextDecoder('utf-8', { fatal: true });
+      try {
+        for (let off = 0; off < strPool.byteLength; off += STR0_VALIDATE_CHUNK_BYTES) {
+          const end = Math.min(off + STR0_VALIDATE_CHUNK_BYTES, strPool.byteLength);
+          const isLast = end === strPool.byteLength;
+          streamDecoder.decode(strPool.subarray(off, end), { stream: !isLast });
+        }
+      } catch {
+        wholePoolValidUtf8 = false;
+      }
+    }
+    const validateSlice = (off: number, len: number): void => {
+      if (off + len > strPool.byteLength) {
+        throw new Error(`Invalid STR0 slice (${off}..${off + len} > ${strPool.byteLength})`);
+      }
+      if (len === 0) return;
+      if (wholePoolValidUtf8) {
+        const startByte = strPool[off]!;
+        const endByte = off + len < strPool.byteLength ? strPool[off + len]! : 0;
+        if ((startByte & 0xc0) === 0x80 || (endByte & 0xc0) === 0x80) {
+          throw new Error(`Invalid UTF-8 boundary in STR0 slice (${off}..${off + len})`);
+        }
+      } else {
+        readPoolString(strPool, off, len);
+      }
+    };
+    for (const txtChunk of txtChunks) {
+      const txtCount = Math.floor(txtChunk.byteLength / XCF_TXT0_RECORD_BYTES);
+      for (let i = 0; i < txtCount; i += 1) {
+        const o = txtChunk.byteOffset + i * XCF_TXT0_RECORD_BYTES;
+        validateSlice(view.getUint32(o + 36, true), view.getUint32(o + 40, true));
+        validateSlice(view.getUint32(o + 44, true), view.getUint32(o + 48, true));
+      }
+    }
+  }
 
   return {
     buffer: rawBuffer,

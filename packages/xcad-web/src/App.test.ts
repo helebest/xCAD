@@ -100,6 +100,9 @@ describe('@xcad/web Workbench App', () => {
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
     expect(railButtons.length).toBe(3);
 
+    // Coordinate readout displays placeholder before pointer enters canvas.
+    expect(wrapper.get('[data-testid="coord-readout"]').text().trim()).toBe('X -- · Y --');
+
     // Explicit accessible names exist even when responsive labels collapse at < 640px.
     expect(wrapper.get('[data-testid="btn-layer-manager"]').attributes('aria-label')).toBe('图层管理');
     expect(wrapper.get('[data-testid="btn-display-settings"]').attributes('aria-label')).toBe('显示设置');
