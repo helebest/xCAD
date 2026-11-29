@@ -211,6 +211,9 @@ pub struct CadEntityCommon {
     pub owner_handle: Option<u64>,
     /// Optional explicit layout tab name (DXF group `410`).
     pub layout_name: String,
+    /// Optional `(pattern_scale, pattern_angle_rad)` carried for non-solid `HATCH` entities
+    /// that lack inline `DefLine`s and require predefined `.pat` library resolution.
+    pub hatch_pattern_transform: Option<(f64, f64)>,
 }
 
 impl Default for CadEntityCommon {
@@ -230,6 +233,7 @@ impl Default for CadEntityCommon {
             owner_block: "*Model_Space".to_string(),
             owner_handle: None,
             layout_name: String::new(),
+            hatch_pattern_transform: None,
         }
     }
 }

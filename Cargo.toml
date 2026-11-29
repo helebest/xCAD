@@ -23,6 +23,7 @@ flate2 = "1"
 hex = "0.4"
 hmac = "0.12"
 http-body-util = "0.1"
+i_overlay = "9.2"
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 proptest = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }

@@ -114,10 +114,38 @@ fn decode_bytes(bytes: &[u8], enc: &'static Encoding) -> String {
     cow.into_owned()
 }
 
-/// Maps CAD `$DWGCODEPAGE` names (e.g. `ANSI_936`, `GB2312`, `ANSI_1251`) to `encoding_rs::Encoding`.
+/// Maps numeric DWG binary header codepage (`header.codepage`) to `encoding_rs::Encoding`.
+#[must_use]
+pub fn encoding_from_dwg_codepage_num(cp_num: u16) -> &'static Encoding {
+    match cp_num {
+        0 => UTF_8,
+        22 | 38 => SHIFT_JIS,        // DOS CP932 / ANSI_932 (Japanese)
+        24 | 41 => BIG5,             // BIG5 / ANSI_950 (Traditional Chinese)
+        25 | 26 | 40 | 42 => EUC_KR, // CP949 / ANSI_949 / ANSI_1361 (Korean)
+        28 => WINDOWS_1250,          // ANSI_1250
+        29 => WINDOWS_1251,          // ANSI_1251
+        30 => WINDOWS_1252,          // ANSI_1252
+        31 | 39 => GB18030,          // GB2312 / ANSI_936 (Simplified Chinese CP936)
+        32 => WINDOWS_1253,          // ANSI_1253
+        33 => WINDOWS_1254,          // ANSI_1254
+        34 => WINDOWS_1255,          // ANSI_1255
+        35 => WINDOWS_1256,          // ANSI_1256
+        36 => WINDOWS_1257,          // ANSI_1257
+        37 => WINDOWS_874,           // ANSI_874
+        44 => WINDOWS_1258,          // ANSI_1258
+        _ => WINDOWS_1252,
+    }
+}
+
+/// Maps CAD `$DWGCODEPAGE` names (e.g. `ANSI_936`, `GB2312`, `ANSI_1251`, `CP_29`) to `encoding_rs::Encoding`.
 #[must_use]
 pub fn encoding_from_dwgcodepage(codepage: &str) -> &'static Encoding {
     let upper = codepage.trim().to_ascii_uppercase();
+    if let Some(num_str) = upper.strip_prefix("CP_") {
+        if let Ok(cp_num) = num_str.parse::<u16>() {
+            return encoding_from_dwg_codepage_num(cp_num);
+        }
+    }
     if upper.contains("936") || upper.contains("GB") || upper.contains("EUC-CN") {
         GB18030
     } else if upper.contains("950") || upper.contains("BIG5") {
@@ -2269,14 +2297,19 @@ impl RawEntityAcc {
                 self.flush_hatch_loop();
                 self.flush_hatch_defline();
                 let is_solid = self.i70 != 0;
+                let pat_angle_rad = self.hatch_pattern_angle_deg.to_radians();
+                let pat_scale = self.d41.unwrap_or(1.0);
                 finalize_user_defined_hatch_deflines(
                     is_solid,
                     self.hatch_pattern_type,
                     self.hatch_double,
-                    self.hatch_pattern_angle_deg.to_radians(),
+                    pat_angle_rad,
                     self.d41.unwrap_or(0.0),
                     &mut self.hatch_def_lines,
                 );
+                if !is_solid && self.hatch_def_lines.is_empty() {
+                    self.common.hatch_pattern_transform = Some((pat_scale, pat_angle_rad));
+                }
                 CadEntityKind::Hatch {
                     is_solid,
                     hatch_style: self.hatch_style,

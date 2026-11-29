@@ -10,18 +10,14 @@
 //! - Configurable per-instance linear memory cap (default `512 MiB`, up to `1024 MiB`).
 //! - Host-side `encoding_rs` decoding of pre-R2007 `BITCODE_TV` strings using `HEADER.DWGCODEPAGE` (`GB18030/CP936`).
 
-use crate::dxf::encoding_from_dwgcodepage;
+use crate::dxf::{encoding_from_dwg_codepage_num, encoding_from_dwgcodepage};
 use crate::ir::{
     chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor, CadDocument,
     CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
     CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport,
     SandboxError,
 };
-use encoding_rs::{
-    Encoding, BIG5, EUC_KR, GB18030, SHIFT_JIS, UTF_8, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
-    WINDOWS_1253, WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258,
-    WINDOWS_874,
-};
+use encoding_rs::{Encoding, WINDOWS_1252};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -628,28 +624,6 @@ fn map_wasm_error(err: wasmtime::Error, stage: &str) -> SandboxError {
     SandboxError::WasmRuntime(format!("{stage}: {msg}"))
 }
 
-/// Maps numeric DWG binary header codepage (`header.codepage`) to `encoding_rs::Encoding`.
-fn encoding_from_dwg_codepage_num(cp_num: u16) -> &'static Encoding {
-    match cp_num {
-        0 => UTF_8,
-        22 | 38 => SHIFT_JIS,        // DOS CP932 / ANSI_932 (Japanese)
-        24 | 41 => BIG5,             // BIG5 / ANSI_950 (Traditional Chinese)
-        25 | 26 | 40 | 42 => EUC_KR, // CP949 / ANSI_949 / ANSI_1361 (Korean)
-        28 => WINDOWS_1250,          // ANSI_1250
-        29 => WINDOWS_1251,          // ANSI_1251
-        30 => WINDOWS_1252,          // ANSI_1252
-        31 | 39 => GB18030,          // GB2312 / ANSI_936 (Simplified Chinese CP936)
-        32 => WINDOWS_1253,          // ANSI_1253
-        33 => WINDOWS_1254,          // ANSI_1254
-        34 => WINDOWS_1255,          // ANSI_1255
-        35 => WINDOWS_1256,          // ANSI_1256
-        36 => WINDOWS_1257,          // ANSI_1257
-        37 => WINDOWS_874,           // ANSI_874
-        44 => WINDOWS_1258,          // ANSI_1258
-        _ => WINDOWS_1252,
-    }
-}
-
 struct XdwReader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -970,7 +944,7 @@ fn read_xdw_entity(
         None
     };
 
-    let common = CadEntityCommon {
+    let mut common = CadEntityCommon {
         handle,
         layer: if layer.is_empty() {
             "0".to_string()
@@ -993,6 +967,7 @@ fn read_xdw_entity(
         owner_block: owner_block.to_string(),
         owner_handle: None,
         layout_name: String::new(),
+        hatch_pattern_transform: None,
     };
 
     let kind = match kind_code {
@@ -1248,6 +1223,9 @@ fn read_xdw_entity(
                 scale_spacing,
                 &mut def_lines,
             );
+            if !is_solid && def_lines.is_empty() {
+                common.hatch_pattern_transform = Some((scale_spacing, pattern_angle_rad));
+            }
             CadEntityKind::Hatch {
                 is_solid,
                 hatch_style: if hatch_style <= 2 { hatch_style } else { 0 },

@@ -7,7 +7,7 @@
 
 use crate::ir::SandboxError;
 use crate::text_codes::{
-    REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR,
+    REBAR_ALT_PUA_BASE, REBAR_PUA_BASE, STEEL_SECTION_ALT_PUA_BASE, STEEL_SECTION_PUA_BASE,
 };
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_4, PI, TAU};
@@ -43,12 +43,33 @@ pub struct ShxGlyph {
     pub advance: f64,
 }
 
+/// Persistent cross-glyph SHX VM state carried across consecutive glyphs in a text run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShxEvalState {
+    pub pen_x: f64,
+    pub pen_y: f64,
+    pub scale_x: f64,
+    pub scale_y: f64,
+}
+
+impl Default for ShxEvalState {
+    fn default() -> Self {
+        Self {
+            pen_x: 0.0,
+            pen_y: 0.0,
+            scale_x: 1.0,
+            scale_y: 1.0,
+        }
+    }
+}
+
 /// Parsed SHX font table ready for safe bytecode evaluation.
 #[derive(Clone, Debug)]
 pub struct ShxFont {
     pub format: ShxFormat,
     pub above: f64,
     pub below: f64,
+    pub base_width: f64,
     pub modes: u8,
     pub is_extended_bigfont: bool,
     glyph_bytes: HashMap<u32, Vec<u8>>,
@@ -140,10 +161,12 @@ impl ShxFont {
             }
         }
 
+        let above_clamped = above.max(1.0);
         Ok(Self {
             format,
-            above: above.max(1.0),
+            above: above_clamped,
             below,
+            base_width: above_clamped,
             modes,
             is_extended_bigfont: false,
             glyph_bytes,
@@ -202,10 +225,12 @@ impl ShxFont {
             glyph_bytes.insert(code, payload.to_vec());
         }
 
+        let above_clamped = above.max(1.0);
         Ok(Self {
             format: ShxFormat::Unifont10,
-            above: above.max(1.0),
+            above: above_clamped,
             below,
+            base_width: above_clamped,
             modes,
             is_extended_bigfont: false,
             glyph_bytes,
@@ -236,6 +261,7 @@ impl ShxFont {
         let mut below = 0.0f64;
         let mut modes = 0u8;
         let mut is_extended = false;
+        let mut declared_base_width = 0.0f64;
 
         let bounded_entries = num_entries.min(65536);
         for i in 0..bounded_entries {
@@ -264,30 +290,31 @@ impl ShxFont {
                         }
                         below = f64::from(meta[1]);
                         modes = meta[2];
-                        // Extended bigfont flag in header byte 3 (`1` = extended bigfont with 8-byte 0x07 0x00 subshape).
+                        // In BigFont 1.0, non-zero `meta[3]` indicates extended bigfont AND declares `base_width`.
                         if meta[3] != 0 {
                             is_extended = true;
+                            declared_base_width = f64::from(meta[3]);
                         }
                     }
                 }
             } else {
-                let def = if let Some(nul) = payload.iter().position(|&b| b == 0) {
-                    if nul + 1 < payload.len() {
-                        &payload[nul + 1..]
-                    } else {
-                        payload
-                    }
-                } else {
-                    payload
-                };
-                glyph_bytes.insert(code, def.to_vec());
+                // BigFont 1.0 glyph payloads contain raw bytecode directly (0x00 bytes appear
+                // inside 0x07 0x00 extended subshapes and 0x08/0x09 displacements).
+                glyph_bytes.insert(code, payload.to_vec());
             }
         }
 
+        let above_clamped = above.max(1.0);
+        let base_width = if is_extended {
+            declared_base_width.max(1.0)
+        } else {
+            above_clamped
+        };
         Ok(Self {
             format: ShxFormat::Bigfont10,
-            above: above.max(1.0),
+            above: above_clamped,
             below,
+            base_width,
             modes,
             is_extended_bigfont: is_extended,
             glyph_bytes,
@@ -303,21 +330,40 @@ impl ShxFont {
     /// Evaluates a glyph code into normalized strokes (unit height = `1.0`) and horizontal advance.
     #[must_use]
     pub fn eval_glyph(&self, code: u32) -> Option<ShxGlyph> {
+        let mut state = ShxEvalState::default();
+        self.eval_glyph_with_state(code, &mut state, None)
+    }
+
+    /// Evaluates a glyph code using persistent cross-glyph VM state and an optional paired base font.
+    #[must_use]
+    pub fn eval_glyph_with_state(
+        &self,
+        code: u32,
+        state: &mut ShxEvalState,
+        base_font: Option<&ShxFont>,
+    ) -> Option<ShxGlyph> {
         let bytecode = self.glyph_bytes.get(&code)?;
+        let start_x = state.pen_x;
         let mut vm = VmState {
-            x: 0.0,
-            y: 0.0,
+            x: state.pen_x,
+            y: state.pen_y,
             pen_down: true,
-            scale: 1.0,
+            scale_x: state.scale_x,
+            scale_y: state.scale_y,
             stack: Vec::new(),
             strokes: Vec::new(),
             steps: 0,
-            max_x: 0.0,
+            max_x: state.pen_x,
         };
-        self.exec_bytecode(bytecode, &mut vm, 0);
+        self.exec_bytecode(bytecode, &mut vm, 0, base_font);
+
+        state.pen_x = vm.x;
+        state.pen_y = vm.y;
+        state.scale_x = vm.scale_x;
+        state.scale_y = vm.scale_y;
 
         let inv_h = 1.0 / self.above.max(1.0);
-        let strokes = vm
+        let strokes: Vec<ShxStroke> = vm
             .strokes
             .into_iter()
             .map(|s| ShxStroke {
@@ -325,20 +371,48 @@ impl ShxFont {
                 p1: [s.p1[0] * inv_h, s.p1[1] * inv_h],
             })
             .collect();
-        let adv_raw = if vm.x > 0.0 {
-            vm.x
-        } else if vm.max_x > 0.0 {
-            vm.max_x + self.above * 0.2
+        let dx_pen = vm.x - start_x;
+        let dx_max = vm.max_x - start_x;
+        let advance = if strokes.is_empty() && dx_pen.abs() <= 1.0e-9 {
+            0.0
         } else {
-            self.above * 0.6
+            let adv_raw = if dx_pen > 0.0 {
+                dx_pen
+            } else if dx_max > 0.0 {
+                dx_max + self.above * 0.2
+            } else {
+                self.above * 0.6
+            };
+            (adv_raw * inv_h).clamp(0.1, 4.0)
         };
-        Some(ShxGlyph {
-            strokes,
-            advance: (adv_raw * inv_h).clamp(0.1, 4.0),
-        })
+        Some(ShxGlyph { strokes, advance })
     }
 
-    fn exec_bytecode(&self, code: &[u8], vm: &mut VmState, depth: usize) {
+    /// Evaluates a sequence of glyph codes in a single continuous text string, persisting
+    /// `(scale_x, scale_y, pen_x, pen_y)` across glyphs while resetting `pen_down = true` per glyph.
+    #[must_use]
+    pub fn eval_text_codes(&self, codes: &[u32], base_font: Option<&ShxFont>) -> ShxGlyph {
+        let mut state = ShxEvalState::default();
+        let mut all_strokes = Vec::new();
+        for &code in codes {
+            if let Some(g) = self.eval_glyph_with_state(code, &mut state, base_font) {
+                all_strokes.extend(g.strokes);
+            }
+        }
+        let inv_h = 1.0 / self.above.max(1.0);
+        ShxGlyph {
+            strokes: all_strokes,
+            advance: (state.pen_x * inv_h).max(0.0),
+        }
+    }
+
+    fn exec_bytecode(
+        &self,
+        code: &[u8],
+        vm: &mut VmState,
+        depth: usize,
+        base_font: Option<&ShxFont>,
+    ) {
         if depth > MAX_SUBSHAPE_DEPTH {
             return;
         }
@@ -356,6 +430,7 @@ impl ShxFont {
             }
             if op == 0x0E {
                 // Vertical-text-only prefix: skip the next command when rendering horizontally.
+                // Chained `0x0E 0x0E` keeps skipping until a non-0x0E command is consumed.
                 skip_next = true;
                 continue;
             }
@@ -365,7 +440,7 @@ impl ShxFont {
                 let dir = (op & 0x0F) as usize;
                 let (ux, uy) = POLAR_DIRS[dir];
                 if !skip_next {
-                    vm.move_rel(ux * dist * vm.scale, uy * dist * vm.scale);
+                    vm.move_rel(ux * dist * vm.scale_x, uy * dist * vm.scale_y);
                 }
                 skip_next = false;
                 continue;
@@ -389,9 +464,12 @@ impl ShxFont {
                     };
                     ip += 1;
                     if !skip_next && divisor != 0 {
-                        let next_scale = vm.scale / f64::from(divisor);
-                        if next_scale.is_finite() && next_scale > 1.0e-6 {
-                            vm.scale = next_scale;
+                        let d = f64::from(divisor);
+                        let nx = vm.scale_x / d;
+                        let ny = vm.scale_y / d;
+                        if nx.is_finite() && ny.is_finite() && nx > 1.0e-6 && ny > 1.0e-6 {
+                            vm.scale_x = nx;
+                            vm.scale_y = ny;
                         }
                     }
                 }
@@ -402,9 +480,12 @@ impl ShxFont {
                     };
                     ip += 1;
                     if !skip_next && factor != 0 {
-                        let next_scale = vm.scale * f64::from(factor);
-                        if next_scale.is_finite() && next_scale < 1.0e6 {
-                            vm.scale = next_scale;
+                        let f = f64::from(factor);
+                        let nx = vm.scale_x * f;
+                        let ny = vm.scale_y * f;
+                        if nx.is_finite() && ny.is_finite() && nx < 1.0e6 && ny < 1.0e6 {
+                            vm.scale_x = nx;
+                            vm.scale_y = ny;
                         }
                     }
                 }
@@ -422,12 +503,14 @@ impl ShxFont {
                     }
                 }
                 0x07 => {
-                    // Subshape invocation (with extended bigfont `0x07 0x00` 8-byte form & recursion cap 16).
+                    // Subshape invocation.
+                    // Extended BigFont composite form: `0x07 0x00 hi lo ox oy subW subH` (7 operand bytes after 0x07).
+                    // Strictly gated on `self.is_extended_bigfont` so non-extended BigFont 2-byte `0x07 0x00 xx`
+                    // subshapes never swallow following opcodes.
                     if self.format == ShxFormat::Bigfont10
                         && self.is_extended_bigfont
                         && code.get(ip) == Some(&0x00)
                     {
-                        // Extended bigfont subshape: [0x00, code_hi, code_lo, x_off, y_off, w, h]
                         let Some(ext) = code.get(ip..ip + 7) else {
                             break;
                         };
@@ -436,23 +519,36 @@ impl ShxFont {
                             let sub_code = u32::from(u16::from_be_bytes([ext[1], ext[2]]));
                             let x_off = f64::from(i32::from(ext[3] as i8));
                             let y_off = f64::from(i32::from(ext[4] as i8));
-                            let w = f64::from(ext[5]);
-                            let h = f64::from(ext[6]);
+                            let sub_w = f64::from(ext[5]);
+                            let sub_h = f64::from(ext[6]);
+
+                            let saved = (vm.x, vm.y, vm.scale_x, vm.scale_y);
+                            vm.x += x_off * vm.scale_x;
+                            vm.y += y_off * vm.scale_y;
+                            let base_w = self.base_width.max(1.0);
+                            let base_h = self.above.max(1.0);
+                            let sx_factor = if sub_w > 0.0 { sub_w / base_w } else { 1.0 };
+                            let sy_factor = if sub_h > 0.0 { sub_h / base_h } else { 1.0 };
+
                             if let Some(sub_bc) = self.glyph_bytes.get(&sub_code) {
-                                let saved = (vm.x, vm.y, vm.scale);
-                                vm.x += x_off * vm.scale;
-                                vm.y += y_off * vm.scale;
-                                let s_factor = if w > 0.0 && h > 0.0 {
-                                    (w.min(h) / self.above.max(1.0)).clamp(0.05, 4.0)
-                                } else {
-                                    1.0
-                                };
-                                vm.scale *= s_factor;
-                                self.exec_bytecode(sub_bc, vm, depth + 1);
-                                vm.x = saved.0;
-                                vm.y = saved.1;
-                                vm.scale = saved.2;
+                                vm.scale_x = (vm.scale_x * sx_factor).clamp(1.0e-6, 1.0e6);
+                                vm.scale_y = (vm.scale_y * sy_factor).clamp(1.0e-6, 1.0e6);
+                                self.exec_bytecode(sub_bc, vm, depth + 1, base_font);
+                            } else if let Some(bf) = base_font {
+                                if let Some(sub_bc) = bf.glyph_bytes.get(&sub_code) {
+                                    let norm = self.above / bf.above.max(1.0);
+                                    vm.scale_x =
+                                        (vm.scale_x * sx_factor * norm).clamp(1.0e-6, 1.0e6);
+                                    vm.scale_y =
+                                        (vm.scale_y * sy_factor * norm).clamp(1.0e-6, 1.0e6);
+                                    bf.exec_bytecode(sub_bc, vm, depth + 1, None);
+                                }
                             }
+
+                            vm.x = saved.0;
+                            vm.y = saved.1;
+                            vm.scale_x = saved.2;
+                            vm.scale_y = saved.3;
                         }
                     } else if self.format == ShxFormat::Unifont10
                         || self.format == ShxFormat::Bigfont10
@@ -464,7 +560,7 @@ impl ShxFont {
                         if !skip_next {
                             let sub_code = u32::from(u16::from_be_bytes([b[0], b[1]]));
                             if let Some(sub_bc) = self.glyph_bytes.get(&sub_code) {
-                                self.exec_bytecode(sub_bc, vm, depth + 1);
+                                self.exec_bytecode(sub_bc, vm, depth + 1, base_font);
                             }
                         }
                     } else {
@@ -474,7 +570,7 @@ impl ShxFont {
                         ip += 1;
                         if !skip_next {
                             if let Some(sub_bc) = self.glyph_bytes.get(&u32::from(sub_code)) {
-                                self.exec_bytecode(sub_bc, vm, depth + 1);
+                                self.exec_bytecode(sub_bc, vm, depth + 1, base_font);
                             }
                         }
                     }
@@ -486,8 +582,8 @@ impl ShxFont {
                     };
                     ip += 2;
                     if !skip_next {
-                        let dx = f64::from(i32::from(pair[0] as i8)) * vm.scale;
-                        let dy = f64::from(i32::from(pair[1] as i8)) * vm.scale;
+                        let dx = f64::from(i32::from(pair[0] as i8)) * vm.scale_x;
+                        let dy = f64::from(i32::from(pair[1] as i8)) * vm.scale_y;
                         vm.move_rel(dx, dy);
                     }
                 }
@@ -504,73 +600,50 @@ impl ShxFont {
                             break;
                         }
                         if !skip_next {
-                            let dx = f64::from(i32::from(pair[0] as i8)) * vm.scale;
-                            let dy = f64::from(i32::from(pair[1] as i8)) * vm.scale;
+                            let dx = f64::from(i32::from(pair[0] as i8)) * vm.scale_x;
+                            let dy = f64::from(i32::from(pair[1] as i8)) * vm.scale_y;
                             vm.move_rel(dx, dy);
                         }
                     }
                 }
                 0x0A => {
-                    // Octant arc: [radius, sc] where sc = signed (start_octant << 4 | num_octants).
+                    // Octant arc: [r, oct], strictly sign-magnitude bitfield.
                     let Some(args) = code.get(ip..ip + 2) else {
                         break;
                     };
                     ip += 2;
                     if !skip_next {
-                        let radius = f64::from(args[0]) * vm.scale;
-                        // Widen i8 -> i32 BEFORE negating! Prevents i8::MIN (-128) overflow!
-                        let sc_i32 = i32::from(args[1] as i8);
-                        let ccw = sc_i32 >= 0;
-                        let abs_sc = sc_i32.unsigned_abs();
-                        let start_oct = ((abs_sc >> 4) & 0x07) as i32;
-                        let count_oct = (abs_sc & 0x07) as i32;
-                        let oct_span = if count_oct == 0 { 8 } else { count_oct };
-                        let start_angle = f64::from(start_oct) * FRAC_PI_4;
-                        let sweep = f64::from(oct_span) * FRAC_PI_4 * if ccw { 1.0 } else { -1.0 };
-                        vm.emit_arc(radius, start_angle, sweep);
+                        vm.emit_octant_or_fract_arc(f64::from(args[0]), 0, 0, args[1]);
                     }
                 }
                 0x0B => {
-                    // Fractional arc: [start_off, end_off, high_r, low_r, sc].
+                    // Fractional arc: [s_off, e_off, hi_r, lo_r, oct], strictly sign-magnitude bitfield.
                     let Some(args) = code.get(ip..ip + 5) else {
                         break;
                     };
                     ip += 5;
                     if !skip_next {
-                        let start_off = f64::from(args[0]) / 256.0 * FRAC_PI_4;
-                        let end_off = f64::from(args[1]) / 256.0 * FRAC_PI_4;
-                        let radius = f64::from(u16::from_be_bytes([args[2], args[3]])) * vm.scale;
-                        let sc_i32 = i32::from(args[4] as i8);
-                        let ccw = sc_i32 >= 0;
-                        let abs_sc = sc_i32.unsigned_abs();
-                        let start_oct = ((abs_sc >> 4) & 0x07) as i32;
-                        let count_oct = (abs_sc & 0x07) as i32;
-                        let oct_span = if count_oct == 0 { 8 } else { count_oct };
-                        let sign = if ccw { 1.0 } else { -1.0 };
-                        let start_angle = f64::from(start_oct) * FRAC_PI_4 + sign * start_off;
-                        let mut sweep = f64::from(oct_span) * FRAC_PI_4;
-                        if end_off > 0.0 {
-                            sweep = (sweep - FRAC_PI_4).max(0.0) + end_off;
-                        }
-                        sweep = (sweep - start_off).max(0.01) * sign;
-                        vm.emit_arc(radius, start_angle, sweep);
+                        let r = f64::from(u16::from_be_bytes([args[2], args[3]]));
+                        vm.emit_octant_or_fract_arc(r, args[0], args[1], args[4]);
                     }
                 }
                 0x0C => {
-                    // Bulge-specified arc: [dx, dy, bulge]. Widen i8 -> i32 -> f64 before negation!
+                    // Bulge-specified arc: [dx, dy, raw_bulge]. Construct in unscaled glyph coordinates
+                    // before applying `(scale_x, scale_y)` so anisotropic scaling does not inflate height.
                     let Some(args) = code.get(ip..ip + 3) else {
                         break;
                     };
                     ip += 3;
                     if !skip_next {
-                        let dx = f64::from(i32::from(args[0] as i8)) * vm.scale;
-                        let dy = f64::from(i32::from(args[1] as i8)) * vm.scale;
-                        let bulge = f64::from(i32::from(args[2] as i8)) / 127.0;
-                        vm.emit_bulge_arc(dx, dy, bulge);
+                        let raw_dx = f64::from(i32::from(args[0] as i8));
+                        let raw_dy = f64::from(i32::from(args[1] as i8));
+                        let clamped = i32::from(args[2] as i8).clamp(-127, 127);
+                        let bulge = f64::from(clamped) / 127.0;
+                        vm.emit_bulge_arc(raw_dx, raw_dy, bulge);
                     }
                 }
                 0x0D => {
-                    // Poly-bulge arc terminated by (0, 0).
+                    // Poly-bulge arc terminated by (0x00, 0x00) consuming ONLY 2 bytes.
                     while vm.steps < MAX_VM_STEPS {
                         let Some(pair) = code.get(ip..ip + 2) else {
                             ip = len;
@@ -587,10 +660,11 @@ impl ShxFont {
                         };
                         ip += 1;
                         if !skip_next {
-                            let dx = f64::from(i32::from(pair[0] as i8)) * vm.scale;
-                            let dy = f64::from(i32::from(pair[1] as i8)) * vm.scale;
-                            let bulge = f64::from(i32::from(bulge_b as i8)) / 127.0;
-                            vm.emit_bulge_arc(dx, dy, bulge);
+                            let raw_dx = f64::from(i32::from(pair[0] as i8));
+                            let raw_dy = f64::from(i32::from(pair[1] as i8));
+                            let clamped = i32::from(bulge_b as i8).clamp(-127, 127);
+                            let bulge = f64::from(clamped) / 127.0;
+                            vm.emit_bulge_arc(raw_dx, raw_dy, bulge);
                         }
                     }
                 }
@@ -607,7 +681,8 @@ struct VmState {
     x: f64,
     y: f64,
     pen_down: bool,
-    scale: f64,
+    scale_x: f64,
+    scale_y: f64,
     stack: Vec<[f64; 2]>,
     strokes: Vec<ShxStroke>,
     steps: usize,
@@ -634,17 +709,53 @@ impl VmState {
         }
     }
 
-    fn emit_arc(&mut self, radius: f64, start_angle: f64, sweep: f64) {
-        if !radius.is_finite() || radius <= 1.0e-6 || !sweep.is_finite() {
+    fn emit_octant_or_fract_arc(&mut self, r: f64, s_off: u8, e_off: u8, oct: u8) {
+        let rx = r * self.scale_x;
+        let ry = r * self.scale_y;
+        if !rx.is_finite() || !ry.is_finite() || (rx.abs() <= 1.0e-6 && ry.abs() <= 1.0e-6) {
             return;
         }
-        let cx = self.x - radius * start_angle.cos();
-        let cy = self.y - radius * start_angle.sin();
+
+        // Strict sign-magnitude bitfield decoding:
+        // bit 7 = direction (0 = CCW, 1 = CW); bits 6..4 = start octant s0; bits 3..0 = octant span n_raw.
+        let is_ccw = oct < 0x80;
+        let m = oct & 0x7F;
+        let s0 = i32::from((m >> 4) & 0x07);
+        let n_raw = i32::from(m & 0x0F);
+        let n = if n_raw == 0 { 8 } else { n_raw };
+        let n_eff = if e_off == 0 { n } else { n - 1 };
+
+        let (theta_s, sweep) = if n_raw == 0 && s_off == 0 && e_off == 0 {
+            let ts = f64::from(s0) * FRAC_PI_4;
+            (ts, if is_ccw { TAU } else { -TAU })
+        } else if is_ccw {
+            let o_start = f64::from(s0) + f64::from(s_off) / 256.0;
+            let o_end = f64::from((s0 + n_eff).rem_euclid(8)) + f64::from(e_off) / 256.0;
+            let mut delta_oct = o_end - o_start;
+            while delta_oct <= 0.0 {
+                delta_oct += 8.0;
+            }
+            (o_start * FRAC_PI_4, delta_oct * FRAC_PI_4)
+        } else {
+            let o_start = f64::from(s0) - f64::from(s_off) / 256.0;
+            let o_end = f64::from((s0 + 8 - (n_eff.rem_euclid(8))) % 8) - f64::from(e_off) / 256.0;
+            let mut delta_oct = o_end - o_start;
+            while delta_oct >= 0.0 {
+                delta_oct -= 8.0;
+            }
+            (o_start * FRAC_PI_4, delta_oct * FRAC_PI_4)
+        };
+
+        if !theta_s.is_finite() || !sweep.is_finite() {
+            return;
+        }
+        let cx = self.x - rx * theta_s.cos();
+        let cy = self.y - ry * theta_s.sin();
         let segs = ((sweep.abs() / (PI / 8.0)).ceil() as usize).clamp(4, 32);
         for i in 1..=segs {
-            let a = start_angle + sweep * (i as f64) / (segs as f64);
-            let nx = cx + radius * a.cos();
-            let ny = cy + radius * a.sin();
+            let a = theta_s + sweep * (i as f64) / (segs as f64);
+            let nx = cx + rx * a.cos();
+            let ny = cy + ry * a.sin();
             if self.pen_down {
                 self.strokes.push(ShxStroke {
                     p0: [self.x, self.y],
@@ -659,35 +770,42 @@ impl VmState {
         }
     }
 
-    fn emit_bulge_arc(&mut self, dx: f64, dy: f64, bulge: f64) {
-        if !dx.is_finite() || !dy.is_finite() || !bulge.is_finite() || bulge.abs() < 1.0e-4 {
-            self.move_rel(dx, dy);
+    fn emit_bulge_arc(&mut self, raw_dx: f64, raw_dy: f64, bulge: f64) {
+        if !raw_dx.is_finite() || !raw_dy.is_finite() || !bulge.is_finite() || bulge.abs() < 1.0e-10
+        {
+            self.move_rel(raw_dx * self.scale_x, raw_dy * self.scale_y);
             return;
         }
-        let chord = (dx * dx + dy * dy).sqrt();
+        let chord = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
         if chord <= 1.0e-6 {
             return;
         }
-        let theta = 4.0 * bulge.atan();
-        let half_sin = (theta * 0.5).sin();
-        if half_sin.abs() <= 1.0e-6 {
-            self.move_rel(dx, dy);
+        // Build circular bulge arc in unscaled local coordinates `(0, 0) -> (raw_dx, raw_dy)`,
+        // then scale each sampled point by `(scale_x, scale_y)` for true anisotropic fidelity.
+        let start_x = self.x;
+        let start_y = self.y;
+        let mid_x = raw_dx * 0.5;
+        let mid_y = raw_dy * 0.5;
+        let factor = (1.0 - bulge * bulge) / (4.0 * bulge);
+        let cx = mid_x + factor * (-raw_dy);
+        let cy = mid_y + factor * raw_dx;
+        let radius = (cx * cx + cy * cy).sqrt();
+        if !radius.is_finite() || radius <= 1.0e-6 {
+            self.move_rel(raw_dx * self.scale_x, raw_dy * self.scale_y);
             return;
         }
-        let radius = (chord * 0.5 / half_sin).abs();
-        let mid_x = self.x + dx * 0.5;
-        let mid_y = self.y + dy * 0.5;
-        let sagitta_offset = chord * 0.5 / (theta * 0.5).tan();
-        let nx_unit = -dy / chord;
-        let ny_unit = dx / chord;
-        let cx = mid_x + nx_unit * sagitta_offset;
-        let cy = mid_y + ny_unit * sagitta_offset;
-        let start_angle = (self.y - cy).atan2(self.x - cx);
+        let start_angle = (-cy).atan2(-cx);
+        let theta = 4.0 * bulge.atan();
         let segs = ((theta.abs() / (PI / 8.0)).ceil() as usize).clamp(4, 32);
         for i in 1..=segs {
-            let a = start_angle + theta * (i as f64) / (segs as f64);
-            let px = cx + radius * a.cos();
-            let py = cy + radius * a.sin();
+            let (ux, uy) = if i == segs {
+                (raw_dx, raw_dy)
+            } else {
+                let a = start_angle + theta * (i as f64) / (segs as f64);
+                (cx + radius * a.cos(), cy + radius * a.sin())
+            };
+            let px = start_x + ux * self.scale_x;
+            let py = start_y + uy * self.scale_y;
             if self.pen_down {
                 self.strokes.push(ShxStroke {
                     p0: [self.x, self.y],
@@ -1217,11 +1335,25 @@ pub fn build_xcad_simplex_shx() -> Vec<u8> {
     records.push((0x00D8, diam_bc.clone()));
     records.push((0x2300, diam_bc));
 
-    // GB Structural Steel Rebar symbols: %%130..%%133 (mapped to both 130..=133 and PUA U+E130..U+E133)
+    // GB Structural Steel Rebar symbols (`%%130..%%139`) mapped identically to legacy `130..=139`,
+    // primary PUA `U+E130..U+E139`, and alternate PUA `U+E530..U+E539`.
     let rebar_ring = circle_poly(5.0, 6.0, 3.5);
-    let r1_bc = encode_glyph_strokes(&[&rebar_ring, &[(5, 1), (5, 11)]], 11);
-    let r2_bc = encode_glyph_strokes(&[&rebar_ring, &[(5, 1), (5, 11)], &[(2, 1), (8, 1)]], 11);
-    let r3_bc = encode_glyph_strokes(
+    let sup_f_v: &[(i8, i8)] = &[(9, 6), (9, 12), (12, 12)];
+    let sup_f_mid: &[(i8, i8)] = &[(9, 9), (11, 9)];
+    let sup_r_loop: &[(i8, i8)] = &[
+        (9, 6),
+        (9, 12),
+        (11, 12),
+        (12, 11),
+        (12, 10),
+        (11, 9),
+        (9, 9),
+    ];
+    let sup_r_leg: &[(i8, i8)] = &[(10, 9), (12, 6)];
+
+    let r0_bc = encode_glyph_strokes(&[&rebar_ring, &[(5, 1), (5, 11)]], 11);
+    let r1_bc = encode_glyph_strokes(&[&rebar_ring, &[(5, 1), (5, 11)], &[(2, 1), (8, 1)]], 11);
+    let r2_bc = encode_glyph_strokes(
         &[
             &rebar_ring,
             &[(4, 1), (4, 11)],
@@ -1230,7 +1362,7 @@ pub fn build_xcad_simplex_shx() -> Vec<u8> {
         ],
         11,
     );
-    let r4_bc = encode_glyph_strokes(
+    let r3_bc = encode_glyph_strokes(
         &[
             &rebar_ring,
             &[(4, 1), (4, 11)],
@@ -1240,14 +1372,124 @@ pub fn build_xcad_simplex_shx() -> Vec<u8> {
         ],
         11,
     );
-    for (legacy, pua, bc) in [
-        (130u16, REBAR_GRADE1_CHAR as u16, r1_bc),
-        (131u16, REBAR_GRADE2_CHAR as u16, r2_bc),
-        (132u16, REBAR_GRADE3_CHAR as u16, r3_bc),
-        (133u16, REBAR_GRADE4_CHAR as u16, r4_bc),
-    ] {
-        records.push((legacy, bc.clone()));
-        records.push((pua, bc));
+    // E134/E534 (%%134): E131 + superscript 'F' (HRBF335)
+    let r4_bc = encode_glyph_strokes(
+        &[
+            &rebar_ring,
+            &[(5, 1), (5, 11)],
+            &[(2, 1), (8, 1)],
+            sup_f_v,
+            sup_f_mid,
+        ],
+        14,
+    );
+    // E135/E535 (%%135): E132 + superscript 'F' (HRBF400)
+    let r5_bc = encode_glyph_strokes(
+        &[
+            &rebar_ring,
+            &[(4, 1), (4, 11)],
+            &[(6, 1), (6, 11)],
+            &[(2, 1), (8, 1)],
+            sup_f_v,
+            sup_f_mid,
+        ],
+        14,
+    );
+    // E136/E536 (%%136): E133 + superscript 'F' (HRBF500)
+    let r6_bc = encode_glyph_strokes(
+        &[
+            &rebar_ring,
+            &[(4, 1), (4, 11)],
+            &[(6, 1), (6, 11)],
+            &[(2, 1), (8, 1)],
+            &[(2, 11), (8, 11)],
+            sup_f_v,
+            sup_f_mid,
+        ],
+        14,
+    );
+    // E137/E537 (%%137): E132 + superscript 'R' (CRB550)
+    let r7_bc = encode_glyph_strokes(
+        &[
+            &rebar_ring,
+            &[(4, 1), (4, 11)],
+            &[(6, 1), (6, 11)],
+            &[(2, 1), (8, 1)],
+            sup_r_loop,
+            sup_r_leg,
+        ],
+        14,
+    );
+    // E138/E538 (%%138): E133 + superscript 'R' (CRB600H)
+    let r8_bc = encode_glyph_strokes(
+        &[
+            &rebar_ring,
+            &[(4, 1), (4, 11)],
+            &[(6, 1), (6, 11)],
+            &[(2, 1), (8, 1)],
+            &[(2, 11), (8, 11)],
+            sup_r_loop,
+            sup_r_leg,
+        ],
+        14,
+    );
+    // E139/E539 (%%139): E130 + superscript 'R' (cold-rolled plain rebar)
+    let r9_bc = encode_glyph_strokes(
+        &[&rebar_ring, &[(5, 1), (5, 11)], sup_r_loop, sup_r_leg],
+        14,
+    );
+
+    let rebar_bcs = [
+        r0_bc, r1_bc, r2_bc, r3_bc, r4_bc, r5_bc, r6_bc, r7_bc, r8_bc, r9_bc,
+    ];
+    for (idx, bc) in rebar_bcs.into_iter().enumerate() {
+        let off = idx as u16;
+        records.push((130 + off, bc.clone()));
+        records.push((REBAR_PUA_BASE as u16 + off, bc.clone()));
+        records.push((REBAR_ALT_PUA_BASE as u16 + off, bc));
+    }
+
+    // Structural steel section symbols (`U+E150..U+E158` and `U+E550..U+E558`):
+    // 0: equal angle, 1: unequal angle, 2: channel, 3: I-beam, 4: H-beam,
+    // 5: round tube, 6: square tube, 7: C-purlin, 8: Z-purlin.
+    let tube_outer = circle_poly(5.0, 6.0, 4.5);
+    let tube_inner = circle_poly(5.0, 6.0, 2.5);
+    let section_bcs = [
+        // E150/E550: Equal angle
+        encode_glyph_strokes(&[&[(1, 11), (1, 1), (11, 1)]], 12),
+        // E151/E551: Unequal angle
+        encode_glyph_strokes(&[&[(2, 12), (2, 1), (8, 1)]], 10),
+        // E152/E552: Channel section
+        encode_glyph_strokes(&[&[(8, 11), (2, 11), (2, 1), (8, 1)]], 10),
+        // E153/E553: I-beam (narrow flanges)
+        encode_glyph_strokes(
+            &[&[(2, 11), (8, 11)], &[(5, 11), (5, 1)], &[(2, 1), (8, 1)]],
+            10,
+        ),
+        // E154/E554: H-beam (wide flanges)
+        encode_glyph_strokes(
+            &[&[(0, 11), (10, 11)], &[(5, 11), (5, 1)], &[(0, 1), (10, 1)]],
+            12,
+        ),
+        // E155/E555: Round hollow tube
+        encode_glyph_strokes(&[&tube_outer, &tube_inner], 11),
+        // E156/E556: Square hollow tube
+        encode_glyph_strokes(
+            &[
+                &[(1, 1), (10, 1), (10, 10), (1, 10), (1, 1)],
+                &[(3, 3), (8, 3), (8, 8), (3, 8), (3, 3)],
+            ],
+            12,
+        ),
+        // E157/E557: C-purlin (lipped channel)
+        encode_glyph_strokes(&[&[(8, 9), (8, 11), (2, 11), (2, 1), (8, 1), (8, 3)]], 10),
+        // E158/E558: Z-purlin (lipped Z-section)
+        encode_glyph_strokes(&[&[(1, 9), (1, 11), (5, 11), (5, 1), (9, 1), (9, 3)]], 11),
+    ];
+    for (idx, bc) in section_bcs.into_iter().enumerate() {
+        let off = idx as u16;
+        records.push((STEEL_SECTION_PUA_BASE as u16 + off, bc.clone()));
+        records.push((STEEL_SECTION_ALT_PUA_BASE as u16 + off, bc));
     }
 
     // Serialize as `AutoCAD-86 unifont 1.0\r\n\x1a`
@@ -1268,6 +1510,7 @@ pub fn build_xcad_simplex_shx() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::text_codes::{REBAR_GRADE1_CHAR, REBAR_GRADE4_CHAR};
 
     #[test]
     fn simplex_shx_roundtrips_and_renders_ascii_and_rebar() {
@@ -1357,5 +1600,280 @@ mod tests {
         assert!(font.is_extended_bigfont);
         let g = font.eval_glyph(0x1001).unwrap();
         assert_eq!(g.strokes.len(), 1);
+    }
+
+    fn build_unifont_with_glyphs(above: u8, glyphs: &[(u16, &[u8])]) -> ShxFont {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"AutoCAD-86 unifont 1.0\r\n\x1a");
+        out.extend_from_slice(&(glyphs.len() as u32).to_le_bytes());
+        let mut info = b"TestUni\0".to_vec();
+        info.extend_from_slice(&[above, 0, 0, 0, 0, 0]);
+        out.extend_from_slice(&(info.len() as u16).to_le_bytes());
+        out.extend_from_slice(&info);
+        for &(code, bc) in glyphs {
+            out.extend_from_slice(&code.to_le_bytes());
+            out.extend_from_slice(&(bc.len() as u16).to_le_bytes());
+            out.extend_from_slice(bc);
+        }
+        ShxFont::parse(&out).unwrap()
+    }
+
+    #[test]
+    fn decodes_0a_and_0b_arcs_using_sign_magnitude_octant_bitfield() {
+        // 0xC3 = sign bit 1 (CW), m = 0x43 => s0 = 4 (180°), n = 3 octants CW => ends at octant 1 (45°).
+        // With above = 10, R = 10, pen starts at (0, 0) which is at theta_s = 180° on the circle,
+        // so Center = (0 - 10*cos(pi), 0 - 10*sin(pi)) = (10, 0),
+        // End = (10 + 10*cos(45°), 0 + 10*sin(45°)) = (10 + 7.0710678, 7.0710678).
+        // Normalized by above=10 => (1.70710678, 0.70710678).
+        let font = build_unifont_with_glyphs(
+            10,
+            &[
+                (0x41, &[0x0A, 10, 0xC3, 0x00]),
+                // 0x0B fractional arc: s_off=128 (0.5 oct), e_off=128 (0.5 oct), R=10, oct=0x02 (CCW, s0=0, n=2 => n_eff=1)
+                // o_start = 0.5 (22.5°), o_end = 1.5 (67.5°), sweep = +45°
+                (0x42, &[0x0B, 128, 128, 0, 10, 0x02, 0x00]),
+            ],
+        );
+
+        let g_a = font.eval_glyph(0x41).unwrap();
+        let last_a = g_a.strokes.last().unwrap().p1;
+        let exp_x = 1.0 + core::f64::consts::FRAC_1_SQRT_2;
+        let exp_y = core::f64::consts::FRAC_1_SQRT_2;
+        assert!(
+            (last_a[0] - exp_x).abs() < 1e-6 && (last_a[1] - exp_y).abs() < 1e-6,
+            "0x0A oct=0xC3 must decode as CW s0=4 n=3 -> ({exp_x:.6}, {exp_y:.6}), got {last_a:?}"
+        );
+
+        let g_b = font.eval_glyph(0x42).unwrap();
+        let last_b = g_b.strokes.last().unwrap().p1;
+        let ts = 0.5 * FRAC_PI_4;
+        let te = 1.5 * FRAC_PI_4;
+        let exp_bx = -ts.cos() + te.cos();
+        let exp_by = -ts.sin() + te.sin();
+        assert!(
+            (last_b[0] - exp_bx).abs() < 1e-6 && (last_b[1] - exp_by).abs() < 1e-6,
+            "0x0B fractional arc expected ({exp_bx:.6}, {exp_by:.6}), got {last_b:?}"
+        );
+    }
+
+    #[test]
+    fn poly_bulge_0d_consumes_only_two_zero_terminator_bytes_and_clamps_i8_min() {
+        // 0x0D with one semicircle segment (dx=10, dy=0, bulge=-128 clamped to -127 => b=-1.0 CW above chord),
+        // terminated by 0x00 0x00 (ONLY 2 bytes!), followed IMMEDIATELY by 0x08 (dx=0, dy=5) and 0x00.
+        let bc: &[u8] = &[0x0D, 10, 0, 0x80, 0x00, 0x00, 0x08, 0, 5, 0x00];
+        let font = build_unifont_with_glyphs(10, &[(0x41, bc)]);
+        let g = font.eval_glyph(0x41).unwrap();
+        // Semicircle ends at (1.0, 0.0), then 0x08 draws vertically to (1.0, 0.5).
+        let last = g.strokes.last().unwrap().p1;
+        assert!(
+            (last[0] - 1.0).abs() < 1e-6 && (last[1] - 0.5).abs() < 1e-6,
+            "0x0D terminator must consume only 2 bytes so trailing 0x08 runs, got end {last:?}"
+        );
+        // Check midpoint of CW semicircle (b=-1.0) went above chord (y ≈ +0.5).
+        let max_y = g
+            .strokes
+            .iter()
+            .map(|s| s.p0[1].max(s.p1[1]))
+            .fold(0.0f64, f64::max);
+        assert!(
+            (max_y - 0.5).abs() < 1e-4,
+            "clamped bulge=-127 must produce exact radius 0.5 semicircle, got max_y={max_y}"
+        );
+    }
+
+    #[test]
+    fn vert_only_0e_skips_7byte_extended_subshape_and_chained_0e_and_persists_state() {
+        // Build a BigFont 1.0 (above=16) with:
+        // - glyph 0x2001: 0x0E 0x07 0x00 0x10 0x02 0x01 0x01 0x08 0x08 (skipped in horizontal mode: 7 operand bytes!)
+        //   followed by chained 0x0E 0x0E 0x08 0x05 0x05 (skipped!),
+        //   followed by real stroke 0x08 0x08 0x00 (draws from 0 -> 8 in x).
+        // - glyph 0x2002: executes 0x07 0x00 0x00 0x41 (ox=2, oy=4, subW=8, subH=16) referencing paired base_font glyph 0x41!
+        let mut out = Vec::new();
+        out.extend_from_slice(b"AutoCAD-86 bigfont 1.0\r\n\x1a");
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&3u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        let dir_start = out.len();
+        out.resize(dir_start + 3 * 8, 0);
+
+        let write_entry = |buf: &mut Vec<u8>, idx: usize, code: u16, payload: &[u8]| {
+            let offset = buf.len() as u32;
+            buf.extend_from_slice(payload);
+            let pos = dir_start + idx * 8;
+            buf[pos..pos + 2].copy_from_slice(&code.to_le_bytes());
+            buf[pos + 2..pos + 4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf[pos + 4..pos + 8].copy_from_slice(&offset.to_le_bytes());
+        };
+        write_entry(&mut out, 0, 0, b"ExtBig2\0\x10\x00\x00\x10");
+        write_entry(
+            &mut out,
+            1,
+            0x2001,
+            &[
+                0x0E, 0x07, 0x00, 0x10, 0x02, 0x01, 0x01, 0x08, 0x08, 0x0E, 0x0E, 0x08, 0x05, 0x05,
+                0x08, 0x08, 0x00, 0x00,
+            ],
+        );
+        // 0x2002: extended subshape calling base_font 0x0041 at offset (2, 4) with subW=8, subH=16
+        write_entry(
+            &mut out,
+            2,
+            0x2002,
+            &[0x07, 0x00, 0x00, 0x41, 0x02, 0x04, 0x08, 0x10, 0x00],
+        );
+        let big_font = ShxFont::parse(&out).unwrap();
+        let g1 = big_font.eval_glyph(0x2001).unwrap();
+        assert_eq!(g1.strokes.len(), 1);
+        assert!((g1.strokes[0].p0[0]).abs() < 1e-6 && (g1.strokes[0].p1[0] - 0.5).abs() < 1e-6);
+
+        // Paired base font (above=8) with glyph 0x41 drawing (0,0)->(8,8):
+        // Normalized into big_font (above=16) with subW=8/16=0.5, subH=16/16=1.0, base norm=16/8=2.0:
+        // dx = 8 * (0.5 * 2.0) = 8, dy = 8 * (1.0 * 2.0) = 16; offset (2, 4) -> (2,4)..(10,20) / 16 = (0.125,0.25)..(0.625,1.25).
+        let base_font = build_unifont_with_glyphs(8, &[(0x41, &[0x08, 8, 8, 0x00])]);
+        let mut st = ShxEvalState::default();
+        let g2 = big_font
+            .eval_glyph_with_state(0x2002, &mut st, Some(&base_font))
+            .unwrap();
+        assert_eq!(g2.strokes.len(), 1);
+        assert!((g2.strokes[0].p0[0] - 0.125).abs() < 1e-6);
+        assert!((g2.strokes[0].p0[1] - 0.25).abs() < 1e-6);
+        assert!((g2.strokes[0].p1[0] - 0.625).abs() < 1e-6);
+        assert!((g2.strokes[0].p1[1] - 1.25).abs() < 1e-6);
+        // Saved state must be restored after 0x07 0x00!
+        assert!((st.pen_x).abs() < 1e-6 && (st.pen_y).abs() < 1e-6);
+        assert!((st.scale_x - 1.0).abs() < 1e-6 && (st.scale_y - 1.0).abs() < 1e-6);
+
+        // Cross-glyph state persistence: glyph 1 divides scale by 2, lifts pen, moves up +4 (scaled => +2);
+        // glyph 2 draws (0,0)+(4,0) with persisted scale=0.5, y=2, and reset pen_down=true => (0, 0.2)..(0.2, 0.2).
+        let stateful = build_unifont_with_glyphs(
+            10,
+            &[
+                (0x140, &[0x03, 0x02, 0x02, 0x08, 0, 4, 0x00]),
+                (0x41, &[0x08, 4, 0, 0x00]),
+            ],
+        );
+        let run = stateful.eval_text_codes(&[0x140, 0x41], None);
+        assert_eq!(run.strokes.len(), 1);
+        assert!((run.strokes[0].p0[0] - 0.0).abs() < 1e-6);
+        assert!((run.strokes[0].p0[1] - 0.2).abs() < 1e-6);
+        assert!((run.strokes[0].p1[0] - 0.2).abs() < 1e-6);
+        assert!((run.strokes[0].p1[1] - 0.2).abs() < 1e-6);
+    }
+
+    #[test]
+    fn simplex_shx_provides_identical_dual_pua_rebar_and_section_glyphs() {
+        let bytes = build_xcad_simplex_shx();
+        let font = ShxFont::parse(&bytes).unwrap();
+
+        for offset in 0u32..=9u32 {
+            let g_e1 = font
+                .eval_glyph(0xE130 + offset)
+                .unwrap_or_else(|| panic!("missing U+{:04X}", 0xE130 + offset));
+            let g_e5 = font
+                .eval_glyph(0xE530 + offset)
+                .unwrap_or_else(|| panic!("missing U+{:04X}", 0xE530 + offset));
+            assert!(!g_e1.strokes.is_empty());
+            assert_eq!(
+                g_e1,
+                g_e5,
+                "dual PUA rebar glyphs U+{:04X} and U+{:04X} must match identically",
+                0xE130 + offset,
+                0xE530 + offset
+            );
+        }
+
+        for offset in 0u32..=8u32 {
+            let g_e1 = font
+                .eval_glyph(0xE150 + offset)
+                .unwrap_or_else(|| panic!("missing U+{:04X}", 0xE150 + offset));
+            let g_e5 = font
+                .eval_glyph(0xE550 + offset)
+                .unwrap_or_else(|| panic!("missing U+{:04X}", 0xE550 + offset));
+            assert!(!g_e1.strokes.is_empty());
+            assert_eq!(
+                g_e1,
+                g_e5,
+                "dual PUA steel section glyphs U+{:04X} and U+{:04X} must match identically",
+                0xE150 + offset,
+                0xE550 + offset
+            );
+        }
+    }
+
+    #[test]
+    fn non_extended_bigfont_uses_2byte_07_extended_uses_meta3_width_and_bulge_is_anisotropic() {
+        let write_ent = |buf: &mut Vec<u8>, dir: usize, idx: usize, code: u16, payload: &[u8]| {
+            let off = buf.len() as u32;
+            buf.extend_from_slice(payload);
+            let p = dir + idx * 8;
+            buf[p..p + 2].copy_from_slice(&code.to_le_bytes());
+            buf[p + 2..p + 4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf[p + 4..p + 8].copy_from_slice(&off.to_le_bytes());
+        };
+
+        // 1. Non-extended BigFont (`meta[3] == 0`): `0x07 0x00 0x41` must consume ONLY 2 operand bytes!
+        let mut non_ext = Vec::new();
+        non_ext.extend_from_slice(b"AutoCAD-86 bigfont 1.0\r\n\x1a");
+        non_ext.extend_from_slice(&3u16.to_le_bytes());
+        non_ext.extend_from_slice(&3u16.to_le_bytes());
+        non_ext.extend_from_slice(&0u16.to_le_bytes());
+        let dir0 = non_ext.len();
+        non_ext.resize(dir0 + 3 * 8, 0);
+        write_ent(&mut non_ext, dir0, 0, 0, b"StdBig\0\x10\x00\x00\x00");
+        write_ent(&mut non_ext, dir0, 1, 0x0041, &[0x08, 0x04, 0x00, 0x00]);
+        write_ent(
+            &mut non_ext,
+            dir0,
+            2,
+            0x2001,
+            &[0x07, 0x00, 0x41, 0x08, 0x04, 0x00, 0x08, 0x04, 0x00, 0x00],
+        );
+        let std_big = ShxFont::parse(&non_ext).unwrap();
+        assert!(!std_big.is_extended_bigfont);
+        let g_std = std_big.eval_glyph(0x2001).unwrap();
+        assert_eq!(
+            g_std.strokes.len(),
+            3,
+            "non-extended bigfont 0x07 0x00 0x41 must consume only 2 bytes, got {}",
+            g_std.strokes.len()
+        );
+
+        // 2. Extended BigFont (`meta[3] = 8` declared base_width, `above = 16`):
+        //    `0x07 0x00` with subW=16, subH=16 stretches X by 2.0 and Y by 1.0.
+        //    CW semicircle bulge arc `(dx=4, dy=0, bulge=-127)` must span X=8/16=0.5 with apex Y=2/16=0.125 (NOT 0.25!).
+        let mut ext = Vec::new();
+        ext.extend_from_slice(b"AutoCAD-86 bigfont 1.0\r\n\x1a");
+        ext.extend_from_slice(&3u16.to_le_bytes());
+        ext.extend_from_slice(&3u16.to_le_bytes());
+        ext.extend_from_slice(&0u16.to_le_bytes());
+        let dir1 = ext.len();
+        ext.resize(dir1 + 3 * 8, 0);
+        write_ent(&mut ext, dir1, 0, 0, b"ExtW8\0\x10\x00\x00\x08");
+        write_ent(&mut ext, dir1, 1, 0x1002, &[0x0C, 4, 0, 0x81, 0x00]);
+        write_ent(
+            &mut ext,
+            dir1,
+            2,
+            0x2002,
+            &[0x07, 0x00, 0x10, 0x02, 0, 0, 16, 16, 0x00],
+        );
+        let ext_big = ShxFont::parse(&ext).unwrap();
+        assert!(ext_big.is_extended_bigfont);
+        assert!((ext_big.base_width - 8.0).abs() < 1e-9);
+        let g_ext = ext_big.eval_glyph(0x2002).unwrap();
+        let end_x = g_ext.strokes.last().unwrap().p1[0];
+        let max_y = g_ext
+            .strokes
+            .iter()
+            .map(|s| s.p0[1].max(s.p1[1]))
+            .fold(0.0f64, f64::max);
+        assert!(
+            (end_x - 0.5).abs() < 1e-5,
+            "extended meta[3]=8 base_width with subW=16 must scale X to 0.5, got {end_x}"
+        );
+        assert!(
+            (max_y - 0.125).abs() < 1e-4,
+            "anisotropic bulge arc (sx=2, sy=1) must keep Y apex at 0.125 (not 0.25), got {max_y}"
+        );
     }
 }
