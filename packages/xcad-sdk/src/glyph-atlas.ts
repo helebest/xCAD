@@ -43,27 +43,40 @@ export type GlyphLookupResult =
 export const DEFAULT_GLYPH_FONT_FAMILY =
   "'NotoSansSC-xCAD', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif";
 
+/** Primary lazy-sliced SIL OFL CJK font family name. */
+const PRIMARY_CJK_FONT_FAMILY = 'NotoSansSC-xCAD';
+
 /**
  * Single-page `2048×2048` `R8` quantized `GlyphAtlas` with `2 px` anti-bleed padding.
  * Rasterizes characters on demand using the same-origin SIL OFL CJK `@font-face`
- * (`NotoSansSC-xCAD`) with automatic fallback to system CJK/sans-serif fonts.
+ * (`NotoSansSC-xCAD`) with automatic fallback to system CJK/sans-serif fonts and
+ * `document.fonts` lazy slice invalidation so glyphs auto-upgrade on `loadingdone`.
  */
 export class GlyphAtlas {
   private readonly gl: WebGL2RenderingContext;
   private texture: WebGLTexture | null;
   private readonly fontFamily: string;
   private readonly cache = new Map<string, GlyphMetrics>();
+  private readonly provisionalFallbackKeys = new Set<string>();
+  private readonly pendingFontLoads = new Set<string>();
   private readonly scratchCanvas: HTMLCanvasElement | null;
   private readonly scratchCtx: CanvasRenderingContext2D | null;
+  private onProvisionalEvicted: (() => void) | null;
+  private readonly onFontLoadingDoneBound: () => void;
   private shelfX = GLYPH_PADDING_PX;
   private shelfY = GLYPH_PADDING_PX;
   private shelfHeight = 0;
   private generation = 0;
   private disposed = false;
 
-  constructor(gl: WebGL2RenderingContext, fontFamily = DEFAULT_GLYPH_FONT_FAMILY) {
+  constructor(
+    gl: WebGL2RenderingContext,
+    fontFamily = DEFAULT_GLYPH_FONT_FAMILY,
+    onProvisionalEvicted?: () => void,
+  ) {
     this.gl = gl;
     this.fontFamily = fontFamily;
+    this.onProvisionalEvicted = onProvisionalEvicted ?? null;
     this.texture = gl.createTexture();
 
     if (this.texture) {
@@ -97,6 +110,21 @@ export class GlyphAtlas {
       this.scratchCanvas = null;
       this.scratchCtx = null;
     }
+
+    this.onFontLoadingDoneBound = () => {
+      this.evictProvisionalFallbacks();
+    };
+    if (
+      typeof document !== 'undefined' &&
+      document.fonts &&
+      typeof document.fonts.addEventListener === 'function'
+    ) {
+      document.fonts.addEventListener('loadingdone', this.onFontLoadingDoneBound);
+    }
+  }
+
+  setOnProvisionalEvicted(cb: (() => void) | null): void {
+    this.onProvisionalEvicted = cb;
   }
 
   getTexture(): WebGLTexture | null {
@@ -107,15 +135,67 @@ export class GlyphAtlas {
     return this.cache.size;
   }
 
-  /** Monotonic generation counter incremented whenever the atlas texture is reset. */
+  getProvisionalFallbackCount(): number {
+    return this.provisionalFallbackKeys.size;
+  }
+
+  /** Monotonic generation counter incremented whenever the atlas texture or provisional cache invalidates. */
   getGeneration(): number {
     return this.generation;
+  }
+
+  /**
+   * Evicts provisional fallback glyphs whose lazy `unicode-range` `@font-face` slice is now
+   * reported loaded by `document.fonts.check(...)`, bumps `generation`, and notifies listeners.
+   */
+  evictProvisionalFallbacks(): number {
+    if (this.disposed || this.provisionalFallbackKeys.size === 0) return 0;
+    const canCheck =
+      typeof document !== 'undefined' &&
+      Boolean(document.fonts) &&
+      typeof document.fonts.check === 'function';
+
+    const readyKeys: string[] = [];
+    for (const key of this.provisionalFallbackKeys) {
+      if (!canCheck) {
+        readyKeys.push(key);
+        continue;
+      }
+      const sep = key.indexOf(':');
+      if (sep <= 0) {
+        readyKeys.push(key);
+        continue;
+      }
+      const bucket = key.slice(0, sep);
+      const ch = key.slice(sep + 1);
+      const fontSpec = `400 ${bucket}px ${PRIMARY_CJK_FONT_FAMILY}`;
+      let loaded = true;
+      try {
+        loaded = document.fonts.check(fontSpec, ch);
+      } catch {
+        loaded = true;
+      }
+      if (loaded) {
+        readyKeys.push(key);
+      }
+    }
+
+    if (readyKeys.length === 0) return 0;
+    for (const key of readyKeys) {
+      this.provisionalFallbackKeys.delete(key);
+      this.cache.delete(key);
+    }
+    this.generation += 1;
+    this.onProvisionalEvicted?.();
+    return readyKeys.length;
   }
 
   /** Clears cached glyphs and resets shelf packing (e.g. after `@font-face` finishes loading or batch flush). */
   reset(): void {
     if (this.disposed || !this.texture) return;
     this.cache.clear();
+    this.provisionalFallbackKeys.clear();
+    this.pendingFontLoads.clear();
     this.shelfX = GLYPH_PADDING_PX;
     this.shelfY = GLYPH_PADDING_PX;
     this.shelfHeight = 0;
@@ -137,6 +217,38 @@ export class GlyphAtlas {
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
+  private checkLazyFontSlice(char: string, bucket: QuantizedFontBucket, key: string): void {
+    if (char.trim().length === 0 || !this.fontFamily.includes(PRIMARY_CJK_FONT_FAMILY)) {
+      return;
+    }
+    if (typeof document === 'undefined' || !document.fonts) {
+      return;
+    }
+    const fontSpec = `400 ${bucket}px ${PRIMARY_CJK_FONT_FAMILY}`;
+    let isLoaded = true;
+    try {
+      if (typeof document.fonts.check === 'function') {
+        isLoaded = document.fonts.check(fontSpec, char);
+      }
+    } catch {
+      isLoaded = true;
+    }
+    if (!isLoaded) {
+      this.provisionalFallbackKeys.add(key);
+      if (!this.pendingFontLoads.has(char) && typeof document.fonts.load === 'function') {
+        this.pendingFontLoads.add(char);
+        void Promise.resolve(document.fonts.load(fontSpec, char)).then(
+          () => {
+            this.pendingFontLoads.delete(char);
+          },
+          () => {
+            this.pendingFontLoads.delete(char);
+          },
+        );
+      }
+    }
+  }
+
   /**
    * Retrieves or rasterizes a glyph without silently wiping the atlas mid-batch.
    * Returns `{ status: 'atlas-full' }` when the caller must flush queued glyph vertices
@@ -148,9 +260,12 @@ export class GlyphAtlas {
     const existing = this.cache.get(key);
     if (existing) return { status: 'ok', metrics: existing };
 
+    this.checkLazyFontSlice(char, bucket, key);
     const result = this.rasterizeGlyph(char, bucket);
     if (result.status === 'ok') {
       this.cache.set(key, result.metrics);
+    } else {
+      this.provisionalFallbackKeys.delete(key);
     }
     return result;
   }
@@ -333,7 +448,17 @@ export class GlyphAtlas {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.onProvisionalEvicted = null;
+    if (
+      typeof document !== 'undefined' &&
+      document.fonts &&
+      typeof document.fonts.removeEventListener === 'function'
+    ) {
+      document.fonts.removeEventListener('loadingdone', this.onFontLoadingDoneBound);
+    }
     this.cache.clear();
+    this.provisionalFallbackKeys.clear();
+    this.pendingFontLoads.clear();
     if (this.texture) {
       this.gl.deleteTexture(this.texture);
       this.texture = null;

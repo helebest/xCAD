@@ -392,6 +392,10 @@ async fn xcf_passthrough_preserves_layout_name_and_unknown_chunks() {
         tris: Vec::new(),
         texts: Vec::new(),
         entities: Vec::new(),
+        images: Vec::new(),
+        tiles: Vec::new(),
+        search_runs: Vec::new(),
+        char_boxes: Vec::new(),
     };
     let base_raw = scene.encode(XcfMode::Compact, XcfCompression::Raw).unwrap();
     let (base_hdr, base_chunks) = decode_header_and_raw_chunks(&base_raw).unwrap();

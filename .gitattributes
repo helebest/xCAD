@@ -4,6 +4,11 @@
 *.pat -text
 *.shp -text
 
+# Enforce LF line endings for hashed font slice manifests, licenses, and stylesheets
+*.css text eol=lf
+assets/fonts-open/**/OFL.txt text eol=lf
+assets/fonts-open/**/SHA256SUMS text eol=lf
+
 # Binary CAD, pack volume, XCF, SQLite, WASM, image, and font formats
 *.dwg binary
 *.xcpk binary
@@ -11,7 +16,12 @@
 *.sqlite3 binary
 *.wasm binary
 *.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.bmp binary
 *.ttf binary
 *.otf binary
+*.woff2 binary
 *.shx binary
 *.xz binary

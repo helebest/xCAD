@@ -1,10 +1,11 @@
-#!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const repoRoot = path.resolve(import.meta.dirname, '..');
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(scriptDir, '..');
 const cargoBin = path.join(os.homedir(), '.cargo', 'bin');
 const envPath = process.env.PATH ?? process.env.Path ?? '';
 const enrichedEnv = {
@@ -30,6 +31,7 @@ const ALLOWED_LICENSES = new Set([
   'PYTHON-2.0',
 ]);
 
+const FONT_ASSET_EXTRA_LICENSES = new Set(['OFL-1.1']);
 const FORBIDDEN_PREFIXES = ['GPL', 'AGPL', 'LGPL'];
 
 function normalizeSingleId(raw) {
@@ -116,29 +118,147 @@ function parseSpdx(tokens) {
   return ast;
 }
 
-function evaluateSpdxNode(node) {
+function evaluateSpdxNode(node, extraAllowed = null) {
   if (!node) return false;
   if (node.type === 'or') {
-    return evaluateSpdxNode(node.left) || evaluateSpdxNode(node.right);
+    return evaluateSpdxNode(node.left, extraAllowed) || evaluateSpdxNode(node.right, extraAllowed);
   }
   if (node.type === 'and') {
-    return evaluateSpdxNode(node.left) && evaluateSpdxNode(node.right);
+    return evaluateSpdxNode(node.left, extraAllowed) && evaluateSpdxNode(node.right, extraAllowed);
   }
   const id = normalizeSingleId(node.value);
   if (!id) return false;
   if (FORBIDDEN_PREFIXES.some((prefix) => id === prefix || id.startsWith(`${prefix}-`))) {
     return false;
   }
-  return ALLOWED_LICENSES.has(id);
+  if (ALLOWED_LICENSES.has(id)) return true;
+  return Boolean(extraAllowed && extraAllowed.has(id));
 }
 
-function isLicenseExpressionAllowed(expr) {
+function collectSpdxIds(node, out) {
+  if (!node) return;
+  if (node.type === 'id') {
+    out.add(normalizeSingleId(node.value));
+    return;
+  }
+  collectSpdxIds(node.left, out);
+  collectSpdxIds(node.right, out);
+}
+
+export function isLicenseExpressionAllowed(expr, extraAllowed = null) {
   if (typeof expr !== 'string' || !expr.trim()) return false;
   const tokens = tokenizeSpdx(expr);
   if (tokens.length === 0) return false;
   const ast = parseSpdx(tokens);
   if (!ast) return false;
-  return evaluateSpdxNode(ast);
+  return evaluateSpdxNode(ast, extraAllowed);
+}
+
+export function matchAssetPattern(pattern, relPath) {
+  const normPattern = pattern.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normPath = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const escaped = normPattern
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*/g, '::DOUBLE_STAR::')
+    .replace(/\*/g, '[^/]*')
+    .replace(/::DOUBLE_STAR::/g, '.*');
+  return new RegExp(`^${escaped}$`).test(normPath);
+}
+
+function walkAllFiles(dir, out) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkAllFiles(full, out);
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+}
+
+export function auditAssetLicenses(root = repoRoot) {
+  const assetsDir = path.join(root, 'assets');
+  const manifestPath = path.join(assetsDir, 'LICENSES.json');
+  const violations = [];
+
+  if (!fs.existsSync(assetsDir)) {
+    return { checked: 0, violations: ['[assets] assets/ directory not found'] };
+  }
+  if (!fs.existsSync(manifestPath)) {
+    return { checked: 0, violations: ['[assets] assets/LICENSES.json manifest not found'] };
+  }
+
+  let manifest;
+  try {
+    manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  } catch (err) {
+    return {
+      checked: 0,
+      violations: [`[assets] failed to parse assets/LICENSES.json: ${err.message}`],
+    };
+  }
+
+  if (!manifest || !Array.isArray(manifest.assets) || manifest.assets.length === 0) {
+    return {
+      checked: 0,
+      violations: ['[assets] assets/LICENSES.json must declare a non-empty "assets" array'],
+    };
+  }
+
+  const allFiles = [];
+  walkAllFiles(assetsDir, allFiles);
+  let checked = 0;
+
+  for (const fullPath of allFiles) {
+    checked += 1;
+    const rel = path.relative(assetsDir, fullPath).replace(/\\/g, '/');
+    const entry = manifest.assets.find(
+      (item) => item && typeof item.pattern === 'string' && matchAssetPattern(item.pattern, rel),
+    );
+    if (!entry) {
+      violations.push(`[assets] ${rel}: undeclared in assets/LICENSES.json`);
+      continue;
+    }
+    const expr = entry.license;
+    if (typeof expr !== 'string' || !expr.trim()) {
+      violations.push(`[assets] ${rel}: missing SPDX license expression in assets/LICENSES.json`);
+      continue;
+    }
+
+    const tokens = tokenizeSpdx(expr);
+    const ast = parseSpdx(tokens);
+    if (!ast) {
+      violations.push(`[assets] ${rel}: malformed SPDX license expression "${expr}"`);
+      continue;
+    }
+    const ids = new Set();
+    collectSpdxIds(ast, ids);
+    const usesOfl = ids.has('OFL-1.1');
+
+    if (usesOfl) {
+      if (!rel.startsWith('fonts-open/')) {
+        violations.push(
+          `[assets] ${rel}: OFL-1.1 is allowed ONLY for font assets under assets/fonts-open/`,
+        );
+        continue;
+      }
+      const dirOfl = path.join(path.dirname(fullPath), 'OFL.txt');
+      if (!fs.existsSync(dirOfl)) {
+        violations.push(
+          `[assets] ${rel}: OFL-1.1 font asset requires accompanying OFL.txt in ${path.relative(root, path.dirname(fullPath)).replace(/\\/g, '/')}`,
+        );
+        continue;
+      }
+      if (!evaluateSpdxNode(ast, FONT_ASSET_EXTRA_LICENSES)) {
+        violations.push(`[assets] ${rel}: disallowed license "${expr}"`);
+      }
+    } else if (!evaluateSpdxNode(ast)) {
+      violations.push(`[assets] ${rel}: disallowed license "${expr}"`);
+    }
+  }
+
+  return { checked, violations };
 }
 
 function auditCargoLicenses() {
@@ -310,20 +430,32 @@ function auditNodeLicenses() {
   return { checked, violations };
 }
 
-const cargoResult = auditCargoLicenses();
-const nodeResult = auditNodeLicenses();
-const allViolations = [...cargoResult.violations, ...nodeResult.violations];
+const isDirectRun =
+  process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
-console.log(
-  `[check-licenses] audited ${cargoResult.checked} Cargo crate(s) and ${nodeResult.checked} npm package(s) offline.`,
-);
+if (isDirectRun) {
+  const cargoResult = auditCargoLicenses();
+  const nodeResult = auditNodeLicenses();
+  const assetResult = auditAssetLicenses(repoRoot);
+  const allViolations = [
+    ...cargoResult.violations,
+    ...nodeResult.violations,
+    ...assetResult.violations,
+  ];
 
-if (allViolations.length > 0) {
-  console.error('[check-licenses] FAIL: license policy violations found:');
-  for (const v of allViolations) {
-    console.error(`  - ${v}`);
+  console.log(
+    `[check-licenses] audited ${cargoResult.checked} Cargo crate(s), ${nodeResult.checked} npm package(s), and ${assetResult.checked} asset file(s) offline.`,
+  );
+
+  if (allViolations.length > 0) {
+    console.error('[check-licenses] FAIL: license policy violations found:');
+    for (const v of allViolations) {
+      console.error(`  - ${v}`);
+    }
+    process.exit(1);
   }
-  process.exit(1);
-}
 
-console.log('[check-licenses] PASS: all Rust and npm dependencies satisfy permissive license policy.');
+  console.log(
+    '[check-licenses] PASS: all Rust, npm, and assets/** dependencies satisfy permissive license policy.',
+  );
+}

@@ -12,12 +12,29 @@ use xcad_dwg_sandbox::{
 /// Maximum permitted oblique shear angle in degrees (`±85°`).
 pub const MAX_OBLIQUE_DEG: f64 = 85.0;
 
+/// Per-character oriented parallelogram in local/world text coordinates (for `CHR0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoutedCharBox {
+    pub origin: [f64; 2],
+    pub adv_u: [f64; 2],
+    pub height_v: [f64; 2],
+}
+
+/// Logical searchable paragraph run spanning both SHX and TTF characters (`1:1` with `char_boxes`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutedSearchRun {
+    pub text: String,
+    pub char_boxes: Vec<RoutedCharBox>,
+}
+
 /// Single-channel routed text output: every glyph goes strictly into EITHER `shx_strokes` (`LIN0`)
-/// OR `ttf_runs` (`TXT0`), never both.
+/// OR `ttf_runs` (`TXT0`), never both, while `search_runs` captures the unified searchable text
+/// and per-character oriented parallelograms across both channels.
 #[derive(Clone, Debug, Default)]
 pub struct RoutedTextOutput {
     pub shx_strokes: Vec<RoutedStroke>,
     pub ttf_runs: Vec<RoutedTtfRun>,
+    pub search_runs: Vec<RoutedSearchRun>,
 }
 
 /// A single SHX vector stroke in world/layout coordinates (destined for `LIN0`).
@@ -56,8 +73,8 @@ impl Default for TextFontResources {
 }
 
 impl TextFontResources {
-    /// Loads `assets/fonts-open/xcad-simplex.shx` and `assets/fonts-open/xcad-cjk-subset.ttf`
-    /// with graceful fallback so missing font files on disk never crash.
+    /// Loads `assets/fonts-open/xcad-simplex.shx` and uses the compiled compact Noto Sans SC
+    /// per-mille metrics table (`cjk_metrics_table.rs`) with graceful fallback.
     #[must_use]
     pub fn load_open_assets() -> Self {
         let shx_font = locate_open_asset("xcad-simplex.shx")
@@ -67,19 +84,17 @@ impl TextFontResources {
                 ShxFont::parse(&build_xcad_simplex_shx()).expect("built-in simplex SHX is valid")
             });
 
-        let cjk_ttf_bytes = locate_open_asset("xcad-cjk-subset.ttf")
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|b| Face::parse(b, 0).is_ok());
-
         Self {
             shx_font,
-            cjk_ttf_bytes,
+            cjk_ttf_bytes: None,
             cjk_font_name: "NotoSansSC-xCAD".to_string(),
         }
     }
 
-    /// Reads the normalized horizontal advance (`hmtx` advance / `units_per_em`) of `ch`
-    /// from the open CJK TrueType font via `ttf-parser`, with graceful fallback if missing.
+    /// Reads the normalized horizontal advance (`hmtx` advance / `units_per_em`) of `ch`:
+    /// 1. Custom uploaded TrueType font via `ttf-parser` when attached;
+    /// 2. Compiled compact Noto Sans SC Regular (400) `hmtx` metrics table (`< 8 KiB`);
+    /// 3. Standard fallback (`1.0 em` for CJK ideographs, `0.62 em` otherwise).
     #[must_use]
     pub fn ttf_char_advance(&self, ch: char) -> f64 {
         if let Some(bytes) = &self.cjk_ttf_bytes {
@@ -94,6 +109,9 @@ impl TextFontResources {
                     }
                 }
             }
+        }
+        if let Some(norm) = crate::cjk_metrics_table::lookup_cjk_advance_norm(ch) {
+            return norm;
         }
         if is_cjk_char(ch) {
             1.0
@@ -419,7 +437,25 @@ pub fn route_mtext(
     attachment: u16,
 ) -> RoutedTextOutput {
     let decoded = decode_mtext(raw_text);
-    let wrapped = wrap_mtext_block(&decoded, height, rect_width);
+    let mut wrapped_paragraphs = Vec::new();
+    let mut line_para_groups = Vec::new();
+    for (src_idx, para) in decoded.paragraphs.iter().enumerate() {
+        let single = DecodedTextBlock {
+            paragraphs: vec![para.clone()],
+        };
+        let sub_wrapped = wrap_mtext_block(&single, height, rect_width);
+        for line in sub_wrapped.paragraphs {
+            wrapped_paragraphs.push(line);
+            line_para_groups.push(src_idx);
+        }
+    }
+    if wrapped_paragraphs.is_empty() {
+        wrapped_paragraphs.push(Vec::new());
+        line_para_groups.push(0);
+    }
+    let wrapped = DecodedTextBlock {
+        paragraphs: wrapped_paragraphs,
+    };
 
     let line_step = height.max(0.01) * 1.45;
     let total_lines = wrapped.paragraphs.len().max(1) as f64;
@@ -437,9 +473,10 @@ pub fn route_mtext(
     };
     let start_anchor = [anchor[0] + up[0] * y_shift, anchor[1] + up[1] * y_shift];
 
-    route_decoded_block(
+    route_decoded_block_grouped(
         fonts,
         &wrapped,
+        Some(&line_para_groups),
         start_anchor,
         height,
         rotation_rad,
@@ -454,6 +491,33 @@ pub fn route_mtext(
 fn route_decoded_block(
     fonts: &TextFontResources,
     block: &DecodedTextBlock,
+    anchor: [f64; 2],
+    base_height: f64,
+    rotation_rad: f64,
+    base_width_factor: f64,
+    base_oblique_rad: f64,
+    line_spacing_factor: f64,
+    h_align: HorizAlign,
+) -> RoutedTextOutput {
+    route_decoded_block_grouped(
+        fonts,
+        block,
+        None,
+        anchor,
+        base_height,
+        rotation_rad,
+        base_width_factor,
+        base_oblique_rad,
+        line_spacing_factor,
+        h_align,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_decoded_block_grouped(
+    fonts: &TextFontResources,
+    block: &DecodedTextBlock,
+    line_para_groups: Option<&[usize]>,
     anchor: [f64; 2],
     base_height: f64,
     rotation_rad: f64,
@@ -484,7 +548,27 @@ fn route_decoded_block(
 
     let line_step = h0 * line_spacing_factor;
 
+    let mut active_group: Option<usize> = None;
+    let mut grouped_search_text = String::new();
+    let mut grouped_char_boxes: Vec<RoutedCharBox> = Vec::new();
+
     for (line_idx, para) in block.paragraphs.iter().enumerate() {
+        let group_id = line_para_groups
+            .and_then(|g| g.get(line_idx).copied())
+            .unwrap_or(line_idx);
+        if active_group != Some(group_id) {
+            if !grouped_search_text.is_empty() {
+                debug_assert_eq!(
+                    grouped_search_text.chars().count(),
+                    grouped_char_boxes.len()
+                );
+                out.search_runs.push(RoutedSearchRun {
+                    text: core::mem::take(&mut grouped_search_text),
+                    char_boxes: core::mem::take(&mut grouped_char_boxes),
+                });
+            }
+            active_group = Some(group_id);
+        }
         let line_w = match h_align {
             HorizAlign::Left => 0.0,
             HorizAlign::Center | HorizAlign::Right => measure_paragraph_width(fonts, para, h0, wf0),
@@ -497,6 +581,8 @@ fn route_decoded_block(
         let line_y = -(line_idx as f64) * line_step;
         let inv_shx_h = 1.0 / fonts.shx_font.above.max(1.0);
         let mut shx_state = ShxEvalState::default();
+        let mut para_search_text = String::new();
+        let mut para_char_boxes: Vec<RoutedCharBox> = Vec::new();
 
         for span in para {
             let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
@@ -556,6 +642,11 @@ fn route_decoded_block(
                     if ch.is_control() {
                         continue;
                     }
+                    let char_origin = to_world_pt(inner_x, inner_y);
+                    let height_v = [
+                        (dir_v[0] + dir_u[0] * shear) * inner_h,
+                        (dir_v[1] + dir_u[1] * shear) * inner_h,
+                    ];
                     if fonts.routes_to_shx(ch) {
                         if let Some(glyph) = fonts.shx_font.eval_glyph(ch as u32) {
                             for s in &glyph.strokes {
@@ -570,20 +661,23 @@ fn route_decoded_block(
                                     color_aci_override: span.style.color_aci,
                                 });
                             }
-                            inner_x += glyph.advance * inner_h * eff_wf;
+                            let step = glyph.advance * inner_h * eff_wf;
+                            para_search_text.push(ch);
+                            para_char_boxes.push(RoutedCharBox {
+                                origin: char_origin,
+                                adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                height_v,
+                            });
+                            inner_x += step;
                         }
                     } else {
                         let adv_norm = fonts.ttf_char_advance(ch);
-                        let run_anchor = to_world_pt(inner_x, inner_y);
+                        let run_anchor = char_origin;
                         let bu = [dir_u[0] * inner_h * eff_wf, dir_u[1] * inner_h * eff_wf];
-                        let bv = [
-                            (dir_v[0] + dir_u[0] * shear) * inner_h,
-                            (dir_v[1] + dir_u[1] * shear) * inner_h,
-                        ];
                         out.ttf_runs.push(RoutedTtfRun {
                             anchor: run_anchor,
                             basis_u: bu,
-                            basis_v: bv,
+                            basis_v: height_v,
                             advance_units: adv_norm.max(0.1),
                             text: ch.to_string(),
                             font_name: span
@@ -594,7 +688,14 @@ fn route_decoded_block(
                             decor_flags,
                             color_aci_override: span.style.color_aci,
                         });
-                        inner_x += adv_norm * inner_h * eff_wf;
+                        let step = adv_norm * inner_h * eff_wf;
+                        para_search_text.push(ch);
+                        para_char_boxes.push(RoutedCharBox {
+                            origin: char_origin,
+                            adv_u: [dir_u[0] * step, dir_u[1] * step],
+                            height_v,
+                        });
+                        inner_x += step;
                     }
                 }
                 cursor_x += 1.4 * eff_h * eff_wf;
@@ -636,10 +737,18 @@ fn route_decoded_block(
                     });
                 };
 
+                let height_v = [
+                    (dir_v[0] + dir_u[0] * shear) * eff_h,
+                    (dir_v[1] + dir_u[1] * shear) * eff_h,
+                ];
                 for ch in text_str.chars() {
                     if ch.is_control() {
                         continue;
                     }
+                    let char_origin = [
+                        anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
+                        anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
+                    ];
                     if fonts.routes_to_shx(ch) {
                         flush_ttf(&mut ttf_acc, ttf_start_x, &mut ttf_adv_units, &mut out);
                         let start_x_norm = shx_state.pen_x * inv_shx_h;
@@ -669,7 +778,14 @@ fn route_decoded_block(
                             } else {
                                 glyph.advance
                             };
-                            cursor_x += adv * eff_h * eff_wf;
+                            let step = adv * eff_h * eff_wf;
+                            para_search_text.push(ch);
+                            para_char_boxes.push(RoutedCharBox {
+                                origin: char_origin,
+                                adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                height_v,
+                            });
+                            cursor_x += step;
                         }
                     } else {
                         shx_state = ShxEvalState::default();
@@ -680,7 +796,14 @@ fn route_decoded_block(
                         ttf_acc.push(ch);
                         let adv_norm = fonts.ttf_char_advance(ch);
                         ttf_adv_units += adv_norm;
-                        cursor_x += adv_norm * eff_h * eff_wf;
+                        let step = adv_norm * eff_h * eff_wf;
+                        para_search_text.push(ch);
+                        para_char_boxes.push(RoutedCharBox {
+                            origin: char_origin,
+                            adv_u: [dir_u[0] * step, dir_u[1] * step],
+                            height_v,
+                        });
+                        cursor_x += step;
                     }
                 }
                 flush_ttf(&mut ttf_acc, ttf_start_x, &mut ttf_adv_units, &mut out);
@@ -715,6 +838,23 @@ fn route_decoded_block(
                 }
             }
         }
+
+        if !para_search_text.is_empty() {
+            debug_assert_eq!(para_search_text.chars().count(), para_char_boxes.len());
+            grouped_search_text.push_str(&para_search_text);
+            grouped_char_boxes.extend(para_char_boxes);
+        }
+    }
+
+    if !grouped_search_text.is_empty() {
+        debug_assert_eq!(
+            grouped_search_text.chars().count(),
+            grouped_char_boxes.len()
+        );
+        out.search_runs.push(RoutedSearchRun {
+            text: grouped_search_text,
+            char_boxes: grouped_char_boxes,
+        });
     }
 
     out
@@ -1031,5 +1171,39 @@ mod tests {
                 prop_assert!(!out.shx_strokes.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn mtext_soft_wrap_preserves_logical_paragraph_search_run_and_non_cjk_1em_metrics() {
+        let fonts = TextFontResources::load_open_assets();
+        // Enclosed alphanumerics and geometric shapes outside is_cjk_char must preserve 1.0 em width.
+        assert!((fonts.ttf_char_advance('①') - 1.0).abs() < 1e-6);
+        assert!((fonts.ttf_char_advance('□') - 1.0).abs() < 1e-6);
+
+        // Two explicit paragraphs (`\P`) where paragraph 1 soft-wraps across multiple visual lines.
+        let routed = route_mtext(
+            &fonts,
+            r"建筑平面设计说明\P第二段",
+            [0.0, 0.0],
+            10.0,
+            32.0, // Forces soft wrap every ~3 CJK chars
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert_eq!(
+            routed.search_runs.len(),
+            2,
+            "soft-wrapped MTEXT must emit 1 logical search run per source paragraph"
+        );
+        assert_eq!(routed.search_runs[0].text, "建筑平面设计说明");
+        assert_eq!(routed.search_runs[0].char_boxes.len(), 8);
+        // Wrapped characters must span multiple distinct Y rows.
+        let y0 = routed.search_runs[0].char_boxes[0].origin[1];
+        let y_last = routed.search_runs[0].char_boxes[7].origin[1];
+        assert!(y_last < y0 - 5.0);
+        assert_eq!(routed.search_runs[1].text, "第二段");
+        assert_eq!(routed.search_runs[1].char_boxes.len(), 3);
     }
 }

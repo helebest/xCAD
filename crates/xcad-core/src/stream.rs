@@ -1,9 +1,10 @@
 use crate::xcf::{
-    decode_header_and_raw_chunks, xcf_align8, XcfChunkHeader, XcfClipVertex, XcfCompression,
-    XcfEntityRecord, XcfError, XcfHeader, XcfLayerRecord, XcfLayoutEntry, XcfLineRecord,
-    XcfSceneHead, XcfTextRecord, XcfTriRecord, XcfViewportRecord, ORDER_RESERVED_MASK, TAG_ENT0,
-    TAG_HEAD, TAG_LAY0, TAG_LIN0, TAG_LYR0, TAG_STR0, TAG_TRI0, TAG_TXT0, TAG_VPC0, TAG_VPT0,
-    XCF_MAGIC, XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
+    decode_header_and_raw_chunks, is_chunk_allowed_for_mode, read_str, xcf_align8, XcfCharBox,
+    XcfChunkHeader, XcfClipVertex, XcfCompression, XcfEntityRecord, XcfError, XcfHeader,
+    XcfImageRecord, XcfLayerRecord, XcfLayoutEntry, XcfLineRecord, XcfSceneHead, XcfSearchRun,
+    XcfTextRecord, XcfTileEntry, XcfTriRecord, XcfViewportRecord, ORDER_RESERVED_MASK, TAG_CHR0,
+    TAG_ENT0, TAG_HEAD, TAG_IMG0, TAG_LAY0, TAG_LIN0, TAG_LYR0, TAG_SRH0, TAG_STR0, TAG_TIL0,
+    TAG_TRI0, TAG_TXT0, TAG_VPC0, TAG_VPT0, XCF_MAGIC, XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
 };
 use core::mem::size_of;
 use xxhash_rust::xxh3::Xxh3;
@@ -113,10 +114,14 @@ fn expected_record_size(tag: [u8; 4]) -> Option<usize> {
         TAG_LYR0 => Some(size_of::<XcfLayerRecord>()),
         TAG_VPT0 => Some(size_of::<XcfViewportRecord>()),
         TAG_VPC0 => Some(size_of::<XcfClipVertex>()),
+        TAG_IMG0 => Some(size_of::<XcfImageRecord>()),
+        TAG_TIL0 => Some(size_of::<XcfTileEntry>()),
         TAG_LIN0 => Some(size_of::<XcfLineRecord>()),
         TAG_TRI0 => Some(size_of::<XcfTriRecord>()),
         TAG_TXT0 => Some(size_of::<XcfTextRecord>()),
         TAG_ENT0 => Some(size_of::<XcfEntityRecord>()),
+        TAG_SRH0 => Some(size_of::<XcfSearchRun>()),
+        TAG_CHR0 => Some(size_of::<XcfCharBox>()),
         _ => None,
     }
 }
@@ -147,8 +152,16 @@ pub struct XcfStreamValidator {
     has_head: bool,
     has_str0: bool,
     str0_len: usize,
+    /// Captured `STR0` bytes so streaming validation verifies exact UTF-8 boundaries across
+    /// `LAY0`/`LYR0`/`TXT0`/`IMG0`/`SRH0` and `SRH0` `chr_count == chars().count()` parity.
+    str0_bytes: Vec<u8>,
+    str_refs: Vec<(u32, u32)>,
+    search_runs_meta: Vec<(u32, u32, u32)>,
+    total_srh_bytes: usize,
     vpc_count: usize,
+    chr_count: usize,
     max_clip_end: usize,
+    max_chr_end: usize,
     max_str_end: usize,
 
     line_idx: u32,
@@ -192,8 +205,14 @@ impl XcfStreamValidator {
             has_head: false,
             has_str0: false,
             str0_len: 0,
+            str0_bytes: Vec::new(),
+            str_refs: Vec::new(),
+            search_runs_meta: Vec::new(),
+            total_srh_bytes: 0,
             vpc_count: 0,
+            chr_count: 0,
             max_clip_end: 0,
+            max_chr_end: 0,
             max_str_end: 0,
             line_idx: 0,
             tri_idx: 0,
@@ -310,6 +329,14 @@ impl XcfStreamValidator {
                             });
                         }
 
+                        let mode = hdr.mode()?;
+                        if !is_chunk_allowed_for_mode(mode, chunk_hdr.tag) {
+                            return Err(XcfError::DisallowedChunkForMode {
+                                mode: mode as u8,
+                                tag: chunk_hdr.tag,
+                            });
+                        }
+
                         if chunk_hdr.tag == TAG_HEAD {
                             if self.has_head {
                                 return Err(XcfError::DuplicateSingletonChunk(TAG_HEAD));
@@ -328,6 +355,7 @@ impl XcfStreamValidator {
                             }
                             self.has_str0 = true;
                             self.str0_len = payload_len;
+                            self.str0_bytes.reserve(payload_len);
                         } else if let Some(rec_sz) = expected_record_size(chunk_hdr.tag) {
                             if !payload_len.is_multiple_of(rec_sz) {
                                 return Err(XcfError::InvalidChunkRecordSize {
@@ -339,6 +367,11 @@ impl XcfStreamValidator {
                             if chunk_hdr.tag == TAG_VPC0 {
                                 self.vpc_count = self
                                     .vpc_count
+                                    .checked_add(payload_len / rec_sz)
+                                    .ok_or(XcfError::LengthOverflow)?;
+                            } else if chunk_hdr.tag == TAG_CHR0 {
+                                self.chr_count = self
+                                    .chr_count
                                     .checked_add(payload_len / rec_sz)
                                     .ok_or(XcfError::LengthOverflow)?;
                             }
@@ -356,8 +389,10 @@ impl XcfStreamValidator {
                         self.cur_padding_remaining = xcf_align8(payload_len) - payload_len;
                         self.rec_filled = 0;
                         self.cur_rec_size = match chunk_hdr.tag {
-                            TAG_HEAD | TAG_LAY0 | TAG_LYR0 | TAG_VPT0 | TAG_LIN0 | TAG_TRI0
-                            | TAG_TXT0 => expected_record_size(chunk_hdr.tag).unwrap_or(0),
+                            TAG_HEAD | TAG_LAY0 | TAG_LYR0 | TAG_VPT0 | TAG_IMG0 | TAG_TIL0
+                            | TAG_LIN0 | TAG_TRI0 | TAG_TXT0 | TAG_SRH0 => {
+                                expected_record_size(chunk_hdr.tag).unwrap_or(0)
+                            }
                             _ => 0,
                         };
 
@@ -379,6 +414,9 @@ impl XcfStreamValidator {
                     self.cur_payload_remaining -= take;
                     bytes = &bytes[take..];
 
+                    if self.cur_tag == TAG_STR0 {
+                        self.str0_bytes.extend_from_slice(slice);
+                    }
                     if self.cur_rec_size > 0 {
                         self.consume_records(slice)?;
                     }
@@ -450,6 +488,7 @@ impl XcfStreamValidator {
         if end > self.max_str_end {
             self.max_str_end = end;
         }
+        self.str_refs.push((off, len));
         Ok(())
     }
 
@@ -501,6 +540,87 @@ impl XcfStreamValidator {
                 if end > self.max_clip_end {
                     self.max_clip_end = end;
                 }
+            }
+            TAG_IMG0 => {
+                let img: XcfImageRecord = bytemuck::pod_read_unaligned(rec);
+                if (img.order_and_flags & ORDER_RESERVED_MASK) != 0 {
+                    return Err(XcfError::NonZeroReservedField(
+                        "XcfImageRecord.order_and_flags[22..24]",
+                    ));
+                }
+                self.record_str_ref(img.name_off, img.name_len)?;
+                if img.clip_vert_count != 0 && img.clip_vert_count < 3 {
+                    return Err(XcfError::InvalidClipVertexRange {
+                        start: img.clip_vert_start,
+                        count: img.clip_vert_count,
+                        total: self.vpc_count,
+                    });
+                }
+                let start = usize::try_from(img.clip_vert_start).map_err(|_| {
+                    XcfError::InvalidClipVertexRange {
+                        start: img.clip_vert_start,
+                        count: img.clip_vert_count,
+                        total: self.vpc_count,
+                    }
+                })?;
+                let count = usize::try_from(img.clip_vert_count).map_err(|_| {
+                    XcfError::InvalidClipVertexRange {
+                        start: img.clip_vert_start,
+                        count: img.clip_vert_count,
+                        total: self.vpc_count,
+                    }
+                })?;
+                let end = start
+                    .checked_add(count)
+                    .ok_or(XcfError::InvalidClipVertexRange {
+                        start: img.clip_vert_start,
+                        count: img.clip_vert_count,
+                        total: self.vpc_count,
+                    })?;
+                if end > self.max_clip_end {
+                    self.max_clip_end = end;
+                }
+            }
+            TAG_TIL0 => {
+                let tile: XcfTileEntry = bytemuck::pod_read_unaligned(rec);
+                if tile.reserved != [0; 2] {
+                    return Err(XcfError::NonZeroReservedField("XcfTileEntry.reserved"));
+                }
+            }
+            TAG_SRH0 => {
+                let srh: XcfSearchRun = bytemuck::pod_read_unaligned(rec);
+                self.total_srh_bytes = self
+                    .total_srh_bytes
+                    .checked_add(srh.text_len as usize)
+                    .ok_or(XcfError::LengthOverflow)?;
+                if self.total_srh_bytes > crate::xcf::MAX_SEARCH_SCAN_BYTES {
+                    return Err(XcfError::LengthOverflow);
+                }
+                self.record_str_ref(srh.text_off, srh.text_len)?;
+                let start =
+                    usize::try_from(srh.chr_start).map_err(|_| XcfError::InvalidCharBoxRange {
+                        start: srh.chr_start,
+                        count: srh.chr_count,
+                        total: self.chr_count,
+                    })?;
+                let count =
+                    usize::try_from(srh.chr_count).map_err(|_| XcfError::InvalidCharBoxRange {
+                        start: srh.chr_start,
+                        count: srh.chr_count,
+                        total: self.chr_count,
+                    })?;
+                let end = start
+                    .checked_add(count)
+                    .ok_or(XcfError::InvalidCharBoxRange {
+                        start: srh.chr_start,
+                        count: srh.chr_count,
+                        total: self.chr_count,
+                    })?;
+                if end > self.max_chr_end {
+                    self.max_chr_end = end;
+                }
+                self.search_runs_meta
+                    .push((srh.text_off, srh.text_len, srh.chr_count));
             }
             TAG_LIN0 => {
                 let line: XcfLineRecord = bytemuck::pod_read_unaligned(rec);
@@ -581,11 +701,31 @@ impl XcfStreamValidator {
                 total: self.vpc_count,
             });
         }
+        if self.max_chr_end > self.chr_count {
+            return Err(XcfError::InvalidCharBoxRange {
+                start: 0,
+                count: self.max_chr_end as u32,
+                total: self.chr_count,
+            });
+        }
         if self.max_str_end > self.str0_len {
             return Err(XcfError::InvalidStringSlice {
                 offset: 0,
                 len: u32::try_from(self.max_str_end).unwrap_or(u32::MAX),
             });
+        }
+        for &(off, len) in &self.str_refs {
+            let _ = read_str(&self.str0_bytes, off, len)?;
+        }
+        for &(off, len, chr_count) in &self.search_runs_meta {
+            let text = read_str(&self.str0_bytes, off, len)?;
+            let actual = text.chars().count();
+            if actual != chr_count as usize {
+                return Err(XcfError::SearchCharCountMismatch {
+                    expected: chr_count,
+                    actual,
+                });
+            }
         }
         let actual_checksum = self.hasher.digest();
         if actual_checksum != hdr.checksum_xxh3 {
@@ -771,5 +911,268 @@ mod tests {
         let converted_raw = decompress_frame_to_raw(&deflated).unwrap();
         let (_, decoded) = XcfScene::decode(&converted_raw).unwrap();
         assert_eq!(decoded, scene);
+    }
+
+    fn build_raw_frame_unchecked(mode: XcfMode, chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
+        let mut raw_chunks = Vec::new();
+        for &(tag, payload) in chunks {
+            let hdr = XcfChunkHeader {
+                tag,
+                payload_len: payload.len() as u32,
+            };
+            raw_chunks.extend_from_slice(bytemuck::bytes_of(&hdr));
+            raw_chunks.extend_from_slice(payload);
+            let pad = xcf_align8(payload.len()) - payload.len();
+            raw_chunks.extend_from_slice(&[0u8; 8][..pad]);
+        }
+        let mut header = XcfHeader::new(
+            XcfHeader::pack_mode_flags(mode, XcfCompression::Raw),
+            chunks.len() as u32,
+            raw_chunks.len() as u32,
+            0,
+        );
+        header.checksum_xxh3 = crate::xcf::compute_xcf_checksum(&header, &raw_chunks);
+        let mut out = Vec::with_capacity(32 + raw_chunks.len());
+        out.extend_from_slice(bytemuck::bytes_of(&header));
+        out.extend_from_slice(&raw_chunks);
+        out
+    }
+
+    #[test]
+    fn stream_validator_enforces_srh0_chr0_img0_til0_and_mode_chunk_rules() {
+        let head = XcfScene::empty_model().head;
+        let head_bytes = bytemuck::bytes_of(&head);
+
+        // 1. Valid SearchIndex frame across arbitrary chunk slicing (even 3-byte slices).
+        let text = "中文AB";
+        let srh = XcfSearchRun {
+            bbox_rte: [0.0, 0.0, 40.0, 10.0],
+            text_off: 0,
+            text_len: text.len() as u32,
+            chr_start: 0,
+            chr_count: 4,
+            entity_ref: crate::xcf::pack_entity_ref(0, 9),
+            layer_id: 0,
+            viewport_id: 0,
+            flags: 0,
+        };
+        let boxes = [XcfCharBox {
+            origin_rte: [0.0, 0.0],
+            adv_u: [10.0, 0.0],
+            height_v: [0.0, 10.0],
+        }; 4];
+        let valid_srh = build_raw_frame_unchecked(
+            XcfMode::SearchIndex,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_STR0, text.as_bytes()),
+                (TAG_SRH0, bytemuck::bytes_of(&srh)),
+                (TAG_CHR0, bytemuck::cast_slice(&boxes)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        for c in valid_srh.chunks(3) {
+            v.push(c).unwrap();
+        }
+        let idx = v.finish().unwrap();
+        assert_eq!(idx.chunks.len(), 4);
+
+        // 2. Stream validator rejects mismatched chr_count != text.chars().count() & invalid UTF-8.
+        let mut bad_srh = srh;
+        bad_srh.chr_count = 3;
+        let bad_chr_cnt_frame = build_raw_frame_unchecked(
+            XcfMode::SearchIndex,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_STR0, text.as_bytes()),
+                (TAG_SRH0, bytemuck::bytes_of(&bad_srh)),
+                (TAG_CHR0, bytemuck::cast_slice(&boxes)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        v.push(&bad_chr_cnt_frame).unwrap();
+        assert!(matches!(
+            v.finish(),
+            Err(XcfError::SearchCharCountMismatch {
+                expected: 3,
+                actual: 4
+            })
+        ));
+
+        let invalid_utf8: &[u8] = &[0xFF, 0xFE, 0xFD, 0xFC];
+        let mut utf8_srh = srh;
+        utf8_srh.text_len = 4;
+        let bad_utf8_frame = build_raw_frame_unchecked(
+            XcfMode::SearchIndex,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_STR0, invalid_utf8),
+                (TAG_SRH0, bytemuck::bytes_of(&utf8_srh)),
+                (TAG_CHR0, bytemuck::cast_slice(&boxes)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        v.push(&bad_utf8_frame).unwrap();
+        assert!(matches!(v.finish(), Err(XcfError::InvalidUtf8String)));
+
+        // 3. Stream validator rejects IMG0 clip_vert_count == 2 and TIL0 reserved != [0, 0].
+        let bad_img = XcfImageRecord {
+            origin_rte: [0.0, 0.0],
+            u_extent: [10.0, 0.0],
+            v_extent: [0.0, 10.0],
+            asset_hash64: 0,
+            clip_vert_start: 0,
+            clip_vert_count: 2,
+            order_and_flags: pack_order_and_flags(1, 0),
+            entity_idx: 0,
+            name_off: 0,
+            name_len: 1,
+            pixel_width: 10,
+            pixel_height: 10,
+            layer_id: 0,
+            viewport_id: 0,
+            alpha: 255,
+        };
+        let bad_img_frame = build_raw_frame_unchecked(
+            XcfMode::Compact,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_STR0, b"a"),
+                (TAG_VPC0, bytemuck::cast_slice(&[[0.0f32, 0.0]; 3])),
+                (TAG_IMG0, bytemuck::bytes_of(&bad_img)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        assert!(matches!(
+            v.push(&bad_img_frame),
+            Err(XcfError::InvalidClipVertexRange { count: 2, .. })
+        ));
+
+        let bad_tile = XcfTileEntry {
+            bbox_rte: [0.0; 4],
+            hilbert_code: 0,
+            prim_count: 1,
+            raw_byte_len: 64,
+            entity_count: 1,
+            etag_xxh3: 0,
+            tile_id: 0,
+            grid_x: 0,
+            grid_y: 0,
+            grid_order: 2,
+            flags: 0,
+            reserved: [1, 0],
+        };
+        let bad_tile_frame = build_raw_frame_unchecked(
+            XcfMode::ProgressiveLod0,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_TIL0, bytemuck::bytes_of(&bad_tile)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        assert!(matches!(
+            v.push(&bad_tile_frame),
+            Err(XcfError::NonZeroReservedField("XcfTileEntry.reserved"))
+        ));
+
+        // 4. Stream validator rejects disallowed chunks per mode (TIL0 in ProgressiveTile, LIN0 in SearchIndex).
+        let bad_mode_frame = build_raw_frame_unchecked(
+            XcfMode::ProgressiveTile,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_TIL0, bytemuck::bytes_of(&bad_tile)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        assert!(matches!(
+            v.push(&bad_mode_frame),
+            Err(XcfError::DisallowedChunkForMode { tag: TAG_TIL0, .. })
+        ));
+    }
+
+    #[test]
+    fn stream_validator_rejects_non_utf8_img0_name_and_excess_srh0_scan_bytes() {
+        let head = XcfSceneHead {
+            wcs_extents: [0.0, 0.0, 10.0, 10.0],
+            origin_f64: [0.0, 0.0],
+            ltscale: 1.0,
+            ins_units: 4,
+            measurement: 1,
+            layout_kind: 0,
+            psltscale: 1,
+            bg_hint: 0,
+            reserved: [0; 6],
+        };
+        let head_bytes = bytemuck::bytes_of(&head);
+
+        // 1. IMG0 name_off/name_len pointing inside invalid UTF-8 bytes in STR0 must be rejected.
+        let bad_utf8_str0 = [0xFFu8, 0xFE, 0xFD, 0xFC];
+        let bad_img = XcfImageRecord {
+            origin_rte: [0.0, 0.0],
+            u_extent: [10.0, 0.0],
+            v_extent: [0.0, 10.0],
+            asset_hash64: 1,
+            clip_vert_start: 0,
+            clip_vert_count: 0,
+            order_and_flags: 1,
+            entity_idx: 0,
+            name_off: 0,
+            name_len: 4,
+            pixel_width: 10,
+            pixel_height: 10,
+            layer_id: 0,
+            viewport_id: 0,
+            alpha: 255,
+        };
+        let bad_utf8_frame = build_raw_frame_unchecked(
+            XcfMode::Compact,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_STR0, &bad_utf8_str0),
+                (TAG_IMG0, bytemuck::bytes_of(&bad_img)),
+            ],
+        );
+        let mut v = XcfStreamValidator::new();
+        v.push(&bad_utf8_frame).unwrap();
+        assert!(matches!(v.finish(), Err(XcfError::InvalidUtf8String)));
+        assert!(matches!(
+            XcfScene::decode(&bad_utf8_frame),
+            Err(XcfError::InvalidUtf8String)
+        ));
+
+        // 2. Overlapping SRH0 records exceeding MAX_SEARCH_SCAN_BYTES (64 MiB) must be rejected.
+        let big_str = vec![b'A'; 1024 * 1024]; // 1 MiB valid UTF-8
+        let run = XcfSearchRun {
+            bbox_rte: [0.0, 0.0, 1.0, 1.0],
+            text_off: 0,
+            text_len: big_str.len() as u32,
+            chr_start: 0,
+            chr_count: big_str.len() as u32,
+            entity_ref: u32::MAX,
+            layer_id: 0,
+            viewport_id: 0,
+            flags: 0,
+        };
+        let mut srh_payload = Vec::with_capacity(65 * size_of::<XcfSearchRun>());
+        for _ in 0..65 {
+            srh_payload.extend_from_slice(bytemuck::bytes_of(&run));
+        }
+        let srh_bomb_frame = build_raw_frame_unchecked(
+            XcfMode::SearchIndex,
+            &[
+                (TAG_HEAD, head_bytes),
+                (TAG_STR0, &big_str),
+                (TAG_SRH0, &srh_payload),
+            ],
+        );
+        let mut v2 = XcfStreamValidator::new();
+        assert!(matches!(
+            v2.push(&srh_bomb_frame),
+            Err(XcfError::LengthOverflow)
+        ));
+        assert!(matches!(
+            XcfScene::decode(&srh_bomb_frame),
+            Err(XcfError::LengthOverflow)
+        ));
     }
 }

@@ -95,8 +95,13 @@ export class XCadViewer {
       this.resizeObserver.observe(canvas);
     }
 
-    // Re-rasterize glyph atlas automatically once `@font-face` fonts finish loading,
-    // skipping redundant full-scene re-renders when no TXT0 runs exist.
+    // Auto-upgrade lazy CJK `unicode-range` `.woff2` glyphs as soon as `loadingdone` fires,
+    // plus refresh once initial `document.fonts.ready` settles when TXT0 runs exist.
+    this.renderer.setOnGlyphAtlasInvalidated(() => {
+      if (!this.disposed && this.renderer.hasTextContent()) {
+        this.scheduleRender();
+      }
+    });
     if (typeof document !== 'undefined' && document.fonts && 'ready' in document.fonts) {
       void document.fonts.ready.then(() => {
         if (!this.disposed) {
@@ -442,6 +447,7 @@ export class XCadViewer {
     this.canvas.removeEventListener('wheel', this.onWheelBound);
     this.canvas.removeEventListener('dblclick', this.onDblClickBound);
 
+    this.renderer.setOnGlyphAtlasInvalidated(null);
     this.renderer.dispose();
     this.workerBridge.dispose();
     // Touch gl reference cleanly so TS strict mode does not warn on unused private field.

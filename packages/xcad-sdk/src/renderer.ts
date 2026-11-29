@@ -232,6 +232,7 @@ export class XCadWebGL2Renderer {
   private readonly resolveColorRb: WebGLRenderbuffer;
 
   private readonly glyphAtlas: GlyphAtlas;
+  private onGlyphAtlasInvalidated: (() => void) | null = null;
   private readonly maxSamples: number;
   private fbWidth = 0;
   private fbHeight = 0;
@@ -388,7 +389,13 @@ export class XCadWebGL2Renderer {
     this.fboResolve = this.allocFbo();
     this.resolveColorRb = this.allocRenderbuffer();
 
-    this.glyphAtlas = new GlyphAtlas(gl, options.fontFamily);
+    this.glyphAtlas = new GlyphAtlas(gl, options.fontFamily, () => {
+      if (!this.disposed) {
+        this.textCacheKey = null;
+        this.textCacheSlices.clear();
+        this.onGlyphAtlasInvalidated?.();
+      }
+    });
   }
 
   private allocBuffer(): WebGLBuffer {
@@ -619,6 +626,10 @@ export class XCadWebGL2Renderer {
       if (b.kind === 'text' && b.runs.length > 0) return true;
     }
     return false;
+  }
+
+  setOnGlyphAtlasInvalidated(cb: (() => void) | null): void {
+    this.onGlyphAtlasInvalidated = cb;
   }
 
   resetGlyphAtlas(): void {

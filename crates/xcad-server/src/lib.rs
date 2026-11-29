@@ -1,39 +1,54 @@
 pub mod auth;
 pub mod converter;
+pub mod raster;
+pub mod scheduler;
 
 use crate::auth::{authorize_header, now_unix_secs, AuthMode};
-use crate::converter::{ConvertError, DrawingConverter, SandboxVectorizerConverter};
+use crate::converter::{
+    ConvertError, ConvertedLayoutBundle, ConvertedTile, DrawingConverter, ParsedDrawing,
+    SandboxVectorizerConverter,
+};
+use crate::raster::{
+    has_supported_raster_magic, is_supported_raster_extension, normalize_raster_upload,
+    NormalizedRaster, RasterError, MAX_COMPANION_IMAGES, MAX_COMPANION_IMAGE_BYTES,
+};
+use crate::scheduler::{ConversionScheduler, TaskKey, TaskToken};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Request, State},
     http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use flate2::{write::GzEncoder, Compression};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempDir};
-use tokio::sync::Semaphore;
 use uuid::Uuid;
-use xcad_core::XCF_PROTOCOL_VERSION;
+use xcad_core::{XcfMode, XCF_PROTOCOL_VERSION};
+use xcad_dwg_sandbox::CadDocument;
 use xcad_storage::{
-    NewDocumentInput, NewLayoutInput, NewRevisionInput, PackStore, StorageError, StorageRepo,
-    VolumeKind, XcpkCodec,
+    IncompleteLayoutRecord, LayoutRecord, NewDocumentInput, NewLayoutTileInput, NewLayoutV2Input,
+    NewRevisionInput, PackStore, RasterAssetRecord, StorageError, StorageRepo, VolumeKind,
+    XcpkCodec,
 };
+use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
 
-/// Maximum multipart HTTP request body size (105 MiB to allow multipart boundary overhead).
-pub const MAX_MULTIPART_BODY_BYTES: usize = 105 * 1024 * 1024;
+/// Maximum multipart HTTP request body size (256 MiB to support 1 CAD drawing + companion rasters).
+pub const MAX_MULTIPART_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum allowed uploaded drawing file size (100 MiB).
 pub const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Default concurrency limit for drawing conversion tasks.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
+/// Maximum interactive boost wait budget before returning `202 Accepted`.
+const INTERACTIVE_WAIT_BUDGET: Duration = Duration::from_millis(250);
 
 /// Configuration for building an `xcad-server` application instance.
 #[derive(Clone, Debug)]
@@ -42,6 +57,9 @@ pub struct ServerConfig {
     pub auth_mode: AuthMode,
     pub max_concurrent_conversions: usize,
     pub max_upload_bytes: u64,
+    /// Primitive threshold above which layouts switch from `Compact` to `LOD0 + Hilbert Tiles`.
+    /// Defaults to `usize::MAX` in `M2c` so `main` stays `Compact` until `M2d` `TileStreamer` lands.
+    pub progressive_threshold_prims: usize,
 }
 
 impl ServerConfig {
@@ -52,6 +70,7 @@ impl ServerConfig {
             auth_mode: AuthMode::Open,
             max_concurrent_conversions: DEFAULT_MAX_CONCURRENCY,
             max_upload_bytes: MAX_UPLOAD_FILE_BYTES,
+            progressive_threshold_prims: usize::MAX,
         }
     }
 }
@@ -62,14 +81,16 @@ pub struct AppState {
     pub repo: Arc<StorageRepo>,
     pub pack: Arc<PackStore>,
     pub converter: Arc<dyn DrawingConverter>,
-    pub convert_semaphore: Arc<Semaphore>,
+    pub scheduler: Arc<ConversionScheduler>,
     pub auth_mode: AuthMode,
     pub max_upload_bytes: u64,
+    pub progressive_threshold_prims: usize,
     _ephemeral_dir: Option<Arc<TempDir>>,
 }
 
 impl AppState {
-    /// Initializes storage and converter state from `ServerConfig`.
+    /// Initializes storage, converter, preemptive scheduler, and triggers atomic startup
+    /// crash recovery for any layouts stuck in `'building'` state.
     pub fn from_config(
         config: ServerConfig,
         converter: Arc<dyn DrawingConverter>,
@@ -79,17 +100,216 @@ impl AppState {
         let pack_dir = config.data_dir.join("packs");
         let repo = Arc::new(StorageRepo::open(db_path)?);
         let pack = Arc::new(PackStore::open(pack_dir)?);
-        let permits = config.max_concurrent_conversions.max(1);
-        Ok(Self {
+        let scheduler = Arc::new(ConversionScheduler::new(config.max_concurrent_conversions));
+
+        let state = Self {
             repo,
             pack,
             converter,
-            convert_semaphore: Arc::new(Semaphore::new(permits)),
+            scheduler,
             auth_mode: config.auth_mode,
             max_upload_bytes: config.max_upload_bytes,
+            progressive_threshold_prims: config.progressive_threshold_prims,
             _ephemeral_dir: None,
-        })
+        };
+
+        state.trigger_startup_recovery()?;
+        Ok(state)
     }
+
+    fn trigger_startup_recovery(&self) -> Result<(), StorageError> {
+        let incomplete = self.repo.list_incomplete_layouts()?;
+        if incomplete.is_empty() {
+            return Ok(());
+        }
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            for item in incomplete {
+                let token = self.scheduler.register_task(vec![
+                    TaskKey::Layout(item.layout_id.clone()),
+                    TaskKey::Search(item.layout_id.clone()),
+                ]);
+                let state = self.clone();
+                handle.spawn(async move {
+                    let _permit = match state.scheduler.acquire_for_task(&token).await {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let _ = state.repo.mark_layout_failed(&item.layout_id);
+                            token.finish();
+                            return;
+                        }
+                    };
+                    let state_blocking = state.clone();
+                    let item_c = item.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        recover_single_layout_blocking(&state_blocking, &item_c);
+                    })
+                    .await;
+                    token.finish();
+                });
+            }
+        } else {
+            for item in incomplete {
+                recover_single_layout_blocking(self, &item);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecord) {
+    let source_bytes = match state.pack.read_slice_decoded(
+        VolumeKind::Source,
+        item.source_vol_seq,
+        item.source_offset,
+    ) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            let _ = state.repo.mark_layout_failed(&item.layout_id);
+            return;
+        }
+    };
+
+    let parsed = match state
+        .converter
+        .parse_source_bytes(&item.title, &source_bytes)
+    {
+        Ok(p) => p,
+        Err(_) => {
+            let _ = state.repo.mark_layout_failed(&item.layout_id);
+            return;
+        }
+    };
+
+    let bundle = match parsed {
+        ParsedDrawing::Cad(doc) => {
+            let raster_hashes: HashMap<String, u64> = state
+                .repo
+                .get_raster_bindings_for_revision(&item.rev_id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let opts = VectorizeOptions {
+                progressive_threshold_prims: state.progressive_threshold_prims,
+                raster_hashes,
+            };
+            let idx = usize::try_from(item.layout_index).unwrap_or(0);
+            match state.converter.vectorize_layout(&doc, idx, &opts) {
+                Ok(b) => b,
+                Err(_) => {
+                    let _ = state.repo.mark_layout_failed(&item.layout_id);
+                    return;
+                }
+            }
+        }
+        ParsedDrawing::PreConverted { mut layouts, .. } => {
+            let idx = usize::try_from(item.layout_index).unwrap_or(0);
+            if idx < layouts.len() {
+                layouts.swap_remove(idx)
+            } else if let Some(first) = layouts.into_iter().next() {
+                first
+            } else {
+                let _ = state.repo.mark_layout_failed(&item.layout_id);
+                return;
+            }
+        }
+    };
+
+    if persist_and_replace_layout_blocking(
+        &state.pack,
+        &state.repo,
+        &item.rev_id,
+        &item.layout_id,
+        item.layout_index,
+        bundle,
+        true,
+    )
+    .is_err()
+    {
+        let _ = state.repo.mark_layout_failed(&item.layout_id);
+    }
+}
+
+fn persist_and_replace_layout_blocking(
+    pack: &PackStore,
+    repo: &StorageRepo,
+    rev_id: &str,
+    layout_id: &str,
+    layout_index: i64,
+    bundle: ConvertedLayoutBundle,
+    increment_generation: bool,
+) -> Result<i64, ApiError> {
+    let primary_slice = pack
+        .append_zstd(VolumeKind::Xcf2d, &bundle.primary_xcf_raw_bytes, 3)
+        .map_err(|e| ApiError::internal(format!("failed persisting primary XCF slice: {e}")))?;
+    let primary_etag = format!("{:016x}", primary_slice.checksum_xxh3);
+
+    let (search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag) =
+        if let Some(ref search_bytes) = bundle.search_xcf_raw_bytes {
+            let s_slice = pack
+                .append_zstd(VolumeKind::Xcf2d, search_bytes, 3)
+                .map_err(|e| {
+                    ApiError::internal(format!("failed persisting search.xcf slice: {e}"))
+                })?;
+            (
+                s_slice.vol_seq,
+                s_slice.offset,
+                s_slice.stored_len,
+                s_slice.raw_len,
+                format!("{:016x}", s_slice.checksum_xxh3),
+            )
+        } else {
+            (0, 0, 0, 0, String::new())
+        };
+
+    let mut tile_inputs = Vec::with_capacity(bundle.tiles.len());
+    for tile in bundle.tiles {
+        let t_slice = pack
+            .append_zstd(VolumeKind::Xcf2d, &tile.xcf_raw_bytes, 3)
+            .map_err(|e| ApiError::internal(format!("failed persisting tile XCF slice: {e}")))?;
+        tile_inputs.push(NewLayoutTileInput {
+            layout_id: layout_id.to_string(),
+            tile_id: tile.tile_id,
+            rev_id: rev_id.to_string(),
+            hilbert_code: tile.hilbert_code,
+            bbox_rte: tile.bbox_rte,
+            xcf_vol_seq: t_slice.vol_seq,
+            xcf_offset: t_slice.offset,
+            xcf_stored_len: t_slice.stored_len,
+            xcf_raw_len: t_slice.raw_len,
+            etag_xxh3: tile.etag_xxh3,
+            prim_count: tile.prim_count,
+            state: "ready".to_string(),
+        });
+    }
+
+    let layout_input = NewLayoutV2Input {
+        layout_id: layout_id.to_string(),
+        rev_id: rev_id.to_string(),
+        layout_index,
+        name: bundle.name,
+        is_paper: bundle.is_paper,
+        xcf_vol_seq: primary_slice.vol_seq,
+        xcf_offset: primary_slice.offset,
+        xcf_stored_len: primary_slice.stored_len,
+        xcf_raw_len: primary_slice.raw_len,
+        etag: primary_etag,
+        prim_count: bundle.prim_count,
+        xcf_mode: bundle.primary_mode,
+        tile_count: u32::try_from(tile_inputs.len()).unwrap_or(u32::MAX),
+        conversion_state: "ready".to_string(),
+        layout_generation: 1,
+        search_vol_seq,
+        search_offset,
+        search_stored_len,
+        search_raw_len,
+        search_etag,
+    };
+
+    repo.replace_layout_atomically(&layout_input, &tile_inputs, increment_generation)
+        .map_err(|e| {
+            ApiError::internal(format!("failed committing atomic layout replacement: {e}"))
+        })
 }
 
 /// JSON payload returned by `GET /healthz` and `GET /api/v1/health`.
@@ -113,6 +333,12 @@ pub struct LayoutDto {
     pub xcf_stored_len: u64,
     pub etag: String,
     pub xcf_url: String,
+    pub xcf_mode: u8,
+    pub tile_count: u32,
+    pub conversion_state: String,
+    pub layout_generation: i64,
+    pub tiles_url: String,
+    pub search_url: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -137,6 +363,37 @@ pub struct DrawingDetailDto {
     pub status: Option<String>,
     pub created_at_ms: i64,
     pub layouts: Vec<LayoutDto>,
+    pub missing_images: Vec<String>,
+    pub raster_bindings: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TileManifestEntryDto {
+    pub tile_id: u16,
+    pub hilbert_code: u32,
+    pub bbox_rte: [f32; 4],
+    pub prim_count: u32,
+    pub xcf_raw_len: u64,
+    pub xcf_stored_len: u64,
+    pub etag_xxh3: String,
+    pub state: String,
+    pub xcf_url: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutTilesManifestDto {
+    pub doc_id: String,
+    pub layout_id: String,
+    pub xcf_mode: u8,
+    pub conversion_state: String,
+    pub layout_generation: i64,
+    pub search_state: String,
+    pub search_etag: String,
+    pub search_url: String,
+    pub tile_count: u32,
+    pub tiles: Vec<TileManifestEntryDto>,
 }
 
 #[derive(Serialize)]
@@ -185,6 +442,15 @@ impl ApiError {
     }
 }
 
+impl From<RasterError> for ApiError {
+    fn from(value: RasterError) -> Self {
+        match value {
+            RasterError::BadRequest(msg) => Self::bad_request(msg),
+            RasterError::PayloadTooLarge(msg) => Self::payload_too_large(msg),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (
@@ -203,6 +469,88 @@ fn now_epoch_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
         .unwrap_or(0)
+}
+
+fn format_hash64_hex(hash64: u64) -> String {
+    format!("{hash64:016x}")
+}
+
+fn format_raster_bindings(bindings: &BTreeMap<String, u64>) -> BTreeMap<String, String> {
+    bindings
+        .iter()
+        .map(|(k, v)| (k.clone(), format_hash64_hex(*v)))
+        .collect()
+}
+
+fn compute_missing_images(expected: &[String], bindings: &BTreeMap<String, u64>) -> Vec<String> {
+    expected
+        .iter()
+        .filter(|name| !bindings.contains_key(*name))
+        .cloned()
+        .collect()
+}
+
+fn layout_record_to_dto(doc_id: &str, l: LayoutRecord) -> LayoutDto {
+    let xcf_url = format!("/api/v1/drawings/{doc_id}/layouts/{}/xcf", l.layout_id);
+    let tiles_url = format!("/api/v1/drawings/{doc_id}/layouts/{}/tiles", l.layout_id);
+    let search_url = format!(
+        "/api/v1/drawings/{doc_id}/layouts/{}/search.xcf",
+        l.layout_id
+    );
+    LayoutDto {
+        layout_id: l.layout_id,
+        layout_index: l.layout_index,
+        name: l.name,
+        is_paper: l.is_paper,
+        prim_count: l.prim_count,
+        xcf_raw_len: l.xcf_raw_len,
+        xcf_stored_len: l.xcf_stored_len,
+        etag: l.etag,
+        xcf_url,
+        xcf_mode: l.xcf_mode,
+        tile_count: l.tile_count,
+        conversion_state: l.conversion_state,
+        layout_generation: l.layout_generation,
+        tiles_url,
+        search_url,
+    }
+}
+
+fn load_drawing_detail_dto(
+    repo: &StorageRepo,
+    doc_id: &str,
+) -> Result<Option<DrawingDetailDto>, StorageError> {
+    let Some(detail) = repo.get_document_detail(doc_id)? else {
+        return Ok(None);
+    };
+    let (missing_images, raster_bindings) = if let Some(ref rev) = detail.revision {
+        let bindings = repo.get_raster_bindings_for_revision(&rev.rev_id)?;
+        let expected = repo.get_expected_rasters_for_revision(&rev.rev_id)?;
+        let missing = compute_missing_images(&expected, &bindings);
+        (missing, format_raster_bindings(&bindings))
+    } else {
+        (Vec::new(), BTreeMap::new())
+    };
+
+    let layouts = detail
+        .layouts
+        .into_iter()
+        .map(|l| layout_record_to_dto(&detail.document.doc_id, l))
+        .collect();
+
+    Ok(Some(DrawingDetailDto {
+        doc_id: detail.document.doc_id,
+        title: detail.document.title,
+        rev_id: detail.revision.as_ref().map(|r| r.rev_id.clone()),
+        rev_no: detail.revision.as_ref().map(|r| r.rev_no),
+        source_sha256: detail.revision.as_ref().map(|r| r.source_sha256.clone()),
+        source_format: detail.revision.as_ref().map(|r| r.source_format.clone()),
+        status: detail.revision.as_ref().map(|r| r.status.clone()),
+        created_at_ms: detail.document.created_at_ms,
+        layouts,
+        missing_images,
+        raster_bindings,
+    }))
 }
 
 async fn health_handler() -> Json<HealthResponse> {
@@ -231,12 +579,14 @@ async fn auth_middleware(State(state): State<AppState>, req: Request, next: Next
 }
 
 async fn cors_layer(req: Request, next: Next) -> Response {
+    let is_layout_route = req.uri().path().contains("/layouts/");
     let mut response = if req.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
         next.run(req).await
     };
 
+    let expose_retry = is_layout_route || response.headers().contains_key(header::RETRY_AFTER);
     let headers = response.headers_mut();
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
@@ -252,7 +602,11 @@ async fn cors_layer(req: Request, next: Next) -> Response {
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        HeaderValue::from_static("ETag"),
+        if expose_retry {
+            HeaderValue::from_static("ETag, Retry-After")
+        } else {
+            HeaderValue::from_static("ETag")
+        },
     );
     response
 }
@@ -265,31 +619,225 @@ fn map_multipart_error(err: axum::extract::multipart::MultipartError, context: &
     }
 }
 
+struct PendingBgTile {
+    layout_id: String,
+    tile: ConvertedTile,
+}
+
+struct PendingBgSearch {
+    layout_id: String,
+    search_bytes: Vec<u8>,
+}
+
+struct PendingSecondaryLayout {
+    rev_id: String,
+    layout_id: String,
+    layout_index: i64,
+    doc: Arc<CadDocument>,
+    raster_hashes: HashMap<String, u64>,
+}
+
+struct UploadCommitResult {
+    detail: DrawingDetailDto,
+    bg_tiles: Vec<PendingBgTile>,
+    bg_search: Option<PendingBgSearch>,
+    bg_secondary_layouts: Vec<PendingSecondaryLayout>,
+}
+
+struct PersistedRasters {
+    assets: Vec<RasterAssetRecord>,
+    refs: Vec<(String, u64)>,
+}
+
+fn persist_rasters_dedup(
+    pack: &PackStore,
+    repo: &StorageRepo,
+    rasters: &[NormalizedRaster],
+) -> Result<PersistedRasters, ApiError> {
+    let mut assets = Vec::with_capacity(rasters.len());
+    let mut refs = Vec::with_capacity(rasters.len());
+    let mut seen_hashes: HashMap<u64, RasterAssetRecord> = HashMap::new();
+
+    for r in rasters {
+        let asset_rec = if let Some(existing) = seen_hashes.get(&r.asset_hash64) {
+            existing.clone()
+        } else if let Some(existing_db) = repo
+            .get_raster_asset_by_hash(r.asset_hash64)
+            .map_err(|e| ApiError::internal(format!("failed checking raster dedup: {e}")))?
+        {
+            seen_hashes.insert(r.asset_hash64, existing_db.clone());
+            existing_db
+        } else {
+            let slice = pack
+                .append_raw(VolumeKind::RASTER, &r.stored_bytes)
+                .map_err(|e| ApiError::internal(format!("failed persisting raster pack: {e}")))?;
+            let rec = RasterAssetRecord {
+                asset_hash64: r.asset_hash64,
+                mime_type: r.mime_type.to_string(),
+                width: r.width,
+                height: r.height,
+                vol_seq: slice.vol_seq,
+                offset: slice.offset,
+                stored_len: slice.stored_len,
+            };
+            seen_hashes.insert(r.asset_hash64, rec.clone());
+            rec
+        };
+        assets.push(asset_rec);
+        refs.push((r.normalized_basename.clone(), r.asset_hash64));
+    }
+    Ok(PersistedRasters { assets, refs })
+}
+
+async fn read_companion_image_field(
+    field: &mut axum::extract::multipart::Field<'_>,
+    filename: &str,
+) -> Result<Vec<u8>, ApiError> {
+    let mut raw = Vec::new();
+    let mut total_bytes: u64 = 0;
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|e| map_multipart_error(e, "failed reading companion image chunk"))?
+    {
+        total_bytes = total_bytes
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| ApiError::payload_too_large("companion image size overflow"))?;
+        if total_bytes > MAX_COMPANION_IMAGE_BYTES {
+            return Err(ApiError::payload_too_large(format!(
+                "companion image '{filename}' exceeds 32 MiB limit"
+            )));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    if raw.is_empty() {
+        return Err(ApiError::bad_request(format!(
+            "companion image '{filename}' is empty"
+        )));
+    }
+    Ok(raw)
+}
+
 async fn upload_drawing_handler(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<(StatusCode, Json<DrawingDetailDto>), ApiError> {
     let mut uploaded_file: Option<(String, NamedTempFile, String, u64)> = None;
+    let mut raw_companion_images: Vec<(String, Vec<u8>)> = Vec::new();
 
     while let Some(mut field) = multipart
         .next_field()
         .await
         .map_err(|e| map_multipart_error(e, "malformed multipart payload"))?
     {
-        let field_name = field.name().unwrap_or("");
-        if field_name != "file" && field_name != "drawing" {
-            continue;
-        }
-        let filename = field
+        let field_name = field.name().unwrap_or("").to_string();
+        let filename_opt = field
             .file_name()
             .map(ToOwned::to_owned)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "untitled.dxf".to_string());
+            .filter(|s| !s.trim().is_empty());
 
+        let is_explicit_image_field = matches!(
+            field_name.as_str(),
+            "image" | "images" | "raster" | "rasters"
+        );
+        let is_file_field = matches!(field_name.as_str(), "file" | "drawing" | "files");
+
+        if !is_explicit_image_field && !is_file_field {
+            continue;
+        }
+
+        let mut first_chunk: Option<bytes::Bytes> = None;
+        let treat_as_image = if is_explicit_image_field {
+            true
+        } else if field_name != "drawing"
+            && filename_opt
+                .as_deref()
+                .is_some_and(is_supported_raster_extension)
+        {
+            // Preserve magic-byte sniffing on `file`: only route a `.png/.jpg/...` part on `file`
+            // into companion images when a primary drawing is already present OR its leading bytes
+            // actually match a supported raster magic header (so a DWG/DXF/XCF named `wrong.png`
+            // still reaches `SandboxVectorizerConverter`).
+            let peek = field
+                .chunk()
+                .await
+                .map_err(|e| map_multipart_error(e, "failed reading multipart chunk"))?;
+            let is_raster_magic = peek.as_deref().is_some_and(has_supported_raster_magic);
+            first_chunk = peek;
+            uploaded_file.is_some() || is_raster_magic
+        } else {
+            false
+        };
+
+        if treat_as_image {
+            if raw_companion_images.len() >= MAX_COMPANION_IMAGES {
+                return Err(ApiError::bad_request(format!(
+                    "at most {MAX_COMPANION_IMAGES} companion raster images are allowed per upload"
+                )));
+            }
+            let img_name = filename_opt.ok_or_else(|| {
+                ApiError::bad_request("companion image field must include a filename")
+            })?;
+            let mut raw = Vec::new();
+            if let Some(first) = first_chunk {
+                let mut total_bytes: u64 = first.len() as u64;
+                if total_bytes > MAX_COMPANION_IMAGE_BYTES {
+                    return Err(ApiError::payload_too_large(format!(
+                        "companion image '{img_name}' exceeds 32 MiB limit"
+                    )));
+                }
+                raw.extend_from_slice(&first);
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| map_multipart_error(e, "failed reading companion image chunk"))?
+                {
+                    total_bytes = total_bytes.checked_add(chunk.len() as u64).ok_or_else(|| {
+                        ApiError::payload_too_large("companion image size overflow")
+                    })?;
+                    if total_bytes > MAX_COMPANION_IMAGE_BYTES {
+                        return Err(ApiError::payload_too_large(format!(
+                            "companion image '{img_name}' exceeds 32 MiB limit"
+                        )));
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+                if raw.is_empty() {
+                    return Err(ApiError::bad_request(format!(
+                        "companion image '{img_name}' is empty"
+                    )));
+                }
+            } else {
+                raw = read_companion_image_field(&mut field, &img_name).await?;
+            }
+            raw_companion_images.push((img_name, raw));
+            continue;
+        }
+
+        if uploaded_file.is_some() {
+            return Err(ApiError::bad_request(
+                "at most one CAD drawing file may be uploaded per request",
+            ));
+        }
+
+        let filename = filename_opt.unwrap_or_else(|| "untitled.dxf".to_string());
         let mut tmp = NamedTempFile::new()
             .map_err(|e| ApiError::internal(format!("failed to create upload temp file: {e}")))?;
         let mut hasher = Sha256::new();
         let mut total_bytes: u64 = 0;
+
+        if let Some(first) = first_chunk {
+            total_bytes = first.len() as u64;
+            if total_bytes > state.max_upload_bytes {
+                return Err(ApiError::payload_too_large(format!(
+                    "uploaded file exceeds limit of {} bytes",
+                    state.max_upload_bytes
+                )));
+            }
+            hasher.update(&first);
+            tmp.write_all(&first)
+                .map_err(|e| ApiError::internal(format!("failed writing upload temp file: {e}")))?;
+        }
 
         while let Some(chunk) = field
             .chunk()
@@ -318,7 +866,6 @@ async fn upload_drawing_handler(
 
         let sha256_hex = hex::encode(hasher.finalize());
         uploaded_file = Some((filename, tmp, sha256_hex, total_bytes));
-        break;
     }
 
     let Some((filename, tmp_file, source_sha256, _total_bytes)) = uploaded_file else {
@@ -328,113 +875,843 @@ async fn upload_drawing_handler(
     };
 
     let permit = state
-        .convert_semaphore
-        .clone()
-        .acquire_owned()
+        .scheduler
+        .acquire_foreground()
         .await
-        .map_err(|_| ApiError::internal("conversion concurrency limiter closed"))?;
+        .map_err(ApiError::internal)?;
+
+    let state_for_commit = state.clone();
+    // Run commit + background task registration inside an uncancellable task so client
+    // disconnect mid-upload never leaves committed `building` rows unscheduled.
+    let detail = tokio::spawn(async move {
+        let pack = Arc::clone(&state_for_commit.pack);
+        let repo = Arc::clone(&state_for_commit.repo);
+        let converter = Arc::clone(&state_for_commit.converter);
+        let progressive_threshold = state_for_commit.progressive_threshold_prims;
+
+        let commit_result =
+            tokio::task::spawn_blocking(move || -> Result<UploadCommitResult, ApiError> {
+                let _permit = permit;
+                let src_path = tmp_file.path();
+
+                // 1. Validate & normalize all companion images in memory before touching disk packs.
+                let mut normalized_rasters = Vec::with_capacity(raw_companion_images.len());
+                let mut raster_hashes: HashMap<String, u64> = HashMap::new();
+                let mut raster_bindings_u64: BTreeMap<String, u64> = BTreeMap::new();
+                for (img_name, raw_bytes) in &raw_companion_images {
+                    let norm = normalize_raster_upload(img_name, raw_bytes)?;
+                    raster_hashes.insert(norm.normalized_basename.clone(), norm.asset_hash64);
+                    raster_bindings_u64.insert(norm.normalized_basename.clone(), norm.asset_hash64);
+                    normalized_rasters.push(norm);
+                }
+
+                // 2. Parse CAD drawing (or validate XCF passthrough) before persisting vol=1 / vol=4.
+                let parsed = converter
+                    .parse_source(&filename, src_path)
+                    .map_err(|e| match e {
+                        ConvertError::BadInput(msg) => ApiError::bad_request(msg),
+                        ConvertError::Internal(msg) => ApiError::internal(msg),
+                    })?;
+
+                let doc_id = Uuid::new_v4().to_string();
+                let rev_id = Uuid::new_v4().to_string();
+                let now_ms = now_epoch_ms();
+                let async_progressive_enabled = progressive_threshold < usize::MAX;
+
+                let mut layout_inputs: Vec<NewLayoutV2Input> = Vec::new();
+                let mut layout_dtos: Vec<LayoutDto> = Vec::new();
+                let mut tile_inputs: Vec<NewLayoutTileInput> = Vec::new();
+                let mut bg_tiles: Vec<PendingBgTile> = Vec::new();
+                let mut bg_search: Option<PendingBgSearch> = None;
+                let mut bg_secondary_layouts: Vec<PendingSecondaryLayout> = Vec::new();
+
+                let (source_format, expected_rasters) = match parsed {
+                    ParsedDrawing::PreConverted {
+                        source_format,
+                        layouts,
+                        expected_rasters,
+                    } => {
+                        if layouts.is_empty() {
+                            return Err(ApiError::internal("converter produced zero layouts"));
+                        }
+                        // Persist source & rasters only after validation succeeds.
+                        let src_slice = pack
+                            .append_file_raw(VolumeKind::Source, src_path)
+                            .map_err(|e| {
+                                ApiError::internal(format!("failed persisting source pack: {e}"))
+                            })?;
+                        let PersistedRasters {
+                            assets: raster_assets,
+                            refs: raster_refs,
+                        } = persist_rasters_dedup(&pack, &repo, &normalized_rasters)?;
+
+                        for (idx, lay) in layouts.into_iter().enumerate() {
+                            let xcf_slice = pack
+                                .append_zstd(VolumeKind::Xcf2d, &lay.primary_xcf_raw_bytes, 3)
+                                .map_err(|e| {
+                                    ApiError::internal(format!("failed persisting XCF pack: {e}"))
+                                })?;
+                            let layout_id = Uuid::new_v4().to_string();
+                            let base_etag = format!("{:016x}", xcf_slice.checksum_xxh3);
+                            let lay_in = NewLayoutV2Input {
+                                layout_id: layout_id.clone(),
+                                rev_id: rev_id.clone(),
+                                layout_index: idx as i64,
+                                name: lay.name.clone(),
+                                is_paper: lay.is_paper,
+                                xcf_vol_seq: xcf_slice.vol_seq,
+                                xcf_offset: xcf_slice.offset,
+                                xcf_stored_len: xcf_slice.stored_len,
+                                xcf_raw_len: xcf_slice.raw_len,
+                                etag: base_etag.clone(),
+                                prim_count: lay.prim_count,
+                                xcf_mode: lay.primary_mode,
+                                tile_count: 0,
+                                conversion_state: "ready".to_string(),
+                                layout_generation: 1,
+                                search_vol_seq: 0,
+                                search_offset: 0,
+                                search_stored_len: 0,
+                                search_raw_len: 0,
+                                search_etag: String::new(),
+                            };
+                            layout_dtos.push(LayoutDto {
+                                xcf_url: format!(
+                                    "/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf"
+                                ),
+                                tiles_url: format!(
+                                    "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles"
+                                ),
+                                search_url: format!(
+                                    "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf"
+                                ),
+                                layout_id,
+                                layout_index: idx as i64,
+                                name: lay.name,
+                                is_paper: lay.is_paper,
+                                prim_count: lay.prim_count,
+                                xcf_raw_len: xcf_slice.raw_len,
+                                xcf_stored_len: xcf_slice.stored_len,
+                                etag: base_etag,
+                                xcf_mode: lay.primary_mode,
+                                tile_count: 0,
+                                conversion_state: "ready".to_string(),
+                                layout_generation: 1,
+                            });
+                            layout_inputs.push(lay_in);
+                        }
+
+                        let doc_input = NewDocumentInput {
+                            doc_id: doc_id.clone(),
+                            title: filename.clone(),
+                            created_at_ms: now_ms,
+                        };
+                        let rev_input = NewRevisionInput {
+                            rev_id: rev_id.clone(),
+                            doc_id: doc_id.clone(),
+                            rev_no: 1,
+                            source_sha256: source_sha256.clone(),
+                            source_format: source_format.clone(),
+                            source_vol_seq: src_slice.vol_seq,
+                            source_offset: src_slice.offset,
+                            source_stored_len: src_slice.stored_len,
+                            status: "ready".to_string(),
+                            created_at_ms: now_ms,
+                        };
+                        repo.insert_document_bundle_v2(
+                            &doc_input,
+                            &rev_input,
+                            &layout_inputs,
+                            &[],
+                            &expected_rasters,
+                            &raster_assets,
+                            &raster_refs,
+                        )
+                        .map_err(|e| {
+                            ApiError::internal(format!("failed persisting metadata: {e}"))
+                        })?;
+
+                        let missing_images =
+                            compute_missing_images(&expected_rasters, &raster_bindings_u64);
+                        return Ok(UploadCommitResult {
+                            detail: DrawingDetailDto {
+                                doc_id,
+                                title: filename,
+                                rev_id: Some(rev_id),
+                                rev_no: Some(1),
+                                source_sha256: Some(source_sha256),
+                                source_format: Some(source_format),
+                                status: Some("ready".to_string()),
+                                created_at_ms: now_ms,
+                                layouts: layout_dtos,
+                                missing_images,
+                                raster_bindings: format_raster_bindings(&raster_bindings_u64),
+                            },
+                            bg_tiles,
+                            bg_search,
+                            bg_secondary_layouts,
+                        });
+                    }
+                    ParsedDrawing::Cad(doc) => {
+                        let expected_rasters = collect_referenced_rasters(&doc);
+                        let opts = VectorizeOptions {
+                            progressive_threshold_prims: progressive_threshold,
+                            raster_hashes: raster_hashes.clone(),
+                        };
+
+                        let total_layouts = doc.layouts.len().max(1);
+                        let primary_idx = doc.layouts.iter().position(|l| !l.is_paper).unwrap_or(0);
+
+                        // Vectorize the primary layout synchronously first (validates budgets before vol=1 writes).
+                        let primary_bundle = converter
+                            .vectorize_layout(&doc, primary_idx, &opts)
+                            .map_err(|e| match e {
+                            ConvertError::BadInput(msg) => ApiError::bad_request(msg),
+                            ConvertError::Internal(msg) => ApiError::internal(msg),
+                        })?;
+
+                        // In M2c default Compact continuity mode, vectorize remaining layouts synchronously too.
+                        let mut sync_secondary: HashMap<usize, ConvertedLayoutBundle> =
+                            HashMap::new();
+                        if !async_progressive_enabled {
+                            for idx in 0..total_layouts {
+                                if idx == primary_idx {
+                                    continue;
+                                }
+                                let b =
+                                    converter.vectorize_layout(&doc, idx, &opts).map_err(|e| {
+                                        match e {
+                                            ConvertError::BadInput(msg) => {
+                                                ApiError::bad_request(msg)
+                                            }
+                                            ConvertError::Internal(msg) => ApiError::internal(msg),
+                                        }
+                                    })?;
+                                sync_secondary.insert(idx, b);
+                            }
+                        }
+
+                        // Persist source slice + companion rasters now that parsing & vectorization succeeded.
+                        let src_slice = pack
+                            .append_file_raw(VolumeKind::Source, src_path)
+                            .map_err(|e| {
+                                ApiError::internal(format!("failed persisting source pack: {e}"))
+                            })?;
+                        let PersistedRasters {
+                            assets: raster_assets,
+                            refs: raster_refs,
+                        } = persist_rasters_dedup(&pack, &repo, &normalized_rasters)?;
+
+                        let mut primary_bundle_opt = Some(primary_bundle);
+                        for idx in 0..total_layouts {
+                            let layout_id = Uuid::new_v4().to_string();
+                            if idx == primary_idx {
+                                let lay = primary_bundle_opt.take().ok_or_else(|| {
+                                    ApiError::internal("missing primary layout bundle")
+                                })?;
+                                let xcf_slice = pack
+                                    .append_zstd(VolumeKind::Xcf2d, &lay.primary_xcf_raw_bytes, 3)
+                                    .map_err(|e| {
+                                        ApiError::internal(format!(
+                                            "failed persisting XCF pack: {e}"
+                                        ))
+                                    })?;
+                                let base_etag = format!("{:016x}", xcf_slice.checksum_xxh3);
+                                let tile_count = u32::try_from(lay.tiles.len()).unwrap_or(u32::MAX);
+
+                                let (s_vol, s_off, s_slen, s_rlen, s_etag) =
+                                    if async_progressive_enabled && !lay.tiles.is_empty() {
+                                        // Defer search.xcf + K tile Zstd pack writes to background scheduler.
+                                        if let Some(sb) = lay.search_xcf_raw_bytes {
+                                            bg_search = Some(PendingBgSearch {
+                                                layout_id: layout_id.clone(),
+                                                search_bytes: sb,
+                                            });
+                                        }
+                                        for tile in lay.tiles {
+                                            tile_inputs.push(NewLayoutTileInput {
+                                                layout_id: layout_id.clone(),
+                                                tile_id: tile.tile_id,
+                                                rev_id: rev_id.clone(),
+                                                hilbert_code: tile.hilbert_code,
+                                                bbox_rte: tile.bbox_rte,
+                                                xcf_vol_seq: 0,
+                                                xcf_offset: 0,
+                                                xcf_stored_len: 0,
+                                                xcf_raw_len: 0,
+                                                etag_xxh3: tile.etag_xxh3,
+                                                prim_count: tile.prim_count,
+                                                state: "building".to_string(),
+                                            });
+                                            bg_tiles.push(PendingBgTile {
+                                                layout_id: layout_id.clone(),
+                                                tile,
+                                            });
+                                        }
+                                        (0, 0, 0, 0, String::new())
+                                    } else {
+                                        // Compact layout: persist search.xcf synchronously alongside primary frame.
+                                        if let Some(sb) = lay.search_xcf_raw_bytes {
+                                            let ss = pack
+                                                .append_zstd(VolumeKind::Xcf2d, &sb, 3)
+                                                .map_err(|e| {
+                                                    ApiError::internal(format!(
+                                                        "failed persisting search.xcf pack: {e}"
+                                                    ))
+                                                })?;
+                                            (
+                                                ss.vol_seq,
+                                                ss.offset,
+                                                ss.stored_len,
+                                                ss.raw_len,
+                                                format!("{:016x}", ss.checksum_xxh3),
+                                            )
+                                        } else {
+                                            (0, 0, 0, 0, String::new())
+                                        }
+                                    };
+
+                                layout_inputs.push(NewLayoutV2Input {
+                                    layout_id: layout_id.clone(),
+                                    rev_id: rev_id.clone(),
+                                    layout_index: idx as i64,
+                                    name: lay.name.clone(),
+                                    is_paper: lay.is_paper,
+                                    xcf_vol_seq: xcf_slice.vol_seq,
+                                    xcf_offset: xcf_slice.offset,
+                                    xcf_stored_len: xcf_slice.stored_len,
+                                    xcf_raw_len: xcf_slice.raw_len,
+                                    etag: base_etag.clone(),
+                                    prim_count: lay.prim_count,
+                                    xcf_mode: lay.primary_mode,
+                                    tile_count,
+                                    conversion_state: "ready".to_string(),
+                                    layout_generation: 1,
+                                    search_vol_seq: s_vol,
+                                    search_offset: s_off,
+                                    search_stored_len: s_slen,
+                                    search_raw_len: s_rlen,
+                                    search_etag: s_etag,
+                                });
+                                layout_dtos.push(LayoutDto {
+                                    xcf_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf"
+                                    ),
+                                    tiles_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles"
+                                    ),
+                                    search_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf"
+                                    ),
+                                    layout_id,
+                                    layout_index: idx as i64,
+                                    name: lay.name,
+                                    is_paper: lay.is_paper,
+                                    prim_count: lay.prim_count,
+                                    xcf_raw_len: xcf_slice.raw_len,
+                                    xcf_stored_len: xcf_slice.stored_len,
+                                    etag: base_etag,
+                                    xcf_mode: lay.primary_mode,
+                                    tile_count,
+                                    conversion_state: "ready".to_string(),
+                                    layout_generation: 1,
+                                });
+                            } else if let Some(lay) = sync_secondary.remove(&idx) {
+                                let xcf_slice = pack
+                                    .append_zstd(VolumeKind::Xcf2d, &lay.primary_xcf_raw_bytes, 3)
+                                    .map_err(|e| {
+                                        ApiError::internal(format!(
+                                            "failed persisting XCF pack: {e}"
+                                        ))
+                                    })?;
+                                let base_etag = format!("{:016x}", xcf_slice.checksum_xxh3);
+                                let (s_vol, s_off, s_slen, s_rlen, s_etag) =
+                                    if let Some(sb) = lay.search_xcf_raw_bytes {
+                                        let ss = pack
+                                            .append_zstd(VolumeKind::Xcf2d, &sb, 3)
+                                            .map_err(|e| {
+                                                ApiError::internal(format!(
+                                                    "failed persisting search.xcf pack: {e}"
+                                                ))
+                                            })?;
+                                        (
+                                            ss.vol_seq,
+                                            ss.offset,
+                                            ss.stored_len,
+                                            ss.raw_len,
+                                            format!("{:016x}", ss.checksum_xxh3),
+                                        )
+                                    } else {
+                                        (0, 0, 0, 0, String::new())
+                                    };
+                                layout_inputs.push(NewLayoutV2Input {
+                                    layout_id: layout_id.clone(),
+                                    rev_id: rev_id.clone(),
+                                    layout_index: idx as i64,
+                                    name: lay.name.clone(),
+                                    is_paper: lay.is_paper,
+                                    xcf_vol_seq: xcf_slice.vol_seq,
+                                    xcf_offset: xcf_slice.offset,
+                                    xcf_stored_len: xcf_slice.stored_len,
+                                    xcf_raw_len: xcf_slice.raw_len,
+                                    etag: base_etag.clone(),
+                                    prim_count: lay.prim_count,
+                                    xcf_mode: lay.primary_mode,
+                                    tile_count: 0,
+                                    conversion_state: "ready".to_string(),
+                                    layout_generation: 1,
+                                    search_vol_seq: s_vol,
+                                    search_offset: s_off,
+                                    search_stored_len: s_slen,
+                                    search_raw_len: s_rlen,
+                                    search_etag: s_etag,
+                                });
+                                layout_dtos.push(LayoutDto {
+                                    xcf_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf"
+                                    ),
+                                    tiles_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles"
+                                    ),
+                                    search_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf"
+                                    ),
+                                    layout_id,
+                                    layout_index: idx as i64,
+                                    name: lay.name,
+                                    is_paper: lay.is_paper,
+                                    prim_count: lay.prim_count,
+                                    xcf_raw_len: xcf_slice.raw_len,
+                                    xcf_stored_len: xcf_slice.stored_len,
+                                    etag: base_etag,
+                                    xcf_mode: lay.primary_mode,
+                                    tile_count: 0,
+                                    conversion_state: "ready".to_string(),
+                                    layout_generation: 1,
+                                });
+                            } else {
+                                // Async secondary layout: commit placeholder `building` row (0 offsets, empty etag)
+                                // and defer vectorization to background scheduler.
+                                let meta = &doc.layouts[idx];
+                                layout_inputs.push(NewLayoutV2Input {
+                                    layout_id: layout_id.clone(),
+                                    rev_id: rev_id.clone(),
+                                    layout_index: idx as i64,
+                                    name: meta.name.clone(),
+                                    is_paper: meta.is_paper,
+                                    xcf_vol_seq: 0,
+                                    xcf_offset: 0,
+                                    xcf_stored_len: 0,
+                                    xcf_raw_len: 0,
+                                    etag: String::new(),
+                                    prim_count: 0,
+                                    xcf_mode: XcfMode::Compact as u8,
+                                    tile_count: 0,
+                                    conversion_state: "building".to_string(),
+                                    layout_generation: 1,
+                                    search_vol_seq: 0,
+                                    search_offset: 0,
+                                    search_stored_len: 0,
+                                    search_raw_len: 0,
+                                    search_etag: String::new(),
+                                });
+                                layout_dtos.push(LayoutDto {
+                                    xcf_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf"
+                                    ),
+                                    tiles_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles"
+                                    ),
+                                    search_url: format!(
+                                        "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf"
+                                    ),
+                                    layout_id: layout_id.clone(),
+                                    layout_index: idx as i64,
+                                    name: meta.name.clone(),
+                                    is_paper: meta.is_paper,
+                                    prim_count: 0,
+                                    xcf_raw_len: 0,
+                                    xcf_stored_len: 0,
+                                    etag: String::new(),
+                                    xcf_mode: XcfMode::Compact as u8,
+                                    tile_count: 0,
+                                    conversion_state: "building".to_string(),
+                                    layout_generation: 1,
+                                });
+                                bg_secondary_layouts.push(PendingSecondaryLayout {
+                                    rev_id: rev_id.clone(),
+                                    layout_id,
+                                    layout_index: idx as i64,
+                                    doc: Arc::clone(&doc),
+                                    raster_hashes: raster_hashes.clone(),
+                                });
+                            }
+                        }
+
+                        let doc_input = NewDocumentInput {
+                            doc_id: doc_id.clone(),
+                            title: filename.clone(),
+                            created_at_ms: now_ms,
+                        };
+                        let rev_input = NewRevisionInput {
+                            rev_id: rev_id.clone(),
+                            doc_id: doc_id.clone(),
+                            rev_no: 1,
+                            source_sha256: source_sha256.clone(),
+                            source_format: doc.source_format.clone(),
+                            source_vol_seq: src_slice.vol_seq,
+                            source_offset: src_slice.offset,
+                            source_stored_len: src_slice.stored_len,
+                            status: "ready".to_string(),
+                            created_at_ms: now_ms,
+                        };
+
+                        repo.insert_document_bundle_v2(
+                            &doc_input,
+                            &rev_input,
+                            &layout_inputs,
+                            &tile_inputs,
+                            &expected_rasters,
+                            &raster_assets,
+                            &raster_refs,
+                        )
+                        .map_err(|e| {
+                            ApiError::internal(format!("failed persisting metadata: {e}"))
+                        })?;
+
+                        (doc.source_format.clone(), expected_rasters)
+                    }
+                };
+
+                let missing_images =
+                    compute_missing_images(&expected_rasters, &raster_bindings_u64);
+                let detail = DrawingDetailDto {
+                    doc_id,
+                    title: filename,
+                    rev_id: Some(rev_id),
+                    rev_no: Some(1),
+                    source_sha256: Some(source_sha256),
+                    source_format: Some(source_format),
+                    status: Some("ready".to_string()),
+                    created_at_ms: now_ms,
+                    layouts: layout_dtos,
+                    missing_images,
+                    raster_bindings: format_raster_bindings(&raster_bindings_u64),
+                };
+
+                Ok(UploadCommitResult {
+                    detail,
+                    bg_tiles,
+                    bg_search,
+                    bg_secondary_layouts,
+                })
+            })
+            .await
+            .map_err(|e| {
+                ApiError::internal(format!("conversion worker panicked or cancelled: {e}"))
+            })??;
+
+        // Register & spawn all background tasks BEFORE returning 201 Created so immediate GETs can boost them.
+        spawn_upload_background_tasks(
+            &state_for_commit,
+            commit_result.bg_search,
+            commit_result.bg_tiles,
+            commit_result.bg_secondary_layouts,
+        );
+
+        Ok::<DrawingDetailDto, ApiError>(commit_result.detail)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("upload commit supervisor failed: {e}")))??;
+
+    Ok((StatusCode::CREATED, Json(detail)))
+}
+
+fn spawn_upload_background_tasks(
+    state: &AppState,
+    bg_search: Option<PendingBgSearch>,
+    bg_tiles: Vec<PendingBgTile>,
+    bg_secondary_layouts: Vec<PendingSecondaryLayout>,
+) {
+    if let Some(search_job) = bg_search {
+        let token = state
+            .scheduler
+            .register_task(vec![TaskKey::Search(search_job.layout_id.clone())]);
+        let st = state.clone();
+        tokio::spawn(async move {
+            run_bg_search_write(st, search_job, token).await;
+        });
+    }
+
+    for tile_job in bg_tiles {
+        let token = state.scheduler.register_task(vec![TaskKey::Tile(
+            tile_job.layout_id.clone(),
+            tile_job.tile.tile_id,
+        )]);
+        let st = state.clone();
+        tokio::spawn(async move {
+            run_bg_tile_write(st, tile_job, token).await;
+        });
+    }
+
+    for sec_job in bg_secondary_layouts {
+        let token = state.scheduler.register_task(vec![
+            TaskKey::Layout(sec_job.layout_id.clone()),
+            TaskKey::Search(sec_job.layout_id.clone()),
+        ]);
+        let st = state.clone();
+        tokio::spawn(async move {
+            run_bg_secondary_layout(st, sec_job, token).await;
+        });
+    }
+}
+
+async fn run_bg_search_write(state: AppState, job: PendingBgSearch, token: TaskToken) {
+    let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
+        let _ = state.repo.mark_layout_search_failed(&job.layout_id);
+        token.finish();
+        return;
+    };
+    let pack = Arc::clone(&state.pack);
+    let repo = Arc::clone(&state.repo);
+    let layout_id = job.layout_id.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+        let slice = pack.append_zstd(VolumeKind::Xcf2d, &job.search_bytes, 3)?;
+        let etag = format!("{:016x}", slice.checksum_xxh3);
+        repo.mark_layout_search_ready(
+            &job.layout_id,
+            slice.vol_seq,
+            slice.offset,
+            slice.stored_len,
+            slice.raw_len,
+            &etag,
+        )
+    })
+    .await;
+    if !matches!(res, Ok(Ok(()))) {
+        let _ = state.repo.mark_layout_search_failed(&layout_id);
+    }
+    token.finish();
+}
+
+async fn run_bg_tile_write(state: AppState, job: PendingBgTile, token: TaskToken) {
+    let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
+        let _ = state
+            .repo
+            .mark_tile_failed(&job.layout_id, job.tile.tile_id);
+        token.finish();
+        return;
+    };
+    let pack = Arc::clone(&state.pack);
+    let repo = Arc::clone(&state.repo);
+    let layout_id = job.layout_id.clone();
+    let tile_id = job.tile.tile_id;
+    let res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+        let slice = pack.append_zstd(VolumeKind::Xcf2d, &job.tile.xcf_raw_bytes, 3)?;
+        repo.mark_tile_ready(
+            &job.layout_id,
+            job.tile.tile_id,
+            slice.vol_seq,
+            slice.offset,
+            slice.stored_len,
+            slice.raw_len,
+            job.tile.etag_xxh3,
+        )
+    })
+    .await;
+    if !matches!(res, Ok(Ok(()))) {
+        let _ = state.repo.mark_tile_failed(&layout_id, tile_id);
+    }
+    token.finish();
+}
+
+async fn run_bg_secondary_layout(state: AppState, job: PendingSecondaryLayout, token: TaskToken) {
+    let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
+        let _ = state.repo.mark_layout_failed(&job.layout_id);
+        token.finish();
+        return;
+    };
+    let layout_id = job.layout_id.clone();
+    let st = state.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(), ApiError> {
+        let opts = VectorizeOptions {
+            progressive_threshold_prims: st.progressive_threshold_prims,
+            raster_hashes: job.raster_hashes,
+        };
+        let idx = usize::try_from(job.layout_index).unwrap_or(0);
+        let bundle = st
+            .converter
+            .vectorize_layout(&job.doc, idx, &opts)
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        persist_and_replace_layout_blocking(
+            &st.pack,
+            &st.repo,
+            &job.rev_id,
+            &job.layout_id,
+            job.layout_index,
+            bundle,
+            false,
+        )?;
+        Ok(())
+    })
+    .await;
+    if !matches!(res, Ok(Ok(()))) {
+        let _ = state.repo.mark_layout_failed(&layout_id);
+    }
+    token.finish();
+}
+
+async fn upload_companion_images_handler(
+    State(state): State<AppState>,
+    AxumPath(doc_id): AxumPath<String>,
+    mut multipart: Multipart,
+) -> Result<Json<DrawingDetailDto>, ApiError> {
+    let repo_check = Arc::clone(&state.repo);
+    let doc_id_check = doc_id.clone();
+    let existing =
+        tokio::task::spawn_blocking(move || repo_check.get_document_detail(&doc_id_check))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed loading drawing: {e}")))?;
+
+    let Some(existing_detail) = existing else {
+        return Err(ApiError::not_found(format!("drawing '{doc_id}' not found")));
+    };
+    let Some(rev) = existing_detail.revision else {
+        return Err(ApiError::not_found(format!(
+            "drawing '{doc_id}' has no revision"
+        )));
+    };
+
+    let mut raw_images: Vec<(String, Vec<u8>)> = Vec::new();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| map_multipart_error(e, "malformed multipart payload"))?
+    {
+        let field_name = field.name().unwrap_or("");
+        if !matches!(
+            field_name,
+            "image" | "images" | "raster" | "rasters" | "file" | "files"
+        ) {
+            continue;
+        }
+        if raw_images.len() >= MAX_COMPANION_IMAGES {
+            return Err(ApiError::bad_request(format!(
+                "at most {MAX_COMPANION_IMAGES} companion raster images are allowed per upload"
+            )));
+        }
+        let filename = field
+            .file_name()
+            .map(ToOwned::to_owned)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ApiError::bad_request("companion image must include a filename"))?;
+        let raw = read_companion_image_field(&mut field, &filename).await?;
+        raw_images.push((filename, raw));
+    }
+
+    if raw_images.is_empty() {
+        return Err(ApiError::bad_request(
+            "multipart request must include at least one companion image",
+        ));
+    }
+
+    let permit = state
+        .scheduler
+        .acquire_foreground()
+        .await
+        .map_err(ApiError::internal)?;
 
     let pack = Arc::clone(&state.pack);
     let repo = Arc::clone(&state.repo);
-    let converter = Arc::clone(&state.converter);
+    let rev_id = rev.rev_id;
+    let doc_id_c = doc_id.clone();
 
-    let detail = tokio::task::spawn_blocking(move || -> Result<DrawingDetailDto, ApiError> {
+    let updated = tokio::task::spawn_blocking(move || -> Result<DrawingDetailDto, ApiError> {
         let _permit = permit;
-        let src_path = tmp_file.path();
-
-        let converted = converter
-            .convert(&filename, src_path)
-            .map_err(|e| match e {
-                ConvertError::BadInput(msg) => ApiError::bad_request(msg),
-                ConvertError::Internal(msg) => ApiError::internal(msg),
-            })?;
-
-        if converted.layouts.is_empty() {
-            return Err(ApiError::internal("converter produced zero layouts"));
+        let mut normalized = Vec::with_capacity(raw_images.len());
+        for (name, bytes) in &raw_images {
+            normalized.push(normalize_raster_upload(name, bytes)?);
         }
 
-        let src_slice = pack
-            .append_file_raw(VolumeKind::Source, src_path)
-            .map_err(|e| ApiError::internal(format!("failed persisting source pack: {e}")))?;
+        // Persist into vol=4 + upsert metadata ONLY — never rewrite any immutable XCF slice!
+        let PersistedRasters { assets, refs } = persist_rasters_dedup(&pack, &repo, &normalized)?;
+        repo.upsert_raster_assets_and_refs(&rev_id, &assets, &refs)
+            .map_err(|e| ApiError::internal(format!("failed binding companion images: {e}")))?;
 
-        let doc_id = Uuid::new_v4().to_string();
-        let rev_id = Uuid::new_v4().to_string();
-        let now_ms = now_epoch_ms();
-
-        let mut layout_inputs = Vec::with_capacity(converted.layouts.len());
-        let mut layout_dtos = Vec::with_capacity(converted.layouts.len());
-
-        for (idx, lay) in converted.layouts.into_iter().enumerate() {
-            let xcf_slice = pack
-                .append_zstd(VolumeKind::Xcf2d, &lay.xcf_raw_bytes, 3)
-                .map_err(|e| ApiError::internal(format!("failed persisting XCF pack: {e}")))?;
-            let layout_id = Uuid::new_v4().to_string();
-            let base_etag = format!("{:016x}", xcf_slice.checksum_xxh3);
-
-            layout_inputs.push(NewLayoutInput {
-                layout_id: layout_id.clone(),
-                rev_id: rev_id.clone(),
-                layout_index: idx as i64,
-                name: lay.name.clone(),
-                is_paper: lay.is_paper,
-                xcf_vol_seq: xcf_slice.vol_seq,
-                xcf_offset: xcf_slice.offset,
-                xcf_stored_len: xcf_slice.stored_len,
-                xcf_raw_len: xcf_slice.raw_len,
-                etag: base_etag.clone(),
-                prim_count: lay.prim_count,
-            });
-
-            layout_dtos.push(LayoutDto {
-                xcf_url: format!("/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf"),
-                layout_id,
-                layout_index: idx as i64,
-                name: lay.name,
-                is_paper: lay.is_paper,
-                prim_count: lay.prim_count,
-                xcf_raw_len: xcf_slice.raw_len,
-                xcf_stored_len: xcf_slice.stored_len,
-                etag: base_etag,
-            });
-        }
-
-        let doc_input = NewDocumentInput {
-            doc_id: doc_id.clone(),
-            title: filename.clone(),
-            created_at_ms: now_ms,
-        };
-        let rev_input = NewRevisionInput {
-            rev_id: rev_id.clone(),
-            doc_id: doc_id.clone(),
-            rev_no: 1,
-            source_sha256: source_sha256.clone(),
-            source_format: converted.source_format.clone(),
-            source_vol_seq: src_slice.vol_seq,
-            source_offset: src_slice.offset,
-            source_stored_len: src_slice.stored_len,
-            status: "ready".to_string(),
-            created_at_ms: now_ms,
-        };
-
-        repo.insert_document_bundle(&doc_input, &rev_input, &layout_inputs)
-            .map_err(|e| ApiError::internal(format!("failed persisting metadata: {e}")))?;
-
-        Ok(DrawingDetailDto {
-            doc_id,
-            title: filename,
-            rev_id: Some(rev_id),
-            rev_no: Some(1),
-            source_sha256: Some(source_sha256),
-            source_format: Some(converted.source_format),
-            status: Some("ready".to_string()),
-            created_at_ms: now_ms,
-            layouts: layout_dtos,
-        })
+        load_drawing_detail_dto(&repo, &doc_id_c)
+            .map_err(|e| ApiError::internal(format!("failed reloading drawing detail: {e}")))?
+            .ok_or_else(|| ApiError::not_found(format!("drawing '{doc_id_c}' not found")))
     })
     .await
-    .map_err(|e| ApiError::internal(format!("conversion worker panicked or cancelled: {e}")))??;
+    .map_err(|e| ApiError::internal(format!("raster worker task failed: {e}")))??;
 
-    Ok((StatusCode::CREATED, Json(detail)))
+    Ok(Json(updated))
+}
+
+async fn get_drawing_image_handler(
+    State(state): State<AppState>,
+    AxumPath((doc_id, asset_hash)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let Ok(asset_hash64) = u64::from_str_radix(asset_hash.trim(), 16) else {
+        return Err(ApiError::not_found("raster image not found"));
+    };
+
+    let repo = Arc::clone(&state.repo);
+    let doc_id_c = doc_id.clone();
+    let asset = tokio::task::spawn_blocking(move || {
+        repo.get_raster_asset_for_document(&doc_id_c, asset_hash64)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+    .map_err(|e| ApiError::internal(format!("failed querying raster asset: {e}")))?;
+
+    let Some(asset) = asset else {
+        return Err(ApiError::not_found(format!(
+            "raster asset '{asset_hash}' not found for drawing '{doc_id}'"
+        )));
+    };
+
+    let strong_etag = format!("\"{:016x}\"", asset.asset_hash64);
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    if if_none_match_matches(if_none_match, &strong_etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=31536000, immutable"),
+        );
+        h.insert(header::VARY, HeaderValue::from_static("Authorization"));
+        if let Ok(etag_val) = HeaderValue::from_str(&strong_etag) {
+            h.insert(header::ETAG, etag_val);
+        }
+        return Ok(resp);
+    }
+
+    let pack = Arc::clone(&state.pack);
+    let vol_seq = asset.vol_seq;
+    let offset = asset.offset;
+    let payload = tokio::task::spawn_blocking(move || {
+        pack.read_slice_decoded(VolumeKind::RASTER, vol_seq, offset)
+            .map_err(|e| ApiError::internal(format!("failed reading raster pack slice: {e}")))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("raster pack reader failed: {e}")))??;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, asset.mime_type)
+        .header(
+            header::CACHE_CONTROL,
+            "private, max-age=31536000, immutable",
+        )
+        .header(header::VARY, "Authorization")
+        .header(header::ETAG, &strong_etag)
+        .body(Body::from(payload))
+        .map_err(|e| ApiError::internal(format!("failed constructing image HTTP response: {e}")))
 }
 
 async fn list_drawings_handler(
@@ -465,7 +1742,7 @@ async fn get_drawing_handler(
 ) -> Result<Json<DrawingDetailDto>, ApiError> {
     let repo = Arc::clone(&state.repo);
     let doc_id_clone = doc_id.clone();
-    let detail = tokio::task::spawn_blocking(move || repo.get_document_detail(&doc_id_clone))
+    let detail = tokio::task::spawn_blocking(move || load_drawing_detail_dto(&repo, &doc_id_clone))
         .await
         .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
         .map_err(|e| ApiError::internal(format!("failed fetching document: {e}")))?;
@@ -474,35 +1751,80 @@ async fn get_drawing_handler(
         return Err(ApiError::not_found(format!("drawing '{doc_id}' not found")));
     };
 
-    let layouts = detail
-        .layouts
+    Ok(Json(detail))
+}
+
+fn resolve_search_state(
+    layout: &LayoutRecord,
+    any_tile_building: bool,
+    scheduler: &ConversionScheduler,
+) -> &'static str {
+    if layout.conversion_state == "failed" || layout.search_etag == "failed" {
+        return "failed";
+    }
+    if !layout.search_etag.is_empty() && layout.search_vol_seq > 0 && layout.search_stored_len > 0 {
+        return "ready";
+    }
+    if layout.conversion_state == "building"
+        || any_tile_building
+        || scheduler.is_active(&TaskKey::Search(layout.layout_id.clone()))
+        || scheduler.is_active(&TaskKey::Layout(layout.layout_id.clone()))
+    {
+        return "building";
+    }
+    "none"
+}
+
+async fn get_layout_tiles_manifest_handler(
+    State(state): State<AppState>,
+    AxumPath((doc_id, layout_id)): AxumPath<(String, String)>,
+) -> Result<Json<LayoutTilesManifestDto>, ApiError> {
+    let repo = Arc::clone(&state.repo);
+    let doc_id_c = doc_id.clone();
+    let layout_id_c = layout_id.clone();
+    let result =
+        tokio::task::spawn_blocking(move || repo.list_tiles_for_layout(&doc_id_c, &layout_id_c))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed loading tile manifest: {e}")))?;
+
+    let Some((layout, tiles)) = result else {
+        return Err(ApiError::not_found(format!(
+            "layout '{layout_id}' for drawing '{doc_id}' not found"
+        )));
+    };
+
+    let any_tile_building = tiles.iter().any(|t| t.state == "building");
+    let search_state = resolve_search_state(&layout, any_tile_building, &state.scheduler);
+    let tile_dtos = tiles
         .into_iter()
-        .map(|l| LayoutDto {
+        .map(|t| TileManifestEntryDto {
             xcf_url: format!(
-                "/api/v1/drawings/{}/layouts/{}/xcf",
-                detail.document.doc_id, l.layout_id
+                "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles/{}/xcf",
+                t.tile_id
             ),
-            layout_id: l.layout_id,
-            layout_index: l.layout_index,
-            name: l.name,
-            is_paper: l.is_paper,
-            prim_count: l.prim_count,
-            xcf_raw_len: l.xcf_raw_len,
-            xcf_stored_len: l.xcf_stored_len,
-            etag: l.etag,
+            tile_id: t.tile_id,
+            hilbert_code: t.hilbert_code,
+            bbox_rte: t.bbox_rte,
+            prim_count: t.prim_count,
+            xcf_raw_len: t.xcf_raw_len,
+            xcf_stored_len: t.xcf_stored_len,
+            etag_xxh3: format_hash64_hex(t.etag_xxh3),
+            state: t.state,
         })
         .collect();
 
-    Ok(Json(DrawingDetailDto {
-        doc_id: detail.document.doc_id,
-        title: detail.document.title,
-        rev_id: detail.revision.as_ref().map(|r| r.rev_id.clone()),
-        rev_no: detail.revision.as_ref().map(|r| r.rev_no),
-        source_sha256: detail.revision.as_ref().map(|r| r.source_sha256.clone()),
-        source_format: detail.revision.as_ref().map(|r| r.source_format.clone()),
-        status: detail.revision.as_ref().map(|r| r.status.clone()),
-        created_at_ms: detail.document.created_at_ms,
-        layouts,
+    Ok(Json(LayoutTilesManifestDto {
+        search_url: format!("/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf"),
+        doc_id,
+        layout_id,
+        xcf_mode: layout.xcf_mode,
+        conversion_state: layout.conversion_state,
+        layout_generation: layout.layout_generation,
+        search_state: search_state.to_string(),
+        search_etag: layout.search_etag,
+        tile_count: layout.tile_count,
+        tiles: tile_dtos,
     }))
 }
 
@@ -584,32 +1906,36 @@ fn if_none_match_matches(header_val: Option<&str>, strong_etag: &str) -> bool {
     })
 }
 
-async fn get_layout_xcf_handler(
-    State(state): State<AppState>,
-    AxumPath((doc_id, layout_id)): AxumPath<(String, String)>,
-    headers: HeaderMap,
+fn building_202_response() -> Response {
+    Response::builder()
+        .status(StatusCode::ACCEPTED)
+        .header(header::RETRY_AFTER, "1")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"status":"building"}"#))
+        .unwrap_or_else(|_| StatusCode::ACCEPTED.into_response())
+}
+
+async fn serve_ready_xcf_slice(
+    pack: Arc<PackStore>,
+    vol_seq: u32,
+    offset: u64,
+    stored_len: u64,
+    base_etag: &str,
+    headers: &HeaderMap,
 ) -> Result<Response, ApiError> {
-    let repo = Arc::clone(&state.repo);
-    let doc_id_c = doc_id.clone();
-    let layout_id_c = layout_id.clone();
-
-    let layout =
-        tokio::task::spawn_blocking(move || repo.get_layout_for_document(&doc_id_c, &layout_id_c))
-            .await
-            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
-            .map_err(|e| ApiError::internal(format!("failed loading layout metadata: {e}")))?;
-
-    let Some(layout) = layout else {
-        return Err(ApiError::not_found(format!(
-            "layout '{layout_id}' for drawing '{doc_id}' not found"
-        )));
-    };
+    // Hard invariant: never attempt to read placeholder 0 offsets from PackStore.
+    if vol_seq == 0 || stored_len == 0 || base_etag.is_empty() {
+        return Err(ApiError::internal(
+            "refusing to read uninitialized XCF pack slice locator",
+        ));
+    }
 
     let accept_encoding = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok());
     let encoding = negotiate_encoding(accept_encoding);
-    let strong_etag = format!("\"{}-{}\"", layout.etag, encoding.etag_suffix());
+    let strong_etag = format!("\"{base_etag}-{}\"", encoding.etag_suffix());
 
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
@@ -624,9 +1950,6 @@ async fn get_layout_xcf_handler(
         return Ok(resp);
     }
 
-    let pack = Arc::clone(&state.pack);
-    let vol_seq = layout.xcf_vol_seq;
-    let offset = layout.xcf_offset;
     let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let (hdr, stored) = pack
             .read_slice_at(VolumeKind::Xcf2d, vol_seq, offset)
@@ -635,7 +1958,6 @@ async fn get_layout_xcf_handler(
             .map_err(|e| ApiError::internal(format!("invalid XCF pack codec: {e}")))?;
 
         match (encoding, stored_codec) {
-            // Zero-recompress passthrough when stored as XCPK Zstd and client accepts zstd.
             (NegotiatedEncoding::Zstd, XcpkCodec::Zstd) => Ok(stored),
             (NegotiatedEncoding::Zstd, XcpkCodec::Raw) => zstd::bulk::compress(&stored, 3)
                 .map_err(|e| ApiError::internal(format!("zstd compress failed: {e}"))),
@@ -685,6 +2007,213 @@ async fn get_layout_xcf_handler(
         .map_err(|e| ApiError::internal(format!("failed constructing HTTP response: {e}")))
 }
 
+async fn get_layout_xcf_handler(
+    State(state): State<AppState>,
+    AxumPath((doc_id, layout_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut layout = {
+        let repo = Arc::clone(&state.repo);
+        let d = doc_id.clone();
+        let l = layout_id.clone();
+        tokio::task::spawn_blocking(move || repo.get_layout_for_document(&d, &l))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed loading layout metadata: {e}")))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "layout '{layout_id}' for drawing '{doc_id}' not found"
+                ))
+            })?
+    };
+
+    if layout.conversion_state == "building" {
+        let _ = state
+            .scheduler
+            .boost_and_wait(&TaskKey::Layout(layout_id.clone()), INTERACTIVE_WAIT_BUDGET)
+            .await;
+
+        let repo = Arc::clone(&state.repo);
+        let d = doc_id.clone();
+        let l = layout_id.clone();
+        layout = tokio::task::spawn_blocking(move || repo.get_layout_for_document(&d, &l))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed reloading layout metadata: {e}")))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "layout '{layout_id}' for drawing '{doc_id}' not found"
+                ))
+            })?;
+    }
+
+    match layout.conversion_state.as_str() {
+        "building" => Ok(building_202_response()),
+        "failed" => Err(ApiError::internal(format!(
+            "layout '{layout_id}' conversion failed"
+        ))),
+        "ready" => {
+            serve_ready_xcf_slice(
+                Arc::clone(&state.pack),
+                layout.xcf_vol_seq,
+                layout.xcf_offset,
+                layout.xcf_stored_len,
+                &layout.etag,
+                &headers,
+            )
+            .await
+        }
+        other => Err(ApiError::internal(format!(
+            "unknown layout conversion state '{other}'"
+        ))),
+    }
+}
+
+async fn get_tile_xcf_handler(
+    State(state): State<AppState>,
+    AxumPath((doc_id, layout_id, tile_id)): AxumPath<(String, String, u16)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let mut pair = {
+        let repo = Arc::clone(&state.repo);
+        let d = doc_id.clone();
+        let l = layout_id.clone();
+        tokio::task::spawn_blocking(move || repo.get_tile_for_document(&d, &l, tile_id))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed loading tile metadata: {e}")))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "tile '{tile_id}' of layout '{layout_id}' for drawing '{doc_id}' not found"
+                ))
+            })?
+    };
+
+    if pair.1.state == "building" {
+        let key = if state
+            .scheduler
+            .is_active(&TaskKey::Tile(layout_id.clone(), tile_id))
+        {
+            TaskKey::Tile(layout_id.clone(), tile_id)
+        } else {
+            TaskKey::Layout(layout_id.clone())
+        };
+        let _ = state
+            .scheduler
+            .boost_and_wait(&key, INTERACTIVE_WAIT_BUDGET)
+            .await;
+
+        let repo = Arc::clone(&state.repo);
+        let d = doc_id.clone();
+        let l = layout_id.clone();
+        pair = tokio::task::spawn_blocking(move || repo.get_tile_for_document(&d, &l, tile_id))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed reloading tile metadata: {e}")))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!(
+                    "tile '{tile_id}' of layout '{layout_id}' for drawing '{doc_id}' not found"
+                ))
+            })?;
+    }
+
+    let tile = pair.1;
+    match tile.state.as_str() {
+        "building" => Ok(building_202_response()),
+        "failed" => Err(ApiError::internal(format!(
+            "tile '{tile_id}' of layout '{layout_id}' failed"
+        ))),
+        "ready" => {
+            let base_etag = format_hash64_hex(tile.etag_xxh3);
+            serve_ready_xcf_slice(
+                Arc::clone(&state.pack),
+                tile.xcf_vol_seq,
+                tile.xcf_offset,
+                tile.xcf_stored_len,
+                &base_etag,
+                &headers,
+            )
+            .await
+        }
+        other => Err(ApiError::internal(format!("unknown tile state '{other}'"))),
+    }
+}
+
+async fn get_search_xcf_handler(
+    State(state): State<AppState>,
+    AxumPath((doc_id, layout_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let fetch_state = |repo: Arc<StorageRepo>, d: String, l: String| async move {
+        let d_err = d.clone();
+        let l_err = l.clone();
+        tokio::task::spawn_blocking(move || repo.list_tiles_for_layout(&d, &l))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed loading search metadata: {e}")))?
+            .ok_or_else(|| {
+                ApiError::not_found(format!("layout '{l_err}' for drawing '{d_err}' not found"))
+            })
+    };
+
+    let (mut layout, mut tiles) =
+        fetch_state(Arc::clone(&state.repo), doc_id.clone(), layout_id.clone()).await?;
+    let mut search_state = resolve_search_state(
+        &layout,
+        tiles.iter().any(|t| t.state == "building"),
+        &state.scheduler,
+    );
+
+    if search_state == "building" {
+        let key = if state
+            .scheduler
+            .is_active(&TaskKey::Search(layout_id.clone()))
+        {
+            TaskKey::Search(layout_id.clone())
+        } else {
+            TaskKey::Layout(layout_id.clone())
+        };
+        let _ = state
+            .scheduler
+            .boost_and_wait(&key, INTERACTIVE_WAIT_BUDGET)
+            .await;
+
+        let reloaded =
+            fetch_state(Arc::clone(&state.repo), doc_id.clone(), layout_id.clone()).await?;
+        layout = reloaded.0;
+        tiles = reloaded.1;
+        search_state = resolve_search_state(
+            &layout,
+            tiles.iter().any(|t| t.state == "building"),
+            &state.scheduler,
+        );
+    }
+
+    match search_state {
+        "building" => Ok(building_202_response()),
+        "failed" => Err(ApiError::internal(format!(
+            "search index for layout '{layout_id}' failed"
+        ))),
+        "none" => Err(ApiError::not_found(format!(
+            "search index not available for layout '{layout_id}'"
+        ))),
+        "ready" => {
+            serve_ready_xcf_slice(
+                Arc::clone(&state.pack),
+                layout.search_vol_seq,
+                layout.search_offset,
+                layout.search_stored_len,
+                &layout.search_etag,
+                &headers,
+            )
+            .await
+        }
+        other => Err(ApiError::internal(format!(
+            "unknown search index state '{other}'"
+        ))),
+    }
+}
+
 /// Builds the Axum router with explicit `AppState`.
 /// CORS middleware is mounted outermost (last `.layer(...)`) so `OPTIONS` preflight never hits auth `401`.
 pub fn build_app_router_with_state(state: AppState) -> Router {
@@ -697,8 +2226,28 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         )
         .route("/api/v1/drawings/{doc_id}", get(get_drawing_handler))
         .route(
+            "/api/v1/drawings/{doc_id}/images",
+            post(upload_companion_images_handler),
+        )
+        .route(
+            "/api/v1/drawings/{doc_id}/images/{asset_hash}",
+            get(get_drawing_image_handler),
+        )
+        .route(
+            "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles",
+            get(get_layout_tiles_manifest_handler),
+        )
+        .route(
             "/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf",
             get(get_layout_xcf_handler),
+        )
+        .route(
+            "/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles/{tile_id}/xcf",
+            get(get_tile_xcf_handler),
+        )
+        .route(
+            "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf",
+            get(get_search_xcf_handler),
         )
         .layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES))
         .layer(middleware::from_fn_with_state(

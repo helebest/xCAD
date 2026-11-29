@@ -2,6 +2,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use xcad_core::{
     aci_to_rgba, compute_rte_origin, compute_xcf_checksum, decode_header_and_raw_chunks,
     pack_order_and_flags, read_str, wcs_to_rte, XcfCompression, XcfEntityRecord, XcfHeader,
@@ -10,8 +11,10 @@ use xcad_core::{
     LINE_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, XCF_MAGIC,
 };
 
-use xcad_dwg_sandbox::{parse_cad_bytes, DwgSandboxConfig, SandboxError};
-use xcad_vectorizer::{vectorize_document, VectorizeError};
+use xcad_dwg_sandbox::{parse_cad_bytes, CadDocument, DwgSandboxConfig, SandboxError};
+use xcad_vectorizer::{
+    vectorize_document, vectorize_single_layout_bundle, VectorizeError, VectorizeOptions,
+};
 
 /// Output for a single converted CAD layout ready for XCPK storage.
 #[derive(Clone, Debug)]
@@ -27,6 +30,40 @@ pub struct ConvertedLayout {
 pub struct ConversionOutput {
     pub source_format: String,
     pub layouts: Vec<ConvertedLayout>,
+}
+
+/// Single Hilbert spatial tile ready for `vol=2` Zstd persistence.
+#[derive(Clone, Debug)]
+pub struct ConvertedTile {
+    pub tile_id: u16,
+    pub hilbert_code: u32,
+    pub bbox_rte: [f32; 4],
+    pub prim_count: u32,
+    pub etag_xxh3: u64,
+    pub xcf_raw_bytes: Vec<u8>,
+}
+
+/// Complete M2c converted layout bundle (`Compact` or `LOD0` + `TILE_0..K-1` + `search.xcf`).
+#[derive(Clone, Debug)]
+pub struct ConvertedLayoutBundle {
+    pub name: String,
+    pub is_paper: bool,
+    pub primary_mode: u8,
+    pub primary_xcf_raw_bytes: Vec<u8>,
+    pub prim_count: u32,
+    pub tiles: Vec<ConvertedTile>,
+    pub search_xcf_raw_bytes: Option<Vec<u8>>,
+}
+
+/// Parsed drawing source prior to layout-level vectorization.
+#[derive(Clone, Debug)]
+pub enum ParsedDrawing {
+    Cad(Arc<CadDocument>),
+    PreConverted {
+        source_format: String,
+        layouts: Vec<ConvertedLayoutBundle>,
+        expected_rasters: Vec<String>,
+    },
 }
 
 /// Error returned by a `DrawingConverter` implementation.
@@ -47,14 +84,96 @@ impl fmt::Display for ConvertError {
 
 impl std::error::Error for ConvertError {}
 
-/// Pluggable CAD-to-XCF conversion contract (`M1a` synthetic/passthrough, `M1b` sandbox+vectorizer).
+/// Pluggable CAD-to-XCF conversion contract (`M1a` synthetic/passthrough, `M1b/M2c` sandbox+vectorizer).
 pub trait DrawingConverter: Send + Sync + 'static {
     fn convert(&self, filename: &str, source_path: &Path)
         -> Result<ConversionOutput, ConvertError>;
+
+    /// Parses a source upload from disk into either a normalized `CadDocument` (supporting
+    /// incremental per-layout progressive vectorization) or a pre-converted bundle.
+    fn parse_source(
+        &self,
+        filename: &str,
+        source_path: &Path,
+    ) -> Result<ParsedDrawing, ConvertError> {
+        let out = self.convert(filename, source_path)?;
+        Ok(ParsedDrawing::PreConverted {
+            source_format: out.source_format,
+            layouts: out
+                .layouts
+                .into_iter()
+                .map(|l| ConvertedLayoutBundle {
+                    name: l.name,
+                    is_paper: l.is_paper,
+                    primary_mode: XcfMode::Compact as u8,
+                    primary_xcf_raw_bytes: l.xcf_raw_bytes,
+                    prim_count: l.prim_count,
+                    tiles: Vec::new(),
+                    search_xcf_raw_bytes: None,
+                })
+                .collect(),
+            expected_rasters: Vec::new(),
+        })
+    }
+
+    /// Parses raw source bytes (used during startup crash recovery from `vol=1` pack slices).
+    fn parse_source_bytes(
+        &self,
+        filename: &str,
+        bytes: &[u8],
+    ) -> Result<ParsedDrawing, ConvertError> {
+        if bytes.is_empty() {
+            return Err(ConvertError::BadInput(
+                "stored source slice is empty".to_string(),
+            ));
+        }
+        let mut tmp = tempfile::NamedTempFile::new().map_err(|e| {
+            ConvertError::Internal(format!("failed creating recovery temp file: {e}"))
+        })?;
+        std::io::Write::write_all(&mut tmp, bytes).map_err(|e| {
+            ConvertError::Internal(format!("failed writing recovery temp file: {e}"))
+        })?;
+        self.parse_source(filename, tmp.path())
+    }
+
+    /// Vectorizes a single layout of a parsed `CadDocument` using M2c `VectorizeOptions`.
+    fn vectorize_layout(
+        &self,
+        doc: &CadDocument,
+        layout_idx: usize,
+        opts: &VectorizeOptions,
+    ) -> Result<ConvertedLayoutBundle, ConvertError> {
+        let bundle =
+            vectorize_single_layout_bundle(doc, layout_idx, opts).map_err(|err| match err {
+                VectorizeError::BudgetExceeded(m) => ConvertError::BadInput(m),
+                VectorizeError::Encode(m) => ConvertError::Internal(m),
+            })?;
+        Ok(ConvertedLayoutBundle {
+            name: bundle.name,
+            is_paper: bundle.is_paper,
+            primary_mode: bundle.primary_mode as u8,
+            primary_xcf_raw_bytes: bundle.primary_xcf_raw_bytes,
+            prim_count: bundle.prim_count,
+            tiles: bundle
+                .tiles
+                .into_iter()
+                .map(|t| ConvertedTile {
+                    tile_id: t.tile_id,
+                    hilbert_code: t.hilbert_code,
+                    bbox_rte: t.bbox_rte,
+                    prim_count: t.prim_count,
+                    etag_xxh3: t.etag_xxh3,
+                    xcf_raw_bytes: t.xcf_raw_bytes,
+                })
+                .collect(),
+            search_xcf_raw_bytes: Some(bundle.search_xcf_raw_bytes),
+        })
+    }
 }
 
-/// Real M1b converter combining `xcad-dwg-sandbox` (magic sniff + DXF + Wasmtime LibreDWG WASI)
-/// with `xcad-vectorizer` (block expansion, linetypes, SHX/TTF XOR text, viewport baking)
+/// Real M1b/M2c converter combining `xcad-dwg-sandbox` (magic sniff + DXF + Wasmtime LibreDWG WASI)
+/// with `xcad-vectorizer` (block expansion, linetypes, SHX/TTF XOR text, viewport baking,
+/// progressive LOD0 + Hilbert tiles, `search.xcf`, and `IMG0` raster binding)
 /// plus `XCF1` passthrough support.
 #[derive(Clone, Debug, Default)]
 pub struct SandboxVectorizerConverter {
@@ -122,9 +241,77 @@ impl DrawingConverter for SandboxVectorizerConverter {
             layouts,
         })
     }
+
+    fn parse_source(
+        &self,
+        filename: &str,
+        source_path: &Path,
+    ) -> Result<ParsedDrawing, ConvertError> {
+        let meta = fs::metadata(source_path)
+            .map_err(|e| ConvertError::Internal(format!("failed to stat temp upload: {e}")))?;
+        if meta.len() == 0 {
+            return Err(ConvertError::BadInput(
+                "uploaded drawing file is empty".to_string(),
+            ));
+        }
+        let bytes = fs::read(source_path)
+            .map_err(|e| ConvertError::Internal(format!("failed reading uploaded drawing: {e}")))?;
+        self.parse_source_bytes(filename, &bytes)
+    }
+
+    fn parse_source_bytes(
+        &self,
+        _filename: &str,
+        bytes: &[u8],
+    ) -> Result<ParsedDrawing, ConvertError> {
+        if bytes.is_empty() {
+            return Err(ConvertError::BadInput(
+                "uploaded drawing file is empty".to_string(),
+            ));
+        }
+        if bytes.len() >= 4 && bytes[0..4] == XCF_MAGIC {
+            let (mode, expected_rasters, out) = passthrough_xcf_with_meta(bytes)?;
+            return Ok(ParsedDrawing::PreConverted {
+                source_format: out.source_format,
+                layouts: out
+                    .layouts
+                    .into_iter()
+                    .map(|l| ConvertedLayoutBundle {
+                        name: l.name,
+                        is_paper: l.is_paper,
+                        primary_mode: mode as u8,
+                        primary_xcf_raw_bytes: l.xcf_raw_bytes,
+                        prim_count: l.prim_count,
+                        tiles: Vec::new(),
+                        search_xcf_raw_bytes: None,
+                    })
+                    .collect(),
+                expected_rasters,
+            });
+        }
+
+        let doc = parse_cad_bytes(bytes, &self.sandbox_config).map_err(|err| match err {
+            SandboxError::UnsupportedFormat(m) | SandboxError::MalformedInput(m) => {
+                ConvertError::BadInput(m)
+            }
+            SandboxError::Timeout(m)
+            | SandboxError::MemoryLimitExceeded(m)
+            | SandboxError::WasmNotFound(m)
+            | SandboxError::WasmRuntime(m)
+            | SandboxError::Io(m) => ConvertError::Internal(m),
+        })?;
+        Ok(ParsedDrawing::Cad(Arc::new(doc)))
+    }
 }
 
 fn passthrough_xcf(bytes: &[u8]) -> Result<ConversionOutput, ConvertError> {
+    let (_, _, out) = passthrough_xcf_with_meta(bytes)?;
+    Ok(out)
+}
+
+fn passthrough_xcf_with_meta(
+    bytes: &[u8],
+) -> Result<(XcfMode, Vec<String>, ConversionOutput), ConvertError> {
     let (hdr, scene) = XcfScene::decode(bytes)
         .map_err(|e| ConvertError::BadInput(format!("malformed XCF1 stream: {e}")))?;
     let (_, raw_chunks) = decode_header_and_raw_chunks(bytes)
@@ -132,6 +319,11 @@ fn passthrough_xcf(bytes: &[u8]) -> Result<ConversionOutput, ConvertError> {
     let mode = hdr
         .mode()
         .map_err(|e| ConvertError::BadInput(format!("invalid XCF mode: {e}")))?;
+    if mode != XcfMode::Compact {
+        return Err(ConvertError::BadInput(format!(
+            "single-file XCF1 upload requires Compact mode (got {mode:?})"
+        )));
+    }
 
     let mut raw_hdr = hdr;
     raw_hdr.mode_flags = XcfHeader::pack_mode_flags(mode, XcfCompression::Raw);
@@ -148,17 +340,35 @@ fn passthrough_xcf(bytes: &[u8]) -> Result<ConversionOutput, ConvertError> {
         .filter(|name| !name.is_empty())
         .unwrap_or("Model")
         .to_string();
-    let prim_count =
-        u32::try_from(scene.lines.len() + scene.tris.len() + scene.texts.len()).unwrap_or(u32::MAX);
-    Ok(ConversionOutput {
-        source_format: "xcf".to_string(),
-        layouts: vec![ConvertedLayout {
-            name: layout_name,
-            is_paper: scene.head.layout_kind != 0,
-            xcf_raw_bytes: xcf_raw,
-            prim_count,
-        }],
-    })
+    let prim_count = u32::try_from(
+        scene.lines.len() + scene.tris.len() + scene.texts.len() + scene.images.len(),
+    )
+    .unwrap_or(u32::MAX);
+
+    let mut expected_set = std::collections::BTreeSet::new();
+    for img in &scene.images {
+        if let Ok(raw_name) = read_str(&scene.strings, img.name_off, img.name_len) {
+            let norm = xcad_vectorizer::normalize_raster_basename(raw_name);
+            if !norm.is_empty() {
+                expected_set.insert(norm);
+            }
+        }
+    }
+    let expected_rasters: Vec<String> = expected_set.into_iter().collect();
+
+    Ok((
+        mode,
+        expected_rasters,
+        ConversionOutput {
+            source_format: "xcf".to_string(),
+            layouts: vec![ConvertedLayout {
+                name: layout_name,
+                is_paper: scene.head.layout_kind != 0,
+                xcf_raw_bytes: xcf_raw,
+                prim_count,
+            }],
+        },
+    ))
 }
 
 /// M1a synthetic & XCF-passthrough converter producing valid `XCF v1` `Raw(0)` streams.
@@ -444,6 +654,10 @@ impl DrawingConverter for SyntheticConverter {
             tris,
             texts,
             entities,
+            images: Vec::new(),
+            tiles: Vec::new(),
+            search_runs: Vec::new(),
+            char_boxes: Vec::new(),
         };
 
         let xcf_raw = scene

@@ -11,16 +11,19 @@ bytes.workspace = true
 flate2.workspace = true
 hex.workspace = true
 hmac.workspace = true
+image.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+unicode-normalization.workspace = true
 uuid.workspace = true
 xcad-core = { path = "../xcad-core" }
 xcad-dwg-sandbox = { path = "../xcad-dwg-sandbox" }
 xcad-storage = { path = "../xcad-storage" }
 xcad-vectorizer = { path = "../xcad-vectorizer" }
+xxhash-rust.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]

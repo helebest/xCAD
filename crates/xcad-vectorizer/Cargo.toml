@@ -8,6 +8,7 @@ license.workspace = true
 earcutr.workspace = true
 i_overlay.workspace = true
 ttf-parser.workspace = true
+unicode-normalization.workspace = true
 xcad-core = { path = "../xcad-core" }
 xcad-dwg-sandbox = { path = "../xcad-dwg-sandbox" }
 
