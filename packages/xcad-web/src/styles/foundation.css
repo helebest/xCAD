@@ -7,25 +7,34 @@
 @import '../../../../assets/fonts-open/cjk-slices/cjk-slices.css';
 
 :root {
-  /* Palette primitives (light & dark pairs) */
+  /* Palette primitives (light, dark & eye-care gray) */
   --raw-bg-light: #f8f9fa;
   --raw-bg-dark: #111318;
+  --raw-bg-gray: #252a32;
   --raw-surface-light: rgba(255, 255, 255, 0.92);
   --raw-surface-dark: rgba(24, 27, 34, 0.9);
+  --raw-surface-gray: rgba(45, 51, 61, 0.92);
   --raw-surface-elevated-light: rgba(255, 255, 255, 0.97);
   --raw-surface-elevated-dark: rgba(30, 34, 43, 0.96);
+  --raw-surface-elevated-gray: rgba(52, 59, 71, 0.96);
   --raw-surface-hover-light: #eceff3;
   --raw-surface-hover-dark: #252a35;
+  --raw-surface-hover-gray: #3c4452;
   --raw-fg-light: #14171f;
   --raw-fg-dark: #f2f4f8;
+  --raw-fg-gray: #eef1f5;
   --raw-text-secondary-light: #5c6474;
   --raw-text-secondary-dark: #9aa3b2;
+  --raw-text-secondary-gray: #a9b2c1;
   --raw-border-light: #d8dde6;
   --raw-border-dark: #2d3340;
+  --raw-border-gray: #464f5e;
   --raw-accent-light: #14171f;
   --raw-accent-dark: #f2f4f8;
+  --raw-accent-gray: #eef1f5;
   --raw-accent-fg-light: #ffffff;
   --raw-accent-fg-dark: #111318;
+  --raw-accent-fg-gray: #1f242c;
   --raw-success-light: #15803d;
   --raw-success-dark: #4ade80;
   --raw-warning-light: #b45309;
@@ -114,7 +123,7 @@
 }
 
 /* Reflect explicit <meta name="color-scheme"> or data-theme overrides */
-:root:has(> head > meta[name='color-scheme'][content='dark']),
+:root:has(> head > meta[name='color-scheme'][content='dark']):not([data-theme='gray']),
 :root[data-theme='dark'] {
   color-scheme: dark;
   --color-background: var(--raw-bg-dark);
@@ -133,7 +142,25 @@
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
 }
 
-:root:has(> head > meta[name='color-scheme'][content='light']),
+:root[data-theme='gray'] {
+  color-scheme: dark;
+  --color-background: var(--raw-bg-gray);
+  --color-surface: var(--raw-surface-gray);
+  --color-surface-elevated: var(--raw-surface-elevated-gray);
+  --color-surface-hover: var(--raw-surface-hover-gray);
+  --color-foreground: var(--raw-fg-gray);
+  --color-text-secondary: var(--raw-text-secondary-gray);
+  --color-border: var(--raw-border-gray);
+  --color-accent: var(--raw-accent-gray);
+  --color-accent-foreground: var(--raw-accent-fg-gray);
+  --color-status-success: var(--raw-success-dark);
+  --color-status-warning: var(--raw-warning-dark);
+  --color-status-danger: var(--raw-danger-dark);
+  --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.34);
+  --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.46);
+}
+
+:root:has(> head > meta[name='color-scheme'][content='light']):not([data-theme='gray']),
 :root[data-theme='light'] {
   color-scheme: light;
   --color-background: var(--raw-bg-light);

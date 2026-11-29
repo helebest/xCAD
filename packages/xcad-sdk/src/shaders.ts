@@ -5,14 +5,30 @@
  * - `8 KiB` Layer UBO (`u_layerMask[512]` of `uvec4` = 65,536 visibility bits for full `layer_id: u16`)
  * - 22-bit normalized `draw_order` depth mapping (`0..4,194,303` -> `[+0.9999, -0.9999]`),
  *   giving ~4 depth buffer steps per adjacent `draw_order` (`k` vs `k+1`) in 24-bit depth.
- * - ACI 7 dark/light auto-inversion and `WIPEOUT` background mask fill.
+ * - ACI 7 dark/light auto-inversion, eye-care gray (`#252a32`) perceptual luminance guard
+ *   (`DELTA_L_MIN = 0.08`), and `WIPEOUT` background mask fill.
  * - Crisp 1.0 physical pixel hairlines (`gl.LINES`) for default/thin lines and all SHX `GLYPH_STROKE`
- *   strokes, proportional `gl.POINTS` round dots, and screen-space quads strictly for heavy lineweights.
+ *   strokes, proportional `gl.POINTS` round dots, screen-space quads strictly for heavy lineweights
+ *   scaled by `u_lwtScale`, and `u_showText` 0.00 ms SHX glyph-stroke culling.
+ * - `TEXTURE_2D_ARRAY` multi-page `GlyphAtlas` (`sampler2DArray`) keeping `TEXT_VERTEX_STRIDE === 28 B`.
  */
+
+/** Minimum perceptual relative luminance difference `|L_fg - L_bg|` enforced on eye-care gray theme. */
+export const DELTA_L_MIN = 0.08;
+
+/** Packed text vertex stride in bytes (`vec2 pos` + `vec2 uv` + `rgba8` + `u32 layerPage` + `u32 orderAndFlags`). */
+export const TEXT_VERTEX_STRIDE = 28;
+
+/** Packs `layerId` (u16, bits 0..15) and `atlasPage` (u8, bits 16..23) into the 32-bit `a_layerPage` attribute. */
+export function packLayerAndAtlasPage(layerId: number, atlasPage: number): number {
+  return ((layerId & 0xffff) | ((atlasPage & 0xff) << 16)) >>> 0;
+}
 
 const COMMON_HEADER = `#version 300 es
 precision highp float;
 precision highp int;
+
+const float DELTA_L_MIN = 0.08;
 
 layout(std140) uniform LayerMaskBlock {
   uvec4 u_layerMask[512];
@@ -33,9 +49,39 @@ float drawOrderToNdcZ(uint orderAndFlags) {
   return 0.9999 - 1.9998 * (float(drawOrder) / 4194303.0);
 }
 
+float relativeLuminance(vec3 rgb) {
+  return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+
 vec3 resolveAci7Color(vec3 rgb, bool isAci7, int lightBg) {
   if (!isAci7) return rgb;
   return (lightBg != 0) ? vec3(0.0, 0.0, 0.0) : vec3(1.0, 1.0, 1.0);
+}
+
+vec3 resolveSceneColor(vec3 rgb, bool isAci7, int lightBg, vec3 bgRgb, int enforceContrast) {
+  vec3 c = resolveAci7Color(rgb, isAci7, lightBg);
+  if (enforceContrast == 0) return c;
+  float lFg = relativeLuminance(c);
+  float lBg = relativeLuminance(bgRgb);
+  if (abs(lFg - lBg) < DELTA_L_MIN) {
+    float targetL = (lightBg == 0)
+      ? min(1.0, lBg + DELTA_L_MIN + 0.04)
+      : max(0.0, lBg - DELTA_L_MIN - 0.04);
+    if (lFg > 0.001) {
+      float gain = targetL / lFg;
+      c = clamp(c * gain, vec3(0.0), vec3(1.0));
+      float postL = relativeLuminance(c);
+      if (abs(postL - lBg) < DELTA_L_MIN) {
+        vec3 lift = (lightBg == 0) ? vec3(1.0) : vec3(0.0);
+        float denom = max(0.001, abs(relativeLuminance(lift) - postL));
+        float t = clamp((DELTA_L_MIN + 0.02 - abs(postL - lBg)) / denom, 0.0, 1.0);
+        c = mix(c, lift, t);
+      }
+    } else {
+      c = vec3(targetL);
+    }
+  }
+  return c;
 }
 `;
 
@@ -51,16 +97,21 @@ layout(location = 3) in uint a_orderAndFlags;
 
 uniform mat3 u_rteToClip;
 uniform int u_lightBg;
+uniform int u_enforceContrast;
 uniform vec4 u_bgColor;
 uniform uint u_activeViewportId;
 uniform int u_allowWipeout;
+uniform int u_showText;
 
 out vec4 v_color;
 
 void main() {
   uint layerId = a_layerVp & 65535u;
   uint viewportId = (a_layerVp >> 16u) & 255u;
-  if (viewportId != u_activeViewportId || !isLayerVisible(layerId)) {
+  uint flags = (a_orderAndFlags >> 24u) & 255u;
+  bool isGlyphStroke = (u_allowWipeout == 0) && ((flags & 2u) != 0u);
+
+  if (viewportId != u_activeViewportId || !isLayerVisible(layerId) || (u_showText == 0 && isGlyphStroke)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0);
     return;
@@ -70,13 +121,12 @@ void main() {
   float z = drawOrderToNdcZ(a_orderAndFlags);
   gl_Position = vec4(clip.xy, z, 1.0);
 
-  uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
   bool isWipeout = (u_allowWipeout != 0) && ((flags & 2u) != 0u);
   if (isWipeout) {
     v_color = vec4(u_bgColor.rgb, 1.0);
   } else {
-    v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+    v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
   }
 }
 `;
@@ -91,6 +141,7 @@ layout(location = 5) in uint a_orderAndFlags;
 
 uniform mat3 u_rteToClip;
 uniform int u_lightBg;
+uniform int u_enforceContrast;
 uniform vec4 u_bgColor;
 uniform uint u_activeViewportId;
 
@@ -116,7 +167,7 @@ void main() {
   if (isWipeout) {
     v_color = vec4(u_bgColor.rgb, 1.0);
   } else {
-    v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+    v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
   }
 }
 `;
@@ -148,7 +199,11 @@ layout(location = 3) in uint a_orderAndFlags;
 uniform mat3 u_rteToClip;
 uniform float u_dpr;
 uniform int u_lightBg;
+uniform int u_enforceContrast;
+uniform vec4 u_bgColor;
 uniform int u_showLineweight;
+uniform float u_lwtScale;
+uniform int u_showText;
 uniform uint u_activeViewportId;
 
 out vec4 v_color;
@@ -157,8 +212,10 @@ void main() {
   uint layerId = a_layerVpLwt & 65535u;
   uint viewportId = (a_layerVpLwt >> 16u) & 255u;
   uint lwt01mm = (a_layerVpLwt >> 24u) & 255u;
+  uint flags = (a_orderAndFlags >> 24u) & 255u;
+  bool isGlyphStroke = (flags & 2u) != 0u;
 
-  if (viewportId != u_activeViewportId || !isLayerVisible(layerId)) {
+  if (viewportId != u_activeViewportId || !isLayerVisible(layerId) || (u_showText == 0 && isGlyphStroke)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     gl_PointSize = 0.0;
     v_color = vec4(0.0);
@@ -169,18 +226,17 @@ void main() {
   float z = drawOrderToNdcZ(a_orderAndFlags);
   gl_Position = vec4(clip.xy, z, 1.0);
 
-  uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
-  bool isGlyphStroke = (flags & 2u) != 0u;
 
   float sizePx = clamp(1.25 * u_dpr, 1.25, 2.5);
-  if (!isGlyphStroke && u_showLineweight != 0 && lwt01mm > 25u) {
-    float lwtPx = float(lwt01mm) * 0.0378 * u_dpr;
+  float effLwt = float(lwt01mm) * u_lwtScale;
+  if (!isGlyphStroke && u_showLineweight != 0 && effLwt > 25.0) {
+    float lwtPx = effLwt * 0.0378 * u_dpr;
     sizePx = clamp(max(sizePx, lwtPx), sizePx, 5.0 * u_dpr);
   }
   gl_PointSize = sizePx;
 
-  v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+  v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
 }
 `;
 
@@ -216,7 +272,11 @@ uniform mat3 u_rteToClip;
 uniform vec2 u_viewportPx;
 uniform float u_dpr;
 uniform int u_lightBg;
+uniform int u_enforceContrast;
+uniform vec4 u_bgColor;
 uniform int u_showLineweight;
+uniform float u_lwtScale;
+uniform int u_showText;
 uniform uint u_activeViewportId;
 
 out vec4 v_color;
@@ -227,8 +287,10 @@ void main() {
   uint layerId = a_layerVpLwt & 65535u;
   uint viewportId = (a_layerVpLwt >> 16u) & 255u;
   uint lwt01mm = (a_layerVpLwt >> 24u) & 255u;
+  uint flags = (a_orderAndFlags >> 24u) & 255u;
+  bool isGlyphStroke = (flags & 2u) != 0u;
 
-  if (viewportId != u_activeViewportId || !isLayerVisible(layerId)) {
+  if (viewportId != u_activeViewportId || !isLayerVisible(layerId) || (u_showText == 0 && isGlyphStroke)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0);
     v_dotUv = vec2(0.0);
@@ -242,16 +304,15 @@ void main() {
   vec2 s0 = c0 * halfVp;
   vec2 s1 = c1 * halfVp;
 
-  uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
-  bool isGlyphStroke = (flags & 2u) != 0u;
   bool isDotFlag = (flags & 8u) != 0u;
 
   // Crisp 1.0 physical pixel hairline for default/thin lines and all SHX glyph strokes;
-  // scale explicit heavy lineweights (> 0.25mm) cleanly when showLineweight is enabled.
+  // scale explicit heavy lineweights (effLwt > 25) cleanly via u_lwtScale when showLineweight is enabled.
   float widthPx = 1.0;
-  if (!isGlyphStroke && u_showLineweight != 0 && lwt01mm > 25u) {
-    float lwtPx = float(lwt01mm) * 0.0378 * u_dpr;
+  float effLwt = float(lwt01mm) * u_lwtScale;
+  if (!isGlyphStroke && u_showLineweight != 0 && effLwt > 25.0) {
+    float lwtPx = effLwt * 0.0378 * u_dpr;
     widthPx = clamp(lwtPx, 1.0, 12.0 * u_dpr);
   }
 
@@ -274,8 +335,8 @@ void main() {
   vec2 screenPos;
   if (isDotFlag) {
     float dotDiamPx = clamp(1.25 * u_dpr, 1.25, 2.5);
-    if (!isGlyphStroke && u_showLineweight != 0 && lwt01mm > 25u) {
-      float lwtPx = float(lwt01mm) * 0.0378 * u_dpr;
+    if (!isGlyphStroke && u_showLineweight != 0 && effLwt > 25.0) {
+      float lwtPx = effLwt * 0.0378 * u_dpr;
       dotDiamPx = clamp(max(dotDiamPx, lwtPx), dotDiamPx, 5.0 * u_dpr);
     }
     float radius = dotDiamPx * 0.5;
@@ -301,7 +362,7 @@ void main() {
   vec2 ndcXY = screenPos / halfVp;
   float z = drawOrderToNdcZ(a_orderAndFlags);
   gl_Position = vec4(ndcXY, z, 1.0);
-  v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+  v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
 }
 `;
 
@@ -331,20 +392,27 @@ export const TEXT_VERT_SRC = `${COMMON_HEADER}
 layout(location = 0) in vec2 a_pos;
 layout(location = 1) in vec2 a_uv;
 layout(location = 2) in vec4 a_rgba;
-layout(location = 3) in uint a_layerId;
+layout(location = 3) in uint a_layerPage;
 layout(location = 4) in uint a_orderAndFlags;
 
 uniform mat3 u_rteToClip;
 uniform int u_lightBg;
+uniform int u_enforceContrast;
+uniform vec4 u_bgColor;
 
 out vec2 v_uv;
 out vec4 v_color;
+flat out float v_atlasPage;
 
 void main() {
-  if (!isLayerVisible(a_layerId)) {
+  uint layerId = a_layerPage & 65535u;
+  uint atlasPage = (a_layerPage >> 16u) & 255u;
+
+  if (!isLayerVisible(layerId)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_uv = vec2(0.0);
     v_color = vec4(0.0);
+    v_atlasPage = 0.0;
     return;
   }
 
@@ -355,16 +423,19 @@ void main() {
   uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
   v_uv = a_uv;
-  v_color = vec4(resolveAci7Color(a_rgba.rgb, isAci7, u_lightBg), a_rgba.a);
+  v_atlasPage = float(atlasPage);
+  v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
 }
 `;
 
 export const TEXT_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
 
 in vec2 v_uv;
 in vec4 v_color;
-uniform sampler2D u_atlas;
+flat in float v_atlasPage;
+uniform sampler2DArray u_atlas;
 out vec4 outColor;
 
 void main() {
@@ -380,10 +451,10 @@ void main() {
   vec2 o2 = clamp(-dUdx + dUdy, -maxOff, maxOff);
   vec2 o3 = clamp( dUdx + dUdy, -maxOff, maxOff);
 
-  float c0 = texture(u_atlas, v_uv + o0).r;
-  float c1 = texture(u_atlas, v_uv + o1).r;
-  float c2 = texture(u_atlas, v_uv + o2).r;
-  float c3 = texture(u_atlas, v_uv + o3).r;
+  float c0 = texture(u_atlas, vec3(v_uv + o0, v_atlasPage)).r;
+  float c1 = texture(u_atlas, vec3(v_uv + o1, v_atlasPage)).r;
+  float c2 = texture(u_atlas, vec3(v_uv + o2, v_atlasPage)).r;
+  float c3 = texture(u_atlas, vec3(v_uv + o3, v_atlasPage)).r;
   float avg = 0.25 * (c0 + c1 + c2 + c3);
   float peak = max(max(c0, c1), max(c2, c3));
 
@@ -396,6 +467,51 @@ void main() {
   float alpha = cov * v_color.a;
   if (alpha <= 0.01) discard;
   outColor = vec4(v_color.rgb, alpha);
+}
+`;
+
+/** Textured raster quad shader for `IMG0` records (supports both Pass 1 opaque & Pass 2 blended). */
+export const IMAGE_VERT_SRC = `${COMMON_HEADER}
+layout(location = 0) in vec2 a_pos;
+layout(location = 1) in vec2 a_uv;
+
+uniform mat3 u_rteToClip;
+uniform uint u_layerId;
+uniform uint u_orderAndFlags;
+
+out vec2 v_uv;
+
+void main() {
+  if (!isLayerVisible(u_layerId)) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    v_uv = vec2(0.0);
+    return;
+  }
+  vec3 clip = u_rteToClip * vec3(a_pos, 1.0);
+  float z = drawOrderToNdcZ(u_orderAndFlags);
+  gl_Position = vec4(clip.xy, z, 1.0);
+  v_uv = a_uv;
+}
+`;
+
+export const IMAGE_FRAG_SRC = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_imageTex;
+uniform float u_alpha;
+uniform int u_forceOpaque;
+out vec4 outColor;
+
+void main() {
+  vec4 tex = texture(u_imageTex, v_uv);
+  float a = tex.a * u_alpha;
+  if (u_forceOpaque != 0) {
+    outColor = vec4(tex.rgb, 1.0);
+  } else {
+    if (a <= 0.004) discard;
+    outColor = vec4(tex.rgb, a);
+  }
 }
 `;
 

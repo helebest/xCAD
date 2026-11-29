@@ -520,8 +520,8 @@ async fn progressive_lod0_tiles_search_and_default_compact_continuity() {
     let default_cfg = ServerConfig::new(dir.path());
     assert_eq!(
         default_cfg.progressive_threshold_prims,
-        usize::MAX,
-        "M2c main default must remain usize::MAX until M2d TileStreamer lands"
+        xcad_vectorizer::COMPACT_PRIMITIVE_THRESHOLD,
+        "M2d activates default 300_000 progressive threshold now that TileStreamer lands"
     );
 
     let mut cfg = default_cfg;

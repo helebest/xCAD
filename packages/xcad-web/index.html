@@ -11,6 +11,9 @@
         if (savedScheme === 'dark' || savedScheme === 'light') {
           if (meta) meta.setAttribute('content', savedScheme);
           document.documentElement.setAttribute('data-theme', savedScheme);
+        } else if (savedScheme === 'gray') {
+          if (meta) meta.setAttribute('content', 'dark');
+          document.documentElement.setAttribute('data-theme', 'gray');
         } else if (savedScheme === 'system') {
           if (meta) meta.setAttribute('content', 'light dark');
           document.documentElement.removeAttribute('data-theme');

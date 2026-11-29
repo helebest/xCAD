@@ -5,24 +5,49 @@ import { onMounted, onUnmounted, ref, watch } from 'vue';
 
 export type ThemePreference = 'system' | BackgroundTheme;
 
-const props = defineProps<{
-  open: boolean;
-  themePreference: ThemePreference;
-  resolvedTheme: BackgroundTheme;
-  showLineweight: boolean;
-  wasmHandshake: string;
-  wasmError: string | null;
-  serverHealth: HealthStatus | null;
-  serverError: string | null;
-  webglError: string | null;
-  sdkVersion: string;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    themePreference: ThemePreference;
+    resolvedTheme: BackgroundTheme;
+    showLineweight: boolean;
+    lineweightScale?: number;
+    showText?: boolean;
+    showMinimap?: boolean;
+    wasmHandshake: string;
+    wasmError: string | null;
+    serverHealth: HealthStatus | null;
+    serverError: string | null;
+    webglError: string | null;
+    sdkVersion: string;
+  }>(),
+  {
+    lineweightScale: 1.0,
+    showText: true,
+    showMinimap: true,
+  },
+);
 
 const emit = defineEmits<{
   close: [];
   'update:themePreference': [value: ThemePreference];
   'update:showLineweight': [value: boolean];
+  'update:lineweightScale': [value: number];
+  commitLineweightScale: [];
+  'update:showText': [value: boolean];
+  'update:showMinimap': [value: boolean];
 }>();
+
+function handleScaleInput(ev: Event): void {
+  const val = Number.parseFloat((ev.target as HTMLInputElement).value);
+  if (Number.isFinite(val)) {
+    emit('update:lineweightScale', Math.round(val * 10) / 10);
+  }
+}
+
+function handleScaleChange(): void {
+  emit('commitLineweightScale');
+}
 
 const dialogRef = ref<HTMLDialogElement | null>(null);
 let pressedOutside = false;
@@ -159,12 +184,22 @@ onUnmounted(() => {
           <button
             type="button"
             class="seg-btn"
+            :class="{ 'is-active': themePreference === 'gray' }"
+            :aria-pressed="themePreference === 'gray'"
+            data-testid="theme-option-gray"
+            @click="emit('update:themePreference', 'gray')"
+          >
+            护眼灰
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
             :class="{ 'is-active': themePreference === 'system' }"
             :aria-pressed="themePreference === 'system'"
             data-testid="theme-option-system"
             @click="emit('update:themePreference', 'system')"
           >
-            系统 ({{ resolvedTheme === 'dark' ? '深' : '浅' }})
+            跟随系统 ({{ resolvedTheme === 'light' ? '浅' : '深' }})
           </button>
         </div>
       </div>
@@ -177,10 +212,68 @@ onUnmounted(() => {
         <input
           id="toggle-lineweight"
           type="checkbox"
+          switch
           class="setting-checkbox"
           :checked="showLineweight"
           data-testid="toggle-lineweight"
           @change="emit('update:showLineweight', ($event.target as HTMLInputElement).checked)"
+        />
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-copy">
+          <label for="lineweight-scale-slider" class="setting-label">线宽缩放比例</label>
+          <div class="setting-desc">拖动实时调节宽线倍率，松手后精确重分桶</div>
+        </div>
+        <div class="slider-control">
+          <input
+            id="lineweight-scale-slider"
+            type="range"
+            class="setting-slider"
+            min="0.5"
+            max="3.0"
+            step="0.1"
+            :value="lineweightScale"
+            :disabled="!showLineweight"
+            data-testid="lineweight-scale-slider"
+            @input="handleScaleInput"
+            @change="handleScaleChange"
+          />
+          <span class="slider-readout tabular-nums" data-testid="lineweight-scale-readout">
+            {{ (props.lineweightScale ?? 1).toFixed(1) }}x
+          </span>
+        </div>
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-copy">
+          <label for="toggle-show-text" class="setting-label">显示图纸文字</label>
+          <div class="setting-desc">同步控制 SHX 矢量单线字与 TTF 标注文字显隐</div>
+        </div>
+        <input
+          id="toggle-show-text"
+          type="checkbox"
+          switch
+          class="setting-checkbox"
+          :checked="showText"
+          data-testid="toggle-show-text"
+          @change="emit('update:showText', ($event.target as HTMLInputElement).checked)"
+        />
+      </div>
+
+      <div class="setting-row">
+        <div class="setting-copy">
+          <label for="toggle-show-minimap" class="setting-label">显示小地图导航</label>
+          <div class="setting-desc">在右下角展示 4:3 全图缩略图与实时视口框</div>
+        </div>
+        <input
+          id="toggle-show-minimap"
+          type="checkbox"
+          switch
+          class="setting-checkbox"
+          :checked="showMinimap"
+          data-testid="toggle-show-minimap"
+          @change="emit('update:showMinimap', ($event.target as HTMLInputElement).checked)"
         />
       </div>
 
@@ -334,7 +427,35 @@ onUnmounted(() => {
 .setting-checkbox {
   width: 18px;
   height: 18px;
+  margin: 0;
   cursor: pointer;
+  accent-color: var(--color-accent);
+}
+
+.slider-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setting-slider {
+  width: 120px;
+  margin: 0;
+  cursor: pointer;
+  accent-color: var(--color-accent);
+}
+
+.setting-slider:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.slider-readout {
+  min-width: 34px;
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: var(--text-control);
+  color: var(--color-foreground);
 }
 
 .diag-section {

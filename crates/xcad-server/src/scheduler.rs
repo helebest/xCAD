@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -18,10 +18,46 @@ struct TaskEntry {
     done_rx: watch::Receiver<bool>,
 }
 
+/// Decrements an `AtomicUsize` by `1` iff currently `> 0`. Returns `true` if decremented.
+fn try_decrement_nonzero(counter: &AtomicUsize) -> bool {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+    false
+}
+
 /// RAII handle guarding concurrency permits acquired from `ConversionScheduler`.
+///
+/// Preserves the conservation invariant `available(bg_sem) + held_bg + owed_bg - boost_bg_debt == bg_permits`
+/// so a boosted background task cannot release `bg_sem` to unboosted background tasks while it is still running.
 pub struct PermitGuard {
-    _bg: Option<OwnedSemaphorePermit>,
+    bg: Option<OwnedSemaphorePermit>,
     _total: OwnedSemaphorePermit,
+    bg_sem: Arc<Semaphore>,
+    boost_bg_debt: Arc<AtomicUsize>,
+    owed_bg: bool,
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        if let Some(bg) = self.bg.take() {
+            if try_decrement_nonzero(&self.boost_bg_debt) {
+                // Transfer this bg_sem slot to an active boosted task so unboosted background work
+                // cannot consume the second total_sem permit and starve foreground uploads.
+                bg.forget();
+            } else {
+                drop(bg);
+            }
+        } else if self.owed_bg && !try_decrement_nonzero(&self.boost_bg_debt) {
+            // An earlier background task already transferred its bg_sem permit via `bg.forget()`;
+            // return that transferred permit now that this boosted task is finishing.
+            self.bg_sem.add_permits(1);
+        }
+    }
 }
 
 /// RAII registration token for an in-flight background task. Automatically cleans up
@@ -72,6 +108,7 @@ pub struct ConversionScheduler {
     bg_permits: usize,
     total_sem: Arc<Semaphore>,
     bg_sem: Arc<Semaphore>,
+    boost_bg_debt: Arc<AtomicUsize>,
     tasks: Mutex<HashMap<TaskKey, TaskEntry>>,
 }
 
@@ -85,6 +122,7 @@ impl ConversionScheduler {
             bg_permits: bg,
             total_sem: Arc::new(Semaphore::new(total)),
             bg_sem: Arc::new(Semaphore::new(bg)),
+            boost_bg_debt: Arc::new(AtomicUsize::new(0)),
             tasks: Mutex::new(HashMap::new()),
         }
     }
@@ -109,9 +147,47 @@ impl ConversionScheduler {
             .await
             .map_err(|_| "conversion concurrency limiter closed")?;
         Ok(PermitGuard {
-            _bg: None,
+            bg: None,
             _total: total,
+            bg_sem: Arc::clone(&self.bg_sem),
+            boost_bg_debt: Arc::clone(&self.boost_bg_debt),
+            owed_bg: false,
         })
+    }
+
+    /// Acquires a permit for a background task boosted to `Priority::Interactive`.
+    /// Immediately claims `total_sem` (never blocked behind unboosted `bg_sem` waiters),
+    /// and accounts for a `bg_sem` slot (either immediately via `try_acquire_owned` or via
+    /// `boost_bg_debt` transfer) so finishing unboosted tasks cannot hand `bg_sem` to other
+    /// unboosted tasks and starve foreground uploads while this boosted task is still running.
+    async fn acquire_boosted(&self) -> Result<PermitGuard, &'static str> {
+        let total = self
+            .total_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "conversion concurrency limiter closed")?;
+
+        // Increment debt BEFORE probing `bg_sem` so no concurrent `PermitGuard::drop` can race past us.
+        self.boost_bg_debt.fetch_add(1, Ordering::AcqRel);
+        let mut guard = PermitGuard {
+            bg: None,
+            _total: total,
+            bg_sem: Arc::clone(&self.bg_sem),
+            boost_bg_debt: Arc::clone(&self.boost_bg_debt),
+            owed_bg: true,
+        };
+
+        if let Ok(bg) = self.bg_sem.clone().try_acquire_owned() {
+            if try_decrement_nonzero(&self.boost_bg_debt) {
+                guard.bg = Some(bg);
+                guard.owed_bg = false;
+            } else {
+                // Another dropping guard already transferred its permit to cover our debt.
+                drop(bg);
+            }
+        }
+        Ok(guard)
     }
 
     /// Registers an in-flight background job under one or more `TaskKey`s.
@@ -150,7 +226,7 @@ impl ConversionScheduler {
         // Register waiter BEFORE checking `is_boosted()` to eliminate any lost-wakeup window.
         boost_fut.as_mut().enable();
         if token.is_boosted() {
-            return self.acquire_foreground().await;
+            return self.acquire_boosted().await;
         }
 
         let bg_fut = self.bg_sem.clone().acquire_owned();
@@ -159,7 +235,7 @@ impl ConversionScheduler {
         tokio::select! {
             biased;
             () = &mut boost_fut => {
-                self.acquire_foreground().await
+                self.acquire_boosted().await
             }
             bg_res = &mut bg_fut => {
                 let bg = bg_res.map_err(|_| "background concurrency limiter closed")?;
@@ -170,8 +246,11 @@ impl ConversionScheduler {
                     .await
                     .map_err(|_| "conversion concurrency limiter closed")?;
                 Ok(PermitGuard {
-                    _bg: Some(bg),
+                    bg: Some(bg),
                     _total: total,
+                    bg_sem: Arc::clone(&self.bg_sem),
+                    boost_bg_debt: Arc::clone(&self.boost_bg_debt),
+                    owed_bg: false,
                 })
             }
         }
@@ -264,5 +343,79 @@ mod tests {
         );
         worker.await.unwrap();
         tok_blocker.finish();
+    }
+
+    #[tokio::test]
+    async fn boosted_blocked_task_transfers_bg_permit_and_never_starves_foreground() {
+        let sched = Arc::new(ConversionScheduler::new(2));
+
+        // 1. An unboosted background task holds bg_sem (1/1) and 1 total_sem permit.
+        let tok_first_bg = sched.register_task(vec![TaskKey::Search("lay-0".to_string())]);
+        let guard_first_bg = sched.acquire_for_task(&tok_first_bg).await.unwrap();
+
+        // 2. A secondary layout task is queued on bg_sem, then boosted to Interactive while
+        //    `tok_first_bg` still holds bg_sem, and stays blocked behind a gate.
+        let boosted_key = TaskKey::Layout("paper-gated".to_string());
+        let tok_boosted = sched.register_task(vec![boosted_key.clone()]);
+        let boosted_started = Arc::new(Notify::new());
+        let boosted_release = Arc::new(Notify::new());
+        let sched_b = Arc::clone(&sched);
+        let started_b = Arc::clone(&boosted_started);
+        let release_b = Arc::clone(&boosted_release);
+        let boosted_handle = tokio::spawn(async move {
+            let _guard = sched_b.acquire_for_task(&tok_boosted).await.unwrap();
+            started_b.notify_one();
+            release_b.notified().await;
+            tok_boosted.finish();
+        });
+
+        // 3. Queue N unboosted background tile tasks waiting on bg_sem.
+        let mut tile_handles = Vec::new();
+        for tile_id in 0..8u16 {
+            let sched_t = Arc::clone(&sched);
+            let tok_t = sched.register_task(vec![TaskKey::Tile("lay-0".to_string(), tile_id)]);
+            tile_handles.push(tokio::spawn(async move {
+                let _guard = sched_t.acquire_for_task(&tok_t).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                tok_t.finish();
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // Boost `paper-gated`: it immediately takes the 2nd total_sem permit via boost_bg_debt.
+        let _ = sched
+            .boost_and_wait(&boosted_key, Duration::from_millis(20))
+            .await;
+        tokio::time::timeout(Duration::from_millis(100), boosted_started.notified())
+            .await
+            .expect("boosted task must start immediately");
+
+        // 4. Now `tok_first_bg` finishes and drops its PermitGuard!
+        //    Its bg_sem permit MUST transfer to the blocked boosted task rather than waking
+        //    the 8 queued unboosted tile tasks to consume the 2nd total_sem permit!
+        drop(guard_first_bg);
+        tok_first_bg.finish();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // 5. Foreground upload MUST acquire its reserved permit in < 50 ms!
+        let start = Instant::now();
+        let fg_guard = tokio::time::timeout(Duration::from_millis(50), sched.acquire_foreground())
+            .await
+            .expect("foreground upload must not starve behind boosted + queued background tasks")
+            .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(50));
+        drop(fg_guard);
+
+        // 6. Release the boosted task and verify all queued tile tasks finish cleanly and
+        //    exact bg_sem + total_sem permit conservation holds afterward!
+        boosted_release.notify_one();
+        boosted_handle.await.unwrap();
+        for h in tile_handles {
+            h.await.unwrap();
+        }
+        assert_eq!(sched.bg_sem.available_permits(), 1);
+        assert_eq!(sched.total_sem.available_permits(), 2);
+        assert_eq!(sched.boost_bg_debt.load(Ordering::Acquire), 0);
     }
 }

@@ -61,4 +61,50 @@ describe('@xcad/web ui_design_rules.md static compliance', () => {
 
     expect(violations).toEqual([]);
   });
+
+  it('defines eye-care gray theme in foundation.css with color-scheme: dark and #252a32 canvas backdrop', () => {
+    const foundationCss = fs.readFileSync(path.join(srcRoot, 'styles', 'foundation.css'), 'utf8');
+    expect(foundationCss).toMatch(/:root\[data-theme='gray'\]/);
+    expect(foundationCss).toMatch(/#252a32/i);
+    expect(foundationCss).not.toMatch(/color-scheme\s*:\s*gray/i);
+    // Guard against meta[content='dark'] overriding data-theme='gray'.
+    expect(foundationCss).toMatch(/:not\(\[data-theme='gray'\]\)/);
+
+    const indexHtml = fs.readFileSync(path.join(webRoot, 'index.html'), 'utf8');
+    expect(indexHtml).toContain("savedScheme === 'gray'");
+    expect(indexHtml).not.toMatch(/setAttribute\(['"]content['"]\s*,\s*['"]gray['"]\)/);
+  });
+
+  it('forbids transitions/animations >= 300ms (ms or s, including foundation.css) and uppercase text-transform across UI files', () => {
+    const files = collectSourceFiles(srcRoot);
+    const violations: string[] = [];
+
+    const timingDeclRegex =
+      /(?:transition(?:-duration)?|animation(?:-duration)?|--transition-[a-z0-9-]+)\s*:\s*([^;}{]+)/gi;
+    const durationTokenRegex = /(\d+(?:\.\d+)?)(ms|s)\b/gi;
+
+    for (const file of files) {
+      const content = fs.readFileSync(file, 'utf8');
+      const rel = path.relative(webRoot, file).replace(/\\/g, '/');
+      if (
+        path.normalize(file) !== path.normalize(path.join(srcRoot, 'styles', 'foundation.css')) &&
+        /text-transform\s*:\s*uppercase/i.test(content)
+      ) {
+        violations.push(`${rel}: forbidden uppercase text-transform`);
+      }
+
+      for (const declMatch of content.matchAll(timingDeclRegex)) {
+        const value = declMatch[1] ?? '';
+        for (const durMatch of value.matchAll(durationTokenRegex)) {
+          const rawNum = Number(durMatch[1]);
+          const unit = (durMatch[2] ?? '').toLowerCase();
+          const ms = unit === 's' ? rawNum * 1000 : rawNum;
+          if (Number.isFinite(ms) && ms >= 300) {
+            violations.push(`${rel}: transition/animation duration >= 300ms ("${durMatch[0]}")`);
+          }
+        }
+      }
+    }
+    expect(violations).toEqual([]);
+  });
 });

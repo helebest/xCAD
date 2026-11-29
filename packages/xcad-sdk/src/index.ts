@@ -1,12 +1,63 @@
 import { getCoreHandshake as getWasmCoreHandshake } from 'xcad-wasm-worker';
 import type {
+  CompanionImageUpload,
   DrawingDetailDto,
   DrawingSummaryDto,
   HealthStatus,
+  LayoutTilesManifestDto,
   XCadClientOptions,
 } from './types.js';
 
 export const SDK_VERSION = '0.1.0';
+
+/**
+ * Normalizes a CAD `IMAGEDEF` path or uploaded raster filename to its canonical match key:
+ * splits on `/` and `\`, takes the last non-empty segment, applies Unicode NFC, and lowercases.
+ * Mirrors `xcad_vectorizer::normalize_raster_basename` 1:1.
+ */
+export function normalizeRasterBasename(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  const segments = trimmed.split(/[/\\]/);
+  let lastSeg = '';
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i]!.trim();
+    if (seg.length > 0) {
+      lastSeg = seg;
+      break;
+    }
+  }
+  if (!lastSeg) return '';
+  return lastSeg.normalize('NFC').toLowerCase();
+}
+
+const BACKOFF_202_MS = [150, 300, 600] as const;
+
+function createAbortError(): Error {
+  const err = new Error('The operation was aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(createAbortError());
+  }
+  if (ms <= 0) {
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(createAbortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 export * from './types.js';
 export { CadCamera } from './camera.js';
@@ -15,14 +66,65 @@ export {
   DEFAULT_GLYPH_FONT_FAMILY,
   GLYPH_PADDING_PX,
   GlyphAtlas,
+  INITIAL_ATLAS_LAYERS,
+  MAX_ATLAS_LAYERS,
   QUANTIZED_FONT_BUCKETS,
   SUBPIXEL_TEXT_CULL_PX,
   selectQuantizedFontBucket,
   type GlyphMetrics,
   type QuantizedFontBucket,
 } from './glyph-atlas.js';
-export { LAYER_UBO_BYTE_LENGTH, XCadWebGL2Renderer } from './renderer.js';
-export { XCadViewer } from './viewer.js';
+export {
+  DELTA_L_MIN,
+  TEXT_VERTEX_STRIDE,
+  packLayerAndAtlasPage,
+} from './shaders.js';
+export {
+  SharedGpuContext,
+  type ProgramInfo,
+  type SharedGpuContextOptions,
+} from './gpu-context.js';
+export {
+  DEFAULT_GPU_BUDGET_BYTES,
+  DEFAULT_MAX_HOT_SCENES,
+  GpuResourcePool,
+  type GpuResidentHandle,
+  type GpuResourcePoolOptions,
+} from './resource-pool.js';
+export {
+  MAX_TILE_CONCURRENCY,
+  TileStreamer,
+  buildTileDescriptorsFromLod0,
+  type TileFetchClientLike,
+  type TileStreamDescriptor,
+  type TileStreamerOptions,
+} from './tile-streamer.js';
+export {
+  DARK_BG_RGBA,
+  GRAY_BG_RGBA,
+  HAIRLINE_LWT_MAX_01MM,
+  LAYER_UBO_BYTE_LENGTH,
+  LIGHT_BG_RGBA,
+  SceneGpuResident,
+  XCadWebGL2Renderer,
+  buildGlobalPass2KWayMerge,
+  computeHairlineCutoff01mm,
+  computeImageClipStencilFunc,
+  resolveEffectiveImageHash,
+  type Pass2Batch,
+  type TileGpuSlot,
+} from './renderer.js';
+export { XCadViewer, type LoadSceneOptions } from './viewer.js';
+export {
+  SharedXcfWorkerBridge,
+  makeSceneKey,
+  type SearchIndexSummary,
+  type TextSearchMatch,
+  type TextSearchOptions,
+  type XcfCharBox,
+  type XcfImageMeta,
+  type XcfTileMeta,
+} from 'xcad-wasm-worker';
 
 /**
  * Framework-free embeddable API client for `xcad-server`.
@@ -157,11 +259,28 @@ export class XCadClient {
 
   /** Uploads a `.dwg` or `.dxf` file via multipart `POST /api/v1/drawings`. */
   async uploadDrawing(file: Blob, filename?: string): Promise<DrawingDetailDto> {
+    return this.uploadDrawingWithAssets(file, filename);
+  }
+
+  /**
+   * Uploads a primary `.dwg` / `.dxf` drawing alongside `0..64` companion raster images
+   * in a single multipart `POST /api/v1/drawings` request.
+   */
+  async uploadDrawingWithAssets(
+    cadFile: Blob,
+    cadFilename?: string,
+    companionImages?: readonly CompanionImageUpload[],
+  ): Promise<DrawingDetailDto> {
     this.assertActive();
     const form = new FormData();
     const resolvedName =
-      filename ?? (file instanceof File && file.name ? file.name : 'drawing.dxf');
-    form.append('file', file, resolvedName);
+      cadFilename ?? (cadFile instanceof File && cadFile.name ? cadFile.name : 'drawing.dxf');
+    form.append('file', cadFile, resolvedName);
+    if (companionImages && companionImages.length > 0) {
+      for (const img of companionImages) {
+        form.append('images', img.file, img.filename);
+      }
+    }
 
     const response = await this.fetchFn(this.resolveUrl('/api/v1/drawings'), {
       method: 'POST',
@@ -175,44 +294,162 @@ export class XCadClient {
   }
 
   /**
-   * Downloads a layout's binary `XCF v1` stream as a standalone JS `ArrayBuffer`.
-   * Automatically polls/retries on HTTP `202 Accepted` (honoring `Retry-After` with bounded retries).
+   * Stage-2 companion raster image upload via `POST /api/v1/drawings/{doc_id}/images`.
+   * Returns updated `DrawingDetailDto` (`missingImages`, `rasterBindings`) without re-encoding XCF.
    */
-  async fetchLayoutXcf(xcfUrl: string, maxRetries = 20): Promise<ArrayBuffer> {
+  async uploadCompanionImages(
+    docId: string,
+    images: readonly CompanionImageUpload[],
+  ): Promise<DrawingDetailDto> {
     this.assertActive();
-    const resolved = this.resolveUrl(xcfUrl);
-    const sameOrigin = this.isSameApiOrigin(xcfUrl);
+    const form = new FormData();
+    for (const img of images) {
+      form.append('images', img.file, img.filename);
+    }
+    const response = await this.fetchFn(
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/images`),
+      {
+        method: 'POST',
+        headers: this.buildHeaders({ Accept: 'application/json' }),
+        body: form,
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to upload companion images'));
+    }
+    return (await response.json()) as DrawingDetailDto;
+  }
+
+  /** Fetches the progressive tile and search manifest for a layout via `GET .../tiles`. */
+  async getLayoutTiles(
+    docId: string,
+    layoutId: string,
+    signal?: AbortSignal,
+  ): Promise<LayoutTilesManifestDto> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const response = await this.fetchFn(
+      this.resolveUrl(
+        `/api/v1/drawings/${encodeURIComponent(docId)}/layouts/${encodeURIComponent(layoutId)}/tiles`,
+      ),
+      {
+        method: 'GET',
+        headers: this.buildHeaders({ Accept: 'application/json' }),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to fetch layout tiles manifest'));
+    }
+    return (await response.json()) as LayoutTilesManifestDto;
+  }
+
+  private async fetchXcfBinaryWith202Backoff(
+    url: string,
+    label: string,
+    signal?: AbortSignal,
+    maxRetries = 20,
+    useProgressiveBackoff = false,
+  ): Promise<ArrayBuffer> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const resolved = this.resolveUrl(url);
+    const sameOrigin = this.isSameApiOrigin(url);
     const attempts = Math.max(1, maxRetries);
 
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       this.assertActive();
+      if (signal?.aborted) throw createAbortError();
       const response = await this.fetchFn(resolved, {
         method: 'GET',
         headers: this.buildHeaders({ Accept: 'application/octet-stream' }, sameOrigin),
+        ...(signal ? { signal } : {}),
       });
       if (response.status === 202) {
         if (attempt + 1 >= attempts) {
-          throw new Error('Layout XCF conversion is still in progress (HTTP 202)');
+          throw new Error(`${label} is still in progress (HTTP 202)`);
         }
         const retryHeader = response.headers?.get?.('Retry-After') ?? null;
         const parsedSec = retryHeader !== null ? Number.parseFloat(retryHeader) : Number.NaN;
-        const delayMs =
-          Number.isFinite(parsedSec) && parsedSec >= 0
-            ? Math.min(Math.round(parsedSec * 1000), 5000)
-            : 250;
-        if (delayMs > 0) {
-          await new Promise<void>((resolve) => {
-            setTimeout(resolve, delayMs);
-          });
+        let delayMs: number;
+        if (Number.isFinite(parsedSec) && parsedSec >= 0) {
+          delayMs = Math.min(Math.round(parsedSec * 1000), 5000);
+        } else if (useProgressiveBackoff) {
+          const backoffIdx = Math.min(attempt, BACKOFF_202_MS.length - 1);
+          delayMs = BACKOFF_202_MS[backoffIdx]!;
+        } else {
+          delayMs = 250;
         }
+        await abortableDelay(delayMs, signal);
         continue;
       }
       if (!response.ok) {
-        throw new Error(await readApiErrorMessage(response, 'Failed to download XCF stream'));
+        throw new Error(await readApiErrorMessage(response, `Failed to download ${label}`));
       }
       return response.arrayBuffer();
     }
-    throw new Error('Layout XCF conversion is still in progress (HTTP 202)');
+    throw new Error(`${label} is still in progress (HTTP 202)`);
+  }
+
+  /**
+   * Downloads a layout's binary `XCF v1` stream as a standalone JS `ArrayBuffer`.
+   * Automatically polls/retries on HTTP `202 Accepted` (honoring `Retry-After` with bounded retries).
+   */
+  async fetchLayoutXcf(
+    xcfUrl: string,
+    maxRetries = 20,
+    signal?: AbortSignal,
+  ): Promise<ArrayBuffer> {
+    return this.fetchXcfBinaryWith202Backoff(
+      xcfUrl,
+      'Layout XCF conversion',
+      signal,
+      maxRetries,
+      false,
+    );
+  }
+
+  /**
+   * Downloads a progressive tile `XCF v1` stream with abortable `150ms -> 300ms -> 600ms`
+   * HTTP `202 Accepted` backoff and same-origin `Authorization: Bearer` preservation.
+   */
+  async fetchTileXcf(tileUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+    return this.fetchXcfBinaryWith202Backoff(tileUrl, 'Tile XCF stream', signal, 20, true);
+  }
+
+  /**
+   * Downloads a layout's `search.xcf` (`SearchIndex`) stream with abortable `202 Accepted`
+   * backoff and same-origin `Authorization: Bearer` preservation.
+   */
+  async fetchSearchXcf(searchUrl: string, signal?: AbortSignal): Promise<ArrayBuffer> {
+    return this.fetchXcfBinaryWith202Backoff(searchUrl, 'Search index XCF stream', signal, 20, true);
+  }
+
+  /**
+   * Downloads an authorized raster asset `Blob` via `GET /api/v1/drawings/{doc_id}/images/{asset_hash}`,
+   * preserving `Authorization: Bearer` so `createImageBitmap(blob)` works under Bearer auth.
+   */
+  async fetchRasterImageBlob(
+    docId: string,
+    assetHashHex: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const response = await this.fetchFn(
+      this.resolveUrl(
+        `/api/v1/drawings/${encodeURIComponent(docId)}/images/${encodeURIComponent(assetHashHex)}`,
+      ),
+      {
+        method: 'GET',
+        headers: this.buildHeaders({ Accept: 'image/*' }),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to fetch raster image asset'));
+    }
+    return response.blob();
   }
 
   /** Releases client resources and prevents subsequent operations. */
