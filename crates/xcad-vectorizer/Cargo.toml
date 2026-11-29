@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 earcutr.workspace = true
+i_overlay.workspace = true
 ttf-parser.workspace = true
 xcad-core = { path = "../xcad-core" }
 xcad-dwg-sandbox = { path = "../xcad-dwg-sandbox" }

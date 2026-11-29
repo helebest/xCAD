@@ -13,20 +13,23 @@ pub use dwg_wasi::{
     DEFAULT_WASM_MEMORY_CAP_BYTES, DEFAULT_WASM_TIMEOUT, MAX_WASM_MEMORY_CAP_BYTES,
 };
 pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
+pub use encoding_rs::Encoding;
 pub use ir::{
     chain_hatch_loop_edges, CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon,
     CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLinetype,
     CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport, SandboxError,
 };
 pub use shx::{
-    build_xcad_simplex_shx, ShxFont, ShxFormat, ShxGlyph, ShxStroke, MAX_SUBSHAPE_DEPTH,
+    build_xcad_simplex_shx, ShxEvalState, ShxFont, ShxFormat, ShxGlyph, ShxStroke,
+    MAX_SUBSHAPE_DEPTH,
 };
 pub use sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC};
 pub use text_codes::{
-    decode_mtext, decode_single_line_text, decode_unicode_and_mif_escapes, is_cjk_char,
+    decode_mtext, decode_single_line_text, decode_single_line_text_for_font,
+    decode_unicode_and_mif_escapes, is_cjk_char, is_engineering_rebar_font,
     map_percent_numeric_code, wrap_mtext_block, DecodedTextBlock, DecodedTextSpan, InlineStyle,
-    StackStyle, REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR,
-    REBAR_PUA_BASE,
+    StackStyle, REBAR_ALT_PUA_BASE, REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR,
+    REBAR_GRADE4_CHAR, REBAR_PUA_BASE, STEEL_SECTION_ALT_PUA_BASE, STEEL_SECTION_PUA_BASE,
 };
 
 /// Parses arbitrary CAD bytes (DWG, Binary DXF, or ASCII DXF) purely by magic-byte sniffing,

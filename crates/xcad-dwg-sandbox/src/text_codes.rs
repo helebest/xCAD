@@ -4,8 +4,14 @@
 
 use encoding_rs::{BIG5, EUC_KR, GB18030, SHIFT_JIS, WINDOWS_1252};
 
-/// Private Use Area base for GB structural steel rebar symbols (`%%130..%%133`).
+/// Private Use Area base for GB structural steel rebar symbols (`%%130..%%139`).
 pub const REBAR_PUA_BASE: u32 = 0xE130;
+/// Alternate PUA base used by drawings storing rebar symbols directly in `U+E530..U+E539`.
+pub const REBAR_ALT_PUA_BASE: u32 = 0xE530;
+/// Private Use Area base for structural steel section symbols (`U+E150..U+E158`).
+pub const STEEL_SECTION_PUA_BASE: u32 = 0xE150;
+/// Alternate PUA base for structural steel section symbols (`U+E550..U+E558`).
+pub const STEEL_SECTION_ALT_PUA_BASE: u32 = 0xE550;
 pub const REBAR_GRADE1_CHAR: char = '\u{E130}'; // %%130 HPB300 (Grade I)
 pub const REBAR_GRADE2_CHAR: char = '\u{E131}'; // %%131 HRB335 (Grade II)
 pub const REBAR_GRADE3_CHAR: char = '\u{E132}'; // %%132 HRB400 (Grade III)
@@ -30,6 +36,10 @@ pub struct InlineStyle {
     pub underline: bool,
     pub overline: bool,
     pub strikethrough: bool,
+    /// Baseline vertical offset ratio in multiples of base text height (`+` superscript, `-` subscript).
+    pub baseline_shift_ratio: f64,
+    /// Circled axis number mode (`0` = none, `1` = 1-char, `2` = 2-char, `3` = 3-char).
+    pub circled_chars: u8,
 }
 
 impl Default for InlineStyle {
@@ -46,6 +56,8 @@ impl Default for InlineStyle {
             underline: false,
             overline: false,
             strikethrough: false,
+            baseline_shift_ratio: 0.0,
+            circled_chars: 0,
         }
     }
 }
@@ -254,6 +266,288 @@ pub fn decode_single_line_text(raw: &str) -> DecodedTextBlock {
                                 cur.push(mapped);
                                 i = end;
                                 continue;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ch = pre[i..].chars().next().unwrap_or('\u{FFFD}');
+        cur.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !cur.is_empty() || spans.is_empty() {
+        spans.push(DecodedTextSpan {
+            text: cur,
+            style,
+            stacked: None,
+        });
+    }
+
+    DecodedTextBlock {
+        paragraphs: vec![spans],
+    }
+}
+
+/// Returns `true` when `style_font` (case-insensitive filename stem) belongs to Chinese/engineering
+/// structural CAD font families that interpret `%%130..%%151` as rebar & engineering modifiers.
+#[must_use]
+pub fn is_engineering_rebar_font(style_font: &str) -> bool {
+    let trimmed = style_font.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = basename
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(basename)
+        .trim()
+        .to_ascii_lowercase();
+    if stem.is_empty() {
+        return true;
+    }
+    stem.starts_with("tssd")
+        || stem.starts_with("hztxt")
+        || stem.starts_with("gbcbig")
+        || stem.starts_with("xcad-simplex")
+        || stem.starts_with("khz")
+        || stem.starts_with("gbhz")
+        || stem.starts_with("chineset")
+}
+
+/// Decodes a single-byte `%%127..%%255` code under `codepage_enc`.
+/// When `codepage_enc` is UTF-8 (modern R2007+ drawings), a single high byte `0x80..=0xFF`
+/// is not valid UTF-8, so map `128..=159` via Windows-1252 and `127` / `160..=255` directly
+/// to Unicode scalar values (Latin-1 / Windows-1252 printable range).
+fn decode_percent_high_byte(
+    code: u32,
+    codepage_enc: &'static encoding_rs::Encoding,
+    out: &mut String,
+) {
+    if core::ptr::eq(codepage_enc, encoding_rs::UTF_8) {
+        if (128..=159).contains(&code) {
+            let byte_buf = [code as u8];
+            let (decoded, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(&byte_buf);
+            out.push_str(&decoded);
+        } else if let Some(ch) = char::from_u32(code) {
+            out.push(ch);
+        }
+    } else {
+        let byte_buf = [code as u8];
+        let (decoded, _) = codepage_enc.decode_without_bom_handling(&byte_buf);
+        out.push_str(&decoded);
+    }
+}
+
+/// Font-aware single-line CAD `TEXT` decoder supporting engineering rebar/modifier codes
+/// (`%%130..%%151`) for Chinese/structural fonts (`tssd*`, `hztxt*`, `gbcbig*`, `xcad-simplex*`,
+/// or empty default) and single-byte `codepage_enc` decoding for Western fonts (`romans.shx`,
+/// `arial.ttf`, `simplex.shx`).
+#[must_use]
+pub fn decode_single_line_text_for_font(
+    raw: &str,
+    style_font: &str,
+    codepage_enc: &'static encoding_rs::Encoding,
+) -> DecodedTextBlock {
+    let eng_font = is_engineering_rebar_font(style_font);
+    let pre = decode_unicode_and_mif_escapes(raw);
+    let mut style = InlineStyle::default();
+    let mut spans = Vec::new();
+    let mut cur = String::new();
+    let mut pre_script_height_factor: Option<f64> = None;
+
+    let flush = |cur: &mut String, spans: &mut Vec<DecodedTextSpan>, style: &InlineStyle| {
+        if !cur.is_empty() {
+            spans.push(DecodedTextSpan {
+                text: core::mem::take(cur),
+                style: style.clone(),
+                stacked: None,
+            });
+        }
+    };
+
+    let bytes = pre.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == b'%' && i + 2 < len && bytes[i + 1] == b'%' {
+            let next = bytes[i + 2];
+            match next {
+                b'c' | b'C' => {
+                    cur.push('⌀');
+                    i += 3;
+                    continue;
+                }
+                b'd' | b'D' => {
+                    cur.push('°');
+                    i += 3;
+                    continue;
+                }
+                b'p' | b'P' => {
+                    cur.push('±');
+                    i += 3;
+                    continue;
+                }
+                b'%' => {
+                    cur.push('%');
+                    i += 3;
+                    continue;
+                }
+                b'u' | b'U' => {
+                    flush(&mut cur, &mut spans, &style);
+                    style.underline = !style.underline;
+                    i += 3;
+                    continue;
+                }
+                b'o' | b'O' => {
+                    flush(&mut cur, &mut spans, &style);
+                    style.overline = !style.overline;
+                    i += 3;
+                    continue;
+                }
+                b'k' | b'K' => {
+                    flush(&mut cur, &mut spans, &style);
+                    style.strikethrough = !style.strikethrough;
+                    i += 3;
+                    continue;
+                }
+                b'0'..=b'9' => {
+                    let mut end = i + 2;
+                    while end < len && end < i + 5 && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if let Ok(num_str) = core::str::from_utf8(&bytes[i + 2..end]) {
+                        if let Ok(code) = num_str.parse::<u32>() {
+                            if eng_font {
+                                match code {
+                                    130..=139 => {
+                                        if let Some(ch) =
+                                            char::from_u32(REBAR_PUA_BASE + (code - 130))
+                                        {
+                                            cur.push(ch);
+                                            i = end;
+                                            continue;
+                                        }
+                                    }
+                                    140 => {
+                                        // Superscript ON
+                                        flush(&mut cur, &mut spans, &style);
+                                        if pre_script_height_factor.is_none() {
+                                            pre_script_height_factor = Some(style.height_factor);
+                                            style.height_factor =
+                                                (style.height_factor * 0.65).clamp(0.05, 50.0);
+                                        }
+                                        style.baseline_shift_ratio = 0.45;
+                                        i = end;
+                                        continue;
+                                    }
+                                    141 => {
+                                        // Superscript OFF
+                                        flush(&mut cur, &mut spans, &style);
+                                        if let Some(prev) = pre_script_height_factor.take() {
+                                            style.height_factor = prev;
+                                        }
+                                        style.baseline_shift_ratio = 0.0;
+                                        i = end;
+                                        continue;
+                                    }
+                                    142 => {
+                                        // Subscript ON
+                                        flush(&mut cur, &mut spans, &style);
+                                        if pre_script_height_factor.is_none() {
+                                            pre_script_height_factor = Some(style.height_factor);
+                                            style.height_factor =
+                                                (style.height_factor * 0.65).clamp(0.05, 50.0);
+                                        }
+                                        style.baseline_shift_ratio = -0.25;
+                                        i = end;
+                                        continue;
+                                    }
+                                    143 => {
+                                        // Subscript OFF
+                                        flush(&mut cur, &mut spans, &style);
+                                        if let Some(prev) = pre_script_height_factor.take() {
+                                            style.height_factor = prev;
+                                        }
+                                        style.baseline_shift_ratio = 0.0;
+                                        i = end;
+                                        continue;
+                                    }
+                                    144 => {
+                                        // Scale x1.25
+                                        flush(&mut cur, &mut spans, &style);
+                                        style.height_factor =
+                                            (style.height_factor * 1.25).clamp(0.05, 50.0);
+                                        i = end;
+                                        continue;
+                                    }
+                                    145 => {
+                                        // Scale x0.8
+                                        flush(&mut cur, &mut spans, &style);
+                                        style.height_factor =
+                                            (style.height_factor * 0.8).clamp(0.05, 50.0);
+                                        i = end;
+                                        continue;
+                                    }
+                                    146 => {
+                                        flush(&mut cur, &mut spans, &style);
+                                        style.circled_chars = 1;
+                                        i = end;
+                                        continue;
+                                    }
+                                    147 | 149 | 151 => {
+                                        flush(&mut cur, &mut spans, &style);
+                                        style.circled_chars = 0;
+                                        i = end;
+                                        continue;
+                                    }
+                                    148 => {
+                                        flush(&mut cur, &mut spans, &style);
+                                        style.circled_chars = 2;
+                                        i = end;
+                                        continue;
+                                    }
+                                    150 => {
+                                        flush(&mut cur, &mut spans, &style);
+                                        style.circled_chars = 3;
+                                        i = end;
+                                        continue;
+                                    }
+                                    32..=126 => {
+                                        if let Some(ch) = char::from_u32(code) {
+                                            cur.push(ch);
+                                            i = end;
+                                            continue;
+                                        }
+                                    }
+                                    127..=255 => {
+                                        decode_percent_high_byte(code, codepage_enc, &mut cur);
+                                        i = end;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                            } else {
+                                // Pure Western font: map %%32..126 to ASCII, %%127..255 via codepage_enc.
+                                match code {
+                                    32..=126 => {
+                                        if let Some(ch) = char::from_u32(code) {
+                                            cur.push(ch);
+                                            i = end;
+                                            continue;
+                                        }
+                                    }
+                                    127..=255 => {
+                                        decode_percent_high_byte(code, codepage_enc, &mut cur);
+                                        i = end;
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -786,5 +1080,64 @@ mod tests {
         let block = decode_mtext("钢筋混凝土结构平面图");
         let wrapped = wrap_mtext_block(&block, 10.0, 35.0);
         assert!(wrapped.paragraphs.len() >= 3);
+    }
+
+    #[test]
+    fn decodes_font_aware_engineering_rebar_and_western_codepage_codes() {
+        // Engineering font (tssdeng.shx): %%130..%%139 -> U+E130..U+E139,
+        // %%140/141 sup, %%142/143 sub, %%144/145 scale 1.25/0.8, %%146..151 circled axis.
+        let eng = decode_single_line_text_for_font(
+            "%%130%%134%%139 A%%1402%%141 B%%1423%%143 %%144BIG%%145 %%1461%%147 %%14812%%149 %%150101%%151",
+            "tssdeng.shx",
+            encoding_rs::GB18030,
+        );
+        let plain = eng.plain_text();
+        assert!(plain.contains('\u{E130}'));
+        assert!(plain.contains('\u{E134}'));
+        assert!(plain.contains('\u{E139}'));
+        let spans = &eng.paragraphs[0];
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "2" && s.style.baseline_shift_ratio > 0.2));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "3" && s.style.baseline_shift_ratio < -0.1));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "BIG" && (s.style.height_factor - 1.25).abs() < 1e-6));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "1" && s.style.circled_chars == 1));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "12" && s.style.circled_chars == 2));
+        assert!(spans
+            .iter()
+            .any(|s| s.text == "101" && s.style.circled_chars == 3));
+
+        // Pure Western font (romans.shx / arial.ttf / simplex.shx): %%134 -> Windows-1252 0x86 ('†').
+        let west = decode_single_line_text_for_font(
+            "%%134 %%130",
+            "romans.shx",
+            encoding_rs::WINDOWS_1252,
+        );
+        assert_eq!(west.plain_text(), "† ‚");
+
+        // UTF-8 codepage (`R2007+` / `CP_0`): %%128..159 via WINDOWS_1252, %%160..255 via Unicode scalar (never U+FFFD!).
+        let utf8_west =
+            decode_single_line_text_for_font("%%176 %%134 %%216", "romans.shx", encoding_rs::UTF_8);
+        assert_eq!(utf8_west.plain_text(), "° † Ø");
+        assert!(!utf8_west.plain_text().contains('\u{FFFD}'));
+
+        // Binary DWG numeric codepage `CP_<num>` strings must resolve via shared numeric table.
+        assert_eq!(
+            crate::encoding_from_dwgcodepage("CP_29"),
+            encoding_rs::WINDOWS_1251
+        );
+        assert_eq!(
+            crate::encoding_from_dwgcodepage("CP_31"),
+            encoding_rs::GB18030
+        );
+        assert_eq!(crate::encoding_from_dwgcodepage("CP_0"), encoding_rs::UTF_8);
     }
 }
