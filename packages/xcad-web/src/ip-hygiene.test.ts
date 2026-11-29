@@ -1,11 +1,9 @@
+// @vitest-environment node
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const gateScriptName = ['check', 'clean', 'room'].join('-') + '.mjs';
-const gateScriptUrl = pathToFileURL(
-  path.resolve(import.meta.dirname, '..', '..', '..', 'scripts', gateScriptName),
-).href;
+const gateScriptPath = path.resolve(import.meta.dirname, '..', '..', '..', 'scripts', gateScriptName);
 
 interface GateModule {
   isClassRegistryAllowlisted: (relPath: string) => boolean;
@@ -15,16 +13,20 @@ interface GateModule {
   scanWorkspace: () => { scannedFiles: number; violations: Array<{ message: string }> };
 }
 
+async function loadGate(): Promise<GateModule> {
+  return (await import(/* @vite-ignore */ gateScriptPath)) as GateModule;
+}
+
 describe('original-IP & namespace static gate', () => {
   it('passes built-in self-test verifying allowlists and forbidden token detection', async () => {
-    const mod = (await import(gateScriptUrl)) as GateModule;
+    const mod = await loadGate();
     const result = mod.runSelfTest();
     expect(result.failures).toEqual([]);
     expect(result.ok).toBe(true);
   });
 
   it('allowlists only class_registry.rs for external DXF class keys and pat.rs/.pat for hatch aliases', async () => {
-    const mod = (await import(gateScriptUrl)) as GateModule;
+    const mod = await loadGate();
     const classKey = ['TCH', 'WALL'].join('_');
     expect(mod.isClassRegistryAllowlisted('crates/xcad-dwg-sandbox/src/aec/class_registry.rs')).toBe(
       true,
@@ -43,7 +45,7 @@ describe('original-IP & namespace static gate', () => {
   });
 
   it('rejects forbidden third-party prefixes, disassembly RVAs, host paths, and competitor terms', async () => {
-    const mod = (await import(gateScriptUrl)) as GateModule;
+    const mod = await loadGate();
     const cppSym = ['Od', 'Db', 'Polyline'].join('');
     const rvaLit = ['0x18', '004A2B0'].join('');
     const winPath = ['C:', 'Users', 'dev', 'file.txt'].join('\\');
@@ -56,7 +58,7 @@ describe('original-IP & namespace static gate', () => {
   });
 
   it('reports zero violations across the entire repository workspace', async () => {
-    const mod = (await import(gateScriptUrl)) as GateModule;
+    const mod = await loadGate();
     const { scannedFiles, violations } = mod.scanWorkspace();
     expect(scannedFiles).toBeGreaterThan(0);
     expect(violations).toEqual([]);

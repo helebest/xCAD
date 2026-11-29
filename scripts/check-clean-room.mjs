@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 /**
  * CI original-IP & namespace hygiene gate for xCAD.
  *
@@ -13,9 +12,10 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const repoRoot = path.resolve(import.meta.dirname, '..');
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(scriptDir, '..');
 const SCAN_ROOTS = ['crates', 'packages', 'assets', 'e2e'];
 const SKIP_DIRS = new Set(['target', 'node_modules', 'dist', '.git', '.verify', 'coverage', '.vite']);
 const BINARY_EXTS = new Set([
