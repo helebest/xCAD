@@ -12,10 +12,10 @@
 
 use crate::dxf::{encoding_from_dwg_codepage_num, encoding_from_dwgcodepage};
 use crate::ir::{
-    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor, CadDocument,
-    CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
-    CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport,
-    SandboxError,
+    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
+    CadCustomEntity, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine,
+    CadHatchLoop, CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight,
+    CadPolylineVertex, CadRasterImage, CadTextStyle, CadViewport, SandboxError,
 };
 use encoding_rs::{Encoding, WINDOWS_1252};
 use sha2::{Digest, Sha256};
@@ -32,20 +32,50 @@ use wasmtime::{
 
 /// Default per-instance WASI linear memory limit (`512 MiB`).
 pub const DEFAULT_WASM_MEMORY_CAP_BYTES: usize = 512 * 1024 * 1024;
+/// Adaptive per-instance WASI linear memory floor for large DWG files (`> 32 MiB`) (`768 MiB`).
+pub const LARGE_DWG_WASM_MEMORY_CAP_BYTES: usize = 768 * 1024 * 1024;
 /// Maximum configurable per-instance WASI linear memory limit (`1024 MiB`).
 pub const MAX_WASM_MEMORY_CAP_BYTES: usize = 1024 * 1024 * 1024;
+/// Source DWG size threshold (`32 MiB`) that activates adaptive large-drawing budgets.
+pub const LARGE_DWG_THRESHOLD_BYTES: usize = 32 * 1024 * 1024;
 /// Default execution timeout fuse (`30s`).
 pub const DEFAULT_WASM_TIMEOUT: Duration = Duration::from_secs(30);
+/// Adaptive execution timeout fuse (`60s`) for large DWG files (`> 32 MiB`).
+pub const LARGE_DWG_WASM_TIMEOUT: Duration = Duration::from_secs(60);
 /// Epoch tick interval (`250 ms` -> 4 ticks/sec).
 const EPOCH_TICK_MS: u64 = 250;
 
 const XDW_MAGIC: &[u8; 4] = b"XDW1";
-const XDW_VERSION: u16 = 3;
+const XDW_VERSION: u16 = 4;
 const ENGINE_CONFIG_SALT: &str = "xcad-wasi-v1:cranelift:epoch=true:bulk-memory=true";
-/// Hard upper bound on XDW1 payload read back from WASI linear memory (`128 MiB`).
-const MAX_XDW_HOST_BYTES: usize = 128 * 1024 * 1024;
+/// Hard upper bound on XDW1 payload read back from WASI linear memory (`256 MiB`).
+pub const MAX_XDW_HOST_BYTES: usize = 256 * 1024 * 1024;
 /// Upper bound on any single `Vec::with_capacity` preallocation while decoding XDW1.
 const MAX_XDW_PREALLOC: usize = 65_536;
+/// Upper bound on single custom/proxy binary blob (`4 MiB`).
+const MAX_CUSTOM_BLOB_BYTES: usize = 4 * 1024 * 1024;
+
+/// Computes the effective WASI linear memory cap and timeout for a given input DWG size.
+///
+/// For drawings larger than `32 MiB`, upgrades default budgets (`512 MiB` -> `768 MiB`,
+/// `30s` -> `60s`) while strictly preserving any explicit caller-configured overrides.
+#[must_use]
+pub fn effective_sandbox_budget(config: &DwgSandboxConfig, dwg_len: usize) -> (usize, Duration) {
+    let raw_mem = if dwg_len > LARGE_DWG_THRESHOLD_BYTES
+        && config.max_memory_bytes == DEFAULT_WASM_MEMORY_CAP_BYTES
+    {
+        LARGE_DWG_WASM_MEMORY_CAP_BYTES
+    } else {
+        config.max_memory_bytes
+    };
+    let mem = raw_mem.clamp(16 * 1024 * 1024, MAX_WASM_MEMORY_CAP_BYTES);
+    let timeout = if dwg_len > LARGE_DWG_THRESHOLD_BYTES && config.timeout == DEFAULT_WASM_TIMEOUT {
+        LARGE_DWG_WASM_TIMEOUT
+    } else {
+        config.timeout
+    };
+    (mem, timeout)
+}
 
 /// Configuration for the Wasmtime WASI DWG sandbox.
 #[derive(Clone, Debug)]
@@ -380,10 +410,7 @@ impl WasiDwgSandbox {
         let cache_dir = self.config.cache_dir.clone().or_else(default_cache_dir);
         let module = load_or_compile_module(engine_state, &wasm_path, cache_dir.as_deref())?;
 
-        let mem_cap = self
-            .config
-            .max_memory_bytes
-            .clamp(16 * 1024 * 1024, MAX_WASM_MEMORY_CAP_BYTES);
+        let (mem_cap, effective_timeout) = effective_sandbox_budget(&self.config, dwg_bytes.len());
         let limits = StoreLimitsBuilder::new()
             .memory_size(mem_cap)
             .instances(1)
@@ -400,7 +427,7 @@ impl WasiDwgSandbox {
         );
         store.limiter(|data| &mut data.limits);
 
-        let timeout_ms = self.config.timeout.as_millis().max(EPOCH_TICK_MS as u128);
+        let timeout_ms = effective_timeout.as_millis().max(EPOCH_TICK_MS as u128);
         let deadline_ticks = timeout_ms
             .div_ceil(EPOCH_TICK_MS as u128)
             .min(u64::MAX as u128) as u64;
@@ -704,6 +731,227 @@ impl<'a> XdwReader<'a> {
             Ok(decoded.into_owned())
         }
     }
+
+    fn read_blob(&mut self, max_len: usize) -> Result<Vec<u8>, SandboxError> {
+        let len = self.u32()? as usize;
+        if len > max_len {
+            return Err(SandboxError::MalformedInput(format!(
+                "XDW1 binary blob length {len} exceeds cap {max_len}"
+            )));
+        }
+        Ok(self.read_exact(len)?.to_vec())
+    }
+}
+
+/// Locates the R2007+ string sub-stream `(has_string_stream, str_start_bit, str_end_bit)`
+/// inside an MSB-first DWG custom/proxy entity bitstream.
+#[must_use]
+pub fn locate_r2007_string_stream(
+    bits: &[u8],
+    num_bits: u32,
+    allow_proxy_trailer: bool,
+) -> (bool, u32, u32) {
+    fn get_bit(buf: &[u8], pos: u32) -> u8 {
+        let byte_idx = (pos >> 3) as usize;
+        buf.get(byte_idx).map_or(0, |&b| (b >> (7 - (pos & 7))) & 1)
+    }
+
+    fn get_u16_le(buf: &[u8], bit_pos: u32) -> u16 {
+        let mut lo = 0u8;
+        let mut hi = 0u8;
+        for i in 0..8u32 {
+            lo = (lo << 1) | get_bit(buf, bit_pos + i);
+        }
+        for i in 0..8u32 {
+            hi = (hi << 1) | get_bit(buf, bit_pos + 8 + i);
+        }
+        u16::from(lo) | (u16::from(hi) << 8)
+    }
+
+    fn try_probe(buf: &[u8], flag_pos: u32) -> Option<(u32, u32)> {
+        if flag_pos < 16 || get_bit(buf, flag_pos) == 0 {
+            return None;
+        }
+        let mut size_start = flag_pos - 16;
+        let lo = get_u16_le(buf, size_start);
+        let mut total_bits = u32::from(lo & 0x7FFF);
+        if (lo & 0x8000) != 0 {
+            if size_start < 16 {
+                return None;
+            }
+            size_start -= 16;
+            let hi = get_u16_le(buf, size_start);
+            total_bits |= u32::from(hi & 0x7FFF) << 15;
+        }
+        if total_bits == 0 || total_bits > size_start {
+            return None;
+        }
+        Some((size_start - total_bits, size_start))
+    }
+
+    if bits.is_empty() || num_bits == 0 || (num_bits as usize) > bits.len().saturating_mul(8) {
+        return (false, 0, 0);
+    }
+    if let Some((start, end)) = try_probe(bits, num_bits - 1) {
+        return (true, start, end);
+    }
+    if allow_proxy_trailer && num_bits > 6 {
+        if let Some((start, end)) = try_probe(bits, num_bits - 6) {
+            return (true, start, end);
+        }
+    }
+    (false, 0, 0)
+}
+
+/// Common entity header flags controlling leading handles in a DWG handle stream
+/// (matches `common_entity_handle_data.spec` exactly).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommonEntityHandleFlags {
+    /// Numeric DWG version code (`21=R14, 23=R2000, 25=R2004, 27=R2007, 29=R2010, 31=R2013, 33=R2018+`).
+    pub dwg_version_code: u16,
+    pub entmode: u8,
+    pub num_reactors: u32,
+    pub is_xdic_missing: bool,
+    pub isbylayerlt: bool,
+    pub nolinks: bool,
+    pub color_flag: u16,
+    pub ltype_flags: u8,
+    pub material_flags: u8,
+    pub shadow_flags: u8,
+    pub plotstyle_flags: u8,
+    pub has_full_visualstyle: bool,
+    pub has_face_visualstyle: bool,
+    pub has_edge_visualstyle: bool,
+}
+
+/// Counts leading common entity handles preceding custom entity handles in a DWG handle stream.
+#[must_use]
+pub fn count_common_entity_handles(f: &CommonEntityHandleFlags) -> usize {
+    let mut skip = 0usize;
+    if f.entmode == 0 {
+        skip += 1;
+    }
+    skip += (f.num_reactors as usize).min(100_000);
+    if !f.is_xdic_missing {
+        skip += 1;
+    }
+    if f.dwg_version_code <= 21 {
+        skip += 1; // layer
+        if !f.isbylayerlt {
+            skip += 1; // ltype
+        }
+    }
+    if f.dwg_version_code <= 23 && !f.nolinks {
+        skip += 2; // prev_entity, next_entity
+    }
+    if f.dwg_version_code >= 25 && (f.color_flag & 0x40) != 0 {
+        skip += 1; // color.handle
+    }
+    if f.dwg_version_code >= 23 {
+        skip += 1; // layer
+        if f.ltype_flags == 3 {
+            skip += 1; // ltype
+        }
+    }
+    if f.dwg_version_code >= 27 {
+        if f.material_flags == 3 {
+            skip += 1; // material
+        }
+        if f.shadow_flags == 3 {
+            skip += 1; // shadow
+        }
+    }
+    if f.dwg_version_code >= 23 && f.plotstyle_flags == 3 {
+        skip += 1; // plotstyle
+    }
+    if f.dwg_version_code >= 29 {
+        if f.has_full_visualstyle {
+            skip += 1;
+        }
+        if f.has_face_visualstyle {
+            skip += 1;
+        }
+        if f.has_edge_visualstyle {
+            skip += 1;
+        }
+    }
+    skip
+}
+
+/// Skips the leading common entity handles inside an `UNKNOWN_ENT` raw handle bit-range
+/// `[hdl_start_bit..total_bits)` and resolves the remaining custom handles to 64-bit absolute
+/// handles (preserving `0` null slots).
+#[must_use]
+pub fn extract_unknown_entity_custom_handles(
+    bits: &[u8],
+    hdl_start_bit: usize,
+    total_bits: usize,
+    obj_handle: u64,
+    flags: &CommonEntityHandleFlags,
+) -> Vec<u64> {
+    fn read_bits_u8(buf: &[u8], bit_pos: &mut usize, count: usize) -> Option<u8> {
+        let mut out = 0u8;
+        for _ in 0..count {
+            let byte = *buf.get(*bit_pos >> 3)?;
+            let b = (byte >> (7 - (*bit_pos & 7))) & 1;
+            out = (out << 1) | b;
+            *bit_pos += 1;
+        }
+        Some(out)
+    }
+
+    fn read_dwg_handle(
+        buf: &[u8],
+        bit_pos: &mut usize,
+        limit_bits: usize,
+    ) -> Option<(u8, u8, u64)> {
+        if bit_pos.saturating_add(8) > limit_bits {
+            return None;
+        }
+        let code = read_bits_u8(buf, bit_pos, 4)?;
+        let size = read_bits_u8(buf, bit_pos, 4)?;
+        if size > 8 || bit_pos.saturating_add(usize::from(size) * 8) > limit_bits {
+            return None;
+        }
+        let mut val = 0u64;
+        for _ in 0..size {
+            let b = read_bits_u8(buf, bit_pos, 8)?;
+            val = (val << 8) | u64::from(b);
+        }
+        Some((code, size, val))
+    }
+
+    let limit_bits = total_bits.min(bits.len().saturating_mul(8));
+    if hdl_start_bit >= limit_bits {
+        return Vec::new();
+    }
+    let mut pos = hdl_start_bit;
+    let skip_common = count_common_entity_handles(flags);
+    for _ in 0..skip_common {
+        if read_dwg_handle(bits, &mut pos, limit_bits).is_none() {
+            return Vec::new();
+        }
+    }
+
+    let mut out = Vec::new();
+    while pos.saturating_add(8) <= limit_bits && out.len() < 65_536 {
+        let Some((code, size, val)) = read_dwg_handle(bits, &mut pos, limit_bits) else {
+            break;
+        };
+        let abs = if size == 0 && code < 6 {
+            0
+        } else {
+            match code {
+                6 => obj_handle.saturating_add(1),
+                8 => obj_handle.saturating_sub(1),
+                10 => obj_handle.saturating_add(val),
+                12 => obj_handle.saturating_sub(val),
+                _ => val,
+            }
+        };
+        out.push(abs);
+    }
+    out
 }
 
 fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, SandboxError> {
@@ -757,7 +1005,7 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
     // 1. Layers
     let num_layers = r.u32()?;
     for _ in 0..num_layers {
-        let _handle = r.u64()?;
+        let handle = r.u64()?;
         let name = r.read_string()?;
         let flags = r.u16()?;
         let aci = r.i16()?;
@@ -770,6 +1018,9 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
             None
         };
         if !name.is_empty() {
+            if handle != 0 {
+                doc.layer_handle_names.insert(handle, name.clone());
+            }
             doc.layers.push(CadLayer {
                 name,
                 visible: (flags & 1) == 0,
@@ -818,13 +1069,16 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
     // 3. Text styles
     let num_styles = r.u32()?;
     for _ in 0..num_styles {
-        let _handle = r.u64()?;
+        let handle = r.u64()?;
         let name = r.read_string()?;
         let font_file = r.read_string()?;
         let bigfont_file = r.read_string()?;
         let width_factor = r.f64()?;
         let oblique_rad = r.f64()?;
         if !name.is_empty() {
+            if handle != 0 {
+                doc.style_handle_names.insert(handle, name.clone());
+            }
             doc.styles.push(CadTextStyle {
                 name,
                 font_file,
@@ -846,10 +1100,56 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
         doc.styles.insert(0, CadTextStyle::default());
     }
 
-    // 4. Blocks & Layouts
+    // 4. 0-based Layer & Linetype symbol table order (XDW v4)
+    let num_layer_order = r.u32()?;
+    doc.layer_table_order = Vec::with_capacity(r.bounded_capacity(num_layer_order, 5));
+    for _ in 0..num_layer_order {
+        let name = r.read_string()?;
+        doc.layer_table_order.push(if name.is_empty() {
+            "0".to_string()
+        } else {
+            name
+        });
+    }
+    if doc.layer_table_order.is_empty() {
+        doc.layer_table_order = doc.layers.iter().map(|l| l.name.clone()).collect();
+    }
+
+    let num_ltype_order = r.u32()?;
+    doc.linetype_table_order = Vec::with_capacity(r.bounded_capacity(num_ltype_order, 5));
+    for _ in 0..num_ltype_order {
+        let name = r.read_string()?;
+        doc.linetype_table_order.push(if name.is_empty() {
+            "BYLAYER".to_string()
+        } else {
+            name
+        });
+    }
+    if doc.linetype_table_order.is_empty() {
+        doc.linetype_table_order.push("BYBLOCK".to_string());
+        doc.linetype_table_order.push("BYLAYER".to_string());
+        for lt in &doc.linetypes {
+            if !lt.name.eq_ignore_ascii_case("BYBLOCK") && !lt.name.eq_ignore_ascii_case("BYLAYER")
+            {
+                doc.linetype_table_order.push(lt.name.clone());
+            }
+        }
+    }
+
+    // 5. IMAGEDEF dictionary (handle -> file_path) (XDW v4)
+    let num_image_defs = r.u32()?;
+    for _ in 0..num_image_defs {
+        let handle = r.u64()?;
+        let file_path = r.read_string()?;
+        if handle != 0 {
+            doc.image_defs.insert(handle, file_path);
+        }
+    }
+
+    // 6. Blocks & Layouts
     let num_blocks = r.u32()?;
     for _ in 0..num_blocks {
-        let _handle = r.u64()?;
+        let handle = r.u64()?;
         let blk_name = r.read_string()?;
         let base_pt = [r.f64()?, r.f64()?, r.f64()?];
         let is_layout = r.u8()? != 0;
@@ -857,6 +1157,10 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
         let is_paper = r.u8()? != 0;
         let tab_order = r.i16()?;
         let num_entities = r.u32()?;
+
+        if handle != 0 && !blk_name.is_empty() {
+            doc.block_handle_names.insert(handle, blk_name.clone());
+        }
 
         let mut entities = Vec::with_capacity(r.bounded_capacity(num_entities, 32));
         for _ in 0..num_entities {
@@ -912,6 +1216,7 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
         });
     }
 
+    crate::aec::expand_document_custom_entities(&mut doc);
     Ok(doc)
 }
 
@@ -1315,6 +1620,69 @@ fn read_xdw_entity(
         16 => CadEntityKind::Point {
             pos: [r.f64()?, r.f64()?, r.f64()?],
         },
+        17 => {
+            let dxf_class_name = r.read_string()?;
+            let raw_dwg_version_code = r.u16()?;
+            let dwg_version_code = if raw_dwg_version_code > 255 {
+                raw_dwg_version_code & 0x00FF
+            } else {
+                raw_dwg_version_code
+            };
+            let original_data_format = r.u8()?;
+            let proxy_graphics = r.read_blob(MAX_CUSTOM_BLOB_BYTES)?;
+            let num_entity_bits = r.u32()?;
+            let entity_bits = r.read_blob(MAX_CUSTOM_BLOB_BYTES)?;
+            let has_string_stream = r.u8()? != 0;
+            let str_start_bit = r.u32()?;
+            let str_end_bit = r.u32()?;
+            let num_handles = r.u32()?;
+            let mut linked_handles = Vec::with_capacity(r.bounded_capacity(num_handles, 8));
+            for _ in 0..num_handles {
+                linked_handles.push(r.u64()?);
+            }
+            CadEntityKind::CustomProxy(CadCustomEntity {
+                dxf_class_name,
+                dwg_version_code,
+                original_data_format,
+                proxy_graphics,
+                entity_bits,
+                num_entity_bits,
+                has_string_stream,
+                str_start_bit,
+                str_end_bit,
+                linked_handles,
+            })
+        }
+        18 => {
+            let ins_pt = [r.f64()?, r.f64()?, r.f64()?];
+            let u_vec = [r.f64()?, r.f64()?, r.f64()?];
+            let v_vec = [r.f64()?, r.f64()?, r.f64()?];
+            let image_size = [r.f64()?, r.f64()?];
+            let imagedef_handle = r.u64()?;
+            let display_flags = r.u16()?;
+            let clipping_enabled = r.u8()? != 0;
+            let clip_boundary_type = r.u8()?;
+            let clip_inverted = r.u8()? != 0;
+            let fade = r.u8()?;
+            let nv = r.u32()?;
+            let mut clip_verts = Vec::with_capacity(r.bounded_capacity(nv, 16));
+            for _ in 0..nv {
+                clip_verts.push([r.f64()?, r.f64()?]);
+            }
+            CadEntityKind::RasterImage(CadRasterImage {
+                ins_pt,
+                u_vec,
+                v_vec,
+                image_size,
+                imagedef_handle,
+                display_flags,
+                clipping_enabled,
+                clip_boundary_type,
+                clip_inverted,
+                fade,
+                clip_verts,
+            })
+        }
         _ => {
             return Err(SandboxError::MalformedInput(format!(
                 "unknown XDW1 entity kind {kind_code}"
@@ -1323,4 +1691,352 @@ fn read_xdw_entity(
     };
 
     Ok(Some(CadEntity { common, kind }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.push(1); // ENC_UTF8
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn push_blob(buf: &mut Vec<u8>, data: &[u8]) {
+        buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        buf.extend_from_slice(data);
+    }
+
+    #[test]
+    fn adaptive_wasi_budget_scales_for_large_dwg_files() {
+        let cfg = DwgSandboxConfig::default();
+        let (small_mem, small_to) = effective_sandbox_budget(&cfg, 10 * 1024 * 1024);
+        assert_eq!(small_mem, DEFAULT_WASM_MEMORY_CAP_BYTES);
+        assert_eq!(small_to, DEFAULT_WASM_TIMEOUT);
+
+        let (large_mem, large_to) = effective_sandbox_budget(&cfg, LARGE_DWG_THRESHOLD_BYTES + 1);
+        assert_eq!(large_mem, LARGE_DWG_WASM_MEMORY_CAP_BYTES);
+        assert_eq!(large_to, LARGE_DWG_WASM_TIMEOUT);
+        assert_eq!(MAX_XDW_HOST_BYTES, 256 * 1024 * 1024);
+    }
+
+    #[test]
+    fn xdw_v4_decodes_symbol_table_order_handle_maps_custom_proxy_and_raster_image() {
+        let mut xdw = Vec::new();
+        xdw.extend_from_slice(b"XDW1");
+        xdw.extend_from_slice(&4u16.to_le_bytes()); // version 4
+        xdw.extend_from_slice(&27u16.to_le_bytes()); // dwg_ver_enum
+        xdw.extend_from_slice(&30u16.to_le_bytes()); // cp_num
+        xdw.push(1); // is_r2007
+        xdw.push(1); // psltscale
+        xdw.push(1); // measurement
+        xdw.push(0); // reserved
+        xdw.extend_from_slice(&4u16.to_le_bytes()); // insunits
+        xdw.extend_from_slice(&1.0f64.to_le_bytes()); // ltscale
+        for _ in 0..6 {
+            xdw.extend_from_slice(&0.0f64.to_le_bytes()); // extmin/extmax
+        }
+        push_str(&mut xdw, "ANSI_936");
+
+        // 1. Layers (2)
+        xdw.extend_from_slice(&2u32.to_le_bytes());
+        for (h, name) in [(0x10u64, "0"), (0x11u64, "WALL")] {
+            xdw.extend_from_slice(&h.to_le_bytes());
+            push_str(&mut xdw, name);
+            xdw.extend_from_slice(&8u16.to_le_bytes()); // flags (plottable)
+            xdw.extend_from_slice(&7i16.to_le_bytes()); // aci
+            xdw.extend_from_slice(&0u32.to_le_bytes()); // true_rgb
+            xdw.extend_from_slice(&(-3i16).to_le_bytes()); // default lw
+            push_str(&mut xdw, "CONTINUOUS");
+        }
+
+        // 2. Linetypes (1)
+        xdw.extend_from_slice(&1u32.to_le_bytes());
+        xdw.extend_from_slice(&0x20u64.to_le_bytes());
+        push_str(&mut xdw, "DASHED");
+        xdw.extend_from_slice(&1.5f64.to_le_bytes());
+        xdw.extend_from_slice(&0u32.to_le_bytes());
+
+        // 3. Styles (1)
+        xdw.extend_from_slice(&1u32.to_le_bytes());
+        xdw.extend_from_slice(&0x30u64.to_le_bytes());
+        push_str(&mut xdw, "EngStyle");
+        push_str(&mut xdw, "simplex.shx");
+        push_str(&mut xdw, "gbcbig.shx");
+        xdw.extend_from_slice(&0.8f64.to_le_bytes());
+        xdw.extend_from_slice(&0.0f64.to_le_bytes());
+
+        // 4. 0-based layer_table_order with "0" placeholder at erased slot 1
+        xdw.extend_from_slice(&3u32.to_le_bytes());
+        push_str(&mut xdw, "0");
+        push_str(&mut xdw, "0"); // erased slot preserved!
+        push_str(&mut xdw, "WALL");
+
+        // 5. 0-based linetype_table_order: ["BYBLOCK", "BYLAYER", "BYLAYER", "DASHED"]
+        xdw.extend_from_slice(&4u32.to_le_bytes());
+        push_str(&mut xdw, "BYBLOCK");
+        push_str(&mut xdw, "BYLAYER");
+        push_str(&mut xdw, "BYLAYER"); // erased slot preserved!
+        push_str(&mut xdw, "DASHED");
+
+        // 6. IMAGEDEF dictionary
+        xdw.extend_from_slice(&1u32.to_le_bytes());
+        xdw.extend_from_slice(&0x500u64.to_le_bytes());
+        push_str(&mut xdw, "plans/site_overlay.png");
+
+        // 7. Blocks (1: *Model_Space with CustomProxy + RasterImage)
+        xdw.extend_from_slice(&1u32.to_le_bytes());
+        xdw.extend_from_slice(&0x40u64.to_le_bytes());
+        push_str(&mut xdw, "*Model_Space");
+        for _ in 0..3 {
+            xdw.extend_from_slice(&0.0f64.to_le_bytes());
+        }
+        xdw.push(1); // is_layout
+        push_str(&mut xdw, "Model");
+        xdw.push(0); // is_paper
+        xdw.extend_from_slice(&0i16.to_le_bytes());
+        xdw.extend_from_slice(&2u32.to_le_bytes()); // 2 entities
+
+        // Entity 1: ENT_CUSTOM_PROXY (17)
+        xdw.push(17);
+        xdw.extend_from_slice(&0x101u64.to_le_bytes());
+        push_str(&mut xdw, "WALL");
+        push_str(&mut xdw, "BYLAYER");
+        xdw.extend_from_slice(&256i16.to_le_bytes());
+        xdw.extend_from_slice(&0u32.to_le_bytes());
+        xdw.push(255);
+        xdw.extend_from_slice(&(-1i16).to_le_bytes());
+        xdw.extend_from_slice(&1.0f64.to_le_bytes());
+        xdw.push(0);
+        for v in [0.0f64, 0.0, 1.0] {
+            xdw.extend_from_slice(&v.to_le_bytes());
+        }
+        push_str(&mut xdw, "XCAD_CUSTOM_PART");
+        xdw.extend_from_slice(&29u16.to_le_bytes()); // R2010
+        xdw.push(0); // DWG bitstream
+        push_blob(
+            &mut xdw,
+            &[0x10, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0],
+        );
+        xdw.extend_from_slice(&24u32.to_le_bytes());
+        push_blob(&mut xdw, &[0xAA, 0xBB, 0xCC]);
+        xdw.push(1); // has_string_stream
+        xdw.extend_from_slice(&4u32.to_le_bytes());
+        xdw.extend_from_slice(&20u32.to_le_bytes());
+        xdw.extend_from_slice(&3u32.to_le_bytes()); // linked_handles preserving 0
+        xdw.extend_from_slice(&0x201u64.to_le_bytes());
+        xdw.extend_from_slice(&0u64.to_le_bytes());
+        xdw.extend_from_slice(&0x203u64.to_le_bytes());
+
+        // Entity 2: ENT_RASTER_IMAGE (18)
+        xdw.push(18);
+        xdw.extend_from_slice(&0x102u64.to_le_bytes());
+        push_str(&mut xdw, "0");
+        push_str(&mut xdw, "BYLAYER");
+        xdw.extend_from_slice(&256i16.to_le_bytes());
+        xdw.extend_from_slice(&0u32.to_le_bytes());
+        xdw.push(255);
+        xdw.extend_from_slice(&(-1i16).to_le_bytes());
+        xdw.extend_from_slice(&1.0f64.to_le_bytes());
+        xdw.push(0);
+        for v in [0.0f64, 0.0, 1.0] {
+            xdw.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [
+            10.0f64, 20.0, 0.0, // ins_pt
+            1.0, 0.0, 0.0, // u_vec
+            0.0, 1.0, 0.0, // v_vec
+            800.0, 600.0, // image_size
+        ] {
+            xdw.extend_from_slice(&v.to_le_bytes());
+        }
+        xdw.extend_from_slice(&0x500u64.to_le_bytes()); // imagedef_handle
+        xdw.extend_from_slice(&0x0Cu16.to_le_bytes()); // display_flags
+        xdw.push(1); // clipping
+        xdw.push(1); // rect
+        xdw.push(0); // not inverted
+        xdw.push(15); // fade
+        xdw.extend_from_slice(&2u32.to_le_bytes());
+        for v in [-0.5f64, -0.5, 799.5, 599.5] {
+            xdw.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let doc = decode_xdw1_stream(&xdw, "AC1024").expect("XDW v4 decode must succeed");
+        assert_eq!(doc.layer_table_order, vec!["0", "0", "WALL"]);
+        assert_eq!(
+            doc.linetype_table_order,
+            vec!["BYBLOCK", "BYLAYER", "BYLAYER", "DASHED"]
+        );
+        assert_eq!(
+            doc.layer_handle_names.get(&0x11).map(String::as_str),
+            Some("WALL")
+        );
+        assert_eq!(
+            doc.style_handle_names.get(&0x30).map(String::as_str),
+            Some("EngStyle")
+        );
+        assert_eq!(
+            doc.block_handle_names.get(&0x40).map(String::as_str),
+            Some("*Model_Space")
+        );
+        assert_eq!(
+            doc.image_defs.get(&0x500).map(String::as_str),
+            Some("plans/site_overlay.png")
+        );
+
+        let ents = &doc.layouts[0].entities;
+        assert_eq!(ents.len(), 2);
+        match &ents[0].kind {
+            CadEntityKind::CustomProxy(p) => {
+                assert_eq!(p.dxf_class_name, "XCAD_CUSTOM_PART");
+                assert_eq!(p.dwg_version_code, 29);
+                assert_eq!(p.original_data_format, 0);
+                assert_eq!(p.proxy_graphics.len(), 16);
+                assert_eq!(p.num_entity_bits, 24);
+                assert_eq!(p.entity_bits, vec![0xAA, 0xBB, 0xCC]);
+                assert!(p.has_string_stream);
+                assert_eq!((p.str_start_bit, p.str_end_bit), (4, 20));
+                assert_eq!(p.linked_handles, vec![0x201, 0, 0x203]);
+            }
+            other => panic!("expected CustomProxy, got {other:?}"),
+        }
+        match &ents[1].kind {
+            CadEntityKind::RasterImage(img) => {
+                assert_eq!(img.imagedef_handle, 0x500);
+                assert_eq!(img.image_size, [800.0, 600.0]);
+                assert!(img.clipping_enabled);
+                assert_eq!(img.clip_boundary_type, 1);
+                assert!(!img.clip_inverted);
+                assert_eq!(img.fade, 15);
+                assert_eq!(img.clip_verts, vec![[-0.5, -0.5], [799.5, 599.5]]);
+            }
+            other => panic!("expected RasterImage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_entity_skips_exact_common_handles_and_pins_custom_slot_zero() {
+        // Build a synthetic MSB-first DWG bitstream with 3 bits of custom data followed by
+        // an unaligned handle stream:
+        // Common entity handles for R2010 (ver=29):
+        //   entmode=0 (owner: +1), num_reactors=2 (+2), is_xdic_missing=false (+1),
+        //   color_flag=0x40 (+1), layer (+1), ltype_flags=3 (+1), material_flags=3 (+1),
+        //   shadow_flags=0 (+0), plotstyle_flags=3 (+1), has_full_visualstyle=true (+1)
+        //   => total 10 leading common handles!
+        // Custom handles immediately after common handles:
+        //   slot 0: abs 0x03A1 (code=5, size=2, val=0x03A1)
+        //   slot 1: null 0x0000 (code=4, size=0) -- MUST preserve 0!
+        //   slot 2: rel +1 (code=6, size=0) => obj_handle + 1 = 0x101
+        //   slot 3: rel -1 (code=8, size=0) => obj_handle - 1 = 0x0FF
+        //   slot 4: rel +0x10 (code=10, size=1, val=0x10) => 0x110
+        //   slot 5: rel -0x05 (code=12, size=1, val=0x05) => 0x0FB
+        let flags = CommonEntityHandleFlags {
+            dwg_version_code: 29,
+            entmode: 0,
+            num_reactors: 2,
+            is_xdic_missing: false,
+            isbylayerlt: false,
+            nolinks: true,
+            color_flag: 0x40,
+            ltype_flags: 3,
+            material_flags: 3,
+            shadow_flags: 0,
+            plotstyle_flags: 3,
+            has_full_visualstyle: true,
+            has_face_visualstyle: false,
+            has_edge_visualstyle: false,
+        };
+        assert_eq!(count_common_entity_handles(&flags), 10);
+
+        struct BitWriter {
+            buf: Vec<u8>,
+            bit_len: usize,
+        }
+        impl BitWriter {
+            fn push_bit(&mut self, b: u8) {
+                if self.bit_len.is_multiple_of(8) {
+                    self.buf.push(0);
+                }
+                if (b & 1) != 0 {
+                    let byte_idx = self.bit_len >> 3;
+                    let shift = 7 - (self.bit_len & 7);
+                    self.buf[byte_idx] |= 1u8 << shift;
+                }
+                self.bit_len += 1;
+            }
+            fn push_bits(&mut self, val: u64, count: usize) {
+                for i in (0..count).rev() {
+                    self.push_bit(((val >> i) & 1) as u8);
+                }
+            }
+            fn push_handle(&mut self, code: u8, bytes: &[u8]) {
+                self.push_bits(u64::from(code), 4);
+                self.push_bits(bytes.len() as u64, 4);
+                for &b in bytes {
+                    self.push_bits(u64::from(b), 8);
+                }
+            }
+        }
+
+        let mut bw = BitWriter {
+            buf: Vec::new(),
+            bit_len: 0,
+        };
+        // 3 bits of custom data so the handle stream is intentionally unaligned!
+        bw.push_bits(0b101, 3);
+        let hdl_start_bit = bw.bit_len;
+
+        // 10 common handles (all distinct decoy values 0x90..0x99).
+        for idx in 0u8..10u8 {
+            bw.push_handle(5, &[0x90 + idx]);
+        }
+        // Custom handles starting at slot 0:
+        bw.push_handle(5, &[0x03, 0xA1]); // slot 0: 0x03A1
+        bw.push_handle(4, &[]); // slot 1: 0 (null preserved)
+        bw.push_handle(6, &[]); // slot 2: obj + 1
+        bw.push_handle(8, &[]); // slot 3: obj - 1
+        bw.push_handle(10, &[0x10]); // slot 4: obj + 0x10
+        bw.push_handle(12, &[0x05]); // slot 5: obj - 0x05
+                                     // 5 trailing padding bits (< 8 bits -> must not be parsed as bogus handle).
+        bw.push_bits(0b00000, 5);
+
+        let extracted = extract_unknown_entity_custom_handles(
+            &bw.buf,
+            hdl_start_bit,
+            bw.bit_len,
+            0x100,
+            &flags,
+        );
+        assert_eq!(
+            extracted,
+            vec![0x03A1, 0, 0x0101, 0x00FF, 0x0110, 0x00FB],
+            "custom handle slot 0 must land exactly on 0x03A1 with zero shift"
+        );
+    }
+
+    #[test]
+    fn r2007_string_stream_locator_extracts_exact_bit_bounds() {
+        // Construct a synthetic 49-bit R2007+ bitstream:
+        // bits 0..16: entity payload (16 bits)
+        // bits 16..32: string sub-stream (16 bits)
+        // bits 32..48: u16 LE size = 16 (0x0010 -> lo=0x10, hi=0x00)
+        // bit  48:     has_strings = 1
+        let buf = vec![0xDE, 0xAD, 0x01, 0x00, 0x10, 0x00, 0x80];
+        let (has_str, start, end) = locate_r2007_string_stream(&buf, 49, false);
+        assert!(has_str);
+        assert_eq!((start, end), (16, 32));
+    }
+
+    #[test]
+    fn explicit_wasi_budget_override_is_preserved_for_large_dwg() {
+        let strict_cfg = DwgSandboxConfig {
+            max_memory_bytes: 128 * 1024 * 1024,
+            timeout: Duration::from_secs(10),
+            ..DwgSandboxConfig::default()
+        };
+        let (mem, to) = effective_sandbox_budget(&strict_cfg, LARGE_DWG_THRESHOLD_BYTES + 1024);
+        assert_eq!(mem, 128 * 1024 * 1024);
+        assert_eq!(to, Duration::from_secs(10));
+    }
 }

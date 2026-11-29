@@ -32,7 +32,7 @@ use xcad_core::{
 use xcad_dwg_sandbox::{
     encoding_from_dwgcodepage, is_engineering_rebar_font, CadColor, CadDocument, CadEntity,
     CadEntityKind, CadHatchDefLine, CadLayer, CadLayout, CadLineweight, CadPolylineVertex,
-    CadViewport,
+    CadViewport, ProxyGraphicsDecoder,
 };
 
 /// Threshold above which drawings switch from single-stream compact mode
@@ -239,6 +239,9 @@ struct LayoutCollector {
     /// Per-layout cumulative hatch segment counter for Guard 2 (`800,000` circuit breaker).
     /// Strictly scoped to a single layout pass for 100% deterministic XCF output.
     cumulative_hatch_segments: u64,
+    /// Cache of `(proxy_graphics.as_ptr() as usize, len)` stubs that decoded to 0 entities,
+    /// preventing repeated decoding of unrenderable proxy stubs on every `INSERT`.
+    empty_proxy_stubs: HashSet<(usize, usize)>,
 }
 
 impl LayoutCollector {
@@ -259,6 +262,7 @@ impl LayoutCollector {
             has_extents: false,
             active_cull_aabb: None,
             cumulative_hatch_segments: 0,
+            empty_proxy_stubs: HashSet::new(),
         }
     }
 
@@ -2036,6 +2040,29 @@ fn emit_entity(
                 )?;
                 border_pts.clear();
             }
+        }
+        CadEntityKind::CustomProxy(proxy) => {
+            if depth >= MAX_BLOCK_DEPTH || proxy.proxy_graphics.len() <= 8 {
+                return Ok(());
+            }
+            let stub_key = (
+                proxy.proxy_graphics.as_ptr() as usize,
+                proxy.proxy_graphics.len(),
+            );
+            if out.empty_proxy_stubs.contains(&stub_key) {
+                return Ok(());
+            }
+            let decoded = ProxyGraphicsDecoder::decode(&proxy.proxy_graphics, &ent.common, ctx.doc);
+            if decoded.entities.is_empty() {
+                out.empty_proxy_stubs.insert(stub_key);
+                return Ok(());
+            }
+            for child in &decoded.entities {
+                emit_entity(ctx, child, xform, inherited, depth + 1, out)?;
+            }
+        }
+        CadEntityKind::RasterImage(_) => {
+            // RasterImage IMG0 emission is wired in M2c.
         }
     }
 
