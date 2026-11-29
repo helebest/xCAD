@@ -368,7 +368,31 @@ uniform sampler2D u_atlas;
 out vec4 outColor;
 
 void main() {
-  float cov = texture(u_atlas, v_uv).r;
+  // 4-tap anisotropic supersampled box filter using screen-space UV derivatives so
+  // horizontally compressed glyphs (e.g. width_factor=0.5 at 800% zoom) preserve thin
+  // vertical stems while keeping every tap strictly inside the 2 px GLYPH_PADDING_PX border.
+  vec2 maxOff = vec2(1.25 / 2048.0);
+  vec2 dUdx = dFdx(v_uv) * 0.35;
+  vec2 dUdy = dFdy(v_uv) * 0.35;
+
+  vec2 o0 = clamp(-dUdx - dUdy, -maxOff, maxOff);
+  vec2 o1 = clamp( dUdx - dUdy, -maxOff, maxOff);
+  vec2 o2 = clamp(-dUdx + dUdy, -maxOff, maxOff);
+  vec2 o3 = clamp( dUdx + dUdy, -maxOff, maxOff);
+
+  float c0 = texture(u_atlas, v_uv + o0).r;
+  float c1 = texture(u_atlas, v_uv + o1).r;
+  float c2 = texture(u_atlas, v_uv + o2).r;
+  float c3 = texture(u_atlas, v_uv + o3).r;
+  float avg = 0.25 * (c0 + c1 + c2 + c3);
+  float peak = max(max(c0, c1), max(c2, c3));
+
+  // Gentle stem-coverage preservation strictly under strong minification (> 1.5 texels/px).
+  vec2 fw = fwidth(v_uv);
+  float minification = max(fw.x, fw.y) * 2048.0;
+  float boost = smoothstep(1.5, 4.5, minification) * 0.35;
+  float cov = mix(avg, max(avg, peak * 0.85), boost);
+
   float alpha = cov * v_color.a;
   if (alpha <= 0.01) discard;
   outColor = vec4(v_color.rgb, alpha);

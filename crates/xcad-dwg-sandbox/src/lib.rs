@@ -14,9 +14,9 @@ pub use dwg_wasi::{
 };
 pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
 pub use ir::{
-    CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
-    CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex,
-    CadTextStyle, CadViewport, SandboxError,
+    chain_hatch_loop_edges, CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon,
+    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLinetype,
+    CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport, SandboxError,
 };
 pub use shx::{
     build_xcad_simplex_shx, ShxFont, ShxFormat, ShxGlyph, ShxStroke, MAX_SUBSHAPE_DEPTH,

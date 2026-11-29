@@ -12,7 +12,10 @@ use crate::linetype::{
     StyledSegment,
 };
 use crate::text_layout::{route_mtext, route_single_line_text_aligned, TextFontResources};
-use crate::triangulate::{triangulate_hatch_loops, triangulate_single_ring};
+use crate::triangulate::{
+    clean_polygon_ring, filter_hatch_rings_by_style, triangulate_hatch_loops_styled,
+    triangulate_single_ring,
+};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::fmt;
@@ -26,8 +29,8 @@ use xcad_core::{
     TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
 };
 use xcad_dwg_sandbox::{
-    CadColor, CadDocument, CadEntity, CadEntityKind, CadLayer, CadLayout, CadLineweight,
-    CadPolylineVertex, CadViewport,
+    CadColor, CadDocument, CadEntity, CadEntityKind, CadHatchDefLine, CadLayer, CadLayout,
+    CadLineweight, CadPolylineVertex, CadViewport,
 };
 
 /// Threshold above which drawings switch from single-stream compact mode
@@ -1656,8 +1659,10 @@ fn emit_entity(
         }
         CadEntityKind::Hatch {
             is_solid,
+            hatch_style,
             elevation,
             loops,
+            def_lines,
             ..
         } => {
             if loops.is_empty() {
@@ -1666,20 +1671,20 @@ fn emit_entity(
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 8, ctx.viewport_id);
             let order = out.alloc_order();
-            let mut poly_loops: Vec<Vec<[f64; 2]>> = Vec::with_capacity(loops.len());
+            let mut ocs_loops: Vec<Vec<[f64; 2]>> = Vec::with_capacity(loops.len());
             for lp in loops {
                 let tess =
                     tessellate_lwpolyline(&lp.vertices, true, total_scale, in_paper_viewport);
-                let proj: Vec<[f64; 2]> = tess
-                    .into_iter()
-                    .map(|p| to_out_ocs(p, *elevation))
-                    .collect();
-                if proj.len() >= 3 {
-                    poly_loops.push(proj);
+                if tess.len() >= 3 {
+                    ocs_loops.push(tess);
                 }
             }
             if *is_solid {
-                let tris = triangulate_hatch_loops(&poly_loops);
+                let poly_loops: Vec<Vec<[f64; 2]>> = ocs_loops
+                    .into_iter()
+                    .map(|lp| lp.into_iter().map(|p| to_out_ocs(p, *elevation)).collect())
+                    .collect();
+                let tris = triangulate_hatch_loops_styled(&poly_loops, *hatch_style);
                 let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
                 if style.rgba[3] < 255 {
                     flags |= TRI_FLAG_TRANSLUCENT;
@@ -1697,23 +1702,51 @@ fn emit_entity(
                         entity_idx,
                     })?;
                 }
-            } else {
-                for lp in &poly_loops {
-                    let mut closed_lp = lp.clone();
-                    if let Some(&first) = lp.first() {
-                        closed_lp.push(first);
+            } else if !ocs_loops.is_empty() {
+                // Record transformed boundary bounds into ENT0 & HEAD.wcs_extents (respecting
+                // viewport culling) without stroking the boundary loops.
+                let map_ocs = |p: [f64; 2]| to_out_ocs(p, *elevation);
+                let mut b_min_x = f64::INFINITY;
+                let mut b_min_y = f64::INFINITY;
+                let mut b_max_x = f64::NEG_INFINITY;
+                let mut b_max_y = f64::NEG_INFINITY;
+                for lp in &ocs_loops {
+                    for &p in lp {
+                        let out_p = map_ocs(p);
+                        if out_p[0].is_finite() && out_p[1].is_finite() {
+                            b_min_x = b_min_x.min(out_p[0]);
+                            b_min_y = b_min_y.min(out_p[1]);
+                            b_max_x = b_max_x.max(out_p[0]);
+                            b_max_y = b_max_y.max(out_p[1]);
+                        }
                     }
-                    emit_styled_polyline(
-                        &closed_lp,
-                        None,
-                        1.0,
-                        true,
-                        style,
-                        ctx.viewport_id,
-                        order,
-                        entity_idx,
-                        out,
-                    )?;
+                }
+                let hatch_visible = b_min_x.is_finite()
+                    && !out.culled_by_viewport(b_min_x, b_min_y, b_max_x, b_max_y);
+                if hatch_visible {
+                    if ctx.viewport_id == 0 {
+                        out.include_layout_pt([b_min_x, b_min_y]);
+                        out.include_layout_pt([b_max_x, b_max_y]);
+                    }
+                    if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                        meta.include_pt([b_min_x, b_min_y]);
+                        meta.include_pt([b_max_x, b_max_y]);
+                    }
+                    if !def_lines.is_empty() {
+                        // CAD HATCH entities never stroke their boundary loops; clip embedded
+                        // pattern definition lines/dots against the OCS rings via even-odd sweep.
+                        emit_hatch_pattern_lines(
+                            &ocs_loops,
+                            *hatch_style,
+                            def_lines,
+                            &map_ocs,
+                            style,
+                            ctx.viewport_id,
+                            order,
+                            entity_idx,
+                            out,
+                        )?;
+                    }
                 }
             }
         }
@@ -1771,7 +1804,7 @@ fn emit_entity(
             oblique_rad,
             horiz_align,
             vert_align,
-            style: style_name,
+            style: _style_name,
             raw_text,
         } => {
             if raw_text.is_empty() {
@@ -1780,9 +1813,8 @@ fn emit_entity(
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 10, ctx.viewport_id);
             let order = out.alloc_order();
-            let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
-            let eff_wf = *width_factor * ts.map(|s| s.width_factor).unwrap_or(1.0);
-            let eff_obl = *oblique_rad + ts.map(|s| s.oblique_rad).unwrap_or(0.0);
+            // Per DXF/DWG spec, TEXT group 41 (`width_factor`) and 51 (`oblique_rad`) are final
+            // entity-level overrides (never multiplied by or added to `STYLE` defaults).
             let routed = route_single_line_text_aligned(
                 ctx.fonts,
                 raw_text,
@@ -1790,8 +1822,8 @@ fn emit_entity(
                 *align_pt,
                 *height,
                 *rotation_rad,
-                eff_wf,
-                eff_obl,
+                *width_factor,
+                *oblique_rad,
                 *horiz_align,
                 *vert_align,
             );
@@ -2209,6 +2241,426 @@ where
     if let Some((em, _)) = active.take() {
         em.finish(to_out, out)?;
     }
+    Ok(())
+}
+
+const MAX_HATCH_PATTERN_PRIMS: usize = 16_384;
+const MAX_HATCH_SCAN_ROWS: i64 = 16_384;
+const MAX_HATCH_VISIBLE_SPANS: usize = 65_536;
+const MAX_HATCH_CYCLES_PER_SPAN: usize = 32_768;
+
+/// Clips embedded non-solid `HATCH` pattern definition lines/dots against cleaned OCS boundary
+/// loops using an active-edge even-odd sweep and two-pass visible primitive budgeting, honoring
+/// `hatch_style` (`75`), Paper Space viewport culling, and ULP-safe row-local dash stepping.
+#[allow(clippy::too_many_arguments)]
+fn emit_hatch_pattern_lines<F>(
+    raw_ocs_loops: &[Vec<[f64; 2]>],
+    hatch_style: u8,
+    def_lines: &[CadHatchDefLine],
+    to_out: &F,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError>
+where
+    F: Fn([f64; 2]) -> [f64; 2],
+{
+    let cleaned: Vec<Vec<[f64; 2]>> = raw_ocs_loops
+        .iter()
+        .filter_map(|r| clean_polygon_ring(r))
+        .collect();
+    let rings = filter_hatch_rings_by_style(cleaned, hatch_style);
+    if rings.is_empty() || def_lines.is_empty() {
+        return Ok(());
+    }
+
+    struct PreparedDefLine<'a> {
+        dl: &'a CadHatchDefLine,
+        dir: [f64; 2],
+        normal: [f64; 2],
+        perp_step: f64,
+        k_min: i64,
+        k_max: i64,
+        period: f64,
+        active_in_period: usize,
+    }
+
+    struct SweepEdge {
+        a: [f64; 2],
+        b: [f64; 2],
+        k_lo: i64,
+        k_hi: i64,
+    }
+
+    struct VisibleSpan {
+        dl_idx: usize,
+        row_ox: f64,
+        row_oy: f64,
+        t0: f64,
+        t1: f64,
+        est_prims: f64,
+    }
+
+    let mut prepared: Vec<PreparedDefLine<'_>> = Vec::with_capacity(def_lines.len());
+    for dl in def_lines {
+        if !dl.angle_rad.is_finite()
+            || !dl.base_pt[0].is_finite()
+            || !dl.base_pt[1].is_finite()
+            || !dl.offset[0].is_finite()
+            || !dl.offset[1].is_finite()
+        {
+            continue;
+        }
+        let period: f64 = dl
+            .dashes
+            .iter()
+            .filter(|v| v.is_finite())
+            .map(|v| v.abs())
+            .sum();
+        let active_in_period = dl
+            .dashes
+            .iter()
+            .filter(|v| v.is_finite() && **v >= 0.0)
+            .count();
+        // Skip all-negative-gap deflines (no pen-down dashes or dots can ever be emitted).
+        if !dl.dashes.is_empty() && active_in_period == 0 {
+            continue;
+        }
+
+        let (sin_a, cos_a) = dl.angle_rad.sin_cos();
+        let dir = [cos_a, sin_a];
+        let normal = [-sin_a, cos_a];
+        let perp_step = dl.offset[0] * normal[0] + dl.offset[1] * normal[1];
+        if !perp_step.is_finite() || perp_step.abs() <= 1.0e-9 {
+            continue;
+        }
+
+        // Project actual ring vertices (not an axis-aligned AABB) onto `normal` so narrow
+        // diagonal strips never inflate their row count or skip their only intersecting row.
+        let mut k_f_min = f64::INFINITY;
+        let mut k_f_max = f64::NEG_INFINITY;
+        for ring in &rings {
+            for &v in ring {
+                let kf = ((v[0] - dl.base_pt[0]) * normal[0] + (v[1] - dl.base_pt[1]) * normal[1])
+                    / perp_step;
+                if kf.is_finite() {
+                    k_f_min = k_f_min.min(kf);
+                    k_f_max = k_f_max.max(kf);
+                }
+            }
+        }
+        let k_span = k_f_max - k_f_min;
+        if !k_f_min.is_finite()
+            || !k_f_max.is_finite()
+            || !k_span.is_finite()
+            || !(0.0..=1.0e9).contains(&k_span)
+            || k_f_min.abs() > 1.0e14
+            || k_f_max.abs() > 1.0e14
+        {
+            continue;
+        }
+        let k_min = k_f_min.floor() as i64;
+        let k_max = k_f_max.ceil() as i64;
+        if k_max < k_min {
+            continue;
+        }
+
+        prepared.push(PreparedDefLine {
+            dl,
+            dir,
+            normal,
+            perp_step,
+            k_min,
+            k_max,
+            period,
+            active_in_period,
+        });
+    }
+
+    if prepared.is_empty() {
+        return Ok(());
+    }
+
+    // Pass 1: Active-edge sweep per defline to collect strictly viewport-visible clipped spans.
+    let mut visible_spans: Vec<VisibleSpan> = Vec::new();
+    let mut total_visible_prims = 0.0f64;
+    let mut hits: Vec<f64> = Vec::with_capacity(64);
+    let mut sweep_edges: Vec<SweepEdge> = Vec::new();
+    let mut active_edges: Vec<SweepEdge> = Vec::new();
+
+    for (dl_idx, item) in prepared.iter().enumerate() {
+        if visible_spans.len() >= MAX_HATCH_VISIBLE_SPANS {
+            break;
+        }
+        let num_rows = (item.k_max - item.k_min + 1).max(1);
+        let scan_stride = if num_rows > MAX_HATCH_SCAN_ROWS {
+            (num_rows + MAX_HATCH_SCAN_ROWS - 1) / MAX_HATCH_SCAN_ROWS
+        } else {
+            1
+        };
+
+        sweep_edges.clear();
+        for ring in &rings {
+            let n = ring.len();
+            if n < 2 {
+                continue;
+            }
+            let mut prev = ring[n - 1];
+            for &curr in ring {
+                let ka = ((prev[0] - item.dl.base_pt[0]) * item.normal[0]
+                    + (prev[1] - item.dl.base_pt[1]) * item.normal[1])
+                    / item.perp_step;
+                let kb = ((curr[0] - item.dl.base_pt[0]) * item.normal[0]
+                    + (curr[1] - item.dl.base_pt[1]) * item.normal[1])
+                    / item.perp_step;
+                if ka.is_finite() && kb.is_finite() && (ka - kb).abs() > 1.0e-12 {
+                    let k_lo = ka.min(kb).floor() as i64;
+                    let k_hi = ka.max(kb).ceil() as i64;
+                    if k_hi >= item.k_min && k_lo <= item.k_max {
+                        sweep_edges.push(SweepEdge {
+                            a: prev,
+                            b: curr,
+                            k_lo,
+                            k_hi,
+                        });
+                    }
+                }
+                prev = curr;
+            }
+        }
+        if sweep_edges.is_empty() {
+            continue;
+        }
+        sweep_edges.sort_unstable_by_key(|e| e.k_lo);
+
+        active_edges.clear();
+        let mut next_edge = 0usize;
+        let mut k = item.k_min;
+        while k <= item.k_max && visible_spans.len() < MAX_HATCH_VISIBLE_SPANS {
+            while next_edge < sweep_edges.len() && sweep_edges[next_edge].k_lo <= k {
+                let e = &sweep_edges[next_edge];
+                if e.k_hi >= k {
+                    active_edges.push(SweepEdge {
+                        a: e.a,
+                        b: e.b,
+                        k_lo: e.k_lo,
+                        k_hi: e.k_hi,
+                    });
+                }
+                next_edge += 1;
+            }
+            active_edges.retain(|e| e.k_hi >= k);
+
+            if !active_edges.is_empty() {
+                let kf = k as f64;
+                let row_ox = item.dl.base_pt[0] + kf * item.dl.offset[0];
+                let row_oy = item.dl.base_pt[1] + kf * item.dl.offset[1];
+                hits.clear();
+
+                for e in &active_edges {
+                    let an =
+                        (e.a[0] - row_ox) * item.normal[0] + (e.a[1] - row_oy) * item.normal[1];
+                    let bn =
+                        (e.b[0] - row_ox) * item.normal[0] + (e.b[1] - row_oy) * item.normal[1];
+                    if (an > 0.0) != (bn > 0.0) {
+                        let denom = an - bn;
+                        if denom.abs() > 1.0e-18 {
+                            let frac = an / denom;
+                            let ix = e.a[0] + frac * (e.b[0] - e.a[0]);
+                            let iy = e.a[1] + frac * (e.b[1] - e.a[1]);
+                            let t = (ix - row_ox) * item.dir[0] + (iy - row_oy) * item.dir[1];
+                            if t.is_finite() {
+                                hits.push(t);
+                            }
+                        }
+                    }
+                }
+
+                if hits.len() >= 2 {
+                    hits.sort_by(f64::total_cmp);
+                    for &[t0, t1] in hits.as_chunks::<2>().0 {
+                        let span = t1 - t0;
+                        if !span.is_finite() || span <= 1.0e-9 {
+                            continue;
+                        }
+                        if out.active_cull_aabb.is_some() {
+                            let p0 = to_out([row_ox + t0 * item.dir[0], row_oy + t0 * item.dir[1]]);
+                            let p1 = to_out([row_ox + t1 * item.dir[0], row_oy + t1 * item.dir[1]]);
+                            if out.culled_by_viewport(
+                                p0[0].min(p1[0]),
+                                p0[1].min(p1[1]),
+                                p0[0].max(p1[0]),
+                                p0[1].max(p1[1]),
+                            ) {
+                                continue;
+                            }
+                        }
+                        let est = if item.dl.dashes.is_empty() || item.period <= 1.0e-9 {
+                            1.0
+                        } else {
+                            (span / item.period).ceil().max(1.0) * (item.active_in_period as f64)
+                        };
+                        total_visible_prims += est;
+                        visible_spans.push(VisibleSpan {
+                            dl_idx,
+                            row_ox,
+                            row_oy,
+                            t0,
+                            t1,
+                            est_prims: est,
+                        });
+                        if visible_spans.len() >= MAX_HATCH_VISIBLE_SPANS {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            k = k.saturating_add(scan_stride);
+        }
+    }
+
+    if visible_spans.is_empty() {
+        return Ok(());
+    }
+
+    // Pass 2: Uniform thinning computed strictly from actual visible primitive counts so
+    // disjoint multi-ring hatches and Paper Space viewports fill evenly without starving.
+    let global_factor = if total_visible_prims > MAX_HATCH_PATTERN_PRIMS as f64 {
+        (total_visible_prims / MAX_HATCH_PATTERN_PRIMS as f64).ceil()
+    } else {
+        1.0
+    };
+    let avg_prims_per_span = total_visible_prims / (visible_spans.len() as f64);
+    let (span_stride, dash_stride) = if global_factor <= 1.0 {
+        (1usize, 1usize)
+    } else if avg_prims_per_span <= 2.0 {
+        ((global_factor as usize).max(1), 1usize)
+    } else {
+        let s = (global_factor.sqrt().ceil() as usize).clamp(1, (visible_spans.len() / 4).max(1));
+        let d = ((global_factor / (s as f64)).ceil() as usize).max(1);
+        (s, d)
+    };
+
+    let base_flags = if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+    let mut emitted = 0usize;
+
+    for (span_idx, sp) in visible_spans.iter().enumerate() {
+        if span_idx % span_stride != 0 {
+            continue;
+        }
+        if emitted >= MAX_HATCH_PATTERN_PRIMS {
+            break;
+        }
+        let item = &prepared[sp.dl_idx];
+        let span = sp.t1 - sp.t0;
+        if item.dl.dashes.is_empty() || item.period <= 1.0e-9 {
+            let p0 = to_out([
+                sp.row_ox + sp.t0 * item.dir[0],
+                sp.row_oy + sp.t0 * item.dir[1],
+            ]);
+            let p1 = to_out([
+                sp.row_ox + sp.t1 * item.dir[0],
+                sp.row_oy + sp.t1 * item.dir[1],
+            ]);
+            out.push_line(RawLinePrim {
+                p0,
+                p1,
+                rgba: style.rgba,
+                layer_id: style.layer_id,
+                viewport_id,
+                lwt_01mm: style.lwt_01mm,
+                raw_order: order,
+                flags: base_flags,
+                entity_idx,
+            })?;
+            emitted += 1;
+            continue;
+        }
+
+        // Row-local `rel` stepping prevents IEEE-754 f64 ULP stalls when `t0` is far from `base_pt`.
+        let local_dash_stride = if sp.est_prims > (MAX_HATCH_PATTERN_PRIMS as f64) {
+            dash_stride.max((sp.est_prims / (MAX_HATCH_PATTERN_PRIMS as f64)).ceil() as usize)
+        } else {
+            dash_stride
+        };
+        let cycle_step = item.period * (local_dash_stride as f64);
+        if !cycle_step.is_finite() || cycle_step <= 1.0e-12 {
+            continue;
+        }
+        let phase = if (sp.t0 / cycle_step).abs() <= 1.0e12 {
+            sp.t0.rem_euclid(cycle_step)
+        } else {
+            0.0
+        };
+        let mut rel = -phase;
+        let mut cycle_guard = 0usize;
+        while rel <= span + 1.0e-9
+            && emitted < MAX_HATCH_PATTERN_PRIMS
+            && cycle_guard < MAX_HATCH_CYCLES_PER_SPAN
+        {
+            let prev_rel = rel;
+            cycle_guard += 1;
+            for &dash in &item.dl.dashes {
+                if !dash.is_finite() || emitted >= MAX_HATCH_PATTERN_PRIMS {
+                    continue;
+                }
+                if dash == 0.0 {
+                    if rel >= -1.0e-9 && rel <= span + 1.0e-9 {
+                        let t = sp.t0 + rel.clamp(0.0, span);
+                        let pt = to_out([sp.row_ox + t * item.dir[0], sp.row_oy + t * item.dir[1]]);
+                        out.push_line(RawLinePrim {
+                            p0: pt,
+                            p1: pt,
+                            rgba: style.rgba,
+                            layer_id: style.layer_id,
+                            viewport_id,
+                            lwt_01mm: style.lwt_01mm,
+                            raw_order: order,
+                            flags: base_flags | LINE_FLAG_DOT_POINT,
+                            entity_idx,
+                        })?;
+                        emitted += 1;
+                    }
+                } else if dash > 0.0 {
+                    let r0 = rel.max(0.0);
+                    let r1 = (rel + dash).min(span);
+                    if r1 - r0 > 1.0e-9 {
+                        let t_a = sp.t0 + r0;
+                        let t_b = sp.t0 + r1;
+                        let p0 =
+                            to_out([sp.row_ox + t_a * item.dir[0], sp.row_oy + t_a * item.dir[1]]);
+                        let p1 =
+                            to_out([sp.row_ox + t_b * item.dir[0], sp.row_oy + t_b * item.dir[1]]);
+                        out.push_line(RawLinePrim {
+                            p0,
+                            p1,
+                            rgba: style.rgba,
+                            layer_id: style.layer_id,
+                            viewport_id,
+                            lwt_01mm: style.lwt_01mm,
+                            raw_order: order,
+                            flags: base_flags,
+                            entity_idx,
+                        })?;
+                        emitted += 1;
+                    }
+                    rel += dash;
+                } else {
+                    rel += -dash;
+                }
+            }
+            if local_dash_stride > 1 {
+                rel += item.period * ((local_dash_stride - 1) as f64);
+            }
+            if !rel.is_finite() || rel <= prev_rel {
+                break;
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -2874,6 +3326,7 @@ mod tests {
                     },
                     kind: CadEntityKind::Hatch {
                         is_solid: true,
+                        hatch_style: 0,
                         elevation: 0.0,
                         pattern_name: "SOLID".to_string(),
                         loops: vec![xcad_dwg_sandbox::CadHatchLoop {
@@ -2901,6 +3354,7 @@ mod tests {
                                 },
                             ],
                         }],
+                        def_lines: Vec::new(),
                     },
                 },
                 CadEntity {
@@ -2911,6 +3365,7 @@ mod tests {
                     },
                     kind: CadEntityKind::Hatch {
                         is_solid: true,
+                        hatch_style: 0,
                         elevation: 0.0,
                         pattern_name: "SOLID".to_string(),
                         loops: vec![xcad_dwg_sandbox::CadHatchLoop {
@@ -2938,6 +3393,7 @@ mod tests {
                                 },
                             ],
                         }],
+                        def_lines: Vec::new(),
                     },
                 },
             ],
@@ -3798,6 +4254,345 @@ mod tests {
         assert!(
             (ax - 110.0).abs() < 0.01 && (ay - 205.0).abs() < 0.01,
             "ATTRIB must stay in enclosing space (110,205), got ({ax},{ay})"
+        );
+    }
+
+    #[test]
+    fn text_width_factor_not_double_multiplied_by_style_and_cw_hatch_stays_bounded() {
+        // Synthetic DXF containing:
+        // 1. STYLE "NARROW" with width_factor = 0.8 and a TEXT with explicit width_factor = 0.5:
+        //    TEXT must use 0.5 directly (`basis_u = 5.0 * 0.5 = 2.5`), NOT `5.0 * 0.5 * 0.8 = 2.0`.
+        // 2. Solid HATCH with a small 8x8 glyph box containing a tiny 1° CW elliptical arc of
+        //    radius 45 (`73=0`): triangulated extents must remain within `[0..12, 0..12]`.
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nTABLES\r\n0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+0\r\nSTYLE\r\n2\r\nNARROW\r\n40\r\n0.0\r\n41\r\n0.8\r\n50\r\n0.0\r\n\
+0\r\nENDTAB\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nTEXT\r\n8\r\n0\r\n10\r\n2.0\r\n20\r\n2.0\r\n40\r\n5.0\r\n41\r\n0.5\r\n7\r\nNARROW\r\n1\r\n设计日期\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n70\r\n1\r\n91\r\n1\r\n92\r\n1\r\n93\r\n4\r\n\
+72\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n8.0\r\n21\r\n0.0\r\n\
+72\r\n1\r\n10\r\n8.0\r\n20\r\n0.0\r\n11\r\n8.0\r\n21\r\n8.0\r\n\
+72\r\n3\r\n10\r\n0.0\r\n20\r\n-37.0\r\n11\r\n45.0\r\n21\r\n0.0\r\n40\r\n1.0\r\n50\r\n270.0\r\n51\r\n280.0\r\n73\r\n0\r\n\
+72\r\n1\r\n10\r\n0.0\r\n20\r\n8.0\r\n11\r\n0.0\r\n21\r\n0.0\r\n97\r\n0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        let layouts = vectorize_document(&doc).unwrap();
+        let scene = &layouts[0].scene;
+
+        assert_eq!(scene.texts.len(), 1);
+        let bu_len =
+            f64::from(scene.texts[0].basis_u[0]).hypot(f64::from(scene.texts[0].basis_u[1]));
+        assert!(
+            (bu_len - 2.5).abs() < 1e-4,
+            "TEXT width_factor must not be multiplied by STYLE.width_factor: expected basis_u=2.5, got {bu_len}"
+        );
+
+        assert!(!scene.tris.is_empty(), "solid HATCH must triangulate");
+        let ext = scene.head.wcs_extents;
+        assert!(
+            ext[0] >= -1.0 && ext[1] >= -1.0 && ext[2] <= 20.0 && ext[3] <= 20.0,
+            "CW elliptical arc HATCH exploded extents: {ext:?}"
+        );
+    }
+
+    #[test]
+    fn pattern_hatch_clips_dots_and_dashes_with_island_cutout_and_no_boundary_stroke() {
+        // Synthetic non-solid DOTS HATCH: 20x10 outer rectangle with a 6x4 inner hole `[7..13, 3..7]`.
+        // Must emit ONLY LINE_FLAG_DOT_POINT dots (zero boundary outline segments) and strictly ZERO
+        // dots inside the inner cutout hole.
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![CadLayer::default()];
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| xcad_dwg_sandbox::CadHatchLoop {
+            closed: true,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: x0,
+                    y: y0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: x1,
+                    y: y0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: x1,
+                    y: y1,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: x0,
+                    y: y1,
+                    bulge: 0.0,
+                },
+            ],
+        };
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 501,
+                        color: CadColor::Aci(3),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: false,
+                        hatch_style: 0,
+                        elevation: 0.0,
+                        pattern_name: "DOTS".to_string(),
+                        loops: vec![rect(0.0, 0.0, 20.0, 10.0), rect(7.0, 3.0, 13.0, 7.0)],
+                        def_lines: vec![CadHatchDefLine {
+                            angle_rad: 0.0,
+                            base_pt: [0.5, 0.5],
+                            offset: [0.0, 1.0],
+                            dashes: vec![0.0, -1.0],
+                        }],
+                    },
+                },
+                // Ultra-dense pattern hatch must remain safely bounded by MAX_HATCH_PATTERN_PRIMS.
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 502,
+                        color: CadColor::Aci(1),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: false,
+                        hatch_style: 0,
+                        elevation: 0.0,
+                        pattern_name: "DENSE".to_string(),
+                        loops: vec![rect(100.0, 0.0, 200.0, 100.0)],
+                        def_lines: vec![CadHatchDefLine {
+                            angle_rad: 0.0,
+                            base_pt: [100.0, 0.0],
+                            offset: [0.0, 0.05],
+                            dashes: vec![0.0, -0.05],
+                        }],
+                    },
+                },
+            ],
+        }];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let scene = &layouts[0].scene;
+        let ox = scene.head.origin_f64[0];
+        let oy = scene.head.origin_f64[1];
+
+        let green_lines: Vec<_> = scene
+            .lines
+            .iter()
+            .filter(|l| l.rgba == aci_to_rgba(3, 255))
+            .collect();
+        assert!(
+            green_lines.len() >= 150,
+            "DOTS hatch must emit clipped dot points, got {}",
+            green_lines.len()
+        );
+        for l in &green_lines {
+            let flags = unpack_order_flags(l.order_and_flags);
+            assert_ne!(
+                flags & LINE_FLAG_DOT_POINT,
+                0,
+                "DOTS hatch must emit ONLY dot points (no boundary stroke segments)"
+            );
+            let x = ox + f64::from(l.p0[0]);
+            let y = oy + f64::from(l.p0[1]);
+            assert!((0.0..=20.0).contains(&x) && (0.0..=10.0).contains(&y));
+            let inside_hole = x > 7.001 && x < 12.999 && y > 3.001 && y < 6.999;
+            assert!(
+                !inside_hole,
+                "dot ({x}, {y}) leaked inside island cutout hole [7..13, 3..7]"
+            );
+        }
+
+        let red_count = scene
+            .lines
+            .iter()
+            .filter(|l| l.rgba == aci_to_rgba(1, 255))
+            .count();
+        assert!(red_count > 0 && red_count <= MAX_HATCH_PATTERN_PRIMS);
+    }
+
+    #[test]
+    fn hatch_ulp_guard_all_negative_dashes_and_style75_outer_ignore() {
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| xcad_dwg_sandbox::CadHatchLoop {
+            closed: true,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: x0,
+                    y: y0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: x1,
+                    y: y0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: x1,
+                    y: y1,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: x0,
+                    y: y1,
+                    bulge: 0.0,
+                },
+            ],
+        };
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![CadLayer::default()];
+
+        // 1. Extreme base_pt offset (1e17 along line direction) + tiny dash 1.0 + all-negative defline:
+        //    must terminate cleanly without ULP infinite loop and still emit dashes inside [0..20].
+        // 2. Three concentric rings (`outer [0..30]`, `mid [5..25]`, `inner [10..20]`):
+        //    - style 1 (Outer): keeps depth <= 1 -> inner island `[10..20]` stays EMPTY (not filled!).
+        //    - style 2 (Ignore): keeps depth == 0 -> center `[10..20]` IS filled!
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 601,
+                        color: CadColor::Aci(3),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: false,
+                        hatch_style: 0,
+                        elevation: 0.0,
+                        pattern_name: "ULP_TEST".to_string(),
+                        loops: vec![rect(0.0, 0.0, 20.0, 4.0)],
+                        def_lines: vec![
+                            CadHatchDefLine {
+                                angle_rad: 0.0,
+                                base_pt: [-1.0e17, 1.0],
+                                offset: [0.0, 2.0],
+                                dashes: vec![1.0, -1.0],
+                            },
+                            CadHatchDefLine {
+                                angle_rad: 0.0,
+                                base_pt: [0.0, 1.0],
+                                offset: [0.0, 1.0],
+                                dashes: vec![-2.0, -3.0], // all-negative gaps: must skip cleanly
+                            },
+                        ],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 602,
+                        color: CadColor::Aci(1),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: false,
+                        hatch_style: 1, // Outer: depth <= 1 -> [5..25] stays hollow including [10..20]
+                        elevation: 0.0,
+                        pattern_name: "OUTER".to_string(),
+                        loops: vec![
+                            rect(50.0, 0.0, 80.0, 30.0),
+                            rect(55.0, 5.0, 75.0, 25.0),
+                            rect(60.0, 10.0, 70.0, 20.0),
+                        ],
+                        def_lines: vec![CadHatchDefLine {
+                            angle_rad: 0.0,
+                            base_pt: [50.0, 15.0],
+                            offset: [0.0, 10.0],
+                            dashes: Vec::new(),
+                        }],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 603,
+                        color: CadColor::Aci(5),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Hatch {
+                        is_solid: false,
+                        hatch_style: 2, // Ignore: depth == 0 only -> single full span [100..130]
+                        elevation: 0.0,
+                        pattern_name: "IGNORE".to_string(),
+                        loops: vec![
+                            rect(100.0, 0.0, 130.0, 30.0),
+                            rect(105.0, 5.0, 125.0, 25.0),
+                            rect(110.0, 10.0, 120.0, 20.0),
+                        ],
+                        def_lines: vec![CadHatchDefLine {
+                            angle_rad: 0.0,
+                            base_pt: [100.0, 15.0],
+                            offset: [0.0, 10.0],
+                            dashes: Vec::new(),
+                        }],
+                    },
+                },
+            ],
+        }];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let scene = &layouts[0].scene;
+        let ox = scene.head.origin_f64[0];
+        let oy = scene.head.origin_f64[1];
+
+        let green_lines: Vec<_> = scene
+            .lines
+            .iter()
+            .filter(|l| l.rgba == aci_to_rgba(3, 255))
+            .collect();
+        assert!(
+            !green_lines.is_empty(),
+            "1e17 base_pt hatch must emit dashes cleanly without ULP stall"
+        );
+
+        // Style 1 (Outer) at y=15 must only span [50..55] and [75..80] (NEVER inside [60..70]!).
+        let red_mid: Vec<_> = scene
+            .lines
+            .iter()
+            .filter(|l| {
+                l.rgba == aci_to_rgba(1, 255) && ((oy + f64::from(l.p0[1])) - 15.0).abs() < 0.1
+            })
+            .collect();
+        assert_eq!(
+            red_mid.len(),
+            2,
+            "style=1 Outer must drop depth>=2 island: {red_mid:?}"
+        );
+        for l in &red_mid {
+            let mid_x = ox + 0.5 * (f64::from(l.p0[0]) + f64::from(l.p1[0]));
+            assert!(
+                !(60.0..=70.0).contains(&mid_x),
+                "style=1 Outer must not fill depth=2 inner ring: mid_x={mid_x}"
+            );
+        }
+
+        // Style 2 (Ignore) at y=15 must span continuously from 100 to 130 (1 single segment).
+        let blue_mid: Vec<_> = scene
+            .lines
+            .iter()
+            .filter(|l| {
+                l.rgba == aci_to_rgba(5, 255) && ((oy + f64::from(l.p0[1])) - 15.0).abs() < 0.1
+            })
+            .collect();
+        assert_eq!(
+            blue_mid.len(),
+            1,
+            "style=2 Ignore must ignore all inner islands"
+        );
+        let bx0 = ox + f64::from(blue_mid[0].p0[0]);
+        let bx1 = ox + f64::from(blue_mid[0].p1[0]);
+        assert!(
+            (bx1 - bx0).abs() > 29.0,
+            "style=2 Ignore span must cross full outer width"
         );
     }
 }

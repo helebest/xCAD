@@ -249,6 +249,125 @@ pub struct CadHatchLoop {
     pub vertices: Vec<CadPolylineVertex>,
 }
 
+/// A single embedded pattern definition line inside a non-solid `HATCH` entity.
+///
+/// Per DXF (`78/53/43/44/45/46/79/49`) and DWG (`Dwg_HATCH_DefLine`) specifications,
+/// `base_pt`, `offset`, and `dashes` are already scaled and rotated in the `HATCH` entity's OCS,
+/// and `angle_rad` is in radians.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CadHatchDefLine {
+    pub angle_rad: f64,
+    pub base_pt: [f64; 2],
+    pub offset: [f64; 2],
+    /// Dash/gap/dot cycle in OCS units: `> 0.0` = pen-down dash, `< 0.0` = pen-up gap, `== 0.0` = dot.
+    pub dashes: Vec<f64>,
+}
+
+/// Chains un-ordered/reversely-oriented non-polyline `HATCH` boundary edge chains into a
+/// contiguous closed loop by greedily selecting the remaining edge with the nearest endpoint
+/// to the current chain tail (reversing the edge when its end is closer than its start).
+///
+/// Uses an `O(N)` sequential fast path when edges already connect head-to-tail within tolerance,
+/// and caps the greedy `O(N^2)` search to `n <= 2048` edges so adversarial unordered inputs
+/// remain strictly bounded in time.
+#[must_use]
+pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPolylineVertex> {
+    const JOIN_EPS_SQ: f64 = 1.0e-12;
+    const MAX_GREEDY_EDGES: usize = 2048;
+
+    let non_empty: Vec<Vec<CadPolylineVertex>> =
+        edges.into_iter().filter(|e| !e.is_empty()).collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    if non_empty.len() == 1 {
+        return non_empty.into_iter().next().unwrap_or_default();
+    }
+
+    let n = non_empty.len();
+    let total_verts: usize = non_empty.iter().map(Vec::len).sum();
+
+    // O(N) fast path: if consecutive edges already connect head-to-tail within JOIN_EPS_SQ,
+    // concatenate directly without any quadratic search.
+    let already_ordered = non_empty.windows(2).all(|pair| {
+        if let (Some(prev_end), Some(next_start)) = (pair[0].last(), pair[1].first()) {
+            let dx = next_start.x - prev_end.x;
+            let dy = next_start.y - prev_end.y;
+            dx * dx + dy * dy <= JOIN_EPS_SQ
+        } else {
+            false
+        }
+    });
+
+    if already_ordered || n > MAX_GREEDY_EDGES {
+        let mut out: Vec<CadPolylineVertex> = Vec::with_capacity(total_verts);
+        for edge in non_empty {
+            let skip_first = match (out.last(), edge.first()) {
+                (Some(tail), Some(head)) => {
+                    let dx = head.x - tail.x;
+                    let dy = head.y - tail.y;
+                    dx * dx + dy * dy <= JOIN_EPS_SQ
+                }
+                _ => false,
+            };
+            out.extend(edge.into_iter().skip(usize::from(skip_first)));
+        }
+        return out;
+    }
+
+    let mut used = vec![false; n];
+    let mut out = Vec::with_capacity(total_verts);
+    out.extend_from_slice(&non_empty[0]);
+    used[0] = true;
+
+    for _ in 1..n {
+        let Some(&tail) = out.last() else {
+            break;
+        };
+        let mut best_idx = None;
+        let mut best_rev = false;
+        let mut best_dist_sq = f64::INFINITY;
+
+        for (i, edge) in non_empty.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let (Some(&start), Some(&end)) = (edge.first(), edge.last()) else {
+                continue;
+            };
+            let d_start = (start.x - tail.x).powi(2) + (start.y - tail.y).powi(2);
+            let d_end = (end.x - tail.x).powi(2) + (end.y - tail.y).powi(2);
+            if d_start < best_dist_sq {
+                best_dist_sq = d_start;
+                best_idx = Some(i);
+                best_rev = false;
+            }
+            if d_end < best_dist_sq {
+                best_dist_sq = d_end;
+                best_idx = Some(i);
+                best_rev = true;
+            }
+        }
+
+        let Some(idx) = best_idx else {
+            break;
+        };
+        used[idx] = true;
+        let edge = &non_empty[idx];
+        let skip = usize::from(best_dist_sq <= JOIN_EPS_SQ);
+        if best_rev {
+            for &v in edge.iter().rev().skip(skip) {
+                out.push(v);
+            }
+        } else {
+            for &v in edge.iter().skip(skip) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// Normalized paper-space viewport entity.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CadViewport {
@@ -372,9 +491,12 @@ pub enum CadEntityKind {
     },
     Hatch {
         is_solid: bool,
+        /// Hatch island detection style (`0` = Normal, `1` = Outer only, `2` = Ignore islands).
+        hatch_style: u8,
         elevation: f64,
         pattern_name: String,
         loops: Vec<CadHatchLoop>,
+        def_lines: Vec<CadHatchDefLine>,
     },
     Wipeout {
         /// World/paper polygon boundary vertices.
@@ -385,6 +507,46 @@ pub enum CadEntityKind {
     Point {
         pos: [f64; 3],
     },
+}
+
+/// Applies AutoCAD user-defined `HATCH` synthesis & `double_flag` perpendicular line expansion
+/// (`pattern_type == 0`):
+/// - If `def_lines` is empty and `scale_spacing > 0`, synthesizes the primary parallel line family.
+/// - If `double_flag` is set and `def_lines.len() == 1`, appends the perpendicular (`+90°`) family.
+pub(crate) fn finalize_user_defined_hatch_deflines(
+    is_solid: bool,
+    pattern_type: u8,
+    double_flag: bool,
+    pattern_angle_rad: f64,
+    scale_spacing: f64,
+    def_lines: &mut Vec<CadHatchDefLine>,
+) {
+    if is_solid || pattern_type != 0 {
+        return;
+    }
+    if def_lines.is_empty() && scale_spacing.is_finite() && scale_spacing > 1.0e-9 {
+        let ang = if pattern_angle_rad.is_finite() {
+            pattern_angle_rad
+        } else {
+            0.0
+        };
+        let (sa, ca) = ang.sin_cos();
+        def_lines.push(CadHatchDefLine {
+            angle_rad: ang,
+            base_pt: [0.0, 0.0],
+            offset: [-sa * scale_spacing, ca * scale_spacing],
+            dashes: Vec::new(),
+        });
+    }
+    if double_flag && def_lines.len() == 1 {
+        let first = def_lines[0].clone();
+        def_lines.push(CadHatchDefLine {
+            angle_rad: first.angle_rad + core::f64::consts::FRAC_PI_2,
+            base_pt: first.base_pt,
+            offset: [-first.offset[1], first.offset[0]],
+            dashes: first.dashes,
+        });
+    }
 }
 
 /// Complete normalized CAD entity.

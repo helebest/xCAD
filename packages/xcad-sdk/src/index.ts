@@ -12,6 +12,7 @@ export * from './types.js';
 export { CadCamera } from './camera.js';
 export {
   ATLAS_SIZE,
+  DEFAULT_GLYPH_FONT_FAMILY,
   GLYPH_PADDING_PX,
   GlyphAtlas,
   QUANTIZED_FONT_BUCKETS,
