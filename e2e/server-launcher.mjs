@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,12 +26,28 @@ const exeSuffix = process.platform === 'win32' ? '.exe' : '';
 const releaseBin = path.join(repoRoot, 'target', 'release', `xcad-server${exeSuffix}`);
 const debugBin = path.join(repoRoot, 'target', 'debug', `xcad-server${exeSuffix}`);
 
+const preferRelease =
+  process.env.XCAD_PREFER_RELEASE === '1' ||
+  Boolean(process.env.XCAD_EXTERNAL_SAMPLES_DIR?.trim());
+
+if (preferRelease) {
+  console.error('[server-launcher] ensuring up-to-date release xcad-server via cargo build --release');
+  execFileSync('cargo', ['build', '--release', '-p', 'xcad-server'], {
+    cwd: repoRoot,
+    env,
+    stdio: 'inherit',
+  });
+}
+
 const hasRelease = fs.existsSync(releaseBin);
 const hasDebug = fs.existsSync(debugBin);
 
 let command = 'cargo';
 let args = ['run', '-p', 'xcad-server'];
-if (hasRelease && hasDebug) {
+if (preferRelease && hasRelease) {
+  command = releaseBin;
+  args = [];
+} else if (hasRelease && hasDebug) {
   const relMtime = fs.statSync(releaseBin).mtimeMs;
   const dbgMtime = fs.statSync(debugBin).mtimeMs;
   command = relMtime >= dbgMtime ? releaseBin : debugBin;
@@ -43,6 +59,8 @@ if (hasRelease && hasDebug) {
   command = debugBin;
   args = [];
 }
+
+console.error(`[server-launcher] launching ${command}${args.length ? ` ${args.join(' ')}` : ''}`);
 
 const child = spawn(command, args, {
   cwd: repoRoot,

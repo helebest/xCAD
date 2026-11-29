@@ -208,6 +208,7 @@ function buildWasi(cliSdkArg) {
         '--target=wasm32-wasip1',
         `--sysroot=${sysroot}`,
         '-mexec-model=reactor',
+        '-Wl,-z,stack-size=1048576',
         '-Wl,--gc-sections',
         '-Wl,--strip-all',
         '-Wl,--export=xcad_alloc',

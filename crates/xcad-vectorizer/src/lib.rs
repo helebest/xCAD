@@ -11,7 +11,7 @@ use crate::linetype::{compute_effective_ltscale, expand_linetype_polyline, Linet
 use crate::text_layout::{route_mtext, route_single_line_text_aligned, TextFontResources};
 use crate::triangulate::{triangulate_hatch_loops, triangulate_single_ring};
 use std::collections::{HashMap, HashSet};
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 use std::fmt;
 use xcad_core::{
     aci_to_rgba, arbitrary_axis_basis, compute_rte_origin, pack_order_and_flags, unpack_draw_order,
@@ -57,7 +57,7 @@ pub const fn select_output_mode(primitive_count: usize) -> OutputMode {
 /// Maximum nested `INSERT` / `MINSERT` block expansion depth.
 pub const MAX_BLOCK_DEPTH: usize = 32;
 /// Hard safety budget on total emitted primitives per layout (guards against MINSERT bombs).
-pub const MAX_LAYOUT_PRIMITIVES: usize = 2_000_000;
+pub const MAX_LAYOUT_PRIMITIVES: usize = 4_000_000;
 /// Hard safety budget on total expanded block instances per layout.
 pub const MAX_EXPANDED_BLOCKS: usize = 100_000;
 /// Default CAD lineweight (`0.25 mm` = `25` in 0.01 mm units).
@@ -225,6 +225,9 @@ struct LayoutCollector {
     max_x: f64,
     max_y: f64,
     has_extents: bool,
+    /// Optional paper-space viewport clip AABB `[min_x, min_y, max_x, max_y]` used to cull
+    /// strictly off-viewport primitives before consuming memory/primitive budget.
+    active_cull_aabb: Option<[f64; 4]>,
 }
 
 impl LayoutCollector {
@@ -243,6 +246,16 @@ impl LayoutCollector {
             max_x: 0.0,
             max_y: 0.0,
             has_extents: false,
+            active_cull_aabb: None,
+        }
+    }
+
+    #[inline]
+    fn culled_by_viewport(&self, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> bool {
+        if let Some([cx0, cy0, cx1, cy1]) = self.active_cull_aabb {
+            max_x < cx0 || min_x > cx1 || max_y < cy0 || min_y > cy1
+        } else {
+            false
         }
     }
 
@@ -329,12 +342,26 @@ impl LayoutCollector {
         idx
     }
 
+    fn prune_empty_entity(&mut self, expected_idx: usize) {
+        if self.entities.len() == expected_idx + 1 && !self.entities[expected_idx].has_bounds {
+            self.entities.pop();
+        }
+    }
+
     fn push_line(&mut self, prim: RawLinePrim) -> Result<(), VectorizeError> {
         if !prim.p0[0].is_finite()
             || !prim.p0[1].is_finite()
             || !prim.p1[0].is_finite()
             || !prim.p1[1].is_finite()
         {
+            return Ok(());
+        }
+        if self.culled_by_viewport(
+            prim.p0[0].min(prim.p1[0]),
+            prim.p0[1].min(prim.p1[1]),
+            prim.p0[0].max(prim.p1[0]),
+            prim.p0[1].max(prim.p1[1]),
+        ) {
             return Ok(());
         }
         self.check_prim_budget(1)?;
@@ -365,6 +392,14 @@ impl LayoutCollector {
         {
             return Ok(());
         }
+        if self.culled_by_viewport(
+            prim.v0[0].min(prim.v1[0]).min(prim.v2[0]),
+            prim.v0[1].min(prim.v1[1]).min(prim.v2[1]),
+            prim.v0[0].max(prim.v1[0]).max(prim.v2[0]),
+            prim.v0[1].max(prim.v1[1]).max(prim.v2[1]),
+        ) {
+            return Ok(());
+        }
         self.check_prim_budget(1)?;
         if prim.viewport_id == 0 {
             self.include_layout_pt(prim.v0);
@@ -390,8 +425,8 @@ impl LayoutCollector {
         if !prim.anchor[0].is_finite() || !prim.anchor[1].is_finite() {
             return Ok(());
         }
-        self.check_prim_budget(1)?;
-        // Compute accurate bounding box from all 4 transformed corners of the text run.
+        // Compute accurate bounding box from all 4 transformed corners of the text run, and use
+        // conservative descender/ascender padding (`-0.5..+1.25 * v_vec`) for viewport culling.
         let adv = prim.advance_units.max(0.1);
         let u_vec = [prim.basis_u[0] * adv, prim.basis_u[1] * adv];
         let v_vec = prim.basis_v;
@@ -404,6 +439,45 @@ impl LayoutCollector {
                 prim.anchor[1] + u_vec[1] + v_vec[1],
             ],
         ];
+        let cull_corners = [
+            [
+                prim.anchor[0] - 0.5 * v_vec[0],
+                prim.anchor[1] - 0.5 * v_vec[1],
+            ],
+            [
+                prim.anchor[0] + u_vec[0] - 0.5 * v_vec[0],
+                prim.anchor[1] + u_vec[1] - 0.5 * v_vec[1],
+            ],
+            [
+                prim.anchor[0] + 1.25 * v_vec[0],
+                prim.anchor[1] + 1.25 * v_vec[1],
+            ],
+            [
+                prim.anchor[0] + u_vec[0] + 1.25 * v_vec[0],
+                prim.anchor[1] + u_vec[1] + 1.25 * v_vec[1],
+            ],
+        ];
+        if self.culled_by_viewport(
+            cull_corners[0][0]
+                .min(cull_corners[1][0])
+                .min(cull_corners[2][0])
+                .min(cull_corners[3][0]),
+            cull_corners[0][1]
+                .min(cull_corners[1][1])
+                .min(cull_corners[2][1])
+                .min(cull_corners[3][1]),
+            cull_corners[0][0]
+                .max(cull_corners[1][0])
+                .max(cull_corners[2][0])
+                .max(cull_corners[3][0]),
+            cull_corners[0][1]
+                .max(cull_corners[1][1])
+                .max(cull_corners[2][1])
+                .max(cull_corners[3][1]),
+        ) {
+            return Ok(());
+        }
+        self.check_prim_budget(1)?;
         if prim.viewport_id == 0 {
             for c in corners {
                 self.include_layout_pt(c);
@@ -475,12 +549,15 @@ fn mat3_max_scale(m: Mat3d) -> f64 {
 }
 
 /// Computes scale-aware local chord-height tolerance so small-radius circles in meter plans
-/// tessellate smoothly rather than collapsing into 4-sided polygons.
-fn effective_chord_tol(radius: f64, total_scale: f64) -> f64 {
+/// tessellate smoothly rather than collapsing into 4-sided polygons. Model Space preserves
+/// full-detail accuracy (`r * 5e-4` floor); Paper Space viewports use a coarser floor (`r * 4e-3`)
+/// to keep multi-viewport primitive counts tight.
+fn effective_chord_tol(radius: f64, total_scale: f64, in_paper_viewport: bool) -> f64 {
     let scaled_tol = DEFAULT_CHORD_TOL / total_scale.max(1.0e-6);
+    let floor_ratio = if in_paper_viewport { 0.004 } else { 5.0e-4 };
     scaled_tol
         .min(radius.abs() * 0.02)
-        .max(radius.abs() * 1.0e-4)
+        .max(radius.abs() * floor_ratio)
 }
 
 /// Vectorizes all layouts of a normalized `CadDocument` into `XCF v1` `Raw(0)` streams.
@@ -637,8 +714,48 @@ fn vectorize_single_layout(
         }
 
         // 2. Bake visible model-space geometry per active viewport in `f64` (`WCS -> DCS -> Paper`)
-        //    with per-viewport `frozen_layers` filtering and `viewport_id (1..=255)`.
+        //    with per-viewport `frozen_layers` filtering, AABB frustum culling on multi-viewport /
+        //    large scenes, and `viewport_id (1..=255)`.
+        let enable_vp_cull = active_viewports.len() > 1 || model_entities.len() > 100;
         for (vp_id, vp, proj) in &active_viewports {
+            collector.active_cull_aabb = if enable_vp_cull {
+                let (mut vx0, mut vy0, mut vx1, mut vy1) = if vp.clip_polygon.len() >= 3 {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for &pt in &vp.clip_polygon {
+                        if pt[0].is_finite() && pt[1].is_finite() {
+                            min_x = min_x.min(pt[0]);
+                            min_y = min_y.min(pt[1]);
+                            max_x = max_x.max(pt[0]);
+                            max_y = max_y.max(pt[1]);
+                        }
+                    }
+                    (min_x, min_y, max_x, max_y)
+                } else {
+                    let hw = vp.paper_size[0] * 0.5;
+                    let hh = vp.paper_size[1] * 0.5;
+                    (
+                        vp.paper_center[0] - hw,
+                        vp.paper_center[1] - hh,
+                        vp.paper_center[0] + hw,
+                        vp.paper_center[1] + hh,
+                    )
+                };
+                if vx0.is_finite() && vy0.is_finite() && vx1.is_finite() && vy1.is_finite() {
+                    let margin = (vx1 - vx0).abs().max((vy1 - vy0).abs()) * 0.03 + 5.0;
+                    vx0 -= margin;
+                    vy0 -= margin;
+                    vx1 += margin;
+                    vy1 += margin;
+                    Some([vx0, vy0, vx1, vy1])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let vp_frozen: HashSet<String> = vp
                 .frozen_layers
                 .iter()
@@ -665,6 +782,7 @@ fn vectorize_single_layout(
                 emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
             }
         }
+        collector.active_cull_aabb = None;
 
         // 3. Emit direct paper-space entities (`viewport_id = 0`, skipping Viewport markers themselves).
         let ctx = EmitContext {
@@ -1078,16 +1196,18 @@ fn emit_entity(
     };
 
     let vp_scale = ctx.projection.map(|p| p.scale_f64).unwrap_or(1.0);
+    let in_paper_viewport = ctx.projection.is_some();
     let total_scale = mat3_max_scale(xform) * vp_scale;
     let eff_ltscale = compute_effective_ltscale(
         ctx.doc.header.ltscale,
         ent.common.ltscale,
-        ctx.projection.is_some(),
+        in_paper_viewport,
         ctx.doc.header.psltscale,
         vp_scale,
     );
     let lt_def = ctx.ltypes.get(&resolved_lt_name);
     let extrusion = ent.common.extrusion;
+    let start_ent_len = out.entities.len();
 
     // WCS 3D point -> block 2D affine -> viewport 3D projection.
     let to_out_wcs = |pt_wcs: [f64; 3]| -> [f64; 2] {
@@ -1110,22 +1230,15 @@ fn emit_entity(
             num_rows,
             col_spacing,
             row_spacing,
+            attribs,
         } => {
             if depth >= MAX_BLOCK_DEPTH {
                 return Ok(());
             }
-            // Skip expanding INSERT subtrees when INSERT's resolved layer is frozen or off/hidden.
+            // Skip expanding INSERT subtrees and owned ATTRIBs when INSERT's resolved layer is frozen or off/hidden.
             if style.layer_frozen || !style.layer_visible {
                 return Ok(());
             }
-            let Some(block) = ctx.doc.blocks.get(block_name).or_else(|| {
-                ctx.doc
-                    .blocks
-                    .values()
-                    .find(|b| b.name.eq_ignore_ascii_case(block_name))
-            }) else {
-                return Ok(());
-            };
             let next_inherited = InheritedProps {
                 layer: if ent.common.layer.eq_ignore_ascii_case("0") {
                     inherited.layer.clone()
@@ -1147,45 +1260,57 @@ fn emit_entity(
                 lineweight: CadLineweight::Mm100(style.lwt_01mm),
                 linetype: resolved_lt_name,
             };
-            let cols = (*num_cols).clamp(1, 1000);
-            let rows = (*num_rows).clamp(1, 1000);
-            let sx = if scale[0].is_finite() && scale[0].abs() > 1e-9 {
-                scale[0]
-            } else {
-                1.0
-            };
-            let sy = if scale[1].is_finite() && scale[1].abs() > 1e-9 {
-                scale[1]
-            } else {
-                1.0
-            };
-            let (sin_r, cos_r) = rotation_rad.sin_cos();
+            if let Some(block) = ctx.doc.blocks.get(block_name).or_else(|| {
+                ctx.doc
+                    .blocks
+                    .values()
+                    .find(|b| b.name.eq_ignore_ascii_case(block_name))
+            }) {
+                let cols = (*num_cols).clamp(1, 1000);
+                let rows = (*num_rows).clamp(1, 1000);
+                let sx = if scale[0].is_finite() && scale[0].abs() > 1e-9 {
+                    scale[0]
+                } else {
+                    1.0
+                };
+                let sy = if scale[1].is_finite() && scale[1].abs() > 1e-9 {
+                    scale[1]
+                } else {
+                    1.0
+                };
+                let (sin_r, cos_r) = rotation_rad.sin_cos();
 
-            // Build OCS-to-WCS 2D linear matrix for mirrored/rotated extrusion (e.g. [0, 0, -1]).
-            let (ax, ay, az) = arbitrary_axis_basis(extrusion);
-            let ocs_m = Mat3d::from_rows([
-                [ax[0], ay[0], ins_pt[2] * az[0]],
-                [ax[1], ay[1], ins_pt[2] * az[1]],
-                [0.0, 0.0, 1.0],
-            ]);
+                // Build OCS-to-WCS 2D linear matrix for mirrored/rotated extrusion (e.g. [0, 0, -1]).
+                let (ax, ay, az) = arbitrary_axis_basis(extrusion);
+                let ocs_m = Mat3d::from_rows([
+                    [ax[0], ay[0], ins_pt[2] * az[0]],
+                    [ax[1], ay[1], ins_pt[2] * az[1]],
+                    [0.0, 0.0, 1.0],
+                ]);
 
-            for r in 0..rows {
-                for c in 0..cols {
-                    out.record_block_instance()?;
-                    let gx = f64::from(c) * col_spacing;
-                    let gy = f64::from(r) * row_spacing;
-                    let tx = ins_pt[0] + gx * cos_r - gy * sin_r;
-                    let ty = ins_pt[1] + gx * sin_r + gy * cos_r;
-                    let local_m = ocs_m
-                        * Mat3d::from_translation_2d(tx, ty)
-                        * Mat3d::from_rotation_2d(*rotation_rad)
-                        * Mat3d::from_scale_2d(sx, sy)
-                        * Mat3d::from_translation_2d(-block.base_pt[0], -block.base_pt[1]);
-                    let child_xform = xform * local_m;
-                    for child in &block.entities {
-                        emit_entity(ctx, child, child_xform, &next_inherited, depth + 1, out)?;
+                for r in 0..rows {
+                    for c in 0..cols {
+                        out.record_block_instance()?;
+                        let gx = f64::from(c) * col_spacing;
+                        let gy = f64::from(r) * row_spacing;
+                        let tx = ins_pt[0] + gx * cos_r - gy * sin_r;
+                        let ty = ins_pt[1] + gx * sin_r + gy * cos_r;
+                        let local_m = ocs_m
+                            * Mat3d::from_translation_2d(tx, ty)
+                            * Mat3d::from_rotation_2d(*rotation_rad)
+                            * Mat3d::from_scale_2d(sx, sy)
+                            * Mat3d::from_translation_2d(-block.base_pt[0], -block.base_pt[1]);
+                        let child_xform = xform * local_m;
+                        for child in &block.entities {
+                            emit_entity(ctx, child, child_xform, &next_inherited, depth + 1, out)?;
+                        }
                     }
                 }
+            }
+            // Owned ATTRIB entities are positioned in the INSERT's enclosing space (`xform`),
+            // not the block definition's local space (`child_xform`), while inheriting ByBlock/layer-0 props.
+            for attr in attribs {
+                emit_entity(ctx, attr, xform, &next_inherited, depth + 1, out)?;
             }
         }
         CadEntityKind::Line { start, end } => {
@@ -1231,6 +1356,7 @@ fn emit_entity(
                         vertices[i],
                         vertices[(i + 1) % vertices.len()],
                         total_scale,
+                        in_paper_viewport,
                     );
                     let start_idx = usize::from(i > 0);
                     for p in edge_pts.into_iter().skip(start_idx) {
@@ -1256,6 +1382,7 @@ fn emit_entity(
                         vertices[i],
                         vertices[(i + 1) % vertices.len()],
                         total_scale,
+                        in_paper_viewport,
                     )
                     .into_iter()
                     .map(|p| to_out_ocs(p, *elevation))
@@ -1282,8 +1409,15 @@ fn emit_entity(
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 3, ctx.viewport_id);
             let order = out.alloc_order();
-            let tol = effective_chord_tol(*radius, total_scale);
-            let pts = tessellate_arc([center[0], center[1]], *radius, 0.0, TAU, tol);
+            let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
+            let pts = tessellate_arc(
+                [center[0], center[1]],
+                *radius,
+                0.0,
+                TAU,
+                tol,
+                in_paper_viewport,
+            );
             let projected: Vec<[f64; 2]> =
                 pts.into_iter().map(|p| to_out_ocs(p, center[2])).collect();
             emit_styled_polyline(
@@ -1314,13 +1448,14 @@ fn emit_entity(
             if sweep <= 0.0 {
                 sweep += TAU;
             }
-            let tol = effective_chord_tol(*radius, total_scale);
+            let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
             let pts = tessellate_arc(
                 [center[0], center[1]],
                 *radius,
                 *start_angle_rad,
                 sweep,
                 tol,
+                in_paper_viewport,
             );
             let projected: Vec<[f64; 2]> =
                 pts.into_iter().map(|p| to_out_ocs(p, center[2])).collect();
@@ -1347,7 +1482,7 @@ fn emit_entity(
                 out.begin_entity(ent.common.handle, style.layer_id, 5, ctx.viewport_id);
             let order = out.alloc_order();
             let a = (major_axis[0] * major_axis[0] + major_axis[1] * major_axis[1]).sqrt();
-            let tol = effective_chord_tol(a.max(1e-6), total_scale);
+            let tol = effective_chord_tol(a.max(1e-6), total_scale, in_paper_viewport);
             let pts = tessellate_ellipse(
                 [center[0], center[1]],
                 [major_axis[0], major_axis[1]],
@@ -1355,6 +1490,7 @@ fn emit_entity(
                 *start_param,
                 *end_param,
                 tol,
+                in_paper_viewport,
             );
             let projected: Vec<[f64; 2]> = pts
                 .into_iter()
@@ -1442,7 +1578,8 @@ fn emit_entity(
             let order = out.alloc_order();
             let mut poly_loops: Vec<Vec<[f64; 2]>> = Vec::with_capacity(loops.len());
             for lp in loops {
-                let tess = tessellate_lwpolyline(&lp.vertices, true, total_scale);
+                let tess =
+                    tessellate_lwpolyline(&lp.vertices, true, total_scale, in_paper_viewport);
                 let proj: Vec<[f64; 2]> = tess
                     .into_iter()
                     .map(|p| to_out_ocs(p, *elevation))
@@ -1632,6 +1769,8 @@ fn emit_entity(
         CadEntityKind::Viewport(_) => {}
     }
 
+    // Drop trailing ENT0 metadata record when every primitive of this entity was viewport-culled.
+    out.prune_empty_entity(start_ent_len);
     Ok(())
 }
 
@@ -1746,15 +1885,21 @@ fn tessellate_arc(
     start_angle: f64,
     sweep: f64,
     chord_tol: f64,
+    in_paper_viewport: bool,
 ) -> Vec<[f64; 2]> {
     let r = radius.abs();
     if r <= 1.0e-9 || !sweep.is_finite() || sweep.abs() <= 1.0e-12 {
         return Vec::new();
     }
-    let tol = chord_tol.max(r * 1.0e-4);
+    let (floor_ratio, max_segs) = if in_paper_viewport {
+        (0.004, 64usize)
+    } else {
+        (5.0e-4, 256usize)
+    };
+    let tol = chord_tol.max(r * floor_ratio);
     let cos_arg = (1.0 - tol / r).clamp(-1.0, 1.0);
-    let max_step = (2.0 * cos_arg.acos()).max(PI / 90.0);
-    let segs = ((sweep.abs() / max_step).ceil() as usize).clamp(4, 256);
+    let max_step = (2.0 * cos_arg.acos()).max(TAU / (max_segs as f64));
+    let segs = ((sweep.abs() / max_step).ceil() as usize).clamp(4, max_segs);
 
     let mut pts = Vec::with_capacity(segs + 1);
     for i in 0..=segs {
@@ -1769,6 +1914,7 @@ fn tessellate_lwpolyline_edge(
     a: CadPolylineVertex,
     b: CadPolylineVertex,
     total_scale: f64,
+    in_paper_viewport: bool,
 ) -> Vec<[f64; 2]> {
     let mut out = vec![[a.x, a.y]];
     if a.bulge.is_finite() && a.bulge.abs() > 1.0e-5 {
@@ -1786,8 +1932,9 @@ fn tessellate_lwpolyline_edge(
                 let cx = mid_x + (-dy / chord) * sag;
                 let cy = mid_y + (dx / chord) * sag;
                 let start_a = (a.y - cy).atan2(a.x - cx);
-                let tol = effective_chord_tol(radius, total_scale);
-                let arc_pts = tessellate_arc([cx, cy], radius, start_a, theta, tol);
+                let tol = effective_chord_tol(radius, total_scale, in_paper_viewport);
+                let arc_pts =
+                    tessellate_arc([cx, cy], radius, start_a, theta, tol, in_paper_viewport);
                 if arc_pts.len() > 2 {
                     out.extend_from_slice(&arc_pts[1..arc_pts.len() - 1]);
                 }
@@ -1803,6 +1950,7 @@ fn tessellate_lwpolyline(
     vertices: &[CadPolylineVertex],
     closed: bool,
     total_scale: f64,
+    in_paper_viewport: bool,
 ) -> Vec<[f64; 2]> {
     if vertices.is_empty() {
         return Vec::new();
@@ -1818,6 +1966,7 @@ fn tessellate_lwpolyline(
             vertices[i],
             vertices[(i + 1) % vertices.len()],
             total_scale,
+            in_paper_viewport,
         );
         let skip = usize::from(i > 0);
         out.extend_from_slice(&edge[skip..]);
@@ -1833,6 +1982,7 @@ fn tessellate_ellipse(
     start_param: f64,
     end_param: f64,
     chord_tol: f64,
+    in_paper_viewport: bool,
 ) -> Vec<[f64; 2]> {
     let a = (major[0] * major[0] + major[1] * major[1]).sqrt();
     if a <= 1.0e-9 {
@@ -1846,10 +1996,15 @@ fn tessellate_ellipse(
     if sweep <= 0.0 {
         sweep += TAU;
     }
-    let tol = chord_tol.max(a * 1.0e-4);
+    let (floor_ratio, max_segs) = if in_paper_viewport {
+        (0.004, 64usize)
+    } else {
+        (5.0e-4, 256usize)
+    };
+    let tol = chord_tol.max(a * floor_ratio);
     let cos_arg = (1.0 - tol / a.max(b)).clamp(-1.0, 1.0);
-    let max_step = (2.0 * cos_arg.acos()).max(PI / 90.0);
-    let segs = ((sweep / max_step).ceil() as usize).clamp(8, 256);
+    let max_step = (2.0 * cos_arg.acos()).max(TAU / (max_segs as f64));
+    let segs = ((sweep / max_step).ceil() as usize).clamp(8, max_segs);
 
     let mut pts = Vec::with_capacity(segs + 1);
     for i in 0..=segs {
@@ -2256,6 +2411,7 @@ mod tests {
                         num_rows: 1,
                         col_spacing: 0.0,
                         row_spacing: 0.0,
+                        attribs: Vec::new(),
                     },
                 },
             ],
@@ -2337,6 +2493,7 @@ mod tests {
                     num_rows: 100,
                     col_spacing: 2.0,
                     row_spacing: 2.0,
+                    attribs: Vec::new(),
                 },
             }],
         }];
@@ -2374,5 +2531,439 @@ mod tests {
         let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
         let layouts = vectorize_document(&doc).unwrap();
         assert_eq!(layouts[0].scene.lines.len(), MAX_BLOCK_DEPTH);
+    }
+
+    #[test]
+    fn multi_viewport_paper_space_culls_strictly_off_viewport_primitives() {
+        let mut doc = CadDocument::new("dxf");
+        let model_ents = vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 1,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [10.0, 10.0, 0.0],
+                    end: [90.0, 10.0, 0.0],
+                },
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 2,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [1010.0, 10.0, 0.0],
+                    end: [1090.0, 10.0, 0.0],
+                },
+            },
+        ];
+        let paper_ents = vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 10,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 2,
+                    active: true,
+                    paper_center: [50.0, 50.0],
+                    paper_size: [100.0, 100.0],
+                    model_target: [50.0, 50.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100.0,
+                    ..CadViewport::default()
+                }),
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 11,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 3,
+                    active: true,
+                    paper_center: [250.0, 50.0],
+                    paper_size: [100.0, 100.0],
+                    model_target: [1050.0, 50.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100.0,
+                    ..CadViewport::default()
+                }),
+            },
+        ];
+        doc.layouts = vec![
+            CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: model_ents,
+            },
+            CadLayout {
+                name: "Layout1".to_string(),
+                block_name: "*Paper_Space".to_string(),
+                is_paper: true,
+                tab_order: 1,
+                entities: paper_ents,
+            },
+        ];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let paper = &layouts[1].scene;
+        let vp1_lines: Vec<_> = paper.lines.iter().filter(|l| l.viewport_id == 1).collect();
+        let vp2_lines: Vec<_> = paper.lines.iter().filter(|l| l.viewport_id == 2).collect();
+        assert_eq!(
+            vp1_lines.len(),
+            1,
+            "VP1 must cull off-viewport line at x=1010..1090"
+        );
+        assert_eq!(
+            vp2_lines.len(),
+            1,
+            "VP2 must cull off-viewport line at x=10..90"
+        );
+        // Culled entities must NOT leak empty ENT0 metadata records.
+        assert_eq!(
+            paper.entities.len(),
+            2,
+            "expected exactly 2 retained ENT0 records (1 per viewport), got {}",
+            paper.entities.len()
+        );
+    }
+
+    #[test]
+    fn text_descender_near_viewport_edge_is_not_falsely_culled() {
+        let mut doc = CadDocument::new("dxf");
+        // Two viewports enable viewport AABB culling. VP1 spans paper [0..100, 0..100] with margin
+        // 100 * 0.03 + 5.0 = 8.0 -> cull box [-8..108, -8..108].
+        // A text run with baseline y = 110.0 and height = 10.0 has descender reach down to
+        // 110 - 0.5 * 10 = 105.0 <= 108.0, so it must NOT be culled; far text at y = 5000 must be culled.
+        let model_ents = vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 1,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Text {
+                    ins_pt: [20.0, 110.0, 0.0],
+                    align_pt: [0.0, 0.0],
+                    height: 10.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "建筑".to_string(),
+                },
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 2,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Text {
+                    ins_pt: [20.0, 5000.0, 0.0],
+                    align_pt: [0.0, 0.0],
+                    height: 10.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "远方".to_string(),
+                },
+            },
+        ];
+        let paper_ents = vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 10,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 2,
+                    active: true,
+                    paper_center: [50.0, 50.0],
+                    paper_size: [100.0, 100.0],
+                    model_target: [50.0, 50.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100.0,
+                    ..CadViewport::default()
+                }),
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 11,
+                    in_paper_space: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(CadViewport {
+                    id: 3,
+                    active: true,
+                    paper_center: [300.0, 50.0],
+                    paper_size: [100.0, 100.0],
+                    model_target: [3000.0, 50.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100.0,
+                    ..CadViewport::default()
+                }),
+            },
+        ];
+        doc.layouts = vec![
+            CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: model_ents,
+            },
+            CadLayout {
+                name: "Layout1".to_string(),
+                block_name: "*Paper_Space".to_string(),
+                is_paper: true,
+                tab_order: 1,
+                entities: paper_ents,
+            },
+        ];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let paper = &layouts[1].scene;
+        let vp1_texts: Vec<_> = paper.texts.iter().filter(|t| t.viewport_id == 1).collect();
+        assert_eq!(
+            vp1_texts.len(),
+            1,
+            "edge TXT0 run with overlapping descender must be retained in VP1"
+        );
+        // Only the retained VP1 edge text should have an ENT0 record (far text and VP2 empty text pruned).
+        assert_eq!(paper.entities.len(), 1);
+    }
+
+    #[test]
+    fn model_space_curve_preserves_full_detail_while_paper_viewport_caps_segments() {
+        let mut doc = CadDocument::new("dxf");
+        let model_ents = vec![
+            CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::Circle {
+                    center: [0.0, 0.0, 0.0],
+                    radius: 100.0,
+                },
+            },
+            CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::Ellipse {
+                    center: [2000.0, 0.0, 0.0],
+                    major_axis: [5000.0, 0.0, 0.0],
+                    axis_ratio: 0.5,
+                    start_param: 0.0,
+                    end_param: TAU,
+                },
+            },
+        ];
+        let paper_ents = vec![CadEntity {
+            common: CadEntityCommon {
+                handle: 10,
+                in_paper_space: true,
+                ..CadEntityCommon::default()
+            },
+            kind: CadEntityKind::Viewport(CadViewport {
+                id: 2,
+                active: true,
+                paper_center: [100.0, 100.0],
+                paper_size: [200.0, 200.0],
+                model_target: [0.0, 0.0, 0.0],
+                view_dir: [0.0, 0.0, 1.0],
+                view_center_dcs: [0.0, 0.0],
+                view_height_dcs: 20000.0,
+                ..CadViewport::default()
+            }),
+        }];
+        doc.layouts = vec![
+            CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: model_ents,
+            },
+            CadLayout {
+                name: "Layout1".to_string(),
+                block_name: "*Paper_Space".to_string(),
+                is_paper: true,
+                tab_order: 1,
+                entities: paper_ents,
+            },
+        ];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        // Standalone r=100 Model Space circle must achieve <= 0.05 chord error:
+        // r * (1 - cos(PI / N)) <= 0.05 => N >= 100 segments.
+        let model_circle_segs = layouts[0]
+            .scene
+            .lines
+            .iter()
+            .filter(|l| l.entity_idx == 0)
+            .count();
+        let chord_err = 100.0 * (1.0 - (core::f64::consts::PI / (model_circle_segs as f64)).cos());
+        assert!(
+            chord_err <= 0.05,
+            "Model Space r=100 circle chord error {chord_err:.5} exceeded 0.05 (segs={model_circle_segs})"
+        );
+        // Inside Paper Space viewport, coarser cap keeps both curves <= 64 segments each (<= 128 total).
+        let paper_total = layouts[1].scene.lines.len();
+        assert!(
+            (32..=128).contains(&paper_total),
+            "Paper viewport circle + ellipse should stay within 32..=128 segs, got {paper_total}"
+        );
+    }
+
+    #[test]
+    fn insert_owned_attribs_honor_visibility_and_enclosing_space() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![
+            CadLayer::default(),
+            CadLayer {
+                name: "TITLE".to_string(),
+                color: CadColor::Aci(1),
+                ..CadLayer::default()
+            },
+            CadLayer {
+                name: "FROZEN".to_string(),
+                frozen: true,
+                ..CadLayer::default()
+            },
+        ];
+        doc.blocks.insert(
+            "TB".to_string(),
+            CadBlock {
+                name: "TB".to_string(),
+                base_pt: [0.0; 3],
+                entities: Vec::new(),
+            },
+        );
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                // Visible INSERT on TITLE layer (ACI 1 = Red) with non-trivial ins_pt/scale:
+                // owned ATTRIB on layer "0" with ByBlock color must inherit TITLE + Red WITHOUT
+                // being double-transformed by INSERT's ins_pt/scale!
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 1,
+                        layer: "TITLE".to_string(),
+                        color: CadColor::Aci(1),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Insert {
+                        block_name: "TB".to_string(),
+                        ins_pt: [100.0, 200.0, 0.0],
+                        scale: [2.0, 2.0, 1.0],
+                        rotation_rad: 0.0,
+                        num_cols: 1,
+                        num_rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        attribs: vec![CadEntity {
+                            common: CadEntityCommon {
+                                handle: 2,
+                                layer: "0".to_string(),
+                                color: CadColor::ByBlock,
+                                ..CadEntityCommon::default()
+                            },
+                            kind: CadEntityKind::Text {
+                                ins_pt: [110.0, 205.0, 0.0],
+                                align_pt: [0.0, 0.0],
+                                height: 5.0,
+                                rotation_rad: 0.0,
+                                width_factor: 1.0,
+                                oblique_rad: 0.0,
+                                horiz_align: 0,
+                                vert_align: 0,
+                                style: "Standard".to_string(),
+                                raw_text: "标题".to_string(),
+                            },
+                        }],
+                    },
+                },
+                // Frozen INSERT must suppress its owned ATTRIB completely!
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 3,
+                        layer: "FROZEN".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Insert {
+                        block_name: "TB".to_string(),
+                        ins_pt: [0.0; 3],
+                        scale: [1.0; 3],
+                        rotation_rad: 0.0,
+                        num_cols: 1,
+                        num_rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        attribs: vec![CadEntity {
+                            common: CadEntityCommon {
+                                handle: 4,
+                                layer: "0".to_string(),
+                                ..CadEntityCommon::default()
+                            },
+                            kind: CadEntityKind::Text {
+                                ins_pt: [500.0, 500.0, 0.0],
+                                align_pt: [0.0, 0.0],
+                                height: 5.0,
+                                rotation_rad: 0.0,
+                                width_factor: 1.0,
+                                oblique_rad: 0.0,
+                                horiz_align: 0,
+                                vert_align: 0,
+                                style: "Standard".to_string(),
+                                raw_text: "隐藏".to_string(),
+                            },
+                        }],
+                    },
+                },
+            ],
+        }];
+
+        let layouts = vectorize_document(&doc).unwrap();
+        let scene = &layouts[0].scene;
+        assert_eq!(
+            scene.texts.len(),
+            1,
+            "frozen INSERT ATTRIB must be suppressed"
+        );
+        let txt = &scene.texts[0];
+        assert_eq!(
+            txt.layer_id, 1,
+            "layer 0 ATTRIB must inherit INSERT layer TITLE"
+        );
+        assert_eq!(
+            txt.rgba,
+            aci_to_rgba(1, 255),
+            "ByBlock ATTRIB must inherit INSERT color"
+        );
+        let ax = scene.head.origin_f64[0] + f64::from(txt.anchor_rte[0]);
+        let ay = scene.head.origin_f64[1] + f64::from(txt.anchor_rte[1]);
+        assert!(
+            (ax - 110.0).abs() < 0.01 && (ay - 205.0).abs() < 0.01,
+            "ATTRIB must stay in enclosing space (110,205), got ({ax},{ay})"
+        );
     }
 }
