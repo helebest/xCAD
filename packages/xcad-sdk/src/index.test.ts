@@ -16,12 +16,14 @@ import {
 } from 'xcad-wasm-worker';
 import {
   CadCamera,
+  DEFAULT_GLYPH_FONT_FAMILY,
   LAYER_UBO_BYTE_LENGTH,
   SDK_VERSION,
   XCadClient,
   XCadWebGL2Renderer,
   selectQuantizedFontBucket,
 } from './index.js';
+import { TEXT_FRAG_SRC } from './shaders.js';
 
 interface MockGlTracker {
   gl: WebGL2RenderingContext;
@@ -428,11 +430,21 @@ describe('@xcad/sdk', () => {
     expect(Math.abs(rt.y - 40000073.5)).toBeLessThan(1e-9);
   });
 
-  it('quantizes GlyphAtlas font buckets strictly to 32 / 64 / 128 px', () => {
+  it('quantizes GlyphAtlas font buckets strictly to 32 / 64 / 128 px and includes OS CJK fallbacks', () => {
     expect(selectQuantizedFontBucket(12)).toBe(32);
     expect(selectQuantizedFontBucket(36)).toBe(32);
     expect(selectQuantizedFontBucket(48)).toBe(64);
     expect(selectQuantizedFontBucket(120)).toBe(128);
+    expect(DEFAULT_GLYPH_FONT_FAMILY).toContain('NotoSansSC-xCAD');
+    expect(DEFAULT_GLYPH_FONT_FAMILY).toContain('PingFang SC');
+    expect(DEFAULT_GLYPH_FONT_FAMILY).toContain('Microsoft YaHei');
+    expect(DEFAULT_GLYPH_FONT_FAMILY).toContain('Hiragino Sans GB');
+    expect(DEFAULT_GLYPH_FONT_FAMILY).toContain('Noto Sans CJK SC');
+    expect(DEFAULT_GLYPH_FONT_FAMILY).toContain('sans-serif');
+    // TEXT_FRAG_SRC uses 4-tap dFdx/dFdy supersampling clamped strictly inside the 2px glyph padding.
+    expect(TEXT_FRAG_SRC).toContain('dFdx(v_uv)');
+    expect(TEXT_FRAG_SRC).toContain('dFdy(v_uv)');
+    expect(TEXT_FRAG_SRC).toContain('1.25 / 2048.0');
   });
 
   it('allocates DEPTH24_STENCIL8, toggles 8 KiB Layer UBO in O(1), disables scissor/stencil before clear/blit, and frees 100% of GL handles on destroy()', async () => {

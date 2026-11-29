@@ -7,9 +7,10 @@
 //! paper layout ownership (`330`/`410`), and resilient skipping of malformed values (`B-14`).
 
 use crate::ir::{
-    CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
-    CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex,
-    CadTextStyle, CadViewport, SandboxError,
+    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor, CadDocument,
+    CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
+    CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport,
+    SandboxError,
 };
 use crate::sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC};
 use encoding_rs::{
@@ -1132,6 +1133,49 @@ struct HatchEdgeAcc {
     cur_sx: Option<f64>,
 }
 
+/// Computes `(start_angle_rad, signed_sweep_rad)` for a DXF `HATCH` circular or elliptical arc
+/// edge (`edge_type` 2 or 3).
+///
+/// Per the DXF `HATCH` boundary specification, when `ccw == false` (`group 73 == 0`, clockwise),
+/// `start_deg` (`50`) and `end_deg` (`51`) are stored as mirrored clockwise angles (`360° - θ`),
+/// so the actual geometric angles are `2π - start_rad` sweeping clockwise (`sweep < 0`) to
+/// `2π - end_rad`.
+fn compute_hatch_arc_sweep(start_deg: f64, end_deg: f64, ccw: bool) -> Option<(f64, f64)> {
+    if !start_deg.is_finite() || !end_deg.is_finite() {
+        return None;
+    }
+    let sa = start_deg.to_radians();
+    let ea = end_deg.to_radians();
+    if ccw {
+        let raw = ea - sa;
+        let sweep = if raw > 0.0 && raw <= TAU + 1.0e-9 {
+            raw
+        } else {
+            let r = raw.rem_euclid(TAU);
+            if r <= 1.0e-12 {
+                TAU
+            } else {
+                r
+            }
+        };
+        Some((sa, sweep))
+    } else {
+        let start_cw = TAU - sa;
+        let raw = sa - ea;
+        let sweep = if (-TAU - 1.0e-9..0.0).contains(&raw) {
+            raw
+        } else {
+            let r = (-raw).rem_euclid(TAU);
+            if r <= 1.0e-12 {
+                -TAU
+            } else {
+                -r
+            }
+        };
+        Some((start_cw, sweep))
+    }
+}
+
 impl HatchEdgeAcc {
     fn reset(&mut self, edge_type: i64) {
         *self = Self {
@@ -1165,67 +1209,79 @@ impl HatchEdgeAcc {
             }
             2 => {
                 // Circular arc edge: center (10,20), radius 40, start 50 deg, end 51 deg, ccw 73.
-                if self.has_p10 && self.d40.abs() > 1.0e-9 {
-                    let r = self.d40.abs();
-                    let sa = self.d50.to_radians();
-                    let ea = self.d51.to_radians();
-                    let sweep = if self.ccw {
-                        let mut d = ea - sa;
-                        if d <= 0.0 {
-                            d += TAU;
+                if self.has_p10 && self.d40.is_finite() && self.d40.abs() > 1.0e-9 {
+                    if let Some((start_a, sweep)) =
+                        compute_hatch_arc_sweep(self.d50, self.d51, self.ccw)
+                    {
+                        let r = self.d40.abs();
+                        let steps = ((sweep.abs() / (TAU / 48.0)).ceil() as usize).clamp(4, 64);
+                        for i in 0..=steps {
+                            let a = start_a + sweep * (i as f64) / (steps as f64);
+                            out.push(CadPolylineVertex {
+                                x: self.p10[0] + r * a.cos(),
+                                y: self.p10[1] + r * a.sin(),
+                                bulge: 0.0,
+                            });
                         }
-                        d
-                    } else {
-                        let mut d = sa - ea;
-                        if d <= 0.0 {
-                            d += TAU;
-                        }
-                        -d
-                    };
-                    let steps = 16usize;
-                    for i in 0..=steps {
-                        let a = sa + sweep * (i as f64) / (steps as f64);
-                        out.push(CadPolylineVertex {
-                            x: self.p10[0] + r * a.cos(),
-                            y: self.p10[1] + r * a.sin(),
-                            bulge: 0.0,
-                        });
                     }
                 }
             }
             3 => {
-                // Elliptical arc edge
-                if self.has_p10 && self.has_p11 {
+                // Elliptical arc edge: center (10,20), major axis vector (11,21), minor/major
+                // ratio 40, polar start/end angles 50/51 deg relative to major axis, ccw 73.
+                if self.has_p10 && self.has_p11 && self.d40.is_finite() {
                     let a_len = (self.p11[0].powi(2) + self.p11[1].powi(2)).sqrt();
                     if a_len > 1.0e-9 {
-                        let b_len = a_len * self.d40.abs().max(1.0e-6);
-                        let rot = self.p11[1].atan2(self.p11[0]);
-                        let (sr, cr) = rot.sin_cos();
-                        let sa = self.d50.to_radians();
-                        let ea = self.d51.to_radians();
-                        let sweep = if self.ccw {
-                            let mut d = ea - sa;
-                            if d <= 0.0 {
-                                d += TAU;
+                        if let Some((start_polar, sweep_polar)) =
+                            compute_hatch_arc_sweep(self.d50, self.d51, self.ccw)
+                        {
+                            let ratio = self.d40.abs().max(1.0e-6);
+                            let b_len = a_len * ratio;
+                            let rot = self.p11[1].atan2(self.p11[0]);
+                            let (sr, cr) = rot.sin_cos();
+                            // Convert polar angles to eccentric anomaly `t = atan2(sin(phi), ratio * cos(phi))`
+                            // so endpoints match exact polar rays while uniform steps in `t` concentrate
+                            // vertices around high-curvature major-axis tips on eccentric ellipses.
+                            let t_start = start_polar.sin().atan2(ratio * start_polar.cos());
+                            let t_sweep = if sweep_polar.abs() >= TAU - 1.0e-12 {
+                                if sweep_polar >= 0.0 {
+                                    TAU
+                                } else {
+                                    -TAU
+                                }
+                            } else {
+                                let end_polar = start_polar + sweep_polar;
+                                let t_end = end_polar.sin().atan2(ratio * end_polar.cos());
+                                let mut dt = t_end - t_start;
+                                if sweep_polar > 0.0 {
+                                    if dt <= 0.0 {
+                                        dt += TAU;
+                                    }
+                                    if dt > TAU {
+                                        dt -= TAU;
+                                    }
+                                } else {
+                                    if dt >= 0.0 {
+                                        dt -= TAU;
+                                    }
+                                    if dt < -TAU {
+                                        dt += TAU;
+                                    }
+                                }
+                                dt
+                            };
+                            let steps =
+                                ((t_sweep.abs() / (TAU / 48.0)).ceil() as usize).clamp(4, 64);
+                            for i in 0..=steps {
+                                let t = t_start + t_sweep * (i as f64) / (steps as f64);
+                                let lx = a_len * t.cos();
+                                let ly = b_len * t.sin();
+                                out.push(CadPolylineVertex {
+                                    x: self.p10[0] + lx * cr - ly * sr,
+                                    y: self.p10[1] + lx * sr + ly * cr,
+                                    bulge: 0.0,
+                                });
                             }
-                            d
-                        } else {
-                            let mut d = sa - ea;
-                            if d <= 0.0 {
-                                d += TAU;
-                            }
-                            -d
-                        };
-                        let steps = 16usize;
-                        for i in 0..=steps {
-                            let t = sa + sweep * (i as f64) / (steps as f64);
-                            let lx = a_len * t.cos();
-                            let ly = b_len * t.sin();
-                            out.push(CadPolylineVertex {
-                                x: self.p10[0] + lx * cr - ly * sr,
-                                y: self.p10[1] + lx * sr + ly * cr,
-                                bulge: 0.0,
-                            });
                         }
                     }
                 }
@@ -1299,7 +1355,7 @@ struct RawEntityAcc {
     cur_wx: Option<f64>,
     frozen_layers: Vec<String>,
     clip_handle: Option<u64>,
-    // Structured HATCH loop parser state (polyline vs edge paths + 93 count + stop at 75/98)
+    // Structured HATCH loop & pattern defline parser state (polyline vs edge paths + 93/78 counts)
     hatch_loops: Vec<CadHatchLoop>,
     hatch_in_loop: bool,
     hatch_loop_is_poly: bool,
@@ -1308,7 +1364,16 @@ struct RawEntityAcc {
     hatch_poly_count: usize,
     hatch_edge_count: usize,
     hatch_cur_verts: Vec<CadPolylineVertex>,
+    hatch_cur_edges: Vec<Vec<CadPolylineVertex>>,
     hatch_edge: HatchEdgeAcc,
+    hatch_def_lines: Vec<CadHatchDefLine>,
+    hatch_in_deflines: bool,
+    hatch_expected_deflines: Option<usize>,
+    hatch_cur_defline: Option<CadHatchDefLine>,
+    hatch_style: u8,
+    hatch_pattern_type: u8,
+    hatch_double: bool,
+    hatch_pattern_angle_deg: f64,
 }
 
 /// Tessellates a closed `LWPOLYLINE` clip boundary honoring per-vertex bulges (`tan(theta/4)`).
@@ -1364,6 +1429,7 @@ impl RawEntityAcc {
             aci_color: 256,
             i68: 1,
             i69: 2,
+            hatch_pattern_type: 1,
             ..Self::default()
         }
     }
@@ -1394,16 +1460,32 @@ impl RawEntityAcc {
         }
     }
 
-    fn flush_hatch_loop(&mut self) {
-        if self.hatch_loop_is_poly {
-            self.flush_poly_vertex();
-        } else {
-            self.hatch_edge.flush_into(&mut self.hatch_cur_verts);
+    fn flush_hatch_edge(&mut self) {
+        let mut edge_pts = Vec::new();
+        self.hatch_edge.flush_into(&mut edge_pts);
+        if !edge_pts.is_empty() {
+            self.hatch_cur_edges.push(edge_pts);
         }
-        if !self.hatch_cur_verts.is_empty() {
+    }
+
+    fn flush_hatch_defline(&mut self) {
+        if let Some(dl) = self.hatch_cur_defline.take() {
+            self.hatch_def_lines.push(dl);
+        }
+    }
+
+    fn flush_hatch_loop(&mut self) {
+        let vertices = if self.hatch_loop_is_poly {
+            self.flush_poly_vertex();
+            core::mem::take(&mut self.hatch_cur_verts)
+        } else {
+            self.flush_hatch_edge();
+            chain_hatch_loop_edges(core::mem::take(&mut self.hatch_cur_edges))
+        };
+        if !vertices.is_empty() {
             self.hatch_loops.push(CadHatchLoop {
                 closed: self.hatch_loop_closed,
-                vertices: core::mem::take(&mut self.hatch_cur_verts),
+                vertices,
             });
         }
         self.hatch_in_loop = false;
@@ -1440,7 +1522,7 @@ impl RawEntityAcc {
                     return;
                 }
                 72 if !self.hatch_loop_is_poly => {
-                    self.hatch_edge.flush_into(&mut self.hatch_cur_verts);
+                    self.flush_hatch_edge();
                     if let Some(et) = tok.as_i64() {
                         if self
                             .hatch_expected_items
@@ -1534,6 +1616,77 @@ impl RawEntityAcc {
                     }
                 }
             }
+        }
+
+        // Dedicated HATCH embedded pattern definition line state machine (`78` -> `53/43/44/45/46/79/49`).
+        if self.kind_name == "HATCH" && self.hatch_in_deflines {
+            match code {
+                53 => {
+                    self.flush_hatch_defline();
+                    let under_cap = self
+                        .hatch_expected_deflines
+                        .is_none_or(|max| self.hatch_def_lines.len() < max);
+                    if under_cap {
+                        if let Some(deg) = tok.as_f64() {
+                            self.hatch_cur_defline = Some(CadHatchDefLine {
+                                angle_rad: deg.to_radians(),
+                                base_pt: [0.0, 0.0],
+                                offset: [0.0, 0.0],
+                                dashes: Vec::new(),
+                            });
+                        }
+                    }
+                    return;
+                }
+                43 => {
+                    if let (Some(dl), Some(v)) = (self.hatch_cur_defline.as_mut(), tok.as_f64()) {
+                        dl.base_pt[0] = v;
+                    }
+                    return;
+                }
+                44 => {
+                    if let (Some(dl), Some(v)) = (self.hatch_cur_defline.as_mut(), tok.as_f64()) {
+                        dl.base_pt[1] = v;
+                    }
+                    return;
+                }
+                45 => {
+                    if let (Some(dl), Some(v)) = (self.hatch_cur_defline.as_mut(), tok.as_f64()) {
+                        dl.offset[0] = v;
+                    }
+                    return;
+                }
+                46 => {
+                    if let (Some(dl), Some(v)) = (self.hatch_cur_defline.as_mut(), tok.as_f64()) {
+                        dl.offset[1] = v;
+                    }
+                    return;
+                }
+                79 => {
+                    return;
+                }
+                49 => {
+                    if let (Some(dl), Some(v)) = (self.hatch_cur_defline.as_mut(), tok.as_f64()) {
+                        if dl.dashes.len() < 64 {
+                            dl.dashes.push(v);
+                        }
+                    }
+                    return;
+                }
+                _ => {
+                    self.flush_hatch_defline();
+                    self.hatch_in_deflines = false;
+                }
+            }
+        }
+
+        if self.kind_name == "HATCH" && code == 78 {
+            self.flush_hatch_defline();
+            if let Some(n) = tok.as_i64() {
+                self.hatch_expected_deflines = Some(n.clamp(0, 256) as usize);
+                self.hatch_in_deflines = n > 0;
+            }
+            return;
         }
 
         match code {
@@ -1854,6 +2007,30 @@ impl RawEntityAcc {
                     self.d51 = v;
                 }
             }
+            52 if self.kind_name == "HATCH" => {
+                if let Some(v) = tok.as_f64() {
+                    self.hatch_pattern_angle_deg = v;
+                }
+            }
+            75 if self.kind_name == "HATCH" => {
+                if let Some(v) = tok.as_i64() {
+                    self.hatch_style = match v {
+                        1 => 1,
+                        2 => 2,
+                        _ => 0,
+                    };
+                }
+            }
+            76 if self.kind_name == "HATCH" => {
+                if let Some(v) = tok.as_i64() {
+                    self.hatch_pattern_type = v.clamp(0, 2) as u8;
+                }
+            }
+            77 if self.kind_name == "HATCH" => {
+                if let Some(v) = tok.as_i64() {
+                    self.hatch_double = v != 0;
+                }
+            }
             68 => {
                 if let Some(v) = tok.as_i64() {
                     self.i68 = v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
@@ -2090,11 +2267,23 @@ impl RawEntityAcc {
             }
             "HATCH" => {
                 self.flush_hatch_loop();
+                self.flush_hatch_defline();
+                let is_solid = self.i70 != 0;
+                finalize_user_defined_hatch_deflines(
+                    is_solid,
+                    self.hatch_pattern_type,
+                    self.hatch_double,
+                    self.hatch_pattern_angle_deg.to_radians(),
+                    self.d41.unwrap_or(0.0),
+                    &mut self.hatch_def_lines,
+                );
                 CadEntityKind::Hatch {
-                    is_solid: self.i70 != 0,
+                    is_solid,
+                    hatch_style: self.hatch_style,
                     elevation: self.p10[2],
                     pattern_name: self.str2,
                     loops: self.hatch_loops,
+                    def_lines: self.hatch_def_lines,
                 }
             }
             "WIPEOUT" => {
@@ -2756,5 +2945,222 @@ mod tests {
                 "clip point {pt:?} off circle r={r}"
             );
         }
+    }
+
+    #[test]
+    fn hatch_cw_circular_and_elliptical_arcs_mirror_angles_and_honor_polar_ratio() {
+        // Synthetic DXF with 3 HATCH entities exercising:
+        // 1. Circular arc edge (`72=2`) with `ccw=0` (`73=0`): `50=180`, `51=270` -> sweeps CW
+        //    from `(-10, 0)` through `(0, +10)` (NOT `(0, -10)` and NOT a 270° reflex arc!).
+        // 2. Large-radius CW elliptical arc (`72=3`, `a=50`, `ratio=1`, `50=78`, `51=79`, `73=0`):
+        //    must sweep a tiny 1° arc near `-78°..-79°` rather than exploding into a 359° circle!
+        // 3. Non-unit-ratio elliptical arc (`72=3`, `a=10`, `ratio=0.5`, `50=45`, `51=135`, `73=1`):
+        //    endpoints must lie on the exact polar rays `45°` and `135°` on `(x/10)^2 + (y/5)^2 = 1`.
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n70\r\n1\r\n91\r\n1\r\n92\r\n1\r\n93\r\n1\r\n\
+72\r\n2\r\n10\r\n0.0\r\n20\r\n0.0\r\n40\r\n10.0\r\n50\r\n180.0\r\n51\r\n270.0\r\n73\r\n0\r\n97\r\n0\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n70\r\n1\r\n91\r\n1\r\n92\r\n1\r\n93\r\n1\r\n\
+72\r\n3\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n50.0\r\n21\r\n0.0\r\n40\r\n1.0\r\n50\r\n78.0\r\n51\r\n79.0\r\n73\r\n0\r\n97\r\n0\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n70\r\n1\r\n91\r\n1\r\n92\r\n1\r\n93\r\n1\r\n\
+72\r\n3\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n10.0\r\n21\r\n0.0\r\n40\r\n0.5\r\n50\r\n45.0\r\n51\r\n135.0\r\n73\r\n1\r\n97\r\n0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        let ents = &doc.layouts[0].entities;
+        assert_eq!(ents.len(), 3);
+
+        // 1. CW circular arc 180 -> 270 (mirrored to 180° -> 90° CW): y >= -1e-6, starts (-10,0), ends (0,10).
+        if let CadEntityKind::Hatch { loops, .. } = &ents[0].kind {
+            let v = &loops[0].vertices;
+            assert!(v.len() >= 5);
+            assert!((v[0].x + 10.0).abs() < 1e-6 && v[0].y.abs() < 1e-6);
+            let last = v.last().unwrap();
+            assert!(last.x.abs() < 1e-6 && (last.y - 10.0).abs() < 1e-6);
+            assert!(
+                v.iter().all(|p| p.y >= -1e-6 && p.x <= 1e-6),
+                "CW arc 180->270 must stay in Q2 (x<=0, y>=0), got {v:?}"
+            );
+        } else {
+            panic!("expected Hatch 0");
+        }
+
+        // 2. Tiny 1° CW elliptical arc (a=50, 78° -> 79° CW = -78° -> -79°): total bbox span < 2.0.
+        if let CadEntityKind::Hatch { loops, .. } = &ents[1].kind {
+            let v = &loops[0].vertices;
+            let min_x = v.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+            let max_x = v.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            let min_y = v.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+            let max_y = v.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (max_x - min_x) < 2.0 && (max_y - min_y) < 2.0,
+                "1-degree CW elliptical arc must not explode into a full circle: x=[{min_x}..{max_x}], y=[{min_y}..{max_y}]"
+            );
+            // Starts near (50*cos(-78°), 50*sin(-78°)) ≈ (10.396, -48.907).
+            assert!((v[0].x - 50.0 * (-78.0f64).to_radians().cos()).abs() < 1e-4);
+            assert!((v[0].y - 50.0 * (-78.0f64).to_radians().sin()).abs() < 1e-4);
+        } else {
+            panic!("expected Hatch 1");
+        }
+
+        // 3. Polar-angle elliptical arc (a=10, b=5, phi=45° -> 135°): endpoints satisfy atan2(y, x) == phi
+        //    and (x/10)^2 + (y/5)^2 == 1.
+        if let CadEntityKind::Hatch { loops, .. } = &ents[2].kind {
+            let v = &loops[0].vertices;
+            let start = v.first().unwrap();
+            let end = v.last().unwrap();
+            let start_ang = start.y.atan2(start.x).to_degrees();
+            let end_ang = end.y.atan2(end.x).to_degrees();
+            assert!((start_ang - 45.0).abs() < 1e-6, "start_ang={start_ang}");
+            assert!((end_ang - 135.0).abs() < 1e-6, "end_ang={end_ang}");
+            for p in v {
+                let eq = (p.x / 10.0).powi(2) + (p.y / 5.0).powi(2);
+                assert!((eq - 1.0).abs() < 1e-9, "point {p:?} off ellipse eq={eq}");
+            }
+        } else {
+            panic!("expected Hatch 2");
+        }
+    }
+
+    #[test]
+    fn hatch_chains_unchained_line_edges_and_parses_embedded_deflines() {
+        // Synthetic DXF HATCH with 4 unchained/out-of-order LINE edges (similar to
+        // non-polyline boundary loops where horizontal edges slightly overhang vertical edges)
+        // plus 2 embedded pattern definition lines (`78=2`: one DOTS and one 45-deg dashed).
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n2\r\nDOTS\r\n70\r\n0\r\n91\r\n1\r\n92\r\n33\r\n93\r\n4\r\n\
+72\r\n1\r\n10\r\n0.5\r\n20\r\n4.0\r\n11\r\n0.5\r\n21\r\n0.0\r\n\
+72\r\n1\r\n10\r\n0.0\r\n20\r\n4.0\r\n11\r\n20.0\r\n21\r\n4.0\r\n\
+72\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n20.0\r\n21\r\n0.0\r\n\
+72\r\n1\r\n10\r\n19.5\r\n20\r\n4.0\r\n11\r\n19.5\r\n21\r\n0.0\r\n\
+97\r\n0\r\n75\r\n0\r\n76\r\n1\r\n52\r\n0.0\r\n41\r\n0.2\r\n77\r\n0\r\n78\r\n2\r\n\
+53\r\n0.0\r\n43\r\n0.0\r\n44\r\n0.0\r\n45\r\n0.5\r\n46\r\n1.0\r\n79\r\n2\r\n49\r\n0.0\r\n49\r\n-1.0\r\n\
+53\r\n45.0\r\n43\r\n1.0\r\n44\r\n2.0\r\n45\r\n-1.0\r\n46\r\n1.0\r\n79\r\n2\r\n49\r\n2.0\r\n49\r\n-1.0\r\n\
+98\r\n1\r\n10\r\n5.0\r\n20\r\n2.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        assert_eq!(doc.layouts[0].entities.len(), 1);
+        if let CadEntityKind::Hatch {
+            is_solid,
+            loops,
+            def_lines,
+            ..
+        } = &doc.layouts[0].entities[0].kind
+        {
+            assert!(!*is_solid);
+            assert_eq!(loops.len(), 1);
+            // Verify chained loop has NO diagonal bowtie edge crossing y=2 (only x=0.5 and x=19.5).
+            let v = &loops[0].vertices;
+            let mut crossings = Vec::new();
+            for i in 0..v.len() {
+                let a = v[i];
+                let b = v[(i + 1) % v.len()];
+                if (a.y > 2.0) != (b.y > 2.0) {
+                    let t = (2.0 - a.y) / (b.y - a.y);
+                    crossings.push(a.x + t * (b.x - a.x));
+                }
+            }
+            crossings.sort_by(f64::total_cmp);
+            assert_eq!(
+                crossings.len(),
+                2,
+                "chained loop must cross y=2 exactly twice (no bowtie): {crossings:?}"
+            );
+            assert!((crossings[0] - 0.5).abs() < 1e-6);
+            assert!((crossings[1] - 19.5).abs() < 1e-6);
+
+            assert_eq!(def_lines.len(), 2);
+            assert!((def_lines[0].angle_rad - 0.0).abs() < 1e-9);
+            assert_eq!(def_lines[0].offset, [0.5, 1.0]);
+            assert_eq!(def_lines[0].dashes, vec![0.0, -1.0]);
+            assert!((def_lines[1].angle_rad - std::f64::consts::FRAC_PI_4).abs() < 1e-9);
+            assert_eq!(def_lines[1].base_pt, [1.0, 2.0]);
+            assert_eq!(def_lines[1].offset, [-1.0, 1.0]);
+            assert_eq!(def_lines[1].dashes, vec![2.0, -1.0]);
+        } else {
+            panic!("expected Hatch");
+        }
+    }
+
+    #[test]
+    fn hatch_eccentric_ellipse_subdivides_tips_and_user_defined_double_and_style75() {
+        // 1. Highly eccentric ellipse (`a=100, ratio=0.01 -> b=1`) from polar `-45°` to `+45°`:
+        //    eccentric anomaly covers `atan2(-sin45, 0.01*cos45) = -89.4°` to `+89.4°` (~179° in t),
+        //    so uniform t-subdivision places dense vertices around the high-curvature tip `(100, 0)`.
+        // 2. User-defined double HATCH (`76=0`, `77=1`, `75=1` Outer) with 1 explicit defline must
+        //    automatically append the perpendicular `+90°` defline and carry `hatch_style == 1`.
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n70\r\n1\r\n91\r\n1\r\n92\r\n1\r\n93\r\n1\r\n\
+72\r\n3\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n100.0\r\n21\r\n0.0\r\n40\r\n0.01\r\n50\r\n315.0\r\n51\r\n45.0\r\n73\r\n1\r\n97\r\n0\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n2\r\n_USER\r\n70\r\n0\r\n91\r\n1\r\n92\r\n2\r\n73\r\n1\r\n93\r\n4\r\n\
+10\r\n0.0\r\n20\r\n0.0\r\n10\r\n10.0\r\n20\r\n0.0\r\n10\r\n10.0\r\n20\r\n10.0\r\n10\r\n0.0\r\n20\r\n10.0\r\n\
+97\r\n0\r\n75\r\n1\r\n76\r\n0\r\n52\r\n0.0\r\n41\r\n2.0\r\n77\r\n1\r\n78\r\n1\r\n\
+53\r\n0.0\r\n43\r\n0.0\r\n44\r\n0.0\r\n45\r\n0.0\r\n46\r\n2.0\r\n79\r\n0\r\n98\r\n0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).unwrap();
+        assert_eq!(doc.layouts[0].entities.len(), 2);
+
+        if let CadEntityKind::Hatch { loops, .. } = &doc.layouts[0].entities[0].kind {
+            let v = &loops[0].vertices;
+            // ~179° eccentric sweep at TAU/48 step yields >= 24 segments around the major-axis tip.
+            assert!(
+                v.len() >= 20,
+                "eccentric ellipse must subdivide densely in eccentric parameter t, got {}",
+                v.len()
+            );
+            let max_x = v.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (max_x - 100.0).abs() < 0.2,
+                "tip vertex near (100, 0) must be captured, max_x={max_x}"
+            );
+            for p in v {
+                let eq = (p.x / 100.0).powi(2) + (p.y / 1.0).powi(2);
+                assert!((eq - 1.0).abs() < 1e-6, "point {p:?} off ellipse eq={eq}");
+            }
+        } else {
+            panic!("expected eccentric ellipse Hatch");
+        }
+
+        if let CadEntityKind::Hatch {
+            hatch_style,
+            def_lines,
+            ..
+        } = &doc.layouts[0].entities[1].kind
+        {
+            assert_eq!(*hatch_style, 1, "group 75=1 must map to Outer style");
+            assert_eq!(
+                def_lines.len(),
+                2,
+                "user-defined double hatch (76=0, 77=1) must expand perpendicular family"
+            );
+            assert!((def_lines[1].angle_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+            assert_eq!(def_lines[1].offset, [-2.0, 0.0]);
+        } else {
+            panic!("expected user-defined double Hatch");
+        }
+
+        // Verify O(N) ordered fast path and >2048 unordered cap in chain_hatch_loop_edges.
+        let ordered_edges: Vec<Vec<CadPolylineVertex>> = (0..3000)
+            .map(|i| {
+                vec![
+                    CadPolylineVertex {
+                        x: f64::from(i),
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: f64::from(i + 1),
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                ]
+            })
+            .collect();
+        let chained = chain_hatch_loop_edges(ordered_edges);
+        assert_eq!(chained.len(), 3001);
     }
 }

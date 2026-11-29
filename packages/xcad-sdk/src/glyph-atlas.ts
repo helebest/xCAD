@@ -39,6 +39,10 @@ export type GlyphLookupResult =
   | { status: 'atlas-full' }
   | { status: 'unavailable' };
 
+/** Default font fallback stack combining the embedded open CJK subset with OS CJK sans-serif fonts. */
+export const DEFAULT_GLYPH_FONT_FAMILY =
+  "'NotoSansSC-xCAD', 'PingFang SC', 'Microsoft YaHei', 'Hiragino Sans GB', 'Noto Sans CJK SC', sans-serif";
+
 /**
  * Single-page `2048×2048` `R8` quantized `GlyphAtlas` with `2 px` anti-bleed padding.
  * Rasterizes characters on demand using the same-origin SIL OFL CJK `@font-face`
@@ -57,7 +61,7 @@ export class GlyphAtlas {
   private generation = 0;
   private disposed = false;
 
-  constructor(gl: WebGL2RenderingContext, fontFamily = "'NotoSansSC-xCAD', 'Noto Sans CJK SC', sans-serif") {
+  constructor(gl: WebGL2RenderingContext, fontFamily = DEFAULT_GLYPH_FONT_FAMILY) {
     this.gl = gl;
     this.fontFamily = fontFamily;
     this.texture = gl.createTexture();

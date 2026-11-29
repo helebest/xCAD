@@ -12,9 +12,10 @@
 
 use crate::dxf::encoding_from_dwgcodepage;
 use crate::ir::{
-    CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
-    CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex,
-    CadTextStyle, CadViewport, SandboxError,
+    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor, CadDocument,
+    CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
+    CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadTextStyle, CadViewport,
+    SandboxError,
 };
 use encoding_rs::{
     Encoding, BIG5, EUC_KR, GB18030, SHIFT_JIS, UTF_8, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252,
@@ -43,7 +44,7 @@ pub const DEFAULT_WASM_TIMEOUT: Duration = Duration::from_secs(30);
 const EPOCH_TICK_MS: u64 = 250;
 
 const XDW_MAGIC: &[u8; 4] = b"XDW1";
-const XDW_VERSION: u16 = 2;
+const XDW_VERSION: u16 = 3;
 const ENGINE_CONFIG_SALT: &str = "xcad-wasi-v1:cranelift:epoch=true:bulk-memory=true";
 /// Hard upper bound on XDW1 payload read back from WASI linear memory (`128 MiB`).
 const MAX_XDW_HOST_BYTES: usize = 128 * 1024 * 1024;
@@ -1181,24 +1182,79 @@ fn read_xdw_entity(
             let np = r.u32()?;
             let mut loops = Vec::with_capacity(r.bounded_capacity(np, 6));
             for _ in 0..np {
-                let _is_poly = r.u8()?;
+                let is_poly = r.u8()? != 0;
                 let closed = r.u8()? != 0;
-                let nv = r.u32()?;
-                let mut vertices = Vec::with_capacity(r.bounded_capacity(nv, 24));
-                for _ in 0..nv {
-                    vertices.push(CadPolylineVertex {
-                        x: r.f64()?,
-                        y: r.f64()?,
-                        bulge: r.f64()?,
-                    });
-                }
+                let vertices = if is_poly {
+                    let nv = r.u32()?;
+                    let mut verts = Vec::with_capacity(r.bounded_capacity(nv, 24));
+                    for _ in 0..nv {
+                        verts.push(CadPolylineVertex {
+                            x: r.f64()?,
+                            y: r.f64()?,
+                            bulge: r.f64()?,
+                        });
+                    }
+                    verts
+                } else {
+                    let ne = r.u32()?;
+                    let mut edges: Vec<Vec<CadPolylineVertex>> =
+                        Vec::with_capacity(r.bounded_capacity(ne, 4));
+                    for _ in 0..ne {
+                        let nv = r.u32()?;
+                        let mut edge_pts = Vec::with_capacity(r.bounded_capacity(nv, 16));
+                        for _ in 0..nv {
+                            edge_pts.push(CadPolylineVertex {
+                                x: r.f64()?,
+                                y: r.f64()?,
+                                bulge: 0.0,
+                            });
+                        }
+                        if !edge_pts.is_empty() {
+                            edges.push(edge_pts);
+                        }
+                    }
+                    chain_hatch_loop_edges(edges)
+                };
                 loops.push(CadHatchLoop { closed, vertices });
             }
+            let hatch_style = r.u8()?;
+            let pattern_type = r.u8()?;
+            let double_flag = r.u8()? != 0;
+            let pattern_angle_rad = r.f64()?;
+            let scale_spacing = r.f64()?;
+            let nd = r.u32()?;
+            let mut def_lines = Vec::with_capacity(r.bounded_capacity(nd, 44));
+            for _ in 0..nd {
+                let angle_rad = r.f64()?;
+                let base_pt = [r.f64()?, r.f64()?];
+                let offset = [r.f64()?, r.f64()?];
+                let ndash = r.u32()?;
+                let mut dashes = Vec::with_capacity(r.bounded_capacity(ndash, 8));
+                for _ in 0..ndash {
+                    dashes.push(r.f64()?);
+                }
+                def_lines.push(CadHatchDefLine {
+                    angle_rad,
+                    base_pt,
+                    offset,
+                    dashes,
+                });
+            }
+            finalize_user_defined_hatch_deflines(
+                is_solid,
+                pattern_type,
+                double_flag,
+                pattern_angle_rad,
+                scale_spacing,
+                &mut def_lines,
+            );
             CadEntityKind::Hatch {
                 is_solid,
+                hatch_style: if hatch_style <= 2 { hatch_style } else { 0 },
                 elevation,
                 pattern_name,
                 loops,
+                def_lines,
             }
         }
         14 => {

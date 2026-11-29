@@ -94,22 +94,14 @@ pub fn triangulate_single_ring(raw: &[[f64; 2]]) -> Vec<[[f64; 2]; 3]> {
     triangulate_outer_with_holes(&ring, &[])
 }
 
-/// Triangulates a collection of CAD `HATCH` boundary loops (outer rings and nested holes)
-/// after deduplicating vertices and stripping degenerate rings.
-#[must_use]
-pub fn triangulate_hatch_loops(raw_loops: &[Vec<[f64; 2]>]) -> Vec<[[f64; 2]; 3]> {
-    let rings: Vec<Vec<[f64; 2]>> = raw_loops
-        .iter()
-        .filter_map(|r| clean_polygon_ring(r))
-        .collect();
-    if rings.is_empty() {
-        return Vec::new();
-    }
-    if rings.len() == 1 {
-        return triangulate_outer_with_holes(&rings[0], &[]);
-    }
+struct RingNesting {
+    indexed: Vec<(usize, f64)>,
+    parent_of: Vec<Option<usize>>,
+    depth: Vec<usize>,
+}
 
-    // Sort by absolute area descending so outer contours precede nested holes.
+/// Computes nesting `(parent, depth)` for a slice of cleaned polygon rings sorted by area descending.
+fn compute_ring_nesting(rings: &[Vec<[f64; 2]>]) -> RingNesting {
     let mut indexed: Vec<(usize, f64)> = rings
         .iter()
         .enumerate()
@@ -135,13 +127,75 @@ pub fn triangulate_hatch_loops(raw_loops: &[Vec<[f64; 2]>]) -> Vec<[[f64; 2]; 3]
         depth[child_idx] = d;
     }
 
+    RingNesting {
+        indexed,
+        parent_of,
+        depth,
+    }
+}
+
+/// Filters cleaned `HATCH` boundary rings according to CAD `hatch_style` (`75`):
+/// - `0` (Normal): keeps all nesting depths (standard even-odd parity)
+/// - `1` (Outer): keeps only outermost contours and their immediate holes (`depth <= 1`)
+/// - `2` (Ignore): keeps only outermost contours (`depth == 0`)
+#[must_use]
+pub fn filter_hatch_rings_by_style(
+    rings: Vec<Vec<[f64; 2]>>,
+    hatch_style: u8,
+) -> Vec<Vec<[f64; 2]>> {
+    if rings.len() <= 1 || hatch_style == 0 {
+        return rings;
+    }
+    let nesting = compute_ring_nesting(&rings);
+    let max_depth = match hatch_style {
+        1 => 1,
+        2 => 0,
+        _ => usize::MAX,
+    };
+    rings
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            if nesting.depth[i] <= max_depth {
+                Some(r)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Triangulates a collection of CAD `HATCH` boundary loops (outer rings and nested holes)
+/// after deduplicating vertices and stripping degenerate rings, honoring `hatch_style` (`75`).
+#[must_use]
+pub fn triangulate_hatch_loops_styled(
+    raw_loops: &[Vec<[f64; 2]>],
+    hatch_style: u8,
+) -> Vec<[[f64; 2]; 3]> {
+    let cleaned: Vec<Vec<[f64; 2]>> = raw_loops
+        .iter()
+        .filter_map(|r| clean_polygon_ring(r))
+        .collect();
+    let rings = filter_hatch_rings_by_style(cleaned, hatch_style);
+    if rings.is_empty() {
+        return Vec::new();
+    }
+    if rings.len() == 1 {
+        return triangulate_outer_with_holes(&rings[0], &[]);
+    }
+
+    let nesting = compute_ring_nesting(&rings);
+
     let mut tris = Vec::new();
-    for &(ring_idx, _) in &indexed {
-        if depth[ring_idx].is_multiple_of(2) {
-            let holes: Vec<&[[f64; 2]]> = indexed
+    for &(ring_idx, _) in &nesting.indexed {
+        if nesting.depth[ring_idx].is_multiple_of(2) {
+            let holes: Vec<&[[f64; 2]]> = nesting
+                .indexed
                 .iter()
                 .filter_map(|&(h_idx, _)| {
-                    if depth[h_idx] == depth[ring_idx] + 1 && parent_of[h_idx] == Some(ring_idx) {
+                    if nesting.depth[h_idx] == nesting.depth[ring_idx] + 1
+                        && nesting.parent_of[h_idx] == Some(ring_idx)
+                    {
                         Some(rings[h_idx].as_slice())
                     } else {
                         None
@@ -152,6 +206,12 @@ pub fn triangulate_hatch_loops(raw_loops: &[Vec<[f64; 2]>]) -> Vec<[[f64; 2]; 3]
         }
     }
     tris
+}
+
+/// Triangulates a collection of CAD `HATCH` boundary loops using Normal (`style = 0`) parity.
+#[must_use]
+pub fn triangulate_hatch_loops(raw_loops: &[Vec<[f64; 2]>]) -> Vec<[[f64; 2]; 3]> {
+    triangulate_hatch_loops_styled(raw_loops, 0)
 }
 
 fn triangulate_outer_with_holes(outer: &[[f64; 2]], holes: &[&[[f64; 2]]]) -> Vec<[[f64; 2]; 3]> {

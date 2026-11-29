@@ -557,6 +557,33 @@ mod tests {
     }
 
     #[test]
+    fn cjk_chars_outside_subset_ttf_route_to_txt0_with_fullwidth_advance() {
+        let fonts = TextFontResources::load_open_assets();
+        // Rare / non-subset CJK ideographs must still route strictly to TXT0 (never SHX tofu box)
+        // and fall back to standard 1.0 em fullwidth advance for layout.
+        let sample = "渝师责";
+        for ch in sample.chars() {
+            assert!(
+                !fonts.routes_to_shx(ch),
+                "CJK char {ch:?} must route to TXT0, not SHX"
+            );
+            let adv = fonts.ttf_char_advance(ch);
+            assert!(
+                (adv - 1.0).abs() < 1e-6,
+                "missing subset CJK char {ch:?} must fall back to 1.0 em advance, got {adv}"
+            );
+        }
+        let out = route_single_line_text(&fonts, sample, [0.0, 0.0], 10.0, 0.0, 1.0, 0.0);
+        assert!(
+            out.shx_strokes.is_empty(),
+            "pure CJK text must emit zero SHX strokes (strict LIN0 XOR TXT0)"
+        );
+        assert_eq!(out.ttf_runs.len(), 1);
+        assert_eq!(out.ttf_runs[0].text, sample);
+        assert!((out.ttf_runs[0].advance_units - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
     fn honors_text_alignment_mtext_horiz_attachment_and_tolerance_stack() {
         let fonts = TextFontResources::load_open_assets();
         // Right-aligned TEXT at align_pt = (100, 50) must end near x = 100 (start < 100).
