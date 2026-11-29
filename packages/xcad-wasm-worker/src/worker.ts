@@ -1,33 +1,102 @@
-import { validateAndIndexXcf } from './index.js';
-import type { WorkerIndexRequest, WorkerIndexResponse } from './xcf-types.js';
+import { WorkerSceneRegistry, validateAndIndexXcf } from './index.js';
+import type { WorkerRequest, WorkerResponse } from './xcf-types.js';
 
 interface DedicatedWorkerScopeLike {
-  onmessage: ((ev: MessageEvent<WorkerIndexRequest>) => void) | null;
-  postMessage(message: WorkerIndexResponse, transfer?: Transferable[]): void;
+  onmessage: ((ev: MessageEvent<WorkerRequest>) => void) | null;
+  postMessage(message: WorkerResponse, transfer?: Transferable[]): void;
 }
 
 const workerScope = globalThis as unknown as DedicatedWorkerScopeLike;
+const registry = new WorkerSceneRegistry();
 
-workerScope.onmessage = async (event: MessageEvent<WorkerIndexRequest>) => {
+workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
-  if (!req || req.type !== 'index') {
+  if (!req || typeof req !== 'object' || typeof req.type !== 'string') {
     return;
   }
 
   try {
-    const payload = await validateAndIndexXcf(req.buffer, {
-      ...(req.chunkSize !== undefined ? { chunkSize: req.chunkSize } : {}),
-    });
-    const response: WorkerIndexResponse = {
-      id: req.id,
-      ok: true,
-      payload,
-    };
-    // Transfer ONLY the JS-owned standalone ArrayBuffer zero-copy back to the main thread
-    // (NEVER WebAssembly.Memory.buffer, which throws DataCloneError).
-    workerScope.postMessage(response, [payload.buffer]);
+    if (req.type === 'index') {
+      const payload = await validateAndIndexXcf(req.buffer, {
+        ...(req.chunkSize !== undefined ? { chunkSize: req.chunkSize } : {}),
+      });
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'index',
+        payload,
+      };
+      // Transfer ONLY the JS-owned standalone ArrayBuffer zero-copy back to the main thread
+      // (NEVER WebAssembly.Memory.buffer, which throws DataCloneError).
+      workerScope.postMessage(response, [payload.buffer]);
+      return;
+    }
+
+    if (req.type === 'mountScene') {
+      const payload = await registry.mountScene(req.sceneKey, req.buffer, req.chunkSize);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'index',
+        payload,
+      };
+      workerScope.postMessage(response, [payload.buffer]);
+      return;
+    }
+
+    if (req.type === 'mountTile') {
+      const payload = await registry.mountTile(
+        req.sceneKey,
+        req.tileId,
+        req.buffer,
+        req.expectedEtagXxh3,
+        req.chunkSize,
+      );
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'index',
+        payload,
+      };
+      workerScope.postMessage(response, [payload.buffer]);
+      return;
+    }
+
+    if (req.type === 'mountSearch') {
+      const summary = await registry.mountSearchIndex(req.sceneKey, req.buffer, req.chunkSize);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'searchSummary',
+        summary,
+      };
+      workerScope.postMessage(response);
+      return;
+    }
+
+    if (req.type === 'searchText') {
+      const matches = registry.searchText(req.sceneKey, req.query, req.options);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'searchMatches',
+        matches,
+      };
+      workerScope.postMessage(response);
+      return;
+    }
+
+    if (req.type === 'evictScene') {
+      registry.evictScene(req.sceneKey);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'evicted',
+      };
+      workerScope.postMessage(response);
+    }
   } catch (err) {
-    const response: WorkerIndexResponse = {
+    const response: WorkerResponse = {
       id: req.id,
       ok: false,
       error: err instanceof Error ? err.message : String(err),

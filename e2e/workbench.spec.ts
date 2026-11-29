@@ -3,9 +3,15 @@ import path from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import {
   buildAci7AndCjkDxf,
+  buildCompanionRasterClipDxf,
+  buildDisplaySettingsDxf,
   buildDrawOrderDxf,
+  buildMinimapQuadrantsDxf,
   buildMultiLayerDxf,
   buildPaperViewportClipDxf,
+  buildProgressiveTiledDxf,
+  buildSearchTextDxf,
+  buildSolidPng,
 } from './fixtures.js';
 
 const repoRoot = path.resolve(import.meta.dirname, '..');
@@ -393,5 +399,411 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     await expect(page.getByTestId('layout-switcher')).toBeVisible();
     await expect(page.getByTestId('tool-fit')).toBeVisible();
     await expect(page.getByTestId('status-capsule')).toBeVisible();
+  });
+});
+
+test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
+  test('9. Multi-file batch upload, top tab strip switching, close tab, and single-WebGL2-context grid overview (B-01/B-02)', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+
+    // Batch upload 2 drawings at once via <input type="file" multiple>.
+    await page.getByTestId('file-input').setInputFiles([
+      { name: 'batch_draw_order.dxf', mimeType: 'application/octet-stream', buffer: buildDrawOrderDxf() },
+      { name: 'batch_multi_layer.dxf', mimeType: 'application/octet-stream', buffer: buildMultiLayerDxf() },
+    ]);
+
+    await waitForDrawingSettled(page, 'batch_multi_layer.dxf');
+    await expect(page.getByTestId('drawing-tab-strip')).toBeVisible();
+    const tabs = page.locator('[data-testid="drawing-tab-strip"] [role="tab"]');
+    await expect(tabs).toHaveCount(2);
+
+    // Active tab is batch_multi_layer.dxf -> has green solid on right.
+    const multiLayerSample = await sampleCanvasRegion(page, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
+    expect(multiLayerSample.greenCount).toBeGreaterThan(500);
+
+    // Switch to first tab (batch_draw_order.dxf) -> blue center, zero green.
+    await tabs.filter({ hasText: 'batch_draw_order.dxf' }).click();
+    await waitForDrawingSettled(page, 'batch_draw_order.dxf');
+    const drawOrderSample = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
+    expect(drawOrderSample.blueCount).toBeGreaterThan(drawOrderSample.total * 0.8);
+
+    // Toggle Grid Overview (B-02) -> static 2D snapshots with ZERO extra WebGL2 contexts!
+    await page.getByTestId('btn-toggle-grid').click();
+    await expect(page.getByTestId('grid-overview-panel')).toBeVisible();
+    const gridCards = page.locator('[data-testid^="grid-card-"]');
+    await expect(gridCards).toHaveCount(2);
+
+    // Assert strictly 1 WebGL2 canvas across the entire document (zero extra contexts in grid cards).
+    const canvasCount = await page.evaluate(() => {
+      const grid = document.querySelector('[data-testid="grid-overview-panel"]');
+      return {
+        gridCanvases: grid ? grid.querySelectorAll('canvas').length : -1,
+        gridImages: grid ? grid.querySelectorAll('img').length : 0,
+      };
+    });
+    expect(canvasCount.gridCanvases).toBe(0);
+    expect(canvasCount.gridImages).toBeGreaterThanOrEqual(1);
+
+    // Click the second drawing card to return to single-canvas precision view on batch_multi_layer.dxf.
+    await gridCards.filter({ hasText: 'batch_multi_layer.dxf' }).click();
+    await expect(page.getByTestId('grid-overview-panel')).toHaveCount(0);
+    await waitForDrawingSettled(page, 'batch_multi_layer.dxf');
+
+    // Close the inactive tab -> 1 tab remains.
+    const closeButtons = page.locator('[data-testid^="doc-tab-close-"]');
+    await expect(closeButtons).toHaveCount(2);
+    await closeButtons.nth(1).click();
+    await expect(tabs).toHaveCount(1);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('10. Progressive LOD0 first-paint, Hilbert tile completion, and cross-viewport Pass-2 occlusion', async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const tileRequests: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().includes('/tiles/') && req.url().endsWith('/xcf')) {
+        tileRequests.push(req.url());
+      }
+    });
+
+    await page.goto('/');
+    await uploadBuffer(page, 'progressive_320k.dxf', buildProgressiveTiledDxf());
+    await waitForDrawingSettled(page, 'progressive_320k.dxf', 'Model');
+
+    // Verify progressive LOD0 + Hilbert tile streaming activates and mounts all visible tiles!
+    const tileReadout = page.getByTestId('tile-progress-readout');
+    await expect(tileReadout).toBeVisible({ timeout: 25_000 });
+    await expect
+      .poll(
+        async () => {
+          const text = (await tileReadout.textContent()) ?? '';
+          const m = text.match(/(\d+)\/(\d+)/);
+          if (!m) return false;
+          const mounted = Number(m[1]);
+          const total = Number(m[2]);
+          return total > 0 && mounted === total;
+        },
+        { timeout: 30_000 },
+      )
+      .toBe(true);
+    expect(tileRequests.length).toBeGreaterThan(0);
+
+    // Both LOD0 backbone (Blue) and streamed Hilbert tiles (Green) are rendered on canvas.
+    const fullView = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+    expect(fullView.blueCount).toBeGreaterThan(200);
+    expect(fullView.greenCount).toBeGreaterThan(50);
+
+    // Switch to Paper Space (Layout1) -> Paper-Space Pass-2 translucent Red MUST blend ON TOP of
+    // Model-Space Pass-2 translucent Green over Blue across viewports!
+    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await expect(paperBtn).toBeVisible();
+    const paperName = (await paperBtn.textContent())?.trim() ?? 'Layout1';
+    await paperBtn.click();
+    await waitForDrawingSettled(page, 'progressive_320k.dxf', paperName);
+
+    const centerPaper = await sampleCanvasRegion(page, { x: 0.47, y: 0.47, w: 0.06, h: 0.06 });
+    expect(centerPaper.avgR).toBeGreaterThan(170);
+    expect(centerPaper.avgR).toBeGreaterThan(centerPaper.avgG * 2);
+    expect(centerPaper.avgR).toBeGreaterThan(centerPaper.avgB * 2);
+
+    // Surrounding model viewport inside model-space translucent Green [400..1800] shows blended Green+Blue (low Red).
+    const surroundVp = await sampleCanvasRegion(page, { x: 0.34, y: 0.47, w: 0.04, h: 0.06 });
+    expect(surroundVp.avgG).toBeGreaterThan(70);
+    expect(surroundVp.avgB).toBeGreaterThan(70);
+    expect(surroundVp.avgR).toBeLessThan(30);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('11. Eye-care gray theme (#252a32 + color-scheme: dark), lineweight scale slider, and text toggle hiding both SHX and TTF (B-07/B-10)', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await uploadBuffer(page, 'display_settings.dxf', buildDisplaySettingsDxf());
+    await waitForDrawingSettled(page, 'display_settings.dxf');
+
+    // Open Display Settings and switch to eye-care gray theme.
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('theme-option-gray').click();
+
+    // Verify <meta name="color-scheme"> is strictly 'dark' (NEVER 'gray') while data-theme is 'gray'.
+    const themeAttrs = await page.evaluate(() => ({
+      dataTheme: document.documentElement.getAttribute('data-theme'),
+      metaScheme: document.querySelector('meta[name="color-scheme"]')?.getAttribute('content'),
+      computedScheme: getComputedStyle(document.documentElement).colorScheme,
+    }));
+    expect(themeAttrs.dataTheme).toBe('gray');
+    expect(themeAttrs.metaScheme).toBe('dark');
+    expect(themeAttrs.computedScheme).toBe('dark');
+
+    await page.keyboard.press('Escape');
+
+    // Sample empty canvas corner and verify slate engineering gray #252a32 (RGB 37, 42, 50).
+    const grayBg = await sampleCanvasRegion(
+      page,
+      { x: 0.02, y: 0.82, w: 0.06, h: 0.08 },
+      { r: 37, g: 42, b: 50 },
+    );
+    expect(Math.abs(grayBg.avgR - 37)).toBeLessThanOrEqual(5);
+    expect(Math.abs(grayBg.avgG - 42)).toBeLessThanOrEqual(5);
+    expect(Math.abs(grayBg.avgB - 50)).toBeLessThanOrEqual(5);
+
+    const grayRef = { r: 37, g: 42, b: 50 };
+
+    // Measure baseline thick red line pixels at 0.5x vs 3.0x lineweight scale.
+    await page.getByTestId('btn-display-settings').click();
+    const slider = page.getByTestId('lineweight-scale-slider');
+    await slider.evaluate((el: HTMLInputElement) => {
+      el.value = '0.5';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('0.5x');
+    await page.keyboard.press('Escape');
+    const thinLine = await sampleCanvasRegion(page, { x: 0.25, y: 0.68, w: 0.5, h: 0.28 }, grayRef);
+
+    await page.getByTestId('btn-display-settings').click();
+    await slider.evaluate((el: HTMLInputElement) => {
+      el.value = '3.0';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('3.0x');
+    await page.keyboard.press('Escape');
+    const thickLine = await sampleCanvasRegion(page, { x: 0.25, y: 0.68, w: 0.5, h: 0.28 }, grayRef);
+    expect(thickLine.redCount).toBeGreaterThan(thinLine.redCount);
+
+    // Verify both SHX (green middle band) and TTF (white top band) are visible before toggling off.
+    const shxBefore = await sampleCanvasRegion(page, { x: 0.2, y: 0.35, w: 0.6, h: 0.26 }, grayRef);
+    const ttfBefore = await sampleCanvasRegion(page, { x: 0.2, y: 0.04, w: 0.6, h: 0.28 }, grayRef);
+    expect(shxBefore.greenCount).toBeGreaterThan(30);
+    expect(ttfBefore.nonBgCount).toBeGreaterThan(40);
+
+    // Toggle showText OFF -> BOTH SHX strokes AND TTF glyphs disappear simultaneously!
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('toggle-show-text').uncheck();
+    await page.keyboard.press('Escape');
+
+    const shxHidden = await sampleCanvasRegion(page, { x: 0.2, y: 0.35, w: 0.6, h: 0.26 }, grayRef);
+    const ttfHidden = await sampleCanvasRegion(page, { x: 0.2, y: 0.04, w: 0.6, h: 0.28 }, grayRef);
+    expect(shxHidden.greenCount).toBe(0);
+    expect(ttfHidden.nonBgCount).toBe(0);
+
+    // Toggle showText back ON -> BOTH reappear!
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('toggle-show-text').check();
+    await page.keyboard.press('Escape');
+
+    const shxRestored = await sampleCanvasRegion(page, { x: 0.2, y: 0.35, w: 0.6, h: 0.26 }, grayRef);
+    const ttfRestored = await sampleCanvasRegion(page, { x: 0.2, y: 0.04, w: 0.6, h: 0.28 }, grayRef);
+    expect(shxRestored.greenCount).toBeGreaterThan(30);
+    expect(ttfRestored.nonBgCount).toBeGreaterThan(40);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('12. 4:3 minimap click and pointer-drag panning synchronization (B-11)', async ({ page }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await uploadBuffer(page, 'minimap_quadrants.dxf', buildMinimapQuadrantsDxf());
+    await waitForDrawingSettled(page, 'minimap_quadrants.dxf');
+
+    const minimap = page.getByTestId('minimap-overlay');
+    await expect(minimap).toBeVisible();
+    const box = await minimap.boundingBox();
+    expect(box).not.toBeNull();
+    expect(Math.abs(box!.width / box!.height - 4 / 3)).toBeLessThan(0.06);
+
+    // Zoom in at canvas center so the viewport only shows one quadrant at a time.
+    const canvasBox = (await page.getByTestId('cad-canvas').boundingBox())!;
+    await page.mouse.move(canvasBox.x + canvasBox.width / 2, canvasBox.y + canvasBox.height / 2);
+    for (let i = 0; i < 8; i += 1) {
+      await page.mouse.wheel(0, -180);
+    }
+
+    // Click bottom-left of minimap (RED quadrant [0..100, 0..100]).
+    const miniBox = (await page.getByTestId('minimap-canvas').boundingBox())!;
+    await page.mouse.click(miniBox.x + miniBox.width * 0.16, miniBox.y + miniBox.height * 0.82);
+    const redQuad = await sampleCanvasRegion(page, { x: 0.35, y: 0.35, w: 0.3, h: 0.3 });
+    expect(redQuad.redCount).toBeGreaterThan(500);
+    expect(redQuad.blueCount).toBe(0);
+
+    // Drag across minimap to top-right (BLUE quadrant [300..400, 200..300]).
+    await page.mouse.move(miniBox.x + miniBox.width * 0.16, miniBox.y + miniBox.height * 0.82);
+    await page.mouse.down();
+    await page.mouse.move(miniBox.x + miniBox.width * 0.84, miniBox.y + miniBox.height * 0.18, {
+      steps: 8,
+    });
+    await page.mouse.up();
+
+    const blueQuad = await sampleCanvasRegion(page, { x: 0.35, y: 0.35, w: 0.3, h: 0.3 });
+    expect(blueQuad.blueCount).toBeGreaterThan(500);
+    expect(blueQuad.redCount).toBe(0);
+
+    // Minimap toggle in Display Settings hides and restores minimap.
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('toggle-show-minimap').uncheck();
+    await page.keyboard.press('Escape');
+    await expect(minimap).toHaveCount(0);
+
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('toggle-show-minimap').check();
+    await page.keyboard.press('Escape');
+    await expect(minimap).toBeVisible();
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('13. Ctrl+F lazy search.xcf CJK/Latin search, smooth fly-to camera focus, and CHR0 parallelogram highlight (B-12)', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    const searchUrls: string[] = [];
+    page.on('request', (req) => {
+      if (req.url().endsWith('/search.xcf')) {
+        searchUrls.push(req.url());
+      }
+    });
+
+    await page.goto('/');
+    await uploadBuffer(page, 'search_text.dxf', buildSearchTextDxf());
+    await waitForDrawingSettled(page, 'search_text.dxf');
+
+    // Verify search.xcf is NOT fetched before opening Search!
+    expect(searchUrls.length).toBe(0);
+
+    const zoomBefore = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '100%';
+
+    // Press Ctrl+F to open Search Panel and lazily fetch search.xcf.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await expect.poll(() => searchUrls.length).toBeGreaterThanOrEqual(1);
+
+    // Search CJK + Latin substring on rotated/oblique text.
+    await page.getByTestId('search-input').fill('轴网A-01');
+    await expect(page.getByTestId('search-count')).toHaveText('1/1');
+    await page.getByTestId('search-result-0').click();
+
+    // Smooth flyToRteBbox zooms in significantly and draws CHR0 parallelograms on the 2D overlay canvas!
+    await expect
+      .poll(async () => (await page.getByTestId('zoom-readout').textContent())?.trim())
+      .not.toBe(zoomBefore);
+
+    const highlightCheck = await page.evaluate(() => {
+      const overlay = document.querySelector<HTMLCanvasElement>(
+        '[data-testid="search-highlight-canvas"]',
+      );
+      if (!overlay) return { count: 0, nonZeroAlpha: 0 };
+      const ctx = overlay.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { count: 0, nonZeroAlpha: 0 };
+      const data = ctx.getImageData(0, 0, overlay.width, overlay.height).data;
+      let nonZeroAlpha = 0;
+      for (let i = 3; i < data.length; i += 4) {
+        if ((data[i] ?? 0) > 10) nonZeroAlpha += 1;
+      }
+      return {
+        count: Number(overlay.getAttribute('data-highlight-count') ?? '0'),
+        nonZeroAlpha,
+      };
+    });
+    expect(highlightCheck.count).toBeGreaterThanOrEqual(6);
+    expect(highlightCheck.nonZeroAlpha).toBeGreaterThan(100);
+
+    // Optional full-window showcase screenshot when requested via env var.
+    const screenshotPath = process.env.XCAD_E2E_SCREENSHOT_PATH?.trim();
+    if (screenshotPath) {
+      await page.screenshot({ path: screenshotPath, fullPage: false });
+    }
+
+    // Verify case-insensitive Latin search ("beam-b12") also matches "BEAM-B12-STRUCT".
+    await page.getByTestId('search-input').fill('beam-b12');
+    await expect(page.getByTestId('search-count')).toHaveText('1/1');
+
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('text-search-panel')).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('14. Companion PNG raster upload (same-batch + Stage-2 missing hot-bind) with polygonal Stencil clip rendering (2.4 IMG0)', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+
+    const greenPng = buildSolidPng(32, 32, 0, 230, 0, 255);
+    const bluePng = buildSolidPng(32, 32, 0, 0, 230, 255);
+
+    // Stage 1: upload DXF + batch_green.png together (leaving stage2_blue.png missing).
+    await page.getByTestId('file-input').setInputFiles([
+      {
+        name: 'companion_clip.dxf',
+        mimeType: 'application/octet-stream',
+        buffer: buildCompanionRasterClipDxf(),
+      },
+      { name: 'batch_green.png', mimeType: 'image/png', buffer: greenPng },
+    ]);
+    await waitForDrawingSettled(page, 'companion_clip.dxf');
+
+    // Missing images banner MUST announce stage2_blue.png!
+    await expect(page.getByTestId('missing-images-banner')).toBeVisible();
+    await expect(page.getByTestId('missing-images-banner')).toContainText('stage2_blue.png');
+
+    // Wait until Stage-1 green texture uploads and renders inside Image 1's polygonal triangle clip!
+    await expect
+      .poll(
+        async () => {
+          const insideTri = await sampleCanvasRegion(page, { x: 0.28, y: 0.56, w: 0.06, h: 0.08 });
+          return insideTri.greenCount;
+        },
+        { timeout: 15_000 },
+      )
+      .toBeGreaterThan(200);
+
+    // Inside Image 1's top-left corner [0..100, 0..100] yet strictly OUTSIDE the triangle clip: ZERO green spill!
+    const outsideTriCorner = await sampleCanvasRegion(page, { x: 0.12, y: 0.25, w: 0.04, h: 0.05 });
+    expect(outsideTriCorner.greenCount).toBe(0);
+
+    // Image 2 region on the right [120..220, 0..100] has ZERO blue before Stage-2 upload.
+    const rightBefore = await sampleCanvasRegion(page, { x: 0.65, y: 0.42, w: 0.12, h: 0.16 });
+    expect(rightBefore.blueCount).toBe(0);
+
+    // Stage 2: upload missing stage2_blue.png via companion-file-input -> hot-binds with ZERO XCF re-encode!
+    await page.getByTestId('companion-file-input').setInputFiles([
+      { name: 'stage2_blue.png', mimeType: 'image/png', buffer: bluePng },
+    ]);
+    await expect(page.getByTestId('missing-images-banner')).toHaveCount(0);
+
+    await expect
+      .poll(
+        async () => {
+          const rightAfter = await sampleCanvasRegion(page, { x: 0.65, y: 0.42, w: 0.12, h: 0.16 });
+          return rightAfter.blueCount;
+        },
+        { timeout: 15_000 },
+      )
+      .toBeGreaterThan(500);
+
+    expect(pageErrors).toEqual([]);
   });
 });

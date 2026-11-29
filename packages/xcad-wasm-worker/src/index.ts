@@ -6,37 +6,66 @@ import initWasm, {
   xcf_validate_frame,
 } from '../pkg/xcad_core.js';
 import {
+  CompiledSearchIndex,
+  simpleCaseFoldScalar,
+  simpleCaseFoldString,
+} from './search-index.js';
+import {
   LAYER_FLAG_ACI7,
   LAYER_FLAG_FROZEN,
   LAYER_FLAG_LOCKED,
   LAYER_FLAG_PLOTTABLE,
   LAYER_FLAG_VISIBLE,
+  XCF_CHR0_RECORD_BYTES,
+  XCF_DRAW_ORDER_MASK,
   XCF_ENT0_RECORD_BYTES,
   XCF_HEADER_BYTES,
+  XCF_IMG0_RECORD_BYTES,
   XCF_LAY0_RECORD_BYTES,
   XCF_LIN0_RECORD_BYTES,
   XCF_LYR0_RECORD_BYTES,
+  XCF_MODE_COMPACT,
+  XCF_MODE_PROGRESSIVE_LOD0,
+  XCF_MODE_PROGRESSIVE_TILE,
+  XCF_MODE_SEARCH_INDEX,
+  XCF_ORDER_FLAGS_SHIFT,
+  XCF_SRH0_RECORD_BYTES,
+  XCF_TIL0_RECORD_BYTES,
   XCF_TRI0_RECORD_BYTES,
   XCF_TXT0_RECORD_BYTES,
   XCF_VPC0_RECORD_BYTES,
   XCF_VPT0_RECORD_BYTES,
+  type SearchIndexSummary,
+  type TextSearchMatch,
+  type TextSearchOptions,
   type WorkerIndexRequest,
   type WorkerIndexResponse,
+  type WorkerRequest,
+  type WorkerResponse,
   type XcfChunkSlice,
+  type XcfImageMeta,
   type XcfIndexRange,
   type XcfIndexedPayload,
   type XcfKnownTag,
   type XcfLayerMeta,
   type XcfLayoutMeta,
+  type XcfModeValue,
   type XcfRangeTables,
   type XcfSceneHeadMeta,
+  type XcfTileMeta,
   type XcfViewportMeta,
 } from './xcf-types.js';
 
 export * from './xcf-types.js';
+export { CompiledSearchIndex, simpleCaseFoldScalar, simpleCaseFoldString } from './search-index.js';
 
 /** Default chunk size (256 KiB) for streaming JS ArrayBuffers into WASM without full-frame copy. */
 export const DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024;
+
+/** Builds the canonical scene cache key `${docId}:${layoutId}`. */
+export function makeSceneKey(docId: string, layoutId: string): string {
+  return `${docId}:${layoutId}`;
+}
 
 let initPromise: Promise<void> | null = null;
 let wasmLinearMemory: WebAssembly.Memory | null = null;
@@ -151,6 +180,30 @@ function tagU32ToString(tagU32: number): string {
   );
 }
 
+function formatU64Hex(lo: number, hi: number): string {
+  return `${(hi >>> 0).toString(16).padStart(8, '0')}${(lo >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function originF64ToBits(origin: readonly [number, number]): [number, number, number, number] {
+  const scratch = new ArrayBuffer(16);
+  const dv = new DataView(scratch);
+  dv.setFloat64(0, origin[0], true);
+  dv.setFloat64(8, origin[1], true);
+  return [
+    dv.getUint32(0, true),
+    dv.getUint32(4, true),
+    dv.getUint32(8, true),
+    dv.getUint32(12, true),
+  ];
+}
+
+function originBitsEqual(
+  a: readonly [number, number, number, number],
+  b: readonly [number, number, number, number],
+): boolean {
+  return a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+}
+
 const KNOWN_TAGS = new Set<XcfKnownTag>([
   'HEAD',
   'STR0',
@@ -162,6 +215,10 @@ const KNOWN_TAGS = new Set<XcfKnownTag>([
   'TRI0',
   'TXT0',
   'ENT0',
+  'SRH0',
+  'CHR0',
+  'IMG0',
+  'TIL0',
 ]);
 
 function isKnownTag(tag: string): tag is XcfKnownTag {
@@ -244,22 +301,34 @@ function readPoolString(strPool: Uint8Array, off: number, len: number): string {
   return utf8Decoder.decode(strPool.subarray(off, off + len));
 }
 
-function parseHeadMeta(view: DataView, slice: XcfChunkSlice): XcfSceneHeadMeta {
+function parseHeadMeta(
+  view: DataView,
+  slice: XcfChunkSlice,
+): { head: XcfSceneHeadMeta; originF64Bits: [number, number, number, number] } {
   const o = slice.byteOffset;
+  const originF64Bits: [number, number, number, number] = [
+    view.getUint32(o + 32, true),
+    view.getUint32(o + 36, true),
+    view.getUint32(o + 40, true),
+    view.getUint32(o + 44, true),
+  ];
   return {
-    wcsExtents: [
-      view.getFloat64(o, true),
-      view.getFloat64(o + 8, true),
-      view.getFloat64(o + 16, true),
-      view.getFloat64(o + 24, true),
-    ],
-    originF64: [view.getFloat64(o + 32, true), view.getFloat64(o + 40, true)],
-    ltscale: view.getFloat32(o + 48, true),
-    insUnits: view.getUint16(o + 52, true),
-    measurement: view.getUint8(o + 54),
-    layoutKind: view.getUint8(o + 55),
-    psltscale: view.getUint8(o + 56),
-    bgHint: view.getUint8(o + 57),
+    originF64Bits,
+    head: {
+      wcsExtents: [
+        view.getFloat64(o, true),
+        view.getFloat64(o + 8, true),
+        view.getFloat64(o + 16, true),
+        view.getFloat64(o + 24, true),
+      ],
+      originF64: [view.getFloat64(o + 32, true), view.getFloat64(o + 40, true)],
+      ltscale: view.getFloat32(o + 48, true),
+      insUnits: view.getUint16(o + 52, true),
+      measurement: view.getUint8(o + 54),
+      layoutKind: view.getUint8(o + 55),
+      psltscale: view.getUint8(o + 56),
+      bgHint: view.getUint8(o + 57),
+    },
   };
 }
 
@@ -371,6 +440,81 @@ function parseViewportsMeta(
   return out;
 }
 
+function parseTilesMeta(
+  view: DataView,
+  slices: readonly XcfChunkSlice[] | undefined,
+): XcfTileMeta[] {
+  if (!slices || slices.length === 0) return [];
+  const out: XcfTileMeta[] = [];
+  for (const slice of slices) {
+    const count = Math.floor(slice.byteLength / XCF_TIL0_RECORD_BYTES);
+    for (let i = 0; i < count; i += 1) {
+      const o = slice.byteOffset + i * XCF_TIL0_RECORD_BYTES;
+      const etagLo = view.getUint32(o + 32, true);
+      const etagHi = view.getUint32(o + 36, true);
+      out.push({
+        bboxRte: [
+          view.getFloat32(o, true),
+          view.getFloat32(o + 4, true),
+          view.getFloat32(o + 8, true),
+          view.getFloat32(o + 12, true),
+        ],
+        hilbertCode: view.getUint32(o + 16, true),
+        primCount: view.getUint32(o + 20, true),
+        rawByteLen: view.getUint32(o + 24, true),
+        entityCount: view.getUint32(o + 28, true),
+        etagXxh3Hex: formatU64Hex(etagLo, etagHi),
+        tileId: view.getUint16(o + 40, true),
+        gridX: view.getUint8(o + 42),
+        gridY: view.getUint8(o + 43),
+        gridOrder: view.getUint8(o + 44),
+        flags: view.getUint8(o + 45),
+      });
+    }
+  }
+  return out;
+}
+
+function parseImagesMeta(
+  view: DataView,
+  slices: readonly XcfChunkSlice[] | undefined,
+  strPool: Uint8Array,
+): XcfImageMeta[] {
+  if (!slices || slices.length === 0) return [];
+  const out: XcfImageMeta[] = [];
+  for (const slice of slices) {
+    const count = Math.floor(slice.byteLength / XCF_IMG0_RECORD_BYTES);
+    for (let i = 0; i < count; i += 1) {
+      const o = slice.byteOffset + i * XCF_IMG0_RECORD_BYTES;
+      const hashLo = view.getUint32(o + 24, true);
+      const hashHi = view.getUint32(o + 28, true);
+      const assetHash64Hex = hashLo === 0 && hashHi === 0 ? '' : formatU64Hex(hashLo, hashHi);
+      const orderAndFlags = view.getUint32(o + 40, true);
+      const nameOff = view.getUint32(o + 48, true);
+      const nameLen = view.getUint32(o + 52, true);
+      out.push({
+        originRte: [view.getFloat32(o, true), view.getFloat32(o + 4, true)],
+        uExtent: [view.getFloat32(o + 8, true), view.getFloat32(o + 12, true)],
+        vExtent: [view.getFloat32(o + 16, true), view.getFloat32(o + 20, true)],
+        assetHash64Hex,
+        clipVertStart: view.getUint32(o + 32, true),
+        clipVertCount: view.getUint32(o + 36, true),
+        orderAndFlags,
+        drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
+        flags: (orderAndFlags >>> XCF_ORDER_FLAGS_SHIFT) & 0xff,
+        entityIdx: view.getUint32(o + 44, true),
+        name: readPoolString(strPool, nameOff, nameLen),
+        pixelWidth: view.getUint16(o + 56, true),
+        pixelHeight: view.getUint16(o + 58, true),
+        layerId: view.getUint16(o + 60, true),
+        viewportId: view.getUint8(o + 62),
+        alpha: view.getUint8(o + 63),
+      });
+    }
+  }
+  return out;
+}
+
 function sumChunkRecords(slices: readonly XcfChunkSlice[] | undefined, recordBytes: number): number {
   if (!slices) return 0;
   let total = 0;
@@ -396,16 +540,22 @@ function ensureStandaloneJsArrayBuffer(view: Uint8Array): ArrayBuffer {
 }
 
 export interface ValidateAndIndexOptions {
-  /** Maximum bytes per streaming slice fed into `WasmXcfStreamValidator` (default `64 KiB`). */
+  /** Maximum bytes per streaming slice fed into `WasmXcfStreamValidator` (default `256 KiB`). */
   chunkSize?: number;
+  /** Expected `LOD0.head.origin_f64` for strict bit-identical tile lock validation. */
+  expectedOriginF64?: readonly [number, number] | readonly [number, number, number];
+  /** Expected raw IEEE-754 little-endian bits `[xLo, xHi, yLo, yHi]` of `HEAD.origin_f64`. */
+  expectedOriginF64Bits?: readonly [number, number, number, number];
+  /** Expected 16-char lowercase hex XXH3-64 checksum (`TIL0.etag_xxh3`) for tile lock validation. */
+  expectedEtagXxh3?: string;
 }
 
 /**
  * Validates an XCF v1 `ArrayBuffer` (`Raw(0)` or `Deflate(1)`) by streaming slices into
  * `xcad-core` WASM (`WasmXcfStreamValidator`) without copying the full frame permanently
  * into WASM linear memory, and returns the chunk directory, layer/viewport ranges,
- * scene metadata, and a standalone JS-owned `ArrayBuffer` safe for zero-copy `Transferable`
- * handoff.
+ * scene/tile/image metadata, and a standalone JS-owned `ArrayBuffer` safe for zero-copy
+ * `Transferable` handoff.
  */
 export async function validateAndIndexXcf(
   inputBuffer: ArrayBuffer,
@@ -420,7 +570,18 @@ export async function validateAndIndexXcf(
   const chunkSize = Math.max(256, options.chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES);
   const headerView = new DataView(inputBuffer, 0, XCF_HEADER_BYTES);
   const modeFlags = headerView.getUint16(6, true);
+  const modeBits = modeFlags & 0x0f;
   const compressionBits = (modeFlags >>> 4) & 0x0f;
+
+  if (
+    modeBits !== XCF_MODE_COMPACT &&
+    modeBits !== XCF_MODE_PROGRESSIVE_LOD0 &&
+    modeBits !== XCF_MODE_PROGRESSIVE_TILE &&
+    modeBits !== XCF_MODE_SEARCH_INDEX
+  ) {
+    throw new Error(`Unsupported XCF stream mode: ${modeBits}`);
+  }
+  const mode = modeBits as XcfModeValue;
 
   let rawBuffer: ArrayBuffer = inputBuffer;
   let wasDecompressed = false;
@@ -448,6 +609,11 @@ export async function validateAndIndexXcf(
     validator.free();
   }
 
+  const rawHeaderView = new DataView(rawBuffer, 0, XCF_HEADER_BYTES);
+  const checksumLo = rawHeaderView.getUint32(16, true);
+  const checksumHi = rawHeaderView.getUint32(20, true);
+  const checksumXxh3Hex = formatU64Hex(checksumLo, checksumHi);
+
   const { chunks, chunkMap, chunksByTag, ranges } = unpackFlatIndex(flatIndex);
   const headChunk = chunkMap.HEAD;
   if (!headChunk) {
@@ -460,10 +626,43 @@ export async function validateAndIndexXcf(
     ? new Uint8Array(rawBuffer, strChunk.byteOffset, strChunk.byteLength)
     : new Uint8Array(0);
 
-  const head = parseHeadMeta(view, headChunk);
+  const { head, originF64Bits } = parseHeadMeta(view, headChunk);
+
+  // Strict tile/frame lock validations when requested.
+  if (options.expectedOriginF64Bits) {
+    if (!originBitsEqual(originF64Bits, options.expectedOriginF64Bits)) {
+      throw new Error(
+        `Tile origin_f64 mismatch: expected bits [${options.expectedOriginF64Bits.join(',')}], got [${originF64Bits.join(',')}]`,
+      );
+    }
+  } else if (options.expectedOriginF64) {
+    const expectedBits = originF64ToBits([
+      options.expectedOriginF64[0],
+      options.expectedOriginF64[1],
+    ]);
+    if (!originBitsEqual(originF64Bits, expectedBits)) {
+      throw new Error(
+        `Tile origin_f64 mismatch: expected [${options.expectedOriginF64[0]}, ${options.expectedOriginF64[1]}], got [${head.originF64[0]}, ${head.originF64[1]}]`,
+      );
+    }
+  }
+
+  if (options.expectedEtagXxh3 !== undefined) {
+    const normalizedExpected = options.expectedEtagXxh3.trim().toLowerCase();
+    if (checksumXxh3Hex !== normalizedExpected) {
+      throw new Error(
+        `Tile checksum_xxh3 mismatch: expected '${normalizedExpected}', got '${checksumXxh3Hex}'`,
+      );
+    }
+  }
+
   const layouts = parseLayoutsMeta(view, chunksByTag.LAY0, strPool);
   const layers = parseLayersMeta(view, chunksByTag.LYR0, strPool);
   const viewports = parseViewportsMeta(view, chunksByTag.VPT0);
+  const tiles = parseTilesMeta(view, chunksByTag.TIL0);
+  const images = parseImagesMeta(view, chunksByTag.IMG0, strPool);
+  const searchRunsCount = sumChunkRecords(chunksByTag.SRH0, XCF_SRH0_RECORD_BYTES);
+  const charBoxesCount = sumChunkRecords(chunksByTag.CHR0, XCF_CHR0_RECORD_BYTES);
 
   const counts = {
     lines: sumChunkRecords(chunksByTag.LIN0, XCF_LIN0_RECORD_BYTES),
@@ -474,8 +673,6 @@ export async function validateAndIndexXcf(
   };
 
   // Ensure all TXT0 string references across all repeated TXT0 chunks are valid UTF-8.
-  // Fast path: stream-validate STR0 in bounded 64 KiB chunks (without allocating a single
-  // pool-sized JS string) and verify slice bounds + UTF-8 char boundaries.
   const txtChunks = chunksByTag.TXT0 ?? [];
   if (counts.texts > 0) {
     const STR0_VALIDATE_CHUNK_BYTES = 64 * 1024;
@@ -520,6 +717,9 @@ export async function validateAndIndexXcf(
   return {
     buffer: rawBuffer,
     wasDecompressed,
+    mode,
+    checksumXxh3Hex,
+    originF64Bits,
     chunks,
     chunkMap,
     chunksByTag,
@@ -527,20 +727,167 @@ export async function validateAndIndexXcf(
     layouts,
     layers,
     viewports,
+    tiles,
+    images,
+    searchRunsCount,
+    charBoxesCount,
     counts,
     ranges,
   };
 }
 
+interface SceneCacheEntry {
+  originF64Bits: [number, number, number, number];
+  tileEtags: Map<number, string>;
+  searchIndex: CompiledSearchIndex | null;
+}
+
+/**
+ * In-process scene registry shared by both the Web Worker (`worker.ts`) and same-process fallback.
+ * Maintains `sceneKey = "${docId}:${layoutId}"` isolation for `origin_f64` tile locks,
+ * `TIL0` checksum verification, and compiled `search.xcf` (`SRH0 + CHR0`) indices.
+ */
+export class WorkerSceneRegistry {
+  private readonly scenes = new Map<string, SceneCacheEntry>();
+
+  async mountScene(
+    sceneKey: string,
+    buffer: ArrayBuffer,
+    chunkSize?: number,
+  ): Promise<XcfIndexedPayload> {
+    const payload = await validateAndIndexXcf(
+      buffer,
+      chunkSize !== undefined ? { chunkSize } : {},
+    );
+    if (
+      payload.mode !== XCF_MODE_COMPACT &&
+      payload.mode !== XCF_MODE_PROGRESSIVE_LOD0
+    ) {
+      throw new Error(
+        `mountScene expected Compact(0) or ProgressiveLod0(1) frame, got mode ${payload.mode}`,
+      );
+    }
+    const tileEtags = new Map<number, string>();
+    for (const t of payload.tiles) {
+      tileEtags.set(t.tileId, t.etagXxh3Hex);
+    }
+    this.scenes.set(sceneKey, {
+      originF64Bits: payload.originF64Bits,
+      tileEtags,
+      searchIndex: null,
+    });
+    return payload;
+  }
+
+  async mountTile(
+    sceneKey: string,
+    tileId: number,
+    buffer: ArrayBuffer,
+    expectedEtagXxh3?: string,
+    chunkSize?: number,
+  ): Promise<XcfIndexedPayload> {
+    const entry = this.scenes.get(sceneKey);
+    if (!entry) {
+      throw new Error(`Cannot mount tile ${tileId}: scene '${sceneKey}' is not mounted`);
+    }
+    const dirEtag = entry.tileEtags.get(tileId);
+    if (!dirEtag) {
+      throw new Error(
+        `Cannot mount tile ${tileId} for scene '${sceneKey}': tile_id is not present in LOD0 TIL0 directory`,
+      );
+    }
+    // Validate frame structure and bit-identical origin_f64 first, then enforce strict TIL0 checksum_xxh3 lock.
+    const payload = await validateAndIndexXcf(buffer, {
+      ...(chunkSize !== undefined ? { chunkSize } : {}),
+      expectedOriginF64Bits: entry.originF64Bits,
+    });
+    if (
+      expectedEtagXxh3 !== undefined &&
+      expectedEtagXxh3.trim().toLowerCase() !== dirEtag.trim().toLowerCase()
+    ) {
+      throw new Error(
+        `Cannot mount tile ${tileId} for scene '${sceneKey}': caller etag '${expectedEtagXxh3}' does not match LOD0 TIL0 '${dirEtag}'`,
+      );
+    }
+    if (payload.checksumXxh3Hex.toLowerCase() !== dirEtag.trim().toLowerCase()) {
+      throw new Error(
+        `Tile checksum_xxh3 mismatch: expected ${dirEtag}, got ${payload.checksumXxh3Hex}`,
+      );
+    }
+    if (payload.mode !== XCF_MODE_PROGRESSIVE_TILE) {
+      throw new Error(
+        `mountTile expected ProgressiveTile(2) frame, got mode ${payload.mode}`,
+      );
+    }
+    return payload;
+  }
+
+  async mountSearchIndex(
+    sceneKey: string,
+    buffer: ArrayBuffer,
+    chunkSize?: number,
+  ): Promise<SearchIndexSummary> {
+    const existing = this.scenes.get(sceneKey);
+    const payload = await validateAndIndexXcf(buffer, {
+      ...(chunkSize !== undefined ? { chunkSize } : {}),
+      ...(existing ? { expectedOriginF64Bits: existing.originF64Bits } : {}),
+    });
+    if (payload.mode !== XCF_MODE_SEARCH_INDEX) {
+      throw new Error(
+        `mountSearchIndex expected SearchIndex(3) frame, got mode ${payload.mode}`,
+      );
+    }
+    const compiled = new CompiledSearchIndex(payload);
+    if (existing) {
+      existing.searchIndex = compiled;
+    } else {
+      this.scenes.set(sceneKey, {
+        originF64Bits: payload.originF64Bits,
+        tileEtags: new Map(),
+        searchIndex: compiled,
+      });
+    }
+    return compiled.getSummary();
+  }
+
+  searchText(
+    sceneKey: string,
+    query: string,
+    options?: TextSearchOptions,
+  ): TextSearchMatch[] {
+    const entry = this.scenes.get(sceneKey);
+    if (!entry || !entry.searchIndex) {
+      return [];
+    }
+    return entry.searchIndex.search(query, options);
+  }
+
+  hasSearchIndex(sceneKey: string): boolean {
+    return Boolean(this.scenes.get(sceneKey)?.searchIndex);
+  }
+
+  evictScene(sceneKey: string): void {
+    this.scenes.delete(sceneKey);
+  }
+
+  getCachedSceneKeys(): string[] {
+    return Array.from(this.scenes.keys());
+  }
+
+  clear(): void {
+    this.scenes.clear();
+  }
+}
+
 export interface XcfWorkerBridgeOptions {
   /** Disable spawning a browser Web Worker and force same-process fallback (useful in tests). */
   disableWorker?: boolean;
-  /** Streaming chunk size fed to WASM (default `64 KiB`). */
+  /** Streaming chunk size fed to WASM (default `256 KiB`). */
   chunkSize?: number;
 }
 
 interface PendingJob {
-  resolve: (value: XcfIndexedPayload) => void;
+  resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
 }
 
@@ -554,7 +901,7 @@ export class XcfWorkerBridge {
   private workerFailed = false;
   private disposed = false;
   private nextId = 1;
-  private readonly chunkSize: number;
+  protected readonly chunkSize: number;
   private readonly disableWorker: boolean;
   private readonly pending = new Map<number, PendingJob>();
 
@@ -563,7 +910,7 @@ export class XcfWorkerBridge {
     this.chunkSize = options.chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES;
   }
 
-  private ensureWorker(): Worker | null {
+  protected ensureWorker(): Worker | null {
     if (this.disableWorker || this.workerFailed || typeof Worker === 'undefined') {
       return null;
     }
@@ -574,15 +921,27 @@ export class XcfWorkerBridge {
       const worker = new Worker(new URL('./worker.js', import.meta.url), {
         type: 'module',
       });
-      worker.onmessage = (event: MessageEvent<WorkerIndexResponse>) => {
+      worker.onmessage = (event: MessageEvent<WorkerResponse | WorkerIndexResponse>) => {
         const msg = event.data;
         const job = this.pending.get(msg.id);
         if (!job) return;
         this.pending.delete(msg.id);
-        if (msg.ok) {
-          job.resolve(msg.payload);
-        } else {
+        if (!msg.ok) {
           job.reject(new Error(msg.error));
+          return;
+        }
+        if ('kind' in msg) {
+          if (msg.kind === 'index') {
+            job.resolve(msg.payload);
+          } else if (msg.kind === 'searchSummary') {
+            job.resolve(msg.summary);
+          } else if (msg.kind === 'searchMatches') {
+            job.resolve(msg.matches);
+          } else {
+            job.resolve(undefined);
+          }
+        } else {
+          job.resolve(msg.payload);
         }
       };
       worker.onerror = (event) => {
@@ -596,6 +955,28 @@ export class XcfWorkerBridge {
       this.workerFailed = true;
       return null;
     }
+  }
+
+  protected postWorkerRequest<T>(
+    worker: Worker,
+    buildRequest: (id: number) => WorkerRequest,
+    transfer: Transferable[] = [],
+  ): Promise<T> {
+    const id = this.nextId;
+    this.nextId += 1;
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, {
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      });
+      const request = buildRequest(id);
+      try {
+        worker.postMessage(request, transfer);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
   }
 
   private terminateWorker(rejectReason?: Error): void {
@@ -621,43 +1002,43 @@ export class XcfWorkerBridge {
     return this.disposed;
   }
 
+  protected assertActive(): void {
+    if (this.disposed) {
+      throw new Error('XcfWorkerBridge has been disposed');
+    }
+  }
+
+  protected assertTransferableBuffer(buffer: ArrayBuffer): void {
+    const memBuf = getWasmMemoryBuffer();
+    if (memBuf && buffer === memBuf) {
+      throw new Error('Refusing to transfer WebAssembly.Memory.buffer');
+    }
+  }
+
   /**
    * Transfers ownership of `buffer` to the Worker (when available), validates & indexes
    * the XCF stream via `xcad-core` WASM, and transfers the JS `ArrayBuffer` zero-copy back.
    * Automatically falls back to same-process execution when Web Workers are absent.
    */
   async indexXcfBuffer(buffer: ArrayBuffer): Promise<XcfIndexedPayload> {
-    if (this.disposed) {
-      throw new Error('XcfWorkerBridge has been disposed');
-    }
-    const memBuf = getWasmMemoryBuffer();
-    if (memBuf && buffer === memBuf) {
-      throw new Error('Refusing to transfer WebAssembly.Memory.buffer');
-    }
+    this.assertActive();
+    this.assertTransferableBuffer(buffer);
 
     const worker = this.ensureWorker();
     if (!worker) {
       return validateAndIndexXcf(buffer, { chunkSize: this.chunkSize });
     }
 
-    const id = this.nextId;
-    this.nextId += 1;
-
-    return new Promise<XcfIndexedPayload>((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      const request: WorkerIndexRequest = {
+    return this.postWorkerRequest<XcfIndexedPayload>(
+      worker,
+      (id): WorkerIndexRequest => ({
         id,
         type: 'index',
         buffer,
         chunkSize: this.chunkSize,
-      };
-      try {
-        worker.postMessage(request, [buffer]);
-      } catch (err) {
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
-    });
+      }),
+      [buffer],
+    );
   }
 
   /** Terminates any owned Worker and rejects pending jobs. */
@@ -670,5 +1051,152 @@ export class XcfWorkerBridge {
   /** Alias for `dispose()`. */
   destroy(): void {
     this.dispose();
+  }
+}
+
+/**
+ * Workbench-shared persistent single Worker bridge caching per-layout scene state
+ * (`sceneKey = "${docId}:${layoutId}"`) for `LOD0` origin locks, progressive tile
+ * checksum validation, and off-main-thread `search.xcf` (`SRH0 + CHR0`) full-text search.
+ */
+export class SharedXcfWorkerBridge extends XcfWorkerBridge {
+  private readonly localRegistry = new WorkerSceneRegistry();
+  private readonly trackedScenes = new Set<string>();
+  private readonly scenesWithSearch = new Set<string>();
+
+  async mountScene(sceneKey: string, buffer: ArrayBuffer): Promise<XcfIndexedPayload> {
+    this.assertActive();
+    this.assertTransferableBuffer(buffer);
+
+    const worker = this.ensureWorker();
+    const payload = worker
+      ? await this.postWorkerRequest<XcfIndexedPayload>(
+          worker,
+          (id) => ({
+            id,
+            type: 'mountScene',
+            sceneKey,
+            buffer,
+            chunkSize: this.chunkSize,
+          }),
+          [buffer],
+        )
+      : await this.localRegistry.mountScene(sceneKey, buffer, this.chunkSize);
+
+    this.trackedScenes.add(sceneKey);
+    this.scenesWithSearch.delete(sceneKey);
+    return payload;
+  }
+
+  async mountTile(
+    sceneKey: string,
+    tileId: number,
+    buffer: ArrayBuffer,
+    expectedEtagXxh3?: string,
+  ): Promise<XcfIndexedPayload> {
+    this.assertActive();
+    this.assertTransferableBuffer(buffer);
+
+    const worker = this.ensureWorker();
+    if (worker) {
+      return this.postWorkerRequest<XcfIndexedPayload>(
+        worker,
+        (id) => ({
+          id,
+          type: 'mountTile',
+          sceneKey,
+          tileId,
+          buffer,
+          ...(expectedEtagXxh3 !== undefined ? { expectedEtagXxh3 } : {}),
+          chunkSize: this.chunkSize,
+        }),
+        [buffer],
+      );
+    }
+    return this.localRegistry.mountTile(
+      sceneKey,
+      tileId,
+      buffer,
+      expectedEtagXxh3,
+      this.chunkSize,
+    );
+  }
+
+  async mountSearchIndex(sceneKey: string, buffer: ArrayBuffer): Promise<SearchIndexSummary> {
+    this.assertActive();
+    this.assertTransferableBuffer(buffer);
+
+    const worker = this.ensureWorker();
+    const summary = worker
+      ? await this.postWorkerRequest<SearchIndexSummary>(
+          worker,
+          (id) => ({
+            id,
+            type: 'mountSearch',
+            sceneKey,
+            buffer,
+            chunkSize: this.chunkSize,
+          }),
+          [buffer],
+        )
+      : await this.localRegistry.mountSearchIndex(sceneKey, buffer, this.chunkSize);
+
+    this.trackedScenes.add(sceneKey);
+    this.scenesWithSearch.add(sceneKey);
+    return summary;
+  }
+
+  async searchText(
+    sceneKey: string,
+    query: string,
+    options: TextSearchOptions = {},
+  ): Promise<TextSearchMatch[]> {
+    this.assertActive();
+    if (query.length === 0) return [];
+
+    const worker = this.ensureWorker();
+    if (worker) {
+      return this.postWorkerRequest<TextSearchMatch[]>(worker, (id) => ({
+        id,
+        type: 'searchText',
+        sceneKey,
+        query,
+        options,
+      }));
+    }
+    return this.localRegistry.searchText(sceneKey, query, options);
+  }
+
+  hasSearchIndex(sceneKey: string): boolean {
+    return this.scenesWithSearch.has(sceneKey);
+  }
+
+  getCachedSceneKeys(): string[] {
+    return Array.from(this.trackedScenes);
+  }
+
+  evictScene(sceneKey: string): void {
+    this.trackedScenes.delete(sceneKey);
+    this.scenesWithSearch.delete(sceneKey);
+    this.localRegistry.evictScene(sceneKey);
+    if (!this.isDisposed()) {
+      const worker = this.ensureWorker();
+      if (worker) {
+        void this.postWorkerRequest<void>(worker, (id) => ({
+          id,
+          type: 'evictScene',
+          sceneKey,
+        })).catch(() => {
+          // Ignore eviction rejections if worker is shutting down.
+        });
+      }
+    }
+  }
+
+  override dispose(): void {
+    this.trackedScenes.clear();
+    this.scenesWithSearch.clear();
+    this.localRegistry.clear();
+    super.dispose();
   }
 }

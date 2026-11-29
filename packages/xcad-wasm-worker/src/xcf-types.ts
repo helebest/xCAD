@@ -9,10 +9,25 @@ export const XCF_LIN0_RECORD_BYTES = 32;
 export const XCF_TRI0_RECORD_BYTES = 40;
 export const XCF_TXT0_RECORD_BYTES = 56;
 export const XCF_ENT0_RECORD_BYTES = 32;
+export const XCF_SRH0_RECORD_BYTES = 40;
+export const XCF_CHR0_RECORD_BYTES = 24;
+export const XCF_IMG0_RECORD_BYTES = 64;
+export const XCF_TIL0_RECORD_BYTES = 48;
 
 export const XCF_MAX_DRAW_ORDER = (1 << 22) - 1;
 export const XCF_DRAW_ORDER_MASK = XCF_MAX_DRAW_ORDER;
 export const XCF_ORDER_FLAGS_SHIFT = 24;
+
+export const XCF_MODE_COMPACT = 0 as const;
+export const XCF_MODE_PROGRESSIVE_LOD0 = 1 as const;
+export const XCF_MODE_PROGRESSIVE_TILE = 2 as const;
+export const XCF_MODE_SEARCH_INDEX = 3 as const;
+
+export type XcfModeValue =
+  | typeof XCF_MODE_COMPACT
+  | typeof XCF_MODE_PROGRESSIVE_LOD0
+  | typeof XCF_MODE_PROGRESSIVE_TILE
+  | typeof XCF_MODE_SEARCH_INDEX;
 
 export const LAYER_FLAG_VISIBLE = 1 << 0;
 export const LAYER_FLAG_FROZEN = 1 << 1;
@@ -29,6 +44,12 @@ export const TRI_FLAG_ACI7 = 1 << 0;
 export const TRI_FLAG_WIPEOUT_MASK = 1 << 1;
 export const TRI_FLAG_TRANSLUCENT = 1 << 2;
 
+export const IMG_FLAG_ACI7 = 1 << 0;
+export const IMG_FLAG_TRANSPARENT = 1 << 1;
+export const IMG_FLAG_CLIP_INVERTED = 1 << 2;
+
+export const ENTITY_REF_NONE = 0xffffffff;
+
 export type XcfKnownTag =
   | 'HEAD'
   | 'STR0'
@@ -39,7 +60,11 @@ export type XcfKnownTag =
   | 'LIN0'
   | 'TRI0'
   | 'TXT0'
-  | 'ENT0';
+  | 'ENT0'
+  | 'SRH0'
+  | 'CHR0'
+  | 'IMG0'
+  | 'TIL0';
 
 export interface XcfChunkSlice {
   tag: string;
@@ -104,6 +129,82 @@ export interface XcfViewportMeta {
   flags: number;
 }
 
+export interface XcfTileMeta {
+  bboxRte: [number, number, number, number];
+  hilbertCode: number;
+  primCount: number;
+  rawByteLen: number;
+  entityCount: number;
+  /** Canonical 16-char lowercase hex XXH3-64 digest matching tile frame `XcfHeader.checksum_xxh3`. */
+  etagXxh3Hex: string;
+  tileId: number;
+  gridX: number;
+  gridY: number;
+  gridOrder: number;
+  flags: number;
+}
+
+export interface XcfImageMeta {
+  originRte: [number, number];
+  uExtent: [number, number];
+  vExtent: [number, number];
+  /** Canonical 16-char lowercase hex hash, or `''` when unbound (`asset_hash64 == 0`). */
+  assetHash64Hex: string;
+  clipVertStart: number;
+  clipVertCount: number;
+  orderAndFlags: number;
+  drawOrder: number;
+  flags: number;
+  entityIdx: number;
+  name: string;
+  pixelWidth: number;
+  pixelHeight: number;
+  layerId: number;
+  viewportId: number;
+  alpha: number;
+}
+
+export interface XcfCharBox {
+  originRte: [number, number];
+  advU: [number, number];
+  heightV: [number, number];
+}
+
+export interface XcfSearchRunMeta {
+  bboxRte: [number, number, number, number];
+  textOff: number;
+  textLen: number;
+  chrStart: number;
+  chrCount: number;
+  entityRef: number;
+  layerId: number;
+  viewportId: number;
+  flags: number;
+}
+
+export interface TextSearchOptions {
+  caseSensitive?: boolean;
+  maxResults?: number;
+}
+
+export interface TextSearchMatch {
+  runIndex: number;
+  text: string;
+  matchStartChar: number;
+  matchCharCount: number;
+  viewportId: number;
+  layerId: number;
+  entityRef: number;
+  runBboxRte: [number, number, number, number];
+  charBoxes: XcfCharBox[];
+}
+
+export interface SearchIndexSummary {
+  runCount: number;
+  charBoxCount: number;
+  totalChars: number;
+}
+
 export interface XcfRangeTables {
   lineLayerRanges: XcfIndexRange[];
   lineViewportRanges: XcfIndexRange[];
@@ -118,7 +219,13 @@ export interface XcfIndexedPayload {
   buffer: ArrayBuffer;
   /** True when the input was `Deflate(1)` and expanded into a compact `Raw(0)` JS `ArrayBuffer`. */
   wasDecompressed: boolean;
-  /** Chunk directory keyed by tag (`HEAD`/`STR0`/`LAY0`/`LYR0`/`VPT0`/`VPC0`/`LIN0`/`TRI0`/`TXT0`/`ENT0`). */
+  /** Stream mode (`0=Compact`, `1=ProgressiveLod0`, `2=ProgressiveTile`, `3=SearchIndex`). */
+  mode: XcfModeValue;
+  /** Canonical 16-char lowercase hex XXH3-64 checksum from the 32-byte XCF header. */
+  checksumXxh3Hex: string;
+  /** Raw IEEE-754 little-endian bits `[xLo, xHi, yLo, yHi]` of `HEAD.origin_f64`. */
+  originF64Bits: [number, number, number, number];
+  /** Chunk directory keyed by tag. */
   chunks: XcfChunkSlice[];
   /** Quick lookup map from known tag to first chunk slice (for singletons like `HEAD`/`STR0`). */
   chunkMap: Partial<Record<XcfKnownTag, XcfChunkSlice>>;
@@ -132,7 +239,15 @@ export interface XcfIndexedPayload {
   layers: XcfLayerMeta[];
   /** Parsed `VPT0` paper-space viewports. */
   viewports: XcfViewportMeta[];
-  /** Primitive counts derived from chunk byte lengths. */
+  /** Parsed `TIL0` spatial Hilbert tile directory entries (present in `ProgressiveLod0`). */
+  tiles: XcfTileMeta[];
+  /** Parsed `IMG0` raster image placement records. */
+  images: XcfImageMeta[];
+  /** Count of `SRH0` searchable text runs (present in `SearchIndex`). */
+  searchRunsCount: number;
+  /** Count of `CHR0` per-character oriented parallelogram boxes (present in `SearchIndex`). */
+  charBoxesCount: number;
+  /** Core primitive counts derived from chunk byte lengths. */
   counts: {
     lines: number;
     tris: number;
@@ -151,11 +266,89 @@ export interface WorkerIndexRequest {
   chunkSize?: number;
 }
 
+export interface WorkerMountSceneRequest {
+  id: number;
+  type: 'mountScene';
+  sceneKey: string;
+  buffer: ArrayBuffer;
+  chunkSize?: number;
+}
+
+export interface WorkerMountTileRequest {
+  id: number;
+  type: 'mountTile';
+  sceneKey: string;
+  tileId: number;
+  buffer: ArrayBuffer;
+  expectedEtagXxh3?: string;
+  chunkSize?: number;
+}
+
+export interface WorkerMountSearchRequest {
+  id: number;
+  type: 'mountSearch';
+  sceneKey: string;
+  buffer: ArrayBuffer;
+  chunkSize?: number;
+}
+
+export interface WorkerSearchTextRequest {
+  id: number;
+  type: 'searchText';
+  sceneKey: string;
+  query: string;
+  options?: TextSearchOptions;
+}
+
+export interface WorkerEvictSceneRequest {
+  id: number;
+  type: 'evictScene';
+  sceneKey: string;
+}
+
+export type WorkerRequest =
+  | WorkerIndexRequest
+  | WorkerMountSceneRequest
+  | WorkerMountTileRequest
+  | WorkerMountSearchRequest
+  | WorkerSearchTextRequest
+  | WorkerEvictSceneRequest;
+
 export type WorkerIndexResponse =
   | {
       id: number;
       ok: true;
       payload: XcfIndexedPayload;
+    }
+  | {
+      id: number;
+      ok: false;
+      error: string;
+    };
+
+export type WorkerResponse =
+  | {
+      id: number;
+      ok: true;
+      kind: 'index';
+      payload: XcfIndexedPayload;
+    }
+  | {
+      id: number;
+      ok: true;
+      kind: 'searchSummary';
+      summary: SearchIndexSummary;
+    }
+  | {
+      id: number;
+      ok: true;
+      kind: 'searchMatches';
+      matches: TextSearchMatch[];
+    }
+  | {
+      id: number;
+      ok: true;
+      kind: 'evicted';
     }
   | {
       id: number;

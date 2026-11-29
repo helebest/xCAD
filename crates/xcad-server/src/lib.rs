@@ -58,7 +58,7 @@ pub struct ServerConfig {
     pub max_concurrent_conversions: usize,
     pub max_upload_bytes: u64,
     /// Primitive threshold above which layouts switch from `Compact` to `LOD0 + Hilbert Tiles`.
-    /// Defaults to `usize::MAX` in `M2c` so `main` stays `Compact` until `M2d` `TileStreamer` lands.
+    /// Defaults to `xcad_vectorizer::COMPACT_PRIMITIVE_THRESHOLD` (`300_000`).
     pub progressive_threshold_prims: usize,
 }
 
@@ -70,8 +70,14 @@ impl ServerConfig {
             auth_mode: AuthMode::Open,
             max_concurrent_conversions: DEFAULT_MAX_CONCURRENCY,
             max_upload_bytes: MAX_UPLOAD_FILE_BYTES,
-            progressive_threshold_prims: usize::MAX,
+            progressive_threshold_prims: xcad_vectorizer::COMPACT_PRIMITIVE_THRESHOLD,
         }
+    }
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self::new(PathBuf::from("./data"))
     }
 }
 
@@ -649,6 +655,29 @@ struct PersistedRasters {
     refs: Vec<(String, u64)>,
 }
 
+fn filter_expected_rasters(
+    rasters: Vec<NormalizedRaster>,
+    expected_rasters: &[String],
+) -> (
+    Vec<NormalizedRaster>,
+    HashMap<String, u64>,
+    BTreeMap<String, u64>,
+) {
+    let expected_set: std::collections::HashSet<&str> =
+        expected_rasters.iter().map(String::as_str).collect();
+    let mut filtered = Vec::with_capacity(rasters.len());
+    let mut hashes = HashMap::new();
+    let mut bindings = BTreeMap::new();
+    for r in rasters {
+        if expected_set.contains(r.normalized_basename.as_str()) {
+            hashes.insert(r.normalized_basename.clone(), r.asset_hash64);
+            bindings.insert(r.normalized_basename.clone(), r.asset_hash64);
+            filtered.push(r);
+        }
+    }
+    (filtered, hashes, bindings)
+}
+
 fn persist_rasters_dedup(
     pack: &PackStore,
     repo: &StorageRepo,
@@ -896,13 +925,8 @@ async fn upload_drawing_handler(
 
                 // 1. Validate & normalize all companion images in memory before touching disk packs.
                 let mut normalized_rasters = Vec::with_capacity(raw_companion_images.len());
-                let mut raster_hashes: HashMap<String, u64> = HashMap::new();
-                let mut raster_bindings_u64: BTreeMap<String, u64> = BTreeMap::new();
                 for (img_name, raw_bytes) in &raw_companion_images {
-                    let norm = normalize_raster_upload(img_name, raw_bytes)?;
-                    raster_hashes.insert(norm.normalized_basename.clone(), norm.asset_hash64);
-                    raster_bindings_u64.insert(norm.normalized_basename.clone(), norm.asset_hash64);
-                    normalized_rasters.push(norm);
+                    normalized_rasters.push(normalize_raster_upload(img_name, raw_bytes)?);
                 }
 
                 // 2. Parse CAD drawing (or validate XCF passthrough) before persisting vol=1 / vol=4.
@@ -925,7 +949,7 @@ async fn upload_drawing_handler(
                 let mut bg_search: Option<PendingBgSearch> = None;
                 let mut bg_secondary_layouts: Vec<PendingSecondaryLayout> = Vec::new();
 
-                let (source_format, expected_rasters) = match parsed {
+                let (source_format, expected_rasters, raster_bindings_u64) = match parsed {
                     ParsedDrawing::PreConverted {
                         source_format,
                         layouts,
@@ -934,7 +958,9 @@ async fn upload_drawing_handler(
                         if layouts.is_empty() {
                             return Err(ApiError::internal("converter produced zero layouts"));
                         }
-                        // Persist source & rasters only after validation succeeds.
+                        let (matched_rasters, _matched_hashes, raster_bindings_u64) =
+                            filter_expected_rasters(normalized_rasters, &expected_rasters);
+                        // Persist source & matched rasters only after validation succeeds.
                         let src_slice = pack
                             .append_file_raw(VolumeKind::Source, src_path)
                             .map_err(|e| {
@@ -943,7 +969,7 @@ async fn upload_drawing_handler(
                         let PersistedRasters {
                             assets: raster_assets,
                             refs: raster_refs,
-                        } = persist_rasters_dedup(&pack, &repo, &normalized_rasters)?;
+                        } = persist_rasters_dedup(&pack, &repo, &matched_rasters)?;
 
                         for (idx, lay) in layouts.into_iter().enumerate() {
                             let xcf_slice = pack
@@ -1054,6 +1080,8 @@ async fn upload_drawing_handler(
                     }
                     ParsedDrawing::Cad(doc) => {
                         let expected_rasters = collect_referenced_rasters(&doc);
+                        let (matched_rasters, raster_hashes, raster_bindings_u64) =
+                            filter_expected_rasters(normalized_rasters, &expected_rasters);
                         let opts = VectorizeOptions {
                             progressive_threshold_prims: progressive_threshold,
                             raster_hashes: raster_hashes.clone(),
@@ -1100,7 +1128,7 @@ async fn upload_drawing_handler(
                         let PersistedRasters {
                             assets: raster_assets,
                             refs: raster_refs,
-                        } = persist_rasters_dedup(&pack, &repo, &normalized_rasters)?;
+                        } = persist_rasters_dedup(&pack, &repo, &matched_rasters)?;
 
                         let mut primary_bundle_opt = Some(primary_bundle);
                         for idx in 0..total_layouts {
@@ -1379,7 +1407,11 @@ async fn upload_drawing_handler(
                             ApiError::internal(format!("failed persisting metadata: {e}"))
                         })?;
 
-                        (doc.source_format.clone(), expected_rasters)
+                        (
+                            doc.source_format.clone(),
+                            expected_rasters,
+                            raster_bindings_u64,
+                        )
                     }
                 };
 
@@ -1634,10 +1666,18 @@ async fn upload_companion_images_handler(
             normalized.push(normalize_raster_upload(name, bytes)?);
         }
 
-        // Persist into vol=4 + upsert metadata ONLY — never rewrite any immutable XCF slice!
-        let PersistedRasters { assets, refs } = persist_rasters_dedup(&pack, &repo, &normalized)?;
-        repo.upsert_raster_assets_and_refs(&rev_id, &assets, &refs)
-            .map_err(|e| ApiError::internal(format!("failed binding companion images: {e}")))?;
+        let expected_rasters = repo
+            .get_expected_rasters_for_revision(&rev_id)
+            .map_err(|e| ApiError::internal(format!("failed loading expected rasters: {e}")))?;
+        let (matched_rasters, _, _) = filter_expected_rasters(normalized, &expected_rasters);
+
+        // Persist matched rasters into vol=4 + upsert metadata ONLY — never rewrite any immutable XCF slice!
+        let PersistedRasters { assets, refs } =
+            persist_rasters_dedup(&pack, &repo, &matched_rasters)?;
+        if !refs.is_empty() {
+            repo.upsert_raster_assets_and_refs(&rev_id, &assets, &refs)
+                .map_err(|e| ApiError::internal(format!("failed binding companion images: {e}")))?;
+        }
 
         load_drawing_detail_dto(&repo, &doc_id_c)
             .map_err(|e| ApiError::internal(format!("failed reloading drawing detail: {e}")))?
@@ -2282,5 +2322,55 @@ pub fn build_app_router() -> Router {
             .route("/healthz", get(health_handler))
             .route("/api/v1/health", get(health_handler))
             .layer(middleware::from_fn(cors_layer)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_server_config_enables_300k_progressive_threshold() {
+        let cfg_new = ServerConfig::new("./tmp-data");
+        assert_eq!(cfg_new.progressive_threshold_prims, 300_000);
+        assert_eq!(
+            cfg_new.progressive_threshold_prims,
+            xcad_vectorizer::COMPACT_PRIMITIVE_THRESHOLD
+        );
+
+        let cfg_default = ServerConfig::default();
+        assert_eq!(cfg_default.progressive_threshold_prims, 300_000);
+    }
+
+    #[test]
+    fn filter_expected_rasters_excludes_unreferenced_batch_images() {
+        let rasters = vec![
+            NormalizedRaster {
+                normalized_basename: "a_only.png".to_string(),
+                mime_type: "image/png",
+                width: 16,
+                height: 16,
+                stored_bytes: vec![1, 2, 3],
+                asset_hash64: 0x1111,
+            },
+            NormalizedRaster {
+                normalized_basename: "shared.png".to_string(),
+                mime_type: "image/png",
+                width: 16,
+                height: 16,
+                stored_bytes: vec![4, 5, 6],
+                asset_hash64: 0x2222,
+            },
+        ];
+
+        // Drawing B only references `shared.png`: `a_only.png` MUST be filtered out!
+        let expected_b = vec!["shared.png".to_string()];
+        let (matched, hashes, bindings) = filter_expected_rasters(rasters, &expected_b);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].normalized_basename, "shared.png");
+        assert!(hashes.contains_key("shared.png"));
+        assert!(!hashes.contains_key("a_only.png"));
+        assert_eq!(bindings.len(), 1);
+        assert!(!bindings.contains_key("a_only.png"));
     }
 }
