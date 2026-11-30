@@ -18,6 +18,13 @@ pub const LOD0_TIER0_HARD_CAP_PRIMS: usize = 250_000;
 pub const LOD0_BACKBONE_BUDGET_PRIMS: usize = 150_000;
 /// Threshold above which progressive tile grids upgrade from `4x4` (`grid_order=2`) to `8x8` (`grid_order=3`).
 pub const TILE_GRID_8X8_THRESHOLD_PRIMS: usize = 1_200_000;
+/// Single-cell primitive threshold above which a dense Hilbert cell is deterministically sub-chunked
+/// into multiple tight-bbox `ProgressiveTile` frames to prevent mega-tiles.
+pub const HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS: usize = 400_000;
+/// Target primitive budget per sub-chunked tile when splitting an oversized Hilbert cell.
+pub const HILBERT_SUBCHUNK_TARGET_PRIMS: usize = 250_000;
+/// Hard cap on total progressive tiles per layout (`frame_id = 1..=64` fits cleanly in 8-bit `entity_ref`).
+pub const MAX_PROGRESSIVE_TILES: usize = 64;
 
 /// Normalizes a CAD `IMAGEDEF` path or uploaded raster filename to its canonical match key:
 /// splits on both `/` and `\`, takes the final segment, applies Unicode NFC normalization,
@@ -37,6 +44,205 @@ pub fn normalize_raster_basename(raw_path: &str) -> String {
         return String::new();
     }
     last_seg.nfc().collect::<String>().to_lowercase()
+}
+
+/// Deterministically sub-chunks oversized Hilbert cells (`cell_prims > trigger_prims`) into
+/// spatially coherent tiles targeting `<= target_prims` primitives per tile while strictly
+/// preserving entity granularity and capping total output tiles at `<= max_tiles` (`64`).
+pub(crate) fn subchunk_hilbert_cells(
+    cells: BTreeMap<u32, (u8, u8, Vec<usize>)>,
+    ent_prim_counts: &[usize],
+    raw_entities: &[RawEntityMeta],
+    trigger_prims: usize,
+    target_prims: usize,
+    max_tiles: usize,
+) -> Vec<(u8, u8, u32, Vec<usize>)> {
+    if cells.is_empty() {
+        return Vec::new();
+    }
+    let target = target_prims.max(1);
+    let mut entries: Vec<(u32, u8, u8, Vec<usize>, usize, usize)> = cells
+        .into_iter()
+        .map(|(hcode, (gx, gy, ents))| {
+            let prims: usize = ents
+                .iter()
+                .map(|&idx| ent_prim_counts.get(idx).copied().unwrap_or(0))
+                .sum();
+            (hcode, gx, gy, ents, prims, 1usize)
+        })
+        .collect();
+
+    // If oversized cells need more slots than currently free (e.g. a full 64-cell 8x8 grid
+    // containing a 2M-prim dense cell), coalesce adjacent tiny Hilbert neighbors whose combined
+    // load stays <= `target / 2` so oversized cells are never starved of split slots.
+    let needed_extra: usize = entries
+        .iter()
+        .map(|&(_, _, _, ref ents, prims, _)| {
+            if prims > trigger_prims && ents.len() > 1 {
+                prims.div_ceil(target).min(ents.len()).saturating_sub(1)
+            } else {
+                0
+            }
+        })
+        .sum();
+    let tiny_merge_cap = (target / 2).max(1);
+    while max_tiles.saturating_sub(entries.len()) < needed_extra && entries.len() >= 2 {
+        let mut best_pair: Option<(usize, usize)> = None;
+        for i in 0..(entries.len() - 1) {
+            let p_a = entries[i].4;
+            let p_b = entries[i + 1].4;
+            if p_a > trigger_prims || p_b > trigger_prims {
+                continue;
+            }
+            let combined = p_a.saturating_add(p_b);
+            if combined > tiny_merge_cap {
+                continue;
+            }
+            if best_pair.is_none_or(|(_, best_sum)| combined < best_sum) {
+                best_pair = Some((i, combined));
+            }
+        }
+        let Some((idx, _)) = best_pair else {
+            break;
+        };
+        let next_entry = entries.remove(idx + 1);
+        entries[idx].3.extend(next_entry.3);
+        entries[idx].4 = entries[idx].4.saturating_add(next_entry.4);
+    }
+
+    let mut extra_budget = max_tiles.saturating_sub(entries.len());
+    if extra_budget > 0 {
+        // Greedily allocate extra tile slots to oversized cells with the highest current
+        // primitives-per-chunk ratio (tie-breaking deterministically by ascending `hcode`).
+        while extra_budget > 0 {
+            let mut best_idx: Option<usize> = None;
+            let mut best_load: usize = 0;
+            for (i, &(_, _, _, ref ents, prims, chunks)) in entries.iter().enumerate() {
+                if prims <= trigger_prims || ents.len() <= chunks {
+                    continue;
+                }
+                let desired = prims.div_ceil(target).min(ents.len());
+                if chunks >= desired {
+                    continue;
+                }
+                let load = prims.div_ceil(chunks);
+                if load > best_load {
+                    best_load = load;
+                    best_idx = Some(i);
+                }
+            }
+            let Some(idx) = best_idx else {
+                break;
+            };
+            entries[idx].5 += 1;
+            extra_budget -= 1;
+        }
+    }
+
+    let mut out: Vec<(u8, u8, u32, Vec<usize>)> = Vec::with_capacity(entries.len());
+    for (hcode, gx, gy, ents, total_cell_prims, k_chunks) in entries {
+        if k_chunks <= 1 || ents.len() <= 1 {
+            out.push((gx, gy, hcode << 8, ents));
+            continue;
+        }
+
+        // Sort entities inside the oversized cell along a local 16x16 Hilbert curve over the
+        // cell's own tight entity-center bounds so every sub-tile gets a tight spatial bbox.
+        let mut cmin_x = f64::INFINITY;
+        let mut cmin_y = f64::INFINITY;
+        let mut cmax_x = f64::NEG_INFINITY;
+        let mut cmax_y = f64::NEG_INFINITY;
+        for &idx in &ents {
+            if let Some(meta) = raw_entities.get(idx) {
+                if meta.has_bounds {
+                    let cx = 0.5 * (meta.min_x + meta.max_x);
+                    let cy = 0.5 * (meta.min_y + meta.max_y);
+                    if cx.is_finite() && cy.is_finite() {
+                        cmin_x = cmin_x.min(cx);
+                        cmin_y = cmin_y.min(cy);
+                        cmax_x = cmax_x.max(cx);
+                        cmax_y = cmax_y.max(cy);
+                    }
+                }
+            }
+        }
+        let span_x = if cmin_x.is_finite() {
+            (cmax_x - cmin_x).max(0.0)
+        } else {
+            0.0
+        };
+        let span_y = if cmin_y.is_finite() {
+            (cmax_y - cmin_y).max(0.0)
+        } else {
+            0.0
+        };
+
+        const LOCAL_GRID: u32 = 16;
+        let mut keyed: Vec<(u32, usize)> = ents
+            .into_iter()
+            .map(|idx| {
+                let key = match raw_entities.get(idx) {
+                    Some(meta) if meta.has_bounds && cmin_x.is_finite() => {
+                        let cx = 0.5 * (meta.min_x + meta.max_x);
+                        let cy = 0.5 * (meta.min_y + meta.max_y);
+                        let u = if span_x > 1.0e-12 {
+                            ((cx - cmin_x) / span_x).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let v = if span_y > 1.0e-12 {
+                            ((cy - cmin_y) / span_y).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let lx = ((u * f64::from(LOCAL_GRID)).floor() as u32).min(LOCAL_GRID - 1);
+                        let ly = ((v * f64::from(LOCAL_GRID)).floor() as u32).min(LOCAL_GRID - 1);
+                        xy_to_hilbert(LOCAL_GRID, lx, ly)
+                    }
+                    _ => 0,
+                };
+                (key, idx)
+            })
+            .collect();
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let ents: Vec<usize> = keyed.into_iter().map(|(_, idx)| idx).collect();
+
+        let mut remaining_prims = total_cell_prims;
+        let total_ents = ents.len();
+        let mut cursor = 0usize;
+        for chunk_i in 0..k_chunks {
+            if cursor >= total_ents {
+                break;
+            }
+            let sub_idx = chunk_i as u32;
+            let remaining_chunks = k_chunks - chunk_i;
+            if remaining_chunks == 1 {
+                out.push((gx, gy, (hcode << 8) | sub_idx, ents[cursor..].to_vec()));
+                break;
+            }
+            let step_cap = remaining_prims.div_ceil(remaining_chunks).max(1);
+            let max_end = total_ents - (remaining_chunks - 1);
+            let mut end = cursor;
+            let mut acc_prims = 0usize;
+            while end < max_end {
+                let p = ent_prim_counts.get(ents[end]).copied().unwrap_or(0);
+                if end > cursor && acc_prims.saturating_add(p) > step_cap {
+                    break;
+                }
+                acc_prims = acc_prims.saturating_add(p);
+                end += 1;
+            }
+            if end == cursor {
+                acc_prims = ent_prim_counts.get(ents[cursor]).copied().unwrap_or(0);
+                end = cursor + 1;
+            }
+            out.push((gx, gy, (hcode << 8) | sub_idx, ents[cursor..end].to_vec()));
+            remaining_prims = remaining_prims.saturating_sub(acc_prims);
+            cursor = end;
+        }
+    }
+
+    out
 }
 
 /// Converts a 2D grid coordinate `(x, y)` inside an `n × n` power-of-two grid (`n = 2^order`)
@@ -112,18 +318,12 @@ pub(crate) fn build_search_index_scene(
             continue;
         }
         debug_assert_eq!(run.text.chars().count(), run.char_boxes.len());
-        let (text_off, text_len) = pool
-            .push(&run.text)
-            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-        let chr_start = u32::try_from(char_boxes.len())
-            .map_err(|_| VectorizeError::Encode("CHR0 length overflow".to_string()))?;
-        let chr_count = u32::try_from(run.char_boxes.len())
-            .map_err(|_| VectorizeError::Encode("SRH0 chr_count overflow".to_string()))?;
-
+        let mut run_boxes = Vec::with_capacity(run.char_boxes.len());
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
         let mut max_y = f32::NEG_INFINITY;
+        let mut all_finite = true;
 
         for cb in &run.char_boxes {
             let o = wcs_to_rte(cb.origin, origin);
@@ -135,26 +335,44 @@ pub(crate) fn build_search_index_scene(
                 [o[0] + v[0], o[1] + v[1]],
                 [o[0] + u[0] + v[0], o[1] + u[1] + v[1]],
             ];
-            for c in corners {
-                if c[0].is_finite() && c[1].is_finite() {
-                    min_x = min_x.min(c[0]);
-                    min_y = min_y.min(c[1]);
-                    max_x = max_x.max(c[0]);
-                    max_y = max_y.max(c[1]);
-                }
+            if !o[0].is_finite()
+                || !o[1].is_finite()
+                || !u[0].is_finite()
+                || !u[1].is_finite()
+                || !v[0].is_finite()
+                || !v[1].is_finite()
+                || !corners.iter().all(|c| c[0].is_finite() && c[1].is_finite())
+            {
+                all_finite = false;
+                break;
             }
-            char_boxes.push(XcfCharBox {
+            for c in corners {
+                min_x = min_x.min(c[0]);
+                min_y = min_y.min(c[1]);
+                max_x = max_x.max(c[0]);
+                max_y = max_y.max(c[1]);
+            }
+            run_boxes.push(XcfCharBox {
                 origin_rte: o,
                 adv_u: u,
                 height_v: v,
             });
         }
 
-        let bbox_rte = if min_x.is_finite() {
-            [min_x, min_y, max_x, max_y]
-        } else {
-            [0.0; 4]
-        };
+        if !all_finite || !min_x.is_finite() {
+            continue;
+        }
+
+        let (text_off, text_len) = pool
+            .push(&run.text)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let chr_start = u32::try_from(char_boxes.len())
+            .map_err(|_| VectorizeError::Encode("CHR0 length overflow".to_string()))?;
+        let chr_count = u32::try_from(run_boxes.len())
+            .map_err(|_| VectorizeError::Encode("SRH0 chr_count overflow".to_string()))?;
+        char_boxes.extend(run_boxes);
+
+        let bbox_rte = [min_x, min_y, max_x, max_y];
 
         let entity_ref = entity_remap
             .get(run.entity_idx as usize)
@@ -425,6 +643,17 @@ pub(crate) fn partition_progressive_layout(
         }
     }
 
+    // Sub-chunk any single dense Hilbert cell exceeding `HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS`
+    // into multiple spatially coherent tiles (`<= 250k` prims target, `<= 64` tiles total).
+    let chunked_tiles = subchunk_hilbert_cells(
+        cell_entities,
+        &ent_prim_counts,
+        input.raw_entities,
+        HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
+        HILBERT_SUBCHUNK_TARGET_PRIMS,
+        MAX_PROGRESSIVE_TILES,
+    );
+
     // Build global `orig_entity_idx -> (frame_id, local_entity_idx)` map.
     // `frame_id = 0` for `LOD0`, `frame_id = tile_idx + 1` for each non-empty Hilbert tile.
     let mut entity_remap: Vec<Option<(u8, u32)>> = vec![None; n_entities];
@@ -434,11 +663,11 @@ pub(crate) fn partition_progressive_layout(
         lod0_entities.push(input.xcf_entities[orig_idx]);
     }
 
-    let tile_count = cell_entities.len();
+    let tile_count = chunked_tiles.len();
     let mut tile_meta: Vec<(u16, u8, u8, u32)> = Vec::with_capacity(tile_count);
     let mut tile_entities_buckets: Vec<Vec<XcfEntityRecord>> = Vec::with_capacity(tile_count);
 
-    for (tile_idx, (hcode, (gx, gy, orig_list))) in cell_entities.into_iter().enumerate() {
+    for (tile_idx, (gx, gy, hcode, orig_list)) in chunked_tiles.into_iter().enumerate() {
         let frame_id = (tile_idx + 1) as u8;
         let mut local_ents = Vec::with_capacity(orig_list.len());
         for (local_idx, orig_idx) in orig_list.into_iter().enumerate() {
@@ -1488,6 +1717,528 @@ mod tests {
                 prop_assert!((w[1].origin_rte[0] - expected_next[0]).abs() < 1e-2);
                 prop_assert!((w[1].origin_rte[1] - expected_next[1]).abs() < 1e-2);
             }
+        }
+    }
+
+    #[test]
+    fn discards_1e219_outlier_without_poisoning_extents_or_emitting_inf_rte() {
+        let mut doc = CadDocument::new("DXF");
+        doc.image_defs.insert(900, "site_plan.png".to_string());
+        doc.layouts.push(CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 1,
+                        layer: "0".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [1000.0, 500.0, 0.0],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 2,
+                        layer: "0".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Line {
+                        start: [-6.171_184_269_216_957e219, -6.378_485_032_782_385e216, 0.0],
+                        end: [6.171_184_269_216_957e219, 6.378_485_032_782_385e216, 0.0],
+                    },
+                },
+                // Valid text + corrupt 1e+219 text (must never leak ±Inf into SRH0/CHR0).
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 3,
+                        layer: "0".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Text {
+                        raw_text: "VALID".to_string(),
+                        ins_pt: [100.0, 100.0, 0.0],
+                        align_pt: [100.0, 100.0],
+                        height: 20.0,
+                        rotation_rad: 0.0,
+                        width_factor: 1.0,
+                        oblique_rad: 0.0,
+                        style: "STANDARD".to_string(),
+                        horiz_align: 0,
+                        vert_align: 0,
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 4,
+                        layer: "0".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Text {
+                        raw_text: "CORRUPT_OUTLIER".to_string(),
+                        ins_pt: [1.0e219, 1.0e219, 0.0],
+                        align_pt: [1.0e219, 1.0e219],
+                        height: 20.0,
+                        rotation_rad: 0.0,
+                        width_factor: 1.0,
+                        oblique_rad: 0.0,
+                        style: "STANDARD".to_string(),
+                        horiz_align: 0,
+                        vert_align: 0,
+                    },
+                },
+                // Cropped image with corrupt clip polygon vertex (must be dropped, NOT rendered unmasked!).
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 5,
+                        layer: "0".to_string(),
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::RasterImage(CadRasterImage {
+                        ins_pt: [10.0, 10.0, 0.0],
+                        u_vec: [1.0, 0.0, 0.0],
+                        v_vec: [0.0, 1.0, 0.0],
+                        image_size: [100.0, 100.0],
+                        imagedef_handle: 900,
+                        display_flags: 0x05,
+                        clipping_enabled: true,
+                        clip_boundary_type: 2,
+                        clip_inverted: false,
+                        fade: 0,
+                        clip_verts: vec![[0.0, 0.0], [1.0e219, 0.0], [50.0, 50.0]],
+                    }),
+                },
+            ],
+        });
+        // Paper Space layout with a viewport whose clip_polygon contains a 1e219 outlier:
+        // must cleanly fall back to rectangular viewport across extents, border, and VPC0.
+        doc.layouts.push(CadLayout {
+            name: "Sheet1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![CadEntity {
+                common: CadEntityCommon {
+                    handle: 20,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+                    id: 2,
+                    active: true,
+                    paper_center: [200.0, 150.0],
+                    paper_size: [200.0, 100.0],
+                    model_target: [500.0, 250.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 500.0,
+                    view_twist_rad: 0.0,
+                    status_flags: 0,
+                    frozen_layers: Vec::new(),
+                    clip_polygon: vec![[100.0, 100.0], [1.0e219, 100.0], [300.0, 200.0]],
+                }),
+            }],
+        });
+
+        let bundles = vectorize_document_bundles(&doc, &VectorizeOptions::default()).unwrap();
+        let scene = &bundles[0].primary_scene;
+        assert!(
+            scene
+                .head
+                .wcs_extents
+                .iter()
+                .all(|v| v.is_finite() && v.abs() <= 2000.0),
+            "Model extents must remain bounded: {:?}",
+            scene.head.wcs_extents
+        );
+        assert!(
+            !scene.lines.is_empty(),
+            "valid line and SHX strokes for VALID text must be emitted"
+        );
+        assert!(
+            scene.images.is_empty(),
+            "cropped image with corrupt clip polygon must be dropped rather than rendered unmasked"
+        );
+        for l in &scene.lines {
+            assert!(l.p0[0].is_finite() && l.p0[1].is_finite());
+            assert!(l.p1[0].is_finite() && l.p1[1].is_finite());
+            let ent_handle = scene.entities[l.entity_idx as usize].handle;
+            assert_ne!(ent_handle, 2, "corrupt 1e219 line must be discarded");
+            assert_ne!(ent_handle, 4, "corrupt 1e219 text must be discarded");
+        }
+        // Search index must exclude corrupt 1e219 text and contain only finite CHR0 entries.
+        let search = &bundles[0].search_scene;
+        assert_eq!(search.search_runs.len(), 1);
+        for cb in &search.char_boxes {
+            assert!(cb.origin_rte[0].is_finite() && cb.origin_rte[1].is_finite());
+            assert!(cb.adv_u[0].is_finite() && cb.adv_u[1].is_finite());
+            assert!(cb.height_v[0].is_finite() && cb.height_v[1].is_finite());
+        }
+        // Paper Space viewport with corrupt clip_polygon degrades consistently to rectangular.
+        let paper = &bundles[1].primary_scene;
+        assert_eq!(paper.head.wcs_extents, [100.0, 100.0, 300.0, 200.0]);
+        assert_eq!(paper.viewports.len(), 1);
+        assert_eq!(paper.viewports[0].clip_vert_count, 0);
+        assert!(paper.clip_verts.is_empty());
+    }
+
+    #[test]
+    fn dense_hilbert_cell_subchunks_deterministically_under_64_tiles_with_tight_bboxes() {
+        // Build 2 spatially distant clusters:
+        // - Cluster A at [0..1000, 0..1000]: 1,000 entities x 500 prims = 500,000 prims in 1 Hilbert cell!
+        // - Cluster B at [1_000_000..1_001_000, 1_000_000..1_001_000]: 5 entities x 10 prims = 50 prims in 1 Hilbert cell!
+        let mut raw_entities = Vec::new();
+        let mut ent_prim_counts = Vec::new();
+        let mut cells: BTreeMap<u32, (u8, u8, Vec<usize>)> = BTreeMap::new();
+
+        let mut cluster_a_ids = Vec::new();
+        for i in 0..1_000usize {
+            let gx = (i % 40) as f64 * 25.0;
+            let gy = (i / 40) as f64 * 40.0;
+            raw_entities.push(RawEntityMeta {
+                handle: (i + 1) as u64,
+                min_x: gx,
+                min_y: gy,
+                max_x: gx + 10.0,
+                max_y: gy + 10.0,
+                has_bounds: true,
+                geom_hash32: i as u32,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+                max_text_height: 0.0,
+            });
+            ent_prim_counts.push(500);
+            cluster_a_ids.push(i);
+        }
+        cells.insert(0, (0, 0, cluster_a_ids));
+
+        let mut cluster_b_ids = Vec::new();
+        for j in 0..5usize {
+            let idx = raw_entities.len();
+            raw_entities.push(RawEntityMeta {
+                handle: (idx + 1) as u64,
+                min_x: 1_000_000.0 + j as f64 * 10.0,
+                min_y: 1_000_000.0,
+                max_x: 1_000_005.0 + j as f64 * 10.0,
+                max_y: 1_000_005.0,
+                has_bounds: true,
+                geom_hash32: idx as u32,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+                max_text_height: 0.0,
+            });
+            ent_prim_counts.push(10);
+            cluster_b_ids.push(idx);
+        }
+        cells.insert(42, (7, 7, cluster_b_ids));
+
+        let run1 = subchunk_hilbert_cells(
+            cells.clone(),
+            &ent_prim_counts,
+            &raw_entities,
+            HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
+            HILBERT_SUBCHUNK_TARGET_PRIMS,
+            MAX_PROGRESSIVE_TILES,
+        );
+        let run2 = subchunk_hilbert_cells(
+            cells,
+            &ent_prim_counts,
+            &raw_entities,
+            HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
+            HILBERT_SUBCHUNK_TARGET_PRIMS,
+            MAX_PROGRESSIVE_TILES,
+        );
+
+        assert_eq!(run1, run2, "sub-chunking must be 100% deterministic");
+        assert!(
+            run1.len() >= 3,
+            "500k dense cell must split into >= 2 sub-tiles (+1 for Cluster B)"
+        );
+        assert!(run1.len() <= MAX_PROGRESSIVE_TILES);
+
+        let mut seen = std::collections::HashSet::new();
+        let mut prev_hcode: Option<u32> = None;
+        for &(_gx, _gy, hcode, ref ents) in &run1 {
+            assert!(!ents.is_empty());
+            if let Some(prev) = prev_hcode {
+                assert!(
+                    hcode > prev,
+                    "P-09 invariant violated: tile hilbert_code {hcode} not strictly > {prev}"
+                );
+            }
+            prev_hcode = Some(hcode);
+            let prims: usize = ents.iter().map(|&idx| ent_prim_counts[idx]).sum();
+            if (hcode >> 8) == 0 {
+                assert!(
+                    prims <= HILBERT_SUBCHUNK_TARGET_PRIMS,
+                    "sub-chunked dense tile prims {prims} exceeded target {HILBERT_SUBCHUNK_TARGET_PRIMS}"
+                );
+            }
+            for &idx in ents {
+                assert!(seen.insert(idx), "duplicate entity {idx} across tiles");
+            }
+        }
+        assert_eq!(seen.len(), raw_entities.len(), "100% entity conservation");
+
+        // 2. Dynamic tail-chunk balancing: 6 chunky entities x 160k = 960k into 4 chunks must cap at 320k (not 480k).
+        let chunky_raw: Vec<RawEntityMeta> = (0..6usize)
+            .map(|i| RawEntityMeta {
+                handle: (i + 1) as u64,
+                min_x: i as f64 * 100.0,
+                min_y: 0.0,
+                max_x: i as f64 * 100.0 + 10.0,
+                max_y: 10.0,
+                has_bounds: true,
+                geom_hash32: i as u32,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+                max_text_height: 0.0,
+            })
+            .collect();
+        let chunky_counts = vec![160_000usize; 6];
+        let mut chunky_cells = BTreeMap::new();
+        chunky_cells.insert(0u32, (0u8, 0u8, (0..6usize).collect()));
+        let chunky_out = subchunk_hilbert_cells(
+            chunky_cells,
+            &chunky_counts,
+            &chunky_raw,
+            HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
+            HILBERT_SUBCHUNK_TARGET_PRIMS,
+            MAX_PROGRESSIVE_TILES,
+        );
+        assert_eq!(chunky_out.len(), 4);
+        let max_chunk_prims = chunky_out
+            .iter()
+            .map(|(_, _, _, ents)| ents.iter().map(|&i| chunky_counts[i]).sum::<usize>())
+            .max()
+            .unwrap();
+        assert!(
+            max_chunk_prims <= 320_000,
+            "dynamic step_cap must avoid 480k tail dump; got {max_chunk_prims}"
+        );
+
+        // 3. 64-cell starvation guard: full 8x8 grid (63 tiny 1k cells + 1 dense 2M cell with 20 entities)
+        //    must coalesce adjacent tiny cells so the 2M cell splits into multiple <=250k tiles while
+        //    total tiles stay <= 64 and hilbert_code stays strictly increasing.
+        let mut full_raw = Vec::new();
+        let mut full_counts = Vec::new();
+        let mut full_cells = BTreeMap::new();
+        for cell_id in 0..64u32 {
+            let gx = (cell_id % 8) as u8;
+            let gy = (cell_id / 8) as u8;
+            if cell_id == 30 {
+                let mut dense_ents = Vec::new();
+                for k in 0..20usize {
+                    let idx = full_raw.len();
+                    full_raw.push(RawEntityMeta {
+                        handle: (idx + 1) as u64,
+                        min_x: k as f64 * 10.0,
+                        min_y: 0.0,
+                        max_x: k as f64 * 10.0 + 5.0,
+                        max_y: 5.0,
+                        has_bounds: true,
+                        geom_hash32: idx as u32,
+                        layer_id: 0,
+                        entity_kind: 1,
+                        viewport_id: 0,
+                        max_text_height: 0.0,
+                    });
+                    full_counts.push(100_000);
+                    dense_ents.push(idx);
+                }
+                full_cells.insert(cell_id, (gx, gy, dense_ents));
+            } else {
+                let idx = full_raw.len();
+                full_raw.push(RawEntityMeta {
+                    handle: (idx + 1) as u64,
+                    min_x: cell_id as f64 * 100.0,
+                    min_y: 100.0,
+                    max_x: cell_id as f64 * 100.0 + 5.0,
+                    max_y: 105.0,
+                    has_bounds: true,
+                    geom_hash32: idx as u32,
+                    layer_id: 0,
+                    entity_kind: 1,
+                    viewport_id: 0,
+                    max_text_height: 0.0,
+                });
+                full_counts.push(1_000);
+                full_cells.insert(cell_id, (gx, gy, vec![idx]));
+            }
+        }
+        let full_out = subchunk_hilbert_cells(
+            full_cells,
+            &full_counts,
+            &full_raw,
+            HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
+            HILBERT_SUBCHUNK_TARGET_PRIMS,
+            MAX_PROGRESSIVE_TILES,
+        );
+        assert!(full_out.len() <= MAX_PROGRESSIVE_TILES);
+        let dense_tiles: Vec<usize> = full_out
+            .iter()
+            .filter(|(_, _, hc, _)| (*hc >> 8) == 30)
+            .map(|(_, _, _, ents)| ents.iter().map(|&i| full_counts[i]).sum::<usize>())
+            .collect();
+        assert!(
+            dense_tiles.len() >= 8,
+            "2M cell on full 64-cell grid must not be starved; got {} tiles",
+            dense_tiles.len()
+        );
+        assert!(
+            dense_tiles.iter().all(|&p| p <= 300_000),
+            "dense sub-tiles must stay balanced: {dense_tiles:?}"
+        );
+        let mut prev_hc: Option<u32> = None;
+        let mut full_seen = std::collections::HashSet::new();
+        for &(_, _, hc, ref ents) in &full_out {
+            if let Some(p) = prev_hc {
+                assert!(hc > p, "hilbert_code {hc} must be strictly > {p}");
+            }
+            prev_hc = Some(hc);
+            for &idx in ents {
+                assert!(full_seen.insert(idx));
+            }
+        }
+        assert_eq!(full_seen.len(), full_raw.len());
+    }
+
+    #[test]
+    fn partition_progressive_layout_serialization_preserves_strictly_increasing_hilbert_code_on_split(
+    ) {
+        // End-to-end `partition_progressive_layout` serialization check: create 1 dense cell
+        // (> 400k prims across 8 entities) + 1 distant cell so sub-chunking triggers through
+        // full XCF serialization and `lod0.tiles[k].hilbert_code > prev` holds strictly.
+        let mut raw_entities = Vec::new();
+        let mut xcf_entities = Vec::new();
+        let mut lines = Vec::new();
+        let prims_per_dense_ent = 55_000usize; // 8 * 55k = 440k > 400k trigger
+        for e in 0..8usize {
+            let x0 = e as f64 * 10.0;
+            raw_entities.push(RawEntityMeta {
+                handle: (e + 1) as u64,
+                min_x: x0,
+                min_y: 0.0,
+                max_x: x0 + 5.0,
+                max_y: 5.0,
+                has_bounds: true,
+                geom_hash32: e as u32,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+                max_text_height: 0.0,
+            });
+            xcf_entities.push(XcfEntityRecord {
+                handle: (e + 1) as u64,
+                bbox_rte: [x0 as f32, 0.0, (x0 + 5.0) as f32, 5.0],
+                geom_hash32: e as u32,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            });
+            for p in 0..prims_per_dense_ent {
+                lines.push(XcfLineRecord {
+                    p0: [x0 as f32, (p % 5) as f32],
+                    p1: [(x0 + 5.0) as f32, (p % 5) as f32],
+                    rgba: [255, 255, 255, 255],
+                    layer_id: 0,
+                    lwt_01mm: 25,
+                    viewport_id: 0,
+                    order_and_flags: xcad_core::pack_order_and_flags(
+                        (e * prims_per_dense_ent + p) as u32,
+                        0,
+                    ),
+                    entity_idx: e as u32,
+                });
+            }
+        }
+        // Distant cell entity so dense cluster sits inside 1 Hilbert cell (hcode = 0).
+        let far_idx = raw_entities.len();
+        raw_entities.push(RawEntityMeta {
+            handle: 999,
+            min_x: 100_000.0,
+            min_y: 100_000.0,
+            max_x: 100_010.0,
+            max_y: 100_010.0,
+            has_bounds: true,
+            geom_hash32: 999,
+            layer_id: 0,
+            entity_kind: 1,
+            viewport_id: 0,
+            max_text_height: 0.0,
+        });
+        xcf_entities.push(XcfEntityRecord {
+            handle: 999,
+            bbox_rte: [100_000.0, 100_000.0, 100_010.0, 100_010.0],
+            geom_hash32: 999,
+            layer_id: 0,
+            entity_kind: 1,
+            viewport_id: 0,
+        });
+        lines.push(XcfLineRecord {
+            p0: [100_000.0, 100_000.0],
+            p1: [100_010.0, 100_010.0],
+            rgba: [255, 255, 255, 255],
+            layer_id: 0,
+            lwt_01mm: 25,
+            viewport_id: 0,
+            order_and_flags: xcad_core::pack_order_and_flags(lines.len() as u32, 0),
+            entity_idx: far_idx as u32,
+        });
+
+        let mut head = XcfScene::empty_model().head;
+        head.wcs_extents = [0.0, 0.0, 100_010.0, 100_010.0];
+        let layer_names = vec!["0".to_string()];
+
+        let output = partition_progressive_layout(PartitionInput {
+            head,
+            extents: [0.0, 0.0, 100_010.0, 100_010.0],
+            layer_names: &layer_names,
+            raw_entities: &raw_entities,
+            xcf_entities,
+            lines,
+            tris: Vec::new(),
+            texts: Vec::new(),
+            images: Vec::new(),
+            progressive_threshold_prims: 300_000,
+        })
+        .unwrap();
+
+        let mut lod0_scene = XcfScene::empty_model();
+        lod0_scene.head = head;
+        lod0_scene.lines = output.lod0_lines;
+        lod0_scene.entities = output.lod0_entities;
+        lod0_scene.tiles = output.lod0_tile_entries;
+        let lod0_raw_bytes = lod0_scene
+            .encode(XcfMode::ProgressiveLod0, XcfCompression::Raw)
+            .unwrap();
+        let (_, lod0) = validate_frame_both_paths(&lod0_raw_bytes);
+        assert!(
+            lod0.tiles.len() >= 3,
+            "expected split dense cell + distant cell (>= 3 tiles), got {}",
+            lod0.tiles.len()
+        );
+        let mut prev_hcode: Option<u32> = None;
+        for (k, tile) in output.tiles.iter().enumerate() {
+            let (hdr, scene) = validate_frame_both_paths(&tile.xcf_raw_bytes);
+            assert_eq!(hdr.mode().unwrap(), XcfMode::ProgressiveTile);
+            assert_eq!(scene.head, lod0.head);
+            assert_eq!(lod0.tiles[k].etag_xxh3, hdr.checksum_xxh3);
+            if let Some(prev) = prev_hcode {
+                assert!(
+                    lod0.tiles[k].hilbert_code > prev,
+                    "serialized TIL0[{k}].hilbert_code ({}) must be strictly > {prev}",
+                    lod0.tiles[k].hilbert_code
+                );
+            }
+            prev_hcode = Some(lod0.tiles[k].hilbert_code);
         }
     }
 }

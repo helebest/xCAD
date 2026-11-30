@@ -1,7 +1,9 @@
 //! Parameterized 2D geometry expansion for MEP custom entities
 //! (HVAC ducts, ventilation pipes, fittings/elbows/transitions, single/double pipes, cable trays).
 
-use crate::aec::arch::subtract_intervals;
+use crate::aec::arch::{
+    subtract_intervals, validate_aec_dim, validate_aec_entities, validate_aec_pt3,
+};
 use crate::aec::bitstream::{AecBitStreamReader, AecError};
 use crate::aec::cipher::{
     AecCipherCursor, AecEntityHeader, AecFittingBaseHeader, AecPipeBaseHeader, AecPipeProtoHeader,
@@ -83,14 +85,15 @@ pub fn parse_mep_entity(
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<MepParsedItem, AecError> {
-    // Fittings prefer ProxyGraphicsDecoder whenever proxy graphics are present (> 8 bytes).
+    // Fittings prefer ProxyGraphicsDecoder whenever proxy graphics are present (> 8 bytes)
+    // and decode into physically sane entities; corrupt proxies fall through to native parsing.
     if matches!(
         kind,
         AecClassKind::DuctElbow | AecClassKind::DuctTapered | AecClassKind::HvacFitting
     ) && custom.proxy_graphics.len() > 8
     {
         let decoded = ProxyGraphicsDecoder::decode(&custom.proxy_graphics, common, doc);
-        if !decoded.entities.is_empty() {
+        if !decoded.entities.is_empty() && validate_aec_entities(&decoded.entities).is_ok() {
             return Ok(MepParsedItem::Entities {
                 entities: decoded.entities,
                 synthetic_styles: decoded.synthetic_styles,
@@ -100,7 +103,7 @@ pub fn parse_mep_entity(
     }
 
     let header = AecEntityHeader::read(raw)?;
-    match kind {
+    let item = match kind {
         AecClassKind::HvacDuct => {
             parse_hvac_duct(raw, &header, common).map(|s| MepParsedItem::Segment(Box::new(s)))
         }
@@ -120,6 +123,26 @@ pub fn parse_mep_entity(
             parse_cable_tray(raw, &header, common).map(|s| MepParsedItem::Segment(Box::new(s)))
         }
         _ => Err(AecError::InvalidPayload("non-MEP class kind")),
+    }?;
+    validate_mep_parsed_item(&item)?;
+    Ok(item)
+}
+
+fn validate_mep_parsed_item(item: &MepParsedItem) -> Result<(), AecError> {
+    match item {
+        MepParsedItem::Entities { entities, .. } => validate_aec_entities(entities),
+        MepParsedItem::Segment(seg) => {
+            validate_aec_pt3(seg.start_pt)?;
+            validate_aec_pt3(seg.end_pt)?;
+            if let Some(mid) = seg.mid_pt {
+                validate_aec_pt3(mid)?;
+            }
+            validate_aec_dim(seg.width)?;
+            validate_aec_dim(seg.rung_spacing)?;
+            validate_aec_dim(seg.edge_line_width)?;
+            validate_aec_dim(seg.unit_scale)?;
+            Ok(())
+        }
     }
 }
 
@@ -1222,5 +1245,45 @@ mod tests {
         assert_eq!(dl_seg.label_top, "DN150");
         assert_eq!(dl_seg.label_bottom, "i=0.005");
         assert_eq!(dl_seg.width, 168.0);
+    }
+
+    #[test]
+    fn corrupt_fitting_proxy_is_rejected_by_bounds_guard() {
+        let doc = CadDocument::new("DWG");
+        let common = CadEntityCommon::default();
+        // Build a synthetic proxy graphics stream containing 8B header + opcode 6 (Polyline)
+        // with an extreme 1e200 coordinate that must fail `validate_aec_entities`.
+        let mut proxy = Vec::new();
+        let total_len: u32 = 8 + 60;
+        proxy.extend_from_slice(&total_len.to_le_bytes());
+        proxy.extend_from_slice(&1u32.to_le_bytes());
+        proxy.extend_from_slice(&60u32.to_le_bytes());
+        proxy.extend_from_slice(&6i32.to_le_bytes());
+        proxy.extend_from_slice(&2u32.to_le_bytes());
+        for c in [0.0_f64, 0.0, 0.0, 1.0e200, 0.0, 0.0] {
+            proxy.extend_from_slice(&c.to_le_bytes());
+        }
+        let decoded = ProxyGraphicsDecoder::decode(&proxy, &common, &doc);
+        assert!(
+            !decoded.entities.is_empty(),
+            "synthetic proxy stream should decode a polyline entity"
+        );
+        assert!(
+            validate_aec_entities(&decoded.entities).is_err(),
+            "1e200 proxy entity must fail validate_aec_entities"
+        );
+
+        let custom = CadCustomEntity {
+            dxf_class_name: AecClassKind::DuctElbow.canonical_dxf_name().to_string(),
+            proxy_graphics: proxy,
+            ..CadCustomEntity::default()
+        };
+        let mut r = AecBitStreamReader::from_custom_entity(&custom, "ANSI_1252");
+        // Empty entity_bits causes native parse_fitting fallback to return Err instead of
+        // returning the corrupt 1e200 proxy entities!
+        assert!(
+            parse_mep_entity(AecClassKind::DuctElbow, &custom, &mut r, &common, &doc).is_err(),
+            "corrupt fitting proxy must not be returned by parse_mep_entity"
+        );
     }
 }
