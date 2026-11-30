@@ -13,6 +13,7 @@ pub mod class_registry;
 pub mod mep;
 pub mod topology;
 
+use arch::parse_arch_entity_with_proxy;
 pub use arch::{
     materialize_arch_standalone, parse_arch_entity, ArchParsedItem, ColumnDescriptor,
     CornerWindowDescriptor, CurtainWallSpec, OpeningDescriptor, WallDescriptor, MAX_BLOCK_DEPTH,
@@ -83,7 +84,13 @@ pub fn expand_custom_entity(ent: &CadEntity, doc: &CadDocument) -> AecExpandOutp
                         };
                     }
                 }
-            } else if let Ok(parsed) = parse_arch_entity(kind, &mut reader, &ent.common, doc) {
+            } else if let Ok(parsed) = parse_arch_entity_with_proxy(
+                kind,
+                &mut reader,
+                &ent.common,
+                doc,
+                custom.proxy_graphics.len() > 8,
+            ) {
                 let entities = materialize_arch_standalone(&parsed);
                 if !entities.is_empty() {
                     return AecExpandOutput {
@@ -333,7 +340,13 @@ fn expand_entity_container(
                             }
                         }
                     }
-                } else if let Ok(parsed) = parse_arch_entity(kind, &mut reader, &ent.common, doc) {
+                } else if let Ok(parsed) = parse_arch_entity_with_proxy(
+                    kind,
+                    &mut reader,
+                    &ent.common,
+                    doc,
+                    custom.proxy_graphics.len() > 8,
+                ) {
                     match parsed {
                         ArchParsedItem::Entities(ents) => {
                             if !ents.is_empty() {

@@ -20,8 +20,9 @@ use crate::progressive::{
     ResolvedTextItem,
 };
 pub use crate::progressive::{
-    normalize_raster_basename, xy_to_hilbert, LOD0_BACKBONE_BUDGET_PRIMS,
-    LOD0_TIER0_HARD_CAP_PRIMS, TILE_GRID_8X8_THRESHOLD_PRIMS,
+    normalize_raster_basename, xy_to_hilbert, HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
+    HILBERT_SUBCHUNK_TARGET_PRIMS, LOD0_BACKBONE_BUDGET_PRIMS, LOD0_TIER0_HARD_CAP_PRIMS,
+    MAX_PROGRESSIVE_TILES, TILE_GRID_8X8_THRESHOLD_PRIMS,
 };
 use crate::text_layout::{
     route_mtext, route_single_line_text_for_style, RoutedCharBox, TextFontResources,
@@ -86,6 +87,34 @@ pub const MAX_LAYOUT_PRIMITIVES: usize = 4_000_000;
 pub const MAX_EXPANDED_BLOCKS: usize = 100_000;
 /// Hard safety budget on total `CHR0` character boxes per layout (guards against MINSERT text bombs).
 pub const MAX_SEARCH_CHAR_BOXES: usize = 2_000_000;
+/// Maximum safe absolute WCS coordinate (`|x|, |y| <= 1e12`); extreme corrupt outliers are
+/// discarded before layout extents computation so `HEAD.wcs_extents` and `f32` RTE streams are never poisoned.
+pub const MAX_SANE_WCS_COORD: f64 = 1.0e12;
+
+#[inline]
+fn is_sane_wcs_pt(p: [f64; 2]) -> bool {
+    p[0].is_finite()
+        && p[1].is_finite()
+        && p[0].abs() <= MAX_SANE_WCS_COORD
+        && p[1].abs() <= MAX_SANE_WCS_COORD
+}
+
+#[inline]
+fn rte_pt_finite(p: [f32; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite()
+}
+
+/// Returns a viewport's polygonal clip boundary when it has `>= 3` vertices and every vertex
+/// is within safe WCS bounds; otherwise returns an empty slice so Paper Space extents,
+/// culling, border emission, and `VPC0` all treat it consistently as rectangular.
+#[inline]
+fn valid_viewport_clip_polygon(clip_polygon: &[[f64; 2]]) -> &[[f64; 2]] {
+    if clip_polygon.len() >= 3 && clip_polygon.iter().all(|&pt| is_sane_wcs_pt(pt)) {
+        clip_polygon
+    } else {
+        &[]
+    }
+}
 /// Default CAD lineweight (`0.25 mm` = `25` in 0.01 mm units).
 const DEFAULT_LWT_01MM: u8 = 25;
 /// Base target chord-height tolerance in output units for adaptive curve tessellation.
@@ -279,7 +308,7 @@ pub(crate) struct RawEntityMeta {
 
 impl RawEntityMeta {
     fn include_pt(&mut self, p: [f64; 2]) {
-        if !p[0].is_finite() || !p[1].is_finite() {
+        if !is_sane_wcs_pt(p) {
             return;
         }
         if !self.has_bounds {
@@ -414,7 +443,7 @@ impl LayoutCollector {
     }
 
     fn include_layout_pt(&mut self, p: [f64; 2]) {
-        if !p[0].is_finite() || !p[1].is_finite() {
+        if !is_sane_wcs_pt(p) {
             return;
         }
         if !self.has_extents {
@@ -481,11 +510,7 @@ impl LayoutCollector {
     }
 
     fn push_line(&mut self, prim: RawLinePrim) -> Result<(), VectorizeError> {
-        if !prim.p0[0].is_finite()
-            || !prim.p0[1].is_finite()
-            || !prim.p1[0].is_finite()
-            || !prim.p1[1].is_finite()
-        {
+        if !is_sane_wcs_pt(prim.p0) || !is_sane_wcs_pt(prim.p1) {
             return Ok(());
         }
         if self.culled_by_viewport(
@@ -515,13 +540,7 @@ impl LayoutCollector {
     }
 
     fn push_tri(&mut self, prim: RawTriPrim) -> Result<(), VectorizeError> {
-        if !prim.v0[0].is_finite()
-            || !prim.v0[1].is_finite()
-            || !prim.v1[0].is_finite()
-            || !prim.v1[1].is_finite()
-            || !prim.v2[0].is_finite()
-            || !prim.v2[1].is_finite()
-        {
+        if !is_sane_wcs_pt(prim.v0) || !is_sane_wcs_pt(prim.v1) || !is_sane_wcs_pt(prim.v2) {
             return Ok(());
         }
         if self.culled_by_viewport(
@@ -554,7 +573,11 @@ impl LayoutCollector {
     }
 
     fn push_text(&mut self, prim: RawTextPrim) -> Result<(), VectorizeError> {
-        if !prim.anchor[0].is_finite() || !prim.anchor[1].is_finite() {
+        if !is_sane_wcs_pt(prim.anchor)
+            || !is_sane_wcs_pt(prim.basis_u)
+            || !is_sane_wcs_pt(prim.basis_v)
+            || !prim.advance_units.is_finite()
+        {
             return Ok(());
         }
         // Compute accurate bounding box from all 4 transformed corners of the text run, and use
@@ -571,6 +594,9 @@ impl LayoutCollector {
                 prim.anchor[1] + u_vec[1] + v_vec[1],
             ],
         ];
+        if !corners.iter().all(|&c| is_sane_wcs_pt(c)) {
+            return Ok(());
+        }
         let cull_corners = [
             [
                 prim.anchor[0] - 0.5 * v_vec[0],
@@ -628,13 +654,13 @@ impl LayoutCollector {
     }
 
     fn push_image(&mut self, prim: RawImagePrim) -> Result<(), VectorizeError> {
-        if !prim.origin[0].is_finite()
-            || !prim.origin[1].is_finite()
-            || !prim.u_extent[0].is_finite()
-            || !prim.u_extent[1].is_finite()
-            || !prim.v_extent[0].is_finite()
-            || !prim.v_extent[1].is_finite()
+        if !is_sane_wcs_pt(prim.origin)
+            || !is_sane_wcs_pt(prim.u_extent)
+            || !is_sane_wcs_pt(prim.v_extent)
         {
+            return Ok(());
+        }
+        if prim.clip_polygon.len() >= 3 && !prim.clip_polygon.iter().all(|&pt| is_sane_wcs_pt(pt)) {
             return Ok(());
         }
         let corners = [
@@ -652,6 +678,9 @@ impl LayoutCollector {
                 prim.origin[1] + prim.u_extent[1] + prim.v_extent[1],
             ],
         ];
+        if !corners.iter().all(|&c| is_sane_wcs_pt(c)) {
+            return Ok(());
+        }
         let min_x = corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
         let min_y = corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min);
         let max_x = corners
@@ -1022,8 +1051,9 @@ fn vectorize_single_layout_bundle_inner(
                     vp.paper_center,
                 );
                 // Expand paper layout extents strictly from the viewport's paper clip frame (NOT off-viewport model points!).
-                if vp.clip_polygon.len() >= 3 {
-                    for &pt in &vp.clip_polygon {
+                let clip_poly = valid_viewport_clip_polygon(&vp.clip_polygon);
+                if !clip_poly.is_empty() {
+                    for &pt in clip_poly {
                         collector.include_layout_pt(pt);
                     }
                 } else {
@@ -1043,18 +1073,17 @@ fn vectorize_single_layout_bundle_inner(
         let enable_vp_cull = active_viewports.len() > 1 || model_entities.len() > 100;
         for (vp_id, vp, proj) in &active_viewports {
             collector.active_cull_aabb = if enable_vp_cull {
-                let (mut vx0, mut vy0, mut vx1, mut vy1) = if vp.clip_polygon.len() >= 3 {
+                let clip_poly = valid_viewport_clip_polygon(&vp.clip_polygon);
+                let (mut vx0, mut vy0, mut vx1, mut vy1) = if !clip_poly.is_empty() {
                     let mut min_x = f64::INFINITY;
                     let mut min_y = f64::INFINITY;
                     let mut max_x = f64::NEG_INFINITY;
                     let mut max_y = f64::NEG_INFINITY;
-                    for &pt in &vp.clip_polygon {
-                        if pt[0].is_finite() && pt[1].is_finite() {
-                            min_x = min_x.min(pt[0]);
-                            min_y = min_y.min(pt[1]);
-                            max_x = max_x.max(pt[0]);
-                            max_y = max_y.max(pt[1]);
-                        }
+                    for &pt in clip_poly {
+                        min_x = min_x.min(pt[0]);
+                        min_y = min_y.min(pt[1]);
+                        max_x = max_x.max(pt[0]);
+                        max_y = max_y.max(pt[1]);
                     }
                     (min_x, min_y, max_x, max_y)
                 } else {
@@ -1221,12 +1250,17 @@ fn vectorize_single_layout_bundle_inner(
 
     let mut all_xcf_lines = Vec::with_capacity(n_lines);
     for (i, l) in collector.lines.into_iter().enumerate() {
+        let p0 = wcs_to_rte(l.p0, origin);
+        let p1 = wcs_to_rte(l.p1, origin);
+        if !rte_pt_finite(p0) || !rte_pt_finite(p1) {
+            continue;
+        }
         if let Some(c) = layer_prim_counts.get_mut(l.layer_id as usize) {
             *c = c.saturating_add(1);
         }
         all_xcf_lines.push(XcfLineRecord {
-            p0: wcs_to_rte(l.p0, origin),
-            p1: wcs_to_rte(l.p1, origin),
+            p0,
+            p1,
             rgba: l.rgba,
             layer_id: l.layer_id,
             viewport_id: l.viewport_id,
@@ -1238,13 +1272,19 @@ fn vectorize_single_layout_bundle_inner(
 
     let mut all_xcf_tris = Vec::with_capacity(n_tris);
     for (i, t) in collector.tris.into_iter().enumerate() {
+        let v0 = wcs_to_rte(t.v0, origin);
+        let v1 = wcs_to_rte(t.v1, origin);
+        let v2 = wcs_to_rte(t.v2, origin);
+        if !rte_pt_finite(v0) || !rte_pt_finite(v1) || !rte_pt_finite(v2) {
+            continue;
+        }
         if let Some(c) = layer_prim_counts.get_mut(t.layer_id as usize) {
             *c = c.saturating_add(1);
         }
         all_xcf_tris.push(XcfTriRecord {
-            v0: wcs_to_rte(t.v0, origin),
-            v1: wcs_to_rte(t.v1, origin),
-            v2: wcs_to_rte(t.v2, origin),
+            v0,
+            v1,
+            v2,
             rgba: t.rgba,
             layer_id: t.layer_id,
             viewport_id: t.viewport_id,
@@ -1256,15 +1296,26 @@ fn vectorize_single_layout_bundle_inner(
 
     let mut all_text_items = Vec::with_capacity(n_texts);
     for (i, txt) in collector.texts.into_iter().enumerate() {
+        let anchor_rte = wcs_to_rte(txt.anchor, origin);
+        let basis_u = [txt.basis_u[0] as f32, txt.basis_u[1] as f32];
+        let basis_v = [txt.basis_v[0] as f32, txt.basis_v[1] as f32];
+        let advance_units = txt.advance_units as f32;
+        if !rte_pt_finite(anchor_rte)
+            || !rte_pt_finite(basis_u)
+            || !rte_pt_finite(basis_v)
+            || !advance_units.is_finite()
+        {
+            continue;
+        }
         if let Some(c) = layer_prim_counts.get_mut(txt.layer_id as usize) {
             *c = c.saturating_add(1);
         }
         let text_flags = if txt.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
         all_text_items.push(ResolvedTextItem {
-            anchor_rte: wcs_to_rte(txt.anchor, origin),
-            basis_u: [txt.basis_u[0] as f32, txt.basis_u[1] as f32],
-            basis_v: [txt.basis_v[0] as f32, txt.basis_v[1] as f32],
-            advance_units: txt.advance_units as f32,
+            anchor_rte,
+            basis_u,
+            basis_v,
+            advance_units,
             rgba: txt.rgba,
             layer_id: txt.layer_id,
             viewport_id: txt.viewport_id,
@@ -1280,23 +1331,41 @@ fn vectorize_single_layout_bundle_inner(
     let mut xcf_clip_verts: Vec<[f32; 2]> = Vec::new();
     for (vp_id, vp, proj) in &active_viewports {
         let clip_start = xcf_clip_verts.len() as u32;
-        let clip_count = if vp.clip_polygon.len() >= 3 {
-            for &pt in &vp.clip_polygon {
-                xcf_clip_verts.push(wcs_to_rte(pt, origin));
+        let clip_poly = valid_viewport_clip_polygon(&vp.clip_polygon);
+        let clip_count = if !clip_poly.is_empty() {
+            let mut all_valid = true;
+            for &pt in clip_poly {
+                let rte = wcs_to_rte(pt, origin);
+                if rte_pt_finite(rte) {
+                    xcf_clip_verts.push(rte);
+                } else {
+                    all_valid = false;
+                    break;
+                }
             }
-            vp.clip_polygon.len() as u32
+            if all_valid {
+                clip_poly.len() as u32
+            } else {
+                xcf_clip_verts.truncate(clip_start as usize);
+                0
+            }
         } else {
             0
         };
+        let paper_center_rte = wcs_to_rte(vp.paper_center, origin);
         xcf_viewports.push(XcfViewportRecord {
             model_target_f64: vp.model_target,
             view_dir_f64: vp.view_dir,
             view_center_dcs: vp.view_center_dcs,
             view_twist_rad: vp.view_twist_rad,
             scale_f64: proj.scale_f64,
-            paper_center_rte: wcs_to_rte(vp.paper_center, origin),
+            paper_center_rte: if rte_pt_finite(paper_center_rte) {
+                paper_center_rte
+            } else {
+                [0.0, 0.0]
+            },
             paper_size: [vp.paper_size[0] as f32, vp.paper_size[1] as f32],
-            clip_vert_start: clip_start,
+            clip_vert_start: if clip_count >= 3 { clip_start } else { 0 },
             clip_vert_count: clip_count,
             viewport_id: *vp_id,
             flags: if clip_count >= 3 { 1 } else { 0 },
@@ -1306,25 +1375,43 @@ fn vectorize_single_layout_bundle_inner(
 
     let mut all_xcf_images = Vec::with_capacity(n_images);
     for (i, img) in collector.images.into_iter().enumerate() {
+        let origin_rte = wcs_to_rte(img.origin, origin);
+        let u_extent = [img.u_extent[0] as f32, img.u_extent[1] as f32];
+        let v_extent = [img.v_extent[0] as f32, img.v_extent[1] as f32];
+        if !rte_pt_finite(origin_rte) || !rte_pt_finite(u_extent) || !rte_pt_finite(v_extent) {
+            continue;
+        }
+        let (clip_vert_start, clip_vert_count) = if img.clip_polygon.len() >= 3 {
+            let start = xcf_clip_verts.len() as u32;
+            let mut all_valid = true;
+            for &pt in &img.clip_polygon {
+                let rte = wcs_to_rte(pt, origin);
+                if rte_pt_finite(rte) {
+                    xcf_clip_verts.push(rte);
+                } else {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if all_valid {
+                (start, img.clip_polygon.len() as u32)
+            } else {
+                xcf_clip_verts.truncate(start as usize);
+                continue;
+            }
+        } else {
+            (0, 0)
+        };
         if let Some(c) = layer_prim_counts.get_mut(img.layer_id as usize) {
             *c = c.saturating_add(1);
         }
         let (name_off, name_len) = pool
             .push(&img.name)
             .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-        let (clip_vert_start, clip_vert_count) = if img.clip_polygon.len() >= 3 {
-            let start = xcf_clip_verts.len() as u32;
-            for &pt in &img.clip_polygon {
-                xcf_clip_verts.push(wcs_to_rte(pt, origin));
-            }
-            (start, img.clip_polygon.len() as u32)
-        } else {
-            (0, 0)
-        };
         all_xcf_images.push(XcfImageRecord {
-            origin_rte: wcs_to_rte(img.origin, origin),
-            u_extent: [img.u_extent[0] as f32, img.u_extent[1] as f32],
-            v_extent: [img.v_extent[0] as f32, img.v_extent[1] as f32],
+            origin_rte,
+            u_extent,
+            v_extent,
             asset_hash64: img.asset_hash64,
             clip_vert_start,
             clip_vert_count,
@@ -1395,7 +1482,11 @@ fn vectorize_single_layout_bundle_inner(
             let bbox_rte = if e.has_bounds {
                 let p0 = wcs_to_rte([e.min_x, e.min_y], origin);
                 let p1 = wcs_to_rte([e.max_x, e.max_y], origin);
-                [p0[0], p0[1], p1[0], p1[1]]
+                if rte_pt_finite(p0) && rte_pt_finite(p1) {
+                    [p0[0], p0[1], p1[0], p1[1]]
+                } else {
+                    [0.0; 4]
+                }
             } else {
                 [0.0; 4]
             };
@@ -1410,7 +1501,9 @@ fn vectorize_single_layout_bundle_inner(
         })
         .collect();
 
-    let prim_count = u32::try_from(total_prims).unwrap_or(u32::MAX);
+    let emitted_total_prims =
+        all_xcf_lines.len() + all_xcf_tris.len() + all_text_items.len() + all_xcf_images.len();
+    let prim_count = u32::try_from(emitted_total_prims).unwrap_or(u32::MAX);
 
     let (
         primary_mode,
@@ -1422,7 +1515,7 @@ fn vectorize_single_layout_bundle_inner(
         primary_tile_entries,
         tiles,
         entity_remap,
-    ) = if total_prims <= opts.progressive_threshold_prims {
+    ) = if emitted_total_prims <= opts.progressive_threshold_prims {
         sort_lines_and_tris(&mut all_xcf_lines, &mut all_xcf_tris);
         let remap: Vec<Option<(u8, u32)>> = (0..all_xcf_entities.len())
             .map(|i| Some((0u8, i as u32)))
@@ -2447,9 +2540,10 @@ fn emit_entity(
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 13, ctx.viewport_id);
             let order = out.alloc_order();
-            let mut border_pts: Vec<[f64; 2]> = if vp.clip_polygon.len() >= 3 {
-                let mut pts = Vec::with_capacity(vp.clip_polygon.len() + 1);
-                for &pt in &vp.clip_polygon {
+            let clip_poly = valid_viewport_clip_polygon(&vp.clip_polygon);
+            let mut border_pts: Vec<[f64; 2]> = if !clip_poly.is_empty() {
+                let mut pts = Vec::with_capacity(clip_poly.len() + 1);
+                for &pt in clip_poly {
                     pts.push(to_out_wcs([pt[0], pt[1], 0.0]));
                 }
                 if let Some(&first) = pts.first() {
@@ -3023,6 +3117,7 @@ fn emit_routed_text(
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
+        let mut all_sane = true;
         for cb in &srun.char_boxes {
             let o = map_pt(cb.origin);
             let ou = map_pt([cb.origin[0] + cb.adv_u[0], cb.origin[1] + cb.adv_u[1]]);
@@ -3035,13 +3130,15 @@ fn emit_routed_text(
                 ov,
                 [o[0] + adv_u[0] + height_v[0], o[1] + adv_u[1] + height_v[1]],
             ];
+            if !corners.iter().all(|&c| is_sane_wcs_pt(c)) {
+                all_sane = false;
+                break;
+            }
             for c in corners {
-                if c[0].is_finite() && c[1].is_finite() {
-                    min_x = min_x.min(c[0]);
-                    min_y = min_y.min(c[1]);
-                    max_x = max_x.max(c[0]);
-                    max_y = max_y.max(c[1]);
-                }
+                min_x = min_x.min(c[0]);
+                min_y = min_y.min(c[1]);
+                max_x = max_x.max(c[0]);
+                max_y = max_y.max(c[1]);
             }
             mapped_boxes.push(RoutedCharBox {
                 origin: o,
@@ -3049,7 +3146,7 @@ fn emit_routed_text(
                 height_v,
             });
         }
-        if min_x.is_finite() && !out.culled_by_viewport(min_x, min_y, max_x, max_y) {
+        if all_sane && min_x.is_finite() && !out.culled_by_viewport(min_x, min_y, max_x, max_y) {
             let next_chr = out
                 .total_search_char_boxes
                 .saturating_add(mapped_boxes.len());

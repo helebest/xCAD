@@ -22,6 +22,313 @@ pub const MAX_BLOCK_DEPTH: usize = 32;
 const MAX_ARRAY_ITEMS: usize = 4_096;
 const MAX_STAIR_STEPS: usize = 512;
 
+/// Physical upper bound on decoded AEC/MEP world coordinates (rejects malformed/corrupt bitstreams).
+pub(crate) const MAX_AEC_COORD: f64 = 1.0e11;
+/// Physical upper bound on decoded AEC/MEP thicknesses, widths, offsets, heights, and radii.
+pub(crate) const MAX_AEC_DIM: f64 = 1.0e6;
+/// Physical upper bound on decoded curtain-wall mullion/glass dimensions before default fallback.
+pub(crate) const MAX_AEC_CURTAIN_DIM: f64 = 1.0e5;
+
+#[inline]
+pub(crate) fn validate_aec_coord(v: f64) -> Result<f64, AecError> {
+    if !v.is_finite() || v.abs() > MAX_AEC_COORD {
+        Err(AecError::InvalidPayload(
+            "AEC coordinate out of physical bounds",
+        ))
+    } else {
+        Ok(v)
+    }
+}
+
+#[inline]
+pub(crate) fn validate_aec_pt2(p: [f64; 2]) -> Result<[f64; 2], AecError> {
+    validate_aec_coord(p[0])?;
+    validate_aec_coord(p[1])?;
+    Ok(p)
+}
+
+#[inline]
+pub(crate) fn validate_aec_pt3(p: [f64; 3]) -> Result<[f64; 3], AecError> {
+    validate_aec_coord(p[0])?;
+    validate_aec_coord(p[1])?;
+    validate_aec_coord(p[2])?;
+    Ok(p)
+}
+
+#[inline]
+pub(crate) fn validate_aec_dim(v: f64) -> Result<f64, AecError> {
+    if !v.is_finite() || v.abs() > MAX_AEC_DIM {
+        Err(AecError::InvalidPayload(
+            "AEC dimension out of physical bounds",
+        ))
+    } else {
+        Ok(v)
+    }
+}
+
+#[inline]
+pub(crate) fn validate_aec_segment_bulge(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    bulge: f64,
+) -> Result<f64, AecError> {
+    if !bulge.is_finite() {
+        return Err(AecError::InvalidPayload("AEC bulge is non-finite"));
+    }
+    if bulge != 0.0 {
+        let chord = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+        let sagitta = 0.5 * chord * bulge.abs();
+        if !sagitta.is_finite() || sagitta > MAX_AEC_DIM {
+            return Err(AecError::InvalidPayload(
+                "AEC arc sagitta out of physical bounds",
+            ));
+        }
+    }
+    Ok(bulge)
+}
+
+pub(crate) fn validate_curve_loop(loop_2d: &AecCurveLoop2d) -> Result<(), AecError> {
+    let n = loop_2d.vertices.len();
+    for v in &loop_2d.vertices {
+        validate_aec_pt2(v.pt)?;
+        if !v.bulge.is_finite() {
+            return Err(AecError::InvalidPayload("AEC bulge is non-finite"));
+        }
+    }
+    for i in 0..n {
+        let next = if i + 1 < n {
+            Some(i + 1)
+        } else if loop_2d.is_closed && n >= 2 {
+            Some(0)
+        } else {
+            None
+        };
+        if let Some(j) = next {
+            validate_aec_segment_bulge(
+                loop_2d.vertices[i].pt,
+                loop_2d.vertices[j].pt,
+                loop_2d.vertices[i].bulge,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies every emitted AEC/MEP `CadEntity` stays within physical coordinate, dimension,
+/// and arc-sagitta bounds so corrupt/misaligned bitstreams fail cleanly to proxy fallback.
+pub(crate) fn validate_aec_entities(entities: &[CadEntity]) -> Result<(), AecError> {
+    for ent in entities {
+        match &ent.kind {
+            CadEntityKind::Line { start, end } => {
+                validate_aec_pt3(*start)?;
+                validate_aec_pt3(*end)?;
+            }
+            CadEntityKind::LwPolyline {
+                vertices,
+                closed,
+                elevation,
+                const_width,
+                ..
+            } => {
+                validate_aec_coord(*elevation)?;
+                validate_aec_dim(*const_width)?;
+                let n = vertices.len();
+                for v in vertices {
+                    validate_aec_pt2([v.x, v.y])?;
+                    if !v.bulge.is_finite() {
+                        return Err(AecError::InvalidPayload("AEC bulge is non-finite"));
+                    }
+                }
+                for i in 0..n {
+                    let next = if i + 1 < n {
+                        Some(i + 1)
+                    } else if *closed && n >= 2 {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    if let Some(j) = next {
+                        validate_aec_segment_bulge(
+                            [vertices[i].x, vertices[i].y],
+                            [vertices[j].x, vertices[j].y],
+                            vertices[i].bulge,
+                        )?;
+                    }
+                }
+            }
+            CadEntityKind::Circle { center, radius, .. } => {
+                validate_aec_pt3(*center)?;
+                validate_aec_dim(*radius)?;
+            }
+            CadEntityKind::Arc {
+                center,
+                radius,
+                start_angle_rad,
+                end_angle_rad,
+                ..
+            } => {
+                validate_aec_pt3(*center)?;
+                validate_aec_dim(*radius)?;
+                if !start_angle_rad.is_finite() || !end_angle_rad.is_finite() {
+                    return Err(AecError::InvalidPayload("non-finite arc angle"));
+                }
+            }
+            CadEntityKind::Ellipse {
+                center, major_axis, ..
+            } => {
+                validate_aec_pt3(*center)?;
+                validate_aec_pt3(*major_axis)?;
+            }
+            CadEntityKind::Spline {
+                control_points,
+                fit_points,
+                ..
+            } => {
+                for p in control_points {
+                    validate_aec_pt3([p[0], p[1], p[2]])?;
+                }
+                for p in fit_points {
+                    validate_aec_pt3(*p)?;
+                }
+            }
+            CadEntityKind::Text {
+                ins_pt,
+                align_pt,
+                height,
+                ..
+            } => {
+                validate_aec_pt3(*ins_pt)?;
+                validate_aec_pt2(*align_pt)?;
+                validate_aec_dim(*height)?;
+            }
+            CadEntityKind::MText {
+                ins_pt,
+                height,
+                rect_width,
+                ..
+            } => {
+                validate_aec_pt3(*ins_pt)?;
+                validate_aec_dim(*height)?;
+                validate_aec_dim(*rect_width)?;
+            }
+            CadEntityKind::Insert { ins_pt, scale, .. } => {
+                validate_aec_pt3(*ins_pt)?;
+                for s in scale {
+                    validate_aec_dim(*s)?;
+                }
+            }
+            CadEntityKind::Hatch { loops, .. } => {
+                for lp in loops {
+                    let n = lp.vertices.len();
+                    for v in &lp.vertices {
+                        validate_aec_pt2([v.x, v.y])?;
+                        if !v.bulge.is_finite() {
+                            return Err(AecError::InvalidPayload("AEC bulge is non-finite"));
+                        }
+                    }
+                    if n >= 2 {
+                        for i in 0..n {
+                            let j = (i + 1) % n;
+                            validate_aec_segment_bulge(
+                                [lp.vertices[i].x, lp.vertices[i].y],
+                                [lp.vertices[j].x, lp.vertices[j].y],
+                                lp.vertices[i].bulge,
+                            )?;
+                        }
+                    }
+                }
+            }
+            CadEntityKind::Solid { corners, .. } => {
+                for c in corners {
+                    validate_aec_pt2(*c)?;
+                }
+            }
+            CadEntityKind::Point { pos } => {
+                validate_aec_pt3(*pos)?;
+            }
+            CadEntityKind::Wipeout { boundary, .. } => {
+                for b in boundary {
+                    validate_aec_pt2(*b)?;
+                }
+            }
+            CadEntityKind::RasterImage(img) => {
+                validate_aec_pt3(img.ins_pt)?;
+                validate_aec_pt3(img.u_vec)?;
+                validate_aec_pt3(img.v_vec)?;
+            }
+            CadEntityKind::Viewport(_) | CadEntityKind::CustomProxy(_) => {}
+        }
+    }
+    Ok(())
+}
+
+fn default_curtain_wall_spec() -> CurtainWallSpec {
+    CurtainWallSpec {
+        mullion_w: 60.0,
+        mullion_d: 120.0,
+        glass_t: 24.0,
+        glass_off: 0.0,
+        n_vert_div: 4,
+    }
+}
+
+fn validate_arch_parsed_item(item: &ArchParsedItem) -> Result<(), AecError> {
+    match item {
+        ArchParsedItem::Entities(ents) => validate_aec_entities(ents),
+        ArchParsedItem::Wall(w) => {
+            validate_aec_pt3(w.start_pt)?;
+            validate_aec_pt3(w.end_pt)?;
+            validate_aec_segment_bulge(
+                [w.start_pt[0], w.start_pt[1]],
+                [w.end_pt[0], w.end_pt[1]],
+                w.bulge,
+            )?;
+            validate_aec_dim(w.left_w)?;
+            validate_aec_dim(w.right_w)?;
+            validate_aec_dim(w.insul_thick)?;
+            if let Some(ref lp) = w.custom_loop {
+                validate_curve_loop(lp)?;
+            }
+            if let Some(cw) = w.curtain {
+                if !cw.mullion_w.is_finite()
+                    || cw.mullion_w.abs() > MAX_AEC_CURTAIN_DIM
+                    || !cw.mullion_d.is_finite()
+                    || cw.mullion_d.abs() > MAX_AEC_CURTAIN_DIM
+                    || !cw.glass_t.is_finite()
+                    || cw.glass_t.abs() > MAX_AEC_CURTAIN_DIM
+                    || !cw.glass_off.is_finite()
+                    || cw.glass_off.abs() > MAX_AEC_CURTAIN_DIM
+                {
+                    return Err(AecError::InvalidPayload(
+                        "curtain wall parameter out of physical bounds",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        ArchParsedItem::Opening(o) => {
+            validate_aec_pt3(o.center_pt)?;
+            validate_aec_dim(o.width)?;
+            validate_aec_pt3(o.dir_vec)?;
+            validate_aec_dim(o.unit_scale)?;
+            Ok(())
+        }
+        ArchParsedItem::CornerWindow(cw) => {
+            validate_aec_pt3(cw.corner_pt)?;
+            validate_aec_dim(cw.len1)?;
+            validate_aec_dim(cw.len2)?;
+            validate_aec_pt2(cw.label_pt)?;
+            validate_aec_dim(cw.unit_scale)?;
+            Ok(())
+        }
+        ArchParsedItem::Column(col) => {
+            validate_aec_pt3(col.ins_pt)?;
+            validate_curve_loop(&col.loop_2d)?;
+            Ok(())
+        }
+    }
+}
+
 /// Structured wall geometry metadata retained for single-pass boolean clipping in `topology.rs`.
 #[derive(Clone, Debug)]
 pub struct WallDescriptor {
@@ -108,15 +415,31 @@ pub fn parse_arch_entity(
     common: &CadEntityCommon,
     doc: &CadDocument,
 ) -> Result<ArchParsedItem, AecError> {
+    parse_arch_entity_with_proxy(kind, raw, common, doc, false)
+}
+
+/// Parses and expands a single architectural custom entity, knowing whether valid
+/// `proxy_graphics` are available as a fallback when structural curtain-wall fields fail.
+pub(crate) fn parse_arch_entity_with_proxy(
+    kind: AecClassKind,
+    raw: &mut AecBitStreamReader<'_>,
+    common: &CadEntityCommon,
+    doc: &CadDocument,
+    has_proxy: bool,
+) -> Result<ArchParsedItem, AecError> {
     if kind == AecClassKind::BlockInsert {
-        return parse_block_insert(raw, common, doc).map(ArchParsedItem::Entities);
+        let item = parse_block_insert(raw, common, doc).map(ArchParsedItem::Entities)?;
+        validate_arch_parsed_item(&item)?;
+        return Ok(item);
     }
 
     let header = AecEntityHeader::read(raw)?;
-    match kind {
-        AecClassKind::Wall => parse_wall(raw, &header, common, false).map(ArchParsedItem::Wall),
+    let item = match kind {
+        AecClassKind::Wall => {
+            parse_wall(raw, &header, common, false, has_proxy).map(ArchParsedItem::Wall)
+        }
         AecClassKind::CurtainWall => {
-            parse_wall(raw, &header, common, true).map(ArchParsedItem::Wall)
+            parse_wall(raw, &header, common, true, has_proxy).map(ArchParsedItem::Wall)
         }
         AecClassKind::Opening | AecClassKind::GroupOpening => {
             parse_opening(raw, &header, common).map(ArchParsedItem::Opening)
@@ -175,7 +498,9 @@ pub fn parse_arch_entity(
             parse_multileader(raw, &header, common, doc).map(ArchParsedItem::Entities)
         }
         _ => Err(AecError::InvalidPayload("non-architectural class kind")),
-    }
+    }?;
+    validate_arch_parsed_item(&item)?;
+    Ok(item)
 }
 
 /// Immediately materializes an `ArchParsedItem` without cross-entity topology clipping
@@ -307,6 +632,7 @@ fn parse_wall(
     header: &AecEntityHeader,
     common: &CadEntityCommon,
     is_curtain: bool,
+    has_proxy: bool,
 ) -> Result<WallDescriptor, AecError> {
     let wall_ver = raw.read_rc()?;
     if wall_ver == 0 || wall_ver > 12 {
@@ -420,40 +746,39 @@ fn parse_wall(
         0.0
     };
 
-    let curtain = if is_curtain && raw.remaining_bits() >= 8 {
-        let cw_ver = raw.read_rc()?;
-        if cw_ver <= 3 {
-            let cw_cur = AecCipherCursor::for_segment(raw, u16::from(cw_ver), 3, &header.stamp)?;
-            let _style = cw_cur.read_u8(raw)?;
-            let mullion_w = cw_cur.read_f64(raw)?;
-            let mullion_d = cw_cur.read_f64(raw)?;
-            let _transom_w = cw_cur.read_f64(raw)?;
-            let _transom_d = cw_cur.read_f64(raw)?;
-            let glass_t = cw_cur.read_f64(raw)?;
-            let glass_off = cw_cur.read_f64(raw)?;
-            let n_vert_div = cw_cur.read_u8(raw)?;
-            let _n_horiz_div = cw_cur.read_u8(raw)?;
-            Some(CurtainWallSpec {
-                mullion_w: if mullion_w > 1.0 { mullion_w } else { 60.0 },
-                mullion_d: if mullion_d > 1.0 { mullion_d } else { 120.0 },
-                glass_t: if glass_t > 1.0 { glass_t } else { 24.0 },
-                glass_off,
-                n_vert_div,
-            })
-        } else {
-            None
+    // Consume remaining Wall base fields (`wall_ver > 3..8`) whenever trailing bits exist so
+    // CurtainWall's `cw_ver` aligns strictly to the end of the inherited Wall segment.
+    let wall_tail_ok = if raw.remaining_bits() >= 2 {
+        match consume_wall_tail_v4_to_v9(raw, &cur, wall_ver) {
+            Ok(()) => true,
+            Err(e) if is_curtain && has_proxy => return Err(e),
+            Err(_) => false,
         }
-    } else if is_curtain {
-        Some(CurtainWallSpec {
-            mullion_w: 60.0,
-            mullion_d: 120.0,
-            glass_t: 24.0,
-            glass_off: 0.0,
-            n_vert_div: 4,
-        })
+    } else {
+        false
+    };
+
+    let curtain = if is_curtain {
+        if wall_tail_ok && raw.remaining_bits() >= 8 {
+            Some(read_curtain_wall_spec(raw, &header.stamp, has_proxy)?)
+        } else if has_proxy {
+            return Err(AecError::UnexpectedEof);
+        } else {
+            Some(default_curtain_wall_spec())
+        }
     } else {
         None
     };
+
+    validate_aec_pt3(start_pt)?;
+    validate_aec_pt3(end_pt)?;
+    validate_aec_segment_bulge([start_pt[0], start_pt[1]], [end_pt[0], end_pt[1]], bulge)?;
+    validate_aec_dim(left_w)?;
+    validate_aec_dim(right_w)?;
+    validate_aec_dim(insul_thick)?;
+    if let Some(ref lp) = custom_loop {
+        validate_curve_loop(lp)?;
+    }
 
     Ok(WallDescriptor {
         handle: common.handle,
@@ -477,6 +802,93 @@ fn parse_wall(
         opening_ids,
         curtain,
     })
+}
+
+fn consume_wall_tail_v4_to_v9(
+    raw: &mut AecBitStreamReader<'_>,
+    cur: &AecCipherCursor,
+    wall_ver: u8,
+) -> Result<(), AecError> {
+    if wall_ver > 3 {
+        for _ in 0..4 {
+            let _ = cur.read_f64(raw)?;
+        }
+    }
+    if wall_ver > 4 {
+        for _ in 0..6 {
+            let _ = raw.pop_handle();
+        }
+    }
+    if wall_ver > 5 {
+        let n_peers = usize::from(cur.read_u8(raw)?);
+        if n_peers > MAX_ARRAY_ITEMS {
+            return Err(AecError::InvalidCount(n_peers));
+        }
+        for _ in 0..n_peers {
+            let _ = raw.pop_handle();
+        }
+        let _flag = cur.read_bool(raw)?;
+        let _construct_note = raw.read_string()?;
+        let _extra_d = cur.read_f64(raw)?;
+    }
+    if wall_ver > 8 {
+        let _ = raw.pop_handle();
+        let _ = raw.pop_handle();
+        let n_extra = usize::from(cur.read_u8(raw)?);
+        if n_extra > MAX_ARRAY_ITEMS {
+            return Err(AecError::InvalidCount(n_extra));
+        }
+        for _ in 0..n_extra {
+            let _ = raw.pop_handle();
+        }
+    }
+    Ok(())
+}
+
+fn read_curtain_wall_spec(
+    raw: &mut AecBitStreamReader<'_>,
+    stamp: &str,
+    has_proxy: bool,
+) -> Result<CurtainWallSpec, AecError> {
+    let parsed = (|| -> Result<CurtainWallSpec, AecError> {
+        let cw_ver = raw.read_rc()?;
+        if cw_ver > 3 {
+            return Ok(default_curtain_wall_spec());
+        }
+        let cw_cur = AecCipherCursor::for_segment(raw, u16::from(cw_ver), 3, stamp)?;
+        let _style = cw_cur.read_u8(raw)?;
+        let mullion_w = cw_cur.read_f64(raw)?;
+        let mullion_d = cw_cur.read_f64(raw)?;
+        let transom_w = cw_cur.read_f64(raw)?;
+        let transom_d = cw_cur.read_f64(raw)?;
+        let glass_t = cw_cur.read_f64(raw)?;
+        let glass_off = cw_cur.read_f64(raw)?;
+        let n_vert_div = cw_cur.read_u8(raw)?;
+        let _n_horiz_div = cw_cur.read_u8(raw)?;
+
+        let all_sane = [
+            mullion_w, mullion_d, transom_w, transom_d, glass_t, glass_off,
+        ]
+        .iter()
+        .all(|&v| v.is_finite() && v.abs() <= MAX_AEC_CURTAIN_DIM);
+        if !all_sane {
+            return Ok(default_curtain_wall_spec());
+        }
+
+        Ok(CurtainWallSpec {
+            mullion_w: if mullion_w > 1.0 { mullion_w } else { 60.0 },
+            mullion_d: if mullion_d > 1.0 { mullion_d } else { 120.0 },
+            glass_t: if glass_t > 1.0 { glass_t } else { 24.0 },
+            glass_off,
+            n_vert_div,
+        })
+    })();
+
+    match parsed {
+        Ok(spec) => Ok(spec),
+        Err(e) if has_proxy => Err(e),
+        Err(_) => Ok(default_curtain_wall_spec()),
+    }
 }
 
 /// Clips a 2D polygon to the longitudinal strip `s0 <= dot(p - origin, t) <= s1`
@@ -3191,5 +3603,299 @@ mod tests {
             })
             .collect();
         assert_eq!(ml_texts, vec!["YJV-4x25", "SC50-WC"]);
+    }
+
+    #[test]
+    fn curtain_wall_v10_consumes_wall_tail_v4_to_v9_and_bounds_corrupt_1e216_payloads() {
+        let doc = CadDocument::new("dxf");
+        let common = CadEntityCommon {
+            handle: 0x526B,
+            ..CadEntityCommon::default()
+        };
+
+        // 1. Valid CurtainWall with wall_ver = 10 containing full wall_ver > 3..8 fields before cw_ver = 1.
+        let mut w = AecBitStreamWriter::new(23, "ANSI_1252");
+        write_minimal_header(&mut w, 100.0);
+        w.write_rc(10); // wall_ver = 10
+        let raw_key: u8 = 0x2B;
+        let eff_key = raw_key.rotate_left(4);
+        w.write_rc(raw_key);
+        let mut plain = [0u8; 84];
+        // end_pt = (2400, 0, 0), start_pt = (0, 0, 0), bulge = 0, flags = 0x80, height = 3600, right_w = 100, left_w = 100
+        plain[0..8].copy_from_slice(&2400.0f64.to_le_bytes());
+        plain[56..60].copy_from_slice(&0x80u32.to_le_bytes());
+        plain[60..68].copy_from_slice(&3600.0f64.to_le_bytes());
+        plain[68..76].copy_from_slice(&100.0f64.to_le_bytes());
+        plain[76..84].copy_from_slice(&100.0f64.to_le_bytes());
+        let enc: Vec<u8> = plain.iter().map(|&b| b.rotate_right(4) ^ eff_key).collect();
+        w.write_raw_bytes(&enc);
+        for _ in 0..6 {
+            w.push_handle(0);
+        }
+        w.write_rc(0); // wall_usage
+        w.write_bs(0); // n_openings
+        w.write_rc(1); // mat_code
+        w.write_rc(0); // n_nodes
+        w.write_bd(0.0); // wall_ver > 2: insul_thick
+                         // wall_ver > 3: 4x f64 (finish thicknesses & base elevation offsets)
+        w.write_bd(15.0);
+        w.write_bd(15.0);
+        w.write_bd(0.0);
+        w.write_bd(0.0);
+        // wall_ver > 4: 6x handles
+        for _ in 0..6 {
+            w.push_handle(0);
+        }
+        // wall_ver > 5: n_peers(1) + handle + flag(bool) + construct_note(string) + extra_d(f64)
+        w.write_rc(1);
+        w.push_handle(0x900);
+        w.write_bit(0); // flag = false
+        w.write_string("CW-NOTE");
+        w.write_bd(0.0);
+        // wall_ver > 8: 2x handles + n_extra(1) + 1x handle
+        w.push_handle(0);
+        w.push_handle(0);
+        w.write_rc(1);
+        w.push_handle(0x901);
+
+        // Now CurtainWall segment: cw_ver = 1 (< 3 so sub_ver = 0)
+        w.write_rc(1); // cw_ver = 1
+        w.write_rc(2); // style
+        w.write_bd(80.0); // mullion_w
+        w.write_bd(150.0); // mullion_d
+        w.write_bd(50.0); // transom_w
+        w.write_bd(100.0); // transom_d
+        w.write_bd(28.0); // glass_t
+        w.write_bd(12.0); // glass_off
+        w.write_rc(6); // n_vert_div
+        w.write_rc(2); // n_horiz_div
+
+        let ent = w.finish(AecClassKind::CurtainWall.canonical_dxf_name());
+        let mut r = AecBitStreamReader::from_custom_entity(&ent, "ANSI_1252");
+        let ArchParsedItem::Wall(desc) =
+            parse_arch_entity(AecClassKind::CurtainWall, &mut r, &common, &doc)
+                .expect("CurtainWall v10 must decode cleanly")
+        else {
+            panic!("expected WallDescriptor");
+        };
+        let cw = desc.curtain.expect("must contain CurtainWallSpec");
+        assert!((cw.mullion_w - 80.0).abs() < 1e-9);
+        assert!((cw.mullion_d - 150.0).abs() < 1e-9);
+        assert!((cw.glass_t - 28.0).abs() < 1e-9);
+        assert!((cw.glass_off - 12.0).abs() < 1e-9);
+        assert_eq!(cw.n_vert_div, 6);
+
+        // 2. Corrupted CurtainWall parameters (~6.38e+216) must fall back to safe default CurtainWallSpec.
+        let mut w_bad_cw = AecBitStreamWriter::new(23, "ANSI_1252");
+        write_minimal_header(&mut w_bad_cw, 100.0);
+        w_bad_cw.write_rc(3); // wall_ver = 3 (no v4..v9 tail)
+        w_bad_cw.write_3bd([0.0, 0.0, 0.0]);
+        w_bad_cw.write_3bd([1000.0, 0.0, 0.0]);
+        w_bad_cw.write_bd(0.0);
+        w_bad_cw.write_bl(0);
+        w_bad_cw.write_bd(100.0);
+        w_bad_cw.write_bd(100.0);
+        w_bad_cw.write_bd(3000.0);
+        w_bad_cw.write_rc(0);
+        w_bad_cw.write_bs(0);
+        w_bad_cw.write_rc(1);
+        w_bad_cw.write_rc(0);
+        w_bad_cw.write_bd(0.0);
+        w_bad_cw.write_rc(2); // cw_ver = 2
+        w_bad_cw.write_rc(0);
+        w_bad_cw.write_bd(6.378_485_032_782_385e216); // corrupt mullion_w
+        w_bad_cw.write_bd(120.0);
+        w_bad_cw.write_bd(60.0);
+        w_bad_cw.write_bd(120.0);
+        w_bad_cw.write_bd(24.0);
+        w_bad_cw.write_bd(6.378_485_032_782_385e216); // corrupt glass_off
+        w_bad_cw.write_rc(4);
+        w_bad_cw.write_rc(1);
+        let ent_bad_cw = w_bad_cw.finish(AecClassKind::CurtainWall.canonical_dxf_name());
+        let mut r_bad_cw = AecBitStreamReader::from_custom_entity(&ent_bad_cw, "ANSI_1252");
+        let ArchParsedItem::Wall(desc_bad_cw) =
+            parse_arch_entity(AecClassKind::CurtainWall, &mut r_bad_cw, &common, &doc)
+                .expect("corrupt cw params must fall back to default CurtainWallSpec")
+        else {
+            panic!("expected WallDescriptor");
+        };
+        let cw_fb = desc_bad_cw.curtain.expect("fallback CurtainWallSpec");
+        assert_eq!(cw_fb.mullion_w, 60.0);
+        assert_eq!(cw_fb.mullion_d, 120.0);
+        assert_eq!(cw_fb.glass_t, 24.0);
+        assert_eq!(cw_fb.glass_off, 0.0);
+        assert_eq!(cw_fb.n_vert_div, 4);
+
+        // 3. Corrupted wall endpoint coordinate (1e216) must return Err so caller falls back cleanly.
+        let mut w_bad_pt = AecBitStreamWriter::new(23, "ANSI_1252");
+        write_minimal_header(&mut w_bad_pt, 100.0);
+        w_bad_pt.write_rc(2);
+        w_bad_pt.write_3bd([0.0, 0.0, 0.0]);
+        w_bad_pt.write_3bd([1.0e216, 0.0, 0.0]);
+        w_bad_pt.write_bd(0.0);
+        w_bad_pt.write_bl(0);
+        w_bad_pt.write_bd(100.0);
+        w_bad_pt.write_bd(100.0);
+        w_bad_pt.write_bd(3000.0);
+        w_bad_pt.write_rc(0);
+        w_bad_pt.write_bs(0);
+        w_bad_pt.write_rc(1);
+        w_bad_pt.write_rc(0);
+        let ent_bad_pt = w_bad_pt.finish(AecClassKind::Wall.canonical_dxf_name());
+        let mut r_bad_pt = AecBitStreamReader::from_custom_entity(&ent_bad_pt, "ANSI_1252");
+        assert!(parse_arch_entity(AecClassKind::Wall, &mut r_bad_pt, &common, &doc).is_err());
+
+        // 4. Structural CurtainWall truncation with `has_proxy == true` must propagate Err so
+        //    `expand_custom_entity` falls back to accurate proxy_graphics, while `has_proxy == false`
+        //    falls back to default CurtainWallSpec.
+        let mut w_trunc_cw = AecBitStreamWriter::new(23, "ANSI_1252");
+        write_minimal_header(&mut w_trunc_cw, 100.0);
+        w_trunc_cw.write_rc(3);
+        w_trunc_cw.write_3bd([0.0, 0.0, 0.0]);
+        w_trunc_cw.write_3bd([2000.0, 0.0, 0.0]);
+        w_trunc_cw.write_bd(0.0);
+        w_trunc_cw.write_bl(0);
+        w_trunc_cw.write_bd(100.0);
+        w_trunc_cw.write_bd(100.0);
+        w_trunc_cw.write_bd(3000.0);
+        w_trunc_cw.write_rc(0);
+        w_trunc_cw.write_bs(0);
+        w_trunc_cw.write_rc(1);
+        w_trunc_cw.write_rc(0);
+        w_trunc_cw.write_bd(0.0);
+        // Truncate right after insul_thick (missing cw_ver segment).
+        let ent_trunc_cw = w_trunc_cw.finish(AecClassKind::CurtainWall.canonical_dxf_name());
+        let mut r_trunc_proxy = AecBitStreamReader::from_custom_entity(&ent_trunc_cw, "ANSI_1252");
+        assert!(
+            parse_arch_entity_with_proxy(
+                AecClassKind::CurtainWall,
+                &mut r_trunc_proxy,
+                &common,
+                &doc,
+                true,
+            )
+            .is_err(),
+            "truncated CurtainWall with proxy must return Err for ProxyGraphicsDecoder fallback"
+        );
+        let mut r_trunc_no_proxy =
+            AecBitStreamReader::from_custom_entity(&ent_trunc_cw, "ANSI_1252");
+        assert!(
+            parse_arch_entity_with_proxy(
+                AecClassKind::CurtainWall,
+                &mut r_trunc_no_proxy,
+                &common,
+                &doc,
+                false,
+            )
+            .is_ok(),
+            "truncated CurtainWall without proxy must fall back to default CurtainWallSpec"
+        );
+    }
+
+    #[test]
+    fn sagitta_bulge_and_lwpolyline_elevation_const_width_guards() {
+        let common = CadEntityCommon::default();
+        // Valid near-360° arc: R = 500 mm, sweep = 359.9° -> bulge ≈ 2291.83 (> 1000) but sagitta ≈ 1000 mm <= MAX_AEC_DIM.
+        let sweep = 359.9_f64.to_radians();
+        let r = 500.0_f64;
+        let chord = 2.0 * r * (0.5 * sweep).sin();
+        let bulge = (0.25 * sweep).tan();
+        assert!(bulge > 2000.0);
+        let valid_arc_pl = CadEntity {
+            common: common.clone(),
+            kind: CadEntityKind::LwPolyline {
+                vertices: vec![
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 0.0,
+                        bulge,
+                    },
+                    CadPolylineVertex {
+                        x: chord,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                ],
+                closed: false,
+                elevation: 0.0,
+                const_width: 0.0,
+                plinegen: false,
+            },
+        };
+        assert!(
+            validate_aec_entities(&[valid_arc_pl]).is_ok(),
+            "valid near-360 deg arc with small sagitta must pass"
+        );
+
+        // Corrupt huge bulge on 1000 mm chord -> sagitta >> MAX_AEC_DIM must be rejected.
+        let bad_bulge_pl = CadEntity {
+            common: common.clone(),
+            kind: CadEntityKind::LwPolyline {
+                vertices: vec![
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 0.0,
+                        bulge: 1.0e12,
+                    },
+                    CadPolylineVertex {
+                        x: 1000.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                ],
+                closed: false,
+                elevation: 0.0,
+                const_width: 0.0,
+                plinegen: false,
+            },
+        };
+        assert!(validate_aec_entities(&[bad_bulge_pl]).is_err());
+
+        // Corrupt LwPolyline elevation or const_width must be rejected.
+        let bad_elev_pl = CadEntity {
+            common: common.clone(),
+            kind: CadEntityKind::LwPolyline {
+                vertices: vec![
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: 100.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                ],
+                closed: false,
+                elevation: 1.0e200,
+                const_width: 0.0,
+                plinegen: false,
+            },
+        };
+        assert!(validate_aec_entities(&[bad_elev_pl]).is_err());
+
+        let bad_width_pl = CadEntity {
+            common,
+            kind: CadEntityKind::LwPolyline {
+                vertices: vec![
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: 100.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                ],
+                closed: false,
+                elevation: 0.0,
+                const_width: 1.0e200,
+                plinegen: false,
+            },
+        };
+        assert!(validate_aec_entities(&[bad_width_pl]).is_err());
     }
 }
