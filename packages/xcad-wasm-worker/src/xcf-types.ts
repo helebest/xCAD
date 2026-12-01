@@ -13,6 +13,11 @@ export const XCF_SRH0_RECORD_BYTES = 40;
 export const XCF_CHR0_RECORD_BYTES = 24;
 export const XCF_IMG0_RECORD_BYTES = 64;
 export const XCF_TIL0_RECORD_BYTES = 48;
+export const XCF_ARC0_RECORD_BYTES = 48;
+export const XCF_SEG0_RECORD_BYTES = 24;
+export const XCF_RNG0_RECORD_BYTES = 56;
+export const XCF_RNL0_RECORD_BYTES = 8;
+export const XCF_RNV0_RECORD_BYTES = 8;
 
 export const XCF_MAX_DRAW_ORDER = (1 << 22) - 1;
 export const XCF_DRAW_ORDER_MASK = XCF_MAX_DRAW_ORDER;
@@ -39,6 +44,19 @@ export const LINE_FLAG_ACI7 = 1 << 0;
 export const LINE_FLAG_GLYPH_STROKE = 1 << 1;
 export const LINE_FLAG_WIPEOUT_FRAME = 1 << 2;
 export const LINE_FLAG_DOT_POINT = 1 << 3;
+export const LINE_FLAG_ARC_TESSELLATION = 1 << 4;
+export const LINE_FLAG_LINETYPE_DASH = 1 << 5;
+
+export const ARC_FLAG_FULL_CIRCLE = 1 << 0;
+export const RING_FLAG_HAS_HOLES = 1 << 0;
+export const RING_FLAG_IS_HATCH = 1 << 1;
+
+export const SNAP_CHUNK_LIN0 = 0;
+export const SNAP_CHUNK_SEG0 = 1;
+export const SNAP_CHUNK_ARC0 = 2;
+export const SNAP_CHUNK_RNG0 = 3;
+export const SNAP_CHUNK_RNL0 = 4;
+export const SNAP_CHUNK_RNV0 = 5;
 
 export const TRI_FLAG_ACI7 = 1 << 0;
 export const TRI_FLAG_WIPEOUT_MASK = 1 << 1;
@@ -64,7 +82,12 @@ export type XcfKnownTag =
   | 'SRH0'
   | 'CHR0'
   | 'IMG0'
-  | 'TIL0';
+  | 'TIL0'
+  | 'ARC0'
+  | 'SEG0'
+  | 'RNG0'
+  | 'RNL0'
+  | 'RNV0';
 
 export interface XcfChunkSlice {
   tag: string;
@@ -257,6 +280,16 @@ export interface XcfIndexedPayload {
   };
   /** Contiguous layer and viewport index ranges computed during WASM streaming validation. */
   ranges: XcfRangeTables;
+  /** Standalone JS-owned `ArrayBuffer` carrying the packed Hilbert R-Tree SnapPack (`XSP1`). */
+  snapPackBuffer?: ArrayBuffer;
+  /** Counts of analytic geometry chunks present in this frame. */
+  analyticCounts?: {
+    arcs: number;
+    segs: number;
+    rings: number;
+    ringLoops: number;
+    ringVerts: number;
+  };
 }
 
 export interface WorkerIndexRequest {

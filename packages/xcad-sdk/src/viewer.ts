@@ -1,6 +1,9 @@
 import {
   SharedXcfWorkerBridge,
+  WasmSnapScene,
+  XCF_MODE_COMPACT,
   XCF_MODE_PROGRESSIVE_LOD0,
+  ensureCoreInitialized,
   makeSceneKey,
   type SearchIndexSummary,
   type TextSearchMatch,
@@ -17,17 +20,26 @@ import {
   buildTileDescriptorsFromLod0,
   type TileStreamDescriptor,
 } from './tile-streamer.js';
-import type {
-  BackgroundTheme,
-  FlyToBboxOptions,
-  ScreenRect,
-  ThumbnailBitmapResult,
-  TileStreamProgress,
-  ViewerLayerState,
-  ViewerSceneSummary,
-  ViewerTool,
-  XCadViewerOptions,
+import {
+  SNAP_MASK_ALL,
+  type BackgroundTheme,
+  type FlyToBboxOptions,
+  type PickPrimitiveOptions,
+  type PickPrimitiveResult,
+  type ScreenRect,
+  type SnapKindName,
+  type SnapQueryOptions,
+  type SnapQueryResult,
+  type SnapSettings,
+  type ThumbnailBitmapResult,
+  type TileStreamProgress,
+  type ViewerLayerState,
+  type ViewerSceneSummary,
+  type ViewerTool,
+  type XCadViewerOptions,
 } from './types.js';
+
+const COMPACT_UPGRADE_POLL_BACKOFF_MS = [250, 600, 1500] as const;
 
 interface ViewerSceneRecord {
   sceneKey: string;
@@ -41,6 +53,84 @@ interface ViewerSceneRecord {
   tileStreamer: TileStreamer | null;
   rasterAbort: AbortController | null;
   inFlightImageHashes: Set<string>;
+  snapScene: WasmSnapScene | null;
+  snapPacks: Map<number, ArrayBuffer>;
+  vpt0Bytes: Uint8Array;
+  vpc0Bytes: Uint8Array;
+  driftReloadAttempted: boolean;
+  encoderUpgradeTimer: ReturnType<typeof setTimeout> | null;
+  encoderVersion: number | null;
+  etag: string | null;
+  layoutGeneration: number | null;
+  xcfChecksumHex: string | null;
+  layerVisibleBitset: Uint32Array;
+}
+
+function readXcfHeaderChecksumHex(buffer: ArrayBuffer): string | null {
+  if (buffer.byteLength < 24) return null;
+  const dv = new DataView(buffer);
+  const lo = dv.getUint32(16, true);
+  const hi = dv.getUint32(20, true);
+  return `${(hi >>> 0).toString(16).padStart(8, '0')}${(lo >>> 0).toString(16).padStart(8, '0')}`;
+}
+
+function extractConcatChunkBytes(
+  indexed: XcfIndexedPayload,
+  tag: 'VPT0' | 'VPC0',
+): Uint8Array {
+  const slices = indexed.chunksByTag[tag];
+  if (!slices || slices.length === 0) return new Uint8Array(0);
+  let total = 0;
+  for (const s of slices) total += s.byteLength;
+  if (total === 0) return new Uint8Array(0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const s of slices) {
+    out.set(new Uint8Array(indexed.buffer, s.byteOffset, s.byteLength), off);
+    off += s.byteLength;
+  }
+  return out;
+}
+
+function buildDefaultLayerVisibleBitset(layers: readonly ViewerLayerState[]): Uint32Array {
+  const bitset = new Uint32Array(2048);
+  bitset.fill(0xffffffff);
+  for (const lyr of layers) {
+    if (!lyr.runtimeVisible) {
+      const id = lyr.layerId & 0xffff;
+      bitset[id >>> 5] = (bitset[id >>> 5]! & ~(1 << (id & 31))) >>> 0;
+    }
+  }
+  return bitset;
+}
+
+function snapKindCodeToName(code: number): SnapKindName {
+  switch (code) {
+    case 1:
+      return 'endpoint';
+    case 2:
+      return 'midpoint';
+    case 3:
+      return 'center';
+    case 4:
+      return 'quadrant';
+    case 5:
+      return 'intersection';
+    case 6:
+      return 'perpendicular';
+    default:
+      return 'nearest';
+  }
+}
+
+function isDriftTileError(err: Error): boolean {
+  const msg = err.message || '';
+  return (
+    /checksum_xxh3 mismatch/i.test(msg) ||
+    /origin_f64 mismatch/i.test(msg) ||
+    /\b404\b/.test(msg) ||
+    /not found/i.test(msg)
+  );
 }
 
 function computeNormalizedSceneExtents(indexed: XcfIndexedPayload): [number, number, number, number] {
@@ -79,10 +169,18 @@ export interface LoadSceneOptions {
   rasterBindings?: Readonly<Record<string, string>>;
   tileDescriptors?: readonly TileStreamDescriptor[];
   client?: XCadClient;
+  /** Layout XCF encoder generation (`1` = legacy, `2` = analytic geometry enabled). */
+  encoderVersion?: number;
+  /** Layout XCF ETag (hex XXH3 checksum) used to detect true server revisions on drift reloads. */
+  etag?: string;
+  /** Monotonic server layout generation counter for drift reload deduplication. */
+  layoutGeneration?: number;
   /** Keep existing camera if reloading the same scene key (default `false`). */
   preserveCamera?: boolean;
   /** Whether to activate and paint this scene in the foreground (default `true`). */
   activate?: boolean;
+  /** Internal background refresh flag: never hijacks foreground tab selection or cancels foreground loads. */
+  backgroundRefresh?: boolean;
 }
 
 /**
@@ -129,6 +227,11 @@ export class XCadViewer {
 
   private unsubscribeContextLost: (() => void) | null = null;
   private unsubscribeContextRestored: (() => void) | null = null;
+  private unsubscribePoolEvicted: (() => void) | null = null;
+
+  private snapEnabled = true;
+  private snapMask = SNAP_MASK_ALL;
+  private snapAperturePx = 12;
 
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
@@ -211,6 +314,13 @@ export class XCadViewer {
 
     this.unsubscribeContextLost = this.sharedContext.onContextLost(() => {
       this.options.onContextLost?.();
+    });
+    this.unsubscribePoolEvicted = this.resourcePool.onSceneEvicted((evictedKey) => {
+      const rec = this.sceneRecords.get(evictedKey);
+      if (rec?.snapScene) {
+        rec.snapScene.free();
+        rec.snapScene = null;
+      }
     });
     this.unsubscribeContextRestored = this.sharedContext.onContextRestored(() => {
       if (!this.disposed) {
@@ -360,9 +470,276 @@ export class XCadViewer {
     return this.renderer.getShowText();
   }
 
+  getSnapSettings(): SnapSettings {
+    return {
+      enabled: this.snapEnabled,
+      mask: this.snapMask,
+      aperturePx: this.snapAperturePx,
+    };
+  }
+
+  setSnapEnabled(enabled: boolean): void {
+    this.snapEnabled = Boolean(enabled);
+    if (!this.snapEnabled) {
+      this.options.onSnapResult?.(null);
+    }
+  }
+
+  setSnapMask(mask: number): void {
+    this.snapMask = mask & SNAP_MASK_ALL;
+  }
+
+  setSnapAperturePx(aperturePx: number): void {
+    if (!Number.isFinite(aperturePx)) return;
+    this.snapAperturePx = Math.min(24, Math.max(6, Math.round(aperturePx)));
+  }
+
+  /** Returns the number of live mounted `WasmSnapScene` slots for `sceneKey` (`0` when evicted/unloaded). */
+  getActiveSnapSlotCount(sceneKey = this.activeSceneKey): number {
+    return this.sceneRecords.get(sceneKey)?.snapScene?.slot_count() ?? 0;
+  }
+
+  private ensureRecordSnapScene(record: ViewerSceneRecord): WasmSnapScene | null {
+    if (record.snapScene) return record.snapScene;
+    if (record.snapPacks.size === 0) return null;
+    const snap = new WasmSnapScene();
+    if (record.vpt0Bytes.byteLength > 0 || record.vpc0Bytes.byteLength > 0) {
+      snap.set_viewports(record.vpt0Bytes, record.vpc0Bytes);
+    }
+    for (const [slotId, packBuf] of record.snapPacks.entries()) {
+      snap.mount_slot(slotId, new Uint8Array(packBuf));
+    }
+    record.snapScene = snap;
+    return snap;
+  }
+
+  private clearRecordUpgradeTimer(record: ViewerSceneRecord): void {
+    if (record.encoderUpgradeTimer !== null) {
+      clearTimeout(record.encoderUpgradeTimer);
+      record.encoderUpgradeTimer = null;
+    }
+  }
+
+  private disposeRecordSnap(record: ViewerSceneRecord, clearPacks: boolean): void {
+    if (record.snapScene) {
+      record.snapScene.free();
+      record.snapScene = null;
+    }
+    if (clearPacks) {
+      record.snapPacks.clear();
+    }
+  }
+
+  /**
+   * Synchronous 7-level OSnap query in world (WCS) coordinates against the main-thread `WasmSnapScene`.
+   * Respects `snapEnabled` (`F3`) unless `options.ignoreEnabledFlag` is true.
+   */
+  querySnapAtWorld(
+    worldX: number,
+    worldY: number,
+    options: SnapQueryOptions = {},
+  ): SnapQueryResult | null {
+    this.assertActive();
+    if (!this.snapEnabled && !options.ignoreEnabledFlag) {
+      this.options.onSnapResult?.(null);
+      return null;
+    }
+    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
+    if (!record) {
+      this.options.onSnapResult?.(null);
+      return null;
+    }
+    const snap = this.ensureRecordSnapScene(record);
+    if (!snap) {
+      this.options.onSnapResult?.(null);
+      return null;
+    }
+
+    const ox = record.camera.originX;
+    const oy = record.camera.originY;
+    const cursorRteX = worldX - ox;
+    const cursorRteY = worldY - oy;
+    const radiusRte =
+      options.radiusWorld !== undefined
+        ? options.radiusWorld
+        : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
+    const mask = (options.maskOverride ?? this.snapMask) & SNAP_MASK_ALL;
+    const hasBase = options.basePointWorld !== undefined && options.basePointWorld !== null;
+    const baseRteX = hasBase ? options.basePointWorld!.x - ox : 0;
+    const baseRteY = hasBase ? options.basePointWorld!.y - oy : 0;
+    const layerBitset =
+      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
+    const lockedVpt =
+      options.lockedViewportId !== undefined && options.lockedViewportId !== null
+        ? options.lockedViewportId
+        : -1;
+
+    const raw = snap.query_snap(
+      cursorRteX,
+      cursorRteY,
+      radiusRte,
+      mask,
+      hasBase,
+      baseRteX,
+      baseRteY,
+      layerBitset,
+      lockedVpt,
+    );
+    if (raw.length < 8) {
+      this.options.onSnapResult?.(null);
+      return null;
+    }
+    const rteX = raw[0]!;
+    const rteY = raw[1]!;
+    const kindCode = Math.round(raw[2]!);
+    const hit: SnapQueryResult = {
+      x: rteX + ox,
+      y: rteY + oy,
+      rteX,
+      rteY,
+      kind: snapKindCodeToName(kindCode),
+      kindCode,
+      slotId: Math.round(raw[3]!),
+      entityIdx: Math.round(raw[4]!),
+      layerId: Math.round(raw[5]!),
+      viewportId: Math.round(raw[6]!),
+      distRte: raw[7]!,
+    };
+    this.options.onSnapResult?.(hit);
+    return hit;
+  }
+
+  /** Synchronous 7-level OSnap query from CSS canvas pixel coordinates. */
+  querySnapAtScreen(
+    screenX: number,
+    screenY: number,
+    options: SnapQueryOptions = {},
+  ): SnapQueryResult | null {
+    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
+    const cam = record?.camera ?? this.camera;
+    const world = cam.screenToWorld(screenX, screenY);
+    return this.querySnapAtWorld(world.x, world.y, options);
+  }
+
+  /**
+   * Independent analytic primitive picker (`M-03`, `M-04`, `M-06`), unaffected by `F3` / `snapEnabled` or OSnap mask.
+   */
+  queryPickPrimitiveAtWorld(
+    worldX: number,
+    worldY: number,
+    options: PickPrimitiveOptions = {},
+  ): PickPrimitiveResult | null {
+    this.assertActive();
+    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
+    if (!record) return null;
+    const snap = this.ensureRecordSnapScene(record);
+    if (!snap) return null;
+
+    const ox = record.camera.originX;
+    const oy = record.camera.originY;
+    const cursorRteX = worldX - ox;
+    const cursorRteY = worldY - oy;
+    const radiusRte =
+      options.radiusWorld !== undefined
+        ? options.radiusWorld
+        : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
+    const layerBitset =
+      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
+    const lockedVpt =
+      options.lockedViewportId !== undefined && options.lockedViewportId !== null
+        ? options.lockedViewportId
+        : -1;
+
+    const raw = snap.query_pick_primitive(cursorRteX, cursorRteY, radiusRte, layerBitset, lockedVpt);
+    if (raw.length < 15) return null;
+
+    const kindCode = Math.round(raw[0]!);
+    const slotId = Math.round(raw[1]!);
+    const entityIdx = Math.round(raw[2]!);
+    const layerId = Math.round(raw[3]!);
+    const viewportId = Math.round(raw[4]!);
+    const distRte = raw[5]!;
+    const flags = Math.round(raw[14]!);
+
+    if (kindCode === 1) {
+      const p0Rte: [number, number] = [raw[6]!, raw[7]!];
+      const p1Rte: [number, number] = [raw[8]!, raw[9]!];
+      return {
+        kind: 'segment',
+        slotId,
+        entityIdx,
+        layerId,
+        viewportId,
+        distRte,
+        p0Rte,
+        p1Rte,
+        p0World: [p0Rte[0] + ox, p0Rte[1] + oy],
+        p1World: [p1Rte[0] + ox, p1Rte[1] + oy],
+        flags,
+      };
+    }
+    if (kindCode === 2) {
+      const centerRte: [number, number] = [raw[6]!, raw[7]!];
+      return {
+        kind: 'arc',
+        slotId,
+        entityIdx,
+        layerId,
+        viewportId,
+        distRte,
+        centerRte,
+        centerWorld: [centerRte[0] + ox, centerRte[1] + oy],
+        radius: raw[8]!,
+        startAngleRad: raw[9]!,
+        sweepAngleRad: raw[10]!,
+        flags,
+      };
+    }
+    if (kindCode === 3) {
+      const centroidRte: [number, number] = [raw[8]!, raw[9]!];
+      return {
+        kind: 'ring',
+        slotId,
+        entityIdx,
+        layerId,
+        viewportId,
+        distRte,
+        area: raw[6]!,
+        perimeter: raw[7]!,
+        centroidRte,
+        centroidWorld: [centroidRte[0] + ox, centroidRte[1] + oy],
+        bboxRte: [raw[10]!, raw[11]!, raw[12]!, raw[13]!],
+        flags,
+      };
+    }
+    return null;
+  }
+
+  /** Independent analytic primitive picker from CSS canvas pixel coordinates. */
+  queryPickPrimitiveAtScreen(
+    screenX: number,
+    screenY: number,
+    options: PickPrimitiveOptions = {},
+  ): PickPrimitiveResult | null {
+    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
+    const cam = record?.camera ?? this.camera;
+    const world = cam.screenToWorld(screenX, screenY);
+    return this.queryPickPrimitiveAtWorld(world.x, world.y, options);
+  }
+
   setLayerVisibility(layerId: number, visible: boolean): void {
     this.assertActive();
-    this.renderer.setLayerVisibility(layerId, visible);
+    this.renderer.setLayerVisibility(layerId, visible, this.activeSceneKey);
+    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    if (activeRecord) {
+      const id = layerId & 0xffff;
+      const wordIdx = id >>> 5;
+      const bitMask = (1 << (id & 31)) >>> 0;
+      const prev = activeRecord.layerVisibleBitset[wordIdx] ?? 0;
+      activeRecord.layerVisibleBitset[wordIdx] = visible
+        ? (prev | bitMask) >>> 0
+        : (prev & ~bitMask) >>> 0;
+    }
     for (const lyr of this.layers) {
       if (lyr.layerId === layerId) {
         lyr.runtimeVisible = visible;
@@ -373,7 +750,9 @@ export class XCadViewer {
 
   setAllLayersVisibility(visible: boolean): void {
     this.assertActive();
-    this.renderer.setAllLayersVisibility(visible);
+    this.renderer.setAllLayersVisibility(visible, this.activeSceneKey);
+    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    activeRecord?.layerVisibleBitset.fill(visible ? 0xffffffff : 0x00000000);
     for (const lyr of this.layers) {
       lyr.runtimeVisible = visible;
     }
@@ -527,36 +906,76 @@ export class XCadViewer {
     options: LoadSceneOptions = {},
   ): Promise<ViewerSceneSummary> {
     this.assertActive();
+    const backgroundRefresh = Boolean(options.backgroundRefresh);
     const activate = options.activate ?? true;
-    const mySeq = activate ? ++this.viewerLoadSeq : this.viewerLoadSeq;
-    if (activate) {
+    const seqBefore = this.viewerLoadSeq;
+    const mySeq = !backgroundRefresh && activate ? ++this.viewerLoadSeq : seqBefore;
+    if (!backgroundRefresh && activate) {
       this.cancelFlyAnimation();
     }
 
-    const indexed: XcfIndexedPayload = await this.workerBridge.mountScene(sceneKey, buffer);
+    const expectedPrevRecord = backgroundRefresh ? this.sceneRecords.get(sceneKey) : undefined;
+    const xcfChecksumHex = readXcfHeaderChecksumHex(buffer);
+
+    const [indexed] = await Promise.all([
+      this.workerBridge.mountScene(sceneKey, buffer),
+      ensureCoreInitialized(),
+    ]);
     if (this.disposed) {
       throw new Error('XCadViewer was disposed while loading XCF payload');
     }
 
-    const shouldActivate = activate && mySeq === this.viewerLoadSeq;
+    const prevRecord = this.sceneRecords.get(sceneKey);
+    if (backgroundRefresh && prevRecord !== expectedPrevRecord) {
+      return prevRecord?.summary ?? this.sceneSummary!;
+    }
+
+    const shouldActivate = backgroundRefresh
+      ? this.activeSceneKey === sceneKey && this.viewerLoadSeq === seqBefore
+      : activate && mySeq === this.viewerLoadSeq;
 
     if (shouldActivate && this.activeSceneKey !== sceneKey) {
       this.sceneRecords.get(this.activeSceneKey)?.tileStreamer?.suspend();
     }
 
-    const prevRecord = this.sceneRecords.get(sceneKey);
-    prevRecord?.tileStreamer?.dispose();
-    prevRecord?.rasterAbort?.abort();
+    const preserveOverrides = Boolean((options.preserveCamera || backgroundRefresh) && prevRecord);
+    const prevLayerOverrideMap = preserveOverrides
+      ? new Map(prevRecord!.layers.map((l) => [l.layerId, l.runtimeVisible]))
+      : null;
+    const prevLayerBitsetSnapshot = preserveOverrides
+      ? (this.renderer.getLayerVisibleBitset(sceneKey) ?? prevRecord!.layerVisibleBitset).slice()
+      : null;
+
+    if (prevRecord) {
+      this.clearRecordUpgradeTimer(prevRecord);
+      this.disposeRecordSnap(prevRecord, true);
+      prevRecord.tileStreamer?.dispose();
+      prevRecord.rasterAbort?.abort();
+    }
 
     this.renderer.uploadScene(indexed, sceneKey, shouldActivate);
     if (options.rasterBindings) {
       this.renderer.updateRasterBindings(options.rasterBindings, sceneKey);
     }
 
-    const layers: ViewerLayerState[] = indexed.layers.map((lyr) => ({
-      ...lyr,
-      runtimeVisible: lyr.visible && !lyr.frozen,
-    }));
+    const layers: ViewerLayerState[] = indexed.layers.map((lyr) => {
+      const override = prevLayerOverrideMap?.get(lyr.layerId);
+      return {
+        ...lyr,
+        runtimeVisible: override !== undefined ? override : lyr.visible && !lyr.frozen,
+      };
+    });
+
+    const layerVisibleBitset = prevLayerBitsetSnapshot ?? buildDefaultLayerVisibleBitset(layers);
+    if (prevLayerBitsetSnapshot) {
+      this.renderer.setLayerVisibleBitset(prevLayerBitsetSnapshot, sceneKey);
+    } else {
+      const rendererMask = this.renderer.getLayerVisibleBitset(sceneKey);
+      if (rendererMask) {
+        layerVisibleBitset.set(rendererMask);
+      }
+    }
+
     const extents = computeNormalizedSceneExtents(indexed);
 
     const cam =
@@ -584,8 +1003,49 @@ export class XCadViewer {
       counts: indexed.counts,
     };
 
-    // Configure TileStreamer if ProgressiveLod0 with tiles and a client is available.
+    const vpt0Bytes = extractConcatChunkBytes(indexed, 'VPT0');
+    const vpc0Bytes = extractConcatChunkBytes(indexed, 'VPC0');
+    const snapPacks = new Map<number, ArrayBuffer>();
+    let snapScene: WasmSnapScene | null = null;
+    if (indexed.snapPackBuffer && indexed.snapPackBuffer.byteLength > 0) {
+      snapPacks.set(0, indexed.snapPackBuffer);
+      // Guard background LRU eviction: only allocate live WasmSnapScene if scene remains GPU-resident.
+      if (shouldActivate || this.resourcePool.isSceneResident(sceneKey)) {
+        snapScene = new WasmSnapScene();
+        if (vpt0Bytes.byteLength > 0 || vpc0Bytes.byteLength > 0) {
+          snapScene.set_viewports(vpt0Bytes, vpc0Bytes);
+        }
+        snapScene.mount_slot(0, new Uint8Array(indexed.snapPackBuffer));
+      }
+    }
+
     const activeClient = options.client ?? this.client;
+    const record: ViewerSceneRecord = {
+      sceneKey,
+      docId: options.docId ?? null,
+      layoutId: options.layoutId ?? null,
+      client: activeClient,
+      summary,
+      layers,
+      extents,
+      camera: cam,
+      tileStreamer: null,
+      rasterAbort: null,
+      inFlightImageHashes: new Set(),
+      snapScene,
+      snapPacks,
+      vpt0Bytes,
+      vpc0Bytes,
+      driftReloadAttempted: false,
+      encoderUpgradeTimer: null,
+      encoderVersion: options.encoderVersion ?? null,
+      etag: options.etag ?? xcfChecksumHex,
+      layoutGeneration: options.layoutGeneration ?? null,
+      xcfChecksumHex,
+      layerVisibleBitset,
+    };
+
+    // Configure TileStreamer if ProgressiveLod0 with tiles and a client is available.
     let tileStreamer: TileStreamer | null = null;
     if (
       indexed.mode === XCF_MODE_PROGRESSIVE_LOD0 &&
@@ -604,9 +1064,28 @@ export class XCadViewer {
         onTileReady: (tileId, indexedTile) => {
           if (this.disposed) return;
           this.renderer.mountTile(tileId, indexedTile, sceneKey);
+          if (indexedTile.snapPackBuffer && indexedTile.snapPackBuffer.byteLength > 0) {
+            record.snapPacks.set(tileId + 1, indexedTile.snapPackBuffer);
+            record.snapScene?.mount_slot(tileId + 1, new Uint8Array(indexedTile.snapPackBuffer));
+          }
           if (this.activeSceneKey === sceneKey) {
             this.scheduleRender();
           }
+        },
+        onTileError: (_tileId, err) => {
+          if (
+            this.disposed ||
+            record.driftReloadAttempted ||
+            !isDriftTileError(err) ||
+            !record.docId ||
+            !record.layoutId ||
+            !activeClient
+          ) {
+            return;
+          }
+          record.driftReloadAttempted = true;
+          record.tileStreamer?.suspend();
+          void this.reloadSceneForDrift(record, activeClient);
         },
         onProgress: (progress) => {
           if (!this.disposed && this.activeSceneKey === sceneKey) {
@@ -616,19 +1095,7 @@ export class XCadViewer {
       });
     }
 
-    const record: ViewerSceneRecord = {
-      sceneKey,
-      docId: options.docId ?? null,
-      layoutId: options.layoutId ?? null,
-      client: activeClient,
-      summary,
-      layers,
-      extents,
-      camera: cam,
-      tileStreamer,
-      rasterAbort: null,
-      inFlightImageHashes: new Set(),
-    };
+    record.tileStreamer = tileStreamer;
     this.sceneRecords.set(sceneKey, record);
 
     if (shouldActivate) {
@@ -648,7 +1115,131 @@ export class XCadViewer {
       void this.loadMissingRasterTexturesForRecord(record, activeClient);
     }
 
+    if (
+      indexed.mode === XCF_MODE_COMPACT &&
+      options.encoderVersion !== undefined &&
+      options.encoderVersion < 2 &&
+      record.docId &&
+      record.layoutId &&
+      activeClient
+    ) {
+      this.scheduleCompactEncoderUpgradePoll(record, activeClient, 0);
+    }
+
     return summary;
+  }
+
+  private async reloadSceneForDrift(
+    record: ViewerSceneRecord,
+    client: XCadClient,
+  ): Promise<void> {
+    if (this.disposed || !record.docId || !record.layoutId) return;
+    try {
+      const detail = await client.getDrawing(record.docId);
+      if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+      const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
+      if (!layout) return;
+
+      // Bound drift reloads: only reload when etag, layoutGeneration, or encoderVersion advanced.
+      const prevEtag = record.etag ?? record.xcfChecksumHex;
+      const etagChanged =
+        Boolean(layout.etag) && (prevEtag === null || layout.etag !== prevEtag);
+      const genChanged =
+        layout.layoutGeneration !== undefined &&
+        (record.layoutGeneration === null || layout.layoutGeneration !== record.layoutGeneration);
+      const encChanged =
+        layout.encoderVersion !== undefined &&
+        (record.encoderVersion === null || layout.encoderVersion !== record.encoderVersion);
+      if (!etagChanged && !genChanged && !encChanged) {
+        return;
+      }
+
+      const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
+      if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+      const freshChecksum = readXcfHeaderChecksumHex(freshBuf);
+      if (
+        freshChecksum !== null &&
+        record.xcfChecksumHex !== null &&
+        freshChecksum === record.xcfChecksumHex &&
+        !genChanged &&
+        !encChanged
+      ) {
+        return;
+      }
+
+      await this.loadSceneBuffer(record.sceneKey, freshBuf, {
+        docId: record.docId,
+        layoutId: record.layoutId,
+        client,
+        ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
+        ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
+        ...(layout.etag ? { etag: layout.etag } : {}),
+        ...(layout.layoutGeneration !== undefined
+          ? { layoutGeneration: layout.layoutGeneration }
+          : {}),
+        preserveCamera: true,
+        backgroundRefresh: true,
+      });
+      if (!this.disposed) {
+        this.options.onLayoutMetadataRefreshed?.(detail, layout);
+      }
+    } catch {
+      // Transient reload failures leave the current LOD0 frame intact.
+    }
+  }
+
+  private scheduleCompactEncoderUpgradePoll(
+    record: ViewerSceneRecord,
+    client: XCadClient,
+    attemptIdx: number,
+  ): void {
+    if (
+      this.disposed ||
+      attemptIdx >= COMPACT_UPGRADE_POLL_BACKOFF_MS.length ||
+      !record.docId ||
+      !record.layoutId
+    ) {
+      return;
+    }
+    const delayMs = COMPACT_UPGRADE_POLL_BACKOFF_MS[attemptIdx]!;
+    record.encoderUpgradeTimer = setTimeout(() => {
+      record.encoderUpgradeTimer = null;
+      if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+      void (async () => {
+        try {
+          const detail = await client.getDrawing(record.docId!);
+          if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+          const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
+          if (!layout) return;
+          if ((layout.encoderVersion ?? 1) >= 2) {
+            const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
+            if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+            await this.loadSceneBuffer(record.sceneKey, freshBuf, {
+              docId: record.docId!,
+              layoutId: record.layoutId!,
+              client,
+              ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
+              ...(layout.encoderVersion !== undefined
+                ? { encoderVersion: layout.encoderVersion }
+                : {}),
+              ...(layout.etag ? { etag: layout.etag } : {}),
+              ...(layout.layoutGeneration !== undefined
+                ? { layoutGeneration: layout.layoutGeneration }
+                : {}),
+              preserveCamera: true,
+              backgroundRefresh: true,
+            });
+            if (!this.disposed) {
+              this.options.onLayoutMetadataRefreshed?.(detail, layout);
+            }
+          } else {
+            this.scheduleCompactEncoderUpgradePoll(record, client, attemptIdx + 1);
+          }
+        } catch {
+          this.scheduleCompactEncoderUpgradePoll(record, client, attemptIdx + 1);
+        }
+      })();
+    }, delayMs);
   }
 
   /**
@@ -664,6 +1255,10 @@ export class XCadViewer {
 
     if (this.activeSceneKey !== sceneKey) {
       this.sceneRecords.get(this.activeSceneKey)?.tileStreamer?.suspend();
+    }
+
+    if (record.snapScene === null && record.snapPacks.size > 0) {
+      this.ensureRecordSnapScene(record);
     }
 
     this.renderer.setActiveScene(sceneKey);
@@ -689,6 +1284,8 @@ export class XCadViewer {
   closeScene(sceneKey: string): void {
     const record = this.sceneRecords.get(sceneKey);
     if (record) {
+      this.clearRecordUpgradeTimer(record);
+      this.disposeRecordSnap(record, true);
       record.tileStreamer?.dispose();
       record.rasterAbort?.abort();
       this.sceneRecords.delete(sceneKey);
@@ -1017,6 +1614,8 @@ export class XCadViewer {
     this.unsubscribeContextLost = null;
     this.unsubscribeContextRestored?.();
     this.unsubscribeContextRestored = null;
+    this.unsubscribePoolEvicted?.();
+    this.unsubscribePoolEvicted = null;
 
     this.canvas.removeEventListener('pointerdown', this.onPointerDownBound);
     this.canvas.removeEventListener('pointermove', this.onPointerMoveBound);
@@ -1026,6 +1625,8 @@ export class XCadViewer {
     this.canvas.removeEventListener('dblclick', this.onDblClickBound);
 
     for (const record of this.sceneRecords.values()) {
+      this.clearRecordUpgradeTimer(record);
+      this.disposeRecordSnap(record, true);
       record.tileStreamer?.dispose();
       record.rasterAbort?.abort();
     }

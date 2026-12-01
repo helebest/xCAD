@@ -1,0 +1,255 @@
+import type { CadCamera, SnapKindName, SnapQueryResult, WorldCoords } from '@xcad/sdk';
+import { readSemanticTokenColor } from './search-highlight';
+
+export const SNAP_KIND_LABELS: Record<SnapKindName, string> = {
+  endpoint: '端点',
+  midpoint: '中点',
+  center: '圆心',
+  quadrant: '象限点',
+  intersection: '交点',
+  perpendicular: '垂足',
+  nearest: '最近点',
+};
+
+export const SNAP_KIND_SYMBOLS: Record<SnapKindName, string> = {
+  endpoint: '□',
+  midpoint: '△',
+  center: '○',
+  quadrant: '◇',
+  intersection: '×',
+  perpendicular: '⊥',
+  nearest: '⋈',
+};
+
+function readSemanticTokenFont(tokenName = '--font-sans'): string {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return '';
+  }
+  return window.getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
+}
+
+function traceReticlePath(
+  ctx: CanvasRenderingContext2D,
+  kind: SnapKindName,
+  x: number,
+  y: number,
+  r = 6.5,
+): void {
+  ctx.beginPath();
+  switch (kind) {
+    case 'endpoint': {
+      ctx.rect(x - r, y - r, r * 2, r * 2);
+      break;
+    }
+    case 'midpoint': {
+      ctx.moveTo(x, y - r - 0.5);
+      ctx.lineTo(x + r + 0.5, y + r * 0.85);
+      ctx.lineTo(x - r - 0.5, y + r * 0.85);
+      ctx.closePath();
+      break;
+    }
+    case 'center': {
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      break;
+    }
+    case 'quadrant': {
+      ctx.moveTo(x, y - r - 0.5);
+      ctx.lineTo(x + r + 0.5, y);
+      ctx.lineTo(x, y + r + 0.5);
+      ctx.lineTo(x - r - 0.5, y);
+      ctx.closePath();
+      break;
+    }
+    case 'intersection': {
+      ctx.moveTo(x - r, y - r);
+      ctx.lineTo(x + r, y + r);
+      ctx.moveTo(x + r, y - r);
+      ctx.lineTo(x - r, y + r);
+      break;
+    }
+    case 'perpendicular': {
+      // L-shaped perpendicular base plus inner right-angle square corner
+      ctx.moveTo(x - r, y - r);
+      ctx.lineTo(x - r, y + r);
+      ctx.lineTo(x + r, y + r);
+      ctx.moveTo(x - r, y);
+      ctx.lineTo(x, y);
+      ctx.lineTo(x, y + r);
+      break;
+    }
+    case 'nearest': {
+      // Hourglass / bowtie marker
+      ctx.moveTo(x - r, y - r);
+      ctx.lineTo(x + r, y - r);
+      ctx.lineTo(x - r, y + r);
+      ctx.lineTo(x + r, y + r);
+      ctx.closePath();
+      break;
+    }
+  }
+}
+
+function drawRoundedBox(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radius: number,
+): void {
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, radius);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
+}
+
+/**
+ * Draws a crisp DPR-scaled 2D Canvas OSnap reticle (`■ △ ○ ◇ × ⊥ ⋈`) and
+ * compact localized kind label badge at the snapped world point, strictly reading
+ * theme colors and font stack from `foundation.css` semantic tokens.
+ */
+export function drawSnapReticle(
+  canvas: HTMLCanvasElement,
+  camera: CadCamera,
+  hit: SnapQueryResult | null,
+  basePointWorld: WorldCoords | null = null,
+): boolean {
+  const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+  const cssW = Math.max(1, Math.round(camera.viewportWidth));
+  const cssH = Math.max(1, Math.round(camera.viewportHeight));
+  const pxW = Math.round(cssW * dpr);
+  const pxH = Math.round(cssH * dpr);
+
+  if (canvas.width !== pxW) canvas.width = pxW;
+  if (canvas.height !== pxH) canvas.height = pxH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, pxW, pxH);
+
+  if (!hit && !basePointWorld) {
+    ctx.restore();
+    return false;
+  }
+
+  const markerColor = readSemanticTokenColor('--color-status-warning');
+  const haloColor = readSemanticTokenColor('--color-background');
+  const surfaceColor = readSemanticTokenColor('--color-surface-elevated');
+  const borderColor = readSemanticTokenColor('--color-border');
+  const textColor = readSemanticTokenColor('--color-foreground');
+  const accentColor = readSemanticTokenColor('--color-accent');
+  const fontFamily = readSemanticTokenFont('--font-sans');
+
+  ctx.scale(dpr, dpr);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  // Draw optional reference base point anchor (used for perpendicular snap)
+  if (basePointWorld) {
+    const [bx, by] = camera.worldToScreen(basePointWorld.x, basePointWorld.y);
+    ctx.save();
+    ctx.strokeStyle = accentColor;
+    ctx.lineWidth = 1.5;
+    ctx.globalAlpha = 0.85;
+    ctx.beginPath();
+    ctx.moveTo(bx - 5, by);
+    ctx.lineTo(bx + 5, by);
+    ctx.moveTo(bx, by - 5);
+    ctx.lineTo(bx, by + 5);
+    ctx.stroke();
+
+    if (hit && hit.kind === 'perpendicular') {
+      const [sx, sy] = camera.worldToScreen(hit.x, hit.y);
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = markerColor;
+      ctx.lineWidth = 1.25;
+      ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
+  if (!hit) {
+    ctx.restore();
+    return false;
+  }
+
+  const [rawX, rawY] = camera.worldToScreen(hit.x, hit.y);
+  const sx = Math.round(rawX) + 0.5;
+  const sy = Math.round(rawY) + 0.5;
+
+  // 1. Halo stroke for high contrast on dark, light, and gray drawings
+  ctx.strokeStyle = haloColor;
+  ctx.lineWidth = 4;
+  ctx.globalAlpha = 0.88;
+  traceReticlePath(ctx, hit.kind, sx, sy);
+  ctx.stroke();
+
+  // 2. Crisp foreground geometric marker
+  ctx.strokeStyle = markerColor;
+  ctx.lineWidth = 2;
+  ctx.globalAlpha = 1;
+  traceReticlePath(ctx, hit.kind, sx, sy);
+  ctx.stroke();
+
+  // Center point dot inside circular center marker
+  if (hit.kind === 'center') {
+    ctx.fillStyle = markerColor;
+    ctx.beginPath();
+    ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // 3. Compact localized snap-kind badge clamped inside viewport
+  const label = SNAP_KIND_LABELS[hit.kind];
+  if (fontFamily) {
+    ctx.font = `500 11px ${fontFamily}`;
+  } else {
+    ctx.font = '500 11px';
+  }
+  const textWidth = ctx.measureText(label).width;
+  const padX = 6;
+  const boxW = Math.ceil(textWidth + padX * 2);
+  const boxH = 20;
+  let boxX = sx + 12;
+  let boxY = sy - boxH - 10;
+
+  if (boxX + boxW > cssW - 12) {
+    boxX = sx - 12 - boxW;
+  }
+  if (boxX < 12) {
+    boxX = 12;
+  }
+  if (boxY < 12) {
+    boxY = sy + 12;
+  }
+  if (boxY + boxH > cssH - 12) {
+    boxY = cssH - 12 - boxH;
+  }
+
+  ctx.globalAlpha = 0.96;
+  ctx.fillStyle = surfaceColor;
+  drawRoundedBox(ctx, boxX, boxY, boxW, boxH, 4);
+  ctx.fill();
+
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = borderColor;
+  ctx.stroke();
+
+  ctx.fillStyle = textColor;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, boxX + padX, boxY + boxH * 0.5 + 0.5);
+
+  ctx.restore();
+  return true;
+}

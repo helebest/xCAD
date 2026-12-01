@@ -1,10 +1,13 @@
 use crate::xcf::{
-    decode_header_and_raw_chunks, is_chunk_allowed_for_mode, read_str, xcf_align8, XcfCharBox,
-    XcfChunkHeader, XcfClipVertex, XcfCompression, XcfEntityRecord, XcfError, XcfHeader,
-    XcfImageRecord, XcfLayerRecord, XcfLayoutEntry, XcfLineRecord, XcfSceneHead, XcfSearchRun,
-    XcfTextRecord, XcfTileEntry, XcfTriRecord, XcfViewportRecord, ORDER_RESERVED_MASK, TAG_CHR0,
-    TAG_ENT0, TAG_HEAD, TAG_IMG0, TAG_LAY0, TAG_LIN0, TAG_LYR0, TAG_SRH0, TAG_STR0, TAG_TIL0,
-    TAG_TRI0, TAG_TXT0, TAG_VPC0, TAG_VPT0, XCF_MAGIC, XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
+    decode_header_and_raw_chunks, is_chunk_allowed_for_mode, read_str, validate_arc_record,
+    validate_ring_loop_record, validate_ring_record, validate_ring_vertex_record,
+    validate_seg_record, xcf_align8, XcfArcRecord, XcfCharBox, XcfChunkHeader, XcfClipVertex,
+    XcfCompression, XcfEntityRecord, XcfError, XcfHeader, XcfImageRecord, XcfLayerRecord,
+    XcfLayoutEntry, XcfLineRecord, XcfRingLoop, XcfRingRecord, XcfRingVertex, XcfSceneHead,
+    XcfSearchRun, XcfSnapSegRecord, XcfTextRecord, XcfTileEntry, XcfTriRecord, XcfViewportRecord,
+    ORDER_RESERVED_MASK, TAG_ARC0, TAG_CHR0, TAG_ENT0, TAG_HEAD, TAG_IMG0, TAG_LAY0, TAG_LIN0,
+    TAG_LYR0, TAG_RNG0, TAG_RNL0, TAG_RNV0, TAG_SEG0, TAG_SRH0, TAG_STR0, TAG_TIL0, TAG_TRI0,
+    TAG_TXT0, TAG_VPC0, TAG_VPT0, XCF_MAGIC, XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
 };
 use core::mem::size_of;
 use xxhash_rust::xxh3::Xxh3;
@@ -122,6 +125,11 @@ fn expected_record_size(tag: [u8; 4]) -> Option<usize> {
         TAG_ENT0 => Some(size_of::<XcfEntityRecord>()),
         TAG_SRH0 => Some(size_of::<XcfSearchRun>()),
         TAG_CHR0 => Some(size_of::<XcfCharBox>()),
+        TAG_ARC0 => Some(size_of::<XcfArcRecord>()),
+        TAG_SEG0 => Some(size_of::<XcfSnapSegRecord>()),
+        TAG_RNG0 => Some(size_of::<XcfRingRecord>()),
+        TAG_RNL0 => Some(size_of::<XcfRingLoop>()),
+        TAG_RNV0 => Some(size_of::<XcfRingVertex>()),
         _ => None,
     }
 }
@@ -160,8 +168,12 @@ pub struct XcfStreamValidator {
     total_srh_bytes: usize,
     vpc_count: usize,
     chr_count: usize,
+    rnl_count: usize,
+    rnv_count: usize,
     max_clip_end: usize,
     max_chr_end: usize,
+    max_rnl_end: usize,
+    max_rnv_end: usize,
     max_str_end: usize,
 
     line_idx: u32,
@@ -211,8 +223,12 @@ impl XcfStreamValidator {
             total_srh_bytes: 0,
             vpc_count: 0,
             chr_count: 0,
+            rnl_count: 0,
+            rnv_count: 0,
             max_clip_end: 0,
             max_chr_end: 0,
+            max_rnl_end: 0,
+            max_rnv_end: 0,
             max_str_end: 0,
             line_idx: 0,
             tri_idx: 0,
@@ -374,6 +390,16 @@ impl XcfStreamValidator {
                                     .chr_count
                                     .checked_add(payload_len / rec_sz)
                                     .ok_or(XcfError::LengthOverflow)?;
+                            } else if chunk_hdr.tag == TAG_RNL0 {
+                                self.rnl_count = self
+                                    .rnl_count
+                                    .checked_add(payload_len / rec_sz)
+                                    .ok_or(XcfError::LengthOverflow)?;
+                            } else if chunk_hdr.tag == TAG_RNV0 {
+                                self.rnv_count = self
+                                    .rnv_count
+                                    .checked_add(payload_len / rec_sz)
+                                    .ok_or(XcfError::LengthOverflow)?;
                             }
                         }
 
@@ -390,7 +416,8 @@ impl XcfStreamValidator {
                         self.rec_filled = 0;
                         self.cur_rec_size = match chunk_hdr.tag {
                             TAG_HEAD | TAG_LAY0 | TAG_LYR0 | TAG_VPT0 | TAG_IMG0 | TAG_TIL0
-                            | TAG_LIN0 | TAG_TRI0 | TAG_TXT0 | TAG_SRH0 => {
+                            | TAG_LIN0 | TAG_TRI0 | TAG_TXT0 | TAG_SRH0 | TAG_ARC0 | TAG_SEG0
+                            | TAG_RNG0 | TAG_RNL0 | TAG_RNV0 => {
                                 expected_record_size(chunk_hdr.tag).unwrap_or(0)
                             }
                             _ => 0,
@@ -663,6 +690,32 @@ impl XcfStreamValidator {
                 push_range(&mut self.text_layer_ranges, u32::from(txt.layer_id), idx);
                 push_range(&mut self.text_vp_ranges, u32::from(txt.viewport_id), idx);
             }
+            TAG_ARC0 => {
+                let arc: XcfArcRecord = bytemuck::pod_read_unaligned(rec);
+                validate_arc_record(&arc)?;
+            }
+            TAG_SEG0 => {
+                let seg: XcfSnapSegRecord = bytemuck::pod_read_unaligned(rec);
+                validate_seg_record(&seg)?;
+            }
+            TAG_RNG0 => {
+                let ring: XcfRingRecord = bytemuck::pod_read_unaligned(rec);
+                let end = validate_ring_record(&ring, self.rnl_count)?;
+                if end > self.max_rnl_end {
+                    self.max_rnl_end = end;
+                }
+            }
+            TAG_RNL0 => {
+                let rnl: XcfRingLoop = bytemuck::pod_read_unaligned(rec);
+                let end = validate_ring_loop_record(&rnl, self.rnv_count)?;
+                if end > self.max_rnv_end {
+                    self.max_rnv_end = end;
+                }
+            }
+            TAG_RNV0 => {
+                let rnv: XcfRingVertex = bytemuck::pod_read_unaligned(rec);
+                validate_ring_vertex_record(&rnv)?;
+            }
             _ => {}
         }
         Ok(())
@@ -706,6 +759,20 @@ impl XcfStreamValidator {
                 start: 0,
                 count: self.max_chr_end as u32,
                 total: self.chr_count,
+            });
+        }
+        if self.max_rnl_end > self.rnl_count {
+            return Err(XcfError::InvalidRingLoopRange {
+                start: 0,
+                count: u32::try_from(self.max_rnl_end).unwrap_or(u32::MAX),
+                total: self.rnl_count,
+            });
+        }
+        if self.max_rnv_end > self.rnv_count {
+            return Err(XcfError::InvalidRingVertexRange {
+                start: 0,
+                count: u32::try_from(self.max_rnv_end).unwrap_or(u32::MAX),
+                total: self.rnv_count,
             });
         }
         if self.max_str_end > self.str0_len {

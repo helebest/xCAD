@@ -8,6 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
+/// Current XCF geometric encoder version (`2`: includes `ARC0`, `SEG0`, `RNG0`/`RNL0`/`RNV0` analytic chunks).
+pub const CURRENT_XCF_ENCODER_VERSION: i64 = 2;
+
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS xcad_schema_migrations (
     version INTEGER PRIMARY KEY,
@@ -203,6 +206,7 @@ pub struct LayoutRecord {
     pub search_stored_len: u64,
     pub search_raw_len: u64,
     pub search_etag: String,
+    pub encoder_version: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,6 +274,53 @@ pub struct NewLayoutV2Input {
     pub search_stored_len: u64,
     pub search_raw_len: u64,
     pub search_etag: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewLayoutV3Input {
+    pub layout_id: String,
+    pub rev_id: String,
+    pub layout_index: i64,
+    pub name: String,
+    pub is_paper: bool,
+    pub xcf_vol_seq: u32,
+    pub xcf_offset: u64,
+    pub xcf_stored_len: u64,
+    pub xcf_raw_len: u64,
+    pub etag: String,
+    pub prim_count: u32,
+    pub xcf_mode: u8,
+    pub tile_count: u32,
+    pub conversion_state: String,
+    pub layout_generation: i64,
+    pub search_vol_seq: u32,
+    pub search_offset: u64,
+    pub search_stored_len: u64,
+    pub search_raw_len: u64,
+    pub search_etag: String,
+    pub encoder_version: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutdatedLayoutItem {
+    pub layout_id: String,
+    pub layout_index: i64,
+    pub name: String,
+    pub is_paper: bool,
+    pub xcf_stored_len: u64,
+    pub encoder_version: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutdatedRevisionRecord {
+    pub doc_id: String,
+    pub rev_id: String,
+    pub title: String,
+    pub source_format: String,
+    pub source_vol_seq: u32,
+    pub source_offset: u64,
+    pub source_stored_len: u64,
+    pub layouts: Vec<OutdatedLayoutItem>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -384,6 +435,27 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
             "INSERT OR IGNORE INTO xcad_schema_migrations (version, applied_at_ms) VALUES (?1, ?2)",
             params![XCAD_SCHEMA_VERSION, now_epoch_ms()],
         )?;
+    }
+
+    // Idempotently ensure `encoder_version` exists even on pre-existing v2 databases
+    // while keeping `XCAD_SCHEMA_VERSION == 2` frozen for backward compatibility.
+    {
+        let mut has_encoder_version = false;
+        let mut stmt = tx.prepare("PRAGMA table_info(xcad_layouts)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            if col? == "encoder_version" {
+                has_encoder_version = true;
+                break;
+            }
+        }
+        drop(stmt);
+        if !has_encoder_version {
+            tx.execute(
+                "ALTER TABLE xcad_layouts ADD COLUMN encoder_version INTEGER NOT NULL DEFAULT 1",
+                [],
+            )?;
+        }
     }
 
     tx.commit()?;
@@ -620,7 +692,8 @@ impl StorageRepo {
                 "SELECT layout_id, rev_id, layout_index, name, is_paper,
                         xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
                         xcf_mode, tile_count, conversion_state, layout_generation,
-                        search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag
+                        search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
+                        encoder_version
                  FROM xcad_layouts
                  WHERE rev_id = ?1
                  ORDER BY layout_index ASC",
@@ -655,7 +728,7 @@ impl StorageRepo {
                         l.etag, l.prim_count,
                         l.xcf_mode, l.tile_count, l.conversion_state, l.layout_generation,
                         l.search_vol_seq, l.search_offset, l.search_stored_len, l.search_raw_len,
-                        l.search_etag
+                        l.search_etag, l.encoder_version
                  FROM xcad_layouts l
                  INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
                  WHERE r.doc_id = ?1 AND l.layout_id = ?2",
@@ -914,7 +987,7 @@ impl StorageRepo {
         tx.execute(
             "UPDATE xcad_layouts
              SET conversion_state = 'failed'
-             WHERE layout_id = ?1",
+             WHERE layout_id = ?1 AND conversion_state != 'ready'",
             params![layout_id],
         )?;
         tx.execute(
@@ -992,6 +1065,419 @@ impl StorageRepo {
         Ok(next_gen)
     }
 
+    /// Atomically inserts a document bundle recording explicit per-layout `encoder_version`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_document_bundle_v3(
+        &self,
+        doc: &NewDocumentInput,
+        rev: &NewRevisionInput,
+        layouts: &[NewLayoutV3Input],
+        tiles: &[NewLayoutTileInput],
+        expected_rasters: &[String],
+        raster_assets: &[RasterAssetRecord],
+        raster_refs: &[(String, u64)],
+    ) -> Result<(), StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        tx.execute(
+            "INSERT INTO xcad_documents (doc_id, title, latest_rev_id, created_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                doc.doc_id,
+                doc.title,
+                rev.rev_id,
+                doc.created_at_ms,
+                doc.created_at_ms
+            ],
+        )?;
+
+        tx.execute(
+            "INSERT INTO xcad_revisions (
+                rev_id, doc_id, rev_no, source_sha256, source_format,
+                source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rev.rev_id,
+                rev.doc_id,
+                rev.rev_no,
+                rev.source_sha256,
+                rev.source_format,
+                i64::from(rev.source_vol_seq),
+                i64::try_from(rev.source_offset).unwrap_or(i64::MAX),
+                i64::try_from(rev.source_stored_len).unwrap_or(i64::MAX),
+                rev.status,
+                rev.created_at_ms,
+            ],
+        )?;
+
+        for lay in layouts {
+            tx.execute(
+                "INSERT INTO xcad_layouts (
+                    layout_id, rev_id, layout_index, name, is_paper,
+                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
+                    xcf_mode, tile_count, conversion_state, layout_generation,
+                    search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
+                    encoder_version
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21
+                 )",
+                params![
+                    lay.layout_id,
+                    lay.rev_id,
+                    lay.layout_index,
+                    lay.name,
+                    if lay.is_paper { 1i64 } else { 0i64 },
+                    i64::from(lay.xcf_vol_seq),
+                    i64::try_from(lay.xcf_offset).unwrap_or(i64::MAX),
+                    i64::try_from(lay.xcf_stored_len).unwrap_or(i64::MAX),
+                    i64::try_from(lay.xcf_raw_len).unwrap_or(i64::MAX),
+                    lay.etag,
+                    i64::from(lay.prim_count),
+                    i64::from(lay.xcf_mode),
+                    i64::from(lay.tile_count),
+                    lay.conversion_state,
+                    lay.layout_generation,
+                    i64::from(lay.search_vol_seq),
+                    i64::try_from(lay.search_offset).unwrap_or(i64::MAX),
+                    i64::try_from(lay.search_stored_len).unwrap_or(i64::MAX),
+                    i64::try_from(lay.search_raw_len).unwrap_or(i64::MAX),
+                    lay.search_etag,
+                    lay.encoder_version,
+                ],
+            )?;
+        }
+
+        for tile in tiles {
+            insert_tile_row(&tx, tile)?;
+        }
+
+        for basename in expected_rasters {
+            tx.execute(
+                "INSERT OR IGNORE INTO xcad_rev_expected_rasters (rev_id, normalized_basename)
+                 VALUES (?1, ?2)",
+                params![rev.rev_id, basename],
+            )?;
+        }
+
+        for asset in raster_assets {
+            insert_raster_asset_row(&tx, asset)?;
+        }
+
+        for (basename, hash64) in raster_refs {
+            let hash_i64 = u64_to_sql_i64(*hash64);
+            tx.execute(
+                "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
+                 VALUES (?1, ?2, ?3)",
+                params![rev.rev_id, basename, hash_i64],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
+                 VALUES (?1, ?2)",
+                params![rev.rev_id, hash_i64],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically replaces a layout's slices, tiles, and `encoder_version`, optionally incrementing
+    /// `layout_generation` (invalidating any in-flight stale generation tile/search writes).
+    pub fn replace_layout_v3_atomically(
+        &self,
+        layout: &NewLayoutV3Input,
+        tiles: &[NewLayoutTileInput],
+        increment_generation: bool,
+    ) -> Result<i64, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let current_gen: i64 = tx.query_row(
+            "SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1",
+            params![layout.layout_id],
+            |row| row.get(0),
+        )?;
+        let next_gen = if increment_generation {
+            current_gen.saturating_add(1)
+        } else {
+            current_gen
+        };
+
+        tx.execute(
+            "UPDATE xcad_layouts
+             SET xcf_vol_seq = ?1, xcf_offset = ?2, xcf_stored_len = ?3, xcf_raw_len = ?4,
+                 etag = ?5, prim_count = ?6, xcf_mode = ?7, tile_count = ?8,
+                 conversion_state = ?9, layout_generation = ?10,
+                 search_vol_seq = ?11, search_offset = ?12, search_stored_len = ?13,
+                 search_raw_len = ?14, search_etag = ?15, encoder_version = ?16
+             WHERE layout_id = ?17",
+            params![
+                i64::from(layout.xcf_vol_seq),
+                i64::try_from(layout.xcf_offset).unwrap_or(i64::MAX),
+                i64::try_from(layout.xcf_stored_len).unwrap_or(i64::MAX),
+                i64::try_from(layout.xcf_raw_len).unwrap_or(i64::MAX),
+                layout.etag,
+                i64::from(layout.prim_count),
+                i64::from(layout.xcf_mode),
+                i64::from(layout.tile_count),
+                layout.conversion_state,
+                next_gen,
+                i64::from(layout.search_vol_seq),
+                i64::try_from(layout.search_offset).unwrap_or(i64::MAX),
+                i64::try_from(layout.search_stored_len).unwrap_or(i64::MAX),
+                i64::try_from(layout.search_raw_len).unwrap_or(i64::MAX),
+                layout.search_etag,
+                layout.encoder_version,
+                layout.layout_id,
+            ],
+        )?;
+
+        tx.execute(
+            "DELETE FROM xcad_layout_tiles WHERE layout_id = ?1",
+            params![layout.layout_id],
+        )?;
+        for tile in tiles {
+            insert_tile_row(&tx, tile)?;
+        }
+
+        tx.commit()?;
+        Ok(next_gen)
+    }
+
+    /// Generation-guarded tile ready commit: updates only if `xcad_layouts.layout_generation == expected_gen`.
+    /// Returns `Ok(true)` if committed, `Ok(false)` if rejected due to generation drift.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_tile_ready_for_gen(
+        &self,
+        layout_id: &str,
+        tile_id: u16,
+        expected_gen: i64,
+        vol_seq: u32,
+        offset: u64,
+        stored_len: u64,
+        raw_len: u64,
+        etag_xxh3: u64,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_gen: Option<i64> = tx
+            .query_row(
+                "SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1",
+                params![layout_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current_gen != Some(expected_gen) {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE xcad_layout_tiles
+             SET xcf_vol_seq = ?1, xcf_offset = ?2, xcf_stored_len = ?3,
+                 xcf_raw_len = ?4, etag_xxh3 = ?5, state = 'ready'
+             WHERE layout_id = ?6 AND tile_id = ?7",
+            params![
+                i64::from(vol_seq),
+                i64::try_from(offset).unwrap_or(i64::MAX),
+                i64::try_from(stored_len).unwrap_or(i64::MAX),
+                i64::try_from(raw_len).unwrap_or(i64::MAX),
+                u64_to_sql_i64(etag_xxh3),
+                layout_id,
+                i64::from(tile_id),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Generation-guarded tile failure update.
+    pub fn mark_tile_failed_for_gen(
+        &self,
+        layout_id: &str,
+        tile_id: u16,
+        expected_gen: i64,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_gen: Option<i64> = tx
+            .query_row(
+                "SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1",
+                params![layout_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current_gen != Some(expected_gen) {
+            return Ok(false);
+        }
+        let changed = tx.execute(
+            "UPDATE xcad_layout_tiles SET state = 'failed' WHERE layout_id = ?1 AND tile_id = ?2",
+            params![layout_id, i64::from(tile_id)],
+        )?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    /// Generation-guarded search index commit: updates only if `layout_generation == expected_gen`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_layout_search_ready_for_gen(
+        &self,
+        layout_id: &str,
+        expected_gen: i64,
+        vol_seq: u32,
+        offset: u64,
+        stored_len: u64,
+        raw_len: u64,
+        search_etag: &str,
+    ) -> Result<bool, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let changed = conn.execute(
+            "UPDATE xcad_layouts
+             SET search_vol_seq = ?1, search_offset = ?2, search_stored_len = ?3,
+                 search_raw_len = ?4, search_etag = ?5
+             WHERE layout_id = ?6 AND layout_generation = ?7",
+            params![
+                i64::from(vol_seq),
+                i64::try_from(offset).unwrap_or(i64::MAX),
+                i64::try_from(stored_len).unwrap_or(i64::MAX),
+                i64::try_from(raw_len).unwrap_or(i64::MAX),
+                search_etag,
+                layout_id,
+                expected_gen,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Generation-guarded search failure update.
+    pub fn mark_layout_search_failed_for_gen(
+        &self,
+        layout_id: &str,
+        expected_gen: i64,
+    ) -> Result<bool, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let changed = conn.execute(
+            "UPDATE xcad_layouts
+             SET search_vol_seq = 0, search_offset = 0, search_stored_len = 0,
+                 search_raw_len = 0, search_etag = 'failed'
+             WHERE layout_id = ?1 AND layout_generation = ?2",
+            params![layout_id, expected_gen],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Updates `encoder_version` for a single layout without modifying its slices.
+    pub fn set_layout_encoder_version(
+        &self,
+        layout_id: &str,
+        encoder_version: i64,
+    ) -> Result<(), StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        conn.execute(
+            "UPDATE xcad_layouts SET encoder_version = ?1 WHERE layout_id = ?2",
+            params![encoder_version, layout_id],
+        )?;
+        Ok(())
+    }
+
+    /// Marks all outdated layouts of `rev_id` that already possess a valid `xcf_stored_len > 0`
+    /// slice with `encoder_version = target_version` (used when `source_format == "xcf"` or on
+    /// deterministic `ConvertError::BadInput` for legacy synthetic fixtures).
+    pub fn mark_revision_layouts_encoder_version_if_valid(
+        &self,
+        rev_id: &str,
+        target_version: i64,
+    ) -> Result<usize, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let changed = conn.execute(
+            "UPDATE xcad_layouts
+             SET encoder_version = ?1
+             WHERE rev_id = ?2 AND encoder_version < ?1 AND xcf_stored_len > 0",
+            params![target_version, rev_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Lists revisions containing at least one `'ready'` layout with `encoder_version < target_version`,
+    /// grouped by `rev_id` so the server parses each source drawing at most once.
+    pub fn list_outdated_encoder_revisions(
+        &self,
+        target_version: i64,
+    ) -> Result<Vec<OutdatedRevisionRecord>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut stmt = conn.prepare(
+            "SELECT r.doc_id, r.rev_id, d.title, r.source_format,
+                    r.source_vol_seq, r.source_offset, r.source_stored_len,
+                    l.layout_id, l.layout_index, l.name, l.is_paper,
+                    l.xcf_stored_len, l.encoder_version
+             FROM xcad_layouts l
+             INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
+             INNER JOIN xcad_documents d ON d.doc_id = r.doc_id
+             WHERE l.conversion_state = 'ready' AND l.encoder_version < ?1
+             ORDER BY d.created_at_ms ASC, r.rev_id ASC, l.layout_index ASC",
+        )?;
+        let rows = stmt.query_map(params![target_version], map_outdated_row)?;
+        let out = collect_outdated_revisions(rows)?;
+        Ok(out)
+    }
+
+    /// Fetches outdated `'ready'` layouts for a specific `rev_id` (`encoder_version < target_version`).
+    pub fn get_outdated_encoder_revision(
+        &self,
+        rev_id: &str,
+        target_version: i64,
+    ) -> Result<Option<OutdatedRevisionRecord>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut stmt = conn.prepare(
+            "SELECT r.doc_id, r.rev_id, d.title, r.source_format,
+                    r.source_vol_seq, r.source_offset, r.source_stored_len,
+                    l.layout_id, l.layout_index, l.name, l.is_paper,
+                    l.xcf_stored_len, l.encoder_version
+             FROM xcad_layouts l
+             INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
+             INNER JOIN xcad_documents d ON d.doc_id = r.doc_id
+             WHERE r.rev_id = ?1 AND l.conversion_state = 'ready' AND l.encoder_version < ?2
+             ORDER BY l.layout_index ASC",
+        )?;
+        let mut list = collect_outdated_revisions(
+            stmt.query_map(params![rev_id, target_version], map_outdated_row)?,
+        )?;
+        Ok(list.pop())
+    }
+
     /// Lists all tile records belonging to `(doc_id, layout_id)`, ordered by `tile_id ASC`.
     pub fn list_tiles_for_layout(
         &self,
@@ -1009,7 +1495,7 @@ impl StorageRepo {
                         l.etag, l.prim_count,
                         l.xcf_mode, l.tile_count, l.conversion_state, l.layout_generation,
                         l.search_vol_seq, l.search_offset, l.search_stored_len, l.search_raw_len,
-                        l.search_etag
+                        l.search_etag, l.encoder_version
                  FROM xcad_layouts l
                  INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
                  WHERE r.doc_id = ?1 AND l.layout_id = ?2",
@@ -1056,7 +1542,7 @@ impl StorageRepo {
                         l.etag, l.prim_count,
                         l.xcf_mode, l.tile_count, l.conversion_state, l.layout_generation,
                         l.search_vol_seq, l.search_offset, l.search_stored_len, l.search_raw_len,
-                        l.search_etag
+                        l.search_etag, l.encoder_version
                  FROM xcad_layouts l
                  INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
                  WHERE r.doc_id = ?1 AND l.layout_id = ?2",
@@ -1376,7 +1862,66 @@ fn map_layout_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LayoutRecord> {
         search_stored_len: row.get::<_, i64>(17)? as u64,
         search_raw_len: row.get::<_, i64>(18)? as u64,
         search_etag: row.get(19)?,
+        encoder_version: row.get(20)?,
     })
+}
+
+type OutdatedRowTuple = (
+    String,
+    String,
+    String,
+    String,
+    u32,
+    u64,
+    u64,
+    OutdatedLayoutItem,
+);
+
+fn map_outdated_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutdatedRowTuple> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get::<_, i64>(4)? as u32,
+        row.get::<_, i64>(5)? as u64,
+        row.get::<_, i64>(6)? as u64,
+        OutdatedLayoutItem {
+            layout_id: row.get(7)?,
+            layout_index: row.get(8)?,
+            name: row.get(9)?,
+            is_paper: row.get::<_, i64>(10)? != 0,
+            xcf_stored_len: row.get::<_, i64>(11)? as u64,
+            encoder_version: row.get(12)?,
+        },
+    ))
+}
+
+fn collect_outdated_revisions<I>(rows: I) -> Result<Vec<OutdatedRevisionRecord>, StorageError>
+where
+    I: Iterator<Item = rusqlite::Result<OutdatedRowTuple>>,
+{
+    let mut out: Vec<OutdatedRevisionRecord> = Vec::new();
+    for item in rows {
+        let (doc_id, rev_id, title, source_format, vol_seq, offset, stored_len, lay) = item?;
+        if let Some(last) = out.last_mut() {
+            if last.rev_id == rev_id {
+                last.layouts.push(lay);
+                continue;
+            }
+        }
+        out.push(OutdatedRevisionRecord {
+            doc_id,
+            rev_id,
+            title,
+            source_format,
+            source_vol_seq: vol_seq,
+            source_offset: offset,
+            source_stored_len: stored_len,
+            layouts: vec![lay],
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

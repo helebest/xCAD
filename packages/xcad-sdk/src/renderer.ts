@@ -635,6 +635,24 @@ export class SceneGpuResident implements GpuResidentHandle {
     }
   }
 
+  getLayerVisibleBitset(): Uint32Array {
+    return this.layerMaskWords;
+  }
+
+  setLayerVisibleBitset(words: Uint32Array): void {
+    if (this.disposed) return;
+    const len = Math.min(this.layerMaskWords.length, words.length);
+    for (let i = 0; i < len; i += 1) {
+      this.layerMaskWords[i] = words[i]!;
+    }
+    if (this.resident && this.layerUbo) {
+      const gl = this.ctx.gl;
+      gl.bindBuffer(gl.UNIFORM_BUFFER, this.layerUbo);
+      gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.layerMaskWords);
+      gl.bindBuffer(gl.UNIFORM_BUFFER, null);
+    }
+  }
+
   private packOpaqueLinesIntoSlot(
     slot: TileGpuSlot,
     buf: ArrayBuffer,
@@ -1815,14 +1833,28 @@ export class XCadWebGL2Renderer {
     }
   }
 
-  setLayerVisibility(layerId: number, visible: boolean): void {
+  setLayerVisibility(layerId: number, visible: boolean, sceneKey?: string): void {
     if (this.disposed) return;
-    this.activeScene.setLayerVisibility(layerId, visible);
+    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    target?.setLayerVisibility(layerId, visible);
   }
 
-  setAllLayersVisibility(visible: boolean): void {
+  setAllLayersVisibility(visible: boolean, sceneKey?: string): void {
     if (this.disposed) return;
-    this.activeScene.setAllLayersVisibility(visible);
+    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    target?.setAllLayersVisibility(visible);
+  }
+
+  getLayerVisibleBitset(sceneKey?: string): Uint32Array | null {
+    if (this.disposed) return null;
+    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    return target ? target.getLayerVisibleBitset() : null;
+  }
+
+  setLayerVisibleBitset(words: Uint32Array, sceneKey?: string): void {
+    if (this.disposed) return;
+    const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;
+    target?.setLayerVisibleBitset(words);
   }
 
   /** Uploads a validated/indexed `XCF Raw(0)` payload into the active (or specified) scene. */

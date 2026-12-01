@@ -457,7 +457,7 @@ pub fn filter_hatch_rings_by_style(
 
 /// Normalizes raw `HATCH` loops into `(outer, holes...)` shape groups honoring `hatch_style` (`75`),
 /// using a fast path for clean disjoint rings and conditional `i_overlay` normalization otherwise.
-fn normalize_hatch_shapes_styled(
+pub(crate) fn normalize_hatch_shapes_styled(
     raw_loops: &[Vec<[f64; 2]>],
     hatch_style: u8,
 ) -> Vec<Vec<Vec<[f64; 2]>>> {

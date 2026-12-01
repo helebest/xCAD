@@ -39,6 +39,11 @@ pub const TAG_SRH0: [u8; 4] = *b"SRH0";
 pub const TAG_CHR0: [u8; 4] = *b"CHR0";
 pub const TAG_IMG0: [u8; 4] = *b"IMG0";
 pub const TAG_TIL0: [u8; 4] = *b"TIL0";
+pub const TAG_ARC0: [u8; 4] = *b"ARC0";
+pub const TAG_SEG0: [u8; 4] = *b"SEG0";
+pub const TAG_RNG0: [u8; 4] = *b"RNG0";
+pub const TAG_RNL0: [u8; 4] = *b"RNL0";
+pub const TAG_RNV0: [u8; 4] = *b"RNV0";
 
 // Layer flags (`XcfLayerRecord.flags`).
 pub const LAYER_FLAG_VISIBLE: u16 = 1 << 0;
@@ -52,6 +57,16 @@ pub const LINE_FLAG_ACI7: u8 = 1 << 0;
 pub const LINE_FLAG_GLYPH_STROKE: u8 = 1 << 1;
 pub const LINE_FLAG_WIPEOUT_FRAME: u8 = 1 << 2;
 pub const LINE_FLAG_DOT_POINT: u8 = 1 << 3;
+pub const LINE_FLAG_ARC_TESSELLATION: u8 = 1 << 4;
+pub const LINE_FLAG_LINETYPE_DASH: u8 = 1 << 5;
+pub const LINE_FLAG_HATCH_PATTERN: u8 = 1 << 6;
+
+// Analytic arc flags (`XcfArcRecord.flags`).
+pub const ARC_FLAG_FULL_CIRCLE: u8 = 1 << 0;
+
+// Analytic ring flags (`XcfRingRecord.flags`).
+pub const RING_FLAG_HAS_HOLES: u8 = 1 << 0;
+pub const RING_FLAG_IS_HATCH: u8 = 1 << 1;
 
 // Triangle render flags (high 8 bits of `XcfTriRecord.order_and_flags`).
 pub const TRI_FLAG_ACI7: u8 = 1 << 0;
@@ -135,6 +150,11 @@ pub const fn is_chunk_allowed_for_mode(mode: XcfMode, tag: [u8; 4]) -> bool {
                 | TAG_TRI0
                 | TAG_TXT0
                 | TAG_ENT0
+                | TAG_ARC0
+                | TAG_SEG0
+                | TAG_RNG0
+                | TAG_RNL0
+                | TAG_RNV0
         ),
     }
 }
@@ -217,6 +237,17 @@ pub enum XcfError {
         count: u32,
         total: usize,
     },
+    InvalidRingLoopRange {
+        start: u32,
+        count: u32,
+        total: usize,
+    },
+    InvalidRingVertexRange {
+        start: u32,
+        count: u32,
+        total: usize,
+    },
+    InvalidAnalyticRecord(&'static str),
     SearchCharCountMismatch {
         expected: u32,
         actual: usize,
@@ -499,6 +530,201 @@ pub struct XcfTileEntry {
     pub grid_order: u8,
     pub flags: u8,
     pub reserved: [u8; 2],
+}
+
+/// `ARC0` analytic circular arc/circle record: 48 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfArcRecord {
+    pub center_rel_f64: [f64; 2],
+    pub radius_f64: f64,
+    pub start_angle_rad: f64,
+    pub sweep_angle_rad: f64,
+    pub entity_idx: u32,
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub flags: u8,
+}
+
+/// `SEG0` logical snap centerline segment record: 24 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfSnapSegRecord {
+    pub p0_rte: [f32; 2],
+    pub p1_rte: [f32; 2],
+    pub entity_idx: u32,
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub flags: u8,
+}
+
+/// `RNG0` analytic closed region/ring record: 56 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfRingRecord {
+    pub bbox_rte: [f32; 4],
+    pub area_f64: f64,
+    pub perimeter_f64: f64,
+    pub centroid_rte: [f32; 2],
+    pub loop_start: u32,
+    pub loop_count: u32,
+    pub entity_idx: u32,
+    pub layer_id: u16,
+    pub viewport_id: u8,
+    pub flags: u8,
+}
+
+/// `RNL0` closed ring boundary loop slice into `RNV0`: 8 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct XcfRingLoop {
+    pub vert_start: u32,
+    pub vert_count: u32,
+}
+
+/// `RNV0` closed ring boundary vertex in RTE coordinates: 8 bytes, 4-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfRingVertex {
+    pub pos_rte: [f32; 2],
+}
+
+pub(crate) fn validate_arc_record(arc: &XcfArcRecord) -> Result<(), XcfError> {
+    if (arc.flags & !ARC_FLAG_FULL_CIRCLE) != 0 {
+        return Err(XcfError::NonZeroReservedField("XcfArcRecord.flags"));
+    }
+    if !arc.center_rel_f64[0].is_finite() || !arc.center_rel_f64[1].is_finite() {
+        return Err(XcfError::InvalidAnalyticRecord(
+            "XcfArcRecord.center_rel_f64",
+        ));
+    }
+    if !arc.radius_f64.is_finite() || arc.radius_f64 <= 0.0 {
+        return Err(XcfError::InvalidAnalyticRecord("XcfArcRecord.radius_f64"));
+    }
+    if !arc.start_angle_rad.is_finite()
+        || arc.start_angle_rad < 0.0
+        || arc.start_angle_rad > core::f64::consts::TAU
+    {
+        return Err(XcfError::InvalidAnalyticRecord(
+            "XcfArcRecord.start_angle_rad",
+        ));
+    }
+    if !arc.sweep_angle_rad.is_finite()
+        || arc.sweep_angle_rad == 0.0
+        || arc.sweep_angle_rad.abs() > core::f64::consts::TAU + 1.0e-12
+    {
+        return Err(XcfError::InvalidAnalyticRecord(
+            "XcfArcRecord.sweep_angle_rad",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_seg_record(seg: &XcfSnapSegRecord) -> Result<(), XcfError> {
+    if seg.flags != 0 {
+        return Err(XcfError::NonZeroReservedField("XcfSnapSegRecord.flags"));
+    }
+    if !seg.p0_rte[0].is_finite()
+        || !seg.p0_rte[1].is_finite()
+        || !seg.p1_rte[0].is_finite()
+        || !seg.p1_rte[1].is_finite()
+    {
+        return Err(XcfError::InvalidAnalyticRecord(
+            "XcfSnapSegRecord.endpoints",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates per-record `RNG0` fields and returns `loop_start + loop_count` for range bound verification.
+pub(crate) fn validate_ring_record(
+    ring: &XcfRingRecord,
+    total_rnl: usize,
+) -> Result<usize, XcfError> {
+    if (ring.flags & !(RING_FLAG_HAS_HOLES | RING_FLAG_IS_HATCH)) != 0 {
+        return Err(XcfError::NonZeroReservedField("XcfRingRecord.flags"));
+    }
+    if !ring.bbox_rte.iter().all(|v| v.is_finite())
+        || ring.bbox_rte[0] > ring.bbox_rte[2]
+        || ring.bbox_rte[1] > ring.bbox_rte[3]
+    {
+        return Err(XcfError::InvalidAnalyticRecord("XcfRingRecord.bbox_rte"));
+    }
+    if !ring.area_f64.is_finite() || ring.area_f64 < 0.0 {
+        return Err(XcfError::InvalidAnalyticRecord("XcfRingRecord.area_f64"));
+    }
+    if !ring.perimeter_f64.is_finite() || ring.perimeter_f64 < 0.0 {
+        return Err(XcfError::InvalidAnalyticRecord(
+            "XcfRingRecord.perimeter_f64",
+        ));
+    }
+    if !ring.centroid_rte[0].is_finite() || !ring.centroid_rte[1].is_finite() {
+        return Err(XcfError::InvalidAnalyticRecord(
+            "XcfRingRecord.centroid_rte",
+        ));
+    }
+    if ring.loop_count < 1 {
+        return Err(XcfError::InvalidRingLoopRange {
+            start: ring.loop_start,
+            count: ring.loop_count,
+            total: total_rnl,
+        });
+    }
+    let start = usize::try_from(ring.loop_start).map_err(|_| XcfError::InvalidRingLoopRange {
+        start: ring.loop_start,
+        count: ring.loop_count,
+        total: total_rnl,
+    })?;
+    let count = usize::try_from(ring.loop_count).map_err(|_| XcfError::InvalidRingLoopRange {
+        start: ring.loop_start,
+        count: ring.loop_count,
+        total: total_rnl,
+    })?;
+    start
+        .checked_add(count)
+        .ok_or(XcfError::InvalidRingLoopRange {
+            start: ring.loop_start,
+            count: ring.loop_count,
+            total: total_rnl,
+        })
+}
+
+/// Validates per-record `RNL0` fields and returns `vert_start + vert_count` for range bound verification.
+pub(crate) fn validate_ring_loop_record(
+    rnl: &XcfRingLoop,
+    total_rnv: usize,
+) -> Result<usize, XcfError> {
+    if rnl.vert_count < 3 {
+        return Err(XcfError::InvalidRingVertexRange {
+            start: rnl.vert_start,
+            count: rnl.vert_count,
+            total: total_rnv,
+        });
+    }
+    let start = usize::try_from(rnl.vert_start).map_err(|_| XcfError::InvalidRingVertexRange {
+        start: rnl.vert_start,
+        count: rnl.vert_count,
+        total: total_rnv,
+    })?;
+    let count = usize::try_from(rnl.vert_count).map_err(|_| XcfError::InvalidRingVertexRange {
+        start: rnl.vert_start,
+        count: rnl.vert_count,
+        total: total_rnv,
+    })?;
+    start
+        .checked_add(count)
+        .ok_or(XcfError::InvalidRingVertexRange {
+            start: rnl.vert_start,
+            count: rnl.vert_count,
+            total: total_rnv,
+        })
+}
+
+pub(crate) fn validate_ring_vertex_record(rnv: &XcfRingVertex) -> Result<(), XcfError> {
+    if !rnv.pos_rte[0].is_finite() || !rnv.pos_rte[1].is_finite() {
+        return Err(XcfError::InvalidAnalyticRecord("XcfRingVertex.pos_rte"));
+    }
+    Ok(())
 }
 
 /// Aligns a byte length upward to the nearest 8-byte boundary.
@@ -794,6 +1020,82 @@ pub fn parse_chunks<'a>(
     Ok(chunks)
 }
 
+/// Optional analytic geometry and logical snap chunks paired with an `XcfScene`.
+/// Kept separate from `XcfScene`'s frozen 14 visual/metadata fields for zero-breakage compatibility.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct XcfAnalyticChunks {
+    pub arcs: Vec<XcfArcRecord>,
+    pub segs: Vec<XcfSnapSegRecord>,
+    pub rings: Vec<XcfRingRecord>,
+    pub ring_loops: Vec<XcfRingLoop>,
+    pub ring_verts: Vec<XcfRingVertex>,
+}
+
+impl XcfAnalyticChunks {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.arcs.is_empty()
+            && self.segs.is_empty()
+            && self.rings.is_empty()
+            && self.ring_loops.is_empty()
+            && self.ring_verts.is_empty()
+    }
+
+    pub fn validate_for_mode(&self, mode: XcfMode) -> Result<(), XcfError> {
+        let present_tags: &[(bool, [u8; 4])] = &[
+            (!self.arcs.is_empty(), TAG_ARC0),
+            (!self.segs.is_empty(), TAG_SEG0),
+            (!self.rings.is_empty(), TAG_RNG0),
+            (!self.ring_loops.is_empty(), TAG_RNL0),
+            (!self.ring_verts.is_empty(), TAG_RNV0),
+        ];
+        for &(present, tag) in present_tags {
+            if present && !is_chunk_allowed_for_mode(mode, tag) {
+                return Err(XcfError::DisallowedChunkForMode {
+                    mode: mode as u8,
+                    tag,
+                });
+            }
+        }
+        self.validate_invariants()
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), XcfError> {
+        for arc in &self.arcs {
+            validate_arc_record(arc)?;
+        }
+        for seg in &self.segs {
+            validate_seg_record(seg)?;
+        }
+        let rnl_count = self.ring_loops.len();
+        let rnv_count = self.ring_verts.len();
+        for ring in &self.rings {
+            let end = validate_ring_record(ring, rnl_count)?;
+            if end > rnl_count {
+                return Err(XcfError::InvalidRingLoopRange {
+                    start: ring.loop_start,
+                    count: ring.loop_count,
+                    total: rnl_count,
+                });
+            }
+        }
+        for rnl in &self.ring_loops {
+            let end = validate_ring_loop_record(rnl, rnv_count)?;
+            if end > rnv_count {
+                return Err(XcfError::InvalidRingVertexRange {
+                    start: rnl.vert_start,
+                    count: rnl.vert_count,
+                    total: rnv_count,
+                });
+            }
+        }
+        for rnv in &self.ring_verts {
+            validate_ring_vertex_record(rnv)?;
+        }
+        Ok(())
+    }
+}
+
 /// Complete owned XCF v1 scene representation for encoding and decoding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct XcfScene {
@@ -859,7 +1161,18 @@ impl XcfScene {
 
     /// Encodes the scene into an XCF v1 binary frame with 8-byte aligned chunks and streaming XXH3 checksum.
     pub fn encode(&self, mode: XcfMode, compression: XcfCompression) -> Result<Vec<u8>, XcfError> {
+        self.encode_with_analytic(&XcfAnalyticChunks::default(), mode, compression)
+    }
+
+    /// Encodes the scene together with optional analytic geometry chunks (`ARC0`, `SEG0`, `RNG0`, `RNL0`, `RNV0`).
+    pub fn encode_with_analytic(
+        &self,
+        analytic: &XcfAnalyticChunks,
+        mode: XcfMode,
+        compression: XcfCompression,
+    ) -> Result<Vec<u8>, XcfError> {
         self.validate_invariants_for_mode(mode)?;
+        analytic.validate_for_mode(mode)?;
 
         let mut raw_chunks = Vec::new();
         let mut chunk_count = 0u32;
@@ -951,6 +1264,46 @@ impl XcfScene {
             )?;
             chunk_count += 1;
         }
+        if !analytic.arcs.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_ARC0,
+                bytemuck::cast_slice(&analytic.arcs),
+            )?;
+            chunk_count += 1;
+        }
+        if !analytic.segs.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_SEG0,
+                bytemuck::cast_slice(&analytic.segs),
+            )?;
+            chunk_count += 1;
+        }
+        if !analytic.rings.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_RNG0,
+                bytemuck::cast_slice(&analytic.rings),
+            )?;
+            chunk_count += 1;
+        }
+        if !analytic.ring_loops.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_RNL0,
+                bytemuck::cast_slice(&analytic.ring_loops),
+            )?;
+            chunk_count += 1;
+        }
+        if !analytic.ring_verts.is_empty() {
+            push_chunk(
+                &mut raw_chunks,
+                TAG_RNV0,
+                bytemuck::cast_slice(&analytic.ring_verts),
+            )?;
+            chunk_count += 1;
+        }
 
         if raw_chunks.len() > XCF_MAX_RAW_BYTES {
             return Err(XcfError::RawByteLenExceedsLimit(
@@ -979,8 +1332,17 @@ impl XcfScene {
     }
 
     /// Decodes an XCF v1 binary frame from arbitrarily aligned bytes, verifying header,
-    /// checksum, chunk alignment, padding bytes, string pool bounds, and reserved fields.
+    /// checksum, chunk alignment, padding bytes, string pool bounds, reserved fields,
+    /// and all analytic geometry chunks (`ARC0`, `SEG0`, `RNG0`, `RNL0`, `RNV0`).
     pub fn decode(bytes: &[u8]) -> Result<(XcfHeader, Self), XcfError> {
+        let (header, scene, _analytic) = Self::decode_with_analytic(bytes)?;
+        Ok((header, scene))
+    }
+
+    /// Decodes an XCF v1 binary frame returning both `XcfScene` and `XcfAnalyticChunks`.
+    pub fn decode_with_analytic(
+        bytes: &[u8],
+    ) -> Result<(XcfHeader, Self, XcfAnalyticChunks), XcfError> {
         let (header, raw_chunks) = decode_header_and_raw_chunks(bytes)?;
         let mode = header.mode()?;
         let chunks = parse_chunks(&raw_chunks, header.chunk_count)?;
@@ -999,6 +1361,11 @@ impl XcfScene {
         let mut tiles = Vec::new();
         let mut search_runs = Vec::new();
         let mut char_boxes = Vec::new();
+        let mut arcs = Vec::new();
+        let mut segs = Vec::new();
+        let mut rings = Vec::new();
+        let mut ring_loops = Vec::new();
+        let mut ring_verts = Vec::new();
 
         for chunk in chunks {
             if !is_chunk_allowed_for_mode(mode, chunk.tag) {
@@ -1066,6 +1433,21 @@ impl XcfScene {
                 TAG_CHR0 => {
                     char_boxes.extend(decode_pod_vec::<XcfCharBox>(TAG_CHR0, chunk.payload)?);
                 }
+                TAG_ARC0 => {
+                    arcs.extend(decode_pod_vec::<XcfArcRecord>(TAG_ARC0, chunk.payload)?);
+                }
+                TAG_SEG0 => {
+                    segs.extend(decode_pod_vec::<XcfSnapSegRecord>(TAG_SEG0, chunk.payload)?);
+                }
+                TAG_RNG0 => {
+                    rings.extend(decode_pod_vec::<XcfRingRecord>(TAG_RNG0, chunk.payload)?);
+                }
+                TAG_RNL0 => {
+                    ring_loops.extend(decode_pod_vec::<XcfRingLoop>(TAG_RNL0, chunk.payload)?);
+                }
+                TAG_RNV0 => {
+                    ring_verts.extend(decode_pod_vec::<XcfRingVertex>(TAG_RNV0, chunk.payload)?);
+                }
                 _ => {
                     // Forward-compatible: unknown chunk tags with valid alignment and zero padding are skipped.
                 }
@@ -1088,8 +1470,16 @@ impl XcfScene {
             search_runs,
             char_boxes,
         };
+        let analytic = XcfAnalyticChunks {
+            arcs,
+            segs,
+            rings,
+            ring_loops,
+            ring_verts,
+        };
         scene.validate_invariants_for_mode(mode)?;
-        Ok((header, scene))
+        analytic.validate_for_mode(mode)?;
+        Ok((header, scene, analytic))
     }
 
     fn validate_invariants_for_mode(&self, mode: XcfMode) -> Result<(), XcfError> {
