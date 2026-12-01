@@ -3,6 +3,7 @@ import initWasm, {
   WasmSnapScene,
   WasmXcfStreamValidator,
   xcad_core_handshake,
+  xcad_measure_eval,
   xcf_compute_raw_checksum_parts,
   xcf_decompress_to_raw,
   xcf_validate_frame,
@@ -71,7 +72,52 @@ import {
 
 export * from './xcf-types.js';
 export { CompiledSearchIndex, simpleCaseFoldScalar, simpleCaseFoldString } from './search-index.js';
-export { WasmSnapPackBuilder, WasmSnapScene };
+export { WasmSnapPackBuilder, WasmSnapScene, xcad_measure_eval };
+
+export const MEASURE_SCENE_OP_RESOLVE_SPACE = 0;
+export const MEASURE_SCENE_OP_SPACE_INFO = 1;
+export const MEASURE_SCENE_OP_UNPROJECT_RTE = 2;
+export const MEASURE_SCENE_OP_POINT_IN_VIEWPORT = 3;
+export const MEASURE_SCENE_OP_PICK_RING = 4;
+
+export const MEASURE_EVAL_OP_INSUNITS_TO_MM = 0;
+export const MEASURE_EVAL_OP_SOURCE_MM_FOR_SPACE = 1;
+export const MEASURE_EVAL_OP_POLYGON_AREA = 2;
+export const MEASURE_EVAL_OP_ANGLE_LINES = 3;
+export const MEASURE_EVAL_OP_ANGLE_3PT = 4;
+export const MEASURE_EVAL_OP_ARC_3PT = 5;
+
+/** Synchronous `$INSUNITS (0..=24)` millimeters-per-unit lookup via compiled `xcad-core` WASM. */
+export function xcadInsunitsToMm(
+  insunits: number,
+  measurement: number,
+  sourceOverride: number | null = null,
+): number {
+  const res = xcad_measure_eval(
+    MEASURE_EVAL_OP_INSUNITS_TO_MM,
+    new Float64Array([insunits, measurement, sourceOverride === null ? -1 : sourceOverride]),
+  );
+  return res[0] ?? 1.0;
+}
+
+/** Synchronous per-space source millimeters-per-unit lookup via compiled `xcad-core` WASM. */
+export function xcadSourceMmForSpace(
+  spaceCode: number,
+  insunits: number,
+  measurement: number,
+  sourceOverride: number | null = null,
+): number {
+  const res = xcad_measure_eval(
+    MEASURE_EVAL_OP_SOURCE_MM_FOR_SPACE,
+    new Float64Array([
+      spaceCode,
+      insunits,
+      measurement,
+      sourceOverride === null ? -1 : sourceOverride,
+    ]),
+  );
+  return res[0] ?? 1.0;
+}
 
 /** Default chunk size (256 KiB) for streaming JS ArrayBuffers into WASM without full-frame copy. */
 export const DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024;

@@ -1,0 +1,621 @@
+import {
+  xcadInsunitsToMm,
+  xcadSourceMmForSpace,
+} from 'xcad-wasm-worker';
+
+export type MeasureToolKind =
+  | 'length'
+  | 'polyline'
+  | 'area'
+  | 'angle'
+  | 'coordinate'
+  | 'arc';
+
+export type MeasureDisplayUnit = 'mm' | 'cm' | 'm' | 'in' | 'ft';
+
+export type MeasureSpaceDescriptor =
+  | {
+      kind: 'model';
+      spaceCode: -1;
+      viewportId: null;
+      viewportScale: 1;
+      linearScale: 1;
+      isTilted3dProjection: false;
+    }
+  | {
+      kind: 'paper';
+      spaceCode: 0;
+      viewportId: 0;
+      viewportScale: 1;
+      linearScale: 1;
+      isTilted3dProjection: false;
+    }
+  | {
+      kind: 'viewport';
+      spaceCode: number;
+      viewportId: number;
+      viewportScale: number;
+      linearScale: number;
+      isTilted3dProjection: boolean;
+    };
+
+export type MeasureSpaceKey = 'model' | 'paper' | `vp:${number}`;
+
+export function makeMeasureSpaceKey(space: MeasureSpaceDescriptor): MeasureSpaceKey {
+  if (space.kind === 'model') return 'model';
+  if (space.kind === 'paper') return 'paper';
+  return `vp:${space.viewportId}`;
+}
+
+export const DISPLAY_UNIT_MM: Readonly<Record<MeasureDisplayUnit, number>> = {
+  mm: 1.0,
+  cm: 10.0,
+  m: 1_000.0,
+  in: 25.4,
+  ft: 304.8,
+};
+
+export const CALIBRATION_PRESET_FACTORS: Readonly<Record<string, number>> = {
+  '1:1': 1,
+  '1:2': 2,
+  '1:5': 5,
+  '1:10': 10,
+  '1:20': 20,
+  '1:25': 25,
+  '1:50': 50,
+  '1:100': 100,
+  '1:200': 200,
+  '1:500': 500,
+  '1:1000': 1000,
+};
+
+export interface SpaceCalibrationState {
+  factor: number;
+  presetLabel: string | null;
+  referenceMeasuredRaw?: number;
+  referenceKnownReal?: number;
+  referenceUnit?: MeasureDisplayUnit;
+}
+
+export interface MeasureFormatSettings {
+  displayUnit: MeasureDisplayUnit;
+  precision: number;
+  sourceUnitOverride: number | null;
+}
+
+export interface MeasureSceneUnitMeta {
+  insUnits: number;
+  measurement: number;
+}
+
+interface BaseMeasurementRecord {
+  id: string;
+  sessionKey: string;
+  kind: MeasureToolKind;
+  space: MeasureSpaceDescriptor;
+  spaceKey: MeasureSpaceKey;
+  calloutOffsetPx: [number, number];
+  createdAtMs: number;
+  label?: string;
+}
+
+export interface LengthMeasurementRecord extends BaseMeasurementRecord {
+  kind: 'length';
+  rawLength: number;
+  rawDx: number;
+  rawDy: number;
+  angleDeg: number;
+  p0Rte: [number, number];
+  p1Rte: [number, number];
+  p0True: [number, number];
+  p1True: [number, number];
+}
+
+export interface PolylineMeasurementRecord extends BaseMeasurementRecord {
+  kind: 'polyline';
+  rawTotalLength: number;
+  rawSegmentLengths: number[];
+  pointsRte: [number, number][];
+  pointsTrue: [number, number][];
+}
+
+export interface AreaMeasurementRecord extends BaseMeasurementRecord {
+  kind: 'area';
+  mode: 'ring' | 'polygon';
+  rawArea: number;
+  rawPerimeter: number;
+  isSelfIntersecting: boolean;
+  pointsRte: [number, number][];
+  ringLoopsRte: [number, number][][];
+  centroidRte: [number, number];
+  bboxRte: [number, number, number, number];
+}
+
+export interface AngleMeasurementRecord extends BaseMeasurementRecord {
+  kind: 'angle';
+  mode: 'two-line' | 'three-point';
+  angleDeg: number;
+  supplementaryDeg: number;
+  isParallel: boolean;
+  vertexRte: [number, number];
+  vertexTrue: [number, number];
+  ray1AngleRad: number;
+  ray2AngleRad: number;
+  pointsRte: [number, number][];
+}
+
+export interface CoordinateMeasurementRecord extends BaseMeasurementRecord {
+  kind: 'coordinate';
+  rawX: number;
+  rawY: number;
+  wcs3d: [number, number, number];
+  pointRte: [number, number];
+}
+
+export interface ArcMeasurementRecord extends BaseMeasurementRecord {
+  kind: 'arc';
+  mode: 'analytic' | 'three-point';
+  rawArcLength: number;
+  rawRadius: number;
+  rawChordLength: number;
+  centralAngleDeg: number;
+  centerRte: [number, number];
+  startAngleRad: number;
+  sweepAngleRad: number;
+  pointsRte: [number, number][];
+}
+
+export type MeasurementRecord =
+  | LengthMeasurementRecord
+  | PolylineMeasurementRecord
+  | AreaMeasurementRecord
+  | AngleMeasurementRecord
+  | CoordinateMeasurementRecord
+  | ArcMeasurementRecord;
+
+export interface EvaluatedMeasurement {
+  record: MeasurementRecord;
+  unit: MeasureDisplayUnit;
+  areaUnit: `${MeasureDisplayUnit}²`;
+  precision: number;
+  calibrationFactor: number;
+  sourceMmPerUnit: number;
+  primaryValue: number;
+  primaryFormatted: string;
+  secondaryFormatted: string;
+  spaceBadge: string;
+  isTilted3dProjection: boolean;
+  /** Live scaled numeric breakdown fields matching `record.kind`. */
+  values: {
+    length?: number;
+    dx?: number;
+    dy?: number;
+    angleDeg?: number;
+    supplementaryDeg?: number;
+    segmentLengths?: number[];
+    area?: number;
+    perimeter?: number;
+    x?: number;
+    y?: number;
+    arcLength?: number;
+    radius?: number;
+    chordLength?: number;
+    centralAngleDeg?: number;
+  };
+}
+
+export function resolveInsunitsToMm(
+  insUnits: number,
+  measurement: number,
+  sourceUnitOverride: number | null = null,
+): number {
+  return xcadInsunitsToMm(insUnits, measurement, sourceUnitOverride);
+}
+
+export function resolveSpaceSourceMm(
+  space: MeasureSpaceDescriptor,
+  meta: MeasureSceneUnitMeta,
+  sourceUnitOverride: number | null = null,
+): number {
+  return xcadSourceMmForSpace(space.spaceCode, meta.insUnits, meta.measurement, sourceUnitOverride);
+}
+
+export type MeasurementRecordInput =
+  | (Omit<LengthMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> & {
+      id?: string;
+      calloutOffsetPx?: [number, number];
+      createdAtMs?: number;
+    })
+  | (Omit<PolylineMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> & {
+      id?: string;
+      calloutOffsetPx?: [number, number];
+      createdAtMs?: number;
+    })
+  | (Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> & {
+      id?: string;
+      calloutOffsetPx?: [number, number];
+      createdAtMs?: number;
+    })
+  | (Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> & {
+      id?: string;
+      calloutOffsetPx?: [number, number];
+      createdAtMs?: number;
+    })
+  | (Omit<CoordinateMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> & {
+      id?: string;
+      calloutOffsetPx?: [number, number];
+      createdAtMs?: number;
+    })
+  | (Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> & {
+      id?: string;
+      calloutOffsetPx?: [number, number];
+      createdAtMs?: number;
+    });
+
+function formatSpaceBadge(space: MeasureSpaceDescriptor): string {
+  if (space.kind === 'model') return 'Model';
+  if (space.kind === 'paper') return 'Paper 1:1';
+  const denom = Math.abs(space.viewportScale) > 1e-12 ? 1 / Math.abs(space.viewportScale) : 1;
+  const ratioStr =
+    denom >= 1
+      ? `1:${Math.abs(denom - Math.round(denom)) < 1e-3 ? Math.round(denom) : denom.toFixed(2)}`
+      : `${(1 / denom).toFixed(2)}:1`;
+  const suffix = space.isTilted3dProjection ? ' · 3D Projected' : '';
+  return `VP #${space.viewportId} (${ratioStr})${suffix}`;
+}
+
+function clampPrecision(precision: number): number {
+  if (!Number.isFinite(precision)) return 2;
+  return Math.min(6, Math.max(0, Math.round(precision)));
+}
+
+/**
+ * Session-scoped precision measurement ledger (`${docId}:${layoutId}`) storing raw unscaled `f64`
+ * geometric truth and isolated `(sessionKey, spaceKey)` `M-07` calibration factors.
+ */
+export class MeasurementSessionStore {
+  private readonly sessions = new Map<string, MeasurementRecord[]>();
+  private readonly calibrations = new Map<string, SpaceCalibrationState>();
+  private displayUnit: MeasureDisplayUnit = 'mm';
+  private precision = 2;
+  private sourceUnitOverride: number | null = null;
+  private nextId = 1;
+
+  private makeCalKey(sessionKey: string, spaceKey: MeasureSpaceKey): string {
+    return `${sessionKey}::${spaceKey}`;
+  }
+
+  getFormatSettings(): MeasureFormatSettings {
+    return {
+      displayUnit: this.displayUnit,
+      precision: this.precision,
+      sourceUnitOverride: this.sourceUnitOverride,
+    };
+  }
+
+  setDisplayUnit(unit: MeasureDisplayUnit): void {
+    this.displayUnit = unit;
+  }
+
+  setPrecision(precision: number): void {
+    this.precision = clampPrecision(precision);
+  }
+
+  setSourceUnitOverride(code: number | null): void {
+    if (code === null) {
+      this.sourceUnitOverride = null;
+      return;
+    }
+    if (Number.isInteger(code) && code >= 0 && code <= 24) {
+      this.sourceUnitOverride = code;
+    }
+  }
+
+  getCalibration(sessionKey: string, spaceKey: MeasureSpaceKey): SpaceCalibrationState {
+    const existing = this.calibrations.get(this.makeCalKey(sessionKey, spaceKey));
+    return existing ? { ...existing } : { factor: 1.0, presetLabel: '1:1' };
+  }
+
+  setCalibrationFactor(
+    sessionKey: string,
+    spaceKey: MeasureSpaceKey,
+    factor: number,
+    presetLabel: string | null = null,
+  ): SpaceCalibrationState {
+    if (!Number.isFinite(factor) || factor <= 0) {
+      throw new Error('Calibration factor must be a positive finite number');
+    }
+    const state: SpaceCalibrationState = { factor, presetLabel };
+    this.calibrations.set(this.makeCalKey(sessionKey, spaceKey), state);
+    return { ...state };
+  }
+
+  setCalibrationPreset(
+    sessionKey: string,
+    spaceKey: MeasureSpaceKey,
+    preset: keyof typeof CALIBRATION_PRESET_FACTORS | string,
+  ): SpaceCalibrationState {
+    const factor = CALIBRATION_PRESET_FACTORS[preset];
+    if (factor === undefined) {
+      throw new Error(`Unknown calibration preset: ${preset}`);
+    }
+    return this.setCalibrationFactor(sessionKey, spaceKey, factor, preset);
+  }
+
+  /**
+   * Two-point reference calibration (`M-07`): solves `k_cal = L_real_in_source_units / L_raw_unprojected`
+   * strictly isolated to `(sessionKey, spaceKey)`.
+   */
+  calibrateByTwoPointReference(
+    sessionKey: string,
+    spaceKey: MeasureSpaceKey,
+    rawUnprojectedLength: number,
+    knownRealLength: number,
+    knownUnit: MeasureDisplayUnit,
+    sourceMmPerUnit: number,
+  ): SpaceCalibrationState {
+    if (
+      !Number.isFinite(rawUnprojectedLength) ||
+      rawUnprojectedLength <= 1e-12 ||
+      !Number.isFinite(knownRealLength) ||
+      knownRealLength <= 0 ||
+      !Number.isFinite(sourceMmPerUnit) ||
+      sourceMmPerUnit <= 0
+    ) {
+      throw new Error('Reference calibration lengths and source unit scale must be positive');
+    }
+    const knownInMm = knownRealLength * DISPLAY_UNIT_MM[knownUnit];
+    const measuredInMm = rawUnprojectedLength * sourceMmPerUnit;
+    const factor = knownInMm / measuredInMm;
+    const state: SpaceCalibrationState = {
+      factor,
+      presetLabel: null,
+      referenceMeasuredRaw: rawUnprojectedLength,
+      referenceKnownReal: knownRealLength,
+      referenceUnit: knownUnit,
+    };
+    this.calibrations.set(this.makeCalKey(sessionKey, spaceKey), state);
+    return { ...state };
+  }
+
+  resetCalibration(sessionKey: string, spaceKey: MeasureSpaceKey): void {
+    this.calibrations.delete(this.makeCalKey(sessionKey, spaceKey));
+  }
+
+  setCalloutOffset(
+    sessionKey: string,
+    id: string,
+    offsetPx: readonly [number, number],
+  ): boolean {
+    const item = this.getItem(sessionKey, id);
+    if (!item) return false;
+    if (!Number.isFinite(offsetPx[0]) || !Number.isFinite(offsetPx[1])) return false;
+    item.calloutOffsetPx = [offsetPx[0], offsetPx[1]];
+    return true;
+  }
+
+  addItem(sessionKey: string, input: MeasurementRecordInput): MeasurementRecord {
+    const id = input.id ?? `m-${this.nextId++}`;
+    const calloutOffsetPx: [number, number] = input.calloutOffsetPx
+      ? [input.calloutOffsetPx[0], input.calloutOffsetPx[1]]
+      : [0, 0];
+    const createdAtMs = input.createdAtMs ?? Date.now();
+    const record = {
+      ...input,
+      id,
+      sessionKey,
+      spaceKey: input.spaceKey ?? makeMeasureSpaceKey(input.space),
+      calloutOffsetPx,
+      createdAtMs,
+    } as MeasurementRecord;
+    let list = this.sessions.get(sessionKey);
+    if (!list) {
+      list = [];
+      this.sessions.set(sessionKey, list);
+    }
+    list.push(record);
+    return record;
+  }
+
+  getItems(sessionKey: string): readonly MeasurementRecord[] {
+    return this.sessions.get(sessionKey) ?? [];
+  }
+
+  getItem(sessionKey: string, id: string): MeasurementRecord | null {
+    const list = this.sessions.get(sessionKey);
+    if (!list) return null;
+    return list.find((item) => item.id === id) ?? null;
+  }
+
+  removeItem(sessionKey: string, id: string): boolean {
+    const list = this.sessions.get(sessionKey);
+    if (!list) return false;
+    const idx = list.findIndex((item) => item.id === id);
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    return true;
+  }
+
+  clearSession(sessionKey: string): void {
+    this.sessions.delete(sessionKey);
+  }
+
+  evaluateItem(item: MeasurementRecord, meta: MeasureSceneUnitMeta): EvaluatedMeasurement {
+    const unit = this.displayUnit;
+    const areaUnit: `${MeasureDisplayUnit}²` = `${unit}²`;
+    const precision = this.precision;
+    const cal = this.getCalibration(item.sessionKey, item.spaceKey);
+    const kCal = cal.factor;
+    const sourceMmPerUnit = resolveSpaceSourceMm(item.space, meta, this.sourceUnitOverride);
+    const targetMm = DISPLAY_UNIT_MM[unit];
+    const linScale = (kCal * sourceMmPerUnit) / targetMm;
+    const areaScale = linScale * linScale;
+    const fmt = (v: number) => v.toFixed(precision);
+    const spaceBadge = formatSpaceBadge(item.space);
+    const isTilted3dProjection =
+      item.space.kind === 'viewport' && item.space.isTilted3dProjection;
+
+    switch (item.kind) {
+      case 'length': {
+        const length = item.rawLength * linScale;
+        const dx = item.rawDx * linScale;
+        const dy = item.rawDy * linScale;
+        return {
+          record: item,
+          unit,
+          areaUnit,
+          precision,
+          calibrationFactor: kCal,
+          sourceMmPerUnit,
+          primaryValue: length,
+          primaryFormatted: `${fmt(length)} ${unit}`,
+          secondaryFormatted: `ΔX ${fmt(dx)} · ΔY ${fmt(dy)} · ${item.angleDeg.toFixed(precision)}°`,
+          spaceBadge,
+          isTilted3dProjection,
+          values: { length, dx, dy, angleDeg: item.angleDeg },
+        };
+      }
+      case 'polyline': {
+        const total = item.rawTotalLength * linScale;
+        const segmentLengths = item.rawSegmentLengths.map((s) => s * linScale);
+        return {
+          record: item,
+          unit,
+          areaUnit,
+          precision,
+          calibrationFactor: kCal,
+          sourceMmPerUnit,
+          primaryValue: total,
+          primaryFormatted: `${fmt(total)} ${unit}`,
+          secondaryFormatted: `${segmentLengths.length} segments`,
+          spaceBadge,
+          isTilted3dProjection,
+          values: { length: total, segmentLengths },
+        };
+      }
+      case 'area': {
+        const area = item.rawArea * areaScale;
+        const perimeter = item.rawPerimeter * linScale;
+        return {
+          record: item,
+          unit,
+          areaUnit,
+          precision,
+          calibrationFactor: kCal,
+          sourceMmPerUnit,
+          primaryValue: area,
+          primaryFormatted: `${fmt(area)} ${areaUnit}`,
+          secondaryFormatted: `P ${fmt(perimeter)} ${unit}`,
+          spaceBadge,
+          isTilted3dProjection,
+          values: { area, perimeter },
+        };
+      }
+      case 'angle': {
+        return {
+          record: item,
+          unit,
+          areaUnit,
+          precision,
+          calibrationFactor: kCal,
+          sourceMmPerUnit,
+          primaryValue: item.angleDeg,
+          primaryFormatted: item.isParallel
+            ? `${(0).toFixed(precision)}° (Parallel)`
+            : `${item.angleDeg.toFixed(precision)}°`,
+          secondaryFormatted: `Supp ${item.supplementaryDeg.toFixed(precision)}°`,
+          spaceBadge,
+          isTilted3dProjection,
+          values: { angleDeg: item.angleDeg, supplementaryDeg: item.supplementaryDeg },
+        };
+      }
+      case 'coordinate': {
+        const x = item.rawX * linScale;
+        const y = item.rawY * linScale;
+        return {
+          record: item,
+          unit,
+          areaUnit,
+          precision,
+          calibrationFactor: kCal,
+          sourceMmPerUnit,
+          primaryValue: x,
+          primaryFormatted: `X ${fmt(x)}, Y ${fmt(y)} ${unit}`,
+          secondaryFormatted: spaceBadge,
+          spaceBadge,
+          isTilted3dProjection,
+          values: { x, y },
+        };
+      }
+      case 'arc': {
+        const arcLength = item.rawArcLength * linScale;
+        const radius = item.rawRadius * linScale;
+        const chordLength = item.rawChordLength * linScale;
+        return {
+          record: item,
+          unit,
+          areaUnit,
+          precision,
+          calibrationFactor: kCal,
+          sourceMmPerUnit,
+          primaryValue: arcLength,
+          primaryFormatted: `${fmt(arcLength)} ${unit}`,
+          secondaryFormatted: `R ${fmt(radius)} · C ${fmt(chordLength)} · ${item.centralAngleDeg.toFixed(precision)}°`,
+          spaceBadge,
+          isTilted3dProjection,
+          values: {
+            arcLength,
+            radius,
+            chordLength,
+            centralAngleDeg: item.centralAngleDeg,
+          },
+        };
+      }
+    }
+  }
+
+  evaluateSession(sessionKey: string, meta: MeasureSceneUnitMeta): EvaluatedMeasurement[] {
+    return this.getItems(sessionKey).map((item) => this.evaluateItem(item, meta));
+  }
+}
+
+function escapeCsvField(value: string): string {
+  if (/[",\r\n]/.test(value)) {
+    return `"${value.replace(/"/g, '""')}"`;
+  }
+  return value;
+}
+
+/**
+ * Serializes evaluated measurement rows into RFC 4180 CSV with CRLF line endings.
+ */
+export function serializeMeasurementsCsv(rows: readonly EvaluatedMeasurement[]): string {
+  const header =
+    'ID,Type,Label,Space,PrimaryValue,Unit,SecondaryDetails,CalibrationFactor,Tilted3DProjection';
+  const lines: string[] = [header];
+  for (const row of rows) {
+    const unitLabel =
+      row.record.kind === 'area'
+        ? row.areaUnit
+        : row.record.kind === 'angle'
+          ? 'deg'
+          : row.unit;
+    const primaryValStr =
+      row.record.kind === 'coordinate'
+        ? `${(row.values.x ?? 0).toFixed(row.precision)}, ${(row.values.y ?? 0).toFixed(row.precision)}`
+        : row.primaryValue.toFixed(row.precision);
+    const fields = [
+      row.record.id,
+      row.record.kind,
+      row.record.label ?? '',
+      row.spaceBadge,
+      primaryValStr,
+      unitLabel,
+      row.secondaryFormatted,
+      row.calibrationFactor.toFixed(6).replace(/\.?0+$/, ''),
+      row.isTilted3dProjection ? 'true' : 'false',
+    ];
+    lines.push(fields.map(escapeCsvField).join(','));
+  }
+  return lines.join('\r\n');
+}

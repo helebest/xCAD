@@ -9,21 +9,33 @@ import {
   RiFullscreenLine,
   RiImageAddLine,
   RiLayoutGridLine,
+  RiRulerLine,
   RiSearchLine,
   RiStackLine,
   RiZoomInLine,
 } from '@remixicon/vue';
 import {
+  MeasurementSessionStore,
   SDK_VERSION,
   SNAP_MASK_ALL,
   SharedXcfWorkerBridge,
   XCadClient,
   XCadViewer,
+  makeMeasureSpaceKey,
   makeSceneKey,
+  resolveSpaceSourceMm,
+  serializeMeasurementsCsv,
   type BackgroundTheme,
   type DrawingDetailDto,
+  type EvaluatedMeasurement,
   type HealthStatus,
   type LayoutDto,
+  type MeasureDisplayUnit,
+  type MeasureSceneUnitMeta,
+  type MeasureSpaceDescriptor,
+  type MeasureToolKind,
+  type MeasurementRecord,
+  type MeasurementRecordInput,
   type ScreenRect,
   type SnapQueryResult,
   type TextSearchMatch,
@@ -40,6 +52,10 @@ import DisplaySettingsDialog, { type ThemePreference } from './components/Displa
 import DrawingTabStrip from './components/DrawingTabStrip.vue';
 import GridOverviewPanel, { type GridOverviewItem } from './components/GridOverviewPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
+import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
+import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
+import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
+import MeasureSubToolbar from './components/MeasureSubToolbar.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
@@ -51,6 +67,12 @@ import {
   partitionUploadFilesWithSniff,
 } from './file-grouping';
 import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
+import {
+  computeMeasurementFocusRteBbox,
+  formatEvaluatedPrimary,
+  formatMeasureSpaceBadge,
+  type MeasureDraftOverlayState,
+} from './measure-overlay';
 import { computeMatchFocusRteBbox, drawSearchHighlights } from './search-highlight';
 import { SNAP_KIND_LABELS, drawSnapReticle } from './snap-overlay';
 
@@ -91,6 +113,7 @@ let isPointerInCanvas = false;
 
 // Diagnostics & runtime status
 const wasmHandshake = ref<string>('检测中');
+const wasmReady = ref<boolean>(false);
 const wasmError = ref<string | null>(null);
 const serverHealth = ref<HealthStatus | null>(null);
 const serverError = ref<string | null>(null);
@@ -152,6 +175,39 @@ const snapMask = ref<number>(SNAP_MASK_ALL);
 const snapAperturePx = ref<number>(12);
 const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
+
+// Precision measurement state (M3c: M-01..M-08)
+const DEFAULT_MODEL_SPACE: MeasureSpaceDescriptor = {
+  kind: 'model',
+  spaceCode: -1,
+  viewportId: null,
+  viewportScale: 1,
+  linearScale: 1,
+  isTilted3dProjection: false,
+};
+const measureStore = new MeasurementSessionStore();
+const measureVersion = ref<number>(0);
+const cameraVersion = ref<number>(0);
+const measureActive = ref<boolean>(false);
+const measureMode = ref<MeasureToolKind>('length');
+const measureAreaMode = ref<'ring' | 'polygon'>('ring');
+const measureAngleMode = ref<'two-line' | 'three-point'>('two-line');
+const measureLedgerOpen = ref<boolean>(false);
+const measureCalibrationOpen = ref<boolean>(false);
+const selectedMeasureId = ref<string | null>(null);
+const measureNotice = ref<string | null>(null);
+const draftPointsWorld = ref<WorldCoords[]>([]);
+const draftFirstLineWorld = ref<[WorldCoords, WorldCoords] | null>(null);
+const draftSpace = ref<MeasureSpaceDescriptor | null>(null);
+const lockedViewportId = ref<number | null>(null);
+const hoverMeasureSpace = ref<MeasureSpaceDescriptor | null>(null);
+const twoPointCalActive = ref<boolean>(false);
+const twoPointCalPointsWorld = ref<WorldCoords[]>([]);
+const twoPointCalSpace = ref<MeasureSpaceDescriptor | null>(null);
+const twoPointRawLength = ref<number | null>(null);
+const calibrationTargetSpace = ref<MeasureSpaceDescriptor | null>(null);
+let canvasPointerDownPos: { x: number; y: number; button: number } | null = null;
+let measureNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 const displayedPointerWorld = computed<WorldCoords | null>(() =>
   activeSnapResult.value
@@ -233,6 +289,766 @@ const gridOverviewItems = computed<GridOverviewItem[]>(() => {
   return items;
 });
 
+const activeMeasureUnitMeta = computed<MeasureSceneUnitMeta>(() => ({
+  insUnits: sceneSummary.value?.head.insUnits ?? 4,
+  measurement: sceneSummary.value?.head.measurement ?? 1,
+}));
+
+const activeMeasureSpace = computed<MeasureSpaceDescriptor>(() => {
+  if (calibrationTargetSpace.value) return calibrationTargetSpace.value;
+  if (draftSpace.value) return draftSpace.value;
+  if (hoverMeasureSpace.value) return hoverMeasureSpace.value;
+  return DEFAULT_MODEL_SPACE;
+});
+
+const activeMeasureSpaceKey = computed(() => makeMeasureSpaceKey(activeMeasureSpace.value));
+
+const activeCalibrationFactor = computed<number>(() => {
+  void measureVersion.value;
+  if (!activeSceneKey.value) return 1;
+  return measureStore.getCalibration(activeSceneKey.value, activeMeasureSpaceKey.value).factor;
+});
+
+const measureDisplayUnit = computed<MeasureDisplayUnit>(() => {
+  void measureVersion.value;
+  return measureStore.getFormatSettings().displayUnit;
+});
+
+const measurePrecision = computed<number>(() => {
+  void measureVersion.value;
+  return measureStore.getFormatSettings().precision;
+});
+
+const measureSourceUnitOverride = computed<number | null>(() => {
+  void measureVersion.value;
+  return measureStore.getFormatSettings().sourceUnitOverride;
+});
+
+const activeMeasureItems = computed<EvaluatedMeasurement[]>(() => {
+  void measureVersion.value;
+  if (!wasmReady.value || !activeSceneKey.value) return [];
+  return measureStore.evaluateSession(activeSceneKey.value, activeMeasureUnitMeta.value);
+});
+
+const hasMeasureDraft = computed<boolean>(
+  () =>
+    draftPointsWorld.value.length > 0 ||
+    draftFirstLineWorld.value !== null ||
+    twoPointCalPointsWorld.value.length > 0,
+);
+
+const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
+  void cameraVersion.value;
+  void measureVersion.value;
+  if (!measureActive.value && !twoPointCalActive.value) return null;
+  if (!viewer || viewer.isDisposed()) return null;
+  const cam = viewer.getCamera();
+  const ox = cam.originX;
+  const oy = cam.originY;
+  const toRte = (p: WorldCoords): [number, number] => [p.x - ox, p.y - oy];
+  const cursorWorld = displayedPointerWorld.value;
+  const cursorRte: [number, number] | null = cursorWorld ? toRte(cursorWorld) : null;
+
+  let livePreviewText: string | null = null;
+  if (wasmReady.value && cursorWorld && activeSceneKey.value) {
+    try {
+      if (twoPointCalActive.value && twoPointCalPointsWorld.value.length === 1) {
+        const p0 = twoPointCalPointsWorld.value[0]!;
+        const sp = twoPointCalSpace.value ?? undefined;
+        const preview = viewer.measureLengthBetweenWorld(p0, cursorWorld, sp);
+        livePreviewText = `参考距 ${preview.rawLength.toFixed(measurePrecision.value)}`;
+      } else if (!twoPointCalActive.value && measureMode.value === 'length' && draftPointsWorld.value.length === 1) {
+        const p0 = draftPointsWorld.value[0]!;
+        const recInput = viewer.measureLengthBetweenWorld(p0, cursorWorld, draftSpace.value ?? undefined);
+        const tempRec: MeasurementRecord = {
+          ...recInput,
+          id: '__preview__',
+          sessionKey: activeSceneKey.value,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 0,
+        };
+        const ev = measureStore.evaluateItem(tempRec, activeMeasureUnitMeta.value);
+        livePreviewText = ev.primaryFormatted;
+      } else if (!twoPointCalActive.value && measureMode.value === 'polyline' && draftPointsWorld.value.length >= 1) {
+        const pts = [...draftPointsWorld.value, cursorWorld];
+        const recInput = viewer.measurePolylineWorld(pts, draftSpace.value ?? undefined);
+        const tempRec: MeasurementRecord = {
+          ...recInput,
+          id: '__preview__',
+          sessionKey: activeSceneKey.value,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 0,
+        };
+        const ev = measureStore.evaluateItem(tempRec, activeMeasureUnitMeta.value);
+        livePreviewText = `累计 ${ev.primaryFormatted}`;
+      } else if (
+        !twoPointCalActive.value &&
+        measureMode.value === 'area' &&
+        measureAreaMode.value === 'polygon' &&
+        draftPointsWorld.value.length >= 2
+      ) {
+        const pts = [...draftPointsWorld.value, cursorWorld];
+        const recInput = viewer.measurePolygonAreaWorld(pts, draftSpace.value ?? undefined);
+        if (recInput) {
+          const tempRec: MeasurementRecord = {
+            ...recInput,
+            id: '__preview__',
+            sessionKey: activeSceneKey.value,
+            calloutOffsetPx: [0, 0],
+            createdAtMs: 0,
+          };
+          const ev = measureStore.evaluateItem(tempRec, activeMeasureUnitMeta.value);
+          livePreviewText = ev.primaryFormatted;
+        }
+      } else if (
+        !twoPointCalActive.value &&
+        measureMode.value === 'angle' &&
+        measureAngleMode.value === 'three-point' &&
+        draftPointsWorld.value.length === 2
+      ) {
+        const v = draftPointsWorld.value[0]!;
+        const a = draftPointsWorld.value[1]!;
+        const recInput = viewer.measureAngleFromPointsWorld(v, a, cursorWorld, draftSpace.value ?? undefined);
+        livePreviewText = `${recInput.angleDeg.toFixed(measurePrecision.value)}°`;
+      }
+    } catch {
+      livePreviewText = null;
+    }
+  }
+
+  return {
+    tool: measureMode.value,
+    areaMode: measureAreaMode.value,
+    angleMode: measureAngleMode.value,
+    pointsRte: draftPointsWorld.value.map(toRte),
+    firstLineRte: draftFirstLineWorld.value
+      ? [toRte(draftFirstLineWorld.value[0]), toRte(draftFirstLineWorld.value[1])]
+      : null,
+    cursorRte,
+    livePreviewText,
+    twoPointCalActive: twoPointCalActive.value,
+    twoPointCalPointsRte: twoPointCalPointsWorld.value.map(toRte),
+  };
+});
+
+const measureHintText = computed<string | null>(() => {
+  if (twoPointCalActive.value) {
+    return twoPointCalPointsWorld.value.length === 0
+      ? '两点校准：请在画布拾取已知基准线段第 1 点（Esc 取消）'
+      : '两点校准：请拾取已知基准线段第 2 点（Backspace 撤销，Esc 取消）';
+  }
+  if (!measureActive.value) return null;
+  switch (measureMode.value) {
+    case 'length':
+      return draftPointsWorld.value.length === 0
+        ? '长度：拾取起点与终点（支持对象捕捉）'
+        : '长度：请拾取终点（Backspace 撤销，Esc 取消）';
+    case 'polyline':
+      return draftPointsWorld.value.length === 0
+        ? '连续测量：依次拾取顶点，Enter / 双击 / 右键结束'
+        : `连续测量：已拾取 ${draftPointsWorld.value.length} 点 · Enter/双击/右键完成 · Backspace 撤销`;
+    case 'area':
+      return measureAreaMode.value === 'ring'
+        ? '面积（闭合区）：单击闭合多边形或填充区域内部'
+        : draftPointsWorld.value.length < 3
+          ? `面积（手动多边形）：已拾取 ${draftPointsWorld.value.length} 点，至少拾取 3 点`
+          : `面积（手动多边形）：已拾取 ${draftPointsWorld.value.length} 点 · Enter/双击/右键闭合`;
+    case 'angle':
+      return measureAngleMode.value === 'two-line'
+        ? draftFirstLineWorld.value
+          ? '角度（两线）：请拾取第 2 条直线段'
+          : '角度（两线）：请依次拾取两条直线段'
+        : `角度（三点）：${
+            draftPointsWorld.value.length === 0
+              ? '请拾取角顶点'
+              : draftPointsWorld.value.length === 1
+                ? '请拾取第 1 条射线端点'
+                : '请拾取第 2 条射线端点'
+          }`;
+    case 'coordinate':
+      return '坐标标注：单击画布放置真实坐标系标注';
+    case 'arc':
+      return draftPointsWorld.value.length === 0
+        ? '弧长：单击圆弧图元（未命中时自动切换三点定弧）'
+        : `三点定弧：已拾取 ${draftPointsWorld.value.length}/3 点（Backspace 撤销）`;
+  }
+});
+
+const statusCoordText = computed<string>(() => {
+  void measureVersion.value;
+  const pt = displayedPointerWorld.value;
+  if (!pt) return 'X -- · Y --';
+  if (
+    viewer &&
+    !viewer.isDisposed() &&
+    wasmReady.value &&
+    activeSceneKey.value &&
+    (measureActive.value || hoverMeasureSpace.value?.kind === 'viewport')
+  ) {
+    try {
+      const coordRec = viewer.measureCoordinateAtWorld(
+        pt.x,
+        pt.y,
+        hoverMeasureSpace.value ?? undefined,
+      );
+      const ev = measureStore.evaluateItem(
+        {
+          ...coordRec,
+          id: '__cursor__',
+          sessionKey: activeSceneKey.value,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 0,
+        },
+        activeMeasureUnitMeta.value,
+      );
+      const x = ev.values.x ?? pt.x;
+      const y = ev.values.y ?? pt.y;
+      return `X ${x.toFixed(ev.precision)} · Y ${y.toFixed(ev.precision)} ${ev.unit}`;
+    } catch {
+      // Fallback to raw world coordinates below.
+    }
+  }
+  return `X ${pt.x.toFixed(2)} · Y ${pt.y.toFixed(2)}`;
+});
+
+const statusSpaceBadge = computed<string | null>(() => {
+  if (!activeDrawing.value) return null;
+  if (!measureActive.value && hoverMeasureSpace.value?.kind !== 'viewport') return null;
+  const sp = draftSpace.value ?? hoverMeasureSpace.value;
+  return sp ? formatMeasureSpaceBadge(sp) : null;
+});
+
+function showMeasureNotice(msg: string): void {
+  measureNotice.value = msg;
+  if (measureNoticeTimer) clearTimeout(measureNoticeTimer);
+  measureNoticeTimer = setTimeout(() => {
+    measureNotice.value = null;
+    measureNoticeTimer = null;
+  }, 4200);
+}
+
+function clearMeasureNotice(): void {
+  measureNotice.value = null;
+  if (measureNoticeTimer) {
+    clearTimeout(measureNoticeTimer);
+    measureNoticeTimer = null;
+  }
+}
+
+function clearMeasureDraft(): void {
+  draftPointsWorld.value = [];
+  draftFirstLineWorld.value = null;
+  draftSpace.value = null;
+  lockedViewportId.value = null;
+  if (measureActive.value) {
+    snapBasePoint.value = null;
+    redrawSnapOverlay();
+  }
+}
+
+function clearTwoPointCalState(): void {
+  twoPointCalActive.value = false;
+  twoPointCalPointsWorld.value = [];
+  twoPointCalSpace.value = null;
+  lockedViewportId.value = null;
+}
+
+function addCommittedMeasurement(input: MeasurementRecordInput): MeasurementRecord | null {
+  if (!activeSceneKey.value) return null;
+  const created = measureStore.addItem(activeSceneKey.value, input);
+  selectedMeasureId.value = created.id;
+  measureVersion.value += 1;
+  return created;
+}
+
+function handleToggleMeasureMode(): void {
+  if (measureActive.value) {
+    clearMeasureDraft();
+    clearTwoPointCalState();
+    clearMeasureNotice();
+    measureActive.value = false;
+    return;
+  }
+  if (activeTool.value === 'zoom-window') {
+    activeTool.value = 'pan';
+    windowZoomRect.value = null;
+    viewer?.setTool('pan');
+  }
+  gridOverviewOpen.value = false;
+  measureActive.value = true;
+}
+
+function handleSetMeasureMode(mode: MeasureToolKind): void {
+  clearMeasureDraft();
+  clearMeasureNotice();
+  measureMode.value = mode;
+}
+
+function handleSetMeasureAreaMode(mode: 'ring' | 'polygon'): void {
+  clearMeasureDraft();
+  clearMeasureNotice();
+  measureAreaMode.value = mode;
+}
+
+function handleSetMeasureAngleMode(mode: 'two-line' | 'three-point'): void {
+  clearMeasureDraft();
+  clearMeasureNotice();
+  measureAngleMode.value = mode;
+}
+
+function handleSetMeasureDisplayUnit(unit: MeasureDisplayUnit): void {
+  measureStore.setDisplayUnit(unit);
+  measureVersion.value += 1;
+}
+
+function handleToggleMeasureLedger(): void {
+  const next = !measureLedgerOpen.value;
+  measureLedgerOpen.value = next;
+  if (next) {
+    layerPanelOpen.value = false;
+  }
+}
+
+function handleToggleLayerPanel(): void {
+  const next = !layerPanelOpen.value;
+  layerPanelOpen.value = next;
+  if (next) {
+    measureLedgerOpen.value = false;
+  }
+}
+
+function handleOpenMeasureCalibration(): void {
+  calibrationTargetSpace.value =
+    draftSpace.value ?? hoverMeasureSpace.value ?? DEFAULT_MODEL_SPACE;
+  measureCalibrationOpen.value = true;
+}
+
+function handleApplyCalibrationPreset(presetKey: string): void {
+  if (!activeSceneKey.value) return;
+  measureStore.setCalibrationPreset(activeSceneKey.value, activeMeasureSpaceKey.value, presetKey);
+  measureVersion.value += 1;
+}
+
+function handleApplyCalibrationFactor(factor: number): void {
+  if (!activeSceneKey.value) return;
+  measureStore.setCalibrationFactor(activeSceneKey.value, activeMeasureSpaceKey.value, factor);
+  measureVersion.value += 1;
+}
+
+function handleResetCalibration(): void {
+  if (!activeSceneKey.value) return;
+  measureStore.resetCalibration(activeSceneKey.value, activeMeasureSpaceKey.value);
+  twoPointRawLength.value = null;
+  measureVersion.value += 1;
+}
+
+function handleStartTwoPointCalibrationPick(): void {
+  clearMeasureDraft();
+  clearMeasureNotice();
+  measureCalibrationOpen.value = false;
+  measureActive.value = true;
+  twoPointCalActive.value = true;
+  twoPointCalPointsWorld.value = [];
+  twoPointCalSpace.value = null;
+  twoPointRawLength.value = null;
+}
+
+function handleApplyTwoPointCalibration(
+  knownRealLength: number,
+  knownUnit: MeasureDisplayUnit,
+): void {
+  if (!activeSceneKey.value || twoPointRawLength.value === null) return;
+  const targetSpace = calibrationTargetSpace.value ?? activeMeasureSpace.value;
+  const spaceKey = makeMeasureSpaceKey(targetSpace);
+  const srcMm = resolveSpaceSourceMm(
+    targetSpace,
+    activeMeasureUnitMeta.value,
+    measureSourceUnitOverride.value,
+  );
+  measureStore.calibrateByTwoPointReference(
+    activeSceneKey.value,
+    spaceKey,
+    twoPointRawLength.value,
+    knownRealLength,
+    knownUnit,
+    srcMm,
+  );
+  measureVersion.value += 1;
+  measureCalibrationOpen.value = false;
+  showMeasureNotice(`已完成 ${formatMeasureSpaceBadge(targetSpace)} 两点参考比例校准`);
+}
+
+function handleSetMeasurePrecision(precision: number): void {
+  measureStore.setPrecision(precision);
+  measureVersion.value += 1;
+}
+
+function handleSetMeasureSourceUnitOverride(code: number | null): void {
+  measureStore.setSourceUnitOverride(code);
+  measureVersion.value += 1;
+}
+
+function handleUpdateCalloutOffset(id: string, offsetPx: [number, number]): void {
+  if (!activeSceneKey.value) return;
+  measureStore.setCalloutOffset(activeSceneKey.value, id, offsetPx);
+  measureVersion.value += 1;
+}
+
+async function handleFocusMeasurement(item: EvaluatedMeasurement): Promise<void> {
+  selectedMeasureId.value = item.record.id;
+  if (viewer && !viewer.isDisposed()) {
+    const bbox = computeMeasurementFocusRteBbox(item.record);
+    await viewer.flyToRteBbox(bbox, { durationMs: 200, padding: 2.2 });
+    syncCameraSnapshot();
+  }
+}
+
+async function handleCopyMeasurement(item: EvaluatedMeasurement): Promise<void> {
+  const text = formatEvaluatedPrimary(item);
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+    }
+  } catch {
+    // Ignore clipboard permission errors in restricted contexts.
+  }
+}
+
+function handleRemoveMeasurement(id: string): void {
+  if (!activeSceneKey.value) return;
+  measureStore.removeItem(activeSceneKey.value, id);
+  if (selectedMeasureId.value === id) {
+    selectedMeasureId.value = null;
+  }
+  measureVersion.value += 1;
+}
+
+function handleClearMeasurements(): void {
+  if (!activeSceneKey.value) return;
+  measureStore.clearSession(activeSceneKey.value);
+  selectedMeasureId.value = null;
+  measureVersion.value += 1;
+}
+
+function handleExportMeasurementsCsv(): void {
+  const rows = activeMeasureItems.value;
+  if (rows.length === 0 || typeof document === 'undefined') return;
+  const csv = `\uFEFF${serializeMeasurementsCsv(rows)}`;
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const titleSlug = (activeDrawing.value?.title ?? 'drawing').replace(/[^\w\u4e00-\u9fa5.-]+/g, '_');
+  const layoutSlug = (activeLayout.value?.name ?? 'layout').replace(/[^\w\u4e00-\u9fa5.-]+/g, '_');
+  a.href = url;
+  a.download = `xcad-measurements-${titleSlug}-${layoutSlug}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function commitMultiVertexMeasureDraft(): boolean {
+  if (!viewer || viewer.isDisposed() || !activeSceneKey.value) return false;
+  if (measureMode.value === 'polyline' && draftPointsWorld.value.length >= 2) {
+    const rec = viewer.measurePolylineWorld(draftPointsWorld.value, draftSpace.value ?? undefined);
+    addCommittedMeasurement(rec);
+    clearMeasureDraft();
+    return true;
+  }
+  if (
+    measureMode.value === 'area' &&
+    measureAreaMode.value === 'polygon' &&
+    draftPointsWorld.value.length >= 3
+  ) {
+    const rec = viewer.measurePolygonAreaWorld(draftPointsWorld.value, draftSpace.value ?? undefined);
+    if (rec) {
+      addCommittedMeasurement(rec);
+      clearMeasureDraft();
+      return true;
+    }
+    showMeasureNotice('无法计算当前多边形面积，请检查顶点是否有效');
+  }
+  return false;
+}
+
+function undoMeasureDraftVertex(): boolean {
+  if (twoPointCalActive.value && twoPointCalPointsWorld.value.length > 0) {
+    twoPointCalPointsWorld.value = twoPointCalPointsWorld.value.slice(0, -1);
+    if (twoPointCalPointsWorld.value.length === 0) {
+      twoPointCalSpace.value = null;
+      lockedViewportId.value = null;
+      snapBasePoint.value = null;
+    }
+    redrawSnapOverlay();
+    return true;
+  }
+  if (draftPointsWorld.value.length > 0) {
+    draftPointsWorld.value = draftPointsWorld.value.slice(0, -1);
+    if (draftPointsWorld.value.length === 0) {
+      draftSpace.value = null;
+      lockedViewportId.value = null;
+      snapBasePoint.value = null;
+    } else {
+      snapBasePoint.value = draftPointsWorld.value[draftPointsWorld.value.length - 1] ?? null;
+    }
+    refreshActiveSnap();
+    redrawSnapOverlay();
+    return true;
+  }
+  if (draftFirstLineWorld.value) {
+    draftFirstLineWorld.value = null;
+    draftSpace.value = null;
+    lockedViewportId.value = null;
+    return true;
+  }
+  return false;
+}
+
+function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleClickTail = false): void {
+  if (!viewer || viewer.isDisposed() || !activeSceneKey.value) return;
+  const cam = viewer.getCamera();
+  const rawWorld = cam.screenToWorld(offsetX, offsetY);
+  const snappedWorld: WorldCoords =
+    snapEnabled.value && activeSnapResult.value
+      ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
+      : rawWorld;
+  const snappedVptId = snapEnabled.value && activeSnapResult.value ? activeSnapResult.value.viewportId : null;
+
+  const verifyLockedViewport = (pt: WorldCoords): boolean => {
+    if (lockedViewportId.value === null) return true;
+    const inside = viewer!.isPointInLockedViewportAtWorld(pt.x, pt.y, lockedViewportId.value);
+    if (!inside) {
+      showMeasureNotice('已锁定当前视口，请在视口边界内继续拾取（Esc 取消）');
+      return false;
+    }
+    return true;
+  };
+
+  // 1. Interactive 2-Point Reference Calibration Pick Mode
+  if (twoPointCalActive.value) {
+    if (twoPointCalPointsWorld.value.length === 0) {
+      const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+      twoPointCalSpace.value = sp;
+      lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+      twoPointCalPointsWorld.value = [snappedWorld];
+      snapBasePoint.value = snappedWorld;
+      refreshActiveSnap();
+      return;
+    }
+    if (!verifyLockedViewport(snappedWorld)) return;
+    const p0 = twoPointCalPointsWorld.value[0]!;
+    const sp = twoPointCalSpace.value ?? viewer.resolveMeasureSpaceAtWorld(p0.x, p0.y, null);
+    const measured = viewer.measureLengthBetweenWorld(p0, snappedWorld, sp);
+    if (measured.rawLength <= 1e-9) {
+      showMeasureNotice('两点重合，请拾取不同的参考端点');
+      return;
+    }
+    twoPointRawLength.value = measured.rawLength;
+    calibrationTargetSpace.value = sp;
+    clearTwoPointCalState();
+    snapBasePoint.value = null;
+    measureCalibrationOpen.value = true;
+    return;
+  }
+
+  // 2. Normal M-01..M-06 Measurement Tools
+  switch (measureMode.value) {
+    case 'length': {
+      if (draftPointsWorld.value.length === 0) {
+        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        draftSpace.value = sp;
+        lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+        draftPointsWorld.value = [snappedWorld];
+        snapBasePoint.value = snappedWorld;
+        refreshActiveSnap();
+        return;
+      }
+      if (!verifyLockedViewport(snappedWorld)) return;
+      const p0 = draftPointsWorld.value[0]!;
+      const rec = viewer.measureLengthBetweenWorld(p0, snappedWorld, draftSpace.value ?? undefined);
+      addCommittedMeasurement(rec);
+      clearMeasureDraft();
+      return;
+    }
+
+    case 'polyline': {
+      if (isDoubleClickTail) return;
+      if (draftPointsWorld.value.length === 0) {
+        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        draftSpace.value = sp;
+        lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+        draftPointsWorld.value = [snappedWorld];
+        snapBasePoint.value = snappedWorld;
+        refreshActiveSnap();
+        return;
+      }
+      if (!verifyLockedViewport(snappedWorld)) return;
+      const prev = draftPointsWorld.value[draftPointsWorld.value.length - 1]!;
+      if (Math.hypot(snappedWorld.x - prev.x, snappedWorld.y - prev.y) < 1e-6) return;
+      draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
+      snapBasePoint.value = snappedWorld;
+      refreshActiveSnap();
+      return;
+    }
+
+    case 'area': {
+      if (measureAreaMode.value === 'ring') {
+        const ringRec =
+          viewer.pickAndMeasureRingAreaAtWorld(rawWorld.x, rawWorld.y) ??
+          (snappedWorld !== rawWorld
+            ? viewer.pickAndMeasureRingAreaAtWorld(snappedWorld.x, snappedWorld.y)
+            : null);
+        if (!ringRec) {
+          showMeasureNotice('未检测到闭合区域，请点击闭合图元内部或切换手动多边形模式');
+          return;
+        }
+        addCommittedMeasurement(ringRec);
+        clearMeasureNotice();
+        return;
+      }
+      if (isDoubleClickTail) return;
+      if (draftPointsWorld.value.length === 0) {
+        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        draftSpace.value = sp;
+        lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+        draftPointsWorld.value = [snappedWorld];
+        snapBasePoint.value = snappedWorld;
+        refreshActiveSnap();
+        return;
+      }
+      if (!verifyLockedViewport(snappedWorld)) return;
+      // Clicking back near the first vertex when >= 3 vertices closes the polygon
+      if (draftPointsWorld.value.length >= 3) {
+        const first = draftPointsWorld.value[0]!;
+        const [fSx, fSy] = cam.worldToScreen(first.x, first.y);
+        const [cSx, cSy] = cam.worldToScreen(snappedWorld.x, snappedWorld.y);
+        if (Math.hypot(cSx - fSx, cSy - fSy) <= 8) {
+          commitMultiVertexMeasureDraft();
+          return;
+        }
+      }
+      const prev = draftPointsWorld.value[draftPointsWorld.value.length - 1]!;
+      if (Math.hypot(snappedWorld.x - prev.x, snappedWorld.y - prev.y) < 1e-6) return;
+      if (draftPointsWorld.value.length >= 256) {
+        showMeasureNotice('手动多边形最多支持 256 个顶点，按 Enter 完成测量');
+        return;
+      }
+      draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
+      snapBasePoint.value = snappedWorld;
+      refreshActiveSnap();
+      return;
+    }
+
+    case 'angle': {
+      if (measureAngleMode.value === 'two-line') {
+        const pick = viewer.queryPickPrimitiveAtWorld(rawWorld.x, rawWorld.y, {
+          ...(lockedViewportId.value !== null ? { lockedViewportId: lockedViewportId.value } : {}),
+        });
+        if (!pick || pick.kind !== 'segment') {
+          showMeasureNotice('请点击直线段图元（或切换三点角度模式）');
+          return;
+        }
+        const ox = cam.originX;
+        const oy = cam.originY;
+        const segWorld: [WorldCoords, WorldCoords] = [
+          { x: pick.p0Rte[0] + ox, y: pick.p0Rte[1] + oy },
+          { x: pick.p1Rte[0] + ox, y: pick.p1Rte[1] + oy },
+        ];
+        if (!draftFirstLineWorld.value) {
+          const sp = viewer.resolveMeasureSpaceAtWorld(rawWorld.x, rawWorld.y, pick.viewportId);
+          draftSpace.value = sp;
+          lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+          draftFirstLineWorld.value = segWorld;
+          clearMeasureNotice();
+          return;
+        }
+        const rec = viewer.measureAngleFromLinesWorld(
+          draftFirstLineWorld.value,
+          segWorld,
+          rawWorld,
+          draftSpace.value ?? undefined,
+        );
+        addCommittedMeasurement(rec);
+        clearMeasureDraft();
+        clearMeasureNotice();
+        return;
+      }
+
+      // Three-point angle mode: V -> A -> B
+      if (draftPointsWorld.value.length === 0) {
+        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        draftSpace.value = sp;
+        lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+        draftPointsWorld.value = [snappedWorld];
+        snapBasePoint.value = snappedWorld;
+        refreshActiveSnap();
+        return;
+      }
+      if (!verifyLockedViewport(snappedWorld)) return;
+      if (draftPointsWorld.value.length === 1) {
+        draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
+        return;
+      }
+      const v = draftPointsWorld.value[0]!;
+      const a = draftPointsWorld.value[1]!;
+      const rec = viewer.measureAngleFromPointsWorld(
+        v,
+        a,
+        snappedWorld,
+        draftSpace.value ?? undefined,
+      );
+      addCommittedMeasurement(rec);
+      clearMeasureDraft();
+      return;
+    }
+
+    case 'coordinate': {
+      const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+      const rec = viewer.measureCoordinateAtWorld(snappedWorld.x, snappedWorld.y, sp);
+      addCommittedMeasurement(rec);
+      return;
+    }
+
+    case 'arc': {
+      if (draftPointsWorld.value.length === 0) {
+        const analyticRec = viewer.pickAndMeasureArcAtWorld(rawWorld.x, rawWorld.y);
+        if (analyticRec) {
+          addCommittedMeasurement(analyticRec);
+          clearMeasureNotice();
+          return;
+        }
+        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        draftSpace.value = sp;
+        lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+        draftPointsWorld.value = [snappedWorld];
+        showMeasureNotice('未命中圆弧图元，已切换三点定弧：请继续拾取第 2、3 点');
+        return;
+      }
+      if (!verifyLockedViewport(snappedWorld)) return;
+      if (draftPointsWorld.value.length === 1) {
+        draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
+        return;
+      }
+      const p1 = draftPointsWorld.value[0]!;
+      const pMid = draftPointsWorld.value[1]!;
+      const arc3 = viewer.measureArcFrom3PointsWorld(
+        p1,
+        pMid,
+        snappedWorld,
+        draftSpace.value ?? undefined,
+      );
+      if (!arc3) {
+        showMeasureNotice('三点共线，无法拟合圆弧，请重新拾取第 3 点');
+        return;
+      }
+      addCommittedMeasurement(arc3);
+      clearMeasureDraft();
+      clearMeasureNotice();
+      return;
+    }
+  }
+}
+
 function readSystemPrefersDark(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
     return true;
@@ -280,6 +1096,7 @@ function applyThemeToDocument(): void {
   }
   redrawSearchOverlay();
   redrawSnapOverlay();
+  cameraVersion.value += 1;
 }
 
 function setThemePreference(next: ThemePreference): void {
@@ -374,6 +1191,7 @@ function syncCameraSnapshot(): void {
   ];
   redrawSearchOverlay();
   redrawSnapOverlay();
+  cameraVersion.value += 1;
 }
 
 function redrawSearchOverlay(): void {
@@ -412,7 +1230,12 @@ function refreshActiveSnap(): void {
   viewer.querySnapAtWorld(
     pointerWorld.value.x,
     pointerWorld.value.y,
-    snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : undefined,
+    snapBasePoint.value || lockedViewportId.value !== null
+      ? {
+          ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+          ...(lockedViewportId.value !== null ? { lockedViewportId: lockedViewportId.value } : {}),
+        }
+      : undefined,
   );
 }
 
@@ -455,8 +1278,13 @@ function clearSnapBasePoint(): void {
   redrawSnapOverlay();
 }
 
+function handleCanvasPointerDown(ev: PointerEvent): void {
+  canvasPointerDownPos = { x: ev.clientX, y: ev.clientY, button: ev.button };
+}
+
 function handleCanvasPointerLeave(): void {
   isPointerInCanvas = false;
+  hoverMeasureSpace.value = null;
   if (activeSnapResult.value !== null) {
     activeSnapResult.value = null;
     redrawSnapOverlay();
@@ -464,20 +1292,46 @@ function handleCanvasPointerLeave(): void {
 }
 
 function handleCanvasClick(ev: MouseEvent): void {
-  if (!ev.altKey || !snapEnabled.value || !viewer || viewer.isDisposed()) return;
+  if (!viewer || viewer.isDisposed()) return;
   const canvas = canvasRef.value;
   if (!canvas) return;
   isPointerInCanvas = true;
-  if (activeSnapResult.value) {
-    snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
-  } else {
-    const rect = canvas.getBoundingClientRect();
-    snapBasePoint.value = viewer
-      .getCamera()
-      .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+
+  if (ev.altKey && snapEnabled.value && !measureActive.value && !twoPointCalActive.value) {
+    if (activeSnapResult.value) {
+      snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
+    } else {
+      const rect = canvas.getBoundingClientRect();
+      snapBasePoint.value = viewer
+        .getCamera()
+        .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+    }
+    refreshActiveSnap();
+    redrawSnapOverlay();
+    return;
   }
-  refreshActiveSnap();
-  redrawSnapOverlay();
+
+  if (!measureActive.value && !twoPointCalActive.value) return;
+  if (
+    canvasPointerDownPos &&
+    (canvasPointerDownPos.button !== 0 ||
+      Math.hypot(ev.clientX - canvasPointerDownPos.x, ev.clientY - canvasPointerDownPos.y) > 5)
+  ) {
+    return;
+  }
+  const rect = canvas.getBoundingClientRect();
+  handleMeasurePickAtScreen(ev.clientX - rect.left, ev.clientY - rect.top, ev.detail >= 2);
+}
+
+function handleCanvasDoubleClick(ev: MouseEvent): void {
+  if (!measureActive.value || twoPointCalActive.value) return;
+  if (
+    measureMode.value === 'polyline' ||
+    (measureMode.value === 'area' && measureAreaMode.value === 'polygon')
+  ) {
+    ev.preventDefault();
+    commitMultiVertexMeasureDraft();
+  }
 }
 
 function handleLayoutMetadataRefreshed(detail: DrawingDetailDto, layout: LayoutDto): void {
@@ -565,6 +1419,7 @@ async function refreshDiagnostics(): Promise<void> {
   try {
     wasmError.value = null;
     wasmHandshake.value = await client.getCoreHandshake();
+    wasmReady.value = true;
   } catch (err) {
     wasmError.value = err instanceof Error ? err.message : String(err);
     wasmHandshake.value = 'error';
@@ -638,8 +1493,13 @@ function resetSearchForSceneChange(): void {
   searchIndexError.value = null;
   activeSnapResult.value = null;
   snapBasePoint.value = null;
+  clearMeasureDraft();
+  clearTwoPointCalState();
+  hoverMeasureSpace.value = null;
+  selectedMeasureId.value = null;
   redrawSearchOverlay();
   redrawSnapOverlay();
+  cameraVersion.value += 1;
 }
 
 function syncLayoutPrimCount(docId: string, layoutId: string, summary: ViewerSceneSummary): void {
@@ -907,8 +1767,10 @@ async function closeDrawing(docId: string): Promise<void> {
     searchIndexLoadedKeys.delete(key);
     inFlightSearchLoads.delete(key);
     completedThumbnailScenes.delete(key);
+    measureStore.clearSession(key);
     delete nextThumbs[key];
   }
+  measureVersion.value += 1;
   thumbnailsBySceneKey.value = nextThumbs;
 
   if (activeDocId.value !== docId) return;
@@ -1221,6 +2083,11 @@ function handleFitExtents(): void {
 
 function handleToggleZoomWindow(): void {
   const next: ViewerTool = activeTool.value === 'zoom-window' ? 'pan' : 'zoom-window';
+  if (next === 'zoom-window' && measureActive.value) {
+    clearMeasureDraft();
+    clearTwoPointCalState();
+    measureActive.value = false;
+  }
   activeTool.value = next;
   if (viewer && !viewer.isDisposed()) {
     viewer.setTool(next);
@@ -1242,6 +2109,12 @@ async function handleToggleFullscreen(): Promise<void> {
 
 function handleCanvasContextMenu(ev: MouseEvent): void {
   ev.preventDefault();
+  if (measureActive.value && hasMeasureDraft.value) {
+    if (!commitMultiVertexMeasureDraft()) {
+      clearMeasureDraft();
+    }
+    return;
+  }
   contextMenu.value = { open: true, x: ev.clientX, y: ev.clientY };
 }
 
@@ -1262,7 +2135,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
 
   if (ev.key === 'F3') {
     ev.preventDefault();
-    if (ev.repeat || settingsOpen.value || hasOpenModalDialog()) return;
+    if (ev.repeat || settingsOpen.value || measureCalibrationOpen.value || hasOpenModalDialog()) return;
     if (
       searchPanelOpen.value &&
       searchResults.value.length > 0 &&
@@ -1282,6 +2155,15 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       closeContextMenu();
       return;
     }
+    if (twoPointCalActive.value) {
+      clearTwoPointCalState();
+      measureCalibrationOpen.value = true;
+      return;
+    }
+    if (hasMeasureDraft.value) {
+      clearMeasureDraft();
+      return;
+    }
     if (searchPanelOpen.value) {
       searchPanelOpen.value = false;
       redrawSearchOverlay();
@@ -1291,14 +2173,26 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       gridOverviewOpen.value = false;
       return;
     }
+    if (measureActive.value) {
+      handleToggleMeasureMode();
+      return;
+    }
     if (activeTool.value === 'zoom-window') {
       activeTool.value = 'pan';
       windowZoomRect.value = null;
       viewer?.setTool('pan');
       return;
     }
+    if (measureLedgerOpen.value) {
+      measureLedgerOpen.value = false;
+      return;
+    }
     if (layerPanelOpen.value) {
       layerPanelOpen.value = false;
+      return;
+    }
+    if (measureNotice.value) {
+      clearMeasureNotice();
       return;
     }
     if (errorMessage.value) {
@@ -1317,9 +2211,24 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     ev.metaKey ||
     ev.altKey ||
     settingsOpen.value ||
+    measureCalibrationOpen.value ||
     hasOpenModalDialog() ||
     isEditableEventTarget(ev.target)
   ) {
+    return;
+  }
+
+  if (ev.key === 'Backspace' && (measureActive.value || twoPointCalActive.value)) {
+    if (undoMeasureDraftVertex()) {
+      ev.preventDefault();
+    }
+    return;
+  }
+
+  if (ev.key === 'Enter' && measureActive.value && !twoPointCalActive.value) {
+    if (commitMultiVertexMeasureDraft()) {
+      ev.preventDefault();
+    }
     return;
   }
 
@@ -1334,7 +2243,11 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   } else if (key === 'l') {
     if (ev.repeat) return;
     ev.preventDefault();
-    layerPanelOpen.value = !layerPanelOpen.value;
+    handleToggleLayerPanel();
+  } else if (key === 'm') {
+    if (ev.repeat) return;
+    ev.preventDefault();
+    handleToggleMeasureMode();
   }
 }
 
@@ -1398,12 +2311,32 @@ onMounted(() => {
         onPointerMove: (coords) => {
           isPointerInCanvas = true;
           pointerWorld.value = coords;
-          if (viewer && !viewer.isDisposed() && snapEnabled.value) {
-            viewer.querySnapAtWorld(
-              coords.x,
-              coords.y,
-              snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : undefined,
-            );
+          if (viewer && !viewer.isDisposed()) {
+            if (snapEnabled.value) {
+              viewer.querySnapAtWorld(
+                coords.x,
+                coords.y,
+                snapBasePoint.value || lockedViewportId.value !== null
+                  ? {
+                      ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+                      ...(lockedViewportId.value !== null
+                        ? { lockedViewportId: lockedViewportId.value }
+                        : {}),
+                    }
+                  : undefined,
+              );
+            }
+            if (activeSceneKey.value) {
+              try {
+                hoverMeasureSpace.value = viewer.resolveMeasureSpaceAtWorld(
+                  coords.x,
+                  coords.y,
+                  activeSnapResult.value?.viewportId ?? null,
+                );
+              } catch {
+                hoverMeasureSpace.value = null;
+              }
+            }
           }
         },
         onSnapResult: (hit) => {
@@ -1459,6 +2392,7 @@ onMounted(() => {
 onUnmounted(() => {
   loadRequestSeq += 1;
   searchRequestSeq += 1;
+  clearMeasureNotice();
   window.removeEventListener('keydown', handleWindowKeyDown);
   window.removeEventListener('pointerdown', handleWindowPointerDown);
   window.removeEventListener('storage', handleStorageSync);
@@ -1513,12 +2447,29 @@ onUnmounted(() => {
       <canvas
         ref="canvasRef"
         class="cad-canvas block w-full h-full touch-none"
-        :class="activeTool === 'zoom-window' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'"
+        :class="
+          activeTool === 'zoom-window' || measureActive || twoPointCalActive
+            ? 'cursor-crosshair'
+            : 'cursor-grab active:cursor-grabbing'
+        "
         data-testid="cad-canvas"
+        @pointerdown="handleCanvasPointerDown"
         @contextmenu="handleCanvasContextMenu"
         @pointerleave="handleCanvasPointerLeave"
         @click="handleCanvasClick"
+        @dblclick="handleCanvasDoubleClick"
       ></canvas>
+
+      <!-- Precision Measurement Geometry & Draggable Callout Overlay (M3c) -->
+      <MeasureCanvasOverlay
+        :camera="viewer && !viewer.isDisposed() ? viewer.getCamera() : null"
+        :camera-version="cameraVersion"
+        :items="activeMeasureItems"
+        :selected-id="selectedMeasureId"
+        :draft="measureDraftOverlay"
+        @select="selectedMeasureId = $event"
+        @update:callout-offset="handleUpdateCalloutOffset"
+      />
 
       <!-- Oriented CHR0 Search Highlight 2D Overlay Canvas -->
       <canvas
@@ -1663,7 +2614,7 @@ onUnmounted(() => {
           :aria-expanded="layerPanelOpen"
           class="min-h-[38px] px-2.5 py-1"
           data-testid="btn-layer-manager"
-          @click="layerPanelOpen = !layerPanelOpen"
+          @click="handleToggleLayerPanel"
         >
           <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
           <span class="max-[640px]:hidden">图层管理</span>
@@ -1710,6 +2661,46 @@ onUnmounted(() => {
       >
         补传配图
       </Button>
+    </div>
+
+    <!-- Contextual Precision Measurement Sub-Toolbar (M3c) -->
+    <MeasureSubToolbar
+      v-if="measureActive && !gridOverviewOpen"
+      :active-mode="measureMode"
+      :area-mode="measureAreaMode"
+      :angle-mode="measureAngleMode"
+      :display-unit="measureDisplayUnit"
+      :calibration-factor="activeCalibrationFactor"
+      :ledger-open="measureLedgerOpen"
+      :item-count="activeMeasureItems.length"
+      :hint-text="measureHintText"
+      @update:active-mode="handleSetMeasureMode"
+      @update:area-mode="handleSetMeasureAreaMode"
+      @update:angle-mode="handleSetMeasureAngleMode"
+      @update:display-unit="handleSetMeasureDisplayUnit"
+      @open-calibration="handleOpenMeasureCalibration"
+      @toggle-ledger="handleToggleMeasureLedger"
+      @exit="handleToggleMeasureMode"
+    />
+
+    <!-- Non-blocking Measurement Notice Toast -->
+    <div
+      v-if="measureNotice && !errorMessage"
+      class="fixed top-[106px] left-1/2 -translate-x-1/2 z-[32] flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-3 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
+      role="status"
+      aria-live="polite"
+      data-testid="measure-notice-banner"
+    >
+      <RiErrorWarningLine class="w-[14px] h-[14px] text-status-warning shrink-0" aria-hidden="true" />
+      <span class="text-control text-foreground">{{ measureNotice }}</span>
+      <IconButton
+        label="关闭测量提示"
+        class="min-w-6 min-h-6"
+        data-testid="measure-notice-dismiss"
+        @click="clearMeasureNotice"
+      >
+        <RiCloseLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
+      </IconButton>
     </div>
 
     <!-- Non-blocking Error Notification Toast -->
@@ -1781,6 +2772,16 @@ onUnmounted(() => {
         <RiSearchLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
         <span class="rail-label whitespace-nowrap leading-tight">搜索查找</span>
       </Button>
+      <Button
+        variant="rail"
+        size="rail"
+        :pressed="measureActive"
+        data-testid="tool-measure"
+        @click="handleToggleMeasureMode"
+      >
+        <RiRulerLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="rail-label whitespace-nowrap leading-tight">测量</span>
+      </Button>
     </FloatingToolbar>
 
     <!-- Bottom-Right Detached 4:3 Interactive Minimap (B-11) -->
@@ -1803,10 +2804,14 @@ onUnmounted(() => {
         data-testid="status-capsule"
       >
         <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="coord-readout">
-          <template v-if="displayedPointerWorld">
-            X {{ displayedPointerWorld.x.toFixed(2) }} · Y {{ displayedPointerWorld.y.toFixed(2) }}
-          </template>
-          <template v-else>X -- · Y --</template>
+          {{ statusCoordText }}
+        </span>
+        <span
+          v-if="statusSpaceBadge"
+          class="font-mono text-meta text-text-secondary whitespace-nowrap max-[640px]:hidden"
+          data-testid="measure-space-badge"
+        >
+          {{ statusSpaceBadge }}
         </span>
         <span
           v-if="activeSnapLabel"
@@ -1912,6 +2917,38 @@ onUnmounted(() => {
       @commit-lineweight-scale="handleLineweightScaleCommit"
       @update:show-text="setShowText"
       @update:show-minimap="setShowMinimap"
+    />
+
+    <!-- Floating Measurement Ledger Inspector (M3c) -->
+    <MeasureLedgerPanel
+      :open="measureLedgerOpen"
+      :items="activeMeasureItems"
+      :selected-id="selectedMeasureId"
+      @close="measureLedgerOpen = false"
+      @focus="handleFocusMeasurement"
+      @copy="handleCopyMeasurement"
+      @remove="handleRemoveMeasurement"
+      @clear="handleClearMeasurements"
+      @export-csv="handleExportMeasurementsCsv"
+    />
+
+    <!-- Native Modal Scale Calibration & Precision Dialog (M3c: M-07 / M-08) -->
+    <MeasureCalibrationDialog
+      :open="measureCalibrationOpen"
+      :active-space="activeMeasureSpace"
+      :calibration-factor="activeCalibrationFactor"
+      :precision="measurePrecision"
+      :source-unit-override="measureSourceUnitOverride"
+      :detected-ins-units="activeMeasureUnitMeta.insUnits"
+      :two-point-raw-length="twoPointRawLength"
+      @close="measureCalibrationOpen = false"
+      @apply-preset="handleApplyCalibrationPreset"
+      @apply-factor="handleApplyCalibrationFactor"
+      @reset-calibration="handleResetCalibration"
+      @start-two-point-pick="handleStartTwoPointCalibrationPick"
+      @apply-two-point-calibration="handleApplyTwoPointCalibration"
+      @update:precision="handleSetMeasurePrecision"
+      @update:source-unit-override="handleSetMeasureSourceUnitOverride"
     />
 
     <!-- Canvas Right-Click Context Menu -->

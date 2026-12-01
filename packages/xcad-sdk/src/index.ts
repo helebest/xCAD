@@ -60,6 +60,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export * from './types.js';
+export * from './measurement.js';
 export { CadCamera } from './camera.js';
 export {
   ATLAS_SIZE,

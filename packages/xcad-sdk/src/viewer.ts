@@ -1,10 +1,20 @@
 import {
+  MEASURE_EVAL_OP_ANGLE_3PT,
+  MEASURE_EVAL_OP_ANGLE_LINES,
+  MEASURE_EVAL_OP_ARC_3PT,
+  MEASURE_EVAL_OP_POLYGON_AREA,
+  MEASURE_SCENE_OP_PICK_RING,
+  MEASURE_SCENE_OP_POINT_IN_VIEWPORT,
+  MEASURE_SCENE_OP_RESOLVE_SPACE,
+  MEASURE_SCENE_OP_SPACE_INFO,
+  MEASURE_SCENE_OP_UNPROJECT_RTE,
   SharedXcfWorkerBridge,
   WasmSnapScene,
   XCF_MODE_COMPACT,
   XCF_MODE_PROGRESSIVE_LOD0,
   ensureCoreInitialized,
   makeSceneKey,
+  xcad_measure_eval,
   type SearchIndexSummary,
   type TextSearchMatch,
   type TextSearchOptions,
@@ -13,6 +23,18 @@ import {
 import { CadCamera } from './camera.js';
 import { SharedGpuContext } from './gpu-context.js';
 import type { XCadClient } from './index.js';
+import {
+  MeasurementSessionStore,
+  makeMeasureSpaceKey,
+  type AngleMeasurementRecord,
+  type ArcMeasurementRecord,
+  type AreaMeasurementRecord,
+  type CoordinateMeasurementRecord,
+  type LengthMeasurementRecord,
+  type MeasureSceneUnitMeta,
+  type MeasureSpaceDescriptor,
+  type PolylineMeasurementRecord,
+} from './measurement.js';
 import { XCadWebGL2Renderer, resolveEffectiveImageHash } from './renderer.js';
 import { GpuResourcePool } from './resource-pool.js';
 import {
@@ -232,6 +254,7 @@ export class XCadViewer {
   private snapEnabled = true;
   private snapMask = SNAP_MASK_ALL;
   private snapAperturePx = 12;
+  private readonly measurementStore = new MeasurementSessionStore();
 
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
@@ -501,7 +524,7 @@ export class XCadViewer {
 
   private ensureRecordSnapScene(record: ViewerSceneRecord): WasmSnapScene | null {
     if (record.snapScene) return record.snapScene;
-    if (record.snapPacks.size === 0) return null;
+    if (record.snapPacks.size === 0 && record.vpt0Bytes.byteLength === 0) return null;
     const snap = new WasmSnapScene();
     if (record.vpt0Bytes.byteLength > 0 || record.vpc0Bytes.byteLength > 0) {
       snap.set_viewports(record.vpt0Bytes, record.vpc0Bytes);
@@ -725,6 +748,636 @@ export class XCadViewer {
     const cam = record?.camera ?? this.camera;
     const world = cam.screenToWorld(screenX, screenY);
     return this.queryPickPrimitiveAtWorld(world.x, world.y, options);
+  }
+
+  /** Returns the session-scoped measurement ledger & `M-07` calibration store. */
+  getMeasurementStore(): MeasurementSessionStore {
+    return this.measurementStore;
+  }
+
+  /** Returns `$INSUNITS` and `HEAD.measurement` metadata for `sceneKey`. */
+  getActiveSceneUnitMeta(sceneKey = this.activeSceneKey): MeasureSceneUnitMeta {
+    const rec = this.sceneRecords.get(sceneKey);
+    if (!rec) return { insUnits: 4, measurement: 1 };
+    return {
+      insUnits: rec.summary.head.insUnits,
+      measurement: rec.summary.head.measurement,
+    };
+  }
+
+  private isPaperRecord(record: ViewerSceneRecord): boolean {
+    return record.summary.head.layoutKind !== 0;
+  }
+
+  private buildSpaceDescriptorFromCode(
+    record: ViewerSceneRecord,
+    spaceCode: number,
+  ): MeasureSpaceDescriptor {
+    if (spaceCode < 0) {
+      return {
+        kind: 'model',
+        spaceCode: -1,
+        viewportId: null,
+        viewportScale: 1,
+        linearScale: 1,
+        isTilted3dProjection: false,
+      };
+    }
+    if (spaceCode === 0) {
+      return {
+        kind: 'paper',
+        spaceCode: 0,
+        viewportId: 0,
+        viewportScale: 1,
+        linearScale: 1,
+        isTilted3dProjection: false,
+      };
+    }
+    const snap = this.ensureRecordSnapScene(record);
+    const ox = record.camera.originX;
+    const oy = record.camera.originY;
+    let linearScale = 1.0;
+    let isTilted = false;
+    let vpScale = 1.0;
+    if (snap) {
+      const info = snap.measure_scene_op(
+        MEASURE_SCENE_OP_SPACE_INFO,
+        new Float64Array([spaceCode, ox, oy]),
+        new Uint32Array(0),
+      );
+      if (info.length >= 3) {
+        linearScale = info[0]!;
+        isTilted = info[1]! !== 0;
+        vpScale = info[2]!;
+      }
+    }
+    return {
+      kind: 'viewport',
+      spaceCode,
+      viewportId: spaceCode,
+      viewportScale: vpScale,
+      linearScale,
+      isTilted3dProjection: isTilted,
+    };
+  }
+
+  private unprojectRteWithRecord(
+    record: ViewerSceneRecord,
+    space: MeasureSpaceDescriptor,
+    rteX: number,
+    rteY: number,
+  ): { true2: [number, number]; wcs3: [number, number, number] } {
+    const ox = record.camera.originX;
+    const oy = record.camera.originY;
+    const snap = this.ensureRecordSnapScene(record);
+    if (snap && space.kind === 'viewport') {
+      const raw = snap.measure_scene_op(
+        MEASURE_SCENE_OP_UNPROJECT_RTE,
+        new Float64Array([space.spaceCode, ox, oy, rteX, rteY]),
+        new Uint32Array(0),
+      );
+      if (raw.length >= 5) {
+        return {
+          true2: [raw[0]!, raw[1]!],
+          wcs3: [raw[2]!, raw[3]!, raw[4]!],
+        };
+      }
+    }
+    return {
+      true2: [ox + rteX, oy + rteY],
+      wcs3: [ox + rteX, oy + rteY, 0],
+    };
+  }
+
+  /**
+   * Resolves the first-pick `MeasureSpaceDescriptor` (`ModelSpace` | `PaperSheet` | `PaperViewport(k)`).
+   * Pass `pickedViewportId` when `P0` snapped or picked a primitive so `vp == 0` titleblock entities
+   * drawn over a viewport lock cleanly to `PaperSheet`.
+   */
+  resolveMeasureSpaceAtWorld(
+    worldX: number,
+    worldY: number,
+    pickedViewportId: number | null = null,
+    sceneKey = this.activeSceneKey,
+  ): MeasureSpaceDescriptor {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record || !this.isPaperRecord(record)) {
+      return {
+        kind: 'model',
+        spaceCode: -1,
+        viewportId: null,
+        viewportScale: 1,
+        linearScale: 1,
+        isTilted3dProjection: false,
+      };
+    }
+    const ox = record.camera.originX;
+    const oy = record.camera.originY;
+    const snap = this.ensureRecordSnapScene(record);
+    if (!snap) {
+      return this.buildSpaceDescriptorFromCode(record, pickedViewportId ?? 0);
+    }
+    const raw = snap.measure_scene_op(
+      MEASURE_SCENE_OP_RESOLVE_SPACE,
+      new Float64Array([
+        1,
+        worldX - ox,
+        worldY - oy,
+        pickedViewportId === null ? -1 : pickedViewportId,
+        ox,
+        oy,
+      ]),
+      new Uint32Array(0),
+    );
+    if (raw.length >= 4) {
+      const code = Math.round(raw[0]!);
+      if (code < 0) return this.buildSpaceDescriptorFromCode(record, -1);
+      if (code === 0) return this.buildSpaceDescriptorFromCode(record, 0);
+      return {
+        kind: 'viewport',
+        spaceCode: code,
+        viewportId: code,
+        linearScale: raw[1]!,
+        isTilted3dProjection: raw[2]! !== 0,
+        viewportScale: raw[3]!,
+      };
+    }
+    return this.buildSpaceDescriptorFromCode(record, 0);
+  }
+
+  /** Checks whether `(worldX, worldY)` lies inside the clip boundary of `viewportId`. */
+  isPointInLockedViewportAtWorld(
+    worldX: number,
+    worldY: number,
+    viewportId: number,
+    sceneKey = this.activeSceneKey,
+  ): boolean {
+    this.assertActive();
+    if (viewportId <= 0) return true;
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record) return false;
+    const snap = this.ensureRecordSnapScene(record);
+    if (!snap) return true;
+    const res = snap.measure_scene_op(
+      MEASURE_SCENE_OP_POINT_IN_VIEWPORT,
+      new Float64Array([viewportId, worldX - record.camera.originX, worldY - record.camera.originY]),
+      new Uint32Array(0),
+    );
+    return (res[0] ?? 0) !== 0;
+  }
+
+  /** `M-05`: True-scale coordinate readout at `(worldX, worldY)`. */
+  measureCoordinateAtWorld(
+    worldX: number,
+    worldY: number,
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<CoordinateMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(worldX, worldY, null, sceneKey);
+    if (!record) {
+      return {
+        kind: 'coordinate',
+        space: resolvedSpace,
+        spaceKey: makeMeasureSpaceKey(resolvedSpace),
+        rawX: worldX,
+        rawY: worldY,
+        wcs3d: [worldX, worldY, 0],
+        pointRte: [worldX, worldY],
+      };
+    }
+    const rteX = worldX - record.camera.originX;
+    const rteY = worldY - record.camera.originY;
+    const { true2, wcs3 } = this.unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
+    return {
+      kind: 'coordinate',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      rawX: true2[0],
+      rawY: true2[1],
+      wcs3d: wcs3,
+      pointRte: [rteX, rteY],
+    };
+  }
+
+  /** `M-01`: True-scale length, delta X/Y, and angle between two world points. */
+  measureLengthBetweenWorld(
+    p0World: { x: number; y: number },
+    p1World: { x: number; y: number },
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<LengthMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const resolvedSpace =
+      space ?? this.resolveMeasureSpaceAtWorld(p0World.x, p0World.y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const p0Rte: [number, number] = [p0World.x - ox, p0World.y - oy];
+    const p1Rte: [number, number] = [p1World.x - ox, p1World.y - oy];
+    const p0True = record
+      ? this.unprojectRteWithRecord(record, resolvedSpace, p0Rte[0], p0Rte[1]).true2
+      : ([p0World.x, p0World.y] as [number, number]);
+    const p1True = record
+      ? this.unprojectRteWithRecord(record, resolvedSpace, p1Rte[0], p1Rte[1]).true2
+      : ([p1World.x, p1World.y] as [number, number]);
+    const dx = p1True[0] - p0True[0];
+    const dy = p1True[1] - p0True[1];
+    const length = Math.hypot(dx, dy);
+    let ang = length > 1e-12 ? Math.atan2(dy, dx) : 0;
+    if (ang < 0) ang += Math.PI * 2;
+    return {
+      kind: 'length',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      rawLength: length,
+      rawDx: dx,
+      rawDy: dy,
+      angleDeg: (ang * 180) / Math.PI,
+      p0Rte,
+      p1Rte,
+      p0True,
+      p1True,
+    };
+  }
+
+  /** `M-02`: True-scale continuous polyline segment and cumulative lengths. */
+  measurePolylineWorld(
+    pointsWorld: ReadonlyArray<{ x: number; y: number }>,
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<PolylineMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const first = pointsWorld[0] ?? { x: 0, y: 0 };
+    const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(first.x, first.y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const pointsRte: [number, number][] = [];
+    const pointsTrue: [number, number][] = [];
+    for (const p of pointsWorld) {
+      const rx = p.x - ox;
+      const ry = p.y - oy;
+      pointsRte.push([rx, ry]);
+      pointsTrue.push(
+        record
+          ? this.unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
+          : [p.x, p.y],
+      );
+    }
+    const rawSegmentLengths: number[] = [];
+    let rawTotalLength = 0;
+    for (let i = 0; i + 1 < pointsTrue.length; i += 1) {
+      const a = pointsTrue[i]!;
+      const b = pointsTrue[i + 1]!;
+      const seg = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      rawSegmentLengths.push(seg);
+      rawTotalLength += seg;
+    }
+    return {
+      kind: 'polyline',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      rawTotalLength,
+      rawSegmentLengths,
+      pointsRte,
+      pointsTrue,
+    };
+  }
+
+  /**
+   * `M-03 Mode A`: 1-click closed `RNG0` ring arbitration & true-scale area/perimeter measurement.
+   * Returns `ringLoopsRte` for Canvas 2D `fill('evenodd')` contour highlighting.
+   */
+  pickAndMeasureRingAreaAtWorld(
+    worldX: number,
+    worldY: number,
+    options: PickPrimitiveOptions = {},
+  ): Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
+    this.assertActive();
+    const sceneKey = options.sceneKey ?? this.activeSceneKey;
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record) return null;
+    const snap = this.ensureRecordSnapScene(record);
+    if (!snap) return null;
+    const ox = record.camera.originX;
+    const oy = record.camera.originY;
+    const radiusRte =
+      options.radiusWorld !== undefined
+        ? options.radiusWorld
+        : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
+    const layerBitset =
+      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
+    const lockedVpt =
+      options.lockedViewportId !== undefined && options.lockedViewportId !== null
+        ? options.lockedViewportId
+        : -1;
+    const raw = snap.measure_scene_op(
+      MEASURE_SCENE_OP_PICK_RING,
+      new Float64Array([worldX - ox, worldY - oy, radiusRte, lockedVpt]),
+      layerBitset,
+    );
+    if (raw.length < 15) return null;
+
+    const viewportId = Math.round(raw[3]!);
+    const layoutArea = raw[5]!;
+    const layoutPerimeter = raw[6]!;
+    const centroidRte: [number, number] = [raw[7]!, raw[8]!];
+    const bboxRte: [number, number, number, number] = [raw[9]!, raw[10]!, raw[11]!, raw[12]!];
+    const loopCount = Math.round(raw[14]!);
+    const ringLoopsRte: [number, number][][] = [];
+    let cursor = 15;
+    for (let li = 0; li < loopCount && cursor < raw.length; li += 1) {
+      const vCount = Math.round(raw[cursor++]!);
+      const loop: [number, number][] = [];
+      for (let vi = 0; vi < vCount && cursor + 1 < raw.length; vi += 1) {
+        loop.push([raw[cursor++]!, raw[cursor++]!]);
+      }
+      if (loop.length >= 3) ringLoopsRte.push(loop);
+    }
+
+    const spaceCode = this.isPaperRecord(record) ? viewportId : -1;
+    const space = this.buildSpaceDescriptorFromCode(record, spaceCode);
+    const s = space.linearScale;
+    return {
+      kind: 'area',
+      mode: 'ring',
+      space,
+      spaceKey: makeMeasureSpaceKey(space),
+      rawArea: Math.max(0, layoutArea) * s * s,
+      rawPerimeter: Math.max(0, layoutPerimeter) * s,
+      isSelfIntersecting: false,
+      pointsRte: [],
+      ringLoopsRte,
+      centroidRte,
+      bboxRte,
+    };
+  }
+
+  /**
+   * `M-03 Mode B`: Manual polygon (`3 <= N <= 256`) exact even-odd net area & perimeter via WASM.
+   */
+  measurePolygonAreaWorld(
+    pointsWorld: ReadonlyArray<{ x: number; y: number }>,
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
+    this.assertActive();
+    if (pointsWorld.length < 3 || pointsWorld.length > 256) return null;
+    const record = this.sceneRecords.get(sceneKey);
+    const first = pointsWorld[0]!;
+    const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(first.x, first.y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const pointsRte: [number, number][] = [];
+    const flatTrue = new Float64Array(pointsWorld.length * 2);
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let cx = 0;
+    let cy = 0;
+    for (let i = 0; i < pointsWorld.length; i += 1) {
+      const p = pointsWorld[i]!;
+      const rx = p.x - ox;
+      const ry = p.y - oy;
+      pointsRte.push([rx, ry]);
+      if (rx < minX) minX = rx;
+      if (rx > maxX) maxX = rx;
+      if (ry < minY) minY = ry;
+      if (ry > maxY) maxY = ry;
+      cx += rx / pointsWorld.length;
+      cy += ry / pointsWorld.length;
+      const t2 = record
+        ? this.unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
+        : ([p.x, p.y] as [number, number]);
+      flatTrue[i * 2] = t2[0];
+      flatTrue[i * 2 + 1] = t2[1];
+    }
+    const res = xcad_measure_eval(MEASURE_EVAL_OP_POLYGON_AREA, flatTrue);
+    if (res.length < 4 || res[3]! !== 0) return null;
+    return {
+      kind: 'area',
+      mode: 'polygon',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      rawArea: res[0]!,
+      rawPerimeter: res[1]!,
+      isSelfIntersecting: res[2]! !== 0,
+      pointsRte,
+      ringLoopsRte: [pointsRte],
+      centroidRte: [cx, cy],
+      bboxRte: [minX, minY, maxX, maxY],
+    };
+  }
+
+  /** `M-04` (2-line mode): Solves extended line-line angle with parallel guard and cursor sector via WASM. */
+  measureAngleFromLinesWorld(
+    lineA: readonly [{ x: number; y: number }, { x: number; y: number }],
+    lineB: readonly [{ x: number; y: number }, { x: number; y: number }],
+    cursorWorld: { x: number; y: number } | null = null,
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const resolvedSpace =
+      space ?? this.resolveMeasureSpaceAtWorld(lineA[0].x, lineA[0].y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const unproj = (p: { x: number; y: number }): [number, number] =>
+      record
+        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        : [p.x, p.y];
+    const a0 = unproj(lineA[0]);
+    const a1 = unproj(lineA[1]);
+    const b0 = unproj(lineB[0]);
+    const b1 = unproj(lineB[1]);
+    const cur = cursorWorld ? unproj(cursorWorld) : null;
+    const raw = xcad_measure_eval(
+      MEASURE_EVAL_OP_ANGLE_LINES,
+      new Float64Array([
+        a0[0], a0[1], a1[0], a1[1], b0[0], b0[1], b1[0], b1[1],
+        cur ? 1 : 0, cur ? cur[0] : 0, cur ? cur[1] : 0,
+      ]),
+    );
+    // Compute approximate RTE intersection for overlay anchor.
+    const ptsRte: [number, number][] = [
+      [lineA[0].x - ox, lineA[0].y - oy],
+      [lineA[1].x - ox, lineA[1].y - oy],
+      [lineB[0].x - ox, lineB[0].y - oy],
+      [lineB[1].x - ox, lineB[1].y - oy],
+    ];
+    const da = [ptsRte[1]![0] - ptsRte[0]![0], ptsRte[1]![1] - ptsRte[0]![1]];
+    const db = [ptsRte[3]![0] - ptsRte[2]![0], ptsRte[3]![1] - ptsRte[2]![1]];
+    const cr = da[0]! * db[1]! - da[1]! * db[0]!;
+    let vertexRte: [number, number] = [
+      0.25 * (ptsRte[0]![0] + ptsRte[1]![0] + ptsRte[2]![0] + ptsRte[3]![0]),
+      0.25 * (ptsRte[0]![1] + ptsRte[1]![1] + ptsRte[2]![1] + ptsRte[3]![1]),
+    ];
+    if (Math.abs(cr) > 1e-12) {
+      const t = ((ptsRte[2]![0] - ptsRte[0]![0]) * db[1]! - (ptsRte[2]![1] - ptsRte[0]![1]) * db[0]!) / cr;
+      vertexRte = [ptsRte[0]![0] + t * da[0]!, ptsRte[0]![1] + t * da[1]!];
+    }
+    return {
+      kind: 'angle',
+      mode: 'two-line',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      angleDeg: raw[1] ?? 0,
+      supplementaryDeg: raw[3] ?? 180,
+      isParallel: (raw[6] ?? 1) !== 0,
+      vertexRte,
+      vertexTrue: [raw[4] ?? 0, raw[5] ?? 0],
+      ray1AngleRad: raw[7] ?? 0,
+      ray2AngleRad: raw[8] ?? 0,
+      pointsRte: ptsRte,
+    };
+  }
+
+  /** `M-04` (3-point mode: vertex `V -> A -> B`) via WASM. */
+  measureAngleFromPointsWorld(
+    vertexWorld: { x: number; y: number },
+    p1World: { x: number; y: number },
+    p2World: { x: number; y: number },
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const resolvedSpace =
+      space ?? this.resolveMeasureSpaceAtWorld(vertexWorld.x, vertexWorld.y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const unproj = (p: { x: number; y: number }): [number, number] =>
+      record
+        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        : [p.x, p.y];
+    const v = unproj(vertexWorld);
+    const a = unproj(p1World);
+    const b = unproj(p2World);
+    const raw = xcad_measure_eval(
+      MEASURE_EVAL_OP_ANGLE_3PT,
+      new Float64Array([v[0], v[1], a[0], a[1], b[0], b[1]]),
+    );
+    const vRte: [number, number] = [vertexWorld.x - ox, vertexWorld.y - oy];
+    return {
+      kind: 'angle',
+      mode: 'three-point',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      angleDeg: raw[1] ?? 0,
+      supplementaryDeg: raw[3] ?? 180,
+      isParallel: (raw[6] ?? 1) !== 0,
+      vertexRte: vRte,
+      vertexTrue: [raw[4] ?? v[0], raw[5] ?? v[1]],
+      ray1AngleRad: raw[7] ?? 0,
+      ray2AngleRad: raw[8] ?? 0,
+      pointsRte: [vRte, [p1World.x - ox, p1World.y - oy], [p2World.x - ox, p2World.y - oy]],
+    };
+  }
+
+  /** `M-06` (analytic `ARC0` mode): Picks an `ARC0` primitive and computes exact true-scale arc metrics. */
+  pickAndMeasureArcAtWorld(
+    worldX: number,
+    worldY: number,
+    options: PickPrimitiveOptions = {},
+  ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
+    this.assertActive();
+    const pick = this.queryPickPrimitiveAtWorld(worldX, worldY, options);
+    if (!pick || pick.kind !== 'arc') return null;
+    const sceneKey = options.sceneKey ?? this.activeSceneKey;
+    const record = this.sceneRecords.get(sceneKey);
+    const spaceCode = record && this.isPaperRecord(record) ? pick.viewportId : -1;
+    const space = record
+      ? this.buildSpaceDescriptorFromCode(record, spaceCode)
+      : ({
+          kind: 'model',
+          spaceCode: -1,
+          viewportId: null,
+          viewportScale: 1,
+          linearScale: 1,
+          isTilted3dProjection: false,
+        } as MeasureSpaceDescriptor);
+    const rawRadius = Math.abs(pick.radius) * space.linearScale;
+    const absSweep = Math.min(Math.PI * 2, Math.abs(pick.sweepAngleRad));
+    const rawArcLength = rawRadius * absSweep;
+    const rawChordLength = 2 * rawRadius * Math.sin(0.5 * absSweep);
+    const p0Rte: [number, number] = [
+      pick.centerRte[0] + pick.radius * Math.cos(pick.startAngleRad),
+      pick.centerRte[1] + pick.radius * Math.sin(pick.startAngleRad),
+    ];
+    const endAng = pick.startAngleRad + pick.sweepAngleRad;
+    const p1Rte: [number, number] = [
+      pick.centerRte[0] + pick.radius * Math.cos(endAng),
+      pick.centerRte[1] + pick.radius * Math.sin(endAng),
+    ];
+    return {
+      kind: 'arc',
+      mode: 'analytic',
+      space,
+      spaceKey: makeMeasureSpaceKey(space),
+      rawArcLength,
+      rawRadius,
+      rawChordLength,
+      centralAngleDeg: (absSweep * 180) / Math.PI,
+      centerRte: pick.centerRte,
+      startAngleRad: pick.startAngleRad,
+      sweepAngleRad: pick.sweepAngleRad,
+      pointsRte: [p0Rte, p1Rte],
+    };
+  }
+
+  /** `M-06` (3-point circumcircle fallback): Returns `null` when points are collinear. */
+  measureArcFrom3PointsWorld(
+    p1World: { x: number; y: number },
+    pMidWorld: { x: number; y: number },
+    p2World: { x: number; y: number },
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const resolvedSpace =
+      space ?? this.resolveMeasureSpaceAtWorld(p1World.x, p1World.y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const unproj = (p: { x: number; y: number }): [number, number] =>
+      record
+        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        : [p.x, p.y];
+    const t1 = unproj(p1World);
+    const tm = unproj(pMidWorld);
+    const t2 = unproj(p2World);
+    const raw = xcad_measure_eval(
+      MEASURE_EVAL_OP_ARC_3PT,
+      new Float64Array([t1[0], t1[1], tm[0], tm[1], t2[0], t2[1]]),
+    );
+    if (raw.length < 9) return null;
+    // Also compute RTE-space circumcenter for overlay arc rendering
+    const r1: [number, number] = [p1World.x - ox, p1World.y - oy];
+    const rm: [number, number] = [pMidWorld.x - ox, pMidWorld.y - oy];
+    const r2: [number, number] = [p2World.x - ox, p2World.y - oy];
+    const rteRaw = xcad_measure_eval(
+      MEASURE_EVAL_OP_ARC_3PT,
+      new Float64Array([r1[0], r1[1], rm[0], rm[1], r2[0], r2[1]]),
+    );
+    return {
+      kind: 'arc',
+      mode: 'three-point',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      rawArcLength: raw[0]!,
+      rawRadius: raw[1]!,
+      rawChordLength: raw[2]!,
+      centralAngleDeg: raw[4]!,
+      centerRte: rteRaw.length >= 9 ? [rteRaw[5]!, rteRaw[6]!] : [rm[0], rm[1]],
+      startAngleRad: rteRaw.length >= 9 ? rteRaw[7]! : raw[7]!,
+      sweepAngleRad: rteRaw.length >= 9 ? rteRaw[8]! : raw[8]!,
+      pointsRte: [r1, rm, r2],
+    };
   }
 
   setLayerVisibility(layerId: number, visible: boolean): void {
