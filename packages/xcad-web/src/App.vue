@@ -294,10 +294,13 @@ const annotationMutationChains = new Map<string, Promise<void>>();
 const annotationChainRootById = new Map<string, string>();
 const annotationChainLayoutKey = new Map<string, string>();
 const annotationChainDocId = new Map<string, string>();
+const annotationChainEpoch = new Map<string, number>();
+const annotationFaultedChains = new Set<string>();
 const annotationServerIdByLocal = new Map<string, string>();
 const annotationLastAckedRev = new Map<string, number>();
 const annotationPendingCount = new Map<string, number>();
 const clearEpochByLayout = new Map<string, number>();
+const clearBarrierByLayout = new Map<string, Promise<void>>();
 const bookmarkMutationChains = new Map<string, Promise<void>>();
 const bookmarkChainRootById = new Map<string, string>();
 const bookmarkChainDocId = new Map<string, string>();
@@ -1096,6 +1099,7 @@ function enqueueAnnotationMutation(id: string, task: () => Promise<void>): void 
       const rem = (annotationPendingCount.get(root) ?? 1) - 1;
       if (rem <= 0) {
         annotationPendingCount.delete(root);
+        annotationFaultedChains.delete(root);
       } else {
         annotationPendingCount.set(root, rem);
       }
@@ -1175,13 +1179,20 @@ function persistCreatedAnnotation(
   const layoutName = localItem.layoutName;
   const layoutKey = makeLayoutEpochKey(docId, layoutName);
   const enqueuedEpoch = clearEpochByLayout.get(layoutKey) ?? 0;
+  // Capture any active Clear All barrier at enqueue time so post-clear POSTs wait for bulk DELETE
+  // without ever deadlocking pre-clear chains that the barrier itself is awaiting.
+  const preClearBarrier = clearBarrierByLayout.get(layoutKey) ?? null;
   const localId = localItem.annotationId;
   const root = getAnnotationChainRoot(localId);
   annotationChainRootById.set(localId, root);
   annotationChainLayoutKey.set(root, layoutKey);
   annotationChainDocId.set(root, docId);
+  annotationChainEpoch.set(root, enqueuedEpoch);
 
   enqueueAnnotationMutation(localId, async () => {
+    if (preClearBarrier) {
+      await preClearBarrier.catch(() => {});
+    }
     if (client.isDisposed()) return;
     if ((clearEpochByLayout.get(layoutKey) ?? 0) !== enqueuedEpoch) return;
     try {
@@ -1202,14 +1213,17 @@ function persistCreatedAnnotation(
         annotationServerIdByLocal.set(localId, saved.annotationId);
         annotationChainRootById.set(saved.annotationId, root);
         annotationLastAckedRev.set(saved.annotationId, saved.itemRev);
-        // Only mutate live manager if still viewing the originating scene; rebind refuses resurrection.
-        if (activeDrawing.value?.docId === docId && activeLayoutName.value === layoutName) {
-          markupManager.rebindAnnotationId(localId, saved);
-          selectedMarkupId.value = markupManager.getSelectedId();
-          markupVersion.value += 1;
+        // Always rebind history scopes for open docs (rebindAnnotationId never mutates items when absent).
+        if (!closedDocIds.has(docId)) {
+          const didRebind = markupManager.rebindAnnotationId(localId, saved);
+          if (didRebind && activeDrawing.value?.docId === docId && activeLayoutName.value === layoutName) {
+            selectedMarkupId.value = markupManager.getSelectedId();
+            markupVersion.value += 1;
+          }
         }
       }
     } catch (err) {
+      annotationFaultedChains.add(root);
       surfaceMarkupApiError(err, docId, layoutName);
     }
   });
@@ -1228,10 +1242,12 @@ function persistPatchedAnnotation(
   const root = getAnnotationChainRoot(annotationId);
   annotationChainLayoutKey.set(root, layoutKey);
   annotationChainDocId.set(root, docId);
+  annotationChainEpoch.set(root, enqueuedEpoch);
 
   enqueueAnnotationMutation(annotationId, async () => {
     if (client.isDisposed()) return;
     if ((clearEpochByLayout.get(layoutKey) ?? 0) !== enqueuedEpoch) return;
+    if (annotationFaultedChains.has(root)) return;
     const serverId = resolveAnnotationServerId(annotationId);
     if (serverId.startsWith('local-ann-')) return;
     const isSameScene =
@@ -1262,6 +1278,7 @@ function persistPatchedAnnotation(
         }
       }
     } catch (err) {
+      annotationFaultedChains.add(root);
       surfaceMarkupApiError(err, docId, layoutName);
     }
   });
@@ -1276,6 +1293,7 @@ function persistDeletedAnnotation(annotationId: string): void {
   const root = getAnnotationChainRoot(annotationId);
   annotationChainLayoutKey.set(root, layoutKey);
   annotationChainDocId.set(root, docId);
+  annotationChainEpoch.set(root, enqueuedEpoch);
 
   enqueueAnnotationMutation(annotationId, async () => {
     if (client.isDisposed()) return;
@@ -1409,16 +1427,24 @@ function handleConfirmClearAllMarkups(): void {
   const docId = activeDrawing.value?.docId;
   if (docId && !client.isDisposed()) {
     const layoutKey = makeLayoutEpochKey(docId, layoutName);
-    clearEpochByLayout.set(layoutKey, (clearEpochByLayout.get(layoutKey) ?? 0) + 1);
-    // Fence Clear All behind any already-in-flight annotation chains for this layout so a late POST
-    // cannot complete after bulk DELETE and leave an orphaned row on the server.
+    const nextEpoch = (clearEpochByLayout.get(layoutKey) ?? 0) + 1;
+    clearEpochByLayout.set(layoutKey, nextEpoch);
+    // Fence Clear All behind pre-clear annotation chains & any previous clear barrier, and expose
+    // clearBarrierByLayout so post-clear POSTs and GET refreshes wait until bulk DELETE finishes.
     const inFlight: Promise<void>[] = [];
+    const prevBarrier = clearBarrierByLayout.get(layoutKey);
+    if (prevBarrier) {
+      inFlight.push(prevBarrier);
+    }
     for (const [root, promise] of annotationMutationChains.entries()) {
-      if (annotationChainLayoutKey.get(root) === layoutKey) {
+      if (
+        annotationChainLayoutKey.get(root) === layoutKey &&
+        (annotationChainEpoch.get(root) ?? 0) < nextEpoch
+      ) {
         inFlight.push(promise);
       }
     }
-    const runClear = async () => {
+    const clearPromise = (async () => {
       if (inFlight.length > 0) {
         await Promise.allSettled(inFlight);
       }
@@ -1428,8 +1454,12 @@ function handleConfirmClearAllMarkups(): void {
       } catch (err) {
         surfaceMarkupApiError(err, docId, layoutName);
       }
-    };
-    void runClear();
+    })().finally(() => {
+      if (clearBarrierByLayout.get(layoutKey) === clearPromise) {
+        clearBarrierByLayout.delete(layoutKey);
+      }
+    });
+    clearBarrierByLayout.set(layoutKey, clearPromise);
   }
 }
 
@@ -1636,6 +1666,18 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
   const seq = ++markupSyncSeq;
   markupSyncInFlight.value = true;
   try {
+    const barrier = clearBarrierByLayout.get(makeLayoutEpochKey(docId, layoutName));
+    if (barrier) {
+      await barrier.catch(() => {});
+    }
+    if (
+      seq !== markupSyncSeq ||
+      client.isDisposed() ||
+      activeDrawing.value?.docId !== docId ||
+      activeLayoutName.value !== layoutName
+    ) {
+      return;
+    }
     const [anns, bms] = await Promise.all([
       client.listAnnotations(docId, { layoutName }),
       client.listBookmarks(docId),
@@ -1647,30 +1689,29 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
     ) {
       return;
     }
-    for (const a of anns) {
-      annotationLastAckedRev.set(a.annotationId, a.itemRev);
-    }
-    // Preserve in-flight optimistic local creates for this (docId, layoutName) until their POST finishes.
+    const serverAnnIds = new Set(anns.map((a) => a.annotationId));
+    // Preserve in-flight optimistic local creates for this (docId, layoutName) that are not yet in GET.
     const pendingLocalAnns = markupManager
       .list(layoutName)
-      .filter(
-        (item) =>
-          item.docId === docId &&
-          item.annotationId.startsWith('local-ann-') &&
-          (annotationPendingCount.get(getAnnotationChainRoot(item.annotationId)) ?? 0) > 0,
-      );
+      .filter((item) => {
+        if (item.docId !== docId || !item.annotationId.startsWith('local-ann-')) return false;
+        const mappedServerId = annotationServerIdByLocal.get(item.annotationId);
+        if (mappedServerId && serverAnnIds.has(mappedServerId)) return false;
+        return (annotationPendingCount.get(getAnnotationChainRoot(item.annotationId)) ?? 0) > 0;
+      });
     markupManager.replaceAll([...anns, ...pendingLocalAnns]);
     selectedMarkupId.value = markupManager.getSelectedId();
     markupVersion.value += 1;
 
+    const serverBmIds = new Set(bms.map((b) => b.bookmarkId));
     const pendingLocalBms = bookmarkManager
       .list()
-      .filter(
-        (item) =>
-          item.docId === docId &&
-          item.bookmarkId.startsWith('local-bm-') &&
-          bookmarkMutationChains.has(getBookmarkChainRoot(item.bookmarkId)),
-      );
+      .filter((item) => {
+        if (item.docId !== docId || !item.bookmarkId.startsWith('local-bm-')) return false;
+        const mappedServerId = bookmarkServerIdByLocal.get(item.bookmarkId);
+        if (mappedServerId && serverBmIds.has(mappedServerId)) return false;
+        return bookmarkMutationChains.has(getBookmarkChainRoot(item.bookmarkId));
+      });
     bookmarkManager.replaceAll([...bms, ...pendingLocalBms]);
     bookmarkVersion.value += 1;
   } catch {
@@ -4047,30 +4088,61 @@ async function closeDrawing(docId: string): Promise<void> {
   measureVersion.value += 1;
   markupManager.clearDocScopes(docId);
   const docEpochPrefix = `${docId}\u0000`;
-  for (const key of Array.from(clearEpochByLayout.keys())) {
-    if (key.startsWith(docEpochPrefix)) clearEpochByLayout.delete(key);
+  const docChains: Promise<void>[] = [];
+  for (const [key, barrier] of clearBarrierByLayout.entries()) {
+    if (key.startsWith(docEpochPrefix)) docChains.push(barrier);
   }
-  for (const [root, ownerDoc] of Array.from(annotationChainDocId.entries())) {
-    if (ownerDoc !== docId) continue;
-    annotationChainDocId.delete(root);
-    annotationChainLayoutKey.delete(root);
-    for (const [id, r] of Array.from(annotationChainRootById.entries())) {
-      if (r === root) {
+  for (const [root, ownerDoc] of annotationChainDocId.entries()) {
+    if (ownerDoc === docId) {
+      const chain = annotationMutationChains.get(root);
+      if (chain) docChains.push(chain);
+    }
+  }
+  for (const [root, ownerDoc] of bookmarkChainDocId.entries()) {
+    if (ownerDoc === docId) {
+      const chain = bookmarkMutationChains.get(root);
+      if (chain) docChains.push(chain);
+    }
+  }
+  const evictClosedDocMarkupMaps = () => {
+    for (const key of Array.from(clearEpochByLayout.keys())) {
+      if (key.startsWith(docEpochPrefix)) clearEpochByLayout.delete(key);
+    }
+    const closingAnnRoots = new Set<string>();
+    for (const [root, ownerDoc] of Array.from(annotationChainDocId.entries())) {
+      if (ownerDoc !== docId) continue;
+      closingAnnRoots.add(root);
+      annotationChainDocId.delete(root);
+      annotationChainLayoutKey.delete(root);
+      annotationChainEpoch.delete(root);
+      annotationFaultedChains.delete(root);
+    }
+    if (closingAnnRoots.size > 0) {
+      for (const [id, root] of Array.from(annotationChainRootById.entries())) {
+        if (!closingAnnRoots.has(root)) continue;
         annotationChainRootById.delete(id);
         annotationServerIdByLocal.delete(id);
         annotationLastAckedRev.delete(id);
       }
     }
-  }
-  for (const [root, ownerDoc] of Array.from(bookmarkChainDocId.entries())) {
-    if (ownerDoc !== docId) continue;
-    bookmarkChainDocId.delete(root);
-    for (const [id, r] of Array.from(bookmarkChainRootById.entries())) {
-      if (r === root) {
+    const closingBmRoots = new Set<string>();
+    for (const [root, ownerDoc] of Array.from(bookmarkChainDocId.entries())) {
+      if (ownerDoc !== docId) continue;
+      closingBmRoots.add(root);
+      bookmarkChainDocId.delete(root);
+    }
+    if (closingBmRoots.size > 0) {
+      for (const [id, root] of Array.from(bookmarkChainRootById.entries())) {
+        if (!closingBmRoots.has(root)) continue;
         bookmarkChainRootById.delete(id);
         bookmarkServerIdByLocal.delete(id);
       }
     }
+  };
+  if (docChains.length > 0) {
+    void Promise.allSettled(docChains).then(evictClosedDocMarkupMaps);
+  } else {
+    evictClosedDocMarkupMaps();
   }
   thumbnailsBySceneKey.value = nextThumbs;
 

@@ -264,10 +264,11 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
           style: { color: 'red', bordered: true },
         }),
         drift: {
-          state: 'shifted' as const,
+          state: 'moved' as const,
+          targetRevId: 'rev-2',
+          driftPending: false,
           suggestedDeltaWcs: [1, 2] as [number, number],
           currentBboxWcs: [0, 0, 20, 10] as [number, number, number, number],
-          reason: 'moved',
         },
       };
       mgr.upsert(geomOnly, false);

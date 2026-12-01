@@ -263,22 +263,36 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     expect(persistedBmsJson[0]!.bboxWcs[0]).toBeGreaterThan(90000);
     expect(persistedBmsJson[0]!.bboxWcs[1]).toBeGreaterThan(190000);
 
-    // Zoom & pan away from the saved bookmark, assert camera actually changed, THEN click bookmark to jump back!
+    // Zoom out & pan off-center from the saved bookmark, assert BOTH zoom & center coord changed,
+    // THEN click bookmark and assert camera restores cleanly via toPass!
     await page.mouse.move(cx, cy);
+    const savedCoordText = (await page.getByTestId('coord-readout').textContent())?.trim() ?? '';
     await page.mouse.wheel(0, -600);
     await page.mouse.wheel(0, -600);
-    await page.waitForTimeout(120);
-    const zoomedOutText = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
-    expect(zoomedOutText).not.toBe(savedZoomText);
+    // Middle-button drag pans the CAD canvas even while markup mode is active
+    await page.mouse.move(cx, cy);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.move(cx + 220, cy + 140, { steps: 6 });
+    await page.mouse.up({ button: 'middle' });
+    await page.mouse.move(cx, cy);
+    await expect(async () => {
+      const movedZoom = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
+      const movedCoord = (await page.getByTestId('coord-readout').textContent())?.trim() ?? '';
+      expect(movedZoom).not.toBe(savedZoomText);
+      expect(movedCoord).not.toBe(savedCoordText);
+    }).toPass({ timeout: 3000 });
+    const movedZoomText = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
 
     await bmRow.locator('button').first().click();
-    await page.waitForTimeout(320);
-    const restoredZoomText = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
-    expect(restoredZoomText).not.toBe(zoomedOutText);
-    await page.mouse.move(cx, cy);
-    const coordHud = await page.getByTestId('coord-readout').textContent();
-    expect(coordHud).toMatch(/100\d{3}/);
-    expect(coordHud).toMatch(/200\d{3}/);
+    await expect(async () => {
+      await page.mouse.move(cx + 1, cy + 1);
+      await page.mouse.move(cx, cy);
+      const restoredZoom = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
+      const coordHud = (await page.getByTestId('coord-readout').textContent())?.trim() ?? '';
+      expect(restoredZoom).not.toBe(movedZoomText);
+      expect(coordHud).toMatch(/100\d{3}/);
+      expect(coordHud).toMatch(/200\d{3}/);
+    }).toPass({ timeout: 5000 });
 
     // 9. Clear all (A-09) opens native <dialog> with default focus on Cancel; then confirm clears all on server
     await page.getByTestId('btn-markup-clear-all').click();
