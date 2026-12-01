@@ -240,11 +240,11 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     const postBm = page.waitForResponse(
       (r) => r.url().includes(`/api/v1/drawings/${docId}/bookmarks`) && r.request().method() === 'POST',
     );
+    const savedZoomText = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
     await page.getByTestId('btn-save-bookmark').click();
     expect((await postBm).status()).toBe(201);
     const bmRow = page.getByTestId('bookmark-list').locator('li').first();
     await expect(bmRow).toContainText('楼梯间核心节点');
-    await bmRow.locator('button').first().click();
 
     // Verify server persisted all 4 annotations & 1 bookmark!
     const persistedAnns = await page.request.get(
@@ -263,9 +263,18 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     expect(persistedBmsJson[0]!.bboxWcs[0]).toBeGreaterThan(90000);
     expect(persistedBmsJson[0]!.bboxWcs[1]).toBeGreaterThan(190000);
 
-    // Jump to the non-zero WCS bookmark and confirm pointer HUD at canvas center stays in true WCS (~100100, ~200060)
+    // Zoom & pan away from the saved bookmark, assert camera actually changed, THEN click bookmark to jump back!
+    await page.mouse.move(cx, cy);
+    await page.mouse.wheel(0, -600);
+    await page.mouse.wheel(0, -600);
+    await page.waitForTimeout(120);
+    const zoomedOutText = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
+    expect(zoomedOutText).not.toBe(savedZoomText);
+
     await bmRow.locator('button').first().click();
-    await page.waitForTimeout(280);
+    await page.waitForTimeout(320);
+    const restoredZoomText = (await page.getByTestId('zoom-readout').textContent())?.trim() ?? '';
+    expect(restoredZoomText).not.toBe(zoomedOutText);
     await page.mouse.move(cx, cy);
     const coordHud = await page.getByTestId('coord-readout').textContent();
     expect(coordHud).toMatch(/100\d{3}/);

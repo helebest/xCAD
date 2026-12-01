@@ -93,6 +93,9 @@ watch(
 
 function handleInlineKeyDown(ev: KeyboardEvent): void {
   if (ev.isComposing || ev.keyCode === 229) {
+    if (ev.key === 'Escape') {
+      ev.stopPropagation();
+    }
     return;
   }
   if (ev.key === 'Enter') {

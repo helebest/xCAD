@@ -282,6 +282,24 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     await nextTick();
     expect(overlayWrapper.emitted('commitInlineText')).toBeUndefined();
 
+    // IME-dismiss Escape must NOT emit cancelInlineText and must NOT bubble to window
+    let bubbledEscape = false;
+    const onWinKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') bubbledEscape = true;
+    };
+    window.addEventListener('keydown', onWinKeyDown);
+    const imeEsc = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    inputEl.dispatchEvent(imeEsc);
+    await nextTick();
+    window.removeEventListener('keydown', onWinKeyDown);
+    expect(overlayWrapper.emitted('cancelInlineText')).toBeUndefined();
+    expect(bubbledEscape).toBe(false);
+
     const plainEnter = new KeyboardEvent('keydown', {
       key: 'Enter',
       isComposing: false,

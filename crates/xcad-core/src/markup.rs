@@ -1732,11 +1732,12 @@ mod tests {
             None
         );
 
-        // Geodetic WCS (1e8, 1e8) small CW & CCW polygons both bulge outward strictly below y0.
-        let ox = 1.0e8_f64;
-        let oy = 1.0e8_f64;
-        let ccw = [1.0, ox, oy, ox + 4.0, oy, ox + 2.0, oy + 3.0];
-        let cw = [1.0, ox, oy, ox + 2.0, oy + 3.0, ox + 4.0, oy];
+        // Geodetic WCS (1e9, 1e9) tiny 0.05-unit polygons: unshifted shoelace loses all precision
+        // (1e18 magnitude collapses area to 0.0), while rebased winding keeps both CW & CCW outward.
+        let ox = 1.0e9_f64;
+        let oy = 1.0e9_f64;
+        let ccw = [0.02, ox, oy, ox + 0.05, oy, ox + 0.025, oy + 0.05];
+        let cw = [0.02, ox, oy, ox + 0.025, oy + 0.05, ox + 0.05, oy];
         let mut t_ccw = MarkupTessellation::default();
         let mut t_cw = MarkupTessellation::default();
         assert!(tessellate_markup(
@@ -1760,12 +1761,12 @@ mod tests {
             .map(|s| s[1].min(s[3]))
             .fold(f64::INFINITY, f64::min);
         assert!(
-            min_y_ccw < oy - 0.1,
-            "CCW geodetic cloud must bulge outward"
+            min_y_ccw < oy - 0.001,
+            "CCW geodetic cloud must bulge outward (min_y={min_y_ccw}, oy={oy})"
         );
         assert!(
-            min_y_cw < oy - 0.1,
-            "CW geodetic cloud must normalize CCW and bulge outward"
+            min_y_cw < oy - 0.001,
+            "CW geodetic cloud must normalize CCW and bulge outward (min_y={min_y_cw}, oy={oy})"
         );
     }
 }

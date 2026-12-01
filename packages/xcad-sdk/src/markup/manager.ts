@@ -244,7 +244,7 @@ export type UndoRedoOperation =
       kind: 'update';
       annotationId: string;
       baseRev: number;
-      params: number[];
+      params?: number[];
       style?: MarkupStyle;
       contentText?: string;
     }
@@ -299,6 +299,20 @@ function paramsEqual(a: readonly number[], b: readonly number[], eps = 1e-6): bo
   return true;
 }
 
+function stylesEqual(a: MarkupStyle, b: MarkupStyle): boolean {
+  return (
+    a.color === b.color &&
+    a.lineWidthPx === b.lineWidthPx &&
+    a.opacity === b.opacity &&
+    a.fontSizePx === b.fontSizePx &&
+    a.bordered === b.bordered &&
+    a.stampPreset === b.stampPreset &&
+    a.stampTitle === b.stampTitle &&
+    a.stampAuthor === b.stampAuthor &&
+    a.stampDate === b.stampDate
+  );
+}
+
 function makeParamsCacheKey(params: readonly number[]): string {
   return params.join(',');
 }
@@ -318,6 +332,7 @@ export class MarkupSessionManager {
   private visible = true;
   private dragSession: GripDragSession | null = null;
   private disposed = false;
+  private recreateLocalSeq = 0;
 
   /** Ensures the underlying `xcad-core` WASM module is initialized before synchronous calls. */
   async ensureReady(): Promise<void> {
@@ -368,6 +383,16 @@ export class MarkupSessionManager {
 
   clearScopeHistory(scopeKey = this.activeScopeKey): void {
     this.historyByScope.delete(scopeKey);
+  }
+
+  /** Evicts all history scopes belonging to `docId` (prefixed `${docId}:`) when closing a drawing tab. */
+  clearDocScopes(docId: string): void {
+    const prefix = `${docId}:`;
+    for (const key of Array.from(this.historyByScope.keys())) {
+      if (key === docId || key.startsWith(prefix)) {
+        this.historyByScope.delete(key);
+      }
+    }
   }
 
   isVisible(): boolean {
@@ -435,16 +460,28 @@ export class MarkupSessionManager {
           afterItem: cloneAnnotation(cloned),
         });
       } else {
-        this.pushHistory({
-          kind: 'update',
-          annotationId: cloned.annotationId,
-          beforeParams: [...existing.geometry.params],
-          afterParams: [...cloned.geometry.params],
-          beforeStyle: { ...existing.style },
-          afterStyle: { ...cloned.style },
-          beforeContentText: existing.contentText,
-          afterContentText: cloned.contentText,
-        });
+        const paramsChanged = !paramsEqual(existing.geometry.params, cloned.geometry.params, 1e-9);
+        const styleChanged = !stylesEqual(existing.style, cloned.style);
+        const textChanged = existing.contentText !== cloned.contentText;
+        if (paramsChanged || styleChanged || textChanged) {
+          const rec: HistoryRecord = {
+            kind: 'update',
+            annotationId: cloned.annotationId,
+          };
+          if (paramsChanged) {
+            rec.beforeParams = [...existing.geometry.params];
+            rec.afterParams = [...cloned.geometry.params];
+          }
+          if (styleChanged) {
+            rec.beforeStyle = { ...existing.style };
+            rec.afterStyle = { ...cloned.style };
+          }
+          if (textChanged) {
+            rec.beforeContentText = existing.contentText;
+            rec.afterContentText = cloned.contentText;
+          }
+          this.pushHistory(rec);
+        }
       }
     }
   }
@@ -755,39 +792,74 @@ export class MarkupSessionManager {
     return (this.historyByScope.get(this.activeScopeKey)?.redo.length ?? 0) > 0;
   }
 
+  private mintRecreatedLocalId(): string {
+    this.recreateLocalSeq += 1;
+    return `local-ann-r-${Date.now()}-${this.recreateLocalSeq}`;
+  }
+
+  private rewriteScopeAnnotationId(scope: ScopedHistory, oldId: string, newId: string): void {
+    const rewriteStack = (stack: HistoryRecord[]) => {
+      for (const rec of stack) {
+        if (rec.annotationId === oldId) {
+          rec.annotationId = newId;
+        }
+        if (rec.afterItem?.annotationId === oldId) {
+          rec.afterItem = { ...rec.afterItem, annotationId: newId, itemRev: 1 };
+        }
+        if (rec.beforeItem?.annotationId === oldId) {
+          rec.beforeItem = { ...rec.beforeItem, annotationId: newId, itemRev: 1 };
+        }
+      }
+    };
+    rewriteStack(scope.undo);
+    rewriteStack(scope.redo);
+  }
+
   /**
    * Pops the latest undo record in the active scene scope, guards against overwriting concurrent
-   * remote geometry changes, mutates local state, and returns an `UndoRedoOperation` carrying the
-   * LIVE `annotation.itemRev`.
+   * remote edits on recorded fields, mints fresh temp IDs on re-create to avoid in-flight POST/DELETE
+   * collisions, and returns an `UndoRedoOperation` carrying the LIVE `annotation.itemRev`.
    */
   undo(): UndoRedoOperation | null {
     const scope = this.getScopeHistory();
     const rec = scope.undo.pop();
     if (!rec) return null;
 
-    if (rec.kind === 'update' && rec.beforeParams) {
+    if (rec.kind === 'update') {
       const current = this.items.get(rec.annotationId);
       if (!current) return null;
-      // Guard: if a concurrent remote collaborator already altered this annotation's geometry,
-      // do not blindly overwrite their geometry with our stale undo snapshot.
+      // Guard: if a concurrent remote collaborator already altered any recorded field,
+      // do not blindly overwrite their edit with our stale undo snapshot.
       if (rec.afterParams && !paramsEqual(current.geometry.params, rec.afterParams, 1e-5)) {
+        return null;
+      }
+      if (rec.afterStyle && !stylesEqual(current.style, rec.afterStyle)) {
+        return null;
+      }
+      if (rec.afterContentText !== undefined && current.contentText !== rec.afterContentText) {
         return null;
       }
       scope.redo.push(rec);
       const liveBaseRev = current.itemRev;
-      current.geometry = { params: [...rec.beforeParams] };
-      if (rec.beforeStyle) current.style = { ...rec.beforeStyle };
-      if (rec.beforeContentText !== undefined) current.contentText = rec.beforeContentText;
-      current.updatedAtMs = Date.now();
-      this.tessCache.delete(rec.annotationId);
       const op: UndoRedoOperation = {
         kind: 'update',
         annotationId: rec.annotationId,
         baseRev: liveBaseRev,
-        params: [...rec.beforeParams],
       };
-      if (rec.beforeStyle) op.style = { ...rec.beforeStyle };
-      if (rec.beforeContentText !== undefined) op.contentText = rec.beforeContentText;
+      if (rec.beforeParams) {
+        current.geometry = { params: [...rec.beforeParams] };
+        op.params = [...rec.beforeParams];
+      }
+      if (rec.beforeStyle) {
+        current.style = { ...rec.beforeStyle };
+        op.style = { ...rec.beforeStyle };
+      }
+      if (rec.beforeContentText !== undefined) {
+        current.contentText = rec.beforeContentText;
+        op.contentText = rec.beforeContentText;
+      }
+      current.updatedAtMs = Date.now();
+      this.tessCache.delete(rec.annotationId);
       return op;
     }
     scope.redo.push(rec);
@@ -799,9 +871,15 @@ export class MarkupSessionManager {
       return { kind: 'delete', annotationId: rec.annotationId, item: cloneAnnotation(removed) };
     }
     if (rec.kind === 'delete' && rec.beforeItem) {
+      const oldId = rec.annotationId;
+      const freshId = this.mintRecreatedLocalId();
+      this.rewriteScopeAnnotationId(scope, oldId, freshId);
       const restored = cloneAnnotation(rec.beforeItem);
-      this.items.set(restored.annotationId, restored);
-      this.tessCache.delete(restored.annotationId);
+      restored.annotationId = freshId;
+      restored.itemRev = 1;
+      restored.updatedAtMs = Date.now();
+      this.items.set(freshId, restored);
+      this.tessCache.delete(freshId);
       return { kind: 'create', item: cloneAnnotation(restored) };
     }
     return null;
@@ -812,34 +890,52 @@ export class MarkupSessionManager {
     const rec = scope.redo.pop();
     if (!rec) return null;
 
-    if (rec.kind === 'update' && rec.afterParams) {
+    if (rec.kind === 'update') {
       const current = this.items.get(rec.annotationId);
       if (!current) return null;
       if (rec.beforeParams && !paramsEqual(current.geometry.params, rec.beforeParams, 1e-5)) {
         return null;
       }
+      if (rec.beforeStyle && !stylesEqual(current.style, rec.beforeStyle)) {
+        return null;
+      }
+      if (rec.beforeContentText !== undefined && current.contentText !== rec.beforeContentText) {
+        return null;
+      }
       scope.undo.push(rec);
       const liveBaseRev = current.itemRev;
-      current.geometry = { params: [...rec.afterParams] };
-      if (rec.afterStyle) current.style = { ...rec.afterStyle };
-      if (rec.afterContentText !== undefined) current.contentText = rec.afterContentText;
-      current.updatedAtMs = Date.now();
-      this.tessCache.delete(rec.annotationId);
       const op: UndoRedoOperation = {
         kind: 'update',
         annotationId: rec.annotationId,
         baseRev: liveBaseRev,
-        params: [...rec.afterParams],
       };
-      if (rec.afterStyle) op.style = { ...rec.afterStyle };
-      if (rec.afterContentText !== undefined) op.contentText = rec.afterContentText;
+      if (rec.afterParams) {
+        current.geometry = { params: [...rec.afterParams] };
+        op.params = [...rec.afterParams];
+      }
+      if (rec.afterStyle) {
+        current.style = { ...rec.afterStyle };
+        op.style = { ...rec.afterStyle };
+      }
+      if (rec.afterContentText !== undefined) {
+        current.contentText = rec.afterContentText;
+        op.contentText = rec.afterContentText;
+      }
+      current.updatedAtMs = Date.now();
+      this.tessCache.delete(rec.annotationId);
       return op;
     }
     scope.undo.push(rec);
     if (rec.kind === 'create' && rec.afterItem) {
+      const oldId = rec.annotationId;
+      const freshId = this.mintRecreatedLocalId();
+      this.rewriteScopeAnnotationId(scope, oldId, freshId);
       const restored = cloneAnnotation(rec.afterItem);
-      this.items.set(restored.annotationId, restored);
-      this.tessCache.delete(restored.annotationId);
+      restored.annotationId = freshId;
+      restored.itemRev = 1;
+      restored.updatedAtMs = Date.now();
+      this.items.set(freshId, restored);
+      this.tessCache.delete(freshId);
       return { kind: 'create', item: cloneAnnotation(restored) };
     }
     if (rec.kind === 'delete' && rec.beforeItem) {
@@ -1005,7 +1101,20 @@ function cloneAnnotation(item: AnnotationItem): AnnotationItem {
     cloned.replies = item.replies.map((r) => ({ ...r }));
   }
   if (item.drift !== undefined) {
-    cloned.drift = item.drift ? { ...item.drift } : null;
+    cloned.drift = item.drift
+      ? {
+          ...item.drift,
+          suggestedDeltaWcs: item.drift.suggestedDeltaWcs
+            ? ([item.drift.suggestedDeltaWcs[0], item.drift.suggestedDeltaWcs[1]] as [
+                number,
+                number,
+              ])
+            : null,
+          currentBboxWcs: item.drift.currentBboxWcs
+            ? ([...item.drift.currentBboxWcs] as [number, number, number, number])
+            : null,
+        }
+      : null;
   }
   return cloned;
 }

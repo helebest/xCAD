@@ -307,6 +307,7 @@ export function drawMarkupOverlay(
 
   let drawn = 0;
   let selectedGrips: MarkupGripHandle[] | null = null;
+  let selectedClipPoly: readonly [number, number][] | null = null;
   const clipCache = new Map<number, readonly [number, number][] | null>();
 
   if (visible) {
@@ -366,6 +367,7 @@ export function drawMarkupOverlay(
 
       if (isSelected) {
         selectedGrips = tess.grips;
+        selectedClipPoly = clipPoly;
       }
       drawn += 1;
     }
@@ -392,9 +394,24 @@ export function drawMarkupOverlay(
     }
   }
 
-  // Draw blue Control Grips on top so handles are always crisp and unoccluded
+  // Draw blue Control Grips on top, honoring the selected markup's paper-space viewport clip.
   if (visible && selectedGrips && selectedGrips.length > 0) {
-    drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
+    if (selectedClipPoly && selectedClipPoly.length >= 3) {
+      ctx.save();
+      ctx.beginPath();
+      const first = camera.worldToScreen(selectedClipPoly[0]![0], selectedClipPoly[0]![1]);
+      ctx.moveTo(first[0], first[1]);
+      for (let i = 1; i < selectedClipPoly.length; i += 1) {
+        const pt = camera.worldToScreen(selectedClipPoly[i]![0], selectedClipPoly[i]![1]);
+        ctx.lineTo(pt[0], pt[1]);
+      }
+      ctx.closePath();
+      ctx.clip('evenodd');
+      drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
+      ctx.restore();
+    } else {
+      drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
+    }
   }
 
   ctx.restore();

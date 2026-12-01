@@ -228,6 +228,80 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
       expect(
         mgr.hitTest(15, 0, 1, 'Sheet1', { isPointInViewport: (_vpId, wx) => wx <= 20 })?.annotationId,
       ).toBe('ann-vp-1');
+      // 6. Create -> Undo -> Redo mints a fresh local ID so an in-flight POST #1 rebind never collides
+      mgr.setActiveSceneScope('doc-c:Model');
+      const tmp = createLocalAnnotation({
+        annotationId: 'local-ann-99',
+        docId: 'doc-c',
+        layoutName: 'Model',
+        kind: 'line',
+        params: [0, 0, 10, 0],
+      });
+      mgr.upsert(tmp, true);
+      const delOp = mgr.undo();
+      expect(delOp).toMatchObject({ kind: 'delete', annotationId: 'local-ann-99' });
+      const recreateOp = mgr.redo();
+      expect(recreateOp?.kind).toBe('create');
+      const freshId = recreateOp?.kind === 'create' ? recreateOp.item.annotationId : '';
+      expect(freshId).toMatch(/^local-ann-r-/);
+      expect(freshId).not.toBe('local-ann-99');
+      // Late POST #1 resolving for 'local-ann-99' MUST NOT rebind or resurrect the old ID!
+      expect(mgr.rebindAnnotationId('local-ann-99', { ...tmp, annotationId: 'server-1' })).toBe(
+        false,
+      );
+      expect(mgr.get(freshId)).toBeDefined();
+      expect(mgr.get('server-1')).toBeUndefined();
+
+      // 7. Geometry-only update records ONLY params so concurrent remote text edit is preserved on undo
+      const geomOnly = {
+        ...createLocalAnnotation({
+          annotationId: 'ann-geom-only',
+          docId: 'doc-c',
+          layoutName: 'Model',
+          kind: 'text',
+          params: [0, 0, 20, 10, 1],
+          contentText: 'v1',
+          style: { color: 'red', bordered: true },
+        }),
+        drift: {
+          state: 'shifted' as const,
+          suggestedDeltaWcs: [1, 2] as [number, number],
+          currentBboxWcs: [0, 0, 20, 10] as [number, number, number, number],
+          reason: 'moved',
+        },
+      };
+      mgr.upsert(geomOnly, false);
+      // Verify deep-cloning of drift tuples
+      geomOnly.drift!.suggestedDeltaWcs[0] = 999;
+      geomOnly.drift!.currentBboxWcs![0] = 999;
+      expect(mgr.get('ann-geom-only')!.drift!.suggestedDeltaWcs).toEqual([1, 2]);
+      expect(mgr.get('ann-geom-only')!.drift!.currentBboxWcs).toEqual([0, 0, 20, 10]);
+
+      mgr.upsert(
+        {
+          ...mgr.get('ann-geom-only')!,
+          geometry: { params: [5, 5, 25, 15, 1] },
+        },
+        true,
+      );
+      // Remote collaborator updates contentText concurrently
+      mgr.upsert(
+        { ...mgr.get('ann-geom-only')!, itemRev: 4, contentText: 'remote-v2' },
+        false,
+      );
+      const geomUndo = mgr.undo();
+      expect(geomUndo?.kind).toBe('update');
+      if (geomUndo?.kind === 'update') {
+        expect(geomUndo.params).toEqual([0, 0, 20, 10, 1]);
+        expect(geomUndo.contentText).toBeUndefined();
+        expect(geomUndo.style).toBeUndefined();
+      }
+      expect(mgr.get('ann-geom-only')!.contentText).toBe('remote-v2');
+
+      // 8. clearDocScopes evicts all scopes for the closed doc without touching other docs
+      mgr.clearDocScopes('doc-c');
+      expect(mgr.canUndo()).toBe(false);
+      expect(mgr.canRedo()).toBe(false);
     } finally {
       mgr.dispose();
     }
