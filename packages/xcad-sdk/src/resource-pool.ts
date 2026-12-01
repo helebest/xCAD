@@ -32,6 +32,7 @@ export class GpuResourcePool {
   private readonly sharedBytes = new Map<string, number>();
   private readonly scenes = new Map<string, PoolEntry>();
   private readonly pinnedKeys = new Set<string>();
+  private readonly evictionListeners = new Set<(sceneKey: string) => void>();
   private activeSceneKey: string | null = null;
   private tickCounter = 1;
   private evictedCount = 0;
@@ -147,11 +148,21 @@ export class GpuResourcePool {
     this.enforceLimits();
   }
 
+  onSceneEvicted(listener: (sceneKey: string) => void): () => void {
+    this.evictionListeners.add(listener);
+    return () => {
+      this.evictionListeners.delete(listener);
+    };
+  }
+
   evictScene(sceneKey: string): boolean {
     const entry = this.scenes.get(sceneKey);
     if (!entry || !entry.resident.isGpuResident()) return false;
     entry.resident.evictGpuResources();
     this.evictedCount += 1;
+    for (const listener of this.evictionListeners) {
+      listener(sceneKey);
+    }
     return true;
   }
 
@@ -209,6 +220,7 @@ export class GpuResourcePool {
     this.scenes.clear();
     this.sharedBytes.clear();
     this.pinnedKeys.clear();
+    this.evictionListeners.clear();
     this.activeSceneKey = null;
   }
 }

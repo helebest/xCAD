@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 use unicode_normalization::UnicodeNormalization;
 use xcad_core::{
-    pack_entity_ref, unpack_draw_order, unpack_order_flags, wcs_to_rte, XcfCharBox, XcfCompression,
-    XcfEntityRecord, XcfImageRecord, XcfLineRecord, XcfMode, XcfScene, XcfSceneHead, XcfSearchRun,
-    XcfStringPool, XcfTextRecord, XcfTileEntry, XcfTriRecord, ENTITY_REF_NONE,
-    TRI_FLAG_TRANSLUCENT,
+    pack_entity_ref, unpack_draw_order, unpack_order_flags, wcs_to_rte, XcfAnalyticChunks,
+    XcfCharBox, XcfCompression, XcfEntityRecord, XcfImageRecord, XcfLineRecord, XcfMode,
+    XcfRingLoop, XcfScene, XcfSceneHead, XcfSearchRun, XcfStringPool, XcfTextRecord, XcfTileEntry,
+    XcfTriRecord, ENTITY_REF_NONE, TRI_FLAG_TRANSLUCENT,
 };
 
 use crate::{RawEntityMeta, RawSearchRun, VectorizeError, VectorizedTile};
@@ -428,6 +428,7 @@ pub(crate) struct PartitionOutput {
     pub lod0_texts: Vec<ResolvedTextItem>,
     pub lod0_images: Vec<XcfImageRecord>,
     pub lod0_entities: Vec<XcfEntityRecord>,
+    pub lod0_analytic: XcfAnalyticChunks,
     pub lod0_tile_entries: Vec<XcfTileEntry>,
     pub tiles: Vec<VectorizedTile>,
     pub entity_remap: Vec<Option<(u8, u32)>>,
@@ -435,8 +436,17 @@ pub(crate) struct PartitionOutput {
 
 /// Partitions a layout strictly by complete entities into `LOD0` + `K` Hilbert-ordered
 /// self-contained `XcfMode::ProgressiveTile` raw frames.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn partition_progressive_layout(
     input: PartitionInput<'_>,
+) -> Result<PartitionOutput, VectorizeError> {
+    partition_progressive_layout_with_analytic(input, XcfAnalyticChunks::default())
+}
+
+/// Partitions a layout together with its analytic geometry chunks (`ARC0`/`SEG0`/`RNG0`/`RNL0`/`RNV0`).
+pub(crate) fn partition_progressive_layout_with_analytic(
+    input: PartitionInput<'_>,
+    analytic: XcfAnalyticChunks,
 ) -> Result<PartitionOutput, VectorizeError> {
     let n_entities = input.xcf_entities.len();
     let total_prims = input.lines.len() + input.tris.len() + input.texts.len() + input.images.len();
@@ -460,6 +470,28 @@ pub(crate) fn partition_progressive_layout(
     for img in &input.images {
         if let Some(c) = ent_prim_counts.get_mut(img.entity_idx as usize) {
             *c += 1;
+        }
+    }
+    for arc in &analytic.arcs {
+        if let Some(c) = ent_prim_counts.get_mut(arc.entity_idx as usize) {
+            *c += 1;
+        }
+    }
+    for seg in &analytic.segs {
+        if let Some(c) = ent_prim_counts.get_mut(seg.entity_idx as usize) {
+            *c += 1;
+        }
+    }
+    for ring in &analytic.rings {
+        if let Some(c) = ent_prim_counts.get_mut(ring.entity_idx as usize) {
+            let l_start = ring.loop_start as usize;
+            let l_end = l_start.saturating_add(ring.loop_count as usize);
+            let v_count: usize = analytic
+                .ring_loops
+                .get(l_start..l_end)
+                .map(|loops| loops.iter().map(|lp| lp.vert_count as usize).sum())
+                .unwrap_or(0);
+            *c = c.saturating_add(1 + v_count);
         }
     }
 
@@ -737,6 +769,79 @@ pub(crate) fn partition_progressive_layout(
         lod0_images.push(img);
     }
 
+    let mut lod0_analytic = XcfAnalyticChunks::default();
+    let mut tile_analytic_buckets: Vec<XcfAnalyticChunks> =
+        vec![XcfAnalyticChunks::default(); tile_count];
+
+    for mut arc in analytic.arcs {
+        let (frame_id, local_idx) = entity_remap
+            .get(arc.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .unwrap_or((0, arc.entity_idx));
+        arc.entity_idx = local_idx;
+        if frame_id == 0 {
+            lod0_analytic.arcs.push(arc);
+        } else {
+            tile_analytic_buckets[(frame_id - 1) as usize]
+                .arcs
+                .push(arc);
+        }
+    }
+
+    for mut seg in analytic.segs {
+        let (frame_id, local_idx) = entity_remap
+            .get(seg.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .unwrap_or((0, seg.entity_idx));
+        seg.entity_idx = local_idx;
+        if frame_id == 0 {
+            lod0_analytic.segs.push(seg);
+        } else {
+            tile_analytic_buckets[(frame_id - 1) as usize]
+                .segs
+                .push(seg);
+        }
+    }
+
+    for mut ring in analytic.rings {
+        let (frame_id, local_idx) = entity_remap
+            .get(ring.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .unwrap_or((0, ring.entity_idx));
+        let orig_l_start = ring.loop_start as usize;
+        let orig_l_end = orig_l_start.saturating_add(ring.loop_count as usize);
+        let Some(orig_loops) = analytic.ring_loops.get(orig_l_start..orig_l_end) else {
+            continue;
+        };
+        let target = if frame_id == 0 {
+            &mut lod0_analytic
+        } else {
+            &mut tile_analytic_buckets[(frame_id - 1) as usize]
+        };
+        let new_l_start = target.ring_loops.len() as u32;
+        let mut pushed_loops = 0u32;
+        for lp in orig_loops {
+            let v_start = lp.vert_start as usize;
+            let v_end = v_start.saturating_add(lp.vert_count as usize);
+            let Some(verts) = analytic.ring_verts.get(v_start..v_end) else {
+                continue;
+            };
+            let new_v_start = target.ring_verts.len() as u32;
+            target.ring_verts.extend_from_slice(verts);
+            target.ring_loops.push(XcfRingLoop {
+                vert_start: new_v_start,
+                vert_count: verts.len() as u32,
+            });
+            pushed_loops += 1;
+        }
+        if pushed_loops > 0 {
+            ring.loop_start = new_l_start;
+            ring.loop_count = pushed_loops;
+            ring.entity_idx = local_idx;
+            target.rings.push(ring);
+        }
+    }
+
     // Sort `LOD0` primitives with identical batch ordering as `Compact`.
     sort_lines_and_tris(&mut lod0_lines, &mut lod0_tris);
 
@@ -751,6 +856,7 @@ pub(crate) fn partition_progressive_layout(
         let mut t_lines = core::mem::take(&mut tile_lines_buckets[tile_idx]);
         let mut t_tris = core::mem::take(&mut tile_tris_buckets[tile_idx]);
         let t_text_items = core::mem::take(&mut tile_texts_buckets[tile_idx]);
+        let t_analytic = core::mem::take(&mut tile_analytic_buckets[tile_idx]);
 
         sort_lines_and_tris(&mut t_lines, &mut t_tris);
 
@@ -790,6 +896,24 @@ pub(crate) fn partition_progressive_layout(
         for e in &tile_ents {
             include(e.bbox_rte[0], e.bbox_rte[1]);
             include(e.bbox_rte[2], e.bbox_rte[3]);
+        }
+        for s in &t_analytic.segs {
+            include(s.p0_rte[0], s.p0_rte[1]);
+            include(s.p1_rte[0], s.p1_rte[1]);
+        }
+        for a in &t_analytic.arcs {
+            include(
+                (a.center_rel_f64[0] - a.radius_f64) as f32,
+                (a.center_rel_f64[1] - a.radius_f64) as f32,
+            );
+            include(
+                (a.center_rel_f64[0] + a.radius_f64) as f32,
+                (a.center_rel_f64[1] + a.radius_f64) as f32,
+            );
+        }
+        for r in &t_analytic.rings {
+            include(r.bbox_rte[0], r.bbox_rte[1]);
+            include(r.bbox_rte[2], r.bbox_rte[3]);
         }
         let bbox_rte = if min_x.is_finite() {
             [min_x, min_y, max_x, max_y]
@@ -837,7 +961,7 @@ pub(crate) fn partition_progressive_layout(
         tile_scene.entities = tile_ents;
 
         let xcf_raw_bytes = tile_scene
-            .encode(XcfMode::ProgressiveTile, XcfCompression::Raw)
+            .encode_with_analytic(&t_analytic, XcfMode::ProgressiveTile, XcfCompression::Raw)
             .map_err(|e| VectorizeError::Encode(format!("failed encoding tile {tile_id}: {e}")))?;
         // Read canonical XXH3-64 checksum from XcfHeader offset 16..24 (zero-padding fixed header).
         let mut csum_bytes = [0u8; 8];
@@ -882,6 +1006,7 @@ pub(crate) fn partition_progressive_layout(
         lod0_texts,
         lod0_images,
         lod0_entities,
+        lod0_analytic,
         lod0_tile_entries,
         tiles,
         entity_remap,

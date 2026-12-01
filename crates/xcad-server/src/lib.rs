@@ -35,9 +35,9 @@ use uuid::Uuid;
 use xcad_core::{XcfMode, XCF_PROTOCOL_VERSION};
 use xcad_dwg_sandbox::CadDocument;
 use xcad_storage::{
-    IncompleteLayoutRecord, LayoutRecord, NewDocumentInput, NewLayoutTileInput, NewLayoutV2Input,
-    NewRevisionInput, PackStore, RasterAssetRecord, StorageError, StorageRepo, VolumeKind,
-    XcpkCodec,
+    IncompleteLayoutRecord, LayoutRecord, NewDocumentInput, NewLayoutTileInput, NewLayoutV3Input,
+    NewRevisionInput, OutdatedRevisionRecord, PackStore, RasterAssetRecord, StorageError,
+    StorageRepo, VolumeKind, XcpkCodec, CURRENT_XCF_ENCODER_VERSION,
 };
 use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
 
@@ -120,7 +120,52 @@ impl AppState {
         };
 
         state.trigger_startup_recovery()?;
+        state.trigger_startup_encoder_upgrades()?;
         Ok(state)
+    }
+
+    fn trigger_startup_encoder_upgrades(&self) -> Result<(), StorageError> {
+        let outdated = self
+            .repo
+            .list_outdated_encoder_revisions(CURRENT_XCF_ENCODER_VERSION)?;
+        for rev_item in outdated {
+            self.schedule_revision_upgrade_if_needed(rev_item);
+        }
+        Ok(())
+    }
+
+    fn schedule_revision_upgrade_if_needed(&self, rev_item: OutdatedRevisionRecord) {
+        if rev_item.source_format.eq_ignore_ascii_case("xcf") {
+            // Passthrough XCF frames are never re-parsed; bump encoder_version preserving existing slices.
+            let _ = self.repo.mark_revision_layouts_encoder_version_if_valid(
+                &rev_item.rev_id,
+                CURRENT_XCF_ENCODER_VERSION,
+            );
+            return;
+        }
+        let key = TaskKey::RevisionUpgrade(rev_item.rev_id.clone());
+        let Some(token) = self.scheduler.try_register_task(vec![key]) else {
+            return;
+        };
+
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let state = self.clone();
+            handle.spawn(async move {
+                let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
+                    token.finish();
+                    return;
+                };
+                let st_blocking = state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    upgrade_revision_blocking(&st_blocking, &rev_item);
+                })
+                .await;
+                token.finish();
+            });
+        } else {
+            upgrade_revision_blocking(self, &rev_item);
+            token.finish();
+        }
     }
 
     fn trigger_startup_recovery(&self) -> Result<(), StorageError> {
@@ -160,6 +205,117 @@ impl AppState {
             }
         }
         Ok(())
+    }
+}
+
+fn upgrade_revision_blocking(state: &AppState, rev_item: &OutdatedRevisionRecord) {
+    if rev_item.source_format.eq_ignore_ascii_case("xcf") {
+        let _ = state.repo.mark_revision_layouts_encoder_version_if_valid(
+            &rev_item.rev_id,
+            CURRENT_XCF_ENCODER_VERSION,
+        );
+        return;
+    }
+
+    // Transient pack I/O error: preserve existing v1 slices and keep encoder_version = 1 for safe retry.
+    let Ok(source_bytes) = state.pack.read_slice_decoded(
+        VolumeKind::Source,
+        rev_item.source_vol_seq,
+        rev_item.source_offset,
+    ) else {
+        return;
+    };
+
+    let parsed = match state
+        .converter
+        .parse_source_bytes(&rev_item.title, &source_bytes)
+    {
+        Ok(p) => p,
+        Err(ConvertError::BadInput(_)) => {
+            // Deterministic bad input (e.g., synthetic legacy stub): keep valid v1 slices and stop retrying.
+            let _ = state.repo.mark_revision_layouts_encoder_version_if_valid(
+                &rev_item.rev_id,
+                CURRENT_XCF_ENCODER_VERSION,
+            );
+            return;
+        }
+        Err(ConvertError::Internal(_)) => {
+            // Transient sandbox timeout / internal failure: keep encoder_version = 1 for retry.
+            return;
+        }
+    };
+
+    match parsed {
+        ParsedDrawing::Cad(doc) => {
+            let raster_hashes: HashMap<String, u64> = state
+                .repo
+                .get_raster_bindings_for_revision(&rev_item.rev_id)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let opts = VectorizeOptions {
+                progressive_threshold_prims: state.progressive_threshold_prims,
+                raster_hashes,
+            };
+            for lay in &rev_item.layouts {
+                let idx = usize::try_from(lay.layout_index).unwrap_or(0);
+                match state.converter.vectorize_layout(&doc, idx, &opts) {
+                    Ok(bundle) => {
+                        let _ = persist_and_replace_layout_blocking(
+                            &state.pack,
+                            &state.repo,
+                            &rev_item.rev_id,
+                            &lay.layout_id,
+                            lay.layout_index,
+                            bundle,
+                            true,
+                        );
+                    }
+                    Err(ConvertError::BadInput(_)) => {
+                        if lay.xcf_stored_len > 0 {
+                            let _ = state.repo.set_layout_encoder_version(
+                                &lay.layout_id,
+                                CURRENT_XCF_ENCODER_VERSION,
+                            );
+                        }
+                    }
+                    Err(ConvertError::Internal(_)) => {
+                        // Leave encoder_version untouched for retry.
+                    }
+                }
+            }
+        }
+        ParsedDrawing::PreConverted {
+            source_format,
+            layouts,
+            ..
+        } => {
+            if source_format.eq_ignore_ascii_case("xcf") {
+                let _ = state.repo.mark_revision_layouts_encoder_version_if_valid(
+                    &rev_item.rev_id,
+                    CURRENT_XCF_ENCODER_VERSION,
+                );
+                return;
+            }
+            for lay in &rev_item.layouts {
+                let idx = usize::try_from(lay.layout_index).unwrap_or(0);
+                if let Some(bundle) = layouts.get(idx).cloned() {
+                    let _ = persist_and_replace_layout_blocking(
+                        &state.pack,
+                        &state.repo,
+                        &rev_item.rev_id,
+                        &lay.layout_id,
+                        lay.layout_index,
+                        bundle,
+                        true,
+                    );
+                } else if lay.xcf_stored_len > 0 {
+                    let _ = state
+                        .repo
+                        .set_layout_encoder_version(&lay.layout_id, CURRENT_XCF_ENCODER_VERSION);
+                }
+            }
+        }
     }
 }
 
@@ -289,7 +445,7 @@ fn persist_and_replace_layout_blocking(
         });
     }
 
-    let layout_input = NewLayoutV2Input {
+    let layout_input = NewLayoutV3Input {
         layout_id: layout_id.to_string(),
         rev_id: rev_id.to_string(),
         layout_index,
@@ -310,9 +466,10 @@ fn persist_and_replace_layout_blocking(
         search_stored_len,
         search_raw_len,
         search_etag,
+        encoder_version: CURRENT_XCF_ENCODER_VERSION,
     };
 
-    repo.replace_layout_atomically(&layout_input, &tile_inputs, increment_generation)
+    repo.replace_layout_v3_atomically(&layout_input, &tile_inputs, increment_generation)
         .map_err(|e| {
             ApiError::internal(format!("failed committing atomic layout replacement: {e}"))
         })
@@ -343,6 +500,7 @@ pub struct LayoutDto {
     pub tile_count: u32,
     pub conversion_state: String,
     pub layout_generation: i64,
+    pub encoder_version: i64,
     pub tiles_url: String,
     pub search_url: String,
 }
@@ -395,6 +553,7 @@ pub struct LayoutTilesManifestDto {
     pub xcf_mode: u8,
     pub conversion_state: String,
     pub layout_generation: i64,
+    pub encoder_version: i64,
     pub search_state: String,
     pub search_etag: String,
     pub search_url: String,
@@ -517,6 +676,7 @@ fn layout_record_to_dto(doc_id: &str, l: LayoutRecord) -> LayoutDto {
         tile_count: l.tile_count,
         conversion_state: l.conversion_state,
         layout_generation: l.layout_generation,
+        encoder_version: l.encoder_version,
         tiles_url,
         search_url,
     }
@@ -627,11 +787,13 @@ fn map_multipart_error(err: axum::extract::multipart::MultipartError, context: &
 
 struct PendingBgTile {
     layout_id: String,
+    expected_generation: i64,
     tile: ConvertedTile,
 }
 
 struct PendingBgSearch {
     layout_id: String,
+    expected_generation: i64,
     search_bytes: Vec<u8>,
 }
 
@@ -942,7 +1104,7 @@ async fn upload_drawing_handler(
                 let now_ms = now_epoch_ms();
                 let async_progressive_enabled = progressive_threshold < usize::MAX;
 
-                let mut layout_inputs: Vec<NewLayoutV2Input> = Vec::new();
+                let mut layout_inputs: Vec<NewLayoutV3Input> = Vec::new();
                 let mut layout_dtos: Vec<LayoutDto> = Vec::new();
                 let mut tile_inputs: Vec<NewLayoutTileInput> = Vec::new();
                 let mut bg_tiles: Vec<PendingBgTile> = Vec::new();
@@ -979,7 +1141,7 @@ async fn upload_drawing_handler(
                                 })?;
                             let layout_id = Uuid::new_v4().to_string();
                             let base_etag = format!("{:016x}", xcf_slice.checksum_xxh3);
-                            let lay_in = NewLayoutV2Input {
+                            let lay_in = NewLayoutV3Input {
                                 layout_id: layout_id.clone(),
                                 rev_id: rev_id.clone(),
                                 layout_index: idx as i64,
@@ -1000,6 +1162,7 @@ async fn upload_drawing_handler(
                                 search_stored_len: 0,
                                 search_raw_len: 0,
                                 search_etag: String::new(),
+                                encoder_version: CURRENT_XCF_ENCODER_VERSION,
                             };
                             layout_dtos.push(LayoutDto {
                                 xcf_url: format!(
@@ -1023,6 +1186,7 @@ async fn upload_drawing_handler(
                                 tile_count: 0,
                                 conversion_state: "ready".to_string(),
                                 layout_generation: 1,
+                                encoder_version: CURRENT_XCF_ENCODER_VERSION,
                             });
                             layout_inputs.push(lay_in);
                         }
@@ -1044,7 +1208,7 @@ async fn upload_drawing_handler(
                             status: "ready".to_string(),
                             created_at_ms: now_ms,
                         };
-                        repo.insert_document_bundle_v2(
+                        repo.insert_document_bundle_v3(
                             &doc_input,
                             &rev_input,
                             &layout_inputs,
@@ -1153,6 +1317,7 @@ async fn upload_drawing_handler(
                                         if let Some(sb) = lay.search_xcf_raw_bytes {
                                             bg_search = Some(PendingBgSearch {
                                                 layout_id: layout_id.clone(),
+                                                expected_generation: 1,
                                                 search_bytes: sb,
                                             });
                                         }
@@ -1173,6 +1338,7 @@ async fn upload_drawing_handler(
                                             });
                                             bg_tiles.push(PendingBgTile {
                                                 layout_id: layout_id.clone(),
+                                                expected_generation: 1,
                                                 tile,
                                             });
                                         }
@@ -1199,7 +1365,7 @@ async fn upload_drawing_handler(
                                         }
                                     };
 
-                                layout_inputs.push(NewLayoutV2Input {
+                                layout_inputs.push(NewLayoutV3Input {
                                     layout_id: layout_id.clone(),
                                     rev_id: rev_id.clone(),
                                     layout_index: idx as i64,
@@ -1220,6 +1386,7 @@ async fn upload_drawing_handler(
                                     search_stored_len: s_slen,
                                     search_raw_len: s_rlen,
                                     search_etag: s_etag,
+                                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
                                 });
                                 layout_dtos.push(LayoutDto {
                                     xcf_url: format!(
@@ -1243,6 +1410,7 @@ async fn upload_drawing_handler(
                                     tile_count,
                                     conversion_state: "ready".to_string(),
                                     layout_generation: 1,
+                                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
                                 });
                             } else if let Some(lay) = sync_secondary.remove(&idx) {
                                 let xcf_slice = pack
@@ -1272,7 +1440,7 @@ async fn upload_drawing_handler(
                                     } else {
                                         (0, 0, 0, 0, String::new())
                                     };
-                                layout_inputs.push(NewLayoutV2Input {
+                                layout_inputs.push(NewLayoutV3Input {
                                     layout_id: layout_id.clone(),
                                     rev_id: rev_id.clone(),
                                     layout_index: idx as i64,
@@ -1293,6 +1461,7 @@ async fn upload_drawing_handler(
                                     search_stored_len: s_slen,
                                     search_raw_len: s_rlen,
                                     search_etag: s_etag,
+                                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
                                 });
                                 layout_dtos.push(LayoutDto {
                                     xcf_url: format!(
@@ -1316,12 +1485,13 @@ async fn upload_drawing_handler(
                                     tile_count: 0,
                                     conversion_state: "ready".to_string(),
                                     layout_generation: 1,
+                                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
                                 });
                             } else {
                                 // Async secondary layout: commit placeholder `building` row (0 offsets, empty etag)
                                 // and defer vectorization to background scheduler.
                                 let meta = &doc.layouts[idx];
-                                layout_inputs.push(NewLayoutV2Input {
+                                layout_inputs.push(NewLayoutV3Input {
                                     layout_id: layout_id.clone(),
                                     rev_id: rev_id.clone(),
                                     layout_index: idx as i64,
@@ -1342,6 +1512,7 @@ async fn upload_drawing_handler(
                                     search_stored_len: 0,
                                     search_raw_len: 0,
                                     search_etag: String::new(),
+                                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
                                 });
                                 layout_dtos.push(LayoutDto {
                                     xcf_url: format!(
@@ -1365,6 +1536,7 @@ async fn upload_drawing_handler(
                                     tile_count: 0,
                                     conversion_state: "building".to_string(),
                                     layout_generation: 1,
+                                    encoder_version: CURRENT_XCF_ENCODER_VERSION,
                                 });
                                 bg_secondary_layouts.push(PendingSecondaryLayout {
                                     rev_id: rev_id.clone(),
@@ -1394,7 +1566,7 @@ async fn upload_drawing_handler(
                             created_at_ms: now_ms,
                         };
 
-                        repo.insert_document_bundle_v2(
+                        repo.insert_document_bundle_v3(
                             &doc_input,
                             &rev_input,
                             &layout_inputs,
@@ -1499,19 +1671,23 @@ fn spawn_upload_background_tasks(
 }
 
 async fn run_bg_search_write(state: AppState, job: PendingBgSearch, token: TaskToken) {
+    let expected_gen = job.expected_generation;
     let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
-        let _ = state.repo.mark_layout_search_failed(&job.layout_id);
+        let _ = state
+            .repo
+            .mark_layout_search_failed_for_gen(&job.layout_id, expected_gen);
         token.finish();
         return;
     };
     let pack = Arc::clone(&state.pack);
     let repo = Arc::clone(&state.repo);
     let layout_id = job.layout_id.clone();
-    let res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, StorageError> {
         let slice = pack.append_zstd(VolumeKind::Xcf2d, &job.search_bytes, 3)?;
         let etag = format!("{:016x}", slice.checksum_xxh3);
-        repo.mark_layout_search_ready(
+        repo.mark_layout_search_ready_for_gen(
             &job.layout_id,
+            expected_gen,
             slice.vol_seq,
             slice.offset,
             slice.stored_len,
@@ -1520,17 +1696,20 @@ async fn run_bg_search_write(state: AppState, job: PendingBgSearch, token: TaskT
         )
     })
     .await;
-    if !matches!(res, Ok(Ok(()))) {
-        let _ = state.repo.mark_layout_search_failed(&layout_id);
+    if !matches!(res, Ok(Ok(_))) {
+        let _ = state
+            .repo
+            .mark_layout_search_failed_for_gen(&layout_id, expected_gen);
     }
     token.finish();
 }
 
 async fn run_bg_tile_write(state: AppState, job: PendingBgTile, token: TaskToken) {
+    let expected_gen = job.expected_generation;
     let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
         let _ = state
             .repo
-            .mark_tile_failed(&job.layout_id, job.tile.tile_id);
+            .mark_tile_failed_for_gen(&job.layout_id, job.tile.tile_id, expected_gen);
         token.finish();
         return;
     };
@@ -1538,11 +1717,12 @@ async fn run_bg_tile_write(state: AppState, job: PendingBgTile, token: TaskToken
     let repo = Arc::clone(&state.repo);
     let layout_id = job.layout_id.clone();
     let tile_id = job.tile.tile_id;
-    let res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+    let res = tokio::task::spawn_blocking(move || -> Result<bool, StorageError> {
         let slice = pack.append_zstd(VolumeKind::Xcf2d, &job.tile.xcf_raw_bytes, 3)?;
-        repo.mark_tile_ready(
+        repo.mark_tile_ready_for_gen(
             &job.layout_id,
             job.tile.tile_id,
+            expected_gen,
             slice.vol_seq,
             slice.offset,
             slice.stored_len,
@@ -1551,8 +1731,10 @@ async fn run_bg_tile_write(state: AppState, job: PendingBgTile, token: TaskToken
         )
     })
     .await;
-    if !matches!(res, Ok(Ok(()))) {
-        let _ = state.repo.mark_tile_failed(&layout_id, tile_id);
+    if !matches!(res, Ok(Ok(_))) {
+        let _ = state
+            .repo
+            .mark_tile_failed_for_gen(&layout_id, tile_id, expected_gen);
     }
     token.finish();
 }
@@ -1861,6 +2043,7 @@ async fn get_layout_tiles_manifest_handler(
         xcf_mode: layout.xcf_mode,
         conversion_state: layout.conversion_state,
         layout_generation: layout.layout_generation,
+        encoder_version: layout.encoder_version,
         search_state: search_state.to_string(),
         search_etag: layout.search_etag,
         tile_count: layout.tile_count,
@@ -2085,6 +2268,37 @@ async fn get_layout_xcf_handler(
                     "layout '{layout_id}' for drawing '{doc_id}' not found"
                 ))
             })?;
+    }
+
+    if layout.conversion_state == "ready" && layout.encoder_version < CURRENT_XCF_ENCODER_VERSION {
+        let rev_id = layout.rev_id.clone();
+        let outdated_opt = {
+            let repo = Arc::clone(&state.repo);
+            let r = rev_id.clone();
+            tokio::task::spawn_blocking(move || {
+                repo.get_outdated_encoder_revision(&r, CURRENT_XCF_ENCODER_VERSION)
+            })
+            .await
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten()
+        };
+        if let Some(rev_item) = outdated_opt {
+            state.schedule_revision_upgrade_if_needed(rev_item);
+        }
+        let _ = state
+            .scheduler
+            .boost_and_wait(&TaskKey::RevisionUpgrade(rev_id), INTERACTIVE_WAIT_BUDGET)
+            .await;
+
+        let repo = Arc::clone(&state.repo);
+        let d = doc_id.clone();
+        let l = layout_id.clone();
+        if let Ok(Ok(Some(reloaded))) =
+            tokio::task::spawn_blocking(move || repo.get_layout_for_document(&d, &l)).await
+        {
+            layout = reloaded;
+        }
     }
 
     match layout.conversion_state.as_str() {

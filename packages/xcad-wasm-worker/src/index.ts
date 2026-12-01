@@ -1,4 +1,6 @@
 import initWasm, {
+  WasmSnapPackBuilder,
+  WasmSnapScene,
   WasmXcfStreamValidator,
   xcad_core_handshake,
   xcf_compute_raw_checksum_parts,
@@ -16,6 +18,13 @@ import {
   LAYER_FLAG_LOCKED,
   LAYER_FLAG_PLOTTABLE,
   LAYER_FLAG_VISIBLE,
+  SNAP_CHUNK_ARC0,
+  SNAP_CHUNK_LIN0,
+  SNAP_CHUNK_RNG0,
+  SNAP_CHUNK_RNL0,
+  SNAP_CHUNK_RNV0,
+  SNAP_CHUNK_SEG0,
+  XCF_ARC0_RECORD_BYTES,
   XCF_CHR0_RECORD_BYTES,
   XCF_DRAW_ORDER_MASK,
   XCF_ENT0_RECORD_BYTES,
@@ -29,6 +38,10 @@ import {
   XCF_MODE_PROGRESSIVE_TILE,
   XCF_MODE_SEARCH_INDEX,
   XCF_ORDER_FLAGS_SHIFT,
+  XCF_RNG0_RECORD_BYTES,
+  XCF_RNL0_RECORD_BYTES,
+  XCF_RNV0_RECORD_BYTES,
+  XCF_SEG0_RECORD_BYTES,
   XCF_SRH0_RECORD_BYTES,
   XCF_TIL0_RECORD_BYTES,
   XCF_TRI0_RECORD_BYTES,
@@ -58,6 +71,7 @@ import {
 
 export * from './xcf-types.js';
 export { CompiledSearchIndex, simpleCaseFoldScalar, simpleCaseFoldString } from './search-index.js';
+export { WasmSnapPackBuilder, WasmSnapScene };
 
 /** Default chunk size (256 KiB) for streaming JS ArrayBuffers into WASM without full-frame copy. */
 export const DEFAULT_STREAM_CHUNK_BYTES = 256 * 1024;
@@ -219,6 +233,11 @@ const KNOWN_TAGS = new Set<XcfKnownTag>([
   'CHR0',
   'IMG0',
   'TIL0',
+  'ARC0',
+  'SEG0',
+  'RNG0',
+  'RNL0',
+  'RNV0',
 ]);
 
 function isKnownTag(tag: string): tag is XcfKnownTag {
@@ -539,6 +558,38 @@ function ensureStandaloneJsArrayBuffer(view: Uint8Array): ArrayBuffer {
   return copy.buffer;
 }
 
+function buildSnapPackFromChunks(
+  rawBuffer: ArrayBuffer,
+  chunksByTag: Partial<Record<XcfKnownTag, XcfChunkSlice[]>>,
+  chunkSize: number,
+): ArrayBuffer {
+  const builder = new WasmSnapPackBuilder();
+  try {
+    const feed = (tag: XcfKnownTag, kind: number): void => {
+      const slices = chunksByTag[tag];
+      if (!slices || slices.length === 0) return;
+      for (const s of slices) {
+        if (s.byteLength === 0) continue;
+        builder.begin_chunk(kind);
+        for (let off = 0; off < s.byteLength; off += chunkSize) {
+          const len = Math.min(chunkSize, s.byteLength - off);
+          builder.push_bytes(new Uint8Array(rawBuffer, s.byteOffset + off, len));
+        }
+      }
+    };
+    feed('LIN0', SNAP_CHUNK_LIN0);
+    feed('SEG0', SNAP_CHUNK_SEG0);
+    feed('ARC0', SNAP_CHUNK_ARC0);
+    feed('RNG0', SNAP_CHUNK_RNG0);
+    feed('RNL0', SNAP_CHUNK_RNL0);
+    feed('RNV0', SNAP_CHUNK_RNV0);
+    const packBytes = builder.finish();
+    return ensureStandaloneJsArrayBuffer(packBytes);
+  } finally {
+    builder.free();
+  }
+}
+
 export interface ValidateAndIndexOptions {
   /** Maximum bytes per streaming slice fed into `WasmXcfStreamValidator` (default `256 KiB`). */
   chunkSize?: number;
@@ -714,6 +765,19 @@ export async function validateAndIndexXcf(
     }
   }
 
+  const analyticCounts = {
+    arcs: sumChunkRecords(chunksByTag.ARC0, XCF_ARC0_RECORD_BYTES),
+    segs: sumChunkRecords(chunksByTag.SEG0, XCF_SEG0_RECORD_BYTES),
+    rings: sumChunkRecords(chunksByTag.RNG0, XCF_RNG0_RECORD_BYTES),
+    ringLoops: sumChunkRecords(chunksByTag.RNL0, XCF_RNL0_RECORD_BYTES),
+    ringVerts: sumChunkRecords(chunksByTag.RNV0, XCF_RNV0_RECORD_BYTES),
+  };
+
+  const snapPackBuffer =
+    mode !== XCF_MODE_SEARCH_INDEX
+      ? buildSnapPackFromChunks(rawBuffer, chunksByTag, chunkSize)
+      : undefined;
+
   return {
     buffer: rawBuffer,
     wasDecompressed,
@@ -733,6 +797,8 @@ export async function validateAndIndexXcf(
     charBoxesCount,
     counts,
     ranges,
+    ...(snapPackBuffer !== undefined ? { snapPackBuffer } : {}),
+    analyticCounts,
   };
 }
 

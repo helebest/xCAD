@@ -26,9 +26,13 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         kind: 'index',
         payload,
       };
-      // Transfer ONLY the JS-owned standalone ArrayBuffer zero-copy back to the main thread
+      const transfer: Transferable[] = [payload.buffer];
+      if (payload.snapPackBuffer) {
+        transfer.push(payload.snapPackBuffer);
+      }
+      // Transfer ONLY JS-owned standalone ArrayBuffers zero-copy back to the main thread
       // (NEVER WebAssembly.Memory.buffer, which throws DataCloneError).
-      workerScope.postMessage(response, [payload.buffer]);
+      workerScope.postMessage(response, transfer);
       return;
     }
 
@@ -40,7 +44,11 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         kind: 'index',
         payload,
       };
-      workerScope.postMessage(response, [payload.buffer]);
+      const transfer: Transferable[] = [payload.buffer];
+      if (payload.snapPackBuffer) {
+        transfer.push(payload.snapPackBuffer);
+      }
+      workerScope.postMessage(response, transfer);
       return;
     }
 
@@ -58,7 +66,11 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         kind: 'index',
         payload,
       };
-      workerScope.postMessage(response, [payload.buffer]);
+      const transfer: Transferable[] = [payload.buffer];
+      if (payload.snapPackBuffer) {
+        transfer.push(payload.snapPackBuffer);
+      }
+      workerScope.postMessage(response, transfer);
       return;
     }
 

@@ -10,6 +10,7 @@ pub enum TaskKey {
     Layout(String),
     Tile(String, u16),
     Search(String),
+    RevisionUpgrade(String),
 }
 
 struct TaskEntry {
@@ -188,6 +189,35 @@ impl ConversionScheduler {
             }
         }
         Ok(guard)
+    }
+
+    /// Atomically registers an in-flight background job iff none of `keys` is already active.
+    /// Returns `None` if a duplicate job is already running under any of `keys`.
+    pub fn try_register_task(self: &Arc<Self>, keys: Vec<TaskKey>) -> Option<TaskToken> {
+        let mut guard = self.tasks.lock().ok()?;
+        if keys.iter().any(|k| guard.contains_key(k)) {
+            return None;
+        }
+        let boosted = Arc::new(AtomicBool::new(false));
+        let boost_notify = Arc::new(Notify::new());
+        let (done_tx, done_rx) = watch::channel(false);
+        for key in &keys {
+            guard.insert(
+                key.clone(),
+                TaskEntry {
+                    boosted: Arc::clone(&boosted),
+                    boost_notify: Arc::clone(&boost_notify),
+                    done_rx: done_rx.clone(),
+                },
+            );
+        }
+        Some(TaskToken {
+            scheduler: Arc::clone(self),
+            keys,
+            boosted,
+            boost_notify,
+            done_tx: Some(done_tx),
+        })
     }
 
     /// Registers an in-flight background job under one or more `TaskKey`s.

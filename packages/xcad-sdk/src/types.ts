@@ -35,6 +35,7 @@ export interface LayoutDto {
   tileCount?: number;
   conversionState?: string;
   layoutGeneration?: number;
+  encoderVersion?: number;
   tilesUrl?: string;
   searchUrl?: string;
 }
@@ -79,6 +80,7 @@ export interface LayoutTilesManifestDto {
   xcfMode: number;
   conversionState: string;
   layoutGeneration: number;
+  encoderVersion?: number;
   searchState: 'ready' | 'building' | 'failed' | 'none' | string;
   searchEtag: string;
   searchUrl: string;
@@ -161,6 +163,102 @@ export interface RendererOptions {
   resourcePool?: GpuResourcePool;
 }
 
+export const SNAP_MASK_ENDPOINT = 1 << 0;
+export const SNAP_MASK_MIDPOINT = 1 << 1;
+export const SNAP_MASK_CENTER = 1 << 2;
+export const SNAP_MASK_QUADRANT = 1 << 3;
+export const SNAP_MASK_INTERSECTION = 1 << 4;
+export const SNAP_MASK_PERPENDICULAR = 1 << 5;
+export const SNAP_MASK_NEAREST = 1 << 6;
+export const SNAP_MASK_ALL = 0x7f;
+
+export type SnapKindName =
+  | 'endpoint'
+  | 'midpoint'
+  | 'center'
+  | 'quadrant'
+  | 'intersection'
+  | 'perpendicular'
+  | 'nearest';
+
+export interface SnapSettings {
+  enabled: boolean;
+  mask: number;
+  aperturePx: number;
+}
+
+export interface SnapQueryOptions {
+  basePointWorld?: WorldCoords | null;
+  lockedViewportId?: number | null;
+  radiusWorld?: number;
+  maskOverride?: number;
+  ignoreEnabledFlag?: boolean;
+  sceneKey?: string;
+}
+
+export interface SnapQueryResult {
+  x: number;
+  y: number;
+  rteX: number;
+  rteY: number;
+  kind: SnapKindName;
+  kindCode: number;
+  slotId: number;
+  entityIdx: number;
+  layerId: number;
+  viewportId: number;
+  distRte: number;
+}
+
+export interface PickPrimitiveOptions {
+  lockedViewportId?: number | null;
+  radiusWorld?: number;
+  sceneKey?: string;
+}
+
+export type PickPrimitiveResult =
+  | {
+      kind: 'segment';
+      slotId: number;
+      entityIdx: number;
+      layerId: number;
+      viewportId: number;
+      distRte: number;
+      p0Rte: [number, number];
+      p1Rte: [number, number];
+      p0World: [number, number];
+      p1World: [number, number];
+      flags: number;
+    }
+  | {
+      kind: 'arc';
+      slotId: number;
+      entityIdx: number;
+      layerId: number;
+      viewportId: number;
+      distRte: number;
+      centerRte: [number, number];
+      centerWorld: [number, number];
+      radius: number;
+      startAngleRad: number;
+      sweepAngleRad: number;
+      flags: number;
+    }
+  | {
+      kind: 'ring';
+      slotId: number;
+      entityIdx: number;
+      layerId: number;
+      viewportId: number;
+      distRte: number;
+      area: number;
+      perimeter: number;
+      centroidRte: [number, number];
+      centroidWorld: [number, number];
+      bboxRte: [number, number, number, number];
+      flags: number;
+    };
+
 export interface XCadViewerOptions extends RendererOptions {
   disableWorker?: boolean;
   sharedWorkerBridge?: SharedXcfWorkerBridge;
@@ -171,6 +269,8 @@ export interface XCadViewerOptions extends RendererOptions {
   onToolChange?: (tool: ViewerTool) => void;
   onSceneLoaded?: (summary: ViewerSceneSummary) => void;
   onTileProgress?: (progress: TileStreamProgress) => void;
+  onSnapResult?: (hit: SnapQueryResult | null) => void;
+  onLayoutMetadataRefreshed?: (detail: DrawingDetailDto, layout: LayoutDto) => void;
   onContextLost?: () => void;
   onContextRestored?: () => void;
 }

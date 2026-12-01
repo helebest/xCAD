@@ -8,8 +8,9 @@ pub use pack::{
 pub use repo::{
     sql_i64_to_u64, u64_to_sql_i64, DocumentDetail, DocumentSummary, IncompleteLayoutRecord,
     LayoutRecord, LayoutTileRecord, NewDocumentInput, NewLayoutInput, NewLayoutTileInput,
-    NewLayoutV2Input, NewRevisionInput, RasterAssetRecord, RevisionRecord, StorageRepo,
-    XCAD_SCHEMA_VERSION,
+    NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput, OutdatedLayoutItem,
+    OutdatedRevisionRecord, RasterAssetRecord, RevisionRecord, StorageRepo,
+    CURRENT_XCF_ENCODER_VERSION, XCAD_SCHEMA_VERSION,
 };
 
 use std::fmt;
