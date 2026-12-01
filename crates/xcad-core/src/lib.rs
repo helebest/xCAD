@@ -12,8 +12,8 @@ pub use aci::{
     aci7_auto_invert, aci_to_rgb, aci_to_rgba, is_light_background, resolve_entity_rgba, ACI_RGB,
 };
 pub use math::{
-    arbitrary_axis_basis, compute_rte_origin, rte_to_wcs, wcs_to_rte, Mat3d, Mat4d,
-    ViewportProjection,
+    arbitrary_axis_basis, compute_rte_origin, rte_to_wcs, solve_similarity_2pt, wcs_to_rte, Mat3d,
+    Mat4d, Similarity2d, ViewportProjection, SIMILARITY_DEGENERATE_EPS,
 };
 pub use measure::{
     convert_area, convert_length, insunits_to_mm, measure_angle_3pt, measure_angle_3pt_true,
@@ -528,6 +528,43 @@ pub fn xcad_measure_eval(op: u8, args: &[f64]) -> Vec<f64> {
         _ => {}
     }
     out
+}
+
+/// Minimal `f64` 2-point similarity registration binding for WASM (`B-16` compare/overlay):
+/// - `args = [a1x, a1y, a2x, a2y, b1x, b1y, b2x, b2y]` -> `[scale, rotation_rad, tx, ty]` (or `[]` on degenerate).
+/// - Optional trailing `[oAx, oAy, oBx, oBy]` (`args.len() >= 12`) appends CPU `f64` RTE residual `[dx, dy]`.
+#[wasm_bindgen]
+#[must_use]
+pub fn xcad_solve_similarity_2pt(args: &[f64]) -> Vec<f64> {
+    if args.len() < 8 {
+        return Vec::new();
+    }
+    let Some(sim) = math::solve_similarity_2pt(
+        [args[0], args[1]],
+        [args[2], args[3]],
+        [args[4], args[5]],
+        [args[6], args[7]],
+    ) else {
+        return Vec::new();
+    };
+    if args.len() >= 12 {
+        let delta = sim.rte_residual_f64([args[8], args[9]], [args[10], args[11]]);
+        vec![
+            sim.scale,
+            sim.rotation_rad,
+            sim.translation_wcs[0],
+            sim.translation_wcs[1],
+            delta[0],
+            delta[1],
+        ]
+    } else {
+        vec![
+            sim.scale,
+            sim.rotation_rad,
+            sim.translation_wcs[0],
+            sim.translation_wcs[1],
+        ]
+    }
 }
 
 impl Default for WasmSnapScene {

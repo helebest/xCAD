@@ -4,6 +4,7 @@ import initWasm, {
   WasmXcfStreamValidator,
   xcad_core_handshake,
   xcad_measure_eval,
+  xcad_solve_similarity_2pt,
   xcf_compute_raw_checksum_parts,
   xcf_decompress_to_raw,
   xcf_validate_frame,
@@ -72,7 +73,54 @@ import {
 
 export * from './xcf-types.js';
 export { CompiledSearchIndex, simpleCaseFoldScalar, simpleCaseFoldString } from './search-index.js';
-export { WasmSnapPackBuilder, WasmSnapScene, xcad_measure_eval };
+export { WasmSnapPackBuilder, WasmSnapScene, xcad_measure_eval, xcad_solve_similarity_2pt };
+
+export interface Similarity2dSolution {
+  scale: number;
+  rotationRad: number;
+  translationWcs: [number, number];
+  rteResidual?: [number, number];
+}
+
+/**
+ * Closed-form `f64` 2-point similarity solver mapping `(b1, b2) -> (a1, a2)` via `xcad-core` WASM.
+ * Returns `null` on degenerate or non-finite input pairs (`||delta|| <= 1e-9`).
+ */
+export function solveSimilarity2Pt(
+  a1: readonly [number, number],
+  a2: readonly [number, number],
+  b1: readonly [number, number],
+  b2: readonly [number, number],
+  origins?: { originA: readonly [number, number]; originB: readonly [number, number] },
+): Similarity2dSolution | null {
+  const args = origins
+    ? new Float64Array([
+        a1[0],
+        a1[1],
+        a2[0],
+        a2[1],
+        b1[0],
+        b1[1],
+        b2[0],
+        b2[1],
+        origins.originA[0],
+        origins.originA[1],
+        origins.originB[0],
+        origins.originB[1],
+      ])
+    : new Float64Array([a1[0], a1[1], a2[0], a2[1], b1[0], b1[1], b2[0], b2[1]]);
+  const res = xcad_solve_similarity_2pt(args);
+  if (res.length < 4) return null;
+  const out: Similarity2dSolution = {
+    scale: res[0]!,
+    rotationRad: res[1]!,
+    translationWcs: [res[2]!, res[3]!],
+  };
+  if (res.length >= 6) {
+    out.rteResidual = [res[4]!, res[5]!];
+  }
+  return out;
+}
 
 export const MEASURE_SCENE_OP_RESOLVE_SPACE = 0;
 export const MEASURE_SCENE_OP_SPACE_INFO = 1;
