@@ -64,6 +64,7 @@ function handleFocusIn(ev: FocusEvent): void {
 
 function handleKeyDown(ev: KeyboardEvent): void {
   if (hasNativeFocusGroup) return;
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.defaultPrevented) return;
   const bar = toolbarRef.value;
   if (!bar) return;
 
@@ -104,6 +105,7 @@ function handleKeyDown(ev: KeyboardEvent): void {
     item.tabIndex = item === nextEl ? 0 : -1;
   }
   nextEl.focus({ preventScroll: true });
+  nextEl.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
 }
 
 onMounted(() => {

@@ -1,30 +1,48 @@
 <script setup lang="ts">
-import { useAttrs } from 'vue';
+import { useAttrs, type PropType } from 'vue';
 import { cn } from '../../../lib/utils';
 import Button, { type ButtonVariants } from './Button.vue';
 
 defineOptions({ inheritAttrs: false });
 
-const props = withDefaults(
-  defineProps<{
-    label: string;
-    title?: string | undefined;
-    variant?: ButtonVariants['variant'];
-    size?: ButtonVariants['size'];
-    type?: 'button' | 'submit' | 'reset';
-    pressed?: boolean | undefined;
-    disabled?: boolean;
-    ariaDisabled?: boolean;
-    class?: string | undefined;
-  }>(),
-  {
-    variant: 'subtle',
-    size: 'icon',
-    type: 'button',
-    disabled: false,
-    ariaDisabled: false,
+const props = defineProps({
+  label: {
+    type: String,
+    required: true,
   },
-);
+  title: {
+    type: String as PropType<string | undefined>,
+    default: undefined,
+  },
+  variant: {
+    type: String as PropType<NonNullable<ButtonVariants['variant']>>,
+    default: 'subtle',
+  },
+  size: {
+    type: String as PropType<NonNullable<ButtonVariants['size']>>,
+    default: 'icon',
+  },
+  type: {
+    type: String as PropType<'button' | 'submit' | 'reset'>,
+    default: 'button',
+  },
+  pressed: {
+    type: Boolean as PropType<boolean | undefined>,
+    default: undefined,
+  },
+  disabled: {
+    type: Boolean,
+    default: false,
+  },
+  ariaDisabled: {
+    type: Boolean,
+    default: false,
+  },
+  class: {
+    type: String as PropType<string | undefined>,
+    default: undefined,
+  },
+});
 
 const emit = defineEmits<{
   click: [ev: MouseEvent];

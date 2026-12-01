@@ -6,26 +6,39 @@ import {
   TooltipRoot,
   TooltipTrigger,
 } from 'reka-ui';
-import { computed } from 'vue';
+import { computed, type PropType } from 'vue';
 import { cn } from '../../../lib/utils';
 
-const props = withDefaults(
-  defineProps<{
-    text: string;
-    open?: boolean | undefined;
-    side?: 'top' | 'right' | 'bottom' | 'left';
-    sideOffset?: number;
-    collisionPadding?: number;
-    delayDuration?: number;
-    contentClass?: string | undefined;
-  }>(),
-  {
-    side: 'bottom',
-    sideOffset: 6,
-    collisionPadding: 12,
-    delayDuration: 250,
+const props = defineProps({
+  text: {
+    type: String,
+    required: true,
   },
-);
+  open: {
+    type: Boolean as PropType<boolean | undefined>,
+    default: undefined,
+  },
+  side: {
+    type: String as PropType<'top' | 'right' | 'bottom' | 'left'>,
+    default: 'bottom',
+  },
+  sideOffset: {
+    type: Number,
+    default: 6,
+  },
+  collisionPadding: {
+    type: Number,
+    default: 12,
+  },
+  delayDuration: {
+    type: Number,
+    default: 250,
+  },
+  contentClass: {
+    type: String as PropType<string | undefined>,
+    default: undefined,
+  },
+});
 
 const rootProps = computed(() => (props.open !== undefined ? { open: props.open } : {}));
 </script>
@@ -45,11 +58,11 @@ const rootProps = computed(() => (props.open !== undefined ? { open: props.open 
             cn(
               'z-50 px-2 py-1 bg-surface-elevated border border-border rounded-sm shadow-capsule',
               'text-meta text-foreground whitespace-nowrap select-none pointer-events-none',
-              contentClass,
+              props.contentClass,
             )
           "
         >
-          {{ text }}
+          {{ props.text }}
         </TooltipContent>
       </TooltipPortal>
     </TooltipRoot>

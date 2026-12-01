@@ -51,10 +51,21 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await page.keyboard.press('ArrowLeft');
     await expect(openBtn).toBeFocused();
 
+    // Non-toggle action buttons MUST omit aria-pressed and maintain >= 28px hit targets.
+    await expect(openBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    await expect(fitBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    const openBox = await openBtn.boundingBox();
+    const fitBox = await fitBtn.boundingBox();
+    expect(openBox).not.toBeNull();
+    expect(fitBox).not.toBeNull();
+    expect(openBox!.height).toBeGreaterThanOrEqual(27.5);
+    expect(fitBox!.width).toBeGreaterThanOrEqual(28);
+    expect(fitBox!.height).toBeGreaterThanOrEqual(28);
+
     expect(pageErrors).toEqual([]);
   });
 
-  test('2. Keyboard shortcut input-hijack guard, <=300px floating panels, and 4-theme token resolution', async ({
+  test('2. Keyboard shortcut input-hijack guard, <=300px floating panels (>=12px edge inset), Escape isolation, and 4-theme token resolution', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -72,8 +83,16 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(layerPanel).toBeVisible();
 
     const layerBox = await layerPanel.boundingBox();
+    const viewport = page.viewportSize()!;
     expect(layerBox).not.toBeNull();
     expect(layerBox!.width).toBeLessThanOrEqual(300.5);
+    expect(viewport.width - (layerBox!.x + layerBox!.width)).toBeGreaterThanOrEqual(11.5);
+
+    // Close icon button inside LayerPanel maintains >= 28px minimum hit target.
+    const closeLayerBox = await page.getByTestId('layers-close').boundingBox();
+    expect(closeLayerBox).not.toBeNull();
+    expect(closeLayerBox!.width).toBeGreaterThanOrEqual(27.5);
+    expect(closeLayerBox!.height).toBeGreaterThanOrEqual(27.5);
 
     // Capture full-window workbench screenshot when requested for visual verification
     const screenshotPath = process.env.XCAD_M3A_SCREENSHOT_PATH?.trim();
@@ -81,6 +100,21 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
       await page.screenshot({ path: screenshotPath, fullPage: false });
     }
 
+    // Open ContextMenu while LayerPanel is open -> first Escape closes ONLY ContextMenu (LayerPanel stays open!)
+    // and focus never lands on an aria-hidden="true" element.
+    await page.getByTestId('cad-canvas').click({ button: 'right', position: { x: 260, y: 240 } });
+    const ctxMenu = page.getByTestId('canvas-context-menu');
+    await expect(ctxMenu).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(ctxMenu).toHaveCount(0);
+    await expect(layerPanel).toBeVisible();
+    const focusedAriaHidden = await page.evaluate(
+      () => document.activeElement?.getAttribute('aria-hidden') ?? null,
+    );
+    expect(focusedAriaHidden).not.toBe('true');
+
+    // Second Escape closes LayerPanel cleanly.
     await page.keyboard.press('Escape');
     await expect(layerPanel).toHaveCount(0);
 

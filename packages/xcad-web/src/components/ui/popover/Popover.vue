@@ -5,49 +5,77 @@ import {
   PopoverRoot,
   PopoverTrigger,
 } from 'reka-ui';
-import { computed, onMounted, onUnmounted } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch, type PropType } from 'vue';
 import { cn } from '../../../lib/utils';
 
-const props = withDefaults(
-  defineProps<{
-    open?: boolean | undefined;
-    side?: 'top' | 'right' | 'bottom' | 'left';
-    align?: 'start' | 'center' | 'end';
-    sideOffset?: number;
-    collisionPadding?: number;
-    contentClass?: string | undefined;
-  }>(),
-  {
-    side: 'bottom',
-    align: 'center',
-    sideOffset: 6,
-    collisionPadding: 12,
+const props = defineProps({
+  open: {
+    type: Boolean as PropType<boolean | undefined>,
+    default: undefined,
   },
-);
-
-const rootProps = computed(() => (props.open !== undefined ? { open: props.open } : {}));
+  side: {
+    type: String as PropType<'top' | 'right' | 'bottom' | 'left'>,
+    default: 'bottom',
+  },
+  align: {
+    type: String as PropType<'start' | 'center' | 'end'>,
+    default: 'center',
+  },
+  sideOffset: {
+    type: Number,
+    default: 6,
+  },
+  collisionPadding: {
+    type: Number,
+    default: 12,
+  },
+  contentClass: {
+    type: String as PropType<string | undefined>,
+    default: undefined,
+  },
+});
 
 const emit = defineEmits<{
   'update:open': [value: boolean];
 }>();
 
+const internalOpen = ref(false);
+watch(
+  () => props.open,
+  (next) => {
+    if (next !== undefined) {
+      internalOpen.value = next;
+    }
+  },
+  { immediate: true },
+);
+
+const isOpen = computed(() => (props.open !== undefined ? props.open : internalOpen.value));
+
+function handleOpenUpdate(next: boolean): void {
+  internalOpen.value = next;
+  emit('update:open', next);
+}
+
 function handleWindowKeyDown(ev: KeyboardEvent): void {
-  if (ev.key === 'Escape' && props.open) {
-    emit('update:open', false);
+  if (ev.key === 'Escape' && isOpen.value) {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    handleOpenUpdate(false);
   }
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleWindowKeyDown);
+  window.addEventListener('keydown', handleWindowKeyDown, true);
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', handleWindowKeyDown);
+  window.removeEventListener('keydown', handleWindowKeyDown, true);
 });
 </script>
 
 <template>
-  <PopoverRoot v-bind="rootProps" @update:open="emit('update:open', $event)">
+  <PopoverRoot :open="isOpen" @update:open="handleOpenUpdate">
     <PopoverTrigger as-child>
       <slot name="trigger" />
     </PopoverTrigger>
@@ -62,7 +90,7 @@ onUnmounted(() => {
             'z-40 min-w-[180px] p-2 bg-surface-elevated backdrop-blur-lg',
             'border border-border rounded-md shadow-window text-foreground text-control',
             'transition-opacity duration-150 ease-out motion-reduce:transition-none',
-            contentClass,
+            props.contentClass,
           )
         "
       >

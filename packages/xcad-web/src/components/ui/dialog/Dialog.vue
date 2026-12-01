@@ -59,6 +59,12 @@ function handlePointerUp(ev: PointerEvent): void {
   pressedOutside = false;
 }
 
+function handleNativeCancel(ev: Event): void {
+  if (props.closedBy === 'none') {
+    ev.preventDefault();
+  }
+}
+
 function handleNativeClose(): void {
   const dialog = dialogRef.value;
   if (dialog) {
@@ -127,6 +133,7 @@ onUnmounted(() => {
         attrs.class as string | undefined,
       )
     "
+    @cancel="handleNativeCancel"
     @close="handleNativeClose"
   >
     <div class="flex items-center justify-between px-4 py-3 border-b border-border">

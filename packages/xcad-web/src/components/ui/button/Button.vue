@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { cva, type VariantProps } from 'class-variance-authority';
-import { computed, useAttrs } from 'vue';
+import { computed, useAttrs, type PropType } from 'vue';
 import { cn } from '../../../lib/utils';
 
 defineOptions({ inheritAttrs: false });
@@ -64,24 +64,36 @@ const buttonVariants = cva(
 
 export type ButtonVariants = VariantProps<typeof buttonVariants>;
 
-const props = withDefaults(
-  defineProps<{
-    variant?: ButtonVariants['variant'];
-    size?: ButtonVariants['size'];
-    type?: 'button' | 'submit' | 'reset';
-    pressed?: boolean | undefined;
-    disabled?: boolean;
-    ariaDisabled?: boolean;
-    class?: string | undefined;
-  }>(),
-  {
-    variant: 'ghost',
-    size: 'md',
-    type: 'button',
-    disabled: false,
-    ariaDisabled: false,
+const props = defineProps({
+  variant: {
+    type: String as PropType<NonNullable<ButtonVariants['variant']>>,
+    default: 'ghost',
   },
-);
+  size: {
+    type: String as PropType<NonNullable<ButtonVariants['size']>>,
+    default: 'md',
+  },
+  type: {
+    type: String as PropType<'button' | 'submit' | 'reset'>,
+    default: 'button',
+  },
+  pressed: {
+    type: Boolean as PropType<boolean | undefined>,
+    default: undefined,
+  },
+  disabled: {
+    type: Boolean,
+    default: false,
+  },
+  ariaDisabled: {
+    type: Boolean,
+    default: false,
+  },
+  class: {
+    type: String as PropType<string | undefined>,
+    default: undefined,
+  },
+});
 
 const emit = defineEmits<{
   click: [ev: MouseEvent];
@@ -107,12 +119,12 @@ function handleClick(ev: MouseEvent): void {
 <template>
   <button
     v-bind="forwardedAttrs"
-    :type="type"
-    :disabled="disabled || undefined"
-    :aria-disabled="ariaDisabled ? 'true' : undefined"
-    :aria-pressed="pressed !== undefined ? (pressed ? 'true' : 'false') : undefined"
-    :data-state="pressed !== undefined ? (pressed ? 'on' : 'off') : undefined"
-    :class="cn(buttonVariants({ variant, size }), props.class, attrs.class as string | undefined)"
+    :type="props.type"
+    :disabled="props.disabled || undefined"
+    :aria-disabled="props.ariaDisabled ? 'true' : undefined"
+    :aria-pressed="props.pressed !== undefined ? (props.pressed ? 'true' : 'false') : undefined"
+    :data-state="props.pressed !== undefined ? (props.pressed ? 'on' : 'off') : undefined"
+    :class="cn(buttonVariants({ variant: props.variant, size: props.size }), props.class, attrs.class as string | undefined)"
     @click="handleClick"
   >
     <slot />

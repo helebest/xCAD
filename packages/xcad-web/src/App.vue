@@ -1103,6 +1103,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
 
   if (ev.key === 'F3') {
     ev.preventDefault();
+    if (settingsOpen.value || hasOpenModalDialog()) return;
     if (searchPanelOpen.value && searchResults.value.length > 0) {
       handleStepSearchResult(ev.shiftKey ? -1 : 1);
     }
@@ -1110,6 +1111,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   }
 
   if (ev.key === 'Escape') {
+    if (ev.defaultPrevented) return;
     if (contextMenu.value.open) {
       closeContextMenu();
       return;
@@ -1156,9 +1158,11 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     ev.preventDefault();
     handleFitExtents();
   } else if (key === 'z') {
+    if (ev.repeat) return;
     ev.preventDefault();
     handleToggleZoomWindow();
   } else if (key === 'l') {
+    if (ev.repeat) return;
     ev.preventDefault();
     layerPanelOpen.value = !layerPanelOpen.value;
   }

@@ -14,6 +14,7 @@
   --radius-*: initial;
   --shadow-*: initial;
   --font-*: initial;
+  --spacing: 4px;
 }
 
 /* Expose strictly whitelisted semantic tokens to Tailwind v4 utility classes */

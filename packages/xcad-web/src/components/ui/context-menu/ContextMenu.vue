@@ -5,7 +5,7 @@ import {
   DropdownMenuRoot,
   DropdownMenuTrigger,
 } from 'reka-ui';
-import { computed, onMounted, onUnmounted, useAttrs } from 'vue';
+import { computed, onMounted, onUnmounted, useAttrs, watch } from 'vue';
 import { cn } from '../../../lib/utils';
 
 defineOptions({ inheritAttrs: false });
@@ -30,6 +30,7 @@ const emit = defineEmits<{
 }>();
 
 const attrs = useAttrs();
+let previouslyFocusedEl: HTMLElement | null = null;
 
 const forwardedAttrs = computed(() => {
   const { class: _c, ...rest } = attrs as Record<string, unknown>;
@@ -47,8 +48,34 @@ const anchorStyle = computed(() => {
   };
 });
 
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen && typeof document !== 'undefined') {
+      const active = document.activeElement as HTMLElement | null;
+      if (active && active !== document.body && active.getAttribute('aria-hidden') !== 'true') {
+        previouslyFocusedEl = active;
+      } else {
+        previouslyFocusedEl = null;
+      }
+    }
+  },
+);
+
+function handleCloseAutoFocus(ev: Event): void {
+  // Never restore focus onto the 0x0 aria-hidden anchor span.
+  ev.preventDefault();
+  const target = previouslyFocusedEl;
+  previouslyFocusedEl = null;
+  if (target && target.isConnected && target.getAttribute('aria-hidden') !== 'true') {
+    target.focus({ preventScroll: true });
+  }
+}
+
 function handleWindowKeyDown(ev: KeyboardEvent): void {
   if (ev.key === 'Escape' && props.open) {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
     emit('close');
   }
 }
@@ -60,16 +87,16 @@ function handleOpenUpdate(nextOpen: boolean): void {
 }
 
 onMounted(() => {
-  window.addEventListener('keydown', handleWindowKeyDown);
+  window.addEventListener('keydown', handleWindowKeyDown, true);
 });
 
 onUnmounted(() => {
-  window.removeEventListener('keydown', handleWindowKeyDown);
+  window.removeEventListener('keydown', handleWindowKeyDown, true);
 });
 </script>
 
 <template>
-  <DropdownMenuRoot :open="open" :modal="false" @update:open="handleOpenUpdate">
+  <DropdownMenuRoot :open="props.open" :modal="false" @update:open="handleOpenUpdate">
     <DropdownMenuTrigger as-child>
       <span
         class="fixed w-0 h-0 pointer-events-none"
@@ -96,6 +123,7 @@ onUnmounted(() => {
             attrs.class as string | undefined,
           )
         "
+        @close-auto-focus="handleCloseAutoFocus"
       >
         <slot />
       </DropdownMenuContent>

@@ -3,7 +3,7 @@ import path from 'node:path';
 import { mount } from '@vue/test-utils';
 import { XCadClient } from '@xcad/sdk';
 import { describe, expect, it, vi } from 'vitest';
-import { defineComponent, h } from 'vue';
+import { defineComponent, h, nextTick } from 'vue';
 import App from './App.vue';
 import Badge from './components/ui/badge/Badge.vue';
 import Button from './components/ui/button/Button.vue';
@@ -73,6 +73,9 @@ describe('M3a Tailwind v4 semantic token foundation', () => {
     // Scrollbar color configured with WCAG contrast, and NEVER transitioned.
     expect(css).toMatch(/scrollbar-color\s*:/);
     expect(css).not.toMatch(/transition[^;]*scrollbar-color/);
+
+    // Explicit 4px Tailwind spacing base so root 12px font-size never shrinks rem spacing tokens.
+    expect(css).toMatch(/--spacing:\s*4px;/);
   });
 });
 
@@ -538,6 +541,7 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     const searchInput = wrapper.get('[data-testid="search-input"]').element as HTMLInputElement;
     searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', bubbles: true }));
     searchInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true }));
+    await nextTick();
     expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe('false');
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
     // TextSearchPanel also respects <= 300px floating panel contract.
@@ -546,6 +550,7 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     // F3 calls preventDefault() so browser native find bar never hijacks CAD shortcuts.
     const f3Ev = new KeyboardEvent('keydown', { key: 'F3', cancelable: true });
     window.dispatchEvent(f3Ev);
+    await nextTick();
     expect(f3Ev.defaultPrevented).toBe(true);
 
     // When modal DisplaySettingsDialog is open, single-key shortcuts ('z', 'l') are blocked.
@@ -553,10 +558,170 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z' }));
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l' }));
+    await nextTick();
     expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe('false');
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
 
     wrapper.unmount();
+    client.dispose();
+  });
+
+  it('omits aria-pressed on ordinary action buttons, supports uncontrolled Popover/DropdownMenu opening, prevents duplicate Tabs emits, ignores Alt+Arrow & key repeat, and isolates Escape between ContextMenu and LayerPanel', async () => {
+    // 1. Ordinary action Button / IconButton MUST omit aria-pressed and data-state when pressed is omitted.
+    const actionBtn = mount(Button, { slots: { default: () => '打开图纸' } });
+    expect(actionBtn.attributes('aria-pressed')).toBeUndefined();
+    expect(actionBtn.attributes('data-state')).toBeUndefined();
+    actionBtn.unmount();
+
+    const iconBtn = mount(IconButton, { props: { label: '关闭' }, slots: { default: () => 'X' } });
+    expect(iconBtn.attributes('aria-pressed')).toBeUndefined();
+    expect(iconBtn.attributes('data-state')).toBeUndefined();
+    iconBtn.unmount();
+
+    // 2. Uncontrolled Popover, DropdownMenu, and Tooltip open via trigger interaction when open prop is omitted.
+    const unctrlPop = mount(Popover, {
+      slots: {
+        trigger: '<button type="button" data-testid="u-pop-trigger">触发</button>',
+        default: '<div data-testid="u-pop-content">非受控内容</div>',
+      },
+      attachTo: document.body,
+    });
+    expect(unctrlPop.find('[data-testid="u-pop-content"]').exists()).toBe(false);
+    await unctrlPop.get('[data-testid="u-pop-trigger"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(unctrlPop.find('[data-testid="u-pop-content"]').exists()).toBe(true);
+    });
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      expect(unctrlPop.find('[data-testid="u-pop-content"]').exists()).toBe(false);
+    });
+    unctrlPop.unmount();
+
+    const unctrlDd = mount(DropdownMenu, {
+      props: { label: '非受控菜单' },
+      slots: {
+        trigger: '<button type="button" data-testid="u-dd-trigger">下拉</button>',
+        default: () => [h(DropdownMenuItem, { 'data-testid': 'u-dd-item' }, () => '选项一')],
+      },
+      attachTo: document.body,
+    });
+    expect(unctrlDd.find('[data-testid="u-dd-item"]').exists()).toBe(false);
+    await unctrlDd.get('[data-testid="u-dd-trigger"]').trigger('click', { button: 0, ctrlKey: false });
+    await vi.waitFor(() => {
+      expect(unctrlDd.find('[data-testid="u-dd-item"]').exists()).toBe(true);
+    });
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      expect(unctrlDd.find('[data-testid="u-dd-item"]').exists()).toBe(false);
+    });
+    unctrlDd.unmount();
+
+    const unctrlTip = mount(Tooltip, {
+      props: { text: '提示说明', delayDuration: 0 },
+      slots: {
+        default: '<button type="button" data-testid="u-tip-trigger">按钮</button>',
+      },
+      attachTo: document.body,
+    });
+    await unctrlTip.get('[data-testid="u-tip-trigger"]').trigger('focus');
+    await vi.waitFor(() => {
+      expect(unctrlTip.text()).toContain('提示说明');
+    });
+    unctrlTip.unmount();
+
+    // 3. TabsTrigger does not emit duplicate update:modelValue on mousedown + click sequence.
+    const onTabUpdate = vi.fn();
+    const TabsDupHost = defineComponent({
+      setup() {
+        return () =>
+          h(Tabs, { defaultValue: 'a', 'onUpdate:modelValue': onTabUpdate }, () => [
+            h(TabsList, { label: '重复检查' }, () => [
+              h(TabsTrigger, { value: 'a', 'data-testid': 'dup-a' }, () => 'A'),
+              h(TabsTrigger, { value: 'b', 'data-testid': 'dup-b' }, () => 'B'),
+            ]),
+          ]);
+      },
+    });
+    const tabsDupWrap = mount(TabsDupHost);
+    const tabB = tabsDupWrap.get('[data-testid="dup-b"]');
+    await tabB.trigger('mousedown', { button: 0 });
+    await tabB.trigger('click');
+    expect(onTabUpdate).toHaveBeenCalledTimes(1);
+    expect(onTabUpdate).toHaveBeenCalledWith('b');
+    tabsDupWrap.unmount();
+
+    // 4. FloatingToolbar ignores Alt+ArrowRight (browser history) and calls scrollIntoView on ArrowRight.
+    const scrollSpy = vi.fn();
+    const TbHost = defineComponent({
+      setup() {
+        return () =>
+          h(FloatingToolbar, { label: '溢出栏', orientation: 'horizontal' }, () => [
+            h(Button, { 'data-testid': 'ov-1' }, () => '一'),
+            h(Button, { 'data-testid': 'ov-2' }, () => '二'),
+          ]);
+      },
+    });
+    const tbWrap = mount(TbHost, { attachTo: document.body });
+    const ov1 = tbWrap.get('[data-testid="ov-1"]').element as HTMLButtonElement;
+    const ov2 = tbWrap.get('[data-testid="ov-2"]').element as HTMLButtonElement;
+    ov2.scrollIntoView = scrollSpy;
+    ov1.focus();
+    const altEv = new KeyboardEvent('keydown', { key: 'ArrowRight', altKey: true, cancelable: true, bubbles: true });
+    ov1.dispatchEvent(altEv);
+    await nextTick();
+    expect(altEv.defaultPrevented).toBe(false);
+    expect(document.activeElement).toBe(ov1);
+    await tbWrap.get('[role="toolbar"]').trigger('keydown', { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(ov2);
+    expect(scrollSpy).toHaveBeenCalled();
+    tbWrap.unmount();
+
+    // 5. Dialog with closedBy="none" prevents native cancel event.
+    const lockedDlg = mount(Dialog, {
+      props: { open: true, title: '锁定弹窗', titleId: 'locked-title', closedBy: 'none' },
+      attrs: { 'data-testid': 'locked-dlg' },
+    });
+    const cancelEv = new Event('cancel', { cancelable: true });
+    lockedDlg.get('[data-testid="locked-dlg"]').element.dispatchEvent(cancelEv);
+    expect(cancelEv.defaultPrevented).toBe(true);
+    lockedDlg.unmount();
+
+    // 6. LayerPanel + ContextMenu open -> single Escape closes ONLY ContextMenu (LayerPanel stays open)
+    //    and does not move focus onto aria-hidden="true" anchor, and repeat 'l'/'z' keys are ignored.
+    const client = createStubClient();
+    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+
+    // Non-toggle button on App omits aria-pressed.
+    expect(appWrap.get('[data-testid="btn-open-drawing"]').attributes('aria-pressed')).toBeUndefined();
+    expect(appWrap.get('[data-testid="tool-fit"]').attributes('aria-pressed')).toBeUndefined();
+
+    // Open LayerPanel via 'l', confirm repeated 'l' does not flicker it closed.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', repeat: false }));
+    await nextTick();
+    expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', repeat: true }));
+    await nextTick();
+    expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+    // Right-click canvas to open ContextMenu while LayerPanel is open.
+    await appWrap.get('[data-testid="cad-canvas"]').trigger('contextmenu', { clientX: 200, clientY: 180 });
+    expect(appWrap.find('[data-testid="canvas-context-menu"]').exists()).toBe(true);
+
+    // First Escape closes ONLY ContextMenu; LayerPanel MUST stay open!
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      expect(appWrap.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
+    });
+    expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+    expect((document.activeElement as HTMLElement | null)?.getAttribute('aria-hidden')).not.toBe('true');
+
+    // Second Escape closes LayerPanel.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+    });
+
+    appWrap.unmount();
     client.dispose();
   });
 });

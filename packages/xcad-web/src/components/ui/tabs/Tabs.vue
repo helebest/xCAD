@@ -35,6 +35,7 @@ const activeValue = computed(() => props.modelValue ?? localValue.value);
 
 function handleUpdate(val: string | number): void {
   const next = String(val);
+  if (next === activeValue.value) return;
   localValue.value = next;
   emit('update:modelValue', next);
 }
