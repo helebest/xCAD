@@ -1334,33 +1334,19 @@ export class XCadViewer {
       vertexRte = [ptsRte[0]![0] + t * da[0]!, ptsRte[0]![1] + t * da[1]!];
     }
 
-    // Match the active true-space sector rays back to RTE-space ray directions so twisted/mirrored VPT0 arcs align.
+    // Match the active true-space sector rays back to RTE-space segment directions directly
+    // from already-unprojected endpoints (`a1-a0`, `b1-b0`) to avoid cancellation at geodetic targets.
     let ray1RteAngleRad = ray1AngleRad;
     let ray2RteAngleRad = ray2AngleRad;
     if (!isParallel && la > 1e-12 && lb > 1e-12) {
-      const candDirs: [number, number][] = [
-        [da[0]! / la, da[1]! / la],
-        [-da[0]! / la, -da[1]! / la],
-        [db[0]! / lb, db[1]! / lb],
-        [-db[0]! / lb, -db[1]! / lb],
+      const trueDa: [number, number] = [a1[0] - a0[0], a1[1] - a0[1]];
+      const trueDb: [number, number] = [b1[0] - b0[0], b1[1] - b0[1]];
+      const mapped = [
+        { rteAng: Math.atan2(da[1]!, da[0]!), trueAng: Math.atan2(trueDa[1], trueDa[0]) },
+        { rteAng: Math.atan2(-da[1]!, -da[0]!), trueAng: Math.atan2(-trueDa[1], -trueDa[0]) },
+        { rteAng: Math.atan2(db[1]!, db[0]!), trueAng: Math.atan2(trueDb[1], trueDb[0]) },
+        { rteAng: Math.atan2(-db[1]!, -db[0]!), trueAng: Math.atan2(-trueDb[1], -trueDb[0]) },
       ];
-      const step = Math.max(1e-3, Math.min(la, lb) * 0.25);
-      const baseTrue = record
-        ? this.unprojectRteWithRecord(record, resolvedSpace, vertexRte[0], vertexRte[1]).true2
-        : vertexTrue;
-      const mapped = candDirs.map((dir) => {
-        const probeRte: [number, number] = [
-          vertexRte[0] + dir[0] * step,
-          vertexRte[1] + dir[1] * step,
-        ];
-        const probeTrue = record
-          ? this.unprojectRteWithRecord(record, resolvedSpace, probeRte[0], probeRte[1]).true2
-          : probeRte;
-        return {
-          rteAng: Math.atan2(dir[1], dir[0]),
-          trueAng: Math.atan2(probeTrue[1] - baseTrue[1], probeTrue[0] - baseTrue[0]),
-        };
-      });
       const angDist = (a: number, b: number) => {
         let d = (a - b) % (Math.PI * 2);
         if (d > Math.PI) d -= Math.PI * 2;
@@ -1429,6 +1415,11 @@ export class XCadViewer {
     const vRte: [number, number] = [vertexWorld.x - ox, vertexWorld.y - oy];
     const p1Rte: [number, number] = [p1World.x - ox, p1World.y - oy];
     const p2Rte: [number, number] = [p2World.x - ox, p2World.y - oy];
+    const d1x = p1Rte[0] - vRte[0];
+    const d1y = p1Rte[1] - vRte[1];
+    const d2x = p2Rte[0] - vRte[0];
+    const d2y = p2Rte[1] - vRte[1];
+    const degenerateRte = Math.hypot(d1x, d1y) <= 1e-12 || Math.hypot(d2x, d2y) <= 1e-12;
     return {
       kind: 'angle',
       mode: 'three-point',
@@ -1441,8 +1432,8 @@ export class XCadViewer {
       vertexTrue: [raw[4] ?? v[0], raw[5] ?? v[1]],
       ray1AngleRad: raw[7] ?? 0,
       ray2AngleRad: raw[8] ?? 0,
-      ray1RteAngleRad: Math.atan2(p1Rte[1] - vRte[1], p1Rte[0] - vRte[0]),
-      ray2RteAngleRad: Math.atan2(p2Rte[1] - vRte[1], p2Rte[0] - vRte[0]),
+      ray1RteAngleRad: degenerateRte ? 0 : Math.atan2(d1y, d1x),
+      ray2RteAngleRad: degenerateRte ? 0 : Math.atan2(d2y, d2x),
       pointsRte: [vRte, p1Rte, p2Rte],
     };
   }

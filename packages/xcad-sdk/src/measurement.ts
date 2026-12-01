@@ -309,9 +309,9 @@ function clampPrecision(precision: number): number {
   return Math.min(6, Math.max(0, Math.round(precision)));
 }
 
-function extractDocScopeKey(docOrSessionKey: string): string {
-  const sep = docOrSessionKey.indexOf(':');
-  return sep >= 0 ? docOrSessionKey.slice(0, sep) : docOrSessionKey;
+function extractDocScopeFromSessionKey(sessionKey: string): string {
+  const sep = sessionKey.lastIndexOf(':');
+  return sep > 0 ? sessionKey.slice(0, sep) : sessionKey;
 }
 
 /**
@@ -348,27 +348,35 @@ export class MeasurementSessionStore {
     this.precision = clampPrecision(precision);
   }
 
+  getSourceUnitOverrideForDoc(docId: string): number | null {
+    return this.docSourceUnitOverrides.get(docId) ?? null;
+  }
+
+  setSourceUnitOverrideForDoc(docId: string, code: number | null): void {
+    if (code === null) {
+      this.docSourceUnitOverrides.delete(docId);
+      return;
+    }
+    if (Number.isInteger(code) && code >= 0 && code <= 24) {
+      this.docSourceUnitOverrides.set(docId, code);
+    }
+  }
+
   getSourceUnitOverride(docOrSessionKey?: string): number | null {
     if (docOrSessionKey !== undefined) {
-      const docKey = extractDocScopeKey(docOrSessionKey);
-      if (this.docSourceUnitOverrides.has(docKey)) {
-        return this.docSourceUnitOverrides.get(docKey) ?? null;
+      if (this.docSourceUnitOverrides.has(docOrSessionKey)) {
+        return this.docSourceUnitOverrides.get(docOrSessionKey) ?? null;
       }
-      return null;
+      const docKey = extractDocScopeFromSessionKey(docOrSessionKey);
+      return this.docSourceUnitOverrides.get(docKey) ?? null;
     }
     return this.sourceUnitOverride;
   }
 
   setSourceUnitOverride(code: number | null, docOrSessionKey?: string): void {
     if (docOrSessionKey !== undefined) {
-      const docKey = extractDocScopeKey(docOrSessionKey);
-      if (code === null) {
-        this.docSourceUnitOverrides.delete(docKey);
-        return;
-      }
-      if (Number.isInteger(code) && code >= 0 && code <= 24) {
-        this.docSourceUnitOverrides.set(docKey, code);
-      }
+      const docKey = extractDocScopeFromSessionKey(docOrSessionKey);
+      this.setSourceUnitOverrideForDoc(docKey, code);
       return;
     }
     if (code === null) {
@@ -522,17 +530,16 @@ export class MeasurementSessionStore {
 
   /** Releases all layout sessions, calibrations, and per-drawing `$INSUNITS` override for a closed document. */
   disposeDocument(docId: string): void {
-    const docKey = extractDocScopeKey(docId);
-    this.docSourceUnitOverrides.delete(docKey);
-    const sessionPrefix = `${docKey}:`;
+    this.docSourceUnitOverrides.delete(docId);
     for (const sKey of Array.from(this.sessions.keys())) {
-      if (sKey === docKey || sKey.startsWith(sessionPrefix)) {
+      if (sKey === docId || extractDocScopeFromSessionKey(sKey) === docId) {
         this.sessions.delete(sKey);
       }
     }
-    const exactCalPrefix = `${docKey}::`;
     for (const cKey of Array.from(this.calibrations.keys())) {
-      if (cKey.startsWith(sessionPrefix) || cKey.startsWith(exactCalPrefix)) {
+      const sep = cKey.lastIndexOf('::');
+      const sKey = sep >= 0 ? cKey.slice(0, sep) : cKey;
+      if (sKey === docId || extractDocScopeFromSessionKey(sKey) === docId) {
         this.calibrations.delete(cKey);
       }
     }

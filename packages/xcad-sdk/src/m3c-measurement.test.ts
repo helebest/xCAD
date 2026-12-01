@@ -611,10 +611,10 @@ describe('M3c XCadViewer End-to-End WASM Measurement APIs (Cycle 11)', () => {
       }
     }
 
-    // 2. Per-drawing sourceUnitOverride isolation (docA -> meters does NOT affect docB in mm)
+    // 2. Per-drawing sourceUnitOverride isolation (including colons inside docIds like urn:a vs urn:b)
     const store = new MeasurementSessionStore();
-    const sA = 'docA:model';
-    const sB = 'docB:model';
+    const sA = 'urn:a:model';
+    const sB = 'urn:b:model';
     const lenA = store.addItem(sA, {
       kind: 'length',
       space: MODEL_SPACE,
@@ -641,7 +641,7 @@ describe('M3c XCadViewer End-to-End WASM Measurement APIs (Cycle 11)', () => {
       p0True: [0, 0],
       p1True: [50, 0],
     });
-    store.setSourceUnitOverride(6, sA); // 6 = meters ONLY on docA
+    store.setSourceUnitOverrideForDoc('urn:a', 6); // 6 = meters ONLY on urn:a
     const metaMm = { insUnits: 4, measurement: 1 };
     expect(store.evaluateItem(lenA, metaMm).primaryValue).toBeCloseTo(2000, 6);
     expect(store.evaluateItem(lenB, metaMm).primaryValue).toBeCloseTo(50, 6);
@@ -669,12 +669,12 @@ describe('M3c XCadViewer End-to-End WASM Measurement APIs (Cycle 11)', () => {
     });
     expect(store.evaluateItem(straight3pt, metaMm).primaryFormatted).toBe('180.00°');
 
-    // 4. disposeSession & disposeDocument release records, calibrations, and per-doc overrides
+    // 4. disposeSession & disposeDocument release records, calibrations, and per-doc overrides without touching sibling urn:b
     store.setCalibrationFactor(sA, 'model', 3.0);
-    store.disposeDocument('docA');
+    store.disposeDocument('urn:a');
     expect(store.getItems(sA)).toHaveLength(0);
     expect(store.getCalibration(sA, 'model').factor).toBe(1.0);
-    expect(store.getSourceUnitOverride(sA)).toBeNull();
+    expect(store.getSourceUnitOverrideForDoc('urn:a')).toBeNull();
     expect(store.getItems(sB)).toHaveLength(2);
     store.setCalibrationFactor(sB, 'model', 2.5);
     store.disposeSession(sB);

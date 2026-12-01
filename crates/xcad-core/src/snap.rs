@@ -653,14 +653,12 @@ fn is_layer_visible(layer_id: u16, bitset: &[u32]) -> bool {
 
 #[inline]
 fn wrap_tau_snap(a: f64) -> f64 {
-    if !a.is_finite() {
+    if !a.is_finite() || a.abs() > 1.0e15 {
         return 0.0;
     }
     let r = a - (a / TAU).floor() * TAU;
-    if r >= TAU {
+    if !(0.0..TAU).contains(&r) {
         0.0
-    } else if r < 0.0 {
-        r + TAU
     } else {
         r
     }
@@ -1112,6 +1110,25 @@ impl SnapScene {
             &rect_verts
         };
 
+        let on_clip_edge = |p: [f64; 2]| -> bool {
+            let pn = poly.len();
+            for i in 0..pn {
+                let e0 = [f64::from(poly[i][0]), f64::from(poly[i][1])];
+                let e1 = [
+                    f64::from(poly[(i + 1) % pn][0]),
+                    f64::from(poly[(i + 1) % pn][1]),
+                ];
+                let (_, edge_d_sq) = closest_pt_on_seg(p, e0, e1);
+                if edge_d_sq <= 1.0e-12 {
+                    return true;
+                }
+            }
+            false
+        };
+        if on_clip_edge(pt) {
+            return Some((pt, d_sq));
+        }
+
         let n = poly.len();
         for i in 0..n {
             let e0 = [f64::from(poly[i][0]), f64::from(poly[i][1])];
@@ -1123,16 +1140,24 @@ impl SnapScene {
                 consider_pt(ip);
             }
         }
+        if on_clip_edge(a) {
+            consider_pt(a);
+        }
+        if on_clip_edge(b) {
+            consider_pt(b);
+        }
         best
     }
 
-    /// Computes distance from `pt` to the viewport-clipped visible boundary of `ring`.
+    /// Computes distance from `pt` to the viewport-clipped visible boundary of `ring`,
+    /// pruning edges whose unconstrained distance exceeds `limit_sq`.
     fn dist_to_visible_ring_boundary(
         &self,
         pt: [f64; 2],
         ring: &XcfRingRecord,
         loops: &[XcfRingLoop],
         verts: &[XcfRingVertex],
+        limit_sq: f64,
     ) -> f64 {
         let l_start = ring.loop_start as usize;
         let l_end = l_start.saturating_add(ring.loop_count as usize);
@@ -1140,6 +1165,7 @@ impl SnapScene {
             return f64::INFINITY;
         };
         let mut best_sq = f64::INFINITY;
+        let mut cutoff_sq = limit_sq;
         for lp in ring_loops {
             let v_start = lp.vert_start as usize;
             let v_end = v_start.saturating_add(lp.vert_count as usize);
@@ -1156,10 +1182,17 @@ impl SnapScene {
                     f64::from(vs[(i + 1) % n].pos_rte[0]),
                     f64::from(vs[(i + 1) % n].pos_rte[1]),
                 ];
+                let (_, raw_d_sq) = closest_pt_on_seg(pt, a, b);
+                if raw_d_sq > cutoff_sq {
+                    continue;
+                }
                 if let Some((_, d_sq)) = self.closest_visible_pt_on_seg(pt, a, b, ring.viewport_id)
                 {
                     if d_sq < best_sq {
                         best_sq = d_sq;
+                        if d_sq < cutoff_sq {
+                            cutoff_sq = d_sq;
+                        }
                     }
                 }
             }
@@ -1772,11 +1805,18 @@ impl SnapScene {
                 if !self.point_passes_viewport(cursor_rte, ring.viewport_id) {
                     continue;
                 }
+                let cur_best_d = if ring.viewport_id == 0 {
+                    best_boundary_paper.map_or(radius_rte, |b| b.2 + 1.0e-5)
+                } else {
+                    best_boundary_vp.map_or(radius_rte, |b| b.2 + 1.0e-5)
+                };
+                let limit_sq = cur_best_d.min(radius_rte).powi(2);
                 let b_dist = self.dist_to_visible_ring_boundary(
                     cursor_rte,
                     &ring,
                     &slot.ring_loops,
                     &slot.ring_verts,
+                    limit_sq,
                 );
                 let inside =
                     point_in_ring_evenodd(cursor_rte, &ring, &slot.ring_loops, &slot.ring_verts);

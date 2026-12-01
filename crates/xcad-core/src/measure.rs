@@ -298,14 +298,12 @@ pub struct CoordinateMeasurement {
 }
 
 fn wrap_tau(a: f64) -> f64 {
-    if !a.is_finite() {
+    if !a.is_finite() || a.abs() > 1.0e15 {
         return 0.0;
     }
     let r = a - (a / TAU).floor() * TAU;
-    if r >= TAU {
+    if !(0.0..TAU).contains(&r) {
         0.0
-    } else if r < 0.0 {
-        r + TAU
     } else {
         r
     }
@@ -1918,13 +1916,13 @@ mod tests {
 
     #[test]
     fn hardening_subunit_bowtie_tilted_wcs_coord_and_bounded_wrap_tau() {
-        // 1. Sub-unit (1e-3 m wide) self-intersecting bowtie must not be zeroed by a 1.0 coord floor.
-        let tiny_bowtie = [[0.0, 0.0], [1.0e-3, 1.0e-3], [1.0e-3, 0.0], [0.0, 1.0e-3]];
+        // 1. Sub-unit (1e-6 wide) self-intersecting bowtie (area 5e-13 < old 1e-12 floor) must not be zeroed.
+        let tiny_bowtie = [[0.0, 0.0], [1.0e-6, 1.0e-6], [1.0e-6, 0.0], [0.0, 1.0e-6]];
         let tiny_res = measure_polygon_area_true(&tiny_bowtie, false).expect("tiny bowtie");
         assert!(tiny_res.is_self_intersecting);
-        // Exact area = 2 triangles of base 1e-3 and height 0.5e-3 => 0.5e-6
+        // Exact area = 2 triangles of base 1e-6 and height 0.5e-6 => 5e-13
         assert!(
-            (tiny_res.area - 0.5e-6).abs() < 1.0e-12,
+            (tiny_res.area - 0.5e-12).abs() < 1.0e-18,
             "area={}",
             tiny_res.area
         );

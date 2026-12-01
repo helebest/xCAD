@@ -364,7 +364,8 @@ const measurePrecision = computed<number>(() => {
 
 const measureSourceUnitOverride = computed<number | null>(() => {
   void measureVersion.value;
-  return measureStore.getSourceUnitOverride(activeSceneKey.value ?? undefined);
+  if (!activeDocId.value) return null;
+  return measureStore.getSourceUnitOverrideForDoc(activeDocId.value);
 });
 
 const activeMeasureItems = computed<EvaluatedMeasurement[]>(() => {
@@ -598,6 +599,8 @@ function clearTwoPointCalState(): void {
   twoPointCalPointsWorld.value = [];
   twoPointCalSpace.value = null;
   lockedViewportId.value = null;
+  snapBasePoint.value = null;
+  redrawSnapOverlay();
 }
 
 function addCommittedMeasurement(input: MeasurementRecordInput): MeasurementRecord | null {
@@ -716,7 +719,10 @@ function handleStartTwoPointCalibrationPick(): void {
   measureActive.value = true;
   twoPointCalActive.value = true;
   twoPointCalPointsWorld.value = [];
-  twoPointCalSpace.value = null;
+  const chosenSpace = calibrationTargetSpace.value;
+  twoPointCalSpace.value = chosenSpace;
+  lockedViewportId.value =
+    chosenSpace && chosenSpace.kind === 'viewport' ? chosenSpace.viewportId : null;
   twoPointPending.value = null;
 }
 
@@ -753,7 +759,8 @@ function handleSetMeasurePrecision(precision: number): void {
 }
 
 function handleSetMeasureSourceUnitOverride(code: number | null): void {
-  measureStore.setSourceUnitOverride(code, activeSceneKey.value ?? undefined);
+  if (!activeDocId.value) return;
+  measureStore.setSourceUnitOverrideForDoc(activeDocId.value, code);
   measureVersion.value += 1;
 }
 
@@ -772,15 +779,8 @@ async function handleFocusMeasurement(item: EvaluatedMeasurement): Promise<void>
   }
 }
 
-async function handleCopyMeasurement(item: EvaluatedMeasurement): Promise<void> {
-  const text = formatEvaluatedPrimary(item);
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-    }
-  } catch {
-    // Ignore clipboard permission errors in restricted contexts.
-  }
+function handleCopyMeasurement(_item: EvaluatedMeasurement): void {
+  // Single clipboard write is executed & confirmed inside MeasureLedgerPanel.vue.
 }
 
 function handleRemoveMeasurement(id: string): void {
@@ -893,23 +893,42 @@ function computeTwoLineSectorCursorWorld(
   const t = ((lineB[0].x - lineA[0].x) * dby - (lineB[0].y - lineA[0].y) * dbx) / cr;
   const vx = lineA[0].x + t * dax;
   const vy = lineA[0].y + t * day;
-  const u1x = pickA.x - vx;
-  const u1y = pickA.y - vy;
-  const u2x = pickB.x - vx;
-  const u2y = pickB.y - vy;
-  const r1 = Math.hypot(u1x, u1y);
-  const r2 = Math.hypot(u2x, u2y);
-  if (r1 <= 1e-9 || r2 <= 1e-9) {
-    return pickB;
-  }
-  const bx = u1x / r1 + u2x / r2;
-  const by = u1y / r1 + u2y / r2;
+  const dot1 = (pickA.x - vx) * dax + (pickA.y - vy) * day;
+  const dot2 = (pickB.x - vx) * dbx + (pickB.y - vy) * dby;
+  const s1 = dot1 >= 0 ? 1 : -1;
+  const s2 = dot2 >= 0 ? 1 : -1;
+  const u1x = (s1 * dax) / la;
+  const u1y = (s1 * day) / la;
+  const u2x = (s2 * dbx) / lb;
+  const u2y = (s2 * dby) / lb;
+  const bx = u1x + u2x;
+  const by = u1y + u2y;
   const bl = Math.hypot(bx, by);
   if (bl <= 1e-9) {
     return pickB;
   }
-  const step = Math.max(1e-3, Math.min(r1, r2) * 0.5);
+  const step = Math.max(1e-3, Math.min(la, lb) * 0.5);
   return { x: vx + (bx / bl) * step, y: vy + (by / bl) * step };
+}
+
+function resolveUnlockedSpaceAtWorld(
+  rawWorld: WorldCoords,
+  pt: WorldCoords,
+  snappedVptId: number | null,
+): MeasureSpaceDescriptor {
+  if (!viewer || viewer.isDisposed()) return defaultLayoutMeasureSpace.value;
+  let pickedVpId = snappedVptId;
+  if (pickedVpId === null && isActivePaperLayout.value) {
+    const primPick = viewer.queryPickPrimitiveAtWorld(rawWorld.x, rawWorld.y);
+    if (primPick) {
+      if (primPick.viewportId === 0) {
+        pickedVpId = 0;
+      } else if (viewer.isPointInLockedViewportAtWorld(pt.x, pt.y, primPick.viewportId)) {
+        pickedVpId = primPick.viewportId;
+      }
+    }
+  }
+  return viewer.resolveMeasureSpaceAtWorld(pt.x, pt.y, pickedVpId);
 }
 
 function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleClickTail = false): void {
@@ -938,16 +957,8 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
   const snappedWorld: WorldCoords = freshSnap ? { x: freshSnap.x, y: freshSnap.y } : rawWorld;
   const snappedVptId = freshSnap ? freshSnap.viewportId : null;
 
-  const resolveFirstPickSpace = (pt: WorldCoords): MeasureSpaceDescriptor => {
-    let pickedVpId = snappedVptId;
-    if (pickedVpId === null && isActivePaperLayout.value) {
-      const primPick = viewer!.queryPickPrimitiveAtWorld(rawWorld.x, rawWorld.y);
-      if (primPick) {
-        pickedVpId = primPick.viewportId;
-      }
-    }
-    return viewer!.resolveMeasureSpaceAtWorld(pt.x, pt.y, pickedVpId);
-  };
+  const resolveFirstPickSpace = (pt: WorldCoords): MeasureSpaceDescriptor =>
+    resolveUnlockedSpaceAtWorld(rawWorld, pt, snappedVptId);
 
   const verifyLockedViewport = (pt: WorldCoords): boolean => {
     if (lockedViewportId.value === null) return true;
@@ -962,9 +973,13 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
   // 1. Interactive 2-Point Reference Calibration Pick Mode
   if (twoPointCalActive.value) {
     if (twoPointCalPointsWorld.value.length === 0) {
-      const sp = resolveFirstPickSpace(snappedWorld);
-      twoPointCalSpace.value = sp;
-      lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+      if (twoPointCalSpace.value) {
+        if (!verifyLockedViewport(snappedWorld)) return;
+      } else {
+        const sp = resolveFirstPickSpace(snappedWorld);
+        twoPointCalSpace.value = sp;
+        lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
+      }
       twoPointCalPointsWorld.value = [snappedWorld];
       snapBasePoint.value = snappedWorld;
       refreshActiveSnap();
@@ -985,7 +1000,6 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
     };
     calibrationTargetSpace.value = sp;
     clearTwoPointCalState();
-    snapBasePoint.value = null;
     measureCalibrationOpen.value = true;
     return;
   }
@@ -2487,11 +2501,15 @@ onMounted(() => {
             }
             if (activeSceneKey.value) {
               try {
-                hoverMeasureSpace.value = viewer.resolveMeasureSpaceAtWorld(
-                  coords.x,
-                  coords.y,
-                  activeSnapResult.value?.viewportId ?? null,
-                );
+                const effPt: WorldCoords =
+                  snapEnabled.value && activeSnapResult.value
+                    ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
+                    : coords;
+                const snapVp =
+                  snapEnabled.value && activeSnapResult.value
+                    ? activeSnapResult.value.viewportId
+                    : null;
+                hoverMeasureSpace.value = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
               } catch {
                 hoverMeasureSpace.value = null;
               }

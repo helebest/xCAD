@@ -444,17 +444,19 @@ function drawCommittedRecord(
         );
       }
 
-      const a1 = -(record.ray1RteAngleRad ?? record.ray1AngleRad);
-      const a2 = -(record.ray2RteAngleRad ?? record.ray2AngleRad);
-      let ccwDelta = a2 - a1;
-      while (ccwDelta > Math.PI) ccwDelta -= Math.PI * 2;
-      while (ccwDelta < -Math.PI) ccwDelta += Math.PI * 2;
-      ctx.strokeStyle = strokeColor;
-      ctx.lineWidth = 1.6;
-      ctx.globalAlpha = 0.92;
-      ctx.beginPath();
-      ctx.arc(v[0], v[1], 28, a1, a1 + ccwDelta, ccwDelta < 0);
-      ctx.stroke();
+      if (!(record.angleDeg <= 1e-9 && record.isParallel)) {
+        const a1 = -(record.ray1RteAngleRad ?? record.ray1AngleRad);
+        const a2 = -(record.ray2RteAngleRad ?? record.ray2AngleRad);
+        let ccwDelta = a2 - a1;
+        while (ccwDelta > Math.PI) ccwDelta -= Math.PI * 2;
+        while (ccwDelta < -Math.PI) ccwDelta += Math.PI * 2;
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.6;
+        ctx.globalAlpha = 0.92;
+        ctx.beginPath();
+        ctx.arc(v[0], v[1], 28, a1, a1 + ccwDelta, ccwDelta < 0);
+        ctx.stroke();
+      }
 
       ctx.fillStyle = strokeColor;
       drawPointMarker(ctx, v[0], v[1], 3);
@@ -653,11 +655,22 @@ export function drawMeasurementOverlay(
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
+  const clipCache = new Map<number, readonly [number, number][] | null>();
   for (const item of items) {
-    const clipPoly =
-      item.record.space.kind === 'viewport' && item.record.space.viewportId !== null
-        ? (getViewportClipPolygon?.(item.record.space.viewportId) ?? null)
-        : null;
+    let clipPoly: readonly [number, number][] | null = null;
+    if (
+      item.record.space.kind === 'viewport' &&
+      item.record.space.viewportId !== null &&
+      getViewportClipPolygon
+    ) {
+      const vpId = item.record.space.viewportId;
+      if (clipCache.has(vpId)) {
+        clipPoly = clipCache.get(vpId) ?? null;
+      } else {
+        clipPoly = getViewportClipPolygon(vpId) ?? null;
+        clipCache.set(vpId, clipPoly);
+      }
+    }
     drawCommittedRecord(
       ctx,
       camera,
