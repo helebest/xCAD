@@ -637,6 +637,17 @@ fn translate_geometry_json_covers_all_16_markup_kinds_and_rejects_untranslatable
     // Untranslatable geometry with non-zero delta MUST return Err!
     let err = translate_geometry_json("line", "{}", delta).unwrap_err();
     assert!(err.contains("no translatable coordinates"), "err={err}");
+
+    // Partial, non-numeric, or wrong-arity/parity params MUST return Err!
+    assert!(translate_geometry_json("line", r#"{"params":[0.0,0.0,10.0,null]}"#, delta).is_err());
+    assert!(translate_geometry_json("line", r#"{"params":[0.0,0.0,10.0]}"#, delta).is_err());
+    assert!(translate_geometry_json("circle", r#"{"params":[1.0,2.0]}"#, delta).is_err());
+    assert!(translate_geometry_json(
+        "rev-cloud-poly",
+        r#"{"params":[4.0,0.0,0.0,1.0,1.0]}"#,
+        delta
+    )
+    .is_err());
 }
 
 #[tokio::test]
@@ -758,7 +769,7 @@ async fn reanchor_rejects_reshaped_untranslatable_tombstone_and_failed_target_la
         serde_json::from_slice(&to_bytes(a_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
     let ann_a_id = ann_a["annotationId"].as_str().unwrap().to_string();
 
-    // Reanchor on Reshaped MUST return 400 Bad Request!
+    // Reanchor on Reshaped with current baseRev=1 MUST return 400 Bad Request!
     let re_reshaped = app
         .clone()
         .oneshot(
@@ -776,6 +787,46 @@ async fn reanchor_rejects_reshaped_untranslatable_tombstone_and_failed_target_la
         .await
         .unwrap();
     assert_eq!(re_reshaped.status(), StatusCode::BAD_REQUEST);
+
+    // Advance annotation A's geometry via PATCH (itemRev -> 2, field_revs.geometry = 2),
+    // then send stale baseRev=1 to reanchor -> MUST return 409 Conflict BEFORE 400 Reshaped!
+    let patch_geom = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_a_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"baseRev": 1, "patch": {"geometry": {"params": [625.0, 515.0, 15.0]}}})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_geom.status(), StatusCode::OK);
+
+    let re_stale = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_a_id}/reanchor"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"targetRevId": rev2_id, "baseRev": 1}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re_stale.status(), StatusCode::CONFLICT);
+    let stale_body: Value =
+        serde_json::from_slice(&to_bytes(re_stale.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(stale_body["conflictingFields"][0], "geometry");
 
     // Annotation B on 0x100 (Moved in V2) with untranslatable `{}` geometry -> 400 (NOT 500!).
     let b_resp = app

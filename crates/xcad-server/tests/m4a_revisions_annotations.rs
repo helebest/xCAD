@@ -7,7 +7,48 @@ use serde_json::{json, Value};
 use std::io::Cursor;
 use tempfile::TempDir;
 use tower::ServiceExt;
+use xcad_core::{XcfCompression, XcfLayoutEntry, XcfMode, XcfScene, XcfSceneHead, XcfStringPool};
 use xcad_server::{build_app_router_with_config, ServerConfig};
+
+fn encode_minimal_xcf(layout_name: &str) -> Vec<u8> {
+    let mut pool = XcfStringPool::new();
+    let (name_off, name_len) = pool.push(layout_name).unwrap();
+    let scene = XcfScene {
+        head: XcfSceneHead {
+            wcs_extents: [0.0, 0.0, 100.0, 100.0],
+            origin_f64: [0.0, 0.0],
+            ltscale: 1.0,
+            ins_units: 4,
+            measurement: 1,
+            layout_kind: 0,
+            psltscale: 1,
+            bg_hint: 0,
+            reserved: [0; 6],
+        },
+        strings: pool.into_bytes(),
+        layouts: vec![XcfLayoutEntry {
+            extents_f64: [0.0, 0.0, 100.0, 100.0],
+            name_off,
+            name_len,
+            prim_count: 0,
+            layout_id: 0,
+            is_paper: 0,
+            flags: 0,
+        }],
+        layers: Vec::new(),
+        viewports: Vec::new(),
+        clip_verts: Vec::new(),
+        lines: Vec::new(),
+        tris: Vec::new(),
+        texts: Vec::new(),
+        entities: Vec::new(),
+        images: Vec::new(),
+        tiles: Vec::new(),
+        search_runs: Vec::new(),
+        char_boxes: Vec::new(),
+    };
+    scene.encode(XcfMode::Compact, XcfCompression::Raw).unwrap()
+}
 
 fn build_dxf_multipart(boundary: &str, filename: &str, dxf: &[u8]) -> Vec<u8> {
     let mut body = Vec::new();
@@ -527,8 +568,10 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
     let dir = TempDir::new().unwrap();
     let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
 
-    // Upload V1 (layout Model) and V2 under the same doc.
-    let dxf = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n5\r\n1A\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n100.0\r\n21\r\n0.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    // Upload V1 (layout "SheetV1") and V2 (layout "SheetV2") under the same doc so historical
+    // revision default-layout selection is genuinely distinct from latest revision!
+    let xcf_v1 = encode_minimal_xcf("SheetV1");
+    let xcf_v2 = encode_minimal_xcf("SheetV2");
     let r1 = app
         .clone()
         .oneshot(
@@ -536,7 +579,7 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
                 .method(Method::POST)
                 .uri("/api/v1/drawings")
                 .header(header::CONTENT_TYPE, "multipart/form-data; boundary=reg-1")
-                .body(Body::from(build_dxf_multipart("reg-1", "a.dxf", dxf)))
+                .body(Body::from(build_dxf_multipart("reg-1", "a.xcf", &xcf_v1)))
                 .unwrap(),
         )
         .await
@@ -555,7 +598,9 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
                 .method(Method::POST)
                 .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
                 .header(header::CONTENT_TYPE, "multipart/form-data; boundary=reg-2")
-                .body(Body::from(build_dxf_multipart("reg-2", "a_v2.dxf", dxf)))
+                .body(Body::from(build_dxf_multipart(
+                    "reg-2", "a_v2.xcf", &xcf_v2,
+                )))
                 .unwrap(),
         )
         .await
@@ -565,7 +610,22 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
         serde_json::from_slice(&to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
     let rev2_id = j2["revId"].as_str().unwrap().to_string();
 
-    // 1. Malformed JSON / missing required field returns structured 400 ApiError (never plain 422).
+    // 1a. Non-JSON Content-Type returns structured 415 Unsupported Media Type.
+    let bad_ct = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // 1b. Malformed JSON / missing required field returns structured 400 ApiError (never plain 422).
     let bad_json = app
         .clone()
         .oneshot(
@@ -614,8 +674,8 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
         .unwrap();
     assert_eq!(bad_snap.status(), StatusCode::NOT_FOUND);
     assert!(
-        !dir.path().join("vol_review_media_0001.xpk").exists(),
-        "nonexistent doc snapshot upload must not append to vol=3"
+        !dir.path().join("packs").join("vol_3_000001.xcpk").exists(),
+        "nonexistent doc snapshot upload must not append to packs/vol_3_000001.xcpk"
     );
 
     // 4. Create annotation: mismatched layoutId + revId returns 400.
@@ -712,7 +772,10 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
     let ann: Value =
         serde_json::from_slice(&to_bytes(created.into_body(), 64 * 1024).await.unwrap()).unwrap();
     let ann_id = ann["annotationId"].as_str().unwrap().to_string();
-    assert_eq!(ann["layoutName"], "Model");
+    assert_eq!(
+        ann["layoutName"], "SheetV1",
+        "revId-only create must default layoutName from rev1 (SheetV1), not latest rev2 (SheetV2)"
+    );
 
     // PATCH with baseRev == 0 -> 400; future baseRev == 99 -> 409.
     let zero_patch = app

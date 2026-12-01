@@ -261,9 +261,9 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
     .unwrap_err();
     assert_eq!(blank_err, AuthError::MalformedHeader);
 
-    // 2. Domain separation: a valid v2 token signature differs from v1 HMAC over the same payload,
-    //    so a scoped Viewer v2 token can NEVER downgrade to legacy v1 (role=Reviewer, doc_scope=None),
-    //    and a v2 token whose payload fails v2 claims validation (e.g. blank doc_scope) is rejected!
+    // 2. Disjoint derived signing key: a scoped Viewer v2 token MUST NOT verify under v1
+    //    (even when prepended with "xcad-bearer-v2:" or stripped of "v2."), preventing privilege
+    //    escalation to unscoped Reviewer!
     let v2_tok = issue_bearer_token_v2(
         &secret,
         &BearerV2Claims {
@@ -282,7 +282,18 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
         issue_bearer_token(&secret, &format!("v2.{}", v2_parts[1]), now + 3600).unwrap();
     assert_ne!(
         v2_tok, same_subject_v1,
-        "v2 HMAC must be domain-separated from v1 HMAC"
+        "v2 HMAC must use a disjoint derived key from v1 HMAC"
+    );
+    // 4-segment `v2.<seg>.<exp>.<sig>` is strictly reserved to v2 (never falls back to v1).
+    assert_eq!(
+        verify_bearer_claims(&secret, &same_subject_v1, now).unwrap_err(),
+        AuthError::InvalidSignature
+    );
+    // Prefixing `"xcad-bearer-v2:"` onto a valid v2 token MUST NOT pass v1 verification!
+    let prefixed_escalation = format!("xcad-bearer-v2:{v2_tok}");
+    assert_eq!(
+        verify_bearer_claims(&secret, &prefixed_escalation, now).unwrap_err(),
+        AuthError::InvalidSignature
     );
     // Stripping the v2. prefix must NOT pass v1 verification either.
     let stripped = v2_tok.strip_prefix("v2.").unwrap();
@@ -295,10 +306,10 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
     assert_eq!(claims.role, UserRole::Viewer);
     assert_eq!(claims.doc_scope.as_deref(), Some("doc-only"));
 
-    // 3. Legacy v1 token whose subject starts with "v2." must still authenticate cleanly!
-    let legacy_v2_subj = issue_bearer_token(&secret, "v2.legacy-user", now + 3600).unwrap();
+    // 3. Multi-segment legacy v1 token (non-4-segment, e.g. "v2.team.legacy-user") still authenticates cleanly!
+    let legacy_v2_subj = issue_bearer_token(&secret, "v2.team.legacy-user", now + 3600).unwrap();
     let legacy_claims = verify_bearer_claims(&secret, &legacy_v2_subj, now).unwrap();
-    assert_eq!(legacy_claims.sub, "v2.legacy-user");
+    assert_eq!(legacy_claims.sub, "v2.team.legacy-user");
     assert_eq!(legacy_claims.role, UserRole::Reviewer);
     assert_eq!(legacy_claims.doc_scope, None);
 
@@ -310,6 +321,7 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
     };
     let app = build_app_router_with_config(cfg).unwrap();
     let sess = app
+        .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/v1/session")
@@ -322,5 +334,20 @@ async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_reject
     assert_eq!(sess.status(), StatusCode::OK);
     let sess_json: Value =
         serde_json::from_slice(&to_bytes(sess.into_body(), 64 * 1024).await.unwrap()).unwrap();
-    assert_eq!(sess_json["user"]["sub"], "v2.legacy-user");
+    assert_eq!(sess_json["user"]["sub"], "v2.team.legacy-user");
+
+    let escalated_http = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/session")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {prefixed_escalation}"),
+                )
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(escalated_http.status(), StatusCode::UNAUTHORIZED);
 }

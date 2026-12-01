@@ -31,8 +31,35 @@ const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_DIM: u32 = 4_096;
 const MAX_SNAPSHOT_ALLOC: u64 = 64 * 1024 * 1024;
 
-/// Bounded JSON extractor that enforces `MAX_JSON_BODY_BYTES` before buffering the router's
-/// 256 MiB multipart limit and maps syntax/schema errors to structured `400 Bad Request` `ApiError`.
+fn is_json_content_type(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let mime = raw.split(';').next().unwrap_or("").trim();
+    mime.eq_ignore_ascii_case("application/json")
+        || (mime.len() > "application/+json".len()
+            && mime[..12].eq_ignore_ascii_case("application/")
+            && mime[mime.len() - 5..].eq_ignore_ascii_case("+json"))
+}
+
+fn is_body_length_limit_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let msg = e.to_string().to_ascii_lowercase();
+        if msg.contains("length limit exceeded") || msg.contains("body length limit") {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Bounded JSON extractor that enforces `Content-Type: application/json` (`415`), enforces
+/// `MAX_JSON_BODY_BYTES` (`413`) before buffering the router's 256 MiB multipart limit, and maps
+/// syntax/schema errors to structured `400 Bad Request` `ApiError`.
 pub(crate) struct AppJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for AppJson<T>
@@ -43,9 +70,20 @@ where
     type Rejection = ApiError;
 
     async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json_content_type(req.headers()) {
+            return Err(ApiError::unsupported_media_type(
+                "Content-Type must be application/json",
+            ));
+        }
         let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY_BYTES + 1)
             .await
-            .map_err(|_| ApiError::payload_too_large("JSON request body exceeds 4 MiB limit"))?;
+            .map_err(|err| {
+                if is_body_length_limit_error(&err) {
+                    ApiError::payload_too_large("JSON request body exceeds 4 MiB limit")
+                } else {
+                    ApiError::bad_request(format!("failed reading JSON request body: {err}"))
+                }
+            })?;
         if bytes.len() > MAX_JSON_BODY_BYTES {
             return Err(ApiError::payload_too_large(
                 "JSON request body exceeds 4 MiB limit",
@@ -866,6 +904,11 @@ pub(crate) async fn list_annotations_handler(
 
             let mut origins = HashMap::with_capacity(anchored_origin_keys.len());
             for (rev_id, lay_name) in anchored_origin_keys {
+                if rev_id == tid_d
+                    || !matches!(map.get(&lay_name), Some(TargetLayoutIndex::Ready { .. }))
+                {
+                    continue;
+                }
                 let origin = load_layout_origin_f64(&repo_d, &pack_d, &doc_d, &rev_id, &lay_name);
                 origins.insert((rev_id, lay_name), origin);
             }
@@ -963,6 +1006,15 @@ pub(crate) async fn reanchor_annotation_handler(
         if existing.deleted_at_ms.is_some() {
             return Ok(ReanchorStep::Done(
                 Box::new(AnnotationMutationOutcome::Deleted { latest: existing }),
+                replies,
+            ));
+        }
+        if body.base_rev > existing.item_rev || body.base_rev < existing.field_revs.geometry {
+            return Ok(ReanchorStep::Done(
+                Box::new(AnnotationMutationOutcome::Conflict {
+                    latest: existing,
+                    conflicting_fields: vec!["geometry".to_string()],
+                }),
                 replies,
             ));
         }

@@ -256,12 +256,41 @@ struct HelloFrame {
     user: Option<HelloUserOverride>,
 }
 
+const MAX_WS_DOC_ID_BYTES: usize = 128;
+const MAX_WS_LAYOUT_NAME_BYTES: usize = 256;
+
+fn percent_decode_query_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn uri_contains_forbidden_token_query(uri: &Uri) -> bool {
     let Some(query) = uri.query() else {
         return false;
     };
     query.split('&').any(|pair| {
-        let key = pair.split('=').next().unwrap_or("").trim();
+        let raw_key = pair.split('=').next().unwrap_or("");
+        let decoded = percent_decode_query_key(raw_key);
+        let key = decoded.trim();
         key.eq_ignore_ascii_case("token") || key.eq_ignore_ascii_case("access_token")
     })
 }
@@ -314,10 +343,15 @@ async fn recv_hello_frame(socket: &mut WebSocket) -> Result<HelloFrame, &'static
                 if parsed.msg_type != "hello" {
                     return Err("expected_hello");
                 }
-                if parsed.doc_id.trim().is_empty()
-                    || normalize_layout_name(&parsed.layout_name).is_empty()
-                {
+                let trimmed_doc = parsed.doc_id.trim();
+                let norm_layout = normalize_layout_name(&parsed.layout_name);
+                if trimmed_doc.is_empty() || norm_layout.is_empty() {
                     return Err("missing_room_target");
+                }
+                if trimmed_doc.len() > MAX_WS_DOC_ID_BYTES
+                    || norm_layout.len() > MAX_WS_LAYOUT_NAME_BYTES
+                {
+                    return Err("room_target_too_long");
                 }
                 return Ok(parsed);
             }
@@ -462,18 +496,28 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
         client_id: client_id.clone(),
     };
 
-    // Send unicast `presence.sync` to the joining client.
-    let sync_msg = json!({
-        "type": "presence.sync",
-        "clientId": client_id,
-        "docId": doc_id,
-        "layoutName": norm_layout,
-        "users": users,
-    });
-    if let Ok(sync_str) = serde_json::to_string(&sync_msg) {
-        if socket.send(Message::Text(sync_str.into())).await.is_err() {
+    // Send unicast `presence.sync` to the joining client, capping `users` so the frame stays
+    // strictly within `WS_MAX_FRAME_BYTES` (64 KiB).
+    let mut sync_users = users;
+    let sync_str = loop {
+        let candidate = json!({
+            "type": "presence.sync",
+            "clientId": client_id,
+            "docId": doc_id,
+            "layoutName": norm_layout,
+            "users": sync_users,
+        });
+        let Ok(encoded) = serde_json::to_string(&candidate) else {
             return;
+        };
+        if encoded.len() <= WS_MAX_FRAME_BYTES || sync_users.is_empty() {
+            break encoded;
         }
+        let next_len = sync_users.len() / 2;
+        sync_users.truncate(next_len);
+    };
+    if socket.send(Message::Text(sync_str.into())).await.is_err() {
+        return;
     }
 
     // Announce join to other room members.
@@ -489,141 +533,153 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
         });
     }
 
-    let expiry_fut = wait_for_expiry(&state, identity.exp_unix_secs);
-    tokio::pin!(expiry_fut);
-
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut expiry_fut => {
-                close_unauthorized(&mut socket, "token_expired").await;
-                break;
-            }
-            recv_res = rx.recv() => {
-                if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
-                    close_unauthorized(&mut socket, "token_expired").await;
-                    break;
-                }
-                match recv_res {
-                    Ok(msg) => {
-                        if msg.exclude_client_id.as_deref() == Some(client_id.as_str()) {
-                            continue;
-                        }
-                        if socket.send(Message::Text(msg.payload.into())).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        let resync = json!({
-                            "type": "resync_required",
-                            "docId": doc_id,
-                            "layoutName": norm_layout,
-                        });
-                        if let Ok(text) = serde_json::to_string(&resync) {
-                            if socket.send(Message::Text(text.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
-                }
-            }
-            ws_msg = socket.recv() => {
-                match ws_msg {
-                    Some(Ok(Message::Text(text))) => {
+    let mut expired = false;
+    {
+        let expiry_fut = wait_for_expiry(&state, identity.exp_unix_secs);
+        tokio::pin!(expiry_fut);
+        let io_loop = async {
+            loop {
+                tokio::select! {
+                    recv_res = rx.recv() => {
                         if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
-                            close_unauthorized(&mut socket, "token_expired").await;
+                            expired = true;
                             break;
                         }
-                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
-                            continue;
-                        };
-                        let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                        match msg_type {
-                            "cursor.move" => {
-                                let x = val.get("x").and_then(Value::as_f64);
-                                let y = val.get("y").and_then(Value::as_f64);
-                                if let (Some(x), Some(y)) = (x, y) {
-                                    if x.is_finite() && y.is_finite() {
-                                        let viewport_id = val
-                                            .get("viewportId")
-                                            .and_then(Value::as_u64)
-                                            .unwrap_or(0)
-                                            .min(255) as u8;
-                                        state.collab.broadcast_room_event_excluding(
-                                            &doc_id,
-                                            &norm_layout,
-                                            Some(client_id.clone()),
-                                            &json!({
-                                                "type": "cursor.move",
-                                                "clientId": client_id,
-                                                "user": presence,
-                                                "x": x,
-                                                "y": y,
-                                                "viewportId": viewport_id,
-                                            }),
-                                        );
-                                    }
-                                }
-                            }
-                            "grip.drag" => {
-                                if !identity.can_write() {
+                        match recv_res {
+                            Ok(msg) => {
+                                if msg.exclude_client_id.as_deref() == Some(client_id.as_str()) {
                                     continue;
                                 }
-                                let annotation_id = val
-                                    .get("annotationId")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("");
-                                if !annotation_id.is_empty() {
-                                    let active = val
-                                        .get("active")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(true);
-                                    let geometry = val.get("geometry").cloned().unwrap_or(Value::Null);
-                                    state.collab.broadcast_room_event_excluding(
-                                        &doc_id,
-                                        &norm_layout,
-                                        Some(client_id.clone()),
-                                        &json!({
-                                            "type": "grip.drag",
-                                            "clientId": client_id,
-                                            "user": presence,
-                                            "annotationId": annotation_id,
-                                            "geometry": geometry,
-                                            "active": active,
-                                        }),
-                                    );
+                                if socket.send(Message::Text(msg.payload.into())).await.is_err() {
+                                    break;
                                 }
                             }
-                            "ping" => {
-                                let pong = json!({
-                                    "type": "pong",
-                                    "ts": now_epoch_ms(),
+                            Err(broadcast::error::RecvError::Lagged(_)) => {
+                                let resync = json!({
+                                    "type": "resync_required",
+                                    "docId": doc_id,
+                                    "layoutName": norm_layout,
                                 });
-                                if let Ok(s) = serde_json::to_string(&pong) {
-                                    if socket.send(Message::Text(s.into())).await.is_err() {
+                                if let Ok(text) = serde_json::to_string(&resync) {
+                                    if socket.send(Message::Text(text.into())).await.is_err() {
                                         break;
                                     }
                                 }
                             }
-                            _ => {}
+                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
-                    Some(Ok(Message::Ping(data))) => {
-                        if socket.send(Message::Pong(data)).await.is_err() {
-                            break;
+                    ws_msg = socket.recv() => {
+                        match ws_msg {
+                            Some(Ok(Message::Text(text))) => {
+                                if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
+                                    expired = true;
+                                    break;
+                                }
+                                let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                                    continue;
+                                };
+                                let msg_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+                                match msg_type {
+                                    "cursor.move" => {
+                                        let x = val.get("x").and_then(Value::as_f64);
+                                        let y = val.get("y").and_then(Value::as_f64);
+                                        if let (Some(x), Some(y)) = (x, y) {
+                                            if x.is_finite() && y.is_finite() {
+                                                let viewport_id = val
+                                                    .get("viewportId")
+                                                    .and_then(Value::as_u64)
+                                                    .unwrap_or(0)
+                                                    .min(255) as u8;
+                                                state.collab.broadcast_room_event_excluding(
+                                                    &doc_id,
+                                                    &norm_layout,
+                                                    Some(client_id.clone()),
+                                                    &json!({
+                                                        "type": "cursor.move",
+                                                        "clientId": client_id,
+                                                        "user": presence,
+                                                        "x": x,
+                                                        "y": y,
+                                                        "viewportId": viewport_id,
+                                                    }),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    "grip.drag" => {
+                                        if !identity.can_write() {
+                                            continue;
+                                        }
+                                        let annotation_id = val
+                                            .get("annotationId")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("");
+                                        if !annotation_id.is_empty() {
+                                            let active = val
+                                                .get("active")
+                                                .and_then(Value::as_bool)
+                                                .unwrap_or(true);
+                                            let geometry = val.get("geometry").cloned().unwrap_or(Value::Null);
+                                            state.collab.broadcast_room_event_excluding(
+                                                &doc_id,
+                                                &norm_layout,
+                                                Some(client_id.clone()),
+                                                &json!({
+                                                    "type": "grip.drag",
+                                                    "clientId": client_id,
+                                                    "user": presence,
+                                                    "annotationId": annotation_id,
+                                                    "geometry": geometry,
+                                                    "active": active,
+                                                }),
+                                            );
+                                        }
+                                    }
+                                    "ping" => {
+                                        let pong = json!({
+                                            "type": "pong",
+                                            "ts": now_epoch_ms(),
+                                        });
+                                        if let Ok(s) = serde_json::to_string(&pong) {
+                                            if socket.send(Message::Text(s.into())).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Some(Ok(Message::Ping(data))) => {
+                                if socket.send(Message::Pong(data)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Binary(_))) => {
+                                if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
+                                    expired = true;
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Binary(_))) => {
-                        if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
-                            close_unauthorized(&mut socket, "token_expired").await;
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
                 }
             }
+        };
+        tokio::select! {
+            () = &mut expiry_fut => {
+                expired = true;
+            }
+            () = io_loop => {}
         }
+    }
+    if expired {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            close_unauthorized(&mut socket, "token_expired"),
+        )
+        .await;
     }
 }

@@ -540,6 +540,42 @@ fn translate_params_array(
     params: &mut [Value],
     delta: [f64; 2],
 ) -> Result<usize, String> {
+    if !params
+        .iter()
+        .all(|v| v.as_f64().is_some_and(f64::is_finite))
+    {
+        return Err(format!(
+            "params array for kind '{kind}' must contain only finite numbers"
+        ));
+    }
+
+    let len = params.len();
+    let valid_arity = match kind {
+        "text" => len == 5,
+        "leader-arrow" => len >= 6 && len.is_multiple_of(2),
+        "leader-ortho" => len == 6,
+        "rev-cloud-rect" | "arrow" => len == 5,
+        "rev-cloud-poly" => len >= 7 && len % 2 == 1,
+        "highlighter" | "freehand" => len >= 5 && len % 2 == 1,
+        "rev-cloud-leader" => len == 9,
+        "line" | "rect" => len == 4,
+        "polyline" => len >= 4 && len.is_multiple_of(2),
+        "polygon" => len >= 6 && len.is_multiple_of(2),
+        "circle" => len == 3,
+        "ellipse" => len == 4,
+        "stamp" => len == 5,
+        other => {
+            return Err(format!(
+                "unsupported annotation kind '{other}' for parametric translation"
+            ));
+        }
+    };
+    if !valid_arity {
+        return Err(format!(
+            "invalid params length {len} for annotation kind '{kind}'"
+        ));
+    }
+
     let mut count = 0usize;
     match kind {
         // [x0, y0, x1, y1, bordered] -> (0,1), (2,3)
@@ -591,11 +627,7 @@ fn translate_params_array(
                 count += 1;
             }
         }
-        other => {
-            return Err(format!(
-                "unsupported annotation kind '{other}' for parametric translation"
-            ));
-        }
+        _ => unreachable!(),
     }
     Ok(count)
 }

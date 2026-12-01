@@ -5,7 +5,7 @@ use axum::{
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
@@ -325,11 +325,21 @@ pub fn issue_bearer_token(
     Ok(format!("{payload}.{sig}"))
 }
 
-const BEARER_V2_DOMAIN_PREFIX: &[u8] = b"xcad-bearer-v2:";
+const BEARER_V2_KEY_DERIVATION_DOMAIN: &[u8] = b"xcad-bearer-v2-key\0";
+
+/// Derives a cryptographically disjoint 32-byte HMAC signing key for v2 structured bearer tokens
+/// so a v2 signature can never validate under legacy v1 HMAC verification (even with arbitrary
+/// string prefixes).
+fn derive_v2_key(secret: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(BEARER_V2_KEY_DERIVATION_DOMAIN);
+    hasher.update(secret);
+    hasher.finalize().into()
+}
 
 /// Issues a structured v2 HMAC-SHA256 bearer token: `v2.<hex_claims_json>.<exp_unix_secs>.<hex_mac>`
-/// signed with explicit domain separation (`xcad-bearer-v2:`) so a v2 token can never downgrade
-/// to legacy v1 verification.
+/// signed with a disjoint derived key (`SHA-256("xcad-bearer-v2-key\0" || secret)`) so a v2 token
+/// can never downgrade to legacy v1 verification.
 pub fn issue_bearer_token_v2(
     secret: &[u8],
     claims: &BearerV2Claims,
@@ -343,8 +353,8 @@ pub fn issue_bearer_token_v2(
     let claims_json = serde_json::to_vec(claims).map_err(|_| AuthError::MalformedHeader)?;
     let claims_hex = hex::encode(claims_json);
     let payload = format!("v2.{claims_hex}.{exp_unix_secs}");
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| AuthError::InvalidSignature)?;
-    mac.update(BEARER_V2_DOMAIN_PREFIX);
+    let v2_key = derive_v2_key(secret);
+    let mut mac = HmacSha256::new_from_slice(&v2_key).map_err(|_| AuthError::InvalidSignature)?;
     mac.update(payload.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
     Ok(format!("{payload}.{sig}"))
@@ -368,8 +378,8 @@ fn verify_bearer_v2(secret: &[u8], rest: &str, now_secs: u64) -> Result<TokenCla
     let sig_bytes = hex::decode(sig_hex).map_err(|_| AuthError::MalformedHeader)?;
 
     let payload = format!("v2.{claims_hex}.{exp_secs}");
-    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| AuthError::InvalidSignature)?;
-    mac.update(BEARER_V2_DOMAIN_PREFIX);
+    let v2_key = derive_v2_key(secret);
+    let mut mac = HmacSha256::new_from_slice(&v2_key).map_err(|_| AuthError::InvalidSignature)?;
     mac.update(payload.as_bytes());
     mac.verify_slice(&sig_bytes)
         .map_err(|_| AuthError::InvalidSignature)?;
@@ -455,25 +465,16 @@ fn verify_bearer_v1(secret: &[u8], token: &str, now_secs: u64) -> Result<TokenCl
 }
 
 /// Verifies either a structured v2 or legacy v1 HMAC-SHA256 bearer token and checks expiry.
-/// If a token starts with `"v2."` and fails v2 verification with `MalformedHeader` or
-/// `InvalidSignature`, falls back to legacy v1 verification so legitimate v1 subjects prefixed
-/// with `"v2."` continue to verify while domain-separated v2 tokens can never downgrade to v1.
+/// 4-segment `v2.<claims_hex>.<exp>.<sig>` tokens are reserved strictly for `verify_bearer_v2`
+/// (signed under `derive_v2_key(secret)`) and never fall back to legacy v1 verification.
 pub fn verify_bearer_claims(
     secret: &[u8],
     token: &str,
     now_secs: u64,
 ) -> Result<TokenClaims, AuthError> {
     if let Some(rest) = token.strip_prefix("v2.") {
-        match verify_bearer_v2(secret, rest, now_secs) {
-            Ok(claims) => return Ok(claims),
-            Err(v2_err @ (AuthError::MalformedHeader | AuthError::InvalidSignature)) => {
-                return match verify_bearer_v1(secret, token, now_secs) {
-                    Ok(legacy) => Ok(legacy),
-                    Err(v1_err @ (AuthError::Expired | AuthError::ForbiddenScope)) => Err(v1_err),
-                    Err(_) => Err(v2_err),
-                };
-            }
-            Err(err) => return Err(err),
+        if rest.split('.').count() == 3 {
+            return verify_bearer_v2(secret, rest, now_secs);
         }
     }
     verify_bearer_v1(secret, token, now_secs)
@@ -569,5 +570,44 @@ pub fn authorize_request_identity(
                 exp_unix_secs: Some(claims.exp_unix_secs),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2_derived_key_prevents_v1_privilege_escalation_with_or_without_prefix() {
+        let secret = b"xcad-unit-v2-key-derivation-secret";
+        let now = 1_750_000_000u64;
+        let v2_token = issue_bearer_token_v2(
+            secret,
+            &BearerV2Claims {
+                sub: "scoped-viewer".to_string(),
+                display_name: "Scoped Viewer".to_string(),
+                role: UserRole::Viewer,
+                watermark_enforced: true,
+                doc_scope: Some("doc-123".to_string()),
+            },
+            now + 3600,
+        )
+        .unwrap();
+
+        // Raw v2 token MUST fail v1 verification under `secret`.
+        assert_eq!(
+            verify_bearer_v1(secret, &v2_token, now).unwrap_err(),
+            AuthError::InvalidSignature
+        );
+        // Prepending legacy prefix string MUST ALSO fail v1 verification!
+        let prefixed = format!("xcad-bearer-v2:{v2_token}");
+        assert_eq!(
+            verify_bearer_v1(secret, &prefixed, now).unwrap_err(),
+            AuthError::InvalidSignature
+        );
+        assert_eq!(
+            verify_bearer_claims(secret, &prefixed, now).unwrap_err(),
+            AuthError::InvalidSignature
+        );
     }
 }

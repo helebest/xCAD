@@ -2780,12 +2780,17 @@ impl StorageRepo {
         doc_id: &str,
         annotation_id: &str,
     ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let Some((ann, replies)) = self.get_annotation_raw(doc_id, annotation_id)? else {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let Some(ann) = query_annotation_row(&conn, doc_id, annotation_id)? else {
             return Ok(None);
         };
         if ann.deleted_at_ms.is_some() {
             return Ok(None);
         }
+        let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
         Ok(Some((ann, replies)))
     }
 

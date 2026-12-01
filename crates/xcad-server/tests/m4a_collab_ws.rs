@@ -227,10 +227,12 @@ async fn ws_collab_bearer_hello_auth_doc_scope_64kib_cap_expiry_and_sub_15ms_bro
     .await;
     let addr = srv.addr;
 
-    // 0. Query-string token (?token= / ?access_token=) MUST be immediately closed with 4401!
+    // 0. Query-string token (?token= / ?access_token= / percent-encoded ?%74oken=) MUST close with 4401!
     for forbidden_path in [
         "/ws/v1/collab?token=secret-leak",
+        "/ws/v1/collab?%74oken=secret-leak",
         "/ws/v1/collab?foo=1&access_token=secret-leak",
+        "/ws/v1/collab?access%5Ftoken=secret-leak",
     ] {
         let mut qws = TestWsClient::connect(addr, forbidden_path, None).await;
         let close = tokio::time::timeout(Duration::from_secs(2), qws.recv_frame())
@@ -242,6 +244,24 @@ async fn ws_collab_bearer_hello_auth_doc_scope_64kib_cap_expiry_and_sub_15ms_bro
             "expected Close(4401) for {forbidden_path}"
         );
     }
+
+    // 0b. Oversized docId (>128 bytes) in hello frame -> Close 4401!
+    let mut long_room_ws = TestWsClient::connect(addr, "/ws/v1/collab", None).await;
+    long_room_ws
+        .send_text(
+            &json!({
+                "type": "hello",
+                "docId": "d".repeat(200),
+                "layoutName": "Model"
+            })
+            .to_string(),
+        )
+        .await;
+    let long_close = tokio::time::timeout(Duration::from_secs(2), long_room_ws.recv_frame())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(long_close, WsFrame::Close(Some(4401))));
 
     // 1. Bad doc_scope in hello frame -> Close 4401!
     let scoped_a = issue_bearer_token_v2(
