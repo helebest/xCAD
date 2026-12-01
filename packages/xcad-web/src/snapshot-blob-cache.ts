@@ -16,6 +16,8 @@ export class SnapshotBlobLruCache {
   private readonly maxEntries: number;
   private readonly entries = new Map<string, SnapshotCacheEntry>();
   private readonly inFlight = new Map<string, Promise<string | null>>();
+  private readonly docEpoch = new Map<string, number>();
+  private disposed = false;
 
   constructor(maxEntries = DEFAULT_MAX_ENTRIES) {
     this.maxEntries = Math.max(4, maxEntries);
@@ -26,6 +28,7 @@ export class SnapshotBlobLruCache {
   }
 
   getCachedUrl(docId: string, snapshotHashHex: string): string | null {
+    if (this.disposed || !docId || !snapshotHashHex) return null;
     const key = SnapshotBlobLruCache.makeKey(docId, snapshotHashHex);
     const existing = this.entries.get(key);
     if (!existing) return null;
@@ -40,7 +43,7 @@ export class SnapshotBlobLruCache {
     docId: string,
     snapshotHashHex: string,
   ): Promise<string | null> {
-    if (!docId || !snapshotHashHex || client.isDisposed()) return null;
+    if (this.disposed || !docId || !snapshotHashHex || client.isDisposed()) return null;
     const cached = this.getCachedUrl(docId, snapshotHashHex);
     if (cached) return cached;
 
@@ -48,22 +51,39 @@ export class SnapshotBlobLruCache {
     const pending = this.inFlight.get(key);
     if (pending) return pending;
 
+    const startEpoch = this.docEpoch.get(docId) ?? 0;
+    let taskRef: Promise<string | null> | null = null;
     const task = (async (): Promise<string | null> => {
       try {
         const blob = await client.fetchSnapshotBlob(docId, snapshotHashHex);
-        if (client.isDisposed() || !blob || blob.size === 0) return null;
+        if (
+          this.disposed ||
+          (this.docEpoch.get(docId) ?? 0) !== startEpoch ||
+          client.isDisposed() ||
+          !blob ||
+          blob.size === 0
+        ) {
+          return null;
+        }
         if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
           return null;
         }
         const objectUrl = URL.createObjectURL(blob);
+        if (this.disposed || (this.docEpoch.get(docId) ?? 0) !== startEpoch) {
+          this.revokeUrlSafe(objectUrl);
+          return null;
+        }
         this.put(key, { docId, objectUrl });
         return objectUrl;
       } catch {
         return null;
       } finally {
-        this.inFlight.delete(key);
+        if (taskRef && this.inFlight.get(key) === taskRef) {
+          this.inFlight.delete(key);
+        }
       }
     })();
+    taskRef = task;
 
     this.inFlight.set(key, task);
     return task;
@@ -86,6 +106,13 @@ export class SnapshotBlobLruCache {
   }
 
   revokeDoc(docId: string): void {
+    this.docEpoch.set(docId, (this.docEpoch.get(docId) ?? 0) + 1);
+    const prefix = `${docId}\u0000`;
+    for (const key of Array.from(this.inFlight.keys())) {
+      if (key.startsWith(prefix)) {
+        this.inFlight.delete(key);
+      }
+    }
     for (const [key, entry] of Array.from(this.entries.entries())) {
       if (entry.docId === docId) {
         this.revokeUrlSafe(entry.objectUrl);
@@ -99,11 +126,13 @@ export class SnapshotBlobLruCache {
   }
 
   dispose(): void {
+    this.disposed = true;
     for (const entry of this.entries.values()) {
       this.revokeUrlSafe(entry.objectUrl);
     }
     this.entries.clear();
     this.inFlight.clear();
+    this.docEpoch.clear();
   }
 
   private revokeUrlSafe(url: string): void {

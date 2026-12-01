@@ -96,28 +96,92 @@ export interface CollabRoomClientOptions {
   onResyncRequired?: (info: { docId: string; layoutName: string }) => void;
 }
 
+const COLLAB_MAX_GRIP_FRAME_BYTES = 48 * 1024;
+
 /**
  * Resolves the `/ws/v1/collab` WebSocket URL strictly without query parameters or tokens.
  */
 export function buildCollabWsUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
+  const fallbackOrigin =
+    typeof window !== 'undefined' && window.location?.href
+      ? window.location.href
+      : 'http://127.0.0.1:8090/';
+
   if (!trimmed) {
-    if (typeof window !== 'undefined' && window.location?.host) {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      return `${proto}//${window.location.host}/ws/v1/collab`;
+    const u = new URL('/ws/v1/collab', fallbackOrigin);
+    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    u.search = '';
+    u.hash = '';
+    return u.toString();
+  }
+
+  let parsed: URL;
+  if (/^(wss?|https?):\/\//i.test(trimmed)) {
+    parsed = new URL(trimmed);
+  } else if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
+    parsed = new URL(trimmed, fallbackOrigin);
+  } else if (/^[a-zA-Z0-9.-]+:\d+(\/.*)?$/.test(trimmed)) {
+    parsed = new URL(`ws://${trimmed}`);
+  } else {
+    parsed = new URL(trimmed, fallbackOrigin);
+  }
+
+  if (parsed.protocol === 'https:') {
+    parsed.protocol = 'wss:';
+  } else if (parsed.protocol === 'http:') {
+    parsed.protocol = 'ws:';
+  }
+  const basePath = parsed.pathname.replace(/\/+$/, '');
+  parsed.pathname = `${basePath}/ws/v1/collab`;
+  parsed.search = '';
+  parsed.hash = '';
+  return parsed.toString();
+}
+
+function clampGripPreviewParams(
+  annotationId: string,
+  params: readonly number[],
+): number[] | null {
+  const makeSerializedLen = (candidate: readonly number[]): number =>
+    JSON.stringify({
+      type: 'grip.drag',
+      annotationId,
+      geometry: { params: candidate },
+      active: true,
+    }).length;
+
+  const direct = [...params];
+  if (makeSerializedLen(direct) <= COLLAB_MAX_GRIP_FRAME_BYTES) {
+    return direct;
+  }
+
+  // Stride-downsample long vertex streams (e.g. freehand/highlighter/polyline) while preserving
+  // leading scalar header + first/last coordinate pairs so preview stays well under 64 KiB cap.
+  const headerLen = direct.length % 2 === 1 ? 1 : 0;
+  const pointCount = Math.floor((direct.length - headerLen) / 2);
+  if (pointCount <= 4) {
+    return null;
+  }
+
+  for (let stride = 2; stride <= pointCount; stride *= 2) {
+    const downsampled: number[] = [];
+    for (let h = 0; h < headerLen; h += 1) {
+      downsampled.push(direct[h]!);
     }
-    return 'ws://127.0.0.1:8090/ws/v1/collab';
+    for (let i = 0; i < pointCount; i += stride) {
+      const idx = headerLen + i * 2;
+      downsampled.push(direct[idx]!, direct[idx + 1]!);
+    }
+    const lastIdx = headerLen + (pointCount - 1) * 2;
+    if ((pointCount - 1) % stride !== 0) {
+      downsampled.push(direct[lastIdx]!, direct[lastIdx + 1]!);
+    }
+    if (makeSerializedLen(downsampled) <= COLLAB_MAX_GRIP_FRAME_BYTES) {
+      return downsampled;
+    }
   }
-  if (/^wss?:\/\//i.test(trimmed)) {
-    return `${trimmed}/ws/v1/collab`;
-  }
-  if (/^https:\/\//i.test(trimmed)) {
-    return `wss://${trimmed.slice('https://'.length)}/ws/v1/collab`;
-  }
-  if (/^http:\/\//i.test(trimmed)) {
-    return `ws://${trimmed.slice('http://'.length)}/ws/v1/collab`;
-  }
-  return `ws://${trimmed}/ws/v1/collab`;
+  return null;
 }
 
 function parsePresenceUser(raw: unknown): CollabPresenceUser | null {
@@ -155,6 +219,7 @@ export class CollabRoomClient {
   private readonly peers = new Map<string, CollabPresenceUser>();
 
   private reconnectAttempts = 0;
+  private needsResyncOnSync = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private manuallyDisconnected = false;
   private disposed = false;
@@ -228,12 +293,14 @@ export class CollabRoomClient {
     }
     if (this.docId && this.layoutName && !this.manuallyDisconnected) {
       this.reconnectAttempts = 0;
+      this.needsResyncOnSync = true;
       this.openSocket();
     }
   }
 
   disconnect(): void {
     this.manuallyDisconnected = true;
+    this.needsResyncOnSync = false;
     this.clearTimers();
     this.teardownSocket(1000, 'client_disconnect');
     this.clearRoomState();
@@ -288,11 +355,14 @@ export class CollabRoomClient {
       this.sendJson({
         type: 'grip.drag',
         annotationId,
-        geometry: { params: [...geometry.params] },
+        geometry: { params: [] },
         active: false,
       });
       return;
     }
+
+    const safeParams = clampGripPreviewParams(annotationId, geometry.params);
+    if (!safeParams) return;
 
     const now = Date.now();
     const elapsed = now - this.lastGripSentAt;
@@ -306,11 +376,11 @@ export class CollabRoomClient {
       this.sendJson({
         type: 'grip.drag',
         annotationId,
-        geometry: { params: [...geometry.params] },
+        geometry: { params: safeParams },
         active: true,
       });
     } else {
-      this.pendingGrip = { annotationId, geometry: { params: [...geometry.params] } };
+      this.pendingGrip = { annotationId, geometry: { params: safeParams } };
       if (!this.gripTimer) {
         this.gripTimer = setTimeout(() => {
           this.gripTimer = null;
@@ -402,7 +472,6 @@ export class CollabRoomClient {
 
     ws.onopen = () => {
       if (this.disposed || this.socket !== ws || !this.docId || !this.layoutName) return;
-      this.reconnectAttempts = 0;
       const hello: Record<string, unknown> = {
         type: 'hello',
         docId: this.docId,
@@ -421,7 +490,6 @@ export class CollabRoomClient {
         }
       }
       this.sendJson(hello);
-      this.setState('connected');
     };
 
     ws.onmessage = (ev) => {
@@ -463,6 +531,7 @@ export class CollabRoomClient {
       RECONNECT_INITIAL_MS * Math.pow(2, this.reconnectAttempts),
     );
     this.reconnectAttempts += 1;
+    this.needsResyncOnSync = true;
     this.setState('reconnecting');
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
@@ -484,6 +553,9 @@ export class CollabRoomClient {
     const type = typeof msg['type'] === 'string' ? msg['type'] : '';
     switch (type) {
       case 'presence.sync': {
+        const shouldResync = this.reconnectAttempts > 0 || this.needsResyncOnSync;
+        this.reconnectAttempts = 0;
+        this.needsResyncOnSync = false;
         this.selfClientId = typeof msg['clientId'] === 'string' ? msg['clientId'] : null;
         this.peers.clear();
         if (Array.isArray(msg['users'])) {
@@ -494,7 +566,14 @@ export class CollabRoomClient {
             }
           }
         }
+        this.setState('connected');
         this.options.onPresenceChange?.(this.getPeers());
+        if (shouldResync && this.docId && this.layoutName) {
+          this.options.onResyncRequired?.({
+            docId: typeof msg['docId'] === 'string' ? msg['docId'] : this.docId,
+            layoutName: typeof msg['layoutName'] === 'string' ? msg['layoutName'] : this.layoutName,
+          });
+        }
         break;
       }
       case 'presence.join': {

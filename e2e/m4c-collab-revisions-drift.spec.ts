@@ -330,6 +330,22 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
         'closed',
       );
 
+      // Follow-up comment on a closed annotation must NOT reopen it back to 'replied'
+      await expect(pageDesigner.getByTestId(`markup-list-row-${createdAnn.annotationId}`)).toHaveAttribute(
+        'data-status',
+        'closed',
+        { timeout: 5000 },
+      );
+      await pageDesigner.getByTestId(`markup-reply-input-${createdAnn.annotationId}`).fill('已确认归档留存');
+      await pageDesigner.getByTestId(`btn-send-reply-${createdAnn.annotationId}`).click();
+      await expect(pageDesigner.getByTestId(`markup-replies-${createdAnn.annotationId}`)).toContainText(
+        '已确认归档留存',
+      );
+      await expect(pageDesigner.getByTestId(`markup-list-row-${createdAnn.annotationId}`)).toHaveAttribute(
+        'data-status',
+        'closed',
+      );
+
       // 5. Disjoint-field auto-merge on real xcad-server (severity + assignee at same baseRev)
       const latestGet = await pageReviewer.request.get(
         `/api/v1/drawings/${docId}/annotations/${createdAnn.annotationId}`,
@@ -481,6 +497,15 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
       severity: 'minor',
       snapshotHashHex: snapDto.snapshotHashHex,
     });
+
+    // Reject selecting multiple CAD files in a single revision upload while keeping V1 active
+    await page.getByTestId('revision-file-input').setInputFiles([
+      { name: 'dup_a.dxf', mimeType: 'application/dxf', buffer: buildRevisionV2Dxf() },
+      { name: 'dup_b.dxf', mimeType: 'application/dxf', buffer: buildRevisionV2Dxf() },
+    ]);
+    await expect(page.getByTestId('error-banner')).toBeVisible({ timeout: 5000 });
+    await expect(page.getByTestId('active-revision-badge')).toContainText('V1');
+    await page.getByTestId('error-dismiss').click();
 
     // Upload V2 revision on the SAME docId via revision-file-input!
     const revUploadRespPromise = page.waitForResponse(

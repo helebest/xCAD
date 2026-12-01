@@ -2,8 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CollabRoomClient,
   DEFAULT_MARKUP_STYLE,
+  buildCollabWsUrl,
   captureAnnotationProblemSnapshot,
+  cropCanvasesForBboxToPng,
   type AnnotationItem,
+  type CadCamera,
   type CollabWebSocketLike,
   type XCadClient,
 } from '../index.js';
@@ -258,6 +261,159 @@ describe('CollabRoomClient (/ws/v1/collab)', () => {
     expect(MockWebSocket.instances.length).toBe(3);
 
     collab.dispose();
+  });
+
+  it('resolves relative baseUrl against window.location without host spoofing and resyncs on reconnect presence.sync', () => {
+    const origWindow = (globalThis as Record<string, unknown>)['window'];
+    (globalThis as Record<string, unknown>)['window'] = {
+      location: {
+        href: 'https://cad.example.com/app/viewer',
+        host: 'cad.example.com',
+        protocol: 'https:',
+      },
+    };
+    try {
+      expect(buildCollabWsUrl('/cad')).toBe('wss://cad.example.com/cad/ws/v1/collab');
+      expect(buildCollabWsUrl('/cad/')).toBe('wss://cad.example.com/cad/ws/v1/collab');
+      expect(buildCollabWsUrl('https://cad.example.com/sub/?token=secret')).toBe(
+        'wss://cad.example.com/sub/ws/v1/collab',
+      );
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as Record<string, unknown>)['window'];
+      } else {
+        (globalThis as Record<string, unknown>)['window'] = origWindow;
+      }
+    }
+
+    const states: string[] = [];
+    const onResync = vi.fn();
+    const collab = new CollabRoomClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      webSocketFactory: (url) => new MockWebSocket(url),
+      onStateChange: (s) => states.push(s),
+      onResyncRequired: onResync,
+    });
+
+    collab.connect('doc-r', 'Model');
+    const ws1 = MockWebSocket.instances[0]!;
+    ws1.simulateOpen();
+    // Not connected yet until presence.sync completes!
+    expect(collab.getState()).toBe('connecting');
+
+    // Dropping before presence.sync keeps escalating backoff (400ms -> 800ms)
+    ws1.simulateClose(1006, 'drop_before_sync');
+    vi.advanceTimersByTime(405);
+    expect(MockWebSocket.instances.length).toBe(2);
+    const ws2 = MockWebSocket.instances[1]!;
+    ws2.simulateOpen();
+    expect(collab.getState()).toBe('reconnecting');
+    ws2.simulateClose(1006, 'drop_again');
+    vi.advanceTimersByTime(799);
+    expect(MockWebSocket.instances.length).toBe(2);
+    vi.advanceTimersByTime(5);
+    expect(MockWebSocket.instances.length).toBe(3);
+
+    // Reconnect succeeds once presence.sync arrives -> connected + triggers onResyncRequired!
+    const ws3 = MockWebSocket.instances[2]!;
+    ws3.simulateOpen();
+    ws3.simulateMessage({
+      type: 'presence.sync',
+      clientId: 'c-self',
+      docId: 'doc-r',
+      layoutName: 'Model',
+      users: [],
+    });
+    expect(collab.getState()).toBe('connected');
+    expect(onResync).toHaveBeenCalledTimes(1);
+    expect(onResync).toHaveBeenCalledWith({ docId: 'doc-r', layoutName: 'Model' });
+
+    collab.dispose();
+  });
+
+  it('sends empty params on grip.drag active=false and stride-downsamples oversized active grip frames under 48 KiB', () => {
+    const collab = new CollabRoomClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      webSocketFactory: (url) => new MockWebSocket(url),
+    });
+    collab.connect('doc-cap', 'Model');
+    const ws = MockWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.sent.length = 0;
+
+    // 10,000 points (~120+ KiB JSON) -> must stride-downsample under 48 KiB
+    const hugeParams: number[] = [0.5];
+    for (let i = 0; i < 10000; i += 1) {
+      hugeParams.push(i * 1.123456789, i * 0.987654321);
+    }
+    collab.sendGripDrag('ann-huge', { params: hugeParams }, true);
+    expect(ws.sent.length).toBe(1);
+    expect(ws.sent[0]!.length).toBeLessThanOrEqual(48 * 1024);
+    const parsedActive = JSON.parse(ws.sent[0]!) as { geometry: { params: number[] }; active: boolean };
+    expect(parsedActive.active).toBe(true);
+    expect(parsedActive.geometry.params.length).toBeLessThan(hugeParams.length);
+    expect(parsedActive.geometry.params[0]).toBe(0.5);
+
+    collab.sendGripDrag('ann-huge', { params: hugeParams }, false);
+    expect(ws.sent.length).toBe(2);
+    expect(JSON.parse(ws.sent[1]!)).toEqual({
+      type: 'grip.drag',
+      annotationId: 'ann-huge',
+      geometry: { params: [] },
+      active: false,
+    });
+    collab.dispose();
+  });
+});
+
+describe('cropCanvasesForBboxToPng (aspect-preserving edge crop & offscreen guard)', () => {
+  it('returns null for offscreen bbox and preserves aspect ratio on partial edge overlap', async () => {
+    const drawCalls: Array<number[]> = [];
+    const origDocument = (globalThis as Record<string, unknown>)['document'];
+    (globalThis as Record<string, unknown>)['document'] = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          clearRect: () => {},
+          drawImage: (...args: unknown[]) => {
+            drawCalls.push(args.slice(1).map(Number));
+          },
+        }),
+        toBlob: (cb: (b: Blob | null) => void) =>
+          cb(new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' })),
+      }),
+    };
+
+    const camera = {
+      viewportWidth: 400,
+      viewportHeight: 300,
+      worldToScreen: (wx: number, wy: number): [number, number] => [wx, 300 - wy],
+    } as unknown as CadCamera;
+    const webglCanvas = { width: 400, height: 300 } as unknown as HTMLCanvasElement;
+
+    try {
+      // Completely offscreen -> null (never snaps to edge)
+      const off = await cropCanvasesForBboxToPng(webglCanvas, null, camera, [900, 100, 950, 150], 320, 240);
+      expect(off).toBeNull();
+      expect(drawCalls.length).toBe(0);
+
+      // Partially off left edge: bbox [-50, 100, 50, 200] -> source aspect matches dest aspect (no stretching!)
+      const partial = await cropCanvasesForBboxToPng(webglCanvas, null, camera, [-50, 100, 50, 200], 320, 240);
+      expect(partial).not.toBeNull();
+      expect(drawCalls.length).toBe(1);
+      const [ix0, _iy0, iw, ih, dx, _dy, dw, dh] = drawCalls[0]!;
+      expect(ix0).toBe(0);
+      expect(dx).toBeGreaterThan(0);
+      // Equal scale in X and Y guarantees zero distortion
+      expect(Math.abs(dw! / iw! - dh! / ih!)).toBeLessThan(1e-3);
+    } finally {
+      if (origDocument === undefined) {
+        delete (globalThis as Record<string, unknown>)['document'];
+      } else {
+        (globalThis as Record<string, unknown>)['document'] = origDocument;
+      }
+    }
   });
 });
 

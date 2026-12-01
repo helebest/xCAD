@@ -318,21 +318,36 @@ const remoteGripGhostsList = computed<RemoteGripGhostState[]>(() => {
   return Array.from(remoteGripGhostsMap.values());
 });
 
+type ConflictPendingPatch = {
+  geometry?: { params: number[] };
+  contentText?: string;
+  style?: MarkupStyle;
+  status?: MarkupStatus;
+  severity?: AnnotationItem['severity'];
+  assignee?: string;
+};
+
+type ConflictPendingAction =
+  | {
+      kind: 'patch';
+      patch: ConflictPendingPatch;
+    }
+  | {
+      kind: 'reply';
+      body: string;
+      statusTransition?: MarkupStatus | null;
+      onSuccess?: () => void;
+    };
+
 interface ConflictBannerState {
   docId: string;
+  layoutName: string;
   annotationId: string;
   message: string;
   conflictingFields: string[];
   deleted: boolean;
   latest: AnnotationItem;
-  localPatch: {
-    geometry?: { params: number[] };
-    contentText?: string;
-    style?: MarkupStyle;
-    status?: MarkupStatus;
-    severity?: AnnotationItem['severity'];
-    assignee?: string;
-  } | null;
+  pendingAction: ConflictPendingAction | null;
   localSummary: string;
   remoteSummary: string;
 }
@@ -357,12 +372,17 @@ const inlineMarkupEditor = ref<{
   placeholder: string;
 } | null>(null);
 const markupSyncInFlight = ref<boolean>(false);
+let componentUnmounted = false;
 let markupFreehandPointerId: number | null = null;
 let markupGripPointerId: number | null = null;
 let localMarkupSeq = 1;
 let localBookmarkSeq = 1;
 let markupSyncSeq = 0;
+let wsAnnotationMutationSeq = 0;
+let annotationFocusSeq = 0;
 let bookmarkJumpSeq = 0;
+let deferredSyncAfterDrag = false;
+const stashedRemoteDuringDrag = new Map<string, AnnotationItem>();
 const annotationMutationChains = new Map<string, Promise<void>>();
 const annotationChainRootById = new Map<string, string>();
 const annotationChainLayoutKey = new Map<string, string>();
@@ -370,7 +390,7 @@ const annotationChainDocId = new Map<string, string>();
 const annotationChainEpoch = new Map<string, number>();
 const annotationFaultedChains = new Set<string>();
 const annotationServerIdByLocal = new Map<string, string>();
-const annotationLastAckedRev = new Map<string, number>();
+const annotationLastLocalAckedRev = new Map<string, number>();
 const annotationPendingCount = new Map<string, number>();
 const clearEpochByLayout = new Map<string, number>();
 const clearBarrierByLayout = new Map<string, Promise<void>>();
@@ -1106,7 +1126,15 @@ function exitMarkupMode(): void {
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
   stampPickerOpen.value = false;
+  const activeDragExit = markupManager.getActiveGripDrag();
   if (markupManager.cancelGripDrag()) {
+    if (activeDragExit) {
+      const serverId = resolveAnnotationServerId(activeDragExit.annotationId);
+      if (!serverId.startsWith('local-ann-')) {
+        collabClient?.sendGripDrag(serverId, { params: [] }, false);
+      }
+    }
+    flushAfterGripDragEnded(activeDragExit?.annotationId ?? null, false);
     markupVersion.value += 1;
   }
   markupGripPointerId = null;
@@ -1329,7 +1357,7 @@ function persistCreatedAnnotation(
       if (saved && saved.annotationId) {
         annotationServerIdByLocal.set(localId, saved.annotationId);
         annotationChainRootById.set(saved.annotationId, root);
-        annotationLastAckedRev.set(saved.annotationId, saved.itemRev);
+        annotationLastLocalAckedRev.set(saved.annotationId, saved.itemRev);
         // Always rebind history scopes for open docs (rebindAnnotationId never mutates items when absent).
         if (!closedDocIds.has(docId)) {
           const didRebind = markupManager.rebindAnnotationId(localId, saved);
@@ -1351,17 +1379,25 @@ function persistCreatedAnnotation(
 
 function summarizeConflictPatch(
   fields: readonly string[],
-  localPatch: ConflictBannerState['localPatch'],
+  pendingAction: ConflictPendingAction | null,
   latest: AnnotationItem,
 ): { localSummary: string; remoteSummary: string } {
   const localParts: string[] = [];
   const remoteParts: string[] = [];
+  const localPatch = pendingAction?.kind === 'patch' ? pendingAction.patch : null;
+  if (pendingAction?.kind === 'reply') {
+    localParts.push(`回复「${pendingAction.body.slice(0, 24)}」`);
+  }
   for (const field of fields) {
     if (field === 'content_text') {
       if (localPatch?.contentText !== undefined) localParts.push(`内容「${localPatch.contentText}」`);
       remoteParts.push(`内容「${latest.contentText}」`);
     } else if (field === 'status') {
-      if (localPatch?.status !== undefined) localParts.push(`状态 ${localPatch.status}`);
+      const localStatus =
+        pendingAction?.kind === 'reply'
+          ? pendingAction.statusTransition
+          : localPatch?.status;
+      if (localStatus) localParts.push(`状态 ${localStatus}`);
       remoteParts.push(`状态 ${latest.status}`);
     } else if (field === 'severity') {
       if (localPatch?.severity !== undefined) localParts.push(`严重度 ${localPatch.severity}`);
@@ -1388,10 +1424,14 @@ function summarizeConflictPatch(
 
 function surfaceConflictError(
   docId: string,
+  layoutName: string,
   annotationId: string,
   err: AnnotationConflictError,
-  localPatch: ConflictBannerState['localPatch'],
+  pendingAction: ConflictPendingAction | null,
 ): void {
+  if (activeDrawing.value?.docId !== docId || activeLayoutName.value !== layoutName) {
+    return;
+  }
   if (err.deleted) {
     markupManager.remove(annotationId, false);
     if (selectedMarkupId.value === annotationId) {
@@ -1400,12 +1440,13 @@ function surfaceConflictError(
     markupVersion.value += 1;
     conflictBanner.value = {
       docId,
+      layoutName,
       annotationId,
       message: '该批注已被其他协作者删除，无法提交本地修改。',
       conflictingFields: [],
       deleted: true,
       latest: err.latest,
-      localPatch: null,
+      pendingAction: null,
       localSummary: '',
       remoteSummary: '已删除',
     };
@@ -1413,48 +1454,87 @@ function surfaceConflictError(
   }
   const { localSummary, remoteSummary } = summarizeConflictPatch(
     err.conflictingFields,
-    localPatch,
+    pendingAction,
     err.latest,
   );
   conflictBanner.value = {
     docId,
+    layoutName,
     annotationId,
     message: `批注并发修改冲突（${err.conflictingFields.join(', ') || '同字段'}）`,
     conflictingFields: err.conflictingFields,
     deleted: false,
     latest: err.latest,
-    localPatch,
+    pendingAction,
     localSummary,
     remoteSummary,
   };
 }
 
+function reconcileConflictRemoteLatest(c: ConflictBannerState): void {
+  if (c.deleted) return;
+  annotationLastLocalAckedRev.set(c.latest.annotationId, c.latest.itemRev);
+  if (activeDrawing.value?.docId === c.docId && activeLayoutName.value === c.layoutName) {
+    const cur = markupManager.get(c.latest.annotationId);
+    const merged = !c.latest.drift && cur?.drift ? { ...c.latest, drift: cur.drift } : c.latest;
+    markupManager.upsert(merged, false);
+    markupVersion.value += 1;
+  }
+}
+
 function handleConflictKeepRemote(): void {
   const c = conflictBanner.value;
   conflictBanner.value = null;
-  if (!c || c.deleted) return;
-  annotationLastAckedRev.set(c.latest.annotationId, c.latest.itemRev);
-  markupManager.upsert(c.latest, false);
-  markupVersion.value += 1;
+  if (!c) return;
+  reconcileConflictRemoteLatest(c);
+}
+
+function handleDismissConflictBanner(): void {
+  const c = conflictBanner.value;
+  conflictBanner.value = null;
+  if (!c) return;
+  reconcileConflictRemoteLatest(c);
 }
 
 async function handleConflictOverwriteLocal(): Promise<void> {
   const c = conflictBanner.value;
   conflictBanner.value = null;
-  if (!c || c.deleted || !c.localPatch || client.isDisposed()) return;
+  if (!c || c.deleted || !c.pendingAction || client.isDisposed()) return;
   try {
+    if (c.pendingAction.kind === 'reply') {
+      const action = c.pendingAction;
+      const res = await client.addAnnotationReply(c.docId, c.annotationId, {
+        body: action.body,
+        ...(action.statusTransition ? { statusTransition: action.statusTransition } : {}),
+        baseRev: c.latest.itemRev,
+      });
+      action.onSuccess?.();
+      annotationLastLocalAckedRev.set(res.annotation.annotationId, res.annotation.itemRev);
+      if (activeDrawing.value?.docId === c.docId && activeLayoutName.value === c.layoutName) {
+        const cur = markupManager.get(res.annotation.annotationId);
+        const merged = cur?.drift ? { ...res.annotation, drift: cur.drift } : res.annotation;
+        markupManager.upsert(merged, false);
+        markupVersion.value += 1;
+      }
+      return;
+    }
+
     const updated = await client.patchAnnotation(c.docId, c.annotationId, {
       baseRev: c.latest.itemRev,
-      patch: c.localPatch,
+      patch: c.pendingAction.patch,
     });
-    annotationLastAckedRev.set(updated.annotationId, updated.itemRev);
-    markupManager.upsert(updated, false);
-    markupVersion.value += 1;
+    annotationLastLocalAckedRev.set(updated.annotationId, updated.itemRev);
+    if (activeDrawing.value?.docId === c.docId && activeLayoutName.value === c.layoutName) {
+      const cur = markupManager.get(updated.annotationId);
+      const merged = cur?.drift ? { ...updated, drift: cur.drift } : updated;
+      markupManager.upsert(merged, false);
+      markupVersion.value += 1;
+    }
   } catch (err) {
     if (err instanceof AnnotationConflictError) {
-      surfaceConflictError(c.docId, c.annotationId, err, c.localPatch);
+      surfaceConflictError(c.docId, c.layoutName, c.annotationId, err, c.pendingAction);
     } else {
-      surfaceMarkupApiError(err, c.docId);
+      surfaceMarkupApiError(err, c.docId, c.layoutName);
     }
   }
 }
@@ -1471,6 +1551,7 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
   }
   const activeViewer = viewer;
   const targetLayoutName = saved.layoutName;
+  const targetRevId = saved.createdRevId;
   const tess = markupManager.tessellate(saved);
   const [ax, ay] = saved.anchor.anchorWcs;
   const fallbackSpan = Math.max(1e-3, currentMarkupWorldScale() * 6);
@@ -1493,10 +1574,24 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
         if (
           activeViewer.isDisposed() ||
           activeDrawing.value?.docId !== docId ||
-          activeLayoutName.value !== targetLayoutName
+          activeLayoutName.value !== targetLayoutName ||
+          (targetRevId && activeDrawing.value?.revId !== targetRevId)
         ) {
           return null;
         }
+        // Flush one animation frame & redraw markup overlay so newly mounted tiles + markup are painted.
+        if (typeof requestAnimationFrame === 'function') {
+          await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        }
+        if (
+          activeViewer.isDisposed() ||
+          activeDrawing.value?.docId !== docId ||
+          activeLayoutName.value !== targetLayoutName ||
+          (targetRevId && activeDrawing.value?.revId !== targetRevId)
+        ) {
+          return null;
+        }
+        markupOverlayRef.value?.redraw();
         return cropCanvasesForBboxToPng(
           activeViewer.getCanvasElement(),
           markupOverlayRef.value?.getCanvasElement() ?? null,
@@ -1510,25 +1605,31 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
       getLiveBaseRev: () =>
         Math.max(
           markupManager.get(saved.annotationId)?.itemRev ?? 1,
-          annotationLastAckedRev.get(saved.annotationId) ?? 1,
+          annotationLastLocalAckedRev.get(saved.annotationId) ?? 1,
           saved.itemRev,
         ),
       isCancelled: () => closedDocIds.has(docId) || client.isDisposed(),
     });
     if (result && !closedDocIds.has(docId)) {
-      annotationLastAckedRev.set(result.annotation.annotationId, result.annotation.itemRev);
-      const cur = markupManager.get(result.annotation.annotationId);
-      if (cur) {
-        markupManager.upsert(
-          {
-            ...cur,
-            snapshotHashHex: result.snapshot.snapshotHashHex,
-            itemRev: Math.max(cur.itemRev, result.annotation.itemRev),
-            updatedAtMs: Math.max(cur.updatedAtMs, result.annotation.updatedAtMs),
-          },
-          false,
-        );
-        markupVersion.value += 1;
+      annotationLastLocalAckedRev.set(result.annotation.annotationId, result.annotation.itemRev);
+      if (
+        activeDrawing.value?.docId === docId &&
+        activeLayoutName.value === targetLayoutName &&
+        (!targetRevId || activeDrawing.value?.revId === targetRevId)
+      ) {
+        const cur = markupManager.get(result.annotation.annotationId);
+        if (cur) {
+          markupManager.upsert(
+            {
+              ...cur,
+              snapshotHashHex: result.snapshot.snapshotHashHex,
+              itemRev: Math.max(cur.itemRev, result.annotation.itemRev),
+              updatedAtMs: Math.max(cur.updatedAtMs, result.annotation.updatedAtMs),
+            },
+            false,
+          );
+          markupVersion.value += 1;
+        }
       }
     }
   } catch {
@@ -1539,14 +1640,7 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
 function persistPatchedAnnotation(
   annotationId: string,
   fallbackBaseRev: number,
-  patch: {
-    geometry?: { params: number[] };
-    contentText?: string;
-    style?: MarkupStyle;
-    status?: MarkupStatus;
-    severity?: AnnotationItem['severity'];
-    assignee?: string;
-  },
+  patch: ConflictPendingPatch,
 ): void {
   const docId = activeDrawing.value?.docId;
   if (!docId || client.isDisposed()) return;
@@ -1564,18 +1658,15 @@ function persistPatchedAnnotation(
     if (annotationFaultedChains.has(root)) return;
     const serverId = resolveAnnotationServerId(annotationId);
     if (serverId.startsWith('local-ann-')) return;
-    const isSameScene =
-      activeDrawing.value?.docId === docId && activeLayoutName.value === layoutName;
-    const liveItem = isSameScene ? markupManager.get(serverId) : undefined;
-    const ackedRev = annotationLastAckedRev.get(serverId) ?? 0;
-    const liveBaseRev = Math.max(liveItem?.itemRev ?? 0, ackedRev, fallbackBaseRev);
+    const ackedRev = annotationLastLocalAckedRev.get(serverId) ?? 0;
+    const liveBaseRev = Math.max(fallbackBaseRev, ackedRev);
     try {
       const updated = await client.patchAnnotation(docId, serverId, {
         baseRev: liveBaseRev,
         patch,
       });
       if (updated && updated.annotationId) {
-        annotationLastAckedRev.set(updated.annotationId, updated.itemRev);
+        annotationLastLocalAckedRev.set(updated.annotationId, updated.itemRev);
         if (activeDrawing.value?.docId === docId && activeLayoutName.value === layoutName) {
           // Avoid clobbering newer queued local edits: only overwrite geometry when this is the tail mutation.
           const pending = annotationPendingCount.get(root) ?? 0;
@@ -1597,7 +1688,7 @@ function persistPatchedAnnotation(
     } catch (err) {
       annotationFaultedChains.add(root);
       if (err instanceof AnnotationConflictError) {
-        surfaceConflictError(docId, serverId, err, patch);
+        surfaceConflictError(docId, layoutName, serverId, err, { kind: 'patch', patch });
       } else {
         surfaceMarkupApiError(err, docId, layoutName);
       }
@@ -1989,25 +2080,79 @@ function cancelDriftPendingPoll(): void {
 
 function scheduleDriftPendingPoll(): void {
   cancelDriftPendingPoll();
-  if (driftPollAttempts >= 8) return;
-  const delayMs = Math.min(2000, 350 * (driftPollAttempts + 1));
+  const delayMs = Math.min(2500, 350 * (driftPollAttempts + 1));
   driftPollAttempts += 1;
   driftPollTimer = setTimeout(() => {
     driftPollTimer = null;
+    if (componentUnmounted || client.isDisposed()) return;
     void syncMarkupsAndBookmarksForActiveLayout();
   }, delayMs);
 }
 
+function flushAfterGripDragEnded(dragAnnotationId: string | null, committed: boolean): void {
+  if (dragAnnotationId) {
+    const stashed = stashedRemoteDuringDrag.get(dragAnnotationId);
+    stashedRemoteDuringDrag.delete(dragAnnotationId);
+    if (!committed && stashed) {
+      if (
+        activeDrawing.value?.docId === stashed.docId &&
+        activeLayoutName.value.normalize('NFC').trim() === stashed.layoutName.normalize('NFC').trim()
+      ) {
+        const cur = markupManager.get(stashed.annotationId);
+        const anchorChanged =
+          cur &&
+          (cur.anchoredRevId !== stashed.anchoredRevId ||
+            cur.anchor.entityHandleHex !== stashed.anchor.entityHandleHex ||
+            cur.anchor.entityGeomHash32 !== stashed.anchor.entityGeomHash32);
+        const merged =
+          !stashed.drift && !anchorChanged && cur?.drift
+            ? { ...stashed, drift: cur.drift }
+            : stashed;
+        markupManager.upsert(merged, false);
+        markupVersion.value += 1;
+        if (anchorChanged) {
+          void syncMarkupsAndBookmarksForActiveLayout();
+        }
+      }
+    }
+  }
+  if (deferredSyncAfterDrag) {
+    deferredSyncAfterDrag = false;
+    void syncMarkupsAndBookmarksForActiveLayout();
+  }
+}
+
+function canReanchorAnnotation(item: AnnotationItem): boolean {
+  if (reviewerRole.value === 'reviewer' || reviewerRole.value === 'admin') return true;
+  if (reviewerRole.value === 'designer') {
+    return Boolean(reviewerSub.value) && item.authorSub === reviewerSub.value;
+  }
+  return false;
+}
+
 async function handleFocusAnnotation(item: AnnotationItem): Promise<void> {
   if (!viewer || viewer.isDisposed()) return;
+  const seq = ++annotationFocusSeq;
+  const startDocId = activeDrawing.value?.docId;
+  const startRevId = activeDrawing.value?.revId;
+  if (!startDocId) return;
+
   const targetLayoutNorm = item.layoutName.normalize('NFC').trim();
   const activeLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
   if (targetLayoutNorm && targetLayoutNorm !== activeLayoutNorm) {
     const match = activeDrawing.value?.layouts.find(
       (l) => l.name.normalize('NFC').trim() === targetLayoutNorm,
     );
-    if (match) {
-      await loadLayout(match);
+    if (!match) return;
+    await loadLayout(match);
+    if (
+      seq !== annotationFocusSeq ||
+      !viewer ||
+      viewer.isDisposed() ||
+      activeDrawing.value?.docId !== startDocId ||
+      activeDrawing.value?.revId !== startRevId
+    ) {
+      return;
     }
   }
   selectedMarkupId.value = item.annotationId;
@@ -2017,11 +2162,21 @@ async function handleFocusAnnotation(item: AnnotationItem): Promise<void> {
   const tess = markupManager.tessellate(item);
   const [ax, ay] = item.anchor.anchorWcs;
   const pad = Math.max(10, currentMarkupWorldScale() * 8);
-  const bbox: [number, number, number, number] =
+  const baseBbox: [number, number, number, number] =
     tess?.bboxWcs ??
-    item.drift?.currentBboxWcs ??
     item.anchor.entityBboxWcs ?? [ax - pad, ay - pad, ax + pad, ay + pad];
+  let bbox: [number, number, number, number] = baseBbox;
+  if (item.drift?.state === 'moved' && item.drift.currentBboxWcs) {
+    const [dx0, dy0, dx1, dy1] = item.drift.currentBboxWcs;
+    bbox = [
+      Math.min(baseBbox[0], dx0, dx1),
+      Math.min(baseBbox[1], dy0, dy1),
+      Math.max(baseBbox[2], dx0, dx1),
+      Math.max(baseBbox[3], dy0, dy1),
+    ];
+  }
   await viewer.flyToBbox(bbox, { durationMs: 220, padding: 0.45 });
+  if (seq !== annotationFocusSeq || !viewer || viewer.isDisposed()) return;
   syncCameraSnapshot();
 }
 
@@ -2029,33 +2184,39 @@ async function handleAddAnnotationReply(payload: {
   annotationId: string;
   body: string;
   statusTransition?: MarkupStatus | null;
+  onSuccess?: () => void;
 }): Promise<void> {
   const docId = activeDrawing.value?.docId;
+  const layoutName = activeLayoutName.value;
   if (!docId || client.isDisposed() || !canWriteMarkup.value) return;
   const serverId = resolveAnnotationServerId(payload.annotationId);
   if (serverId.startsWith('local-ann-')) return;
   const cur = markupManager.get(serverId);
-  const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastAckedRev.get(serverId) ?? 1);
+  const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastLocalAckedRev.get(serverId) ?? 1);
   try {
     const res = await client.addAnnotationReply(docId, serverId, {
       body: payload.body,
       ...(payload.statusTransition ? { statusTransition: payload.statusTransition } : {}),
       baseRev,
     });
-    annotationLastAckedRev.set(res.annotation.annotationId, res.annotation.itemRev);
-    const merged = cur?.drift ? { ...res.annotation, drift: cur.drift } : res.annotation;
-    markupManager.upsert(merged, false);
-    markupVersion.value += 1;
+    payload.onSuccess?.();
+    annotationLastLocalAckedRev.set(res.annotation.annotationId, res.annotation.itemRev);
+    if (activeDrawing.value?.docId === docId && activeLayoutName.value === layoutName) {
+      const liveCur = markupManager.get(res.annotation.annotationId) ?? cur;
+      const merged = liveCur?.drift ? { ...res.annotation, drift: liveCur.drift } : res.annotation;
+      markupManager.upsert(merged, false);
+      markupVersion.value += 1;
+    }
   } catch (err) {
     if (err instanceof AnnotationConflictError) {
-      surfaceConflictError(
-        docId,
-        serverId,
-        err,
-        payload.statusTransition ? { status: payload.statusTransition } : null,
-      );
+      surfaceConflictError(docId, layoutName, serverId, err, {
+        kind: 'reply',
+        body: payload.body,
+        statusTransition: payload.statusTransition ?? null,
+        ...(payload.onSuccess ? { onSuccess: payload.onSuccess } : {}),
+      });
     } else {
-      surfaceMarkupApiError(err, docId, activeLayoutName.value);
+      surfaceMarkupApiError(err, docId, layoutName);
     }
   }
 }
@@ -2065,47 +2226,66 @@ async function handleTransitionAnnotationStatus(payload: {
   status: MarkupStatus;
 }): Promise<void> {
   const docId = activeDrawing.value?.docId;
+  const layoutName = activeLayoutName.value;
   if (!docId || client.isDisposed() || !canWriteMarkup.value) return;
   const serverId = resolveAnnotationServerId(payload.annotationId);
   if (serverId.startsWith('local-ann-')) return;
   const cur = markupManager.get(serverId);
-  const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastAckedRev.get(serverId) ?? 1);
+  const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastLocalAckedRev.get(serverId) ?? 1);
   try {
     const updated = await client.patchAnnotation(docId, serverId, {
       baseRev,
       patch: { status: payload.status },
     });
-    annotationLastAckedRev.set(updated.annotationId, updated.itemRev);
-    markupManager.upsert(cur?.drift ? { ...updated, drift: cur.drift } : updated, false);
-    markupVersion.value += 1;
+    annotationLastLocalAckedRev.set(updated.annotationId, updated.itemRev);
+    if (activeDrawing.value?.docId === docId && activeLayoutName.value === layoutName) {
+      const liveCur = markupManager.get(updated.annotationId) ?? cur;
+      markupManager.upsert(liveCur?.drift ? { ...updated, drift: liveCur.drift } : updated, false);
+      markupVersion.value += 1;
+    }
   } catch (err) {
     if (err instanceof AnnotationConflictError) {
-      surfaceConflictError(docId, serverId, err, { status: payload.status });
+      surfaceConflictError(docId, layoutName, serverId, err, {
+        kind: 'patch',
+        patch: { status: payload.status },
+      });
     } else {
-      surfaceMarkupApiError(err, docId, activeLayoutName.value);
+      surfaceMarkupApiError(err, docId, layoutName);
     }
   }
 }
 
-async function handleReanchorSingle(annotationId: string): Promise<void> {
-  const docId = activeDrawing.value?.docId;
-  const targetRevId = activeDrawing.value?.revId;
-  if (!docId || !targetRevId || client.isDisposed() || !canWriteMarkup.value) return;
+async function handleReanchorSingle(
+  annotationId: string,
+  pinnedScope?: { docId: string; layoutName: string; targetRevId: string },
+): Promise<boolean> {
+  const docId = pinnedScope?.docId ?? activeDrawing.value?.docId;
+  const layoutName = pinnedScope?.layoutName ?? activeLayoutName.value;
+  const targetRevId = pinnedScope?.targetRevId ?? activeDrawing.value?.revId;
+  if (!docId || !targetRevId || client.isDisposed() || !canWriteMarkup.value) return false;
   const serverId = resolveAnnotationServerId(annotationId);
-  if (serverId.startsWith('local-ann-')) return;
+  if (serverId.startsWith('local-ann-')) return false;
   const cur = markupManager.get(serverId);
-  const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastAckedRev.get(serverId) ?? 1);
+  if (cur && !canReanchorAnnotation(cur)) return false;
+  const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastLocalAckedRev.get(serverId) ?? 1);
   try {
     const res = await client.reanchorAnnotation(docId, serverId, {
       targetRevId,
       baseRev,
     });
+    if (
+      activeDrawing.value?.docId !== docId ||
+      activeLayoutName.value !== layoutName ||
+      activeDrawing.value?.revId !== targetRevId
+    ) {
+      return false;
+    }
     if ('driftPending' in res && res.driftPending) {
       scheduleDriftPendingPoll();
-      return;
+      return true;
     }
     if ('annotationId' in res) {
-      annotationLastAckedRev.set(res.annotationId, res.itemRev);
+      annotationLastLocalAckedRev.set(res.annotationId, res.itemRev);
       markupManager.upsert(
         {
           ...res,
@@ -2119,22 +2299,43 @@ async function handleReanchorSingle(annotationId: string): Promise<void> {
       );
       markupVersion.value += 1;
       void syncMarkupsAndBookmarksForActiveLayout();
+      return true;
     }
+    return false;
   } catch (err) {
     if (err instanceof AnnotationConflictError) {
-      surfaceConflictError(docId, serverId, err, null);
+      surfaceConflictError(docId, layoutName, serverId, err, null);
     } else {
-      surfaceMarkupApiError(err, docId, activeLayoutName.value);
+      surfaceMarkupApiError(err, docId, layoutName);
     }
+    return false;
   }
 }
 
 async function handleReanchorBatchMoved(): Promise<void> {
+  const pinnedDocId = activeDrawing.value?.docId;
+  const pinnedLayoutName = activeLayoutName.value;
+  const pinnedRevId = activeDrawing.value?.revId;
+  if (!pinnedDocId || !pinnedRevId) return;
   const moved = activeMarkupItems.value.filter(
-    (a) => a.drift?.state === 'moved' && !a.drift.driftPending,
+    (a) =>
+      a.drift?.state === 'moved' &&
+      !a.drift.driftPending &&
+      canReanchorAnnotation(a),
   );
   for (const item of moved) {
-    await handleReanchorSingle(item.annotationId);
+    if (
+      activeDrawing.value?.docId !== pinnedDocId ||
+      activeLayoutName.value !== pinnedLayoutName ||
+      activeDrawing.value?.revId !== pinnedRevId
+    ) {
+      break;
+    }
+    await handleReanchorSingle(item.annotationId, {
+      docId: pinnedDocId,
+      layoutName: pinnedLayoutName,
+      targetRevId: pinnedRevId,
+    });
   }
 }
 
@@ -2145,6 +2346,7 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
   if (!docId || client.isDisposed()) return;
   const seq = ++markupSyncSeq;
   markupSyncInFlight.value = true;
+  let needsImmediateResync = false;
   try {
     const barrier = clearBarrierByLayout.get(makeLayoutEpochKey(docId, layoutName));
     if (barrier) {
@@ -2154,10 +2356,12 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
       seq !== markupSyncSeq ||
       client.isDisposed() ||
       activeDrawing.value?.docId !== docId ||
-      activeLayoutName.value !== layoutName
+      activeLayoutName.value !== layoutName ||
+      (activeDrawing.value?.revId ?? undefined) !== targetRevId
     ) {
       return;
     }
+    const startWsSeq = wsAnnotationMutationSeq;
     const [anns, bms] = await Promise.all([
       client.listAnnotations(docId, {
         layoutName,
@@ -2168,15 +2372,24 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
     if (
       seq !== markupSyncSeq ||
       activeDrawing.value?.docId !== docId ||
-      activeLayoutName.value !== layoutName
+      activeLayoutName.value !== layoutName ||
+      (activeDrawing.value?.revId ?? undefined) !== targetRevId
     ) {
+      return;
+    }
+    if (markupManager.getActiveGripDrag()) {
+      deferredSyncAfterDrag = true;
+      return;
+    }
+    if (wsAnnotationMutationSeq !== startWsSeq) {
+      needsImmediateResync = true;
       return;
     }
     const serverAnnIds = new Set(anns.map((a) => a.annotationId));
     for (const a of anns) {
-      const prevAck = annotationLastAckedRev.get(a.annotationId) ?? 0;
+      const prevAck = annotationLastLocalAckedRev.get(a.annotationId) ?? 0;
       if (a.itemRev > prevAck) {
-        annotationLastAckedRev.set(a.annotationId, a.itemRev);
+        annotationLastLocalAckedRev.set(a.annotationId, a.itemRev);
       }
     }
     // Preserve in-flight optimistic local creates for this (docId, layoutName) that are not yet in GET.
@@ -2215,6 +2428,9 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
   } finally {
     if (seq === markupSyncSeq) {
       markupSyncInFlight.value = false;
+    }
+    if (needsImmediateResync && !componentUnmounted && !client.isDisposed()) {
+      void syncMarkupsAndBookmarksForActiveLayout();
     }
   }
 }
@@ -3924,13 +4140,10 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
     if (activeDragBefore) {
       const serverId = resolveAnnotationServerId(activeDragBefore.annotationId);
       if (!serverId.startsWith('local-ann-')) {
-        collabClient?.sendGripDrag(
-          serverId,
-          { params: commit ? commit.nextParams : activeDragBefore.originalParams },
-          false,
-        );
+        collabClient?.sendGripDrag(serverId, { params: [] }, false);
       }
     }
+    flushAfterGripDragEnded(activeDragBefore?.annotationId ?? null, Boolean(commit));
     markupVersion.value += 1;
     if (commit) {
       persistPatchedAnnotation(commit.annotationId, commit.baseRev, {
@@ -3960,9 +4173,10 @@ function handleCanvasPointerCancel(ev: PointerEvent): void {
       if (activeDragBefore) {
         const serverId = resolveAnnotationServerId(activeDragBefore.annotationId);
         if (!serverId.startsWith('local-ann-')) {
-          collabClient?.sendGripDrag(serverId, { params: activeDragBefore.originalParams }, false);
+          collabClient?.sendGripDrag(serverId, { params: [] }, false);
         }
       }
+      flushAfterGripDragEnded(activeDragBefore?.annotationId ?? null, false);
       markupVersion.value += 1;
     }
   }
@@ -4223,6 +4437,10 @@ async function handleRevisionFileChange(ev: Event): Promise<void> {
 
 async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: File[]): Promise<void> {
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
+  if (cadFiles.length > 1) {
+    errorMessage.value = '升版上传一次仅支持单个 DWG / DXF / DWS / DWT 图纸文件（可附带光栅配图）';
+    return;
+  }
   const cadFile = cadFiles[0];
   if (!cadFile) {
     errorMessage.value = '请选择有效的 DWG / DXF / DWS / DWT 图纸文件用于升版上传';
@@ -4255,7 +4473,6 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
     }
     if (closedDocIds.has(targetDoc.docId)) return;
     cacheRevisionDetail(nextDetail);
-    upsertDrawing(nextDetail);
     void refreshRevisionsForDoc(targetDoc.docId);
 
     const matchedLayout =
@@ -4265,7 +4482,6 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
       null;
     if (matchedLayout && reqId === loadRequestSeq) {
       await activateDrawingLayout(nextDetail, matchedLayout, reqId, true);
-      void syncMarkupsAndBookmarksForActiveLayout();
     }
   } catch (err) {
     if (reqId === loadRequestSeq) {
@@ -4295,7 +4511,6 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
       cacheRevisionDetail(revDetail);
     }
     if (reqId !== loadRequestSeq || closedDocIds.has(doc.docId)) return;
-    upsertDrawing(revDetail);
 
     const matchedLayout =
       revDetail.layouts.find((l) => l.name.normalize('NFC').trim() === prevLayoutNorm) ??
@@ -4304,7 +4519,6 @@ async function handleSelectRevision(rev: RevisionSummaryDto): Promise<void> {
       null;
     if (matchedLayout) {
       await activateDrawingLayout(revDetail, matchedLayout, reqId);
-      void syncMarkupsAndBookmarksForActiveLayout();
     }
   } catch (err) {
     if (reqId === loadRequestSeq) {
@@ -4570,6 +4784,7 @@ async function activateDrawingLayout(
   if (!forceReload && viewer && !viewer.isDisposed() && loadedSceneKeys.has(sceneKey)) {
     const cached = viewer.switchScene(sceneKey);
     if (cached && reqId === loadRequestSeq && isDocStillOpen()) {
+      upsertDrawing(doc);
       activeDocId.value = doc.docId;
       activeLayoutId.value = layout.layoutId;
       docLastLayoutMap.set(doc.docId, layout.layoutId);
@@ -4619,6 +4834,7 @@ async function activateDrawingLayout(
     sceneExtentsByKey.set(sceneKey, normalizedExtents);
     completedThumbnailScenes.delete(sceneKey);
     searchIndexLoadedKeys.delete(sceneKey);
+    upsertDrawing(doc);
     activeDocId.value = doc.docId;
     activeLayoutId.value = layout.layoutId;
     docLastLayoutMap.set(doc.docId, layout.layoutId);
@@ -4638,6 +4854,7 @@ async function activateDrawingLayout(
 
   // Headless / no-WebGL2 fallback: still commit selection atomically after fetch succeeds.
   if (reqId !== loadRequestSeq || !isDocStillOpen()) return false;
+  upsertDrawing(doc);
   activeDocId.value = doc.docId;
   activeLayoutId.value = layout.layoutId;
   docLastLayoutMap.set(doc.docId, layout.layoutId);
@@ -4751,6 +4968,8 @@ async function uploadFileBatch(files: File[]): Promise<void> {
 async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<void> {
   const chunks = chunkCompanionImageUploads(files);
   if (chunks.length === 0) return;
+  const initialTab = drawings.value.find((d) => d.docId === docId);
+  const targetRevId = initialTab?.revId ?? undefined;
   errorMessage.value = null;
   try {
     let updated: DrawingDetailDto | null = null;
@@ -4758,12 +4977,16 @@ async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<
       if (closedDocIds.has(docId) || !drawings.value.some((d) => d.docId === docId)) {
         return;
       }
-      updated = await client.uploadCompanionImages(docId, chunk);
+      updated = await client.uploadCompanionImages(docId, chunk, targetRevId);
     }
     if (!updated || closedDocIds.has(docId) || !drawings.value.some((d) => d.docId === docId)) {
       return;
     }
-    upsertDrawing(updated);
+    cacheRevisionDetail(updated);
+    const currentTab = drawings.value.find((d) => d.docId === docId);
+    if (!currentTab?.revId || !updated.revId || currentTab.revId === updated.revId) {
+      upsertDrawing(updated);
+    }
 
     if (viewer && !viewer.isDisposed() && updated.rasterBindings) {
       for (const lay of updated.layouts) {
@@ -4891,7 +5114,8 @@ async function closeDrawing(docId: string): Promise<void> {
         if (!closingAnnRoots.has(root)) continue;
         annotationChainRootById.delete(id);
         annotationServerIdByLocal.delete(id);
-        annotationLastAckedRev.delete(id);
+        annotationLastLocalAckedRev.delete(id);
+        stashedRemoteDuringDrag.delete(id);
       }
     }
     const closingBmRoots = new Set<string>();
@@ -5007,6 +5231,7 @@ async function populateGridOverviewThumbnails(): Promise<void> {
           }
           const summary = await viewer.loadSceneBuffer(key, xcfBuffer, {
             docId: doc.docId,
+            ...(doc.revId ? { revId: doc.revId } : {}),
             layoutId: lay.layoutId,
             ...(lay.encoderVersion !== undefined ? { encoderVersion: lay.encoderVersion } : {}),
             ...(lay.etag ? { etag: lay.etag } : {}),
@@ -5413,9 +5638,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       if (activeDragEsc) {
         const serverId = resolveAnnotationServerId(activeDragEsc.annotationId);
         if (!serverId.startsWith('local-ann-')) {
-          collabClient?.sendGripDrag(serverId, { params: activeDragEsc.originalParams }, false);
+          collabClient?.sendGripDrag(serverId, { params: [] }, false);
         }
       }
+      flushAfterGripDragEnded(activeDragEsc?.annotationId ?? null, false);
       markupVersion.value += 1;
       return;
     }
@@ -5469,7 +5695,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (conflictBanner.value) {
-      conflictBanner.value = null;
+      handleDismissConflictBanner();
       return;
     }
     if (measureNotice.value) {
@@ -5696,6 +5922,7 @@ function handleCollabGripDrag(ev: CollabGripDragEvent): void {
     clientId: ev.clientId,
     displayName: ev.user.displayName,
     annotationId: ev.annotationId,
+    viewportId: target.anchor.viewportId,
     kind: target.kind,
     params: [...ev.geometry.params],
     style: target.style,
@@ -5712,28 +5939,32 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
   if (ev.type === 'annotation.created' || ev.type === 'annotation.updated' || ev.type === 'annotation.replied') {
     const ann = ev.annotation;
     if (ann.docId !== curDocId || ann.layoutName.normalize('NFC').trim() !== curLayout) return;
-    const prevAck = annotationLastAckedRev.get(ann.annotationId) ?? 0;
-    if (ann.itemRev > prevAck) {
-      annotationLastAckedRev.set(ann.annotationId, ann.itemRev);
-    }
+    wsAnnotationMutationSeq += 1;
     const existing = markupManager.get(ann.annotationId);
+    if (existing && ann.itemRev < existing.itemRev) {
+      return;
+    }
     const activeDrag = markupManager.getActiveGripDrag();
     if (activeDrag && activeDrag.annotationId === ann.annotationId) {
-      // Never clobber an active local grip drag preview; only advance itemRev/replies/status.
-      if (existing) {
-        markupManager.upsert(
-          {
-            ...ann,
-            geometry: existing.geometry,
-            drift: ann.drift ?? existing.drift ?? null,
-          },
-          false,
-        );
+      // Stash remote update without advancing local itemRev or clobbering drag preview;
+      // commit keeps startItemRev to trigger 409 on concurrent geometry conflict,
+      // while cancel/zero-delta flushes the stashed remote state immediately.
+      const prevStashed = stashedRemoteDuringDrag.get(ann.annotationId);
+      if (!prevStashed || ann.itemRev >= prevStashed.itemRev) {
+        stashedRemoteDuringDrag.set(ann.annotationId, ann);
       }
     } else {
+      const anchorChanged =
+        existing &&
+        (existing.anchoredRevId !== ann.anchoredRevId ||
+          existing.anchor.entityHandleHex !== ann.anchor.entityHandleHex ||
+          existing.anchor.entityGeomHash32 !== ann.anchor.entityGeomHash32);
       const merged =
-        !ann.drift && existing?.drift ? { ...ann, drift: existing.drift } : ann;
+        !ann.drift && !anchorChanged && existing?.drift ? { ...ann, drift: existing.drift } : ann;
       markupManager.upsert(merged, false);
+      if (anchorChanged) {
+        void syncMarkupsAndBookmarksForActiveLayout();
+      }
     }
     // Clear any remote ghost for this annotation once committed
     for (const [k, g] of Array.from(remoteGripGhostsMap.entries())) {
@@ -5745,6 +5976,14 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.deleted') {
     if (ev.layoutName && ev.layoutName.normalize('NFC').trim() !== curLayout) return;
+    wsAnnotationMutationSeq += 1;
+    stashedRemoteDuringDrag.delete(ev.annotationId);
+    for (const [k, g] of Array.from(remoteGripGhostsMap.entries())) {
+      if (g.annotationId === ev.annotationId) {
+        remoteGripGhostsMap.delete(k);
+        collabVersion.value += 1;
+      }
+    }
     markupManager.remove(ev.annotationId, false);
     if (selectedMarkupId.value === ev.annotationId) {
       selectedMarkupId.value = null;
@@ -5752,8 +5991,20 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.cleared') {
     if (ev.docId !== curDocId || ev.layoutName.normalize('NFC').trim() !== curLayout) return;
-    markupManager.clearLayout(activeLayoutName.value);
-    selectedMarkupId.value = null;
+    wsAnnotationMutationSeq += 1;
+    stashedRemoteDuringDrag.clear();
+    if (remoteGripGhostsMap.size > 0) {
+      remoteGripGhostsMap.clear();
+      collabVersion.value += 1;
+    }
+    // Preserve post-clear local optimistic creates queued behind clearBarrierByLayout.
+    const layoutName = activeLayoutName.value;
+    const pendingLocalAnns = markupManager.list(layoutName).filter((item) => {
+      if (item.docId !== curDocId || !item.annotationId.startsWith('local-ann-')) return false;
+      return (annotationPendingCount.get(getAnnotationChainRoot(item.annotationId)) ?? 0) > 0;
+    });
+    markupManager.replaceAll(pendingLocalAnns);
+    selectedMarkupId.value = markupManager.getSelectedId();
     markupVersion.value += 1;
   }
 }
@@ -5970,6 +6221,7 @@ onMounted(() => {
   void client
     .getSession()
     .then((session) => {
+      if (componentUnmounted || client.isDisposed()) return;
       if (session?.authMode) authMode.value = session.authMode;
       if (session?.userRole) reviewerRole.value = session.userRole;
       if (session?.userName) {
@@ -5991,6 +6243,7 @@ onMounted(() => {
       }
     })
     .catch(() => {
+      if (componentUnmounted || client.isDisposed()) return;
       // Session endpoint is optional in isolated unit tests.
       if (!collabClient) {
         initCollabClient();
@@ -6011,21 +6264,35 @@ onMounted(() => {
 });
 
 watch(
-  () => [activeDocId.value, activeLayoutName.value] as const,
-  ([docId, layoutName], [prevDocId]) => {
+  () => [activeDocId.value, activeLayoutName.value, activeDrawing.value?.revId ?? ''] as const,
+  ([docId, layoutName, revId], [prevDocId, prevLayoutName]) => {
     clearMarkupDraft();
-    // Never flush an inline leader draft after switching scenes; discard cleanly to avoid cross-scene POSTs.
+    // Never flush an inline leader draft after switching scenes or revisions; discard cleanly to avoid cross-scene POSTs.
     cancelInlineMarkupEditor(false);
+    const activeDragSwitch = markupManager.getActiveGripDrag();
+    if (markupManager.cancelGripDrag()) {
+      markupGripPointerId = null;
+      if (activeDragSwitch) {
+        const serverId = resolveAnnotationServerId(activeDragSwitch.annotationId);
+        if (!serverId.startsWith('local-ann-')) {
+          collabClient?.sendGripDrag(serverId, { params: [] }, false);
+        }
+      }
+    }
+    stashedRemoteDuringDrag.clear();
+    deferredSyncAfterDrag = false;
     cancelDriftPendingPoll();
     driftPollAttempts = 0;
     conflictBanner.value = null;
-    remoteCursorsMap.clear();
-    remoteGripGhostsMap.clear();
-    collabVersion.value += 1;
+    if (docId !== prevDocId || layoutName !== prevLayoutName) {
+      remoteCursorsMap.clear();
+      remoteGripGhostsMap.clear();
+      collabVersion.value += 1;
+    }
     markupSyncSeq += 1;
     markupSyncInFlight.value = false;
-    markupManager.setActiveSceneScope(docId ? `${docId}:${layoutName}` : '__empty__');
-    // Immediately clear stale items from previous drawing/layout before async load resolves.
+    markupManager.setActiveSceneScope(docId ? `${docId}:${revId}:${layoutName}` : '__empty__');
+    // Immediately clear stale items from previous drawing/layout/revision before async load resolves.
     markupManager.replaceAll([]);
     selectedMarkupId.value = null;
     markupVersion.value += 1;
@@ -6040,7 +6307,9 @@ watch(
       if (!collabClient) {
         initCollabClient();
       }
-      collabClient?.connect(docId, layoutName);
+      if (docId !== prevDocId || layoutName !== prevLayoutName) {
+        collabClient?.connect(docId, layoutName);
+      }
       void syncMarkupsAndBookmarksForActiveLayout();
     } else {
       collabClient?.disconnect();
@@ -6049,6 +6318,7 @@ watch(
 );
 
 onUnmounted(() => {
+  componentUnmounted = true;
   loadRequestSeq += 1;
   searchRequestSeq += 1;
   clearMeasureNotice();
@@ -6578,7 +6848,7 @@ onUnmounted(() => {
           保留对方修改
         </Button>
         <Button
-          v-if="!conflictBanner.deleted && conflictBanner.localPatch"
+          v-if="!conflictBanner.deleted && conflictBanner.pendingAction"
           variant="primary"
           size="sm"
           data-testid="btn-conflict-overwrite-local"
@@ -6590,7 +6860,7 @@ onUnmounted(() => {
           label="关闭冲突提示"
           class="min-w-6 min-h-6"
           data-testid="btn-conflict-dismiss"
-          @click="conflictBanner = null"
+          @click="handleDismissConflictBanner"
         >
           <RiCloseLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
         </IconButton>
@@ -6911,6 +7181,7 @@ onUnmounted(() => {
       :items="activeMarkupItems"
       :selected-id="selectedMarkupId"
       :reviewer-role="reviewerRole"
+      :reviewer-sub="reviewerSub"
       :client="client"
       :snapshot-cache="snapshotBlobCache"
       :active-doc-id="activeDocId"

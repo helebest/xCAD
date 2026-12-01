@@ -1,7 +1,9 @@
 import {
   AnnotationConflictError,
   DEFAULT_MARKUP_STYLE,
+  MarkupSessionManager,
   type AnnotationItem,
+  type CadCamera,
   type DrawingDetailDto,
   type RevisionSummaryDto,
   type XCadClient,
@@ -12,6 +14,7 @@ import App from './App.vue';
 import MarkupListPanel from './components/MarkupListPanel.vue';
 import ReviewerIdentityCapsule from './components/ReviewerIdentityCapsule.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
+import { drawMarkupOverlay } from './markup-overlay';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 
 function makeAnnotation(overrides: Partial<AnnotationItem> = {}): AnnotationItem {
@@ -109,6 +112,33 @@ describe('SnapshotBlobLruCache (authenticated vol=3 thumbnail lifecycle)', () =>
     cache.dispose();
     expect(cache.size()).toBe(0);
     expect(revokedUrls.length).toBe(5);
+  });
+
+  it('drops in-flight snapshot fetches that resolve after revokeDoc or dispose without leaking blob URLs', async () => {
+    let resolveBlobA!: (b: Blob) => void;
+    let resolveBlobB!: (b: Blob) => void;
+    const fetchSpy = vi.fn((docId: string) => {
+      return new Promise<Blob>((resolve) => {
+        if (docId === 'doc-A') resolveBlobA = resolve;
+        else resolveBlobB = resolve;
+      });
+    });
+    const stubClient = { isDisposed: () => false, fetchSnapshotBlob: fetchSpy };
+    const cache = new SnapshotBlobLruCache(4);
+
+    const pA = cache.getOrFetch(stubClient, 'doc-A', 'hash-a');
+    cache.revokeDoc('doc-A');
+    resolveBlobA(new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    expect(await pA).toBeNull();
+    expect(createdUrls.length).toBe(0);
+    expect(cache.size()).toBe(0);
+
+    const pB = cache.getOrFetch(stubClient, 'doc-B', 'hash-b');
+    cache.dispose();
+    resolveBlobB(new Blob([new Uint8Array([4, 5, 6])], { type: 'image/png' }));
+    expect(await pB).toBeNull();
+    expect(createdUrls.length).toBe(0);
+    expect(cache.size()).toBe(0);
   });
 });
 
@@ -217,6 +247,7 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
         items: [movedAnn, reshapedAnn],
         selectedId: 'ann-moved',
         reviewerRole: 'designer',
+        reviewerSub: 'rev-sub-1',
         client: stubClient,
         snapshotCache: cache,
         activeDocId: 'doc-1',
@@ -247,6 +278,87 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
     // Switch role to reviewer -> sees "复核关闭"
     await wrapper.setProps({ reviewerRole: 'reviewer' });
     expect(wrapper.find('[data-testid="btn-status-closed-ann-moved"]').exists()).toBe(true);
+
+    cache.dispose();
+    wrapper.unmount();
+  });
+
+  it('isolates per-annotation reply drafts, omits statusTransition on closed/resolved replies, and gates designer reanchor by authorSub', async () => {
+    const stubClient = {
+      isDisposed: () => false,
+      fetchSnapshotBlob: vi.fn(async () => new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' })),
+    } as unknown as XCadClient;
+    const cache = new SnapshotBlobLruCache(4);
+
+    const openAnn = makeAnnotation({
+      annotationId: 'ann-open',
+      authorSub: 'reviewer-sub-1',
+      status: 'open',
+      drift: {
+        state: 'moved',
+        targetRevId: 'rev-2',
+        driftPending: false,
+        suggestedDeltaWcs: [10, 0],
+        currentBboxWcs: [10, 0, 110, 100],
+      },
+    });
+    const closedAnn = makeAnnotation({
+      annotationId: 'ann-closed',
+      authorSub: 'reviewer-sub-1',
+      status: 'closed',
+      drift: { state: 'intact', targetRevId: 'rev-2', driftPending: false },
+    });
+
+    const wrapper = mount(MarkupListPanel, {
+      props: {
+        open: true,
+        items: [openAnn, closedAnn],
+        selectedId: 'ann-open',
+        reviewerRole: 'designer',
+        reviewerSub: 'designer-sub-other',
+        client: stubClient,
+        snapshotCache: cache,
+        activeDocId: 'doc-1',
+        activeRevNo: 2,
+      },
+    });
+    await flushPromises();
+
+    // Non-owner designer must NOT see single or batch reanchor buttons for reviewer's moved item
+    expect(wrapper.find('[data-testid="btn-reanchor-ann-open"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="btn-batch-reanchor-moved"]').exists()).toBe(false);
+
+    // Draft typed on ann-open is isolated when switching to ann-closed
+    await wrapper.get('[data-testid="markup-reply-input-ann-open"]').setValue('草稿A');
+    await wrapper.setProps({ selectedId: 'ann-closed' });
+    expect((wrapper.get('[data-testid="markup-reply-input-ann-closed"]').element as HTMLInputElement).value).toBe('');
+
+    // Submitting a comment on a closed annotation must NOT send statusTransition: 'replied'
+    await wrapper.get('[data-testid="markup-reply-input-ann-closed"]').setValue('补充归档备注');
+    await wrapper.get('[data-testid="btn-send-reply-ann-closed"]').trigger('click');
+    const closedEmit = wrapper.emitted('addReply')?.[0]?.[0] as {
+      annotationId: string;
+      body: string;
+      statusTransition?: string;
+      onSuccess?: () => void;
+    };
+    expect(closedEmit.annotationId).toBe('ann-closed');
+    expect(closedEmit.body).toBe('补充归档备注');
+    expect(closedEmit.statusTransition).toBeUndefined();
+    // Draft stays intact until onSuccess() runs!
+    expect((wrapper.get('[data-testid="markup-reply-input-ann-closed"]').element as HTMLInputElement).value).toBe(
+      '补充归档备注',
+    );
+    closedEmit.onSuccess?.();
+    await flushPromises();
+    expect((wrapper.get('[data-testid="markup-reply-input-ann-closed"]').element as HTMLInputElement).value).toBe('');
+
+    // Switching back to ann-open preserves 草稿A and emits statusTransition: 'replied'
+    await wrapper.setProps({ selectedId: 'ann-open' });
+    expect((wrapper.get('[data-testid="markup-reply-input-ann-open"]').element as HTMLInputElement).value).toBe('草稿A');
+    await wrapper.get('[data-testid="btn-send-reply-ann-open"]').trigger('click');
+    const openEmit = wrapper.emitted('addReply')?.[1]?.[0] as { statusTransition?: string };
+    expect(openEmit.statusTransition).toBe('replied');
 
     cache.dispose();
     wrapper.unmount();
@@ -415,5 +527,242 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
 
     window.history.replaceState({}, '', '/');
     wrapper.unmount();
+  });
+
+  it('retries conflicted reply via addAnnotationReply preserving reply body and reconciles remote latest on banner dismiss', async () => {
+    const initialAnn = makeAnnotation({
+      annotationId: 'ann-reply-409',
+      status: 'open',
+      itemRev: 2,
+    });
+    const remoteLatest = makeAnnotation({
+      annotationId: 'ann-reply-409',
+      status: 'resolved',
+      itemRev: 4,
+    });
+    const finalAnn = makeAnnotation({
+      annotationId: 'ann-reply-409',
+      status: 'replied',
+      itemRev: 5,
+      replies: [
+        {
+          replyId: 'r-1',
+          annotationId: 'ann-reply-409',
+          authorSub: 'u-1',
+          authorName: '王校审',
+          authorRole: 'reviewer',
+          body: '并发冲突后必须保留的完整回复正文',
+          statusTransition: 'replied',
+          createdAtMs: 500,
+        },
+      ],
+    });
+
+    const docDetail: DrawingDetailDto = {
+      docId: 'doc-r409',
+      title: 'reply.dxf',
+      revId: 'rev-1',
+      revNo: 1,
+      sourceSha256: 'sha1',
+      sourceFormat: 'dxf',
+      status: 'ready',
+      createdAtMs: 100,
+      layouts: [
+        {
+          layoutId: 'lay-1',
+          layoutIndex: 0,
+          name: 'Model',
+          isPaper: false,
+          primCount: 4,
+          xcfRawLen: 64,
+          xcfStoredLen: 64,
+          etag: 'e1',
+          xcfUrl: '/api/v1/drawings/doc-r409/layouts/lay-1/xcf',
+        },
+      ],
+    };
+
+    let replyCalls = 0;
+    const addAnnotationReply = vi.fn(
+      async (_docId: string, _annId: string, payload: { body: string; baseRev: number }) => {
+        replyCalls += 1;
+        if (replyCalls === 1) {
+          throw new AnnotationConflictError('Conflict on status', remoteLatest, ['status'], false);
+        }
+        expect(payload.body).toBe('并发冲突后必须保留的完整回复正文');
+        expect(payload.baseRev).toBe(4);
+        return { annotation: finalAnn, reply: finalAnn.replies![0]! };
+      },
+    );
+    const patchAnnotation = vi.fn(async () => {
+      throw new AnnotationConflictError('Conflict on status', remoteLatest, ['status'], false);
+    });
+
+    const stubClient = {
+      isDisposed: () => false,
+      dispose: vi.fn(),
+      getBaseUrl: () => 'http://127.0.0.1:8090',
+      getAuthToken: () => undefined,
+      setUserIdentity: vi.fn(),
+      getCoreHandshake: vi.fn(async () => 'xcad-core:0.1.0'),
+      checkServerHealth: vi.fn(async () => ({ status: 'ok', engine: 'xcad', xcfVersion: 1 })),
+      getSession: vi.fn(async () => ({
+        authMode: 'open',
+        userSub: 'u-1',
+        userName: '王校审',
+        userRole: 'reviewer',
+        watermarkEnforced: false,
+      })),
+      getDrawing: vi.fn(async () => docDetail),
+      listRevisions: vi.fn(async () => []),
+      fetchLayoutXcf: vi.fn(async () => new ArrayBuffer(32)),
+      listAnnotations: vi.fn(async () => [initialAnn]),
+      listBookmarks: vi.fn(async () => []),
+      fetchSnapshotBlob: vi.fn(async () => new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' })),
+      addAnnotationReply,
+      patchAnnotation,
+    } as unknown as XCadClient;
+
+    window.history.replaceState({}, '', '/?docId=doc-r409');
+    const wrapper = mount(App, { props: { client: stubClient } });
+    await flushPromises();
+
+    await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="markup-row-focus-ann-reply-409"]').trigger('click');
+    await flushPromises();
+
+    await wrapper
+      .get('[data-testid="markup-reply-input-ann-reply-409"]')
+      .setValue('并发冲突后必须保留的完整回复正文');
+    await wrapper.get('[data-testid="btn-send-reply-ann-reply-409"]').trigger('click');
+    await flushPromises();
+
+    expect(wrapper.find('[data-testid="conflict-banner"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="btn-conflict-overwrite-local"]').trigger('click');
+    await flushPromises();
+
+    expect(addAnnotationReply).toHaveBeenCalledTimes(2);
+    expect(patchAnnotation).not.toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="conflict-banner"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="markup-replies-ann-reply-409"]').text()).toContain(
+      '并发冲突后必须保留的完整回复正文',
+    );
+
+    // Dismissing a 409 banner via [X] reconciles remoteLatest status into MarkupListPanel!
+    await wrapper.get('[data-testid="btn-status-closed-ann-reply-409"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="conflict-banner"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="btn-conflict-dismiss"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="conflict-banner"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="markup-list-row-ann-reply-409"]').attributes('data-status')).toBe(
+      'resolved',
+    );
+
+    window.history.replaceState({}, '', '/');
+    wrapper.unmount();
+  });
+
+  it('gates remote grip ghosts by Hide All visibility and applies VPC0 viewport clip to drift & ghost overlays', async () => {
+    const manager = new MarkupSessionManager();
+    await manager.ensureReady();
+    const clipCalls: number[] = [];
+    const fillTextCalls: string[] = [];
+    const ctx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      scale: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      clip: vi.fn(() => clipCalls.push(1)),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: vi.fn(() => ({ width: 48 })),
+      fillText: vi.fn((text: string) => fillTextCalls.push(text)),
+      arc: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+    const canvas = {
+      width: 400,
+      height: 300,
+      getContext: () => ctx,
+    } as unknown as HTMLCanvasElement;
+    const camera = {
+      viewportWidth: 400,
+      viewportHeight: 300,
+      worldToScreen: (x: number, y: number): [number, number] => [x, 300 - y],
+    } as unknown as CadCamera;
+
+    const movedPaperItem = makeAnnotation({
+      annotationId: 'ann-vp',
+      anchor: {
+        mode: 'entity',
+        entityHandleHex: '0000000000001001',
+        viewportId: 2,
+        entityGeomHash32: 1,
+        entityBboxWcs: [10, 10, 50, 50],
+        anchorWcs: [30, 30],
+      },
+      drift: {
+        state: 'moved',
+        targetRevId: 'rev-2',
+        driftPending: false,
+        suggestedDeltaWcs: [20, 0],
+        currentBboxWcs: [30, 10, 70, 50],
+      },
+    });
+    const ghost = {
+      clientId: 'peer-1',
+      displayName: '李设计',
+      annotationId: 'ann-vp',
+      viewportId: 2,
+      kind: 'rect' as const,
+      params: [10, 10, 50, 50],
+      style: { ...DEFAULT_MARKUP_STYLE },
+      colorKey: 'cyan' as const,
+    };
+    const cursor = {
+      clientId: 'peer-1',
+      displayName: '李设计',
+      role: 'designer' as const,
+      targetX: 100,
+      targetY: 100,
+      renderX: 100,
+      renderY: 100,
+      colorKey: 'cyan' as const,
+      updatedAtMs: Date.now(),
+    };
+    const getClip = vi.fn(() => [
+      [0, 0],
+      [200, 0],
+      [200, 200],
+      [0, 200],
+    ] as [number, number][]);
+
+    // Visible=false (Hide All): hides remote grip ghosts while keeping remote cursors visible
+    drawMarkupOverlay(canvas, camera, manager, [movedPaperItem], null, false, null, getClip, {
+      remoteCursors: [cursor],
+      remoteGripGhosts: [ghost],
+    });
+    expect(fillTextCalls.some((t) => t.includes('正在拖拽'))).toBe(false);
+    expect(fillTextCalls.some((t) => t.includes('李设计'))).toBe(true);
+    expect(clipCalls.length).toBe(0);
+
+    // Visible=true: draws markup + drift guide + remote grip ghost, all clipped via VPC0 polygon (3 clip calls)
+    fillTextCalls.length = 0;
+    drawMarkupOverlay(canvas, camera, manager, [movedPaperItem], null, true, null, getClip, {
+      remoteCursors: [cursor],
+      remoteGripGhosts: [ghost],
+    });
+    expect(fillTextCalls.some((t) => t.includes('正在拖拽'))).toBe(true);
+    expect(clipCalls.length).toBe(3);
+    manager.dispose();
   });
 });

@@ -72,6 +72,7 @@ export interface RemoteGripGhostState {
   clientId: string;
   displayName: string;
   annotationId: string;
+  viewportId?: number;
   kind: MarkupKind;
   params: number[];
   style: MarkupStyle;
@@ -310,6 +311,30 @@ function drawControlGrips(
   ctx.restore();
 }
 
+function withViewportClip(
+  ctx: CanvasRenderingContext2D,
+  camera: CadCamera,
+  clipPoly: readonly [number, number][] | null,
+  draw: () => void,
+): void {
+  if (clipPoly && clipPoly.length >= 3) {
+    ctx.save();
+    ctx.beginPath();
+    const first = camera.worldToScreen(clipPoly[0]![0], clipPoly[0]![1]);
+    ctx.moveTo(first[0], first[1]);
+    for (let i = 1; i < clipPoly.length; i += 1) {
+      const pt = camera.worldToScreen(clipPoly[i]![0], clipPoly[i]![1]);
+      ctx.lineTo(pt[0], pt[1]);
+    }
+    ctx.closePath();
+    ctx.clip('evenodd');
+    draw();
+    ctx.restore();
+  } else {
+    draw();
+  }
+}
+
 function drawDriftGuides(
   ctx: CanvasRenderingContext2D,
   camera: CadCamera,
@@ -317,84 +342,93 @@ function drawDriftGuides(
   warningColor: string,
   dangerColor: string,
   surfaceColor: string,
+  getViewportClipPolygonWcs?: (viewportId: number) => readonly [number, number][] | null,
 ): void {
   for (const item of items) {
     const drift = item.drift;
     if (!drift || drift.driftPending) continue;
+    const clipPoly =
+      item.anchor.viewportId > 0 && getViewportClipPolygonWcs
+        ? getViewportClipPolygonWcs(item.anchor.viewportId)
+        : null;
     if (drift.state === 'moved' && drift.suggestedDeltaWcs) {
-      const [ax, ay] = item.anchor.anchorWcs;
-      const [dx, dy] = drift.suggestedDeltaWcs;
-      const toX = ax + dx;
-      const toY = ay + dy;
-      const start = camera.worldToScreen(ax, ay);
-      const end = camera.worldToScreen(toX, toY);
+      withViewportClip(ctx, camera, clipPoly, () => {
+        const [ax, ay] = item.anchor.anchorWcs;
+        const [dx, dy] = drift.suggestedDeltaWcs!;
+        const toX = ax + dx;
+        const toY = ay + dy;
+        const start = camera.worldToScreen(ax, ay);
+        const end = camera.worldToScreen(toX, toY);
 
-      ctx.save();
-      ctx.strokeStyle = warningColor;
-      ctx.fillStyle = warningColor;
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([5, 4]);
+        ctx.save();
+        ctx.strokeStyle = warningColor;
+        ctx.fillStyle = warningColor;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 4]);
 
-      // Target moved entity bbox highlight
-      if (drift.currentBboxWcs) {
-        const [bx0, by0, bx1, by1] = drift.currentBboxWcs;
-        const pTL = camera.worldToScreen(Math.min(bx0, bx1), Math.max(by0, by1));
-        const pBR = camera.worldToScreen(Math.max(bx0, bx1), Math.min(by0, by1));
-        ctx.strokeRect(
-          Math.min(pTL[0], pBR[0]),
-          Math.min(pTL[1], pBR[1]),
-          Math.max(4, Math.abs(pBR[0] - pTL[0])),
-          Math.max(4, Math.abs(pBR[1] - pTL[1])),
-        );
-      }
+        // Target moved entity bbox highlight
+        if (drift.currentBboxWcs) {
+          const [bx0, by0, bx1, by1] = drift.currentBboxWcs;
+          const pTL = camera.worldToScreen(Math.min(bx0, bx1), Math.max(by0, by1));
+          const pBR = camera.worldToScreen(Math.max(bx0, bx1), Math.min(by0, by1));
+          ctx.strokeRect(
+            Math.min(pTL[0], pBR[0]),
+            Math.min(pTL[1], pBR[1]),
+            Math.max(4, Math.abs(pBR[0] - pTL[0])),
+            Math.max(4, Math.abs(pBR[1] - pTL[1])),
+          );
+        }
 
-      // Dashed guide line from old anchor to moved target
-      ctx.beginPath();
-      ctx.moveTo(start[0], start[1]);
-      ctx.lineTo(end[0], end[1]);
-      ctx.stroke();
-
-      // Solid arrowhead at destination
-      const vx = end[0] - start[0];
-      const vy = end[1] - start[1];
-      const len = Math.hypot(vx, vy);
-      if (len >= 4) {
-        const ux = vx / len;
-        const uy = vy / len;
-        const headLen = 8;
-        const headW = 4;
-        ctx.setLineDash([]);
+        // Dashed guide line from old anchor to moved target
         ctx.beginPath();
-        ctx.moveTo(end[0], end[1]);
-        ctx.lineTo(end[0] - ux * headLen - uy * headW, end[1] - uy * headLen + ux * headW);
-        ctx.lineTo(end[0] - ux * headLen + uy * headW, end[1] - uy * headLen - ux * headW);
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.restore();
+        ctx.moveTo(start[0], start[1]);
+        ctx.lineTo(end[0], end[1]);
+        ctx.stroke();
+
+        // Solid arrowhead at destination
+        const vx = end[0] - start[0];
+        const vy = end[1] - start[1];
+        const len = Math.hypot(vx, vy);
+        if (len >= 4) {
+          const ux = vx / len;
+          const uy = vy / len;
+          const headLen = 8;
+          const headW = 4;
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(end[0], end[1]);
+          ctx.lineTo(end[0] - ux * headLen - uy * headW, end[1] - uy * headLen + ux * headW);
+          ctx.lineTo(end[0] - ux * headLen + uy * headW, end[1] - uy * headLen - ux * headW);
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      });
     } else if (drift.state === 'reshaped' || drift.state === 'missing_entity') {
-      const [ax, ay] = item.anchor.anchorWcs;
-      const [sx, sy] = camera.worldToScreen(ax, ay);
-      const badgeColor = drift.state === 'missing_entity' ? dangerColor : warningColor;
-      const badgeText = drift.state === 'missing_entity' ? '图元已删' : '图元已改形';
-      ctx.save();
-      ctx.font = readCanvasSansFont(500, 10);
-      const textW = Math.ceil(ctx.measureText(badgeText).width);
-      const padX = 5;
-      const boxW = textW + padX * 2;
-      const boxH = 16;
-      const bx = sx + 6;
-      const by = sy - boxH - 4;
-      ctx.fillStyle = surfaceColor;
-      ctx.strokeStyle = badgeColor;
-      ctx.lineWidth = 1.2;
-      ctx.fillRect(bx, by, boxW, boxH);
-      ctx.strokeRect(bx, by, boxW, boxH);
-      ctx.fillStyle = badgeColor;
-      ctx.textBaseline = 'middle';
-      ctx.textAlign = 'left';
-      ctx.fillText(badgeText, bx + padX, by + boxH * 0.5);
-      ctx.restore();
+      withViewportClip(ctx, camera, clipPoly, () => {
+        const [ax, ay] = item.anchor.anchorWcs;
+        const [sx, sy] = camera.worldToScreen(ax, ay);
+        const badgeColor = drift.state === 'missing_entity' ? dangerColor : warningColor;
+        const badgeText = drift.state === 'missing_entity' ? '图元已删' : '图元已改形';
+        ctx.save();
+        ctx.font = readCanvasSansFont(500, 10);
+        const textW = Math.ceil(ctx.measureText(badgeText).width);
+        const padX = 5;
+        const boxW = textW + padX * 2;
+        const boxH = 16;
+        const bx = sx + 6;
+        const by = sy - boxH - 4;
+        ctx.fillStyle = surfaceColor;
+        ctx.strokeStyle = badgeColor;
+        ctx.lineWidth = 1.2;
+        ctx.fillRect(bx, by, boxW, boxH);
+        ctx.strokeRect(bx, by, boxW, boxH);
+        ctx.fillStyle = badgeColor;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'left';
+        ctx.fillText(badgeText, bx + padX, by + boxH * 0.5);
+        ctx.restore();
+      });
     }
   }
 }
@@ -406,50 +440,57 @@ function drawRemoteGripGhosts(
   ghosts: readonly RemoteGripGhostState[],
   haloColor: string,
   surfaceColor: string,
+  getViewportClipPolygonWcs?: (viewportId: number) => readonly [number, number][] | null,
 ): void {
   for (const ghost of ghosts) {
     const tess = manager.tessellateRaw(ghost.kind, ghost.params);
     if (!tess) continue;
+    const clipPoly =
+      (ghost.viewportId ?? 0) > 0 && getViewportClipPolygonWcs
+        ? getViewportClipPolygonWcs(ghost.viewportId!)
+        : null;
     const color = resolveMarkupColor(ghost.colorKey);
     const ghostStyle: MarkupStyle = {
       ...ghost.style,
       opacity: Math.min(0.55, (ghost.style.opacity ?? 1) * 0.55),
     };
-    drawTessellatedGeometry(
-      ctx,
-      camera,
-      ghost.kind,
-      tess.lines,
-      tess.fills,
-      ghost.params,
-      ghostStyle,
-      '',
-      color,
-      haloColor,
-      false,
-      true,
-    );
+    withViewportClip(ctx, camera, clipPoly, () => {
+      drawTessellatedGeometry(
+        ctx,
+        camera,
+        ghost.kind,
+        tess.lines,
+        tess.fills,
+        ghost.params,
+        ghostStyle,
+        '',
+        color,
+        haloColor,
+        false,
+        true,
+      );
 
-    const [minX, , , maxY] = tess.bboxWcs;
-    const [sx, sy] = camera.worldToScreen(minX, maxY);
-    const label = `${ghost.displayName} 正在拖拽`;
-    ctx.save();
-    ctx.font = readCanvasSansFont(500, 11);
-    const tw = Math.ceil(ctx.measureText(label).width);
-    const boxW = tw + 10;
-    const boxH = 18;
-    const bx = Math.max(4, Math.min(camera.viewportWidth - boxW - 4, sx));
-    const by = Math.max(4, sy - boxH - 6);
-    ctx.fillStyle = surfaceColor;
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 1.2;
-    ctx.fillRect(bx, by, boxW, boxH);
-    ctx.strokeRect(bx, by, boxW, boxH);
-    ctx.fillStyle = color;
-    ctx.textBaseline = 'middle';
-    ctx.textAlign = 'left';
-    ctx.fillText(label, bx + 5, by + boxH * 0.5);
-    ctx.restore();
+      const [minX, , , maxY] = tess.bboxWcs;
+      const [sx, sy] = camera.worldToScreen(minX, maxY);
+      const label = `${ghost.displayName} 正在拖拽`;
+      ctx.save();
+      ctx.font = readCanvasSansFont(500, 11);
+      const tw = Math.ceil(ctx.measureText(label).width);
+      const boxW = tw + 10;
+      const boxH = 18;
+      const bx = Math.max(4, Math.min(camera.viewportWidth - boxW - 4, sx));
+      const by = Math.max(4, sy - boxH - 6);
+      ctx.fillStyle = surfaceColor;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.2;
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeRect(bx, by, boxW, boxH);
+      ctx.fillStyle = color;
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText(label, bx + 5, by + boxH * 0.5);
+      ctx.restore();
+    });
   }
 }
 
@@ -628,7 +669,15 @@ export function drawMarkupOverlay(
       drawn += 1;
     }
 
-    drawDriftGuides(ctx, camera, items, warningColor, dangerColor, surfaceColor);
+    drawDriftGuides(
+      ctx,
+      camera,
+      items,
+      warningColor,
+      dangerColor,
+      surfaceColor,
+      getViewportClipPolygonWcs,
+    );
   }
 
   if (draft) {
@@ -654,27 +703,22 @@ export function drawMarkupOverlay(
 
   // Draw blue Control Grips on top, honoring the selected markup's paper-space viewport clip.
   if (visible && selectedGrips && selectedGrips.length > 0) {
-    if (selectedClipPoly && selectedClipPoly.length >= 3) {
-      ctx.save();
-      ctx.beginPath();
-      const first = camera.worldToScreen(selectedClipPoly[0]![0], selectedClipPoly[0]![1]);
-      ctx.moveTo(first[0], first[1]);
-      for (let i = 1; i < selectedClipPoly.length; i += 1) {
-        const pt = camera.worldToScreen(selectedClipPoly[i]![0], selectedClipPoly[i]![1]);
-        ctx.lineTo(pt[0], pt[1]);
-      }
-      ctx.closePath();
-      ctx.clip('evenodd');
-      drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
-      ctx.restore();
-    } else {
-      drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
-    }
+    withViewportClip(ctx, camera, selectedClipPoly, () => {
+      drawControlGrips(ctx, camera, selectedGrips!, gripBlue, haloColor);
+    });
   }
 
-  // Draw transient remote Grip drag ghosts & remote reviewer cursor nameplates on top.
-  if (remoteGhosts.length > 0) {
-    drawRemoteGripGhosts(ctx, camera, manager, remoteGhosts, haloColor, surfaceColor);
+  // Draw transient remote Grip drag ghosts (gated by Hide All) & remote reviewer cursor nameplates on top.
+  if (visible && remoteGhosts.length > 0) {
+    drawRemoteGripGhosts(
+      ctx,
+      camera,
+      manager,
+      remoteGhosts,
+      haloColor,
+      surfaceColor,
+      getViewportClipPolygonWcs,
+    );
   }
   if (remoteCursors.length > 0) {
     drawRemoteCursors(ctx, camera, remoteCursors, surfaceColor, fgColor);

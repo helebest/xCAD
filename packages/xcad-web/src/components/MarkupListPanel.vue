@@ -54,6 +54,7 @@ const props = defineProps<{
   items: readonly AnnotationItem[];
   selectedId: string | null;
   reviewerRole: ReviewerRole;
+  reviewerSub?: string;
   client: XCadClient;
   snapshotCache: SnapshotBlobLruCache;
   activeDocId: string | null;
@@ -64,7 +65,14 @@ const emit = defineEmits<{
   close: [];
   focus: [item: AnnotationItem];
   select: [annotationId: string];
-  addReply: [payload: { annotationId: string; body: string; statusTransition?: MarkupStatus | null }];
+  addReply: [
+    payload: {
+      annotationId: string;
+      body: string;
+      statusTransition?: MarkupStatus | null;
+      onSuccess?: () => void;
+    },
+  ];
   transitionStatus: [payload: { annotationId: string; status: MarkupStatus }];
   reanchorSingle: [annotationId: string];
   reanchorBatchMoved: [];
@@ -74,8 +82,8 @@ const statusFilter = ref<'all' | MarkupStatus>('all');
 const severityFilter = ref<'all' | MarkupSeverity>('all');
 const driftFilter = ref<'all' | DriftState>('all');
 const assigneeFilter = ref('');
-const replyDraft = ref('');
-const snapshotUrls = ref<Record<string, string>>({});
+const replyDrafts = ref<Record<string, string>>({});
+const snapshotTick = ref(0);
 const inspectingSnapshotId = ref<string | null>(null);
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
@@ -89,12 +97,26 @@ const canResolve = computed(
     props.reviewerRole === 'admin',
 );
 
+function canReanchorItem(item: AnnotationItem): boolean {
+  if (props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin') {
+    return true;
+  }
+  if (props.reviewerRole === 'designer') {
+    return Boolean(props.reviewerSub) && item.authorSub === props.reviewerSub;
+  }
+  return false;
+}
+
 const driftPendingCount = computed(
   () => props.items.filter((a) => Boolean(a.drift?.driftPending)).length,
 );
 
 const movedAnnotations = computed(() =>
   props.items.filter((a) => a.drift?.state === 'moved' && !a.drift.driftPending),
+);
+
+const reanchorableMovedAnnotations = computed(() =>
+  movedAnnotations.value.filter((a) => canReanchorItem(a)),
 );
 
 const filteredItems = computed(() => {
@@ -140,30 +162,25 @@ function statusBadgeClass(status: MarkupStatus): string {
 
 async function ensureSnapshotLoaded(item: AnnotationItem): Promise<void> {
   if (!item.snapshotHashHex || !props.activeDocId) return;
-  const cacheKey = `${item.docId}:${item.snapshotHashHex}`;
-  if (snapshotUrls.value[cacheKey]) return;
-  const url = await props.snapshotCache.getOrFetch(
+  if (props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex)) return;
+  await props.snapshotCache.getOrFetch(
     props.client,
     item.docId,
     item.snapshotHashHex,
   );
-  if (url) {
-    snapshotUrls.value = { ...snapshotUrls.value, [cacheKey]: url };
-  }
+  snapshotTick.value += 1;
 }
 
 function getSnapshotBlobUrl(item: AnnotationItem): string | null {
+  void snapshotTick.value;
   if (!item.snapshotHashHex) return null;
-  const cacheKey = `${item.docId}:${item.snapshotHashHex}`;
-  return (
-    snapshotUrls.value[cacheKey] ??
-    props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex)
-  );
+  return props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex);
 }
 
 watch(
-  () => [props.open, props.selectedId, props.items] as const,
-  ([isOpen, selId, items]) => {
+  () => [props.open, props.selectedId, props.activeDocId, props.items] as const,
+  ([isOpen, selId, _docId, items]) => {
+    snapshotTick.value += 1;
     if (!isOpen) return;
     if (selId) {
       const sel = items.find((i) => i.annotationId === selId);
@@ -191,16 +208,33 @@ function handleRowClick(item: AnnotationItem): void {
   }
 }
 
-function handleSubmitReply(item: AnnotationItem, statusTransition?: MarkupStatus | null): void {
+function getReplyDraft(annotationId: string): string {
+  return replyDrafts.value[annotationId] ?? '';
+}
+
+function setReplyDraft(annotationId: string, value: string): void {
+  if (!value) {
+    const next = { ...replyDrafts.value };
+    delete next[annotationId];
+    replyDrafts.value = next;
+  } else {
+    replyDrafts.value = { ...replyDrafts.value, [annotationId]: value };
+  }
+}
+
+function handleSubmitReply(item: AnnotationItem): void {
   if (!canWrite.value) return;
-  const text = replyDraft.value.trim();
+  const text = getReplyDraft(item.annotationId).trim();
   if (!text) return;
+  const shouldTransitionReplied = item.status === 'open' || item.status === 'reopened';
   emit('addReply', {
     annotationId: item.annotationId,
     body: text,
-    ...(statusTransition ? { statusTransition } : {}),
+    ...(shouldTransitionReplied ? { statusTransition: 'replied' as const } : {}),
+    onSuccess: () => {
+      setReplyDraft(item.annotationId, '');
+    },
   });
-  replyDraft.value = '';
 }
 </script>
 
@@ -277,7 +311,7 @@ function handleSubmitReply(item: AnnotationItem, statusTransition?: MarkupStatus
 
     <!-- Drift pending & batch re-snap action bar -->
     <div
-      v-if="driftPendingCount > 0 || (movedAnnotations.length > 0 && canWrite)"
+      v-if="driftPendingCount > 0 || movedAnnotations.length > 0"
       class="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-border bg-surface shrink-0"
       data-testid="markup-drift-action-bar"
     >
@@ -295,14 +329,14 @@ function handleSubmitReply(item: AnnotationItem, statusTransition?: MarkupStatus
       </span>
 
       <Button
-        v-if="movedAnnotations.length > 0 && canWrite"
+        v-if="reanchorableMovedAnnotations.length > 0"
         variant="primary"
         size="sm"
         class="shrink-0"
         data-testid="btn-batch-reanchor-moved"
         @click="emit('reanchorBatchMoved')"
       >
-        一键跟随吸附 ({{ movedAnnotations.length }})
+        一键跟随吸附 ({{ reanchorableMovedAnnotations.length }})
       </Button>
     </div>
 
@@ -384,7 +418,7 @@ function handleSubmitReply(item: AnnotationItem, statusTransition?: MarkupStatus
             </span>
 
             <Button
-              v-if="item.drift.state === 'moved' && canWrite"
+              v-if="item.drift.state === 'moved' && canReanchorItem(item)"
               variant="outline"
               size="sm"
               class="shrink-0"
@@ -488,16 +522,17 @@ function handleSubmitReply(item: AnnotationItem, statusTransition?: MarkupStatus
             <!-- Reply composer -->
             <div v-if="canWrite" class="flex items-center gap-1 pt-0.5">
               <Input
-                v-model="replyDraft"
+                :model-value="getReplyDraft(item.annotationId)"
                 placeholder="输入校审回复..."
                 :data-testid="`markup-reply-input-${item.annotationId}`"
-                @keydown.enter.prevent="handleSubmitReply(item, 'replied')"
+                @update:model-value="setReplyDraft(item.annotationId, String($event))"
+                @keydown.enter.prevent="handleSubmitReply(item)"
               />
               <IconButton
                 label="发送回复"
-                :disabled="!replyDraft.trim()"
+                :disabled="!getReplyDraft(item.annotationId).trim()"
                 :data-testid="`btn-send-reply-${item.annotationId}`"
-                @click="handleSubmitReply(item, 'replied')"
+                @click="handleSubmitReply(item)"
               >
                 <RiSendPlane2Line class="w-3.5 h-3.5" aria-hidden="true" />
               </IconButton>

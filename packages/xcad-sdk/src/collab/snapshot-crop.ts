@@ -102,11 +102,21 @@ export async function cropCanvasesForBboxToPng(
     sh = nextH;
   }
 
-  // Clamp into source canvas bounds
-  sw = Math.min(srcW, Math.max(1, sw));
-  sh = Math.min(srcH, Math.max(1, sh));
-  sx = Math.max(0, Math.min(srcW - sw, sx));
-  sy = Math.max(0, Math.min(srcH - sh, sy));
+  // Intersect ideal crop rect with source canvas bounds without stretching or edge-snapping
+  const ix0 = Math.max(0, sx);
+  const iy0 = Math.max(0, sy);
+  const ix1 = Math.min(srcW, sx + sw);
+  const iy1 = Math.min(srcH, sy + sh);
+  const iw = ix1 - ix0;
+  const ih = iy1 - iy0;
+  if (iw <= 0 || ih <= 0 || sw <= 0 || sh <= 0) {
+    return null;
+  }
+
+  const dx = ((ix0 - sx) / sw) * targetWidth;
+  const dy = ((iy0 - sy) / sh) * targetHeight;
+  const dw = (iw / sw) * targetWidth;
+  const dh = (ih / sh) * targetHeight;
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = targetWidth;
@@ -115,20 +125,20 @@ export async function cropCanvasesForBboxToPng(
   if (!ctx) return null;
 
   ctx.clearRect(0, 0, targetWidth, targetHeight);
-  ctx.drawImage(webglCanvas, sx, sy, sw, sh, 0, 0, targetWidth, targetHeight);
+  ctx.drawImage(webglCanvas, ix0, iy0, iw, ih, dx, dy, dw, dh);
   if (overlayCanvas && overlayCanvas.width > 0 && overlayCanvas.height > 0) {
     const ovScaleX = overlayCanvas.width / srcW;
     const ovScaleY = overlayCanvas.height / srcH;
     ctx.drawImage(
       overlayCanvas,
-      sx * ovScaleX,
-      sy * ovScaleY,
-      sw * ovScaleX,
-      sh * ovScaleY,
-      0,
-      0,
-      targetWidth,
-      targetHeight,
+      ix0 * ovScaleX,
+      iy0 * ovScaleY,
+      iw * ovScaleX,
+      ih * ovScaleY,
+      dx,
+      dy,
+      dw,
+      dh,
     );
   }
 

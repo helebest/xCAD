@@ -8,8 +8,10 @@ import {
 import {
   AnnotationConflictError,
   DEFAULT_MARKUP_STYLE,
+  MarkupSessionManager,
   XCadClient,
   XCadViewer,
+  createLocalAnnotation,
   type DrawingDetailDto,
 } from './index.js';
 
@@ -561,5 +563,32 @@ describe('M4c XCadViewer historical revision isolation', () => {
 
     viewer.dispose();
     client.dispose();
+  });
+
+  it('preserves drag startItemRev in MarkupSessionManager.commitGripDrag even if itemRev mutates mid-drag', async () => {
+    const manager = new MarkupSessionManager();
+    await manager.ensureReady();
+    const ann = createLocalAnnotation({
+      annotationId: 'ann-drag-rev',
+      docId: 'doc-1',
+      layoutName: 'Model',
+      kind: 'rect',
+      params: [0, 0, 100, 100],
+    });
+    ann.itemRev = 2;
+    manager.upsert(ann, false);
+
+    expect(manager.beginGripDrag('ann-drag-rev', 2)).toBe(true);
+    expect(manager.getActiveGripDrag()?.startItemRev).toBe(2);
+
+    // Simulate external state advancing itemRev while drag is active
+    const live = manager.get('ann-drag-rev')!;
+    live.itemRev = 5;
+
+    manager.updateGripDrag(140, 120);
+    const commit = manager.commitGripDrag();
+    expect(commit).not.toBeNull();
+    expect(commit?.baseRev).toBe(2);
+    manager.dispose();
   });
 });

@@ -228,6 +228,7 @@ export function createLocalAnnotation(input: CreateLocalAnnotationInput): Annota
 export interface GripDragSession {
   annotationId: string;
   gripId: number;
+  startItemRev: number;
   originalParams: number[];
   previewParams: number[];
 }
@@ -726,6 +727,7 @@ export class MarkupSessionManager {
     this.dragSession = {
       annotationId,
       gripId,
+      startItemRev: item.itemRev,
       originalParams: [...item.geometry.params],
       previewParams: [...item.geometry.params],
     };
@@ -760,7 +762,7 @@ export class MarkupSessionManager {
       return null;
     }
 
-    const baseRev = item.itemRev;
+    const baseRev = session.startItemRev;
     item.geometry = { params: [...session.previewParams] };
     item.updatedAtMs = Date.now();
     this.tessCache.delete(item.annotationId);
