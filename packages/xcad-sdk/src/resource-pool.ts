@@ -31,7 +31,7 @@ export class GpuResourcePool {
   private readonly maxHotScenes: number;
   private readonly sharedBytes = new Map<string, number>();
   private readonly scenes = new Map<string, PoolEntry>();
-  private readonly pinnedKeys = new Set<string>();
+  private readonly pinCounts = new Map<string, number>();
   private readonly evictionListeners = new Set<(sceneKey: string) => void>();
   private activeSceneKey: string | null = null;
   private tickCounter = 1;
@@ -170,27 +170,32 @@ export class GpuResourcePool {
     return true;
   }
 
-  /** Pins a scene so `enforceLimits()` will not evict it (e.g. during offscreen thumbnail rendering or compare/overlay). */
+  /** Reference-counted pin so overlapping thumbnail and compare/overlay pins never drop each other. */
   pinScene(sceneKey: string): void {
-    this.pinnedKeys.add(sceneKey);
+    this.pinCounts.set(sceneKey, (this.pinCounts.get(sceneKey) ?? 0) + 1);
   }
 
   unpinScene(sceneKey: string): void {
-    this.pinnedKeys.delete(sceneKey);
-    this.enforceLimits();
+    const cur = this.pinCounts.get(sceneKey) ?? 0;
+    if (cur <= 1) {
+      this.pinCounts.delete(sceneKey);
+      this.enforceLimits();
+    } else {
+      this.pinCounts.set(sceneKey, cur - 1);
+    }
   }
 
   isScenePinned(sceneKey: string): boolean {
-    return this.pinnedKeys.has(sceneKey);
+    return (this.pinCounts.get(sceneKey) ?? 0) > 0;
   }
 
   getPinnedSceneKeys(): string[] {
-    return Array.from(this.pinnedKeys);
+    return Array.from(this.pinCounts.keys());
   }
 
   removeScene(sceneKey: string): void {
     const entry = this.scenes.get(sceneKey);
-    this.pinnedKeys.delete(sceneKey);
+    this.pinCounts.delete(sceneKey);
     if (!entry) return;
     entry.resident.dispose();
     this.scenes.delete(sceneKey);
@@ -209,7 +214,7 @@ export class GpuResourcePool {
       let oldestTick = Number.POSITIVE_INFINITY;
 
       for (const [key, entry] of this.scenes) {
-        if (key === this.activeSceneKey || this.pinnedKeys.has(key)) continue;
+        if (key === this.activeSceneKey || this.isScenePinned(key)) continue;
         if (!entry.resident.isGpuResident()) continue;
         if (entry.lastUsedTick < oldestTick) {
           oldestTick = entry.lastUsedTick;
@@ -231,7 +236,7 @@ export class GpuResourcePool {
     }
     this.scenes.clear();
     this.sharedBytes.clear();
-    this.pinnedKeys.clear();
+    this.pinCounts.clear();
     this.evictionListeners.clear();
     this.activeSceneKey = null;
   }

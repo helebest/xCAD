@@ -593,28 +593,46 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     await opacitySlider1.fill('50');
     await opacitySlider1.dispatchEvent('input');
 
-    // Verify tinted pixels from both HVAC (150, 81) and Electrical (161, 40) composite non-background pixels
+    // Verify tinted pixels from both HVAC (150, 81) and Electrical (161, 40) composite genuinely
+    // by comparing live in-bounds canvas pixels BEFORE and AFTER toggling each sheet OFF and back ON.
     const toScreen = await calibrateWorldToScreen(page);
     await page.waitForTimeout(100);
 
-    const bgPt = toScreen(-30, -30);
-    const bgPx = (await sampleCanvasRegion(page, bgPt.sx, bgPt.sy, 1))[4]!;
+    const hvacRow = page.locator('[data-testid^="overlay-sheet-row-"]', { hasText: 'ov_hvac' });
+    const elecRow = page.locator('[data-testid^="overlay-sheet-row-"]', { hasText: 'ov_elec' });
+    await expect(hvacRow).toHaveCount(1);
+    await expect(elecRow).toHaveCount(1);
 
     const hvacPt = toScreen(150, 81);
-    const hvacPixels = await sampleCanvasRegion(page, hvacPt.sx, hvacPt.sy, 4);
-    expect(
-      hvacPixels.some(
-        (p) => Math.abs(p.r - bgPx.r) + Math.abs(p.g - bgPx.g) + Math.abs(p.b - bgPx.b) > 45,
-      ),
-    ).toBe(true);
-
     const elecPt = toScreen(161, 40);
-    const elecPixels = await sampleCanvasRegion(page, elecPt.sx, elecPt.sy, 4);
-    expect(
-      elecPixels.some(
-        (p) => Math.abs(p.r - bgPx.r) + Math.abs(p.g - bgPx.g) + Math.abs(p.b - bgPx.b) > 45,
-      ),
-    ).toBe(true);
+    const hvacVisiblePixels = await sampleCanvasRegion(page, hvacPt.sx, hvacPt.sy, 4);
+    const elecVisiblePixels = await sampleCanvasRegion(page, elecPt.sx, elecPt.sy, 4);
+
+    // Toggle HVAC sheet OFF -> pixels at (150, 81) must change measurably
+    const hvacVisSwitch = hvacRow.locator('[data-testid^="overlay-sheet-visible-"]');
+    await hvacVisSwitch.click();
+    await page.waitForTimeout(100);
+    const hvacHiddenPixels = await sampleCanvasRegion(page, hvacPt.sx, hvacPt.sy, 4);
+    const maxHvacDelta = hvacVisiblePixels.reduce((acc, p, idx) => {
+      const q = hvacHiddenPixels[idx]!;
+      return Math.max(acc, Math.abs(p.r - q.r) + Math.abs(p.g - q.g) + Math.abs(p.b - q.b));
+    }, 0);
+    expect(maxHvacDelta).toBeGreaterThan(25);
+    await hvacVisSwitch.click();
+    await page.waitForTimeout(100);
+
+    // Toggle Electrical sheet OFF -> pixels at (161, 40) must change measurably
+    const elecVisSwitch = elecRow.locator('[data-testid^="overlay-sheet-visible-"]');
+    await elecVisSwitch.click();
+    await page.waitForTimeout(100);
+    const elecHiddenPixels = await sampleCanvasRegion(page, elecPt.sx, elecPt.sy, 4);
+    const maxElecDelta = elecVisiblePixels.reduce((acc, p, idx) => {
+      const q = elecHiddenPixels[idx]!;
+      return Math.max(acc, Math.abs(p.r - q.r) + Math.abs(p.g - q.g) + Math.abs(p.b - q.b));
+    }, 0);
+    expect(maxElecDelta).toBeGreaterThan(25);
+    await elecVisSwitch.click();
+    await page.waitForTimeout(100);
 
     // Close one participating drawing tab from DrawingTabStrip -> gracefully drops to 3/4 with zero errors
     const closeBtns = page.locator('[data-testid^="doc-tab-close-"]');

@@ -33,6 +33,12 @@ export class GlobalTileConcurrencyLimiter {
     return false;
   }
 
+  /** Accounts for already-in-flight fetches adopted when a streamer attaches to this limiter. */
+  chargeInFlight(count = 1): void {
+    const safe = Math.max(0, Math.floor(count));
+    this.activeCount += safe;
+  }
+
   release(): void {
     if (this.activeCount > 0) {
       this.activeCount -= 1;
@@ -132,6 +138,7 @@ export class TileStreamer {
 
   private readonly mountedTileIds = new Set<number>();
   private readonly inFlight = new Map<number, AbortController>();
+  private readonly inFlightLimiters = new Map<AbortController, GlobalTileConcurrencyLimiter | null>();
   private pendingQueue: TileStreamDescriptor[] = [];
   private globalLimiter: GlobalTileConcurrencyLimiter | null;
   private readonly onGlobalSlotAvailableBound: () => void;
@@ -158,6 +165,15 @@ export class TileStreamer {
     if (this.globalLimiter === limiter) return;
     this.globalLimiter?.removeWaiter(this.onGlobalSlotAvailableBound);
     this.globalLimiter = limiter;
+    if (limiter && this.inFlight.size > 0) {
+      for (const ac of this.inFlight.values()) {
+        const owner = this.inFlightLimiters.get(ac) ?? null;
+        if (owner === null) {
+          limiter.chargeInFlight(1);
+          this.inFlightLimiters.set(ac, limiter);
+        }
+      }
+    }
     if (!this.disposed && this.pendingQueue.length > 0) {
       this.pumpQueue();
     }
@@ -276,6 +292,7 @@ export class TileStreamer {
   ): void {
     const ac = new AbortController();
     this.inFlight.set(desc.tileId, ac);
+    this.inFlightLimiters.set(ac, acquiredLimiter);
 
     void (async () => {
       try {
@@ -301,7 +318,9 @@ export class TileStreamer {
         if (this.inFlight.get(desc.tileId) === ac) {
           this.inFlight.delete(desc.tileId);
         }
-        acquiredLimiter?.release();
+        const ownerLimiter = this.inFlightLimiters.get(ac) ?? null;
+        this.inFlightLimiters.delete(ac);
+        ownerLimiter?.release();
         if (!this.disposed) {
           this.pumpQueue();
           this.emitProgress();

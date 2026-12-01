@@ -863,15 +863,19 @@ mod tests {
             prop_assert!((solved.scale - scale).abs() / scale.max(1.0) < 1.0e-6);
 
             // Check local RTE matrix reconstruction (eliminates f32 geodetic cancellation).
+            // Allow f64 input-quantization scaling (1e-9 relative) when extreme scale*probe exceeds 1e3.
             let m_b_to_a = solved.rte_to_base_rte_mat3(origin_a, origin_b);
             let recon_a_rte = m_b_to_a.transform_point2(probe_b_rte);
             let err_x = (recon_a_rte[0] - probe_a_rte_true[0]).abs();
             let err_y = (recon_a_rte[1] - probe_a_rte_true[1]).abs();
+            let probe_mag = probe_a_rte_true[0].hypot(probe_a_rte_true[1]);
+            let recon_tol = 1.0e-6f64.max(probe_mag * 1.0e-9);
             prop_assert!(
-                err_x < 1.0e-6 && err_y < 1.0e-6,
-                "RTE reconstruction error ({}, {}) >= 1e-6 (true={:?}, recon={:?})",
+                err_x < recon_tol && err_y < recon_tol,
+                "RTE reconstruction error ({}, {}) >= {} (true={:?}, recon={:?})",
                 err_x,
                 err_y,
+                recon_tol,
                 probe_a_rte_true,
                 recon_a_rte
             );

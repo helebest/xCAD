@@ -109,8 +109,48 @@ export function transformPointByAlignment(
 }
 
 /**
+ * Composes two 2D similarity transforms `outer ∘ inner`:
+ * maps `p -> outer(inner(p))` cleanly in CPU `f64` (used to rebase surviving overlay sheets
+ * when `overlaySheets[0]` is removed or closed).
+ */
+export function composeAlignmentWorld(
+  outer: SheetAlignmentTransform,
+  inner: SheetAlignmentTransform,
+): SheetAlignmentTransform {
+  const mappedT = transformPointByAlignment(outer, inner.translationWcs);
+  return {
+    scale: outer.scale * inner.scale,
+    rotationRad: outer.rotationRad + inner.rotationRad,
+    translationWcs: mappedT,
+  };
+}
+
+/**
+ * Returns the closed-form inverse 2D similarity transform `T^{-1}` (mapping Sheet A WCS back
+ * into Sheet B native WCS), or `null` if scale is degenerate (`|scale| <= 1e-18`).
+ */
+export function invertAlignmentTransform(
+  alignment: SheetAlignmentTransform,
+): SheetAlignmentTransform | null {
+  const sAbs = Math.abs(alignment.scale);
+  if (!Number.isFinite(alignment.scale) || sAbs <= 1e-18) {
+    return null;
+  }
+  const invS = 1 / alignment.scale;
+  const c = Math.cos(alignment.rotationRad);
+  const s = Math.sin(alignment.rotationRad);
+  const tx = alignment.translationWcs[0];
+  const ty = alignment.translationWcs[1];
+  return {
+    scale: invS,
+    rotationRad: -alignment.rotationRad,
+    translationWcs: [-(c * tx + s * ty) * invS, -(-s * tx + c * ty) * invS],
+  };
+}
+
+/**
  * Inverse maps a Sheet A WCS coordinate through `T_align^{-1}` into Sheet B native WCS coordinates,
- * scaling the snap aperture radius as `apertureA / max(scale, 1e-9)`.
+ * scaling the snap aperture radius as `apertureA / max(|scale|, 1e-18)`.
  */
 export function invertAlignmentWorld(
   alignment: SheetAlignmentTransform,
@@ -118,7 +158,7 @@ export function invertAlignmentWorld(
   apertureA = 0,
 ): { worldB: [number, number]; scaledAperture: number } | null {
   const sAbs = Math.abs(alignment.scale);
-  if (!Number.isFinite(alignment.scale) || sAbs <= 1e-9) {
+  if (!Number.isFinite(alignment.scale) || sAbs <= 1e-18) {
     return null;
   }
   const dx = pAWcs[0] - alignment.translationWcs[0];
@@ -128,7 +168,7 @@ export function invertAlignmentWorld(
   const invS = 1 / alignment.scale;
   return {
     worldB: [(c * dx + s * dy) * invS, (-s * dx + c * dy) * invS],
-    scaledAperture: apertureA / Math.max(sAbs, 1e-9),
+    scaledAperture: apertureA / Math.max(sAbs, 1e-18),
   };
 }
 
@@ -385,6 +425,7 @@ export interface VramBudgetInput {
   cssHeight: number;
   dpr: number;
   mainFboBytes: number;
+  msaaSamples?: number;
   glyphAtlasBytes: number;
   pinnedSceneBytes: number;
   candidateAdditionalSceneBytes?: number;
@@ -394,17 +435,19 @@ export interface VramBudgetInput {
 
 /**
  * Upfront 4K VRAM budget guard (`main-fbo + compare-fbo + hotspot-fbo + glyph-atlas + pinnedScenes`):
- * - Checks whether full-DPR `compare-fbo` fits inside `budgetBytes` (default `512 MiB`).
+ * - Scales `main-fbo` + `compare-fbo` per candidate DPR (`w * h * 4 * (msaaMult * 2 + 1) + 2 * w * h * 4`)
+ * - Accounts for all 3 `512x512` hotspot RGBA8 textures + `DEPTH24_STENCIL8` + `64x64` + PBO (`512*512*16 + 32768`)
  * - If approaching/exceeding budget at `dpr > 1`, engages `1.0 DPR` compare-FBO fallback first.
- * - If still exceeding budget when adding an extra sheet, returns `canAddSheet = false` with a graceful warning.
+ * - If still exceeding budget, returns `canAddSheet = false` with a graceful warning.
  */
 export function evaluateCompareVramBudget(input: VramBudgetInput): CompareVramBudgetAssessment {
   const safeCssW = Math.max(1, Math.floor(input.cssWidth));
   const safeCssH = Math.max(1, Math.floor(input.cssHeight));
   const safeDpr = Math.max(1, input.dpr);
-  const hotspotBytes = input.includeHotspotFbo ? HOTSPOT_RENDER_SIZE * HOTSPOT_RENDER_SIZE * 12 + 32768 : 0;
-  const fixedBytes =
-    Math.max(0, input.mainFboBytes) +
+  const hotspotBytes = input.includeHotspotFbo
+    ? HOTSPOT_RENDER_SIZE * HOTSPOT_RENDER_SIZE * 16 + 32768
+    : 0;
+  const nonFboFixedBytes =
     Math.max(0, input.glyphAtlasBytes) +
     Math.max(0, input.pinnedSceneBytes) +
     Math.max(0, input.candidateAdditionalSceneBytes ?? 0) +
@@ -412,8 +455,19 @@ export function evaluateCompareVramBudget(input: VramBudgetInput): CompareVramBu
 
   const fullW = Math.max(1, Math.round(safeCssW * safeDpr));
   const fullH = Math.max(1, Math.round(safeCssH * safeDpr));
+  const msaaMult =
+    input.msaaSamples !== undefined
+      ? Math.max(1, Math.floor(input.msaaSamples))
+      : Math.max(1, Math.round((Math.max(0, input.mainFboBytes) / Math.max(1, fullW * fullH * 4) - 1) / 2));
+
+  const mainFboForSize = (w: number, h: number): number =>
+    input.msaaSamples !== undefined
+      ? w * h * 4 * (msaaMult * 2 + 1)
+      : Math.max(0, input.mainFboBytes);
+
+  const fullMainBytes = Math.max(Math.max(0, input.mainFboBytes), mainFboForSize(fullW, fullH));
   const fullCompareBytes = 2 * fullW * fullH * 4;
-  const fullTotal = fixedBytes + fullCompareBytes;
+  const fullTotal = nonFboFixedBytes + fullMainBytes + fullCompareBytes;
 
   const softThreshold = Math.floor(input.budgetBytes * 0.9);
   if (fullTotal <= softThreshold) {
@@ -428,8 +482,12 @@ export function evaluateCompareVramBudget(input: VramBudgetInput): CompareVramBu
   }
 
   // Engage 1.0 DPR compare-FBO fallback when high-DPR 4K viewport pushes near budget.
+  const fallbackMainBytes =
+    input.msaaSamples !== undefined
+      ? safeCssW * safeCssH * 4 * (msaaMult * 2 + 1)
+      : Math.max(0, input.mainFboBytes);
   const fallbackCompareBytes = 2 * safeCssW * safeCssH * 4;
-  const fallbackTotal = fixedBytes + fallbackCompareBytes;
+  const fallbackTotal = nonFboFixedBytes + fallbackMainBytes + fallbackCompareBytes;
   const dprFallbackApplied = safeDpr > 1.0;
 
   if (fallbackTotal <= input.budgetBytes) {

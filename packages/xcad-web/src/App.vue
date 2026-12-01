@@ -23,8 +23,10 @@ import {
   SharedXcfWorkerBridge,
   XCadClient,
   XCadViewer,
+  composeAlignmentWorld,
   computeUnionExtentsWcs,
   createIdentityAlignment,
+  invertAlignmentTransform,
   invertAlignmentWorld,
   makeMeasureSpaceKey,
   makeSceneKey,
@@ -271,6 +273,7 @@ const compareVramWarning = ref<string | null>(null);
 const overlaySheets = ref<OverlaySheetUiEntry[]>([]);
 const registrationWizard = ref<RegistrationWizardState | null>(null);
 const registrationError = ref<string | null>(null);
+let manualDiffPairKey: string | null = null;
 
 const availableCompareSheets = computed<CompareSheetOption[]>(() => {
   const opts: CompareSheetOption[] = [];
@@ -677,6 +680,21 @@ function addCommittedMeasurement(input: MeasurementRecordInput): MeasurementReco
   return created;
 }
 
+function exitMeasureModeForCompare(): void {
+  if (
+    measureActive.value ||
+    twoPointCalActive.value ||
+    hasMeasureDraft.value ||
+    measureLedgerOpen.value
+  ) {
+    clearMeasureDraft();
+    clearTwoPointCalState();
+    clearMeasureNotice();
+    measureActive.value = false;
+    measureLedgerOpen.value = false;
+  }
+}
+
 function handleToggleMeasureMode(): void {
   if (measureActive.value) {
     clearMeasureDraft();
@@ -684,6 +702,9 @@ function handleToggleMeasureMode(): void {
     clearMeasureNotice();
     measureActive.value = false;
     return;
+  }
+  if (compareMode.value !== 'none' || comparePanelOpen.value) {
+    handleExitCompareOverlay();
   }
   if (registrationWizard.value?.active) {
     cancelRegistrationWizard();
@@ -793,6 +814,12 @@ async function ensureSceneLoadedForCompare(sceneKey: string): Promise<boolean> {
         client,
         activate: false,
       });
+      if (!viewer || viewer.isDisposed() || closedDocIds.has(doc.docId)) {
+        if (viewer && !viewer.isDisposed()) {
+          viewer.closeScene(sceneKey);
+        }
+        return false;
+      }
       loadedSceneKeys.add(sceneKey);
       sceneExtentsByKey.set(sceneKey, normalizeExtentsFromSummary(summary));
       syncLayoutPrimCount(doc.docId, lay.layoutId, summary);
@@ -840,6 +867,7 @@ function syncCompareOverlayState(st: CompareOverlayState): void {
           rotationRad: cfg.alignment.rotationRad,
           translationWcs: [cfg.alignment.translationWcs[0], cfg.alignment.translationWcs[1]],
         },
+        manualAligned: prev?.manualAligned ?? false,
       };
     });
   }
@@ -851,6 +879,7 @@ async function applyDiffComparePair(
   targetKey: string,
   options: { alignment?: SheetAlignmentTransform; fitUnion?: boolean } = {},
 ): Promise<void> {
+  exitMeasureModeForCompare();
   diffBaseSceneKey.value = baseKey;
   diffTargetSceneKey.value = targetKey;
   if (!baseKey || !targetKey || baseKey === targetKey || !viewer || viewer.isDisposed()) {
@@ -896,6 +925,7 @@ async function applyDiffComparePair(
 
 async function syncMultiOverlayToViewer(fitUnion = false): Promise<void> {
   if (!viewer || viewer.isDisposed()) return;
+  exitMeasureModeForCompare();
   const entries = overlaySheets.value.slice(0, MAX_OVERLAY_SHEETS);
   if (entries.length === 0) return;
 
@@ -904,16 +934,43 @@ async function syncMultiOverlayToViewer(fitUnion = false): Promise<void> {
     const okFlags = await Promise.all(entries.map((e) => ensureSceneLoadedForCompare(e.sceneKey)));
     if (reqId !== compareRequestSeq || !viewer || viewer.isDisposed()) return;
 
+    const firstOkIdx = okFlags.findIndex(Boolean);
+    const baseKey = firstOkIdx >= 0 ? entries[firstOkIdx]!.sceneKey : '';
+    const updatedAlignments = new Map<string, SheetAlignmentTransform>();
     const configs: OverlaySheetLayerConfig[] = [];
     for (let i = 0; i < entries.length; i += 1) {
       if (!okFlags[i]) continue;
       const e = entries[i]!;
+      let align: SheetAlignmentTransform;
+      if (configs.length === 0) {
+        align = createIdentityAlignment();
+      } else if (!e.manualAligned && baseKey) {
+        align = viewer.computeAutoSheetAlignment(baseKey, e.sceneKey).alignment;
+        updatedAlignments.set(e.sceneKey, align);
+      } else {
+        align = e.alignment;
+      }
       configs.push({
         sceneKey: e.sceneKey,
         visible: e.visible,
         opacity: e.opacity,
         tintRgba: resolveSheetTintRgba(e.tintIndex, e.tinted),
-        alignment: i === 0 ? createIdentityAlignment() : e.alignment,
+        alignment: align,
+      });
+    }
+    if (updatedAlignments.size > 0) {
+      overlaySheets.value = overlaySheets.value.map((entry) => {
+        const autoAlign = updatedAlignments.get(entry.sceneKey);
+        return autoAlign
+          ? {
+              ...entry,
+              alignment: {
+                scale: autoAlign.scale,
+                rotationRad: autoAlign.rotationRad,
+                translationWcs: [autoAlign.translationWcs[0], autoAlign.translationWcs[1]],
+              },
+            }
+          : entry;
       });
     }
     if (configs.length === 0) return;
@@ -996,6 +1053,9 @@ function seedDefaultOverlaySheets(): void {
     if (initialKeys.length >= 2) break;
     if (!initialKeys.includes(s.sceneKey)) initialKeys.push(s.sceneKey);
   }
+  const carryManualDiff =
+    manualDiffPairKey !== null &&
+    manualDiffPairKey === `${diffBaseSceneKey.value}=>${diffTargetSceneKey.value}`;
   overlaySheets.value = initialKeys.map((key, idx) => ({
     sceneKey: key,
     label: findSheetLabel(key),
@@ -1007,7 +1067,32 @@ function seedDefaultOverlaySheets(): void {
       idx === 1 && key === diffTargetSceneKey.value
         ? { ...diffAlignment.value, translationWcs: [...diffAlignment.value.translationWcs] }
         : createIdentityAlignment(),
+    manualAligned: idx === 1 && key === diffTargetSceneKey.value && carryManualDiff,
   }));
+}
+
+function rebaseOverlayEntriesOnBaseRemoved(
+  entries: readonly OverlaySheetUiEntry[],
+): OverlaySheetUiEntry[] {
+  if (entries.length === 0) return [];
+  const invNewBase = invertAlignmentTransform(entries[0]!.alignment);
+  return entries.map((entry, idx) => {
+    if (idx === 0) {
+      return { ...entry, alignment: createIdentityAlignment(), manualAligned: false };
+    }
+    const nextAlign = invNewBase
+      ? composeAlignmentWorld(invNewBase, entry.alignment)
+      : entry.alignment;
+    return {
+      ...entry,
+      alignment: {
+        scale: nextAlign.scale,
+        rotationRad: nextAlign.rotationRad,
+        translationWcs: [nextAlign.translationWcs[0], nextAlign.translationWcs[1]],
+      },
+      manualAligned: Boolean(entry.manualAligned || entries[0]!.manualAligned),
+    };
+  });
 }
 
 function handleToggleComparePanel(): void {
@@ -1015,6 +1100,7 @@ function handleToggleComparePanel(): void {
   comparePanelOpen.value = next;
   if (!next) return;
 
+  exitMeasureModeForCompare();
   layerPanelOpen.value = false;
   measureLedgerOpen.value = false;
   gridOverviewOpen.value = false;
@@ -1027,7 +1113,9 @@ function handleToggleComparePanel(): void {
         diffTargetSceneKey.value &&
         diffBaseSceneKey.value !== diffTargetSceneKey.value
       ) {
+        const pairKey = `${diffBaseSceneKey.value}=>${diffTargetSceneKey.value}`;
         void applyDiffComparePair(diffBaseSceneKey.value, diffTargetSceneKey.value, {
+          ...(manualDiffPairKey === pairKey ? { alignment: diffAlignment.value } : {}),
           fitUnion: true,
         });
       }
@@ -1052,7 +1140,9 @@ function handleSwitchCompareTab(tab: 'diff' | 'overlay'): void {
       diffTargetSceneKey.value &&
       diffBaseSceneKey.value !== diffTargetSceneKey.value
     ) {
+      const pairKey = `${diffBaseSceneKey.value}=>${diffTargetSceneKey.value}`;
       void applyDiffComparePair(diffBaseSceneKey.value, diffTargetSceneKey.value, {
+        ...(manualDiffPairKey === pairKey ? { alignment: diffAlignment.value } : {}),
         fitUnion: true,
       });
     }
@@ -1065,14 +1155,24 @@ function handleSwitchCompareTab(tab: 'diff' | 'overlay'): void {
 }
 
 function handleSelectDiffBase(sceneKey: string): void {
+  const prevBase = diffBaseSceneKey.value;
   diffBaseSceneKey.value = sceneKey;
+  if (sceneKey && sceneKey === diffTargetSceneKey.value && prevBase && prevBase !== sceneKey) {
+    diffTargetSceneKey.value = prevBase;
+  }
+  manualDiffPairKey = null;
   if (sceneKey && diffTargetSceneKey.value && sceneKey !== diffTargetSceneKey.value) {
     void applyDiffComparePair(sceneKey, diffTargetSceneKey.value, { fitUnion: true });
   }
 }
 
 function handleSelectDiffTarget(sceneKey: string): void {
+  const prevTarget = diffTargetSceneKey.value;
   diffTargetSceneKey.value = sceneKey;
+  if (sceneKey && sceneKey === diffBaseSceneKey.value && prevTarget && prevTarget !== sceneKey) {
+    diffBaseSceneKey.value = prevTarget;
+  }
+  manualDiffPairKey = null;
   if (diffBaseSceneKey.value && sceneKey && diffBaseSceneKey.value !== sceneKey) {
     void applyDiffComparePair(diffBaseSceneKey.value, sceneKey, { fitUnion: true });
   }
@@ -1134,6 +1234,7 @@ async function handleStepDiffHotspot(delta: -1 | 1): Promise<void> {
 
 function handleResetDiffAlignment(): void {
   if (!diffBaseSceneKey.value || !diffTargetSceneKey.value) return;
+  manualDiffPairKey = null;
   registrationError.value = null;
   void applyDiffComparePair(diffBaseSceneKey.value, diffTargetSceneKey.value, { fitUnion: true });
 }
@@ -1164,6 +1265,7 @@ function handleAddOverlaySheet(sceneKey: string): void {
       tinted: true,
       tintIndex,
       alignment: initialAlign,
+      manualAligned: false,
     },
   ];
   void syncMultiOverlayToViewer(false);
@@ -1172,10 +1274,14 @@ function handleAddOverlaySheet(sceneKey: string): void {
 function handleRemoveOverlaySheet(index: number): void {
   if (index < 0 || index >= overlaySheets.value.length) return;
   const removed = overlaySheets.value[index]!;
-  if (registrationWizard.value?.active && registrationWizard.value.targetSceneKey === removed.sceneKey) {
+  if (
+    registrationWizard.value?.active &&
+    (registrationWizard.value.targetSceneKey === removed.sceneKey || index === 0)
+  ) {
     cancelRegistrationWizard();
   }
-  overlaySheets.value = overlaySheets.value.filter((_, i) => i !== index);
+  const remaining = overlaySheets.value.filter((_, i) => i !== index);
+  overlaySheets.value = index === 0 ? rebaseOverlayEntriesOnBaseRemoved(remaining) : remaining;
   if (overlaySheets.value.length === 0) {
     handleExitCompareOverlay();
   } else {
@@ -1207,6 +1313,7 @@ function handleToggleOverlayTint(index: number): void {
 
 function handleExitCompareOverlay(): void {
   compareRequestSeq += 1;
+  manualDiffPairKey = null;
   cancelRegistrationWizard();
   registrationError.value = null;
   comparePanelOpen.value = false;
@@ -1289,7 +1396,10 @@ function handleRegistrationPickAtScreen(offsetX: number, offsetY: number): void 
   if (reg.step === 'A1' || reg.step === 'A2') {
     let pt: [number, number] = [rawWorld.x, rawWorld.y];
     if (snapEnabled.value && baseKey) {
-      const hit = viewer.querySnapAtWorld(rawWorld.x, rawWorld.y, { sceneKey: baseKey });
+      const hit = viewer.querySnapAtWorld(rawWorld.x, rawWorld.y, {
+        sceneKey: baseKey,
+        radiusWorld: snapAperturePx.value / Math.max(1e-9, cam.scale),
+      });
       if (hit) {
         pt = [hit.x, hit.y];
         activeSnapResult.value = hit;
@@ -1299,6 +1409,13 @@ function handleRegistrationPickAtScreen(offsetX: number, offsetY: number): void 
     if (reg.step === 'A1') {
       registrationWizard.value = { ...reg, a1Wcs: pt, step: 'A2', error: null };
     } else {
+      if (reg.a1Wcs && Math.hypot(pt[0] - reg.a1Wcs[0], pt[1] - reg.a1Wcs[1]) <= 1e-6) {
+        const msg = 'A1 与 A2 重合，请拾取基准图上不同的第 2 个特征点';
+        registrationError.value = msg;
+        registrationWizard.value = { ...reg, a2Wcs: null, error: msg };
+        redrawRegistrationOverlay();
+        return;
+      }
       registrationWizard.value = { ...reg, a2Wcs: pt, step: 'B1', error: null };
     }
     registrationError.value = null;
@@ -1364,6 +1481,7 @@ function handleRegistrationPickAtScreen(offsetX: number, offsetY: number): void 
   diffRequiresManualRegistration.value = false;
   registrationError.value = null;
   if (compareMode.value === 'diff' && diffTargetSceneKey.value === reg.targetSceneKey) {
+    manualDiffPairKey = `${baseKey}=>${reg.targetSceneKey}`;
     diffAlignment.value = {
       scale: solved.scale,
       rotationRad: solved.rotationRad,
@@ -1379,6 +1497,7 @@ function handleRegistrationPickAtScreen(offsetX: number, offsetY: number): void 
               rotationRad: solved.rotationRad,
               translationWcs: [solved.translationWcs[0], solved.translationWcs[1]],
             },
+            manualAligned: true,
           }
         : s,
     );
@@ -2712,9 +2831,13 @@ async function closeDrawing(docId: string): Promise<void> {
     cancelRegistrationWizard();
   }
   if (overlaySheets.value.some((s) => closedKeys.has(s.sceneKey))) {
-    overlaySheets.value = overlaySheets.value.filter((s) => !closedKeys.has(s.sceneKey));
+    const baseClosed =
+      overlaySheets.value.length > 0 && closedKeys.has(overlaySheets.value[0]!.sceneKey);
+    const surviving = overlaySheets.value.filter((s) => !closedKeys.has(s.sceneKey));
+    overlaySheets.value = baseClosed ? rebaseOverlayEntriesOnBaseRemoved(surviving) : surviving;
   }
   if (closedKeys.has(diffBaseSceneKey.value) || closedKeys.has(diffTargetSceneKey.value)) {
+    manualDiffPairKey = null;
     if (closedKeys.has(diffBaseSceneKey.value)) diffBaseSceneKey.value = '';
     if (closedKeys.has(diffTargetSceneKey.value)) diffTargetSceneKey.value = '';
     ensureDefaultCompareSelections();
@@ -3304,7 +3427,13 @@ onMounted(() => {
                 viewer.querySnapAtWorld(
                   coords.x,
                   coords.y,
-                  baseKey ? { sceneKey: baseKey } : undefined,
+                  baseKey
+                    ? {
+                        sceneKey: baseKey,
+                        radiusWorld:
+                          snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
+                      }
+                    : undefined,
                 );
               } else {
                 viewer.querySnapAtWorld(

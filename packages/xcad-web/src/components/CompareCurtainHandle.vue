@@ -14,7 +14,9 @@ const trackRef = ref<HTMLDivElement | null>(null);
 const isDragging = ref(false);
 let activePointerId: number | null = null;
 
-const percent = computed(() => Math.round(Math.min(1, Math.max(0, props.curtainX)) * 100));
+const clampedX = computed(() => Math.min(1, Math.max(0, Number.isFinite(props.curtainX) ? props.curtainX : 0.5)));
+const percent = computed(() => Math.round(clampedX.value * 100));
+const leftStyle = computed(() => `${(clampedX.value * 100).toFixed(4)}%`);
 
 function clampUnit(val: number): number {
   if (!Number.isFinite(val)) return 0.5;
@@ -91,7 +93,7 @@ onUnmounted(() => {
   >
     <div
       class="absolute top-0 bottom-0 w-0.5 bg-accent -translate-x-1/2 pointer-events-none"
-      :style="{ left: `${percent}%` }"
+      :style="{ left: leftStyle }"
       aria-hidden="true"
     ></div>
 
@@ -105,7 +107,7 @@ onUnmounted(() => {
       :aria-valuenow="percent"
       :aria-valuetext="`卷帘位置 ${percent}%`"
       class="pointer-events-auto absolute top-1/2 -translate-x-1/2 -translate-y-1/2 inline-flex items-center justify-center w-8 h-8 rounded-md bg-surface-elevated border border-border text-foreground shadow-capsule cursor-ew-resize hover:bg-surface-hover focus-visible:outline-2 focus-visible:outline-accent transition-colors duration-150 ease-out"
-      :style="{ left: `${percent}%` }"
+      :style="{ left: leftStyle }"
       data-testid="compare-curtain-handle"
       @pointerdown="handlePointerDown"
       @keydown="handleKeyDown"
@@ -115,14 +117,14 @@ onUnmounted(() => {
 
     <div
       class="pointer-events-none absolute top-[106px] -translate-x-full -ml-3 px-2 py-0.5 rounded-sm bg-surface-elevated border border-border text-meta text-text-secondary shadow-capsule whitespace-nowrap"
-      :style="{ left: `${percent}%` }"
+      :style="{ left: leftStyle }"
       aria-hidden="true"
     >
       基准图 (A)
     </div>
     <div
       class="pointer-events-none absolute top-[106px] ml-3 px-2 py-0.5 rounded-sm bg-surface-elevated border border-border text-meta text-text-secondary shadow-capsule whitespace-nowrap"
-      :style="{ left: `${percent}%` }"
+      :style="{ left: leftStyle }"
       aria-hidden="true"
     >
       对比图 (B)

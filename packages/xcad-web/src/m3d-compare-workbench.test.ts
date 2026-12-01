@@ -310,7 +310,34 @@ describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="compare-overlay-panel"]').exists()).toBe(false);
 
+    // Measurement <-> Compare mutual exclusion (#1)
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(true);
+
+    // Opening Compare exits measurement mode cleanly
+    await compareBtn.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="compare-overlay-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);
+
+    // Re-entering Measurement closes Compare cleanly
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="compare-overlay-panel"]').exists()).toBe(false);
+
     wrapper.unmount();
     client.dispose();
+  });
+
+  it('positions CompareCurtainHandle with sub-percent fractional precision matching GPU u_curtainX (#12)', () => {
+    const wrapper = mount(CompareCurtainHandle, {
+      props: { curtainX: 0.3754 },
+    });
+    const handle = wrapper.get('[data-testid="compare-curtain-handle"]');
+    expect(handle.attributes('style')).toContain('37.5400%');
+    expect(handle.attributes('aria-valuenow')).toBe('38');
+    wrapper.unmount();
   });
 });

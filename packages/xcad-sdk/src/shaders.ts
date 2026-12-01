@@ -793,7 +793,7 @@ void main() {
 }
 `;
 
-/** Single-pass resolved-sheet compositor for up to 4-sheet Multi-Overlay (`u_opacityScale`). */
+/** Single-pass resolved-sheet compositor for up to 4-sheet Multi-Overlay (`u_opacityScale`, premultiplied alpha). */
 export const OVERLAY_COMPOSITE_FRAG_SRC = `#version 300 es
 precision highp float;
 
@@ -806,6 +806,6 @@ void main() {
   vec4 tex = texture(u_sheetTex, v_uv);
   float a = clamp(tex.a * u_opacityScale, 0.0, 1.0);
   if (a <= 0.001) discard;
-  outColor = vec4(tex.rgb, a);
+  outColor = vec4(tex.rgb * u_opacityScale, a);
 }
 `;

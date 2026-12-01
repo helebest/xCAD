@@ -37,6 +37,7 @@ export interface OverlaySheetUiEntry {
   tinted: boolean;
   tintIndex: number;
   alignment: SheetAlignmentTransform;
+  manualAligned?: boolean;
 }
 
 const props = withDefaults(

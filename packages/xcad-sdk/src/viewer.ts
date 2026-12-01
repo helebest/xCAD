@@ -22,10 +22,12 @@ import {
 } from 'xcad-wasm-worker';
 import { CadCamera } from './camera.js';
 import {
+  composeAlignmentWorld,
   computeInitialSheetAlignment,
   computeUnionExtentsWcs,
   createIdentityAlignment,
   evaluateCompareVramBudget,
+  invertAlignmentTransform,
   invertAlignmentWorld,
   solveSimilarity2PtAlignment,
   transformPointByAlignment,
@@ -44,7 +46,11 @@ import {
   type MeasureSpaceDescriptor,
   type PolylineMeasurementRecord,
 } from './measurement.js';
-import { XCadWebGL2Renderer, resolveEffectiveImageHash } from './renderer.js';
+import {
+  XCadWebGL2Renderer,
+  resolveEffectiveImageHash,
+  type SceneGpuResident,
+} from './renderer.js';
 import { GpuResourcePool } from './resource-pool.js';
 import {
   MAX_GLOBAL_TILE_CONCURRENCY,
@@ -287,6 +293,14 @@ export class XCadViewer {
   private readonly comparePinnedKeys = new Set<string>();
   private readonly multiTileScheduler: MultiSceneTileScheduler;
   private hotspotPollRafId: number | null = null;
+  private preCompareCameraSnapshot: {
+    sceneKey: string;
+    centerX: number;
+    centerY: number;
+    scale: number;
+    originX: number;
+    originY: number;
+  } | null = null;
 
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
@@ -394,10 +408,13 @@ export class XCadViewer {
     });
     this.unsubscribeContextRestored = this.sharedContext.onContextRestored(() => {
       if (!this.disposed) {
-        const activeRecord = this.sceneRecords.get(this.activeSceneKey);
-        const activeClient = activeRecord?.client ?? this.client;
-        if (activeRecord && activeClient && activeRecord.docId) {
-          void this.loadMissingRasterTexturesForRecord(activeRecord, activeClient);
+        const keysToRestore = new Set<string>([this.activeSceneKey, ...this.comparePinnedKeys]);
+        for (const key of keysToRestore) {
+          const rec = this.sceneRecords.get(key);
+          const recClient = rec?.client ?? this.client;
+          if (rec && recClient && rec.docId) {
+            void this.loadMissingRasterTexturesForRecord(rec, recClient);
+          }
         }
         this.options.onContextRestored?.();
         this.scheduleRender();
@@ -1612,6 +1629,9 @@ export class XCadViewer {
       }
     }
     this.renderNow();
+    if (this.compareMode === 'diff' && this.isSceneParticipatingInCompare(sceneKey)) {
+      this.refreshDiffHotspots();
+    }
   }
 
   setAllLayersVisibility(visible: boolean): void {
@@ -1623,6 +1643,9 @@ export class XCadViewer {
       lyr.runtimeVisible = visible;
     }
     this.renderNow();
+    if (this.compareMode === 'diff' && this.isSceneParticipatingInCompare(this.activeSceneKey)) {
+      this.refreshDiffHotspots();
+    }
   }
 
   // ==================== B-16 COMPARE & MULTI-OVERLAY ENGINE ====================
@@ -1708,6 +1731,10 @@ export class XCadViewer {
       const rec = this.sceneRecords.get(key);
       if (rec) {
         this.ensureRecordSnapScene(rec);
+        const recClient = rec.client ?? this.client;
+        if (rec.summary.images && rec.summary.images.length > 0 && recClient && rec.docId) {
+          void this.loadMissingRasterTexturesForRecord(rec, recClient);
+        }
       }
     }
   }
@@ -1717,17 +1744,24 @@ export class XCadViewer {
     includeHotspotFbo: boolean,
     candidateAdditionalSceneKey?: string,
   ): CompareVramBudgetAssessment {
+    const estimateSceneBytes = (key: string): number => {
+      const resident = this.resourcePool.getScene<SceneGpuResident>(key);
+      if (!resident) return 0;
+      return typeof resident.getEstimatedGpuBytes === 'function'
+        ? resident.getEstimatedGpuBytes()
+        : resident.getTrackedGpuBytes();
+    };
+
     let pinnedBytes = 0;
     const seen = new Set<string>();
     for (const key of sceneKeys) {
       if (seen.has(key)) continue;
       seen.add(key);
-      const resident = this.resourcePool.getScene(key);
-      if (resident) pinnedBytes += resident.getTrackedGpuBytes();
+      pinnedBytes += estimateSceneBytes(key);
     }
     const candidateBytes =
       candidateAdditionalSceneKey && !seen.has(candidateAdditionalSceneKey)
-        ? (this.resourcePool.getScene(candidateAdditionalSceneKey)?.getTrackedGpuBytes() ?? 0)
+        ? estimateSceneBytes(candidateAdditionalSceneKey)
         : 0;
 
     return evaluateCompareVramBudget({
@@ -1735,6 +1769,7 @@ export class XCadViewer {
       cssHeight: this.camera.viewportHeight,
       dpr: this.camera.dpr,
       mainFboBytes: this.sharedContext.getMainFboBytes(),
+      msaaSamples: this.sharedContext.getMaxSamples(),
       glyphAtlasBytes: this.sharedContext.glyphAtlas.getAllocatedBytes(),
       pinnedSceneBytes: pinnedBytes,
       candidateAdditionalSceneBytes: candidateBytes,
@@ -1839,7 +1874,11 @@ export class XCadViewer {
       this.diffConfig.targetSceneKey === targetSceneKey
     ) {
       this.updateDiffCompare({ alignment: solved });
-    } else if (this.compareMode === 'overlay' && this.overlayConfig) {
+    } else if (
+      this.compareMode === 'overlay' &&
+      this.overlayConfig &&
+      this.overlayConfig.sheets[0]?.sceneKey === baseSceneKey
+    ) {
       const idx = this.overlayConfig.sheets.findIndex((s) => s.sceneKey === targetSceneKey);
       if (idx > 0) {
         const nextSheets = this.overlayConfig.sheets.map((s, i) =>
@@ -1908,6 +1947,18 @@ export class XCadViewer {
     );
   }
 
+  private capturePreCompareCameraIfNeeded(): void {
+    if (this.compareMode !== 'none' || this.preCompareCameraSnapshot !== null) return;
+    this.preCompareCameraSnapshot = {
+      sceneKey: this.activeSceneKey,
+      centerX: this.camera.centerX,
+      centerY: this.camera.centerY,
+      scale: this.camera.scale,
+      originX: this.camera.originX,
+      originY: this.camera.originY,
+    };
+  }
+
   /** Activates Mode 1 (`Diff Mode`) with scene pinning, 4K VRAM guard, multi-tile scheduling, and hotspot scan. */
   enterDiffCompare(
     baseSceneKey: string,
@@ -1915,6 +1966,15 @@ export class XCadViewer {
     options: Partial<Omit<DiffCompareConfig, 'baseSceneKey' | 'targetSceneKey'>> = {},
   ): CompareOverlayState {
     this.assertActive();
+    const assessment = this.assessCompareVram([baseSceneKey, targetSceneKey], true);
+    this.compareVramAssessment = assessment;
+    if (!assessment.canAddSheet) {
+      this.emitCompareOverlayState();
+      return this.getCompareOverlayState();
+    }
+
+    this.capturePreCompareCameraIfNeeded();
+
     const autoAlign = options.alignment
       ? options.alignment
       : this.computeAutoSheetAlignment(baseSceneKey, targetSceneKey).alignment;
@@ -1939,7 +1999,6 @@ export class XCadViewer {
       curtainX: Math.min(1, Math.max(0, options.curtainX ?? 0.5)),
     };
 
-    this.compareVramAssessment = this.assessCompareVram([baseSceneKey, targetSceneKey], true);
     this.syncComparePinnedScenes([baseSceneKey, targetSceneKey]);
     this.syncMultiSceneTileScheduler();
     this.renderNow();
@@ -1990,19 +2049,19 @@ export class XCadViewer {
   /** Activates Mode 2 (`Multi-Overlay Mode`, up to 4 sheets) with upfront 4K VRAM guard & pinning. */
   enterMultiOverlay(sheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
     this.assertActive();
-    this.cancelHotspotPoll();
-    this.diffHotspots = [];
-    this.diffConfig = null;
-    return this.applyMultiOverlaySheets(sheets);
+    return this.applyMultiOverlaySheets(sheets, true);
   }
 
   /** Updates the active Multi-Overlay sheet stack (up to 4 sheets). */
   updateMultiOverlay(sheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
     this.assertActive();
-    return this.applyMultiOverlaySheets(sheets);
+    return this.applyMultiOverlaySheets(sheets, false);
   }
 
-  private applyMultiOverlaySheets(rawSheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
+  private applyMultiOverlaySheets(
+    rawSheets: readonly OverlaySheetLayerConfig[],
+    isFreshEntry = false,
+  ): CompareOverlayState {
     const capped = rawSheets.slice(0, MAX_OVERLAY_SHEETS);
     const accepted: OverlaySheetLayerConfig[] = [];
     let latestAssessment: CompareVramBudgetAssessment | null = null;
@@ -2011,7 +2070,7 @@ export class XCadViewer {
       const existingKeys = accepted.map((s) => s.sceneKey);
       const assessment = this.assessCompareVram(existingKeys, false, sheet.sceneKey);
       latestAssessment = assessment;
-      if (!assessment.canAddSheet && accepted.length >= 2) {
+      if (!assessment.canAddSheet) {
         break;
       }
       accepted.push({
@@ -2027,6 +2086,20 @@ export class XCadViewer {
       });
     }
 
+    if (accepted.length === 0 && capped.length > 0) {
+      // VRAM budget rejected even the initial overlay sheet(s): keep prior mode intact and surface warning.
+      this.compareVramAssessment = latestAssessment;
+      this.emitCompareOverlayState();
+      return this.getCompareOverlayState();
+    }
+
+    if (isFreshEntry) {
+      this.capturePreCompareCameraIfNeeded();
+      this.cancelHotspotPoll();
+      this.diffHotspots = [];
+      this.diffConfig = null;
+    }
+
     this.compareMode = 'overlay';
     this.overlayConfig = { sheets: accepted };
     this.compareVramAssessment =
@@ -2038,16 +2111,37 @@ export class XCadViewer {
     return this.getCompareOverlayState();
   }
 
-  /** Exits Diff / Multi-Overlay mode, unpins scenes, detaches scheduler, and releases compare/hotspot FBOs. */
+  /** Exits Diff / Multi-Overlay mode, restores pre-compare camera, unpins scenes, detaches scheduler, and releases FBOs. */
   exitCompareOverlay(): CompareOverlayState {
     this.cancelHotspotPoll();
+    this.cancelFlyAnimation();
+    const prevMode = this.compareMode;
     this.compareMode = 'none';
     this.diffConfig = null;
     this.overlayConfig = null;
     this.diffHotspots = [];
     this.compareVramAssessment = null;
-    this.syncComparePinnedScenes([]);
+
+    // Suspend non-active background streamers BEFORE detaching the shared limiter!
+    for (const [key, rec] of this.sceneRecords.entries()) {
+      if (key !== this.activeSceneKey) {
+        rec.tileStreamer?.suspend();
+      }
+    }
     this.multiTileScheduler.clear();
+    this.syncComparePinnedScenes([]);
+
+    // Restore pre-compare camera snapshot on the active record so union-fit/pan/hotspot jumps never strand native view.
+    const snap = this.preCompareCameraSnapshot;
+    this.preCompareCameraSnapshot = null;
+    if (prevMode !== 'none' && snap && snap.sceneKey === this.activeSceneKey) {
+      this.camera.setOrigin([snap.originX, snap.originY]);
+      this.camera.centerX = snap.centerX;
+      this.camera.centerY = snap.centerY;
+      this.camera.scale = snap.scale;
+      this.options.onCameraChange?.(this.camera.getZoomPercent());
+    }
+
     if (!this.disposed) {
       this.renderer.releaseCompareResources();
       this.renderNow();
@@ -2066,6 +2160,14 @@ export class XCadViewer {
     const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
     if (!baseRec || !targetRec) return this.diffHotspots;
 
+    // Render symmetric LOD0 (`baseSlotOnly`) whenever either progressive sheet has unmounted tiles
+    // so previously-mounted offscreen tiles on one sheet cannot trigger false hotspots.
+    const hasIncompleteTiles = (rec: ViewerSceneRecord): boolean => {
+      const prog = rec.tileStreamer?.getProgress();
+      return Boolean(prog && prog.totalTiles > 0 && prog.mountedTiles < prog.totalTiles);
+    };
+    const baseSlotOnly = hasIncompleteTiles(baseRec) || hasIncompleteTiles(targetRec);
+
     const unionExtents = computeUnionExtentsWcs(
       baseRec.extents,
       targetRec.extents,
@@ -2076,6 +2178,7 @@ export class XCadViewer {
       this.diffConfig.targetSceneKey,
       this.diffConfig.alignment,
       unionExtents,
+      baseSlotOnly,
     );
     if (!started) return this.diffHotspots;
 
@@ -2100,7 +2203,7 @@ export class XCadViewer {
       if (result !== null) {
         this.diffHotspots = result;
         this.emitCompareOverlayState();
-      } else {
+      } else if (this.renderer.isHotspotScanInFlight()) {
         this.hotspotPollRafId = requestAnimationFrame(tick);
       }
     };
@@ -2550,6 +2653,9 @@ export class XCadViewer {
         backgroundRefresh: true,
       });
       if (!this.disposed) {
+        if (this.compareMode !== 'none') {
+          this.syncMultiSceneTileScheduler();
+        }
         this.options.onLayoutMetadataRefreshed?.(detail, layout);
       }
     } catch {
@@ -2608,6 +2714,9 @@ export class XCadViewer {
               backgroundRefresh: true,
             });
             if (!this.disposed) {
+              if (this.compareMode !== 'none') {
+                this.syncMultiSceneTileScheduler();
+              }
               this.options.onLayoutMetadataRefreshed?.(detail, layout);
             }
           } else {
@@ -2662,9 +2771,32 @@ export class XCadViewer {
   closeScene(sceneKey: string): void {
     if (this.isSceneParticipatingInCompare(sceneKey)) {
       if (this.compareMode === 'overlay' && this.overlayConfig) {
+        const removedIdx = this.overlayConfig.sheets.findIndex((s) => s.sceneKey === sceneKey);
         const remaining = this.overlayConfig.sheets.filter((s) => s.sceneKey !== sceneKey);
         if (remaining.length >= 2) {
-          this.applyMultiOverlaySheets(remaining);
+          let rebased: OverlaySheetLayerConfig[];
+          if (removedIdx === 0) {
+            const invNewBase = invertAlignmentTransform(remaining[0]!.alignment);
+            rebased = remaining.map((s, idx) => {
+              if (idx === 0) {
+                return { ...s, alignment: createIdentityAlignment() };
+              }
+              const nextAlign = invNewBase
+                ? composeAlignmentWorld(invNewBase, s.alignment)
+                : s.alignment;
+              return {
+                ...s,
+                alignment: {
+                  scale: nextAlign.scale,
+                  rotationRad: nextAlign.rotationRad,
+                  translationWcs: [nextAlign.translationWcs[0], nextAlign.translationWcs[1]],
+                },
+              };
+            });
+          } else {
+            rebased = remaining;
+          }
+          this.applyMultiOverlaySheets(rebased);
         } else {
           this.exitCompareOverlay();
         }
@@ -2769,8 +2901,12 @@ export class XCadViewer {
             }
             this.renderer.uploadImageTexture(hashHex, bitmap, record.sceneKey);
             bitmap.close();
-            if (this.activeSceneKey === record.sceneKey) {
+            const participating = this.isSceneParticipatingInCompare(record.sceneKey);
+            if (this.activeSceneKey === record.sceneKey || participating) {
               this.scheduleRender();
+              if (this.compareMode === 'diff' && participating) {
+                this.refreshDiffHotspots();
+              }
             }
           }
         } catch {
@@ -2859,6 +2995,29 @@ export class XCadViewer {
     if (this.canvas.width !== pxW) this.canvas.width = pxW;
     if (this.canvas.height !== pxH) this.canvas.height = pxH;
     this.camera.setViewport(cssW, cssH, dpr);
+
+    if (changed && this.compareMode !== 'none') {
+      const prevDpr = this.compareVramAssessment?.compareDprScale ?? null;
+      const prevWarn = this.compareVramAssessment?.warning ?? null;
+      if (this.compareMode === 'diff' && this.diffConfig) {
+        this.compareVramAssessment = this.assessCompareVram(
+          [this.diffConfig.baseSceneKey, this.diffConfig.targetSceneKey],
+          true,
+        );
+      } else if (this.compareMode === 'overlay' && this.overlayConfig) {
+        this.compareVramAssessment = this.assessCompareVram(
+          this.overlayConfig.sheets.map((s) => s.sceneKey),
+          false,
+        );
+      }
+      if (
+        this.compareVramAssessment &&
+        (this.compareVramAssessment.compareDprScale !== prevDpr ||
+          this.compareVramAssessment.warning !== prevWarn)
+      ) {
+        this.emitCompareOverlayState();
+      }
+    }
     return changed;
   }
 

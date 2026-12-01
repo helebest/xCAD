@@ -624,8 +624,15 @@ export class SharedGpuContext {
     return this.mainFboBytes;
   }
 
+  getMaxSamples(): number {
+    return this.maxSamples;
+  }
+
   /** Lazily compiles compare/overlay/hotspot fullscreen programs and empty fullscreen VAO. */
   ensureComparePrograms(): CompareProgramBundle {
+    if (this.disposed) {
+      throw new Error('SharedGpuContext has been disposed');
+    }
     const gl = this.gl;
     if (!this.diffCompositeProg) {
       this.diffCompositeProg = createProgram(
@@ -685,6 +692,9 @@ export class SharedGpuContext {
 
   /** Lazily allocates a 4-vertex dynamic VAO/VBO for rotated Paper-Space rectangular viewport stencil clipping. */
   ensureRectClipResources(): { vao: WebGLVertexArrayObject; vbo: WebGLBuffer } {
+    if (this.disposed) {
+      throw new Error('SharedGpuContext has been disposed');
+    }
     const gl = this.gl;
     if (!this.rectClipVao || !this.rectClipVbo) {
       this.rectClipVbo = this.allocBuffer();
@@ -716,6 +726,9 @@ export class SharedGpuContext {
    * Multi-Overlay Mode (`texSheetScratch` / `texOverlayAccum`).
    */
   ensureCompareTextures(width: number, height: number): CompareTextureBundle {
+    if (this.disposed) {
+      throw new Error('SharedGpuContext has been disposed');
+    }
     const w = Math.max(1, Math.floor(width));
     const h = Math.max(1, Math.floor(height));
     const gl = this.gl;
@@ -776,6 +789,9 @@ export class SharedGpuContext {
    * hotspot buffers plus a `16 KiB` `PIXEL_PACK_BUFFER` for non-blocking async readback.
    */
   ensureHotspotFramebuffers(): HotspotFramebufferBundle {
+    if (this.disposed) {
+      throw new Error('SharedGpuContext has been disposed');
+    }
     const gl = this.gl;
     const renderSize = 512;
     const gridSize = 64;

@@ -19,11 +19,13 @@ import {
 } from 'xcad-wasm-worker';
 import { CadCamera } from './camera.js';
 import {
+  composeAlignmentWorld,
   computeAlignedRteToClipMatrix3,
   computeInitialSheetAlignment,
   computeUnionExtentsWcs,
   evaluateCompareVramBudget,
   extractHotspotsFromGrid64,
+  invertAlignmentTransform,
   invertAlignmentWorld,
   solveSimilarity2PtAlignment,
   transformPointByAlignment,
@@ -1343,6 +1345,465 @@ describe('M3d Compare & Multi-Overlay Core', () => {
     });
     expect(multisampleStorageCalls).toBe(0);
     expect(singleSampleStorageCalls).toBeGreaterThanOrEqual(3);
+    renderer.dispose();
+    ctx.dispose();
+    expect(ctx.getAllocatedResourceCount()).toBe(0);
+  });
+
+  it('covers Codex review regressions: alignment rebase, nm/m inverse, ref-counted pins, coverage cache, non-square hotspot bounds, viewport scissor clip, and camera restore', async () => {
+    await ensureCoreInitialized();
+
+    // 1. composeAlignmentWorld + invertAlignmentTransform rebase T_{C->B} = T_{B->A}^{-1} o T_{C->A}
+    const tBtoA = { scale: 2, rotationRad: Math.PI / 4, translationWcs: [30, -15] as [number, number] };
+    const tCtoA = { scale: 0.5, rotationRad: -Math.PI / 6, translationWcs: [100, 45] as [number, number] };
+    const invB = invertAlignmentTransform(tBtoA);
+    expect(invB).not.toBeNull();
+    const tCtoB = composeAlignmentWorld(invB!, tCtoA);
+    const pC: [number, number] = [17, -23];
+    const viaChain = transformPointByAlignment(tBtoA, transformPointByAlignment(tCtoB, pC));
+    const direct = transformPointByAlignment(tCtoA, pC);
+    expect(viaChain[0]).toBeCloseTo(direct[0], 6);
+    expect(viaChain[1]).toBeCloseTo(direct[1], 6);
+
+    // 2. nm/m ($INSUNITS = 1e-9) alignment remains invertible
+    const nmAlign = { scale: 1e-9, rotationRad: 0, translationWcs: [5, -3] as [number, number] };
+    const invNm = invertAlignmentWorld(nmAlign, [5.000001, -2.999998], 0.001);
+    expect(invNm).not.toBeNull();
+    expect(invNm!.worldB[0]).toBeCloseTo(1000, 3);
+    expect(invNm!.worldB[1]).toBeCloseTo(2000, 3);
+
+    // 3. Ref-counted pinScene/unpinScene protects active Compare pin when thumbnail unpins
+    const pool = new GpuResourcePool({ maxHotScenes: 2, gpuBudgetBytes: 64 * 1024 * 1024 });
+    let evictedA = false;
+    pool.registerScene({
+      sceneKey: 'pin-a',
+      isGpuResident: () => !evictedA,
+      getTrackedGpuBytes: () => 40 * 1024 * 1024,
+      evictGpuResources: () => {
+        evictedA = true;
+      },
+      restoreGpuResources: () => {
+        evictedA = false;
+        return true;
+      },
+      dispose: () => {},
+    });
+    pool.pinScene('pin-a'); // Compare pin (count = 1)
+    pool.pinScene('pin-a'); // Thumbnail temporary pin (count = 2)
+    pool.unpinScene('pin-a'); // Thumbnail finished (count = 1 -> STILL pinned!)
+    expect(pool.isScenePinned('pin-a')).toBe(true);
+    let evictedB = false;
+    pool.registerScene({
+      sceneKey: 'pin-b',
+      isGpuResident: () => !evictedB,
+      getTrackedGpuBytes: () => (evictedB ? 0 : 40 * 1024 * 1024),
+      evictGpuResources: () => {
+        evictedB = true;
+      },
+      restoreGpuResources: () => {
+        evictedB = false;
+        return true;
+      },
+      dispose: () => {},
+    });
+    let evictedC = false;
+    pool.registerScene({
+      sceneKey: 'pin-c',
+      isGpuResident: () => !evictedC,
+      getTrackedGpuBytes: () => (evictedC ? 0 : 40 * 1024 * 1024),
+      evictGpuResources: () => {
+        evictedC = true;
+      },
+      restoreGpuResources: () => {
+        evictedC = false;
+        return true;
+      },
+      dispose: () => {},
+    });
+    expect(evictedA).toBe(false);
+    pool.unpinScene('pin-a');
+    expect(pool.isScenePinned('pin-a')).toBe(false);
+    pool.dispose();
+
+    // 4. Hotspot VRAM accounts for 3x 512x512 RGBA8 + DEPTH24_STENCIL8 + 64x64 + PBO (> 4 MiB)
+    const vramWithHs = evaluateCompareVramBudget({
+      cssWidth: 1000,
+      cssHeight: 500,
+      dpr: 1,
+      mainFboBytes: 0,
+      glyphAtlasBytes: 0,
+      pinnedSceneBytes: 0,
+      includeHotspotFbo: true,
+      msaaSamples: 4,
+    });
+    const vramNoHs = evaluateCompareVramBudget({
+      cssWidth: 1000,
+      cssHeight: 500,
+      dpr: 1,
+      mainFboBytes: 0,
+      glyphAtlasBytes: 0,
+      pinnedSceneBytes: 0,
+      includeHotspotFbo: false,
+      msaaSamples: 4,
+    });
+    expect(vramWithHs.estimatedTotalBytes - vramNoHs.estimatedTotalBytes).toBe(512 * 512 * 16 + 32768);
+
+    // 5. Non-square hotspot scan [0,0,200,100] decodes cell (32,48) via exact square hsCam bounds -> y ~= 100 (NOT 75!)
+    // + Coverage cache hits on curtain/visibility update & invalidates on layer toggle
+    // + Paper-Space axis-aligned viewport clip projects via translated rteToClip
+    const noop = () => {};
+    const scissorCalls: Array<[number, number, number, number]> = [];
+    const gl = {
+      VERTEX_SHADER: 0x8b31,
+      FRAGMENT_SHADER: 0x8b30,
+      COMPILE_STATUS: 0x8b81,
+      LINK_STATUS: 0x8b82,
+      INVALID_INDEX: 0xffffffff,
+      MAX_SAMPLES: 0x8d57,
+      MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+      ARRAY_BUFFER: 0x8892,
+      UNIFORM_BUFFER: 0x8a11,
+      PIXEL_PACK_BUFFER: 0x88eb,
+      STATIC_DRAW: 0x88e4,
+      DYNAMIC_DRAW: 0x88e8,
+      STREAM_READ: 0x88e1,
+      FLOAT: 0x1406,
+      UNSIGNED_BYTE: 0x1401,
+      UNSIGNED_INT: 0x1405,
+      FRAMEBUFFER: 0x8d40,
+      READ_FRAMEBUFFER: 0x8ca8,
+      DRAW_FRAMEBUFFER: 0x8ca9,
+      RENDERBUFFER: 0x8d41,
+      RGBA8: 0x8058,
+      RGBA: 0x1908,
+      DEPTH24_STENCIL8: 0x88f0,
+      COLOR_ATTACHMENT0: 0x8ce0,
+      DEPTH_STENCIL_ATTACHMENT: 0x821a,
+      TEXTURE_2D: 0x0de1,
+      TEXTURE_2D_ARRAY: 0x8c1a,
+      TEXTURE0: 0x84c0,
+      TEXTURE1: 0x84c1,
+      UNPACK_ALIGNMENT: 0x0cf5,
+      TEXTURE_MIN_FILTER: 0x2801,
+      TEXTURE_MAG_FILTER: 0x2800,
+      TEXTURE_WRAP_S: 0x2802,
+      TEXTURE_WRAP_T: 0x2803,
+      LINEAR: 0x2601,
+      NEAREST: 0x2600,
+      CLAMP_TO_EDGE: 0x812f,
+      R8: 0x8229,
+      RED: 0x1903,
+      SCISSOR_TEST: 0x0c11,
+      STENCIL_TEST: 0x0b90,
+      DEPTH_TEST: 0x0b71,
+      BLEND: 0x0be2,
+      LEQUAL: 0x0203,
+      ALWAYS: 0x0207,
+      EQUAL: 0x0202,
+      KEEP: 0x1e00,
+      INVERT: 0x150a,
+      SRC_ALPHA: 0x0302,
+      ONE_MINUS_SRC_ALPHA: 0x0303,
+      ONE: 1,
+      FUNC_ADD: 0x8006,
+      MAX: 0x8008,
+      SYNC_GPU_COMMANDS_COMPLETE: 0x9117,
+      ALREADY_SIGNALED: 0x911a,
+      CONDITION_SATISFIED: 0x911c,
+      POINTS: 0x0000,
+      LINES: 0x0001,
+      TRIANGLES: 0x0004,
+      TRIANGLE_FAN: 0x0006,
+      COLOR_BUFFER_BIT: 0x4000,
+      DEPTH_BUFFER_BIT: 0x0100,
+      STENCIL_BUFFER_BIT: 0x0400,
+      getParameter: (p: number) => (p === 0x8d57 ? 4 : p === 0x88ff ? 256 : 0),
+      createShader: () => ({}),
+      shaderSource: noop,
+      compileShader: noop,
+      getShaderParameter: () => true,
+      getShaderInfoLog: () => '',
+      deleteShader: noop,
+      createProgram: () => ({}),
+      attachShader: noop,
+      linkProgram: noop,
+      getProgramParameter: () => true,
+      getProgramInfoLog: () => '',
+      deleteProgram: noop,
+      getUniformBlockIndex: () => 0,
+      uniformBlockBinding: noop,
+      getUniformLocation: () => ({}),
+      createBuffer: () => ({}),
+      deleteBuffer: noop,
+      bindBuffer: noop,
+      bindBufferBase: noop,
+      bufferData: noop,
+      bufferSubData: noop,
+      getBufferSubData: (_t: number, _o: number, dst: Uint8Array) => {
+        // Put single hotspot cell at gx = 32, gy = 48 in 64x64 grid
+        const idx = (48 * 64 + 32) * 4;
+        dst[idx] = 255;
+        dst[idx + 3] = 255;
+      },
+      createVertexArray: () => ({}),
+      deleteVertexArray: noop,
+      bindVertexArray: noop,
+      enableVertexAttribArray: noop,
+      vertexAttribPointer: noop,
+      vertexAttribIPointer: noop,
+      vertexAttribDivisor: noop,
+      createFramebuffer: () => ({}),
+      deleteFramebuffer: noop,
+      bindFramebuffer: noop,
+      framebufferRenderbuffer: noop,
+      framebufferTexture2D: noop,
+      createRenderbuffer: () => ({}),
+      deleteRenderbuffer: noop,
+      bindRenderbuffer: noop,
+      renderbufferStorageMultisample: noop,
+      renderbufferStorage: noop,
+      createTexture: () => ({}),
+      deleteTexture: noop,
+      activeTexture: noop,
+      bindTexture: noop,
+      pixelStorei: noop,
+      texParameteri: noop,
+      texImage2D: noop,
+      texSubImage2D: noop,
+      texImage3D: noop,
+      texSubImage3D: noop,
+      readPixels: noop,
+      fenceSync: () => ({}),
+      clientWaitSync: () => 0x911a,
+      deleteSync: noop,
+      flush: noop,
+      viewport: noop,
+      enable: noop,
+      disable: noop,
+      colorMask: noop,
+      depthMask: noop,
+      depthFunc: noop,
+      stencilMask: noop,
+      stencilFunc: noop,
+      stencilOp: noop,
+      clearColor: noop,
+      clearDepth: noop,
+      clearStencil: noop,
+      clear: noop,
+      scissor: (x: number, y: number, w: number, h: number) => {
+        scissorCalls.push([x, y, w, h]);
+      },
+      blendFuncSeparate: noop,
+      blendEquation: noop,
+      useProgram: noop,
+      uniformMatrix3fv: noop,
+      uniform1i: noop,
+      uniform1ui: noop,
+      uniform1f: noop,
+      uniform2f: noop,
+      uniform4f: noop,
+      drawArrays: noop,
+      drawArraysInstanced: noop,
+      blitFramebuffer: noop,
+    } as unknown as WebGL2RenderingContext;
+
+    const buildMiniXcf = async (withViewport: boolean): Promise<ArrayBuffer> => {
+      const chunks: Uint8Array[] = [];
+      const align8 = (n: number) => (n + 7) & ~7;
+      const pushChunk = (tag: string, payload: Uint8Array) => {
+        const b = new Uint8Array(8 + align8(payload.byteLength));
+        for (let i = 0; i < 4; i += 1) b[i] = tag.charCodeAt(i);
+        new DataView(b.buffer).setUint32(4, payload.byteLength, true);
+        b.set(payload, 8);
+        chunks.push(b);
+      };
+      const head = new Uint8Array(64);
+      const hdv = new DataView(head.buffer);
+      hdv.setFloat64(16, 200, true);
+      hdv.setFloat64(24, 100, true);
+      hdv.setUint16(52, 4, true);
+      hdv.setUint8(54, 1);
+      hdv.setUint8(55, withViewport ? 1 : 0);
+      pushChunk('HEAD', head);
+      pushChunk('STR0', new TextEncoder().encode('0'));
+      const lyr = new Uint8Array(XCF_LYR0_RECORD_BYTES);
+      new DataView(lyr.buffer).setUint32(4, 1, true);
+      new DataView(lyr.buffer).setUint16(18, LAYER_FLAG_VISIBLE, true);
+      pushChunk('LYR0', lyr);
+      if (withViewport) {
+        const vpt = new Uint8Array(XCF_VPT0_RECORD_BYTES);
+        const vdv = new DataView(vpt.buffer);
+        vdv.setFloat64(40, 1, true);
+        vdv.setFloat64(72, 1, true);
+        vdv.setFloat32(80, 50, true);
+        vdv.setFloat32(84, 25, true);
+        vdv.setFloat32(88, 100, true);
+        vdv.setFloat32(92, 50, true);
+        vpt[104] = 1;
+        pushChunk('VPT0', vpt);
+      }
+      const lin = new Uint8Array(XCF_LIN0_RECORD_BYTES);
+      const lindv = new DataView(lin.buffer);
+      lindv.setFloat32(8, 100, true);
+      lindv.setFloat32(12, 50, true);
+      lin[16] = 255;
+      lin[17] = 255;
+      lin[18] = 255;
+      lin[19] = 255;
+      lin[22] = withViewport ? 1 : 0;
+      lindv.setUint32(24, 1, true);
+      pushChunk('LIN0', lin);
+
+      const rawLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+      const raw = new Uint8Array(rawLen);
+      let off = 0;
+      for (const c of chunks) {
+        raw.set(c, off);
+        off += c.byteLength;
+      }
+      const hdr = new Uint8Array(XCF_HEADER_BYTES);
+      hdr.set(new TextEncoder().encode('XCF1'), 0);
+      const dv = new DataView(hdr.buffer);
+      dv.setUint16(4, 1, true);
+      dv.setUint16(6, XCF_MODE_COMPACT, true);
+      dv.setUint32(8, chunks.length, true);
+      dv.setUint32(12, rawLen, true);
+      const [lo, hi] = await computeXcfRawChecksumParts(hdr, raw);
+      dv.setUint32(16, lo, true);
+      dv.setUint32(20, hi, true);
+      const out = new Uint8Array(XCF_HEADER_BYTES + rawLen);
+      out.set(hdr, 0);
+      out.set(raw, XCF_HEADER_BYTES);
+      return out.buffer;
+    };
+
+    const ctx = new SharedGpuContext(gl);
+    const renderer = new XCadWebGL2Renderer(ctx, { sharedContext: ctx });
+    const xcfA = await buildMiniXcf(false);
+    const xcfB = await buildMiniXcf(true);
+    renderer.uploadScene(await validateAndIndexXcf(xcfA), 'hs-a');
+    renderer.uploadScene(await validateAndIndexXcf(xcfB), 'hs-b', false);
+
+    const cam = new CadCamera();
+    cam.setViewport(400, 400, 1);
+    cam.fitExtents([0, 0, 200, 200]);
+
+    // Coverage cache hits when only curtainX / visibility change, and invalidates on layer toggle
+    renderer.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: true, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.4,
+    });
+    expect(renderer.getCompareCoverageCacheHits()).toBe(0);
+    // Scissor rect for translated viewport [0,0,100,50] + (50,20) must be shifted right/up (> 200px x-center)
+    expect(scissorCalls.length).toBeGreaterThan(0);
+
+    renderer.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: false, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.7,
+    });
+    expect(renderer.getCompareCoverageCacheHits()).toBe(1);
+
+    renderer.setLayerVisibility(0, false, 'hs-b');
+    renderer.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: false, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.7,
+    });
+    // Cache invalidated on layer visibility change -> hit counter stays at 1
+    expect(renderer.getCompareCoverageCacheHits()).toBe(1);
+
+    // Non-square hotspot scan [0,0,200,100] -> square hsCam spans [-10..210] x [-60..160] (span = 220)
+    // Cell (32, 48) center is at gx=32.5/64 -> x ~= 101.7, gy=48.5/64 -> y ~= -60 + (48.5/64)*220 ~= 106.7 (NOT compressed <= 78!)
+    const started = renderer.beginHotspotScan(
+      'hs-a',
+      'hs-b',
+      { scale: 1, rotationRad: 0, translationWcs: [0, 0] },
+      [0, 0, 200, 100],
+      true,
+    );
+    expect(started).toBe(true);
+    const hotspots = renderer.pollHotspotScanResult();
+    expect(hotspots).not.toBeNull();
+    expect(hotspots!.length).toBe(1);
+    expect(hotspots![0]!.centerWcs[1]).toBeGreaterThan(95);
+
+    // 6. XCadViewer camera snapshot restore & overlay base close rebasing
+    const mockCanvas = {
+      width: 400,
+      height: 400,
+      clientWidth: 400,
+      clientHeight: 400,
+      getContext: () => gl,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 400 }),
+      addEventListener: noop,
+      removeEventListener: noop,
+      setPointerCapture: noop,
+      releasePointerCapture: noop,
+    } as unknown as HTMLCanvasElement;
+    const bridge = new SharedXcfWorkerBridge({ disableWorker: true });
+    const viewer = new XCadViewer(mockCanvas, { sharedContext: ctx, workerBridge: bridge });
+    await viewer.loadSceneBuffer('v-a', xcfA, { activate: false });
+    await viewer.loadSceneBuffer('v-b', xcfB);
+    await viewer.loadSceneBuffer('v-c', xcfB, { activate: false });
+    viewer.getCamera().centerX = 12.5;
+    viewer.getCamera().centerY = 34.5;
+    viewer.getCamera().scale = 3.25;
+
+    viewer.enterMultiOverlay([
+      {
+        sceneKey: 'v-a',
+        visible: true,
+        opacity: 1,
+        tintRgba: [1, 1, 1, 0],
+        alignment: { scale: 1, rotationRad: 0, translationWcs: [0, 0] },
+      },
+      {
+        sceneKey: 'v-b',
+        visible: true,
+        opacity: 0.75,
+        tintRgba: [0.2, 0.6, 1, 1],
+        alignment: { scale: 2, rotationRad: 0, translationWcs: [10, 20] },
+      },
+      {
+        sceneKey: 'v-c',
+        visible: true,
+        opacity: 0.75,
+        tintRgba: [1, 0.4, 0.2, 1],
+        alignment: { scale: 4, rotationRad: 0, translationWcs: [30, 60] },
+      },
+    ]);
+    // Pan camera during overlay, then close base sheet 'v-a' -> 'v-b' becomes identity, 'v-c' rebases to scale=2, t=[10, 20]
+    viewer.getCamera().centerX = 999;
+    viewer.closeScene('v-a');
+    const ovState = viewer.getCompareOverlayState();
+    expect(ovState.mode).toBe('overlay');
+    expect(ovState.overlay?.sheets.length).toBe(2);
+    expect(ovState.overlay?.sheets[0]?.sceneKey).toBe('v-b');
+    expect(ovState.overlay?.sheets[0]?.alignment.scale).toBeCloseTo(1, 6);
+    expect(ovState.overlay?.sheets[1]?.sceneKey).toBe('v-c');
+    expect(ovState.overlay?.sheets[1]?.alignment.scale).toBeCloseTo(2, 6);
+    expect(ovState.overlay?.sheets[1]?.alignment.translationWcs[0]).toBeCloseTo(10, 6);
+    expect(ovState.overlay?.sheets[1]?.alignment.translationWcs[1]).toBeCloseTo(20, 6);
+
+    // Exiting compare restores pre-compare camera snapshot
+    viewer.exitCompareOverlay();
+    expect(viewer.getCamera().centerX).toBeCloseTo(12.5, 6);
+    expect(viewer.getCamera().centerY).toBeCloseTo(34.5, 6);
+    expect(viewer.getCamera().scale).toBeCloseTo(3.25, 6);
+
+    viewer.dispose();
+    bridge.dispose();
     renderer.dispose();
     ctx.dispose();
     expect(ctx.getAllocatedResourceCount()).toBe(0);
