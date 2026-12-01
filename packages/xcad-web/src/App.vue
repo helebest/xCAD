@@ -15,6 +15,7 @@ import {
 } from '@remixicon/vue';
 import {
   SDK_VERSION,
+  SNAP_MASK_ALL,
   SharedXcfWorkerBridge,
   XCadClient,
   XCadViewer,
@@ -24,6 +25,7 @@ import {
   type HealthStatus,
   type LayoutDto,
   type ScreenRect,
+  type SnapQueryResult,
   type TextSearchMatch,
   type ThumbnailBitmapResult,
   type TileStreamProgress,
@@ -39,6 +41,7 @@ import DrawingTabStrip from './components/DrawingTabStrip.vue';
 import GridOverviewPanel, { type GridOverviewItem } from './components/GridOverviewPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
+import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import { Badge } from './components/ui/badge';
 import { Button, IconButton } from './components/ui/button';
@@ -49,6 +52,7 @@ import {
 } from './file-grouping';
 import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
 import { computeMatchFocusRteBbox, drawSearchHighlights } from './search-highlight';
+import { SNAP_KIND_LABELS, drawSnapReticle } from './snap-overlay';
 
 const THEME_STORAGE_KEY = 'xcad-color-scheme';
 const THUMB_WIDTH = 256;
@@ -74,6 +78,7 @@ const client = props.client ?? new XCadClient({ baseUrl: resolveDefaultBaseUrl()
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const searchOverlayCanvasRef = ref<HTMLCanvasElement | null>(null);
+const snapOverlayCanvasRef = ref<HTMLCanvasElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const companionFileInputRef = ref<HTMLInputElement | null>(null);
 let viewer: XCadViewer | null = null;
@@ -134,11 +139,28 @@ const searchResults = ref<TextSearchMatch[]>([]);
 const activeSearchIndex = ref<number>(-1);
 const highlightDrawCount = ref<number>(0);
 
-// Telemetry & camera sync for Minimap + Search Highlights
+// Telemetry & camera sync for Minimap + Search Highlights + OSnap (M3b)
 const pointerWorld = ref<WorldCoords | null>(null);
 const zoomPercent = ref<number>(100);
 const sceneExtents = ref<[number, number, number, number] | null>(null);
 const cameraViewBounds = ref<[number, number, number, number] | null>(null);
+
+// 7-level OSnap state (M3b)
+const snapEnabled = ref<boolean>(true);
+const snapMask = ref<number>(SNAP_MASK_ALL);
+const snapAperturePx = ref<number>(12);
+const activeSnapResult = ref<SnapQueryResult | null>(null);
+const snapBasePoint = ref<WorldCoords | null>(null);
+
+const displayedPointerWorld = computed<WorldCoords | null>(() =>
+  activeSnapResult.value
+    ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
+    : pointerWorld.value,
+);
+
+const activeSnapLabel = computed<string | null>(() =>
+  activeSnapResult.value ? SNAP_KIND_LABELS[activeSnapResult.value.kind] : null,
+);
 
 // Color scheme state (persists explicit 'dark' | 'light' | 'gray' | 'system' in localStorage)
 const systemPrefersDark = ref<boolean>(readSystemPrefersDark());
@@ -256,6 +278,7 @@ function applyThemeToDocument(): void {
     }
   }
   redrawSearchOverlay();
+  redrawSnapOverlay();
 }
 
 function setThemePreference(next: ThemePreference): void {
@@ -349,6 +372,7 @@ function syncCameraSnapshot(): void {
     Math.max(bl.y, tr.y),
   ];
   redrawSearchOverlay();
+  redrawSnapOverlay();
 }
 
 function redrawSearchOverlay(): void {
@@ -362,6 +386,110 @@ function redrawSearchOverlay(): void {
     viewer.getCamera(),
     activeSearchMatch.value,
   );
+}
+
+function redrawSnapOverlay(): void {
+  const overlay = snapOverlayCanvasRef.value;
+  if (!overlay || !viewer || viewer.isDisposed()) {
+    return;
+  }
+  drawSnapReticle(overlay, viewer.getCamera(), activeSnapResult.value, snapBasePoint.value);
+}
+
+function refreshActiveSnap(): void {
+  if (!viewer || viewer.isDisposed() || !snapEnabled.value || !pointerWorld.value) {
+    activeSnapResult.value = null;
+    redrawSnapOverlay();
+    return;
+  }
+  viewer.querySnapAtWorld(
+    pointerWorld.value.x,
+    pointerWorld.value.y,
+    snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : undefined,
+  );
+}
+
+function setSnapEnabled(next: boolean): void {
+  snapEnabled.value = next;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setSnapEnabled(next);
+  }
+  if (!next) {
+    snapBasePoint.value = null;
+    activeSnapResult.value = null;
+    redrawSnapOverlay();
+  } else {
+    refreshActiveSnap();
+  }
+}
+
+function setSnapMask(next: number): void {
+  const clamped = next & SNAP_MASK_ALL;
+  snapMask.value = clamped;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setSnapMask(clamped);
+  }
+  refreshActiveSnap();
+}
+
+function setSnapAperturePx(next: number): void {
+  if (!Number.isFinite(next)) return;
+  const clamped = Math.min(24, Math.max(6, Math.round(next)));
+  snapAperturePx.value = clamped;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setSnapAperturePx(clamped);
+  }
+  refreshActiveSnap();
+}
+
+function clearSnapBasePoint(): void {
+  snapBasePoint.value = null;
+  refreshActiveSnap();
+  redrawSnapOverlay();
+}
+
+function handleCanvasPointerLeave(): void {
+  if (activeSnapResult.value !== null) {
+    activeSnapResult.value = null;
+    redrawSnapOverlay();
+  }
+}
+
+function handleCanvasClick(ev: MouseEvent): void {
+  if (!ev.altKey || !snapEnabled.value || !viewer || viewer.isDisposed()) return;
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  if (activeSnapResult.value) {
+    snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
+  } else {
+    const rect = canvas.getBoundingClientRect();
+    snapBasePoint.value = viewer
+      .getCamera()
+      .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+  }
+  refreshActiveSnap();
+  redrawSnapOverlay();
+}
+
+function handleLayoutMetadataRefreshed(detail: DrawingDetailDto, layout: LayoutDto): void {
+  if (closedDocIds.has(detail.docId)) return;
+  upsertDrawing(detail);
+  if (
+    activeDocId.value === detail.docId &&
+    activeLayoutId.value === layout.layoutId &&
+    viewer &&
+    !viewer.isDisposed()
+  ) {
+    const summary = viewer.getSceneSummary();
+    if (summary) {
+      sceneSummary.value = summary;
+      syncLayoutPrimCount(detail.docId, layout.layoutId, summary);
+    }
+    layers.value = viewer.getLayers().map((l) => ({ ...l }));
+    tileProgress.value = viewer.getTileProgress(makeSceneKey(detail.docId, layout.layoutId));
+    syncCameraSnapshot();
+    refreshActiveSnap();
+  }
 }
 
 function thumbnailResultToDataUrl(result: ThumbnailBitmapResult): string | null {
@@ -493,7 +621,10 @@ function resetSearchForSceneChange(): void {
   searchResults.value = [];
   activeSearchIndex.value = -1;
   searchIndexError.value = null;
+  activeSnapResult.value = null;
+  snapBasePoint.value = null;
   redrawSearchOverlay();
+  redrawSnapOverlay();
 }
 
 function syncLayoutPrimCount(docId: string, layoutId: string, summary: ViewerSceneSummary): void {
@@ -558,6 +689,7 @@ async function activateDrawingLayout(
     const summary = await viewer.loadSceneBuffer(sceneKey, xcfBuffer, {
       docId: doc.docId,
       layoutId: layout.layoutId,
+      ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
       ...(doc.rasterBindings ? { rasterBindings: doc.rasterBindings } : {}),
       client,
     });
@@ -816,6 +948,7 @@ async function populateGridOverviewThumbnails(): Promise<void> {
           const summary = await viewer.loadSceneBuffer(key, xcfBuffer, {
             docId: doc.docId,
             layoutId: lay.layoutId,
+            ...(lay.encoderVersion !== undefined ? { encoderVersion: lay.encoderVersion } : {}),
             ...(doc.rasterBindings ? { rasterBindings: doc.rasterBindings } : {}),
             client,
             activate: false,
@@ -1037,6 +1170,7 @@ function handleToggleLayer(layerId: number, visible: boolean): void {
   layers.value = layers.value.map((l) =>
     l.layerId === layerId ? { ...l, runtimeVisible: visible } : l,
   );
+  refreshActiveSnap();
 }
 
 function handleShowAllLayers(): void {
@@ -1044,6 +1178,7 @@ function handleShowAllLayers(): void {
     viewer.setAllLayersVisibility(true);
   }
   layers.value = layers.value.map((l) => ({ ...l, runtimeVisible: true }));
+  refreshActiveSnap();
 }
 
 function handleHideAllLayers(): void {
@@ -1051,6 +1186,7 @@ function handleHideAllLayers(): void {
     viewer.setAllLayersVisibility(false);
   }
   layers.value = layers.value.map((l) => ({ ...l, runtimeVisible: false }));
+  refreshActiveSnap();
 }
 
 function handleFitExtents(): void {
@@ -1103,10 +1239,17 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
 
   if (ev.key === 'F3') {
     ev.preventDefault();
-    if (settingsOpen.value || hasOpenModalDialog()) return;
-    if (searchPanelOpen.value && searchResults.value.length > 0) {
+    if (ev.repeat || settingsOpen.value || hasOpenModalDialog()) return;
+    if (
+      searchPanelOpen.value &&
+      searchResults.value.length > 0 &&
+      (ev.shiftKey || isEditableEventTarget(ev.target))
+    ) {
       handleStepSearchResult(ev.shiftKey ? -1 : 1);
+      return;
     }
+    if (isEditableEventTarget(ev.target)) return;
+    setSnapEnabled(!snapEnabled.value);
     return;
   }
 
@@ -1137,6 +1280,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (errorMessage.value) {
       errorMessage.value = null;
+      return;
+    }
+    if (snapBasePoint.value) {
+      clearSnapBasePoint();
     }
     return;
   }
@@ -1227,6 +1374,20 @@ onMounted(() => {
         preserveDrawingBuffer: true,
         onPointerMove: (coords) => {
           pointerWorld.value = coords;
+          if (viewer && !viewer.isDisposed() && snapEnabled.value) {
+            viewer.querySnapAtWorld(
+              coords.x,
+              coords.y,
+              snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : undefined,
+            );
+          }
+        },
+        onSnapResult: (hit) => {
+          activeSnapResult.value = hit;
+          redrawSnapOverlay();
+        },
+        onLayoutMetadataRefreshed: (detail, layout) => {
+          handleLayoutMetadataRefreshed(detail, layout);
         },
         onCameraChange: (pct) => {
           zoomPercent.value = pct;
@@ -1251,6 +1412,9 @@ onMounted(() => {
           }
         },
       });
+      viewer.setSnapEnabled(snapEnabled.value);
+      viewer.setSnapMask(snapMask.value);
+      viewer.setSnapAperturePx(snapAperturePx.value);
     } catch (err) {
       webglError.value = err instanceof Error ? err.message : String(err);
     }
@@ -1328,6 +1492,8 @@ onUnmounted(() => {
         :class="activeTool === 'zoom-window' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'"
         data-testid="cad-canvas"
         @contextmenu="handleCanvasContextMenu"
+        @pointerleave="handleCanvasPointerLeave"
+        @click="handleCanvasClick"
       ></canvas>
 
       <!-- Oriented CHR0 Search Highlight 2D Overlay Canvas -->
@@ -1336,6 +1502,18 @@ onUnmounted(() => {
         class="absolute inset-0 w-full h-full pointer-events-none z-[12]"
         :data-highlight-count="highlightDrawCount"
         data-testid="search-highlight-canvas"
+        aria-hidden="true"
+      ></canvas>
+
+      <!-- 7-Level WASM OSnap Reticle 2D Overlay Canvas (M3b) -->
+      <canvas
+        ref="snapOverlayCanvasRef"
+        class="absolute inset-0 w-full h-full pointer-events-none z-[13]"
+        :data-snap-kind="activeSnapResult?.kind ?? ''"
+        :data-snap-x="activeSnapResult ? activeSnapResult.x.toFixed(4) : ''"
+        :data-snap-y="activeSnapResult ? activeSnapResult.y.toFixed(4) : ''"
+        :data-snap-base="snapBasePoint ? `${snapBasePoint.x.toFixed(2)},${snapBasePoint.y.toFixed(2)}` : ''"
+        data-testid="snap-reticle-canvas"
         aria-hidden="true"
       ></canvas>
 
@@ -1433,11 +1611,11 @@ onUnmounted(() => {
         @upload-missing-images="triggerCompanionUpload"
       />
 
-      <div class="pointer-events-auto flex items-center gap-1.5 shrink-0 min-w-0 max-[640px]:max-w-full max-[640px]:flex-wrap">
+      <div class="pointer-events-auto flex items-center gap-1.5 shrink min-w-0 max-[640px]:max-w-full max-[640px]:flex-wrap">
         <FloatingToolbar
           v-if="activeDrawing && activeDrawing.layouts.length > 0"
           label="布局切换"
-          class="layout-capsule overflow-x-auto max-w-[min(320px,calc(100vw-160px))] max-[640px]:max-w-[calc(100vw-120px)]"
+          class="layout-capsule min-w-0 shrink overflow-x-auto max-w-[min(320px,calc(100vw-160px))] max-[640px]:max-w-[calc(100vw-120px)]"
           data-testid="layout-switcher"
         >
           <Button
@@ -1591,41 +1769,64 @@ onUnmounted(() => {
       @navigate="handleMinimapNavigate"
     />
 
-    <!-- Bottom Floating Coordinate & Telemetry Capsule -->
-    <footer
-      class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2.5 max-w-[calc(100vw-24px)] px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:bottom-2 max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
-      data-testid="status-capsule"
+    <!-- Bottom Floating Telemetry + OSnap Capsule Row -->
+    <div
+      class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
+      data-testid="bottom-status-row"
     >
-      <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="coord-readout">
-        <template v-if="pointerWorld">
-          X {{ pointerWorld.x.toFixed(2) }} · Y {{ pointerWorld.y.toFixed(2) }}
+      <footer
+        class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
+        data-testid="status-capsule"
+      >
+        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="coord-readout">
+          <template v-if="displayedPointerWorld">
+            X {{ displayedPointerWorld.x.toFixed(2) }} · Y {{ displayedPointerWorld.y.toFixed(2) }}
+          </template>
+          <template v-else>X -- · Y --</template>
+        </span>
+        <span
+          v-if="activeSnapLabel"
+          class="font-mono text-meta text-status-warning whitespace-nowrap"
+          data-testid="snap-kind-badge"
+        >
+          {{ activeSnapLabel }}
+        </span>
+        <ToolbarSeparator />
+        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="zoom-readout">
+          {{ Math.round(zoomPercent) }}%
+        </span>
+        <template v-if="activeLayout">
+          <ToolbarSeparator class="max-[640px]:hidden" />
+          <span class="font-mono text-meta text-foreground whitespace-nowrap max-[640px]:hidden" data-testid="layout-readout">
+            {{ activeLayout.name }}
+          </span>
+          <ToolbarSeparator class="max-[640px]:hidden" />
+          <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="prim-readout">
+            {{ totalPrimitiveCount }} 图元
+          </span>
         </template>
-        <template v-else>X -- · Y --</template>
-      </span>
-      <ToolbarSeparator />
-      <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="zoom-readout">
-        {{ Math.round(zoomPercent) }}%
-      </span>
-      <template v-if="activeLayout">
-        <ToolbarSeparator class="max-[640px]:hidden" />
-        <span class="font-mono text-meta text-foreground whitespace-nowrap max-[640px]:hidden" data-testid="layout-readout">
-          {{ activeLayout.name }}
+        <template v-if="tileProgress && tileProgress.totalTiles > 0">
+          <ToolbarSeparator class="max-[640px]:hidden" />
+          <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="tile-progress-readout">
+            瓦片 {{ tileProgress.mountedTiles }}/{{ tileProgress.totalTiles }}
+          </span>
+        </template>
+        <span v-if="isLoadingDrawing" class="text-meta text-text-secondary whitespace-nowrap" data-testid="loading-indicator">
+          加载中...
         </span>
-        <ToolbarSeparator class="max-[640px]:hidden" />
-        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="prim-readout">
-          {{ totalPrimitiveCount }} 图元
-        </span>
-      </template>
-      <template v-if="tileProgress && tileProgress.totalTiles > 0">
-        <ToolbarSeparator class="max-[640px]:hidden" />
-        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="tile-progress-readout">
-          瓦片 {{ tileProgress.mountedTiles }}/{{ tileProgress.totalTiles }}
-        </span>
-      </template>
-      <span v-if="isLoadingDrawing" class="text-meta text-text-secondary whitespace-nowrap" data-testid="loading-indicator">
-        加载中...
-      </span>
-    </footer>
+      </footer>
+
+      <SnapControlCapsule
+        :enabled="snapEnabled"
+        :mask="snapMask"
+        :aperture-px="snapAperturePx"
+        :has-base-point="Boolean(snapBasePoint)"
+        @update:enabled="setSnapEnabled"
+        @update:mask="setSnapMask"
+        @update:aperture-px="setSnapAperturePx"
+        @clear-base-point="clearSnapBasePoint"
+      />
+    </div>
 
     <!-- Adaptive Multi-Drawing/Layout Thumbnail Grid Overview (B-02) -->
     <GridOverviewPanel

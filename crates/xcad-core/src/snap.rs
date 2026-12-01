@@ -1115,6 +1115,7 @@ impl SnapScene {
         });
 
         let mut best_feature: Option<SnapHit> = None;
+        let mut best_boundary_center: Option<SnapHit> = None;
         let mut best_nearest: Option<SnapHit> = None;
 
         let mut consider =
@@ -1209,14 +1210,32 @@ impl SnapScene {
                     if (m & SNAP_CENTER) != 0 {
                         let ctr = arc.center_rel_f64;
                         let ctr_d_sq = (q[0] - ctr[0]).powi(2) + (q[1] - ctr[1]).powi(2);
-                        let (arc_pt, arc_d_sq) = closest_pt_on_arc(q, &arc);
-                        // Trigger center snap if cursor hits center directly OR hovers the visible arc boundary.
-                        let boundary_hover_ok = arc_d_sq <= r_sq
-                            && self.point_passes_viewport(arc_pt, cand.viewport_id);
-                        if ctr_d_sq <= r_sq || boundary_hover_ok {
-                            // Use the smaller of center-dist or boundary-dist so hovering circumference snaps cleanly!
-                            let eff = ctr_d_sq.min(arc_d_sq);
-                            consider(ctr, SnapKind::Center, cand, eff);
+                        if ctr_d_sq <= r_sq {
+                            consider(ctr, SnapKind::Center, cand, ctr_d_sq);
+                        } else {
+                            let (arc_pt, arc_d_sq) = closest_pt_on_arc(q, &arc);
+                            // Trigger center snap when hovering the visible arc boundary,
+                            // placed below direct discrete features (endpoint/midpoint/quadrant)
+                            // so rim hover never steals an endpoint or quadrant inside the aperture.
+                            if arc_d_sq <= r_sq
+                                && self.point_passes_viewport(arc_pt, cand.viewport_id)
+                                && self.point_passes_viewport(ctr, cand.viewport_id)
+                            {
+                                let dist_rte = arc_d_sq.sqrt();
+                                if best_boundary_center
+                                    .is_none_or(|cur| dist_rte < cur.dist_rte - 1e-12)
+                                {
+                                    best_boundary_center = Some(SnapHit {
+                                        pos_rte: ctr,
+                                        kind: SnapKind::Center,
+                                        slot_id: cand.slot_id,
+                                        entity_idx: cand.entity_idx,
+                                        layer_id: cand.layer_id,
+                                        viewport_id: cand.viewport_id,
+                                        dist_rte,
+                                    });
+                                }
+                            }
                         }
                     }
                     if (m & SNAP_QUADRANT) != 0 {
@@ -1304,7 +1323,7 @@ impl SnapScene {
             }
         }
 
-        best_feature.or(best_nearest)
+        best_feature.or(best_boundary_center).or(best_nearest)
     }
 
     /// Independent primitive picker (unaffected by `F3` / OSnap mask) for angle, arc-length,
