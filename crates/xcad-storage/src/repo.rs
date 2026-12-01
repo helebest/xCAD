@@ -1,9 +1,11 @@
 use crate::StorageError;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
+use unicode_normalization::UnicodeNormalization;
 
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
@@ -108,6 +110,98 @@ CREATE TABLE IF NOT EXISTS xcad_rev_raster_access (
 );
 "#;
 
+const SCHEMA_M4_COLLAB_TABLES_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS xcad_review_snapshots (
+    snapshot_hash64 INTEGER PRIMARY KEY,
+    mime_type TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    vol_seq INTEGER NOT NULL,
+    offset INTEGER NOT NULL,
+    stored_len INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS xcad_doc_snapshot_access (
+    doc_id TEXT NOT NULL REFERENCES xcad_documents(doc_id) ON DELETE CASCADE,
+    snapshot_hash64 INTEGER NOT NULL REFERENCES xcad_review_snapshots(snapshot_hash64),
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY(doc_id, snapshot_hash64)
+);
+
+CREATE TABLE IF NOT EXISTS xcad_annotations (
+    annotation_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES xcad_documents(doc_id) ON DELETE CASCADE,
+    created_rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+    anchored_rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+    layout_name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN (
+        'text', 'leader-arrow', 'leader-ortho',
+        'rev-cloud-rect', 'rev-cloud-poly', 'rev-cloud-leader',
+        'line', 'arrow', 'polyline',
+        'rect', 'circle', 'ellipse', 'polygon',
+        'highlighter', 'freehand', 'stamp'
+    )),
+    anchor_mode TEXT NOT NULL CHECK (anchor_mode IN ('entity', 'manual_wcs')),
+    entity_handle INTEGER NOT NULL DEFAULT 0,
+    viewport_id INTEGER NOT NULL DEFAULT 0,
+    entity_geom_hash32 INTEGER NOT NULL DEFAULT 0,
+    entity_bbox_wcs_json TEXT,
+    anchor_wcs_json TEXT NOT NULL,
+    geometry_json TEXT NOT NULL,
+    style_json TEXT NOT NULL,
+    content_text TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('open', 'replied', 'resolved', 'closed', 'reopened')),
+    severity TEXT NOT NULL CHECK (severity IN ('info', 'minor', 'major', 'critical')),
+    assignee TEXT NOT NULL DEFAULT '',
+    author_sub TEXT NOT NULL,
+    author_name TEXT NOT NULL,
+    author_role TEXT NOT NULL,
+    snapshot_hash64 INTEGER REFERENCES xcad_review_snapshots(snapshot_hash64),
+    item_rev INTEGER NOT NULL DEFAULT 1,
+    field_revs_json TEXT NOT NULL,
+    deleted_at_ms INTEGER,
+    created_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    CHECK (anchor_mode != 'entity' OR entity_handle != 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_xcad_annotations_doc_layout
+    ON xcad_annotations(doc_id, layout_name, deleted_at_ms);
+
+CREATE INDEX IF NOT EXISTS idx_xcad_annotations_doc_created
+    ON xcad_annotations(doc_id, deleted_at_ms, created_at_ms ASC, annotation_id ASC);
+
+CREATE TABLE IF NOT EXISTS xcad_annotation_replies (
+    reply_id TEXT PRIMARY KEY,
+    annotation_id TEXT NOT NULL REFERENCES xcad_annotations(annotation_id) ON DELETE CASCADE,
+    author_sub TEXT NOT NULL,
+    author_name TEXT NOT NULL,
+    author_role TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status_transition TEXT CHECK (
+        status_transition IS NULL
+        OR status_transition IN ('open', 'replied', 'resolved', 'closed', 'reopened')
+    ),
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_xcad_annotation_replies_ann_time
+    ON xcad_annotation_replies(annotation_id, created_at_ms ASC, reply_id ASC);
+
+CREATE TABLE IF NOT EXISTS xcad_bookmarks (
+    bookmark_id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES xcad_documents(doc_id) ON DELETE CASCADE,
+    layout_name TEXT NOT NULL,
+    title TEXT NOT NULL,
+    bbox_wcs_json TEXT NOT NULL,
+    author_name TEXT NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_xcad_bookmarks_doc_layout
+    ON xcad_bookmarks(doc_id, layout_name, created_at_ms DESC, bookmark_id ASC);
+"#;
+
 const SCHEMA_V2_LAYOUT_ALTERS: &[(&str, &str)] = &[
     (
         "xcf_mode",
@@ -159,6 +253,243 @@ pub const fn u64_to_sql_i64(val: u64) -> i64 {
 #[must_use]
 pub const fn sql_i64_to_u64(val: i64) -> u64 {
     val as u64
+}
+
+/// Normalizes a CAD layout name using Unicode NFC + outer whitespace trimming.
+#[must_use]
+pub fn normalize_layout_name(raw: &str) -> String {
+    raw.trim().nfc().collect()
+}
+
+/// Formats a 64-bit unsigned integer (handle or XXH3-64 hash) as a fixed 16-char lowercase hex string.
+#[must_use]
+pub fn format_u64_hex(val: u64) -> String {
+    format!("{val:016x}")
+}
+
+/// Parses a 1..=16 character hexadecimal string into a `u64`.
+#[must_use]
+pub fn parse_u64_hex(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 16 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u64::from_str_radix(trimmed, 16).ok()
+}
+
+/// Stable cursor-paginated page of documents.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentPage {
+    pub items: Vec<DocumentSummary>,
+    pub next_cursor: Option<String>,
+}
+
+/// Content-addressed review snapshot stored in `VolumeKind::ReviewMedia (vol=3)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewSnapshotRecord {
+    pub snapshot_hash64: u64,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub vol_seq: u32,
+    pub offset: u64,
+    pub stored_len: u64,
+}
+
+/// Persisted viewport bookmark (`xcad_bookmarks`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BookmarkRecord {
+    pub bookmark_id: String,
+    pub doc_id: String,
+    pub layout_name: String,
+    pub title: String,
+    pub bbox_wcs_json: String,
+    pub author_name: String,
+    pub created_at_ms: i64,
+}
+
+/// Input payload for creating a viewport bookmark.
+#[derive(Clone, Debug)]
+pub struct NewBookmarkInput {
+    pub bookmark_id: String,
+    pub doc_id: String,
+    pub layout_name: String,
+    pub title: String,
+    pub bbox_wcs_json: String,
+    pub author_name: String,
+    pub created_at_ms: i64,
+}
+
+/// Strictly 16 canonical parametric annotation kinds supported by xCAD Phase 1-M4.
+pub const ANNOTATION_KINDS: [&str; 16] = [
+    "text",
+    "leader-arrow",
+    "leader-ortho",
+    "rev-cloud-rect",
+    "rev-cloud-poly",
+    "rev-cloud-leader",
+    "line",
+    "arrow",
+    "polyline",
+    "rect",
+    "circle",
+    "ellipse",
+    "polygon",
+    "highlighter",
+    "freehand",
+    "stamp",
+];
+
+/// Per-field-group revision vector for 7-group optimistic concurrency merging (`P-15`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnnotationFieldRevs {
+    pub geometry: i64,
+    pub style: i64,
+    pub content_text: i64,
+    pub status: i64,
+    pub severity: i64,
+    pub assignee: i64,
+    pub snapshot: i64,
+}
+
+impl AnnotationFieldRevs {
+    #[must_use]
+    pub const fn initial(rev: i64) -> Self {
+        Self {
+            geometry: rev,
+            style: rev,
+            content_text: rev,
+            status: rev,
+            severity: rev,
+            assignee: rev,
+            snapshot: rev,
+        }
+    }
+}
+
+/// Persisted CAD review annotation (`xcad_annotations`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnotationRecord {
+    pub annotation_id: String,
+    pub doc_id: String,
+    pub created_rev_id: String,
+    pub anchored_rev_id: String,
+    pub layout_name: String,
+    pub kind: String,
+    pub anchor_mode: String,
+    pub entity_handle: u64,
+    pub viewport_id: u8,
+    pub entity_geom_hash32: u32,
+    pub entity_bbox_wcs_json: Option<String>,
+    pub anchor_wcs_json: String,
+    pub geometry_json: String,
+    pub style_json: String,
+    pub content_text: String,
+    pub status: String,
+    pub severity: String,
+    pub assignee: String,
+    pub author_sub: String,
+    pub author_name: String,
+    pub author_role: String,
+    pub snapshot_hash64: Option<u64>,
+    pub item_rev: i64,
+    pub field_revs: AnnotationFieldRevs,
+    pub deleted_at_ms: Option<i64>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+/// Persisted reply on an annotation thread (`xcad_annotation_replies`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnnotationReplyRecord {
+    pub reply_id: String,
+    pub annotation_id: String,
+    pub author_sub: String,
+    pub author_name: String,
+    pub author_role: String,
+    pub body: String,
+    pub status_transition: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Input payload for creating a new annotation.
+#[derive(Clone, Debug)]
+pub struct NewAnnotationInput {
+    pub annotation_id: String,
+    pub doc_id: String,
+    pub created_rev_id: String,
+    pub layout_name: String,
+    pub kind: String,
+    pub anchor_mode: String,
+    pub entity_handle: u64,
+    pub viewport_id: u8,
+    pub entity_geom_hash32: u32,
+    pub entity_bbox_wcs_json: Option<String>,
+    pub anchor_wcs_json: String,
+    pub geometry_json: String,
+    pub style_json: String,
+    pub content_text: String,
+    pub status: String,
+    pub severity: String,
+    pub assignee: String,
+    pub author_sub: String,
+    pub author_name: String,
+    pub author_role: String,
+    pub snapshot_hash64: Option<u64>,
+    pub created_at_ms: i64,
+}
+
+/// Field-level partial patch for `patch_annotation_optimistic`.
+#[derive(Clone, Debug, Default)]
+pub struct AnnotationPatchInput {
+    pub geometry_json: Option<String>,
+    pub anchor_wcs_json: Option<String>,
+    pub entity_bbox_wcs_json: Option<Option<String>>,
+    pub style_json: Option<String>,
+    pub content_text: Option<String>,
+    pub status: Option<String>,
+    pub severity: Option<String>,
+    pub assignee: Option<String>,
+    pub snapshot_hash64: Option<Option<u64>>,
+}
+
+/// Input payload for appending a reply (with optional atomic status transition).
+#[derive(Clone, Debug)]
+pub struct NewAnnotationReplyInput {
+    pub reply_id: String,
+    pub author_sub: String,
+    pub author_name: String,
+    pub author_role: String,
+    pub body: String,
+    pub status_transition: Option<String>,
+    pub created_at_ms: i64,
+}
+
+/// Outcome of an optimistic annotation mutation (`PATCH`, `reanchor`, or `soft_delete`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnnotationMutationOutcome {
+    Updated(AnnotationRecord),
+    NotFound,
+    Deleted {
+        latest: AnnotationRecord,
+    },
+    Conflict {
+        latest: AnnotationRecord,
+        conflicting_fields: Vec<String>,
+    },
+}
+
+/// Outcome of appending an annotation reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplyMutationOutcome {
+    Added {
+        annotation: AnnotationRecord,
+        reply: AnnotationReplyRecord,
+    },
+    NotFound,
+    Deleted {
+        latest: AnnotationRecord,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,6 +788,9 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
             )?;
         }
     }
+
+    // Idempotently ensure M4 collaboration tables exist while keeping `XCAD_SCHEMA_VERSION == 2`.
+    tx.execute_batch(SCHEMA_M4_COLLAB_TABLES_SQL)?;
 
     tx.commit()?;
     Ok(())
@@ -1751,6 +2085,1329 @@ impl StorageRepo {
         }
         Ok(out)
     }
+
+    /// Lists all revisions belonging to `doc_id`, ordered newest first (`rev_no DESC`).
+    pub fn list_revisions_for_document(
+        &self,
+        doc_id: &str,
+    ) -> Result<Vec<RevisionRecord>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut stmt = conn.prepare(
+            "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
+                    source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+             FROM xcad_revisions
+             WHERE doc_id = ?1
+             ORDER BY rev_no DESC",
+        )?;
+        let rows = stmt.query_map(params![doc_id], map_revision_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a document along with a specific revision (`rev_id`) and that revision's layouts.
+    pub fn get_document_revision_detail(
+        &self,
+        doc_id: &str,
+        rev_id: &str,
+    ) -> Result<Option<DocumentDetail>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let doc = conn
+            .query_row(
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                 FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                map_document_row,
+            )
+            .optional()?;
+        let Some(document) = doc else {
+            return Ok(None);
+        };
+        let revision = conn
+            .query_row(
+                "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
+                        source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+                 FROM xcad_revisions
+                 WHERE doc_id = ?1 AND rev_id = ?2",
+                params![doc_id, rev_id],
+                map_revision_row,
+            )
+            .optional()?;
+        let Some(rev) = revision else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT layout_id, rev_id, layout_index, name, is_paper,
+                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
+                    xcf_mode, tile_count, conversion_state, layout_generation,
+                    search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
+                    encoder_version
+             FROM xcad_layouts
+             WHERE rev_id = ?1
+             ORDER BY layout_index ASC",
+        )?;
+        let rows = stmt.query_map(params![rev.rev_id], map_layout_row)?;
+        let mut layouts = Vec::new();
+        for item in rows {
+            layouts.push(item?);
+        }
+        Ok(Some(DocumentDetail {
+            document,
+            revision: Some(rev),
+            layouts,
+        }))
+    }
+
+    /// Looks up a layout belonging to `(doc_id, rev_id)` by NFC+trimmed `layout_name`.
+    pub fn get_layout_by_revision_and_name(
+        &self,
+        doc_id: &str,
+        rev_id: &str,
+        layout_name: &str,
+    ) -> Result<Option<LayoutRecord>, StorageError> {
+        let target_norm = normalize_layout_name(layout_name);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut stmt = conn.prepare(
+            "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
+                    l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
+                    l.etag, l.prim_count,
+                    l.xcf_mode, l.tile_count, l.conversion_state, l.layout_generation,
+                    l.search_vol_seq, l.search_offset, l.search_stored_len, l.search_raw_len,
+                    l.search_etag, l.encoder_version
+             FROM xcad_layouts l
+             INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
+             WHERE r.doc_id = ?1 AND l.rev_id = ?2
+             ORDER BY l.layout_index ASC",
+        )?;
+        let rows = stmt.query_map(params![doc_id, rev_id], map_layout_row)?;
+        for item in rows {
+            let lay = item?;
+            if normalize_layout_name(&lay.name) == target_norm {
+                return Ok(Some(lay));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Atomically appends a new revision (`rev_no = MAX(rev_no) + 1`) with its layouts, tiles,
+    /// and companion rasters to an existing document, updating `latest_rev_id` and `updated_at_ms`.
+    /// Returns `Ok(None)` if `doc_id` does not exist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_revision_bundle_v3(
+        &self,
+        doc_id: &str,
+        rev: &NewRevisionInput,
+        layouts: &[NewLayoutV3Input],
+        tiles: &[NewLayoutTileInput],
+        expected_rasters: &[String],
+        raster_assets: &[RasterAssetRecord],
+        raster_refs: &[(String, u64)],
+    ) -> Result<Option<i64>, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let doc_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if doc_exists.is_none() {
+            return Ok(None);
+        }
+
+        let next_rev_no: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(rev_no), 0) + 1 FROM xcad_revisions WHERE doc_id = ?1",
+            params![doc_id],
+            |row| row.get(0),
+        )?;
+
+        tx.execute(
+            "INSERT INTO xcad_revisions (
+                rev_id, doc_id, rev_no, source_sha256, source_format,
+                source_vol_seq, source_offset, source_stored_len, status, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                rev.rev_id,
+                doc_id,
+                next_rev_no,
+                rev.source_sha256,
+                rev.source_format,
+                i64::from(rev.source_vol_seq),
+                i64::try_from(rev.source_offset).unwrap_or(i64::MAX),
+                i64::try_from(rev.source_stored_len).unwrap_or(i64::MAX),
+                rev.status,
+                rev.created_at_ms,
+            ],
+        )?;
+
+        for lay in layouts {
+            tx.execute(
+                "INSERT INTO xcad_layouts (
+                    layout_id, rev_id, layout_index, name, is_paper,
+                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
+                    xcf_mode, tile_count, conversion_state, layout_generation,
+                    search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
+                    encoder_version
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10, ?11,
+                    ?12, ?13, ?14, ?15,
+                    ?16, ?17, ?18, ?19, ?20,
+                    ?21
+                 )",
+                params![
+                    lay.layout_id,
+                    lay.rev_id,
+                    lay.layout_index,
+                    lay.name,
+                    if lay.is_paper { 1i64 } else { 0i64 },
+                    i64::from(lay.xcf_vol_seq),
+                    i64::try_from(lay.xcf_offset).unwrap_or(i64::MAX),
+                    i64::try_from(lay.xcf_stored_len).unwrap_or(i64::MAX),
+                    i64::try_from(lay.xcf_raw_len).unwrap_or(i64::MAX),
+                    lay.etag,
+                    i64::from(lay.prim_count),
+                    i64::from(lay.xcf_mode),
+                    i64::from(lay.tile_count),
+                    lay.conversion_state,
+                    lay.layout_generation,
+                    i64::from(lay.search_vol_seq),
+                    i64::try_from(lay.search_offset).unwrap_or(i64::MAX),
+                    i64::try_from(lay.search_stored_len).unwrap_or(i64::MAX),
+                    i64::try_from(lay.search_raw_len).unwrap_or(i64::MAX),
+                    lay.search_etag,
+                    lay.encoder_version,
+                ],
+            )?;
+        }
+
+        for tile in tiles {
+            insert_tile_row(&tx, tile)?;
+        }
+
+        for basename in expected_rasters {
+            tx.execute(
+                "INSERT OR IGNORE INTO xcad_rev_expected_rasters (rev_id, normalized_basename)
+                 VALUES (?1, ?2)",
+                params![rev.rev_id, basename],
+            )?;
+        }
+
+        for asset in raster_assets {
+            insert_raster_asset_row(&tx, asset)?;
+        }
+
+        for (basename, hash64) in raster_refs {
+            let hash_i64 = u64_to_sql_i64(*hash64);
+            tx.execute(
+                "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
+                 VALUES (?1, ?2, ?3)",
+                params![rev.rev_id, basename, hash_i64],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
+                 VALUES (?1, ?2)",
+                params![rev.rev_id, hash_i64],
+            )?;
+        }
+
+        tx.execute(
+            "UPDATE xcad_documents SET latest_rev_id = ?1, updated_at_ms = ?2 WHERE doc_id = ?3",
+            params![rev.rev_id, rev.created_at_ms, doc_id],
+        )?;
+
+        tx.commit()?;
+        Ok(Some(next_rev_no))
+    }
+
+    /// Returns a stable cursor-paginated page of documents ordered by `created_at_ms DESC, doc_id ASC`.
+    pub fn list_documents_page(
+        &self,
+        limit: usize,
+        cursor: Option<&str>,
+        doc_scope: Option<&str>,
+    ) -> Result<DocumentPage, StorageError> {
+        if limit == 0 {
+            return Ok(DocumentPage {
+                items: Vec::new(),
+                next_cursor: None,
+            });
+        }
+        let capped = limit.min(500);
+        let fetch_limit = i64::try_from(capped + 1).unwrap_or(501);
+        let parsed_cursor = match cursor {
+            Some(raw) if !raw.trim().is_empty() => parse_doc_cursor(raw),
+            _ => None,
+        };
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+
+        let mut items = Vec::with_capacity(capped + 1);
+        match (doc_scope, parsed_cursor) {
+            (Some(scope), Some((ts, id))) => {
+                let mut stmt = conn.prepare(
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                     FROM xcad_documents
+                     WHERE doc_id = ?1
+                       AND (created_at_ms < ?2 OR (created_at_ms = ?2 AND doc_id > ?3))
+                     ORDER BY created_at_ms DESC, doc_id ASC
+                     LIMIT ?4",
+                )?;
+                let rows = stmt.query_map(params![scope, ts, id, fetch_limit], map_document_row)?;
+                for row in rows {
+                    items.push(row?);
+                }
+            }
+            (Some(scope), None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                     FROM xcad_documents
+                     WHERE doc_id = ?1
+                     ORDER BY created_at_ms DESC, doc_id ASC
+                     LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![scope, fetch_limit], map_document_row)?;
+                for row in rows {
+                    items.push(row?);
+                }
+            }
+            (None, Some((ts, id))) => {
+                let mut stmt = conn.prepare(
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                     FROM xcad_documents
+                     WHERE created_at_ms < ?1 OR (created_at_ms = ?1 AND doc_id > ?2)
+                     ORDER BY created_at_ms DESC, doc_id ASC
+                     LIMIT ?3",
+                )?;
+                let rows = stmt.query_map(params![ts, id, fetch_limit], map_document_row)?;
+                for row in rows {
+                    items.push(row?);
+                }
+            }
+            (None, None) => {
+                let mut stmt = conn.prepare(
+                    "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                     FROM xcad_documents
+                     ORDER BY created_at_ms DESC, doc_id ASC
+                     LIMIT ?1",
+                )?;
+                let rows = stmt.query_map(params![fetch_limit], map_document_row)?;
+                for row in rows {
+                    items.push(row?);
+                }
+            }
+        }
+
+        let next_cursor = if items.len() > capped {
+            items.truncate(capped);
+            items
+                .last()
+                .map(|last| format_doc_cursor(last.created_at_ms, &last.doc_id))
+        } else {
+            None
+        };
+
+        Ok(DocumentPage { items, next_cursor })
+    }
+
+    /// Looks up a content-addressed review snapshot globally by `snapshot_hash64` (for dedup).
+    pub fn get_review_snapshot_by_hash(
+        &self,
+        snapshot_hash64: u64,
+    ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let rec = conn
+            .query_row(
+                "SELECT snapshot_hash64, mime_type, width, height, vol_seq, offset, stored_len
+                 FROM xcad_review_snapshots
+                 WHERE snapshot_hash64 = ?1",
+                params![u64_to_sql_i64(snapshot_hash64)],
+                map_review_snapshot_row,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// Atomically upserts a `vol=3` review snapshot row and grants access to `doc_id` via
+    /// `xcad_doc_snapshot_access`. Returns `Ok(false)` if `doc_id` does not exist.
+    pub fn upsert_review_snapshot_and_grant_access(
+        &self,
+        doc_id: &str,
+        snapshot: &ReviewSnapshotRecord,
+        created_at_ms: i64,
+    ) -> Result<bool, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let doc_exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM xcad_documents WHERE doc_id = ?1",
+                params![doc_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if doc_exists.is_none() {
+            return Ok(false);
+        }
+
+        let hash_i64 = u64_to_sql_i64(snapshot.snapshot_hash64);
+        tx.execute(
+            "INSERT OR IGNORE INTO xcad_review_snapshots (
+                snapshot_hash64, mime_type, width, height, vol_seq, offset, stored_len
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                hash_i64,
+                snapshot.mime_type,
+                i64::from(snapshot.width),
+                i64::from(snapshot.height),
+                i64::from(snapshot.vol_seq),
+                i64::try_from(snapshot.offset).unwrap_or(i64::MAX),
+                i64::try_from(snapshot.stored_len).unwrap_or(i64::MAX),
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO xcad_doc_snapshot_access (doc_id, snapshot_hash64, created_at_ms)
+             VALUES (?1, ?2, ?3)",
+            params![doc_id, hash_i64, created_at_ms],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Fetches a review snapshot ONLY if `doc_id` has an access row in `xcad_doc_snapshot_access`.
+    pub fn get_review_snapshot_for_document(
+        &self,
+        doc_id: &str,
+        snapshot_hash64: u64,
+    ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let rec = conn
+            .query_row(
+                "SELECT s.snapshot_hash64, s.mime_type, s.width, s.height,
+                        s.vol_seq, s.offset, s.stored_len
+                 FROM xcad_review_snapshots s
+                 INNER JOIN xcad_doc_snapshot_access a ON a.snapshot_hash64 = s.snapshot_hash64
+                 WHERE a.doc_id = ?1 AND s.snapshot_hash64 = ?2",
+                params![doc_id, u64_to_sql_i64(snapshot_hash64)],
+                map_review_snapshot_row,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    /// Creates a viewport bookmark with NFC+trimmed `layout_name`.
+    pub fn create_bookmark(
+        &self,
+        input: &NewBookmarkInput,
+    ) -> Result<BookmarkRecord, StorageError> {
+        let layout_name = normalize_layout_name(&input.layout_name);
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        conn.execute(
+            "INSERT INTO xcad_bookmarks (
+                bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                input.bookmark_id,
+                input.doc_id,
+                layout_name,
+                input.title,
+                input.bbox_wcs_json,
+                input.author_name,
+                input.created_at_ms,
+            ],
+        )?;
+        Ok(BookmarkRecord {
+            bookmark_id: input.bookmark_id.clone(),
+            doc_id: input.doc_id.clone(),
+            layout_name,
+            title: input.title.clone(),
+            bbox_wcs_json: input.bbox_wcs_json.clone(),
+            author_name: input.author_name.clone(),
+            created_at_ms: input.created_at_ms,
+        })
+    }
+
+    /// Lists bookmarks for `doc_id`, optionally filtered by NFC+trimmed `layout_name`.
+    pub fn list_bookmarks(
+        &self,
+        doc_id: &str,
+        layout_name: Option<&str>,
+    ) -> Result<Vec<BookmarkRecord>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut out = Vec::new();
+        if let Some(raw_layout) = layout_name {
+            let norm = normalize_layout_name(raw_layout);
+            let mut stmt = conn.prepare(
+                "SELECT bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
+                 FROM xcad_bookmarks
+                 WHERE doc_id = ?1 AND layout_name = ?2
+                 ORDER BY created_at_ms DESC, bookmark_id ASC",
+            )?;
+            let rows = stmt.query_map(params![doc_id, norm], map_bookmark_row)?;
+            for item in rows {
+                out.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
+                 FROM xcad_bookmarks
+                 WHERE doc_id = ?1
+                 ORDER BY created_at_ms DESC, bookmark_id ASC",
+            )?;
+            let rows = stmt.query_map(params![doc_id], map_bookmark_row)?;
+            for item in rows {
+                out.push(item?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Updates a bookmark's title and/or bbox if it belongs to `doc_id`.
+    pub fn update_bookmark(
+        &self,
+        doc_id: &str,
+        bookmark_id: &str,
+        title: Option<&str>,
+        bbox_wcs_json: Option<&str>,
+    ) -> Result<Option<BookmarkRecord>, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = tx
+            .query_row(
+                "SELECT bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
+                 FROM xcad_bookmarks
+                 WHERE doc_id = ?1 AND bookmark_id = ?2",
+                params![doc_id, bookmark_id],
+                map_bookmark_row,
+            )
+            .optional()?;
+        let Some(mut rec) = existing else {
+            return Ok(None);
+        };
+        if let Some(t) = title {
+            rec.title = t.to_string();
+        }
+        if let Some(b) = bbox_wcs_json {
+            rec.bbox_wcs_json = b.to_string();
+        }
+        tx.execute(
+            "UPDATE xcad_bookmarks SET title = ?1, bbox_wcs_json = ?2
+             WHERE doc_id = ?3 AND bookmark_id = ?4",
+            params![rec.title, rec.bbox_wcs_json, doc_id, bookmark_id],
+        )?;
+        tx.commit()?;
+        Ok(Some(rec))
+    }
+
+    /// Deletes a bookmark belonging to `doc_id`. Returns `true` if a row was deleted.
+    pub fn delete_bookmark(&self, doc_id: &str, bookmark_id: &str) -> Result<bool, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let changed = conn.execute(
+            "DELETE FROM xcad_bookmarks WHERE doc_id = ?1 AND bookmark_id = ?2",
+            params![doc_id, bookmark_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Creates a new annotation with `item_rev = 1` and all 7 `field_revs` initialized to `1`.
+    pub fn create_annotation(
+        &self,
+        input: &NewAnnotationInput,
+    ) -> Result<AnnotationRecord, StorageError> {
+        let layout_name = normalize_layout_name(&input.layout_name);
+        if input.anchor_mode == "entity" && input.entity_handle == 0 {
+            return Err(StorageError::InvalidInput(
+                "entity anchor mode requires non-zero entity_handle".to_string(),
+            ));
+        }
+
+        let field_revs = AnnotationFieldRevs::initial(1);
+        let field_revs_json = serde_json::to_string(&field_revs).map_err(|e| {
+            StorageError::InvalidInput(format!("failed serializing field_revs: {e}"))
+        })?;
+
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if let Some(snap_hash) = input.snapshot_hash64 {
+            ensure_doc_snapshot_access(&tx, &input.doc_id, snap_hash)?;
+        }
+
+        tx.execute(
+            "INSERT INTO xcad_annotations (
+                annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                content_text, status, severity, assignee,
+                author_sub, author_name, author_role,
+                snapshot_hash64, item_rev, field_revs_json,
+                deleted_at_ms, created_at_ms, updated_at_ms
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21,
+                ?22, 1, ?23,
+                NULL, ?24, ?24
+             )",
+            params![
+                input.annotation_id,
+                input.doc_id,
+                input.created_rev_id,
+                input.created_rev_id,
+                layout_name,
+                input.kind,
+                input.anchor_mode,
+                u64_to_sql_i64(input.entity_handle),
+                i64::from(input.viewport_id),
+                i64::from(input.entity_geom_hash32),
+                input.entity_bbox_wcs_json,
+                input.anchor_wcs_json,
+                input.geometry_json,
+                input.style_json,
+                input.content_text,
+                input.status,
+                input.severity,
+                input.assignee,
+                input.author_sub,
+                input.author_name,
+                input.author_role,
+                input.snapshot_hash64.map(u64_to_sql_i64),
+                field_revs_json,
+                input.created_at_ms,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(AnnotationRecord {
+            annotation_id: input.annotation_id.clone(),
+            doc_id: input.doc_id.clone(),
+            created_rev_id: input.created_rev_id.clone(),
+            anchored_rev_id: input.created_rev_id.clone(),
+            layout_name,
+            kind: input.kind.clone(),
+            anchor_mode: input.anchor_mode.clone(),
+            entity_handle: input.entity_handle,
+            viewport_id: input.viewport_id,
+            entity_geom_hash32: input.entity_geom_hash32,
+            entity_bbox_wcs_json: input.entity_bbox_wcs_json.clone(),
+            anchor_wcs_json: input.anchor_wcs_json.clone(),
+            geometry_json: input.geometry_json.clone(),
+            style_json: input.style_json.clone(),
+            content_text: input.content_text.clone(),
+            status: input.status.clone(),
+            severity: input.severity.clone(),
+            assignee: input.assignee.clone(),
+            author_sub: input.author_sub.clone(),
+            author_name: input.author_name.clone(),
+            author_role: input.author_role.clone(),
+            snapshot_hash64: input.snapshot_hash64,
+            item_rev: 1,
+            field_revs,
+            deleted_at_ms: None,
+            created_at_ms: input.created_at_ms,
+            updated_at_ms: input.created_at_ms,
+        })
+    }
+
+    /// Fetches a single active (`deleted_at_ms IS NULL`) annotation and its ordered replies.
+    pub fn get_annotation(
+        &self,
+        doc_id: &str,
+        annotation_id: &str,
+    ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let rec = query_annotation_row(&conn, doc_id, annotation_id)?;
+        let Some(ann) = rec else {
+            return Ok(None);
+        };
+        if ann.deleted_at_ms.is_some() {
+            return Ok(None);
+        }
+        let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
+        Ok(Some((ann, replies)))
+    }
+
+    /// Lists all active (`deleted_at_ms IS NULL`) annotations for `doc_id`, optionally filtered
+    /// by NFC+trimmed `layout_name`, along with each annotation's ordered reply list.
+    pub fn list_annotations(
+        &self,
+        doc_id: &str,
+        layout_name: Option<&str>,
+    ) -> Result<Vec<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut anns = Vec::new();
+        if let Some(raw_layout) = layout_name {
+            let norm = normalize_layout_name(raw_layout);
+            let mut stmt = conn.prepare(
+                "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                        kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                        entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                        content_text, status, severity, assignee,
+                        author_sub, author_name, author_role,
+                        snapshot_hash64, item_rev, field_revs_json,
+                        deleted_at_ms, created_at_ms, updated_at_ms
+                 FROM xcad_annotations
+                 WHERE doc_id = ?1 AND layout_name = ?2 AND deleted_at_ms IS NULL
+                 ORDER BY created_at_ms ASC, annotation_id ASC",
+            )?;
+            let rows = stmt.query_map(params![doc_id, norm], map_annotation_row)?;
+            for item in rows {
+                anns.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                        kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                        entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                        content_text, status, severity, assignee,
+                        author_sub, author_name, author_role,
+                        snapshot_hash64, item_rev, field_revs_json,
+                        deleted_at_ms, created_at_ms, updated_at_ms
+                 FROM xcad_annotations
+                 WHERE doc_id = ?1 AND deleted_at_ms IS NULL
+                 ORDER BY created_at_ms ASC, annotation_id ASC",
+            )?;
+            let rows = stmt.query_map(params![doc_id], map_annotation_row)?;
+            for item in rows {
+                anns.push(item?);
+            }
+        }
+
+        let mut out = Vec::with_capacity(anns.len());
+        for ann in anns {
+            let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
+            out.push((ann, replies));
+        }
+        Ok(out)
+    }
+
+    /// Transactionally applies a 7-field-group optimistic patch (`P-15`).
+    /// Disjoint fields auto-merge cleanly; any modified field whose `field_revs[f] > base_rev`
+    /// with a differing target value rolls back and returns `Conflict`.
+    pub fn patch_annotation_optimistic(
+        &self,
+        doc_id: &str,
+        annotation_id: &str,
+        base_rev: i64,
+        patch: &AnnotationPatchInput,
+        updated_at_ms: i64,
+    ) -> Result<AnnotationMutationOutcome, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
+            return Ok(AnnotationMutationOutcome::NotFound);
+        };
+        if cur.deleted_at_ms.is_some() {
+            return Ok(AnnotationMutationOutcome::Deleted { latest: cur });
+        }
+
+        let geom_changed = patch
+            .geometry_json
+            .as_ref()
+            .is_some_and(|v| v != &cur.geometry_json)
+            || patch
+                .anchor_wcs_json
+                .as_ref()
+                .is_some_and(|v| v != &cur.anchor_wcs_json)
+            || patch
+                .entity_bbox_wcs_json
+                .as_ref()
+                .is_some_and(|v| v != &cur.entity_bbox_wcs_json);
+        let style_changed = patch
+            .style_json
+            .as_ref()
+            .is_some_and(|v| v != &cur.style_json);
+        let content_changed = patch
+            .content_text
+            .as_ref()
+            .is_some_and(|v| v != &cur.content_text);
+        let status_changed = patch.status.as_ref().is_some_and(|v| v != &cur.status);
+        let severity_changed = patch.severity.as_ref().is_some_and(|v| v != &cur.severity);
+        let assignee_changed = patch.assignee.as_ref().is_some_and(|v| v != &cur.assignee);
+        let snapshot_changed = patch
+            .snapshot_hash64
+            .is_some_and(|v| v != cur.snapshot_hash64);
+
+        let mut conflicting_fields = Vec::new();
+        if geom_changed && cur.field_revs.geometry > base_rev {
+            conflicting_fields.push("geometry".to_string());
+        }
+        if style_changed && cur.field_revs.style > base_rev {
+            conflicting_fields.push("style".to_string());
+        }
+        if content_changed && cur.field_revs.content_text > base_rev {
+            conflicting_fields.push("contentText".to_string());
+        }
+        if status_changed && cur.field_revs.status > base_rev {
+            conflicting_fields.push("status".to_string());
+        }
+        if severity_changed && cur.field_revs.severity > base_rev {
+            conflicting_fields.push("severity".to_string());
+        }
+        if assignee_changed && cur.field_revs.assignee > base_rev {
+            conflicting_fields.push("assignee".to_string());
+        }
+        if snapshot_changed && cur.field_revs.snapshot > base_rev {
+            conflicting_fields.push("snapshot".to_string());
+        }
+
+        if !conflicting_fields.is_empty() {
+            return Ok(AnnotationMutationOutcome::Conflict {
+                latest: cur,
+                conflicting_fields,
+            });
+        }
+
+        let any_change = geom_changed
+            || style_changed
+            || content_changed
+            || status_changed
+            || severity_changed
+            || assignee_changed
+            || snapshot_changed;
+        if !any_change {
+            return Ok(AnnotationMutationOutcome::Updated(cur));
+        }
+
+        if let Some(Some(snap_hash)) = patch.snapshot_hash64 {
+            ensure_doc_snapshot_access(&tx, doc_id, snap_hash)?;
+        }
+
+        let new_rev = cur.item_rev.saturating_add(1);
+        if geom_changed {
+            if let Some(ref g) = patch.geometry_json {
+                cur.geometry_json = g.clone();
+            }
+            if let Some(ref a) = patch.anchor_wcs_json {
+                cur.anchor_wcs_json = a.clone();
+            }
+            if let Some(ref b) = patch.entity_bbox_wcs_json {
+                cur.entity_bbox_wcs_json = b.clone();
+            }
+            cur.field_revs.geometry = new_rev;
+        }
+        if style_changed {
+            if let Some(ref s) = patch.style_json {
+                cur.style_json = s.clone();
+            }
+            cur.field_revs.style = new_rev;
+        }
+        if content_changed {
+            if let Some(ref c) = patch.content_text {
+                cur.content_text = c.clone();
+            }
+            cur.field_revs.content_text = new_rev;
+        }
+        if status_changed {
+            if let Some(ref st) = patch.status {
+                cur.status = st.clone();
+            }
+            cur.field_revs.status = new_rev;
+        }
+        if severity_changed {
+            if let Some(ref sev) = patch.severity {
+                cur.severity = sev.clone();
+            }
+            cur.field_revs.severity = new_rev;
+        }
+        if assignee_changed {
+            if let Some(ref a) = patch.assignee {
+                cur.assignee = a.clone();
+            }
+            cur.field_revs.assignee = new_rev;
+        }
+        if snapshot_changed {
+            if let Some(sn) = patch.snapshot_hash64 {
+                cur.snapshot_hash64 = sn;
+            }
+            cur.field_revs.snapshot = new_rev;
+        }
+
+        cur.item_rev = new_rev;
+        cur.updated_at_ms = updated_at_ms;
+        let field_revs_json = serde_json::to_string(&cur.field_revs).map_err(|e| {
+            StorageError::InvalidInput(format!("failed serializing field_revs: {e}"))
+        })?;
+
+        tx.execute(
+            "UPDATE xcad_annotations
+             SET entity_bbox_wcs_json = ?1, anchor_wcs_json = ?2, geometry_json = ?3,
+                 style_json = ?4, content_text = ?5, status = ?6, severity = ?7,
+                 assignee = ?8, snapshot_hash64 = ?9, item_rev = ?10,
+                 field_revs_json = ?11, updated_at_ms = ?12
+             WHERE doc_id = ?13 AND annotation_id = ?14 AND deleted_at_ms IS NULL",
+            params![
+                cur.entity_bbox_wcs_json,
+                cur.anchor_wcs_json,
+                cur.geometry_json,
+                cur.style_json,
+                cur.content_text,
+                cur.status,
+                cur.severity,
+                cur.assignee,
+                cur.snapshot_hash64.map(u64_to_sql_i64),
+                cur.item_rev,
+                field_revs_json,
+                cur.updated_at_ms,
+                doc_id,
+                annotation_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(AnnotationMutationOutcome::Updated(cur))
+    }
+
+    /// Transactionally inserts a reply and (when `status_transition` is `Some`) updates `status`,
+    /// increments `item_rev`, and records `field_revs.status = new_item_rev`.
+    pub fn add_annotation_reply(
+        &self,
+        doc_id: &str,
+        annotation_id: &str,
+        input: &NewAnnotationReplyInput,
+    ) -> Result<ReplyMutationOutcome, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
+            return Ok(ReplyMutationOutcome::NotFound);
+        };
+        if cur.deleted_at_ms.is_some() {
+            return Ok(ReplyMutationOutcome::Deleted { latest: cur });
+        }
+
+        tx.execute(
+            "INSERT INTO xcad_annotation_replies (
+                reply_id, annotation_id, author_sub, author_name, author_role,
+                body, status_transition, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                input.reply_id,
+                annotation_id,
+                input.author_sub,
+                input.author_name,
+                input.author_role,
+                input.body,
+                input.status_transition,
+                input.created_at_ms,
+            ],
+        )?;
+
+        if let Some(ref new_status) = input.status_transition {
+            let new_rev = cur.item_rev.saturating_add(1);
+            cur.status = new_status.clone();
+            cur.item_rev = new_rev;
+            cur.field_revs.status = new_rev;
+            cur.updated_at_ms = input.created_at_ms;
+            let field_revs_json = serde_json::to_string(&cur.field_revs).map_err(|e| {
+                StorageError::InvalidInput(format!("failed serializing field_revs: {e}"))
+            })?;
+            tx.execute(
+                "UPDATE xcad_annotations
+                 SET status = ?1, item_rev = ?2, field_revs_json = ?3, updated_at_ms = ?4
+                 WHERE doc_id = ?5 AND annotation_id = ?6 AND deleted_at_ms IS NULL",
+                params![
+                    cur.status,
+                    cur.item_rev,
+                    field_revs_json,
+                    cur.updated_at_ms,
+                    doc_id,
+                    annotation_id,
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        let reply = AnnotationReplyRecord {
+            reply_id: input.reply_id.clone(),
+            annotation_id: annotation_id.to_string(),
+            author_sub: input.author_sub.clone(),
+            author_name: input.author_name.clone(),
+            author_role: input.author_role.clone(),
+            body: input.body.clone(),
+            status_transition: input.status_transition.clone(),
+            created_at_ms: input.created_at_ms,
+        };
+        Ok(ReplyMutationOutcome::Added {
+            annotation: cur,
+            reply,
+        })
+    }
+
+    /// Transactionally reanchors an entity-anchored annotation onto `target_rev_id`, translating
+    /// geometry/anchor/bbox, updating `entity_geom_hash32` and `anchored_rev_id` while preserving
+    /// immutable `created_rev_id`. Guarded by `base_rev` on the `geometry` field group.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reanchor_annotation(
+        &self,
+        doc_id: &str,
+        annotation_id: &str,
+        base_rev: i64,
+        target_rev_id: &str,
+        new_geometry_json: &str,
+        new_anchor_wcs_json: &str,
+        new_entity_bbox_wcs_json: &str,
+        new_geom_hash32: u32,
+        updated_at_ms: i64,
+    ) -> Result<AnnotationMutationOutcome, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
+            return Ok(AnnotationMutationOutcome::NotFound);
+        };
+        if cur.deleted_at_ms.is_some() {
+            return Ok(AnnotationMutationOutcome::Deleted { latest: cur });
+        }
+        if cur.field_revs.geometry > base_rev {
+            return Ok(AnnotationMutationOutcome::Conflict {
+                latest: cur,
+                conflicting_fields: vec!["geometry".to_string()],
+            });
+        }
+
+        let new_rev = cur.item_rev.saturating_add(1);
+        cur.anchored_rev_id = target_rev_id.to_string();
+        cur.geometry_json = new_geometry_json.to_string();
+        cur.anchor_wcs_json = new_anchor_wcs_json.to_string();
+        cur.entity_bbox_wcs_json = Some(new_entity_bbox_wcs_json.to_string());
+        cur.entity_geom_hash32 = new_geom_hash32;
+        cur.item_rev = new_rev;
+        cur.field_revs.geometry = new_rev;
+        cur.updated_at_ms = updated_at_ms;
+        let field_revs_json = serde_json::to_string(&cur.field_revs).map_err(|e| {
+            StorageError::InvalidInput(format!("failed serializing field_revs: {e}"))
+        })?;
+
+        tx.execute(
+            "UPDATE xcad_annotations
+             SET anchored_rev_id = ?1, entity_geom_hash32 = ?2, entity_bbox_wcs_json = ?3,
+                 anchor_wcs_json = ?4, geometry_json = ?5, item_rev = ?6,
+                 field_revs_json = ?7, updated_at_ms = ?8
+             WHERE doc_id = ?9 AND annotation_id = ?10 AND deleted_at_ms IS NULL",
+            params![
+                cur.anchored_rev_id,
+                i64::from(cur.entity_geom_hash32),
+                cur.entity_bbox_wcs_json,
+                cur.anchor_wcs_json,
+                cur.geometry_json,
+                cur.item_rev,
+                field_revs_json,
+                cur.updated_at_ms,
+                doc_id,
+                annotation_id,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(AnnotationMutationOutcome::Updated(cur))
+    }
+
+    /// Soft-deletes a single active annotation (`deleted_at_ms IS NULL`).
+    pub fn soft_delete_annotation(
+        &self,
+        doc_id: &str,
+        annotation_id: &str,
+        deleted_at_ms: i64,
+    ) -> Result<AnnotationMutationOutcome, StorageError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
+            return Ok(AnnotationMutationOutcome::NotFound);
+        };
+        if cur.deleted_at_ms.is_some() {
+            return Ok(AnnotationMutationOutcome::Deleted { latest: cur });
+        }
+
+        cur.deleted_at_ms = Some(deleted_at_ms);
+        cur.updated_at_ms = deleted_at_ms;
+        cur.item_rev = cur.item_rev.saturating_add(1);
+
+        tx.execute(
+            "UPDATE xcad_annotations
+             SET deleted_at_ms = ?1, updated_at_ms = ?1, item_rev = ?2
+             WHERE doc_id = ?3 AND annotation_id = ?4 AND deleted_at_ms IS NULL",
+            params![deleted_at_ms, cur.item_rev, doc_id, annotation_id],
+        )?;
+        tx.commit()?;
+        Ok(AnnotationMutationOutcome::Updated(cur))
+    }
+
+    /// Batch soft-deletes all active annotations on `(doc_id, layout_name)` (`A-09`).
+    pub fn soft_delete_annotations_for_layout(
+        &self,
+        doc_id: &str,
+        layout_name: &str,
+        deleted_at_ms: i64,
+    ) -> Result<usize, StorageError> {
+        let norm = normalize_layout_name(layout_name);
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
+            "UPDATE xcad_annotations
+             SET deleted_at_ms = ?1, updated_at_ms = ?1, item_rev = item_rev + 1
+             WHERE doc_id = ?2 AND layout_name = ?3 AND deleted_at_ms IS NULL",
+            params![deleted_at_ms, doc_id, norm],
+        )?;
+        tx.commit()?;
+        Ok(changed)
+    }
+}
+
+fn ensure_doc_snapshot_access(
+    tx: &rusqlite::Transaction<'_>,
+    doc_id: &str,
+    snapshot_hash64: u64,
+) -> Result<(), StorageError> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM xcad_doc_snapshot_access WHERE doc_id = ?1 AND snapshot_hash64 = ?2",
+            params![doc_id, u64_to_sql_i64(snapshot_hash64)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_none() {
+        return Err(StorageError::InvalidInput(format!(
+            "snapshot '{}' is not authorized for document '{doc_id}'",
+            format_u64_hex(snapshot_hash64)
+        )));
+    }
+    Ok(())
+}
+
+fn query_annotation_row(
+    conn: &Connection,
+    doc_id: &str,
+    annotation_id: &str,
+) -> Result<Option<AnnotationRecord>, StorageError> {
+    let rec = conn
+        .query_row(
+            "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                    kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                    entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                    content_text, status, severity, assignee,
+                    author_sub, author_name, author_role,
+                    snapshot_hash64, item_rev, field_revs_json,
+                    deleted_at_ms, created_at_ms, updated_at_ms
+             FROM xcad_annotations
+             WHERE doc_id = ?1 AND annotation_id = ?2",
+            params![doc_id, annotation_id],
+            map_annotation_row,
+        )
+        .optional()?;
+    Ok(rec)
+}
+
+fn query_replies_for_annotation(
+    conn: &Connection,
+    annotation_id: &str,
+) -> Result<Vec<AnnotationReplyRecord>, StorageError> {
+    let mut stmt = conn.prepare(
+        "SELECT reply_id, annotation_id, author_sub, author_name, author_role,
+                body, status_transition, created_at_ms
+         FROM xcad_annotation_replies
+         WHERE annotation_id = ?1
+         ORDER BY created_at_ms ASC, reply_id ASC",
+    )?;
+    let rows = stmt.query_map(params![annotation_id], map_annotation_reply_row)?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
+fn map_annotation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AnnotationRecord> {
+    let item_rev: i64 = row.get(22)?;
+    let field_revs_raw: String = row.get(23)?;
+    let field_revs: AnnotationFieldRevs = serde_json::from_str(&field_revs_raw)
+        .unwrap_or_else(|_| AnnotationFieldRevs::initial(item_rev));
+    Ok(AnnotationRecord {
+        annotation_id: row.get(0)?,
+        doc_id: row.get(1)?,
+        created_rev_id: row.get(2)?,
+        anchored_rev_id: row.get(3)?,
+        layout_name: row.get(4)?,
+        kind: row.get(5)?,
+        anchor_mode: row.get(6)?,
+        entity_handle: sql_i64_to_u64(row.get::<_, i64>(7)?),
+        viewport_id: row.get::<_, i64>(8)? as u8,
+        entity_geom_hash32: row.get::<_, i64>(9)? as u32,
+        entity_bbox_wcs_json: row.get(10)?,
+        anchor_wcs_json: row.get(11)?,
+        geometry_json: row.get(12)?,
+        style_json: row.get(13)?,
+        content_text: row.get(14)?,
+        status: row.get(15)?,
+        severity: row.get(16)?,
+        assignee: row.get(17)?,
+        author_sub: row.get(18)?,
+        author_name: row.get(19)?,
+        author_role: row.get(20)?,
+        snapshot_hash64: row.get::<_, Option<i64>>(21)?.map(sql_i64_to_u64),
+        item_rev,
+        field_revs,
+        deleted_at_ms: row.get(24)?,
+        created_at_ms: row.get(25)?,
+        updated_at_ms: row.get(26)?,
+    })
+}
+
+fn map_annotation_reply_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AnnotationReplyRecord> {
+    Ok(AnnotationReplyRecord {
+        reply_id: row.get(0)?,
+        annotation_id: row.get(1)?,
+        author_sub: row.get(2)?,
+        author_name: row.get(3)?,
+        author_role: row.get(4)?,
+        body: row.get(5)?,
+        status_transition: row.get(6)?,
+        created_at_ms: row.get(7)?,
+    })
+}
+
+fn map_review_snapshot_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewSnapshotRecord> {
+    Ok(ReviewSnapshotRecord {
+        snapshot_hash64: sql_i64_to_u64(row.get::<_, i64>(0)?),
+        mime_type: row.get(1)?,
+        width: row.get::<_, i64>(2)? as u32,
+        height: row.get::<_, i64>(3)? as u32,
+        vol_seq: row.get::<_, i64>(4)? as u32,
+        offset: row.get::<_, i64>(5)? as u64,
+        stored_len: row.get::<_, i64>(6)? as u64,
+    })
+}
+
+fn map_bookmark_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BookmarkRecord> {
+    Ok(BookmarkRecord {
+        bookmark_id: row.get(0)?,
+        doc_id: row.get(1)?,
+        layout_name: row.get(2)?,
+        title: row.get(3)?,
+        bbox_wcs_json: row.get(4)?,
+        author_name: row.get(5)?,
+        created_at_ms: row.get(6)?,
+    })
+}
+
+fn format_doc_cursor(created_at_ms: i64, doc_id: &str) -> String {
+    let mut hex_id = String::with_capacity(doc_id.len() * 2);
+    for b in doc_id.as_bytes() {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_id, "{b:02x}");
+    }
+    format!("{created_at_ms}:{hex_id}")
+}
+
+fn parse_doc_cursor(cursor: &str) -> Option<(i64, String)> {
+    let (ts_str, hex_id) = cursor.trim().split_once(':')?;
+    let ts = ts_str.parse::<i64>().ok()?;
+    if !hex_id.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex_id.len() / 2);
+    let (pairs, rem) = hex_id.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    for pair in pairs {
+        let s = std::str::from_utf8(pair).ok()?;
+        let byte = u8::from_str_radix(s, 16).ok()?;
+        bytes.push(byte);
+    }
+    let doc_id = String::from_utf8(bytes).ok()?;
+    Some((ts, doc_id))
+}
+
+fn map_document_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DocumentSummary> {
+    Ok(DocumentSummary {
+        doc_id: row.get(0)?,
+        title: row.get(1)?,
+        latest_rev_id: row.get(2)?,
+        created_at_ms: row.get(3)?,
+        updated_at_ms: row.get(4)?,
+    })
+}
+
+fn map_revision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionRecord> {
+    Ok(RevisionRecord {
+        rev_id: row.get(0)?,
+        doc_id: row.get(1)?,
+        rev_no: row.get(2)?,
+        source_sha256: row.get(3)?,
+        source_format: row.get(4)?,
+        source_vol_seq: row.get::<_, i64>(5)? as u32,
+        source_offset: row.get::<_, i64>(6)? as u64,
+        source_stored_len: row.get::<_, i64>(7)? as u64,
+        status: row.get(8)?,
+        created_at_ms: row.get(9)?,
+    })
 }
 
 fn insert_tile_row(
