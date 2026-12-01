@@ -54,7 +54,7 @@ export function formatMeasureSpaceBadge(space: MeasureSpaceDescriptor): string {
 }
 
 export function formatEvaluatedPrimary(item: EvaluatedMeasurement): string {
-  if (item.record.kind === 'angle' && item.record.isParallel) {
+  if (item.record.kind === 'angle' && item.record.mode === 'two-line' && item.record.isParallel) {
     return `${(0).toFixed(item.precision)}°（平行）`;
   }
   return item.primaryFormatted;
@@ -64,7 +64,15 @@ export function formatEvaluatedSecondary(item: EvaluatedMeasurement): string {
   switch (item.record.kind) {
     case 'polyline': {
       const segs = item.values.segmentLengths ?? [];
-      return `共 ${segs.length} 段`;
+      if (segs.length === 0) return '共 0 段';
+      const formatted =
+        segs.length <= 6
+          ? segs.map((s) => s.toFixed(item.precision)).join(' + ')
+          : `${segs
+              .slice(0, 4)
+              .map((s) => s.toFixed(item.precision))
+              .join(' + ')} + ...`;
+      return `共 ${segs.length} 段（${formatted} ${item.unit}）`;
     }
     case 'area': {
       const p = item.values.perimeter ?? 0;
@@ -116,7 +124,7 @@ export function computeMeasurementAnchorRte(record: MeasurementRecord): [number,
     case 'area':
       return record.centroidRte;
     case 'angle': {
-      if (record.isParallel && record.pointsRte.length >= 4) {
+      if (record.mode === 'two-line' && record.isParallel && record.pointsRte.length >= 4) {
         const p0 = record.pointsRte[0]!;
         const p1 = record.pointsRte[1]!;
         const p2 = record.pointsRte[2]!;
@@ -261,9 +269,26 @@ function drawCommittedRecord(
   areaColor: string,
   selectedColor: string,
   haloColor: string,
+  viewportClipPolyRte: readonly [number, number][] | null = null,
 ): void {
   const strokeColor = isSelected ? selectedColor : record.kind === 'area' ? areaColor : primaryColor;
   const lineWidth = isSelected ? 2.4 : 1.75;
+
+  const hasViewportClip = Boolean(
+    record.space.kind === 'viewport' && viewportClipPolyRte && viewportClipPolyRte.length >= 3,
+  );
+  if (hasViewportClip && viewportClipPolyRte) {
+    ctx.save();
+    ctx.beginPath();
+    const first = rteToScreen(camera, viewportClipPolyRte[0]!);
+    ctx.moveTo(first[0], first[1]);
+    for (let i = 1; i < viewportClipPolyRte.length; i += 1) {
+      const pt = rteToScreen(camera, viewportClipPolyRte[i]!);
+      ctx.lineTo(pt[0], pt[1]);
+    }
+    ctx.closePath();
+    ctx.clip('evenodd');
+  }
 
   switch (record.kind) {
     case 'length': {
@@ -359,7 +384,7 @@ function drawCommittedRecord(
     }
 
     case 'angle': {
-      if (record.isParallel) {
+      if (record.mode === 'two-line' && record.isParallel) {
         if (record.pointsRte.length >= 4) {
           const a0 = rteToScreen(camera, record.pointsRte[0]!);
           const a1 = rteToScreen(camera, record.pointsRte[1]!);
@@ -419,8 +444,8 @@ function drawCommittedRecord(
         );
       }
 
-      const a1 = -record.ray1AngleRad;
-      const a2 = -record.ray2AngleRad;
+      const a1 = -(record.ray1RteAngleRad ?? record.ray1AngleRad);
+      const a2 = -(record.ray2RteAngleRad ?? record.ray2AngleRad);
       let ccwDelta = a2 - a1;
       while (ccwDelta > Math.PI) ccwDelta -= Math.PI * 2;
       while (ccwDelta < -Math.PI) ccwDelta += Math.PI * 2;
@@ -478,6 +503,10 @@ function drawCommittedRecord(
       drawCrosshair(ctx, c[0], c[1], 4.5);
       break;
     }
+  }
+
+  if (hasViewportClip) {
+    ctx.restore();
   }
 
   const anchorScreen = rteToScreen(camera, computeMeasurementAnchorRte(record));
@@ -539,13 +568,20 @@ function drawDraftGeometry(
   }
 
   if (cursorScreen) {
-    const last = screenPts[screenPts.length - 1]!;
+    const isThreePointAngleSecondRay =
+      !draft.twoPointCalActive &&
+      draft.tool === 'angle' &&
+      draft.angleMode === 'three-point' &&
+      screenPts.length === 2;
+    const anchor = isThreePointAngleSecondRay
+      ? screenPts[0]!
+      : screenPts[screenPts.length - 1]!;
     ctx.setLineDash([6, 4]);
     ctx.strokeStyle = draftColor;
     ctx.lineWidth = 1.6;
     ctx.globalAlpha = 0.92;
     ctx.beginPath();
-    ctx.moveTo(last[0], last[1]);
+    ctx.moveTo(anchor[0], anchor[1]);
     ctx.lineTo(cursorScreen[0], cursorScreen[1]);
 
     if (
@@ -579,6 +615,7 @@ export function drawMeasurementOverlay(
   items: readonly EvaluatedMeasurement[],
   selectedId: string | null,
   draft: MeasureDraftOverlayState | null,
+  getViewportClipPolygon?: (viewportId: number) => readonly [number, number][] | null,
 ): number {
   const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
   const cssW = Math.max(1, Math.round(camera.viewportWidth));
@@ -617,6 +654,10 @@ export function drawMeasurementOverlay(
   ctx.lineCap = 'round';
 
   for (const item of items) {
+    const clipPoly =
+      item.record.space.kind === 'viewport' && item.record.space.viewportId !== null
+        ? (getViewportClipPolygon?.(item.record.space.viewportId) ?? null)
+        : null;
     drawCommittedRecord(
       ctx,
       camera,
@@ -626,6 +667,7 @@ export function drawMeasurementOverlay(
       areaColor,
       selectedColor,
       haloColor,
+      clipPoly,
     );
   }
 

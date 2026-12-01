@@ -297,14 +297,18 @@ pub struct CoordinateMeasurement {
     pub is_tilted_3d_projection: bool,
 }
 
-fn wrap_tau(mut a: f64) -> f64 {
-    while a < 0.0 {
-        a += TAU;
+fn wrap_tau(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a >= TAU {
-        a -= TAU;
+    let r = a - (a / TAU).floor() * TAU;
+    if r >= TAU {
+        0.0
+    } else if r < 0.0 {
+        r + TAU
+    } else {
+        r
     }
-    a
 }
 
 /// `M-01`: Computes true-scale distance, delta X/Y, and angle between two RTE picks.
@@ -364,11 +368,10 @@ pub fn measure_polyline(points_rte: &[[f64; 2]], xf: &SpaceTransform) -> Polylin
 /// `M-05`: Computes true-scale `(X, Y)` and 3D WCS coordinates for an RTE point.
 #[must_use]
 pub fn measure_coordinate(p_rte: [f64; 2], xf: &SpaceTransform) -> CoordinateMeasurement {
-    let p_true = xf.unproject_point_rte(p_rte);
     let wcs_3d = xf.unproject_point_wcs3(p_rte);
     CoordinateMeasurement {
-        x: p_true[0],
-        y: p_true[1],
+        x: wcs_3d[0],
+        y: wcs_3d[1],
         wcs_3d,
         space: xf.space,
         viewport_scale_f64: xf.viewport_scale_f64,
@@ -912,6 +915,16 @@ fn planar_arrangement_evenodd_area(
         return 0.0;
     }
 
+    // Index outgoing half-edges per vertex (`head[v]` -> linked list via `next_out[h]`)
+    // so face tracing visits only incident edges (`O(deg(v))` instead of `O(E)` per step).
+    let mut head = vec![u32::MAX; verts.len()];
+    let mut next_out = vec![u32::MAX; he_count];
+    for (h, &src) in edges.iter().enumerate() {
+        let s = src as usize;
+        next_out[h] = head[s];
+        head[s] = h as u32;
+    }
+
     let mut visited = vec![0u8; he_count];
     let mut face_pts: Vec<[f64; 2]> = Vec::new();
     let mut net_area = 0.0;
@@ -944,8 +957,11 @@ fn planar_arrangement_evenodd_area(
             let twin = cur ^ 1;
             let mut next_h = twin;
             let mut best_cw = f64::INFINITY;
-            for (cand, &src) in edges.iter().enumerate() {
-                if src as usize != v || cand == twin {
+            let mut cand_u32 = head[v];
+            while cand_u32 != u32::MAX {
+                let cand = cand_u32 as usize;
+                cand_u32 = next_out[cand];
+                if cand == twin {
                     continue;
                 }
                 let pw = verts[edges[cand ^ 1] as usize];
@@ -1009,9 +1025,17 @@ pub fn measure_polygon_area_true(
         perimeter += norm2(b[0] - a[0], b[1] - a[1]);
     }
 
-    let mut max_coord = 1.0_f64;
+    let mut max_coord = 0.0_f64;
     for p in points {
         max_coord = max_coord.max((p[0] - cx).abs()).max((p[1] - cy).abs());
+    }
+    if max_coord == 0.0 {
+        return Ok(AreaMeasurement {
+            area: 0.0,
+            perimeter,
+            is_self_intersecting: false,
+            is_tilted_3d_projection,
+        });
     }
     let dedup_eps_sq = (1.0e-12 * max_coord) * (1.0e-12 * max_coord);
     let mut rel: Vec<[f64; 2]> = Vec::with_capacity(points.len());
@@ -1890,5 +1914,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hardening_subunit_bowtie_tilted_wcs_coord_and_bounded_wrap_tau() {
+        // 1. Sub-unit (1e-3 m wide) self-intersecting bowtie must not be zeroed by a 1.0 coord floor.
+        let tiny_bowtie = [[0.0, 0.0], [1.0e-3, 1.0e-3], [1.0e-3, 0.0], [0.0, 1.0e-3]];
+        let tiny_res = measure_polygon_area_true(&tiny_bowtie, false).expect("tiny bowtie");
+        assert!(tiny_res.is_self_intersecting);
+        // Exact area = 2 triangles of base 1e-3 and height 0.5e-3 => 0.5e-6
+        assert!(
+            (tiny_res.area - 0.5e-6).abs() < 1.0e-12,
+            "area={}",
+            tiny_res.area
+        );
+
+        // 2. Tilted 3D viewport M-05 coordinate reports WCS XY (not DCS (0, 0)) at viewport center.
+        let tilted_vp = XcfViewportRecord {
+            model_target_f64: [1234.5, 6789.25, 50.0],
+            view_dir_f64: [1.0, 1.0, 1.0],
+            view_center_dcs: [0.0, 0.0],
+            view_twist_rad: 0.0,
+            scale_f64: 0.01,
+            paper_center_rte: [100.0, 80.0],
+            paper_size: [100.0, 80.0],
+            clip_vert_start: 0,
+            clip_vert_count: 0,
+            viewport_id: 1,
+            flags: 0,
+            reserved: [0; 6],
+        };
+        let xf =
+            SpaceTransform::from_space(MeasureSpace::PaperViewport(1), [0.0, 0.0], &[tilted_vp]);
+        assert!(xf.is_tilted_3d_projection);
+        let coord = measure_coordinate([100.0, 80.0], &xf);
+        assert!((coord.x - 1234.5).abs() < 1.0e-6, "x={}", coord.x);
+        assert!((coord.y - 6789.25).abs() < 1.0e-6, "y={}", coord.y);
+
+        // 3. Bounded O(1) wrap_tau never hangs on extreme or non-finite angles.
+        assert_eq!(wrap_tau(f64::NAN), 0.0);
+        assert_eq!(wrap_tau(f64::INFINITY), 0.0);
+        assert_eq!(wrap_tau(f64::NEG_INFINITY), 0.0);
+        let w = wrap_tau(1.0e12);
+        assert!((0.0..TAU).contains(&w));
     }
 }

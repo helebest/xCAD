@@ -1,8 +1,3 @@
-import {
-  xcadInsunitsToMm,
-  xcadSourceMmForSpace,
-} from 'xcad-wasm-worker';
-
 export type MeasureToolKind =
   | 'length'
   | 'polyline'
@@ -141,6 +136,9 @@ export interface AngleMeasurementRecord extends BaseMeasurementRecord {
   vertexTrue: [number, number];
   ray1AngleRad: number;
   ray2AngleRad: number;
+  /** Layout/RTE-space ray angles aligned to the active sector (invariant under twisted/mirrored VPT0). */
+  ray1RteAngleRad?: number;
+  ray2RteAngleRad?: number;
   pointsRte: [number, number][];
 }
 
@@ -204,12 +202,48 @@ export interface EvaluatedMeasurement {
   };
 }
 
+const INSUNITS_MM_TABLE: readonly number[] = [
+  1.0, // 0: Unitless (resolved via HEAD.measurement)
+  25.4, // 1: Inches
+  304.8, // 2: Feet
+  1_609_344.0, // 3: Miles
+  1.0, // 4: Millimeters
+  10.0, // 5: Centimeters
+  1_000.0, // 6: Meters
+  1_000_000.0, // 7: Kilometers
+  25.4e-6, // 8: Microinches
+  0.0254, // 9: Mils
+  914.4, // 10: Yards
+  1.0e-7, // 11: Angstroms
+  1.0e-6, // 12: Nanometers
+  1.0e-3, // 13: Microns
+  100.0, // 14: Decimeters
+  10_000.0, // 15: Decameters
+  100_000.0, // 16: Hectometers
+  1.0e12, // 17: Gigameters
+  149_597_870_700_000.0, // 18: Astronomical Units (IAU 2012 exact)
+  9_460_730_472_580_800_000.0, // 19: Light Years (IAU exact)
+  30_856_775_814_913_673_000.0, // 20: Parsecs
+  1_200_000.0 / 3937.0, // 21: US Survey Feet
+  100_000.0 / 3937.0, // 22: US Survey Inches
+  3_600_000.0 / 3937.0, // 23: US Survey Yards
+  6_336_000_000.0 / 3937.0, // 24: US Survey Miles
+];
+
+/**
+ * Pure-TS IEEE 754 parity mirror of `xcad_core::measure::insunits_to_mm` so standalone
+ * callers work synchronously even before WASM core initialization.
+ */
 export function resolveInsunitsToMm(
   insUnits: number,
   measurement: number,
   sourceUnitOverride: number | null = null,
 ): number {
-  return xcadInsunitsToMm(insUnits, measurement, sourceUnitOverride);
+  const code = sourceUnitOverride !== null ? sourceUnitOverride : insUnits;
+  if (!Number.isInteger(code) || code <= 0 || code > 24) {
+    return measurement === 0 ? 25.4 : 1.0;
+  }
+  return INSUNITS_MM_TABLE[code]!;
 }
 
 export function resolveSpaceSourceMm(
@@ -217,7 +251,13 @@ export function resolveSpaceSourceMm(
   meta: MeasureSceneUnitMeta,
   sourceUnitOverride: number | null = null,
 ): number {
-  return xcadSourceMmForSpace(space.spaceCode, meta.insUnits, meta.measurement, sourceUnitOverride);
+  if (sourceUnitOverride !== null) {
+    return resolveInsunitsToMm(meta.insUnits, meta.measurement, sourceUnitOverride);
+  }
+  if (space.spaceCode === 0 || space.kind === 'paper') {
+    return meta.measurement === 0 ? 25.4 : 1.0;
+  }
+  return resolveInsunitsToMm(meta.insUnits, meta.measurement, null);
 }
 
 export type MeasurementRecordInput =
@@ -269,13 +309,20 @@ function clampPrecision(precision: number): number {
   return Math.min(6, Math.max(0, Math.round(precision)));
 }
 
+function extractDocScopeKey(docOrSessionKey: string): string {
+  const sep = docOrSessionKey.indexOf(':');
+  return sep >= 0 ? docOrSessionKey.slice(0, sep) : docOrSessionKey;
+}
+
 /**
  * Session-scoped precision measurement ledger (`${docId}:${layoutId}`) storing raw unscaled `f64`
- * geometric truth and isolated `(sessionKey, spaceKey)` `M-07` calibration factors.
+ * geometric truth, isolated `(sessionKey, spaceKey)` `M-07` calibration factors, and per-drawing
+ * `$INSUNITS` source unit overrides.
  */
 export class MeasurementSessionStore {
   private readonly sessions = new Map<string, MeasurementRecord[]>();
   private readonly calibrations = new Map<string, SpaceCalibrationState>();
+  private readonly docSourceUnitOverrides = new Map<string, number>();
   private displayUnit: MeasureDisplayUnit = 'mm';
   private precision = 2;
   private sourceUnitOverride: number | null = null;
@@ -285,11 +332,11 @@ export class MeasurementSessionStore {
     return `${sessionKey}::${spaceKey}`;
   }
 
-  getFormatSettings(): MeasureFormatSettings {
+  getFormatSettings(docOrSessionKey?: string): MeasureFormatSettings {
     return {
       displayUnit: this.displayUnit,
       precision: this.precision,
-      sourceUnitOverride: this.sourceUnitOverride,
+      sourceUnitOverride: this.getSourceUnitOverride(docOrSessionKey),
     };
   }
 
@@ -301,7 +348,29 @@ export class MeasurementSessionStore {
     this.precision = clampPrecision(precision);
   }
 
-  setSourceUnitOverride(code: number | null): void {
+  getSourceUnitOverride(docOrSessionKey?: string): number | null {
+    if (docOrSessionKey !== undefined) {
+      const docKey = extractDocScopeKey(docOrSessionKey);
+      if (this.docSourceUnitOverrides.has(docKey)) {
+        return this.docSourceUnitOverrides.get(docKey) ?? null;
+      }
+      return null;
+    }
+    return this.sourceUnitOverride;
+  }
+
+  setSourceUnitOverride(code: number | null, docOrSessionKey?: string): void {
+    if (docOrSessionKey !== undefined) {
+      const docKey = extractDocScopeKey(docOrSessionKey);
+      if (code === null) {
+        this.docSourceUnitOverrides.delete(docKey);
+        return;
+      }
+      if (Number.isInteger(code) && code >= 0 && code <= 24) {
+        this.docSourceUnitOverrides.set(docKey, code);
+      }
+      return;
+    }
     if (code === null) {
       this.sourceUnitOverride = null;
       return;
@@ -440,13 +509,43 @@ export class MeasurementSessionStore {
     this.sessions.delete(sessionKey);
   }
 
+  /** Releases all committed measurement records and space calibrations for one layout session. */
+  disposeSession(sessionKey: string): void {
+    this.sessions.delete(sessionKey);
+    const calPrefix = `${sessionKey}::`;
+    for (const key of Array.from(this.calibrations.keys())) {
+      if (key.startsWith(calPrefix)) {
+        this.calibrations.delete(key);
+      }
+    }
+  }
+
+  /** Releases all layout sessions, calibrations, and per-drawing `$INSUNITS` override for a closed document. */
+  disposeDocument(docId: string): void {
+    const docKey = extractDocScopeKey(docId);
+    this.docSourceUnitOverrides.delete(docKey);
+    const sessionPrefix = `${docKey}:`;
+    for (const sKey of Array.from(this.sessions.keys())) {
+      if (sKey === docKey || sKey.startsWith(sessionPrefix)) {
+        this.sessions.delete(sKey);
+      }
+    }
+    const exactCalPrefix = `${docKey}::`;
+    for (const cKey of Array.from(this.calibrations.keys())) {
+      if (cKey.startsWith(sessionPrefix) || cKey.startsWith(exactCalPrefix)) {
+        this.calibrations.delete(cKey);
+      }
+    }
+  }
+
   evaluateItem(item: MeasurementRecord, meta: MeasureSceneUnitMeta): EvaluatedMeasurement {
     const unit = this.displayUnit;
     const areaUnit: `${MeasureDisplayUnit}²` = `${unit}²`;
     const precision = this.precision;
     const cal = this.getCalibration(item.sessionKey, item.spaceKey);
     const kCal = cal.factor;
-    const sourceMmPerUnit = resolveSpaceSourceMm(item.space, meta, this.sourceUnitOverride);
+    const docOverride = this.getSourceUnitOverride(item.sessionKey) ?? this.sourceUnitOverride;
+    const sourceMmPerUnit = resolveSpaceSourceMm(item.space, meta, docOverride);
     const targetMm = DISPLAY_UNIT_MM[unit];
     const linScale = (kCal * sourceMmPerUnit) / targetMm;
     const areaScale = linScale * linScale;
@@ -478,6 +577,13 @@ export class MeasurementSessionStore {
       case 'polyline': {
         const total = item.rawTotalLength * linScale;
         const segmentLengths = item.rawSegmentLengths.map((s) => s * linScale);
+        const segPreview =
+          segmentLengths.length <= 6
+            ? segmentLengths.map((s) => fmt(s)).join(' + ')
+            : `${segmentLengths
+                .slice(0, 4)
+                .map((s) => fmt(s))
+                .join(' + ')} + ...`;
         return {
           record: item,
           unit,
@@ -487,7 +593,10 @@ export class MeasurementSessionStore {
           sourceMmPerUnit,
           primaryValue: total,
           primaryFormatted: `${fmt(total)} ${unit}`,
-          secondaryFormatted: `${segmentLengths.length} segments`,
+          secondaryFormatted:
+            segmentLengths.length > 0
+              ? `${segmentLengths.length} segments (${segPreview} ${unit})`
+              : '0 segments',
           spaceBadge,
           isTilted3dProjection,
           values: { length: total, segmentLengths },
@@ -512,6 +621,7 @@ export class MeasurementSessionStore {
         };
       }
       case 'angle': {
+        const isParallelLines = item.mode === 'two-line' && item.isParallel;
         return {
           record: item,
           unit,
@@ -520,7 +630,7 @@ export class MeasurementSessionStore {
           calibrationFactor: kCal,
           sourceMmPerUnit,
           primaryValue: item.angleDeg,
-          primaryFormatted: item.isParallel
+          primaryFormatted: isParallelLines
             ? `${(0).toFixed(precision)}° (Parallel)`
             : `${item.angleDeg.toFixed(precision)}°`,
           secondaryFormatted: `Supp ${item.supplementaryDeg.toFixed(precision)}°`,

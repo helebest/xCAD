@@ -185,6 +185,14 @@ const DEFAULT_MODEL_SPACE: MeasureSpaceDescriptor = {
   linearScale: 1,
   isTilted3dProjection: false,
 };
+const DEFAULT_PAPER_SPACE: MeasureSpaceDescriptor = {
+  kind: 'paper',
+  spaceCode: 0,
+  viewportId: 0,
+  viewportScale: 1,
+  linearScale: 1,
+  isTilted3dProjection: false,
+};
 const measureStore = new MeasurementSessionStore();
 const measureVersion = ref<number>(0);
 const cameraVersion = ref<number>(0);
@@ -198,13 +206,18 @@ const selectedMeasureId = ref<string | null>(null);
 const measureNotice = ref<string | null>(null);
 const draftPointsWorld = ref<WorldCoords[]>([]);
 const draftFirstLineWorld = ref<[WorldCoords, WorldCoords] | null>(null);
+const draftFirstLinePickWorld = ref<WorldCoords | null>(null);
 const draftSpace = ref<MeasureSpaceDescriptor | null>(null);
 const lockedViewportId = ref<number | null>(null);
 const hoverMeasureSpace = ref<MeasureSpaceDescriptor | null>(null);
 const twoPointCalActive = ref<boolean>(false);
 const twoPointCalPointsWorld = ref<WorldCoords[]>([]);
 const twoPointCalSpace = ref<MeasureSpaceDescriptor | null>(null);
-const twoPointRawLength = ref<number | null>(null);
+const twoPointPending = ref<{
+  sessionKey: string;
+  space: MeasureSpaceDescriptor;
+  rawLength: number;
+} | null>(null);
 const calibrationTargetSpace = ref<MeasureSpaceDescriptor | null>(null);
 let canvasPointerDownPos: { x: number; y: number; button: number } | null = null;
 let measureNoticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -294,19 +307,49 @@ const activeMeasureUnitMeta = computed<MeasureSceneUnitMeta>(() => ({
   measurement: sceneSummary.value?.head.measurement ?? 1,
 }));
 
+const isActivePaperLayout = computed<boolean>(
+  () => Boolean(activeLayout.value?.isPaper) || (sceneSummary.value?.head.layoutKind ?? 0) !== 0,
+);
+
+const defaultLayoutMeasureSpace = computed<MeasureSpaceDescriptor>(() =>
+  isActivePaperLayout.value ? DEFAULT_PAPER_SPACE : DEFAULT_MODEL_SPACE,
+);
+
+const availableMeasureSpaces = computed<MeasureSpaceDescriptor[]>(() => {
+  void sceneSummary.value;
+  void activeSceneKey.value;
+  if (viewer && !viewer.isDisposed() && activeSceneKey.value) {
+    try {
+      return viewer.getAvailableMeasureSpaces(activeSceneKey.value);
+    } catch {
+      // Fallback below
+    }
+  }
+  return [defaultLayoutMeasureSpace.value];
+});
+
 const activeMeasureSpace = computed<MeasureSpaceDescriptor>(() => {
   if (calibrationTargetSpace.value) return calibrationTargetSpace.value;
   if (draftSpace.value) return draftSpace.value;
   if (hoverMeasureSpace.value) return hoverMeasureSpace.value;
-  return DEFAULT_MODEL_SPACE;
+  return defaultLayoutMeasureSpace.value;
 });
 
 const activeMeasureSpaceKey = computed(() => makeMeasureSpaceKey(activeMeasureSpace.value));
 
-const activeCalibrationFactor = computed<number>(() => {
+const activeCalibrationState = computed(() => {
   void measureVersion.value;
-  if (!activeSceneKey.value) return 1;
-  return measureStore.getCalibration(activeSceneKey.value, activeMeasureSpaceKey.value).factor;
+  if (!activeSceneKey.value) return { factor: 1, presetLabel: '1:1' as string | null };
+  return measureStore.getCalibration(activeSceneKey.value, activeMeasureSpaceKey.value);
+});
+
+const activeCalibrationFactor = computed<number>(() => activeCalibrationState.value.factor);
+
+const activeTwoPointRawLength = computed<number | null>(() => {
+  const pending = twoPointPending.value;
+  if (!pending || pending.sessionKey !== activeSceneKey.value) return null;
+  if (makeMeasureSpaceKey(pending.space) !== activeMeasureSpaceKey.value) return null;
+  return pending.rawLength;
 });
 
 const measureDisplayUnit = computed<MeasureDisplayUnit>(() => {
@@ -321,7 +364,7 @@ const measurePrecision = computed<number>(() => {
 
 const measureSourceUnitOverride = computed<number | null>(() => {
   void measureVersion.value;
-  return measureStore.getFormatSettings().sourceUnitOverride;
+  return measureStore.getSourceUnitOverride(activeSceneKey.value ?? undefined);
 });
 
 const activeMeasureItems = computed<EvaluatedMeasurement[]>(() => {
@@ -380,7 +423,9 @@ const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
           createdAtMs: 0,
         };
         const ev = measureStore.evaluateItem(tempRec, activeMeasureUnitMeta.value);
-        livePreviewText = `累计 ${ev.primaryFormatted}`;
+        const segs = ev.values.segmentLengths ?? [];
+        const lastSeg = segs.length > 0 ? segs[segs.length - 1]! : 0;
+        livePreviewText = `本段 ${lastSeg.toFixed(ev.precision)} ${ev.unit} · 累计 ${ev.primaryFormatted}`;
       } else if (
         !twoPointCalActive.value &&
         measureMode.value === 'area' &&
@@ -486,10 +531,11 @@ const statusCoordText = computed<string>(() => {
     (measureActive.value || hoverMeasureSpace.value?.kind === 'viewport')
   ) {
     try {
+      const statusSpace = draftSpace.value ?? hoverMeasureSpace.value;
       const coordRec = viewer.measureCoordinateAtWorld(
         pt.x,
         pt.y,
-        hoverMeasureSpace.value ?? undefined,
+        statusSpace ?? undefined,
       );
       const ev = measureStore.evaluateItem(
         {
@@ -538,6 +584,7 @@ function clearMeasureNotice(): void {
 function clearMeasureDraft(): void {
   draftPointsWorld.value = [];
   draftFirstLineWorld.value = null;
+  draftFirstLinePickWorld.value = null;
   draftSpace.value = null;
   lockedViewportId.value = null;
   if (measureActive.value) {
@@ -617,10 +664,30 @@ function handleToggleLayerPanel(): void {
   }
 }
 
+function getViewportClipPolygonRte(viewportId: number): readonly [number, number][] | null {
+  if (!viewer || viewer.isDisposed() || !activeSceneKey.value) return null;
+  try {
+    return viewer.getViewportClipPolygonRte(viewportId, activeSceneKey.value);
+  } catch {
+    return null;
+  }
+}
+
 function handleOpenMeasureCalibration(): void {
+  const selectedRec =
+    activeSceneKey.value && selectedMeasureId.value
+      ? measureStore.getItem(activeSceneKey.value, selectedMeasureId.value)
+      : null;
   calibrationTargetSpace.value =
-    draftSpace.value ?? hoverMeasureSpace.value ?? DEFAULT_MODEL_SPACE;
+    draftSpace.value ??
+    selectedRec?.space ??
+    hoverMeasureSpace.value ??
+    defaultLayoutMeasureSpace.value;
   measureCalibrationOpen.value = true;
+}
+
+function handleSelectCalibrationSpace(space: MeasureSpaceDescriptor): void {
+  calibrationTargetSpace.value = space;
 }
 
 function handleApplyCalibrationPreset(presetKey: string): void {
@@ -638,7 +705,7 @@ function handleApplyCalibrationFactor(factor: number): void {
 function handleResetCalibration(): void {
   if (!activeSceneKey.value) return;
   measureStore.resetCalibration(activeSceneKey.value, activeMeasureSpaceKey.value);
-  twoPointRawLength.value = null;
+  twoPointPending.value = null;
   measureVersion.value += 1;
 }
 
@@ -650,15 +717,16 @@ function handleStartTwoPointCalibrationPick(): void {
   twoPointCalActive.value = true;
   twoPointCalPointsWorld.value = [];
   twoPointCalSpace.value = null;
-  twoPointRawLength.value = null;
+  twoPointPending.value = null;
 }
 
 function handleApplyTwoPointCalibration(
   knownRealLength: number,
   knownUnit: MeasureDisplayUnit,
 ): void {
-  if (!activeSceneKey.value || twoPointRawLength.value === null) return;
-  const targetSpace = calibrationTargetSpace.value ?? activeMeasureSpace.value;
+  const pending = twoPointPending.value;
+  if (!activeSceneKey.value || !pending || pending.sessionKey !== activeSceneKey.value) return;
+  const targetSpace = pending.space;
   const spaceKey = makeMeasureSpaceKey(targetSpace);
   const srcMm = resolveSpaceSourceMm(
     targetSpace,
@@ -668,11 +736,12 @@ function handleApplyTwoPointCalibration(
   measureStore.calibrateByTwoPointReference(
     activeSceneKey.value,
     spaceKey,
-    twoPointRawLength.value,
+    pending.rawLength,
     knownRealLength,
     knownUnit,
     srcMm,
   );
+  twoPointPending.value = null;
   measureVersion.value += 1;
   measureCalibrationOpen.value = false;
   showMeasureNotice(`已完成 ${formatMeasureSpaceBadge(targetSpace)} 两点参考比例校准`);
@@ -684,7 +753,7 @@ function handleSetMeasurePrecision(precision: number): void {
 }
 
 function handleSetMeasureSourceUnitOverride(code: number | null): void {
-  measureStore.setSourceUnitOverride(code);
+  measureStore.setSourceUnitOverride(code, activeSceneKey.value ?? undefined);
   measureVersion.value += 1;
 }
 
@@ -797,6 +866,7 @@ function undoMeasureDraftVertex(): boolean {
   }
   if (draftFirstLineWorld.value) {
     draftFirstLineWorld.value = null;
+    draftFirstLinePickWorld.value = null;
     draftSpace.value = null;
     lockedViewportId.value = null;
     return true;
@@ -804,15 +874,80 @@ function undoMeasureDraftVertex(): boolean {
   return false;
 }
 
+function computeTwoLineSectorCursorWorld(
+  lineA: readonly [WorldCoords, WorldCoords],
+  lineB: readonly [WorldCoords, WorldCoords],
+  pickA: WorldCoords,
+  pickB: WorldCoords,
+): WorldCoords {
+  const dax = lineA[1].x - lineA[0].x;
+  const day = lineA[1].y - lineA[0].y;
+  const dbx = lineB[1].x - lineB[0].x;
+  const dby = lineB[1].y - lineB[0].y;
+  const la = Math.hypot(dax, day);
+  const lb = Math.hypot(dbx, dby);
+  const cr = dax * dby - day * dbx;
+  if (la <= 1e-12 || lb <= 1e-12 || Math.abs(cr) <= 1e-9 * la * lb) {
+    return pickB;
+  }
+  const t = ((lineB[0].x - lineA[0].x) * dby - (lineB[0].y - lineA[0].y) * dbx) / cr;
+  const vx = lineA[0].x + t * dax;
+  const vy = lineA[0].y + t * day;
+  const u1x = pickA.x - vx;
+  const u1y = pickA.y - vy;
+  const u2x = pickB.x - vx;
+  const u2y = pickB.y - vy;
+  const r1 = Math.hypot(u1x, u1y);
+  const r2 = Math.hypot(u2x, u2y);
+  if (r1 <= 1e-9 || r2 <= 1e-9) {
+    return pickB;
+  }
+  const bx = u1x / r1 + u2x / r2;
+  const by = u1y / r1 + u2y / r2;
+  const bl = Math.hypot(bx, by);
+  if (bl <= 1e-9) {
+    return pickB;
+  }
+  const step = Math.max(1e-3, Math.min(r1, r2) * 0.5);
+  return { x: vx + (bx / bl) * step, y: vy + (by / bl) * step };
+}
+
 function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleClickTail = false): void {
   if (!viewer || viewer.isDisposed() || !activeSceneKey.value) return;
   const cam = viewer.getCamera();
   const rawWorld = cam.screenToWorld(offsetX, offsetY);
-  const snappedWorld: WorldCoords =
-    snapEnabled.value && activeSnapResult.value
-      ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
-      : rawWorld;
-  const snappedVptId = snapEnabled.value && activeSnapResult.value ? activeSnapResult.value.viewportId : null;
+
+  // Synchronously refresh OSnap at click time so touch taps or clicks right after `F`/zoom never use stale snap hits.
+  let freshSnap: SnapQueryResult | null = null;
+  if (snapEnabled.value) {
+    freshSnap = viewer.querySnapAtWorld(
+      rawWorld.x,
+      rawWorld.y,
+      snapBasePoint.value || lockedViewportId.value !== null
+        ? {
+            ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+            ...(lockedViewportId.value !== null
+              ? { lockedViewportId: lockedViewportId.value }
+              : {}),
+          }
+        : undefined,
+    );
+    activeSnapResult.value = freshSnap;
+    redrawSnapOverlay();
+  }
+  const snappedWorld: WorldCoords = freshSnap ? { x: freshSnap.x, y: freshSnap.y } : rawWorld;
+  const snappedVptId = freshSnap ? freshSnap.viewportId : null;
+
+  const resolveFirstPickSpace = (pt: WorldCoords): MeasureSpaceDescriptor => {
+    let pickedVpId = snappedVptId;
+    if (pickedVpId === null && isActivePaperLayout.value) {
+      const primPick = viewer!.queryPickPrimitiveAtWorld(rawWorld.x, rawWorld.y);
+      if (primPick) {
+        pickedVpId = primPick.viewportId;
+      }
+    }
+    return viewer!.resolveMeasureSpaceAtWorld(pt.x, pt.y, pickedVpId);
+  };
 
   const verifyLockedViewport = (pt: WorldCoords): boolean => {
     if (lockedViewportId.value === null) return true;
@@ -827,7 +962,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
   // 1. Interactive 2-Point Reference Calibration Pick Mode
   if (twoPointCalActive.value) {
     if (twoPointCalPointsWorld.value.length === 0) {
-      const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+      const sp = resolveFirstPickSpace(snappedWorld);
       twoPointCalSpace.value = sp;
       lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
       twoPointCalPointsWorld.value = [snappedWorld];
@@ -843,7 +978,11 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       showMeasureNotice('两点重合，请拾取不同的参考端点');
       return;
     }
-    twoPointRawLength.value = measured.rawLength;
+    twoPointPending.value = {
+      sessionKey: activeSceneKey.value,
+      space: sp,
+      rawLength: measured.rawLength,
+    };
     calibrationTargetSpace.value = sp;
     clearTwoPointCalState();
     snapBasePoint.value = null;
@@ -855,7 +994,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
   switch (measureMode.value) {
     case 'length': {
       if (draftPointsWorld.value.length === 0) {
-        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        const sp = resolveFirstPickSpace(snappedWorld);
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
@@ -874,7 +1013,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
     case 'polyline': {
       if (isDoubleClickTail) return;
       if (draftPointsWorld.value.length === 0) {
-        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        const sp = resolveFirstPickSpace(snappedWorld);
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
@@ -908,7 +1047,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       }
       if (isDoubleClickTail) return;
       if (draftPointsWorld.value.length === 0) {
-        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        const sp = resolveFirstPickSpace(snappedWorld);
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
@@ -959,13 +1098,22 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
           draftSpace.value = sp;
           lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
           draftFirstLineWorld.value = segWorld;
+          draftFirstLinePickWorld.value = rawWorld;
           clearMeasureNotice();
           return;
         }
+        const sectorWorld = draftFirstLinePickWorld.value
+          ? computeTwoLineSectorCursorWorld(
+              draftFirstLineWorld.value,
+              segWorld,
+              draftFirstLinePickWorld.value,
+              rawWorld,
+            )
+          : rawWorld;
         const rec = viewer.measureAngleFromLinesWorld(
           draftFirstLineWorld.value,
           segWorld,
-          rawWorld,
+          sectorWorld,
           draftSpace.value ?? undefined,
         );
         addCommittedMeasurement(rec);
@@ -976,7 +1124,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
 
       // Three-point angle mode: V -> A -> B
       if (draftPointsWorld.value.length === 0) {
-        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        const sp = resolveFirstPickSpace(snappedWorld);
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
@@ -1003,7 +1151,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
     }
 
     case 'coordinate': {
-      const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+      const sp = resolveFirstPickSpace(snappedWorld);
       const rec = viewer.measureCoordinateAtWorld(snappedWorld.x, snappedWorld.y, sp);
       addCommittedMeasurement(rec);
       return;
@@ -1017,7 +1165,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
           clearMeasureNotice();
           return;
         }
-        const sp = viewer.resolveMeasureSpaceAtWorld(snappedWorld.x, snappedWorld.y, snappedVptId);
+        const sp = resolveFirstPickSpace(snappedWorld);
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
@@ -1324,12 +1472,13 @@ function handleCanvasClick(ev: MouseEvent): void {
 }
 
 function handleCanvasDoubleClick(ev: MouseEvent): void {
-  if (!measureActive.value || twoPointCalActive.value) return;
+  if (!measureActive.value && !twoPointCalActive.value) return;
+  ev.preventDefault();
+  if (twoPointCalActive.value) return;
   if (
     measureMode.value === 'polyline' ||
     (measureMode.value === 'area' && measureAreaMode.value === 'polygon')
   ) {
-    ev.preventDefault();
     commitMultiVertexMeasureDraft();
   }
 }
@@ -1495,6 +1644,8 @@ function resetSearchForSceneChange(): void {
   snapBasePoint.value = null;
   clearMeasureDraft();
   clearTwoPointCalState();
+  twoPointPending.value = null;
+  calibrationTargetSpace.value = null;
   hoverMeasureSpace.value = null;
   selectedMeasureId.value = null;
   redrawSearchOverlay();
@@ -1767,9 +1918,10 @@ async function closeDrawing(docId: string): Promise<void> {
     searchIndexLoadedKeys.delete(key);
     inFlightSearchLoads.delete(key);
     completedThumbnailScenes.delete(key);
-    measureStore.clearSession(key);
+    measureStore.disposeSession(key);
     delete nextThumbs[key];
   }
+  measureStore.disposeDocument(docId);
   measureVersion.value += 1;
   thumbnailsBySceneKey.value = nextThumbs;
 
@@ -2109,6 +2261,11 @@ async function handleToggleFullscreen(): Promise<void> {
 
 function handleCanvasContextMenu(ev: MouseEvent): void {
   ev.preventDefault();
+  if (twoPointCalActive.value) {
+    clearTwoPointCalState();
+    measureCalibrationOpen.value = true;
+    return;
+  }
   if (measureActive.value && hasMeasureDraft.value) {
     if (!commitMultiVertexMeasureDraft()) {
       clearMeasureDraft();
@@ -2150,7 +2307,9 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   }
 
   if (ev.key === 'Escape') {
-    if (ev.defaultPrevented) return;
+    if (ev.defaultPrevented || settingsOpen.value || measureCalibrationOpen.value || hasOpenModalDialog()) {
+      return;
+    }
     if (contextMenu.value.open) {
       closeContextMenu();
       return;
@@ -2467,6 +2626,7 @@ onUnmounted(() => {
         :items="activeMeasureItems"
         :selected-id="selectedMeasureId"
         :draft="measureDraftOverlay"
+        :get-viewport-clip-polygon="getViewportClipPolygonRte"
         @select="selectedMeasureId = $event"
         @update:callout-offset="handleUpdateCalloutOffset"
       />
@@ -2936,12 +3096,15 @@ onUnmounted(() => {
     <MeasureCalibrationDialog
       :open="measureCalibrationOpen"
       :active-space="activeMeasureSpace"
+      :available-spaces="availableMeasureSpaces"
       :calibration-factor="activeCalibrationFactor"
+      :calibration-preset-label="activeCalibrationState.presetLabel"
       :precision="measurePrecision"
       :source-unit-override="measureSourceUnitOverride"
       :detected-ins-units="activeMeasureUnitMeta.insUnits"
-      :two-point-raw-length="twoPointRawLength"
+      :two-point-raw-length="activeTwoPointRawLength"
       @close="measureCalibrationOpen = false"
+      @select-space="handleSelectCalibrationSpace"
       @apply-preset="handleApplyCalibrationPreset"
       @apply-factor="handleApplyCalibrationFactor"
       @reset-calibration="handleResetCalibration"

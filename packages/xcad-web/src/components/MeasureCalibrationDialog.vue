@@ -2,6 +2,7 @@
 import { RiCrosshair2Line, RiRefreshLine } from '@remixicon/vue';
 import {
   CALIBRATION_PRESET_FACTORS,
+  makeMeasureSpaceKey,
   type MeasureDisplayUnit,
   type MeasureSpaceDescriptor,
 } from '@xcad/sdk';
@@ -48,13 +49,17 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     activeSpace: MeasureSpaceDescriptor;
+    availableSpaces?: readonly MeasureSpaceDescriptor[];
     calibrationFactor: number;
+    calibrationPresetLabel?: string | null;
     precision: number;
     sourceUnitOverride: number | null;
     detectedInsUnits?: number;
     twoPointRawLength?: number | null;
   }>(),
   {
+    availableSpaces: () => [],
+    calibrationPresetLabel: null,
     detectedInsUnits: 4,
     twoPointRawLength: null,
   },
@@ -62,6 +67,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   close: [];
+  selectSpace: [space: MeasureSpaceDescriptor];
   applyPreset: [presetKey: string];
   applyFactor: [factor: number];
   resetCalibration: [];
@@ -71,19 +77,48 @@ const emit = defineEmits<{
   'update:sourceUnitOverride': [code: number | null];
 }>();
 
-const selectedPreset = ref<string>('');
+function resolveMatchingPreset(factor: number, presetLabel: string | null | undefined): string {
+  if (presetLabel && presetLabel in CALIBRATION_PRESET_FACTORS) {
+    return presetLabel;
+  }
+  for (const [key, val] of Object.entries(CALIBRATION_PRESET_FACTORS)) {
+    if (Math.abs(val - factor) < 1e-6) {
+      return key;
+    }
+  }
+  return '';
+}
+
+const selectedPreset = ref<string>(
+  resolveMatchingPreset(props.calibrationFactor, props.calibrationPresetLabel),
+);
 const customFactorText = ref<string>(String(props.calibrationFactor));
 const realLengthText = ref<string>('');
 const realLengthUnit = ref<MeasureDisplayUnit>('mm');
 
 watch(
-  () => props.calibrationFactor,
-  (val) => {
-    customFactorText.value = Number.isFinite(val) ? String(Number(val.toFixed(6))) : '1';
+  () => [props.open, props.activeSpace, props.calibrationFactor, props.calibrationPresetLabel] as const,
+  ([, , factor, presetLabel]) => {
+    customFactorText.value = Number.isFinite(factor) ? String(Number(factor.toFixed(6))) : '1';
+    selectedPreset.value = resolveMatchingPreset(factor, presetLabel);
   },
 );
 
 const activeSpaceLabel = computed(() => formatMeasureSpaceBadge(props.activeSpace));
+const activeSpaceKey = computed(() => makeMeasureSpaceKey(props.activeSpace));
+const spaceOptions = computed<SelectOption[]>(() =>
+  props.availableSpaces.map((sp) => ({
+    value: makeMeasureSpaceKey(sp),
+    label: formatMeasureSpaceBadge(sp),
+  })),
+);
+
+function handleSpaceSelect(spaceKey: string): void {
+  const match = props.availableSpaces.find((sp) => makeMeasureSpaceKey(sp) === spaceKey);
+  if (match) {
+    emit('selectSpace', match);
+  }
+}
 
 const sourceUnitSelectValue = computed(() =>
   props.sourceUnitOverride === null ? 'auto' : String(props.sourceUnitOverride),
@@ -146,19 +181,32 @@ function handleRealUnitChange(val: string): void {
     @close="emit('close')"
   >
     <!-- Active Space Scope Banner -->
-    <div class="flex items-center justify-between gap-2 px-4 py-2.5 border-b border-border bg-surface-hover">
-      <div class="flex flex-col gap-0.5 min-w-0">
-        <span class="text-meta text-text-secondary">当前校准空间（各视口与图纸空间独立隔离）</span>
-        <span
-          class="text-body font-medium text-foreground truncate"
-          data-testid="cal-active-space"
-        >
-          {{ activeSpaceLabel }}
-        </span>
+    <div class="flex flex-col gap-2 px-4 py-2.5 border-b border-border bg-surface-hover">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex flex-col gap-0.5 min-w-0">
+          <span class="text-meta text-text-secondary">当前校准空间（各视口与图纸空间独立隔离）</span>
+          <span
+            class="text-body font-medium text-foreground truncate"
+            data-testid="cal-active-space"
+          >
+            {{ activeSpaceLabel }}
+          </span>
+        </div>
+        <Badge mono data-testid="cal-current-factor">
+          ×{{ calibrationFactor.toFixed(4) }}
+        </Badge>
       </div>
-      <Badge mono data-testid="cal-current-factor">
-        ×{{ calibrationFactor.toFixed(4) }}
-      </Badge>
+      <div v-if="spaceOptions.length > 1" class="flex items-center gap-2">
+        <span class="text-meta text-text-secondary shrink-0">切换目标空间</span>
+        <Select
+          :model-value="activeSpaceKey"
+          :options="spaceOptions"
+          class="flex-1 min-h-7 py-0 text-control"
+          aria-label="选择校准目标空间"
+          data-testid="cal-space-select"
+          @update:model-value="handleSpaceSelect"
+        />
+      </div>
     </div>
 
     <!-- Preset & Custom Calibration Factor -->

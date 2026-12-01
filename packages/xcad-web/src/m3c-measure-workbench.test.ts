@@ -69,6 +69,7 @@ function makeMockCanvas(width = 800, height = 600) {
     rect: vi.fn((...args: unknown[]) => calls.push({ method: 'rect', args })),
     stroke: vi.fn(() => calls.push({ method: 'stroke', args: [] })),
     fill: vi.fn((...args: unknown[]) => calls.push({ method: 'fill', args })),
+    clip: vi.fn((...args: unknown[]) => calls.push({ method: 'clip', args })),
     setLineDash: vi.fn((...args: unknown[]) => calls.push({ method: 'setLineDash', args })),
   };
   const canvas = {
@@ -444,6 +445,92 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);
 
     wrapper.unmount();
+    client.dispose();
+  });
+
+  it('guards modal Escape from exiting measure mode, clips viewport overlays, draws 3-pt angle draft from vertex, and supports dialog space switcher', async () => {
+    // 1. Viewport overlay ctx.clip('evenodd') + 3-pt angle draft ray from vertex screenPts[0]
+    const items = makeSampleEvaluations();
+    const cam = new CadCamera();
+    cam.setViewport(800, 600, 1);
+    cam.fitExtents([0, 0, 100, 50]);
+
+    const { canvas, calls } = makeMockCanvas(800, 600);
+    drawMeasurementOverlay(
+      canvas,
+      cam,
+      items,
+      null,
+      {
+        tool: 'angle',
+        areaMode: 'ring',
+        angleMode: 'three-point',
+        pointsRte: [
+          [10, 10],
+          [80, 10],
+        ],
+        firstLineRte: null,
+        cursorRte: [10, 45],
+        livePreviewText: '90.00°',
+        twoPointCalActive: false,
+        twoPointCalPointsRte: [],
+      },
+      (vpId) =>
+        vpId === 2
+          ? [
+              [0, 0],
+              [100, 0],
+              [100, 50],
+              [0, 50],
+            ]
+          : null,
+    );
+    expect(calls.some((c) => c.method === 'clip' && c.args[0] === 'evenodd')).toBe(true);
+    const vScreen = cam.worldToScreen(10, 10);
+    const dashIdx = calls.findIndex(
+      (c) => c.method === 'setLineDash' && Array.isArray(c.args[0]) && c.args[0].length > 0,
+    );
+    expect(dashIdx).toBeGreaterThan(-1);
+    const moveAfterDash = calls.slice(dashIdx).find((c) => c.method === 'moveTo');
+    expect(moveAfterDash?.args[0]).toBeCloseTo(vScreen[0], 3);
+    expect(moveAfterDash?.args[1]).toBeCloseTo(vScreen[1], 3);
+
+    // 2. MeasureCalibrationDialog space selector + preset sync
+    const paperSpace: MeasureSpaceDescriptor = {
+      kind: 'paper',
+      spaceCode: 0,
+      viewportId: 0,
+      viewportScale: 1,
+      linearScale: 1,
+      isTilted3dProjection: false,
+    };
+    const dlg = mount(MeasureCalibrationDialog, {
+      props: {
+        open: true,
+        activeSpace: paperSpace,
+        availableSpaces: [paperSpace, VP_1_100_TILTED],
+        calibrationFactor: 1,
+        calibrationPresetLabel: '1:1',
+        precision: 2,
+        sourceUnitOverride: null,
+      },
+    });
+    expect(dlg.find('[data-testid="cal-space-select"]').exists()).toBe(true);
+    await dlg.get('[data-testid="cal-space-select"]').setValue('vp:2');
+    expect(dlg.emitted('selectSpace')?.[0]?.[0]).toEqual(VP_1_100_TILTED);
+    dlg.unmount();
+
+    // 3. Pressing Escape while MeasureCalibrationDialog is open does NOT exit measurement mode
+    const client = createStubClient();
+    const app = mount(App, { props: { client }, attachTo: document.body });
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
+    await nextTick();
+    await app.get('[data-testid="btn-measure-calibration"]').trigger('click');
+    await nextTick();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await nextTick();
+    expect(app.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
+    app.unmount();
     client.dispose();
   });
 });

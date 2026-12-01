@@ -290,7 +290,9 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await clickWorld(40, 90);
     await clickWorld(15, 105); // unambiguously on 45-deg line (0,90)-(60,150), below y=120 and clear of top toolbar
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(1);
-    await expect(page.locator('[data-measure-kind="angle"]').first()).toContainText('45.00°');
+    await expect(
+      page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-primary'),
+    ).toHaveText('45.00°');
 
     // Parallel lines: (0,90)-(80,90) and (0,120)-(80,120)
     await clickWorld(40, 90);
@@ -410,6 +412,9 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     // 3. Space-isolated 2-point reference calibration on PaperSheet (100 mm raw -> 200 mm real = 2.0x)
     await page.getByTestId('btn-measure-calibration').click();
     await expect(page.getByTestId('measure-calibration-dialog')).toBeVisible();
+    // On Paper layouts, dialog must resolve a Paper Space target (never Model Space) and expose space selector
+    await expect(page.getByTestId('cal-active-space')).not.toContainText('模型空间');
+    await expect(page.getByTestId('cal-space-select')).toBeVisible();
     await page.getByTestId('btn-cal-pick-two-points').click();
     await expect(page.getByTestId('measure-calibration-dialog')).not.toBeVisible();
 

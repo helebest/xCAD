@@ -261,7 +261,7 @@ export class XCadViewer {
   private readonly onPointerUpBound: (ev: PointerEvent) => void;
   private readonly onPointerCancelBound: () => void;
   private readonly onWheelBound: (ev: WheelEvent) => void;
-  private readonly onDblClickBound: () => void;
+  private readonly onDblClickBound: (ev: MouseEvent) => void;
 
   constructor(canvas: HTMLCanvasElement, options: XCadViewerOptions = {}) {
     this.canvas = canvas;
@@ -316,7 +316,11 @@ export class XCadViewer {
     this.onPointerUpBound = (ev) => this.handlePointerUp(ev);
     this.onPointerCancelBound = () => this.handlePointerCancel();
     this.onWheelBound = (ev) => this.handleWheel(ev);
-    this.onDblClickBound = () => this.fitExtents();
+    this.onDblClickBound = (ev) => {
+      if (!ev.defaultPrevented) {
+        this.fitExtents();
+      }
+    };
 
     canvas.addEventListener('pointerdown', this.onPointerDownBound);
     canvas.addEventListener('pointermove', this.onPointerMoveBound);
@@ -927,6 +931,77 @@ export class XCadViewer {
     return (res[0] ?? 0) !== 0;
   }
 
+  /** Lists all calibratable measurement spaces for a loaded scene (`Model` OR `[PaperSheet, ...VPT0]`). */
+  getAvailableMeasureSpaces(sceneKey = this.activeSceneKey): MeasureSpaceDescriptor[] {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record || !this.isPaperRecord(record)) {
+      return [
+        {
+          kind: 'model',
+          spaceCode: -1,
+          viewportId: null,
+          viewportScale: 1,
+          linearScale: 1,
+          isTilted3dProjection: false,
+        },
+      ];
+    }
+    const spaces: MeasureSpaceDescriptor[] = [this.buildSpaceDescriptorFromCode(record, 0)];
+    const seenIds = new Set<number>();
+    for (const vp of record.summary.viewports) {
+      if (vp.viewportId > 0 && !seenIds.has(vp.viewportId)) {
+        seenIds.add(vp.viewportId);
+        spaces.push(this.buildSpaceDescriptorFromCode(record, vp.viewportId));
+      }
+    }
+    return spaces;
+  }
+
+  /**
+   * Returns the RTE-space clip polygon (`VPC0` polygon or `paperCenterRte ± 0.5 * paperSize` rect)
+   * for a Paper-Space viewport (`viewportId > 0`), or `null` for Model / PaperSheet spaces.
+   */
+  getViewportClipPolygonRte(
+    viewportId: number,
+    sceneKey = this.activeSceneKey,
+  ): [number, number][] | null {
+    this.assertActive();
+    if (viewportId <= 0) return null;
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record) return null;
+    const vp = record.summary.viewports.find((v) => v.viewportId === viewportId);
+    if (!vp) return null;
+
+    if (
+      vp.clipVertCount >= 3 &&
+      record.vpc0Bytes.byteLength >= (vp.clipVertStart + vp.clipVertCount) * 8
+    ) {
+      const dv = new DataView(
+        record.vpc0Bytes.buffer,
+        record.vpc0Bytes.byteOffset,
+        record.vpc0Bytes.byteLength,
+      );
+      const poly: [number, number][] = [];
+      for (let i = 0; i < vp.clipVertCount; i += 1) {
+        const off = (vp.clipVertStart + i) * 8;
+        poly.push([dv.getFloat32(off, true), dv.getFloat32(off + 4, true)]);
+      }
+      return poly;
+    }
+
+    const [cx, cy] = vp.paperCenterRte;
+    const hx = 0.5 * Math.abs(vp.paperSize[0]);
+    const hy = 0.5 * Math.abs(vp.paperSize[1]);
+    if (!(hx > 0 && hy > 0)) return null;
+    return [
+      [cx - hx, cy - hy],
+      [cx + hx, cy - hy],
+      [cx + hx, cy + hy],
+      [cx - hx, cy + hy],
+    ];
+  }
+
   /** `M-05`: True-scale coordinate readout at `(worldX, worldY)`. */
   measureCoordinateAtWorld(
     worldX: number,
@@ -950,13 +1025,13 @@ export class XCadViewer {
     }
     const rteX = worldX - record.camera.originX;
     const rteY = worldY - record.camera.originY;
-    const { true2, wcs3 } = this.unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
+    const { wcs3 } = this.unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
     return {
       kind: 'coordinate',
       space: resolvedSpace,
       spaceKey: makeMeasureSpaceKey(resolvedSpace),
-      rawX: true2[0],
-      rawY: true2[1],
+      rawX: wcs3[0],
+      rawY: wcs3[1],
       wcs3d: wcs3,
       pointRte: [rteX, rteY],
     };
@@ -1158,6 +1233,35 @@ export class XCadViewer {
     }
     const res = xcad_measure_eval(MEASURE_EVAL_OP_POLYGON_AREA, flatTrue);
     if (res.length < 4 || res[3]! !== 0) return null;
+    const isSelfIntersecting = res[2]! !== 0;
+
+    // Area-weighted polygon centroid in rebased RTE coordinates (fallback to vertex mean if degenerate/self-intersecting).
+    let centroidX = cx;
+    let centroidY = cy;
+    if (!isSelfIntersecting && pointsRte.length >= 3) {
+      let twiceArea = 0;
+      let sumX = 0;
+      let sumY = 0;
+      const n = pointsRte.length;
+      for (let i = 0; i < n; i += 1) {
+        const a = pointsRte[i]!;
+        const b = pointsRte[(i + 1) % n]!;
+        const ax = a[0] - cx;
+        const ay = a[1] - cy;
+        const bx = b[0] - cx;
+        const by = b[1] - cy;
+        const cross = ax * by - bx * ay;
+        twiceArea += cross;
+        sumX += (ax + bx) * cross;
+        sumY += (ay + by) * cross;
+      }
+      const extent = Math.max(maxX - minX, maxY - minY);
+      if (Math.abs(twiceArea) > 1e-12 * extent * extent) {
+        centroidX = cx + sumX / (3 * twiceArea);
+        centroidY = cy + sumY / (3 * twiceArea);
+      }
+    }
+
     return {
       kind: 'area',
       mode: 'polygon',
@@ -1165,10 +1269,10 @@ export class XCadViewer {
       spaceKey: makeMeasureSpaceKey(resolvedSpace),
       rawArea: res[0]!,
       rawPerimeter: res[1]!,
-      isSelfIntersecting: res[2]! !== 0,
+      isSelfIntersecting,
       pointsRte,
       ringLoopsRte: [pointsRte],
-      centroidRte: [cx, cy],
+      centroidRte: [centroidX, centroidY],
       bboxRte: [minX, minY, maxX, maxY],
     };
   }
@@ -1203,7 +1307,12 @@ export class XCadViewer {
         cur ? 1 : 0, cur ? cur[0] : 0, cur ? cur[1] : 0,
       ]),
     );
-    // Compute approximate RTE intersection for overlay anchor.
+    const isParallel = (raw[6] ?? 1) !== 0;
+    const vertexTrue: [number, number] = [raw[4] ?? 0, raw[5] ?? 0];
+    const ray1AngleRad = raw[7] ?? 0;
+    const ray2AngleRad = raw[8] ?? 0;
+
+    // Compute RTE intersection for overlay anchor, gated on `!isParallel` and length-relative determinant.
     const ptsRte: [number, number][] = [
       [lineA[0].x - ox, lineA[0].y - oy],
       [lineA[1].x - ox, lineA[1].y - oy],
@@ -1212,15 +1321,68 @@ export class XCadViewer {
     ];
     const da = [ptsRte[1]![0] - ptsRte[0]![0], ptsRte[1]![1] - ptsRte[0]![1]];
     const db = [ptsRte[3]![0] - ptsRte[2]![0], ptsRte[3]![1] - ptsRte[2]![1]];
+    const la = Math.hypot(da[0]!, da[1]!);
+    const lb = Math.hypot(db[0]!, db[1]!);
     const cr = da[0]! * db[1]! - da[1]! * db[0]!;
     let vertexRte: [number, number] = [
       0.25 * (ptsRte[0]![0] + ptsRte[1]![0] + ptsRte[2]![0] + ptsRte[3]![0]),
       0.25 * (ptsRte[0]![1] + ptsRte[1]![1] + ptsRte[2]![1] + ptsRte[3]![1]),
     ];
-    if (Math.abs(cr) > 1e-12) {
-      const t = ((ptsRte[2]![0] - ptsRte[0]![0]) * db[1]! - (ptsRte[2]![1] - ptsRte[0]![1]) * db[0]!) / cr;
+    if (!isParallel && la > 1e-12 && lb > 1e-12 && Math.abs(cr) > 1e-9 * la * lb) {
+      const t =
+        ((ptsRte[2]![0] - ptsRte[0]![0]) * db[1]! - (ptsRte[2]![1] - ptsRte[0]![1]) * db[0]!) / cr;
       vertexRte = [ptsRte[0]![0] + t * da[0]!, ptsRte[0]![1] + t * da[1]!];
     }
+
+    // Match the active true-space sector rays back to RTE-space ray directions so twisted/mirrored VPT0 arcs align.
+    let ray1RteAngleRad = ray1AngleRad;
+    let ray2RteAngleRad = ray2AngleRad;
+    if (!isParallel && la > 1e-12 && lb > 1e-12) {
+      const candDirs: [number, number][] = [
+        [da[0]! / la, da[1]! / la],
+        [-da[0]! / la, -da[1]! / la],
+        [db[0]! / lb, db[1]! / lb],
+        [-db[0]! / lb, -db[1]! / lb],
+      ];
+      const step = Math.max(1e-3, Math.min(la, lb) * 0.25);
+      const baseTrue = record
+        ? this.unprojectRteWithRecord(record, resolvedSpace, vertexRte[0], vertexRte[1]).true2
+        : vertexTrue;
+      const mapped = candDirs.map((dir) => {
+        const probeRte: [number, number] = [
+          vertexRte[0] + dir[0] * step,
+          vertexRte[1] + dir[1] * step,
+        ];
+        const probeTrue = record
+          ? this.unprojectRteWithRecord(record, resolvedSpace, probeRte[0], probeRte[1]).true2
+          : probeRte;
+        return {
+          rteAng: Math.atan2(dir[1], dir[0]),
+          trueAng: Math.atan2(probeTrue[1] - baseTrue[1], probeTrue[0] - baseTrue[0]),
+        };
+      });
+      const angDist = (a: number, b: number) => {
+        let d = (a - b) % (Math.PI * 2);
+        if (d > Math.PI) d -= Math.PI * 2;
+        if (d < -Math.PI) d += Math.PI * 2;
+        return Math.abs(d);
+      };
+      const pickClosestRteAng = (targetTrueAng: number): number => {
+        let best = mapped[0]!;
+        let bestErr = angDist(best.trueAng, targetTrueAng);
+        for (let i = 1; i < mapped.length; i += 1) {
+          const err = angDist(mapped[i]!.trueAng, targetTrueAng);
+          if (err < bestErr) {
+            bestErr = err;
+            best = mapped[i]!;
+          }
+        }
+        return best.rteAng;
+      };
+      ray1RteAngleRad = pickClosestRteAng(ray1AngleRad);
+      ray2RteAngleRad = pickClosestRteAng(ray2AngleRad);
+    }
+
     return {
       kind: 'angle',
       mode: 'two-line',
@@ -1228,11 +1390,13 @@ export class XCadViewer {
       spaceKey: makeMeasureSpaceKey(resolvedSpace),
       angleDeg: raw[1] ?? 0,
       supplementaryDeg: raw[3] ?? 180,
-      isParallel: (raw[6] ?? 1) !== 0,
+      isParallel,
       vertexRte,
-      vertexTrue: [raw[4] ?? 0, raw[5] ?? 0],
-      ray1AngleRad: raw[7] ?? 0,
-      ray2AngleRad: raw[8] ?? 0,
+      vertexTrue,
+      ray1AngleRad,
+      ray2AngleRad,
+      ray1RteAngleRad,
+      ray2RteAngleRad,
       pointsRte: ptsRte,
     };
   }
@@ -1263,6 +1427,8 @@ export class XCadViewer {
       new Float64Array([v[0], v[1], a[0], a[1], b[0], b[1]]),
     );
     const vRte: [number, number] = [vertexWorld.x - ox, vertexWorld.y - oy];
+    const p1Rte: [number, number] = [p1World.x - ox, p1World.y - oy];
+    const p2Rte: [number, number] = [p2World.x - ox, p2World.y - oy];
     return {
       kind: 'angle',
       mode: 'three-point',
@@ -1275,7 +1441,9 @@ export class XCadViewer {
       vertexTrue: [raw[4] ?? v[0], raw[5] ?? v[1]],
       ray1AngleRad: raw[7] ?? 0,
       ray2AngleRad: raw[8] ?? 0,
-      pointsRte: [vRte, [p1World.x - ox, p1World.y - oy], [p2World.x - ox, p2World.y - oy]],
+      ray1RteAngleRad: Math.atan2(p1Rte[1] - vRte[1], p1Rte[0] - vRte[0]),
+      ray2RteAngleRad: Math.atan2(p2Rte[1] - vRte[1], p2Rte[0] - vRte[0]),
+      pointsRte: [vRte, p1Rte, p2Rte],
     };
   }
 
@@ -1945,6 +2113,7 @@ export class XCadViewer {
     }
     this.renderer.removeScene(sceneKey);
     this.workerBridge.evictScene(sceneKey);
+    this.measurementStore.disposeSession(sceneKey);
 
     if (this.activeSceneKey === sceneKey && !this.disposed) {
       this.viewerLoadSeq += 1;

@@ -37,14 +37,22 @@ const emit = defineEmits<{
 const copiedId = ref<string | null>(null);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 
-function handleCopy(item: EvaluatedMeasurement): void {
+async function handleCopy(item: EvaluatedMeasurement): Promise<void> {
   emit('copy', item);
-  copiedId.value = item.record.id;
-  if (copiedTimer) clearTimeout(copiedTimer);
-  copiedTimer = setTimeout(() => {
+  if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(formatEvaluatedPrimary(item));
+    copiedId.value = item.record.id;
+    if (copiedTimer) clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => {
+      copiedId.value = null;
+      copiedTimer = null;
+    }, 1200);
+  } catch {
     copiedId.value = null;
-    copiedTimer = null;
-  }, 1200);
+  }
 }
 
 onUnmounted(() => {

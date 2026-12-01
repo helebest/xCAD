@@ -641,43 +641,6 @@ fn point_in_ring_evenodd(
     inside
 }
 
-fn dist_to_ring_boundary(
-    pt: [f64; 2],
-    ring: &XcfRingRecord,
-    loops: &[XcfRingLoop],
-    verts: &[XcfRingVertex],
-) -> f64 {
-    let l_start = ring.loop_start as usize;
-    let l_end = l_start.saturating_add(ring.loop_count as usize);
-    let Some(ring_loops) = loops.get(l_start..l_end) else {
-        return f64::INFINITY;
-    };
-    let mut best_sq = f64::INFINITY;
-    for lp in ring_loops {
-        let v_start = lp.vert_start as usize;
-        let v_end = v_start.saturating_add(lp.vert_count as usize);
-        let Some(vs) = verts.get(v_start..v_end) else {
-            continue;
-        };
-        let n = vs.len();
-        if n < 2 {
-            continue;
-        }
-        for i in 0..n {
-            let a = [f64::from(vs[i].pos_rte[0]), f64::from(vs[i].pos_rte[1])];
-            let b = [
-                f64::from(vs[(i + 1) % n].pos_rte[0]),
-                f64::from(vs[(i + 1) % n].pos_rte[1]),
-            ];
-            let (_, d_sq) = closest_pt_on_seg(pt, a, b);
-            if d_sq < best_sq {
-                best_sq = d_sq;
-            }
-        }
-    }
-    best_sq.sqrt()
-}
-
 #[inline]
 fn is_layer_visible(layer_id: u16, bitset: &[u32]) -> bool {
     if bitset.is_empty() {
@@ -689,14 +652,18 @@ fn is_layer_visible(layer_id: u16, bitset: &[u32]) -> bool {
 }
 
 #[inline]
-fn wrap_tau_snap(mut a: f64) -> f64 {
-    while a < 0.0 {
-        a += TAU;
+fn wrap_tau_snap(a: f64) -> f64 {
+    if !a.is_finite() {
+        return 0.0;
     }
-    while a >= TAU {
-        a -= TAU;
+    let r = a - (a / TAU).floor() * TAU;
+    if r >= TAU {
+        0.0
+    } else if r < 0.0 {
+        r + TAU
+    } else {
+        r
     }
-    a
 }
 
 #[inline]
@@ -1157,6 +1124,47 @@ impl SnapScene {
             }
         }
         best
+    }
+
+    /// Computes distance from `pt` to the viewport-clipped visible boundary of `ring`.
+    fn dist_to_visible_ring_boundary(
+        &self,
+        pt: [f64; 2],
+        ring: &XcfRingRecord,
+        loops: &[XcfRingLoop],
+        verts: &[XcfRingVertex],
+    ) -> f64 {
+        let l_start = ring.loop_start as usize;
+        let l_end = l_start.saturating_add(ring.loop_count as usize);
+        let Some(ring_loops) = loops.get(l_start..l_end) else {
+            return f64::INFINITY;
+        };
+        let mut best_sq = f64::INFINITY;
+        for lp in ring_loops {
+            let v_start = lp.vert_start as usize;
+            let v_end = v_start.saturating_add(lp.vert_count as usize);
+            let Some(vs) = verts.get(v_start..v_end) else {
+                continue;
+            };
+            let n = vs.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let a = [f64::from(vs[i].pos_rte[0]), f64::from(vs[i].pos_rte[1])];
+                let b = [
+                    f64::from(vs[(i + 1) % n].pos_rte[0]),
+                    f64::from(vs[(i + 1) % n].pos_rte[1]),
+                ];
+                if let Some((_, d_sq)) = self.closest_visible_pt_on_seg(pt, a, b, ring.viewport_id)
+                {
+                    if d_sq < best_sq {
+                        best_sq = d_sq;
+                    }
+                }
+            }
+        }
+        best_sq.sqrt()
     }
 
     #[inline(never)]
@@ -1764,8 +1772,12 @@ impl SnapScene {
                 if !self.point_passes_viewport(cursor_rte, ring.viewport_id) {
                     continue;
                 }
-                let b_dist =
-                    dist_to_ring_boundary(cursor_rte, &ring, &slot.ring_loops, &slot.ring_verts);
+                let b_dist = self.dist_to_visible_ring_boundary(
+                    cursor_rte,
+                    &ring,
+                    &slot.ring_loops,
+                    &slot.ring_verts,
+                );
                 let inside =
                     point_in_ring_evenodd(cursor_rte, &ring, &slot.ring_loops, &slot.ring_verts);
                 if !inside && b_dist > radius_rte {

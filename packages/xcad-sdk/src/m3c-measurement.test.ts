@@ -11,6 +11,7 @@ import {
   XCF_VPT0_RECORD_BYTES,
   computeXcfRawChecksumParts,
   ensureCoreInitialized,
+  xcadInsunitsToMm,
 } from 'xcad-wasm-worker';
 import { XCadViewer } from './index.js';
 import {
@@ -597,5 +598,87 @@ describe('M3c XCadViewer End-to-End WASM Measurement APIs (Cycle 11)', () => {
     } finally {
       viewer.dispose();
     }
+  });
+
+  it('keeps INSUNITS TS table in parity with WASM, scopes sourceUnitOverride per drawing, formats 3-pt 180deg straight angle, and disposes sessions/docs cleanly', () => {
+    // 1. 100% parity between pure-TS resolveInsunitsToMm and WASM xcadInsunitsToMm across 0..=24
+    for (let code = 0; code <= 24; code += 1) {
+      for (const meas of [0, 1]) {
+        expect(resolveInsunitsToMm(code, meas, null)).toBeCloseTo(
+          xcadInsunitsToMm(code, meas, null),
+          12,
+        );
+      }
+    }
+
+    // 2. Per-drawing sourceUnitOverride isolation (docA -> meters does NOT affect docB in mm)
+    const store = new MeasurementSessionStore();
+    const sA = 'docA:model';
+    const sB = 'docB:model';
+    const lenA = store.addItem(sA, {
+      kind: 'length',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawLength: 2.0,
+      rawDx: 2.0,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [2, 0],
+      p0True: [0, 0],
+      p1True: [2, 0],
+    });
+    const lenB = store.addItem(sB, {
+      kind: 'length',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawLength: 50.0,
+      rawDx: 50.0,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [50, 0],
+      p0True: [0, 0],
+      p1True: [50, 0],
+    });
+    store.setSourceUnitOverride(6, sA); // 6 = meters ONLY on docA
+    const metaMm = { insUnits: 4, measurement: 1 };
+    expect(store.evaluateItem(lenA, metaMm).primaryValue).toBeCloseTo(2000, 6);
+    expect(store.evaluateItem(lenB, metaMm).primaryValue).toBeCloseTo(50, 6);
+
+    // 3. 3-point straight 180deg angle must format as 180.00° (NOT 0.00° Parallel)
+    const straight3pt = store.addItem(sB, {
+      kind: 'angle',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      angleDeg: 180,
+      supplementaryDeg: 0,
+      isParallel: true,
+      vertexRte: [0, 0],
+      vertexTrue: [0, 0],
+      ray1AngleRad: 0,
+      ray2AngleRad: Math.PI,
+      ray1RteAngleRad: 0,
+      ray2RteAngleRad: Math.PI,
+      pointsRte: [
+        [0, 0],
+        [10, 0],
+        [-10, 0],
+      ],
+    });
+    expect(store.evaluateItem(straight3pt, metaMm).primaryFormatted).toBe('180.00°');
+
+    // 4. disposeSession & disposeDocument release records, calibrations, and per-doc overrides
+    store.setCalibrationFactor(sA, 'model', 3.0);
+    store.disposeDocument('docA');
+    expect(store.getItems(sA)).toHaveLength(0);
+    expect(store.getCalibration(sA, 'model').factor).toBe(1.0);
+    expect(store.getSourceUnitOverride(sA)).toBeNull();
+    expect(store.getItems(sB)).toHaveLength(2);
+    store.setCalibrationFactor(sB, 'model', 2.5);
+    store.disposeSession(sB);
+    expect(store.getItems(sB)).toHaveLength(0);
+    expect(store.getCalibration(sB, 'model').factor).toBe(1.0);
   });
 });

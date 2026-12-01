@@ -17,6 +17,7 @@ const props = defineProps<{
   items: readonly EvaluatedMeasurement[];
   selectedId: string | null;
   draft: MeasureDraftOverlayState | null;
+  getViewportClipPolygon?: ((viewportId: number) => readonly [number, number][] | null) | undefined;
 }>();
 
 const emit = defineEmits<{
@@ -77,7 +78,14 @@ const draftReadoutPosition = computed<{ leftPx: number; topPx: number; text: str
 function redraw(): void {
   const canvas = canvasRef.value;
   if (!canvas || !props.camera) return;
-  drawMeasurementOverlay(canvas, props.camera, props.items, props.selectedId, props.draft);
+  drawMeasurementOverlay(
+    canvas,
+    props.camera,
+    props.items,
+    props.selectedId,
+    props.draft,
+    props.getViewportClipPolygon,
+  );
 }
 
 watch(
@@ -184,7 +192,10 @@ defineExpose({ redraw });
           <span class="text-meta text-text-secondary shrink-0">
             {{ MEASURE_TOOL_LABELS[callout.item.record.kind] }}
           </span>
-          <span class="font-mono text-control font-medium text-foreground tabular-nums whitespace-nowrap">
+          <span
+            class="font-mono text-control font-medium text-foreground tabular-nums whitespace-nowrap"
+            data-testid="measure-callout-primary"
+          >
             {{ callout.primaryText }}
           </span>
         </div>
