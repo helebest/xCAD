@@ -1,7 +1,7 @@
 //! Compact Hilbert R-Tree spatial snap pack builder and sub-50us 7-level OSnap + primitive picker.
 //!
 //! Zero external geometry dependencies — designed to run identically natively and inside
-//! `wasm32-unknown-unknown` (`< 150 KiB` total WASM budget).
+//! `wasm32-unknown-unknown` (`< 256 KiB` total WASM budget).
 
 use crate::xcf::{
     unpack_order_flags, XcfArcRecord, XcfClipVertex, XcfLineRecord, XcfRingLoop, XcfRingRecord,

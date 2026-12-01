@@ -23,12 +23,12 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(rail).toHaveAttribute('aria-orientation', 'vertical');
 
     const railButtons = rail.locator('button');
-    await expect(railButtons).toHaveCount(5);
+    await expect(railButtons).toHaveCount(7);
 
     // Focus first button and traverse via ArrowDown / End / Home
     const fitBtn = page.getByTestId('tool-fit');
     const zoomBtn = page.getByTestId('tool-zoom-window');
-    const measureBtn = page.getByTestId('tool-measure');
+    const bookmarksBtn = page.getByTestId('tool-bookmarks');
 
     await fitBtn.focus();
     await expect(fitBtn).toBeFocused();
@@ -37,7 +37,7 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(zoomBtn).toBeFocused();
 
     await page.keyboard.press('End');
-    await expect(measureBtn).toBeFocused();
+    await expect(bookmarksBtn).toBeFocused();
 
     await page.keyboard.press('Home');
     await expect(fitBtn).toBeFocused();

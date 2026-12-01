@@ -2,6 +2,7 @@
 compile_error!("XCF v1 requires little-endian target");
 
 pub mod aci;
+pub mod markup;
 pub mod math;
 pub mod measure;
 pub mod snap;
@@ -10,6 +11,10 @@ pub mod xcf;
 
 pub use aci::{
     aci7_auto_invert, aci_to_rgb, aci_to_rgba, is_light_background, resolve_entity_rgba, ACI_RGB,
+};
+pub use markup::{
+    apply_grip_drag, centripetal_catmull_rom, hit_test_markup, rdp_simplify, tessellate_markup,
+    GripKind, MarkupGrip, MarkupHit, MarkupKind, MarkupTessellation, StampPreset,
 };
 pub use math::{
     arbitrary_axis_basis, compute_rte_origin, rte_to_wcs, solve_similarity_2pt, wcs_to_rte, Mat3d,
@@ -570,6 +575,88 @@ pub fn xcad_solve_similarity_2pt(args: &[f64]) -> Vec<f64> {
 impl Default for WasmSnapScene {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Stateful zero-`serde` WASM procedural markup engine reusing internal scratch buffers
+/// (`lines_buf`, `fills_buf`, `grips_buf`) across 60fps interactive frames (`A-01`..`A-13`).
+#[wasm_bindgen]
+pub struct WasmMarkupEngine {
+    tess: markup::MarkupTessellation,
+}
+
+#[wasm_bindgen]
+impl WasmMarkupEngine {
+    #[wasm_bindgen(constructor)]
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            tess: markup::MarkupTessellation::default(),
+        }
+    }
+
+    /// Tessellates one of the 16 `MarkupKind` codes (`1..=16`) into internal scratch buffers.
+    pub fn tessellate(&mut self, kind: u8, params: &[f64]) -> bool {
+        let Some(k) = markup::MarkupKind::from_u8(kind) else {
+            self.tess.clear();
+            return false;
+        };
+        markup::tessellate_markup(k, params, &mut self.tess)
+    }
+
+    /// Returns the flat line segments buffer `[x0, y0, x1, y1, ...]` from the last `tessellate`.
+    #[must_use]
+    pub fn take_lines(&self) -> Vec<f64> {
+        self.tess.lines.clone()
+    }
+
+    /// Returns the flat filled triangles buffer `[x0, y0, x1, y1, x2, y2, ...]` from the last `tessellate`.
+    #[must_use]
+    pub fn take_fills(&self) -> Vec<f64> {
+        self.tess.fills.clone()
+    }
+
+    /// Returns the flat control grips buffer `[x, y, grip_id, grip_kind, ...]` from the last `tessellate`.
+    #[must_use]
+    pub fn take_grips(&self) -> Vec<f64> {
+        self.tess.grips.clone()
+    }
+
+    /// Applies an interactive blue Grip drag and returns the updated `params` vector.
+    #[must_use]
+    pub fn apply_grip_drag(
+        &self,
+        kind: u8,
+        params: &[f64],
+        grip_id: u32,
+        target_x: f64,
+        target_y: f64,
+    ) -> Vec<f64> {
+        let Some(k) = markup::MarkupKind::from_u8(kind) else {
+            return params.to_vec();
+        };
+        markup::apply_grip_drag(k, params, grip_id, [target_x, target_y])
+    }
+}
+
+impl Default for WasmMarkupEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Stateless WASM hit-test for all 16 `MarkupKind` codes (`1..=16`).
+/// Returns empty `Vec` on miss, `[1.0, grip_id, dist]` on grip hit, or `[2.0, -1.0, dist]` on body hit.
+#[wasm_bindgen]
+#[must_use]
+pub fn xcad_markup_hit_test(kind: u8, params: &[f64], x: f64, y: f64, tol: f64) -> Vec<f64> {
+    let Some(k) = markup::MarkupKind::from_u8(kind) else {
+        return Vec::new();
+    };
+    match markup::hit_test_markup(k, params, [x, y], tol) {
+        Some(markup::MarkupHit::Grip { grip_id, dist }) => vec![1.0, f64::from(grip_id), dist],
+        Some(markup::MarkupHit::Body { dist }) => vec![2.0, -1.0, dist],
+        None => Vec::new(),
     }
 }
 

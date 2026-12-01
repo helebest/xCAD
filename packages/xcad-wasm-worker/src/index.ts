@@ -1,8 +1,10 @@
 import initWasm, {
+  WasmMarkupEngine,
   WasmSnapPackBuilder,
   WasmSnapScene,
   WasmXcfStreamValidator,
   xcad_core_handshake,
+  xcad_markup_hit_test,
   xcad_measure_eval,
   xcad_solve_similarity_2pt,
   xcf_compute_raw_checksum_parts,
@@ -73,7 +75,14 @@ import {
 
 export * from './xcf-types.js';
 export { CompiledSearchIndex, simpleCaseFoldScalar, simpleCaseFoldString } from './search-index.js';
-export { WasmSnapPackBuilder, WasmSnapScene, xcad_measure_eval, xcad_solve_similarity_2pt };
+export {
+  WasmMarkupEngine,
+  WasmSnapPackBuilder,
+  WasmSnapScene,
+  xcad_markup_hit_test,
+  xcad_measure_eval,
+  xcad_solve_similarity_2pt,
+};
 
 export interface Similarity2dSolution {
   scale: number;

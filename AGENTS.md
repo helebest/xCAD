@@ -8,7 +8,7 @@
   - Rust Cargo Workspace (`crates/*`): `xcad-core` (shared native + `wasm32-unknown-unknown` core), `xcad-storage`, `xcad-dwg-sandbox`, `xcad-vectorizer`, `xcad-server` (Axum).
   - pnpm Workspace (`packages/*`): `xcad-wasm-worker`, `@xcad/sdk` (zero-framework TypeScript + WebGL2), `@xcad/web` (Vue 3 + TypeScript + Vite).
 - **Install Dependencies**: `pnpm install`
-- **Build WASM Core**: `pnpm build:wasm` (compiles `xcad-core` to `wasm32-unknown-unknown` and checks `< 150 KiB` bundle size)
+- **Build WASM Core**: `pnpm build:wasm` (compiles `xcad-core` to `wasm32-unknown-unknown` and checks `< 256 KiB` bundle size)
 - **Run All Verification Tests**: `pnpm verify:test` (runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `pnpm -r test`, and `pnpm -r typecheck`)
 - **Build All Packages**: `pnpm -r build`
 - **Run Dev App**: `pnpm dev` (starts `xcad-server` on `http://127.0.0.1:8090` and `@xcad/web` on `http://127.0.0.1:5173`)

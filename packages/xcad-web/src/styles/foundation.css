@@ -38,6 +38,12 @@
   --color-sheet-tint-2: var(--color-sheet-tint-2);
   --color-sheet-tint-3: var(--color-sheet-tint-3);
   --color-sheet-tint-4: var(--color-sheet-tint-4);
+  --color-markup-red: var(--color-markup-red);
+  --color-markup-amber: var(--color-markup-amber);
+  --color-markup-emerald: var(--color-markup-emerald);
+  --color-markup-cyan: var(--color-markup-cyan);
+  --color-markup-blue: var(--color-markup-blue);
+  --color-markup-violet: var(--color-markup-violet);
 
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
@@ -119,6 +125,26 @@
   --raw-sheet-tint-4-dark: #2dd4bf;
   --raw-sheet-tint-4-gray: #4fd1c5;
 
+  /* CAD engineering review markup palette (drawing data, 6 semantic tokens) */
+  --raw-markup-red-light: #dc2626;
+  --raw-markup-red-dark: #f87171;
+  --raw-markup-red-gray: #fb7185;
+  --raw-markup-amber-light: #d97706;
+  --raw-markup-amber-dark: #fbbf24;
+  --raw-markup-amber-gray: #f5c249;
+  --raw-markup-emerald-light: #059669;
+  --raw-markup-emerald-dark: #34d399;
+  --raw-markup-emerald-gray: #4ade80;
+  --raw-markup-cyan-light: #0891b2;
+  --raw-markup-cyan-dark: #22d3ee;
+  --raw-markup-cyan-gray: #38bdf8;
+  --raw-markup-blue-light: #2563eb;
+  --raw-markup-blue-dark: #60a5fa;
+  --raw-markup-blue-gray: #60a5fa;
+  --raw-markup-violet-light: #7c3aed;
+  --raw-markup-violet-dark: #c084fc;
+  --raw-markup-violet-gray: #c084fc;
+
   /* High-contrast scrollbar tokens (>= 3:1 against track & surface per WCAG 1.4.11) */
   --raw-scrollbar-thumb-light: #697386;
   --raw-scrollbar-track-light: #eceff3;
@@ -147,6 +173,12 @@
   --color-sheet-tint-2: var(--raw-sheet-tint-2-light);
   --color-sheet-tint-3: var(--raw-sheet-tint-3-light);
   --color-sheet-tint-4: var(--raw-sheet-tint-4-light);
+  --color-markup-red: var(--raw-markup-red-light);
+  --color-markup-amber: var(--raw-markup-amber-light);
+  --color-markup-emerald: var(--raw-markup-emerald-light);
+  --color-markup-cyan: var(--raw-markup-cyan-light);
+  --color-markup-blue: var(--raw-markup-blue-light);
+  --color-markup-violet: var(--raw-markup-violet-light);
   --color-scrollbar-thumb: var(--raw-scrollbar-thumb-light);
   --color-scrollbar-track: var(--raw-scrollbar-track-light);
 
@@ -201,6 +233,12 @@
     --color-sheet-tint-2: var(--raw-sheet-tint-2-dark);
     --color-sheet-tint-3: var(--raw-sheet-tint-3-dark);
     --color-sheet-tint-4: var(--raw-sheet-tint-4-dark);
+    --color-markup-red: var(--raw-markup-red-dark);
+    --color-markup-amber: var(--raw-markup-amber-dark);
+    --color-markup-emerald: var(--raw-markup-emerald-dark);
+    --color-markup-cyan: var(--raw-markup-cyan-dark);
+    --color-markup-blue: var(--raw-markup-blue-dark);
+    --color-markup-violet: var(--raw-markup-violet-dark);
     --color-scrollbar-thumb: var(--raw-scrollbar-thumb-dark);
     --color-scrollbar-track: var(--raw-scrollbar-track-dark);
     --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
@@ -229,6 +267,12 @@
     --color-sheet-tint-2: light-dark(var(--raw-sheet-tint-2-light), var(--raw-sheet-tint-2-dark));
     --color-sheet-tint-3: light-dark(var(--raw-sheet-tint-3-light), var(--raw-sheet-tint-3-dark));
     --color-sheet-tint-4: light-dark(var(--raw-sheet-tint-4-light), var(--raw-sheet-tint-4-dark));
+    --color-markup-red: light-dark(var(--raw-markup-red-light), var(--raw-markup-red-dark));
+    --color-markup-amber: light-dark(var(--raw-markup-amber-light), var(--raw-markup-amber-dark));
+    --color-markup-emerald: light-dark(var(--raw-markup-emerald-light), var(--raw-markup-emerald-dark));
+    --color-markup-cyan: light-dark(var(--raw-markup-cyan-light), var(--raw-markup-cyan-dark));
+    --color-markup-blue: light-dark(var(--raw-markup-blue-light), var(--raw-markup-blue-dark));
+    --color-markup-violet: light-dark(var(--raw-markup-violet-light), var(--raw-markup-violet-dark));
     --color-scrollbar-thumb: light-dark(var(--raw-scrollbar-thumb-light), var(--raw-scrollbar-thumb-dark));
     --color-scrollbar-track: light-dark(var(--raw-scrollbar-track-light), var(--raw-scrollbar-track-dark));
   }
@@ -257,6 +301,12 @@
   --color-sheet-tint-2: var(--raw-sheet-tint-2-dark);
   --color-sheet-tint-3: var(--raw-sheet-tint-3-dark);
   --color-sheet-tint-4: var(--raw-sheet-tint-4-dark);
+  --color-markup-red: var(--raw-markup-red-dark);
+  --color-markup-amber: var(--raw-markup-amber-dark);
+  --color-markup-emerald: var(--raw-markup-emerald-dark);
+  --color-markup-cyan: var(--raw-markup-cyan-dark);
+  --color-markup-blue: var(--raw-markup-blue-dark);
+  --color-markup-violet: var(--raw-markup-violet-dark);
   --color-scrollbar-thumb: var(--raw-scrollbar-thumb-dark);
   --color-scrollbar-track: var(--raw-scrollbar-track-dark);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
@@ -284,6 +334,12 @@
   --color-sheet-tint-2: var(--raw-sheet-tint-2-gray);
   --color-sheet-tint-3: var(--raw-sheet-tint-3-gray);
   --color-sheet-tint-4: var(--raw-sheet-tint-4-gray);
+  --color-markup-red: var(--raw-markup-red-gray);
+  --color-markup-amber: var(--raw-markup-amber-gray);
+  --color-markup-emerald: var(--raw-markup-emerald-gray);
+  --color-markup-cyan: var(--raw-markup-cyan-gray);
+  --color-markup-blue: var(--raw-markup-blue-gray);
+  --color-markup-violet: var(--raw-markup-violet-gray);
   --color-scrollbar-thumb: var(--raw-scrollbar-thumb-gray);
   --color-scrollbar-track: var(--raw-scrollbar-track-gray);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.34);
@@ -312,6 +368,12 @@
   --color-sheet-tint-2: var(--raw-sheet-tint-2-light);
   --color-sheet-tint-3: var(--raw-sheet-tint-3-light);
   --color-sheet-tint-4: var(--raw-sheet-tint-4-light);
+  --color-markup-red: var(--raw-markup-red-light);
+  --color-markup-amber: var(--raw-markup-amber-light);
+  --color-markup-emerald: var(--raw-markup-emerald-light);
+  --color-markup-cyan: var(--raw-markup-cyan-light);
+  --color-markup-blue: var(--raw-markup-blue-light);
+  --color-markup-violet: var(--raw-markup-violet-light);
   --color-scrollbar-thumb: var(--raw-scrollbar-thumb-light);
   --color-scrollbar-track: var(--raw-scrollbar-track-light);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.18);
@@ -381,6 +443,14 @@
     display: flex;
     flex-direction: column;
   }
+}
+
+.xcad-rail-scroller {
+  scrollbar-width: none;
+}
+
+.xcad-rail-scroller::-webkit-scrollbar {
+  display: none;
 }
 
 .xcad-scroller {

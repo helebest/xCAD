@@ -217,7 +217,7 @@ jobs:
         shell: bash
         run: node third_party/libredwg-wasi/build-wasi.mjs --verify
 
-      - name: Build WASM core (< 150 KiB)
+      - name: Build WASM core (< 256 KiB)
         run: pnpm build:wasm
 
       - name: Run Rust & Web tests, clippy, fmt, typecheck

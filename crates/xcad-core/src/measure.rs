@@ -1,7 +1,7 @@
 //! Cross-space true-scale precision measurement engine (`M-01`..`M-08`).
 //!
 //! Zero external geometry dependencies — designed to run identically natively and inside
-//! `wasm32-unknown-unknown` within the `< 150 KiB` total WASM bundle budget.
+//! `wasm32-unknown-unknown` within the `< 256 KiB` total WASM bundle budget.
 
 use crate::math::ViewportProjection;
 use crate::snap::point_in_viewport_clip;
