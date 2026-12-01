@@ -274,7 +274,7 @@ function tintDotClass(tintIndex: number): string {
             </div>
 
             <div
-              class="grid grid-cols-2 gap-x-2 gap-y-0.5 px-2 py-1.5 rounded-sm bg-background border border-border font-mono text-meta text-foreground tabular-nums"
+              class="grid grid-cols-2 gap-x-2 gap-y-0.5 py-0.5 font-mono text-meta text-foreground tabular-nums"
               data-testid="compare-alignment-telemetry"
             >
               <span>ΔX: {{ alignmentSummary.dx }}</span>
@@ -285,7 +285,7 @@ function tintDotClass(tintIndex: number): string {
 
             <div
               v-if="requiresManualRegistration"
-              class="px-2 py-1.5 rounded-sm border border-status-warning bg-background text-meta text-status-warning"
+              class="pl-2 py-0.5 border-l-2 border-status-warning text-meta text-status-warning"
               data-testid="compare-manual-reg-hint"
             >
               检测到跨空间或包围盒差异较大，建议使用「两点配准」拾取公共基点对齐。
@@ -294,7 +294,7 @@ function tintDotClass(tintIndex: number): string {
             <div
               v-if="registrationError"
               role="alert"
-              class="px-2 py-1.5 rounded-sm border border-status-danger bg-background text-meta text-status-danger"
+              class="pl-2 py-0.5 border-l-2 border-status-danger text-meta text-status-danger"
               data-testid="compare-reg-error"
             >
               {{ registrationError }}
@@ -418,7 +418,7 @@ function tintDotClass(tintIndex: number): string {
           <div
             v-if="vramWarning"
             role="status"
-            class="px-2 py-1.5 rounded-sm border border-status-warning bg-background text-meta text-status-warning"
+            class="pl-2 py-0.5 border-l-2 border-status-warning text-meta text-status-warning"
             data-testid="compare-vram-warning"
           >
             {{ vramWarning }}
@@ -472,11 +472,11 @@ function tintDotClass(tintIndex: number): string {
             请至少添加 1 张图纸开始多图叠加
           </div>
 
-          <div v-else class="flex flex-col gap-2">
+          <div v-else class="flex flex-col border-t border-border divide-y divide-border">
             <div
               v-for="(sheet, idx) in overlaySheets"
               :key="sheet.sceneKey"
-              class="flex flex-col gap-1.5 p-2 rounded-sm border border-border bg-background"
+              class="flex flex-col gap-1.5 py-2"
               :data-testid="`overlay-sheet-row-${idx}`"
             >
               <div class="flex items-center gap-1.5 min-w-0">
@@ -531,7 +531,7 @@ function tintDotClass(tintIndex: number): string {
                   variant="subtle"
                   size="sm"
                   class="px-2 min-w-0 min-h-6 gap-1"
-                  :aria-pressed="sheet.tinted"
+                  :pressed="sheet.tinted"
                   :data-testid="`overlay-sheet-tint-${idx}`"
                   @click="emit('toggleOverlayTint', idx)"
                 >
