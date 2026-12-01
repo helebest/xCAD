@@ -60,6 +60,18 @@ interface ViewerSceneRecord {
   driftReloadAttempted: boolean;
   encoderUpgradeTimer: ReturnType<typeof setTimeout> | null;
   encoderVersion: number | null;
+  etag: string | null;
+  layoutGeneration: number | null;
+  xcfChecksumHex: string | null;
+  layerVisibleBitset: Uint32Array;
+}
+
+function readXcfHeaderChecksumHex(buffer: ArrayBuffer): string | null {
+  if (buffer.byteLength < 24) return null;
+  const dv = new DataView(buffer);
+  const lo = dv.getUint32(16, true);
+  const hi = dv.getUint32(20, true);
+  return `${(hi >>> 0).toString(16).padStart(8, '0')}${(lo >>> 0).toString(16).padStart(8, '0')}`;
 }
 
 function extractConcatChunkBytes(
@@ -80,16 +92,13 @@ function extractConcatChunkBytes(
   return out;
 }
 
-function buildLayerVisibleBitset(layers: readonly ViewerLayerState[]): Uint32Array {
-  if (layers.length === 0) return new Uint32Array(0);
-  let maxId = 0;
+function buildDefaultLayerVisibleBitset(layers: readonly ViewerLayerState[]): Uint32Array {
+  const bitset = new Uint32Array(2048);
+  bitset.fill(0xffffffff);
   for (const lyr of layers) {
-    if (lyr.layerId > maxId) maxId = lyr.layerId;
-  }
-  const bitset = new Uint32Array((maxId >>> 5) + 1);
-  for (const lyr of layers) {
-    if (lyr.runtimeVisible) {
-      bitset[lyr.layerId >>> 5] = (bitset[lyr.layerId >>> 5] ?? 0) | (1 << (lyr.layerId & 31));
+    if (!lyr.runtimeVisible) {
+      const id = lyr.layerId & 0xffff;
+      bitset[id >>> 5] = (bitset[id >>> 5]! & ~(1 << (id & 31))) >>> 0;
     }
   }
   return bitset;
@@ -118,6 +127,7 @@ function isDriftTileError(err: Error): boolean {
   const msg = err.message || '';
   return (
     /checksum_xxh3 mismatch/i.test(msg) ||
+    /origin_f64 mismatch/i.test(msg) ||
     /\b404\b/.test(msg) ||
     /not found/i.test(msg)
   );
@@ -161,10 +171,16 @@ export interface LoadSceneOptions {
   client?: XCadClient;
   /** Layout XCF encoder generation (`1` = legacy, `2` = analytic geometry enabled). */
   encoderVersion?: number;
+  /** Layout XCF ETag (hex XXH3 checksum) used to detect true server revisions on drift reloads. */
+  etag?: string;
+  /** Monotonic server layout generation counter for drift reload deduplication. */
+  layoutGeneration?: number;
   /** Keep existing camera if reloading the same scene key (default `false`). */
   preserveCamera?: boolean;
   /** Whether to activate and paint this scene in the foreground (default `true`). */
   activate?: boolean;
+  /** Internal background refresh flag: never hijacks foreground tab selection or cancels foreground loads. */
+  backgroundRefresh?: boolean;
 }
 
 /**
@@ -551,7 +567,8 @@ export class XCadViewer {
     const hasBase = options.basePointWorld !== undefined && options.basePointWorld !== null;
     const baseRteX = hasBase ? options.basePointWorld!.x - ox : 0;
     const baseRteY = hasBase ? options.basePointWorld!.y - oy : 0;
-    const layerBitset = buildLayerVisibleBitset(record.layers);
+    const layerBitset =
+      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
     const lockedVpt =
       options.lockedViewportId !== undefined && options.lockedViewportId !== null
         ? options.lockedViewportId
@@ -626,7 +643,8 @@ export class XCadViewer {
       options.radiusWorld !== undefined
         ? options.radiusWorld
         : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
-    const layerBitset = buildLayerVisibleBitset(record.layers);
+    const layerBitset =
+      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
     const lockedVpt =
       options.lockedViewportId !== undefined && options.lockedViewportId !== null
         ? options.lockedViewportId
@@ -711,7 +729,17 @@ export class XCadViewer {
 
   setLayerVisibility(layerId: number, visible: boolean): void {
     this.assertActive();
-    this.renderer.setLayerVisibility(layerId, visible);
+    this.renderer.setLayerVisibility(layerId, visible, this.activeSceneKey);
+    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    if (activeRecord) {
+      const id = layerId & 0xffff;
+      const wordIdx = id >>> 5;
+      const bitMask = (1 << (id & 31)) >>> 0;
+      const prev = activeRecord.layerVisibleBitset[wordIdx] ?? 0;
+      activeRecord.layerVisibleBitset[wordIdx] = visible
+        ? (prev | bitMask) >>> 0
+        : (prev & ~bitMask) >>> 0;
+    }
     for (const lyr of this.layers) {
       if (lyr.layerId === layerId) {
         lyr.runtimeVisible = visible;
@@ -722,7 +750,9 @@ export class XCadViewer {
 
   setAllLayersVisibility(visible: boolean): void {
     this.assertActive();
-    this.renderer.setAllLayersVisibility(visible);
+    this.renderer.setAllLayersVisibility(visible, this.activeSceneKey);
+    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    activeRecord?.layerVisibleBitset.fill(visible ? 0xffffffff : 0x00000000);
     for (const lyr of this.layers) {
       lyr.runtimeVisible = visible;
     }
@@ -876,11 +906,16 @@ export class XCadViewer {
     options: LoadSceneOptions = {},
   ): Promise<ViewerSceneSummary> {
     this.assertActive();
+    const backgroundRefresh = Boolean(options.backgroundRefresh);
     const activate = options.activate ?? true;
-    const mySeq = activate ? ++this.viewerLoadSeq : this.viewerLoadSeq;
-    if (activate) {
+    const seqBefore = this.viewerLoadSeq;
+    const mySeq = !backgroundRefresh && activate ? ++this.viewerLoadSeq : seqBefore;
+    if (!backgroundRefresh && activate) {
       this.cancelFlyAnimation();
     }
+
+    const expectedPrevRecord = backgroundRefresh ? this.sceneRecords.get(sceneKey) : undefined;
+    const xcfChecksumHex = readXcfHeaderChecksumHex(buffer);
 
     const [indexed] = await Promise.all([
       this.workerBridge.mountScene(sceneKey, buffer),
@@ -890,13 +925,27 @@ export class XCadViewer {
       throw new Error('XCadViewer was disposed while loading XCF payload');
     }
 
-    const shouldActivate = activate && mySeq === this.viewerLoadSeq;
+    const prevRecord = this.sceneRecords.get(sceneKey);
+    if (backgroundRefresh && prevRecord !== expectedPrevRecord) {
+      return prevRecord?.summary ?? this.sceneSummary!;
+    }
+
+    const shouldActivate = backgroundRefresh
+      ? this.activeSceneKey === sceneKey && this.viewerLoadSeq === seqBefore
+      : activate && mySeq === this.viewerLoadSeq;
 
     if (shouldActivate && this.activeSceneKey !== sceneKey) {
       this.sceneRecords.get(this.activeSceneKey)?.tileStreamer?.suspend();
     }
 
-    const prevRecord = this.sceneRecords.get(sceneKey);
+    const preserveOverrides = Boolean((options.preserveCamera || backgroundRefresh) && prevRecord);
+    const prevLayerOverrideMap = preserveOverrides
+      ? new Map(prevRecord!.layers.map((l) => [l.layerId, l.runtimeVisible]))
+      : null;
+    const prevLayerBitsetSnapshot = preserveOverrides
+      ? (this.renderer.getLayerVisibleBitset(sceneKey) ?? prevRecord!.layerVisibleBitset).slice()
+      : null;
+
     if (prevRecord) {
       this.clearRecordUpgradeTimer(prevRecord);
       this.disposeRecordSnap(prevRecord, true);
@@ -909,10 +958,24 @@ export class XCadViewer {
       this.renderer.updateRasterBindings(options.rasterBindings, sceneKey);
     }
 
-    const layers: ViewerLayerState[] = indexed.layers.map((lyr) => ({
-      ...lyr,
-      runtimeVisible: lyr.visible && !lyr.frozen,
-    }));
+    const layers: ViewerLayerState[] = indexed.layers.map((lyr) => {
+      const override = prevLayerOverrideMap?.get(lyr.layerId);
+      return {
+        ...lyr,
+        runtimeVisible: override !== undefined ? override : lyr.visible && !lyr.frozen,
+      };
+    });
+
+    const layerVisibleBitset = prevLayerBitsetSnapshot ?? buildDefaultLayerVisibleBitset(layers);
+    if (prevLayerBitsetSnapshot) {
+      this.renderer.setLayerVisibleBitset(prevLayerBitsetSnapshot, sceneKey);
+    } else {
+      const rendererMask = this.renderer.getLayerVisibleBitset(sceneKey);
+      if (rendererMask) {
+        layerVisibleBitset.set(rendererMask);
+      }
+    }
+
     const extents = computeNormalizedSceneExtents(indexed);
 
     const cam =
@@ -946,11 +1009,14 @@ export class XCadViewer {
     let snapScene: WasmSnapScene | null = null;
     if (indexed.snapPackBuffer && indexed.snapPackBuffer.byteLength > 0) {
       snapPacks.set(0, indexed.snapPackBuffer);
-      snapScene = new WasmSnapScene();
-      if (vpt0Bytes.byteLength > 0 || vpc0Bytes.byteLength > 0) {
-        snapScene.set_viewports(vpt0Bytes, vpc0Bytes);
+      // Guard background LRU eviction: only allocate live WasmSnapScene if scene remains GPU-resident.
+      if (shouldActivate || this.resourcePool.isSceneResident(sceneKey)) {
+        snapScene = new WasmSnapScene();
+        if (vpt0Bytes.byteLength > 0 || vpc0Bytes.byteLength > 0) {
+          snapScene.set_viewports(vpt0Bytes, vpc0Bytes);
+        }
+        snapScene.mount_slot(0, new Uint8Array(indexed.snapPackBuffer));
       }
-      snapScene.mount_slot(0, new Uint8Array(indexed.snapPackBuffer));
     }
 
     const activeClient = options.client ?? this.client;
@@ -973,6 +1039,10 @@ export class XCadViewer {
       driftReloadAttempted: false,
       encoderUpgradeTimer: null,
       encoderVersion: options.encoderVersion ?? null,
+      etag: options.etag ?? xcfChecksumHex,
+      layoutGeneration: options.layoutGeneration ?? null,
+      xcfChecksumHex,
+      layerVisibleBitset,
     };
 
     // Configure TileStreamer if ProgressiveLod0 with tiles and a client is available.
@@ -1069,16 +1139,46 @@ export class XCadViewer {
       if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
       const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
       if (!layout) return;
+
+      // Bound drift reloads: only reload when etag, layoutGeneration, or encoderVersion advanced.
+      const prevEtag = record.etag ?? record.xcfChecksumHex;
+      const etagChanged =
+        Boolean(layout.etag) && (prevEtag === null || layout.etag !== prevEtag);
+      const genChanged =
+        layout.layoutGeneration !== undefined &&
+        (record.layoutGeneration === null || layout.layoutGeneration !== record.layoutGeneration);
+      const encChanged =
+        layout.encoderVersion !== undefined &&
+        (record.encoderVersion === null || layout.encoderVersion !== record.encoderVersion);
+      if (!etagChanged && !genChanged && !encChanged) {
+        return;
+      }
+
       const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
       if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+      const freshChecksum = readXcfHeaderChecksumHex(freshBuf);
+      if (
+        freshChecksum !== null &&
+        record.xcfChecksumHex !== null &&
+        freshChecksum === record.xcfChecksumHex &&
+        !genChanged &&
+        !encChanged
+      ) {
+        return;
+      }
+
       await this.loadSceneBuffer(record.sceneKey, freshBuf, {
         docId: record.docId,
         layoutId: record.layoutId,
         client,
         ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
         ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
+        ...(layout.etag ? { etag: layout.etag } : {}),
+        ...(layout.layoutGeneration !== undefined
+          ? { layoutGeneration: layout.layoutGeneration }
+          : {}),
         preserveCamera: true,
-        activate: this.activeSceneKey === record.sceneKey,
+        backgroundRefresh: true,
       });
       if (!this.disposed) {
         this.options.onLayoutMetadataRefreshed?.(detail, layout);
@@ -1122,8 +1222,12 @@ export class XCadViewer {
               ...(layout.encoderVersion !== undefined
                 ? { encoderVersion: layout.encoderVersion }
                 : {}),
+              ...(layout.etag ? { etag: layout.etag } : {}),
+              ...(layout.layoutGeneration !== undefined
+                ? { layoutGeneration: layout.layoutGeneration }
+                : {}),
               preserveCamera: true,
-              activate: this.activeSceneKey === record.sceneKey,
+              backgroundRefresh: true,
             });
             if (!this.disposed) {
               this.options.onLayoutMetadataRefreshed?.(detail, layout);

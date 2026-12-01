@@ -49,9 +49,9 @@ use xcad_core::{
     IMG_FLAG_CLIP_INVERTED, IMG_FLAG_TRANSPARENT, LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN,
     LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7,
     LINE_FLAG_ARC_TESSELLATION, LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE,
-    LINE_FLAG_LINETYPE_DASH, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER, RING_FLAG_HAS_HOLES,
-    RING_FLAG_IS_HATCH, TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT, TRI_FLAG_WIPEOUT_MASK,
-    XCF_PROTOCOL_VERSION,
+    LINE_FLAG_HATCH_PATTERN, LINE_FLAG_LINETYPE_DASH, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER,
+    RING_FLAG_HAS_HOLES, RING_FLAG_IS_HATCH, TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT,
+    TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
 };
 use xcad_dwg_sandbox::{
     encoding_from_dwgcodepage, is_engineering_rebar_font, CadColor, CadDocument, CadEntity,
@@ -100,6 +100,62 @@ pub const MAX_SEARCH_CHAR_BOXES: usize = 2_000_000;
 /// Maximum safe absolute WCS coordinate (`|x|, |y| <= 1e12`); extreme corrupt outliers are
 /// discarded before layout extents computation so `HEAD.wcs_extents` and `f32` RTE streams are never poisoned.
 pub const MAX_SANE_WCS_COORD: f64 = 1.0e12;
+
+pub(crate) fn swept_arc_bbox_f64(
+    center: [f64; 2],
+    radius: f64,
+    start_angle_rad: f64,
+    sweep_angle_rad: f64,
+    is_full_circle: bool,
+) -> [f64; 4] {
+    if is_full_circle || sweep_angle_rad.abs() >= TAU - 1.0e-9 {
+        return [
+            center[0] - radius,
+            center[1] - radius,
+            center[0] + radius,
+            center[1] + radius,
+        ];
+    }
+    let end_angle = start_angle_rad + sweep_angle_rad;
+    let p0 = [
+        center[0] + radius * start_angle_rad.cos(),
+        center[1] + radius * start_angle_rad.sin(),
+    ];
+    let p1 = [
+        center[0] + radius * end_angle.cos(),
+        center[1] + radius * end_angle.sin(),
+    ];
+    let mut min_x = p0[0].min(p1[0]);
+    let mut min_y = p0[1].min(p1[1]);
+    let mut max_x = p0[0].max(p1[0]);
+    let mut max_y = p0[1].max(p1[1]);
+
+    let angle_in = |theta: f64| -> bool {
+        if sweep_angle_rad > 0.0 {
+            let d = (theta - start_angle_rad).rem_euclid(TAU);
+            d <= sweep_angle_rad + 1.0e-9 || (TAU - d) <= 1.0e-9
+        } else {
+            let d = (start_angle_rad - theta).rem_euclid(TAU);
+            d <= (-sweep_angle_rad) + 1.0e-9 || (TAU - d) <= 1.0e-9
+        }
+    };
+    for &qa in &[
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+        3.0 * std::f64::consts::FRAC_PI_2,
+    ] {
+        if angle_in(qa) {
+            let px = center[0] + radius * qa.cos();
+            let py = center[1] + radius * qa.sin();
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+    }
+    [min_x, min_y, max_x, max_y]
+}
 
 #[inline]
 fn is_sane_wcs_pt(p: [f64; 2]) -> bool {
@@ -499,15 +555,21 @@ impl LayoutCollector {
         {
             return Ok(());
         }
-        if self.culled_by_viewport(
-            prim.center_out[0] - prim.radius_out,
-            prim.center_out[1] - prim.radius_out,
-            prim.center_out[0] + prim.radius_out,
-            prim.center_out[1] + prim.radius_out,
-        ) {
+        let [ax0, ay0, ax1, ay1] = swept_arc_bbox_f64(
+            prim.center_out,
+            prim.radius_out,
+            prim.start_angle_rad,
+            prim.sweep_angle_rad,
+            (prim.flags & ARC_FLAG_FULL_CIRCLE) != 0,
+        );
+        if self.culled_by_viewport(ax0, ay0, ax1, ay1) {
             return Ok(());
         }
         self.check_analytic_budget(1)?;
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            ent.include_pt([ax0, ay0]);
+            ent.include_pt([ax1, ay1]);
+        }
         self.arcs.push(prim);
         Ok(())
     }
@@ -525,6 +587,10 @@ impl LayoutCollector {
             return Ok(());
         }
         self.check_analytic_budget(1)?;
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            ent.include_pt(prim.p0);
+            ent.include_pt(prim.p1);
+        }
         self.snap_segs.push(prim);
         Ok(())
     }
@@ -552,6 +618,10 @@ impl LayoutCollector {
         let vert_count: usize = prim.loops.iter().map(Vec::len).sum();
         self.check_analytic_budget(1 + vert_count)?;
         self.total_ring_verts = self.total_ring_verts.saturating_add(vert_count);
+        if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+            ent.include_pt([prim.bbox_out[0], prim.bbox_out[1]]);
+            ent.include_pt([prim.bbox_out[2], prim.bbox_out[3]]);
+        }
         self.rings.push(prim);
         Ok(())
     }
@@ -2471,7 +2541,7 @@ fn emit_entity(
                 ctx.viewport_id,
                 order,
                 extra_flags,
-                false,
+                extra_flags == 0,
                 entity_idx,
                 out,
             )?;
@@ -2537,7 +2607,7 @@ fn emit_entity(
                 ctx.viewport_id,
                 order,
                 extra_flags,
-                false,
+                extra_flags == 0,
                 entity_idx,
                 out,
             )?;
@@ -2639,7 +2709,7 @@ fn emit_entity(
                 ctx.viewport_id,
                 order,
                 extra_flags,
-                false,
+                extra_flags == 0,
                 entity_idx,
                 out,
             )?;
@@ -2869,7 +2939,8 @@ fn emit_entity(
                                 emit_solid_fallback(&ocs_loops, out)?;
                             }
                             HatchClipOutcome::Segments(segs) => {
-                                let base_flags = if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+                                let base_flags = LINE_FLAG_HATCH_PATTERN
+                                    | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
                                 for seg in segs {
                                     let p0 = map_ocs(seg.p0);
                                     let p1 = if seg.is_dot { p0 } else { map_ocs(seg.p1) };

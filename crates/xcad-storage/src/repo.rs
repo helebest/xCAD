@@ -987,7 +987,7 @@ impl StorageRepo {
         tx.execute(
             "UPDATE xcad_layouts
              SET conversion_state = 'failed'
-             WHERE layout_id = ?1",
+             WHERE layout_id = ?1 AND conversion_state != 'ready'",
             params![layout_id],
         )?;
         tx.execute(

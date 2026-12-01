@@ -59,6 +59,7 @@ pub const LINE_FLAG_WIPEOUT_FRAME: u8 = 1 << 2;
 pub const LINE_FLAG_DOT_POINT: u8 = 1 << 3;
 pub const LINE_FLAG_ARC_TESSELLATION: u8 = 1 << 4;
 pub const LINE_FLAG_LINETYPE_DASH: u8 = 1 << 5;
+pub const LINE_FLAG_HATCH_PATTERN: u8 = 1 << 6;
 
 // Analytic arc flags (`XcfArcRecord.flags`).
 pub const ARC_FLAG_FULL_CIRCLE: u8 = 1 << 0;

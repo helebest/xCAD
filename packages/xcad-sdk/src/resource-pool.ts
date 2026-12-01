@@ -94,6 +94,10 @@ export class GpuResourcePool {
     return hot;
   }
 
+  isSceneResident(sceneKey: string): boolean {
+    return this.scenes.get(sceneKey)?.resident.isGpuResident() ?? false;
+  }
+
   getHotSceneCount(): number {
     let count = 0;
     for (const entry of this.scenes.values()) {

@@ -119,8 +119,8 @@ impl AppState {
             _ephemeral_dir: None,
         };
 
-        state.trigger_startup_recovery()?;
         state.trigger_startup_encoder_upgrades()?;
+        state.trigger_startup_recovery()?;
         Ok(state)
     }
 
@@ -143,8 +143,13 @@ impl AppState {
             );
             return;
         }
-        let key = TaskKey::RevisionUpgrade(rev_item.rev_id.clone());
-        let Some(token) = self.scheduler.try_register_task(vec![key]) else {
+        let mut keys = Vec::with_capacity(1 + rev_item.layouts.len() * 2);
+        keys.push(TaskKey::RevisionUpgrade(rev_item.rev_id.clone()));
+        for lay in &rev_item.layouts {
+            keys.push(TaskKey::Layout(lay.layout_id.clone()));
+            keys.push(TaskKey::Search(lay.layout_id.clone()));
+        }
+        let Some(token) = self.scheduler.try_register_task(keys) else {
             return;
         };
 
@@ -176,10 +181,12 @@ impl AppState {
 
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             for item in incomplete {
-                let token = self.scheduler.register_task(vec![
+                let Some(token) = self.scheduler.try_register_task(vec![
                     TaskKey::Layout(item.layout_id.clone()),
                     TaskKey::Search(item.layout_id.clone()),
-                ]);
+                ]) else {
+                    continue;
+                };
                 let state = self.clone();
                 handle.spawn(async move {
                     let _permit = match state.scheduler.acquire_for_task(&token).await {

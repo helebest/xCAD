@@ -902,14 +902,15 @@ pub(crate) fn partition_progressive_layout_with_analytic(
             include(s.p1_rte[0], s.p1_rte[1]);
         }
         for a in &t_analytic.arcs {
-            include(
-                (a.center_rel_f64[0] - a.radius_f64) as f32,
-                (a.center_rel_f64[1] - a.radius_f64) as f32,
+            let [ax0, ay0, ax1, ay1] = crate::swept_arc_bbox_f64(
+                a.center_rel_f64,
+                a.radius_f64,
+                a.start_angle_rad,
+                a.sweep_angle_rad,
+                (a.flags & xcad_core::ARC_FLAG_FULL_CIRCLE) != 0,
             );
-            include(
-                (a.center_rel_f64[0] + a.radius_f64) as f32,
-                (a.center_rel_f64[1] + a.radius_f64) as f32,
-            );
+            include(ax0 as f32, ay0 as f32);
+            include(ax1 as f32, ay1 as f32);
         }
         for r in &t_analytic.rings {
             include(r.bbox_rte[0], r.bbox_rte[1]);

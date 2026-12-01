@@ -87,6 +87,7 @@ let loadRequestSeq = 0;
 let searchRequestSeq = 0;
 let thumbCanvas: HTMLCanvasElement | null = null;
 let dragEnterDepth = 0;
+let isPointerInCanvas = false;
 
 // Diagnostics & runtime status
 const wasmHandshake = ref<string>('检测中');
@@ -397,7 +398,13 @@ function redrawSnapOverlay(): void {
 }
 
 function refreshActiveSnap(): void {
-  if (!viewer || viewer.isDisposed() || !snapEnabled.value || !pointerWorld.value) {
+  if (
+    !viewer ||
+    viewer.isDisposed() ||
+    !snapEnabled.value ||
+    !isPointerInCanvas ||
+    !pointerWorld.value
+  ) {
     activeSnapResult.value = null;
     redrawSnapOverlay();
     return;
@@ -449,6 +456,7 @@ function clearSnapBasePoint(): void {
 }
 
 function handleCanvasPointerLeave(): void {
+  isPointerInCanvas = false;
   if (activeSnapResult.value !== null) {
     activeSnapResult.value = null;
     redrawSnapOverlay();
@@ -459,6 +467,7 @@ function handleCanvasClick(ev: MouseEvent): void {
   if (!ev.altKey || !snapEnabled.value || !viewer || viewer.isDisposed()) return;
   const canvas = canvasRef.value;
   if (!canvas) return;
+  isPointerInCanvas = true;
   if (activeSnapResult.value) {
     snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
   } else {
@@ -474,6 +483,9 @@ function handleCanvasClick(ev: MouseEvent): void {
 function handleLayoutMetadataRefreshed(detail: DrawingDetailDto, layout: LayoutDto): void {
   if (closedDocIds.has(detail.docId)) return;
   upsertDrawing(detail);
+  const sceneKey = makeSceneKey(detail.docId, layout.layoutId);
+  searchIndexLoadedKeys.delete(sceneKey);
+  inFlightSearchLoads.delete(sceneKey);
   if (
     activeDocId.value === detail.docId &&
     activeLayoutId.value === layout.layoutId &&
@@ -486,9 +498,12 @@ function handleLayoutMetadataRefreshed(detail: DrawingDetailDto, layout: LayoutD
       syncLayoutPrimCount(detail.docId, layout.layoutId, summary);
     }
     layers.value = viewer.getLayers().map((l) => ({ ...l }));
-    tileProgress.value = viewer.getTileProgress(makeSceneKey(detail.docId, layout.layoutId));
+    tileProgress.value = viewer.getTileProgress(sceneKey);
     syncCameraSnapshot();
     refreshActiveSnap();
+    if (searchPanelOpen.value) {
+      void ensureSearchIndexAndRun();
+    }
   }
 }
 
@@ -690,6 +705,10 @@ async function activateDrawingLayout(
       docId: doc.docId,
       layoutId: layout.layoutId,
       ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
+      ...(layout.etag ? { etag: layout.etag } : {}),
+      ...(layout.layoutGeneration !== undefined
+        ? { layoutGeneration: layout.layoutGeneration }
+        : {}),
       ...(doc.rasterBindings ? { rasterBindings: doc.rasterBindings } : {}),
       client,
     });
@@ -949,6 +968,10 @@ async function populateGridOverviewThumbnails(): Promise<void> {
             docId: doc.docId,
             layoutId: lay.layoutId,
             ...(lay.encoderVersion !== undefined ? { encoderVersion: lay.encoderVersion } : {}),
+            ...(lay.etag ? { etag: lay.etag } : {}),
+            ...(lay.layoutGeneration !== undefined
+              ? { layoutGeneration: lay.layoutGeneration }
+              : {}),
             ...(doc.rasterBindings ? { rasterBindings: doc.rasterBindings } : {}),
             client,
             activate: false,
@@ -1373,6 +1396,7 @@ onMounted(() => {
         showText: showText.value,
         preserveDrawingBuffer: true,
         onPointerMove: (coords) => {
+          isPointerInCanvas = true;
           pointerWorld.value = coords;
           if (viewer && !viewer.isDisposed() && snapEnabled.value) {
             viewer.querySnapAtWorld(

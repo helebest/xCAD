@@ -7,7 +7,7 @@ use crate::xcf::{
     unpack_order_flags, XcfArcRecord, XcfClipVertex, XcfLineRecord, XcfRingLoop, XcfRingRecord,
     XcfRingVertex, XcfSnapSegRecord, XcfViewportRecord, ARC_FLAG_FULL_CIRCLE,
     LINE_FLAG_ARC_TESSELLATION, LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE,
-    LINE_FLAG_LINETYPE_DASH, LINE_FLAG_WIPEOUT_FRAME, RING_FLAG_IS_HATCH,
+    LINE_FLAG_HATCH_PATTERN, LINE_FLAG_LINETYPE_DASH, LINE_FLAG_WIPEOUT_FRAME, RING_FLAG_IS_HATCH,
 };
 use bytemuck::{Pod, Zeroable};
 use core::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -33,12 +33,13 @@ const LIN0_SKIP_MASK: u8 = LINE_FLAG_GLYPH_STROKE
     | LINE_FLAG_WIPEOUT_FRAME
     | LINE_FLAG_ARC_TESSELLATION
     | LINE_FLAG_LINETYPE_DASH
-    | LINE_FLAG_DOT_POINT;
+    | LINE_FLAG_DOT_POINT
+    | LINE_FLAG_HATCH_PATTERN;
 
 const SNAP_PACK_MAGIC: [u8; 4] = *b"XSP1";
 const SNAP_PACK_VERSION: u32 = 1;
 const RTREE_FANOUT: usize = 16;
-const MAX_INTERSECTION_CANDIDATES: usize = 64;
+const MAX_INTERSECTION_CANDIDATES: usize = 512;
 
 const LEAF_KIND_SEG: u32 = 0;
 const LEAF_KIND_ARC: u32 = 1;
@@ -758,26 +759,6 @@ struct QueryCandidate {
     prim: CandPrim,
 }
 
-fn segs_share_endpoint(a: &XcfSnapSegRecord, b: &XcfSnapSegRecord) -> bool {
-    const EPS_SQ: f64 = 1.0e-8;
-    let pts_a = [
-        [f64::from(a.p0_rte[0]), f64::from(a.p0_rte[1])],
-        [f64::from(a.p1_rte[0]), f64::from(a.p1_rte[1])],
-    ];
-    let pts_b = [
-        [f64::from(b.p0_rte[0]), f64::from(b.p0_rte[1])],
-        [f64::from(b.p1_rte[0]), f64::from(b.p1_rte[1])],
-    ];
-    for pa in pts_a {
-        for pb in pts_b {
-            if (pa[0] - pb[0]).powi(2) + (pa[1] - pb[1]).powi(2) <= EPS_SQ {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 fn line_line_intersect(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -> Option<[f64; 2]> {
     let dax = a1[0] - a0[0];
     let day = a1[1] - a0[1];
@@ -799,6 +780,99 @@ fn line_line_intersect(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -
     }
 }
 
+fn prim_endpoints(prim: &CandPrim) -> ([[f64; 2]; 2], usize) {
+    match *prim {
+        CandPrim::Seg(s) => (
+            [
+                [f64::from(s.p0_rte[0]), f64::from(s.p0_rte[1])],
+                [f64::from(s.p1_rte[0]), f64::from(s.p1_rte[1])],
+            ],
+            2,
+        ),
+        CandPrim::Arc(a) => {
+            if (a.flags & ARC_FLAG_FULL_CIRCLE) != 0 || a.sweep_angle_rad.abs() >= TAU - 1.0e-9 {
+                ([[0.0; 2]; 2], 0)
+            } else {
+                (
+                    [
+                        arc_point(&a, a.start_angle_rad),
+                        arc_point(&a, a.start_angle_rad + a.sweep_angle_rad),
+                    ],
+                    2,
+                )
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn is_shared_entity_endpoint(pt: [f64; 2], a: &CandPrim, b: &CandPrim) -> bool {
+    const EPS_SQ: f64 = 1.0e-8;
+    let (ea, na) = prim_endpoints(a);
+    let (eb, nb) = prim_endpoints(b);
+    let near = |arr: &[[f64; 2]; 2], n: usize| {
+        for p in &arr[..n] {
+            let dx = pt[0] - p[0];
+            let dy = pt[1] - p[1];
+            if dx * dx + dy * dy <= EPS_SQ {
+                return true;
+            }
+        }
+        false
+    };
+    na > 0 && nb > 0 && near(&ea, na) && near(&eb, nb)
+}
+
+#[inline(never)]
+fn make_pick_base(
+    kind: SnapPickKind,
+    slot_id: u16,
+    entity_idx: u32,
+    layer_id: u16,
+    viewport_id: u8,
+    dist_rte: f64,
+    flags: u8,
+) -> SnapPickResult {
+    SnapPickResult {
+        kind,
+        slot_id,
+        entity_idx,
+        layer_id,
+        viewport_id,
+        dist_rte,
+        p0_rte: [0.0; 2],
+        p1_rte: [0.0; 2],
+        center_rel_f64: [0.0; 2],
+        radius_f64: 0.0,
+        start_angle_rad: 0.0,
+        sweep_angle_rad: 0.0,
+        area_f64: 0.0,
+        perimeter_f64: 0.0,
+        centroid_rte: [0.0; 2],
+        bbox_rte: [0.0; 4],
+        flags,
+    }
+}
+
+#[inline(never)]
+fn update_best_pick(slot: &mut Option<SnapPickResult>, pick: SnapPickResult) {
+    if slot.is_none_or(|cur| pick.dist_rte < cur.dist_rte) {
+        *slot = Some(pick);
+    }
+}
+
+fn prim_bbox_f32(prim: &CandPrim) -> [f32; 4] {
+    match *prim {
+        CandPrim::Seg(s) => [
+            s.p0_rte[0].min(s.p1_rte[0]),
+            s.p0_rte[1].min(s.p1_rte[1]),
+            s.p0_rte[0].max(s.p1_rte[0]),
+            s.p0_rte[1].max(s.p1_rte[1]),
+        ],
+        CandPrim::Arc(a) => arc_bbox_rte(&a),
+    }
+}
+
 fn line_arc_intersect(p0: [f64; 2], p1: [f64; 2], arc: &XcfArcRecord, out: &mut Vec<[f64; 2]>) {
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
@@ -806,17 +880,22 @@ fn line_arc_intersect(p0: [f64; 2], p1: [f64; 2], arc: &XcfArcRecord, out: &mut 
     if a <= 1.0e-18 {
         return;
     }
+    // Use perpendicular foot in circle-local coordinates to prevent catastrophic
+    // `b*b - a*c` cancellation on very long (1e8-span) segments.
     let ux = p0[0] - arc.center_rel_f64[0];
     let uy = p0[1] - arc.center_rel_f64[1];
-    let b = ux * dx + uy * dy;
-    let c = ux * ux + uy * uy - arc.radius_f64 * arc.radius_f64;
-    let disc = b * b - a * c;
-    if disc < -1.0e-10 * a * arc.radius_f64 * arc.radius_f64 {
+    let t_foot = -(ux * dx + uy * dy) / a;
+    let fx = ux + t_foot * dx;
+    let fy = uy + t_foot * dy;
+    let perp_sq = fx * fx + fy * fy;
+    let r_sq = arc.radius_f64 * arc.radius_f64;
+    let rem = r_sq - perp_sq;
+    if rem < -1.0e-10 * r_sq {
         return;
     }
-    let sqrt_d = disc.max(0.0).sqrt();
-    let ts = [(-b - sqrt_d) / a, (-b + sqrt_d) / a];
-    let count = if sqrt_d <= 1.0e-12 * a.sqrt() { 1 } else { 2 };
+    let dt = (rem.max(0.0) / a).sqrt();
+    let ts = [t_foot - dt, t_foot + dt];
+    let count = if dt <= 1.0e-12 { 1 } else { 2 };
     for &t in &ts[..count] {
         if (-1.0e-9..=1.0 + 1.0e-9).contains(&t) {
             let pt = [p0[0] + t * dx, p0[1] + t * dy];
@@ -981,20 +1060,88 @@ impl SnapScene {
         point_in_viewport_clip(pt_rte, vp, &self.clip_verts)
     }
 
-    fn traverse_slot<F>(&self, slot: &MountedSnapSlot, query_bbox: [f32; 4], mut on_leaf: F)
-    where
-        F: FnMut(u32, usize),
-    {
+    #[inline(never)]
+    fn closest_visible_pt_on_seg(
+        &self,
+        q: [f64; 2],
+        a: [f64; 2],
+        b: [f64; 2],
+        viewport_id: u8,
+    ) -> Option<([f64; 2], f64)> {
+        let (pt, d_sq) = closest_pt_on_seg(q, a, b);
+        if viewport_id == 0 || self.point_passes_viewport(pt, viewport_id) {
+            return Some((pt, d_sq));
+        }
+        let Some(vp) = self.viewports.iter().find(|v| v.viewport_id == viewport_id) else {
+            return Some((pt, d_sq));
+        };
+
+        // Because `||p(t) - q||^2` is strictly convex along `[a, b]` and its unconstrained
+        // minimum `pt` lies outside the viewport clip, the closest visible point on
+        // `[a, b] ∩ clip` must be either a visible endpoint (`a` or `b`) or a boundary crossing.
+        let mut best: Option<([f64; 2], f64)> = None;
+        let mut consider_pt = |cand: [f64; 2]| {
+            let ex = q[0] - cand[0];
+            let ey = q[1] - cand[1];
+            let cand_d_sq = ex * ex + ey * ey;
+            if best.is_none_or(|(_, b_sq)| cand_d_sq < b_sq) {
+                best = Some((cand, cand_d_sq));
+            }
+        };
+        if point_in_viewport_clip(a, vp, &self.clip_verts) {
+            consider_pt(a);
+        }
+        if point_in_viewport_clip(b, vp, &self.clip_verts) {
+            consider_pt(b);
+        }
+
+        let cx = vp.paper_center_rte[0];
+        let cy = vp.paper_center_rte[1];
+        let hx = 0.5 * vp.paper_size[0].abs();
+        let hy = 0.5 * vp.paper_size[1].abs();
+        let rect_verts: [[f32; 2]; 4] = [
+            [cx - hx, cy - hy],
+            [cx + hx, cy - hy],
+            [cx + hx, cy + hy],
+            [cx - hx, cy + hy],
+        ];
+        let poly: &[[f32; 2]] = if vp.clip_vert_count >= 3 {
+            let start = vp.clip_vert_start as usize;
+            let end = start.saturating_add(vp.clip_vert_count as usize);
+            self.clip_verts.get(start..end).unwrap_or(&[])
+        } else {
+            &rect_verts
+        };
+
+        let n = poly.len();
+        for i in 0..n {
+            let e0 = [f64::from(poly[i][0]), f64::from(poly[i][1])];
+            let e1 = [
+                f64::from(poly[(i + 1) % n][0]),
+                f64::from(poly[(i + 1) % n][1]),
+            ];
+            if let Some(ip) = line_line_intersect(a, b, e0, e1) {
+                consider_pt(ip);
+            }
+        }
+        best
+    }
+
+    #[inline(never)]
+    fn collect_slot_leaves(
+        slot: &MountedSnapSlot,
+        query_bbox: [f32; 4],
+        stack: &mut Vec<u32>,
+        leaves: &mut Vec<u32>,
+    ) {
+        leaves.clear();
         if slot.nodes.is_empty() || (slot.root_node as usize) >= slot.nodes.len() {
             return;
         }
-        let mut stack = [0u32; 64];
-        let mut sp = 1usize;
-        stack[0] = slot.root_node;
-        while sp > 0 {
-            sp -= 1;
-            let idx = stack[sp] as usize;
-            let Some(node) = slot.nodes.get(idx) else {
+        stack.clear();
+        stack.push(slot.root_node);
+        while let Some(idx_u32) = stack.pop() {
+            let Some(node) = slot.nodes.get(idx_u32 as usize) else {
                 continue;
             };
             if !bbox_intersects(node.bbox, query_bbox) {
@@ -1004,17 +1151,12 @@ impl SnapScene {
             let count = (node.count_and_leaf & !NODE_LEAF_BIT) as usize;
             let start = node.start as usize;
             if is_leaf {
-                for &leaf_ref in slot.leaf_refs.get(start..start + count).unwrap_or(&[]) {
-                    let kind = leaf_ref >> LEAF_KIND_SHIFT;
-                    let item_idx = (leaf_ref & LEAF_IDX_MASK) as usize;
-                    on_leaf(kind, item_idx);
+                if let Some(slice) = slot.leaf_refs.get(start..start + count) {
+                    leaves.extend_from_slice(slice);
                 }
             } else {
                 for child_idx in start..(start + count) {
-                    if sp < stack.len() {
-                        stack[sp] = child_idx as u32;
-                        sp += 1;
-                    }
+                    stack.push(child_idx as u32);
                 }
             }
         }
@@ -1037,69 +1179,76 @@ impl SnapScene {
         ];
 
         let mut candidates: Vec<QueryCandidate> = Vec::with_capacity(64);
+        let mut rtree_stack: Vec<u32> = Vec::new();
+        let mut rtree_leaves: Vec<u32> = Vec::new();
         let check_center = (query.mask & SNAP_CENTER) != 0;
 
         for slot in &self.slots {
-            self.traverse_slot(slot, q_bbox, |kind, idx| match kind {
-                LEAF_KIND_SEG => {
-                    let Some(&seg) = slot.segs.get(idx) else {
-                        return;
-                    };
-                    if let Some(locked) = query.locked_viewport_id {
-                        if seg.viewport_id != locked {
-                            return;
+            Self::collect_slot_leaves(slot, q_bbox, &mut rtree_stack, &mut rtree_leaves);
+            for &leaf_ref in &rtree_leaves {
+                let kind = leaf_ref >> LEAF_KIND_SHIFT;
+                let idx = (leaf_ref & LEAF_IDX_MASK) as usize;
+                match kind {
+                    LEAF_KIND_SEG => {
+                        let Some(&seg) = slot.segs.get(idx) else {
+                            continue;
+                        };
+                        if let Some(locked) = query.locked_viewport_id {
+                            if seg.viewport_id != locked {
+                                continue;
+                            }
+                        }
+                        if !is_layer_visible(seg.layer_id, query.layer_visible_bitset) {
+                            continue;
+                        }
+                        let a = [f64::from(seg.p0_rte[0]), f64::from(seg.p0_rte[1])];
+                        let b = [f64::from(seg.p1_rte[0]), f64::from(seg.p1_rte[1])];
+                        let (_, d_sq) = closest_pt_on_seg(q, a, b);
+                        if d_sq <= r_sq {
+                            candidates.push(QueryCandidate {
+                                dist_sq: d_sq,
+                                slot_id: slot.slot_id,
+                                entity_idx: seg.entity_idx,
+                                layer_id: seg.layer_id,
+                                viewport_id: seg.viewport_id,
+                                prim: CandPrim::Seg(seg),
+                            });
                         }
                     }
-                    if !is_layer_visible(seg.layer_id, query.layer_visible_bitset) {
-                        return;
-                    }
-                    let a = [f64::from(seg.p0_rte[0]), f64::from(seg.p0_rte[1])];
-                    let b = [f64::from(seg.p1_rte[0]), f64::from(seg.p1_rte[1])];
-                    let (_, d_sq) = closest_pt_on_seg(q, a, b);
-                    if d_sq <= r_sq {
-                        candidates.push(QueryCandidate {
-                            dist_sq: d_sq,
-                            slot_id: slot.slot_id,
-                            entity_idx: seg.entity_idx,
-                            layer_id: seg.layer_id,
-                            viewport_id: seg.viewport_id,
-                            prim: CandPrim::Seg(seg),
-                        });
-                    }
-                }
-                LEAF_KIND_ARC => {
-                    let Some(&arc) = slot.arcs.get(idx) else {
-                        return;
-                    };
-                    if let Some(locked) = query.locked_viewport_id {
-                        if arc.viewport_id != locked {
-                            return;
+                    LEAF_KIND_ARC => {
+                        let Some(&arc) = slot.arcs.get(idx) else {
+                            continue;
+                        };
+                        if let Some(locked) = query.locked_viewport_id {
+                            if arc.viewport_id != locked {
+                                continue;
+                            }
+                        }
+                        if !is_layer_visible(arc.layer_id, query.layer_visible_bitset) {
+                            continue;
+                        }
+                        let (_, arc_d_sq) = closest_pt_on_arc(q, &arc);
+                        let ctr_d_sq = if check_center {
+                            (q[0] - arc.center_rel_f64[0]).powi(2)
+                                + (q[1] - arc.center_rel_f64[1]).powi(2)
+                        } else {
+                            f64::INFINITY
+                        };
+                        let min_d_sq = arc_d_sq.min(ctr_d_sq);
+                        if min_d_sq <= r_sq {
+                            candidates.push(QueryCandidate {
+                                dist_sq: min_d_sq,
+                                slot_id: slot.slot_id,
+                                entity_idx: arc.entity_idx,
+                                layer_id: arc.layer_id,
+                                viewport_id: arc.viewport_id,
+                                prim: CandPrim::Arc(arc),
+                            });
                         }
                     }
-                    if !is_layer_visible(arc.layer_id, query.layer_visible_bitset) {
-                        return;
-                    }
-                    let (_, arc_d_sq) = closest_pt_on_arc(q, &arc);
-                    let ctr_d_sq = if check_center {
-                        (q[0] - arc.center_rel_f64[0]).powi(2)
-                            + (q[1] - arc.center_rel_f64[1]).powi(2)
-                    } else {
-                        f64::INFINITY
-                    };
-                    let min_d_sq = arc_d_sq.min(ctr_d_sq);
-                    if min_d_sq <= r_sq {
-                        candidates.push(QueryCandidate {
-                            dist_sq: min_d_sq,
-                            slot_id: slot.slot_id,
-                            entity_idx: arc.entity_idx,
-                            layer_id: arc.layer_id,
-                            viewport_id: arc.viewport_id,
-                            prim: CandPrim::Arc(arc),
-                        });
-                    }
+                    _ => {}
                 }
-                _ => {}
-            });
+            }
         }
 
         if candidates.is_empty() {
@@ -1184,8 +1333,11 @@ impl SnapScene {
                         }
                     }
                     if (m & SNAP_NEAREST) != 0 {
-                        let (np, dn) = closest_pt_on_seg(q, a, b);
-                        consider(np, SnapKind::Nearest, cand, dn);
+                        if let Some((np, dn)) =
+                            self.closest_visible_pt_on_seg(q, a, b, cand.viewport_id)
+                        {
+                            consider(np, SnapKind::Nearest, cand, dn);
+                        }
                     }
                 }
                 CandPrim::Arc(arc) => {
@@ -1271,28 +1423,23 @@ impl SnapScene {
             }
         }
 
-        // Level 5: Intersection over top K=64 merged cross-slot candidates.
+        // Level 5: Intersection over up to 512 aperture-overlapping candidates with bbox pre-filter.
         if (m & SNAP_INTERSECTION) != 0 {
             let k = candidates.len().min(MAX_INTERSECTION_CANDIDATES);
             let mut ix_pts: Vec<[f64; 2]> = Vec::with_capacity(4);
             for i in 0..k {
-                for j in (i + 1)..k {
-                    let ci = &candidates[i];
-                    let cj = &candidates[j];
-                    if ci.viewport_id != cj.viewport_id {
+                let ci = &candidates[i];
+                let bi = prim_bbox_f32(&ci.prim);
+                for cj in &candidates[(i + 1)..k] {
+                    if ci.viewport_id != cj.viewport_id
+                        || !bbox_intersects(bi, prim_bbox_f32(&cj.prim))
+                    {
                         continue;
                     }
+                    let same_entity = ci.slot_id == cj.slot_id && ci.entity_idx == cj.entity_idx;
                     ix_pts.clear();
                     match (ci.prim, cj.prim) {
                         (CandPrim::Seg(sa), CandPrim::Seg(sb)) => {
-                            // Cross-tile identity uses `(slot_id, entity_idx)`!
-                            // Within the exact same entity, skip only shared-endpoint adjacent edges
-                            // so real self-crossings of self-intersecting polylines still snap.
-                            let same_entity =
-                                ci.slot_id == cj.slot_id && ci.entity_idx == cj.entity_idx;
-                            if same_entity && segs_share_endpoint(&sa, &sb) {
-                                continue;
-                            }
                             let a0 = [f64::from(sa.p0_rte[0]), f64::from(sa.p0_rte[1])];
                             let a1 = [f64::from(sa.p1_rte[0]), f64::from(sa.p1_rte[1])];
                             let b0 = [f64::from(sb.p0_rte[0]), f64::from(sb.p0_rte[1])];
@@ -1316,6 +1463,9 @@ impl SnapScene {
                         }
                     }
                     for &pt in &ix_pts {
+                        if same_entity && is_shared_entity_endpoint(pt, &ci.prim, &cj.prim) {
+                            continue;
+                        }
                         let d_sq = (q[0] - pt[0]).powi(2) + (q[1] - pt[1]).powi(2);
                         consider(pt, SnapKind::Intersection, ci, d_sq);
                     }
@@ -1347,168 +1497,192 @@ impl SnapScene {
             (cursor_rte[1] + radius_rte) as f32,
         ];
 
-        let mut best_stroke: Option<SnapPickResult> = None;
-        let mut best_ring_boundary: Option<SnapPickResult> = None;
+        let mut best_stroke_paper: Option<SnapPickResult> = None;
+        let mut best_stroke_vp: Option<SnapPickResult> = None;
+        let mut best_ring_boundary_paper: Option<SnapPickResult> = None;
+        let mut best_ring_boundary_vp: Option<SnapPickResult> = None;
         let mut interior_rings: Vec<SnapPickResult> = Vec::new();
+        let mut rtree_stack: Vec<u32> = Vec::new();
+        let mut rtree_leaves: Vec<u32> = Vec::new();
         let mut occluded_by_paper_hatch = false;
 
         for slot in &self.slots {
-            self.traverse_slot(slot, q_bbox, |kind, idx| match kind {
-                LEAF_KIND_SEG => {
-                    let Some(&seg) = slot.segs.get(idx) else {
-                        return;
-                    };
-                    if let Some(locked) = locked_viewport_id {
-                        if seg.viewport_id != locked {
-                            return;
+            Self::collect_slot_leaves(slot, q_bbox, &mut rtree_stack, &mut rtree_leaves);
+            for &leaf_ref in &rtree_leaves {
+                let kind = leaf_ref >> LEAF_KIND_SHIFT;
+                let idx = (leaf_ref & LEAF_IDX_MASK) as usize;
+                match kind {
+                    LEAF_KIND_SEG => {
+                        let Some(&seg) = slot.segs.get(idx) else {
+                            continue;
+                        };
+                        if let Some(locked) = locked_viewport_id {
+                            if seg.viewport_id != locked {
+                                continue;
+                            }
+                        }
+                        if !is_layer_visible(seg.layer_id, layer_visible_bitset) {
+                            continue;
+                        }
+                        let a = [f64::from(seg.p0_rte[0]), f64::from(seg.p0_rte[1])];
+                        let b = [f64::from(seg.p1_rte[0]), f64::from(seg.p1_rte[1])];
+                        if let Some((_, d_sq)) =
+                            self.closest_visible_pt_on_seg(cursor_rte, a, b, seg.viewport_id)
+                        {
+                            if d_sq <= r_sq {
+                                let target = if seg.viewport_id == 0 {
+                                    &mut best_stroke_paper
+                                } else {
+                                    &mut best_stroke_vp
+                                };
+                                let mut pick = make_pick_base(
+                                    SnapPickKind::Segment,
+                                    slot.slot_id,
+                                    seg.entity_idx,
+                                    seg.layer_id,
+                                    seg.viewport_id,
+                                    d_sq.sqrt(),
+                                    seg.flags,
+                                );
+                                pick.p0_rte = a;
+                                pick.p1_rte = b;
+                                update_best_pick(target, pick);
+                            }
                         }
                     }
-                    if !is_layer_visible(seg.layer_id, layer_visible_bitset) {
-                        return;
-                    }
-                    let a = [f64::from(seg.p0_rte[0]), f64::from(seg.p0_rte[1])];
-                    let b = [f64::from(seg.p1_rte[0]), f64::from(seg.p1_rte[1])];
-                    let (pt, d_sq) = closest_pt_on_seg(cursor_rte, a, b);
-                    if d_sq <= r_sq && self.point_passes_viewport(pt, seg.viewport_id) {
-                        let dist = d_sq.sqrt();
-                        if best_stroke.is_none_or(|cur| dist < cur.dist_rte) {
-                            best_stroke = Some(SnapPickResult {
-                                kind: SnapPickKind::Segment,
-                                slot_id: slot.slot_id,
-                                entity_idx: seg.entity_idx,
-                                layer_id: seg.layer_id,
-                                viewport_id: seg.viewport_id,
-                                dist_rte: dist,
-                                p0_rte: a,
-                                p1_rte: b,
-                                center_rel_f64: [0.0; 2],
-                                radius_f64: 0.0,
-                                start_angle_rad: 0.0,
-                                sweep_angle_rad: 0.0,
-                                area_f64: 0.0,
-                                perimeter_f64: 0.0,
-                                centroid_rte: [0.0; 2],
-                                bbox_rte: [0.0; 4],
-                                flags: seg.flags,
-                            });
+                    LEAF_KIND_ARC => {
+                        let Some(&arc) = slot.arcs.get(idx) else {
+                            continue;
+                        };
+                        if let Some(locked) = locked_viewport_id {
+                            if arc.viewport_id != locked {
+                                continue;
+                            }
+                        }
+                        if !is_layer_visible(arc.layer_id, layer_visible_bitset) {
+                            continue;
+                        }
+                        let (pt, d_sq) = closest_pt_on_arc(cursor_rte, &arc);
+                        if d_sq <= r_sq && self.point_passes_viewport(pt, arc.viewport_id) {
+                            let target = if arc.viewport_id == 0 {
+                                &mut best_stroke_paper
+                            } else {
+                                &mut best_stroke_vp
+                            };
+                            let mut pick = make_pick_base(
+                                SnapPickKind::Arc,
+                                slot.slot_id,
+                                arc.entity_idx,
+                                arc.layer_id,
+                                arc.viewport_id,
+                                d_sq.sqrt(),
+                                arc.flags,
+                            );
+                            pick.center_rel_f64 = arc.center_rel_f64;
+                            pick.radius_f64 = arc.radius_f64;
+                            pick.start_angle_rad = arc.start_angle_rad;
+                            pick.sweep_angle_rad = arc.sweep_angle_rad;
+                            pick.bbox_rte = arc_bbox_rte(&arc);
+                            update_best_pick(target, pick);
                         }
                     }
-                }
-                LEAF_KIND_ARC => {
-                    let Some(&arc) = slot.arcs.get(idx) else {
-                        return;
-                    };
-                    if let Some(locked) = locked_viewport_id {
-                        if arc.viewport_id != locked {
-                            return;
+                    LEAF_KIND_RING => {
+                        let Some(&ring) = slot.rings.get(idx) else {
+                            continue;
+                        };
+                        if let Some(locked) = locked_viewport_id {
+                            if ring.viewport_id != locked {
+                                continue;
+                            }
                         }
-                    }
-                    if !is_layer_visible(arc.layer_id, layer_visible_bitset) {
-                        return;
-                    }
-                    let (pt, d_sq) = closest_pt_on_arc(cursor_rte, &arc);
-                    if d_sq <= r_sq && self.point_passes_viewport(pt, arc.viewport_id) {
-                        let dist = d_sq.sqrt();
-                        if best_stroke.is_none_or(|cur| dist < cur.dist_rte) {
-                            best_stroke = Some(SnapPickResult {
-                                kind: SnapPickKind::Arc,
-                                slot_id: slot.slot_id,
-                                entity_idx: arc.entity_idx,
-                                layer_id: arc.layer_id,
-                                viewport_id: arc.viewport_id,
-                                dist_rte: dist,
-                                p0_rte: [0.0; 2],
-                                p1_rte: [0.0; 2],
-                                center_rel_f64: arc.center_rel_f64,
-                                radius_f64: arc.radius_f64,
-                                start_angle_rad: arc.start_angle_rad,
-                                sweep_angle_rad: arc.sweep_angle_rad,
-                                area_f64: 0.0,
-                                perimeter_f64: 0.0,
-                                centroid_rte: [0.0; 2],
-                                bbox_rte: arc_bbox_rte(&arc),
-                                flags: arc.flags,
-                            });
+                        if !is_layer_visible(ring.layer_id, layer_visible_bitset) {
+                            continue;
                         }
-                    }
-                }
-                LEAF_KIND_RING => {
-                    let Some(&ring) = slot.rings.get(idx) else {
-                        return;
-                    };
-                    if let Some(locked) = locked_viewport_id {
-                        if ring.viewport_id != locked {
-                            return;
+                        if !self.point_passes_viewport(cursor_rte, ring.viewport_id) {
+                            continue;
                         }
-                    }
-                    if !is_layer_visible(ring.layer_id, layer_visible_bitset) {
-                        return;
-                    }
-                    if !self.point_passes_viewport(cursor_rte, ring.viewport_id) {
-                        return;
-                    }
-                    let b_dist = dist_to_ring_boundary(
-                        cursor_rte,
-                        &ring,
-                        &slot.ring_loops,
-                        &slot.ring_verts,
-                    );
-                    let inside = point_in_ring_evenodd(
-                        cursor_rte,
-                        &ring,
-                        &slot.ring_loops,
-                        &slot.ring_verts,
-                    );
-                    if !inside && b_dist > radius_rte {
-                        return;
-                    }
-                    let pick = SnapPickResult {
-                        kind: SnapPickKind::Ring,
-                        slot_id: slot.slot_id,
-                        entity_idx: ring.entity_idx,
-                        layer_id: ring.layer_id,
-                        viewport_id: ring.viewport_id,
-                        dist_rte: if inside { 0.0 } else { b_dist },
-                        p0_rte: [0.0; 2],
-                        p1_rte: [0.0; 2],
-                        center_rel_f64: [0.0; 2],
-                        radius_f64: 0.0,
-                        start_angle_rad: 0.0,
-                        sweep_angle_rad: 0.0,
-                        area_f64: ring.area_f64,
-                        perimeter_f64: ring.perimeter_f64,
-                        centroid_rte: [
+                        let b_dist = dist_to_ring_boundary(
+                            cursor_rte,
+                            &ring,
+                            &slot.ring_loops,
+                            &slot.ring_verts,
+                        );
+                        let inside = point_in_ring_evenodd(
+                            cursor_rte,
+                            &ring,
+                            &slot.ring_loops,
+                            &slot.ring_verts,
+                        );
+                        if !inside && b_dist > radius_rte {
+                            continue;
+                        }
+                        let mut pick = make_pick_base(
+                            SnapPickKind::Ring,
+                            slot.slot_id,
+                            ring.entity_idx,
+                            ring.layer_id,
+                            ring.viewport_id,
+                            if inside { 0.0 } else { b_dist },
+                            ring.flags,
+                        );
+                        pick.area_f64 = ring.area_f64;
+                        pick.perimeter_f64 = ring.perimeter_f64;
+                        pick.centroid_rte = [
                             f64::from(ring.centroid_rte[0]),
                             f64::from(ring.centroid_rte[1]),
-                        ],
-                        bbox_rte: ring.bbox_rte,
-                        flags: ring.flags,
-                    };
-                    if b_dist <= radius_rte
-                        && best_ring_boundary.is_none_or(|cur| {
-                            (ring.viewport_id == 0 && cur.viewport_id > 0)
-                                || (ring.viewport_id == cur.viewport_id && b_dist < cur.dist_rte)
-                        })
-                    {
-                        best_ring_boundary = Some(SnapPickResult {
-                            dist_rte: b_dist,
-                            ..pick
-                        });
-                    }
-                    if inside {
-                        if ring.viewport_id == 0 && (ring.flags & RING_FLAG_IS_HATCH) != 0 {
-                            occluded_by_paper_hatch = true;
+                        ];
+                        pick.bbox_rte = ring.bbox_rte;
+                        if b_dist <= radius_rte {
+                            let target = if ring.viewport_id == 0 {
+                                &mut best_ring_boundary_paper
+                            } else {
+                                &mut best_ring_boundary_vp
+                            };
+                            update_best_pick(
+                                target,
+                                SnapPickResult {
+                                    dist_rte: b_dist,
+                                    ..pick
+                                },
+                            );
                         }
-                        interior_rings.push(pick);
+                        if inside {
+                            if ring.viewport_id == 0 && (ring.flags & RING_FLAG_IS_HATCH) != 0 {
+                                occluded_by_paper_hatch = true;
+                            }
+                            interior_rings.push(pick);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
-            });
+            }
         }
 
+        let best_stroke = if occluded_by_paper_hatch {
+            best_stroke_paper
+        } else {
+            match (best_stroke_paper, best_stroke_vp) {
+                (Some(p), Some(v)) => {
+                    if p.dist_rte <= v.dist_rte {
+                        Some(p)
+                    } else {
+                        Some(v)
+                    }
+                }
+                (Some(p), None) => Some(p),
+                (None, Some(v)) => Some(v),
+                (None, None) => None,
+            }
+        };
         if let Some(stroke) = best_stroke {
             return Some(stroke);
         }
+
+        let best_ring_boundary = if occluded_by_paper_hatch {
+            best_ring_boundary_paper
+        } else {
+            best_ring_boundary_paper.or(best_ring_boundary_vp)
+        };
         if let Some(ring_b) = best_ring_boundary {
             return Some(ring_b);
         }
