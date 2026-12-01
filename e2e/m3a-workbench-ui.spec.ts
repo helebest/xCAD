@@ -1,0 +1,198 @@
+import { expect, test, type Page } from '@playwright/test';
+import { buildMultiLayerDxf, buildSearchTextDxf } from './fixtures.js';
+
+async function uploadBuffer(page: Page, name: string, buffer: Buffer): Promise<void> {
+  await page.getByTestId('file-input').setInputFiles({
+    name,
+    mimeType: 'application/octet-stream',
+    buffer,
+  });
+}
+
+test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
+  test('1. Roving tabindex toolbar navigation (vertical left rail + horizontal top toolbar) and strict 4-tool rail', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+
+    const rail = page.getByTestId('left-tool-rail');
+    await expect(rail).toHaveAttribute('role', 'toolbar');
+    await expect(rail).toHaveAttribute('aria-orientation', 'vertical');
+
+    const railButtons = rail.locator('button');
+    await expect(railButtons).toHaveCount(4);
+
+    // Focus first button and traverse via ArrowDown / End / Home
+    const fitBtn = page.getByTestId('tool-fit');
+    const zoomBtn = page.getByTestId('tool-zoom-window');
+    const searchBtn = page.getByTestId('tool-search');
+
+    await fitBtn.focus();
+    await expect(fitBtn).toBeFocused();
+
+    await page.keyboard.press('ArrowDown');
+    await expect(zoomBtn).toBeFocused();
+
+    await page.keyboard.press('End');
+    await expect(searchBtn).toBeFocused();
+
+    await page.keyboard.press('Home');
+    await expect(fitBtn).toBeFocused();
+
+    // Horizontal top-left toolbar traversal
+    const openBtn = page.getByTestId('btn-open-drawing');
+    const gridBtn = page.getByTestId('btn-toggle-grid');
+    await openBtn.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(gridBtn).toBeFocused();
+    await page.keyboard.press('ArrowLeft');
+    await expect(openBtn).toBeFocused();
+
+    // Non-toggle action buttons MUST omit aria-pressed and maintain >= 28px hit targets.
+    await expect(openBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    await expect(fitBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    const openBox = await openBtn.boundingBox();
+    const fitBox = await fitBtn.boundingBox();
+    expect(openBox).not.toBeNull();
+    expect(fitBox).not.toBeNull();
+    expect(openBox!.height).toBeGreaterThanOrEqual(27.5);
+    expect(fitBox!.width).toBeGreaterThanOrEqual(28);
+    expect(fitBox!.height).toBeGreaterThanOrEqual(28);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('2. Keyboard shortcut input-hijack guard, <=300px floating panels (>=12px edge inset), Escape isolation, and 4-theme token resolution', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await uploadBuffer(page, 'm3a_ui_multi_layer.dxf', buildMultiLayerDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+
+    // Single-key 'l' on canvas opens LayerPanel (<= 300px wide, >= 12px right inset)
+    await page.getByTestId('cad-canvas').click({ position: { x: 420, y: 360 } });
+    await page.keyboard.press('l');
+    const layerPanel = page.getByTestId('layer-panel');
+    await expect(layerPanel).toBeVisible();
+
+    const layerBox = await layerPanel.boundingBox();
+    const viewport = page.viewportSize()!;
+    expect(layerBox).not.toBeNull();
+    expect(layerBox!.width).toBeLessThanOrEqual(300.5);
+    expect(viewport.width - (layerBox!.x + layerBox!.width)).toBeGreaterThanOrEqual(11.5);
+
+    // Close icon button inside LayerPanel maintains >= 28px minimum hit target.
+    const closeLayerBox = await page.getByTestId('layers-close').boundingBox();
+    expect(closeLayerBox).not.toBeNull();
+    expect(closeLayerBox!.width).toBeGreaterThanOrEqual(27.5);
+    expect(closeLayerBox!.height).toBeGreaterThanOrEqual(27.5);
+
+    // Capture full-window workbench screenshot when requested for visual verification
+    const screenshotPath = process.env.XCAD_M3A_SCREENSHOT_PATH?.trim();
+    if (screenshotPath) {
+      await page.screenshot({ path: screenshotPath, fullPage: false });
+    }
+
+    // Open ContextMenu while LayerPanel is open -> first Escape closes ONLY ContextMenu (LayerPanel stays open!)
+    // and focus never lands on an aria-hidden="true" element.
+    await page.getByTestId('cad-canvas').click({ button: 'right', position: { x: 260, y: 240 } });
+    const ctxMenu = page.getByTestId('canvas-context-menu');
+    await expect(ctxMenu).toBeVisible();
+
+    await page.keyboard.press('Escape');
+    await expect(ctxMenu).toHaveCount(0);
+    await expect(layerPanel).toBeVisible();
+    const focusedAriaHidden = await page.evaluate(
+      () => document.activeElement?.getAttribute('aria-hidden') ?? null,
+    );
+    expect(focusedAriaHidden).not.toBe('true');
+
+    // Second Escape closes LayerPanel cleanly.
+    await page.keyboard.press('Escape');
+    await expect(layerPanel).toHaveCount(0);
+
+    // Upload text drawing, open Search panel (<= 300px wide), and type shortcut letters inside input
+    await uploadBuffer(page, 'm3a_ui_search.dxf', buildSearchTextDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+
+    await page.keyboard.press('Control+f');
+    const searchPanel = page.getByTestId('text-search-panel');
+    await expect(searchPanel).toBeVisible();
+    const searchBox = await searchPanel.boundingBox();
+    expect(searchBox).not.toBeNull();
+    expect(searchBox!.width).toBeLessThanOrEqual(300.5);
+
+    const searchInput = page.getByTestId('search-input');
+    await searchInput.click();
+    await page.keyboard.type('zlf');
+    await expect(searchInput).toHaveValue('zlf');
+
+    // Typing 'z', 'l', 'f' inside search input MUST NOT toggle zoom-window or layer-panel
+    await expect(page.getByTestId('tool-zoom-window')).toHaveAttribute('aria-pressed', 'false');
+    await expect(layerPanel).toHaveCount(0);
+
+    await page.keyboard.press('Escape');
+    await expect(searchPanel).toHaveCount(0);
+
+    // Modal Display Settings dialog blocks single-key shortcuts and exposes all 4 themes with semantic tokens
+    await page.getByTestId('btn-display-settings').click();
+    const dialog = page.getByTestId('display-settings-dialog');
+    await expect(dialog).toBeVisible();
+
+    await page.keyboard.press('z');
+    await page.keyboard.press('l');
+    await expect(page.getByTestId('tool-zoom-window')).toHaveAttribute('aria-pressed', 'false');
+    await expect(layerPanel).toHaveCount(0);
+
+    for (const theme of ['light', 'gray', 'dark', 'system'] as const) {
+      await page.getByTestId(`theme-option-${theme}`).click();
+      const tokenCheck = await page.evaluate(() => {
+        const cs = getComputedStyle(document.documentElement);
+        return {
+          bg: cs.getPropertyValue('--color-background').trim(),
+          diffAdded: cs.getPropertyValue('--color-diff-added').trim(),
+          diffRemoved: cs.getPropertyValue('--color-diff-removed').trim(),
+          diffUnchanged: cs.getPropertyValue('--color-diff-unchanged').trim(),
+          tint1: cs.getPropertyValue('--color-sheet-tint-1').trim(),
+          tint4: cs.getPropertyValue('--color-sheet-tint-4').trim(),
+          metaScheme: document.querySelector('meta[name="color-scheme"]')?.getAttribute('content'),
+          dataTheme: document.documentElement.getAttribute('data-theme'),
+        };
+      });
+      expect(tokenCheck.bg.length).toBeGreaterThan(0);
+      expect(tokenCheck.diffAdded.length).toBeGreaterThan(0);
+      expect(tokenCheck.diffRemoved.length).toBeGreaterThan(0);
+      expect(tokenCheck.diffUnchanged.length).toBeGreaterThan(0);
+      expect(tokenCheck.tint1.length).toBeGreaterThan(0);
+      expect(tokenCheck.tint4.length).toBeGreaterThan(0);
+      if (theme === 'gray') {
+        expect(tokenCheck.dataTheme).toBe('gray');
+        expect(tokenCheck.metaScheme).toBe('dark');
+      }
+    }
+
+    // Assert 400/500 font-weight discipline across all visible DOM elements (zero bold >= 600)
+    const boldViolations = await page.evaluate(() => {
+      const bad: string[] = [];
+      for (const el of document.querySelectorAll('*')) {
+        const fw = Number.parseInt(getComputedStyle(el).fontWeight, 10);
+        if (Number.isFinite(fw) && fw >= 600) {
+          bad.push(`${el.tagName}:${fw}`);
+        }
+      }
+      return bad;
+    });
+    expect(boldViolations).toEqual([]);
+
+    await page.keyboard.press('Escape');
+    await expect(dialog).not.toBeVisible();
+    expect(pageErrors).toEqual([]);
+  });
+});

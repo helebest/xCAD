@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import tailwindcss from '@tailwindcss/vite';
 import vue from '@vitejs/plugin-vue';
 import { defineConfig, type Plugin } from 'vite';
 
@@ -23,7 +24,7 @@ function emitOpenFontLicensePlugin(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [vue(), emitOpenFontLicensePlugin()],
+  plugins: [vue(), tailwindcss(), emitOpenFontLicensePlugin()],
   resolve: {
     alias: {
       '@xcad/sdk': path.resolve(import.meta.dirname, '../xcad-sdk/src/index.ts'),

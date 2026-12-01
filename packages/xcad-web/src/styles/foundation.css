@@ -5,6 +5,58 @@
  * ============================================================================ */
 
 @import '../../../../assets/fonts-open/cjk-slices/cjk-slices.css';
+@import "tailwindcss";
+
+/* Clear default Tailwind palettes, bold font-weights, extraneous radii, shadows, and fonts */
+@theme {
+  --color-*: initial;
+  --font-weight-*: initial;
+  --radius-*: initial;
+  --shadow-*: initial;
+  --font-*: initial;
+  --spacing: 4px;
+}
+
+/* Expose strictly whitelisted semantic tokens to Tailwind v4 utility classes */
+@theme inline {
+  --color-background: var(--color-background);
+  --color-surface: var(--color-surface);
+  --color-surface-elevated: var(--color-surface-elevated);
+  --color-surface-hover: var(--color-surface-hover);
+  --color-foreground: var(--color-foreground);
+  --color-text-secondary: var(--color-text-secondary);
+  --color-border: var(--color-border);
+  --color-accent: var(--color-accent);
+  --color-accent-foreground: var(--color-accent-foreground);
+  --color-status-success: var(--color-status-success);
+  --color-status-warning: var(--color-status-warning);
+  --color-status-danger: var(--color-status-danger);
+  --color-diff-added: var(--color-diff-added);
+  --color-diff-removed: var(--color-diff-removed);
+  --color-diff-unchanged: var(--color-diff-unchanged);
+  --color-sheet-tint-1: var(--color-sheet-tint-1);
+  --color-sheet-tint-2: var(--color-sheet-tint-2);
+  --color-sheet-tint-3: var(--color-sheet-tint-3);
+  --color-sheet-tint-4: var(--color-sheet-tint-4);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --font-weight-normal: var(--weight-regular);
+  --font-weight-medium: var(--weight-medium);
+
+  --text-title: var(--text-title);
+  --text-section: var(--text-section);
+  --text-body: var(--text-body);
+  --text-control: var(--text-control);
+  --text-meta: var(--text-meta);
+
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+
+  --shadow-capsule: var(--shadow-capsule);
+  --shadow-window: var(--shadow-window);
+}
 
 :root {
   /* Palette primitives (light, dark & eye-care gray) */
@@ -43,6 +95,38 @@
   --raw-danger-dark: #f87171;
   --raw-scrim: rgba(10, 12, 16, 0.48);
 
+  /* Canvas legend & multi-discipline overlay tokens (drawing data indicators) */
+  --raw-diff-added-light: #15803d;
+  --raw-diff-added-dark: #4ade80;
+  --raw-diff-added-gray: #5eead4;
+  --raw-diff-removed-light: #dc2626;
+  --raw-diff-removed-dark: #f87171;
+  --raw-diff-removed-gray: #fb7185;
+  --raw-diff-unchanged-light: #6b7280;
+  --raw-diff-unchanged-dark: #8b95a5;
+  --raw-diff-unchanged-gray: #9ca5b4;
+
+  --raw-sheet-tint-1-light: #0369a1;
+  --raw-sheet-tint-1-dark: #38bdf8;
+  --raw-sheet-tint-1-gray: #56ccf2;
+  --raw-sheet-tint-2-light: #b45309;
+  --raw-sheet-tint-2-dark: #fbbf24;
+  --raw-sheet-tint-2-gray: #f5c249;
+  --raw-sheet-tint-3-light: #7e22ce;
+  --raw-sheet-tint-3-dark: #c084fc;
+  --raw-sheet-tint-3-gray: #c792ea;
+  --raw-sheet-tint-4-light: #0f766e;
+  --raw-sheet-tint-4-dark: #2dd4bf;
+  --raw-sheet-tint-4-gray: #4fd1c5;
+
+  /* High-contrast scrollbar tokens (>= 3:1 against track & surface per WCAG 1.4.11) */
+  --raw-scrollbar-thumb-light: #697386;
+  --raw-scrollbar-track-light: #eceff3;
+  --raw-scrollbar-thumb-dark: #6d778a;
+  --raw-scrollbar-track-dark: #1a1e26;
+  --raw-scrollbar-thumb-gray: #808b9f;
+  --raw-scrollbar-track-gray: #2b313b;
+
   /* Semantic Color Tokens (default light fallback before light-dark() / media override) */
   --color-background: var(--raw-bg-light);
   --color-surface: var(--raw-surface-light);
@@ -56,6 +140,15 @@
   --color-status-success: var(--raw-success-light);
   --color-status-warning: var(--raw-warning-light);
   --color-status-danger: var(--raw-danger-light);
+  --color-diff-added: var(--raw-diff-added-light);
+  --color-diff-removed: var(--raw-diff-removed-light);
+  --color-diff-unchanged: var(--raw-diff-unchanged-light);
+  --color-sheet-tint-1: var(--raw-sheet-tint-1-light);
+  --color-sheet-tint-2: var(--raw-sheet-tint-2-light);
+  --color-sheet-tint-3: var(--raw-sheet-tint-3-light);
+  --color-sheet-tint-4: var(--raw-sheet-tint-4-light);
+  --color-scrollbar-thumb: var(--raw-scrollbar-thumb-light);
+  --color-scrollbar-track: var(--raw-scrollbar-track-light);
 
   /* Floating elevation shadows (used ONLY on detached capsules, windows, menus, dialogs) */
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.18);
@@ -73,17 +166,18 @@
   --weight-regular: 400;
   --weight-medium: 500;
 
-  /* 3-step Discrete Radius Scale */
+  /* 3-step Discrete Radius Scale (no decorative pill radius) */
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
 
   /* Motion (< 300ms, no bounce) */
-  --transition-fast: 150ms ease-out;
+  --transition-fast: 140ms ease-out;
 
   /* Follow system preference by default per modern-web-guidance dark-mode */
   color-scheme: light dark;
   accent-color: var(--color-accent);
+  scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -100,6 +194,15 @@
     --color-status-success: var(--raw-success-dark);
     --color-status-warning: var(--raw-warning-dark);
     --color-status-danger: var(--raw-danger-dark);
+    --color-diff-added: var(--raw-diff-added-dark);
+    --color-diff-removed: var(--raw-diff-removed-dark);
+    --color-diff-unchanged: var(--raw-diff-unchanged-dark);
+    --color-sheet-tint-1: var(--raw-sheet-tint-1-dark);
+    --color-sheet-tint-2: var(--raw-sheet-tint-2-dark);
+    --color-sheet-tint-3: var(--raw-sheet-tint-3-dark);
+    --color-sheet-tint-4: var(--raw-sheet-tint-4-dark);
+    --color-scrollbar-thumb: var(--raw-scrollbar-thumb-dark);
+    --color-scrollbar-track: var(--raw-scrollbar-track-dark);
     --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
     --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
   }
@@ -119,6 +222,15 @@
     --color-status-success: light-dark(var(--raw-success-light), var(--raw-success-dark));
     --color-status-warning: light-dark(var(--raw-warning-light), var(--raw-warning-dark));
     --color-status-danger: light-dark(var(--raw-danger-light), var(--raw-danger-dark));
+    --color-diff-added: light-dark(var(--raw-diff-added-light), var(--raw-diff-added-dark));
+    --color-diff-removed: light-dark(var(--raw-diff-removed-light), var(--raw-diff-removed-dark));
+    --color-diff-unchanged: light-dark(var(--raw-diff-unchanged-light), var(--raw-diff-unchanged-dark));
+    --color-sheet-tint-1: light-dark(var(--raw-sheet-tint-1-light), var(--raw-sheet-tint-1-dark));
+    --color-sheet-tint-2: light-dark(var(--raw-sheet-tint-2-light), var(--raw-sheet-tint-2-dark));
+    --color-sheet-tint-3: light-dark(var(--raw-sheet-tint-3-light), var(--raw-sheet-tint-3-dark));
+    --color-sheet-tint-4: light-dark(var(--raw-sheet-tint-4-light), var(--raw-sheet-tint-4-dark));
+    --color-scrollbar-thumb: light-dark(var(--raw-scrollbar-thumb-light), var(--raw-scrollbar-thumb-dark));
+    --color-scrollbar-track: light-dark(var(--raw-scrollbar-track-light), var(--raw-scrollbar-track-dark));
   }
 }
 
@@ -138,6 +250,15 @@
   --color-status-success: var(--raw-success-dark);
   --color-status-warning: var(--raw-warning-dark);
   --color-status-danger: var(--raw-danger-dark);
+  --color-diff-added: var(--raw-diff-added-dark);
+  --color-diff-removed: var(--raw-diff-removed-dark);
+  --color-diff-unchanged: var(--raw-diff-unchanged-dark);
+  --color-sheet-tint-1: var(--raw-sheet-tint-1-dark);
+  --color-sheet-tint-2: var(--raw-sheet-tint-2-dark);
+  --color-sheet-tint-3: var(--raw-sheet-tint-3-dark);
+  --color-sheet-tint-4: var(--raw-sheet-tint-4-dark);
+  --color-scrollbar-thumb: var(--raw-scrollbar-thumb-dark);
+  --color-scrollbar-track: var(--raw-scrollbar-track-dark);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
 }
@@ -156,6 +277,15 @@
   --color-status-success: var(--raw-success-dark);
   --color-status-warning: var(--raw-warning-dark);
   --color-status-danger: var(--raw-danger-dark);
+  --color-diff-added: var(--raw-diff-added-gray);
+  --color-diff-removed: var(--raw-diff-removed-gray);
+  --color-diff-unchanged: var(--raw-diff-unchanged-gray);
+  --color-sheet-tint-1: var(--raw-sheet-tint-1-gray);
+  --color-sheet-tint-2: var(--raw-sheet-tint-2-gray);
+  --color-sheet-tint-3: var(--raw-sheet-tint-3-gray);
+  --color-sheet-tint-4: var(--raw-sheet-tint-4-gray);
+  --color-scrollbar-thumb: var(--raw-scrollbar-thumb-gray);
+  --color-scrollbar-track: var(--raw-scrollbar-track-gray);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.34);
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.46);
 }
@@ -175,69 +305,106 @@
   --color-status-success: var(--raw-success-light);
   --color-status-warning: var(--raw-warning-light);
   --color-status-danger: var(--raw-danger-light);
+  --color-diff-added: var(--raw-diff-added-light);
+  --color-diff-removed: var(--raw-diff-removed-light);
+  --color-diff-unchanged: var(--raw-diff-unchanged-light);
+  --color-sheet-tint-1: var(--raw-sheet-tint-1-light);
+  --color-sheet-tint-2: var(--raw-sheet-tint-2-light);
+  --color-sheet-tint-3: var(--raw-sheet-tint-3-light);
+  --color-sheet-tint-4: var(--raw-sheet-tint-4-light);
+  --color-scrollbar-thumb: var(--raw-scrollbar-thumb-light);
+  --color-scrollbar-track: var(--raw-scrollbar-track-light);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.18);
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.26);
 }
 
-*,
-*::before,
-*::after {
-  box-sizing: border-box;
+@layer base {
+  *,
+  *::before,
+  *::after {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #app {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--color-background);
+    color: var(--color-foreground);
+    font-family: var(--font-sans);
+    font-size: var(--text-control);
+    font-weight: var(--weight-regular);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Reset all browser default bolding to maintain 400 / 500 discipline */
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6,
+  strong,
+  b,
+  button,
+  th,
+  input,
+  select,
+  textarea {
+    font-family: inherit;
+    font-weight: var(--weight-regular);
+  }
+
+  :where(button, input, select, textarea, a, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 2px;
+  }
+
+  /* Native modal scroll containment per modern-web-guidance `dialog` */
+  dialog:modal {
+    overscroll-behavior: contain;
+    margin: auto;
+  }
+
+  dialog::backdrop {
+    overflow: hidden;
+    overscroll-behavior: contain;
+    background: var(--backdrop-scrim);
+    backdrop-filter: blur(2px);
+  }
+
+  dialog[open] {
+    display: flex;
+    flex-direction: column;
+  }
 }
 
-html,
-body,
-#app {
-  width: 100%;
-  height: 100%;
-  margin: 0;
-  padding: 0;
-  overflow: hidden;
-  background-color: var(--color-background);
-  color: var(--color-foreground);
-  font-family: var(--font-sans);
-  font-size: var(--text-control);
-  font-weight: var(--weight-regular);
-  -webkit-font-smoothing: antialiased;
+.xcad-scroller {
+  scrollbar-color: var(--color-scrollbar-thumb) var(--color-scrollbar-track);
+  scrollbar-width: thin;
 }
 
-/* Reset all browser default bolding to maintain 400 / 500 discipline */
-h1,
-h2,
-h3,
-h4,
-h5,
-h6,
-strong,
-b,
-button,
-th,
-input,
-select {
-  font-family: inherit;
-  font-weight: var(--weight-regular);
-}
+@supports not (scrollbar-color: auto) {
+  .xcad-scroller {
+    scrollbar-width: auto;
+  }
 
-:where(button, input, select, a, [tabindex]):focus-visible {
-  outline: 2px solid var(--color-accent);
-  outline-offset: 2px;
-}
+  .xcad-scroller::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
 
-/* Native modal scroll containment per modern-web-guidance `dialog` */
-dialog:modal {
-  overscroll-behavior: contain;
-}
+  .xcad-scroller::-webkit-scrollbar-thumb {
+    background: var(--color-scrollbar-thumb);
+  }
 
-dialog::backdrop {
-  overflow: hidden;
-  overscroll-behavior: contain;
-  background: var(--backdrop-scrim);
-  backdrop-filter: blur(2px);
-}
-
-dialog[open] {
-  display: flex;
-  flex-direction: column;
+  .xcad-scroller::-webkit-scrollbar-track {
+    background: var(--color-scrollbar-track);
+  }
 }
 
 .visually-hidden:where(:not(:focus-within, :active)) {
@@ -250,4 +417,13 @@ dialog[open] {
   padding: 0 !important;
   border: 0 !important;
   white-space: nowrap !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 1ms !important;
+    transition-duration: 1ms !important;
+  }
 }

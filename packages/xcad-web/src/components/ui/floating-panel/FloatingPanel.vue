@@ -1,0 +1,77 @@
+<script setup lang="ts">
+import { RiCloseLine } from '@remixicon/vue';
+import { computed, useAttrs } from 'vue';
+import { cn } from '../../../lib/utils';
+import IconButton from '../button/IconButton.vue';
+
+defineOptions({ inheritAttrs: false });
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    title: string;
+    titleId: string;
+    closeLabel?: string;
+    closeTestId?: string | undefined;
+    placement?: 'top-right' | 'top-left';
+    class?: string | undefined;
+  }>(),
+  {
+    closeLabel: '关闭面板',
+    placement: 'top-right',
+  },
+);
+
+const emit = defineEmits<{
+  close: [];
+}>();
+
+const attrs = useAttrs();
+
+const forwardedAttrs = computed(() => {
+  const { class: _c, ...rest } = attrs as Record<string, unknown>;
+  return rest;
+});
+</script>
+
+<template>
+  <aside
+    v-if="open"
+    v-bind="forwardedAttrs"
+    :aria-labelledby="titleId"
+    :class="
+      cn(
+        'fixed top-[60px] z-30 flex flex-col overflow-hidden',
+        'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-132px))]',
+        'bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window',
+        placement === 'top-right'
+          ? 'right-3'
+          : 'left-[84px] max-[640px]:left-3',
+        props.class,
+        attrs.class as string | undefined,
+      )
+    "
+  >
+    <div class="flex items-center justify-between gap-2 px-3 py-2.5 border-b border-border shrink-0">
+      <div class="flex items-center gap-1.5 min-w-0">
+        <slot name="icon" />
+        <h2 :id="titleId" class="m-0 text-section font-medium text-foreground truncate">
+          {{ title }}
+        </h2>
+        <slot name="title-meta" />
+      </div>
+      <div class="flex items-center gap-1 shrink-0">
+        <slot name="actions" />
+        <IconButton
+          :label="props.closeLabel"
+          :data-testid="props.closeTestId"
+          @click="emit('close')"
+        >
+          <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        </IconButton>
+      </div>
+    </div>
+
+    <slot />
+  </aside>
+</template>

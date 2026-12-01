@@ -8,6 +8,7 @@ import {
 } from '@remixicon/vue';
 import type { DrawingDetailDto, TileStreamProgress } from '@xcad/sdk';
 import { nextTick, ref, watch } from 'vue';
+import { IconButton } from './ui/button';
 
 const props = defineProps<{
   drawings: readonly DrawingDetailDto[];
@@ -50,43 +51,50 @@ watch(
 <template>
   <div
     v-if="drawings.length > 0"
-    class="tab-strip-capsule"
+    class="pointer-events-auto inline-flex items-center gap-0.5 p-1 min-w-0 max-w-[min(46vw,620px)] max-[1024px]:max-w-[min(40vw,380px)] max-[640px]:max-w-full max-[640px]:order-3 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule"
     data-testid="drawing-tab-strip"
   >
-    <button
-      type="button"
-      class="scroll-nav-btn"
-      aria-label="向左滚动页签"
+    <IconButton
+      label="向左滚动页签"
+      class="min-w-6 min-h-7"
       data-testid="tab-scroll-left"
       @click="scrollTrack(-1)"
     >
-      <RiArrowLeftDoubleLine class="icon-sm" aria-hidden="true" />
-    </button>
+      <RiArrowLeftDoubleLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+    </IconButton>
 
     <div
       ref="trackRef"
-      class="tab-scroll-track"
+      class="tab-scroll-track flex items-center gap-0.5 overflow-x-auto min-w-0"
       role="tablist"
       aria-label="已打开图纸"
     >
       <div
         v-for="doc in drawings"
         :key="doc.docId"
-        class="tab-item"
-        :class="{ 'is-active': doc.docId === activeDocId }"
+        class="tab-item relative inline-flex items-center shrink-0 rounded-sm transition-colors duration-150 ease-out"
+        :class="
+          doc.docId === activeDocId
+            ? 'bg-accent text-accent-foreground'
+            : 'hover:bg-surface-hover'
+        "
       >
         <button
           type="button"
           role="tab"
-          class="tab-btn"
-          :class="{ 'is-active': doc.docId === activeDocId }"
-          :aria-selected="doc.docId === activeDocId"
+          class="tab-btn relative inline-flex items-center gap-1.5 min-h-7 max-w-[184px] max-[1024px]:max-w-[132px] py-1 pr-1.5 pl-2 border-0 bg-transparent text-control rounded-sm cursor-pointer whitespace-nowrap transition-colors duration-150 ease-out"
+          :class="
+            doc.docId === activeDocId
+              ? 'text-accent-foreground font-medium'
+              : 'text-foreground'
+          "
+          :aria-selected="doc.docId === activeDocId ? 'true' : 'false'"
           :title="doc.title"
           :data-testid="`doc-tab-${doc.docId}`"
           @click="emit('select', doc)"
         >
-          <RiFile3Line class="icon-sm" aria-hidden="true" />
-          <span class="tab-label">{{ doc.title }}</span>
+          <RiFile3Line class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span class="overflow-hidden text-ellipsis whitespace-nowrap">{{ doc.title }}</span>
           <span
             v-if="
               doc.docId === activeDocId &&
@@ -94,7 +102,7 @@ watch(
               tileProgress.totalTiles > 0 &&
               tileProgress.mountedTiles < tileProgress.totalTiles
             "
-            class="tile-micro-progress tabular-nums"
+            class="font-mono text-meta opacity-80 shrink-0 tabular-nums"
             data-testid="tab-tile-progress"
           >
             {{ tileProgress.mountedTiles }}/{{ tileProgress.totalTiles }}
@@ -104,83 +112,51 @@ watch(
         <button
           v-if="(doc.missingImages?.length ?? 0) > 0"
           type="button"
-          class="missing-raster-btn tabular-nums"
+          class="inline-flex items-center gap-0.5 min-h-[22px] px-1.5 border-0 bg-transparent text-status-warning font-mono text-meta rounded-sm cursor-pointer shrink-0 tabular-nums transition-colors duration-150 ease-out"
+          :class="
+            doc.docId === activeDocId
+              ? 'hover:bg-surface-elevated'
+              : 'hover:bg-surface-hover'
+          "
           :title="`缺失 ${doc.missingImages?.length ?? 0} 张关联配图，点击补传`"
           :aria-label="`为 ${doc.title} 补传 ${doc.missingImages?.length ?? 0} 张缺失配图`"
           :data-testid="`missing-images-btn-${doc.docId}`"
           @click.stop="emit('uploadMissingImages', doc.docId)"
         >
-          <RiImageAddLine class="icon-xs" aria-hidden="true" />
+          <RiImageAddLine class="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
           <span>{{ doc.missingImages?.length ?? 0 }}</span>
         </button>
 
         <button
           type="button"
-          class="tab-close-btn"
+          class="inline-flex items-center justify-center w-[22px] h-[22px] mr-0.5 border-0 bg-transparent rounded-sm cursor-pointer shrink-0 transition-colors duration-150 ease-out hover:bg-surface-hover hover:text-foreground"
+          :class="
+            doc.docId === activeDocId
+              ? 'text-accent-foreground opacity-80 hover:opacity-100'
+              : 'text-text-secondary'
+          "
           :aria-label="`关闭 ${doc.title}`"
           :data-testid="`doc-tab-close-${doc.docId}`"
           @click.stop="emit('close', doc.docId)"
         >
-          <RiCloseLine class="icon-xs" aria-hidden="true" />
+          <RiCloseLine class="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
         </button>
       </div>
     </div>
 
-    <button
-      type="button"
-      class="scroll-nav-btn"
-      aria-label="向右滚动页签"
+    <IconButton
+      label="向右滚动页签"
+      class="min-w-6 min-h-7"
       data-testid="tab-scroll-right"
       @click="scrollTrack(1)"
     >
-      <RiArrowRightDoubleLine class="icon-sm" aria-hidden="true" />
-    </button>
+      <RiArrowRightDoubleLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+    </IconButton>
   </div>
 </template>
 
 <style scoped>
-.tab-strip-capsule {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 4px;
-  min-width: 0;
-  max-width: min(46vw, 620px);
-  background: var(--color-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-capsule);
-}
-
-.scroll-nav-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 24px;
-  min-height: 28px;
-  padding: 0;
-  border: none;
-  background: transparent;
-  color: var(--color-text-secondary);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
-}
-
-.scroll-nav-btn:hover {
-  background: var(--color-surface-hover);
-  color: var(--color-foreground);
-}
-
 .tab-scroll-track {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  overflow-x: auto;
-  min-width: 0;
   scrollbar-width: none;
   scroll-snap-type: inline proximity;
 }
@@ -190,45 +166,7 @@ watch(
 }
 
 .tab-item {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-  border-radius: var(--radius-sm);
   scroll-snap-align: start;
-  transition: background-color var(--transition-fast);
-}
-
-.tab-item:hover {
-  background: var(--color-surface-hover);
-}
-
-.tab-item.is-active {
-  background: var(--color-accent);
-  color: var(--color-accent-foreground);
-}
-
-.tab-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 28px;
-  max-width: 184px;
-  padding: 4px 6px 4px 8px;
-  border: none;
-  background: transparent;
-  color: var(--color-foreground);
-  font-size: var(--text-control);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: color var(--transition-fast);
-}
-
-.tab-btn[aria-selected='true'] {
-  color: var(--color-accent-foreground);
-  font-weight: var(--weight-medium);
 }
 
 .tab-btn[aria-selected='true']::after {
@@ -236,107 +174,5 @@ watch(
   position: absolute;
   inset: auto 8px 2px;
   border-block-end: 2px solid var(--color-accent-foreground);
-}
-
-.tab-label {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tile-micro-progress {
-  font-family: var(--font-mono);
-  font-size: var(--text-meta);
-  opacity: 0.82;
-  flex-shrink: 0;
-}
-
-.missing-raster-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 22px;
-  padding: 0 5px;
-  border: none;
-  background: transparent;
-  color: var(--color-status-warning);
-  font-family: var(--font-mono);
-  font-size: var(--text-meta);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color var(--transition-fast);
-}
-
-.missing-raster-btn:hover {
-  background: var(--color-surface-hover);
-}
-
-.tab-item.is-active .missing-raster-btn:hover {
-  background: var(--color-surface-elevated);
-}
-
-.tab-close-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  margin-right: 3px;
-  border: none;
-  background: transparent;
-  color: var(--color-text-secondary);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
-}
-
-.tab-close-btn:hover {
-  background: var(--color-surface-hover);
-  color: var(--color-foreground);
-}
-
-.tab-item.is-active .tab-close-btn {
-  color: var(--color-accent-foreground);
-  opacity: 0.82;
-}
-
-.tab-item.is-active .tab-close-btn:hover {
-  background: var(--color-surface-hover);
-  color: var(--color-foreground);
-  opacity: 1;
-}
-
-.icon-sm {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-}
-
-.icon-xs {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-}
-
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
-
-@media (max-width: 1024px) {
-  .tab-strip-capsule {
-    max-width: min(40vw, 380px);
-  }
-  .tab-btn {
-    max-width: 132px;
-  }
-}
-
-@media (max-width: 640px) {
-  .tab-strip-capsule {
-    max-width: 100%;
-    order: 3;
-  }
 }
 </style>
