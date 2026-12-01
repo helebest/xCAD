@@ -1,19 +1,20 @@
 use crate::auth::{AuthError, SessionIdentity};
 use crate::drift::{
-    evaluate_annotation_drift_for_layout, load_target_layout_entity_index, translate_geometry_json,
-    DriftDiagnostic, DriftState, TargetLayoutIndex,
+    evaluate_annotation_drift_for_layout, load_layout_origin_f64, load_target_layout_entity_index,
+    translate_geometry_json, DriftDiagnostic, DriftState, TargetLayoutIndex,
 };
 use crate::{if_none_match_matches, now_epoch_ms, ApiError, AppState};
 use axum::{
     body::Body,
-    extract::{Extension, Path as AxumPath, Query, Request, State},
+    extract::{Extension, FromRequest, Path as AxumPath, Query, Request, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
 use image::{GenericImageView, ImageFormat, ImageReader, Limits};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 use std::io::Cursor;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -25,9 +26,36 @@ use xcad_storage::{
 };
 use xxhash_rust::xxh3::xxh3_64;
 
+const MAX_JSON_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_DIM: u32 = 4_096;
 const MAX_SNAPSHOT_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Bounded JSON extractor that enforces `MAX_JSON_BODY_BYTES` before buffering the router's
+/// 256 MiB multipart limit and maps syntax/schema errors to structured `400 Bad Request` `ApiError`.
+pub(crate) struct AppJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for AppJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, _state: &S) -> Result<Self, Self::Rejection> {
+        let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY_BYTES + 1)
+            .await
+            .map_err(|_| ApiError::payload_too_large("JSON request body exceeds 4 MiB limit"))?;
+        if bytes.len() > MAX_JSON_BODY_BYTES {
+            return Err(ApiError::payload_too_large(
+                "JSON request body exceeds 4 MiB limit",
+            ));
+        }
+        let parsed = serde_json::from_slice::<T>(&bytes)
+            .map_err(|e| ApiError::bad_request(format!("invalid JSON request body: {e}")))?;
+        Ok(Self(parsed))
+    }
+}
 
 // --- DTOs ---
 
@@ -255,6 +283,8 @@ pub struct PatchAnnotationRequest {
 pub struct CreateReplyRequest {
     pub body: String,
     pub status_transition: Option<String>,
+    #[serde(default)]
+    pub base_rev: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -388,9 +418,13 @@ pub(crate) async fn list_bookmarks_handler(
     let doc_c = doc_id.clone();
     let list = tokio::task::spawn_blocking(move || -> Result<Vec<BookmarkRecord>, ApiError> {
         let resolved_name = if let Some(ref lid) = q.layout_id {
-            repo.get_layout_for_document(&doc_c, lid)
+            let lay = repo
+                .get_layout_for_document(&doc_c, lid)
                 .map_err(|e| map_storage_err(e, "failed resolving layoutId"))?
-                .map(|l| l.name)
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("layout '{lid}' for drawing '{doc_c}' not found"))
+                })?;
+            Some(lay.name)
         } else {
             q.layout_name
         };
@@ -407,7 +441,7 @@ pub(crate) async fn create_bookmark_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath(doc_id): AxumPath<String>,
-    Json(body): Json<CreateBookmarkRequest>,
+    AppJson(body): AppJson<CreateBookmarkRequest>,
 ) -> Result<(StatusCode, Json<BookmarkDto>), ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
@@ -459,7 +493,7 @@ pub(crate) async fn patch_bookmark_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath((doc_id, bookmark_id)): AxumPath<(String, String)>,
-    Json(body): Json<PatchBookmarkRequest>,
+    AppJson(body): AppJson<PatchBookmarkRequest>,
 ) -> Result<Json<BookmarkDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
@@ -550,48 +584,51 @@ pub(crate) async fn upload_snapshot_handler(
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let png_bytes: Vec<u8> = if content_type.starts_with("multipart/form-data") {
-        let mut mp =
-            <axum::extract::Multipart as axum::extract::FromRequest<AppState>>::from_request(
-                req, &state,
-            )
-            .await
-            .map_err(|e| {
-                ApiError::bad_request(format!("invalid multipart snapshot upload: {e}"))
-            })?;
-        let mut found: Option<Vec<u8>> = None;
-        while let Some(field) = mp
-            .next_field()
-            .await
-            .map_err(|e| ApiError::bad_request(format!("malformed multipart snapshot: {e}")))?
-        {
-            let name = field.name().unwrap_or("");
-            if matches!(name, "file" | "snapshot" | "image" | "") {
-                let data = field
-                    .bytes()
-                    .await
-                    .map_err(|e| ApiError::bad_request(format!("failed reading snapshot: {e}")))?;
-                if data.len() > MAX_SNAPSHOT_BYTES {
-                    return Err(ApiError::payload_too_large(
-                        "snapshot PNG exceeds 8 MiB limit",
-                    ));
+    let png_bytes: Vec<u8> =
+        if content_type.starts_with("multipart/form-data") {
+            let mut mp =
+                <axum::extract::Multipart as axum::extract::FromRequest<AppState>>::from_request(
+                    req, &state,
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::bad_request(format!("invalid multipart snapshot upload: {e}"))
+                })?;
+            let mut found: Option<Vec<u8>> = None;
+            while let Some(mut field) = mp
+                .next_field()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("malformed multipart snapshot: {e}")))?
+            {
+                let name = field.name().unwrap_or("");
+                if matches!(name, "file" | "snapshot" | "image" | "") {
+                    let mut raw = Vec::new();
+                    while let Some(chunk) = field.chunk().await.map_err(|e| {
+                        ApiError::bad_request(format!("failed reading snapshot: {e}"))
+                    })? {
+                        if raw.len().saturating_add(chunk.len()) > MAX_SNAPSHOT_BYTES {
+                            return Err(ApiError::payload_too_large(
+                                "snapshot PNG exceeds 8 MiB limit",
+                            ));
+                        }
+                        raw.extend_from_slice(&chunk);
+                    }
+                    found = Some(raw);
+                    break;
                 }
-                found = Some(data.to_vec());
-                break;
             }
-        }
-        found.ok_or_else(|| ApiError::bad_request("missing PNG snapshot field"))?
-    } else {
-        let body = axum::body::to_bytes(req.into_body(), MAX_SNAPSHOT_BYTES + 1)
-            .await
-            .map_err(|_| ApiError::payload_too_large("snapshot PNG exceeds 8 MiB limit"))?;
-        if body.len() > MAX_SNAPSHOT_BYTES {
-            return Err(ApiError::payload_too_large(
-                "snapshot PNG exceeds 8 MiB limit",
-            ));
-        }
-        body.to_vec()
-    };
+            found.ok_or_else(|| ApiError::bad_request("missing PNG snapshot field"))?
+        } else {
+            let body = axum::body::to_bytes(req.into_body(), MAX_SNAPSHOT_BYTES + 1)
+                .await
+                .map_err(|_| ApiError::payload_too_large("snapshot PNG exceeds 8 MiB limit"))?;
+            if body.len() > MAX_SNAPSHOT_BYTES {
+                return Err(ApiError::payload_too_large(
+                    "snapshot PNG exceeds 8 MiB limit",
+                ));
+            }
+            body.to_vec()
+        };
 
     if png_bytes.is_empty() {
         return Err(ApiError::bad_request("snapshot PNG payload is empty"));
@@ -602,6 +639,15 @@ pub(crate) async fn upload_snapshot_handler(
     let doc_c = doc_id.clone();
 
     let dto = tokio::task::spawn_blocking(move || -> Result<SnapshotUploadDto, ApiError> {
+        // Verify document exists BEFORE writing any bytes to vol=3 pack store.
+        if repo
+            .get_document_detail(&doc_c)
+            .map_err(|e| map_storage_err(e, "failed checking document"))?
+            .is_none()
+        {
+            return Err(ApiError::not_found(format!("drawing '{doc_c}' not found")));
+        }
+
         let mut reader = ImageReader::new(Cursor::new(&png_bytes))
             .with_guessed_format()
             .map_err(|e| ApiError::bad_request(format!("invalid snapshot image: {e}")))?;
@@ -739,7 +785,11 @@ pub(crate) async fn get_snapshot_handler(
 // --- Annotation Handlers ---
 
 type AnnotationWithReplies = (AnnotationRecord, Vec<AnnotationReplyRecord>);
-type LoadedAnnotationRows = (Option<String>, Vec<AnnotationWithReplies>);
+type LoadedAnnotationRows = Vec<AnnotationWithReplies>;
+type DriftIndexLoadResult = (
+    HashMap<String, TargetLayoutIndex>,
+    HashMap<(String, String), Option<[f64; 2]>>,
+);
 
 pub(crate) async fn list_annotations_handler(
     State(state): State<AppState>,
@@ -753,28 +803,23 @@ pub(crate) async fn list_annotations_handler(
     let layout_id_opt = q.layout_id.clone();
     let layout_name_opt = q.layout_name.clone();
 
-    let (resolved_layout_name, rows) =
-        tokio::task::spawn_blocking(move || -> Result<LoadedAnnotationRows, ApiError> {
-            let resolved_name = if let Some(ref lid) = layout_id_opt {
-                let lay = repo
-                    .get_layout_for_document(&doc_c, lid)
-                    .map_err(|e| map_storage_err(e, "failed resolving layoutId"))?
-                    .ok_or_else(|| {
-                        ApiError::not_found(format!(
-                            "layout '{lid}' for drawing '{doc_c}' not found"
-                        ))
-                    })?;
-                Some(lay.name)
-            } else {
-                layout_name_opt
-            };
-            let list = repo
-                .list_annotations(&doc_c, resolved_name.as_deref())
-                .map_err(|e| map_storage_err(e, "failed listing annotations"))?;
-            Ok((resolved_name, list))
-        })
-        .await
-        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
+    let rows = tokio::task::spawn_blocking(move || -> Result<LoadedAnnotationRows, ApiError> {
+        let resolved_name = if let Some(ref lid) = layout_id_opt {
+            let lay = repo
+                .get_layout_for_document(&doc_c, lid)
+                .map_err(|e| map_storage_err(e, "failed resolving layoutId"))?
+                .ok_or_else(|| {
+                    ApiError::not_found(format!("layout '{lid}' for drawing '{doc_c}' not found"))
+                })?;
+            Some(lay.name)
+        } else {
+            layout_name_opt
+        };
+        repo.list_annotations(&doc_c, resolved_name.as_deref())
+            .map_err(|e| map_storage_err(e, "failed listing annotations"))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
 
     let Some(target_rev_id) = q.target_rev_id.filter(|s| !s.trim().is_empty()) else {
         let dtos: Vec<AnnotationDto> = rows
@@ -784,35 +829,50 @@ pub(crate) async fn list_annotations_handler(
         return Ok(Json(dtos));
     };
 
-    // Load target layout entity indexes once per distinct layout_name.
-    let layout_names: Vec<String> = {
-        let mut set = std::collections::BTreeSet::new();
-        for (rec, _) in &rows {
-            set.insert(rec.layout_name.clone());
+    // Only load TargetLayoutIndex for layouts that actually have entity-anchored annotations,
+    // and collect distinct (anchored_rev_id, layout_name) pairs for anchored HEAD.origin_f64 caching.
+    let mut entity_layout_names: BTreeSet<String> = BTreeSet::new();
+    let mut anchored_origin_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    for (rec, _) in &rows {
+        if rec.anchor_mode == "entity" && rec.entity_handle != 0 {
+            entity_layout_names.insert(rec.layout_name.clone());
+            anchored_origin_keys.insert((rec.anchored_rev_id.clone(), rec.layout_name.clone()));
         }
-        if let Some(ref ln) = resolved_layout_name {
-            set.insert(normalize_layout_name(ln));
-        }
-        set.into_iter().collect()
-    };
+    }
 
     let repo_d = Arc::clone(&state.repo);
     let pack_d = Arc::clone(&state.pack);
     let doc_d = doc_id.clone();
     let tid_d = target_rev_id.clone();
-    let indexes = tokio::task::spawn_blocking(
-        move || -> Result<std::collections::HashMap<String, TargetLayoutIndex>, ApiError> {
-            let mut map = std::collections::HashMap::with_capacity(layout_names.len());
-            for name in layout_names {
+    let (indexes, anchored_origins) =
+        tokio::task::spawn_blocking(move || -> Result<DriftIndexLoadResult, ApiError> {
+            // Validate targetRevId belongs to doc_id (404 if missing).
+            if repo_d
+                .get_document_revision_detail(&doc_d, &tid_d)
+                .map_err(|e| map_storage_err(e, "failed verifying targetRevId"))?
+                .is_none()
+            {
+                return Err(ApiError::not_found(format!(
+                    "target revision '{tid_d}' not found for drawing '{doc_d}'"
+                )));
+            }
+
+            let mut map = HashMap::with_capacity(entity_layout_names.len());
+            for name in entity_layout_names {
                 let idx = load_target_layout_entity_index(&repo_d, &pack_d, &doc_d, &tid_d, &name)
                     .map_err(ApiError::internal)?;
                 map.insert(name, idx);
             }
-            Ok(map)
-        },
-    )
-    .await
-    .map_err(|e| ApiError::internal(format!("drift evaluation task failed: {e}")))??;
+
+            let mut origins = HashMap::with_capacity(anchored_origin_keys.len());
+            for (rev_id, lay_name) in anchored_origin_keys {
+                let origin = load_layout_origin_f64(&repo_d, &pack_d, &doc_d, &rev_id, &lay_name);
+                origins.insert((rev_id, lay_name), origin);
+            }
+            Ok((map, origins))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("drift evaluation task failed: {e}")))??;
 
     // Trigger non-blocking priority boost for any secondary layout or tile still in `building`.
     for target_idx in indexes.values() {
@@ -826,15 +886,31 @@ pub(crate) async fn list_annotations_handler(
         }
     }
 
-    let dtos: Vec<AnnotationDto> = rows
-        .into_iter()
-        .map(|(rec, replies)| {
-            let diag = indexes
-                .get(&rec.layout_name)
-                .map(|target| evaluate_annotation_drift_for_layout(&rec, &target_rev_id, target));
-            annotation_record_to_dto(rec, replies, diag)
-        })
-        .collect();
+    let mut dtos = Vec::with_capacity(rows.len());
+    for (rec, replies) in rows {
+        let diag = if rec.anchor_mode == "manual_wcs" || rec.entity_handle == 0 {
+            Some(DriftDiagnostic {
+                state: DriftState::ManualWcs,
+                target_rev_id: target_rev_id.clone(),
+                drift_pending: false,
+                suggested_delta_wcs: None,
+                current_bbox_wcs: None,
+                current_geom_hash32: None,
+            })
+        } else if let Some(target) = indexes.get(&rec.layout_name) {
+            let anchored_origin = anchored_origins
+                .get(&(rec.anchored_rev_id.clone(), rec.layout_name.clone()))
+                .copied()
+                .flatten();
+            let d =
+                evaluate_annotation_drift_for_layout(&rec, &target_rev_id, target, anchored_origin)
+                    .map_err(ApiError::internal)?;
+            Some(d)
+        } else {
+            None
+        };
+        dtos.push(annotation_record_to_dto(rec, replies, diag));
+    }
     Ok(Json(dtos))
 }
 
@@ -842,11 +918,14 @@ pub(crate) async fn reanchor_annotation_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath((doc_id, annotation_id)): AxumPath<(String, String)>,
-    Json(body): Json<ReanchorAnnotationRequest>,
+    AppJson(body): AppJson<ReanchorAnnotationRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
         return Err(AuthError::ForbiddenRole.into());
+    }
+    if body.base_rev < 1 {
+        return Err(ApiError::bad_request("baseRev must be >= 1"));
     }
     let target_rev_id = body.target_rev_id.trim().to_string();
     if target_rev_id.is_empty() {
@@ -866,8 +945,10 @@ pub(crate) async fn reanchor_annotation_handler(
     }
 
     let step = tokio::task::spawn_blocking(move || -> Result<ReanchorStep, ApiError> {
-        let Some((existing, _)) = repo
-            .get_annotation(&doc_c, &ann_c)
+        // Read raw row (including tombstones) so deleted annotations return 409 { deleted: true }
+        // and role/ownership checks apply consistently.
+        let Some((existing, replies)) = repo
+            .get_annotation_raw(&doc_c, &ann_c)
             .map_err(|e| map_storage_err(e, "failed loading annotation"))?
         else {
             return Ok(ReanchorStep::Done(
@@ -878,6 +959,12 @@ pub(crate) async fn reanchor_annotation_handler(
 
         if !id_clone.can_patch_annotation(&existing.author_sub, true, None) {
             return Err(AuthError::ForbiddenRole.into());
+        }
+        if existing.deleted_at_ms.is_some() {
+            return Ok(ReanchorStep::Done(
+                Box::new(AnnotationMutationOutcome::Deleted { latest: existing }),
+                replies,
+            ));
         }
         if existing.anchor_mode != "entity" || existing.entity_handle == 0 {
             return Err(ApiError::bad_request(
@@ -902,19 +989,34 @@ pub(crate) async fn reanchor_annotation_handler(
             return Ok(ReanchorStep::Pending(boost_keys));
         }
 
-        let diag = evaluate_annotation_drift_for_layout(&existing, &tid_c, &target);
+        let anchored_origin = load_layout_origin_f64(
+            &repo,
+            &pack,
+            &doc_c,
+            &existing.anchored_rev_id,
+            &existing.layout_name,
+        );
+        let diag =
+            evaluate_annotation_drift_for_layout(&existing, &tid_c, &target, anchored_origin)
+                .map_err(ApiError::internal)?;
         match diag.state {
             DriftState::ManualWcs | DriftState::MissingEntity => {
                 return Err(ApiError::bad_request(
                     "entity is missing in target revision and cannot be automatically reanchored",
                 ));
             }
-            DriftState::Intact | DriftState::Moved | DriftState::Reshaped => {}
+            DriftState::Reshaped => {
+                return Err(ApiError::bad_request(
+                    "reshaped entity requires manual review and cannot be automatically reanchored",
+                ));
+            }
+            DriftState::Intact | DriftState::Moved => {}
         }
 
         let delta = diag.suggested_delta_wcs.unwrap_or([0.0, 0.0]);
         let new_geometry_json = if delta[0] != 0.0 || delta[1] != 0.0 {
-            translate_geometry_json(&existing.geometry_json, delta).map_err(ApiError::internal)?
+            translate_geometry_json(&existing.kind, &existing.geometry_json, delta)
+                .map_err(ApiError::bad_request)?
         } else {
             existing.geometry_json.clone()
         };
@@ -956,13 +1058,13 @@ pub(crate) async fn reanchor_annotation_handler(
                 now_epoch_ms(),
             )
             .map_err(|e| map_storage_err(e, "failed reanchoring annotation"))?;
-        let replies = repo
-            .get_annotation(&doc_c, &ann_c)
+        let latest_replies = repo
+            .get_annotation_raw(&doc_c, &ann_c)
             .ok()
             .flatten()
             .map(|(_, r)| r)
             .unwrap_or_default();
-        Ok(ReanchorStep::Done(Box::new(out), replies))
+        Ok(ReanchorStep::Done(Box::new(out), latest_replies))
     })
     .await
     .map_err(|e| ApiError::internal(format!("reanchor worker failed: {e}")))??;
@@ -1059,7 +1161,7 @@ pub(crate) async fn create_annotation_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath(doc_id): AxumPath<String>,
-    Json(body): Json<CreateAnnotationRequest>,
+    AppJson(body): AppJson<CreateAnnotationRequest>,
 ) -> Result<(StatusCode, Json<AnnotationDto>), ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
@@ -1078,6 +1180,9 @@ pub(crate) async fn create_annotation_handler(
         )));
     }
     validate_status(&body.status)?;
+    if body.status != "open" && !identity.can_transition_status(&body.status) {
+        return Err(AuthError::ForbiddenRole.into());
+    }
     validate_severity(&body.severity)?;
     if !body.anchor_wcs.iter().all(|v| v.is_finite()) {
         return Err(ApiError::bad_request("anchorWcs must be finite [x, y]"));
@@ -1131,30 +1236,45 @@ pub(crate) async fn create_annotation_handler(
                 .ok_or_else(|| {
                     ApiError::not_found(format!("layout '{lid}' for drawing '{doc_c}' not found"))
                 })?;
-            (body.rev_id.unwrap_or(lay.rev_id), lay.name)
+            if let Some(ref requested_rev) = body.rev_id {
+                if requested_rev.trim() != lay.rev_id {
+                    return Err(ApiError::bad_request(format!(
+                        "revId '{}' does not match layoutId '{}' revision '{}'",
+                        requested_rev, lid, lay.rev_id
+                    )));
+                }
+            }
+            (lay.rev_id, lay.name)
+        } else if let Some(ref requested_rev) = body.rev_id {
+            let rev_detail = repo
+                .get_document_revision_detail(&doc_c, requested_rev.trim())
+                .map_err(|e| map_storage_err(e, "failed verifying revId"))?
+                .ok_or_else(|| {
+                    ApiError::not_found(format!(
+                        "revision '{}' not found for drawing '{doc_c}'",
+                        requested_rev.trim()
+                    ))
+                })?;
+            let lay_name = body
+                .layout_name
+                .filter(|n| !normalize_layout_name(n).is_empty())
+                .unwrap_or_else(|| {
+                    rev_detail
+                        .layouts
+                        .first()
+                        .map(|l| l.name.clone())
+                        .unwrap_or_else(|| "Model".to_string())
+                });
+            (requested_rev.trim().to_string(), lay_name)
         } else {
             let detail = repo
                 .get_document_detail(&doc_c)
                 .map_err(|e| map_storage_err(e, "failed checking document"))?
                 .ok_or_else(|| ApiError::not_found(format!("drawing '{doc_c}' not found")))?;
-            let rev_id = match body.rev_id {
-                Some(r) => {
-                    if repo
-                        .get_document_revision_detail(&doc_c, &r)
-                        .map_err(|e| map_storage_err(e, "failed verifying revId"))?
-                        .is_none()
-                    {
-                        return Err(ApiError::not_found(format!(
-                            "revision '{r}' not found for drawing '{doc_c}'"
-                        )));
-                    }
-                    r
-                }
-                None => detail
-                    .revision
-                    .map(|r| r.rev_id)
-                    .ok_or_else(|| ApiError::bad_request("drawing has no revisions"))?,
-            };
+            let rev_id = detail
+                .revision
+                .map(|r| r.rev_id)
+                .ok_or_else(|| ApiError::bad_request("drawing has no revisions"))?;
             let lay_name = body
                 .layout_name
                 .filter(|n| !normalize_layout_name(n).is_empty())
@@ -1211,11 +1331,14 @@ pub(crate) async fn patch_annotation_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath((doc_id, annotation_id)): AxumPath<(String, String)>,
-    Json(body): Json<PatchAnnotationRequest>,
+    AppJson(body): AppJson<PatchAnnotationRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
         return Err(AuthError::ForbiddenRole.into());
+    }
+    if body.base_rev < 1 {
+        return Err(ApiError::bad_request("baseRev must be >= 1"));
     }
     if let Some(ref st) = body.patch.status {
         validate_status(st)?;
@@ -1295,9 +1418,9 @@ pub(crate) async fn patch_annotation_handler(
 
     let outcome = tokio::task::spawn_blocking(
         move || -> Result<(AnnotationMutationOutcome, Vec<AnnotationReplyRecord>), ApiError> {
-            // Check ownership & role permissions before mutating.
+            // Inspect raw row (including tombstones) so role/ownership checks are enforced even on tombstones.
             if let Some((existing, _)) = repo
-                .get_annotation(&doc_c, &ann_c)
+                .get_annotation_raw(&doc_c, &ann_c)
                 .map_err(|e| map_storage_err(e, "failed checking annotation permissions"))?
             {
                 if !id_clone.can_patch_annotation(
@@ -1323,7 +1446,7 @@ pub(crate) async fn patch_annotation_handler(
                 )
                 .map_err(|e| map_storage_err(e, "failed patching annotation"))?;
             let replies = repo
-                .get_annotation(&doc_c, &ann_c)
+                .get_annotation_raw(&doc_c, &ann_c)
                 .ok()
                 .flatten()
                 .map(|(_, r)| r)
@@ -1386,11 +1509,16 @@ pub(crate) async fn add_reply_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     AxumPath((doc_id, annotation_id)): AxumPath<(String, String)>,
-    Json(body): Json<CreateReplyRequest>,
+    AppJson(body): AppJson<CreateReplyRequest>,
 ) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
         return Err(AuthError::ForbiddenRole.into());
+    }
+    if let Some(base_rev) = body.base_rev {
+        if base_rev < 1 {
+            return Err(ApiError::bad_request("baseRev must be >= 1"));
+        }
     }
     let trimmed_body = body.body.trim().to_string();
     if trimmed_body.is_empty() {
@@ -1413,6 +1541,7 @@ pub(crate) async fn add_reply_handler(
         author_role: identity.role.as_str().to_string(),
         body: trimmed_body,
         status_transition: body.status_transition,
+        base_rev: body.base_rev,
         created_at_ms: now_epoch_ms(),
     };
 
@@ -1422,7 +1551,7 @@ pub(crate) async fn add_reply_handler(
                 .add_annotation_reply(&doc_c, &ann_c, &input)
                 .map_err(|e| map_storage_err(e, "failed adding reply"))?;
             let replies = repo
-                .get_annotation(&doc_c, &ann_c)
+                .get_annotation_raw(&doc_c, &ann_c)
                 .ok()
                 .flatten()
                 .map(|(_, r)| r)
@@ -1447,6 +1576,23 @@ pub(crate) async fn add_reply_handler(
                     latest: dto,
                     conflicting_fields: Vec::new(),
                     deleted: true,
+                }),
+            )
+                .into_response())
+        }
+        ReplyMutationOutcome::Conflict {
+            latest,
+            conflicting_fields,
+        } => {
+            let dto = annotation_record_to_dto(latest, outcome.1, None);
+            Ok((
+                StatusCode::CONFLICT,
+                Json(ConflictResponseDto {
+                    error: "conflict",
+                    message: "Concurrent status conflict on reply transition".to_string(),
+                    latest: dto,
+                    conflicting_fields,
+                    deleted: false,
                 }),
             )
                 .into_response())

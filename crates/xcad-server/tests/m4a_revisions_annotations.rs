@@ -521,3 +521,374 @@ async fn bookmarks_vol3_snapshots_annotations_role_matrix_409_and_a09_clear() {
         serde_json::from_slice(&to_bytes(ok_clear.into_body(), 64 * 1024).await.unwrap()).unwrap();
     assert_eq!(clear_json["deletedCount"], 1);
 }
+
+#[tokio::test]
+async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_checks() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    // Upload V1 (layout Model) and V2 under the same doc.
+    let dxf = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n5\r\n1A\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n100.0\r\n21\r\n0.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=reg-1")
+                .body(Body::from(build_dxf_multipart("reg-1", "a.dxf", dxf)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::CREATED);
+    let j1: Value =
+        serde_json::from_slice(&to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let doc_id = j1["docId"].as_str().unwrap().to_string();
+    let rev1_id = j1["revId"].as_str().unwrap().to_string();
+    let lay1_id = j1["layouts"][0]["layoutId"].as_str().unwrap().to_string();
+
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=reg-2")
+                .body(Body::from(build_dxf_multipart("reg-2", "a_v2.dxf", dxf)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::CREATED);
+    let j2: Value =
+        serde_json::from_slice(&to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let rev2_id = j2["revId"].as_str().unwrap().to_string();
+
+    // 1. Malformed JSON / missing required field returns structured 400 ApiError (never plain 422).
+    let bad_json = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{not-valid-json"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_json.status(), StatusCode::BAD_REQUEST);
+    let bad_body: Value =
+        serde_json::from_slice(&to_bytes(bad_json.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(bad_body["error"], "bad_request");
+
+    // 2. Bookmarks list with nonexistent explicit layoutId returns 404.
+    let bad_bm = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/bookmarks?layoutId=lay-missing"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_bm.status(), StatusCode::NOT_FOUND);
+
+    // 3. Snapshot upload to nonexistent doc returns 404 without writing to vol=3.
+    let png = make_sample_png(10, 20, 30);
+    let bad_snap = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings/doc-nonexistent/snapshots")
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(Body::from(png))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_snap.status(), StatusCode::NOT_FOUND);
+    assert!(
+        !dir.path().join("vol_review_media_0001.xpk").exists(),
+        "nonexistent doc snapshot upload must not append to vol=3"
+    );
+
+    // 4. Create annotation: mismatched layoutId + revId returns 400.
+    let mismatch_rev = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "revId": rev2_id,
+                        "layoutId": lay1_id,
+                        "kind": "text",
+                        "anchorWcs": [10.0, 20.0],
+                        "geometry": {"params": [10.0, 20.0, 30.0, 30.0, 0.0]},
+                        "style": {},
+                        "contentText": "Mismatch"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mismatch_rev.status(), StatusCode::BAD_REQUEST);
+    let mismatch_body: Value =
+        serde_json::from_slice(&to_bytes(mismatch_rev.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert!(
+        mismatch_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("does not match layoutId"),
+        "unexpected mismatch body: {mismatch_body}"
+    );
+
+    // 5. Create annotation: designer cannot pre-create with status = "closed" (403).
+    let des_closed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header("X-XCad-User-Sub", "des-1")
+                .header("X-XCad-User-Role", "designer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "revId": rev1_id,
+                        "layoutName": "Model",
+                        "kind": "text",
+                        "anchorWcs": [10.0, 20.0],
+                        "geometry": {"params": [10.0, 20.0, 30.0, 30.0, 0.0]},
+                        "style": {},
+                        "contentText": "Cannot pre-close",
+                        "status": "closed"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(des_closed.status(), StatusCode::FORBIDDEN);
+
+    // 6. Create valid annotation (revId-only defaults layoutName from rev1), then test baseRev bounds + reply 409!
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "revId": rev1_id,
+                        "kind": "text",
+                        "anchorWcs": [10.0, 20.0],
+                        "geometry": {"params": [10.0, 20.0, 30.0, 30.0, 0.0]},
+                        "style": {},
+                        "contentText": "Check bolt"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let ann: Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ann_id = ann["annotationId"].as_str().unwrap().to_string();
+    assert_eq!(ann["layoutName"], "Model");
+
+    // PATCH with baseRev == 0 -> 400; future baseRev == 99 -> 409.
+    let zero_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"baseRev": 0, "patch": {"contentText": "bad"}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_patch.status(), StatusCode::BAD_REQUEST);
+
+    let future_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"baseRev": 99, "patch": {"contentText": "future"}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(future_patch.status(), StatusCode::CONFLICT);
+
+    // Advance status via PATCH (itemRev -> 2, field_revs.status = 2).
+    let adv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"baseRev": 1, "patch": {"status": "resolved"}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(adv.status(), StatusCode::OK);
+
+    // Reply with baseRev == 0 -> 400.
+    let zero_reply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_id}/replies"
+                ))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"body": "bad base", "baseRev": 0, "statusTransition": "closed"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(zero_reply.status(), StatusCode::BAD_REQUEST);
+
+    // Reply with stale baseRev == 1 attempting statusTransition -> 409 Conflict (no reply inserted!).
+    let stale_reply = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_id}/replies"
+                ))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"body": "stale close", "baseRev": 1, "statusTransition": "closed"})
+                        .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stale_reply.status(), StatusCode::CONFLICT);
+    let stale_json: Value =
+        serde_json::from_slice(&to_bytes(stale_reply.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(stale_json["conflictingFields"][0], "status");
+    assert_eq!(stale_json["latest"]["replies"].as_array().unwrap().len(), 0);
+
+    // 7. Unknown targetRevId on GET annotations returns 404.
+    let bad_target = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations?targetRevId=rev-does-not-exist"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_target.status(), StatusCode::NOT_FOUND);
+
+    // 8. Soft-delete annotation -> unauthorized designer gets 403, authorized reviewer gets 409 { deleted: true }!
+    let del = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del.status(), StatusCode::OK);
+
+    let des_patch_deleted = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "des-1")
+                .header("X-XCad-User-Role", "designer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"baseRev": 2, "patch": {"contentText": "hijack"}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(des_patch_deleted.status(), StatusCode::FORBIDDEN);
+
+    let rev_patch_deleted = app
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"baseRev": 2, "patch": {"contentText": "after delete"}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_patch_deleted.status(), StatusCode::CONFLICT);
+    let tomb_json: Value = serde_json::from_slice(
+        &to_bytes(rev_patch_deleted.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tomb_json["deleted"], true);
+}

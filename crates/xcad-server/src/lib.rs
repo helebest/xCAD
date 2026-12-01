@@ -106,6 +106,7 @@ pub struct AppState {
     pub progressive_threshold_prims: usize,
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     _ephemeral_dir: Option<Arc<TempDir>>,
 }
 
@@ -135,12 +136,26 @@ impl AppState {
             progressive_threshold_prims: config.progressive_threshold_prims,
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(config.embed_allowed_origins),
+            clock: Arc::new(now_unix_secs),
             _ephemeral_dir: None,
         };
 
         state.trigger_startup_encoder_upgrades()?;
         state.trigger_startup_recovery()?;
         Ok(state)
+    }
+
+    /// Replaces the UNIX-seconds clock used by auth/WebSocket expiry checks (for deterministic tests).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Returns the current UNIX epoch seconds from the active clock.
+    #[must_use]
+    pub fn current_unix_secs(&self) -> u64 {
+        (self.clock)()
     }
 
     fn trigger_startup_encoder_upgrades(&self) -> Result<(), StorageError> {
@@ -872,7 +887,7 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
         &state.auth_mode,
         req.headers(),
         state.watermark_force,
-        now_unix_secs(),
+        state.current_unix_secs(),
     ) {
         Ok(id) => id,
         Err(err) => return err.into_response(),
@@ -2212,14 +2227,14 @@ async fn list_drawings_handler(
 ) -> Result<Json<Vec<DrawingSummaryDto>>, ApiError> {
     let repo = Arc::clone(&state.repo);
     let doc_scope = identity.doc_scope;
-    let items = tokio::task::spawn_blocking(move || repo.list_documents())
-        .await
-        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
-        .map_err(|e| ApiError::internal(format!("failed listing documents: {e}")))?;
+    let items =
+        tokio::task::spawn_blocking(move || repo.list_documents_scoped(doc_scope.as_deref()))
+            .await
+            .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("failed listing documents: {e}")))?;
 
     let dtos = items
         .into_iter()
-        .filter(|d| doc_scope.as_deref().is_none_or(|scope| scope == d.doc_id))
         .map(|d| DrawingSummaryDto {
             doc_id: d.doc_id,
             title: d.title,

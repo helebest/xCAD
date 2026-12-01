@@ -462,6 +462,7 @@ pub struct NewAnnotationReplyInput {
     pub author_role: String,
     pub body: String,
     pub status_transition: Option<String>,
+    pub base_rev: Option<i64>,
     pub created_at_ms: i64,
 }
 
@@ -489,6 +490,10 @@ pub enum ReplyMutationOutcome {
     NotFound,
     Deleted {
         latest: AnnotationRecord,
+    },
+    Conflict {
+        latest: AnnotationRecord,
+        conflicting_fields: Vec<String>,
     },
 }
 
@@ -938,27 +943,40 @@ impl StorageRepo {
 
     /// Lists all documents ordered by newest first.
     pub fn list_documents(&self) -> Result<Vec<DocumentSummary>, StorageError> {
+        self.list_documents_scoped(None)
+    }
+
+    /// Lists documents ordered by newest first, optionally filtered in SQLite by `doc_scope`.
+    pub fn list_documents_scoped(
+        &self,
+        doc_scope: Option<&str>,
+    ) -> Result<Vec<DocumentSummary>, StorageError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
-        let mut stmt = conn.prepare(
-            "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
-             FROM xcad_documents
-             ORDER BY created_at_ms DESC, doc_id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(DocumentSummary {
-                doc_id: row.get(0)?,
-                title: row.get(1)?,
-                latest_rev_id: row.get(2)?,
-                created_at_ms: row.get(3)?,
-                updated_at_ms: row.get(4)?,
-            })
-        })?;
         let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
+        if let Some(scope) = doc_scope {
+            let mut stmt = conn.prepare(
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                 FROM xcad_documents
+                 WHERE doc_id = ?1
+                 ORDER BY created_at_ms DESC, doc_id ASC",
+            )?;
+            let rows = stmt.query_map(params![scope], map_document_row)?;
+            for item in rows {
+                out.push(item?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
+                 FROM xcad_documents
+                 ORDER BY created_at_ms DESC, doc_id ASC",
+            )?;
+            let rows = stmt.query_map([], map_document_row)?;
+            for item in rows {
+                out.push(item?);
+            }
         }
         Ok(out)
     }
@@ -2328,7 +2346,9 @@ impl StorageRepo {
         }
 
         tx.execute(
-            "UPDATE xcad_documents SET latest_rev_id = ?1, updated_at_ms = ?2 WHERE doc_id = ?3",
+            "UPDATE xcad_documents
+             SET latest_rev_id = ?1, updated_at_ms = MAX(updated_at_ms, ?2)
+             WHERE doc_id = ?3",
             params![rev.rev_id, rev.created_at_ms, doc_id],
         )?;
 
@@ -2760,6 +2780,21 @@ impl StorageRepo {
         doc_id: &str,
         annotation_id: &str,
     ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
+        let Some((ann, replies)) = self.get_annotation_raw(doc_id, annotation_id)? else {
+            return Ok(None);
+        };
+        if ann.deleted_at_ms.is_some() {
+            return Ok(None);
+        }
+        Ok(Some((ann, replies)))
+    }
+
+    /// Fetches a single annotation (including soft-deleted tombstones) and its ordered replies.
+    pub fn get_annotation_raw(
+        &self,
+        doc_id: &str,
+        annotation_id: &str,
+    ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
         let conn = self
             .conn
             .lock()
@@ -2768,15 +2803,13 @@ impl StorageRepo {
         let Some(ann) = rec else {
             return Ok(None);
         };
-        if ann.deleted_at_ms.is_some() {
-            return Ok(None);
-        }
         let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
         Ok(Some((ann, replies)))
     }
 
     /// Lists all active (`deleted_at_ms IS NULL`) annotations for `doc_id`, optionally filtered
-    /// by NFC+trimmed `layout_name`, along with each annotation's ordered reply list.
+    /// by NFC+trimmed `layout_name`, along with each annotation's ordered reply list fetched in a
+    /// single batched SQL query (no `N+1` queries).
     pub fn list_annotations(
         &self,
         doc_id: &str,
@@ -2787,6 +2820,9 @@ impl StorageRepo {
             .lock()
             .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
         let mut anns = Vec::new();
+        let mut replies_by_ann: std::collections::HashMap<String, Vec<AnnotationReplyRecord>> =
+            std::collections::HashMap::new();
+
         if let Some(raw_layout) = layout_name {
             let norm = normalize_layout_name(raw_layout);
             let mut stmt = conn.prepare(
@@ -2805,6 +2841,24 @@ impl StorageRepo {
             for item in rows {
                 anns.push(item?);
             }
+            if !anns.is_empty() {
+                let mut r_stmt = conn.prepare(
+                    "SELECT r.reply_id, r.annotation_id, r.author_sub, r.author_name,
+                            r.author_role, r.body, r.status_transition, r.created_at_ms
+                     FROM xcad_annotation_replies r
+                     INNER JOIN xcad_annotations a ON a.annotation_id = r.annotation_id
+                     WHERE a.doc_id = ?1 AND a.layout_name = ?2 AND a.deleted_at_ms IS NULL
+                     ORDER BY r.created_at_ms ASC, r.reply_id ASC",
+                )?;
+                let r_rows = r_stmt.query_map(params![doc_id, norm], map_annotation_reply_row)?;
+                for item in r_rows {
+                    let rep = item?;
+                    replies_by_ann
+                        .entry(rep.annotation_id.clone())
+                        .or_default()
+                        .push(rep);
+                }
+            }
         } else {
             let mut stmt = conn.prepare(
                 "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
@@ -2822,11 +2876,31 @@ impl StorageRepo {
             for item in rows {
                 anns.push(item?);
             }
+            if !anns.is_empty() {
+                let mut r_stmt = conn.prepare(
+                    "SELECT r.reply_id, r.annotation_id, r.author_sub, r.author_name,
+                            r.author_role, r.body, r.status_transition, r.created_at_ms
+                     FROM xcad_annotation_replies r
+                     INNER JOIN xcad_annotations a ON a.annotation_id = r.annotation_id
+                     WHERE a.doc_id = ?1 AND a.deleted_at_ms IS NULL
+                     ORDER BY r.created_at_ms ASC, r.reply_id ASC",
+                )?;
+                let r_rows = r_stmt.query_map(params![doc_id], map_annotation_reply_row)?;
+                for item in r_rows {
+                    let rep = item?;
+                    replies_by_ann
+                        .entry(rep.annotation_id.clone())
+                        .or_default()
+                        .push(rep);
+                }
+            }
         }
 
         let mut out = Vec::with_capacity(anns.len());
         for ann in anns {
-            let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
+            let replies = replies_by_ann
+                .remove(&ann.annotation_id)
+                .unwrap_or_default();
             out.push((ann, replies));
         }
         Ok(out)
@@ -2834,7 +2908,8 @@ impl StorageRepo {
 
     /// Transactionally applies a 7-field-group optimistic patch (`P-15`).
     /// Disjoint fields auto-merge cleanly; any modified field whose `field_revs[f] > base_rev`
-    /// with a differing target value rolls back and returns `Conflict`.
+    /// with a differing target value, or any future `base_rev > cur.item_rev`, rolls back and
+    /// returns `Conflict`. Requires `base_rev >= 1`.
     pub fn patch_annotation_optimistic(
         &self,
         doc_id: &str,
@@ -2843,6 +2918,11 @@ impl StorageRepo {
         patch: &AnnotationPatchInput,
         updated_at_ms: i64,
     ) -> Result<AnnotationMutationOutcome, StorageError> {
+        if base_rev < 1 {
+            return Err(StorageError::InvalidInput(
+                "baseRev must be >= 1".to_string(),
+            ));
+        }
         let mut conn = self
             .conn
             .lock()
@@ -2882,6 +2962,38 @@ impl StorageRepo {
         let snapshot_changed = patch
             .snapshot_hash64
             .is_some_and(|v| v != cur.snapshot_hash64);
+
+        if base_rev > cur.item_rev {
+            let mut fields = Vec::new();
+            if geom_changed {
+                fields.push("geometry".to_string());
+            }
+            if style_changed {
+                fields.push("style".to_string());
+            }
+            if content_changed {
+                fields.push("contentText".to_string());
+            }
+            if status_changed {
+                fields.push("status".to_string());
+            }
+            if severity_changed {
+                fields.push("severity".to_string());
+            }
+            if assignee_changed {
+                fields.push("assignee".to_string());
+            }
+            if snapshot_changed {
+                fields.push("snapshot".to_string());
+            }
+            if fields.is_empty() {
+                fields.push("itemRev".to_string());
+            }
+            return Ok(AnnotationMutationOutcome::Conflict {
+                latest: cur,
+                conflicting_fields: fields,
+            });
+        }
 
         let mut conflicting_fields = Vec::new();
         if geom_changed && cur.field_revs.geometry > base_rev {
@@ -3012,7 +3124,8 @@ impl StorageRepo {
         Ok(AnnotationMutationOutcome::Updated(cur))
     }
 
-    /// Transactionally inserts a reply and (when `status_transition` is `Some`) updates `status`,
+    /// Transactionally inserts a reply and (when `status_transition` is `Some`) checks optional
+    /// `base_rev` optimistic concurrency against `field_revs.status` / `item_rev`, updates `status`,
     /// increments `item_rev`, and records `field_revs.status = new_item_rev`.
     pub fn add_annotation_reply(
         &self,
@@ -3020,6 +3133,13 @@ impl StorageRepo {
         annotation_id: &str,
         input: &NewAnnotationReplyInput,
     ) -> Result<ReplyMutationOutcome, StorageError> {
+        if let Some(base_rev) = input.base_rev {
+            if base_rev < 1 {
+                return Err(StorageError::InvalidInput(
+                    "baseRev must be >= 1".to_string(),
+                ));
+            }
+        }
         let mut conn = self
             .conn
             .lock()
@@ -3031,6 +3151,17 @@ impl StorageRepo {
         };
         if cur.deleted_at_ms.is_some() {
             return Ok(ReplyMutationOutcome::Deleted { latest: cur });
+        }
+
+        if let (Some(ref new_status), Some(base_rev)) = (&input.status_transition, input.base_rev) {
+            if base_rev > cur.item_rev
+                || (cur.field_revs.status > base_rev && new_status != &cur.status)
+            {
+                return Ok(ReplyMutationOutcome::Conflict {
+                    latest: cur,
+                    conflicting_fields: vec!["status".to_string()],
+                });
+            }
         }
 
         tx.execute(
@@ -3093,7 +3224,7 @@ impl StorageRepo {
 
     /// Transactionally reanchors an entity-anchored annotation onto `target_rev_id`, translating
     /// geometry/anchor/bbox, updating `entity_geom_hash32` and `anchored_rev_id` while preserving
-    /// immutable `created_rev_id`. Guarded by `base_rev` on the `geometry` field group.
+    /// immutable `created_rev_id`. Guarded by `base_rev` (`>= 1` and `<= item_rev`) on `geometry`.
     #[allow(clippy::too_many_arguments)]
     pub fn reanchor_annotation(
         &self,
@@ -3107,6 +3238,11 @@ impl StorageRepo {
         new_geom_hash32: u32,
         updated_at_ms: i64,
     ) -> Result<AnnotationMutationOutcome, StorageError> {
+        if base_rev < 1 {
+            return Err(StorageError::InvalidInput(
+                "baseRev must be >= 1".to_string(),
+            ));
+        }
         let mut conn = self
             .conn
             .lock()
@@ -3119,7 +3255,7 @@ impl StorageRepo {
         if cur.deleted_at_ms.is_some() {
             return Ok(AnnotationMutationOutcome::Deleted { latest: cur });
         }
-        if cur.field_revs.geometry > base_rev {
+        if base_rev > cur.item_rev || cur.field_revs.geometry > base_rev {
             return Ok(AnnotationMutationOutcome::Conflict {
                 latest: cur,
                 conflicting_fields: vec!["geometry".to_string()],

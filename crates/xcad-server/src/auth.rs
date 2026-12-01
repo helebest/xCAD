@@ -325,80 +325,95 @@ pub fn issue_bearer_token(
     Ok(format!("{payload}.{sig}"))
 }
 
-/// Issues a structured v2 HMAC-SHA256 bearer token: `v2.<hex_claims_json>.<exp_unix_secs>.<hex_mac>`.
+const BEARER_V2_DOMAIN_PREFIX: &[u8] = b"xcad-bearer-v2:";
+
+/// Issues a structured v2 HMAC-SHA256 bearer token: `v2.<hex_claims_json>.<exp_unix_secs>.<hex_mac>`
+/// signed with explicit domain separation (`xcad-bearer-v2:`) so a v2 token can never downgrade
+/// to legacy v1 verification.
 pub fn issue_bearer_token_v2(
     secret: &[u8],
     claims: &BearerV2Claims,
     exp_unix_secs: u64,
 ) -> Result<String, AuthError> {
+    if let Some(ref scope) = claims.doc_scope {
+        if scope.trim().is_empty() {
+            return Err(AuthError::MalformedHeader);
+        }
+    }
     let claims_json = serde_json::to_vec(claims).map_err(|_| AuthError::MalformedHeader)?;
     let claims_hex = hex::encode(claims_json);
     let payload = format!("v2.{claims_hex}.{exp_unix_secs}");
     let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| AuthError::InvalidSignature)?;
+    mac.update(BEARER_V2_DOMAIN_PREFIX);
     mac.update(payload.as_bytes());
     let sig = hex::encode(mac.finalize().into_bytes());
     Ok(format!("{payload}.{sig}"))
 }
 
-/// Verifies either a legacy v1 or structured v2 HMAC-SHA256 bearer token and checks expiry.
-pub fn verify_bearer_claims(
-    secret: &[u8],
-    token: &str,
-    now_secs: u64,
-) -> Result<TokenClaims, AuthError> {
-    if let Some(rest) = token.strip_prefix("v2.") {
-        let mut parts = rest.split('.');
-        let Some(claims_hex) = parts.next() else {
-            return Err(AuthError::MalformedHeader);
-        };
-        let Some(exp_str) = parts.next() else {
-            return Err(AuthError::MalformedHeader);
-        };
-        let Some(sig_hex) = parts.next() else {
-            return Err(AuthError::MalformedHeader);
-        };
-        if parts.next().is_some() || claims_hex.is_empty() || sig_hex.is_empty() {
-            return Err(AuthError::MalformedHeader);
-        }
-        let exp_secs: u64 = exp_str.parse().map_err(|_| AuthError::MalformedHeader)?;
-        let sig_bytes = hex::decode(sig_hex).map_err(|_| AuthError::MalformedHeader)?;
+fn verify_bearer_v2(secret: &[u8], rest: &str, now_secs: u64) -> Result<TokenClaims, AuthError> {
+    let mut parts = rest.split('.');
+    let Some(claims_hex) = parts.next() else {
+        return Err(AuthError::MalformedHeader);
+    };
+    let Some(exp_str) = parts.next() else {
+        return Err(AuthError::MalformedHeader);
+    };
+    let Some(sig_hex) = parts.next() else {
+        return Err(AuthError::MalformedHeader);
+    };
+    if parts.next().is_some() || claims_hex.is_empty() || sig_hex.is_empty() {
+        return Err(AuthError::MalformedHeader);
+    }
+    let exp_secs: u64 = exp_str.parse().map_err(|_| AuthError::MalformedHeader)?;
+    let sig_bytes = hex::decode(sig_hex).map_err(|_| AuthError::MalformedHeader)?;
 
-        let payload = format!("v2.{claims_hex}.{exp_secs}");
-        let mut mac =
-            HmacSha256::new_from_slice(secret).map_err(|_| AuthError::InvalidSignature)?;
-        mac.update(payload.as_bytes());
-        mac.verify_slice(&sig_bytes)
-            .map_err(|_| AuthError::InvalidSignature)?;
+    let payload = format!("v2.{claims_hex}.{exp_secs}");
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| AuthError::InvalidSignature)?;
+    mac.update(BEARER_V2_DOMAIN_PREFIX);
+    mac.update(payload.as_bytes());
+    mac.verify_slice(&sig_bytes)
+        .map_err(|_| AuthError::InvalidSignature)?;
 
-        if exp_secs <= now_secs {
-            return Err(AuthError::Expired);
-        }
-
-        let claims_bytes = hex::decode(claims_hex).map_err(|_| AuthError::MalformedHeader)?;
-        let claims: BearerV2Claims =
-            serde_json::from_slice(&claims_bytes).map_err(|_| AuthError::MalformedHeader)?;
-        if claims.sub.trim().is_empty() {
-            return Err(AuthError::MalformedHeader);
-        }
-        if claims.sub.starts_with("denied:") {
-            return Err(AuthError::ForbiddenScope);
-        }
-        let display_name = sanitize_display_name(&claims.display_name);
-        let display_name = if display_name.is_empty() {
-            sanitize_display_name(&claims.sub)
-        } else {
-            display_name
-        };
-        return Ok(TokenClaims {
-            sub: claims.sub,
-            display_name,
-            role: claims.role,
-            watermark_enforced: claims.watermark_enforced,
-            doc_scope: claims.doc_scope.filter(|s| !s.trim().is_empty()),
-            exp_unix_secs: exp_secs,
-        });
+    if exp_secs <= now_secs {
+        return Err(AuthError::Expired);
     }
 
+    let claims_bytes = hex::decode(claims_hex).map_err(|_| AuthError::MalformedHeader)?;
+    let claims: BearerV2Claims =
+        serde_json::from_slice(&claims_bytes).map_err(|_| AuthError::MalformedHeader)?;
+    if claims.sub.trim().is_empty() {
+        return Err(AuthError::MalformedHeader);
+    }
+    if claims.sub.starts_with("denied:") {
+        return Err(AuthError::ForbiddenScope);
+    }
+    let doc_scope = match claims.doc_scope {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(AuthError::MalformedHeader);
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    let display_name = sanitize_display_name(&claims.display_name);
+    let display_name = if display_name.is_empty() {
+        sanitize_display_name(&claims.sub)
+    } else {
+        display_name
+    };
+    Ok(TokenClaims {
+        sub: claims.sub,
+        display_name,
+        role: claims.role,
+        watermark_enforced: claims.watermark_enforced,
+        doc_scope,
+        exp_unix_secs: exp_secs,
+    })
+}
+
+fn verify_bearer_v1(secret: &[u8], token: &str, now_secs: u64) -> Result<TokenClaims, AuthError> {
     let mut parts = token.rsplitn(3, '.');
     let Some(sig_hex) = parts.next() else {
         return Err(AuthError::MalformedHeader);
@@ -437,6 +452,31 @@ pub fn verify_bearer_claims(
         doc_scope: None,
         exp_unix_secs: exp_secs,
     })
+}
+
+/// Verifies either a structured v2 or legacy v1 HMAC-SHA256 bearer token and checks expiry.
+/// If a token starts with `"v2."` and fails v2 verification with `MalformedHeader` or
+/// `InvalidSignature`, falls back to legacy v1 verification so legitimate v1 subjects prefixed
+/// with `"v2."` continue to verify while domain-separated v2 tokens can never downgrade to v1.
+pub fn verify_bearer_claims(
+    secret: &[u8],
+    token: &str,
+    now_secs: u64,
+) -> Result<TokenClaims, AuthError> {
+    if let Some(rest) = token.strip_prefix("v2.") {
+        match verify_bearer_v2(secret, rest, now_secs) {
+            Ok(claims) => return Ok(claims),
+            Err(v2_err @ (AuthError::MalformedHeader | AuthError::InvalidSignature)) => {
+                return match verify_bearer_v1(secret, token, now_secs) {
+                    Ok(legacy) => Ok(legacy),
+                    Err(v1_err @ (AuthError::Expired | AuthError::ForbiddenScope)) => Err(v1_err),
+                    Err(_) => Err(v2_err),
+                };
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    verify_bearer_v1(secret, token, now_secs)
 }
 
 /// Verifies an HMAC-SHA256 bearer token and returns its subject (legacy API compatibility).

@@ -8,7 +8,7 @@ use tower::ServiceExt;
 use xcad_server::{
     auth::{
         decode_rfc3986_user_name, issue_bearer_token, issue_bearer_token_v2, now_unix_secs,
-        AuthMode, BearerV2Claims, UserRole,
+        verify_bearer_claims, verify_bearer_token, AuthError, AuthMode, BearerV2Claims, UserRole,
     },
     build_app_router_with_config, ServerConfig,
 };
@@ -239,4 +239,88 @@ async fn bearer_v2_claims_doc_scope_isolation_and_middleware_boundary() {
         .await
         .unwrap();
     assert_eq!(viewer_upload.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn bearer_v2_domain_separation_legacy_v2_prefix_and_blank_doc_scope_rejection() {
+    let secret = b"xcad-domain-sep-secret-32-bytes!".to_vec();
+    let now = now_unix_secs();
+
+    // 1. Explicit blank doc_scope must fail issuance instead of silently widening to global access.
+    let blank_err = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "u-blank".to_string(),
+            display_name: "Blank Scope".to_string(),
+            role: UserRole::Viewer,
+            watermark_enforced: false,
+            doc_scope: Some("   ".to_string()),
+        },
+        now + 3600,
+    )
+    .unwrap_err();
+    assert_eq!(blank_err, AuthError::MalformedHeader);
+
+    // 2. Domain separation: a valid v2 token signature differs from v1 HMAC over the same payload,
+    //    so a scoped Viewer v2 token can NEVER downgrade to legacy v1 (role=Reviewer, doc_scope=None),
+    //    and a v2 token whose payload fails v2 claims validation (e.g. blank doc_scope) is rejected!
+    let v2_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "u-scoped".to_string(),
+            display_name: "Scoped".to_string(),
+            role: UserRole::Viewer,
+            watermark_enforced: true,
+            doc_scope: Some("doc-only".to_string()),
+        },
+        now + 3600,
+    )
+    .unwrap();
+    let v2_parts: Vec<&str> = v2_tok.split('.').collect();
+    assert_eq!(v2_parts.len(), 4);
+    let same_subject_v1 =
+        issue_bearer_token(&secret, &format!("v2.{}", v2_parts[1]), now + 3600).unwrap();
+    assert_ne!(
+        v2_tok, same_subject_v1,
+        "v2 HMAC must be domain-separated from v1 HMAC"
+    );
+    // Stripping the v2. prefix must NOT pass v1 verification either.
+    let stripped = v2_tok.strip_prefix("v2.").unwrap();
+    assert_eq!(
+        verify_bearer_token(&secret, stripped, now).unwrap_err(),
+        AuthError::InvalidSignature
+    );
+    let claims = verify_bearer_claims(&secret, &v2_tok, now).unwrap();
+    assert_eq!(claims.sub, "u-scoped");
+    assert_eq!(claims.role, UserRole::Viewer);
+    assert_eq!(claims.doc_scope.as_deref(), Some("doc-only"));
+
+    // 3. Legacy v1 token whose subject starts with "v2." must still authenticate cleanly!
+    let legacy_v2_subj = issue_bearer_token(&secret, "v2.legacy-user", now + 3600).unwrap();
+    let legacy_claims = verify_bearer_claims(&secret, &legacy_v2_subj, now).unwrap();
+    assert_eq!(legacy_claims.sub, "v2.legacy-user");
+    assert_eq!(legacy_claims.role, UserRole::Reviewer);
+    assert_eq!(legacy_claims.doc_scope, None);
+
+    // Verify end-to-end through /api/v1/session too.
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+    let sess = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/session")
+                .header(header::AUTHORIZATION, format!("Bearer {legacy_v2_subj}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sess.status(), StatusCode::OK);
+    let sess_json: Value =
+        serde_json::from_slice(&to_bytes(sess.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(sess_json["user"]["sub"], "v2.legacy-user");
 }

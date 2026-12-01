@@ -517,7 +517,7 @@ proptest! {
             prop_assert_eq!(diag.state, DriftState::Moved);
             let delta = diag.suggested_delta_wcs.unwrap();
             let geom = format!(r#"{{"points":[[{cx},{cy}]]}}"#);
-            let moved_geom = translate_geometry_json(&geom, delta).unwrap();
+            let moved_geom = translate_geometry_json("polyline", &geom, delta).unwrap();
             let parsed: Value = serde_json::from_str(&moved_geom).unwrap();
             let rx = (parsed["points"][0][0].as_f64().unwrap() - cand_cx).abs();
             let ry = (parsed["points"][0][1].as_f64().unwrap() - cand_cy).abs();
@@ -526,4 +526,400 @@ proptest! {
             prop_assert_eq!(diag.state, DriftState::Reshaped);
         }
     }
+}
+
+#[test]
+fn translate_geometry_json_covers_all_16_markup_kinds_and_rejects_untranslatable() {
+    let delta = [10.0, -5.0];
+    let cases: Vec<(&str, Vec<f64>, Vec<f64>)> = vec![
+        // text: [x0, y0, x1, y1, bordered] -> (0,1),(2,3)
+        (
+            "text",
+            vec![1.0, 2.0, 21.0, 12.0, 1.0],
+            vec![11.0, -3.0, 31.0, 7.0, 1.0],
+        ),
+        // leader-arrow: [arrow_size, shoulder_len, x0, y0, ...] -> pairs from index 2
+        (
+            "leader-arrow",
+            vec![12.0, 18.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            vec![12.0, 18.0, 11.0, -3.0, 13.0, -1.0, 15.0, 1.0],
+        ),
+        // leader-ortho: [arrow_size, shoulder_len, x0, y0, x1, y1] -> (2,3),(4,5)
+        (
+            "leader-ortho",
+            vec![12.0, 18.0, 1.0, 2.0, 5.0, 6.0],
+            vec![12.0, 18.0, 11.0, -3.0, 15.0, 1.0],
+        ),
+        // rev-cloud-rect: [chord_len, x0, y0, x1, y1] -> (1,2),(3,4)
+        (
+            "rev-cloud-rect",
+            vec![4.5, 0.0, 0.0, 20.0, 10.0],
+            vec![4.5, 10.0, -5.0, 30.0, 5.0],
+        ),
+        // rev-cloud-poly: [chord_len, x0, y0, ...] -> pairs from index 1
+        (
+            "rev-cloud-poly",
+            vec![4.5, 0.0, 0.0, 20.0, 0.0, 20.0, 10.0],
+            vec![4.5, 10.0, -5.0, 30.0, -5.0, 30.0, 5.0],
+        ),
+        // rev-cloud-leader: [chord_len, arrow_size, shoulder_len, x0, y0, x1, y1, lx, ly] -> from index 3
+        (
+            "rev-cloud-leader",
+            vec![4.5, 8.0, 15.0, 0.0, 0.0, 20.0, 10.0, 25.0, 15.0],
+            vec![4.5, 8.0, 15.0, 10.0, -5.0, 30.0, 5.0, 35.0, 10.0],
+        ),
+        // line, rect, polyline, polygon: [x0, y0, ...] -> pairs from index 0
+        (
+            "line",
+            vec![0.0, 0.0, 50.0, 50.0],
+            vec![10.0, -5.0, 60.0, 45.0],
+        ),
+        // arrow: [arrow_size, x0, y0, x1, y1] -> (1,2),(3,4)
+        (
+            "arrow",
+            vec![10.0, 0.0, 0.0, 50.0, 50.0],
+            vec![10.0, 10.0, -5.0, 60.0, 45.0],
+        ),
+        (
+            "polyline",
+            vec![0.0, 0.0, 10.0, 20.0, 30.0, 40.0],
+            vec![10.0, -5.0, 20.0, 15.0, 40.0, 35.0],
+        ),
+        (
+            "rect",
+            vec![1.0, 2.0, 3.0, 4.0],
+            vec![11.0, -3.0, 13.0, -1.0],
+        ),
+        // circle, ellipse, stamp -> ONLY (0,1)
+        ("circle", vec![5.0, 6.0, 25.0], vec![15.0, 1.0, 25.0]),
+        (
+            "ellipse",
+            vec![5.0, 6.0, 25.0, 12.0],
+            vec![15.0, 1.0, 25.0, 12.0],
+        ),
+        (
+            "polygon",
+            vec![0.0, 0.0, 10.0, 0.0, 5.0, 10.0],
+            vec![10.0, -5.0, 20.0, -5.0, 15.0, 5.0],
+        ),
+        // highlighter, freehand: [scalar0, x0, y0, ...] -> pairs from index 1
+        (
+            "highlighter",
+            vec![14.0, 2.0, 3.0, 4.0, 5.0],
+            vec![14.0, 12.0, -2.0, 14.0, 0.0],
+        ),
+        (
+            "freehand",
+            vec![1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            vec![1.5, 12.0, -2.0, 14.0, 0.0, 16.0, 2.0],
+        ),
+        (
+            "stamp",
+            vec![100.0, 200.0, 40.0, 0.25, 2.0],
+            vec![110.0, 195.0, 40.0, 0.25, 2.0],
+        ),
+    ];
+
+    for (kind, input, expected) in cases {
+        let geom = json!({ "params": input }).to_string();
+        let moved = translate_geometry_json(kind, &geom, delta)
+            .unwrap_or_else(|e| panic!("kind={kind} failed: {e}"));
+        let parsed: Value = serde_json::from_str(&moved).unwrap();
+        let out: Vec<f64> = parsed["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        assert_eq!(out, expected, "kind={kind} params mismatch");
+    }
+
+    // Untranslatable geometry with non-zero delta MUST return Err!
+    let err = translate_geometry_json("line", "{}", delta).unwrap_err();
+    assert!(err.contains("no translatable coordinates"), "err={err}");
+}
+
+#[tokio::test]
+async fn reanchor_rejects_reshaped_untranslatable_tombstone_and_failed_target_layout() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    // V1 with entity 0x100 (moved in V2) and entity 0x200 (reshaped in V2).
+    let xcf_v1 = encode_xcf_with_entities(
+        "Model",
+        [500.0, 500.0],
+        vec![
+            XcfEntityRecord {
+                handle: 0x100,
+                bbox_rte: [0.0, 0.0, 40.0, 20.0],
+                geom_hash32: 0xAAAA_0001,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 0x200,
+                bbox_rte: [100.0, 0.0, 140.0, 20.0],
+                geom_hash32: 0xBBBB_0001,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+        ],
+        false,
+    );
+    let r1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=rr-v1")
+                .body(Body::from(build_xcf_multipart("rr-v1", "m.xcf", &xcf_v1)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let j1: Value =
+        serde_json::from_slice(&to_bytes(r1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let doc_id = j1["docId"].as_str().unwrap().to_string();
+    let rev1_id = j1["revId"].as_str().unwrap().to_string();
+
+    // V2: 0x100 moved by (+20, +10), 0x200 reshaped (geom_hash32 changed + stretched).
+    let xcf_v2 = encode_xcf_with_entities(
+        "Model",
+        [500.0, 500.0],
+        vec![
+            XcfEntityRecord {
+                handle: 0x100,
+                bbox_rte: [20.0, 10.0, 60.0, 30.0],
+                geom_hash32: 0xAAAA_0001,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+            XcfEntityRecord {
+                handle: 0x200,
+                bbox_rte: [100.0, 0.0, 180.0, 40.0],
+                geom_hash32: 0xBBBB_0002,
+                layer_id: 0,
+                entity_kind: 1,
+                viewport_id: 0,
+            },
+        ],
+        false,
+    );
+    let r2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/revisions"))
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=rr-v2")
+                .body(Body::from(build_xcf_multipart("rr-v2", "m2.xcf", &xcf_v2)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let j2: Value =
+        serde_json::from_slice(&to_bytes(r2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let rev2_id = j2["revId"].as_str().unwrap().to_string();
+
+    // Annotation A on 0x200 (will be Reshaped on V2).
+    let a_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "revId": rev1_id,
+                        "layoutName": "Model",
+                        "kind": "circle",
+                        "anchorMode": "entity",
+                        "entityHandleHex": "0000000000000200",
+                        "viewportId": 0,
+                        "entityGeomHash32": 0xBBBB_0001u32,
+                        "entityBboxWcs": [600.0, 500.0, 640.0, 520.0],
+                        "anchorWcs": [620.0, 510.0],
+                        "geometry": {"params": [620.0, 510.0, 15.0]},
+                        "style": {},
+                        "contentText": "Reshaped target"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ann_a: Value =
+        serde_json::from_slice(&to_bytes(a_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ann_a_id = ann_a["annotationId"].as_str().unwrap().to_string();
+
+    // Reanchor on Reshaped MUST return 400 Bad Request!
+    let re_reshaped = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_a_id}/reanchor"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"targetRevId": rev2_id, "baseRev": 1}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re_reshaped.status(), StatusCode::BAD_REQUEST);
+
+    // Annotation B on 0x100 (Moved in V2) with untranslatable `{}` geometry -> 400 (NOT 500!).
+    let b_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "revId": rev1_id,
+                        "layoutName": "Model",
+                        "kind": "line",
+                        "anchorMode": "entity",
+                        "entityHandleHex": "0000000000000100",
+                        "viewportId": 0,
+                        "entityGeomHash32": 0xAAAA_0001u32,
+                        "entityBboxWcs": [500.0, 500.0, 540.0, 520.0],
+                        "anchorWcs": [520.0, 510.0],
+                        "geometry": {},
+                        "style": {},
+                        "contentText": "Empty geometry"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let ann_b: Value =
+        serde_json::from_slice(&to_bytes(b_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let ann_b_id = ann_b["annotationId"].as_str().unwrap().to_string();
+
+    let re_empty = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_b_id}/reanchor"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"targetRevId": rev2_id, "baseRev": 1}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re_empty.status(), StatusCode::BAD_REQUEST);
+
+    // Soft-delete B -> reanchor returns 409 { deleted: true }!
+    let del_b = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/api/v1/drawings/{doc_id}/annotations/{ann_b_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(del_b.status(), StatusCode::OK);
+
+    let re_tomb = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations/{ann_b_id}/reanchor"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"targetRevId": rev2_id, "baseRev": 1}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(re_tomb.status(), StatusCode::CONFLICT);
+    let tomb_body: Value =
+        serde_json::from_slice(&to_bytes(re_tomb.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(tomb_body["deleted"], true);
+
+    // Failed target layout MUST surface an error rather than silently returning missing_entity or infinite driftPending!
+    let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+    let rev_fail = "rev-failed-layout";
+    repo.insert_revision_bundle_v3(
+        &doc_id,
+        &NewRevisionInput {
+            rev_id: rev_fail.to_string(),
+            doc_id: doc_id.clone(),
+            rev_no: 3,
+            source_sha256: "sha-fail".to_string(),
+            source_format: "dxf".to_string(),
+            source_vol_seq: 1,
+            source_offset: 0,
+            source_stored_len: 10,
+            status: "ready".to_string(),
+            created_at_ms: 10_000,
+        },
+        &[NewLayoutV3Input {
+            layout_id: "lay-failed".to_string(),
+            rev_id: rev_fail.to_string(),
+            layout_index: 0,
+            name: "Model".to_string(),
+            is_paper: false,
+            xcf_vol_seq: 0,
+            xcf_offset: 0,
+            xcf_stored_len: 0,
+            xcf_raw_len: 0,
+            etag: String::new(),
+            prim_count: 0,
+            xcf_mode: 1,
+            tile_count: 0,
+            conversion_state: "failed".to_string(),
+            layout_generation: 1,
+            search_vol_seq: 0,
+            search_offset: 0,
+            search_stored_len: 0,
+            search_raw_len: 0,
+            search_etag: String::new(),
+            encoder_version: 2,
+        }],
+        &[],
+        &[],
+        &[],
+        &[],
+    )
+    .unwrap();
+
+    let fail_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/drawings/{doc_id}/annotations?layoutName=Model&targetRevId={rev_fail}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fail_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }

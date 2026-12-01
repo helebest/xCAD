@@ -1,6 +1,6 @@
 use crate::auth::{
-    extract_bearer_token, now_unix_secs, resolve_open_identity, sanitize_display_name,
-    verify_bearer_claims, AuthMode, SessionIdentity, UserRole,
+    extract_bearer_token, resolve_open_identity, sanitize_display_name, verify_bearer_claims,
+    AuthMode, SessionIdentity, UserRole,
 };
 use crate::{now_epoch_ms, AppState};
 use axum::{
@@ -8,7 +8,7 @@ use axum::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::{header, HeaderMap},
+    http::{header, HeaderMap, Uri},
     response::Response,
 };
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use uuid::Uuid;
 use xcad_storage::normalize_layout_name;
 
@@ -52,6 +52,7 @@ struct RoomEntry {
 /// Shared room registry for `/ws/v1/collab` real-time collaboration and REST mutation broadcasts.
 pub struct CollabHub {
     rooms: Mutex<HashMap<(String, String), RoomEntry>>,
+    clock_notify: Arc<Notify>,
 }
 
 impl Default for CollabHub {
@@ -65,10 +66,18 @@ impl CollabHub {
     pub fn new() -> Self {
         Self {
             rooms: Mutex::new(HashMap::new()),
+            clock_notify: Arc::new(Notify::new()),
         }
     }
 
+    /// Wakes active WebSocket expiry monitors (used by deterministic clock-injection tests).
+    pub fn notify_clock_tick(&self) {
+        self.clock_notify.notify_waiters();
+    }
+
     /// Broadcasts a JSON event to all subscribers currently in `(doc_id, layout_name)`.
+    /// Any payload exceeding `WS_MAX_FRAME_BYTES` (`64 KiB`) is replaced by a bounded
+    /// `resync_required` signal so oversized mutations never disconnect peers.
     pub fn broadcast_room_event(&self, doc_id: &str, layout_name: &str, event: &Value) {
         self.broadcast_room_event_excluding(doc_id, layout_name, None, event);
     }
@@ -81,9 +90,21 @@ impl CollabHub {
         event: &Value,
     ) {
         let norm_layout = normalize_layout_name(layout_name);
-        let Ok(payload) = serde_json::to_string(event) else {
+        let Ok(mut payload) = serde_json::to_string(event) else {
             return;
         };
+        let mut effective_exclude = exclude_client_id;
+        if payload.len() > WS_MAX_FRAME_BYTES {
+            let Ok(fallback) = serde_json::to_string(&json!({
+                "type": "resync_required",
+                "docId": doc_id,
+                "layoutName": norm_layout,
+            })) else {
+                return;
+            };
+            payload = fallback;
+            effective_exclude = None;
+        }
         let tx = {
             let Ok(guard) = self.rooms.lock() else {
                 return;
@@ -94,32 +115,45 @@ impl CollabHub {
         };
         if let Some(tx) = tx {
             let _ = tx.send(RoomBroadcast {
-                exclude_client_id,
+                exclude_client_id: effective_exclude,
                 payload,
             });
         }
     }
 
     /// Broadcasts a document-wide JSON event (e.g. `revision.uploaded`) to every active layout room
-    /// of `doc_id`.
+    /// of `doc_id`, enforcing the `WS_MAX_FRAME_BYTES` cap with `resync_required` fallback.
     pub fn broadcast_doc_event(&self, doc_id: &str, event: &Value) {
         let Ok(payload) = serde_json::to_string(event) else {
             return;
         };
-        let senders: Vec<broadcast::Sender<RoomBroadcast>> = {
+        let oversized = payload.len() > WS_MAX_FRAME_BYTES;
+        let targets: Vec<(String, broadcast::Sender<RoomBroadcast>)> = {
             let Ok(guard) = self.rooms.lock() else {
                 return;
             };
             guard
                 .iter()
                 .filter(|((d, _), _)| d == doc_id)
-                .map(|(_, entry)| entry.tx.clone())
+                .map(|((_, layout), entry)| (layout.clone(), entry.tx.clone()))
                 .collect()
         };
-        for tx in senders {
+        for (layout_name, tx) in targets {
+            let msg = if oversized {
+                match serde_json::to_string(&json!({
+                    "type": "resync_required",
+                    "docId": doc_id,
+                    "layoutName": layout_name,
+                })) {
+                    Ok(s) => s,
+                    Err(_) => continue,
+                }
+            } else {
+                payload.clone()
+            };
             let _ = tx.send(RoomBroadcast {
                 exclude_client_id: None,
-                payload: payload.clone(),
+                payload: msg,
             });
         }
     }
@@ -222,17 +256,36 @@ struct HelloFrame {
     user: Option<HelloUserOverride>,
 }
 
+fn uri_contains_forbidden_token_query(uri: &Uri) -> bool {
+    let Some(query) = uri.query() else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let key = pair.split('=').next().unwrap_or("").trim();
+        key.eq_ignore_ascii_case("token") || key.eq_ignore_ascii_case("access_token")
+    })
+}
+
 /// WebSocket upgrade endpoint for `GET /ws/v1/collab`.
-/// Strictly enforces 64 KiB frame/message caps and delegates auth to HTTP `Authorization` or
-/// first-frame `hello` (never URL Query) inside the upgraded session.
+/// Strictly enforces 64 KiB frame/message caps, rejects any URI carrying `token=` or
+/// `access_token=` in the query string with `4401`, and delegates auth to HTTP `Authorization`
+/// or first-frame `hello` inside the upgraded session.
 pub(crate) async fn ws_collab_handler(
     State(state): State<AppState>,
+    uri: Uri,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    let query_has_secret = uri_contains_forbidden_token_query(&uri);
     ws.max_message_size(WS_MAX_FRAME_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| handle_collab_socket(state, headers, socket))
+        .on_upgrade(move |mut socket| async move {
+            if query_has_secret {
+                close_unauthorized(&mut socket, "token_in_query_forbidden").await;
+                return;
+            }
+            handle_collab_socket(state, headers, socket).await;
+        })
 }
 
 async fn close_unauthorized(socket: &mut WebSocket, reason: &'static str) {
@@ -282,7 +335,7 @@ fn authenticate_ws_hello(
     headers: &HeaderMap,
     hello: &HelloFrame,
 ) -> Result<SessionIdentity, &'static str> {
-    let now = now_unix_secs();
+    let now = state.current_unix_secs();
     match &state.auth_mode {
         AuthMode::Bearer { secret } => {
             let http_auth = headers
@@ -344,6 +397,30 @@ fn authenticate_ws_hello(
                 }
             }
             Ok(id)
+        }
+    }
+}
+
+async fn wait_for_expiry(state: &AppState, exp_opt: Option<u64>) {
+    let Some(exp) = exp_opt else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        let now = state.current_unix_secs();
+        if now >= exp {
+            return;
+        }
+        let remaining_secs = exp.saturating_sub(now).min(60);
+        let notified = state.collab.clock_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if state.current_unix_secs() >= exp {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(remaining_secs)) => {}
+            () = &mut notified => {}
         }
     }
 }
@@ -412,9 +489,21 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
         });
     }
 
+    let expiry_fut = wait_for_expiry(&state, identity.exp_unix_secs);
+    tokio::pin!(expiry_fut);
+
     loop {
         tokio::select! {
+            biased;
+            () = &mut expiry_fut => {
+                close_unauthorized(&mut socket, "token_expired").await;
+                break;
+            }
             recv_res = rx.recv() => {
+                if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
+                    close_unauthorized(&mut socket, "token_expired").await;
+                    break;
+                }
                 match recv_res {
                     Ok(msg) => {
                         if msg.exclude_client_id.as_deref() == Some(client_id.as_str()) {
@@ -442,8 +531,7 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
             ws_msg = socket.recv() => {
                 match ws_msg {
                     Some(Ok(Message::Text(text))) => {
-                        // Re-verify Bearer expiry on every incoming frame.
-                        if identity.exp_unix_secs.is_some_and(|exp| now_unix_secs() >= exp) {
+                        if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
                             close_unauthorized(&mut socket, "token_expired").await;
                             break;
                         }
@@ -528,7 +616,7 @@ async fn handle_collab_socket(state: AppState, headers: HeaderMap, mut socket: W
                     }
                     Some(Ok(Message::Pong(_))) => {}
                     Some(Ok(Message::Binary(_))) => {
-                        if identity.exp_unix_secs.is_some_and(|exp| now_unix_secs() >= exp) {
+                        if identity.exp_unix_secs.is_some_and(|exp| state.current_unix_secs() >= exp) {
                             close_unauthorized(&mut socket, "token_expired").await;
                             break;
                         }

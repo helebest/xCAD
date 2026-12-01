@@ -475,7 +475,56 @@ fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
         other => panic!("expected Conflict, got {other:?}"),
     }
 
-    // 4. Reply with status_transition atomically advances item_rev & field_revs.status.
+    // 4. Reply with status_transition atomically advances item_rev & field_revs.status,
+    //    and rejects stale or future base_rev with Conflict without inserting a reply.
+    let stale_reply = repo
+        .add_annotation_reply(
+            "doc-1",
+            "ann-k-0",
+            &NewAnnotationReplyInput {
+                reply_id: "rep-stale".to_string(),
+                author_sub: "rev-1".to_string(),
+                author_name: "Reviewer".to_string(),
+                author_role: "reviewer".to_string(),
+                body: "Stale transition".to_string(),
+                status_transition: Some("closed".to_string()),
+                base_rev: Some(1),
+                created_at_ms: 2_450,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        stale_reply,
+        ReplyMutationOutcome::Conflict { ref conflicting_fields, .. } if conflicting_fields == &vec!["status".to_string()]
+    ));
+
+    // Future base_rev (> item_rev) must Conflict on patch, reply, and reanchor; base_rev < 1 must error.
+    assert!(repo
+        .patch_annotation_optimistic(
+            "doc-1",
+            "ann-k-0",
+            0,
+            &AnnotationPatchInput::default(),
+            2_460
+        )
+        .is_err());
+    let future_patch = repo
+        .patch_annotation_optimistic(
+            "doc-1",
+            "ann-k-0",
+            99,
+            &AnnotationPatchInput {
+                content_text: Some("Future".to_string()),
+                ..Default::default()
+            },
+            2_470,
+        )
+        .unwrap();
+    assert!(matches!(
+        future_patch,
+        AnnotationMutationOutcome::Conflict { .. }
+    ));
+
     let reply_out = repo
         .add_annotation_reply(
             "doc-1",
@@ -487,6 +536,7 @@ fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
                 author_role: "reviewer".to_string(),
                 body: "Verified fixed".to_string(),
                 status_transition: Some("closed".to_string()),
+                base_rev: Some(4),
                 created_at_ms: 2_500,
             },
         )
@@ -498,6 +548,16 @@ fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
     assert_eq!(annotation.status, "closed");
     assert_eq!(annotation.item_rev, 5);
     assert_eq!(annotation.field_revs.status, 5);
+
+    // Batched list_annotations returns exactly rep-1 (not rep-stale!).
+    let listed = repo.list_annotations("doc-1", Some("Model")).unwrap();
+    let ann0_replies = &listed
+        .iter()
+        .find(|(a, _)| a.annotation_id == "ann-k-0")
+        .unwrap()
+        .1;
+    assert_eq!(ann0_replies.len(), 1);
+    assert_eq!(ann0_replies[0].reply_id, "rep-1");
 
     // 5. Reanchor advances anchored_rev_id while keeping created_rev_id immutable!
     let reanchored = repo
@@ -557,6 +617,7 @@ fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
                 author_role: "reviewer".to_string(),
                 body: "Late reply".to_string(),
                 status_transition: None,
+                base_rev: None,
                 created_at_ms: 2_900,
             },
         )
@@ -565,6 +626,11 @@ fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
         post_del_reply,
         ReplyMutationOutcome::Deleted { .. }
     ));
+    let raw_tombstone = repo
+        .get_annotation_raw("doc-1", "ann-k-0")
+        .unwrap()
+        .unwrap();
+    assert!(raw_tombstone.0.deleted_at_ms.is_some());
 
     // 7. A-09 batch layout soft-delete clears remaining 15 annotations atomically.
     let cleared = repo
@@ -779,6 +845,7 @@ proptest! {
                             author_role: "reviewer".to_string(),
                             body: format!("reply {step}"),
                             status_transition: Some(st.clone()),
+                            base_rev: None,
                             created_at_ms: ts,
                         },
                     ).unwrap();

@@ -53,10 +53,50 @@ pub enum TargetLayoutIndex {
     Pending {
         boost_keys: Vec<TaskKey>,
     },
+    Failed(String),
     Ready {
         origin_f64: [f64; 2],
         index: EntityIndex,
     },
+}
+
+/// Decodes only `HEAD.origin_f64` from an XCF raw frame.
+pub fn extract_head_origin_from_xcf(xcf_raw_bytes: &[u8]) -> Result<[f64; 2], String> {
+    let (hdr, raw_chunks) = decode_header_and_raw_chunks(xcf_raw_bytes)
+        .map_err(|e| format!("XCF decode error: {e}"))?;
+    let chunks =
+        parse_chunks(&raw_chunks, hdr.chunk_count).map_err(|e| format!("XCF chunk error: {e}"))?;
+    for ch in &chunks {
+        if ch.tag == TAG_HEAD {
+            if ch.payload.len() != core::mem::size_of::<XcfSceneHead>() {
+                return Err("invalid HEAD chunk payload size".to_string());
+            }
+            let head: XcfSceneHead = bytemuck::pod_read_unaligned(ch.payload);
+            return Ok(head.origin_f64);
+        }
+    }
+    Err("XCF frame missing HEAD chunk".to_string())
+}
+
+/// Loads `HEAD.origin_f64` for a specific `(doc_id, rev_id, layout_name)` if its primary XCF slice is ready.
+#[must_use]
+pub fn load_layout_origin_f64(
+    repo: &StorageRepo,
+    pack: &PackStore,
+    doc_id: &str,
+    rev_id: &str,
+    layout_name: &str,
+) -> Option<[f64; 2]> {
+    let layout = repo
+        .get_layout_by_revision_and_name(doc_id, rev_id, layout_name)
+        .ok()??;
+    if layout.conversion_state != "ready" || layout.xcf_vol_seq == 0 || layout.xcf_stored_len == 0 {
+        return None;
+    }
+    let raw = pack
+        .read_slice_decoded(VolumeKind::Xcf2d, layout.xcf_vol_seq, layout.xcf_offset)
+        .ok()?;
+    extract_head_origin_from_xcf(&raw).ok()
 }
 
 /// Extracts `HEAD.origin_f64` and all non-zero-handle `ENT0` entity snapshots in Layout-World
@@ -284,8 +324,9 @@ pub fn classify_annotation_drift(
 }
 
 /// Loads the target layout's `EntityIndex` from `VolumeKind::Xcf2d` (primary frame + all ready tiles),
-/// guarding secondary layouts (`conversion_state == "building"` / `xcf_vol_seq == 0`) and progressive
-/// tiles still in `"building"` state so drift never reads offset 0 or falsely reports `missing_entity`.
+/// guarding secondary layouts (`building` / `xcf_vol_seq == 0`), progressive tiles in `building`,
+/// and explicit `failed` states so drift never reads offset 0, loops forever, or falsely reports
+/// `missing_entity` on failed tiles.
 pub fn load_target_layout_entity_index(
     repo: &StorageRepo,
     pack: &PackStore,
@@ -296,9 +337,30 @@ pub fn load_target_layout_entity_index(
     let layout_opt = repo
         .get_layout_by_revision_and_name(doc_id, target_rev_id, layout_name)
         .map_err(|e| format!("failed querying target layout: {e}"))?;
-    let Some(layout) = layout_opt else {
+    let Some(found_layout) = layout_opt else {
         return Ok(TargetLayoutIndex::LayoutMissing);
     };
+
+    // Fetch layout + tile rows together from the same repo call to keep state consistent.
+    let Some((layout, tiles)) = repo
+        .list_tiles_for_layout(doc_id, &found_layout.layout_id)
+        .map_err(|e| format!("failed querying layout tiles: {e}"))?
+    else {
+        return Ok(TargetLayoutIndex::LayoutMissing);
+    };
+
+    if layout.conversion_state == "failed" {
+        return Ok(TargetLayoutIndex::Failed(format!(
+            "target layout '{}' conversion failed",
+            layout.name
+        )));
+    }
+    if let Some(failed_tile) = tiles.iter().find(|t| t.state == "failed") {
+        return Ok(TargetLayoutIndex::Failed(format!(
+            "target layout '{}' tile {} conversion failed",
+            layout.name, failed_tile.tile_id
+        )));
+    }
 
     if layout.conversion_state == "building"
         || layout.xcf_vol_seq == 0
@@ -308,12 +370,6 @@ pub fn load_target_layout_entity_index(
             boost_keys: vec![TaskKey::Layout(layout.layout_id)],
         });
     }
-
-    let tiles = repo
-        .list_tiles_for_layout(doc_id, &layout.layout_id)
-        .map_err(|e| format!("failed querying layout tiles: {e}"))?
-        .map(|(_, t)| t)
-        .unwrap_or_default();
 
     let building_keys: Vec<TaskKey> = tiles
         .iter()
@@ -333,7 +389,10 @@ pub fn load_target_layout_entity_index(
 
     for tile in tiles {
         if tile.state != "ready" || tile.xcf_vol_seq == 0 || tile.xcf_stored_len == 0 {
-            continue;
+            return Ok(TargetLayoutIndex::Failed(format!(
+                "target layout '{}' tile {} is not ready (state='{}')",
+                layout.name, tile.tile_id, tile.state
+            )));
         }
         let tile_raw = pack
             .read_slice_decoded(VolumeKind::Xcf2d, tile.xcf_vol_seq, tile.xcf_offset)
@@ -349,53 +408,57 @@ pub fn load_target_layout_entity_index(
 }
 
 /// Evaluates an annotation's drift diagnostic against a loaded `TargetLayoutIndex`.
-#[must_use]
+/// `anchored_origin_f64` supplies the `HEAD.origin_f64` of `ann.anchored_rev_id` (falling back to
+/// the target layout's `origin_f64` only when unavailable).
 pub fn evaluate_annotation_drift_for_layout(
     ann: &AnnotationRecord,
     target_rev_id: &str,
     target: &TargetLayoutIndex,
-) -> DriftDiagnostic {
+    anchored_origin_f64: Option<[f64; 2]>,
+) -> Result<DriftDiagnostic, String> {
     if ann.anchor_mode == "manual_wcs" || ann.entity_handle == 0 {
-        return DriftDiagnostic {
+        return Ok(DriftDiagnostic {
             state: DriftState::ManualWcs,
             target_rev_id: target_rev_id.to_string(),
             drift_pending: false,
             suggested_delta_wcs: None,
             current_bbox_wcs: None,
             current_geom_hash32: None,
-        };
+        });
     }
 
     match target {
-        TargetLayoutIndex::Pending { .. } => DriftDiagnostic {
+        TargetLayoutIndex::Failed(reason) => Err(reason.clone()),
+        TargetLayoutIndex::Pending { .. } => Ok(DriftDiagnostic {
             state: DriftState::Intact,
             target_rev_id: target_rev_id.to_string(),
             drift_pending: true,
             suggested_delta_wcs: None,
             current_bbox_wcs: None,
             current_geom_hash32: None,
-        },
-        TargetLayoutIndex::LayoutMissing => DriftDiagnostic {
+        }),
+        TargetLayoutIndex::LayoutMissing => Ok(DriftDiagnostic {
             state: DriftState::MissingEntity,
             target_rev_id: target_rev_id.to_string(),
             drift_pending: false,
             suggested_delta_wcs: None,
             current_bbox_wcs: None,
             current_geom_hash32: None,
-        },
+        }),
         TargetLayoutIndex::Ready { origin_f64, index } => {
             let prev_bbox = ann
                 .entity_bbox_wcs_json
                 .as_deref()
                 .and_then(|s| serde_json::from_str::<[f64; 4]>(s).ok());
+            let prev_origin = anchored_origin_f64.unwrap_or(*origin_f64);
             let prev_max_rte_abs = prev_bbox.map_or(1.0, |b| {
-                (b[0] - origin_f64[0])
+                (b[0] - prev_origin[0])
                     .abs()
-                    .max((b[1] - origin_f64[1]).abs())
-                    .max((b[2] - origin_f64[0]).abs())
-                    .max((b[3] - origin_f64[1]).abs())
+                    .max((b[1] - prev_origin[1]).abs())
+                    .max((b[2] - prev_origin[0]).abs())
+                    .max((b[3] - prev_origin[1]).abs())
             });
-            classify_annotation_drift(
+            Ok(classify_annotation_drift(
                 &ann.anchor_mode,
                 ann.entity_handle,
                 ann.viewport_id,
@@ -404,18 +467,137 @@ pub fn evaluate_annotation_drift_for_layout(
                 prev_max_rte_abs,
                 index,
                 target_rev_id,
-            )
+            ))
         }
     }
 }
 
-/// Translates all Layout-World `[x, y]` coordinate arrays and `[minX, minY, maxX, maxY]` boxes
-/// inside a parametric annotation `geometry_json` by `delta = [dx, dy]`.
-pub fn translate_geometry_json(geometry_json: &str, delta: [f64; 2]) -> Result<String, String> {
+/// Translates all Layout-World coordinates inside a parametric annotation `geometry_json` by
+/// `delta = [dx, dy]`. Supports both M4b's canonical `{"params": [f64, ...]}` parametric layout
+/// across all 16 `MarkupKind`s and structured coordinate objects/arrays (`points`, `vertices`,
+/// `center`, `bbox`, top-level `[[x, y], ...]`). Returns `Err` if a non-zero delta translates 0
+/// coordinates.
+pub fn translate_geometry_json(
+    kind: &str,
+    geometry_json: &str,
+    delta: [f64; 2],
+) -> Result<String, String> {
     let mut val: Value =
         serde_json::from_str(geometry_json).map_err(|e| format!("invalid geometry json: {e}"))?;
-    translate_json_value(&mut val, delta);
+    let mut translated_count = 0usize;
+
+    if let Some(obj) = val.as_object_mut() {
+        if let Some(params_arr) = obj.get_mut("params").and_then(Value::as_array_mut) {
+            translated_count += translate_params_array(kind, params_arr, delta)?;
+        }
+        translated_count += translate_json_object(obj, delta);
+    } else if let Some(arr) = val.as_array_mut() {
+        for item in arr.iter_mut() {
+            if let Some(pair) = item.as_array_mut() {
+                if translate_point2_array(pair, delta) {
+                    translated_count += 1;
+                }
+            } else if let Some(obj) = item.as_object_mut() {
+                translated_count += translate_json_object(obj, delta);
+            }
+        }
+    }
+
+    if (delta[0] != 0.0 || delta[1] != 0.0) && translated_count == 0 {
+        return Err(format!(
+            "geometry payload for kind '{kind}' contains no translatable coordinates"
+        ));
+    }
+
     serde_json::to_string(&val).map_err(|e| format!("failed serializing geometry json: {e}"))
+}
+
+fn translate_param_pair(arr: &mut [Value], ix: usize, iy: usize, delta: [f64; 2]) -> bool {
+    if iy < arr.len() {
+        if let (Some(x), Some(y)) = (arr[ix].as_f64(), arr[iy].as_f64()) {
+            arr[ix] = serde_json::json!(x + delta[0]);
+            arr[iy] = serde_json::json!(y + delta[1]);
+            return true;
+        }
+    }
+    false
+}
+
+fn translate_param_pairs_from(arr: &mut [Value], start: usize, delta: [f64; 2]) -> usize {
+    let mut count = 0usize;
+    let mut i = start;
+    while i + 1 < arr.len() {
+        if translate_param_pair(arr, i, i + 1, delta) {
+            count += 1;
+        }
+        i += 2;
+    }
+    count
+}
+
+fn translate_params_array(
+    kind: &str,
+    params: &mut [Value],
+    delta: [f64; 2],
+) -> Result<usize, String> {
+    let mut count = 0usize;
+    match kind {
+        // [x0, y0, x1, y1, bordered] -> (0,1), (2,3)
+        "text" => {
+            if translate_param_pair(params, 0, 1, delta) {
+                count += 1;
+            }
+            if translate_param_pair(params, 2, 3, delta) {
+                count += 1;
+            }
+        }
+        // [arrow_size, shoulder_len, x0, y0, ...] -> pairs from index 2
+        "leader-arrow" => {
+            count += translate_param_pairs_from(params, 2, delta);
+        }
+        // [arrow_size, shoulder_len, x0, y0, x1, y1] -> (2,3), (4,5)
+        "leader-ortho" => {
+            if translate_param_pair(params, 2, 3, delta) {
+                count += 1;
+            }
+            if translate_param_pair(params, 4, 5, delta) {
+                count += 1;
+            }
+        }
+        // [chord_len, x0, y0, x1, y1] | [arrow_size, x0, y0, x1, y1] -> (1,2), (3,4)
+        "rev-cloud-rect" | "arrow" => {
+            if translate_param_pair(params, 1, 2, delta) {
+                count += 1;
+            }
+            if translate_param_pair(params, 3, 4, delta) {
+                count += 1;
+            }
+        }
+        // [scalar0, x0, y0, ...] -> pairs from index 1
+        "rev-cloud-poly" | "highlighter" | "freehand" => {
+            count += translate_param_pairs_from(params, 1, delta);
+        }
+        // [chord_len, arrow_size, shoulder_len, x0, y0, x1, y1, lx, ly] -> pairs from index 3
+        "rev-cloud-leader" => {
+            count += translate_param_pairs_from(params, 3, delta);
+        }
+        // [x0, y0, ...] -> pairs from index 0
+        "line" | "rect" | "polyline" | "polygon" => {
+            count += translate_param_pairs_from(params, 0, delta);
+        }
+        // [cx, cy, r] | [cx, cy, rx, ry] | [cx, cy, r, rot, preset] -> ONLY (0,1)
+        "circle" | "ellipse" | "stamp" => {
+            if translate_param_pair(params, 0, 1, delta) {
+                count += 1;
+            }
+        }
+        other => {
+            return Err(format!(
+                "unsupported annotation kind '{other}' for parametric translation"
+            ));
+        }
+    }
+    Ok(count)
 }
 
 fn translate_point2_array(arr: &mut [Value], delta: [f64; 2]) -> bool {
@@ -447,10 +629,8 @@ fn translate_bbox4_array(arr: &mut [Value], delta: [f64; 2]) -> bool {
     false
 }
 
-fn translate_json_value(val: &mut Value, delta: [f64; 2]) {
-    let Some(obj) = val.as_object_mut() else {
-        return;
-    };
+fn translate_json_object(obj: &mut serde_json::Map<String, Value>, delta: [f64; 2]) -> usize {
+    let mut count = 0usize;
 
     // Scalar (x, y) pair on root or nested point object.
     if let (Some(x), Some(y)) = (
@@ -459,6 +639,7 @@ fn translate_json_value(val: &mut Value, delta: [f64; 2]) {
     ) {
         obj.insert("x".to_string(), serde_json::json!(x + delta[0]));
         obj.insert("y".to_string(), serde_json::json!(y + delta[1]));
+        count += 1;
     }
 
     for (key, child) in obj.iter_mut() {
@@ -467,9 +648,11 @@ fn translate_json_value(val: &mut Value, delta: [f64; 2]) {
                 if let Some(list) = child.as_array_mut() {
                     for item in list.iter_mut() {
                         if let Some(pair) = item.as_array_mut() {
-                            translate_point2_array(pair, delta);
-                        } else if item.is_object() {
-                            translate_json_value(item, delta);
+                            if translate_point2_array(pair, delta) {
+                                count += 1;
+                            }
+                        } else if let Some(inner) = item.as_object_mut() {
+                            count += translate_json_object(inner, delta);
                         }
                     }
                 }
@@ -477,19 +660,24 @@ fn translate_json_value(val: &mut Value, delta: [f64; 2]) {
             "center" | "p0" | "p1" | "start" | "end" | "anchor" | "elbow" | "textPos"
             | "textPosition" | "tip" | "position" | "origin" => {
                 if let Some(pair) = child.as_array_mut() {
-                    translate_point2_array(pair, delta);
-                } else if child.is_object() {
-                    translate_json_value(child, delta);
+                    if translate_point2_array(pair, delta) {
+                        count += 1;
+                    }
+                } else if let Some(inner) = child.as_object_mut() {
+                    count += translate_json_object(inner, delta);
                 }
             }
             "bbox" | "rect" | "bounds" | "cloudBbox" => {
                 if let Some(arr) = child.as_array_mut() {
-                    translate_bbox4_array(arr, delta);
-                } else if child.is_object() {
-                    translate_json_value(child, delta);
+                    if translate_bbox4_array(arr, delta) {
+                        count += 1;
+                    }
+                } else if let Some(inner) = child.as_object_mut() {
+                    count += translate_json_object(inner, delta);
                 }
             }
             _ => {}
         }
     }
+    count
 }
