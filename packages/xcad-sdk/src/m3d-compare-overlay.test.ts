@@ -1373,7 +1373,7 @@ describe('M3d Compare & Multi-Overlay Core', () => {
     expect(invNm!.worldB[1]).toBeCloseTo(2000, 3);
 
     // 3. Ref-counted pinScene/unpinScene protects active Compare pin when thumbnail unpins
-    const pool = new GpuResourcePool({ maxHotScenes: 2, gpuBudgetBytes: 64 * 1024 * 1024 });
+    const pool = new GpuResourcePool({ maxHotScenes: 2, budgetBytes: 64 * 1024 * 1024 });
     let evictedA = false;
     pool.registerScene({
       sceneKey: 'pin-a',
@@ -1435,6 +1435,7 @@ describe('M3d Compare & Multi-Overlay Core', () => {
       pinnedSceneBytes: 0,
       includeHotspotFbo: true,
       msaaSamples: 4,
+      budgetBytes: 512 * 1024 * 1024,
     });
     const vramNoHs = evaluateCompareVramBudget({
       cssWidth: 1000,
@@ -1445,6 +1446,7 @@ describe('M3d Compare & Multi-Overlay Core', () => {
       pinnedSceneBytes: 0,
       includeHotspotFbo: false,
       msaaSamples: 4,
+      budgetBytes: 512 * 1024 * 1024,
     });
     expect(vramWithHs.estimatedTotalBytes - vramNoHs.estimatedTotalBytes).toBe(512 * 512 * 16 + 32768);
 
@@ -1698,8 +1700,13 @@ describe('M3d Compare & Multi-Overlay Core', () => {
       curtainX: 0.4,
     });
     expect(renderer.getCompareCoverageCacheHits()).toBe(0);
-    // Scissor rect for translated viewport [0,0,100,50] + (50,20) must be shifted right/up (> 200px x-center)
-    expect(scissorCalls.length).toBeGreaterThan(0);
+    // Scissor rect for translated viewport [0,0,100,50] + (50,20) -> world [50..150] x [20..70]
+    // At paddingRatio=0.08 (scale=1.68), projects to fb [116, 65, 168, 85] (vs untranslated x=32, y=32).
+    expect(
+      scissorCalls.some(
+        ([x, y, w, h]) => x >= 114 && x <= 118 && y >= 64 && y <= 67 && w >= 166 && w <= 170 && h >= 83 && h <= 86,
+      ),
+    ).toBe(true);
 
     renderer.renderDiffCompare(cam, 400, 400, {
       baseSceneKey: 'hs-a',
@@ -1710,6 +1717,33 @@ describe('M3d Compare & Multi-Overlay Core', () => {
       curtainX: 0.7,
     });
     expect(renderer.getCompareCoverageCacheHits()).toBe(1);
+
+    // GlyphAtlas reset invalidates shared coverage cache so lazy fonts re-rasterize
+    renderer.resetGlyphAtlas();
+    renderer.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: false, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.7,
+    });
+    expect(renderer.getCompareCoverageCacheHits()).toBe(1);
+
+    // Another renderer sharing the same SharedGpuContext invalidates the first renderer's coverage cache
+    const renderer2 = new XCadWebGL2Renderer(ctx, { sharedContext: ctx });
+    renderer2.uploadScene(await validateAndIndexXcf(xcfA), 'hs-a');
+    renderer2.uploadScene(await validateAndIndexXcf(xcfB), 'hs-b', false);
+    renderer2.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: false, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.7,
+    });
+    expect(renderer2.getCompareCoverageCacheHits()).toBe(0);
+    renderer2.dispose();
 
     renderer.setLayerVisibility(0, false, 'hs-b');
     renderer.renderDiffCompare(cam, 400, 400, {

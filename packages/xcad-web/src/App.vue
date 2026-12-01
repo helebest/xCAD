@@ -703,6 +703,7 @@ function handleToggleMeasureMode(): void {
     measureActive.value = false;
     return;
   }
+  compareRequestSeq += 1;
   if (compareMode.value !== 'none' || comparePanelOpen.value) {
     handleExitCompareOverlay();
   }
@@ -852,7 +853,15 @@ function syncCompareOverlayState(st: CompareOverlayState): void {
     diffCurtainEnabled.value = st.diff.curtainEnabled;
     diffCurtainX.value = st.diff.curtainX;
   } else if (st.mode === 'overlay' && st.overlay) {
+    const prevBaseKey = overlaySheets.value[0]?.sceneKey ?? '';
+    const nextBaseKey = st.overlay.sheets[0]?.sceneKey ?? '';
     const prevByKey = new Map(overlaySheets.value.map((e) => [e.sceneKey, e]));
+    const promotedManualBase = Boolean(
+      prevBaseKey &&
+        nextBaseKey &&
+        prevBaseKey !== nextBaseKey &&
+        prevByKey.get(nextBaseKey)?.manualAligned,
+    );
     overlaySheets.value = st.overlay.sheets.map((cfg, idx) => {
       const prev = prevByKey.get(cfg.sceneKey);
       return {
@@ -867,7 +876,7 @@ function syncCompareOverlayState(st: CompareOverlayState): void {
           rotationRad: cfg.alignment.rotationRad,
           translationWcs: [cfg.alignment.translationWcs[0], cfg.alignment.translationWcs[1]],
         },
-        manualAligned: prev?.manualAligned ?? false,
+        manualAligned: idx === 0 ? false : Boolean(prev?.manualAligned || promotedManualBase),
       };
     });
   }
@@ -899,7 +908,7 @@ async function applyDiffComparePair(
       ? false
       : auto.requiresManualRegistration;
 
-    viewer.enterDiffCompare(baseKey, targetKey, {
+    const diffState = viewer.enterDiffCompare(baseKey, targetKey, {
       alignment: chosenAlign,
       visibility: { ...diffVisibility.value },
       palette: resolveThemeDiffPalette(),
@@ -907,7 +916,12 @@ async function applyDiffComparePair(
       curtainX: diffCurtainX.value,
     });
 
-    if (options.fitUnion !== false) {
+    if (
+      options.fitUnion !== false &&
+      diffState.mode === 'diff' &&
+      diffState.diff?.baseSceneKey === baseKey &&
+      diffState.diff?.targetSceneKey === targetKey
+    ) {
       const extA = sceneExtentsByKey.get(baseKey);
       const extB = sceneExtentsByKey.get(targetKey);
       if (extA && extB) {
@@ -974,18 +988,19 @@ async function syncMultiOverlayToViewer(fitUnion = false): Promise<void> {
       });
     }
     if (configs.length === 0) return;
-    if (compareMode.value === 'overlay') {
-      viewer.updateMultiOverlay(configs);
-    } else {
-      viewer.enterMultiOverlay(configs);
-    }
+    const overlayState =
+      compareMode.value === 'overlay'
+        ? viewer.updateMultiOverlay(configs)
+        : viewer.enterMultiOverlay(configs);
 
-    if (fitUnion && configs.length > 0) {
-      let unionExt = sceneExtentsByKey.get(configs[0]!.sceneKey) ?? null;
-      for (let i = 1; i < configs.length; i += 1) {
-        const ext = sceneExtentsByKey.get(configs[i]!.sceneKey);
+    const acceptedSheets =
+      overlayState.mode === 'overlay' && overlayState.overlay ? overlayState.overlay.sheets : [];
+    if (fitUnion && acceptedSheets.length > 0) {
+      let unionExt = sceneExtentsByKey.get(acceptedSheets[0]!.sceneKey) ?? null;
+      for (let i = 1; i < acceptedSheets.length; i += 1) {
+        const ext = sceneExtentsByKey.get(acceptedSheets[i]!.sceneKey);
         if (unionExt && ext) {
-          unionExt = computeUnionExtentsWcs(unionExt, ext, configs[i]!.alignment);
+          unionExt = computeUnionExtentsWcs(unionExt, ext, acceptedSheets[i]!.alignment);
         } else if (ext) {
           unionExt = ext;
         }
@@ -1285,7 +1300,7 @@ function handleRemoveOverlaySheet(index: number): void {
   if (overlaySheets.value.length === 0) {
     handleExitCompareOverlay();
   } else {
-    void syncMultiOverlayToViewer(false);
+    void syncMultiOverlayToViewer(index === 0);
   }
 }
 
@@ -1409,7 +1424,7 @@ function handleRegistrationPickAtScreen(offsetX: number, offsetY: number): void 
     if (reg.step === 'A1') {
       registrationWizard.value = { ...reg, a1Wcs: pt, step: 'A2', error: null };
     } else {
-      if (reg.a1Wcs && Math.hypot(pt[0] - reg.a1Wcs[0], pt[1] - reg.a1Wcs[1]) <= 1e-6) {
+      if (reg.a1Wcs && Math.hypot(pt[0] - reg.a1Wcs[0], pt[1] - reg.a1Wcs[1]) <= 1e-9) {
         const msg = 'A1 与 A2 重合，请拾取基准图上不同的第 2 个特征点';
         registrationError.value = msg;
         registrationWizard.value = { ...reg, a2Wcs: null, error: msg };
@@ -2804,6 +2819,7 @@ async function closeDrawing(docId: string): Promise<void> {
 
   const nextThumbs = { ...thumbnailsBySceneKey.value };
   const closedKeys = new Set<string>();
+  const overlayBaseBeforeClose = overlaySheets.value[0]?.sceneKey ?? '';
   for (const lay of closingDoc.layouts) {
     const key = makeSceneKey(docId, lay.layoutId);
     closedKeys.add(key);
@@ -2830,11 +2846,13 @@ async function closeDrawing(docId: string): Promise<void> {
   ) {
     cancelRegistrationWizard();
   }
+  const overlayBaseClosed = Boolean(overlayBaseBeforeClose && closedKeys.has(overlayBaseBeforeClose));
   if (overlaySheets.value.some((s) => closedKeys.has(s.sceneKey))) {
-    const baseClosed =
-      overlaySheets.value.length > 0 && closedKeys.has(overlaySheets.value[0]!.sceneKey);
     const surviving = overlaySheets.value.filter((s) => !closedKeys.has(s.sceneKey));
-    overlaySheets.value = baseClosed ? rebaseOverlayEntriesOnBaseRemoved(surviving) : surviving;
+    overlaySheets.value = overlayBaseClosed ? rebaseOverlayEntriesOnBaseRemoved(surviving) : surviving;
+  }
+  if (overlayBaseClosed && compareMode.value === 'overlay' && overlaySheets.value.length > 0) {
+    void syncMultiOverlayToViewer(true);
   }
   if (closedKeys.has(diffBaseSceneKey.value) || closedKeys.has(diffTargetSceneKey.value)) {
     manualDiffPairKey = null;

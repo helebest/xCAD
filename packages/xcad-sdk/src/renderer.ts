@@ -160,7 +160,7 @@ interface Pass2PrimMeta {
 export type Pass2Batch =
   | { kind: 'tri'; slotId: number; viewportId: number; start: number; count: number; minDrawOrder: number; maxDrawOrder: number }
   | { kind: 'line'; slotId: number; viewportId: number; start: number; count: number; minDrawOrder: number; maxDrawOrder: number }
-  | { kind: 'text'; batchIdx: number; viewportId: number; runs: ParsedTextRun[]; minDrawOrder: number; maxDrawOrder: number }
+  | { kind: 'text'; slotId: number; batchIdx: number; viewportId: number; runs: ParsedTextRun[]; minDrawOrder: number; maxDrawOrder: number }
   | { kind: 'image'; imageIdx: number; viewportId: number; drawOrder: number };
 
 interface CachedTextBatchSlice {
@@ -419,6 +419,7 @@ export class SceneGpuResident implements GpuResidentHandle {
   private readonly liveTextures = new Set<WebGLTexture>();
   private readonly bufferBytes = new Map<WebGLBuffer, number>();
   private trackedTextureBytes = 0;
+  private lastKnownTextureBytes = 0;
   private trackedBufferBytes = 0;
 
   constructor(
@@ -609,12 +610,12 @@ export class SceneGpuResident implements GpuResidentHandle {
     return this.trackedBufferBytes + this.trackedTextureBytes;
   }
 
-  /** Returns live GPU bytes when resident, or a conservative retained-payload estimate when LRU-evicted. */
+  /** Returns live GPU bytes when resident, or a conservative retained-payload + raster estimate when LRU-evicted. */
   getEstimatedGpuBytes(): number {
     if (this.resident && !this.disposed) {
       return this.getTrackedGpuBytes();
     }
-    let estimated = LAYER_UBO_BYTE_LENGTH;
+    let estimated = LAYER_UBO_BYTE_LENGTH + this.lastKnownTextureBytes;
     if (this.retainedBasePayload) {
       estimated += Math.max(64 * 1024, Math.ceil(this.retainedBasePayload.buffer.byteLength * 1.5));
     }
@@ -1269,6 +1270,7 @@ export class SceneGpuResident implements GpuResidentHandle {
       }
       this.imageTextures.clear();
       this.trackedTextureBytes = 0;
+      this.lastKnownTextureBytes = 0;
     }
 
     this.sceneGen += 1;
@@ -1476,6 +1478,7 @@ export class SceneGpuResident implements GpuResidentHandle {
 
     const byteLength = Math.max(0, width * height * 4);
     this.trackedTextureBytes += byteLength;
+    this.lastKnownTextureBytes = Math.max(this.lastKnownTextureBytes, this.trackedTextureBytes);
     this.imageTextures.set(assetHashHex, { texture: tex, width, height, byteLength });
     this.sceneGen += 1;
     this.onBytesChanged?.(this.sceneKey);
@@ -1640,6 +1643,7 @@ export class SceneGpuResident implements GpuResidentHandle {
     if (this.disposed) return;
     this.evictGpuResources();
     this.disposed = true;
+    this.lastKnownTextureBytes = 0;
     this.retainedBasePayload = null;
     this.retainedTilePayloads.clear();
     this.viewports = [];
@@ -1681,7 +1685,6 @@ export class XCadWebGL2Renderer {
   private pendingHotspotSyncFallbackRgba: Uint8Array | null = null;
   private hotspotScanToken = 0;
   private pendingHotspotToken = 0;
-  private compareCoverageCacheKey: string | null = null;
   private compareCoverageCacheHits = 0;
 
   // Bounded scratch buffer for streaming text vertices (never grows unbounded).
@@ -1725,15 +1728,18 @@ export class XCadWebGL2Renderer {
 
     this.unsubscribeAtlas = this.ctx.onGlyphAtlasInvalidated(() => {
       if (!this.disposed) {
-        this.activeScene.textCacheKey = null;
-        this.activeScene.textCacheSlices.clear();
+        this.ctx.invalidateCompareCoverageCache();
+        for (const scene of this.ownedScenes.values()) {
+          scene.textCacheKey = null;
+          scene.textCacheSlices.clear();
+        }
         this.onGlyphAtlasInvalidated?.();
       }
     });
 
     this.unsubscribeContextLost = this.ctx.onContextLost(() => {
       if (!this.disposed) {
-        this.compareCoverageCacheKey = null;
+        this.ctx.invalidateCompareCoverageCache();
         this.pendingHotspotUnionExtents = null;
         this.pendingHotspotSyncFallbackRgba = null;
         this.pendingHotspotToken = 0;
@@ -1745,7 +1751,7 @@ export class XCadWebGL2Renderer {
 
     this.unsubscribeContextRestored = this.ctx.onContextRestored(() => {
       if (!this.disposed) {
-        this.compareCoverageCacheKey = null;
+        this.ctx.invalidateCompareCoverageCache();
         const curGen = this.ctx.getContextGeneration();
         for (const scene of this.ownedScenes.values()) {
           if (scene.getContextGenerationBuilt() !== curGen) {
@@ -1909,6 +1915,7 @@ export class XCadWebGL2Renderer {
   resetGlyphAtlas(): void {
     if (!this.disposed) {
       this.ctx.glyphAtlas.reset();
+      this.ctx.invalidateCompareCoverageCache();
       for (const scene of this.ownedScenes.values()) {
         scene.textCacheKey = null;
         scene.textCacheSlices.clear();
@@ -3063,8 +3070,8 @@ export class XCadWebGL2Renderer {
           }
           if (
             baseSlotOnly &&
-            (batch.kind === 'tri' || batch.kind === 'line') &&
-            batch.slotId !== -1
+            (batch.kind === 'tri' || batch.kind === 'line' || batch.kind === 'text') &&
+            batch.slotId >= 0
           ) {
             continue;
           }
@@ -3311,9 +3318,10 @@ export class XCadWebGL2Renderer {
       this.showLineweight ? 1 : 0,
       this.lineweightScale,
       this.showText ? 1 : 0,
+      this.ctx.glyphAtlas.getGeneration(),
     ].join('|');
 
-    if (this.compareCoverageCacheKey === coverageKey) {
+    if (this.ctx.matchesCompareCoverageCache(this, coverageKey)) {
       this.compareCoverageCacheHits += 1;
     } else {
       this.frameCounter += 1;
@@ -3392,7 +3400,7 @@ export class XCadWebGL2Renderer {
         gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      this.compareCoverageCacheKey = coverageKey;
+      this.ctx.setCompareCoverageCache(this, coverageKey);
     }
 
     // 3. Fullscreen DPR-adaptive Diff Composite pass -> canvas.
@@ -3480,7 +3488,7 @@ export class XCadWebGL2Renderer {
     const fboH = Math.max(1, Math.round(camera.viewportHeight * effDpr));
 
     // Invalidate diff coverage cache because Multi-Overlay reuses texCompareA/texCompareB.
-    this.compareCoverageCacheKey = null;
+    this.ctx.invalidateCompareCoverageCache();
 
     this.frameCounter += 1;
     this.ctx.glyphAtlas.setCurrentFrame(this.frameCounter);
@@ -3841,7 +3849,7 @@ export class XCadWebGL2Renderer {
 
   /** Immediately releases lazy compare/overlay and hotspot GPU buffers (`0` bytes in resource pool). */
   releaseCompareResources(): void {
-    this.compareCoverageCacheKey = null;
+    this.ctx.invalidateCompareCoverageCache();
     this.pendingHotspotUnionExtents = null;
     this.pendingHotspotSyncFallbackRgba = null;
     this.pendingHotspotToken = 0;
@@ -4199,12 +4207,13 @@ export function buildGlobalPass2KWayMerge(
       }
     } else if (chosen.kind === 'text') {
       const run = chosen.textRun!();
-      if (last && last.kind === 'text' && last.viewportId === vp) {
+      if (last && last.kind === 'text' && last.slotId === chosen.slotId && last.viewportId === vp) {
         last.runs.push(run);
         last.maxDrawOrder = bestOrder;
       } else {
         batches.push({
           kind: 'text',
+          slotId: chosen.slotId,
           batchIdx: nextTextBatchIdx++,
           viewportId: vp,
           runs: [run],

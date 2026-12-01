@@ -293,14 +293,11 @@ export class XCadViewer {
   private readonly comparePinnedKeys = new Set<string>();
   private readonly multiTileScheduler: MultiSceneTileScheduler;
   private hotspotPollRafId: number | null = null;
-  private preCompareCameraSnapshot: {
-    sceneKey: string;
-    centerX: number;
-    centerY: number;
-    scale: number;
-    originX: number;
-    originY: number;
-  } | null = null;
+  private hotspotRefreshRafId: number | null = null;
+  private readonly preCompareCameraSnapshots = new Map<
+    string,
+    { centerX: number; centerY: number; scale: number }
+  >();
 
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
@@ -1796,6 +1793,7 @@ export class XCadViewer {
           streamer: baseRec.tileStreamer,
           originF64: baseRec.summary.head.originF64,
           alignment: createIdentityAlignment(),
+          prefetchOffscreen: true,
         });
       }
       if (targetRec) {
@@ -1805,6 +1803,7 @@ export class XCadViewer {
           streamer: targetRec.tileStreamer,
           originF64: targetRec.summary.head.originF64,
           alignment: this.diffConfig.alignment,
+          prefetchOffscreen: true,
         });
       }
     } else if (this.compareMode === 'overlay' && this.overlayConfig) {
@@ -1947,16 +1946,13 @@ export class XCadViewer {
     );
   }
 
-  private capturePreCompareCameraIfNeeded(): void {
-    if (this.compareMode !== 'none' || this.preCompareCameraSnapshot !== null) return;
-    this.preCompareCameraSnapshot = {
-      sceneKey: this.activeSceneKey,
-      centerX: this.camera.centerX,
-      centerY: this.camera.centerY,
-      scale: this.camera.scale,
-      originX: this.camera.originX,
-      originY: this.camera.originY,
-    };
+  private capturePreCompareCamera(sceneKey: string, cam: CadCamera): void {
+    if (!sceneKey || this.preCompareCameraSnapshots.has(sceneKey)) return;
+    this.preCompareCameraSnapshots.set(sceneKey, {
+      centerX: cam.centerX,
+      centerY: cam.centerY,
+      scale: cam.scale,
+    });
   }
 
   /** Activates Mode 1 (`Diff Mode`) with scene pinning, 4K VRAM guard, multi-tile scheduling, and hotspot scan. */
@@ -1973,7 +1969,9 @@ export class XCadViewer {
       return this.getCompareOverlayState();
     }
 
-    this.capturePreCompareCameraIfNeeded();
+    if (this.compareMode === 'none') {
+      this.capturePreCompareCamera(this.activeSceneKey, this.camera);
+    }
 
     const autoAlign = options.alignment
       ? options.alignment
@@ -2061,6 +2059,7 @@ export class XCadViewer {
   private applyMultiOverlaySheets(
     rawSheets: readonly OverlaySheetLayerConfig[],
     isFreshEntry = false,
+    exitOnInsufficient = false,
   ): CompareOverlayState {
     const capped = rawSheets.slice(0, MAX_OVERLAY_SHEETS);
     const accepted: OverlaySheetLayerConfig[] = [];
@@ -2086,6 +2085,10 @@ export class XCadViewer {
       });
     }
 
+    if (exitOnInsufficient && accepted.length < 2) {
+      return this.exitCompareOverlay(latestAssessment);
+    }
+
     if (accepted.length === 0 && capped.length > 0) {
       // VRAM budget rejected even the initial overlay sheet(s): keep prior mode intact and surface warning.
       this.compareVramAssessment = latestAssessment;
@@ -2094,7 +2097,9 @@ export class XCadViewer {
     }
 
     if (isFreshEntry) {
-      this.capturePreCompareCameraIfNeeded();
+      if (this.compareMode === 'none') {
+        this.capturePreCompareCamera(this.activeSceneKey, this.camera);
+      }
       this.cancelHotspotPoll();
       this.diffHotspots = [];
       this.diffConfig = null;
@@ -2111,8 +2116,10 @@ export class XCadViewer {
     return this.getCompareOverlayState();
   }
 
-  /** Exits Diff / Multi-Overlay mode, restores pre-compare camera, unpins scenes, detaches scheduler, and releases FBOs. */
-  exitCompareOverlay(): CompareOverlayState {
+  /** Exits Diff / Multi-Overlay mode, restores pre-compare cameras, unpins scenes, detaches scheduler, and releases FBOs. */
+  exitCompareOverlay(
+    preservedVramWarning: CompareVramBudgetAssessment | null = null,
+  ): CompareOverlayState {
     this.cancelHotspotPoll();
     this.cancelFlyAnimation();
     const prevMode = this.compareMode;
@@ -2120,7 +2127,7 @@ export class XCadViewer {
     this.diffConfig = null;
     this.overlayConfig = null;
     this.diffHotspots = [];
-    this.compareVramAssessment = null;
+    this.compareVramAssessment = preservedVramWarning;
 
     // Suspend non-active background streamers BEFORE detaching the shared limiter!
     for (const [key, rec] of this.sceneRecords.entries()) {
@@ -2131,16 +2138,20 @@ export class XCadViewer {
     this.multiTileScheduler.clear();
     this.syncComparePinnedScenes([]);
 
-    // Restore pre-compare camera snapshot on the active record so union-fit/pan/hotspot jumps never strand native view.
-    const snap = this.preCompareCameraSnapshot;
-    this.preCompareCameraSnapshot = null;
-    if (prevMode !== 'none' && snap && snap.sceneKey === this.activeSceneKey) {
-      this.camera.setOrigin([snap.originX, snap.originY]);
-      this.camera.centerX = snap.centerX;
-      this.camera.centerY = snap.centerY;
-      this.camera.scale = snap.scale;
+    // Restore pre-compare camera snapshots across every snapshotted scene still open (using fresh originF64).
+    if (prevMode !== 'none' && this.preCompareCameraSnapshots.size > 0) {
+      for (const [key, snap] of this.preCompareCameraSnapshots.entries()) {
+        const rec = this.sceneRecords.get(key);
+        if (rec) {
+          rec.camera.setOrigin(rec.summary.head.originF64);
+          rec.camera.centerX = snap.centerX;
+          rec.camera.centerY = snap.centerY;
+          rec.camera.scale = snap.scale;
+        }
+      }
       this.options.onCameraChange?.(this.camera.getZoomPercent());
     }
+    this.preCompareCameraSnapshots.clear();
 
     if (!this.disposed) {
       this.renderer.releaseCompareResources();
@@ -2160,13 +2171,29 @@ export class XCadViewer {
     const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
     if (!baseRec || !targetRec) return this.diffHotspots;
 
-    // Render symmetric LOD0 (`baseSlotOnly`) whenever either progressive sheet has unmounted tiles
-    // so previously-mounted offscreen tiles on one sheet cannot trigger false hotspots.
+    const isProgressive = (rec: ViewerSceneRecord): boolean => {
+      const prog = rec.tileStreamer?.getProgress();
+      return Boolean(prog && prog.totalTiles > 0);
+    };
     const hasIncompleteTiles = (rec: ViewerSceneRecord): boolean => {
       const prog = rec.tileStreamer?.getProgress();
       return Boolean(prog && prog.totalTiles > 0 && prog.mountedTiles < prog.totalTiles);
     };
-    const baseSlotOnly = hasIncompleteTiles(baseRec) || hasIncompleteTiles(targetRec);
+    const baseProg = isProgressive(baseRec);
+    const targetProg = isProgressive(targetRec);
+    const anyIncomplete = hasIncompleteTiles(baseRec) || hasIncompleteTiles(targetRec);
+
+    // Mixed Compact + Progressive with incomplete tiles: defer hotspot scan until tiles finish syncing
+    // so Compact's full baseSlot isn't falsely diffed against Progressive's LOD0-only baseSlot.
+    if (anyIncomplete && !(baseProg && targetProg)) {
+      this.cancelHotspotPoll();
+      this.diffHotspots = [];
+      this.emitCompareOverlayState();
+      return this.diffHotspots;
+    }
+
+    // Both Progressive with incomplete tiles: render symmetric LOD0 (`baseSlotOnly`) preview.
+    const baseSlotOnly = anyIncomplete && baseProg && targetProg;
 
     const unionExtents = computeUnionExtentsWcs(
       baseRec.extents,
@@ -2193,6 +2220,21 @@ export class XCadViewer {
     return this.diffHotspots;
   }
 
+  private scheduleHotspotRefresh(): void {
+    if (this.disposed || this.compareMode !== 'diff') return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.refreshDiffHotspots();
+      return;
+    }
+    if (this.hotspotRefreshRafId !== null) return;
+    this.hotspotRefreshRafId = requestAnimationFrame(() => {
+      this.hotspotRefreshRafId = null;
+      if (!this.disposed && this.compareMode === 'diff') {
+        this.refreshDiffHotspots();
+      }
+    });
+  }
+
   private scheduleHotspotPoll(): void {
     this.cancelHotspotPoll();
     if (typeof requestAnimationFrame !== 'function') return;
@@ -2214,6 +2256,10 @@ export class XCadViewer {
     if (this.hotspotPollRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.hotspotPollRafId);
       this.hotspotPollRafId = null;
+    }
+    if (this.hotspotRefreshRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.hotspotRefreshRafId);
+      this.hotspotRefreshRafId = null;
     }
   }
 
@@ -2740,8 +2786,12 @@ export class XCadViewer {
     const record = this.sceneRecords.get(sceneKey);
     if (!record) return null;
 
-    if (this.activeSceneKey !== sceneKey) {
+    if (this.activeSceneKey !== sceneKey && !this.isSceneParticipatingInCompare(this.activeSceneKey)) {
       this.sceneRecords.get(this.activeSceneKey)?.tileStreamer?.suspend();
+    }
+
+    if (this.compareMode !== 'none') {
+      this.capturePreCompareCamera(sceneKey, record.camera);
     }
 
     if (record.snapScene === null && record.snapPacks.size > 0) {
@@ -2796,7 +2846,7 @@ export class XCadViewer {
           } else {
             rebased = remaining;
           }
-          this.applyMultiOverlaySheets(rebased);
+          this.applyMultiOverlaySheets(rebased, false, true);
         } else {
           this.exitCompareOverlay();
         }
@@ -2905,7 +2955,7 @@ export class XCadViewer {
             if (this.activeSceneKey === record.sceneKey || participating) {
               this.scheduleRender();
               if (this.compareMode === 'diff' && participating) {
-                this.refreshDiffHotspots();
+                this.scheduleHotspotRefresh();
               }
             }
           }
@@ -3010,7 +3060,9 @@ export class XCadViewer {
           false,
         );
       }
-      if (
+      if (this.compareVramAssessment && !this.compareVramAssessment.canAddSheet) {
+        this.exitCompareOverlay(this.compareVramAssessment);
+      } else if (
         this.compareVramAssessment &&
         (this.compareVramAssessment.compareDprScale !== prevDpr ||
           this.compareVramAssessment.warning !== prevWarn)

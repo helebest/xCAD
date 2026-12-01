@@ -165,11 +165,14 @@ export class TileStreamer {
     if (this.globalLimiter === limiter) return;
     this.globalLimiter?.removeWaiter(this.onGlobalSlotAvailableBound);
     this.globalLimiter = limiter;
-    if (limiter && this.inFlight.size > 0) {
+    if (this.inFlight.size > 0) {
       for (const ac of this.inFlight.values()) {
         const owner = this.inFlightLimiters.get(ac) ?? null;
-        if (owner === null) {
-          limiter.chargeInFlight(1);
+        if (owner !== limiter) {
+          owner?.release();
+          if (limiter) {
+            limiter.chargeInFlight(1);
+          }
           this.inFlightLimiters.set(ac, limiter);
         }
       }
@@ -227,40 +230,55 @@ export class TileStreamer {
   /**
    * Drives progressive tile streaming directly from an explicit local RTE bounding rect
    * `[minX, minY, maxX, maxY]` (used by `MultiSceneTileScheduler` after `T_align^{-1}` mapping).
+   * When `prefetchOffscreen` is true (Diff Mode), visible tiles remain highest priority and
+   * remaining offscreen tiles are queued behind them so full-extent hotspot scans reach parity.
    */
-  updateViewportRect(viewRte: readonly [number, number, number, number]): void {
+  updateViewportRect(
+    viewRte: readonly [number, number, number, number],
+    options: { prefetchOffscreen?: boolean } = {},
+  ): void {
     if (this.disposed || this.tilesById.size === 0) return;
 
+    const prefetchOffscreen = Boolean(options.prefetchOffscreen);
     const cxRte = (viewRte[0] + viewRte[2]) * 0.5;
     const cyRte = (viewRte[1] + viewRte[3]) * 0.5;
 
-    // 1. Abort any in-flight tile whose bbox no longer intersects the visible viewport.
-    for (const [tileId, controller] of Array.from(this.inFlight.entries())) {
-      const desc = this.tilesById.get(tileId);
-      if (!desc || !rectsIntersect(desc.bboxRte, viewRte)) {
-        controller.abort();
-        this.inFlight.delete(tileId);
+    // 1. Abort any in-flight tile whose bbox no longer intersects the visible viewport (unless prefetching full extent).
+    if (!prefetchOffscreen) {
+      for (const [tileId, controller] of Array.from(this.inFlight.entries())) {
+        const desc = this.tilesById.get(tileId);
+        if (!desc || !rectsIntersect(desc.bboxRte, viewRte)) {
+          controller.abort();
+          this.inFlight.delete(tileId);
+        }
       }
     }
 
-    // 2. Gather visible unmounted & non-in-flight tiles and sort by ascending distance to viewport center.
-    const candidates: Array<{ desc: TileStreamDescriptor; distSq: number }> = [];
+    // 2. Gather visible unmounted & non-in-flight tiles first, followed by optional lower-priority offscreen tiles.
+    const visibleCandidates: Array<{ desc: TileStreamDescriptor; distSq: number }> = [];
+    const offscreenCandidates: Array<{ desc: TileStreamDescriptor; distSq: number }> = [];
     for (const desc of this.tilesById.values()) {
       if (this.mountedTileIds.has(desc.tileId)) continue;
       if (this.inFlight.has(desc.tileId)) continue;
-      if (!rectsIntersect(desc.bboxRte, viewRte)) continue;
-      candidates.push({
-        desc,
-        distSq: distSqToTileCenter(cxRte, cyRte, desc.bboxRte),
-      });
+      const distSq = distSqToTileCenter(cxRte, cyRte, desc.bboxRte);
+      if (rectsIntersect(desc.bboxRte, viewRte)) {
+        visibleCandidates.push({ desc, distSq });
+      } else if (prefetchOffscreen) {
+        offscreenCandidates.push({ desc, distSq });
+      }
     }
 
-    candidates.sort((a, b) => {
-      if (a.distSq !== b.distSq) return a.distSq - b.distSq;
-      return a.desc.hilbertCode - b.desc.hilbertCode;
-    });
+    const byDistThenHilbert = (
+      a: { desc: TileStreamDescriptor; distSq: number },
+      b: { desc: TileStreamDescriptor; distSq: number },
+    ) => (a.distSq !== b.distSq ? a.distSq - b.distSq : a.desc.hilbertCode - b.desc.hilbertCode);
+    visibleCandidates.sort(byDistThenHilbert);
+    offscreenCandidates.sort(byDistThenHilbert);
 
-    this.pendingQueue = candidates.map((c) => c.desc);
+    this.pendingQueue = [
+      ...visibleCandidates.map((c) => c.desc),
+      ...offscreenCandidates.map((c) => c.desc),
+    ];
     this.pumpQueue();
     this.emitProgress();
   }
@@ -360,6 +378,7 @@ export interface MultiSceneSheetStreamTarget {
   streamer: TileStreamer | null;
   originF64: readonly [number, number];
   alignment: SheetAlignmentTransform;
+  prefetchOffscreen?: boolean;
 }
 
 export interface MultiSceneTileSchedulerOptions {
@@ -431,7 +450,9 @@ export class MultiSceneTileScheduler {
         target.originF64,
         target.alignment,
       );
-      target.streamer.updateViewportRect(rect);
+      target.streamer.updateViewportRect(rect, {
+        ...(target.prefetchOffscreen ? { prefetchOffscreen: true } : {}),
+      });
     }
     this.recomputeSyncState();
   }

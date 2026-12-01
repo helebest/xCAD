@@ -457,6 +457,7 @@ export class SharedGpuContext {
       this.fontFamily,
       () => {
         if (!this.disposed) {
+          this.invalidateCompareCoverageCache();
           for (const cb of this.atlasInvalidatedListeners) {
             cb();
           }
@@ -475,6 +476,7 @@ export class SharedGpuContext {
       ev.preventDefault();
     }
     this.contextLost = true;
+    this.invalidateCompareCoverageCache();
     for (const cb of this.contextLostListeners) {
       cb();
     }
@@ -484,6 +486,7 @@ export class SharedGpuContext {
   handleContextRestored(): void {
     if (this.disposed) return;
     this.contextLost = false;
+    this.invalidateCompareCoverageCache();
 
     // Prior GL handles were invalidated by the lost context; clear tracking sets and rebuild fresh handles.
     this.glyphAtlas.dispose();
@@ -720,6 +723,23 @@ export class SharedGpuContext {
     gl.bindTexture(gl.TEXTURE_2D, null);
   }
 
+  private compareCoverageCacheKey: string | null = null;
+  private compareCoverageCacheOwner: object | null = null;
+
+  matchesCompareCoverageCache(owner: object, key: string): boolean {
+    return this.compareCoverageCacheOwner === owner && this.compareCoverageCacheKey === key;
+  }
+
+  setCompareCoverageCache(owner: object, key: string): void {
+    this.compareCoverageCacheOwner = owner;
+    this.compareCoverageCacheKey = key;
+  }
+
+  invalidateCompareCoverageCache(): void {
+    this.compareCoverageCacheOwner = null;
+    this.compareCoverageCacheKey = null;
+  }
+
   /**
    * Lazily allocates the two single-sample `RGBA8` textures (`texCompareA` / `texCompareB`) and
    * their resolve FBOs (`fboCompareResolveA` / `fboCompareResolveB`), reused by both Diff Mode and
@@ -740,11 +760,13 @@ export class SharedGpuContext {
       this.fboCompareResolveB = this.allocFbo();
       this.compareWidth = 0;
       this.compareHeight = 0;
+      this.invalidateCompareCoverageCache();
     }
 
     if (w !== this.compareWidth || h !== this.compareHeight) {
       this.compareWidth = w;
       this.compareHeight = h;
+      this.invalidateCompareCoverageCache();
 
       this.configureRgba8Texture(this.texCompareA, w, h);
       this.configureRgba8Texture(this.texCompareB, w, h);
@@ -771,6 +793,7 @@ export class SharedGpuContext {
 
   /** Releases compare/overlay textures & FBOs immediately on exiting compare/overlay mode. */
   releaseCompareTextures(): void {
+    this.invalidateCompareCoverageCache();
     this.freeFbo(this.fboCompareResolveA);
     this.freeFbo(this.fboCompareResolveB);
     this.freeTexture(this.texCompareA);

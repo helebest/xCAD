@@ -862,8 +862,30 @@ mod tests {
 
             prop_assert!((solved.scale - scale).abs() / scale.max(1.0) < 1.0e-6);
 
-            // Check local RTE matrix reconstruction (eliminates f32 geodetic cancellation).
-            // Allow f64 input-quantization scaling (1e-9 relative) when extreme scale*probe exceeds 1e3.
+            // Check strict < 1e-6 absolute precision on `rte_to_base_rte_mat3` for the exact similarity transform.
+            let true_sim = Similarity2d {
+                scale,
+                rotation_rad: theta,
+                translation_wcs: [
+                    origin_a[0] + shift_lx - scale * (cos_t * origin_b[0] - sin_t * origin_b[1]),
+                    origin_a[1] + shift_ly - scale * (sin_t * origin_b[0] + cos_t * origin_b[1]),
+                ],
+            };
+            let true_recon = true_sim
+                .rte_to_base_rte_mat3(origin_a, origin_b)
+                .transform_point2(probe_b_rte);
+            let true_err_x = (true_recon[0] - probe_a_rte_true[0]).abs();
+            let true_err_y = (true_recon[1] - probe_a_rte_true[1]).abs();
+            prop_assert!(
+                true_err_x < 1.0e-6 && true_err_y < 1.0e-6,
+                "exact rte_to_base_rte_mat3 error ({}, {}) >= 1e-6 (true={:?}, recon={:?})",
+                true_err_x,
+                true_err_y,
+                probe_a_rte_true,
+                true_recon
+            );
+
+            // Check solved 2-point RTE reconstruction with leverage-aware f64 input-quantization bound.
             let m_b_to_a = solved.rte_to_base_rte_mat3(origin_a, origin_b);
             let recon_a_rte = m_b_to_a.transform_point2(probe_b_rte);
             let err_x = (recon_a_rte[0] - probe_a_rte_true[0]).abs();
@@ -872,7 +894,7 @@ mod tests {
             let recon_tol = 1.0e-6f64.max(probe_mag * 1.0e-9);
             prop_assert!(
                 err_x < recon_tol && err_y < recon_tol,
-                "RTE reconstruction error ({}, {}) >= {} (true={:?}, recon={:?})",
+                "solved RTE reconstruction error ({}, {}) >= {} (true={:?}, recon={:?})",
                 err_x,
                 err_y,
                 recon_tol,
