@@ -19,22 +19,22 @@ function buildM4bModelAndPaperDxf(): Buffer {
     '0', 'ENDSEC',
     '0', 'SECTION',
     '2', 'ENTITIES',
-    // Model-space closed rectangle (0,0)-(200,120) with explicit handle 1A2B
+    // Model-space closed rectangle at non-zero WCS origin (100000,200000)-(100200,200120) with explicit handle 1A2B
     '0', 'LWPOLYLINE',
     '5', '1A2B',
     '8', 'WALLS',
     '90', '4',
     '70', '1',
-    '10', '0.0', '20', '0.0',
-    '10', '200.0', '20', '0.0',
-    '10', '200.0', '20', '120.0',
-    '10', '0.0', '20', '120.0',
+    '10', '100000.0', '20', '200000.0',
+    '10', '100200.0', '20', '200000.0',
+    '10', '100200.0', '20', '200120.0',
+    '10', '100000.0', '20', '200120.0',
     // Midline with explicit handle 1A2C
     '0', 'LINE',
     '5', '1A2C',
     '8', 'WALLS',
-    '10', '0.0', '20', '60.0', '30', '0.0',
-    '11', '200.0', '21', '60.0', '31', '0.0',
+    '10', '100000.0', '20', '200060.0', '30', '0.0',
+    '11', '100200.0', '21', '200060.0', '31', '0.0',
     '0', 'ENDSEC',
     '0', 'EOF',
   ];
@@ -114,6 +114,14 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await page.mouse.click(cx + 90, cy - 60);
     const cloudResp = await postCloud;
     expect(cloudResp.status()).toBe(201);
+    const cloudReqBody = cloudResp.request().postDataJSON() as {
+      revId?: string;
+      layoutId?: string;
+    };
+    expect(typeof cloudReqBody.revId).toBe('string');
+    expect(cloudReqBody.revId!.length).toBeGreaterThan(0);
+    expect(typeof cloudReqBody.layoutId).toBe('string');
+    expect(cloudReqBody.layoutId!.length).toBeGreaterThan(0);
     const cloudDto = (await cloudResp.json()) as {
       annotationId: string;
       anchorMode: string;
@@ -140,6 +148,21 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     expect(gripResp.ok()).toBe(true);
     const gripDto = (await gripResp.json()) as { itemRev: number; geometry: { params: number[] } };
     expect(gripDto.itemRev).toBeGreaterThan(cloudDto.itemRev);
+
+    // 3a. Pressing Escape on inline Text editor cancels cleanly without creating an orphan annotation
+    await page.getByTestId('markup-tool-text').click();
+    await page.mouse.click(box.x + 160, box.y + box.height - 40);
+    await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('markup-inline-text-input')).toHaveCount(0);
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '1');
+
+    // 3b. Double-clicking after only 2 clicks on Polygon must NOT create a degenerate 2-vertex polygon
+    await page.getByTestId('markup-tool-polygon').click();
+    await page.mouse.click(cx - 80, cy - 40);
+    await page.mouse.dblclick(cx - 20, cy - 40);
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '1');
+    await page.keyboard.press('Escape');
 
     // 3. Create a Bordered Text markup on blank canvas below the fitted 200x120 rect (manual_wcs anchor!)
     const postText = page.waitForResponse(
@@ -232,7 +255,21 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
 
     const persistedBms = await page.request.get(`/api/v1/drawings/${docId}/bookmarks`);
     expect(persistedBms.ok()).toBe(true);
-    expect(((await persistedBms.json()) as unknown[]).length).toBe(1);
+    const persistedBmsJson = (await persistedBms.json()) as Array<{
+      bboxWcs: [number, number, number, number];
+    }>;
+    expect(persistedBmsJson.length).toBe(1);
+    // Bookmark bbox must be in true non-zero WCS around (100000..100200, 200000..200120)
+    expect(persistedBmsJson[0]!.bboxWcs[0]).toBeGreaterThan(90000);
+    expect(persistedBmsJson[0]!.bboxWcs[1]).toBeGreaterThan(190000);
+
+    // Jump to the non-zero WCS bookmark and confirm pointer HUD at canvas center stays in true WCS (~100100, ~200060)
+    await bmRow.locator('button').first().click();
+    await page.waitForTimeout(280);
+    await page.mouse.move(cx, cy);
+    const coordHud = await page.getByTestId('coord-readout').textContent();
+    expect(coordHud).toMatch(/100\d{3}/);
+    expect(coordHud).toMatch(/200\d{3}/);
 
     // 9. Clear all (A-09) opens native <dialog> with default focus on Cancel; then confirm clears all on server
     await page.getByTestId('btn-markup-clear-all').click();

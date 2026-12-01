@@ -88,6 +88,8 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
     expect(session.userRole).toBe('reviewer');
 
     const created = await client.createAnnotation('doc-9', {
+      revId: 'rev-1',
+      layoutId: 'lay-1',
       layoutName: 'Model',
       kind: 'rev-cloud-rect',
       anchor: {
@@ -103,6 +105,8 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
     });
 
     expect(postedBody).toMatchObject({
+      revId: 'rev-1',
+      layoutId: 'lay-1',
       layoutName: 'Model',
       kind: 'rev-cloud-rect',
       anchorMode: 'entity',
@@ -114,5 +118,86 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
     expect(created.anchor.mode).toBe('entity');
     expect(created.anchor.entityHandleHex).toBe('0000000000001a2b');
     expect(created.geometry.params).toEqual([4, 10, 20, 50, 60]);
+  });
+
+  it('preserves drift diagnostics and replies on listAnnotations and sends narrowed patch.anchor', async () => {
+    let patchedBody: Record<string, unknown> | null = null;
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        patchedBody = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>;
+      }
+      const dto = {
+        annotationId: 'ann-d1',
+        docId: 'doc-9',
+        createdRevId: 'rev-1',
+        anchoredRevId: 'rev-1',
+        layoutName: 'Model',
+        kind: 'line',
+        anchorMode: 'entity',
+        entityHandleHex: '0000000000001a2b',
+        viewportId: 0,
+        entityGeomHash32: 99,
+        entityBboxWcs: [0, 0, 10, 10],
+        anchorWcs: [5, 5],
+        geometry: { params: [0, 0, 10, 10] },
+        style: { ...DEFAULT_MARKUP_STYLE },
+        contentText: '',
+        status: 'open',
+        severity: 'minor',
+        assignee: '',
+        authorSub: 'rev-1',
+        authorName: '审图员',
+        authorRole: 'reviewer',
+        snapshotHashHex: null,
+        itemRev: 2,
+        createdAtMs: 100,
+        updatedAtMs: 200,
+        replies: [
+          {
+            replyId: 'rep-1',
+            annotationId: 'ann-d1',
+            authorSub: 'des-1',
+            authorName: '设计师',
+            authorRole: 'designer',
+            body: '已调整',
+            statusTransition: 'replied',
+            createdAtMs: 150,
+          },
+        ],
+        drift: {
+          state: 'moved',
+          targetRevId: 'rev-2',
+          driftPending: false,
+          suggestedDeltaWcs: [12.5, -3.5],
+          currentBboxWcs: [12.5, -3.5, 22.5, 6.5],
+          currentGeomHash32: 99,
+        },
+      };
+      return new Response(JSON.stringify(init?.method === 'PATCH' ? dto : [dto]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new XCadClient({ baseUrl: 'http://127.0.0.1:8090', fetchImpl: mockFetch });
+    const list = await client.listAnnotations('doc-9', { layoutName: 'Model', targetRevId: 'rev-2' });
+    expect(list[0]?.drift).toEqual({
+      state: 'moved',
+      targetRevId: 'rev-2',
+      driftPending: false,
+      suggestedDeltaWcs: [12.5, -3.5],
+      currentBboxWcs: [12.5, -3.5, 22.5, 6.5],
+      currentGeomHash32: 99,
+    });
+    expect(list[0]?.replies?.[0]?.body).toBe('已调整');
+
+    await client.patchAnnotation('doc-9', 'ann-d1', {
+      baseRev: 2,
+      patch: { anchor: { anchorWcs: [17.5, 1.5], entityBboxWcs: [12.5, -3.5, 22.5, 6.5] } },
+    });
+    expect(patchedBody).toEqual({
+      baseRev: 2,
+      patch: { anchor: [17.5, 1.5], entityBboxWcs: [12.5, -3.5, 22.5, 6.5] },
+    });
   });
 });

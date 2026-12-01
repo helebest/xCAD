@@ -92,6 +92,7 @@ const props = defineProps<{
   stampCustomDate: string;
   markupsVisible: boolean;
   hasSelection: boolean;
+  canDeleteSelected?: boolean;
   canUndo: boolean;
   canRedo: boolean;
   markupCount: number;
@@ -232,7 +233,7 @@ function handleSelectTool(kind: MarkupKind): void {
 
       <IconButton
         label="删除选中批注"
-        :disabled="!hasSelection || !canWrite"
+        :disabled="canDeleteSelected !== undefined ? !canDeleteSelected : (!hasSelection || !canWrite)"
         class="min-w-7 min-h-7 shrink-0"
         data-testid="btn-markup-delete-selected"
         @click="emit('deleteSelected')"

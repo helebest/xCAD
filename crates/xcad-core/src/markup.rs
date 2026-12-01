@@ -236,6 +236,9 @@ fn point_in_tri(p: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> bool {
     let cross = |u: [f64; 2], v: [f64; 2], w: [f64; 2]| {
         (v[0] - u[0]) * (w[1] - u[1]) - (v[1] - u[1]) * (w[0] - u[0])
     };
+    if cross(a, b, c).abs() <= EPS * EPS {
+        return false;
+    }
     let d1 = cross(a, b, p);
     let d2 = cross(b, c, p);
     let d3 = cross(c, a, p);
@@ -631,11 +634,16 @@ fn signed_polygon_area(pts: &[[f64; 2]]) -> f64 {
     if pts.len() < 3 {
         return 0.0;
     }
+    let origin = pts[0];
     let mut sum = 0.0;
     for i in 0..pts.len() {
         let a = pts[i];
         let b = pts[(i + 1) % pts.len()];
-        sum += a[0] * b[1] - b[0] * a[1];
+        let ax = a[0] - origin[0];
+        let ay = a[1] - origin[1];
+        let bx = b[0] - origin[0];
+        let by = b[1] - origin[1];
+        sum += ax * by - bx * ay;
     }
     0.5 * sum
 }
@@ -1697,5 +1705,67 @@ mod tests {
         );
         assert!((rotated[2] - 60.0).abs() < 1e-9);
         assert!((rotated[3] - PI * 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn degenerate_triangle_never_matches_and_geodetic_rev_cloud_preserves_outward_winding() {
+        // Collapsed zero-area triangle must NOT match arbitrary distant points.
+        assert!(!point_in_tri(
+            [100.0, 100.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0]
+        ));
+        assert!(!point_in_tri(
+            [50.0, 25.0],
+            [0.0, 0.0],
+            [10.0, 0.0],
+            [20.0, 0.0]
+        ));
+        assert_eq!(
+            hit_test_markup(
+                MarkupKind::Text,
+                &[0.0, 0.0, 0.0, 0.0, 1.0],
+                [100.0, 100.0],
+                0.5
+            ),
+            None
+        );
+
+        // Geodetic WCS (1e8, 1e8) small CW & CCW polygons both bulge outward strictly below y0.
+        let ox = 1.0e8_f64;
+        let oy = 1.0e8_f64;
+        let ccw = [1.0, ox, oy, ox + 4.0, oy, ox + 2.0, oy + 3.0];
+        let cw = [1.0, ox, oy, ox + 2.0, oy + 3.0, ox + 4.0, oy];
+        let mut t_ccw = MarkupTessellation::default();
+        let mut t_cw = MarkupTessellation::default();
+        assert!(tessellate_markup(
+            MarkupKind::RevCloudPoly,
+            &ccw,
+            &mut t_ccw
+        ));
+        assert!(tessellate_markup(MarkupKind::RevCloudPoly, &cw, &mut t_cw));
+        let min_y_ccw = t_ccw
+            .lines
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|s| s[1].min(s[3]))
+            .fold(f64::INFINITY, f64::min);
+        let min_y_cw = t_cw
+            .lines
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|s| s[1].min(s[3]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            min_y_ccw < oy - 0.1,
+            "CCW geodetic cloud must bulge outward"
+        );
+        assert!(
+            min_y_cw < oy - 0.1,
+            "CW geodetic cloud must normalize CCW and bulge outward"
+        );
     }
 }

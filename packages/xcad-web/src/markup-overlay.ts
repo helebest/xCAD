@@ -85,7 +85,8 @@ function drawTessellatedGeometry(
   isSelected: boolean,
   isDraft: boolean,
 ): void {
-  const baseAlpha = Math.max(0.1, Math.min(1, style.opacity || 1));
+  const rawOpacity = style.opacity ?? 1;
+  const baseAlpha = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 1;
   const lineWidth = Math.max(1, Math.min(10, style.lineWidthPx || 2)) + (isSelected ? 0.6 : 0);
 
   // 1. Filled triangles (arrowheads, highlighter ribbons, bordered text boxes, stamp emblems)
@@ -150,14 +151,27 @@ function drawTessellatedGeometry(
   // 3. Text & callout labels
   if (kind === 'text' && params.length >= 4) {
     const label = contentText.trim() || (isDraft ? '输入批注文字...' : '批注文字');
-    const p0 = camera.worldToScreen(Math.min(params[0]!, params[2]!), Math.max(params[1]!, params[3]!));
+    const minX = Math.min(params[0]!, params[2]!);
+    const maxX = Math.max(params[0]!, params[2]!);
+    const minY = Math.min(params[1]!, params[3]!);
+    const maxY = Math.max(params[1]!, params[3]!);
+    const topLeft = camera.worldToScreen(minX, maxY);
+    const bottomRight = camera.worldToScreen(maxX, minY);
+    const boxLeft = Math.min(topLeft[0], bottomRight[0]);
+    const boxTop = Math.min(topLeft[1], bottomRight[1]);
+    const boxW = Math.max(24, Math.abs(bottomRight[0] - topLeft[0]));
+    const boxH = Math.max(16, Math.abs(bottomRight[1] - topLeft[1]));
+    const fittedFontPx = Math.min(style.fontSizePx || 14, Math.max(10, Math.floor(boxH * 0.68)));
     ctx.save();
-    ctx.font = readCanvasSansFont(500, style.fontSizePx || 14);
+    ctx.beginPath();
+    ctx.rect(boxLeft, boxTop, boxW, boxH);
+    ctx.clip();
+    ctx.font = readCanvasSansFont(500, fittedFontPx);
     ctx.fillStyle = color;
     ctx.globalAlpha = baseAlpha;
-    ctx.textBaseline = 'top';
+    ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.fillText(label, p0[0] + 6, p0[1] + 5);
+    ctx.fillText(label, boxLeft + 6, boxTop + boxH * 0.5, Math.max(12, boxW - 12));
     ctx.restore();
   } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6) {
     const label = contentText.trim();

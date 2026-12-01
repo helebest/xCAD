@@ -154,6 +154,27 @@ export interface MarkupGeometry {
 export type MarkupStatus = 'open' | 'replied' | 'resolved' | 'closed' | 'reopened';
 export type MarkupSeverity = 'info' | 'minor' | 'major' | 'critical';
 export type ReviewerRole = 'admin' | 'reviewer' | 'designer' | 'viewer';
+export type DriftState = 'manual_wcs' | 'missing_entity' | 'intact' | 'moved' | 'reshaped';
+
+export interface AnnotationReplyItem {
+  replyId: string;
+  annotationId: string;
+  authorSub: string;
+  authorName: string;
+  authorRole: ReviewerRole;
+  body: string;
+  statusTransition: MarkupStatus | null;
+  createdAtMs: number;
+}
+
+export interface AnnotationDriftDiagnostic {
+  state: DriftState;
+  targetRevId: string;
+  driftPending: boolean;
+  suggestedDeltaWcs?: [number, number] | null;
+  currentBboxWcs?: [number, number, number, number] | null;
+  currentGeomHash32?: number | null;
+}
 
 export interface AnnotationItem {
   annotationId: string;
@@ -176,9 +197,13 @@ export interface AnnotationItem {
   itemRev: number;
   createdAtMs: number;
   updatedAtMs: number;
+  replies?: AnnotationReplyItem[];
+  drift?: AnnotationDriftDiagnostic | null;
 }
 
 export interface CreateAnnotationPayload {
+  revId?: string;
+  layoutId?: string;
   layoutName: string;
   kind: MarkupKind;
   anchor: MarkupAnchor;
@@ -189,11 +214,16 @@ export interface CreateAnnotationPayload {
   assignee?: string;
 }
 
+export interface PatchAnnotationAnchor {
+  anchorWcs: [number, number];
+  entityBboxWcs?: [number, number, number, number] | null;
+}
+
 export interface PatchAnnotationPayload {
   baseRev: number;
   patch: {
     geometry?: MarkupGeometry;
-    anchor?: MarkupAnchor;
+    anchor?: PatchAnnotationAnchor;
     style?: MarkupStyle;
     contentText?: string;
     status?: MarkupStatus;

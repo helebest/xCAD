@@ -132,4 +132,104 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
     expect(bm.remove('bm-1')).toBe(true);
     expect(bm.list('Model')).toEqual([]);
   });
+
+  it('isolates undo/redo per scene scope, guards remote geometry edits, caches tessellation, clips viewport hit-tests, and derives non-scalar default anchorWcs', async () => {
+    const mgr = new MarkupSessionManager();
+    await mgr.ensureReady();
+    try {
+      // 1. Default anchorWcs skips leading scalar prefixes (chord_len / arrow_size / shoulder_len)
+      const leader = createLocalAnnotation({
+        annotationId: 'ann-leader-1',
+        docId: 'doc-a',
+        layoutName: 'Model',
+        kind: 'leader-arrow',
+        params: [2, 5, 110, 220, 150, 260],
+      });
+      expect(leader.anchor.anchorWcs).toEqual([110, 220]);
+
+      const cloudLeader = createLocalAnnotation({
+        annotationId: 'ann-cl-1',
+        docId: 'doc-a',
+        layoutName: 'Model',
+        kind: 'rev-cloud-leader',
+        params: [4, 2, 5, 30, 40, 80, 90, 120, 140],
+      });
+      expect(cloudLeader.anchor.anchorWcs).toEqual([30, 40]);
+
+      // 2. Scene-scoped undo/redo: drawing A history does not leak into drawing B
+      mgr.setActiveSceneScope('doc-a:Model');
+      mgr.upsert(leader, true);
+      expect(mgr.canUndo()).toBe(true);
+
+      mgr.setActiveSceneScope('doc-b:Model');
+      mgr.replaceAll([]);
+      expect(mgr.canUndo()).toBe(false);
+      expect(mgr.undo()).toBeNull();
+
+      // 3. Rebind does not resurrect a locally deleted temp item
+      mgr.setActiveSceneScope('doc-a:Model');
+      mgr.remove('ann-leader-1', true);
+      expect(mgr.rebindAnnotationId('ann-leader-1', { ...leader, annotationId: 'srv-1' })).toBe(false);
+      expect(mgr.get('srv-1')).toBeUndefined();
+
+      // 4. Undo preserves style/contentText AND refuses to clobber concurrent remote geometry edits
+      const txt = createLocalAnnotation({
+        annotationId: 'ann-txt-1',
+        docId: 'doc-a',
+        layoutName: 'Model',
+        kind: 'text',
+        params: [0, 0, 20, 10, 1],
+        contentText: '初稿',
+        style: { color: 'red', bordered: true },
+      });
+      mgr.upsert(txt, false);
+      mgr.upsert(
+        { ...txt, contentText: '修改后', style: { ...txt.style, color: 'emerald' }, geometry: { params: [5, 5, 25, 15, 1] } },
+        true,
+      );
+      const t1 = mgr.tessellate(mgr.get('ann-txt-1')!);
+      const t2 = mgr.tessellate(mgr.get('ann-txt-1')!);
+      expect(t1).toBe(t2); // Cached reference!
+
+      // Undo restores both params, style, and contentText
+      const undone = mgr.undo();
+      expect(undone?.kind).toBe('update');
+      if (undone?.kind === 'update') {
+        expect(undone.contentText).toBe('初稿');
+        expect(undone.style?.color).toBe('red');
+      }
+
+      // Remote collaborator changes geometry before redo -> redo refuses to clobber remote geometry
+      const cur = mgr.get('ann-txt-1')!;
+      mgr.upsert({ ...cur, itemRev: 9, geometry: { params: [99, 99, 120, 110, 1] } }, false);
+      expect(mgr.redo()).toBeNull();
+      expect(mgr.get('ann-txt-1')!.geometry.params).toEqual([99, 99, 120, 110, 1]);
+
+      // 5. Viewport clip predicate rejects picks outside paper-space viewport clip
+      const vpLine = createLocalAnnotation({
+        annotationId: 'ann-vp-1',
+        docId: 'doc-a',
+        layoutName: 'Sheet1',
+        kind: 'line',
+        params: [0, 0, 50, 0],
+        anchor: {
+          mode: 'entity',
+          entityHandleHex: '00000000000000aa',
+          viewportId: 2,
+          entityGeomHash32: 1,
+          entityBboxWcs: [0, 0, 50, 0],
+          anchorWcs: [0, 0],
+        },
+      });
+      mgr.upsert(vpLine, false);
+      expect(
+        mgr.hitTest(25, 0, 1, 'Sheet1', { isPointInViewport: (_vpId, wx) => wx <= 20 }),
+      ).toBeNull();
+      expect(
+        mgr.hitTest(15, 0, 1, 'Sheet1', { isPointInViewport: (_vpId, wx) => wx <= 20 })?.annotationId,
+      ).toBe('ann-vp-1');
+    } finally {
+      mgr.dispose();
+    }
+  });
 });

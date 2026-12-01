@@ -1,4 +1,8 @@
-import { WasmMarkupEngine, xcad_markup_hit_test } from 'xcad-wasm-worker';
+import {
+  WasmMarkupEngine,
+  ensureCoreInitialized,
+  xcad_markup_hit_test,
+} from 'xcad-wasm-worker';
 import { ZERO_HANDLE_HEX } from './ent0-table.js';
 import {
   DEFAULT_MARKUP_STYLE,
@@ -23,6 +27,42 @@ export interface BuildMarkupParamsOptions {
   bordered?: boolean;
   stampPreset?: StampPresetId;
   stampRotationRad?: number;
+}
+
+/**
+ * Derives the first actual Layout World coordinate pair `[x, y]` for a given `MarkupKind`,
+ * skipping leading scalar header values (`chord_len`, `arrow_size`, `shoulder_len`, `width`, `rdp_eps`).
+ */
+export function deriveDefaultAnchorWcs(
+  kind: MarkupKind,
+  params: readonly number[],
+): [number, number] {
+  let offset = 0;
+  switch (kind) {
+    case 'rev-cloud-rect':
+    case 'rev-cloud-poly':
+    case 'arrow':
+    case 'highlighter':
+    case 'freehand':
+      offset = 1;
+      break;
+    case 'leader-arrow':
+    case 'leader-ortho':
+      offset = 2;
+      break;
+    case 'rev-cloud-leader':
+      offset = 3;
+      break;
+    default:
+      offset = 0;
+      break;
+  }
+  const x = params[offset];
+  const y = params[offset + 1];
+  return [
+    typeof x === 'number' && Number.isFinite(x) ? x : 0,
+    typeof y === 'number' && Number.isFinite(y) ? y : 0,
+  ];
 }
 
 /**
@@ -159,7 +199,7 @@ export function createLocalAnnotation(input: CreateLocalAnnotationInput): Annota
     viewportId: 0,
     entityGeomHash32: 0,
     entityBboxWcs: null,
-    anchorWcs: [input.params[0] ?? 0, input.params[1] ?? 0],
+    anchorWcs: deriveDefaultAnchorWcs(input.kind, input.params),
   };
   return {
     annotationId: input.annotationId,
@@ -218,6 +258,11 @@ export type UndoRedoOperation =
       item: AnnotationItem;
     };
 
+export interface MarkupHitTestOptions {
+  /** Optional paper-space viewport clip predicate: returns `false` if `(worldX, worldY)` lies outside `viewportId`. */
+  isPointInViewport?: (viewportId: number, worldX: number, worldY: number) => boolean;
+}
+
 interface HistoryRecord {
   kind: 'create' | 'update' | 'delete';
   annotationId: string;
@@ -225,32 +270,104 @@ interface HistoryRecord {
   afterItem?: AnnotationItem;
   beforeParams?: number[];
   afterParams?: number[];
+  beforeStyle?: MarkupStyle;
+  afterStyle?: MarkupStyle;
+  beforeContentText?: string;
+  afterContentText?: string;
+}
+
+interface ScopedHistory {
+  undo: HistoryRecord[];
+  redo: HistoryRecord[];
+}
+
+interface TessCacheEntry {
+  kind: MarkupKind;
+  itemRev: number;
+  paramsKey: string;
+  result: MarkupTessellationResult;
 }
 
 const MAX_UNDO_DEPTH = 64;
+const DEFAULT_SCOPE_KEY = '__default__';
+
+function paramsEqual(a: readonly number[], b: readonly number[], eps = 1e-6): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (Math.abs((a[i] ?? 0) - (b[i] ?? 0)) > eps) return false;
+  }
+  return true;
+}
+
+function makeParamsCacheKey(params: readonly number[]): string {
+  return params.join(',');
+}
 
 /**
  * Stateful SDK markup manager backed by `xcad-core` WASM (`WasmMarkupEngine` + `xcad_markup_hit_test`),
- * driving 60fps tessellation, blue Grip handle drag previews, hit-testing, and live-`itemRev` undo/redo.
+ * driving cached 60fps tessellation, blue Grip handle drag previews, viewport-aware hit-testing,
+ * and scene-scoped live-`itemRev` undo/redo.
  */
 export class MarkupSessionManager {
   private engine: WasmMarkupEngine | null = null;
   private readonly items = new Map<string, AnnotationItem>();
+  private readonly tessCache = new Map<string, TessCacheEntry>();
+  private readonly historyByScope = new Map<string, ScopedHistory>();
+  private activeScopeKey = DEFAULT_SCOPE_KEY;
   private selectedId: string | null = null;
   private visible = true;
   private dragSession: GripDragSession | null = null;
-  private undoStack: HistoryRecord[] = [];
-  private redoStack: HistoryRecord[] = [];
   private disposed = false;
 
-  private ensureEngine(): WasmMarkupEngine {
+  /** Ensures the underlying `xcad-core` WASM module is initialized before synchronous calls. */
+  async ensureReady(): Promise<void> {
+    if (this.disposed) return;
+    await ensureCoreInitialized();
+    this.tryEnsureEngine();
+  }
+
+  private tryEnsureEngine(): WasmMarkupEngine | null {
     if (this.disposed) {
       throw new Error('MarkupSessionManager has been disposed');
     }
     if (!this.engine) {
-      this.engine = new WasmMarkupEngine();
+      try {
+        this.engine = new WasmMarkupEngine();
+      } catch {
+        return null;
+      }
     }
     return this.engine;
+  }
+
+  private getScopeHistory(): ScopedHistory {
+    let bucket = this.historyByScope.get(this.activeScopeKey);
+    if (!bucket) {
+      bucket = { undo: [], redo: [] };
+      this.historyByScope.set(this.activeScopeKey, bucket);
+    }
+    return bucket;
+  }
+
+  /**
+   * Switches the active scene scope (`${docId}:${layoutName}`) so undo/redo stacks are strictly
+   * isolated per document & layout and never leak edits across drawings.
+   */
+  setActiveSceneScope(scopeKey: string): void {
+    const normalized = scopeKey.trim() || DEFAULT_SCOPE_KEY;
+    if (this.activeScopeKey !== normalized) {
+      this.activeScopeKey = normalized;
+      this.dragSession = null;
+      this.selectedId = null;
+    }
+  }
+
+  getActiveSceneScope(): string {
+    return this.activeScopeKey;
+  }
+
+  clearScopeHistory(scopeKey = this.activeScopeKey): void {
+    this.historyByScope.delete(scopeKey);
   }
 
   isVisible(): boolean {
@@ -290,8 +407,9 @@ export class MarkupSessionManager {
     return out;
   }
 
-  replaceAll(items: readonly AnnotationItem[]): void {
+  replaceAll(items: readonly AnnotationItem[], options: { clearHistory?: boolean } = {}): void {
     this.items.clear();
+    this.tessCache.clear();
     for (const item of items) {
       this.items.set(item.annotationId, cloneAnnotation(item));
     }
@@ -299,12 +417,16 @@ export class MarkupSessionManager {
       this.selectedId = null;
     }
     this.dragSession = null;
+    if (options.clearHistory) {
+      this.clearScopeHistory();
+    }
   }
 
   upsert(item: AnnotationItem, recordUndo = false): void {
     const cloned = cloneAnnotation(item);
     const existing = this.items.get(item.annotationId);
     this.items.set(item.annotationId, cloned);
+    this.tessCache.delete(item.annotationId);
     if (recordUndo) {
       if (!existing) {
         this.pushHistory({
@@ -318,6 +440,10 @@ export class MarkupSessionManager {
           annotationId: cloned.annotationId,
           beforeParams: [...existing.geometry.params],
           afterParams: [...cloned.geometry.params],
+          beforeStyle: { ...existing.style },
+          afterStyle: { ...cloned.style },
+          beforeContentText: existing.contentText,
+          afterContentText: cloned.contentText,
         });
       }
     }
@@ -327,6 +453,7 @@ export class MarkupSessionManager {
     const existing = this.items.get(annotationId);
     if (!existing) return null;
     this.items.delete(annotationId);
+    this.tessCache.delete(annotationId);
     if (this.selectedId === annotationId) {
       this.selectedId = null;
     }
@@ -346,16 +473,49 @@ export class MarkupSessionManager {
   /**
    * Replaces a temporary optimistic `localId` with the persisted server `saved` item,
    * updating `selectedId`, active grip drag session, and undo/redo history atomically.
+   * Returns `false` if `localId` was already deleted locally before `POST` completed (does NOT resurrect).
    */
-  rebindAnnotationId(localId: string, saved: AnnotationItem): void {
+  rebindAnnotationId(localId: string, saved: AnnotationItem): boolean {
     const existing = this.items.get(localId);
+    const patchHistory = (stack: HistoryRecord[]) => {
+      for (const rec of stack) {
+        if (rec.annotationId === localId) {
+          rec.annotationId = saved.annotationId;
+        }
+        if (rec.afterItem?.annotationId === localId) {
+          rec.afterItem = {
+            ...rec.afterItem,
+            annotationId: saved.annotationId,
+            itemRev: saved.itemRev,
+          };
+        }
+        if (rec.beforeItem?.annotationId === localId) {
+          rec.beforeItem = {
+            ...rec.beforeItem,
+            annotationId: saved.annotationId,
+            itemRev: saved.itemRev,
+          };
+        }
+      }
+    };
+    for (const scope of this.historyByScope.values()) {
+      patchHistory(scope.undo);
+      patchHistory(scope.redo);
+    }
+
+    if (!existing) {
+      // Item was already removed/undone locally while POST was in flight; never resurrect.
+      return false;
+    }
+
     const merged = cloneAnnotation(saved);
-    // Preserve any local geometry/text edit that occurred while POST was in flight.
-    if (existing && existing.updatedAtMs > merged.updatedAtMs) {
+    if (existing.updatedAtMs > merged.updatedAtMs) {
       merged.geometry = { params: [...existing.geometry.params] };
       merged.contentText = existing.contentText;
+      merged.style = { ...existing.style };
     }
     this.items.delete(localId);
+    this.tessCache.delete(localId);
     this.items.set(merged.annotationId, merged);
     if (this.selectedId === localId) {
       this.selectedId = merged.annotationId;
@@ -363,21 +523,7 @@ export class MarkupSessionManager {
     if (this.dragSession?.annotationId === localId) {
       this.dragSession.annotationId = merged.annotationId;
     }
-    const patchHistory = (stack: HistoryRecord[]) => {
-      for (const rec of stack) {
-        if (rec.annotationId === localId) {
-          rec.annotationId = merged.annotationId;
-        }
-        if (rec.afterItem?.annotationId === localId) {
-          rec.afterItem = { ...rec.afterItem, annotationId: merged.annotationId, itemRev: merged.itemRev };
-        }
-        if (rec.beforeItem?.annotationId === localId) {
-          rec.beforeItem = { ...rec.beforeItem, annotationId: merged.annotationId, itemRev: merged.itemRev };
-        }
-      }
-    };
-    patchHistory(this.undoStack);
-    patchHistory(this.redoStack);
+    return true;
   }
 
   clearLayout(layoutName: string): string[] {
@@ -385,6 +531,7 @@ export class MarkupSessionManager {
     for (const [id, item] of this.items.entries()) {
       if (item.layoutName === layoutName) {
         this.items.delete(id);
+        this.tessCache.delete(id);
         removedIds.push(id);
       }
     }
@@ -394,24 +541,46 @@ export class MarkupSessionManager {
     if (this.dragSession && !this.items.has(this.dragSession.annotationId)) {
       this.dragSession = null;
     }
-    // Clear history for bulk clear so stale single-item undos don't target soft-deleted rows.
-    this.undoStack = [];
-    this.redoStack = [];
+    this.clearScopeHistory();
     return removedIds;
   }
 
-  /** Tessellates an annotation (applying active grip drag preview if dragging this item). */
+  /**
+   * Tessellates an annotation with per-`(annotationId, kind, itemRev, params)` caching so
+   * 60fps pan/zoom redraws avoid re-running WASM tessellation for unchanged markups.
+   */
   tessellate(item: AnnotationItem): MarkupTessellationResult | null {
-    const params =
-      this.dragSession && this.dragSession.annotationId === item.annotationId
-        ? this.dragSession.previewParams
-        : item.geometry.params;
-    return this.tessellateRaw(item.kind, params);
+    const isDraggingThis =
+      this.dragSession !== null && this.dragSession.annotationId === item.annotationId;
+    if (isDraggingThis) {
+      return this.tessellateRaw(item.kind, this.dragSession!.previewParams);
+    }
+    const paramsKey = makeParamsCacheKey(item.geometry.params);
+    const cached = this.tessCache.get(item.annotationId);
+    if (
+      cached &&
+      cached.kind === item.kind &&
+      cached.itemRev === item.itemRev &&
+      cached.paramsKey === paramsKey
+    ) {
+      return cached.result;
+    }
+    const result = this.tessellateRaw(item.kind, item.geometry.params);
+    if (result) {
+      this.tessCache.set(item.annotationId, {
+        kind: item.kind,
+        itemRev: item.itemRev,
+        paramsKey,
+        result,
+      });
+    }
+    return result;
   }
 
   /** Directly tessellates a `(kind, params)` draft (e.g. live rubber-band creation preview). */
   tessellateRaw(kind: MarkupKind, params: readonly number[]): MarkupTessellationResult | null {
-    const eng = this.ensureEngine();
+    const eng = this.tryEnsureEngine();
+    if (!eng) return null;
     const code = MARKUP_KIND_CODE[kind];
     const ok = eng.tessellate(code, new Float64Array(params));
     if (!ok) return null;
@@ -434,27 +603,44 @@ export class MarkupSessionManager {
 
   /**
    * Hit-tests all visible annotations in `layoutName`.
-   * Checks the currently selected annotation's Grips first so blue handles always win.
+   * Checks the currently selected annotation's Grips first, and honors optional `isPointInViewport`
+   * clipping for paper-space viewport markups (`viewportId > 0`).
    */
   hitTest(
     worldX: number,
     worldY: number,
     tolWorld: number,
     layoutName?: string,
+    options: MarkupHitTestOptions = {},
   ): MarkupHitTestResult | null {
     if (!this.visible) return null;
-    // 1. Priority: grips of the currently selected annotation
-    if (this.selectedId) {
-      const sel = this.items.get(this.selectedId);
-      if (sel && (layoutName === undefined || sel.layoutName === layoutName)) {
-        const res = xcad_markup_hit_test(
-          MARKUP_KIND_CODE[sel.kind],
-          new Float64Array(sel.geometry.params),
+    const passesViewport = (item: AnnotationItem): boolean => {
+      if (item.anchor.viewportId > 0 && options.isPointInViewport) {
+        return options.isPointInViewport(item.anchor.viewportId, worldX, worldY);
+      }
+      return true;
+    };
+
+    const runHitTest = (item: AnnotationItem): Float64Array | null => {
+      try {
+        return xcad_markup_hit_test(
+          MARKUP_KIND_CODE[item.kind],
+          new Float64Array(item.geometry.params),
           worldX,
           worldY,
           tolWorld,
         );
-        if (res.length >= 3 && res[0] === 1) {
+      } catch {
+        return null;
+      }
+    };
+
+    // 1. Priority: grips of the currently selected annotation
+    if (this.selectedId) {
+      const sel = this.items.get(this.selectedId);
+      if (sel && (layoutName === undefined || sel.layoutName === layoutName) && passesViewport(sel)) {
+        const res = runHitTest(sel);
+        if (res && res.length >= 3 && res[0] === 1) {
           return {
             annotationId: sel.annotationId,
             hitType: 'grip',
@@ -470,14 +656,9 @@ export class MarkupSessionManager {
     let best: MarkupHitTestResult | null = null;
     for (let i = list.length - 1; i >= 0; i -= 1) {
       const item = list[i]!;
-      const res = xcad_markup_hit_test(
-        MARKUP_KIND_CODE[item.kind],
-        new Float64Array(item.geometry.params),
-        worldX,
-        worldY,
-        tolWorld,
-      );
-      if (res.length < 3) continue;
+      if (!passesViewport(item)) continue;
+      const res = runHitTest(item);
+      if (!res || res.length < 3) continue;
       const hitType = res[0] === 1 ? 'grip' : 'body';
       const gripId = hitType === 'grip' ? Math.round(res[1]!) : -1;
       const dist = res[2]!;
@@ -518,7 +699,8 @@ export class MarkupSessionManager {
     if (!this.dragSession) return null;
     const item = this.items.get(this.dragSession.annotationId);
     if (!item) return null;
-    const eng = this.ensureEngine();
+    const eng = this.tryEnsureEngine();
+    if (!eng) return null;
     const updated = eng.apply_grip_drag(
       MARKUP_KIND_CODE[item.kind],
       new Float64Array(this.dragSession.originalParams),
@@ -537,14 +719,14 @@ export class MarkupSessionManager {
     const item = this.items.get(session.annotationId);
     if (!item) return null;
 
-    const changed =
-      session.originalParams.length !== session.previewParams.length ||
-      session.originalParams.some((v, idx) => Math.abs(v - (session.previewParams[idx] ?? 0)) > 1e-9);
-    if (!changed) return null;
+    if (paramsEqual(session.originalParams, session.previewParams, 1e-9)) {
+      return null;
+    }
 
     const baseRev = item.itemRev;
     item.geometry = { params: [...session.previewParams] };
     item.updatedAtMs = Date.now();
+    this.tessCache.delete(item.annotationId);
     this.pushHistory({
       kind: 'update',
       annotationId: item.annotationId,
@@ -566,75 +748,104 @@ export class MarkupSessionManager {
   }
 
   canUndo(): boolean {
-    return this.undoStack.length > 0;
+    return (this.historyByScope.get(this.activeScopeKey)?.undo.length ?? 0) > 0;
   }
 
   canRedo(): boolean {
-    return this.redoStack.length > 0;
+    return (this.historyByScope.get(this.activeScopeKey)?.redo.length ?? 0) > 0;
   }
 
   /**
-   * Pops the latest undo record, mutates local state, and returns an `UndoRedoOperation`
-   * carrying the LIVE `annotation.itemRev` so concurrent updates never cause stale `baseRev` 409s.
+   * Pops the latest undo record in the active scene scope, guards against overwriting concurrent
+   * remote geometry changes, mutates local state, and returns an `UndoRedoOperation` carrying the
+   * LIVE `annotation.itemRev`.
    */
   undo(): UndoRedoOperation | null {
-    const rec = this.undoStack.pop();
+    const scope = this.getScopeHistory();
+    const rec = scope.undo.pop();
     if (!rec) return null;
-    this.redoStack.push(rec);
 
     if (rec.kind === 'update' && rec.beforeParams) {
       const current = this.items.get(rec.annotationId);
       if (!current) return null;
+      // Guard: if a concurrent remote collaborator already altered this annotation's geometry,
+      // do not blindly overwrite their geometry with our stale undo snapshot.
+      if (rec.afterParams && !paramsEqual(current.geometry.params, rec.afterParams, 1e-5)) {
+        return null;
+      }
+      scope.redo.push(rec);
       const liveBaseRev = current.itemRev;
       current.geometry = { params: [...rec.beforeParams] };
+      if (rec.beforeStyle) current.style = { ...rec.beforeStyle };
+      if (rec.beforeContentText !== undefined) current.contentText = rec.beforeContentText;
       current.updatedAtMs = Date.now();
-      return {
+      this.tessCache.delete(rec.annotationId);
+      const op: UndoRedoOperation = {
         kind: 'update',
         annotationId: rec.annotationId,
         baseRev: liveBaseRev,
         params: [...rec.beforeParams],
       };
+      if (rec.beforeStyle) op.style = { ...rec.beforeStyle };
+      if (rec.beforeContentText !== undefined) op.contentText = rec.beforeContentText;
+      return op;
     }
+    scope.redo.push(rec);
     if (rec.kind === 'create' && rec.afterItem) {
       const removed = this.items.get(rec.annotationId) ?? rec.afterItem;
       this.items.delete(rec.annotationId);
+      this.tessCache.delete(rec.annotationId);
       if (this.selectedId === rec.annotationId) this.selectedId = null;
       return { kind: 'delete', annotationId: rec.annotationId, item: cloneAnnotation(removed) };
     }
     if (rec.kind === 'delete' && rec.beforeItem) {
       const restored = cloneAnnotation(rec.beforeItem);
       this.items.set(restored.annotationId, restored);
+      this.tessCache.delete(restored.annotationId);
       return { kind: 'create', item: cloneAnnotation(restored) };
     }
     return null;
   }
 
   redo(): UndoRedoOperation | null {
-    const rec = this.redoStack.pop();
+    const scope = this.getScopeHistory();
+    const rec = scope.redo.pop();
     if (!rec) return null;
-    this.undoStack.push(rec);
 
     if (rec.kind === 'update' && rec.afterParams) {
       const current = this.items.get(rec.annotationId);
       if (!current) return null;
+      if (rec.beforeParams && !paramsEqual(current.geometry.params, rec.beforeParams, 1e-5)) {
+        return null;
+      }
+      scope.undo.push(rec);
       const liveBaseRev = current.itemRev;
       current.geometry = { params: [...rec.afterParams] };
+      if (rec.afterStyle) current.style = { ...rec.afterStyle };
+      if (rec.afterContentText !== undefined) current.contentText = rec.afterContentText;
       current.updatedAtMs = Date.now();
-      return {
+      this.tessCache.delete(rec.annotationId);
+      const op: UndoRedoOperation = {
         kind: 'update',
         annotationId: rec.annotationId,
         baseRev: liveBaseRev,
         params: [...rec.afterParams],
       };
+      if (rec.afterStyle) op.style = { ...rec.afterStyle };
+      if (rec.afterContentText !== undefined) op.contentText = rec.afterContentText;
+      return op;
     }
+    scope.undo.push(rec);
     if (rec.kind === 'create' && rec.afterItem) {
       const restored = cloneAnnotation(rec.afterItem);
       this.items.set(restored.annotationId, restored);
+      this.tessCache.delete(restored.annotationId);
       return { kind: 'create', item: cloneAnnotation(restored) };
     }
     if (rec.kind === 'delete' && rec.beforeItem) {
       const removed = this.items.get(rec.annotationId) ?? rec.beforeItem;
       this.items.delete(rec.annotationId);
+      this.tessCache.delete(rec.annotationId);
       if (this.selectedId === rec.annotationId) this.selectedId = null;
       return { kind: 'delete', annotationId: rec.annotationId, item: cloneAnnotation(removed) };
     }
@@ -642,11 +853,12 @@ export class MarkupSessionManager {
   }
 
   private pushHistory(rec: HistoryRecord): void {
-    this.undoStack.push(rec);
-    if (this.undoStack.length > MAX_UNDO_DEPTH) {
-      this.undoStack.shift();
+    const scope = this.getScopeHistory();
+    scope.undo.push(rec);
+    if (scope.undo.length > MAX_UNDO_DEPTH) {
+      scope.undo.shift();
     }
-    this.redoStack = [];
+    scope.redo = [];
   }
 
   dispose(): void {
@@ -657,9 +869,9 @@ export class MarkupSessionManager {
       this.engine = null;
     }
     this.items.clear();
+    this.tessCache.clear();
+    this.historyByScope.clear();
     this.dragSession = null;
-    this.undoStack = [];
-    this.redoStack = [];
   }
 }
 
@@ -707,6 +919,23 @@ export class BookmarkManager {
     const trimmed = title.trim();
     if (!item || !trimmed) return false;
     item.title = trimmed;
+    return true;
+  }
+
+  /**
+   * Rebinds a temporary optimistic `localId` to the server-assigned `saved` bookmark without
+   * resurrecting it if it was already removed locally while `POST` was in flight.
+   */
+  rebindBookmarkId(localId: string, saved: BookmarkItem): boolean {
+    const existing = this.bookmarks.get(localId);
+    if (!existing) return false;
+    const copy: BookmarkItem = {
+      ...saved,
+      title: existing.title || saved.title,
+      bboxWcs: [...saved.bboxWcs] as [number, number, number, number],
+    };
+    this.bookmarks.delete(localId);
+    this.bookmarks.set(copy.bookmarkId, copy);
     return true;
   }
 
@@ -758,7 +987,7 @@ function computeBboxFromBuffers(
 }
 
 function cloneAnnotation(item: AnnotationItem): AnnotationItem {
-  return {
+  const cloned: AnnotationItem = {
     ...item,
     anchor: {
       ...item.anchor,
@@ -772,4 +1001,11 @@ function cloneAnnotation(item: AnnotationItem): AnnotationItem {
     },
     style: { ...item.style },
   };
+  if (item.replies) {
+    cloned.replies = item.replies.map((r) => ({ ...r }));
+  }
+  if (item.drift !== undefined) {
+    cloned.drift = item.drift ? { ...item.drift } : null;
+  }
+  return cloned;
 }

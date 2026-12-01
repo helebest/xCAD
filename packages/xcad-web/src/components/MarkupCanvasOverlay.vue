@@ -91,6 +91,20 @@ watch(
   },
 );
 
+function handleInlineKeyDown(ev: KeyboardEvent): void {
+  if (ev.isComposing || ev.keyCode === 229) {
+    return;
+  }
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    emit('commitInlineText');
+  } else if (ev.key === 'Escape') {
+    ev.stopPropagation();
+    ev.preventDefault();
+    emit('cancelInlineText');
+  }
+}
+
 defineExpose({ redraw });
 </script>
 
@@ -122,8 +136,7 @@ defineExpose({ redraw });
         class="w-[180px] min-h-7 px-2 py-1 rounded-sm border border-border bg-surface text-foreground text-control outline-none focus:border-accent"
         data-testid="markup-inline-text-input"
         @input="emit('update:inlineText', ($event.target as HTMLInputElement).value)"
-        @keydown.enter.prevent="emit('commitInlineText')"
-        @keydown.escape.stop.prevent="emit('cancelInlineText')"
+        @keydown="handleInlineKeyDown"
       />
       <Button variant="primary" size="sm" data-testid="btn-commit-inline-markup-text" @click="emit('commitInlineText')">
         确定

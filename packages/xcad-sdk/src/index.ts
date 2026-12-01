@@ -9,12 +9,16 @@ import type {
 } from './types.js';
 import { DEFAULT_MARKUP_STYLE } from './markup/types.js';
 import type {
+  AnnotationDriftDiagnostic,
   AnnotationItem,
+  AnnotationReplyItem,
   BookmarkItem,
   CreateAnnotationPayload,
   CreateBookmarkPayload,
+  DriftState,
   MarkupAnchor,
   MarkupKind,
+  MarkupStatus,
   MarkupStyle,
   PatchAnnotationPayload,
   ReviewerRole,
@@ -565,7 +569,7 @@ export class XCadClient {
   /** Creates a parametric markup annotation via `POST /api/v1/drawings/{doc_id}/annotations`. */
   async createAnnotation(docId: string, payload: CreateAnnotationPayload): Promise<AnnotationItem> {
     this.assertActive();
-    const wireBody = {
+    const wireBody: Record<string, unknown> = {
       layoutName: payload.layoutName,
       kind: payload.kind,
       anchorMode: payload.anchor.mode,
@@ -580,6 +584,8 @@ export class XCadClient {
       severity: payload.severity ?? 'minor',
       assignee: payload.assignee ?? '',
     };
+    if (payload.revId) wireBody['revId'] = payload.revId;
+    if (payload.layoutId) wireBody['layoutId'] = payload.layoutId;
     const response = await this.fetchFn(
       this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/annotations`),
       {
@@ -608,7 +614,9 @@ export class XCadClient {
     if (payload.patch.geometry !== undefined) wirePatch['geometry'] = payload.patch.geometry;
     if (payload.patch.anchor !== undefined) {
       wirePatch['anchor'] = payload.patch.anchor.anchorWcs;
-      wirePatch['entityBboxWcs'] = payload.patch.anchor.entityBboxWcs;
+      if (payload.patch.anchor.entityBboxWcs !== undefined) {
+        wirePatch['entityBboxWcs'] = payload.patch.anchor.entityBboxWcs;
+      }
     }
     if (payload.patch.style !== undefined) wirePatch['style'] = payload.patch.style;
     if (payload.patch.contentText !== undefined) wirePatch['contentText'] = payload.patch.contentText;
@@ -824,7 +832,7 @@ function deserializeAnnotationDto(raw: unknown): AnnotationItem {
     r['style'] && typeof r['style'] === 'object' ? (r['style'] as Partial<MarkupStyle>) : {};
   const style: MarkupStyle = { ...DEFAULT_MARKUP_STYLE, ...styleRaw };
 
-  return {
+  const out: AnnotationItem = {
     annotationId: String(r['annotationId'] ?? ''),
     docId: String(r['docId'] ?? ''),
     createdRevId: String(r['createdRevId'] ?? ''),
@@ -835,7 +843,7 @@ function deserializeAnnotationDto(raw: unknown): AnnotationItem {
     geometry: { params },
     style,
     contentText: String(r['contentText'] ?? ''),
-    status: (typeof r['status'] === 'string' ? r['status'] : 'open') as AnnotationItem['status'],
+    status: (typeof r['status'] === 'string' ? r['status'] : 'open') as MarkupStatus,
     severity: (typeof r['severity'] === 'string'
       ? r['severity']
       : 'minor') as AnnotationItem['severity'],
@@ -850,6 +858,58 @@ function deserializeAnnotationDto(raw: unknown): AnnotationItem {
     createdAtMs: Number(r['createdAtMs'] ?? 0),
     updatedAtMs: Number(r['updatedAtMs'] ?? 0),
   };
+
+  if (Array.isArray(r['replies'])) {
+    out.replies = (r['replies'] as Array<Record<string, unknown>>).map(
+      (rep): AnnotationReplyItem => ({
+        replyId: String(rep['replyId'] ?? ''),
+        annotationId: String(rep['annotationId'] ?? out.annotationId),
+        authorSub: String(rep['authorSub'] ?? ''),
+        authorName: String(rep['authorName'] ?? ''),
+        authorRole: (typeof rep['authorRole'] === 'string'
+          ? rep['authorRole']
+          : 'reviewer') as ReviewerRole,
+        body: String(rep['body'] ?? ''),
+        statusTransition:
+          typeof rep['statusTransition'] === 'string'
+            ? (rep['statusTransition'] as MarkupStatus)
+            : null,
+        createdAtMs: Number(rep['createdAtMs'] ?? 0),
+      }),
+    );
+  }
+
+  if (r['drift'] && typeof r['drift'] === 'object') {
+    const d = r['drift'] as Record<string, unknown>;
+    const deltaRaw = Array.isArray(d['suggestedDeltaWcs'])
+      ? (d['suggestedDeltaWcs'] as number[])
+      : null;
+    const bboxRaw = Array.isArray(d['currentBboxWcs'])
+      ? (d['currentBboxWcs'] as number[])
+      : null;
+    const drift: AnnotationDriftDiagnostic = {
+      state: (typeof d['state'] === 'string' ? d['state'] : 'manual_wcs') as DriftState,
+      targetRevId: String(d['targetRevId'] ?? ''),
+      driftPending: Boolean(d['driftPending']),
+    };
+    if (deltaRaw && deltaRaw.length >= 2) {
+      drift.suggestedDeltaWcs = [Number(deltaRaw[0]), Number(deltaRaw[1])];
+    }
+    if (bboxRaw && bboxRaw.length >= 4) {
+      drift.currentBboxWcs = [
+        Number(bboxRaw[0]),
+        Number(bboxRaw[1]),
+        Number(bboxRaw[2]),
+        Number(bboxRaw[3]),
+      ];
+    }
+    if (typeof d['currentGeomHash32'] === 'number') {
+      drift.currentGeomHash32 = d['currentGeomHash32'];
+    }
+    out.drift = drift;
+  }
+
+  return out;
 }
 
 async function readApiErrorMessage(response: Response, fallback: string): Promise<string> {

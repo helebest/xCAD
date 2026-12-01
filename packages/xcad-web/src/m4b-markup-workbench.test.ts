@@ -1,11 +1,18 @@
-import { MARKUP_KINDS, type XCadClient } from '@xcad/sdk';
+import {
+  MARKUP_KINDS,
+  MarkupSessionManager,
+  createLocalAnnotation,
+  type XCadClient,
+} from '@xcad/sdk';
 import { flushPromises, mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
 import BookmarkPanel from './components/BookmarkPanel.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
+import MarkupCanvasOverlay from './components/MarkupCanvasOverlay.vue';
 import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
+import { drawMarkupOverlay } from './markup-overlay';
 
 function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = 'reviewer'): XCadClient {
   return {
@@ -232,5 +239,173 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
 
     wrapper.unmount();
+  });
+
+  it('guards CJK IME Enter composition in MarkupCanvasOverlay, honors canDeleteSelected in MarkupSubToolbar, and preserves opacity 0 in drawMarkupsOverlay', async () => {
+    const fakeCamera = {
+      viewportWidth: 800,
+      viewportHeight: 600,
+      scale: 1,
+      worldToScreen: (x: number, y: number): [number, number] => [x + 400, 300 - y],
+    };
+
+    const fakeManager = new MarkupSessionManager();
+    const overlayWrapper = mount(MarkupCanvasOverlay, {
+      props: {
+        camera: fakeCamera as never,
+        cameraVersion: 1,
+        manager: fakeManager,
+        markupVersion: 1,
+        visible: true,
+        items: [],
+        selectedId: null,
+        draft: null,
+        getViewportClipPolygonWcs: () => null,
+        inlineEditor: {
+          worldPos: [10, 20],
+          value: '测试',
+          placeholder: '输入批注文字',
+        },
+      },
+      attachTo: document.body,
+    });
+    await nextTick();
+
+    const inputEl = overlayWrapper.get('[data-testid="markup-inline-text-input"]').element;
+    const imeEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    inputEl.dispatchEvent(imeEnter);
+    await nextTick();
+    expect(overlayWrapper.emitted('commitInlineText')).toBeUndefined();
+
+    const plainEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: false,
+      bubbles: true,
+      cancelable: true,
+    });
+    inputEl.dispatchEvent(plainEnter);
+    await nextTick();
+    expect(overlayWrapper.emitted('commitInlineText')).toHaveLength(1);
+    overlayWrapper.unmount();
+
+    // Designer ownership gate: selected markup owned by another user disables delete button
+    const toolbarWrapper = mount(MarkupSubToolbar, {
+      props: {
+        activeKind: 'text',
+        activeColor: 'red',
+        textBordered: false,
+        stampPickerOpen: false,
+        stampPreset: 'approved',
+        stampCustomTitle: '自定义审图',
+        stampCustomAuthor: '审图员',
+        stampCustomDate: '2026-12-01',
+        markupsVisible: true,
+        hasSelection: true,
+        canDeleteSelected: false,
+        canUndo: false,
+        canRedo: false,
+        markupCount: 1,
+        reviewerRole: 'designer',
+        hintText: null,
+      },
+    });
+    const delBtn = toolbarWrapper.get('[data-testid="btn-markup-delete-selected"]')
+      .element as HTMLButtonElement;
+    expect(delBtn.disabled).toBe(true);
+    toolbarWrapper.unmount();
+
+    // Opacity 0 must be respected (not coerced to 1 via `|| 1`)
+    const recordedAlphas: number[] = [];
+    const mockCtx = {
+      setTransform: vi.fn(),
+      scale: vi.fn(),
+      translate: vi.fn(),
+      clearRect: vi.fn(),
+      save: vi.fn(),
+      restore: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      clip: vi.fn(),
+      rect: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      fillText: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: vi.fn(() => ({ width: 20 })),
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      lineCap: 'round',
+      lineJoin: 'round',
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'alphabetic',
+      set globalAlpha(v: number) {
+        recordedAlphas.push(v);
+      },
+      get globalAlpha(): number {
+        return recordedAlphas[recordedAlphas.length - 1] ?? 1;
+      },
+    };
+    const fakeCanvas = {
+      width: 800,
+      height: 600,
+      getBoundingClientRect: () => ({ width: 800, height: 600 }),
+      getContext: () => mockCtx,
+    } as unknown as HTMLCanvasElement;
+
+    const invisibleLine = createLocalAnnotation({
+      annotationId: 'ann-zero-alpha',
+      docId: 'doc-1',
+      createdRevId: 'rev-1',
+      anchoredRevId: 'rev-1',
+      layoutName: 'Model',
+      kind: 'line',
+      params: [0, 0, 100, 0],
+      anchor: {
+        mode: 'manual_wcs',
+        entityHandleHex: '0000000000000000',
+        viewportId: 0,
+        entityGeomHash32: 0,
+        entityBboxWcs: null,
+        anchorWcs: [0, 0],
+      },
+      style: { color: 'red', lineWidthPx: 2, opacity: 0 },
+      contentText: '',
+      authorSub: 'u-1',
+      authorName: '审图员',
+      authorRole: 'reviewer',
+    });
+
+    const stubManager = {
+      getActiveGripDrag: () => null,
+      tessellate: () => ({
+        lines: new Float64Array([0, 0, 100, 0]),
+        fills: new Float64Array([]),
+        grips: [],
+        bounds: [0, 0, 100, 0] as [number, number, number, number],
+      }),
+    } as unknown as MarkupSessionManager;
+
+    drawMarkupOverlay(
+      fakeCanvas,
+      fakeCamera as never,
+      stubManager,
+      [invisibleLine],
+      null,
+      true,
+      null,
+      () => null,
+    );
+    expect(recordedAlphas).toContain(0);
   });
 });
