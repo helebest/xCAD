@@ -28,4 +28,5 @@ zstd.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
+proptest.workspace = true
 tower.workspace = true

@@ -47,6 +47,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut config = ServerConfig::new(data_dir);
     config.auth_mode = auth_mode;
     config.max_concurrent_conversions = max_concurrency;
+    config.watermark_force = std::env::var("XCAD_WATERMARK_FORCE")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    config.embed_allowed_origins = std::env::var("XCAD_EMBED_ALLOWED_ORIGINS")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let app = build_app_router_with_config(config)?;
     let listener = TcpListener::bind(addr).await?;

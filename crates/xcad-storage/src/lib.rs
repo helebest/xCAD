@@ -6,11 +6,15 @@ pub use pack::{
     PACK_MAX_BYTES, XCPK_MAGIC, XCPK_VERSION,
 };
 pub use repo::{
-    sql_i64_to_u64, u64_to_sql_i64, DocumentDetail, DocumentSummary, IncompleteLayoutRecord,
-    LayoutRecord, LayoutTileRecord, NewDocumentInput, NewLayoutInput, NewLayoutTileInput,
-    NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput, OutdatedLayoutItem,
-    OutdatedRevisionRecord, RasterAssetRecord, RevisionRecord, StorageRepo,
-    CURRENT_XCF_ENCODER_VERSION, XCAD_SCHEMA_VERSION,
+    format_u64_hex, normalize_layout_name, parse_u64_hex, sql_i64_to_u64, u64_to_sql_i64,
+    AnnotationFieldRevs, AnnotationMutationOutcome, AnnotationPatchInput, AnnotationRecord,
+    AnnotationReplyRecord, BookmarkRecord, DocumentDetail, DocumentPage, DocumentSummary,
+    IncompleteLayoutRecord, LayoutRecord, LayoutTileRecord, NewAnnotationInput,
+    NewAnnotationReplyInput, NewBookmarkInput, NewDocumentInput, NewLayoutInput,
+    NewLayoutTileInput, NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput, OutdatedLayoutItem,
+    OutdatedRevisionRecord, RasterAssetRecord, ReplyMutationOutcome, ReviewSnapshotRecord,
+    RevisionRecord, StorageRepo, ANNOTATION_KINDS, CURRENT_XCF_ENCODER_VERSION,
+    XCAD_SCHEMA_VERSION,
 };
 
 use std::fmt;
@@ -27,6 +31,7 @@ pub enum StorageError {
     ChecksumMismatch { expected: u64, actual: u64 },
     DecompressionFailed(String),
     LockPoisoned(&'static str),
+    InvalidInput(String),
 }
 
 impl fmt::Display for StorageError {
@@ -48,6 +53,7 @@ impl fmt::Display for StorageError {
             }
             Self::DecompressionFailed(msg) => write!(f, "XCPK decompression failed: {msg}"),
             Self::LockPoisoned(label) => write!(f, "storage lock poisoned: {label}"),
+            Self::InvalidInput(msg) => write!(f, "storage invalid input: {msg}"),
         }
     }
 }
