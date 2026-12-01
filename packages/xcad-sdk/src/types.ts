@@ -97,6 +97,9 @@ export interface XCadClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;
   authToken?: string;
+  userSub?: string;
+  userName?: string;
+  userRole?: 'admin' | 'reviewer' | 'designer' | 'viewer';
 }
 
 export interface ViewerLayerState extends XcfLayerMeta {

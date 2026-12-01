@@ -371,7 +371,7 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
 
     await uploadBuffer(page, 'plan_v2.dxf', buildCompareVersionDxf('v2'));
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(5);
+    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(7);
 
     // Enter Drawing Compare (Diff Mode: defaults to base=plan_v1, target=plan_v2)
     await page.getByTestId('btn-compare-drawings').click();

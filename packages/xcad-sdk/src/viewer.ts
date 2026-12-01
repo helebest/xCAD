@@ -34,6 +34,8 @@ import {
 } from './compare-overlay.js';
 import { SharedGpuContext } from './gpu-context.js';
 import type { XCadClient } from './index.js';
+import { Ent0SlotTable, ZERO_HANDLE_HEX, type Ent0EntityRecord } from './markup/ent0-table.js';
+import type { MarkupAnchor } from './markup/types.js';
 import {
   MeasurementSessionStore,
   makeMeasureSpaceKey,
@@ -106,6 +108,7 @@ interface ViewerSceneRecord {
   inFlightImageHashes: Set<string>;
   snapScene: WasmSnapScene | null;
   snapPacks: Map<number, ArrayBuffer>;
+  ent0Table: Ent0SlotTable;
   vpt0Bytes: Uint8Array;
   vpc0Bytes: Uint8Array;
   driftReloadAttempted: boolean;
@@ -583,6 +586,123 @@ export class XCadViewer {
     return this.sceneRecords.get(sceneKey)?.snapScene?.slot_count() ?? 0;
   }
 
+  /** Returns the number of mounted compact `ENT0` slots for `sceneKey`. */
+  getActiveEnt0SlotCount(sceneKey = this.activeSceneKey): number {
+    return this.sceneRecords.get(sceneKey)?.ent0Table.slotCount() ?? 0;
+  }
+
+  /** Looks up a 32-byte `ENT0` entity record in Layout World coordinates by `(slotId, entityIdx)`. */
+  lookupEntityRecord(
+    slotId: number,
+    entityIdx: number,
+    sceneKey = this.activeSceneKey,
+  ): Ent0EntityRecord | null {
+    return this.sceneRecords.get(sceneKey)?.ent0Table.lookup(slotId, entityIdx) ?? null;
+  }
+
+  /**
+   * Resolves a dual-mode `MarkupAnchor` at `(worldX, worldY)` for the active scene:
+   * - Probes `querySnapAtWorld` first, then falls back to `queryPickPrimitiveAtWorld`.
+   * - If a valid `ENT0` record with `handle != 0n` is found, returns `mode: 'entity'`.
+   * - Otherwise returns `mode: 'manual_wcs'` at `[worldX, worldY]`.
+   */
+  resolveMarkupAnchorAtWorld(
+    worldX: number,
+    worldY: number,
+    options: { radiusWorld?: number; sceneKey?: string; lockedViewportId?: number | null } = {},
+  ): MarkupAnchor {
+    const key = options.sceneKey ?? this.activeSceneKey;
+    const record = this.sceneRecords.get(key);
+    if (!record) {
+      return {
+        mode: 'manual_wcs',
+        entityHandleHex: ZERO_HANDLE_HEX,
+        viewportId: 0,
+        entityGeomHash32: 0,
+        entityBboxWcs: null,
+        anchorWcs: [worldX, worldY],
+      };
+    }
+    const snapOpts: SnapQueryOptions = { sceneKey: key };
+    if (options.radiusWorld !== undefined) snapOpts.radiusWorld = options.radiusWorld;
+    if (options.lockedViewportId !== undefined) snapOpts.lockedViewportId = options.lockedViewportId;
+    const snapHit = this.querySnapAtWorld(worldX, worldY, snapOpts);
+    if (snapHit) {
+      const anchor = record.ent0Table.resolveAnchorFromHit(
+        { slotId: snapHit.slotId, entityIdx: snapHit.entityIdx, viewportId: snapHit.viewportId },
+        [snapHit.x, snapHit.y],
+      );
+      if (anchor.mode === 'entity') {
+        return anchor;
+      }
+    }
+    const pickOpts: PickPrimitiveOptions = { sceneKey: key };
+    if (options.radiusWorld !== undefined) pickOpts.radiusWorld = options.radiusWorld;
+    if (options.lockedViewportId !== undefined) pickOpts.lockedViewportId = options.lockedViewportId;
+    const pick = this.queryPickPrimitiveAtWorld(worldX, worldY, pickOpts);
+    if (pick) {
+      return record.ent0Table.resolveAnchorFromHit(
+        { slotId: pick.slotId, entityIdx: pick.entityIdx, viewportId: pick.viewportId },
+        [worldX, worldY],
+      );
+    }
+    return record.ent0Table.resolveAnchorFromHit(null, [worldX, worldY]);
+  }
+
+  /** Returns the current camera's visible Layout World bounding box `[minX, minY, maxX, maxY]`. */
+  getVisibleWorldBbox(): [number, number, number, number] {
+    const w = this.camera.viewportWidth;
+    const h = this.camera.viewportHeight;
+    const bl = this.camera.screenToWorld(0, h);
+    const tr = this.camera.screenToWorld(w, 0);
+    return [
+      Math.min(bl.x, tr.x),
+      Math.min(bl.y, tr.y),
+      Math.max(bl.x, tr.x),
+      Math.max(bl.y, tr.y),
+    ];
+  }
+
+  /**
+   * Returns the Layout World clip boundary polygon for a paper-space `VPT0 / VPC0` viewport
+   * (`viewportId > 0`), or `null` when `viewportId === 0` or not found.
+   */
+  getViewportClipPolygonWcs(
+    viewportId: number,
+    sceneKey = this.activeSceneKey,
+  ): Array<[number, number]> | null {
+    if (viewportId <= 0) return null;
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record) return null;
+    const vp = record.summary.viewports.find((v) => v.viewportId === viewportId);
+    if (!vp) return null;
+    const [ox, oy] = record.summary.head.originF64;
+    if (vp.clipVertCount >= 3 && record.vpc0Bytes.byteLength >= (vp.clipVertStart + vp.clipVertCount) * 8) {
+      const dv = new DataView(
+        record.vpc0Bytes.buffer,
+        record.vpc0Bytes.byteOffset,
+        record.vpc0Bytes.byteLength,
+      );
+      const poly: Array<[number, number]> = [];
+      for (let i = 0; i < vp.clipVertCount; i += 1) {
+        const off = (vp.clipVertStart + i) * 8;
+        poly.push([ox + dv.getFloat32(off, true), oy + dv.getFloat32(off + 4, true)]);
+      }
+      return poly;
+    }
+    const cx = ox + vp.paperCenterRte[0];
+    const cy = oy + vp.paperCenterRte[1];
+    const hw = Math.abs(vp.paperSize[0]) * 0.5;
+    const hh = Math.abs(vp.paperSize[1]) * 0.5;
+    if (hw <= 0 || hh <= 0) return null;
+    return [
+      [cx - hw, cy - hh],
+      [cx + hw, cy - hh],
+      [cx + hw, cy + hh],
+      [cx - hw, cy + hh],
+    ];
+  }
+
   private ensureRecordSnapScene(record: ViewerSceneRecord): WasmSnapScene | null {
     if (record.snapScene) return record.snapScene;
     if (record.snapPacks.size === 0 && record.vpt0Bytes.byteLength === 0) return null;
@@ -611,6 +731,7 @@ export class XCadViewer {
     }
     if (clearPacks) {
       record.snapPacks.clear();
+      record.ent0Table.clear();
     }
   }
 
@@ -2520,6 +2641,8 @@ export class XCadViewer {
 
     const vpt0Bytes = extractConcatChunkBytes(indexed, 'VPT0');
     const vpc0Bytes = extractConcatChunkBytes(indexed, 'VPC0');
+    const ent0Table = new Ent0SlotTable();
+    ent0Table.mountFromIndexed(0, indexed);
     const snapPacks = new Map<number, ArrayBuffer>();
     let snapScene: WasmSnapScene | null = null;
     if (indexed.snapPackBuffer && indexed.snapPackBuffer.byteLength > 0) {
@@ -2549,6 +2672,7 @@ export class XCadViewer {
       inFlightImageHashes: new Set(),
       snapScene,
       snapPacks,
+      ent0Table,
       vpt0Bytes,
       vpc0Bytes,
       driftReloadAttempted: false,
@@ -2583,6 +2707,7 @@ export class XCadViewer {
             record.snapPacks.set(tileId + 1, indexedTile.snapPackBuffer);
             record.snapScene?.mount_slot(tileId + 1, new Uint8Array(indexedTile.snapPackBuffer));
           }
+          record.ent0Table.mountFromIndexed(tileId + 1, indexedTile);
           if (this.activeSceneKey === sceneKey || this.isSceneParticipatingInCompare(sceneKey)) {
             this.scheduleRender();
           }

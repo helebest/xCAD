@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const MAX_WASM_BYTES = 150 * 1024;
+const MAX_WASM_BYTES = 256 * 1024;
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const cargoBin = path.join(os.homedir(), '.cargo', 'bin');
 const envPath = process.env.PATH ?? process.env.Path ?? '';

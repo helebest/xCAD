@@ -1,0 +1,419 @@
+import {
+  STAMP_PRESETS,
+  type AnnotationItem,
+  type CadCamera,
+  type MarkupGripHandle,
+  type MarkupKind,
+  type MarkupSemanticColor,
+  type MarkupSessionManager,
+  type MarkupStyle,
+} from '@xcad/sdk';
+import { readSemanticTokenColor } from './search-highlight';
+
+export const MARKUP_KIND_LABELS: Readonly<Record<MarkupKind, string>> = {
+  text: '文字',
+  'leader-arrow': '引线标注',
+  'leader-ortho': '正交引线',
+  'rev-cloud-rect': '矩形云线',
+  'rev-cloud-poly': '多边云线',
+  'rev-cloud-leader': '云线引出',
+  line: '直线',
+  arrow: '箭头',
+  polyline: '多段线',
+  rect: '矩形',
+  circle: '正圆',
+  ellipse: '椭圆',
+  polygon: '多边形',
+  highlighter: '荧光笔',
+  freehand: '手绘',
+  stamp: '审图章',
+};
+
+export const MARKUP_COLOR_TOKENS: Readonly<Record<MarkupSemanticColor, string>> = {
+  red: '--color-markup-red',
+  amber: '--color-markup-amber',
+  emerald: '--color-markup-emerald',
+  cyan: '--color-markup-cyan',
+  blue: '--color-markup-blue',
+  violet: '--color-markup-violet',
+};
+
+export const MARKUP_COLOR_LABELS: Readonly<Record<MarkupSemanticColor, string>> = {
+  red: '工程红',
+  amber: '警示琥珀',
+  emerald: '通过翠绿',
+  cyan: '审图青',
+  blue: '工程蓝',
+  violet: '批注紫',
+};
+
+export interface MarkupDraftOverlay {
+  kind: MarkupKind;
+  params: number[];
+  style: MarkupStyle;
+  contentText: string;
+}
+
+/**
+ * Reads the computed `--font-sans` stack from `:root` so Canvas 2D text never embeds raw font names
+ * and strictly uses `400` or `500` weight per `ui_design_rules.md`.
+ */
+export function readCanvasSansFont(weight: 400 | 500, sizePx: number): string {
+  const clamped = Math.max(10, Math.min(48, Math.round(sizePx)));
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return `${weight} ${clamped}px`;
+  }
+  const family = window.getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim();
+  return family ? `${weight} ${clamped}px ${family}` : `${weight} ${clamped}px`;
+}
+
+export function resolveMarkupColor(color: MarkupSemanticColor): string {
+  return readSemanticTokenColor(MARKUP_COLOR_TOKENS[color] ?? '--color-markup-red');
+}
+
+function drawTessellatedGeometry(
+  ctx: CanvasRenderingContext2D,
+  camera: CadCamera,
+  kind: MarkupKind,
+  lines: Float64Array,
+  fills: Float64Array,
+  params: readonly number[],
+  style: MarkupStyle,
+  contentText: string,
+  color: string,
+  haloColor: string,
+  isSelected: boolean,
+  isDraft: boolean,
+): void {
+  const rawOpacity = style.opacity ?? 1;
+  const baseAlpha = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 1;
+  const lineWidth = Math.max(1, Math.min(10, style.lineWidthPx || 2)) + (isSelected ? 0.6 : 0);
+
+  // 1. Filled triangles (arrowheads, highlighter ribbons, bordered text boxes, stamp emblems)
+  if (fills.length >= 6) {
+    ctx.save();
+    ctx.fillStyle = color;
+    if (kind === 'highlighter') {
+      ctx.globalAlpha = baseAlpha * 0.28;
+    } else if (kind === 'text') {
+      ctx.globalAlpha = baseAlpha * 0.14;
+    } else {
+      ctx.globalAlpha = baseAlpha * (isDraft ? 0.72 : 0.94);
+    }
+    ctx.beginPath();
+    for (let i = 0; i + 5 < fills.length; i += 6) {
+      const a = camera.worldToScreen(fills[i]!, fills[i + 1]!);
+      const b = camera.worldToScreen(fills[i + 2]!, fills[i + 3]!);
+      const c = camera.worldToScreen(fills[i + 4]!, fills[i + 5]!);
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      ctx.lineTo(c[0], c[1]);
+      ctx.closePath();
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // 2. Vector line segments (skip thin centerline for highlighter so round-cap ribbon stays clean)
+  if (lines.length >= 4 && kind !== 'highlighter') {
+    ctx.save();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    if (isDraft) {
+      ctx.setLineDash([6, 4]);
+    }
+    const traceLines = () => {
+      ctx.beginPath();
+      for (let i = 0; i + 3 < lines.length; i += 4) {
+        const a = camera.worldToScreen(lines[i]!, lines[i + 1]!);
+        const b = camera.worldToScreen(lines[i + 2]!, lines[i + 3]!);
+        ctx.moveTo(a[0], a[1]);
+        ctx.lineTo(b[0], b[1]);
+      }
+    };
+
+    if (isSelected) {
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = lineWidth + 2.5;
+      ctx.globalAlpha = 0.75;
+      traceLines();
+      ctx.stroke();
+    }
+
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lineWidth;
+    ctx.globalAlpha = baseAlpha * (isDraft ? 0.85 : 0.96);
+    traceLines();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 3. Text & callout labels
+  if (kind === 'text' && params.length >= 4) {
+    const label = contentText.trim() || (isDraft ? '输入批注文字...' : '批注文字');
+    const minX = Math.min(params[0]!, params[2]!);
+    const maxX = Math.max(params[0]!, params[2]!);
+    const minY = Math.min(params[1]!, params[3]!);
+    const maxY = Math.max(params[1]!, params[3]!);
+    const topLeft = camera.worldToScreen(minX, maxY);
+    const bottomRight = camera.worldToScreen(maxX, minY);
+    const boxLeft = Math.min(topLeft[0], bottomRight[0]);
+    const boxTop = Math.min(topLeft[1], bottomRight[1]);
+    const boxW = Math.max(24, Math.abs(bottomRight[0] - topLeft[0]));
+    const boxH = Math.max(16, Math.abs(bottomRight[1] - topLeft[1]));
+    const fittedFontPx = Math.min(style.fontSizePx || 14, Math.max(10, Math.floor(boxH * 0.68)));
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(boxLeft, boxTop, boxW, boxH);
+    ctx.clip();
+    ctx.font = readCanvasSansFont(500, fittedFontPx);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = baseAlpha;
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.fillText(label, boxLeft + 6, boxTop + boxH * 0.5, Math.max(12, boxW - 12));
+    ctx.restore();
+  } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6) {
+    const label = contentText.trim();
+    if (label) {
+      const n = params.length;
+      const lastX = params[n - 2]!;
+      const lastY = params[n - 1]!;
+      const prevX = params[n - 4]!;
+      const dirX = lastX >= prevX ? 1 : -1;
+      const land = camera.worldToScreen(lastX, lastY);
+      ctx.save();
+      ctx.font = readCanvasSansFont(500, style.fontSizePx || 13);
+      ctx.fillStyle = color;
+      ctx.globalAlpha = baseAlpha;
+      ctx.textBaseline = 'bottom';
+      ctx.textAlign = dirX >= 0 ? 'left' : 'right';
+      ctx.fillText(label, land[0] + dirX * 6, land[1] - 4);
+      ctx.restore();
+    }
+  } else if (kind === 'rev-cloud-leader' && params.length >= 9) {
+    const label = contentText.trim();
+    if (label) {
+      const cx = 0.5 * (params[3]! + params[5]!);
+      const landX = params[7]!;
+      const landY = params[8]!;
+      const dirX = landX >= cx ? 1 : -1;
+      const land = camera.worldToScreen(landX, landY);
+      ctx.save();
+      ctx.font = readCanvasSansFont(500, style.fontSizePx || 13);
+      ctx.fillStyle = color;
+      ctx.globalAlpha = baseAlpha;
+      ctx.textBaseline = 'bottom';
+      ctx.textAlign = dirX >= 0 ? 'left' : 'right';
+      ctx.fillText(label, land[0] + dirX * 6, land[1] - 4);
+      ctx.restore();
+    }
+  } else if (kind === 'stamp' && params.length >= 5) {
+    const cx = params[0]!;
+    const cy = params[1]!;
+    const radiusWcs = Math.abs(params[2]!);
+    const rotationRad = params[3]!;
+    const presetCode = Math.round(params[4]!);
+    const presetDesc = STAMP_PRESETS.find((p) => p.code === presetCode) ?? STAMP_PRESETS[0]!;
+    const title = (style.stampTitle?.trim() || contentText.trim() || presetDesc.label).slice(0, 12);
+    const meta = [style.stampAuthor?.trim(), style.stampDate?.trim()].filter(Boolean).join(' · ');
+    const screenCenter = camera.worldToScreen(cx, cy);
+    const radiusPx = Math.max(12, radiusWcs * camera.scale);
+
+    ctx.save();
+    ctx.translate(screenCenter[0], screenCenter[1]);
+    ctx.rotate(-rotationRad);
+    ctx.fillStyle = color;
+    ctx.globalAlpha = baseAlpha * (isDraft ? 0.8 : 0.96);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const titleSize = Math.max(10, Math.min(24, Math.round(radiusPx * 0.28)));
+    ctx.font = readCanvasSansFont(500, titleSize);
+    ctx.fillText(title, 0, 0, radiusPx * 1.55);
+    if (meta && radiusPx >= 26) {
+      const metaSize = Math.max(9, Math.min(13, Math.round(radiusPx * 0.16)));
+      ctx.font = readCanvasSansFont(400, metaSize);
+      ctx.fillText(meta, 0, radiusPx * 0.48, radiusPx * 1.35);
+    }
+    ctx.restore();
+  }
+}
+
+function drawControlGrips(
+  ctx: CanvasRenderingContext2D,
+  camera: CadCamera,
+  grips: readonly MarkupGripHandle[],
+  gripFill: string,
+  gripHalo: string,
+): void {
+  ctx.save();
+  for (const g of grips) {
+    const [sx, sy] = camera.worldToScreen(g.x, g.y);
+    ctx.fillStyle = gripFill;
+    ctx.strokeStyle = gripHalo;
+    ctx.lineWidth = 1.6;
+    if (g.kind === 3 || g.kind === 4 || g.kind === 5) {
+      ctx.beginPath();
+      ctx.arc(sx, sy, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.fillRect(sx - 4, sy - 4, 8, 8);
+      ctx.strokeRect(sx - 4, sy - 4, 8, 8);
+    }
+  }
+  ctx.restore();
+}
+
+/**
+ * Draws all visible parametric markups, active blue Control Grips, and live creation draft
+ * onto a DPR-scaled 2D overlay canvas using semantic CSS tokens exclusively.
+ */
+export function drawMarkupOverlay(
+  canvas: HTMLCanvasElement,
+  camera: CadCamera,
+  manager: MarkupSessionManager,
+  items: readonly AnnotationItem[],
+  selectedId: string | null,
+  visible: boolean,
+  draft: MarkupDraftOverlay | null,
+  getViewportClipPolygonWcs?: (viewportId: number) => readonly [number, number][] | null,
+): number {
+  const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+  const cssW = Math.max(1, Math.round(camera.viewportWidth));
+  const cssH = Math.max(1, Math.round(camera.viewportHeight));
+  const pxW = Math.round(cssW * dpr);
+  const pxH = Math.round(cssH * dpr);
+
+  if (canvas.width !== pxW) canvas.width = pxW;
+  if (canvas.height !== pxH) canvas.height = pxH;
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return 0;
+
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, pxW, pxH);
+
+  if (!visible && !draft) {
+    ctx.restore();
+    return 0;
+  }
+
+  const haloColor = readSemanticTokenColor('--color-background');
+  const gripBlue = readSemanticTokenColor('--color-markup-blue');
+
+  ctx.scale(dpr, dpr);
+
+  let drawn = 0;
+  let selectedGrips: MarkupGripHandle[] | null = null;
+  let selectedClipPoly: readonly [number, number][] | null = null;
+  const clipCache = new Map<number, readonly [number, number][] | null>();
+
+  if (visible) {
+    for (const item of items) {
+      const tess = manager.tessellate(item);
+      if (!tess) continue;
+      const isSelected = item.annotationId === selectedId;
+      const color = resolveMarkupColor(item.style.color);
+
+      let clipPoly: readonly [number, number][] | null = null;
+      if (item.anchor.viewportId > 0 && getViewportClipPolygonWcs) {
+        if (clipCache.has(item.anchor.viewportId)) {
+          clipPoly = clipCache.get(item.anchor.viewportId) ?? null;
+        } else {
+          clipPoly = getViewportClipPolygonWcs(item.anchor.viewportId) ?? null;
+          clipCache.set(item.anchor.viewportId, clipPoly);
+        }
+      }
+
+      if (clipPoly && clipPoly.length >= 3) {
+        ctx.save();
+        ctx.beginPath();
+        const first = camera.worldToScreen(clipPoly[0]![0], clipPoly[0]![1]);
+        ctx.moveTo(first[0], first[1]);
+        for (let i = 1; i < clipPoly.length; i += 1) {
+          const pt = camera.worldToScreen(clipPoly[i]![0], clipPoly[i]![1]);
+          ctx.lineTo(pt[0], pt[1]);
+        }
+        ctx.closePath();
+        ctx.clip('evenodd');
+      }
+
+      const activeDrag = manager.getActiveGripDrag();
+      const effectiveParams =
+        activeDrag && activeDrag.annotationId === item.annotationId
+          ? activeDrag.previewParams
+          : item.geometry.params;
+
+      drawTessellatedGeometry(
+        ctx,
+        camera,
+        item.kind,
+        tess.lines,
+        tess.fills,
+        effectiveParams,
+        item.style,
+        item.contentText,
+        color,
+        haloColor,
+        isSelected,
+        false,
+      );
+
+      if (clipPoly && clipPoly.length >= 3) {
+        ctx.restore();
+      }
+
+      if (isSelected) {
+        selectedGrips = tess.grips;
+        selectedClipPoly = clipPoly;
+      }
+      drawn += 1;
+    }
+  }
+
+  if (draft) {
+    const tess = manager.tessellateRaw(draft.kind, draft.params);
+    if (tess) {
+      const color = resolveMarkupColor(draft.style.color);
+      drawTessellatedGeometry(
+        ctx,
+        camera,
+        draft.kind,
+        tess.lines,
+        tess.fills,
+        draft.params,
+        draft.style,
+        draft.contentText,
+        color,
+        haloColor,
+        false,
+        true,
+      );
+    }
+  }
+
+  // Draw blue Control Grips on top, honoring the selected markup's paper-space viewport clip.
+  if (visible && selectedGrips && selectedGrips.length > 0) {
+    if (selectedClipPoly && selectedClipPoly.length >= 3) {
+      ctx.save();
+      ctx.beginPath();
+      const first = camera.worldToScreen(selectedClipPoly[0]![0], selectedClipPoly[0]![1]);
+      ctx.moveTo(first[0], first[1]);
+      for (let i = 1; i < selectedClipPoly.length; i += 1) {
+        const pt = camera.worldToScreen(selectedClipPoly[i]![0], selectedClipPoly[i]![1]);
+        ctx.lineTo(pt[0], pt[1]);
+      }
+      ctx.closePath();
+      ctx.clip('evenodd');
+      drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
+      ctx.restore();
+    } else {
+      drawControlGrips(ctx, camera, selectedGrips, gripBlue, haloColor);
+    }
+  }
+
+  ctx.restore();
+  return drawn;
+}

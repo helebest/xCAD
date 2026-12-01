@@ -1,0 +1,282 @@
+/** Strict `1..=16` parametric markup kinds matching `xcad_core::MarkupKind` 1:1. */
+export type MarkupKind =
+  | 'text'
+  | 'leader-arrow'
+  | 'leader-ortho'
+  | 'rev-cloud-rect'
+  | 'rev-cloud-poly'
+  | 'rev-cloud-leader'
+  | 'line'
+  | 'arrow'
+  | 'polyline'
+  | 'rect'
+  | 'circle'
+  | 'ellipse'
+  | 'polygon'
+  | 'highlighter'
+  | 'freehand'
+  | 'stamp';
+
+export const MARKUP_KINDS: readonly MarkupKind[] = [
+  'text',
+  'leader-arrow',
+  'leader-ortho',
+  'rev-cloud-rect',
+  'rev-cloud-poly',
+  'rev-cloud-leader',
+  'line',
+  'arrow',
+  'polyline',
+  'rect',
+  'circle',
+  'ellipse',
+  'polygon',
+  'highlighter',
+  'freehand',
+  'stamp',
+] as const;
+
+export const MARKUP_KIND_CODE: Readonly<Record<MarkupKind, number>> = {
+  text: 1,
+  'leader-arrow': 2,
+  'leader-ortho': 3,
+  'rev-cloud-rect': 4,
+  'rev-cloud-poly': 5,
+  'rev-cloud-leader': 6,
+  line: 7,
+  arrow: 8,
+  polyline: 9,
+  rect: 10,
+  circle: 11,
+  ellipse: 12,
+  polygon: 13,
+  highlighter: 14,
+  freehand: 15,
+  stamp: 16,
+};
+
+export const MARKUP_KIND_FROM_CODE: Readonly<Record<number, MarkupKind>> = {
+  1: 'text',
+  2: 'leader-arrow',
+  3: 'leader-ortho',
+  4: 'rev-cloud-rect',
+  5: 'rev-cloud-poly',
+  6: 'rev-cloud-leader',
+  7: 'line',
+  8: 'arrow',
+  9: 'polyline',
+  10: 'rect',
+  11: 'circle',
+  12: 'ellipse',
+  13: 'polygon',
+  14: 'highlighter',
+  15: 'freehand',
+  16: 'stamp',
+};
+
+/** Semantic markup palette keys mapped to `--color-markup-*` tokens in `foundation.css`. */
+export type MarkupSemanticColor = 'red' | 'amber' | 'emerald' | 'cyan' | 'blue' | 'violet';
+
+export const MARKUP_SEMANTIC_COLORS: readonly MarkupSemanticColor[] = [
+  'red',
+  'amber',
+  'emerald',
+  'cyan',
+  'blue',
+  'violet',
+] as const;
+
+export type StampPresetId = 'approved' | 'revise' | 'urgent' | 'void' | 'countersign' | 'custom';
+
+export interface StampPresetDescriptor {
+  id: StampPresetId;
+  code: number;
+  label: string;
+  defaultColor: MarkupSemanticColor;
+}
+
+export const STAMP_PRESETS: readonly StampPresetDescriptor[] = [
+  { id: 'approved', code: 0, label: '已审通过', defaultColor: 'emerald' },
+  { id: 'revise', code: 1, label: '修改后复审', defaultColor: 'amber' },
+  { id: 'urgent', code: 2, label: '急件', defaultColor: 'red' },
+  { id: 'void', code: 3, label: '作废', defaultColor: 'violet' },
+  { id: 'countersign', code: 4, label: '会签', defaultColor: 'blue' },
+  { id: 'custom', code: 5, label: '自定义', defaultColor: 'cyan' },
+] as const;
+
+export const STAMP_PRESET_CODE: Readonly<Record<StampPresetId, number>> = {
+  approved: 0,
+  revise: 1,
+  urgent: 2,
+  void: 3,
+  countersign: 4,
+  custom: 5,
+};
+
+export interface MarkupStyle {
+  color: MarkupSemanticColor;
+  lineWidthPx: number;
+  opacity: number;
+  fontSizePx: number;
+  /** Unified `text` flag (`A-02`): `false` = plain text, `true` = bordered & tinted text box. */
+  bordered: boolean;
+  stampPreset?: StampPresetId;
+  stampTitle?: string;
+  stampAuthor?: string;
+  stampDate?: string;
+}
+
+export const DEFAULT_MARKUP_STYLE: Readonly<MarkupStyle> = {
+  color: 'red',
+  lineWidthPx: 2,
+  opacity: 1,
+  fontSizePx: 14,
+  bordered: false,
+};
+
+export type MarkupAnchorMode = 'entity' | 'manual_wcs';
+
+export interface MarkupAnchor {
+  mode: MarkupAnchorMode;
+  /** 16-char lowercase hex DWG entity handle (`'0000000000000000'` when `manual_wcs`). */
+  entityHandleHex: string;
+  viewportId: number;
+  entityGeomHash32: number;
+  entityBboxWcs: [number, number, number, number] | null;
+  anchorWcs: [number, number];
+}
+
+export interface MarkupGeometry {
+  /** Flat Layout World double-precision parameter vector matching `xcad_core::markup`. */
+  params: number[];
+}
+
+export type MarkupStatus = 'open' | 'replied' | 'resolved' | 'closed' | 'reopened';
+export type MarkupSeverity = 'info' | 'minor' | 'major' | 'critical';
+export type ReviewerRole = 'admin' | 'reviewer' | 'designer' | 'viewer';
+export type DriftState = 'manual_wcs' | 'missing_entity' | 'intact' | 'moved' | 'reshaped';
+
+export interface AnnotationReplyItem {
+  replyId: string;
+  annotationId: string;
+  authorSub: string;
+  authorName: string;
+  authorRole: ReviewerRole;
+  body: string;
+  statusTransition: MarkupStatus | null;
+  createdAtMs: number;
+}
+
+export interface AnnotationDriftDiagnostic {
+  state: DriftState;
+  targetRevId: string;
+  driftPending: boolean;
+  suggestedDeltaWcs?: [number, number] | null;
+  currentBboxWcs?: [number, number, number, number] | null;
+  currentGeomHash32?: number | null;
+}
+
+export interface AnnotationItem {
+  annotationId: string;
+  docId: string;
+  createdRevId: string;
+  anchoredRevId: string;
+  layoutName: string;
+  kind: MarkupKind;
+  anchor: MarkupAnchor;
+  geometry: MarkupGeometry;
+  style: MarkupStyle;
+  contentText: string;
+  status: MarkupStatus;
+  severity: MarkupSeverity;
+  assignee: string;
+  authorSub: string;
+  authorName: string;
+  authorRole: ReviewerRole;
+  snapshotHashHex: string | null;
+  itemRev: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+  replies?: AnnotationReplyItem[];
+  drift?: AnnotationDriftDiagnostic | null;
+}
+
+export interface CreateAnnotationPayload {
+  revId?: string;
+  layoutId?: string;
+  layoutName: string;
+  kind: MarkupKind;
+  anchor: MarkupAnchor;
+  geometry: MarkupGeometry;
+  style: MarkupStyle;
+  contentText?: string;
+  severity?: MarkupSeverity;
+  assignee?: string;
+}
+
+export interface PatchAnnotationAnchor {
+  anchorWcs: [number, number];
+  entityBboxWcs?: [number, number, number, number] | null;
+}
+
+export interface PatchAnnotationPayload {
+  baseRev: number;
+  patch: {
+    geometry?: MarkupGeometry;
+    anchor?: PatchAnnotationAnchor;
+    style?: MarkupStyle;
+    contentText?: string;
+    status?: MarkupStatus;
+    severity?: MarkupSeverity;
+    assignee?: string;
+    snapshotHashHex?: string | null;
+  };
+}
+
+export interface BookmarkItem {
+  bookmarkId: string;
+  docId: string;
+  layoutName: string;
+  title: string;
+  bboxWcs: [number, number, number, number];
+  authorName: string;
+  createdAtMs: number;
+}
+
+export interface CreateBookmarkPayload {
+  layoutName: string;
+  title: string;
+  bboxWcs: [number, number, number, number];
+}
+
+export interface SessionInfoDto {
+  authMode: 'open' | 'bearer' | string;
+  userSub: string;
+  userName: string;
+  userRole: ReviewerRole;
+  watermarkEnforced: boolean;
+  embedAllowedOrigins?: string[];
+}
+
+export type MarkupGripKind = 0 | 1 | 2 | 3 | 4 | 5;
+
+export interface MarkupGripHandle {
+  id: number;
+  x: number;
+  y: number;
+  kind: MarkupGripKind;
+}
+
+export interface MarkupTessellationResult {
+  lines: Float64Array;
+  fills: Float64Array;
+  grips: MarkupGripHandle[];
+  bboxWcs: [number, number, number, number];
+}
+
+export interface MarkupHitTestResult {
+  annotationId: string;
+  hitType: 'grip' | 'body';
+  gripId: number;
+  dist: number;
+}
