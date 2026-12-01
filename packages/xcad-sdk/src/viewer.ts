@@ -97,6 +97,7 @@ const COMPACT_UPGRADE_POLL_BACKOFF_MS = [250, 600, 1500] as const;
 interface ViewerSceneRecord {
   sceneKey: string;
   docId: string | null;
+  revId: string | null;
   layoutId: string | null;
   client: XCadClient | null;
   summary: ViewerSceneSummary;
@@ -219,6 +220,8 @@ function computeNormalizedSceneExtents(indexed: XcfIndexedPayload): [number, num
 
 export interface LoadSceneOptions {
   docId?: string;
+  /** Optional revision UUID binding so historical revision drift/encoder refreshes query `?revId=`. */
+  revId?: string;
   layoutId?: string;
   rasterBindings?: Readonly<Record<string, string>>;
   tileDescriptors?: readonly TileStreamDescriptor[];
@@ -2661,6 +2664,7 @@ export class XCadViewer {
     const record: ViewerSceneRecord = {
       sceneKey,
       docId: options.docId ?? null,
+      revId: options.revId ?? prevRecord?.revId ?? null,
       layoutId: options.layoutId ?? null,
       client: activeClient,
       summary,
@@ -2782,7 +2786,7 @@ export class XCadViewer {
   ): Promise<void> {
     if (this.disposed || !record.docId || !record.layoutId) return;
     try {
-      const detail = await client.getDrawing(record.docId);
+      const detail = await client.getDrawing(record.docId, record.revId ?? undefined);
       if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
       const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
       if (!layout) return;
@@ -2816,6 +2820,7 @@ export class XCadViewer {
 
       await this.loadSceneBuffer(record.sceneKey, freshBuf, {
         docId: record.docId,
+        ...(record.revId ? { revId: record.revId } : {}),
         layoutId: record.layoutId,
         client,
         ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
@@ -2866,7 +2871,7 @@ export class XCadViewer {
       if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
       void (async () => {
         try {
-          const detail = await client.getDrawing(record.docId!);
+          const detail = await client.getDrawing(record.docId!, record.revId ?? undefined);
           if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
           const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
           if (!layout) return;
@@ -2875,6 +2880,7 @@ export class XCadViewer {
             if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
             await this.loadSceneBuffer(record.sceneKey, freshBuf, {
               docId: record.docId!,
+              ...(record.revId ? { revId: record.revId } : {}),
               layoutId: record.layoutId!,
               client,
               ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
@@ -3358,6 +3364,65 @@ export class XCadViewer {
     this.options.onPointerMove?.(this.camera.screenToWorld(x, y));
     this.scheduleRender();
     this.updateActiveTileStreamer();
+  }
+
+  /** Returns the underlying WebGL2 canvas element (used by non-blocking problem snapshot cropping). */
+  getCanvasElement(): HTMLCanvasElement {
+    return this.canvas;
+  }
+
+  /**
+   * Non-blockingly waits up to `maxWaitMs` (default `300ms`) when the active `ProgressiveLod0`
+   * scene has visible tiles intersecting `bboxWcs` expanded by `35%` currently mounting.
+   * Returns `true` if all intersecting tiles are ready, or `false` if the time budget elapsed.
+   */
+  async waitForRegionTilesReady(
+    bboxWcs: readonly [number, number, number, number],
+    maxWaitMs = 300,
+    sceneKey = this.activeSceneKey,
+  ): Promise<boolean> {
+    if (this.disposed) return false;
+    const record = this.sceneRecords.get(sceneKey);
+    if (
+      !record ||
+      record.summary.mode !== XCF_MODE_PROGRESSIVE_LOD0 ||
+      !record.tileStreamer
+    ) {
+      return true;
+    }
+
+    const spanX = Math.max(1e-6, Math.abs(bboxWcs[2] - bboxWcs[0]));
+    const spanY = Math.max(1e-6, Math.abs(bboxWcs[3] - bboxWcs[1]));
+    const padX = spanX * 0.35;
+    const padY = spanY * 0.35;
+    const ox = record.summary.head.originF64[0];
+    const oy = record.summary.head.originF64[1];
+    const expandedRte: [number, number, number, number] = [
+      Math.min(bboxWcs[0], bboxWcs[2]) - padX - ox,
+      Math.min(bboxWcs[1], bboxWcs[3]) - padY - oy,
+      Math.max(bboxWcs[0], bboxWcs[2]) + padX - ox,
+      Math.max(bboxWcs[1], bboxWcs[3]) + padY - oy,
+    ];
+
+    if (!record.tileStreamer.hasPendingOrInFlightTilesIntersectingRte(expandedRte)) {
+      return true;
+    }
+
+    const deadline = Date.now() + Math.max(0, maxWaitMs);
+    while (!this.disposed && Date.now() < deadline) {
+      const current = this.sceneRecords.get(sceneKey);
+      if (
+        !current?.tileStreamer ||
+        !current.tileStreamer.hasPendingOrInFlightTilesIntersectingRte(expandedRte)
+      ) {
+        return true;
+      }
+      const stepMs = Math.min(24, Math.max(4, deadline - Date.now()));
+      await new Promise((resolve) => setTimeout(resolve, stepMs));
+    }
+
+    const finalRecord = this.sceneRecords.get(sceneKey);
+    return !finalRecord?.tileStreamer?.hasPendingOrInFlightTilesIntersectingRte(expandedRte);
   }
 
   /** Releases all WebGL2 handles, DOM listeners, ResizeObserver, rAF, TileStreamers, and owned Worker/Context. */

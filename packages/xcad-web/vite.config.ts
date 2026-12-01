@@ -46,6 +46,11 @@ export default defineConfig({
         target: apiTarget,
         changeOrigin: true,
       },
+      '/ws': {
+        target: apiTarget,
+        ws: true,
+        changeOrigin: true,
+      },
       '/healthz': {
         target: apiTarget,
         changeOrigin: true,
@@ -59,6 +64,11 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: apiTarget,
+        changeOrigin: true,
+      },
+      '/ws': {
+        target: apiTarget,
+        ws: true,
         changeOrigin: true,
       },
       '/healthz': {

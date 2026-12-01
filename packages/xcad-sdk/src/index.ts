@@ -5,26 +5,48 @@ import type {
   DrawingSummaryDto,
   HealthStatus,
   LayoutTilesManifestDto,
+  RevisionSummaryDto,
+  SnapshotUploadDto,
   XCadClientOptions,
 } from './types.js';
-import { DEFAULT_MARKUP_STYLE } from './markup/types.js';
+import {
+  deserializeAnnotationDto,
+  deserializeAnnotationReplyDto,
+} from './markup/deserialize.js';
 import type {
-  AnnotationDriftDiagnostic,
   AnnotationItem,
-  AnnotationReplyItem,
   BookmarkItem,
   CreateAnnotationPayload,
   CreateBookmarkPayload,
-  DriftState,
-  MarkupAnchor,
-  MarkupKind,
-  MarkupStatus,
-  MarkupStyle,
+  CreateReplyPayload,
   PatchAnnotationPayload,
+  ReanchorAnnotationPayload,
+  ReanchorPendingDto,
+  ReplyCreatedDto,
   ReviewerRole,
   SessionInfoDto,
 } from './markup/types.js';
-import { ZERO_HANDLE_HEX } from './markup/ent0-table.js';
+
+/** Structured HTTP `409 Conflict` error returned on same-field concurrent annotation edits. */
+export class AnnotationConflictError extends Error {
+  readonly status = 409 as const;
+  readonly latest: AnnotationItem;
+  readonly conflictingFields: string[];
+  readonly deleted: boolean;
+
+  constructor(
+    message: string,
+    latest: AnnotationItem,
+    conflictingFields: string[],
+    deleted: boolean,
+  ) {
+    super(message);
+    this.name = 'AnnotationConflictError';
+    this.latest = latest;
+    this.conflictingFields = conflictingFields;
+    this.deleted = deleted;
+  }
+}
 
 export const SDK_VERSION = '0.1.0';
 
@@ -82,7 +104,10 @@ export * from './measurement.js';
 export * from './compare-overlay.js';
 export * from './markup/types.js';
 export * from './markup/ent0-table.js';
+export * from './markup/deserialize.js';
 export * from './markup/manager.js';
+export * from './collab/collab-client.js';
+export * from './collab/snapshot-crop.js';
 export { CadCamera } from './camera.js';
 export {
   ATLAS_SIZE,
@@ -184,6 +209,25 @@ export class XCadClient {
     if (identity.userSub !== undefined) this.userSub = identity.userSub;
     if (identity.userName !== undefined) this.userName = identity.userName;
     if (identity.userRole !== undefined) this.userRole = identity.userRole;
+  }
+
+  /** Returns the configured API base URL (empty string means same-origin). */
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  /** Returns the configured Bearer auth token if present. */
+  getAuthToken(): string | undefined {
+    return this.authToken;
+  }
+
+  /** Returns the current Open-mode identity overrides. */
+  getUserIdentity(): { userSub?: string; userName?: string; userRole?: ReviewerRole } {
+    const out: { userSub?: string; userName?: string; userRole?: ReviewerRole } = {};
+    if (this.userSub !== undefined) out.userSub = this.userSub;
+    if (this.userName !== undefined) out.userName = this.userName;
+    if (this.userRole !== undefined) out.userRole = this.userRole;
+    return out;
   }
 
   private assertActive(): void {
@@ -297,11 +341,12 @@ export class XCadClient {
     return (await response.json()) as DrawingSummaryDto[];
   }
 
-  /** Fetches drawing metadata and layout directory via `GET /api/v1/drawings/{doc_id}`. */
-  async getDrawing(docId: string): Promise<DrawingDetailDto> {
+  /** Fetches drawing metadata and layout directory via `GET /api/v1/drawings/{doc_id}[?revId=...]`. */
+  async getDrawing(docId: string, revId?: string): Promise<DrawingDetailDto> {
     this.assertActive();
+    const qs = revId ? `?revId=${encodeURIComponent(revId)}` : '';
     const response = await this.fetchFn(
-      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}`),
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}${qs}`),
       {
         method: 'GET',
         headers: this.buildHeaders({ Accept: 'application/json' }),
@@ -309,6 +354,56 @@ export class XCadClient {
     );
     if (!response.ok) {
       throw new Error(await readApiErrorMessage(response, 'Failed to fetch drawing'));
+    }
+    return (await response.json()) as DrawingDetailDto;
+  }
+
+  /** Lists all revisions for a drawing (`rev_no DESC`) via `GET /api/v1/drawings/{doc_id}/revisions`. */
+  async listRevisions(docId: string): Promise<RevisionSummaryDto[]> {
+    this.assertActive();
+    const response = await this.fetchFn(
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/revisions`),
+      {
+        method: 'GET',
+        headers: this.buildHeaders({ Accept: 'application/json' }),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to list revisions'));
+    }
+    return (await response.json()) as RevisionSummaryDto[];
+  }
+
+  /**
+   * Uploads a new revision (`V2+`) to an existing `doc_id` via multipart
+   * `POST /api/v1/drawings/{doc_id}/revisions`.
+   */
+  async uploadRevision(
+    docId: string,
+    cadFile: Blob,
+    cadFilename?: string,
+    companionImages?: readonly CompanionImageUpload[],
+  ): Promise<DrawingDetailDto> {
+    this.assertActive();
+    const form = new FormData();
+    const resolvedName =
+      cadFilename ?? (cadFile instanceof File && cadFile.name ? cadFile.name : 'drawing.dxf');
+    form.append('file', cadFile, resolvedName);
+    if (companionImages && companionImages.length > 0) {
+      for (const img of companionImages) {
+        form.append('images', img.file, img.filename);
+      }
+    }
+    const response = await this.fetchFn(
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/revisions`),
+      {
+        method: 'POST',
+        headers: this.buildHeaders({ Accept: 'application/json' }),
+        body: form,
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to upload drawing revision'));
     }
     return (await response.json()) as DrawingDetailDto;
   }
@@ -350,20 +445,22 @@ export class XCadClient {
   }
 
   /**
-   * Stage-2 companion raster image upload via `POST /api/v1/drawings/{doc_id}/images`.
+   * Stage-2 companion raster image upload via `POST /api/v1/drawings/{doc_id}/images[?revId=...]`.
    * Returns updated `DrawingDetailDto` (`missingImages`, `rasterBindings`) without re-encoding XCF.
    */
   async uploadCompanionImages(
     docId: string,
     images: readonly CompanionImageUpload[],
+    revId?: string,
   ): Promise<DrawingDetailDto> {
     this.assertActive();
     const form = new FormData();
     for (const img of images) {
       form.append('images', img.file, img.filename);
     }
+    const qs = revId ? `?revId=${encodeURIComponent(revId)}` : '';
     const response = await this.fetchFn(
-      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/images`),
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/images${qs}`),
       {
         method: 'POST',
         headers: this.buildHeaders({ Accept: 'application/json' }),
@@ -639,10 +736,150 @@ export class XCadClient {
         body: JSON.stringify({ baseRev: payload.baseRev, patch: wirePatch }),
       },
     );
+    if (response.status === 409) {
+      throw await parseConflictError(response, 'Concurrent annotation edit conflict');
+    }
     if (!response.ok) {
       throw new Error(await readApiErrorMessage(response, 'Failed to patch annotation'));
     }
     return deserializeAnnotationDto(await response.json());
+  }
+
+  /**
+   * Appends a review reply (with optional role-gated `statusTransition`) via
+   * `POST /api/v1/drawings/{doc_id}/annotations/{annotation_id}/replies`.
+   */
+  async addAnnotationReply(
+    docId: string,
+    annotationId: string,
+    payload: CreateReplyPayload,
+  ): Promise<ReplyCreatedDto> {
+    this.assertActive();
+    const wireBody: Record<string, unknown> = { body: payload.body };
+    if (payload.statusTransition !== undefined && payload.statusTransition !== null) {
+      wireBody['statusTransition'] = payload.statusTransition;
+    }
+    if (payload.baseRev !== undefined) {
+      wireBody['baseRev'] = payload.baseRev;
+    }
+    const response = await this.fetchFn(
+      this.resolveUrl(
+        `/api/v1/drawings/${encodeURIComponent(docId)}/annotations/${encodeURIComponent(annotationId)}/replies`,
+      ),
+      {
+        method: 'POST',
+        headers: this.buildHeaders({
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify(wireBody),
+      },
+    );
+    if (response.status === 409) {
+      throw await parseConflictError(response, 'Concurrent status conflict on reply');
+    }
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to add annotation reply'));
+    }
+    const raw = (await response.json()) as { annotation: unknown; reply: unknown };
+    const annotation = deserializeAnnotationDto(raw.annotation);
+    const reply = deserializeAnnotationReplyDto(raw.reply, annotation.annotationId);
+    return { annotation, reply };
+  }
+
+  /**
+   * One-click re-snap for a `moved` annotation onto `targetRevId` via
+   * `POST /api/v1/drawings/{doc_id}/annotations/{annotation_id}/reanchor`.
+   * Returns `ReanchorPendingDto` on HTTP 202 when target revision tiles are still building.
+   */
+  async reanchorAnnotation(
+    docId: string,
+    annotationId: string,
+    payload: ReanchorAnnotationPayload,
+  ): Promise<AnnotationItem | ReanchorPendingDto> {
+    this.assertActive();
+    const response = await this.fetchFn(
+      this.resolveUrl(
+        `/api/v1/drawings/${encodeURIComponent(docId)}/annotations/${encodeURIComponent(annotationId)}/reanchor`,
+      ),
+      {
+        method: 'POST',
+        headers: this.buildHeaders({
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify({
+          targetRevId: payload.targetRevId,
+          baseRev: payload.baseRev,
+        }),
+      },
+    );
+    if (response.status === 202) {
+      const pending = (await response.json()) as Partial<ReanchorPendingDto>;
+      return {
+        status: 'building',
+        driftPending: true,
+        message: pending.message ?? 'Target revision layout is still building',
+      };
+    }
+    if (response.status === 409) {
+      throw await parseConflictError(response, 'Concurrent geometry conflict during reanchor');
+    }
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to reanchor annotation'));
+    }
+    return deserializeAnnotationDto(await response.json());
+  }
+
+  /**
+   * Uploads a cropped `320x240` PNG problem snapshot into `VolumeKind::ReviewMedia (vol=3)`
+   * via `POST /api/v1/drawings/{doc_id}/snapshots`.
+   */
+  async uploadSnapshot(docId: string, pngBlob: Blob): Promise<SnapshotUploadDto> {
+    this.assertActive();
+    const response = await this.fetchFn(
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/snapshots`),
+      {
+        method: 'POST',
+        headers: this.buildHeaders({
+          Accept: 'application/json',
+          'Content-Type': 'image/png',
+        }),
+        body: pngBlob,
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to upload review snapshot'));
+    }
+    return (await response.json()) as SnapshotUploadDto;
+  }
+
+  /**
+   * Downloads an authorized `vol=3` problem snapshot `Blob` via
+   * `GET /api/v1/drawings/{doc_id}/snapshots/{snapshot_hash_hex}`, preserving
+   * `Authorization: Bearer` & `X-XCad-User-*` headers so thumbnails never 401 in Bearer mode.
+   */
+  async fetchSnapshotBlob(
+    docId: string,
+    snapshotHashHex: string,
+    signal?: AbortSignal,
+  ): Promise<Blob> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const response = await this.fetchFn(
+      this.resolveUrl(
+        `/api/v1/drawings/${encodeURIComponent(docId)}/snapshots/${encodeURIComponent(snapshotHashHex)}`,
+      ),
+      {
+        method: 'GET',
+        headers: this.buildHeaders({ Accept: 'image/png,image/*' }),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to fetch review snapshot'));
+    }
+    return response.blob();
   }
 
   /** Soft-deletes a single annotation (`A-08`) via `DELETE .../annotations/{id}`. */
@@ -783,133 +1020,30 @@ export class XCadClient {
   }
 }
 
-function deserializeAnnotationDto(raw: unknown): AnnotationItem {
-  const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
-  const existingAnchor =
-    r['anchor'] && typeof r['anchor'] === 'object'
-      ? (r['anchor'] as Partial<MarkupAnchor>)
-      : null;
-  const anchorWcsRaw = Array.isArray(r['anchorWcs']) ? (r['anchorWcs'] as number[]) : null;
-  const entityBboxRaw = Array.isArray(r['entityBboxWcs'])
-    ? (r['entityBboxWcs'] as number[])
-    : null;
-  const anchor: MarkupAnchor = existingAnchor
-    ? {
-        mode: existingAnchor.mode === 'entity' ? 'entity' : 'manual_wcs',
-        entityHandleHex: existingAnchor.entityHandleHex ?? ZERO_HANDLE_HEX,
-        viewportId: Number(existingAnchor.viewportId ?? 0),
-        entityGeomHash32: Number(existingAnchor.entityGeomHash32 ?? 0),
-        entityBboxWcs: existingAnchor.entityBboxWcs ?? null,
-        anchorWcs: existingAnchor.anchorWcs ?? [0, 0],
-      }
-    : {
-        mode: r['anchorMode'] === 'entity' ? 'entity' : 'manual_wcs',
-        entityHandleHex:
-          typeof r['entityHandleHex'] === 'string' ? r['entityHandleHex'] : ZERO_HANDLE_HEX,
-        viewportId: Number(r['viewportId'] ?? 0),
-        entityGeomHash32: Number(r['entityGeomHash32'] ?? 0),
-        entityBboxWcs:
-          entityBboxRaw && entityBboxRaw.length >= 4
-            ? [
-                Number(entityBboxRaw[0]),
-                Number(entityBboxRaw[1]),
-                Number(entityBboxRaw[2]),
-                Number(entityBboxRaw[3]),
-              ]
-            : null,
-        anchorWcs:
-          anchorWcsRaw && anchorWcsRaw.length >= 2
-            ? [Number(anchorWcsRaw[0]), Number(anchorWcsRaw[1])]
-            : [0, 0],
-      };
-
-  const geomObj =
-    r['geometry'] && typeof r['geometry'] === 'object'
-      ? (r['geometry'] as { params?: unknown })
-      : null;
-  const params = Array.isArray(geomObj?.params) ? geomObj.params.map(Number) : [];
-  const styleRaw =
-    r['style'] && typeof r['style'] === 'object' ? (r['style'] as Partial<MarkupStyle>) : {};
-  const style: MarkupStyle = { ...DEFAULT_MARKUP_STYLE, ...styleRaw };
-
-  const out: AnnotationItem = {
-    annotationId: String(r['annotationId'] ?? ''),
-    docId: String(r['docId'] ?? ''),
-    createdRevId: String(r['createdRevId'] ?? ''),
-    anchoredRevId: String(r['anchoredRevId'] ?? r['createdRevId'] ?? ''),
-    layoutName: String(r['layoutName'] ?? 'Model'),
-    kind: (typeof r['kind'] === 'string' ? r['kind'] : 'rect') as MarkupKind,
-    anchor,
-    geometry: { params },
-    style,
-    contentText: String(r['contentText'] ?? ''),
-    status: (typeof r['status'] === 'string' ? r['status'] : 'open') as MarkupStatus,
-    severity: (typeof r['severity'] === 'string'
-      ? r['severity']
-      : 'minor') as AnnotationItem['severity'],
-    assignee: String(r['assignee'] ?? ''),
-    authorSub: String(r['authorSub'] ?? ''),
-    authorName: String(r['authorName'] ?? ''),
-    authorRole: (typeof r['authorRole'] === 'string'
-      ? r['authorRole']
-      : 'reviewer') as ReviewerRole,
-    snapshotHashHex: typeof r['snapshotHashHex'] === 'string' ? r['snapshotHashHex'] : null,
-    itemRev: Number(r['itemRev'] ?? 1),
-    createdAtMs: Number(r['createdAtMs'] ?? 0),
-    updatedAtMs: Number(r['updatedAtMs'] ?? 0),
-  };
-
-  if (Array.isArray(r['replies'])) {
-    out.replies = (r['replies'] as Array<Record<string, unknown>>).map(
-      (rep): AnnotationReplyItem => ({
-        replyId: String(rep['replyId'] ?? ''),
-        annotationId: String(rep['annotationId'] ?? out.annotationId),
-        authorSub: String(rep['authorSub'] ?? ''),
-        authorName: String(rep['authorName'] ?? ''),
-        authorRole: (typeof rep['authorRole'] === 'string'
-          ? rep['authorRole']
-          : 'reviewer') as ReviewerRole,
-        body: String(rep['body'] ?? ''),
-        statusTransition:
-          typeof rep['statusTransition'] === 'string'
-            ? (rep['statusTransition'] as MarkupStatus)
-            : null,
-        createdAtMs: Number(rep['createdAtMs'] ?? 0),
-      }),
-    );
-  }
-
-  if (r['drift'] && typeof r['drift'] === 'object') {
-    const d = r['drift'] as Record<string, unknown>;
-    const deltaRaw = Array.isArray(d['suggestedDeltaWcs'])
-      ? (d['suggestedDeltaWcs'] as number[])
-      : null;
-    const bboxRaw = Array.isArray(d['currentBboxWcs'])
-      ? (d['currentBboxWcs'] as number[])
-      : null;
-    const drift: AnnotationDriftDiagnostic = {
-      state: (typeof d['state'] === 'string' ? d['state'] : 'manual_wcs') as DriftState,
-      targetRevId: String(d['targetRevId'] ?? ''),
-      driftPending: Boolean(d['driftPending']),
+async function parseConflictError(
+  response: Response,
+  fallback: string,
+): Promise<AnnotationConflictError> {
+  try {
+    const body = (await response.json()) as {
+      message?: string;
+      latest?: unknown;
+      conflictingFields?: unknown;
+      deleted?: unknown;
     };
-    if (deltaRaw && deltaRaw.length >= 2) {
-      drift.suggestedDeltaWcs = [Number(deltaRaw[0]), Number(deltaRaw[1])];
-    }
-    if (bboxRaw && bboxRaw.length >= 4) {
-      drift.currentBboxWcs = [
-        Number(bboxRaw[0]),
-        Number(bboxRaw[1]),
-        Number(bboxRaw[2]),
-        Number(bboxRaw[3]),
-      ];
-    }
-    if (typeof d['currentGeomHash32'] === 'number') {
-      drift.currentGeomHash32 = d['currentGeomHash32'];
-    }
-    out.drift = drift;
+    const latest = deserializeAnnotationDto(body.latest ?? {});
+    const fields = Array.isArray(body.conflictingFields)
+      ? body.conflictingFields.map(String)
+      : [];
+    const deleted = Boolean(body.deleted);
+    const msg =
+      typeof body.message === 'string' && body.message.trim().length > 0
+        ? body.message
+        : fallback;
+    return new AnnotationConflictError(msg, latest, fields, deleted);
+  } catch {
+    return new AnnotationConflictError(fallback, deserializeAnnotationDto({}), [], false);
   }
-
-  return out;
 }
 
 async function readApiErrorMessage(response: Response, fallback: string): Promise<string> {

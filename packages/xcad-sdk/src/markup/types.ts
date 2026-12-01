@@ -233,6 +233,36 @@ export interface PatchAnnotationPayload {
   };
 }
 
+export interface CreateReplyPayload {
+  body: string;
+  statusTransition?: MarkupStatus | null;
+  baseRev?: number;
+}
+
+export interface ReplyCreatedDto {
+  annotation: AnnotationItem;
+  reply: AnnotationReplyItem;
+}
+
+export interface ReanchorAnnotationPayload {
+  targetRevId: string;
+  baseRev: number;
+}
+
+export interface ReanchorPendingDto {
+  status: 'building';
+  driftPending: true;
+  message: string;
+}
+
+export interface AnnotationConflictPayload {
+  error: string;
+  message: string;
+  latest: AnnotationItem;
+  conflictingFields: string[];
+  deleted: boolean;
+}
+
 export interface BookmarkItem {
   bookmarkId: string;
   docId: string;

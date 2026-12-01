@@ -208,6 +208,29 @@ export class TileStreamer {
   }
 
   /**
+   * Returns `true` when any unmounted tile intersecting `bboxRte` is actively in-flight or queued.
+   * Used by the progressive-tile-aware `vol=3` problem snapshot helper to wait briefly (`<= 300ms`)
+   * for crisp detail tiles before cropping.
+   */
+  hasPendingOrInFlightTilesIntersectingRte(
+    bboxRte: readonly [number, number, number, number],
+  ): boolean {
+    if (this.disposed || this.tilesById.size === 0) return false;
+    for (const tileId of this.inFlight.keys()) {
+      const desc = this.tilesById.get(tileId);
+      if (desc && !this.mountedTileIds.has(tileId) && rectsIntersect(desc.bboxRte, bboxRte)) {
+        return true;
+      }
+    }
+    for (const desc of this.pendingQueue) {
+      if (!this.mountedTileIds.has(desc.tileId) && rectsIntersect(desc.bboxRte, bboxRte)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /**
    * Computes visible RTE viewport bounds from `camera`, aborts panned-away in-flight requests,
    * and enqueues visible unmounted tiles ordered by distance to camera center.
    */

@@ -96,6 +96,13 @@ watch(
           <RiFile3Line class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
           <span class="overflow-hidden text-ellipsis whitespace-nowrap">{{ doc.title }}</span>
           <span
+            v-if="doc.revNo != null && doc.revNo > 0"
+            class="font-mono text-meta opacity-80 shrink-0 tabular-nums"
+            :data-testid="`doc-tab-rev-${doc.docId}`"
+          >
+            V{{ doc.revNo }}
+          </span>
+          <span
             v-if="
               doc.docId === activeDocId &&
               tileProgress &&
