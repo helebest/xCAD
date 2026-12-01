@@ -433,6 +433,7 @@ export class SharedGpuContext {
         'u_alpha',
         'u_forceOpaque',
         'u_renderMode',
+        'u_monochrome',
         'u_colorOverride',
       ],
       true,
@@ -1021,6 +1022,136 @@ export class SharedGpuContext {
     }
 
     return { width: w, height: h, bitmap, imageData };
+  }
+
+  /**
+   * Allocates an isolated transient offscreen capture FBO (with adaptive `2x/4x` MSAA +
+   * single-sample resolve FBO), executes `drawFn(fboTarget, w, h)`, blits MSAA -> resolve,
+   * reads back top-left-oriented RGBA pixels, and destroys all transient handles in `finally`.
+   *
+   * Strict invariants (`O-02 / O-04`):
+   * - Never resizes `main-fbo` (`fboMsaa`) or emits `sharedBytes` (zero `GpuResourcePool` eviction).
+   * - Clamps target dimensions proportionally within `min(gl.MAX_RENDERBUFFER_SIZE, 4096)`.
+   * - Preserves `getAllocatedResourceCount()` identically before and after (even if `drawFn` throws).
+   */
+  withTransientCaptureFbo(
+    requestedWidth: number,
+    requestedHeight: number,
+    requestedSamples: number | undefined,
+    drawFn: (targetFbo: WebGLFramebuffer, width: number, height: number, samples: number) => void,
+  ): { width: number; height: number; samples: number; pixels: Uint8ClampedArray } {
+    if (this.disposed || this.contextLost) {
+      throw new Error('SharedGpuContext is unavailable for offscreen capture');
+    }
+    const gl = this.gl;
+    const rawMaxRb = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE ?? 0x84e8) ?? 4096);
+    const maxDim =
+      Number.isFinite(rawMaxRb) && rawMaxRb > 0 ? Math.min(Math.floor(rawMaxRb), 4096) : 4096;
+
+    let w = Math.max(1, Math.floor(requestedWidth));
+    let h = Math.max(1, Math.floor(requestedHeight));
+    if (w > maxDim || h > maxDim) {
+      const scale = maxDim / Math.max(w, h);
+      w = Math.max(1, Math.floor(w * scale));
+      h = Math.max(1, Math.floor(h * scale));
+    }
+
+    const adaptiveSamples =
+      w * h > 2048 * 2048 ? Math.min(2, this.maxSamples) : Math.min(4, this.maxSamples);
+    const effSamples =
+      requestedSamples !== undefined && Number.isFinite(requestedSamples) && requestedSamples >= 0
+        ? Math.min(Math.floor(requestedSamples), this.maxSamples)
+        : adaptiveSamples;
+
+    const fboCapMsaa = this.allocFbo();
+    const capColorRb = this.allocRenderbuffer();
+    const capDepthStencilRb = this.allocRenderbuffer();
+    let fboCapResolve: WebGLFramebuffer | null = null;
+    let capResolveColorRb: WebGLRenderbuffer | null = null;
+
+    try {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboCapMsaa);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, capColorRb);
+      if (effSamples > 0) {
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, effSamples, gl.RGBA8, w, h);
+      } else {
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
+      }
+      gl.framebufferRenderbuffer(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.RENDERBUFFER,
+        capColorRb,
+      );
+
+      gl.bindRenderbuffer(gl.RENDERBUFFER, capDepthStencilRb);
+      if (effSamples > 0) {
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, effSamples, gl.DEPTH24_STENCIL8, w, h);
+      } else {
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, w, h);
+      }
+      gl.framebufferRenderbuffer(
+        gl.FRAMEBUFFER,
+        gl.DEPTH_STENCIL_ATTACHMENT,
+        gl.RENDERBUFFER,
+        capDepthStencilRb,
+      );
+
+      if (effSamples > 0) {
+        fboCapResolve = this.allocFbo();
+        capResolveColorRb = this.allocRenderbuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fboCapResolve);
+        gl.bindRenderbuffer(gl.RENDERBUFFER, capResolveColorRb);
+        gl.renderbufferStorage(gl.RENDERBUFFER, gl.RGBA8, w, h);
+        gl.framebufferRenderbuffer(
+          gl.FRAMEBUFFER,
+          gl.COLOR_ATTACHMENT0,
+          gl.RENDERBUFFER,
+          capResolveColorRb,
+        );
+      }
+
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fboCapMsaa);
+
+      drawFn(fboCapMsaa, w, h, effSamples);
+
+      const readSourceFbo = fboCapResolve ?? fboCapMsaa;
+      if (fboCapResolve) {
+        gl.disable(gl.SCISSOR_TEST);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, fboCapMsaa);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER ?? gl.FRAMEBUFFER, fboCapResolve);
+        gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      }
+
+      const rawPixels = new Uint8Array(w * h * 4);
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER ?? gl.FRAMEBUFFER, readSourceFbo);
+      if (typeof gl.readPixels === 'function') {
+        gl.readPixels(0, 0, w, h, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, rawPixels);
+      }
+
+      // Flip Y from WebGL bottom-left origin to Canvas 2D top-left origin.
+      const flipped = new Uint8ClampedArray(w * h * 4);
+      const rowBytes = w * 4;
+      for (let y = 0; y < h; y += 1) {
+        const srcRow = (h - 1 - y) * rowBytes;
+        const dstRow = y * rowBytes;
+        flipped.set(rawPixels.subarray(srcRow, srcRow + rowBytes), dstRow);
+      }
+
+      return { width: w, height: h, samples: effSamples, pixels: flipped };
+    } finally {
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      if (this.fbWidth > 0 && this.fbHeight > 0) {
+        gl.viewport(0, 0, this.fbWidth, this.fbHeight);
+      }
+      this.freeFbo(fboCapResolve);
+      this.freeRenderbuffer(capResolveColorRb);
+      this.freeFbo(fboCapMsaa);
+      this.freeRenderbuffer(capColorRb);
+      this.freeRenderbuffer(capDepthStencilRb);
+    }
   }
 
   /** Returns the total number of live WebGL2 handles owned directly by this `SharedGpuContext`. */

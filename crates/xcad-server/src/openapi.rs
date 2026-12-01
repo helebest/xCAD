@@ -1,0 +1,862 @@
+use crate::annotations::{
+    self, annotation_record_to_dto, reply_record_to_dto, AnnotationDto, AppJson,
+    ConflictResponseDto, LayoutFilterQuery,
+};
+use crate::auth::{
+    issue_bearer_token_v2, sanitize_display_name, AuthError, AuthMode, BearerV2Claims,
+    SessionIdentity, UserRole,
+};
+use crate::{now_epoch_ms, ApiError, AppState, DrawingSummaryDto};
+use axum::{
+    extract::{Extension, Path as AxumPath, Query, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
+    routing::{get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use uuid::Uuid;
+use xcad_core::{decode_header_and_raw_chunks, parse_chunks, XcfSceneHead, TAG_HEAD};
+use xcad_storage::{
+    AnnotationMutationOutcome, AnnotationPatchInput, NewAnnotationReplyInput, ReplyMutationOutcome,
+    VolumeKind,
+};
+
+const DEFAULT_PAGE_LIMIT: usize = 50;
+const MAX_PAGE_LIMIT: usize = 200;
+const DEFAULT_TOKEN_TTL_SECS: u64 = 900;
+const MIN_TOKEN_TTL_SECS: u64 = 60;
+const MAX_TOKEN_TTL_SECS: u64 = 3600;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CursorPageQuery {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenApiAnnotationsQuery {
+    pub limit: Option<usize>,
+    pub cursor: Option<String>,
+    pub layout_name: Option<String>,
+    pub layout_id: Option<String>,
+    pub target_rev_id: Option<String>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenApiLayoutsQuery {
+    pub rev_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaginatedResponse<T> {
+    pub items: Vec<T>,
+    pub next_cursor: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenApiLayoutExtentsDto {
+    pub layout_id: String,
+    pub layout_index: i64,
+    pub name: String,
+    pub is_paper: bool,
+    pub prim_count: u32,
+    pub conversion_state: String,
+    pub xcf_url: String,
+    pub origin_wcs: Option<[f64; 2]>,
+    pub bbox_wcs: Option<[f64; 4]>,
+    pub insunits: Option<u16>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenApiLayoutsResponseDto {
+    pub doc_id: String,
+    pub rev_id: Option<String>,
+    pub rev_no: Option<i64>,
+    pub layouts: Vec<OpenApiLayoutExtentsDto>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionStatusRequest {
+    pub status: String,
+    pub base_rev: i64,
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssueSessionTokenRequest {
+    pub sub: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    #[serde(default = "default_token_role")]
+    pub role: UserRole,
+    #[serde(default)]
+    pub doc_scope: Option<String>,
+    #[serde(default)]
+    pub watermark_enforced: bool,
+    pub ttl_secs: Option<u64>,
+}
+
+const fn default_token_role() -> UserRole {
+    UserRole::Viewer
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IssuedSessionTokenDto {
+    pub token: String,
+    pub token_type: &'static str,
+    pub expires_at_unix_secs: u64,
+    pub ttl_secs: u64,
+    pub sub: String,
+    pub display_name: String,
+    pub role: String,
+    pub doc_scope: Option<String>,
+    pub watermark_enforced: bool,
+}
+
+fn parse_limit(raw: Option<usize>) -> Result<usize, ApiError> {
+    match raw {
+        None => Ok(DEFAULT_PAGE_LIMIT),
+        Some(0) => Err(ApiError::bad_request("limit must be >= 1")),
+        Some(n) => Ok(n.min(MAX_PAGE_LIMIT)),
+    }
+}
+
+fn parse_keyset_cursor(raw: &str) -> Result<(i64, String), ApiError> {
+    let trimmed = raw.trim();
+    let Some((ts_str, hex_id)) = trimmed.split_once(':') else {
+        return Err(ApiError::bad_request("invalid pagination cursor format"));
+    };
+    let ts = ts_str
+        .parse::<i64>()
+        .map_err(|_| ApiError::bad_request("invalid pagination cursor timestamp"))?;
+    let bytes = hex::decode(hex_id)
+        .map_err(|_| ApiError::bad_request("invalid pagination cursor hex id"))?;
+    let id = String::from_utf8(bytes)
+        .map_err(|_| ApiError::bad_request("invalid pagination cursor utf8 id"))?;
+    if id.is_empty() {
+        return Err(ApiError::bad_request("invalid pagination cursor empty id"));
+    }
+    Ok((ts, id))
+}
+
+fn format_keyset_cursor(ts: i64, id: &str) -> String {
+    format!("{ts}:{}", hex::encode(id.as_bytes()))
+}
+
+fn extract_head_from_xcf(xcf_raw_bytes: &[u8]) -> Option<XcfSceneHead> {
+    let (hdr, raw_chunks) = decode_header_and_raw_chunks(xcf_raw_bytes).ok()?;
+    let chunks = parse_chunks(&raw_chunks, hdr.chunk_count).ok()?;
+    for ch in chunks {
+        if ch.tag == TAG_HEAD && ch.payload.len() == core::mem::size_of::<XcfSceneHead>() {
+            let head: XcfSceneHead = bytemuck::pod_read_unaligned(ch.payload);
+            return Some(head);
+        }
+    }
+    None
+}
+
+fn validate_status(status: &str) -> Result<(), ApiError> {
+    if matches!(
+        status,
+        "open" | "replied" | "resolved" | "closed" | "reopened"
+    ) {
+        Ok(())
+    } else {
+        Err(ApiError::bad_request(format!(
+            "invalid annotation status '{status}'"
+        )))
+    }
+}
+
+/// `GET /openapi/v1/drawings?limit=&cursor=` (keyset cursor paginated, respects `doc_scope`).
+async fn openapi_list_drawings_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    Query(q): Query<CursorPageQuery>,
+) -> Result<Json<PaginatedResponse<DrawingSummaryDto>>, ApiError> {
+    let limit = parse_limit(q.limit)?;
+    let cursor_opt = match q.cursor {
+        Some(ref raw) if !raw.trim().is_empty() => {
+            parse_keyset_cursor(raw)?;
+            Some(raw.trim().to_string())
+        }
+        _ => None,
+    };
+
+    let repo = Arc::clone(&state.repo);
+    let doc_scope = identity.doc_scope;
+    let page = tokio::task::spawn_blocking(move || {
+        repo.list_documents_page(limit, cursor_opt.as_deref(), doc_scope.as_deref())
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+    .map_err(|e| ApiError::internal(format!("failed listing paginated documents: {e}")))?;
+
+    let items = page
+        .items
+        .into_iter()
+        .map(|d| DrawingSummaryDto {
+            doc_id: d.doc_id,
+            title: d.title,
+            latest_rev_id: d.latest_rev_id,
+            created_at_ms: d.created_at_ms,
+            updated_at_ms: d.updated_at_ms,
+        })
+        .collect();
+
+    Ok(Json(PaginatedResponse {
+        items,
+        next_cursor: page.next_cursor,
+        limit,
+    }))
+}
+
+/// `GET /openapi/v1/drawings/{doc_id}/layouts` — layout extents metadata decoded from `HEAD`.
+async fn openapi_list_layouts_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath(doc_id): AxumPath<String>,
+    Query(q): Query<OpenApiLayoutsQuery>,
+) -> Result<Json<OpenApiLayoutsResponseDto>, ApiError> {
+    identity.check_doc_scope(&doc_id)?;
+
+    let repo = Arc::clone(&state.repo);
+    let pack = Arc::clone(&state.pack);
+    let doc_c = doc_id.clone();
+    let rev_opt = q.rev_id;
+
+    let result = tokio::task::spawn_blocking(
+        move || -> Result<Option<OpenApiLayoutsResponseDto>, ApiError> {
+            let detail = match rev_opt {
+                Some(ref rid) if !rid.trim().is_empty() => {
+                    repo.get_document_revision_detail(&doc_c, rid.trim())
+                }
+                _ => repo.get_document_detail(&doc_c),
+            }
+            .map_err(|e| ApiError::internal(format!("failed loading drawing layouts: {e}")))?;
+
+            let Some(detail) = detail else {
+                return Ok(None);
+            };
+
+            let mut layouts = Vec::with_capacity(detail.layouts.len());
+            for lay in detail.layouts {
+                let head = if lay.conversion_state == "ready" && lay.xcf_stored_len > 0 {
+                    pack.read_slice_decoded(VolumeKind::Xcf2d, lay.xcf_vol_seq, lay.xcf_offset)
+                        .ok()
+                        .and_then(|bytes| extract_head_from_xcf(&bytes))
+                } else {
+                    None
+                };
+                let xcf_url = format!("/api/v1/drawings/{doc_c}/layouts/{}/xcf", lay.layout_id);
+                layouts.push(OpenApiLayoutExtentsDto {
+                    layout_id: lay.layout_id,
+                    layout_index: lay.layout_index,
+                    name: lay.name,
+                    is_paper: lay.is_paper,
+                    prim_count: lay.prim_count,
+                    conversion_state: lay.conversion_state,
+                    xcf_url,
+                    origin_wcs: head.map(|h| h.origin_f64),
+                    bbox_wcs: head.map(|h| h.wcs_extents),
+                    insunits: head.map(|h| h.ins_units),
+                });
+            }
+
+            Ok(Some(OpenApiLayoutsResponseDto {
+                doc_id: detail.document.doc_id,
+                rev_id: detail.revision.as_ref().map(|r| r.rev_id.clone()),
+                rev_no: detail.revision.as_ref().map(|r| r.rev_no),
+                layouts,
+            }))
+        },
+    )
+    .await
+    .map_err(|e| ApiError::internal(format!("layout metadata task join error: {e}")))??;
+
+    let Some(dto) = result else {
+        return Err(ApiError::not_found(format!("drawing '{doc_id}' not found")));
+    };
+    Ok(Json(dto))
+}
+
+/// `GET /openapi/v1/drawings/{doc_id}/annotations?limit=&cursor=&layoutName=&layoutId=&status=&targetRevId=`
+async fn openapi_list_annotations_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath(doc_id): AxumPath<String>,
+    Query(q): Query<OpenApiAnnotationsQuery>,
+) -> Result<Json<PaginatedResponse<AnnotationDto>>, ApiError> {
+    let limit = parse_limit(q.limit)?;
+    let parsed_cursor = match q.cursor {
+        Some(ref raw) if !raw.trim().is_empty() => Some(parse_keyset_cursor(raw)?),
+        _ => None,
+    };
+    if let Some(ref st) = q.status {
+        if !st.trim().is_empty() {
+            validate_status(st.trim())?;
+        }
+    }
+
+    let filter = LayoutFilterQuery {
+        layout_name: q.layout_name,
+        layout_id: q.layout_id,
+        target_rev_id: q.target_rev_id,
+    };
+    let Json(mut all) = annotations::list_annotations_handler(
+        State(state),
+        Extension(identity),
+        AxumPath(doc_id),
+        Query(filter),
+    )
+    .await?;
+
+    if let Some(ref st) = q.status {
+        let target_st = st.trim();
+        if !target_st.is_empty() {
+            all.retain(|item| item.status == target_st);
+        }
+    }
+
+    // Ensure deterministic keyset order `(created_at_ms ASC, annotation_id ASC)`.
+    all.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.annotation_id.cmp(&b.annotation_id))
+    });
+
+    if let Some((c_ts, c_id)) = parsed_cursor {
+        all.retain(|item| {
+            item.created_at_ms > c_ts || (item.created_at_ms == c_ts && item.annotation_id > c_id)
+        });
+    }
+
+    let has_more = all.len() > limit;
+    if has_more {
+        all.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        all.last()
+            .map(|last| format_keyset_cursor(last.created_at_ms, &last.annotation_id))
+    } else {
+        None
+    };
+
+    Ok(Json(PaginatedResponse {
+        items: all,
+        next_cursor,
+        limit,
+    }))
+}
+
+/// `POST /openapi/v1/drawings/{doc_id}/annotations/{annotation_id}/status`
+async fn openapi_transition_annotation_status_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath((doc_id, annotation_id)): AxumPath<(String, String)>,
+    AppJson(body): AppJson<TransitionStatusRequest>,
+) -> Result<Response, ApiError> {
+    identity.check_doc_scope(&doc_id)?;
+    if !identity.can_write() {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+    if body.base_rev < 1 {
+        return Err(ApiError::bad_request("baseRev must be >= 1"));
+    }
+    validate_status(&body.status)?;
+    if !identity.can_transition_status(&body.status) {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+
+    let comment = body
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let repo = Arc::clone(&state.repo);
+    let doc_c = doc_id.clone();
+    let ann_c = annotation_id.clone();
+    let target_status = body.status.clone();
+    let base_rev = body.base_rev;
+
+    if let Some(reply_body) = comment {
+        let input = NewAnnotationReplyInput {
+            reply_id: Uuid::new_v4().to_string(),
+            author_sub: identity.sub,
+            author_name: identity.display_name,
+            author_role: identity.role.as_str().to_string(),
+            body: reply_body,
+            status_transition: Some(target_status),
+            base_rev: Some(base_rev),
+            created_at_ms: now_epoch_ms(),
+        };
+        let (outcome, replies) = tokio::task::spawn_blocking(move || {
+            let out = repo
+                .add_annotation_reply(&doc_c, &ann_c, &input)
+                .map_err(|e| ApiError::internal(format!("failed transitioning status: {e}")))?;
+            let replies = repo
+                .get_annotation_raw(&doc_c, &ann_c)
+                .ok()
+                .flatten()
+                .map(|(_, r)| r)
+                .unwrap_or_default();
+            Ok::<_, ApiError>((out, replies))
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
+
+        return match outcome {
+            ReplyMutationOutcome::NotFound => Err(ApiError::not_found(format!(
+                "annotation '{annotation_id}' not found"
+            ))),
+            ReplyMutationOutcome::Deleted { latest } => Ok((
+                StatusCode::CONFLICT,
+                Json(ConflictResponseDto {
+                    error: "conflict",
+                    message: "Cannot transition status on a deleted annotation".to_string(),
+                    latest: annotation_record_to_dto(latest, Vec::new(), None),
+                    conflicting_fields: Vec::new(),
+                    deleted: true,
+                }),
+            )
+                .into_response()),
+            ReplyMutationOutcome::Conflict {
+                latest,
+                conflicting_fields,
+            } => Ok((
+                StatusCode::CONFLICT,
+                Json(ConflictResponseDto {
+                    error: "conflict",
+                    message: "Concurrent status transition conflict".to_string(),
+                    latest: annotation_record_to_dto(latest, replies, None),
+                    conflicting_fields,
+                    deleted: false,
+                }),
+            )
+                .into_response()),
+            ReplyMutationOutcome::Added { annotation, reply } => {
+                let ann_dto = annotation_record_to_dto(annotation, replies, None);
+                let reply_dto = reply_record_to_dto(reply);
+                state.collab.broadcast_room_event(
+                    &doc_id,
+                    &ann_dto.layout_name,
+                    &json!({
+                        "type": "annotation.replied",
+                        "annotation": &ann_dto,
+                        "reply": &reply_dto
+                    }),
+                );
+                Ok((StatusCode::OK, Json(ann_dto)).into_response())
+            }
+        };
+    }
+
+    let patch_input = AnnotationPatchInput {
+        status: Some(target_status),
+        ..AnnotationPatchInput::default()
+    };
+    let (outcome, replies) = tokio::task::spawn_blocking(move || {
+        let out = repo
+            .patch_annotation_optimistic(&doc_c, &ann_c, base_rev, &patch_input, now_epoch_ms())
+            .map_err(|e| ApiError::internal(format!("failed transitioning status: {e}")))?;
+        let replies = repo
+            .get_annotation_raw(&doc_c, &ann_c)
+            .ok()
+            .flatten()
+            .map(|(_, r)| r)
+            .unwrap_or_default();
+        Ok::<_, ApiError>((out, replies))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
+
+    match outcome {
+        AnnotationMutationOutcome::NotFound => Err(ApiError::not_found(format!(
+            "annotation '{annotation_id}' not found"
+        ))),
+        AnnotationMutationOutcome::Deleted { latest } => Ok((
+            StatusCode::CONFLICT,
+            Json(ConflictResponseDto {
+                error: "conflict",
+                message: "Annotation has already been deleted".to_string(),
+                latest: annotation_record_to_dto(latest, Vec::new(), None),
+                conflicting_fields: Vec::new(),
+                deleted: true,
+            }),
+        )
+            .into_response()),
+        AnnotationMutationOutcome::Conflict {
+            latest,
+            conflicting_fields,
+        } => Ok((
+            StatusCode::CONFLICT,
+            Json(ConflictResponseDto {
+                error: "conflict",
+                message: "Concurrent status transition conflict".to_string(),
+                latest: annotation_record_to_dto(latest, replies, None),
+                conflicting_fields,
+                deleted: false,
+            }),
+        )
+            .into_response()),
+        AnnotationMutationOutcome::Updated(updated) => {
+            let ann_dto = annotation_record_to_dto(updated, replies, None);
+            state.collab.broadcast_room_event(
+                &doc_id,
+                &ann_dto.layout_name,
+                &json!({ "type": "annotation.updated", "annotation": &ann_dto }),
+            );
+            Ok((StatusCode::OK, Json(ann_dto)).into_response())
+        }
+    }
+}
+
+/// `POST /openapi/v1/sessions/token` — issues a short-lived signed v2 Bearer token for host embeds.
+async fn openapi_issue_session_token_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AppJson(body): AppJson<IssueSessionTokenRequest>,
+) -> Result<(StatusCode, Json<IssuedSessionTokenDto>), ApiError> {
+    if identity.doc_scope.is_some() {
+        return Err(AuthError::ForbiddenScope.into());
+    }
+    if !matches!(identity.role, UserRole::Admin | UserRole::Reviewer) {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+    if body.role == UserRole::Admin && identity.role != UserRole::Admin {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+
+    let AuthMode::Bearer { ref secret } = state.auth_mode else {
+        return Err(ApiError::bad_request(
+            "Session token issuance requires XCAD_AUTH_MODE=bearer",
+        ));
+    };
+
+    let sub = sanitize_display_name(&body.sub);
+    if sub.is_empty() {
+        return Err(ApiError::bad_request("sub must not be empty"));
+    }
+    let display_name = body
+        .display_name
+        .as_deref()
+        .map(sanitize_display_name)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sub.clone());
+
+    let doc_scope = match body.doc_scope {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad_request(
+                    "docScope must be omitted or non-empty",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+
+    let ttl_secs = match body.ttl_secs {
+        None => DEFAULT_TOKEN_TTL_SECS,
+        Some(0) => return Err(ApiError::bad_request("ttlSecs must be >= 1")),
+        Some(n) => n.clamp(MIN_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS),
+    };
+    let now_secs = state.current_unix_secs();
+    let exp_unix_secs = now_secs.saturating_add(ttl_secs);
+    let watermark_enforced = state.watermark_force || body.watermark_enforced;
+
+    let claims = BearerV2Claims {
+        sub: sub.clone(),
+        display_name: display_name.clone(),
+        role: body.role,
+        watermark_enforced,
+        doc_scope: doc_scope.clone(),
+    };
+    let token = issue_bearer_token_v2(secret, &claims, exp_unix_secs)?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(IssuedSessionTokenDto {
+            token,
+            token_type: "Bearer",
+            expires_at_unix_secs: exp_unix_secs,
+            ttl_secs,
+            sub,
+            display_name,
+            role: body.role.as_str().to_string(),
+            doc_scope,
+            watermark_enforced,
+        }),
+    ))
+}
+
+/// `GET /openapi/v1/openapi.json` — OpenAPI 3.1.0 specification for external host integration (`S-02`).
+async fn openapi_spec_handler() -> Json<Value> {
+    Json(build_openapi_3_1_spec())
+}
+
+#[must_use]
+pub fn build_openapi_3_1_spec() -> Value {
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "xCAD OpenAPI v1",
+            "version": "1.0.0",
+            "description": "Enterprise 2D/3D CAD viewing, layout extents, review annotations, snapshots, and host embed token integration API."
+        },
+        "security": [{ "bearerAuth": [] }],
+        "components": {
+            "securitySchemes": {
+                "bearerAuth": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "bearerFormat": "xCAD-HMAC-v2"
+                }
+            },
+            "schemas": {
+                "DrawingSummary": {
+                    "type": "object",
+                    "required": ["docId", "title", "createdAtMs", "updatedAtMs"],
+                    "properties": {
+                        "docId": { "type": "string" },
+                        "title": { "type": "string" },
+                        "latestRevId": { "type": ["string", "null"] },
+                        "createdAtMs": { "type": "integer" },
+                        "updatedAtMs": { "type": "integer" }
+                    }
+                },
+                "LayoutExtents": {
+                    "type": "object",
+                    "required": ["layoutId", "layoutIndex", "name", "isPaper", "primCount", "conversionState", "xcfUrl"],
+                    "properties": {
+                        "layoutId": { "type": "string" },
+                        "layoutIndex": { "type": "integer" },
+                        "name": { "type": "string" },
+                        "isPaper": { "type": "boolean" },
+                        "primCount": { "type": "integer" },
+                        "conversionState": { "type": "string" },
+                        "xcfUrl": { "type": "string" },
+                        "originWcs": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "bboxWcs": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                        "insunits": { "type": ["integer", "null"] }
+                    }
+                },
+                "Annotation": {
+                    "type": "object",
+                    "required": ["annotationId", "docId", "layoutName", "kind", "status", "itemRev"],
+                    "properties": {
+                        "annotationId": { "type": "string" },
+                        "docId": { "type": "string" },
+                        "createdRevId": { "type": "string" },
+                        "anchoredRevId": { "type": "string" },
+                        "layoutName": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "entityHandleHex": { "type": "string" },
+                        "snapshotHashHex": { "type": ["string", "null"] },
+                        "status": { "type": "string", "enum": ["open", "replied", "resolved", "closed", "reopened"] },
+                        "itemRev": { "type": "integer" }
+                    }
+                },
+                "SessionTokenResponse": {
+                    "type": "object",
+                    "required": ["token", "tokenType", "expiresAtUnixSecs", "ttlSecs", "sub", "role", "watermarkEnforced"],
+                    "properties": {
+                        "token": { "type": "string" },
+                        "tokenType": { "type": "string", "const": "Bearer" },
+                        "expiresAtUnixSecs": { "type": "integer" },
+                        "ttlSecs": { "type": "integer" },
+                        "sub": { "type": "string" },
+                        "displayName": { "type": "string" },
+                        "role": { "type": "string", "enum": ["viewer", "designer", "reviewer", "admin"] },
+                        "docScope": { "type": ["string", "null"] },
+                        "watermarkEnforced": { "type": "boolean" }
+                    }
+                }
+            }
+        },
+        "paths": {
+            "/openapi/v1/openapi.json": {
+                "get": {
+                    "summary": "Retrieve OpenAPI 3.1.0 specification document",
+                    "security": [],
+                    "responses": { "200": { "description": "OpenAPI 3.1.0 JSON specification" } }
+                }
+            },
+            "/openapi/v1/drawings": {
+                "get": {
+                    "summary": "List drawings with keyset cursor pagination",
+                    "parameters": [
+                        { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "cursor", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Paginated drawings list" } }
+                },
+                "post": {
+                    "summary": "Upload a CAD drawing (.dwg/.dxf/.dws/.dwt + optional companion images)",
+                    "responses": { "201": { "description": "Drawing uploaded and converted" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}": {
+                "get": {
+                    "summary": "Fetch drawing detail (optionally for a specific revId)",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "revId", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Drawing detail" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}/revisions": {
+                "get": {
+                    "summary": "List drawing revisions",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Revision summaries" } }
+                },
+                "post": {
+                    "summary": "Upload a new revision for an existing drawing",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "201": { "description": "Revision created" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}/layouts": {
+                "get": {
+                    "summary": "List drawing layouts with Layout-World extents metadata",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "revId", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Layout extents metadata" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}/annotations": {
+                "get": {
+                    "summary": "List annotations with keyset cursor pagination",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
+                        { "name": "cursor", "in": "query", "schema": { "type": "string" } },
+                        { "name": "layoutName", "in": "query", "schema": { "type": "string" } },
+                        { "name": "layoutId", "in": "query", "schema": { "type": "string" } },
+                        { "name": "status", "in": "query", "schema": { "type": "string" } },
+                        { "name": "targetRevId", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Paginated annotations list" } }
+                },
+                "post": {
+                    "summary": "Create a parametric review annotation",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "201": { "description": "Annotation created" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}/annotations/{annotationId}": {
+                "get": {
+                    "summary": "Fetch a single annotation",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Annotation record" } }
+                },
+                "patch": {
+                    "summary": "Optimistically patch annotation fields with baseRev merge",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Annotation updated" }, "409": { "description": "Concurrent field conflict" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}/annotations/{annotationId}/status": {
+                "post": {
+                    "summary": "Transition annotation review status with role guard",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Annotation status updated" } }
+                }
+            },
+            "/openapi/v1/drawings/{docId}/snapshots/{snapshotHashHex}": {
+                "get": {
+                    "summary": "Read an archived vol=3 review snapshot image",
+                    "parameters": [
+                        { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "snapshotHashHex", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": { "200": { "description": "Snapshot image bytes" } }
+                }
+            },
+            "/openapi/v1/sessions/token": {
+                "post": {
+                    "summary": "Issue a short-lived signed v2 Bearer token for host iframe embeds",
+                    "responses": { "201": { "description": "Short-lived session token issued" } }
+                }
+            }
+        }
+    })
+}
+
+/// Mounts the `/openapi/v1/*` route family onto the shared Axum router.
+pub(crate) fn mount_openapi_routes(router: Router<AppState>) -> Router<AppState> {
+    router
+        .route("/openapi/v1/openapi.json", get(openapi_spec_handler))
+        .route(
+            "/openapi/v1/drawings",
+            get(openapi_list_drawings_handler).post(crate::upload_drawing_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}",
+            get(crate::get_drawing_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}/revisions",
+            get(crate::list_revisions_handler).post(crate::upload_revision_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}/layouts",
+            get(openapi_list_layouts_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}/annotations",
+            get(openapi_list_annotations_handler).post(annotations::create_annotation_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}/annotations/{annotation_id}",
+            get(annotations::get_annotation_handler).patch(annotations::patch_annotation_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}/annotations/{annotation_id}/status",
+            post(openapi_transition_annotation_status_handler),
+        )
+        .route(
+            "/openapi/v1/drawings/{doc_id}/snapshots/{snapshot_hash_hex}",
+            get(annotations::get_snapshot_handler),
+        )
+        .route(
+            "/openapi/v1/sessions/token",
+            post(openapi_issue_session_token_handler),
+        )
+}

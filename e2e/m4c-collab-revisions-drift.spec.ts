@@ -189,7 +189,7 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
       await pageReviewer.goto('/');
       const { docId } = await uploadDrawing(pageReviewer, 'm4c_collab_dual.dxf', buildRevisionV1Dxf());
       await expect(pageReviewer.getByTestId('loading-indicator')).toHaveCount(0);
-      await expect(pageReviewer.getByTestId('left-tool-rail').locator('button')).toHaveCount(7);
+      await expect(pageReviewer.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
       // Set Reviewer identity in Open mode
       await pageReviewer.getByTestId('btn-reviewer-identity').click();

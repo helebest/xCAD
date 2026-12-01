@@ -581,6 +581,7 @@ uniform sampler2D u_imageTex;
 uniform float u_alpha;
 uniform int u_forceOpaque;
 uniform int u_renderMode;
+uniform int u_monochrome;
 uniform vec4 u_colorOverride;
 out vec4 outColor;
 
@@ -596,9 +597,14 @@ void main() {
     }
     return;
   }
-  vec3 rgb = (u_colorOverride.a > 0.001)
-    ? mix(tex.rgb, u_colorOverride.rgb, u_colorOverride.a)
-    : tex.rgb;
+  vec3 baseRgb = tex.rgb;
+  if (u_monochrome != 0) {
+    float lum = dot(baseRgb, vec3(0.2126, 0.7152, 0.0722));
+    baseRgb = vec3(lum);
+  }
+  vec3 rgb = (u_monochrome == 0 && u_colorOverride.a > 0.001)
+    ? mix(baseRgb, u_colorOverride.rgb, u_colorOverride.a)
+    : baseRgb;
   if (u_forceOpaque != 0) {
     outColor = vec4(rgb, 1.0);
   } else {

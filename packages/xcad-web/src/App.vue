@@ -13,6 +13,7 @@ import {
   RiFullscreenLine,
   RiImageAddLine,
   RiLayoutGridLine,
+  RiPrinterLine,
   RiRulerLine,
   RiSearchLine,
   RiStackLine,
@@ -31,6 +32,7 @@ import {
   STAMP_PRESETS,
   SharedXcfWorkerBridge,
   XCadClient,
+  XCadEmbedBridge,
   XCadViewer,
   buildMarkupParams,
   captureAnnotationProblemSnapshot,
@@ -48,6 +50,8 @@ import {
   type AnnotationItem,
   type BackgroundTheme,
   type BookmarkItem,
+  type CadCamera,
+  type CaptureViewportOptions,
   type CollabAnnotationEvent,
   type CollabConnectionState,
   type CollabCursorEvent,
@@ -86,6 +90,7 @@ import {
   type ViewerLayerState,
   type ViewerSceneSummary,
   type ViewerTool,
+  type WatermarkConfig,
   type WorldCoords,
 } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
@@ -111,6 +116,10 @@ import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
 import MeasureSubToolbar from './components/MeasureSubToolbar.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
+import PrintExportDialog, {
+  type PrintExportPreviewResult,
+  type PrintExportRequest,
+} from './components/PrintExportDialog.vue';
 import ReviewerIdentityCapsule from './components/ReviewerIdentityCapsule.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
@@ -132,12 +141,14 @@ import {
 import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
 import {
   computeMeasurementFocusRteBbox,
+  drawMeasurementOverlay,
   formatEvaluatedPrimary,
   formatMeasureSpaceBadge,
   type MeasureDraftOverlayState,
 } from './measure-overlay';
 import {
   MARKUP_KIND_LABELS,
+  drawMarkupOverlay,
   pickPeerColorKey,
   type MarkupDraftOverlay,
   type RemoteCursorState,
@@ -174,12 +185,28 @@ const markupOverlayRef = ref<InstanceType<typeof MarkupCanvasOverlay> | null>(nu
 const searchOverlayCanvasRef = ref<HTMLCanvasElement | null>(null);
 const snapOverlayCanvasRef = ref<HTMLCanvasElement | null>(null);
 const registrationOverlayCanvasRef = ref<HTMLCanvasElement | null>(null);
+const watermarkOverlayCanvasRef = ref<HTMLCanvasElement | null>(null);
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const revisionFileInputRef = ref<HTMLInputElement | null>(null);
 const companionFileInputRef = ref<HTMLInputElement | null>(null);
 const snapshotBlobCache = new SnapshotBlobLruCache(32);
 let viewer: XCadViewer | null = null;
 let collabClient: CollabRoomClient | null = null;
+let embedBridge: XCadEmbedBridge | null = null;
+
+// B-17 dynamic diagonal watermark & O-02/O-04 print/export state (M4d)
+const watermarkEnabled = ref<boolean>(false);
+const watermarkEnforced = ref<boolean>(false);
+const watermarkOpacity = ref<number>(0.16);
+const watermarkAngleDeg = ref<number>(-28);
+const embedAllowedOrigins = ref<string[]>([]);
+const printDialogOpen = ref<boolean>(false);
+const printWindowCropBbox = ref<readonly [number, number, number, number] | null>(null);
+const printCropActive = ref<boolean>(false);
+const printCropRect = ref<ScreenRect | null>(null);
+let printCropPointerId: number | null = null;
+let printCropStartX = 0;
+let printCropStartY = 0;
 let fallbackSearchBridge: SharedXcfWorkerBridge | null = null;
 let driftPollTimer: ReturnType<typeof setTimeout> | null = null;
 let driftPollAttempts = 0;
@@ -4210,6 +4237,22 @@ function releaseCanvasPointerCaptureSafe(pointerId: number): void {
 
 function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   if (ev.button !== 0 || !viewer || viewer.isDisposed() || !canvasRef.value) return;
+  if (printCropActive.value) {
+    ev.stopImmediatePropagation();
+    ev.stopPropagation();
+    ev.preventDefault();
+    const rect = canvasRef.value.getBoundingClientRect();
+    printCropPointerId = ev.pointerId;
+    printCropStartX = ev.clientX - rect.left;
+    printCropStartY = ev.clientY - rect.top;
+    printCropRect.value = { x: ev.clientX, y: ev.clientY, width: 0, height: 0 };
+    try {
+      canvasRef.value.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Ignore synthetic PointerEvent capture errors.
+    }
+    return;
+  }
   if (!markupActive.value) return;
   const rect = canvasRef.value.getBoundingClientRect();
   const cam = viewer.getCamera();
@@ -4264,6 +4307,18 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
 
 function handleCanvasPointerMove(ev: PointerEvent): void {
   if (!viewer || viewer.isDisposed() || !canvasRef.value) return;
+  if (printCropActive.value && printCropPointerId === ev.pointerId) {
+    const rect = canvasRef.value.getBoundingClientRect();
+    const curX = ev.clientX - rect.left;
+    const curY = ev.clientY - rect.top;
+    printCropRect.value = {
+      x: rect.left + Math.min(printCropStartX, curX),
+      y: rect.top + Math.min(printCropStartY, curY),
+      width: Math.abs(curX - printCropStartX),
+      height: Math.abs(curY - printCropStartY),
+    };
+    return;
+  }
   const rect = canvasRef.value.getBoundingClientRect();
   const cam = viewer.getCamera();
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
@@ -4300,6 +4355,33 @@ function handleCanvasPointerMove(ev: PointerEvent): void {
 }
 
 function handleCanvasPointerUp(ev: PointerEvent): void {
+  if (printCropActive.value && printCropPointerId === ev.pointerId && viewer && !viewer.isDisposed() && canvasRef.value) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    printCropPointerId = null;
+    const rect = canvasRef.value.getBoundingClientRect();
+    const endX = ev.clientX - rect.left;
+    const endY = ev.clientY - rect.top;
+    if (Math.abs(endX - printCropStartX) >= 8 && Math.abs(endY - printCropStartY) >= 8) {
+      const p0 = viewer.screenToWcs(printCropStartX, printCropStartY);
+      const p1 = viewer.screenToWcs(endX, endY);
+      printWindowCropBbox.value = [
+        Math.min(p0.x, p1.x),
+        Math.min(p0.y, p1.y),
+        Math.max(p0.x, p1.x),
+        Math.max(p0.y, p1.y),
+      ];
+    }
+    printCropRect.value = null;
+    printCropActive.value = false;
+    // Defer modal reopen to the next macrotask so the mouseup/click following pointerup
+    // does not trigger native <dialog closedby="any"> light-dismiss on the backdrop.
+    setTimeout(() => {
+      if (!componentUnmounted) {
+        printDialogOpen.value = true;
+      }
+    }, 0);
+    return;
+  }
   if (markupGripPointerId === ev.pointerId) {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     markupGripPointerId = null;
@@ -5762,6 +5844,14 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
   }
 
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'p') {
+    ev.preventDefault();
+    if (!hasOpenModalDialog() || printDialogOpen.value) {
+      handleOpenPrintDialog();
+    }
+    return;
+  }
+
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
     searchPanelOpen.value = true;
@@ -5790,10 +5880,15 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (
       ev.defaultPrevented ||
       settingsOpen.value ||
+      printDialogOpen.value ||
       measureCalibrationOpen.value ||
       clearMarkupsDialogOpen.value ||
       hasOpenModalDialog()
     ) {
+      return;
+    }
+    if (printCropActive.value) {
+      cancelPrintCrop(true);
       return;
     }
     if (contextMenu.value.open) {
@@ -6003,6 +6098,334 @@ function handleFullscreenChange(): void {
 
 function handleWindowResize(): void {
   syncCameraSnapshot();
+  syncWatermarkOverlay();
+}
+
+function readUiFontSans(): string {
+  if (typeof window === 'undefined' || typeof getComputedStyle !== 'function') {
+    return '';
+  }
+  return getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim();
+}
+
+function syncWatermarkOverlay(): void {
+  const effectiveEnabled = watermarkEnforced.value || watermarkEnabled.value;
+  if (viewer && !viewer.isDisposed()) {
+    const today = new Date().toISOString().slice(0, 10);
+    const revLabel = activeDrawing.value?.revNo ? `V${activeDrawing.value.revNo}` : '';
+    viewer.setWatermarkEnforced(watermarkEnforced.value);
+    viewer.setWatermark({
+      enabled: effectiveEnabled,
+      opacity: watermarkOpacity.value,
+      angleDeg: watermarkAngleDeg.value,
+      user: reviewerName.value,
+      role: reviewerRole.value,
+      docTitle: activeDrawing.value?.title ?? '',
+      rev: revLabel,
+      date: today,
+      fontFamily: readUiFontSans(),
+      theme: resolvedTheme.value,
+    });
+    if (watermarkOverlayCanvasRef.value) {
+      viewer.renderWatermarkToCanvas(watermarkOverlayCanvasRef.value);
+    }
+  }
+}
+
+function handleSetWatermarkEnabled(next: boolean): void {
+  if (watermarkEnforced.value) {
+    watermarkEnabled.value = true;
+    syncWatermarkOverlay();
+    return;
+  }
+  watermarkEnabled.value = next;
+  syncWatermarkOverlay();
+}
+
+function handleSetWatermarkOpacity(next: number): void {
+  watermarkOpacity.value = watermarkEnforced.value ? Math.max(0.08, next) : next;
+  syncWatermarkOverlay();
+}
+
+function handleSetWatermarkAngleDeg(next: number): void {
+  watermarkAngleDeg.value = next;
+  syncWatermarkOverlay();
+}
+
+function handleOpenPrintDialog(): void {
+  if (printCropActive.value) {
+    cancelPrintCrop(false);
+  }
+  printDialogOpen.value = true;
+}
+
+function handleRequestPrintWindowCrop(): void {
+  printDialogOpen.value = false;
+  if (measureActive.value) handleToggleMeasureMode();
+  if (markupActive.value) handleToggleMarkupMode();
+  if (activeTool.value === 'zoom-window') {
+    activeTool.value = 'pan';
+    windowZoomRect.value = null;
+    viewer?.setTool('pan');
+  }
+  printCropActive.value = true;
+  printCropRect.value = null;
+}
+
+function cancelPrintCrop(reopenDialog: boolean): void {
+  printCropActive.value = false;
+  printCropRect.value = null;
+  printCropPointerId = null;
+  if (reopenDialog) {
+    printDialogOpen.value = true;
+  }
+}
+
+function createOverlayCaptureCallbacks(includeMarkups: boolean, includeMeasurements: boolean) {
+  const drawMarkups =
+    includeMarkups && markupsVisible.value && activeMarkupItems.value.length > 0
+      ? (ctx2d: CanvasRenderingContext2D, width: number, height: number, capCam: CadCamera) => {
+          const tmp = document.createElement('canvas');
+          tmp.width = width;
+          tmp.height = height;
+          drawMarkupOverlay(
+            tmp,
+            capCam,
+            markupManager,
+            activeMarkupItems.value,
+            null,
+            true,
+            null,
+            getViewportClipPolygonWcs,
+          );
+          ctx2d.drawImage(tmp, 0, 0, width, height);
+        }
+      : undefined;
+
+  const drawMeasurements =
+    includeMeasurements && activeMeasureItems.value.length > 0
+      ? (ctx2d: CanvasRenderingContext2D, width: number, height: number, capCam: CadCamera) => {
+          const tmp = document.createElement('canvas');
+          tmp.width = width;
+          tmp.height = height;
+          drawMeasurementOverlay(
+            tmp,
+            capCam,
+            activeMeasureItems.value,
+            null,
+            null,
+            getViewportClipPolygonRte,
+          );
+          ctx2d.drawImage(tmp, 0, 0, width, height);
+        }
+      : undefined;
+
+  return { drawMarkups, drawMeasurements };
+}
+
+async function handleCapturePrintPreview(
+  req: PrintExportRequest,
+): Promise<PrintExportPreviewResult> {
+  if (!viewer || viewer.isDisposed()) {
+    throw new Error('渲染引擎尚未就绪');
+  }
+  syncWatermarkOverlay();
+  const { drawMarkups, drawMeasurements } = createOverlayCaptureCallbacks(
+    req.includeMarkups,
+    req.includeMeasurements,
+  );
+  const res = await viewer.captureViewport({
+    scope: req.scope,
+    ...(req.windowBboxWcs ? { windowBboxWcs: req.windowBboxWcs } : {}),
+    width: req.maxDimension,
+    plotStyle: req.plotStyle,
+    plottableOnly: req.plottableOnly,
+    includeMarkups: req.includeMarkups,
+    includeMeasurements: req.includeMeasurements,
+    includeWatermark: watermarkEnforced.value || req.includeWatermark,
+    watermark: { fontFamily: readUiFontSans() },
+    ...(drawMarkups ? { drawMarkups } : {}),
+    ...(drawMeasurements ? { drawMeasurements } : {}),
+  });
+  return {
+    width: res.width,
+    height: res.height,
+    dataUrl: res.dataUrl,
+    blob: res.blob,
+    watermarkApplied: res.watermarkApplied,
+  };
+}
+
+function applySessionMetadata(session: {
+  authMode?: string;
+  userSub?: string;
+  userName?: string;
+  userRole?: ReviewerRole;
+  watermarkEnforced?: boolean;
+  embedAllowedOrigins?: string[];
+}): void {
+  if (session.authMode) authMode.value = session.authMode;
+  if (session.userRole) reviewerRole.value = session.userRole;
+  if (session.userName) {
+    reviewerName.value = session.userName;
+    stampCustomAuthor.value = session.userName;
+  }
+  if (session.userSub) reviewerSub.value = session.userSub;
+  if (session.watermarkEnforced) {
+    watermarkEnforced.value = true;
+    watermarkEnabled.value = true;
+  }
+  if (Array.isArray(session.embedAllowedOrigins)) {
+    embedAllowedOrigins.value = [...session.embedAllowedOrigins];
+  }
+  syncWatermarkOverlay();
+}
+
+function initOrUpdateEmbedBridge(): void {
+  if (typeof window === 'undefined') return;
+  const devParentOrigin = window.location?.search
+    ? new URLSearchParams(window.location.search).get('parentOrigin')
+    : null;
+  const policy = {
+    allowedOrigins: embedAllowedOrigins.value,
+    authMode: (authMode.value === 'bearer' ? 'bearer' : 'open') as 'open' | 'bearer',
+    devParentOrigin,
+  };
+  if (embedBridge) {
+    embedBridge.updatePolicy(policy);
+    return;
+  }
+  embedBridge = new XCadEmbedBridge({
+    ...policy,
+    handlers: {
+      onInit: async (payload) => {
+        if (payload.bearerToken && typeof client.setAuthToken === 'function') {
+          client.setAuthToken(payload.bearerToken);
+          try {
+            const session = await client.getSession();
+            if (!componentUnmounted && !client.isDisposed()) {
+              applySessionMetadata(session);
+              collabClient?.dispose();
+              collabClient = null;
+              initCollabClient();
+            }
+          } catch {
+            // Keep existing session state if follow-up session check fails.
+          }
+        }
+        if (payload.theme) {
+          setThemePreference(payload.theme);
+        }
+        if (payload.watermark) {
+          const wm: Partial<WatermarkConfig> = payload.watermark;
+          if (typeof wm.enabled === 'boolean') handleSetWatermarkEnabled(wm.enabled);
+          if (typeof wm.opacity === 'number') handleSetWatermarkOpacity(wm.opacity);
+          if (typeof wm.angleDeg === 'number') handleSetWatermarkAngleDeg(wm.angleDeg);
+        }
+        if (payload.docId) {
+          await openDrawingById(payload.docId, payload.revId);
+          if (payload.layoutName && activeDrawing.value) {
+            const match = activeDrawing.value.layouts.find(
+              (l) => l.name.toLowerCase() === payload.layoutName!.toLowerCase(),
+            );
+            if (match) {
+              await loadLayout(match);
+            }
+          }
+        }
+        return {
+          initialized: true,
+          authMode: authMode.value,
+          watermarkEnforced: watermarkEnforced.value,
+        };
+      },
+      onOpenDrawing: async ({ docId, revId, layoutName }) => {
+        await openDrawingById(docId, revId);
+        if (layoutName && activeDrawing.value) {
+          const match = activeDrawing.value.layouts.find(
+            (l) => l.name.toLowerCase() === layoutName.toLowerCase(),
+          );
+          if (match) await loadLayout(match);
+        }
+        return { docId, revId: activeRevId.value, layoutName: activeLayoutName.value };
+      },
+      onSwitchLayout: async ({ layoutId, layoutName }) => {
+        const doc = activeDrawing.value;
+        if (!doc) return { switched: false };
+        const match = doc.layouts.find(
+          (l) =>
+            (layoutId && l.layoutId === layoutId) ||
+            (layoutName && l.name.toLowerCase() === layoutName.toLowerCase()),
+        );
+        if (!match) return { switched: false };
+        await loadLayout(match);
+        return { switched: true, layoutId: match.layoutId, layoutName: match.name };
+      },
+      onSetLayerVisible: ({ layerId, visible }) => {
+        handleToggleLayer(layerId, visible);
+        return { layerId, visible };
+      },
+      onFlyToBbox: async ({ bboxWcs, padding }) => {
+        if (viewer && !viewer.isDisposed()) {
+          await viewer.flyToBbox(bboxWcs, padding !== undefined ? { padding } : {});
+        }
+        return { flown: true };
+      },
+      onFocusAnnotation: async ({ annotationId }) => {
+        const item = markupManager.get(annotationId);
+        if (!item) return { focused: false };
+        await handleFocusAnnotation(item);
+        return { focused: true, annotationId };
+      },
+      onWcsToScreen: ({ x, y }) => {
+        if (!viewer || viewer.isDisposed()) return null;
+        return viewer.wcsToScreen(x, y);
+      },
+      onScreenToWcs: ({ x, y }) => {
+        if (!viewer || viewer.isDisposed()) return null;
+        return viewer.screenToWcs(x, y);
+      },
+      onSetWatermark: ({ config }) => {
+        if (typeof config.enabled === 'boolean') handleSetWatermarkEnabled(config.enabled);
+        if (typeof config.opacity === 'number') handleSetWatermarkOpacity(config.opacity);
+        if (typeof config.angleDeg === 'number') handleSetWatermarkAngleDeg(config.angleDeg);
+        return viewer && !viewer.isDisposed() ? viewer.getWatermark() : null;
+      },
+      onCaptureViewport: async ({ options }) => {
+        if (!viewer || viewer.isDisposed()) {
+          throw new Error('Viewer is not ready');
+        }
+        syncWatermarkOverlay();
+        const opts: CaptureViewportOptions = options ?? {};
+        const { drawMarkups, drawMeasurements } = createOverlayCaptureCallbacks(
+          opts.includeMarkups !== false,
+          opts.includeMeasurements !== false,
+        );
+        const cap = await viewer.captureViewport({
+          ...opts,
+          watermark: { ...opts.watermark, fontFamily: readUiFontSans() },
+          ...(drawMarkups ? { drawMarkups } : {}),
+          ...(drawMeasurements ? { drawMeasurements } : {}),
+        });
+        return {
+          width: cap.width,
+          height: cap.height,
+          dataUrl: cap.dataUrl,
+          watermarkApplied: cap.watermarkApplied,
+        };
+      },
+      onGetState: () => ({
+        docId: activeDocId.value,
+        revId: activeRevId.value,
+        layoutName: activeLayoutName.value,
+        zoomPercent: zoomPercent.value,
+        theme: resolvedTheme.value,
+        watermarkEnforced: watermarkEnforced.value,
+        watermarkEnabled: watermarkEnforced.value || watermarkEnabled.value,
+      }),
+    },
+  });
+  embedBridge.start();
 }
 
 let colorSchemeQuery: MediaQueryList | null = null;
@@ -6449,17 +6872,28 @@ onMounted(() => {
       // WASM markup engine falls back gracefully in non-WASM unit test environments.
     });
 
-  void client
-    .getSession()
-    .then((session) => {
-      if (componentUnmounted || client.isDisposed()) return;
-      if (session?.authMode) authMode.value = session.authMode;
-      if (session?.userRole) reviewerRole.value = session.userRole;
-      if (session?.userName) {
-        reviewerName.value = session.userName;
-        stampCustomAuthor.value = session.userName;
+  const bootstrapSessionAndEmbed = async () => {
+    if (typeof client.getEmbedConfig === 'function') {
+      try {
+        const embedCfg = await client.getEmbedConfig();
+        if (!componentUnmounted && !client.isDisposed()) {
+          authMode.value = embedCfg.authMode;
+          if (embedCfg.watermarkEnforced) {
+            watermarkEnforced.value = true;
+            watermarkEnabled.value = true;
+          }
+          embedAllowedOrigins.value = [...embedCfg.embedAllowedOrigins];
+          syncWatermarkOverlay();
+        }
+      } catch {
+        // Optional in isolated unit tests.
       }
-      if (session?.userSub) reviewerSub.value = session.userSub;
+    }
+
+    try {
+      const session = await client.getSession();
+      if (componentUnmounted || client.isDisposed()) return;
+      applySessionMetadata(session);
       if (!collabClient) {
         initCollabClient();
       } else {
@@ -6472,17 +6906,22 @@ onMounted(() => {
       if (activeDocId.value) {
         collabClient?.connect(activeDocId.value, activeLayoutName.value);
       }
-    })
-    .catch(() => {
+    } catch {
       if (componentUnmounted || client.isDisposed()) return;
-      // Session endpoint is optional in isolated unit tests.
+      // Session endpoint is optional in isolated unit tests or pre-token Bearer iframe bootstrap.
       if (!collabClient) {
         initCollabClient();
       }
       if (activeDocId.value) {
         collabClient?.connect(activeDocId.value, activeLayoutName.value);
       }
-    });
+    }
+
+    if (!componentUnmounted && !client.isDisposed()) {
+      initOrUpdateEmbedBridge();
+    }
+  };
+  void bootstrapSessionAndEmbed();
 
   if (typeof window !== 'undefined' && window.location?.search) {
     const params = new URLSearchParams(window.location.search);
@@ -6551,12 +6990,32 @@ watch(
   },
 );
 
+watch(
+  [
+    watermarkEnabled,
+    watermarkEnforced,
+    watermarkOpacity,
+    watermarkAngleDeg,
+    resolvedTheme,
+    reviewerName,
+    reviewerRole,
+    activeDocId,
+    activeRevId,
+    cameraVersion,
+  ],
+  () => {
+    syncWatermarkOverlay();
+  },
+);
+
 onUnmounted(() => {
   componentUnmounted = true;
   loadRequestSeq += 1;
   searchRequestSeq += 1;
   clearMeasureNotice();
   cancelDriftPendingPoll();
+  embedBridge?.dispose();
+  embedBridge = null;
   collabClient?.dispose();
   collabClient = null;
   snapshotBlobCache.dispose();
@@ -6594,7 +7053,7 @@ onUnmounted(() => {
       multiple
       class="visually-hidden"
       accept=".dwg,.dxf,.dws,.dwt,.png,.jpg,.jpeg,.bmp,.gif,*"
-      aria-label="选择 DWG、DXF 图纸或关联光栅图片"
+      aria-label="选择 DWG、DXF、DWS、DWT 图纸或关联光栅图片"
       data-testid="file-input"
       @change="handleFileInputChange"
     />
@@ -6627,6 +7086,7 @@ onUnmounted(() => {
         class="cad-canvas block w-full h-full touch-none"
         :class="
           activeTool === 'zoom-window' ||
+          printCropActive ||
           measureActive ||
           markupActive ||
           twoPointCalActive ||
@@ -6710,6 +7170,30 @@ onUnmounted(() => {
         aria-hidden="true"
       ></canvas>
 
+      <!-- B-17 Dynamic Diagonal Anti-Screenshot Watermark 2D Overlay Canvas (M4d) -->
+      <canvas
+        ref="watermarkOverlayCanvasRef"
+        class="absolute inset-0 w-full h-full pointer-events-none z-[15]"
+        :data-watermark-enabled="watermarkEnforced || watermarkEnabled ? 'true' : 'false'"
+        :data-watermark-enforced="watermarkEnforced ? 'true' : 'false'"
+        data-testid="watermark-overlay-canvas"
+        aria-hidden="true"
+      ></canvas>
+
+      <!-- Print Window Crop Drag Selection Overlay (M4d) -->
+      <div
+        v-if="printCropRect"
+        class="fixed pointer-events-none z-[16] border border-dashed border-accent bg-surface opacity-45"
+        :style="{
+          left: `${printCropRect.x}px`,
+          top: `${printCropRect.y}px`,
+          width: `${printCropRect.width}px`,
+          height: `${printCropRect.height}px`,
+        }"
+        data-testid="print-crop-selection"
+        aria-hidden="true"
+      ></div>
+
       <!-- Split Curtain Drag Handle (M3d Diff Mode) -->
       <CompareCurtainHandle
         v-if="compareMode === 'diff' && diffCurtainEnabled && !gridOverviewOpen"
@@ -6736,7 +7220,7 @@ onUnmounted(() => {
         class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-2 px-6 py-5 max-w-[calc(100vw-32px)] text-center bg-surface backdrop-blur-md border border-border rounded-lg shadow-window"
         data-testid="empty-prompt"
       >
-        <p class="m-0 text-section font-medium text-foreground">打开 DWG 或 DXF 图纸开始浏览</p>
+        <p class="m-0 text-section font-medium text-foreground">打开 DWG、DXF、DWS 或 DWT 图纸开始浏览</p>
         <p class="m-0 mb-1.5 text-body text-text-secondary">
           支持多图批量拖入、关联光栅配图、渐进瓦片加载与全文文字检索
         </p>
@@ -7121,13 +7605,23 @@ onUnmounted(() => {
       </IconButton>
     </div>
 
-    <!-- Left Floating Vertical Tool Rail (M4b: 7 entries ordered per ui_design_rules.md) -->
+    <!-- Left Floating Vertical Tool Rail (M4d: all 8 core entries ordered per ui_design_rules.md) -->
     <FloatingToolbar
       orientation="vertical"
       label="画布工具栏"
       class="fixed left-3 top-1/2 -translate-y-1/2 z-20 max-h-[calc(100dvh-136px)] overflow-y-auto xcad-rail-scroller max-[640px]:left-2 max-[640px]:p-0.5"
       data-testid="left-tool-rail"
     >
+      <Button
+        variant="rail"
+        size="rail"
+        :pressed="printDialogOpen || printCropActive"
+        data-testid="tool-export-print"
+        @click="handleOpenPrintDialog"
+      >
+        <RiPrinterLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="rail-label whitespace-nowrap leading-tight">导出打印</span>
+      </Button>
       <Button
         variant="rail"
         size="rail"
@@ -7350,7 +7844,7 @@ onUnmounted(() => {
       @exit-compare="handleExitCompareOverlay"
     />
 
-    <!-- Native Modal Display Settings Dialog (B-07 / B-10) -->
+    <!-- Native Modal Display Settings Dialog (B-07 / B-10 / B-17) -->
     <DisplaySettingsDialog
       :open="settingsOpen"
       :theme-preference="themePreference"
@@ -7359,6 +7853,10 @@ onUnmounted(() => {
       :lineweight-scale="lineweightScale"
       :show-text="showText"
       :show-minimap="showMinimap"
+      :watermark-enabled="watermarkEnabled"
+      :watermark-enforced="watermarkEnforced"
+      :watermark-opacity="watermarkOpacity"
+      :watermark-angle-deg="watermarkAngleDeg"
       :wasm-handshake="wasmHandshake"
       :wasm-error="wasmError"
       :server-health="serverHealth"
@@ -7372,6 +7870,22 @@ onUnmounted(() => {
       @commit-lineweight-scale="handleLineweightScaleCommit"
       @update:show-text="setShowText"
       @update:show-minimap="setShowMinimap"
+      @update:watermark-enabled="handleSetWatermarkEnabled"
+      @update:watermark-opacity="handleSetWatermarkOpacity"
+      @update:watermark-angle-deg="handleSetWatermarkAngleDeg"
+    />
+
+    <!-- Native Modal Engineering Print & Export Dialog (M4d: O-02 / O-04 / B-17) -->
+    <PrintExportDialog
+      :open="printDialogOpen"
+      :doc-title="activeDrawing?.title ?? ''"
+      :layout-name="activeLayoutName"
+      :watermark-enabled="watermarkEnabled"
+      :watermark-enforced="watermarkEnforced"
+      :window-crop-bbox="printWindowCropBbox"
+      :capture-preview="handleCapturePrintPreview"
+      @close="printDialogOpen = false"
+      @request-window-crop="handleRequestPrintWindowCrop"
     />
 
     <!-- Floating Measurement Ledger Inspector (M3c) -->

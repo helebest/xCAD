@@ -23,24 +23,24 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(rail).toHaveAttribute('aria-orientation', 'vertical');
 
     const railButtons = rail.locator('button');
-    await expect(railButtons).toHaveCount(7);
+    await expect(railButtons).toHaveCount(8);
 
     // Focus first button and traverse via ArrowDown / End / Home
+    const exportPrintBtn = page.getByTestId('tool-export-print');
     const fitBtn = page.getByTestId('tool-fit');
-    const zoomBtn = page.getByTestId('tool-zoom-window');
     const bookmarksBtn = page.getByTestId('tool-bookmarks');
 
-    await fitBtn.focus();
-    await expect(fitBtn).toBeFocused();
+    await exportPrintBtn.focus();
+    await expect(exportPrintBtn).toBeFocused();
 
     await page.keyboard.press('ArrowDown');
-    await expect(zoomBtn).toBeFocused();
+    await expect(fitBtn).toBeFocused();
 
     await page.keyboard.press('End');
     await expect(bookmarksBtn).toBeFocused();
 
     await page.keyboard.press('Home');
-    await expect(fitBtn).toBeFocused();
+    await expect(exportPrintBtn).toBeFocused();
 
     // Horizontal top-left toolbar traversal
     const openBtn = page.getByTestId('btn-open-drawing');

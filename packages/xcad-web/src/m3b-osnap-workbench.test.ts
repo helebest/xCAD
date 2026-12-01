@@ -301,7 +301,7 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
 
     expect(wrapper.find('[data-testid="snap-reticle-canvas"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="snap-control-capsule"]').exists()).toBe(true);
-    expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(7);
+    expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
 
     const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
     expect(toggleBtn.attributes('aria-pressed')).toBe('true');

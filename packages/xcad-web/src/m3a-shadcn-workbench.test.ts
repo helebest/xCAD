@@ -507,14 +507,14 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     expect(rail.attributes('role')).toBe('toolbar');
     expect(rail.attributes('aria-orientation')).toBe('vertical');
 
+    const exportPrintBtn = wrapper.get('[data-testid="tool-export-print"]').element as HTMLButtonElement;
     const fitBtn = wrapper.get('[data-testid="tool-fit"]').element as HTMLButtonElement;
-    const zoomBtn = wrapper.get('[data-testid="tool-zoom-window"]').element as HTMLButtonElement;
-    expect(fitBtn.tabIndex).toBe(0);
-    expect(zoomBtn.tabIndex).toBe(-1);
+    expect(exportPrintBtn.tabIndex).toBe(0);
+    expect(fitBtn.tabIndex).toBe(-1);
 
-    fitBtn.focus();
+    exportPrintBtn.focus();
     await rail.trigger('keydown', { key: 'ArrowDown' });
-    expect(document.activeElement).toBe(zoomBtn);
+    expect(document.activeElement).toBe(fitBtn);
 
     // Single-key shortcut 'z' on non-editable target toggles zoom-window, 'l' toggles layer panel.
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z' }));

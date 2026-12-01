@@ -58,6 +58,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect()
         })
         .unwrap_or_default();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let explicit_static = std::env::var("XCAD_STATIC_DIR").ok();
+    config.static_dir =
+        xcad_server::static_host::resolve_static_dir(explicit_static.as_deref(), &cwd);
 
     let app = build_app_router_with_config(config)?;
     let listener = TcpListener::bind(addr).await?;

@@ -22,6 +22,20 @@ import {
 } from 'xcad-wasm-worker';
 import { CadCamera } from './camera.js';
 import {
+  composeCapturedImage,
+  finalizeCaptureCanvas,
+  resolveCaptureDimensions,
+  type CaptureViewportOptions,
+  type CaptureViewportResult,
+} from './capture.js';
+import {
+  DEFAULT_WATERMARK_CONFIG,
+  renderWatermarkGrid,
+  resolveEffectiveWatermarkConfig,
+  type WatermarkConfig,
+  type WatermarkRenderResult,
+} from './watermark.js';
+import {
   composeAlignmentWorld,
   computeInitialSheetAlignment,
   computeUnionExtentsWcs,
@@ -240,6 +254,21 @@ export interface LoadSceneOptions {
   backgroundRefresh?: boolean;
 }
 
+export interface CaptureViewerViewportOptions extends CaptureViewportOptions {
+  drawMarkups?: (
+    ctx2d: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    camera: CadCamera,
+  ) => void;
+  drawMeasurements?: (
+    ctx2d: CanvasRenderingContext2D,
+    width: number,
+    height: number,
+    camera: CadCamera,
+  ) => void;
+}
+
 /**
  * Framework-free interactive 2D CAD WebGL2 viewer combining:
  * - Single workbench-wide `SharedGpuContext` + `GpuResourcePool` (zero Chromium 16-context exhaustion)
@@ -304,6 +333,10 @@ export class XCadViewer {
     string,
     { centerX: number; centerY: number; scale: number }
   >();
+
+  private watermarkConfig: WatermarkConfig = { ...DEFAULT_WATERMARK_CONFIG };
+  private watermarkEnforcedLock = false;
+  private readonly watermarkListeners = new Set<(config: WatermarkConfig) => void>();
 
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
@@ -3153,6 +3186,260 @@ export class XCadViewer {
     return this.renderer.renderThumbnailToBitmap(sceneKey, width, height, record?.extents);
   }
 
+  /** Converts double-precision Layout-World WCS `(x, y)` to CSS screen pixels (`S-02`). */
+  wcsToScreen(x: number, y: number): { x: number; y: number } {
+    const [sx, sy] = this.camera.worldToScreen(x, y);
+    return { x: sx, y: sy };
+  }
+
+  /** Converts CSS screen pixels `(x, y)` to double-precision Layout-World WCS coordinates (`S-02`). */
+  screenToWcs(x: number, y: number): { x: number; y: number } {
+    return this.camera.screenToWorld(x, y);
+  }
+
+  /** Returns the current zoom percentage relative to the fitted view (`100` = fit extents). */
+  getZoomPercent(): number {
+    return this.camera.getZoomPercent();
+  }
+
+  /** Sets the viewer zoom percentage relative to the fitted view (`S-02`). */
+  setZoomPercent(percent: number): void {
+    this.assertActive();
+    if (!Number.isFinite(percent) || percent <= 0) return;
+    this.cancelFlyAnimation();
+    this.camera.scale = Math.max(1e-7, this.camera.fitScale * (percent / 100));
+    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this.renderNow();
+    this.updateActiveTileStreamer();
+  }
+
+  /**
+   * Locks or unlocks server-enforced watermarking (`XCAD_WATERMARK_FORCE` / Bearer claim).
+   * When locked `true`, neither `setWatermark({ enabled: false })` nor `captureViewport({ includeWatermark: false })`
+   * can disable or bypass watermarking (`B-17`).
+   */
+  setWatermarkEnforced(enforced: boolean): WatermarkConfig {
+    this.assertActive();
+    this.watermarkEnforcedLock = Boolean(enforced);
+    this.watermarkConfig = resolveEffectiveWatermarkConfig(
+      { ...this.watermarkConfig, enforced: this.watermarkEnforcedLock },
+      this.watermarkEnforcedLock,
+    );
+    const snapshot = this.getWatermark();
+    for (const cb of this.watermarkListeners) {
+      cb(snapshot);
+    }
+    return snapshot;
+  }
+
+  /** Returns whether dynamic watermarking is server/token-enforced and non-bypassable. */
+  isWatermarkEnforced(): boolean {
+    return this.watermarkEnforcedLock;
+  }
+
+  /** Updates dynamic diagonal watermark parameters (honoring `watermarkEnforced` lock). */
+  setWatermark(patch: Partial<WatermarkConfig>): WatermarkConfig {
+    this.assertActive();
+    const { enforced: _ignoredClientEnforced, ...safePatch } = patch;
+    this.watermarkConfig = resolveEffectiveWatermarkConfig(
+      { ...this.watermarkConfig, ...safePatch, enforced: this.watermarkEnforcedLock },
+      this.watermarkEnforcedLock,
+    );
+    const snapshot = this.getWatermark();
+    for (const cb of this.watermarkListeners) {
+      cb(snapshot);
+    }
+    return snapshot;
+  }
+
+  /** Returns the effective normalized `B-17` watermark configuration. */
+  getWatermark(): WatermarkConfig {
+    return {
+      ...resolveEffectiveWatermarkConfig(this.watermarkConfig, this.watermarkEnforcedLock),
+    };
+  }
+
+  /** Subscribes to watermark configuration updates. */
+  onWatermarkChange(cb: (config: WatermarkConfig) => void): () => void {
+    this.watermarkListeners.add(cb);
+    return () => this.watermarkListeners.delete(cb);
+  }
+
+  /** Renders the live `B-17` watermark grid onto a dedicated `pointer-events-none` 2D overlay canvas. */
+  renderWatermarkToCanvas(
+    overlayCanvas: HTMLCanvasElement,
+    override: Partial<WatermarkConfig> = {},
+  ): WatermarkRenderResult {
+    const cssW = Math.max(
+      1,
+      Math.round(overlayCanvas.clientWidth || this.camera.viewportWidth || overlayCanvas.width || 1),
+    );
+    const cssH = Math.max(
+      1,
+      Math.round(overlayCanvas.clientHeight || this.camera.viewportHeight || overlayCanvas.height || 1),
+    );
+    const dpr = Math.max(1, this.camera.dpr || 1);
+    const pxW = Math.max(1, Math.round(cssW * dpr));
+    const pxH = Math.max(1, Math.round(cssH * dpr));
+    if (overlayCanvas.width !== pxW) overlayCanvas.width = pxW;
+    if (overlayCanvas.height !== pxH) overlayCanvas.height = pxH;
+
+    const ctx2d = overlayCanvas.getContext('2d');
+    if (!ctx2d) {
+      return {
+        rendered: false,
+        effectiveEnabled: this.watermarkEnforcedLock || this.watermarkConfig.enabled,
+        enforced: this.watermarkEnforcedLock,
+        text: '',
+        tileCount: 0,
+        color: '',
+      };
+    }
+
+    ctx2d.save();
+    ctx2d.setTransform(1, 0, 0, 1, 0, 0);
+    ctx2d.clearRect(0, 0, pxW, pxH);
+    ctx2d.scale(dpr, dpr);
+    try {
+      const { enforced: _ignored, ...safeOverride } = override;
+      return renderWatermarkGrid(
+        ctx2d,
+        cssW,
+        cssH,
+        {
+          ...this.watermarkConfig,
+          theme: this.getTheme(),
+          ...safeOverride,
+          enforced: this.watermarkEnforcedLock,
+        },
+        this.watermarkEnforcedLock,
+      );
+    } finally {
+      ctx2d.restore();
+    }
+  }
+
+  /**
+   * High-DPI offscreen capture (`O-02 / O-04`) using `SharedGpuContext.withTransientCaptureFbo`:
+   * - Never resizes `main-fbo`, never triggers `GpuResourcePool` eviction, and leaks zero GL handles.
+   * - Supports `current` / `extents` / `window` scopes, `color` vs `monochrome` CAD plot style
+   *   (pure-white paper + pure-white `WIPEOUT` erase + black vector ink + perceptual grayscale `IMG0`),
+   *   `plottableOnly` layer filtering, active `diff` / `overlay` compare composition, 2D vector
+   *   markups & measurements, and non-bypassable `B-17` watermarking.
+   */
+  async captureViewport(
+    options: CaptureViewerViewportOptions = {},
+  ): Promise<CaptureViewportResult> {
+    this.assertActive();
+    const scope = options.scope ?? 'current';
+    const plotStyle = options.plotStyle ?? 'color';
+    const paperThemeOverride: 'light' | undefined =
+      options.paperThemeOverride ?? (plotStyle === 'monochrome' ? 'light' : undefined);
+
+    const baseW = Math.max(1, Math.round(this.camera.viewportWidth || this.canvas.width || 1280));
+    const baseH = Math.max(1, Math.round(this.camera.viewportHeight || this.canvas.height || 720));
+    const aspect = baseW / baseH;
+
+    let reqW = options.width ?? Math.max(baseW, Math.round(this.canvas.width || baseW));
+    let reqH = options.height ?? Math.round(reqW / aspect);
+
+    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    const capCam = new CadCamera();
+    capCam.originX = this.camera.originX;
+    capCam.originY = this.camera.originY;
+    capCam.centerX = this.camera.centerX;
+    capCam.centerY = this.camera.centerY;
+
+    if (scope === 'window' && options.windowBboxWcs) {
+      const [minX, minY, maxX, maxY] = options.windowBboxWcs;
+      const spanX = Math.max(1e-6, Math.abs(maxX - minX));
+      const spanY = Math.max(1e-6, Math.abs(maxY - minY));
+      if (options.height === undefined) {
+        reqH = Math.max(64, Math.round(reqW * (spanY / spanX)));
+      }
+    } else if (scope === 'extents') {
+      const ext = activeRecord?.extents ?? this.sceneExtents;
+      const spanX = Math.max(1e-6, Math.abs(ext[2] - ext[0]));
+      const spanY = Math.max(1e-6, Math.abs(ext[3] - ext[1]));
+      if (options.height === undefined) {
+        reqH = Math.max(64, Math.round(reqW * (spanY / spanX)));
+      }
+    }
+
+    const clamped = resolveCaptureDimensions(reqW, reqH, 4096);
+    capCam.setViewport(clamped.width, clamped.height, 1);
+
+    if (scope === 'extents') {
+      const ext = activeRecord?.extents ?? this.sceneExtents;
+      capCam.fitExtents(ext, 0.04);
+    } else if (scope === 'window' && options.windowBboxWcs) {
+      capCam.fitExtents(options.windowBboxWcs, 0.0);
+    } else {
+      const scaleX = clamped.width / Math.max(1, this.camera.viewportWidth);
+      const scaleY = clamped.height / Math.max(1, this.camera.viewportHeight);
+      capCam.scale = this.camera.scale * Math.min(scaleX, scaleY);
+      capCam.fitScale = this.camera.fitScale * Math.min(scaleX, scaleY);
+    }
+
+    const rgba = this.renderer.captureToRgba(capCam, clamped.width, clamped.height, {
+      sceneKey: this.activeSceneKey,
+      plotStyle,
+      ...(paperThemeOverride ? { paperThemeOverride } : {}),
+      plottableOnly: Boolean(options.plottableOnly),
+      compareMode: this.compareMode,
+      diffConfig: this.diffConfig,
+      overlayConfig: this.overlayConfig,
+    });
+
+    const outCanvas = document.createElement('canvas');
+    outCanvas.width = rgba.width;
+    outCanvas.height = rgba.height;
+    const ctx2d = outCanvas.getContext('2d');
+
+    const effectiveTheme: BackgroundTheme =
+      plotStyle === 'monochrome' || paperThemeOverride === 'light' ? 'light' : this.getTheme();
+
+    let watermarkApplied = false;
+    if (ctx2d) {
+      const { enforced: _ignored, ...safeWmOverride } = options.watermark ?? {};
+      const composed = composeCapturedImage(ctx2d, rgba, {
+        includeMarkups: options.includeMarkups !== false,
+        includeMeasurements: options.includeMeasurements !== false,
+        includeWatermark:
+          this.watermarkEnforcedLock ||
+          Boolean(options.includeWatermark ?? this.watermarkConfig.enabled),
+        watermarkEnforced: this.watermarkEnforcedLock,
+        watermarkConfig: {
+          ...this.watermarkConfig,
+          ...safeWmOverride,
+          enforced: this.watermarkEnforcedLock,
+        },
+        effectiveTheme,
+        ...(options.drawMarkups
+          ? {
+              drawMarkups: (c: CanvasRenderingContext2D, cw: number, ch: number) =>
+                options.drawMarkups!(c, cw, ch, capCam),
+            }
+          : {}),
+        ...(options.drawMeasurements
+          ? {
+              drawMeasurements: (c: CanvasRenderingContext2D, cw: number, ch: number) =>
+                options.drawMeasurements!(c, cw, ch, capCam),
+            }
+          : {}),
+      });
+      watermarkApplied = composed.watermarkApplied;
+    }
+
+    return finalizeCaptureCanvas(
+      outCanvas,
+      rgba.pixels,
+      watermarkApplied,
+      options.mimeType ?? 'image/png',
+      options.quality,
+    );
+  }
+
   private updateActiveTileStreamer(): void {
     if (this.compareMode !== 'none') {
       this.multiTileScheduler.updateCamera(this.camera);
@@ -3469,6 +3756,7 @@ export class XCadViewer {
       record.rasterAbort?.abort();
     }
     this.sceneRecords.clear();
+    this.watermarkListeners.clear();
 
     this.renderer.setOnGlyphAtlasInvalidated(null);
     this.renderer.dispose();
