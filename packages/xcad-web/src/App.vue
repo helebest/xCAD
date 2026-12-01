@@ -841,7 +841,21 @@ function syncCompareOverlayState(st: CompareOverlayState): void {
   compareTilesSyncing.value = st.tilesSyncing;
   compareVramWarning.value = st.vramAssessment?.warning ?? null;
 
-  if (st.mode === 'diff' && st.diff) {
+  if (st.mode === 'none') {
+    if (registrationWizard.value?.active) {
+      cancelRegistrationWizard();
+    }
+    if (st.vramAssessment && !st.vramAssessment.canAddSheet) {
+      comparePanelOpen.value = false;
+    }
+  } else if (st.mode === 'diff' && st.diff) {
+    if (
+      registrationWizard.value?.active &&
+      diffBaseSceneKey.value &&
+      diffBaseSceneKey.value !== st.diff.baseSceneKey
+    ) {
+      cancelRegistrationWizard();
+    }
     diffBaseSceneKey.value = st.diff.baseSceneKey;
     diffTargetSceneKey.value = st.diff.targetSceneKey;
     diffAlignment.value = {
@@ -856,12 +870,10 @@ function syncCompareOverlayState(st: CompareOverlayState): void {
     const prevBaseKey = overlaySheets.value[0]?.sceneKey ?? '';
     const nextBaseKey = st.overlay.sheets[0]?.sceneKey ?? '';
     const prevByKey = new Map(overlaySheets.value.map((e) => [e.sceneKey, e]));
-    const promotedManualBase = Boolean(
-      prevBaseKey &&
-        nextBaseKey &&
-        prevBaseKey !== nextBaseKey &&
-        prevByKey.get(nextBaseKey)?.manualAligned,
-    );
+    const basePromoted = Boolean(prevBaseKey && nextBaseKey && prevBaseKey !== nextBaseKey);
+    if (basePromoted && registrationWizard.value?.active) {
+      cancelRegistrationWizard();
+    }
     overlaySheets.value = st.overlay.sheets.map((cfg, idx) => {
       const prev = prevByKey.get(cfg.sceneKey);
       return {
@@ -876,7 +888,7 @@ function syncCompareOverlayState(st: CompareOverlayState): void {
           rotationRad: cfg.alignment.rotationRad,
           translationWcs: [cfg.alignment.translationWcs[0], cfg.alignment.translationWcs[1]],
         },
-        manualAligned: idx === 0 ? false : Boolean(prev?.manualAligned || promotedManualBase),
+        manualAligned: idx === 0 ? false : Boolean(prev?.manualAligned || basePromoted),
       };
     });
   }
@@ -919,13 +931,14 @@ async function applyDiffComparePair(
     if (
       options.fitUnion !== false &&
       diffState.mode === 'diff' &&
+      diffState.vramAssessment?.canAddSheet !== false &&
       diffState.diff?.baseSceneKey === baseKey &&
       diffState.diff?.targetSceneKey === targetKey
     ) {
       const extA = sceneExtentsByKey.get(baseKey);
       const extB = sceneExtentsByKey.get(targetKey);
       if (extA && extB) {
-        const unionExt = computeUnionExtentsWcs(extA, extB, chosenAlign);
+        const unionExt = computeUnionExtentsWcs(extA, extB, diffState.diff.alignment);
         await viewer.flyToBbox(unionExt, { durationMs: 0, padding: 1.15 });
         syncCameraSnapshot();
       }
@@ -1105,7 +1118,7 @@ function rebaseOverlayEntriesOnBaseRemoved(
         rotationRad: nextAlign.rotationRad,
         translationWcs: [nextAlign.translationWcs[0], nextAlign.translationWcs[1]],
       },
-      manualAligned: Boolean(entry.manualAligned || entries[0]!.manualAligned),
+      manualAligned: true,
     };
   });
 }
@@ -2851,8 +2864,23 @@ async function closeDrawing(docId: string): Promise<void> {
     const surviving = overlaySheets.value.filter((s) => !closedKeys.has(s.sceneKey));
     overlaySheets.value = overlayBaseClosed ? rebaseOverlayEntriesOnBaseRemoved(surviving) : surviving;
   }
-  if (overlayBaseClosed && compareMode.value === 'overlay' && overlaySheets.value.length > 0) {
-    void syncMultiOverlayToViewer(true);
+  if (overlayBaseClosed && compareMode.value === 'overlay' && viewer && !viewer.isDisposed()) {
+    const accepted = viewer.getCompareOverlayState().overlay?.sheets ?? [];
+    if (accepted.length > 0) {
+      let unionExt = sceneExtentsByKey.get(accepted[0]!.sceneKey) ?? null;
+      for (let i = 1; i < accepted.length; i += 1) {
+        const ext = sceneExtentsByKey.get(accepted[i]!.sceneKey);
+        if (unionExt && ext) {
+          unionExt = computeUnionExtentsWcs(unionExt, ext, accepted[i]!.alignment);
+        } else if (ext) {
+          unionExt = ext;
+        }
+      }
+      if (unionExt) {
+        await viewer.flyToBbox(unionExt, { durationMs: 0, padding: 1.15 });
+        syncCameraSnapshot();
+      }
+    }
   }
   if (closedKeys.has(diffBaseSceneKey.value) || closedKeys.has(diffTargetSceneKey.value)) {
     manualDiffPairKey = null;

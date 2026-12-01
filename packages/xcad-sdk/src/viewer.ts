@@ -2172,6 +2172,7 @@ export class XCadViewer {
     if (!baseRec || !targetRec) return this.diffHotspots;
 
     const isProgressive = (rec: ViewerSceneRecord): boolean => {
+      if (rec.summary.mode === XCF_MODE_PROGRESSIVE_LOD0) return true;
       const prog = rec.tileStreamer?.getProgress();
       return Boolean(prog && prog.totalTiles > 0);
     };
@@ -2617,6 +2618,9 @@ export class XCadViewer {
     this.sceneRecords.set(sceneKey, record);
 
     if (shouldActivate) {
+      if (this.compareMode !== 'none') {
+        this.capturePreCompareCamera(sceneKey, cam);
+      }
       this.activeSceneKey = sceneKey;
       this.camera = cam;
       this.layers = layers;
@@ -2626,7 +2630,7 @@ export class XCadViewer {
       this.options.onCameraChange?.(this.camera.getZoomPercent());
       this.options.onSceneLoaded?.(summary);
       this.renderNow();
-      tileStreamer?.updateViewport(this.camera);
+      this.updateActiveTileStreamer();
     }
 
     if (indexed.images.length > 0 && activeClient && record.docId) {
@@ -2808,7 +2812,7 @@ export class XCadViewer {
     this.options.onCameraChange?.(this.camera.getZoomPercent());
     this.options.onSceneLoaded?.(record.summary);
     this.renderNow();
-    record.tileStreamer?.updateViewport(this.camera);
+    this.updateActiveTileStreamer();
 
     const activeClient = record.client ?? this.client;
     if (record.summary.images && record.summary.images.length > 0 && activeClient && record.docId) {
@@ -3028,10 +3032,18 @@ export class XCadViewer {
   }
 
   syncCanvasSize(): boolean {
-    const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+    const rawDpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
     const rect = this.canvas.getBoundingClientRect();
     const cssW = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || this.canvas.width || 640));
     const cssH = Math.max(1, Math.round(rect.height || this.canvas.clientHeight || this.canvas.height || 480));
+
+    // Bound framebuffer DPR so native and compare mainFBO allocations never exceed resourcePool budget (e.g. 4K@2x + 4x MSAA).
+    const msaaMult = Math.max(1, this.sharedContext.getMaxSamples());
+    const bytesPerPx = 4 * (msaaMult * 2 + 1);
+    const maxFboBytes = Math.max(16 * 1024 * 1024, this.resourcePool.getBudgetBytes());
+    const maxDprForBudget = Math.sqrt(maxFboBytes / Math.max(1, cssW * cssH * bytesPerPx));
+    const dpr = Math.max(0.25, Math.min(rawDpr, maxDprForBudget));
+
     const pxW = Math.max(1, Math.round(cssW * dpr));
     const pxH = Math.max(1, Math.round(cssH * dpr));
 

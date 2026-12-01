@@ -802,7 +802,43 @@ describe('M3d Compare & Multi-Overlay Core', () => {
     expect(scheduler.isTilesSyncing()).toBe(false);
     expect(syncTransitions[syncTransitions.length - 1]).toBe(false);
 
+    // Verify `prefetchOffscreen: true` is preserved by `setActiveSheets` so offscreen diff tiles fetch at lower priority
+    const streamerOff = new TileStreamer({
+      sceneKey: 'sheetOff',
+      tiles: [
+        {
+          tileId: 0,
+          bboxRte: [9000, 9000, 9010, 9010],
+          etagXxh3Hex: tileAsset.etag,
+          tileUrl: '/OFF/tile/0',
+          hilbertCode: 0,
+        },
+      ],
+      client: mockClient,
+      workerBridge: mockBridge,
+      onTileReady: () => {},
+      onProgress: () => scheduler.notifyStreamerProgress(),
+    });
+    scheduler.setActiveSheets([
+      {
+        sceneKey: 'sheetOff',
+        streamer: streamerOff,
+        originF64: [0, 0],
+        alignment: { scale: 1, rotationRad: 0, translationWcs: [0, 0] },
+        prefetchOffscreen: true,
+      },
+    ]);
+    scheduler.updateCamera(cam);
+    expect(fetchedUrls).toContain('/OFF/tile/0');
+    for (let guard = 0; guard < 10 && pendingResolvers.length > 0; guard += 1) {
+      const batch = pendingResolvers.splice(0, pendingResolvers.length);
+      for (const r of batch) r();
+      await new Promise((res) => setTimeout(res, 15));
+    }
+    expect(scheduler.isTilesSyncing()).toBe(false);
+
     scheduler.dispose();
+    streamerOff.dispose();
     streamerA.dispose();
     streamerB.dispose();
   });
@@ -1730,7 +1766,9 @@ describe('M3d Compare & Multi-Overlay Core', () => {
     });
     expect(renderer.getCompareCoverageCacheHits()).toBe(1);
 
-    // Another renderer sharing the same SharedGpuContext invalidates the first renderer's coverage cache
+    // Another renderer sharing the same SharedGpuContext overwrites the shared coverage cache;
+    // re-rendering renderer 1 BEFORE renderer2.dispose() must detect the overwrite (hits stays 1),
+    // then a second render hits (hits -> 2), and setLayerVisibility invalidates (hits stays 2).
     const renderer2 = new XCadWebGL2Renderer(ctx, { sharedContext: ctx });
     renderer2.uploadScene(await validateAndIndexXcf(xcfA), 'hs-a');
     renderer2.uploadScene(await validateAndIndexXcf(xcfB), 'hs-b', false);
@@ -1743,9 +1781,8 @@ describe('M3d Compare & Multi-Overlay Core', () => {
       curtainX: 0.7,
     });
     expect(renderer2.getCompareCoverageCacheHits()).toBe(0);
-    renderer2.dispose();
 
-    renderer.setLayerVisibility(0, false, 'hs-b');
+    // Renderer 1 misses because renderer 2 owns the shared cache
     renderer.renderDiffCompare(cam, 400, 400, {
       baseSceneKey: 'hs-a',
       targetSceneKey: 'hs-b',
@@ -1754,8 +1791,31 @@ describe('M3d Compare & Multi-Overlay Core', () => {
       curtainEnabled: true,
       curtainX: 0.7,
     });
-    // Cache invalidated on layer visibility change -> hit counter stays at 1
     expect(renderer.getCompareCoverageCacheHits()).toBe(1);
+
+    // Now renderer 1's cache is warm -> next curtain update hits (hits -> 2)
+    renderer.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: false, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.8,
+    });
+    expect(renderer.getCompareCoverageCacheHits()).toBe(2);
+
+    // Layer visibility toggle invalidates renderer 1's warm cache (hits stays 2)
+    renderer.setLayerVisibility(0, false, 'hs-b');
+    renderer.renderDiffCompare(cam, 400, 400, {
+      baseSceneKey: 'hs-a',
+      targetSceneKey: 'hs-b',
+      alignment: { scale: 1, rotationRad: 0, translationWcs: [50, 20] },
+      visibility: { added: true, removed: false, unchanged: true },
+      curtainEnabled: true,
+      curtainX: 0.8,
+    });
+    expect(renderer.getCompareCoverageCacheHits()).toBe(2);
+    renderer2.dispose();
 
     // Non-square hotspot scan [0,0,200,100] -> square hsCam spans [-10..210] x [-60..160] (span = 220)
     // Cell (32, 48) center is at gx=32.5/64 -> x ~= 101.7, gy=48.5/64 -> y ~= -60 + (48.5/64)*220 ~= 106.7 (NOT compressed <= 78!)

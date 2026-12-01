@@ -419,7 +419,7 @@ export class SceneGpuResident implements GpuResidentHandle {
   private readonly liveTextures = new Set<WebGLTexture>();
   private readonly bufferBytes = new Map<WebGLBuffer, number>();
   private trackedTextureBytes = 0;
-  private lastKnownTextureBytes = 0;
+  private readonly knownRasterBytesByHash = new Map<string, number>();
   private trackedBufferBytes = 0;
 
   constructor(
@@ -615,7 +615,16 @@ export class SceneGpuResident implements GpuResidentHandle {
     if (this.resident && !this.disposed) {
       return this.getTrackedGpuBytes();
     }
-    let estimated = LAYER_UBO_BYTE_LENGTH + this.lastKnownTextureBytes;
+    let rasterBytes = 0;
+    const seenHashes = new Set<string>();
+    for (const img of this.images) {
+      const effHash = resolveEffectiveImageHash(img, this.rasterBindings);
+      if (effHash && !seenHashes.has(effHash)) {
+        seenHashes.add(effHash);
+        rasterBytes += this.knownRasterBytesByHash.get(effHash) ?? 0;
+      }
+    }
+    let estimated = LAYER_UBO_BYTE_LENGTH + rasterBytes;
     if (this.retainedBasePayload) {
       estimated += Math.max(64 * 1024, Math.ceil(this.retainedBasePayload.buffer.byteLength * 1.5));
     }
@@ -1270,7 +1279,7 @@ export class SceneGpuResident implements GpuResidentHandle {
       }
       this.imageTextures.clear();
       this.trackedTextureBytes = 0;
-      this.lastKnownTextureBytes = 0;
+      this.knownRasterBytesByHash.clear();
     }
 
     this.sceneGen += 1;
@@ -1478,7 +1487,7 @@ export class SceneGpuResident implements GpuResidentHandle {
 
     const byteLength = Math.max(0, width * height * 4);
     this.trackedTextureBytes += byteLength;
-    this.lastKnownTextureBytes = Math.max(this.lastKnownTextureBytes, this.trackedTextureBytes);
+    this.knownRasterBytesByHash.set(assetHashHex, byteLength);
     this.imageTextures.set(assetHashHex, { texture: tex, width, height, byteLength });
     this.sceneGen += 1;
     this.onBytesChanged?.(this.sceneKey);
@@ -1643,7 +1652,7 @@ export class SceneGpuResident implements GpuResidentHandle {
     if (this.disposed) return;
     this.evictGpuResources();
     this.disposed = true;
-    this.lastKnownTextureBytes = 0;
+    this.knownRasterBytesByHash.clear();
     this.retainedBasePayload = null;
     this.retainedTilePayloads.clear();
     this.viewports = [];
@@ -3297,7 +3306,7 @@ export class XCadWebGL2Renderer {
     const progs = this.ctx.ensureComparePrograms();
     const gl = this.gl;
 
-    const coverageKey = [
+    const coverageKeyBase = [
       config.baseSceneKey,
       config.targetSceneKey,
       fboW,
@@ -3318,10 +3327,10 @@ export class XCadWebGL2Renderer {
       this.showLineweight ? 1 : 0,
       this.lineweightScale,
       this.showText ? 1 : 0,
-      this.ctx.glyphAtlas.getGeneration(),
     ].join('|');
+    const prePassCoverageKey = `${coverageKeyBase}|${this.ctx.glyphAtlas.getGeneration()}`;
 
-    if (this.ctx.matchesCompareCoverageCache(this, coverageKey)) {
+    if (this.ctx.matchesCompareCoverageCache(this, prePassCoverageKey)) {
       this.compareCoverageCacheHits += 1;
     } else {
       this.frameCounter += 1;
@@ -3400,7 +3409,10 @@ export class XCadWebGL2Renderer {
         gl.blitFramebuffer(0, 0, fboW, fboH, 0, 0, fboW, fboH, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      this.ctx.setCompareCoverageCache(this, coverageKey);
+      this.ctx.setCompareCoverageCache(
+        this,
+        `${coverageKeyBase}|${this.ctx.glyphAtlas.getGeneration()}`,
+      );
     }
 
     // 3. Fullscreen DPR-adaptive Diff Composite pass -> canvas.
@@ -4207,13 +4219,14 @@ export function buildGlobalPass2KWayMerge(
       }
     } else if (chosen.kind === 'text') {
       const run = chosen.textRun!();
-      if (last && last.kind === 'text' && last.slotId === chosen.slotId && last.viewportId === vp) {
+      const textSlotGroup = chosen.slotId < 0 ? -1 : 0;
+      if (last && last.kind === 'text' && last.slotId === textSlotGroup && last.viewportId === vp) {
         last.runs.push(run);
         last.maxDrawOrder = bestOrder;
       } else {
         batches.push({
           kind: 'text',
-          slotId: chosen.slotId,
+          slotId: textSlotGroup,
           batchIdx: nextTextBatchIdx++,
           viewportId: vp,
           runs: [run],

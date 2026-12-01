@@ -434,6 +434,7 @@ export class MultiSceneTileScheduler {
         rotationRad: s.alignment.rotationRad,
         translationWcs: [s.alignment.translationWcs[0], s.alignment.translationWcs[1]],
       },
+      ...(s.prefetchOffscreen ? { prefetchOffscreen: true } : {}),
     }));
     for (const s of this.targets) {
       s.streamer?.setGlobalLimiter(this.limiter);
