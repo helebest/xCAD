@@ -104,7 +104,9 @@ const COLLAB_MAX_GRIP_FRAME_BYTES = 48 * 1024;
 export function buildCollabWsUrl(baseUrl: string): string {
   const trimmed = baseUrl.trim().replace(/\/+$/, '');
   const fallbackOrigin =
-    typeof window !== 'undefined' && window.location?.href
+    typeof window !== 'undefined' &&
+    typeof window.location?.href === 'string' &&
+    /^https?:\/\//i.test(window.location.href)
       ? window.location.href
       : 'http://127.0.0.1:8090/';
 
@@ -121,7 +123,7 @@ export function buildCollabWsUrl(baseUrl: string): string {
     parsed = new URL(trimmed);
   } else if (trimmed.startsWith('/') || trimmed.startsWith('./') || trimmed.startsWith('../')) {
     parsed = new URL(trimmed, fallbackOrigin);
-  } else if (/^[a-zA-Z0-9.-]+:\d+(\/.*)?$/.test(trimmed)) {
+  } else if (/^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+):\d+(\/.*)?$/.test(trimmed)) {
     parsed = new URL(`ws://${trimmed}`);
   } else {
     parsed = new URL(trimmed, fallbackOrigin);
@@ -361,9 +363,6 @@ export class CollabRoomClient {
       return;
     }
 
-    const safeParams = clampGripPreviewParams(annotationId, geometry.params);
-    if (!safeParams) return;
-
     const now = Date.now();
     const elapsed = now - this.lastGripSentAt;
     if (elapsed >= COLLAB_THROTTLE_MS) {
@@ -372,6 +371,8 @@ export class CollabRoomClient {
         clearTimeout(this.gripTimer);
         this.gripTimer = null;
       }
+      const safeParams = clampGripPreviewParams(annotationId, geometry.params);
+      if (!safeParams) return;
       this.lastGripSentAt = now;
       this.sendJson({
         type: 'grip.drag',
@@ -380,18 +381,20 @@ export class CollabRoomClient {
         active: true,
       });
     } else {
-      this.pendingGrip = { annotationId, geometry: { params: safeParams } };
+      this.pendingGrip = { annotationId, geometry: { params: [...geometry.params] } };
       if (!this.gripTimer) {
         this.gripTimer = setTimeout(() => {
           this.gripTimer = null;
           const queued = this.pendingGrip;
           this.pendingGrip = null;
           if (!queued || this.disposed || !this.socket || this.socket.readyState !== 1) return;
+          const safeParams = clampGripPreviewParams(queued.annotationId, queued.geometry.params);
+          if (!safeParams) return;
           this.lastGripSentAt = Date.now();
           this.sendJson({
             type: 'grip.drag',
             annotationId: queued.annotationId,
-            geometry: queued.geometry,
+            geometry: { params: safeParams },
             active: true,
           });
         }, COLLAB_THROTTLE_MS - elapsed);

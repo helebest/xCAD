@@ -357,8 +357,33 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
     await wrapper.setProps({ selectedId: 'ann-open' });
     expect((wrapper.get('[data-testid="markup-reply-input-ann-open"]').element as HTMLInputElement).value).toBe('草稿A');
     await wrapper.get('[data-testid="btn-send-reply-ann-open"]').trigger('click');
-    const openEmit = wrapper.emitted('addReply')?.[1]?.[0] as { statusTransition?: string };
+    const openEmit = wrapper.emitted('addReply')?.[1]?.[0] as {
+      statusTransition?: string;
+      onSuccess?: () => void;
+      onSettled?: () => void;
+    };
     expect(openEmit.statusTransition).toBe('replied');
+
+    // Duplicate click while in-flight is blocked until onSettled() runs
+    await wrapper.get('[data-testid="btn-send-reply-ann-open"]').trigger('click');
+    expect(wrapper.emitted('addReply')?.length).toBe(2);
+
+    // If draft text was edited before onSuccess fires, onSuccess must NOT clobber the newer draft
+    openEmit.onSettled?.();
+    await flushPromises();
+    await wrapper.get('[data-testid="markup-reply-input-ann-open"]').setValue('草稿A-补充编辑');
+    openEmit.onSuccess?.();
+    await flushPromises();
+    expect((wrapper.get('[data-testid="markup-reply-input-ann-open"]').element as HTMLInputElement).value).toBe(
+      '草稿A-补充编辑',
+    );
+
+    // Optimistic unsaved local-ann-* items disable the reply composer until bound to a server UUID
+    const localAnn = makeAnnotation({ annotationId: 'local-ann-99', status: 'open' });
+    await wrapper.setProps({ items: [localAnn], selectedId: 'local-ann-99' });
+    expect(
+      (wrapper.get('[data-testid="markup-reply-input-local-ann-99"]').element as HTMLInputElement).disabled,
+    ).toBe(true);
 
     cache.dispose();
     wrapper.unmount();
@@ -594,8 +619,13 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
         return { annotation: finalAnn, reply: finalAnn.replies![0]! };
       },
     );
+    const newerRemoteResolved = makeAnnotation({
+      annotationId: 'ann-reply-409',
+      status: 'resolved',
+      itemRev: 6,
+    });
     const patchAnnotation = vi.fn(async () => {
-      throw new AnnotationConflictError('Conflict on status', remoteLatest, ['status'], false);
+      throw new AnnotationConflictError('Conflict on status', newerRemoteResolved, ['status'], false);
     });
 
     const stubClient = {
@@ -756,13 +786,112 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     expect(clipCalls.length).toBe(0);
 
     // Visible=true: draws markup + drift guide + remote grip ghost, all clipped via VPC0 polygon (3 clip calls)
+    // and per-frame clipCache resolves viewportId=2 only once!
     fillTextCalls.length = 0;
+    getClip.mockClear();
     drawMarkupOverlay(canvas, camera, manager, [movedPaperItem], null, true, null, getClip, {
       remoteCursors: [cursor],
       remoteGripGhosts: [ghost],
     });
     expect(fillTextCalls.some((t) => t.includes('正在拖拽'))).toBe(true);
     expect(clipCalls.length).toBe(3);
+    expect(getClip).toHaveBeenCalledTimes(1);
     manager.dispose();
+  });
+
+  it('does not wipe active markups or re-trigger scene reset when same-revId activeDrawing metadata refreshes', async () => {
+    const initialAnn = makeAnnotation({
+      annotationId: 'ann-keep-on-refresh',
+      contentText: '元数据刷新时不可清空',
+      status: 'open',
+      itemRev: 1,
+    });
+    const docDetail: DrawingDetailDto = {
+      docId: 'doc-same-rev',
+      title: 'same.dxf',
+      revId: 'rev-1',
+      revNo: 1,
+      sourceSha256: 'sha1',
+      sourceFormat: 'dxf',
+      status: 'ready',
+      createdAtMs: 100,
+      missingImages: ['missing.png'],
+      layouts: [
+        {
+          layoutId: 'lay-1',
+          layoutIndex: 0,
+          name: 'Model',
+          isPaper: false,
+          primCount: 4,
+          xcfRawLen: 64,
+          xcfStoredLen: 64,
+          etag: 'e1',
+          xcfUrl: '/api/v1/drawings/doc-same-rev/layouts/lay-1/xcf',
+        },
+      ],
+    };
+    const updatedDetail: DrawingDetailDto = {
+      ...docDetail,
+      missingImages: [],
+      rasterBindings: { 'missing.png': '/api/v1/drawings/doc-same-rev/images/img-1' },
+    };
+
+    const listAnnotations = vi.fn(async () => [initialAnn]);
+    const uploadCompanionImages = vi.fn(async () => updatedDetail);
+    const stubClient = {
+      isDisposed: () => false,
+      dispose: vi.fn(),
+      getBaseUrl: () => 'http://127.0.0.1:8090',
+      getAuthToken: () => undefined,
+      setUserIdentity: vi.fn(),
+      getCoreHandshake: vi.fn(async () => 'xcad-core:0.1.0'),
+      checkServerHealth: vi.fn(async () => ({ status: 'ok', engine: 'xcad', xcfVersion: 1 })),
+      getSession: vi.fn(async () => ({
+        authMode: 'open',
+        userSub: 'u-1',
+        userName: '王校审',
+        userRole: 'reviewer',
+        watermarkEnforced: false,
+      })),
+      getDrawing: vi.fn(async () => docDetail),
+      listRevisions: vi.fn(async () => []),
+      fetchLayoutXcf: vi.fn(async () => new ArrayBuffer(32)),
+      listAnnotations,
+      listBookmarks: vi.fn(async () => []),
+      uploadCompanionImages,
+      fetchSnapshotBlob: vi.fn(async () => new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' })),
+    } as unknown as XCadClient;
+
+    window.history.replaceState({}, '', '/?docId=doc-same-rev');
+    const wrapper = mount(App, { props: { client: stubClient } });
+    await flushPromises();
+    const initialListCalls = listAnnotations.mock.calls.length;
+    expect(initialListCalls).toBeGreaterThanOrEqual(1);
+
+    // Open MarkupListPanel -> confirm annotation is loaded
+    await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="markup-list-row-ann-keep-on-refresh"]').exists()).toBe(true);
+
+    // Trigger companion image upload (replaces activeDrawing object with identical docId/layoutName/revId)
+    const compInput = wrapper.get('[data-testid="companion-file-input"]');
+    const pngFile = new File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'missing.png', {
+      type: 'image/png',
+    });
+    Object.defineProperty(compInput.element, 'files', { value: [pngFile], configurable: true });
+    await compInput.trigger('change');
+    await flushPromises();
+
+    expect(uploadCompanionImages).toHaveBeenCalledWith(
+      'doc-same-rev',
+      [{ file: pngFile, filename: 'missing.png' }],
+      'rev-1',
+    );
+    // Watcher must NOT re-fire or clear markups on same (docId, layoutName, revId)!
+    expect(listAnnotations.mock.calls.length).toBe(initialListCalls);
+    expect(wrapper.find('[data-testid="markup-list-row-ann-keep-on-refresh"]').exists()).toBe(true);
+
+    window.history.replaceState({}, '', '/');
+    wrapper.unmount();
   });
 });

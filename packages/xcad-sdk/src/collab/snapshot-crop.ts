@@ -64,6 +64,18 @@ export async function cropCanvasesForBboxToPng(
   const maxX = Math.max(bboxWcs[0], bboxWcs[2]);
   const minY = Math.min(bboxWcs[1], bboxWcs[3]);
   const maxY = Math.max(bboxWcs[1], bboxWcs[3]);
+
+  // Reject completely offscreen annotations before applying +35% padding / minCropPx / 4:3 expansion.
+  const rawTL = camera.worldToScreen(minX, maxY);
+  const rawBR = camera.worldToScreen(maxX, minY);
+  const rawMinX = Math.min(rawTL[0], rawBR[0]) * dprX;
+  const rawMaxX = Math.max(rawTL[0], rawBR[0]) * dprX;
+  const rawMinY = Math.min(rawTL[1], rawBR[1]) * dprY;
+  const rawMaxY = Math.max(rawTL[1], rawBR[1]) * dprY;
+  if (rawMaxX <= 0 || rawMinX >= srcW || rawMaxY <= 0 || rawMinY >= srcH) {
+    return null;
+  }
+
   const spanX = Math.max(1e-4, maxX - minX);
   const spanY = Math.max(1e-4, maxY - minY);
   const padX = spanX * 0.35;

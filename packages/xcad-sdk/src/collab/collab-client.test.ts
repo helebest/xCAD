@@ -278,6 +278,18 @@ describe('CollabRoomClient (/ws/v1/collab)', () => {
       expect(buildCollabWsUrl('https://cad.example.com/sub/?token=secret')).toBe(
         'wss://cad.example.com/sub/ws/v1/collab',
       );
+      expect(buildCollabWsUrl('[::1]:8090')).toBe('ws://[::1]:8090/ws/v1/collab');
+
+      // about:blank and file: origins must fall back to http://127.0.0.1:8090/ rather than throwing
+      (globalThis as Record<string, unknown>)['window'] = {
+        location: { href: 'about:blank', host: '', protocol: 'about:' },
+      };
+      expect(buildCollabWsUrl('')).toBe('ws://127.0.0.1:8090/ws/v1/collab');
+      expect(buildCollabWsUrl('/cad')).toBe('ws://127.0.0.1:8090/cad/ws/v1/collab');
+      (globalThis as Record<string, unknown>)['window'] = {
+        location: { href: 'file:///C:/app/index.html', host: '', protocol: 'file:' },
+      };
+      expect(buildCollabWsUrl('')).toBe('ws://127.0.0.1:8090/ws/v1/collab');
     } finally {
       if (origWindow === undefined) {
         delete (globalThis as Record<string, unknown>)['window'];
@@ -393,9 +405,18 @@ describe('cropCanvasesForBboxToPng (aspect-preserving edge crop & offscreen guar
     const webglCanvas = { width: 400, height: 300 } as unknown as HTMLCanvasElement;
 
     try {
-      // Completely offscreen -> null (never snaps to edge)
+      // Completely offscreen (including just past canvas edge where minCropPx expansion would overlap) -> null
       const off = await cropCanvasesForBboxToPng(webglCanvas, null, camera, [900, 100, 950, 150], 320, 240);
       expect(off).toBeNull();
+      const nearEdgeOff = await cropCanvasesForBboxToPng(
+        webglCanvas,
+        null,
+        camera,
+        [405, 100, 415, 110],
+        320,
+        240,
+      );
+      expect(nearEdgeOff).toBeNull();
       expect(drawCalls.length).toBe(0);
 
       // Partially off left edge: bbox [-50, 100, 50, 200] -> source aspect matches dest aspect (no stretching!)

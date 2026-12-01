@@ -71,6 +71,7 @@ const emit = defineEmits<{
       body: string;
       statusTransition?: MarkupStatus | null;
       onSuccess?: () => void;
+      onSettled?: () => void;
     },
   ];
   transitionStatus: [payload: { annotationId: string; status: MarkupStatus }];
@@ -83,6 +84,7 @@ const severityFilter = ref<'all' | MarkupSeverity>('all');
 const driftFilter = ref<'all' | DriftState>('all');
 const assigneeFilter = ref('');
 const replyDrafts = ref<Record<string, string>>({});
+const submittingReplyIds = ref<Set<string>>(new Set());
 const snapshotTick = ref(0);
 const inspectingSnapshotId = ref<string | null>(null);
 
@@ -222,17 +224,37 @@ function setReplyDraft(annotationId: string, value: string): void {
   }
 }
 
+function isReplyComposerDisabled(item: AnnotationItem): boolean {
+  return (
+    item.annotationId.startsWith('local-ann-') ||
+    submittingReplyIds.value.has(item.annotationId)
+  );
+}
+
 function handleSubmitReply(item: AnnotationItem): void {
-  if (!canWrite.value) return;
+  if (!canWrite.value || isReplyComposerDisabled(item)) return;
   const text = getReplyDraft(item.annotationId).trim();
   if (!text) return;
+  const annId = item.annotationId;
+  const nextSubmitting = new Set(submittingReplyIds.value);
+  nextSubmitting.add(annId);
+  submittingReplyIds.value = nextSubmitting;
   const shouldTransitionReplied = item.status === 'open' || item.status === 'reopened';
   emit('addReply', {
-    annotationId: item.annotationId,
+    annotationId: annId,
     body: text,
     ...(shouldTransitionReplied ? { statusTransition: 'replied' as const } : {}),
     onSuccess: () => {
-      setReplyDraft(item.annotationId, '');
+      if (getReplyDraft(annId).trim() === text) {
+        setReplyDraft(annId, '');
+      }
+    },
+    onSettled: () => {
+      if (submittingReplyIds.value.has(annId)) {
+        const updated = new Set(submittingReplyIds.value);
+        updated.delete(annId);
+        submittingReplyIds.value = updated;
+      }
     },
   });
 }
@@ -523,14 +545,19 @@ function handleSubmitReply(item: AnnotationItem): void {
             <div v-if="canWrite" class="flex items-center gap-1 pt-0.5">
               <Input
                 :model-value="getReplyDraft(item.annotationId)"
-                placeholder="输入校审回复..."
+                :disabled="isReplyComposerDisabled(item)"
+                :placeholder="
+                  item.annotationId.startsWith('local-ann-')
+                    ? '批注保存中，请稍候...'
+                    : '输入校审回复...'
+                "
                 :data-testid="`markup-reply-input-${item.annotationId}`"
                 @update:model-value="setReplyDraft(item.annotationId, String($event))"
                 @keydown.enter.prevent="handleSubmitReply(item)"
               />
               <IconButton
                 label="发送回复"
-                :disabled="!getReplyDraft(item.annotationId).trim()"
+                :disabled="isReplyComposerDisabled(item) || !getReplyDraft(item.annotationId).trim()"
                 :data-testid="`btn-send-reply-${item.annotationId}`"
                 @click="handleSubmitReply(item)"
               >

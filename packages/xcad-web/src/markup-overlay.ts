@@ -347,11 +347,11 @@ function drawDriftGuides(
   for (const item of items) {
     const drift = item.drift;
     if (!drift || drift.driftPending) continue;
-    const clipPoly =
-      item.anchor.viewportId > 0 && getViewportClipPolygonWcs
-        ? getViewportClipPolygonWcs(item.anchor.viewportId)
-        : null;
     if (drift.state === 'moved' && drift.suggestedDeltaWcs) {
+      const clipPoly =
+        item.anchor.viewportId > 0 && getViewportClipPolygonWcs
+          ? getViewportClipPolygonWcs(item.anchor.viewportId)
+          : null;
       withViewportClip(ctx, camera, clipPoly, () => {
         const [ax, ay] = item.anchor.anchorWcs;
         const [dx, dy] = drift.suggestedDeltaWcs!;
@@ -405,6 +405,10 @@ function drawDriftGuides(
         ctx.restore();
       });
     } else if (drift.state === 'reshaped' || drift.state === 'missing_entity') {
+      const clipPoly =
+        item.anchor.viewportId > 0 && getViewportClipPolygonWcs
+          ? getViewportClipPolygonWcs(item.anchor.viewportId)
+          : null;
       withViewportClip(ctx, camera, clipPoly, () => {
         const [ax, ay] = item.anchor.anchorWcs;
         const [sx, sy] = camera.worldToScreen(ax, ay);
@@ -606,6 +610,17 @@ export function drawMarkupOverlay(
   let selectedGrips: MarkupGripHandle[] | null = null;
   let selectedClipPoly: readonly [number, number][] | null = null;
   const clipCache = new Map<number, readonly [number, number][] | null>();
+  const resolveClip = getViewportClipPolygonWcs
+    ? (viewportId: number): readonly [number, number][] | null => {
+        if (viewportId <= 0) return null;
+        if (clipCache.has(viewportId)) {
+          return clipCache.get(viewportId) ?? null;
+        }
+        const poly = getViewportClipPolygonWcs(viewportId) ?? null;
+        clipCache.set(viewportId, poly);
+        return poly;
+      }
+    : undefined;
 
   if (visible) {
     for (const item of items) {
@@ -614,15 +629,7 @@ export function drawMarkupOverlay(
       const isSelected = item.annotationId === selectedId;
       const color = resolveMarkupColor(item.style.color);
 
-      let clipPoly: readonly [number, number][] | null = null;
-      if (item.anchor.viewportId > 0 && getViewportClipPolygonWcs) {
-        if (clipCache.has(item.anchor.viewportId)) {
-          clipPoly = clipCache.get(item.anchor.viewportId) ?? null;
-        } else {
-          clipPoly = getViewportClipPolygonWcs(item.anchor.viewportId) ?? null;
-          clipCache.set(item.anchor.viewportId, clipPoly);
-        }
-      }
+      const clipPoly = resolveClip ? resolveClip(item.anchor.viewportId) : null;
 
       if (clipPoly && clipPoly.length >= 3) {
         ctx.save();
@@ -676,7 +683,7 @@ export function drawMarkupOverlay(
       warningColor,
       dangerColor,
       surfaceColor,
-      getViewportClipPolygonWcs,
+      resolveClip,
     );
   }
 
@@ -717,7 +724,7 @@ export function drawMarkupOverlay(
       remoteGhosts,
       haloColor,
       surfaceColor,
-      getViewportClipPolygonWcs,
+      resolveClip,
     );
   }
   if (remoteCursors.length > 0) {
