@@ -152,6 +152,20 @@ describe('S-02 XCadEmbedBridge origin security & postMessage RPC (embed-bridge.t
     expect(last.targetOrigin).toBe('https://host.example.com');
     expect(env.postedToParent.every((m) => m.targetOrigin !== '*')).toBe(true);
 
+    // 4. Once lockedParentOrigin is bound, a message from ANOTHER allowlisted origin MUST be rejected.
+    bridge.updatePolicy({
+      allowedOrigins: ['https://host.example.com', 'https://other-allowed.example.com'],
+      authMode: 'bearer',
+    });
+    const beforeCount = env.postedToParent.length;
+    env.dispatch('https://other-allowed.example.com', env.parentWindow, {
+      type: 'xcad:wcsToScreen',
+      requestId: 'r5-hijack',
+      payload: { x: 1, y: 2 },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(env.postedToParent.length).toBe(beforeCount);
+
     bridge.dispose();
   });
 });

@@ -106,6 +106,7 @@ pub struct IssueSessionTokenRequest {
     pub doc_scope: Option<String>,
     #[serde(default)]
     pub watermark_enforced: bool,
+    #[serde(default, alias = "ttlSeconds")]
     pub ttl_secs: Option<u64>,
 }
 
@@ -317,47 +318,20 @@ async fn openapi_list_annotations_handler(
         layout_id: q.layout_id,
         target_rev_id: q.target_rev_id,
     };
-    let Json(mut all) = annotations::list_annotations_handler(
-        State(state),
-        Extension(identity),
-        AxumPath(doc_id),
-        Query(filter),
+    let (items, next_cursor_key) = annotations::list_annotations_paginated(
+        &state,
+        &identity,
+        &doc_id,
+        filter,
+        q.status.as_deref(),
+        parsed_cursor,
+        limit,
     )
     .await?;
-
-    if let Some(ref st) = q.status {
-        let target_st = st.trim();
-        if !target_st.is_empty() {
-            all.retain(|item| item.status == target_st);
-        }
-    }
-
-    // Ensure deterministic keyset order `(created_at_ms ASC, annotation_id ASC)`.
-    all.sort_by(|a, b| {
-        a.created_at_ms
-            .cmp(&b.created_at_ms)
-            .then_with(|| a.annotation_id.cmp(&b.annotation_id))
-    });
-
-    if let Some((c_ts, c_id)) = parsed_cursor {
-        all.retain(|item| {
-            item.created_at_ms > c_ts || (item.created_at_ms == c_ts && item.annotation_id > c_id)
-        });
-    }
-
-    let has_more = all.len() > limit;
-    if has_more {
-        all.truncate(limit);
-    }
-    let next_cursor = if has_more {
-        all.last()
-            .map(|last| format_keyset_cursor(last.created_at_ms, &last.annotation_id))
-    } else {
-        None
-    };
+    let next_cursor = next_cursor_key.map(|(ts, id)| format_keyset_cursor(ts, &id));
 
     Ok(Json(PaginatedResponse {
-        items: all,
+        items,
         next_cursor,
         limit,
     }))
@@ -536,10 +510,8 @@ async fn openapi_issue_session_token_handler(
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
-    if !matches!(identity.role, UserRole::Admin | UserRole::Reviewer) {
-        return Err(AuthError::ForbiddenRole.into());
-    }
-    if body.role == UserRole::Admin && identity.role != UserRole::Admin {
+    // Strictly restricted to unscoped Admin callers so Reviewers cannot mint arbitrary `sub` tokens.
+    if identity.role != UserRole::Admin {
         return Err(AuthError::ForbiddenRole.into());
     }
 
@@ -549,16 +521,19 @@ async fn openapi_issue_session_token_handler(
         ));
     };
 
-    let sub = sanitize_display_name(&body.sub);
-    if sub.is_empty() {
-        return Err(ApiError::bad_request("sub must not be empty"));
+    let sub = body.sub.trim();
+    if sub.is_empty() || sub.len() > 128 || sub.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(
+            "sub must be non-empty, <= 128 UTF-8 bytes, and contain no control characters",
+        ));
     }
+    let sub = sub.to_string();
     let display_name = body
         .display_name
         .as_deref()
         .map(sanitize_display_name)
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| sub.clone());
+        .unwrap_or_else(|| sanitize_display_name(&sub));
 
     let doc_scope = match body.doc_scope {
         None => None,
@@ -573,14 +548,22 @@ async fn openapi_issue_session_token_handler(
         }
     };
 
-    let ttl_secs = match body.ttl_secs {
+    let requested_ttl_secs = match body.ttl_secs {
         None => DEFAULT_TOKEN_TTL_SECS,
         Some(0) => return Err(ApiError::bad_request("ttlSecs must be >= 1")),
         Some(n) => n.clamp(MIN_TOKEN_TTL_SECS, MAX_TOKEN_TTL_SECS),
     };
     let now_secs = state.current_unix_secs();
-    let exp_unix_secs = now_secs.saturating_add(ttl_secs);
-    let watermark_enforced = state.watermark_force || body.watermark_enforced;
+    let mut exp_unix_secs = now_secs.saturating_add(requested_ttl_secs);
+    if let Some(parent_exp) = identity.exp_unix_secs {
+        if parent_exp <= now_secs {
+            return Err(AuthError::Expired.into());
+        }
+        exp_unix_secs = exp_unix_secs.min(parent_exp);
+    }
+    let ttl_secs = exp_unix_secs.saturating_sub(now_secs);
+    let watermark_enforced =
+        state.watermark_force || identity.watermark_enforced || body.watermark_enforced;
 
     let claims = BearerV2Claims {
         sub: sub.clone(),
@@ -674,6 +657,97 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "itemRev": { "type": "integer" }
                     }
                 },
+                "PaginatedDrawings": {
+                    "type": "object",
+                    "required": ["items", "nextCursor", "limit"],
+                    "properties": {
+                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/DrawingSummary" } },
+                        "nextCursor": { "type": ["string", "null"] },
+                        "limit": { "type": "integer" }
+                    }
+                },
+                "DrawingDetail": {
+                    "type": "object",
+                    "required": ["docId", "title", "revId", "revNo", "layouts"],
+                    "properties": {
+                        "docId": { "type": "string" },
+                        "title": { "type": "string" },
+                        "revId": { "type": "string" },
+                        "revNo": { "type": "integer" },
+                        "layouts": { "type": "array", "items": { "$ref": "#/components/schemas/LayoutExtents" } }
+                    }
+                },
+                "RevisionSummary": {
+                    "type": "object",
+                    "required": ["revId", "revNo", "createdAtMs"],
+                    "properties": {
+                        "revId": { "type": "string" },
+                        "revNo": { "type": "integer" },
+                        "createdAtMs": { "type": "integer" }
+                    }
+                },
+                "LayoutsResponse": {
+                    "type": "object",
+                    "required": ["docId", "layouts"],
+                    "properties": {
+                        "docId": { "type": "string" },
+                        "revId": { "type": ["string", "null"] },
+                        "revNo": { "type": ["integer", "null"] },
+                        "layouts": { "type": "array", "items": { "$ref": "#/components/schemas/LayoutExtents" } }
+                    }
+                },
+                "PaginatedAnnotations": {
+                    "type": "object",
+                    "required": ["items", "nextCursor", "limit"],
+                    "properties": {
+                        "items": { "type": "array", "items": { "$ref": "#/components/schemas/Annotation" } },
+                        "nextCursor": { "type": ["string", "null"] },
+                        "limit": { "type": "integer" }
+                    }
+                },
+                "CreateAnnotationRequest": {
+                    "type": "object",
+                    "required": ["layoutName", "kind", "geometry"],
+                    "properties": {
+                        "layoutName": { "type": "string" },
+                        "kind": { "type": "string" },
+                        "anchorMode": { "type": "string", "enum": ["entity", "manual_wcs"] },
+                        "anchorWcs": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "geometry": { "type": "object" },
+                        "style": { "type": "object" },
+                        "contentText": { "type": "string" },
+                        "severity": { "type": "string" }
+                    }
+                },
+                "PatchAnnotationRequest": {
+                    "type": "object",
+                    "required": ["baseRev", "patch"],
+                    "properties": {
+                        "baseRev": { "type": "integer", "minimum": 1 },
+                        "patch": { "type": "object" }
+                    }
+                },
+                "TransitionStatusRequest": {
+                    "type": "object",
+                    "required": ["status", "baseRev"],
+                    "properties": {
+                        "status": { "type": "string", "enum": ["open", "replied", "resolved", "closed", "reopened"] },
+                        "baseRev": { "type": "integer", "minimum": 1 },
+                        "comment": { "type": ["string", "null"] }
+                    }
+                },
+                "SessionTokenRequest": {
+                    "type": "object",
+                    "required": ["sub"],
+                    "properties": {
+                        "sub": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "displayName": { "type": ["string", "null"] },
+                        "role": { "type": "string", "enum": ["viewer", "designer", "reviewer", "admin"] },
+                        "docScope": { "type": ["string", "null"] },
+                        "watermarkEnforced": { "type": "boolean" },
+                        "ttlSecs": { "type": "integer", "minimum": 1, "maximum": 86400 }
+                    }
+                },
                 "SessionTokenResponse": {
                     "type": "object",
                     "required": ["token", "tokenType", "expiresAtUnixSecs", "ttlSecs", "sub", "role", "watermarkEnforced"],
@@ -688,6 +762,14 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "docScope": { "type": ["string", "null"] },
                         "watermarkEnforced": { "type": "boolean" }
                     }
+                },
+                "ApiError": {
+                    "type": "object",
+                    "required": ["error", "message"],
+                    "properties": {
+                        "error": { "type": "string" },
+                        "message": { "type": "string" }
+                    }
                 }
             }
         },
@@ -696,7 +778,12 @@ pub fn build_openapi_3_1_spec() -> Value {
                 "get": {
                     "summary": "Retrieve OpenAPI 3.1.0 specification document",
                     "security": [],
-                    "responses": { "200": { "description": "OpenAPI 3.1.0 JSON specification" } }
+                    "responses": {
+                        "200": {
+                            "description": "OpenAPI 3.1.0 JSON specification",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings": {
@@ -706,11 +793,33 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 200 } },
                         { "name": "cursor", "in": "query", "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Paginated drawings list" } }
+                    "responses": {
+                        "200": {
+                            "description": "Paginated drawings list",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PaginatedDrawings" } } }
+                        }
+                    }
                 },
                 "post": {
                     "summary": "Upload a CAD drawing (.dwg/.dxf/.dws/.dwt + optional companion images)",
-                    "responses": { "201": { "description": "Drawing uploaded and converted" } }
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": { "file": { "type": "string", "format": "binary" } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Drawing uploaded and converted",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DrawingDetail" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}": {
@@ -720,7 +829,12 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "revId", "in": "query", "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Drawing detail" } }
+                    "responses": {
+                        "200": {
+                            "description": "Drawing detail",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DrawingDetail" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/revisions": {
@@ -729,14 +843,40 @@ pub fn build_openapi_3_1_spec() -> Value {
                     "parameters": [
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Revision summaries" } }
+                    "responses": {
+                        "200": {
+                            "description": "Revision summaries",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "type": "array", "items": { "$ref": "#/components/schemas/RevisionSummary" } }
+                                }
+                            }
+                        }
+                    }
                 },
                 "post": {
                     "summary": "Upload a new revision for an existing drawing",
                     "parameters": [
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "201": { "description": "Revision created" } }
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": { "file": { "type": "string", "format": "binary" } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Revision created",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DrawingDetail" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/layouts": {
@@ -746,7 +886,12 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "revId", "in": "query", "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Layout extents metadata" } }
+                    "responses": {
+                        "200": {
+                            "description": "Layout extents metadata",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/LayoutsResponse" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/annotations": {
@@ -761,14 +906,28 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "status", "in": "query", "schema": { "type": "string" } },
                         { "name": "targetRevId", "in": "query", "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Paginated annotations list" } }
+                    "responses": {
+                        "200": {
+                            "description": "Paginated annotations list",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PaginatedAnnotations" } } }
+                        }
+                    }
                 },
                 "post": {
                     "summary": "Create a parametric review annotation",
                     "parameters": [
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "201": { "description": "Annotation created" } }
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CreateAnnotationRequest" } } }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Annotation created",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Annotation" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/annotations/{annotationId}": {
@@ -778,7 +937,12 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Annotation record" } }
+                    "responses": {
+                        "200": {
+                            "description": "Annotation record",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Annotation" } } }
+                        }
+                    }
                 },
                 "patch": {
                     "summary": "Optimistically patch annotation fields with baseRev merge",
@@ -786,7 +950,20 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Annotation updated" }, "409": { "description": "Concurrent field conflict" } }
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PatchAnnotationRequest" } } }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Annotation updated",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Annotation" } } }
+                        },
+                        "409": {
+                            "description": "Concurrent field conflict",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/annotations/{annotationId}/status": {
@@ -796,7 +973,16 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "annotationId", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Annotation status updated" } }
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TransitionStatusRequest" } } }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Annotation status updated",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Annotation" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/drawings/{docId}/snapshots/{snapshotHashHex}": {
@@ -806,13 +992,31 @@ pub fn build_openapi_3_1_spec() -> Value {
                         { "name": "docId", "in": "path", "required": true, "schema": { "type": "string" } },
                         { "name": "snapshotHashHex", "in": "path", "required": true, "schema": { "type": "string" } }
                     ],
-                    "responses": { "200": { "description": "Snapshot image bytes" } }
+                    "responses": {
+                        "200": {
+                            "description": "Snapshot image bytes",
+                            "content": { "image/png": { "schema": { "type": "string", "format": "binary" } } }
+                        }
+                    }
                 }
             },
             "/openapi/v1/sessions/token": {
                 "post": {
-                    "summary": "Issue a short-lived signed v2 Bearer token for host iframe embeds",
-                    "responses": { "201": { "description": "Short-lived session token issued" } }
+                    "summary": "Issue a short-lived signed v2 Bearer token for host iframe embeds (Admin only)",
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionTokenRequest" } } }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Short-lived session token issued",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/SessionTokenResponse" } } }
+                        },
+                        "403": {
+                            "description": "Admin role required",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        }
+                    }
                 }
             }
         }

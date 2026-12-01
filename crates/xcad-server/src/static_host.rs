@@ -39,18 +39,35 @@ pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
         }
         let has_valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
         let has_unsafe_char = trimmed.bytes().any(|b| {
-            b <= 0x20 || b == 0x7f || matches!(b, b';' | b',' | b'\'' | b'"' | b'\\' | b'<')
+            b <= 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b';' | b',' | b'\'' | b'"' | b'\\' | b'<' | b'>' | b'*' | b'@' | b'?' | b'#'
+                )
         });
         if !has_valid_scheme || has_unsafe_char {
             continue;
         }
-        // Must have a host after the scheme.
+        // Must have a host after the scheme with no path/wildcard/userinfo/query/fragment.
         let after_scheme = trimmed
             .strip_prefix("https://")
             .or_else(|| trimmed.strip_prefix("http://"))
             .unwrap_or("");
         if after_scheme.is_empty() || after_scheme.contains('/') {
             continue;
+        }
+        let host_part = after_scheme.split(':').next().unwrap_or("");
+        if host_part.is_empty() {
+            continue;
+        }
+        if let Some((_, port_str)) = after_scheme.split_once(':') {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if port_str.parse::<u16>().map_or(true, |p| p == 0) {
+                continue;
+            }
         }
         if !out.iter().any(|existing| existing == trimmed) {
             out.push(trimmed.to_string());

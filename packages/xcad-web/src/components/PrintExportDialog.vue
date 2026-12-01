@@ -37,6 +37,8 @@ export interface PrintExportPreviewResult {
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    docId?: string;
+    revId?: string;
     docTitle?: string;
     layoutName?: string;
     watermarkEnabled?: boolean;
@@ -46,6 +48,8 @@ const props = withDefaults(
     onPrintTrigger?: (iframeWindow: Window) => void;
   }>(),
   {
+    docId: '',
+    revId: '',
     docTitle: '',
     layoutName: 'Model',
     watermarkEnabled: false,
@@ -115,12 +119,13 @@ function buildRequest(): PrintExportRequest {
 
 async function refreshPreview(): Promise<PrintExportPreviewResult | null> {
   if (!props.open) return null;
+  const seq = (captureSeq += 1);
   if (scope.value === 'window' && !props.windowCropBbox) {
+    loading.value = false;
     preview.value = null;
     errorMsg.value = null;
     return null;
   }
-  const seq = (captureSeq += 1);
   loading.value = true;
   errorMsg.value = null;
   try {
@@ -288,25 +293,49 @@ async function handlePrint(): Promise<void> {
     );
   };
 
-  if (!imgEl.complete) {
-    await new Promise<void>((resolve) => {
-      let settled = false;
-      const done = () => {
-        if (settled) return;
-        settled = true;
-        resolve();
-      };
-      imgEl.addEventListener('load', done, { once: true });
-      imgEl.addEventListener('error', done, { once: true });
-      setTimeout(done, 50);
-    });
+  try {
+    if (typeof imgEl.decode === 'function') {
+      await imgEl.decode();
+    } else if (!imgEl.complete) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const onLoad = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const onErr = () => {
+          if (settled) return;
+          settled = true;
+          reject(new Error('Image load failed'));
+        };
+        imgEl.addEventListener('load', onLoad, { once: true });
+        imgEl.addEventListener('error', onErr, { once: true });
+        if (props.onPrintTrigger) {
+          setTimeout(onLoad, 50);
+        }
+      });
+    }
+  } catch {
+    cleanupPrintIframe();
+    errorMsg.value = '打印图像解码失败，请重新生成预览后再试';
+    return;
   }
   runPrint();
 }
 
 watch(
-  () => [props.open, props.watermarkEnabled, props.watermarkEnforced, props.windowCropBbox] as const,
-  ([isOpen, wmEnabled, wmEnforced, crop]) => {
+  () =>
+    [
+      props.open,
+      props.docId,
+      props.revId,
+      props.layoutName,
+      props.watermarkEnabled,
+      props.watermarkEnforced,
+      props.windowCropBbox,
+    ] as const,
+  ([isOpen, _docId, _revId, _layoutName, wmEnabled, wmEnforced, crop]) => {
     includeWatermark.value = Boolean(wmEnforced || wmEnabled);
     if (crop && isOpen && scope.value === 'window') {
       void refreshPreview();
@@ -337,7 +366,7 @@ onUnmounted(() => {
     title-id="print-export-dialog-title"
     close-label="关闭导出与打印对话框"
     close-test-id="print-export-close"
-    class="w-[min(780px,calc(100vw-24px))] max-h-[calc(100dvh-28px)] overflow-hidden"
+    class="w-[min(780px,calc(100vw-24px))] max-h-[calc(100dvh-28px)] overflow-y-auto xcad-scroller"
     data-testid="print-export-dialog"
     @close="emit('close')"
   >

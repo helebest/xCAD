@@ -60,6 +60,9 @@ export interface CaptureSceneRenderOptions {
   paperThemeOverride?: 'light';
   plottableOnly?: boolean;
   samples?: number;
+  logicalViewportWidth?: number;
+  /** Optional top-left pixel rect `[x, y, w, h]` outside which pixels are masked to paper color (window crop guard). */
+  cropRectTopLeftPx?: readonly [number, number, number, number];
   compareMode?: 'none' | 'diff' | 'overlay';
   diffConfig?: DiffCompareConfig | null;
   overlayConfig?: MultiOverlayConfig | null;
@@ -2136,33 +2139,52 @@ export class XCadWebGL2Renderer {
         if (fbo) gl.deleteFramebuffer(fbo);
         throw new Error('Failed to allocate transient capture composite texture/FBO');
       }
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, null);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-      gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      return { tex, fbo };
+      try {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, null);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+        gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+        if (typeof gl.checkFramebufferStatus === 'function') {
+          const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+          const complete = gl.FRAMEBUFFER_COMPLETE ?? 0x8cd5;
+          if (status !== complete) {
+            throw new Error(`Transient composite FBO incomplete (status=0x${status.toString(16)})`);
+          }
+        }
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        return { tex, fbo };
+      } catch (err) {
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        gl.deleteFramebuffer(fbo);
+        gl.deleteTexture(tex);
+        throw err;
+      }
     };
 
-    return this.ctx.withTransientCaptureFbo(width, height, options.samples, (targetFbo, w, h) => {
+    let usedCompareComposite = false;
+    const result = this.ctx.withTransientCaptureFbo(width, height, options.samples, (targetFbo, w, h) => {
       const capCam = buildCaptureCamera(w, h);
-      const effDpr = Math.max(1, w / Math.max(1, camera.viewportWidth));
+      const effDpr = Math.max(1, w / Math.max(1, options.logicalViewportWidth ?? camera.viewportWidth));
 
-      // Compare Diff capture (color mode): isolate temporary compare textures so main compare cache & VRAM pool are untouched.
-      if (compareMode === 'diff' && options.diffConfig && !monochrome) {
+      // Compare Diff capture (color & monochrome): isolate temporary compare textures so main compare cache & VRAM pool are untouched.
+      if (compareMode === 'diff' && options.diffConfig) {
         const diffCfg = options.diffConfig;
         const sceneA = this.ensureSceneReadyForComposite(diffCfg.baseSceneKey);
         const sceneB = this.ensureSceneReadyForComposite(diffCfg.targetSceneKey);
         if (sceneA && sceneB) {
+          usedCompareComposite = true;
           const progs = this.ctx.ensureComparePrograms();
-          const tmpA = makeTransientRgbaTex(w, h);
-          const tmpB = makeTransientRgbaTex(w, h);
+          let tmpA: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
+          let tmpB: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
           try {
+            tmpA = makeTransientRgbaTex(w, h);
+            tmpB = makeTransientRgbaTex(w, h);
             const originA: [number, number] = sceneA.getRetainedBasePayload()?.head.originF64 ?? [
               capCam.originX,
               capCam.originY,
@@ -2215,10 +2237,18 @@ export class XCadWebGL2Renderer {
             gl.blitFramebuffer(0, 0, w, h, 0, 0, w, h, gl.COLOR_BUFFER_BIT, gl.NEAREST);
 
             const bg: readonly [number, number, number, number] =
-              paperThemeOverride === 'light' ? [1, 1, 1, 1] : this.getThemeBackgroundRgba();
-            const added = diffCfg.palette?.addedRgba ?? DEFAULT_DIFF_PALETTE.addedRgba;
-            const removed = diffCfg.palette?.removedRgba ?? DEFAULT_DIFF_PALETTE.removedRgba;
-            const unchanged = diffCfg.palette?.unchangedRgba ?? DEFAULT_DIFF_PALETTE.unchangedRgba;
+              monochrome || paperThemeOverride === 'light'
+                ? [1, 1, 1, 1]
+                : this.getThemeBackgroundRgba();
+            const added: readonly [number, number, number, number] = monochrome
+              ? [0.06, 0.06, 0.06, 1]
+              : (diffCfg.palette?.addedRgba ?? DEFAULT_DIFF_PALETTE.addedRgba);
+            const removed: readonly [number, number, number, number] = monochrome
+              ? [0.42, 0.42, 0.42, 1]
+              : (diffCfg.palette?.removedRgba ?? DEFAULT_DIFF_PALETTE.removedRgba);
+            const unchanged: readonly [number, number, number, number] = monochrome
+              ? [0.74, 0.74, 0.74, 1]
+              : (diffCfg.palette?.unchangedRgba ?? DEFAULT_DIFF_PALETTE.unchangedRgba);
 
             gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo);
             gl.viewport(0, 0, w, h);
@@ -2256,23 +2286,32 @@ export class XCadWebGL2Renderer {
             gl.depthMask(true);
             return;
           } finally {
-            gl.deleteFramebuffer(tmpA.fbo);
-            gl.deleteFramebuffer(tmpB.fbo);
-            gl.deleteTexture(tmpA.tex);
-            gl.deleteTexture(tmpB.tex);
+            if (tmpA) {
+              gl.deleteFramebuffer(tmpA.fbo);
+              gl.deleteTexture(tmpA.tex);
+            }
+            if (tmpB) {
+              gl.deleteFramebuffer(tmpB.fbo);
+              gl.deleteTexture(tmpB.tex);
+            }
           }
         }
       }
 
-      // Multi-Overlay capture (color mode): composite into transient scratch/accum textures.
-      if (compareMode === 'overlay' && options.overlayConfig && !monochrome) {
+      // Multi-Overlay capture (color & monochrome): composite into transient scratch/accum textures.
+      if (compareMode === 'overlay' && options.overlayConfig) {
+        usedCompareComposite = true;
         const overlayCfg = options.overlayConfig;
         const progs = this.ctx.ensureComparePrograms();
-        const tmpScratch = makeTransientRgbaTex(w, h);
-        const tmpAccum = makeTransientRgbaTex(w, h);
+        let tmpScratch: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
+        let tmpAccum: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
         try {
+          tmpScratch = makeTransientRgbaTex(w, h);
+          tmpAccum = makeTransientRgbaTex(w, h);
           const bg: readonly [number, number, number, number] =
-            paperThemeOverride === 'light' ? [1, 1, 1, 1] : this.getThemeBackgroundRgba();
+            monochrome || paperThemeOverride === 'light'
+              ? [1, 1, 1, 1]
+              : this.getThemeBackgroundRgba();
           gl.bindFramebuffer(gl.FRAMEBUFFER, tmpAccum.fbo);
           gl.viewport(0, 0, w, h);
           this.disableClip();
@@ -2321,7 +2360,8 @@ export class XCadWebGL2Renderer {
                 clearColor: TRANSPARENT_CLEAR_RGBA,
                 wipeoutEraseAlpha: k > 0,
                 colorOverride: sheetCfg.tintRgba,
-                paperThemeOverride,
+                paperThemeOverride: monochrome ? 'light' : paperThemeOverride,
+                monochrome,
                 rteToClipOverride: matK,
                 effectiveScale:
                   k === 0
@@ -2377,10 +2417,14 @@ export class XCadWebGL2Renderer {
           gl.depthMask(true);
           return;
         } finally {
-          gl.deleteFramebuffer(tmpScratch.fbo);
-          gl.deleteFramebuffer(tmpAccum.fbo);
-          gl.deleteTexture(tmpScratch.tex);
-          gl.deleteTexture(tmpAccum.tex);
+          if (tmpScratch) {
+            gl.deleteFramebuffer(tmpScratch.fbo);
+            gl.deleteTexture(tmpScratch.tex);
+          }
+          if (tmpAccum) {
+            gl.deleteFramebuffer(tmpAccum.fbo);
+            gl.deleteTexture(tmpAccum.tex);
+          }
         }
       }
 
@@ -2396,6 +2440,51 @@ export class XCadWebGL2Renderer {
         });
       });
     });
+
+    // Convert composited Compare Diff/Overlay output to perceptual luminance grayscale when monochrome is requested.
+    if (monochrome && usedCompareComposite) {
+      const px = result.pixels;
+      for (let i = 0; i < px.length; i += 4) {
+        const lum = Math.round(0.2126 * px[i]! + 0.7152 * px[i + 1]! + 0.0722 * px[i + 2]!);
+        px[i] = lum;
+        px[i + 1] = lum;
+        px[i + 2] = lum;
+      }
+    }
+
+    // Mask letterboxed margins outside explicit window crop rect so off-window geometry never leaks.
+    if (options.cropRectTopLeftPx) {
+      const [rx, ry, rw, rh] = options.cropRectTopLeftPx;
+      const x0 = Math.max(0, Math.floor(rx));
+      const y0 = Math.max(0, Math.floor(ry));
+      const x1 = Math.min(result.width, Math.ceil(rx + rw));
+      const y1 = Math.min(result.height, Math.ceil(ry + rh));
+      if (x0 > 0 || y0 > 0 || x1 < result.width || y1 < result.height) {
+        const bgRgba =
+          monochrome || paperThemeOverride === 'light'
+            ? [1, 1, 1, 1]
+            : this.getThemeBackgroundRgba();
+        const bgR = Math.round(bgRgba[0]! * 255);
+        const bgG = Math.round(bgRgba[1]! * 255);
+        const bgB = Math.round(bgRgba[2]! * 255);
+        const px = result.pixels;
+        for (let py = 0; py < result.height; py += 1) {
+          const rowOff = py * result.width * 4;
+          const outY = py < y0 || py >= y1;
+          for (let pxX = 0; pxX < result.width; pxX += 1) {
+            if (outY || pxX < x0 || pxX >= x1) {
+              const off = rowOff + pxX * 4;
+              px[off] = bgR;
+              px[off + 1] = bgG;
+              px[off + 2] = bgB;
+              px[off + 3] = 255;
+            }
+          }
+        }
+      }
+    }
+
+    return result;
   }
 
   private disableClip(): void {

@@ -448,6 +448,7 @@ async fn openapi_snapshot_read_and_invalid_cursor_or_open_token_guards() {
             Request::builder()
                 .method(Method::POST)
                 .uri("/openapi/v1/sessions/token")
+                .header("x-xcad-user-role", "admin")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "sub": "u1", "displayName": "U1", "role": "viewer" }).to_string(),
@@ -553,4 +554,152 @@ async fn openapi_snapshot_read_and_invalid_cursor_or_open_token_guards() {
     );
     let got_bytes = to_bytes(snap_get.into_body(), 64 * 1024).await.unwrap();
     assert_eq!(got_bytes.as_ref(), png_bytes.as_slice());
+}
+
+#[tokio::test]
+async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap_and_sub_validation(
+) {
+    let data_dir = TempDir::new().unwrap();
+    let secret = b"xcad-m4d-token-security-secret-32".to_vec();
+    let mut cfg = ServerConfig::new(data_dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    // Server watermark_force is FALSE to prove caller identity.watermark_enforced is still inherited!
+    cfg.watermark_force = false;
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    let now = now_unix_secs();
+
+    // 1. Unscoped Reviewer MUST receive 403 Forbidden on POST /openapi/v1/sessions/token.
+    let reviewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "reviewer-1".to_string(),
+            display_name: "Reviewer One".to_string(),
+            role: UserRole::Reviewer,
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        now + 3600,
+    )
+    .unwrap();
+    let rev_mint = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/sessions/token")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({ "sub": "victim-reviewer", "role": "reviewer" }).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_mint.status(), StatusCode::FORBIDDEN);
+
+    // 2. Admin with watermark_enforced=true & short remaining exp (now + 120) minting with ttlSeconds=600:
+    //    - Must inherit watermarkEnforced=true even though body sets watermarkEnforced=false and server watermark_force=false.
+    //    - Must cap child exp_unix_secs at parent's exp (now + 120) and report effective ttlSecs <= 120.
+    //    - Must honor `ttlSeconds` alias.
+    let parent_exp = now + 120;
+    let admin_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "admin-wm".to_string(),
+            display_name: "Admin Locked".to_string(),
+            role: UserRole::Admin,
+            watermark_enforced: true,
+            doc_scope: None,
+        },
+        parent_exp,
+    )
+    .unwrap();
+    let child_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/sessions/token")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "sub": "child-viewer-1",
+                        "role": "viewer",
+                        "watermarkEnforced": false,
+                        "ttlSeconds": 600
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(child_resp.status(), StatusCode::CREATED);
+    let child_json: Value =
+        serde_json::from_slice(&to_bytes(child_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(child_json["watermarkEnforced"], true);
+    let child_exp = child_json["expiresAtUnixSecs"].as_u64().unwrap();
+    assert!(child_exp <= parent_exp);
+    assert!(child_json["ttlSecs"].as_u64().unwrap() <= 120);
+
+    // 3. Invalid `sub` (> 128 bytes or containing control chars) MUST return 400 (never silently truncate/collide!).
+    let long_sub = "a".repeat(129);
+    for bad_sub in [long_sub.as_str(), "user\nnewline", "user\0nul", "   "] {
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/openapi/v1/sessions/token")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "sub": bad_sub, "role": "viewer" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bad_resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected 400 for invalid sub '{bad_sub:?}'"
+        );
+    }
+
+    // 4. OpenAPI 3.1.0 spec exposes requestBody & responses.*.content['application/json'].schema $refs.
+    let spec_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/openapi/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec_resp.status(), StatusCode::OK);
+    let spec: Value =
+        serde_json::from_slice(&to_bytes(spec_resp.into_body(), 256 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        spec["paths"]["/openapi/v1/sessions/token"]["post"]["requestBody"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SessionTokenRequest"
+    );
+    assert_eq!(
+        spec["paths"]["/openapi/v1/sessions/token"]["post"]["responses"]["201"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/SessionTokenResponse"
+    );
+    assert_eq!(
+        spec["paths"]["/openapi/v1/drawings"]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/PaginatedDrawings"
+    );
 }

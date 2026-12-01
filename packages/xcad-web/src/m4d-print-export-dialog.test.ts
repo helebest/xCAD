@@ -1,11 +1,12 @@
 import { mount, flushPromises } from '@vue/test-utils';
-import { XCadClient } from '@xcad/sdk';
+import { CadCamera, XCadClient, type EvaluatedMeasurement } from '@xcad/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import PrintExportDialog, {
   type PrintExportPreviewResult,
   type PrintExportRequest,
 } from './components/PrintExportDialog.vue';
+import { drawMeasurementOverlay } from './measure-overlay';
 
 const MOCK_DATA_URL =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2f0AAAAASUVORK5CYII=';
@@ -205,19 +206,26 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     expect((wmSwitch.element as HTMLInputElement).disabled).toBe(true);
     expect((wmSwitch.element as HTMLInputElement).checked).toBe(true);
 
+    // While another modal dialog (DisplaySettingsDialog) is open, Ctrl+P must NOT hijack or preventDefault.
+    const modalCtrlP = new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, cancelable: true });
+    window.dispatchEvent(modalCtrlP);
+    await flushPromises();
+    expect(modalCtrlP.defaultPrevented).toBe(false);
+
     // Close DisplaySettingsDialog before triggering Ctrl+P.
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await wrapper.get('[data-testid="display-settings-dialog"]').trigger('close');
     await flushPromises();
 
-    // 3. Ctrl+P opens PrintExportDialog directly.
+    // 3. Ctrl+P opens PrintExportDialog directly and uses scrollable container (never clips footer).
     const ctrlP = new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, cancelable: true });
     window.dispatchEvent(ctrlP);
     await flushPromises();
     expect(ctrlP.defaultPrevented).toBe(true);
-    expect(wrapper.find('[data-testid="print-export-dialog"]').exists()).toBe(true);
+    const printDlg = wrapper.get('[data-testid="print-export-dialog"]');
+    expect(printDlg.classes().join(' ')).toContain('overflow-y-auto');
 
-    // 4. Close PrintExportDialog via Escape and verify Ctrl+P does NOT hijack editable input.
-    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    // 4. Close PrintExportDialog and verify Ctrl+P does NOT hijack editable input.
+    await printDlg.trigger('close');
     await flushPromises();
     const input = document.createElement('input');
     document.body.appendChild(input);
@@ -229,5 +237,93 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     input.remove();
 
     wrapper.unmount();
+  });
+
+  it('drawMeasurementOverlay honors dprOverride=1, paperLight=true, and draws Canvas 2D value+unit callout pills', () => {
+    const cam = new CadCamera();
+    cam.setViewport(800, 600, 1);
+    cam.fitExtents([0, 0, 100, 100], 0.1);
+
+    const drawnTexts: string[] = [];
+    const fakeCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      scale: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      rect: vi.fn(),
+      roundRect: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: vi.fn((txt: string) => ({ width: txt.length * 8 })),
+      fillText: vi.fn((txt: string) => drawnTexts.push(txt)),
+      lineJoin: 'round',
+      lineCap: 'round',
+      lineWidth: 1,
+      strokeStyle: '',
+      fillStyle: '',
+      globalAlpha: 1,
+      font: '',
+      textAlign: 'center',
+      textBaseline: 'middle',
+    };
+    const fakeCanvas = {
+      width: 0,
+      height: 0,
+      getContext: () => fakeCtx,
+    } as unknown as HTMLCanvasElement;
+
+    const item: EvaluatedMeasurement = {
+      record: {
+        id: 'm-1',
+        sessionKey: 'doc-1::Model',
+        kind: 'length',
+        space: {
+          kind: 'model',
+          spaceCode: -1,
+          viewportId: null,
+          viewportScale: 1,
+          linearScale: 1,
+          isTilted3dProjection: false,
+        },
+        spaceKey: 'model',
+        p0Rte: [10, 10],
+        p1Rte: [60, 10],
+        p0True: [10, 10],
+        p1True: [60, 10],
+        rawLength: 50,
+        rawDx: 50,
+        rawDy: 0,
+        angleDeg: 0,
+        calloutOffsetPx: [0, 0],
+        createdAtMs: 1,
+      },
+      unit: 'mm',
+      areaUnit: 'mm²',
+      precision: 2,
+      calibrationFactor: 1,
+      sourceMmPerUnit: 1,
+      primaryValue: 50,
+      primaryFormatted: '50.00 mm',
+      secondaryFormatted: 'dx 50.00 · dy 0.00 mm',
+      spaceBadge: '模型空间',
+      isTilted3dProjection: false,
+      values: { length: 50 },
+    };
+
+    const count = drawMeasurementOverlay(fakeCanvas, cam, [item], null, null, undefined, {
+      dprOverride: 1,
+      paperLight: true,
+      drawCalloutLabels: true,
+    });
+    expect(count).toBe(1);
+    expect(fakeCanvas.width).toBe(800);
+    expect(fakeCanvas.height).toBe(600);
+    expect(drawnTexts).toContain('50.00 mm');
   });
 });

@@ -16,6 +16,8 @@ export interface CaptureViewportOptions {
   width?: number;
   /** Target output height in pixels (clamped proportionally to `min(MAX_RENDERBUFFER_SIZE, 4096)`). */
   height?: number;
+  /** Target longest-edge dimension in pixels (`max(width, height) === maxDimension`, clamped to `4096`). */
+  maxDimension?: number;
   /** Original CAD color or pure monochrome black-ink-on-white-paper plot style (`O-02`). */
   plotStyle?: CapturePlotStyle;
   /** Optional light-paper background override even when rendering in color plot style. */
@@ -152,11 +154,14 @@ export async function finalizeCaptureCanvas(
   watermarkApplied: boolean,
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp' = 'image/png',
   quality?: number,
+  watermarkEnforced = false,
 ): Promise<CaptureViewportResult> {
   const width = canvas.width;
   const height = canvas.height;
+  const mustReadWatermarked = watermarkApplied || watermarkEnforced;
 
-  let pixels = fallbackPixels;
+  let pixels: Uint8ClampedArray | null = null;
+  let readbackError: unknown = null;
   try {
     const ctx = canvas.getContext('2d');
     if (ctx && typeof ctx.getImageData === 'function') {
@@ -165,8 +170,17 @@ export async function finalizeCaptureCanvas(
         pixels = read.data;
       }
     }
-  } catch {
-    // Keep fallback pixels in headless/mocked canvas environments.
+  } catch (err) {
+    readbackError = err;
+  }
+
+  if (!pixels) {
+    if (mustReadWatermarked) {
+      throw new Error(
+        `Failed to read back watermarked capture pixels from 2D canvas${readbackError instanceof Error ? `: ${readbackError.message}` : ''}`,
+      );
+    }
+    pixels = fallbackPixels;
   }
 
   let dataUrl = '';

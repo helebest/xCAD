@@ -607,6 +607,71 @@ function drawDraftGeometry(
   ctx.restore();
 }
 
+export interface DrawMeasurementOverlayOptions {
+  /** Override backing-store DPR (pass `1` for offscreen high-DPI capture canvases). */
+  dprOverride?: number;
+  /** Use crisp light-paper halo (`white`) & dark callout ink (`black`) for monochrome/white-paper print. */
+  paperLight?: boolean;
+  /** Draw Canvas 2D value+unit callout pills at each measurement anchor (for static capture/print export). */
+  drawCalloutLabels?: boolean;
+}
+
+function readCanvasMonoFont(weight: 400 | 500, sizePx: number): string {
+  const clamped = Math.max(10, Math.min(36, Math.round(sizePx)));
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return `${weight} ${clamped}px`;
+  }
+  const family = window
+    .getComputedStyle(document.documentElement)
+    .getPropertyValue('--font-mono')
+    .trim();
+  return family ? `${weight} ${clamped}px ${family}` : `${weight} ${clamped}px`;
+}
+
+function drawMeasurementCalloutPill(
+  ctx: CanvasRenderingContext2D,
+  camera: CadCamera,
+  item: EvaluatedMeasurement,
+  pillBg: string,
+  pillBorder: string,
+  pillText: string,
+): void {
+  const anchorRte = computeMeasurementAnchorRte(item.record);
+  const [ax, ay] = rteToScreen(camera, anchorRte);
+  const cx = ax + item.record.calloutOffsetPx[0];
+  const cy = ay + item.record.calloutOffsetPx[1] - 18;
+  const label = formatEvaluatedPrimary(item);
+  if (!label) return;
+
+  ctx.save();
+  ctx.font = readCanvasMonoFont(500, 13);
+  const metrics = ctx.measureText(label);
+  const padX = 8;
+  const pillW = Math.max(40, Math.ceil(metrics.width + padX * 2));
+  const pillH = 22;
+  const left = Math.max(4, Math.min(camera.viewportWidth - pillW - 4, cx - pillW * 0.5));
+  const top = Math.max(4, Math.min(camera.viewportHeight - pillH - 4, cy - pillH * 0.5));
+
+  ctx.globalAlpha = 0.96;
+  ctx.fillStyle = pillBg;
+  ctx.strokeStyle = pillBorder;
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(left, top, pillW, pillH, 4);
+  } else {
+    ctx.rect(left, top, pillW, pillH);
+  }
+  ctx.fill();
+  ctx.stroke();
+
+  ctx.fillStyle = pillText;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, left + pillW * 0.5, top + pillH * 0.5 + 0.5);
+  ctx.restore();
+}
+
 /**
  * Draws all committed session measurements and live rubber-band draft geometry
  * onto a DPR-scaled 2D overlay canvas strictly using semantic CSS tokens.
@@ -618,8 +683,14 @@ export function drawMeasurementOverlay(
   selectedId: string | null,
   draft: MeasureDraftOverlayState | null,
   getViewportClipPolygon?: (viewportId: number) => readonly [number, number][] | null,
+  options?: DrawMeasurementOverlayOptions,
 ): number {
-  const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+  const dpr =
+    options?.dprOverride !== undefined && Number.isFinite(options.dprOverride) && options.dprOverride > 0
+      ? options.dprOverride
+      : typeof window !== 'undefined'
+        ? Math.max(1, window.devicePixelRatio || 1)
+        : 1;
   const cssW = Math.max(1, Math.round(camera.viewportWidth));
   const cssH = Math.max(1, Math.round(camera.viewportHeight));
   const pxW = Math.round(cssW * dpr);
@@ -646,10 +717,14 @@ export function drawMeasurementOverlay(
     return 0;
   }
 
-  const primaryColor = readSemanticTokenColor('--color-sheet-tint-1');
-  const areaColor = readSemanticTokenColor('--color-sheet-tint-4');
+  const paperLight = Boolean(options?.paperLight);
+  const primaryColor = paperLight ? 'black' : readSemanticTokenColor('--color-sheet-tint-1');
+  const areaColor = paperLight ? 'black' : readSemanticTokenColor('--color-sheet-tint-4');
   const selectedColor = readSemanticTokenColor('--color-status-warning');
-  const haloColor = readSemanticTokenColor('--color-background');
+  const haloColor = paperLight ? 'white' : readSemanticTokenColor('--color-background');
+  const pillBg = paperLight ? 'white' : readSemanticTokenColor('--color-surface-elevated');
+  const pillBorder = paperLight ? 'black' : readSemanticTokenColor('--color-border');
+  const pillText = paperLight ? 'black' : readSemanticTokenColor('--color-foreground');
 
   ctx.scale(dpr, dpr);
   ctx.lineJoin = 'round';
@@ -682,6 +757,9 @@ export function drawMeasurementOverlay(
       haloColor,
       clipPoly,
     );
+    if (options?.drawCalloutLabels) {
+      drawMeasurementCalloutPill(ctx, camera, item, pillBg, pillBorder, pillText);
+    }
   }
 
   if (draft && hasDraft) {

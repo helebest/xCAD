@@ -739,10 +739,17 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
       );
       expect(focusReply.ok).toBe(true);
 
-      // 5. CaptureViewport RPC attempting to disable watermark -> MUST still apply enforced watermark!
+      // 5. CaptureViewport RPC attempting to disable watermark & spoof attribution -> MUST still apply locked watermark!
       const capReply = await callBridge(
         'xcad:captureViewport',
-        { options: { includeWatermark: false, plotStyle: 'monochrome', maxDimension: 1200 } },
+        {
+          options: {
+            includeWatermark: false,
+            watermark: { enabled: false, user: 'SPOOFED_USER', role: 'admin' },
+            plotStyle: 'monochrome',
+            maxDimension: 1200,
+          },
+        },
         'req-cap',
       );
       expect(capReply.ok).toBe(true);
@@ -752,6 +759,18 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
       const capStats = await sampleDataUrlPixels(page, capDataUrl, [{ nx: 0.5, ny: 0.5 }]);
       expect(capStats.width).toBeGreaterThan(200);
       expect(capStats.nonWhiteCount).toBeGreaterThan(500);
+
+      // 5b. Atomic xcad:init failure: sending an invalid bearerToken MUST reply { ok: false } and preserve prior token!
+      const badInitReply = await callBridge(
+        'xcad:init',
+        { bearerToken: 'v2.invalidhex.1.0000' },
+        'req-init-bad',
+      );
+      expect(badInitReply.ok).toBe(false);
+      expect(badInitReply.error).toBeTruthy();
+      const stateAfterBadInit = await callBridge('xcad:getState', {}, 'req-state-after-bad');
+      expect(stateAfterBadInit.ok).toBe(true);
+      expect(stateAfterBadInit.data?.['docId']).toBe(doc2.docId);
 
       // 6. Security: forged/disallowed origin message injected inside iframe MUST be ignored (zero reply to parent)!
       await page.frames().find((f) => f.url().startsWith(apiOrigin))!.evaluate((badOrigin) => {

@@ -836,12 +836,67 @@ pub(crate) async fn list_annotations_handler(
     Query(q): Query<LayoutFilterQuery>,
 ) -> Result<Json<Vec<AnnotationDto>>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    let rows = load_annotation_rows_for_query(&state, &doc_id, &q).await?;
+    let dtos = finalize_annotation_rows_to_dtos(&state, &doc_id, rows, q.target_rev_id).await?;
+    Ok(Json(dtos))
+}
+
+/// Paginates and status-filters annotation rows BEFORE evaluating per-item drift or building DTOs.
+pub(crate) async fn list_annotations_paginated(
+    state: &AppState,
+    identity: &SessionIdentity,
+    doc_id: &str,
+    q: LayoutFilterQuery,
+    status_filter: Option<&str>,
+    cursor: Option<(i64, String)>,
+    limit: usize,
+) -> Result<(Vec<AnnotationDto>, Option<(i64, String)>), ApiError> {
+    identity.check_doc_scope(doc_id)?;
+    let mut rows = load_annotation_rows_for_query(state, doc_id, &q).await?;
+
+    if let Some(target_st) = status_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        rows.retain(|(rec, _)| rec.status == target_st);
+    }
+
+    // Deterministic keyset order `(created_at_ms ASC, annotation_id ASC)` prior to slicing.
+    rows.sort_by(|(a, _), (b, _)| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.annotation_id.cmp(&b.annotation_id))
+    });
+
+    if let Some((c_ts, c_id)) = cursor {
+        rows.retain(|(rec, _)| {
+            rec.created_at_ms > c_ts || (rec.created_at_ms == c_ts && rec.annotation_id > c_id)
+        });
+    }
+
+    let has_more = rows.len() > limit;
+    if has_more {
+        rows.truncate(limit);
+    }
+    let next_cursor_key = if has_more {
+        rows.last()
+            .map(|(rec, _)| (rec.created_at_ms, rec.annotation_id.clone()))
+    } else {
+        None
+    };
+
+    let dtos = finalize_annotation_rows_to_dtos(state, doc_id, rows, q.target_rev_id).await?;
+    Ok((dtos, next_cursor_key))
+}
+
+async fn load_annotation_rows_for_query(
+    state: &AppState,
+    doc_id: &str,
+    q: &LayoutFilterQuery,
+) -> Result<LoadedAnnotationRows, ApiError> {
     let repo = Arc::clone(&state.repo);
-    let doc_c = doc_id.clone();
+    let doc_c = doc_id.to_string();
     let layout_id_opt = q.layout_id.clone();
     let layout_name_opt = q.layout_name.clone();
 
-    let rows = tokio::task::spawn_blocking(move || -> Result<LoadedAnnotationRows, ApiError> {
+    tokio::task::spawn_blocking(move || -> Result<LoadedAnnotationRows, ApiError> {
         let resolved_name = if let Some(ref lid) = layout_id_opt {
             let lay = repo
                 .get_layout_for_document(&doc_c, lid)
@@ -857,14 +912,21 @@ pub(crate) async fn list_annotations_handler(
             .map_err(|e| map_storage_err(e, "failed listing annotations"))
     })
     .await
-    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))??;
+    .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+}
 
-    let Some(target_rev_id) = q.target_rev_id.filter(|s| !s.trim().is_empty()) else {
+async fn finalize_annotation_rows_to_dtos(
+    state: &AppState,
+    doc_id: &str,
+    rows: LoadedAnnotationRows,
+    target_rev_id_opt: Option<String>,
+) -> Result<Vec<AnnotationDto>, ApiError> {
+    let Some(target_rev_id) = target_rev_id_opt.filter(|s| !s.trim().is_empty()) else {
         let dtos: Vec<AnnotationDto> = rows
             .into_iter()
             .map(|(rec, replies)| annotation_record_to_dto(rec, replies, None))
             .collect();
-        return Ok(Json(dtos));
+        return Ok(dtos);
     };
 
     // Only load TargetLayoutIndex for layouts that actually have entity-anchored annotations,
@@ -880,7 +942,7 @@ pub(crate) async fn list_annotations_handler(
 
     let repo_d = Arc::clone(&state.repo);
     let pack_d = Arc::clone(&state.pack);
-    let doc_d = doc_id.clone();
+    let doc_d = doc_id.to_string();
     let tid_d = target_rev_id.clone();
     let (indexes, anchored_origins) =
         tokio::task::spawn_blocking(move || -> Result<DriftIndexLoadResult, ApiError> {
@@ -954,7 +1016,7 @@ pub(crate) async fn list_annotations_handler(
         };
         dtos.push(annotation_record_to_dto(rec, replies, diag));
     }
-    Ok(Json(dtos))
+    Ok(dtos)
 }
 
 pub(crate) async fn reanchor_annotation_handler(

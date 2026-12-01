@@ -15,7 +15,7 @@ import {
   validateAndIndexXcf,
 } from 'xcad-wasm-worker';
 import { CadCamera } from './camera.js';
-import { composeCapturedImage, resolveCaptureDimensions } from './capture.js';
+import { composeCapturedImage, finalizeCaptureCanvas, resolveCaptureDimensions } from './capture.js';
 import { SharedGpuContext } from './gpu-context.js';
 import { XCadWebGL2Renderer } from './renderer.js';
 import { IMAGE_FRAG_SRC } from './shaders.js';
@@ -546,5 +546,43 @@ describe('O-02 / O-04 transient capture FBO, monochrome print shaders, and compo
       'http://127.0.0.1:8090/api/v1/embed/config',
       'http://127.0.0.1:8090/api/v1/session',
     ]);
+  });
+
+  it('withTransientCaptureFbo checks framebuffer completeness and leaks zero handles on partial allocation or incomplete FBO', () => {
+    const mock = createCaptureMockWebGL2(4096, 4);
+    const gl = mock.gl as unknown as WebGL2RenderingContext & {
+      FRAMEBUFFER_COMPLETE: number;
+      checkFramebufferStatus: () => number;
+    };
+    gl.FRAMEBUFFER_COMPLETE = 0x8cd5;
+    gl.checkFramebufferStatus = () => 0x8cd6; // FRAMEBUFFER_INCOMPLETE_ATTACHMENT
+
+    const ctx = new SharedGpuContext(gl);
+    const beforeHandles = ctx.getAllocatedResourceCount();
+    expect(() =>
+      ctx.withTransientCaptureFbo(256, 256, 4, () => {
+        // should never draw on incomplete FBO
+      }),
+    ).toThrow(/incomplete/i);
+    expect(ctx.getAllocatedResourceCount()).toBe(beforeHandles);
+    ctx.dispose();
+  });
+
+  it('finalizeCaptureCanvas rejects instead of leaking unmarked fallbackPixels when watermark is enforced and 2D readback fails', async () => {
+    const mockCanvas = {
+      width: 16,
+      height: 16,
+      getContext: () => ({
+        getImageData: () => {
+          throw new Error('tainted canvas');
+        },
+      }),
+      toDataURL: () => '',
+    } as unknown as HTMLCanvasElement;
+
+    const rawPixels = new Uint8ClampedArray(16 * 16 * 4).fill(200);
+    await expect(
+      finalizeCaptureCanvas(mockCanvas, rawPixels, true, 'image/png', undefined, true),
+    ).rejects.toThrow(/watermarked/i);
   });
 });

@@ -3265,6 +3265,30 @@ export class XCadViewer {
     return () => this.watermarkListeners.delete(cb);
   }
 
+  /**
+   * Strips client-supplied attribution/lock fields from caller watermark overrides whenever
+   * `this.watermarkEnforcedLock` is active, preventing identity spoofing or bypass (`B-17`).
+   */
+  private sanitizeWatermarkOverride(override: Partial<WatermarkConfig> | undefined): Partial<WatermarkConfig> {
+    if (!override) return {};
+    if (this.watermarkEnforcedLock) {
+      const {
+        enabled: _e,
+        enforced: _ef,
+        template: _tpl,
+        user: _u,
+        role: _r,
+        docTitle: _dt,
+        rev: _rev,
+        date: _date,
+        ...visualOnly
+      } = override;
+      return visualOnly;
+    }
+    const { enforced: _ignored, ...safe } = override;
+    return safe;
+  }
+
   /** Renders the live `B-17` watermark grid onto a dedicated `pointer-events-none` 2D overlay canvas. */
   renderWatermarkToCanvas(
     overlayCanvas: HTMLCanvasElement,
@@ -3301,7 +3325,7 @@ export class XCadViewer {
     ctx2d.clearRect(0, 0, pxW, pxH);
     ctx2d.scale(dpr, dpr);
     try {
-      const { enforced: _ignored, ...safeOverride } = override;
+      const safeOverride = this.sanitizeWatermarkOverride(override);
       return renderWatermarkGrid(
         ctx2d,
         cssW,
@@ -3319,13 +3343,48 @@ export class XCadViewer {
     }
   }
 
+  private computeCaptureExtentsWcs(): [number, number, number, number] {
+    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    const fallback: [number, number, number, number] = [
+      ...(activeRecord?.extents ?? this.sceneExtents),
+    ] as [number, number, number, number];
+
+    if (this.compareMode === 'diff' && this.diffConfig) {
+      const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
+      const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
+      if (baseRec && targetRec) {
+        return computeUnionExtentsWcs(
+          baseRec.extents,
+          targetRec.extents,
+          this.diffConfig.alignment,
+        );
+      }
+    } else if (this.compareMode === 'overlay' && this.overlayConfig && this.overlayConfig.sheets.length > 0) {
+      const baseSheet = this.overlayConfig.sheets[0]!;
+      const baseRec = this.sceneRecords.get(baseSheet.sceneKey);
+      let union: [number, number, number, number] = baseRec
+        ? ([...baseRec.extents] as [number, number, number, number])
+        : fallback;
+      for (let i = 1; i < this.overlayConfig.sheets.length; i += 1) {
+        const sheet = this.overlayConfig.sheets[i]!;
+        if (!sheet.visible) continue;
+        const rec = this.sceneRecords.get(sheet.sceneKey);
+        if (!rec) continue;
+        union = computeUnionExtentsWcs(union, rec.extents, sheet.alignment);
+      }
+      return union;
+    }
+
+    return fallback;
+  }
+
   /**
    * High-DPI offscreen capture (`O-02 / O-04`) using `SharedGpuContext.withTransientCaptureFbo`:
    * - Never resizes `main-fbo`, never triggers `GpuResourcePool` eviction, and leaks zero GL handles.
    * - Supports `current` / `extents` / `window` scopes, `color` vs `monochrome` CAD plot style
    *   (pure-white paper + pure-white `WIPEOUT` erase + black vector ink + perceptual grayscale `IMG0`),
-   *   `plottableOnly` layer filtering, active `diff` / `overlay` compare composition, 2D vector
-   *   markups & measurements, and non-bypassable `B-17` watermarking.
+   *   `plottableOnly` layer filtering, active `diff` / `overlay` compare composition, progressive tile
+   *   readiness, 2D vector markups & measurements, and non-bypassable `B-17` watermarking.
    */
   async captureViewport(
     options: CaptureViewerViewportOptions = {},
@@ -3338,10 +3397,44 @@ export class XCadViewer {
 
     const baseW = Math.max(1, Math.round(this.camera.viewportWidth || this.canvas.width || 1280));
     const baseH = Math.max(1, Math.round(this.camera.viewportHeight || this.canvas.height || 720));
-    const aspect = baseW / baseH;
+    let targetAspect = baseW / baseH;
 
-    let reqW = options.width ?? Math.max(baseW, Math.round(this.canvas.width || baseW));
-    let reqH = options.height ?? Math.round(reqW / aspect);
+    const extentsWcs = scope === 'extents' ? this.computeCaptureExtentsWcs() : null;
+    if (scope === 'window' && options.windowBboxWcs) {
+      const [minX, minY, maxX, maxY] = options.windowBboxWcs;
+      const spanX = Math.max(1e-6, Math.abs(maxX - minX));
+      const spanY = Math.max(1e-6, Math.abs(maxY - minY));
+      targetAspect = spanX / spanY;
+    } else if (scope === 'extents' && extentsWcs) {
+      const spanX = Math.max(1e-6, Math.abs(extentsWcs[2] - extentsWcs[0]));
+      const spanY = Math.max(1e-6, Math.abs(extentsWcs[3] - extentsWcs[1]));
+      targetAspect = spanX / spanY;
+    }
+
+    let reqW: number;
+    let reqH: number;
+    if (options.width !== undefined && options.height !== undefined) {
+      reqW = options.width;
+      reqH = options.height;
+    } else if (options.maxDimension !== undefined && options.width === undefined && options.height === undefined) {
+      const maxD = Math.max(64, Math.min(4096, Math.round(options.maxDimension)));
+      if (targetAspect >= 1) {
+        reqW = maxD;
+        reqH = Math.max(64, Math.round(maxD / targetAspect));
+      } else {
+        reqH = maxD;
+        reqW = Math.max(64, Math.round(maxD * targetAspect));
+      }
+    } else if (options.width !== undefined) {
+      reqW = options.width;
+      reqH = Math.max(64, Math.round(reqW / targetAspect));
+    } else if (options.height !== undefined) {
+      reqH = options.height;
+      reqW = Math.max(64, Math.round(reqH * targetAspect));
+    } else {
+      reqW = Math.max(baseW, Math.round(this.canvas.width || baseW));
+      reqH = Math.max(64, Math.round(reqW / targetAspect));
+    }
 
     const activeRecord = this.sceneRecords.get(this.activeSceneKey);
     const capCam = new CadCamera();
@@ -3350,35 +3443,69 @@ export class XCadViewer {
     capCam.centerX = this.camera.centerX;
     capCam.centerY = this.camera.centerY;
 
-    if (scope === 'window' && options.windowBboxWcs) {
-      const [minX, minY, maxX, maxY] = options.windowBboxWcs;
-      const spanX = Math.max(1e-6, Math.abs(maxX - minX));
-      const spanY = Math.max(1e-6, Math.abs(maxY - minY));
-      if (options.height === undefined) {
-        reqH = Math.max(64, Math.round(reqW * (spanY / spanX)));
-      }
-    } else if (scope === 'extents') {
-      const ext = activeRecord?.extents ?? this.sceneExtents;
-      const spanX = Math.max(1e-6, Math.abs(ext[2] - ext[0]));
-      const spanY = Math.max(1e-6, Math.abs(ext[3] - ext[1]));
-      if (options.height === undefined) {
-        reqH = Math.max(64, Math.round(reqW * (spanY / spanX)));
-      }
-    }
-
     const clamped = resolveCaptureDimensions(reqW, reqH, 4096);
     capCam.setViewport(clamped.width, clamped.height, 1);
 
-    if (scope === 'extents') {
-      const ext = activeRecord?.extents ?? this.sceneExtents;
-      capCam.fitExtents(ext, 0.04);
+    let captureBboxWcs: readonly [number, number, number, number];
+    if (scope === 'extents' && extentsWcs) {
+      capCam.fitExtents(extentsWcs, 0.04);
+      captureBboxWcs = extentsWcs;
     } else if (scope === 'window' && options.windowBboxWcs) {
       capCam.fitExtents(options.windowBboxWcs, 0.0);
+      captureBboxWcs = options.windowBboxWcs;
     } else {
       const scaleX = clamped.width / Math.max(1, this.camera.viewportWidth);
       const scaleY = clamped.height / Math.max(1, this.camera.viewportHeight);
       capCam.scale = this.camera.scale * Math.min(scaleX, scaleY);
       capCam.fitScale = this.camera.fitScale * Math.min(scaleX, scaleY);
+      const p0 = capCam.screenToWorld(0, clamped.height);
+      const p1 = capCam.screenToWorld(clamped.width, 0);
+      captureBboxWcs = [
+        Math.min(p0.x, p1.x),
+        Math.min(p0.y, p1.y),
+        Math.max(p0.x, p1.x),
+        Math.max(p0.y, p1.y),
+      ];
+    }
+
+    // Ensure progressive detail tiles intersecting the capture camera are mounted before readback.
+    try {
+      if (this.compareMode !== 'none') {
+        this.multiTileScheduler.updateCamera(capCam);
+        const participatingKeys = new Set<string>();
+        if (this.compareMode === 'diff' && this.diffConfig) {
+          participatingKeys.add(this.diffConfig.baseSceneKey);
+          participatingKeys.add(this.diffConfig.targetSceneKey);
+        } else if (this.compareMode === 'overlay' && this.overlayConfig) {
+          for (const sheet of this.overlayConfig.sheets) {
+            if (sheet.visible) participatingKeys.add(sheet.sceneKey);
+          }
+        }
+        await Promise.all(
+          Array.from(participatingKeys).map((sk) =>
+            this.waitForRegionTilesReady(captureBboxWcs, 1500, sk),
+          ),
+        );
+      } else {
+        activeRecord?.tileStreamer?.updateViewport(capCam);
+        await this.waitForRegionTilesReady(captureBboxWcs, 1500, this.activeSceneKey);
+      }
+    } finally {
+      this.updateActiveTileStreamer();
+    }
+
+    let cropRectTopLeftPx: readonly [number, number, number, number] | undefined;
+    if (scope === 'window' && options.windowBboxWcs) {
+      const [minX, minY, maxX, maxY] = options.windowBboxWcs;
+      const [sx0, sy0] = capCam.worldToScreen(minX, maxY);
+      const [sx1, sy1] = capCam.worldToScreen(maxX, minY);
+      const rx = Math.max(0, Math.min(sx0, sx1));
+      const ry = Math.max(0, Math.min(sy0, sy1));
+      const rw = Math.min(clamped.width - rx, Math.abs(sx1 - sx0));
+      const rh = Math.min(clamped.height - ry, Math.abs(sy1 - sy0));
+      if (rw > 0 && rh > 0) {
+        cropRectTopLeftPx = [rx, ry, rw, rh];
+      }
     }
 
     const rgba = this.renderer.captureToRgba(capCam, clamped.width, clamped.height, {
@@ -3386,6 +3513,8 @@ export class XCadViewer {
       plotStyle,
       ...(paperThemeOverride ? { paperThemeOverride } : {}),
       plottableOnly: Boolean(options.plottableOnly),
+      logicalViewportWidth: this.camera.viewportWidth,
+      ...(cropRectTopLeftPx ? { cropRectTopLeftPx } : {}),
       compareMode: this.compareMode,
       diffConfig: this.diffConfig,
       overlayConfig: this.overlayConfig,
@@ -3399,9 +3528,34 @@ export class XCadViewer {
     const effectiveTheme: BackgroundTheme =
       plotStyle === 'monochrome' || paperThemeOverride === 'light' ? 'light' : this.getTheme();
 
+    const clipToWindowIfNeeded = (
+      fn: (c: CanvasRenderingContext2D, cw: number, ch: number) => void,
+    ) => {
+      return (c: CanvasRenderingContext2D, cw: number, ch: number) => {
+        if (cropRectTopLeftPx) {
+          c.save();
+          c.beginPath();
+          c.rect(
+            cropRectTopLeftPx[0],
+            cropRectTopLeftPx[1],
+            cropRectTopLeftPx[2],
+            cropRectTopLeftPx[3],
+          );
+          c.clip();
+          try {
+            fn(c, cw, ch);
+          } finally {
+            c.restore();
+          }
+        } else {
+          fn(c, cw, ch);
+        }
+      };
+    };
+
     let watermarkApplied = false;
     if (ctx2d) {
-      const { enforced: _ignored, ...safeWmOverride } = options.watermark ?? {};
+      const safeWmOverride = this.sanitizeWatermarkOverride(options.watermark);
       const composed = composeCapturedImage(ctx2d, rgba, {
         includeMarkups: options.includeMarkups !== false,
         includeMeasurements: options.includeMeasurements !== false,
@@ -3417,14 +3571,16 @@ export class XCadViewer {
         effectiveTheme,
         ...(options.drawMarkups
           ? {
-              drawMarkups: (c: CanvasRenderingContext2D, cw: number, ch: number) =>
+              drawMarkups: clipToWindowIfNeeded((c, cw, ch) =>
                 options.drawMarkups!(c, cw, ch, capCam),
+              ),
             }
           : {}),
         ...(options.drawMeasurements
           ? {
-              drawMeasurements: (c: CanvasRenderingContext2D, cw: number, ch: number) =>
+              drawMeasurements: clipToWindowIfNeeded((c, cw, ch) =>
                 options.drawMeasurements!(c, cw, ch, capCam),
+              ),
             }
           : {}),
       });
@@ -3437,6 +3593,7 @@ export class XCadViewer {
       watermarkApplied,
       options.mimeType ?? 'image/png',
       options.quality,
+      this.watermarkEnforcedLock,
     );
   }
 

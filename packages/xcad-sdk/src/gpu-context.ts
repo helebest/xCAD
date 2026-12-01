@@ -1063,13 +1063,27 @@ export class SharedGpuContext {
         ? Math.min(Math.floor(requestedSamples), this.maxSamples)
         : adaptiveSamples;
 
-    const fboCapMsaa = this.allocFbo();
-    const capColorRb = this.allocRenderbuffer();
-    const capDepthStencilRb = this.allocRenderbuffer();
+    let fboCapMsaa: WebGLFramebuffer | null = null;
+    let capColorRb: WebGLRenderbuffer | null = null;
+    let capDepthStencilRb: WebGLRenderbuffer | null = null;
     let fboCapResolve: WebGLFramebuffer | null = null;
     let capResolveColorRb: WebGLRenderbuffer | null = null;
 
+    const assertFramebufferComplete = (label: string): void => {
+      if (typeof gl.checkFramebufferStatus === 'function') {
+        const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
+        const complete = gl.FRAMEBUFFER_COMPLETE ?? 0x8cd5;
+        if (status !== complete) {
+          throw new Error(`Transient capture framebuffer '${label}' incomplete (status=0x${status.toString(16)})`);
+        }
+      }
+    };
+
     try {
+      fboCapMsaa = this.allocFbo();
+      capColorRb = this.allocRenderbuffer();
+      capDepthStencilRb = this.allocRenderbuffer();
+
       gl.bindFramebuffer(gl.FRAMEBUFFER, fboCapMsaa);
       gl.bindRenderbuffer(gl.RENDERBUFFER, capColorRb);
       if (effSamples > 0) {
@@ -1096,6 +1110,7 @@ export class SharedGpuContext {
         gl.RENDERBUFFER,
         capDepthStencilRb,
       );
+      assertFramebufferComplete('msaa');
 
       if (effSamples > 0) {
         fboCapResolve = this.allocFbo();
@@ -1109,6 +1124,7 @@ export class SharedGpuContext {
           gl.RENDERBUFFER,
           capResolveColorRb,
         );
+        assertFramebufferComplete('resolve');
       }
 
       gl.bindRenderbuffer(gl.RENDERBUFFER, null);

@@ -30,42 +30,43 @@ fn build_multipart_upload(boundary: &str, filename: &str, payload: &[u8]) -> Vec
 #[tokio::test]
 async fn static_host_serves_spa_mimes_csp_and_bypasses_bearer_auth_for_assets() {
     let data_dir = TempDir::new().unwrap();
-    let web_dir = TempDir::new().unwrap();
-    let secret_outside = web_dir
-        .path()
-        .parent()
-        .unwrap()
-        .join("xcad-outside-secret.txt");
-    fs::write(&secret_outside, b"TOP_SECRET").ok();
+    let outer_dir = TempDir::new().unwrap();
+    let web_dir_path = outer_dir.path().join("web");
+    let secret_outside = outer_dir.path().join("xcad-outside-secret.txt");
+    fs::write(&secret_outside, b"TOP_SECRET").unwrap();
 
-    fs::create_dir_all(web_dir.path().join("assets")).unwrap();
-    fs::create_dir_all(web_dir.path().join("fonts")).unwrap();
+    fs::create_dir_all(web_dir_path.join("assets")).unwrap();
+    fs::create_dir_all(web_dir_path.join("fonts")).unwrap();
     fs::write(
-        web_dir.path().join("index.html"),
+        web_dir_path.join("index.html"),
         b"<!doctype html><html><body>xCAD SPA</body></html>",
     )
     .unwrap();
     fs::write(
-        web_dir.path().join("assets/app-1234abcd.js"),
+        web_dir_path.join("assets/app-1234abcd.js"),
         b"console.log('xcad');",
     )
     .unwrap();
     fs::write(
-        web_dir.path().join("assets/xcad_core_bg.wasm"),
+        web_dir_path.join("assets/xcad_core_bg.wasm"),
         b"\0asm\x01\0\0\0",
     )
     .unwrap();
-    fs::write(web_dir.path().join("fonts/noto-00.woff2"), b"wOF2mock").unwrap();
+    fs::write(web_dir_path.join("fonts/noto-00.woff2"), b"wOF2mock").unwrap();
 
     let secret = b"xcad-static-host-bearer-secret-32".to_vec();
     let mut cfg = ServerConfig::new(data_dir.path());
     cfg.auth_mode = AuthMode::Bearer {
         secret: secret.clone(),
     };
-    cfg.static_dir = Some(web_dir.path().to_path_buf());
+    cfg.static_dir = Some(web_dir_path.clone());
     cfg.embed_allowed_origins = vec![
         "https://host.example.com".to_string(),
         "http://localhost:8080".to_string(),
+        "https://*.wildcard.example.com".to_string(),
+        "https://user@host.example.com".to_string(),
+        "https://host.example.com?q=1".to_string(),
+        "https://host.example.com#frag".to_string(),
     ];
     let app = build_app_router_with_config(cfg).unwrap();
     let token = issue_bearer_token(&secret, "static-tester", now_unix_secs() + 3600).unwrap();

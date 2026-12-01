@@ -5470,7 +5470,7 @@ async function closeDrawing(docId: string): Promise<void> {
   await selectDrawing(nextDoc);
 }
 
-async function loadLayout(layout: LayoutDto): Promise<void> {
+async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
   const doc = activeDrawing.value;
   if (!doc || layout.layoutId === activeLayoutId.value) return;
 
@@ -5483,6 +5483,7 @@ async function loadLayout(layout: LayoutDto): Promise<void> {
     if (reqId === loadRequestSeq) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
+    if (rethrow) throw err;
   } finally {
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
@@ -5845,10 +5846,11 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   }
 
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'p') {
-    ev.preventDefault();
-    if (!hasOpenModalDialog() || printDialogOpen.value) {
-      handleOpenPrintDialog();
+    if (isEditableEventTarget(ev.target) || (hasOpenModalDialog() && !printDialogOpen.value)) {
+      return;
     }
+    ev.preventDefault();
+    handleOpenPrintDialog();
     return;
   }
 
@@ -6152,6 +6154,32 @@ function handleSetWatermarkAngleDeg(next: number): void {
   syncWatermarkOverlay();
 }
 
+watch([activeDocId, activeLayoutName, activeRevId], () => {
+  printWindowCropBbox.value = null;
+});
+
+function extractBearerDocScope(token: string | undefined): string | null {
+  if (!token || !token.startsWith('v2.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 4) return null;
+  const hex = parts[1]!;
+  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return null;
+  try {
+    const bytes = new Uint8Array(hex.length / 2);
+    for (let i = 0; i < hex.length; i += 2) {
+      bytes[i / 2] = Number.parseInt(hex.slice(i, i + 2), 16);
+    }
+    const claims = JSON.parse(new TextDecoder().decode(bytes)) as {
+      doc_scope?: unknown;
+      docScope?: unknown;
+    };
+    const scope = claims.doc_scope ?? claims.docScope;
+    return typeof scope === 'string' && scope.trim().length > 0 ? scope.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 function handleOpenPrintDialog(): void {
   if (printCropActive.value) {
     cancelPrintCrop(false);
@@ -6181,7 +6209,11 @@ function cancelPrintCrop(reopenDialog: boolean): void {
   }
 }
 
-function createOverlayCaptureCallbacks(includeMarkups: boolean, includeMeasurements: boolean) {
+function createOverlayCaptureCallbacks(
+  includeMarkups: boolean,
+  includeMeasurements: boolean,
+  paperLight: boolean,
+) {
   const drawMarkups =
     includeMarkups && markupsVisible.value && activeMarkupItems.value.length > 0
       ? (ctx2d: CanvasRenderingContext2D, width: number, height: number, capCam: CadCamera) => {
@@ -6197,6 +6229,8 @@ function createOverlayCaptureCallbacks(includeMarkups: boolean, includeMeasureme
             true,
             null,
             getViewportClipPolygonWcs,
+            undefined,
+            { dprOverride: 1, paperLight },
           );
           ctx2d.drawImage(tmp, 0, 0, width, height);
         }
@@ -6215,6 +6249,7 @@ function createOverlayCaptureCallbacks(includeMarkups: boolean, includeMeasureme
             null,
             null,
             getViewportClipPolygonRte,
+            { dprOverride: 1, paperLight, drawCalloutLabels: true },
           );
           ctx2d.drawImage(tmp, 0, 0, width, height);
         }
@@ -6230,14 +6265,16 @@ async function handleCapturePrintPreview(
     throw new Error('渲染引擎尚未就绪');
   }
   syncWatermarkOverlay();
+  const paperLight = req.plotStyle === 'monochrome' || resolvedTheme.value === 'light';
   const { drawMarkups, drawMeasurements } = createOverlayCaptureCallbacks(
     req.includeMarkups,
     req.includeMeasurements,
+    paperLight,
   );
   const res = await viewer.captureViewport({
     scope: req.scope,
     ...(req.windowBboxWcs ? { windowBboxWcs: req.windowBboxWcs } : {}),
-    width: req.maxDimension,
+    maxDimension: req.maxDimension,
     plotStyle: req.plotStyle,
     plottableOnly: req.plottableOnly,
     includeMarkups: req.includeMarkups,
@@ -6300,17 +6337,38 @@ function initOrUpdateEmbedBridge(): void {
     handlers: {
       onInit: async (payload) => {
         if (payload.bearerToken && typeof client.setAuthToken === 'function') {
+          const prevToken = typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
+          const prevSub = reviewerSub.value;
           client.setAuthToken(payload.bearerToken);
+          let session: Awaited<ReturnType<typeof client.getSession>>;
           try {
-            const session = await client.getSession();
-            if (!componentUnmounted && !client.isDisposed()) {
-              applySessionMetadata(session);
-              collabClient?.dispose();
-              collabClient = null;
-              initCollabClient();
+            session = await client.getSession();
+          } catch (err) {
+            client.setAuthToken(prevToken);
+            throw err;
+          }
+          if (!componentUnmounted && !client.isDisposed()) {
+            const subChanged = Boolean(session.userSub && prevSub && session.userSub !== prevSub);
+            const scopeChanged = Boolean(
+              prevToken &&
+                prevToken !== payload.bearerToken &&
+                extractBearerDocScope(prevToken) !== extractBearerDocScope(payload.bearerToken),
+            );
+            applySessionMetadata(session);
+            initOrUpdateEmbedBridge();
+            if ((subChanged || scopeChanged) && drawings.value.length > 0) {
+              const openIds = drawings.value.map((d) => d.docId);
+              for (const openId of openIds) {
+                await closeDrawing(openId);
+              }
             }
-          } catch {
-            // Keep existing session state if follow-up session check fails.
+            collabClient?.dispose();
+            collabClient = null;
+            initCollabClient();
+            const activeCollab = collabClient as CollabRoomClient | null;
+            if (!subChanged && !scopeChanged && activeDocId.value) {
+              activeCollab?.connect(activeDocId.value, activeLayoutName.value);
+            }
           }
         }
         if (payload.theme) {
@@ -6323,13 +6381,13 @@ function initOrUpdateEmbedBridge(): void {
           if (typeof wm.angleDeg === 'number') handleSetWatermarkAngleDeg(wm.angleDeg);
         }
         if (payload.docId) {
-          await openDrawingById(payload.docId, payload.revId);
+          await openDrawingById(payload.docId, payload.revId, true);
           if (payload.layoutName && activeDrawing.value) {
             const match = activeDrawing.value.layouts.find(
               (l) => l.name.toLowerCase() === payload.layoutName!.toLowerCase(),
             );
             if (match) {
-              await loadLayout(match);
+              await loadLayout(match, true);
             }
           }
         }
@@ -6340,25 +6398,29 @@ function initOrUpdateEmbedBridge(): void {
         };
       },
       onOpenDrawing: async ({ docId, revId, layoutName }) => {
-        await openDrawingById(docId, revId);
+        await openDrawingById(docId, revId, true);
         if (layoutName && activeDrawing.value) {
           const match = activeDrawing.value.layouts.find(
             (l) => l.name.toLowerCase() === layoutName.toLowerCase(),
           );
-          if (match) await loadLayout(match);
+          if (match) await loadLayout(match, true);
         }
         return { docId, revId: activeRevId.value, layoutName: activeLayoutName.value };
       },
       onSwitchLayout: async ({ layoutId, layoutName }) => {
         const doc = activeDrawing.value;
-        if (!doc) return { switched: false };
+        if (!doc) {
+          throw new Error('No active drawing loaded');
+        }
         const match = doc.layouts.find(
           (l) =>
             (layoutId && l.layoutId === layoutId) ||
             (layoutName && l.name.toLowerCase() === layoutName.toLowerCase()),
         );
-        if (!match) return { switched: false };
-        await loadLayout(match);
+        if (!match) {
+          throw new Error(`Layout '${layoutId ?? layoutName ?? ''}' not found`);
+        }
+        await loadLayout(match, true);
         return { switched: true, layoutId: match.layoutId, layoutName: match.name };
       },
       onSetLayerVisible: ({ layerId, visible }) => {
@@ -6397,9 +6459,14 @@ function initOrUpdateEmbedBridge(): void {
         }
         syncWatermarkOverlay();
         const opts: CaptureViewportOptions = options ?? {};
+        const paperLight =
+          opts.plotStyle === 'monochrome' ||
+          opts.paperThemeOverride === 'light' ||
+          resolvedTheme.value === 'light';
         const { drawMarkups, drawMeasurements } = createOverlayCaptureCallbacks(
           opts.includeMarkups !== false,
           opts.includeMeasurements !== false,
+          paperLight,
         );
         const cap = await viewer.captureViewport({
           ...opts,
@@ -6694,7 +6761,7 @@ function initCollabClient(): void {
   });
 }
 
-async function openDrawingById(docId: string, revId?: string): Promise<void> {
+async function openDrawingById(docId: string, revId?: string, rethrow = false): Promise<void> {
   if (!docId || client.isDisposed()) return;
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
@@ -6714,6 +6781,7 @@ async function openDrawingById(docId: string, revId?: string): Promise<void> {
     if (reqId === loadRequestSeq) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
+    if (rethrow) throw err;
   } finally {
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
@@ -6873,10 +6941,12 @@ onMounted(() => {
     });
 
   const bootstrapSessionAndEmbed = async () => {
+    let policyVerified = false;
     if (typeof client.getEmbedConfig === 'function') {
       try {
         const embedCfg = await client.getEmbedConfig();
         if (!componentUnmounted && !client.isDisposed()) {
+          policyVerified = true;
           authMode.value = embedCfg.authMode;
           if (embedCfg.watermarkEnforced) {
             watermarkEnforced.value = true;
@@ -6886,13 +6956,14 @@ onMounted(() => {
           syncWatermarkOverlay();
         }
       } catch {
-        // Optional in isolated unit tests.
+        // Optional in isolated unit tests; do not trust unverified open fallback if both fail.
       }
     }
 
     try {
       const session = await client.getSession();
       if (componentUnmounted || client.isDisposed()) return;
+      policyVerified = true;
       applySessionMetadata(session);
       if (!collabClient) {
         initCollabClient();
@@ -6917,7 +6988,8 @@ onMounted(() => {
       }
     }
 
-    if (!componentUnmounted && !client.isDisposed()) {
+    // Security: Only start XCadEmbedBridge after server embed/session policy has been verified.
+    if (policyVerified && !componentUnmounted && !client.isDisposed()) {
       initOrUpdateEmbedBridge();
     }
   };
@@ -7878,6 +7950,8 @@ onUnmounted(() => {
     <!-- Native Modal Engineering Print & Export Dialog (M4d: O-02 / O-04 / B-17) -->
     <PrintExportDialog
       :open="printDialogOpen"
+      :doc-id="activeDocId ?? ''"
+      :rev-id="activeRevId ?? ''"
       :doc-title="activeDrawing?.title ?? ''"
       :layout-name="activeLayoutName"
       :watermark-enabled="watermarkEnabled"

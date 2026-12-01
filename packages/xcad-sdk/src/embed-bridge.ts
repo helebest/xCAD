@@ -248,6 +248,9 @@ export class XCadEmbedBridge {
     }
     const verifiedOrigin = normalizeEmbedOrigin(ev.origin);
     if (!verifiedOrigin) return;
+    if (this.lockedParentOrigin && verifiedOrigin !== this.lockedParentOrigin) {
+      return;
+    }
 
     const raw = ev.data as EmbedInboundMessage | null | undefined;
     if (!raw || typeof raw !== 'object' || typeof raw.type !== 'string') {
