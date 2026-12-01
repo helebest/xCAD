@@ -133,8 +133,18 @@ pub struct SnapPickResult {
     pub flags: u8,
 }
 
+/// Arbitrated `M-03 Mode A` closed `RNG0` ring pick result including `RNL0`/`RNV0` contour loops.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RingPickResult {
+    pub pick: SnapPickResult,
+    pub loops_rte: Vec<Vec<[f64; 2]>>,
+}
+
 /// Compact $O(n \log n)$ in-place heapsort avoiding Rust std's large drift-sort WASM codegen.
-fn compact_sort_by<T, F: FnMut(&T, &T) -> core::cmp::Ordering>(slice: &mut [T], mut cmp: F) {
+pub(crate) fn compact_sort_by<T, F: FnMut(&T, &T) -> core::cmp::Ordering>(
+    slice: &mut [T],
+    mut cmp: F,
+) {
     let n = slice.len();
     if n <= 1 {
         return;
@@ -631,43 +641,6 @@ fn point_in_ring_evenodd(
     inside
 }
 
-fn dist_to_ring_boundary(
-    pt: [f64; 2],
-    ring: &XcfRingRecord,
-    loops: &[XcfRingLoop],
-    verts: &[XcfRingVertex],
-) -> f64 {
-    let l_start = ring.loop_start as usize;
-    let l_end = l_start.saturating_add(ring.loop_count as usize);
-    let Some(ring_loops) = loops.get(l_start..l_end) else {
-        return f64::INFINITY;
-    };
-    let mut best_sq = f64::INFINITY;
-    for lp in ring_loops {
-        let v_start = lp.vert_start as usize;
-        let v_end = v_start.saturating_add(lp.vert_count as usize);
-        let Some(vs) = verts.get(v_start..v_end) else {
-            continue;
-        };
-        let n = vs.len();
-        if n < 2 {
-            continue;
-        }
-        for i in 0..n {
-            let a = [f64::from(vs[i].pos_rte[0]), f64::from(vs[i].pos_rte[1])];
-            let b = [
-                f64::from(vs[(i + 1) % n].pos_rte[0]),
-                f64::from(vs[(i + 1) % n].pos_rte[1]),
-            ];
-            let (_, d_sq) = closest_pt_on_seg(pt, a, b);
-            if d_sq < best_sq {
-                best_sq = d_sq;
-            }
-        }
-    }
-    best_sq.sqrt()
-}
-
 #[inline]
 fn is_layer_visible(layer_id: u16, bitset: &[u32]) -> bool {
     if bitset.is_empty() {
@@ -679,16 +652,29 @@ fn is_layer_visible(layer_id: u16, bitset: &[u32]) -> bool {
 }
 
 #[inline]
+fn wrap_tau_snap(a: f64) -> f64 {
+    if !a.is_finite() || a.abs() > 1.0e15 {
+        return 0.0;
+    }
+    let r = a - (a / TAU).floor() * TAU;
+    if !(0.0..TAU).contains(&r) {
+        0.0
+    } else {
+        r
+    }
+}
+
+#[inline]
 fn angle_in_arc(theta: f64, arc: &XcfArcRecord) -> bool {
     if (arc.flags & ARC_FLAG_FULL_CIRCLE) != 0 || arc.sweep_angle_rad.abs() >= TAU - 1.0e-9 {
         return true;
     }
     let s = arc.sweep_angle_rad;
     if s > 0.0 {
-        let delta = (theta - arc.start_angle_rad).rem_euclid(TAU);
+        let delta = wrap_tau_snap(theta - arc.start_angle_rad);
         delta <= s + 1.0e-9 || (TAU - delta) <= 1.0e-9
     } else {
-        let delta = (arc.start_angle_rad - theta).rem_euclid(TAU);
+        let delta = wrap_tau_snap(arc.start_angle_rad - theta);
         delta <= (-s) + 1.0e-9 || (TAU - delta) <= 1.0e-9
     }
 }
@@ -765,7 +751,7 @@ fn line_line_intersect(a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]) -
     let dbx = b1[0] - b0[0];
     let dby = b1[1] - b0[1];
     let cross = dax * dby - day * dbx;
-    let scale = dax.hypot(day) * dbx.hypot(dby);
+    let scale = (dax * dax + day * day).sqrt() * (dbx * dbx + dby * dby).sqrt();
     if scale <= 1.0e-18 || cross.abs() <= 1.0e-12 * scale {
         return None;
     }
@@ -910,7 +896,7 @@ fn line_arc_intersect(p0: [f64; 2], p1: [f64; 2], arc: &XcfArcRecord, out: &mut 
 fn arc_arc_intersect(a: &XcfArcRecord, b: &XcfArcRecord, out: &mut Vec<[f64; 2]>) {
     let dx = b.center_rel_f64[0] - a.center_rel_f64[0];
     let dy = b.center_rel_f64[1] - a.center_rel_f64[1];
-    let d = dx.hypot(dy);
+    let d = (dx * dx + dy * dy).sqrt();
     if d <= 1.0e-12
         || d > a.radius_f64 + b.radius_f64 + 1.0e-9
         || d < (a.radius_f64 - b.radius_f64).abs() - 1.0e-9
@@ -1050,7 +1036,18 @@ impl SnapScene {
         self.slots.len()
     }
 
-    fn point_passes_viewport(&self, pt_rte: [f64; 2], viewport_id: u8) -> bool {
+    #[must_use]
+    pub fn viewports(&self) -> &[XcfViewportRecord] {
+        &self.viewports
+    }
+
+    #[must_use]
+    pub fn clip_verts(&self) -> &[XcfClipVertex] {
+        &self.clip_verts
+    }
+
+    #[must_use]
+    pub fn point_passes_viewport(&self, pt_rte: [f64; 2], viewport_id: u8) -> bool {
         if viewport_id == 0 {
             return true;
         }
@@ -1113,6 +1110,25 @@ impl SnapScene {
             &rect_verts
         };
 
+        let on_clip_edge = |p: [f64; 2]| -> bool {
+            let pn = poly.len();
+            for i in 0..pn {
+                let e0 = [f64::from(poly[i][0]), f64::from(poly[i][1])];
+                let e1 = [
+                    f64::from(poly[(i + 1) % pn][0]),
+                    f64::from(poly[(i + 1) % pn][1]),
+                ];
+                let (_, edge_d_sq) = closest_pt_on_seg(p, e0, e1);
+                if edge_d_sq <= 1.0e-12 {
+                    return true;
+                }
+            }
+            false
+        };
+        if on_clip_edge(pt) {
+            return Some((pt, d_sq));
+        }
+
         let n = poly.len();
         for i in 0..n {
             let e0 = [f64::from(poly[i][0]), f64::from(poly[i][1])];
@@ -1124,7 +1140,64 @@ impl SnapScene {
                 consider_pt(ip);
             }
         }
+        if on_clip_edge(a) {
+            consider_pt(a);
+        }
+        if on_clip_edge(b) {
+            consider_pt(b);
+        }
         best
+    }
+
+    /// Computes distance from `pt` to the viewport-clipped visible boundary of `ring`,
+    /// pruning edges whose unconstrained distance exceeds `limit_sq`.
+    fn dist_to_visible_ring_boundary(
+        &self,
+        pt: [f64; 2],
+        ring: &XcfRingRecord,
+        loops: &[XcfRingLoop],
+        verts: &[XcfRingVertex],
+        limit_sq: f64,
+    ) -> f64 {
+        let l_start = ring.loop_start as usize;
+        let l_end = l_start.saturating_add(ring.loop_count as usize);
+        let Some(ring_loops) = loops.get(l_start..l_end) else {
+            return f64::INFINITY;
+        };
+        let mut best_sq = f64::INFINITY;
+        let mut cutoff_sq = limit_sq;
+        for lp in ring_loops {
+            let v_start = lp.vert_start as usize;
+            let v_end = v_start.saturating_add(lp.vert_count as usize);
+            let Some(vs) = verts.get(v_start..v_end) else {
+                continue;
+            };
+            let n = vs.len();
+            if n < 2 {
+                continue;
+            }
+            for i in 0..n {
+                let a = [f64::from(vs[i].pos_rte[0]), f64::from(vs[i].pos_rte[1])];
+                let b = [
+                    f64::from(vs[(i + 1) % n].pos_rte[0]),
+                    f64::from(vs[(i + 1) % n].pos_rte[1]),
+                ];
+                let (_, raw_d_sq) = closest_pt_on_seg(pt, a, b);
+                if raw_d_sq > cutoff_sq {
+                    continue;
+                }
+                if let Some((_, d_sq)) = self.closest_visible_pt_on_seg(pt, a, b, ring.viewport_id)
+                {
+                    if d_sq < best_sq {
+                        best_sq = d_sq;
+                        if d_sq < cutoff_sq {
+                            cutoff_sq = d_sq;
+                        }
+                    }
+                }
+            }
+        }
+        best_sq.sqrt()
     }
 
     #[inline(never)]
@@ -1499,9 +1572,6 @@ impl SnapScene {
 
         let mut best_stroke_paper: Option<SnapPickResult> = None;
         let mut best_stroke_vp: Option<SnapPickResult> = None;
-        let mut best_ring_boundary_paper: Option<SnapPickResult> = None;
-        let mut best_ring_boundary_vp: Option<SnapPickResult> = None;
-        let mut interior_rings: Vec<SnapPickResult> = Vec::new();
         let mut rtree_stack: Vec<u32> = Vec::new();
         let mut rtree_leaves: Vec<u32> = Vec::new();
         let mut occluded_by_paper_hatch = false;
@@ -1590,6 +1660,9 @@ impl SnapScene {
                         let Some(&ring) = slot.rings.get(idx) else {
                             continue;
                         };
+                        if ring.viewport_id != 0 || (ring.flags & RING_FLAG_IS_HATCH) == 0 {
+                            continue;
+                        }
                         if let Some(locked) = locked_viewport_id {
                             if ring.viewport_id != locked {
                                 continue;
@@ -1598,59 +1671,13 @@ impl SnapScene {
                         if !is_layer_visible(ring.layer_id, layer_visible_bitset) {
                             continue;
                         }
-                        if !self.point_passes_viewport(cursor_rte, ring.viewport_id) {
-                            continue;
-                        }
-                        let b_dist = dist_to_ring_boundary(
+                        if point_in_ring_evenodd(
                             cursor_rte,
                             &ring,
                             &slot.ring_loops,
                             &slot.ring_verts,
-                        );
-                        let inside = point_in_ring_evenodd(
-                            cursor_rte,
-                            &ring,
-                            &slot.ring_loops,
-                            &slot.ring_verts,
-                        );
-                        if !inside && b_dist > radius_rte {
-                            continue;
-                        }
-                        let mut pick = make_pick_base(
-                            SnapPickKind::Ring,
-                            slot.slot_id,
-                            ring.entity_idx,
-                            ring.layer_id,
-                            ring.viewport_id,
-                            if inside { 0.0 } else { b_dist },
-                            ring.flags,
-                        );
-                        pick.area_f64 = ring.area_f64;
-                        pick.perimeter_f64 = ring.perimeter_f64;
-                        pick.centroid_rte = [
-                            f64::from(ring.centroid_rte[0]),
-                            f64::from(ring.centroid_rte[1]),
-                        ];
-                        pick.bbox_rte = ring.bbox_rte;
-                        if b_dist <= radius_rte {
-                            let target = if ring.viewport_id == 0 {
-                                &mut best_ring_boundary_paper
-                            } else {
-                                &mut best_ring_boundary_vp
-                            };
-                            update_best_pick(
-                                target,
-                                SnapPickResult {
-                                    dist_rte: b_dist,
-                                    ..pick
-                                },
-                            );
-                        }
-                        if inside {
-                            if ring.viewport_id == 0 && (ring.flags & RING_FLAG_IS_HATCH) != 0 {
-                                occluded_by_paper_hatch = true;
-                            }
-                            interior_rings.push(pick);
+                        ) {
+                            occluded_by_paper_hatch = true;
                         }
                     }
                     _ => {}
@@ -1677,31 +1704,286 @@ impl SnapScene {
         if let Some(stroke) = best_stroke {
             return Some(stroke);
         }
+        self.find_best_ring(
+            cursor_rte,
+            radius_rte,
+            layer_visible_bitset,
+            locked_viewport_id,
+        )
+        .map(|(slot_pos, ring_idx, dist)| self.build_ring_pick(slot_pos, ring_idx, dist))
+    }
 
-        let best_ring_boundary = if occluded_by_paper_hatch {
-            best_ring_boundary_paper
-        } else {
-            best_ring_boundary_paper.or(best_ring_boundary_vp)
-        };
-        if let Some(ring_b) = best_ring_boundary {
-            return Some(ring_b);
+    fn build_ring_pick(&self, slot_pos: usize, ring_idx: usize, dist_rte: f64) -> SnapPickResult {
+        let slot = &self.slots[slot_pos];
+        let ring = slot.rings[ring_idx];
+        let mut pick = make_pick_base(
+            SnapPickKind::Ring,
+            slot.slot_id,
+            ring.entity_idx,
+            ring.layer_id,
+            ring.viewport_id,
+            dist_rte,
+            ring.flags,
+        );
+        pick.area_f64 = ring.area_f64;
+        pick.perimeter_f64 = ring.perimeter_f64;
+        pick.centroid_rte = [
+            f64::from(ring.centroid_rte[0]),
+            f64::from(ring.centroid_rte[1]),
+        ];
+        pick.bbox_rte = ring.bbox_rte;
+        pick
+    }
+
+    fn find_best_ring(
+        &self,
+        cursor_rte: [f64; 2],
+        radius_rte: f64,
+        layer_visible_bitset: &[u32],
+        locked_viewport_id: Option<u8>,
+    ) -> Option<(usize, usize, f64)> {
+        if !radius_rte.is_finite() || radius_rte <= 0.0 {
+            return None;
         }
-        if !interior_rings.is_empty() {
-            if occluded_by_paper_hatch {
-                interior_rings.retain(|r| r.viewport_id == 0);
+        let q_bbox = [
+            (cursor_rte[0] - radius_rte) as f32,
+            (cursor_rte[1] - radius_rte) as f32,
+            (cursor_rte[0] + radius_rte) as f32,
+            (cursor_rte[1] + radius_rte) as f32,
+        ];
+
+        // (slot_pos, ring_idx, dist_rte, viewport_id, flags, area_f64)
+        let mut best_boundary_paper: Option<(usize, usize, f64, u8, u8, f64)> = None;
+        let mut best_boundary_vp: Option<(usize, usize, f64, u8, u8, f64)> = None;
+        let mut best_interior_any: Option<(usize, usize, u8, u8, f64, u16, u32)> = None;
+        let mut best_interior_paper: Option<(usize, usize, u8, u8, f64, u16, u32)> = None;
+        let mut occluded_by_paper_hatch = false;
+        let mut rtree_stack: Vec<u32> = Vec::new();
+        let mut rtree_leaves: Vec<u32> = Vec::new();
+
+        let interior_beats = |cand: (usize, usize, u8, u8, f64, u16, u32),
+                              cur: (usize, usize, u8, u8, f64, u16, u32)|
+         -> bool {
+            let a_pos = cand.4 > 0.0;
+            let b_pos = cur.4 > 0.0;
+            if a_pos != b_pos {
+                return a_pos;
             }
-            compact_sort_by(&mut interior_rings, |a, b| {
-                let max_a = a.area_f64.max(b.area_f64).max(1.0e-12);
-                if (a.area_f64 - b.area_f64).abs() <= 1.0e-4 * max_a {
-                    let a_hatch = (a.flags & RING_FLAG_IS_HATCH) != 0;
-                    let b_hatch = (b.flags & RING_FLAG_IS_HATCH) != 0;
-                    a_hatch.cmp(&b_hatch)
+            let max_a = cand.4.max(cur.4).max(1.0e-12);
+            if (cand.4 - cur.4).abs() <= 1.0e-4 * max_a {
+                let a_hatch = (cand.3 & RING_FLAG_IS_HATCH) != 0;
+                let b_hatch = (cur.3 & RING_FLAG_IS_HATCH) != 0;
+                if a_hatch != b_hatch {
+                    !a_hatch
                 } else {
-                    a.area_f64.total_cmp(&b.area_f64)
+                    (cand.5, cand.6) < (cur.5, cur.6)
                 }
-            });
-            return interior_rings.first().copied();
+            } else {
+                cand.4 < cur.4
+            }
+        };
+
+        for (slot_pos, slot) in self.slots.iter().enumerate() {
+            Self::collect_slot_leaves(slot, q_bbox, &mut rtree_stack, &mut rtree_leaves);
+            for &leaf_ref in &rtree_leaves {
+                let kind = leaf_ref >> LEAF_KIND_SHIFT;
+                let idx = (leaf_ref & LEAF_IDX_MASK) as usize;
+                if kind != LEAF_KIND_RING {
+                    continue;
+                }
+                let Some(&ring) = slot.rings.get(idx) else {
+                    continue;
+                };
+                if let Some(locked) = locked_viewport_id {
+                    if ring.viewport_id != locked {
+                        continue;
+                    }
+                }
+                if !is_layer_visible(ring.layer_id, layer_visible_bitset) {
+                    continue;
+                }
+                if !self.point_passes_viewport(cursor_rte, ring.viewport_id) {
+                    continue;
+                }
+                let cur_best_d = if ring.viewport_id == 0 {
+                    best_boundary_paper.map_or(radius_rte, |b| b.2 + 1.0e-5)
+                } else {
+                    best_boundary_vp.map_or(radius_rte, |b| b.2 + 1.0e-5)
+                };
+                let limit_sq = cur_best_d.min(radius_rte).powi(2);
+                let b_dist = self.dist_to_visible_ring_boundary(
+                    cursor_rte,
+                    &ring,
+                    &slot.ring_loops,
+                    &slot.ring_verts,
+                    limit_sq,
+                );
+                let inside =
+                    point_in_ring_evenodd(cursor_rte, &ring, &slot.ring_loops, &slot.ring_verts);
+                if !inside && b_dist > radius_rte {
+                    continue;
+                }
+                if b_dist <= radius_rte {
+                    let target = if ring.viewport_id == 0 {
+                        &mut best_boundary_paper
+                    } else {
+                        &mut best_boundary_vp
+                    };
+                    let beats = match *target {
+                        None => true,
+                        Some((_, _, cur_d, _, cur_fl, cur_a)) => {
+                            if (b_dist - cur_d).abs() <= 1.0e-6 {
+                                let a_h = (ring.flags & RING_FLAG_IS_HATCH) != 0;
+                                let b_h = (cur_fl & RING_FLAG_IS_HATCH) != 0;
+                                if a_h != b_h {
+                                    !a_h
+                                } else {
+                                    ring.area_f64 < cur_a
+                                }
+                            } else {
+                                b_dist < cur_d
+                            }
+                        }
+                    };
+                    if beats {
+                        *target = Some((
+                            slot_pos,
+                            idx,
+                            b_dist,
+                            ring.viewport_id,
+                            ring.flags,
+                            ring.area_f64,
+                        ));
+                    }
+                }
+                if inside {
+                    let cand = (
+                        slot_pos,
+                        idx,
+                        ring.viewport_id,
+                        ring.flags,
+                        ring.area_f64,
+                        slot.slot_id,
+                        ring.entity_idx,
+                    );
+                    if ring.viewport_id == 0 {
+                        if (ring.flags & RING_FLAG_IS_HATCH) != 0 {
+                            occluded_by_paper_hatch = true;
+                        }
+                        if best_interior_paper.is_none_or(|cur| interior_beats(cand, cur)) {
+                            best_interior_paper = Some(cand);
+                        }
+                    }
+                    if best_interior_any.is_none_or(|cur| interior_beats(cand, cur)) {
+                        best_interior_any = Some(cand);
+                    }
+                }
+            }
         }
-        None
+
+        let best_boundary = if occluded_by_paper_hatch {
+            best_boundary_paper
+        } else {
+            best_boundary_paper.or(best_boundary_vp)
+        };
+        if let Some((sp, ri, d, _, _, _)) = best_boundary {
+            return Some((sp, ri, d));
+        }
+        let chosen = if occluded_by_paper_hatch {
+            best_interior_paper
+        } else {
+            best_interior_any
+        };
+        chosen.map(|(sp, ri, _, _, _, _, _)| (sp, ri, 0.0))
+    }
+
+    /// Flat WASM-friendly ring pick encoder (avoids intermediate `Vec<Vec<[f64; 2]>>`).
+    #[must_use]
+    pub(crate) fn query_pick_ring_flat(
+        &self,
+        cursor_rte: [f64; 2],
+        radius_rte: f64,
+        layer_visible_bitset: &[u32],
+        locked_viewport_id: Option<u8>,
+    ) -> Vec<f64> {
+        let Some((slot_pos, ring_idx, dist)) = self.find_best_ring(
+            cursor_rte,
+            radius_rte,
+            layer_visible_bitset,
+            locked_viewport_id,
+        ) else {
+            return Vec::new();
+        };
+        let slot = &self.slots[slot_pos];
+        let ring = slot.rings[ring_idx];
+        let l_start = ring.loop_start as usize;
+        let l_end = l_start.saturating_add(ring.loop_count as usize);
+        let rls = slot.ring_loops.get(l_start..l_end).unwrap_or(&[]);
+        let mut out = Vec::with_capacity(15 + rls.len() * 9);
+        out.push(f64::from(slot.slot_id));
+        out.push(f64::from(ring.entity_idx));
+        out.push(f64::from(ring.layer_id));
+        out.push(f64::from(ring.viewport_id));
+        out.push(dist);
+        out.push(ring.area_f64);
+        out.push(ring.perimeter_f64);
+        out.push(f64::from(ring.centroid_rte[0]));
+        out.push(f64::from(ring.centroid_rte[1]));
+        out.push(f64::from(ring.bbox_rte[0]));
+        out.push(f64::from(ring.bbox_rte[1]));
+        out.push(f64::from(ring.bbox_rte[2]));
+        out.push(f64::from(ring.bbox_rte[3]));
+        out.push(f64::from(ring.flags));
+        out.push(rls.len() as f64);
+        for lp in rls {
+            let v_start = lp.vert_start as usize;
+            let v_end = v_start.saturating_add(lp.vert_count as usize);
+            let vs = slot.ring_verts.get(v_start..v_end).unwrap_or(&[]);
+            out.push(vs.len() as f64);
+            for v in vs {
+                out.push(f64::from(v.pos_rte[0]));
+                out.push(f64::from(v.pos_rte[1]));
+            }
+        }
+        out
+    }
+
+    /// Dedicated `M-03 Mode A` 1-click closed `RNG0` ring picker with full paper/viewport
+    /// arbitration and `RNL0`/`RNV0` contour extraction for `evenodd` highlighting.
+    #[must_use]
+    pub fn query_pick_ring(
+        &self,
+        cursor_rte: [f64; 2],
+        radius_rte: f64,
+        layer_visible_bitset: &[u32],
+        locked_viewport_id: Option<u8>,
+    ) -> Option<RingPickResult> {
+        let (slot_pos, ring_idx, dist) = self.find_best_ring(
+            cursor_rte,
+            radius_rte,
+            layer_visible_bitset,
+            locked_viewport_id,
+        )?;
+        let pick = self.build_ring_pick(slot_pos, ring_idx, dist);
+        let slot = &self.slots[slot_pos];
+        let ring = slot.rings[ring_idx];
+        let mut loops_rte = Vec::new();
+        let l_start = ring.loop_start as usize;
+        let l_end = l_start.saturating_add(ring.loop_count as usize);
+        if let Some(rls) = slot.ring_loops.get(l_start..l_end) {
+            loops_rte.reserve(rls.len());
+            for lp in rls {
+                let v_start = lp.vert_start as usize;
+                let v_end = v_start.saturating_add(lp.vert_count as usize);
+                if let Some(vs) = slot.ring_verts.get(v_start..v_end) {
+                    let pts = vs
+                        .iter()
+                        .map(|v| [f64::from(v.pos_rte[0]), f64::from(v.pos_rte[1])])
+                        .collect();
+                    loops_rte.push(pts);
+                }
+            }
+        }
+        Some(RingPickResult { pick, loops_rte })
     }
 }

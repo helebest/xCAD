@@ -3,6 +3,7 @@ compile_error!("XCF v1 requires little-endian target");
 
 pub mod aci;
 pub mod math;
+pub mod measure;
 pub mod snap;
 pub mod stream;
 pub mod xcf;
@@ -13,6 +14,15 @@ pub use aci::{
 pub use math::{
     arbitrary_axis_basis, compute_rte_origin, rte_to_wcs, wcs_to_rte, Mat3d, Mat4d,
     ViewportProjection,
+};
+pub use measure::{
+    convert_area, convert_length, insunits_to_mm, measure_angle_3pt, measure_angle_3pt_true,
+    measure_angle_lines, measure_angle_lines_true, measure_arc_3pt, measure_arc_3pt_true,
+    measure_arc_analytic, measure_coordinate, measure_length, measure_polygon_area,
+    measure_polygon_area_true, measure_polyline, measure_ring_area, resolve_first_pick_space,
+    source_mm_for_space, AngleMeasurement, ArcMeasurement, AreaMeasurement, CoordinateMeasurement,
+    DisplayUnit, LengthMeasurement, MeasureError, MeasureSpace, PolylineMeasurement,
+    SpaceTransform, MAX_MANUAL_POLYGON_VERTICES,
 };
 pub use stream::{
     decompress_frame_to_raw, IndexRange, IndexedChunk, XcfStreamIndex, XcfStreamValidator,
@@ -332,6 +342,192 @@ impl WasmSnapScene {
             None => Vec::new(),
         }
     }
+
+    /// Unified lean measurement scene dispatcher (keeps WASM export table minimal):
+    /// - `op = 0` (`resolve_measure_space`): `args = [is_paper, p0_x, p0_y, picked_vp, origin_x, origin_y]`
+    ///   -> `[space_code, linear_scale, is_tilted_3d, viewport_scale_f64]`
+    /// - `op = 1` (`get_space_info`): `args = [space_code, origin_x, origin_y]`
+    ///   -> `[linear_scale, is_tilted_3d, viewport_scale_f64]`
+    /// - `op = 2` (`unproject_point_rte`): `args = [space_code, origin_x, origin_y, x_rte, y_rte]`
+    ///   -> `[x_true, y_true, wcs_x, wcs_y, wcs_z, linear_scale, is_tilted_3d]`
+    /// - `op = 3` (`point_in_viewport`): `args = [viewport_id, x_rte, y_rte]` -> `[1.0 | 0.0]`
+    /// - `op = 4` (`query_pick_ring`): `args = [cursor_x, cursor_y, radius_rte, locked_viewport_id]`
+    ///   -> empty or `[slot_id, entity_idx, layer_id, viewport_id, dist_rte, area_f64, perimeter_f64,
+    ///      centroid_x, centroid_y, bbox0..3, flags, loop_count, (vert_count, x0, y0, ...)*]`
+    #[must_use]
+    pub fn measure_scene_op(&self, op: u8, args: &[f64], layer_visible_bitset: &[u32]) -> Vec<f64> {
+        let g = |i: usize| args.get(i).copied().unwrap_or(0.0);
+        if op == 3 {
+            let ok = self
+                .inner
+                .point_passes_viewport([g(1), g(2)], (g(0) as i32).clamp(0, 255) as u8);
+            return vec![if ok { 1.0 } else { 0.0 }];
+        }
+        if op == 4 {
+            let lv = g(3) as i32;
+            let locked = if (0..=255).contains(&lv) {
+                Some(lv as u8)
+            } else {
+                None
+            };
+            return self.inner.query_pick_ring_flat(
+                [g(0), g(1)],
+                g(2),
+                layer_visible_bitset,
+                locked,
+            );
+        }
+        let (space, origin) = match op {
+            0 => {
+                let pv = g(3) as i32;
+                let picked = if (0..=255).contains(&pv) {
+                    Some(pv as u8)
+                } else {
+                    None
+                };
+                let s = measure::resolve_first_pick_space(
+                    g(0) != 0.0,
+                    [g(1), g(2)],
+                    picked,
+                    self.inner.viewports(),
+                    self.inner.clip_verts(),
+                );
+                (s, [g(4), g(5)])
+            }
+            1 | 2 => (measure::MeasureSpace::from_i32(g(0) as i32), [g(1), g(2)]),
+            _ => return Vec::new(),
+        };
+        let xf = measure::SpaceTransform::from_space(space, origin, self.inner.viewports());
+        let tilted = if xf.is_tilted_3d_projection { 1.0 } else { 0.0 };
+        let mut out = Vec::new();
+        match op {
+            0 => out.extend_from_slice(&[
+                f64::from(space.to_i32()),
+                xf.linear_scale,
+                tilted,
+                xf.viewport_scale_f64,
+            ]),
+            1 => out.extend_from_slice(&[xf.linear_scale, tilted, xf.viewport_scale_f64]),
+            2 => {
+                let p2 = xf.unproject_point_rte([g(3), g(4)]);
+                let p3 = xf.unproject_point_wcs3([g(3), g(4)]);
+                out.extend_from_slice(&[
+                    p2[0],
+                    p2[1],
+                    p3[0],
+                    p3[1],
+                    p3[2],
+                    xf.linear_scale,
+                    tilted,
+                ]);
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
+/// Unified lean stateless measurement kernel for WASM (`M-03B`, `M-04`, `M-06`, `M-08`):
+/// - `op = 0` (`insunits_to_mm`): `[insunits, measurement, source_override]` -> `[mm]`
+/// - `op = 1` (`source_mm_for_space`): `[space_code, insunits, measurement, source_override]` -> `[mm]`
+/// - `op = 2` (`polygon_area`): `[x0, y0, ...]` -> `[area, perimeter, is_self_ix, status]`
+/// - `op = 3` (`angle_lines`): `[a0x, a0y, a1x, a1y, b0x, b0y, b1x, b1y, has_cur, cx, cy]` -> `[9 f64]`
+/// - `op = 4` (`angle_3pt`): `[vx, vy, ax, ay, bx, by]` -> `[9 f64]`
+/// - `op = 5` (`arc_3pt`): `[x1, y1, xm, ym, x2, y2]` -> `[]` or `[9 f64]`
+#[wasm_bindgen]
+#[must_use]
+pub fn xcad_measure_eval(op: u8, args: &[f64]) -> Vec<f64> {
+    let g = |i: usize| args.get(i).copied().unwrap_or(0.0);
+    let opt_u16 = |v: f64| {
+        let i = v as i32;
+        if (0..=65535).contains(&i) {
+            Some(i as u16)
+        } else {
+            None
+        }
+    };
+    let mut out = Vec::new();
+    match op {
+        0 => out.push(measure::insunits_to_mm(
+            g(0) as u16,
+            g(1) as u8,
+            opt_u16(g(2)),
+        )),
+        1 => out.push(measure::source_mm_for_space(
+            measure::MeasureSpace::from_i32(g(0) as i32),
+            g(1) as u16,
+            g(2) as u8,
+            opt_u16(g(3)),
+        )),
+        2 => {
+            let n = args.len() / 2;
+            let mut pts = Vec::with_capacity(n);
+            for i in 0..n {
+                pts.push([args[i * 2], args[i * 2 + 1]]);
+            }
+            let vals = match measure::measure_polygon_area_true(&pts, false) {
+                Ok(r) => [
+                    r.area,
+                    r.perimeter,
+                    if r.is_self_intersecting { 1.0 } else { 0.0 },
+                    0.0,
+                ],
+                Err(measure::MeasureError::TooFewVertices) => [0.0, 0.0, 0.0, 1.0],
+                Err(measure::MeasureError::TooManyVertices) => [0.0, 0.0, 0.0, 2.0],
+                Err(measure::MeasureError::CollinearPoints) => [0.0, 0.0, 0.0, 3.0],
+            };
+            out.extend_from_slice(&vals);
+        }
+        3 | 4 => {
+            let r = if op == 3 {
+                let cur = if g(8) != 0.0 {
+                    Some([g(9), g(10)])
+                } else {
+                    None
+                };
+                measure::measure_angle_lines_true(
+                    [g(0), g(1)],
+                    [g(2), g(3)],
+                    [g(4), g(5)],
+                    [g(6), g(7)],
+                    cur,
+                    false,
+                )
+            } else {
+                measure::measure_angle_3pt_true([g(0), g(1)], [g(2), g(3)], [g(4), g(5)], false)
+            };
+            out.extend_from_slice(&[
+                r.angle_rad,
+                r.angle_deg,
+                r.supplementary_rad,
+                r.supplementary_deg,
+                r.vertex_true[0],
+                r.vertex_true[1],
+                if r.is_parallel { 1.0 } else { 0.0 },
+                r.ray1_angle_rad,
+                r.ray2_angle_rad,
+            ]);
+        }
+        5 => {
+            if let Ok(r) =
+                measure::measure_arc_3pt_true([g(0), g(1)], [g(2), g(3)], [g(4), g(5)], false)
+            {
+                out.extend_from_slice(&[
+                    r.arc_length,
+                    r.radius,
+                    r.chord_length,
+                    r.central_angle_rad,
+                    r.central_angle_deg,
+                    r.center_true[0],
+                    r.center_true[1],
+                    r.start_angle_rad,
+                    r.sweep_angle_rad,
+                ]);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 impl Default for WasmSnapScene {

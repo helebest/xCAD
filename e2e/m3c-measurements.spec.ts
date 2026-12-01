@@ -1,0 +1,453 @@
+import fs from 'node:fs/promises';
+import { expect, test, type Page } from '@playwright/test';
+
+/**
+ * Builds a Model-Space ASCII DXF (`$INSUNITS = 4`, mm) exercising M-01..M-06 & M-08:
+ * - Closed `LWPOLYLINE` rectangle `(0,0)-(120,0)-(120,60)-(0,60)` -> `120 mm` length, `180 mm` L-polyline, `7200 mm²` 1-click ring area
+ * - Crossing lines `(0,90)-(80,90)` and `(0,90)-(60,150)` -> exact `45.00°` 2-line angle
+ * - Parallel line `(0,120)-(80,120)` -> exact `0.00°（平行）` parallel guard with `(0,90)-(80,90)`
+ * - Analytic `ARC` center `(180,115)`, `R = 30`, `[0..90 deg]` -> exact `47.12 mm` (`15*pi`) arc length
+ * - Closed `HATCH` with outer box `(150,0)-(230,60)` and inner hole `(175,15)-(205,45)` -> `3900.00 mm²` hole-aware ring area
+ */
+function buildM3cModelDxf(): Buffer {
+  const lines = [
+    '0', 'SECTION',
+    '2', 'HEADER',
+    '9', '$ACADVER', '1', 'AC1015',
+    '9', '$INSUNITS', '70', '4',
+    '9', '$MEASUREMENT', '70', '1',
+    '0', 'ENDSEC',
+    '0', 'SECTION',
+    '2', 'TABLES',
+    '0', 'TABLE',
+    '2', 'LAYER',
+    '70', '4',
+    '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'CONTINUOUS',
+    '0', 'LAYER', '2', 'FRAME', '70', '0', '62', '3', '6', 'CONTINUOUS',
+    '0', 'LAYER', '2', 'ANGLES', '70', '0', '62', '1', '6', 'CONTINUOUS',
+    '0', 'LAYER', '2', 'ARCS', '70', '0', '62', '5', '6', 'CONTINUOUS',
+    '0', 'ENDTAB',
+    '0', 'ENDSEC',
+    '0', 'SECTION',
+    '2', 'ENTITIES',
+    // Closed LWPOLYLINE rectangle 120 x 60 at (0,0)-(120,60)
+    '0', 'LWPOLYLINE',
+    '8', 'FRAME',
+    '90', '4',
+    '70', '1',
+    '10', '0.0', '20', '0.0',
+    '10', '120.0', '20', '0.0',
+    '10', '120.0', '20', '60.0',
+    '10', '0.0', '20', '60.0',
+    // HATCH with outer rectangle (150,0)-(230,60) [80x60=4800] and hole (175,15)-(205,45) [30x30=900] -> 3900 mm^2
+    '0', 'HATCH',
+    '8', 'FRAME',
+    '2', 'SOLID',
+    '70', '1',
+    '71', '0',
+    '91', '2',
+    // Loop 1: outer polyline boundary
+    '92', '2',
+    '72', '0',
+    '73', '1',
+    '93', '4',
+    '10', '150.0', '20', '0.0',
+    '10', '230.0', '20', '0.0',
+    '10', '230.0', '20', '60.0',
+    '10', '150.0', '20', '60.0',
+    '97', '0',
+    // Loop 2: inner hole polyline boundary
+    '92', '2',
+    '72', '0',
+    '73', '1',
+    '93', '4',
+    '10', '175.0', '20', '15.0',
+    '10', '205.0', '20', '15.0',
+    '10', '205.0', '20', '45.0',
+    '10', '175.0', '20', '45.0',
+    '97', '0',
+    '75', '0',
+    '76', '1',
+    '98', '0',
+    // Horizontal base line for angle (0,90)-(80,90)
+    '0', 'LINE',
+    '8', 'ANGLES',
+    '10', '0.0', '20', '90.0', '30', '0.0',
+    '11', '80.0', '21', '90.0', '31', '0.0',
+    // 45-deg line from (0,90)-(60,150)
+    '0', 'LINE',
+    '8', 'ANGLES',
+    '10', '0.0', '20', '90.0', '30', '0.0',
+    '11', '60.0', '21', '150.0', '31', '0.0',
+    // Parallel horizontal line (0,120)-(80,120)
+    '0', 'LINE',
+    '8', 'ANGLES',
+    '10', '0.0', '20', '120.0', '30', '0.0',
+    '11', '80.0', '21', '120.0', '31', '0.0',
+    // Analytic 90-deg ARC at (180,115), R = 30 -> L = 15*pi = 47.1239 mm
+    '0', 'ARC',
+    '8', 'ARCS',
+    '10', '180.0', '20', '115.0', '30', '0.0',
+    '40', '30.0',
+    '50', '0.0',
+    '51', '90.0',
+    '0', 'ENDSEC',
+    '0', 'EOF',
+  ];
+  return Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');
+}
+
+/**
+ * Builds a dual-layout DXF (Model + Paper Space) with a `1:100` `VPT0` viewport:
+ * - Model Space (`67=0`): 5000 mm structural beam `(2500,2500)-(7500,2500)`
+ * - Paper Space (`67=1`):
+ *   - Overall paper viewport `id=1`
+ *   - Active viewport `id=2`: center `(120,90)`, size `100 x 80` mm, view center `(5000,2500)`, view height `8000` mm -> exact `1:100` scale!
+ *     The 5000 mm model beam projects to `(95,90)-(145,90)` (50 mm on paper, 5000 mm true scale!)
+ *   - Paper-sheet titleblock scale bar `(20,20)-(120,20)` (100 mm at `1:1` Paper Space)
+ */
+function buildM3cPaperViewportDxf(): Buffer {
+  const lines = [
+    '0', 'SECTION',
+    '2', 'HEADER',
+    '9', '$ACADVER', '1', 'AC1015',
+    '9', '$INSUNITS', '70', '4',
+    '9', '$MEASUREMENT', '70', '1',
+    '0', 'ENDSEC',
+    '0', 'SECTION',
+    '2', 'TABLES',
+    '0', 'TABLE',
+    '2', 'LAYER',
+    '70', '2',
+    '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'CONTINUOUS',
+    '0', 'LAYER', '2', 'BEAM', '70', '0', '62', '3', '6', 'CONTINUOUS',
+    '0', 'ENDTAB',
+    '0', 'ENDSEC',
+    '0', 'SECTION',
+    '2', 'ENTITIES',
+    // Model-space 5000 mm beam
+    '0', 'LINE',
+    '8', 'BEAM',
+    '10', '2500.0', '20', '2500.0', '30', '0.0',
+    '11', '7500.0', '21', '2500.0', '31', '0.0',
+    // Paper-space border frame (0,0)-(240,160)
+    '0', 'LWPOLYLINE',
+    '67', '1',
+    '8', '0',
+    '90', '4',
+    '70', '1',
+    '10', '0.0', '20', '0.0',
+    '10', '240.0', '20', '0.0',
+    '10', '240.0', '20', '160.0',
+    '10', '0.0', '20', '160.0',
+    // Paper-space 100 mm titleblock bar at (20,20)-(120,20)
+    '0', 'LINE',
+    '67', '1',
+    '8', '0',
+    '10', '20.0', '20', '20.0', '30', '0.0',
+    '11', '120.0', '21', '20.0', '31', '0.0',
+    // Overall Paper Viewport (id=1, skipped during baking)
+    '0', 'VIEWPORT',
+    '67', '1',
+    '68', '1',
+    '69', '1',
+    '10', '120.0', '20', '80.0',
+    '40', '240.0', '41', '160.0',
+    // Active 1:100 Model Viewport (id=2 -> VPT0 viewport_id=1)
+    '0', 'VIEWPORT',
+    '67', '1',
+    '68', '2',
+    '69', '2',
+    '10', '120.0', '20', '90.0',
+    '40', '100.0', '41', '80.0',
+    '12', '5000.0', '22', '2500.0',
+    '45', '8000.0',
+    '51', '0.0',
+    '0', 'ENDSEC',
+    '0', 'EOF',
+  ];
+  return Buffer.from(lines.join('\r\n') + '\r\n', 'utf8');
+}
+
+async function uploadBuffer(page: Page, name: string, buffer: Buffer): Promise<void> {
+  await page.getByTestId('file-input').setInputFiles({
+    name,
+    mimeType: 'application/octet-stream',
+    buffer,
+  });
+}
+
+function parseCoordReadout(text: string): { x: number; y: number } {
+  const m = text.match(/X\s*(-?\d+(?:\.\d+)?)\s*·\s*Y\s*(-?\d+(?:\.\d+)?)/);
+  if (!m) {
+    throw new Error(`Unable to parse coord-readout: "${text}"`);
+  }
+  return { x: Number(m[1]), y: Number(m[2]) };
+}
+
+/**
+ * Calibrates world -> screen mapping via pure pointer hover with OSnap & Measure mode off.
+ */
+async function calibrateWorldToScreen(
+  page: Page,
+): Promise<(wx: number, wy: number) => { sx: number; sy: number }> {
+  const snapBtn = page.getByTestId('btn-osnap-toggle');
+  const wasSnapEnabled = (await snapBtn.getAttribute('aria-pressed')) === 'true';
+  if (wasSnapEnabled) {
+    await page.keyboard.press('F3');
+    await expect(snapBtn).toHaveAttribute('aria-pressed', 'false');
+  }
+
+  const box = (await page.getByTestId('cad-canvas').boundingBox())!;
+  const p1 = { sx: box.x + 170, sy: box.y + box.height - 150 };
+  const p2 = { sx: box.x + 310, sy: box.y + box.height - 230 };
+
+  await page.mouse.move(p1.sx, p1.sy);
+  await expect(page.getByTestId('coord-readout')).not.toHaveText(/X --/);
+  const w1 = parseCoordReadout((await page.getByTestId('coord-readout').textContent()) ?? '');
+
+  await page.mouse.move(p2.sx, p2.sy);
+  const w2 = parseCoordReadout((await page.getByTestId('coord-readout').textContent()) ?? '');
+
+  if (wasSnapEnabled) {
+    await page.keyboard.press('F3');
+    await expect(snapBtn).toHaveAttribute('aria-pressed', 'true');
+  }
+
+  const scaleX = (p2.sx - p1.sx) / (w2.x - w1.x);
+  const scaleY = (p2.sy - p1.sy) / (w2.y - w1.y);
+  return (wx: number, wy: number) => ({
+    sx: p1.sx + (wx - w1.x) * scaleX,
+    sy: p1.sy + (wy - w1.y) * scaleY,
+  });
+}
+
+test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', () => {
+  test('1. Verifies M-01..M-06 tools, hole-aware ring & self-intersecting area, parallel guard, lossless unit switching, callout drag, and CSV export', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await uploadBuffer(page, 'm3c_model_fixture.dxf', buildM3cModelDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(5);
+
+    const toScreen = await calibrateWorldToScreen(page);
+
+    // Activate Measure tool via shortcut `M`
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-sub-toolbar')).toBeVisible();
+    await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'true');
+
+    const clickWorld = async (wx: number, wy: number) => {
+      const { sx, sy } = toScreen(wx, wy);
+      await page.mouse.move(sx, sy);
+      await page.mouse.click(sx, sy);
+    };
+
+    // M-01: Length (0,0) -> (120,0) = 120.00 mm
+    await clickWorld(0, 0);
+    await clickWorld(120, 0);
+    await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(1);
+    await expect(page.locator('[data-measure-kind="length"]').first()).toContainText('120.00 mm');
+
+    // M-02: Continuous Polyline with Backspace undo + Enter finish: (0,0) -> (120,0) -> (120,60) = 180.00 mm
+    await page.getByTestId('measure-mode-polyline').click();
+    await clickWorld(0, 0);
+    await clickWorld(120, 0);
+    await clickWorld(60, 30); // deliberate wrong vertex
+    await page.keyboard.press('Backspace'); // undo wrong vertex
+    await clickWorld(120, 60);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('[data-measure-kind="polyline"]')).toHaveCount(1);
+    await expect(page.locator('[data-measure-kind="polyline"]').first()).toContainText('180.00 mm');
+
+    // M-03 Mode A: 1-click closed ring area with hole inside HATCH (160, 30) -> 3900.00 mm²
+    await page.getByTestId('measure-mode-area').click();
+    await page.getByTestId('measure-area-mode-ring').click();
+    // Pause OSnap briefly so raw interior click hits HATCH ring cleanly
+    await page.keyboard.press('F3');
+    await clickWorld(160, 30);
+    await expect(page.locator('[data-measure-kind="area"]')).toHaveCount(1);
+    await expect(page.locator('[data-measure-kind="area"]').first()).toContainText('3900.00 mm²');
+
+    // M-03 Mode B: Manual self-intersecting bowtie polygon -> net area + 自交净面积 badge
+    await page.getByTestId('measure-area-mode-polygon').click();
+    await clickWorld(10, 10);
+    await clickWorld(70, 50);
+    await clickWorld(70, 10);
+    await clickWorld(10, 50);
+    await page.keyboard.press('Enter');
+    await expect(page.locator('[data-measure-kind="area"]')).toHaveCount(2);
+    await expect(page.locator('[data-measure-kind="area"]').nth(1)).toContainText('自交净面积');
+
+    // M-04: Two-line 45° angle + Parallel guard 0.00°（平行）
+    await page.getByTestId('measure-mode-angle').click();
+    await page.getByTestId('measure-angle-mode-two-line').click();
+    await clickWorld(40, 90);
+    await clickWorld(15, 105); // unambiguously on 45-deg line (0,90)-(60,150), below y=120 and clear of top toolbar
+    await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(1);
+    await expect(
+      page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-primary'),
+    ).toHaveText('45.00°');
+
+    // Parallel lines: (0,90)-(80,90) and (0,120)-(80,120)
+    await clickWorld(40, 90);
+    await clickWorld(40, 120);
+    await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(2);
+    await expect(page.locator('[data-measure-kind="angle"]').nth(1)).toContainText('0.00°（平行）');
+
+    // M-06: Analytic 1-click ARC0 arc length (center 180,115, R=30, 90 deg -> 47.12 mm)
+    await page.getByTestId('measure-mode-arc').click();
+    await clickWorld(180 + 30 * Math.SQRT1_2, 115 + 30 * Math.SQRT1_2);
+    await expect(page.locator('[data-measure-kind="arc"]')).toHaveCount(1);
+    await expect(page.locator('[data-measure-kind="arc"]').first()).toContainText('47.12 mm');
+
+    // Re-enable OSnap for M-05 exact endpoint coordinate callout at (120, 60)
+    await page.keyboard.press('F3');
+    await page.getByTestId('measure-mode-coordinate').click();
+    await clickWorld(120, 60);
+    await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(1);
+    await expect(page.locator('[data-measure-kind="coordinate"]').first()).toContainText(
+      'X 120.00, Y 60.00 mm',
+    );
+
+    // Open Measurement Ledger panel and verify all 8 committed records
+    await page.getByTestId('btn-measure-ledger').click();
+    await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
+    await expect(page.getByTestId('measure-ledger-count')).toHaveText('8');
+
+    // Drag first callout pill by (+40, -25) px and confirm offset updates without occluding
+    const firstCallout = page.locator('[data-measure-kind="length"]').first();
+    const beforeBox = (await firstCallout.boundingBox())!;
+    await page.mouse.move(beforeBox.x + beforeBox.width / 2, beforeBox.y + beforeBox.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(
+      beforeBox.x + beforeBox.width / 2 + 40,
+      beforeBox.y + beforeBox.height / 2 - 25,
+      { steps: 5 },
+    );
+    await page.mouse.up();
+    const afterOffsetX = Number(await firstCallout.getAttribute('data-offset-x'));
+    const afterOffsetY = Number(await firstCallout.getAttribute('data-offset-y'));
+    expect(Math.abs(afterOffsetX - 40)).toBeLessThanOrEqual(4);
+    expect(Math.abs(afterOffsetY + 25)).toBeLessThanOrEqual(4);
+
+    // Capture live screenshot artifact when requested by verification harness
+    const screenshotPath = process.env.XCAD_M3C_SCREENSHOT_PATH;
+    if (screenshotPath) {
+      await page.screenshot({ path: screenshotPath, fullPage: true });
+    }
+
+    // M-08: Live lossless unit switching mm -> m -> ft -> mm
+    await page.getByTestId('measure-unit-select').selectOption('m');
+    await expect(firstCallout).toContainText('0.12 m');
+
+    await page.getByTestId('measure-unit-select').selectOption('ft');
+    await expect(firstCallout).toContainText('0.39 ft');
+
+    await page.getByTestId('measure-unit-select').selectOption('mm');
+    await expect(firstCallout).toContainText('120.00 mm');
+
+    // Export RFC 4180 CSV from Ledger Panel and inspect downloaded content
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.getByTestId('btn-measure-export-csv').click(),
+    ]);
+    expect(download.suggestedFilename()).toMatch(/xcad-measurements.*\.csv$/);
+    const dlPath = await download.path();
+    expect(dlPath).toBeTruthy();
+    const csvText = await fs.readFile(dlPath!, 'utf8');
+    expect(csvText).toContain('ID,Type,Label,Space,PrimaryValue,Unit');
+    expect(csvText).toContain('m-1,length,,Model,120.00,mm');
+    expect(csvText).toContain('m-3,area,,Model,3900.00,mm²');
+    expect(csvText).toContain('m-7,arc,,Model,47.12,mm');
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('2. Verifies 1:100 Paper Space VPT0 true-scale measurement and space-isolated 2-point calibration (M-07)', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await uploadBuffer(page, 'm3c_paper_vp_1_100.dxf', buildM3cPaperViewportDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+
+    // Switch to Paper Space layout
+    const layoutButtons = page.getByTestId('layout-switcher').locator('button');
+    const paperBtn = layoutButtons.filter({ hasNotText: /^Model$/i }).first();
+    await paperBtn.click();
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+
+    const toScreen = await calibrateWorldToScreen(page);
+
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-sub-toolbar')).toBeVisible();
+
+    const clickWorld = async (wx: number, wy: number) => {
+      const { sx, sy } = toScreen(wx, wy);
+      await page.mouse.move(sx, sy);
+      await page.mouse.click(sx, sy);
+    };
+
+    // 1. Measure 50 mm projected beam inside 1:100 viewport (95,90)-(145,90) -> must read true model scale 5000.00 mm!
+    await clickWorld(95, 90);
+    await clickWorld(145, 90);
+    const vpCallout = page.locator('[data-measure-kind="length"]').first();
+    await expect(vpCallout).toContainText('5000.00 mm');
+
+    // 2. Measure 100 mm titleblock scale bar on PaperSheet 1:1 (20,20)-(120,20) -> must read 100.00 mm!
+    await clickWorld(20, 20);
+    await clickWorld(120, 20);
+    const paperCallout = page.locator('[data-measure-kind="length"]').nth(1);
+    await expect(paperCallout).toContainText('100.00 mm');
+
+    // 3. Space-isolated 2-point reference calibration on PaperSheet (100 mm raw -> 200 mm real = 2.0x)
+    await page.getByTestId('btn-measure-calibration').click();
+    await expect(page.getByTestId('measure-calibration-dialog')).toBeVisible();
+    // On Paper layouts, dialog must resolve a Paper Space target (never Model Space) and expose space selector
+    await expect(page.getByTestId('cal-active-space')).not.toContainText('模型空间');
+    await expect(page.getByTestId('cal-space-select')).toBeVisible();
+    await page.getByTestId('btn-cal-pick-two-points').click();
+    await expect(page.getByTestId('measure-calibration-dialog')).not.toBeVisible();
+
+    // Pick 2 reference points along PaperSheet bar (20,20) -> (120,20)
+    await clickWorld(20, 20);
+    await clickWorld(120, 20);
+
+    await expect(page.getByTestId('measure-calibration-dialog')).toBeVisible();
+    await expect(page.getByTestId('cal-active-space')).toContainText('图纸空间 1:1');
+    await expect(page.getByTestId('cal-raw-distance')).toContainText('100.');
+
+    await page.getByTestId('cal-real-length-input').fill('200');
+    await page.getByTestId('cal-real-unit-select').selectOption('mm');
+    await page.getByTestId('btn-cal-apply-two-point').click();
+
+    // PaperSheet callout updates to 200.00 mm while VP #1 (1:100) stays strictly isolated at 5000.00 mm!
+    await expect(paperCallout).toContainText('200.00 mm');
+    await expect(vpCallout).toContainText('5000.00 mm');
+
+    // 4. Precision 0..6 live update
+    await page.getByTestId('btn-measure-calibration').click();
+    await page.getByTestId('cal-precision-select').selectOption('4');
+    await page.getByTestId('measure-calibration-close').click();
+    await expect(vpCallout).toContainText('5000.0000 mm');
+
+    // 5. Switch to Model layout and back to Paper layout -> session ledger persists!
+    await page.getByTestId('layout-btn-Model').click();
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(0);
+    await paperBtn.click();
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(2);
+
+    expect(pageErrors).toEqual([]);
+  });
+});

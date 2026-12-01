@@ -96,9 +96,9 @@ describe('@xcad/web Workbench App', () => {
     });
     const wrapper = mount(App, { props: { client } });
 
-    // Only M1+M2d implemented controls exist on the left tool rail (4 tools, zero M3/M4 placeholders).
+    // Only implemented controls exist on the left tool rail (5 tools: fit, zoom-window, fullscreen, search, measure).
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
-    expect(railButtons.length).toBe(4);
+    expect(railButtons.length).toBe(5);
 
     // Coordinate readout displays placeholder before pointer enters canvas.
     expect(wrapper.get('[data-testid="coord-readout"]').text().trim()).toBe('X -- · Y --');
