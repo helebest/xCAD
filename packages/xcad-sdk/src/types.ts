@@ -271,6 +271,96 @@ export interface XCadViewerOptions extends RendererOptions {
   onTileProgress?: (progress: TileStreamProgress) => void;
   onSnapResult?: (hit: SnapQueryResult | null) => void;
   onLayoutMetadataRefreshed?: (detail: DrawingDetailDto, layout: LayoutDto) => void;
+  onCompareOverlayStateChange?: (state: CompareOverlayState) => void;
   onContextLost?: () => void;
   onContextRestored?: () => void;
+}
+
+export const MAX_OVERLAY_SHEETS = 4;
+
+export type CompareOverlayMode = 'none' | 'diff' | 'overlay';
+
+/** 2D similarity transform mapping Sheet B WCS coordinates into Sheet A WCS coordinates. */
+export interface SheetAlignmentTransform {
+  scale: number;
+  rotationRad: number;
+  translationWcs: [number, number];
+}
+
+export type InitialAlignmentReason =
+  | 'matched-model-insunits'
+  | 'paper-space'
+  | 'unitless-or-unknown';
+
+export interface InitialAlignmentResult {
+  alignment: SheetAlignmentTransform;
+  autoScaled: boolean;
+  requiresManualRegistration: boolean;
+  reason: InitialAlignmentReason;
+}
+
+export interface DiffVisibilityToggles {
+  added: boolean;
+  removed: boolean;
+  unchanged: boolean;
+}
+
+export interface DiffPalette {
+  addedRgba: [number, number, number, number];
+  removedRgba: [number, number, number, number];
+  unchangedRgba: [number, number, number, number];
+}
+
+export interface DiffHotspot {
+  id: number;
+  bboxWcs: [number, number, number, number];
+  centerWcs: [number, number];
+  cellCount: number;
+  kind: 'added' | 'removed' | 'mixed';
+}
+
+export interface DiffCompareConfig {
+  baseSceneKey: string;
+  targetSceneKey: string;
+  alignment: SheetAlignmentTransform;
+  visibility: DiffVisibilityToggles;
+  palette?: Partial<DiffPalette>;
+  curtainEnabled: boolean;
+  curtainX: number;
+}
+
+export interface OverlaySheetLayerConfig {
+  sceneKey: string;
+  visible: boolean;
+  opacity: number;
+  /** `[r, g, b, strength]` tint applied after `resolveSceneColor` (`strength = 0` keeps native colors). */
+  tintRgba: [number, number, number, number];
+  alignment: SheetAlignmentTransform;
+}
+
+export interface MultiOverlayConfig {
+  sheets: OverlaySheetLayerConfig[];
+}
+
+export interface CompareVramBudgetAssessment {
+  estimatedTotalBytes: number;
+  budgetBytes: number;
+  compareDprScale: number;
+  dprFallbackApplied: boolean;
+  canAddSheet: boolean;
+  warning: string | null;
+}
+
+export interface CrossSheetSnapResult {
+  targetHit: SnapQueryResult;
+  alignedWorldA: [number, number];
+}
+
+export interface CompareOverlayState {
+  mode: CompareOverlayMode;
+  diff: DiffCompareConfig | null;
+  overlay: MultiOverlayConfig | null;
+  hotspots: DiffHotspot[];
+  tilesSyncing: boolean;
+  vramAssessment: CompareVramBudgetAssessment | null;
 }

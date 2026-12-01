@@ -2,19 +2,52 @@ import { GlyphAtlas } from './glyph-atlas.js';
 import {
   CLIP_FRAG_SRC,
   CLIP_VERT_SRC,
+  DIFF_COMPOSITE_FRAG_SRC,
   DOT_FRAG_SRC,
   DOT_VERT_SRC,
   FLAT_VERT_SRC,
+  FULLSCREEN_QUAD_VERT_SRC,
+  HOTSPOT_REDUCE_FRAG_SRC,
   IMAGE_FRAG_SRC,
   IMAGE_VERT_SRC,
   LINE_FRAG_SRC,
   LINE_VERT_SRC,
+  OVERLAY_COMPOSITE_FRAG_SRC,
   TEXT_FRAG_SRC,
   TEXT_VERT_SRC,
   TRI_FRAG_SRC,
   TRI_VERT_SRC,
 } from './shaders.js';
 import type { ThumbnailBitmapResult } from './types.js';
+
+export interface CompareTextureBundle {
+  width: number;
+  height: number;
+  texCompareA: WebGLTexture;
+  texCompareB: WebGLTexture;
+  fboCompareResolveA: WebGLFramebuffer;
+  fboCompareResolveB: WebGLFramebuffer;
+}
+
+export interface HotspotFramebufferBundle {
+  renderSize: number;
+  gridSize: number;
+  fboHotspot512: WebGLFramebuffer;
+  texHotspotA: WebGLTexture;
+  texHotspotB: WebGLTexture;
+  texHotspotDiff512: WebGLTexture;
+  depthStencilRb512: WebGLRenderbuffer;
+  fboHotspot64: WebGLFramebuffer;
+  texHotspot64: WebGLTexture;
+  pboHotspot64: WebGLBuffer | null;
+}
+
+export interface CompareProgramBundle {
+  diffCompositeProg: ProgramInfo;
+  overlayCompositeProg: ProgramInfo;
+  hotspotReduceProg: ProgramInfo;
+  fullscreenVao: WebGLVertexArrayObject;
+}
 
 export interface ProgramInfo {
   program: WebGLProgram;
@@ -124,10 +157,40 @@ export class SharedGpuContext {
   private maxSamples = 0;
   private fbWidth = 0;
   private fbHeight = 0;
+  private mainFboBytes = 0;
+
+  // Lazy compare / multi-overlay resources (allocated on demand, released on exit).
+  private diffCompositeProg: ProgramInfo | null = null;
+  private overlayCompositeProg: ProgramInfo | null = null;
+  private hotspotReduceProg: ProgramInfo | null = null;
+  private fullscreenVao: WebGLVertexArrayObject | null = null;
+  private rectClipVao: WebGLVertexArrayObject | null = null;
+  private rectClipVbo: WebGLBuffer | null = null;
+
+  private texCompareA: WebGLTexture | null = null;
+  private texCompareB: WebGLTexture | null = null;
+  private fboCompareResolveA: WebGLFramebuffer | null = null;
+  private fboCompareResolveB: WebGLFramebuffer | null = null;
+  private compareWidth = 0;
+  private compareHeight = 0;
+
+  // Lazy full-extent hotspot detection buffers (`512x512` -> `64x64` + async PBO + fenceSync).
+  private fboHotspot512: WebGLFramebuffer | null = null;
+  private texHotspotA: WebGLTexture | null = null;
+  private texHotspotB: WebGLTexture | null = null;
+  private texHotspotDiff512: WebGLTexture | null = null;
+  private hotspotDepthStencilRb: WebGLRenderbuffer | null = null;
+  private fboHotspot64: WebGLFramebuffer | null = null;
+  private texHotspot64: WebGLTexture | null = null;
+  private pboHotspot64: WebGLBuffer | null = null;
+  private pendingHotspotSync: WebGLSync | null = null;
 
   private readonly livePrograms = new Set<WebGLProgram>();
   private readonly liveFbos = new Set<WebGLFramebuffer>();
   private readonly liveRenderbuffers = new Set<WebGLRenderbuffer>();
+  private readonly liveTextures = new Set<WebGLTexture>();
+  private readonly liveVaos = new Set<WebGLVertexArrayObject>();
+  private readonly liveBuffers = new Set<WebGLBuffer>();
 
   private readonly contextLostListeners = new Set<() => void>();
   private readonly contextRestoredListeners = new Set<() => void>();
@@ -208,14 +271,62 @@ export class SharedGpuContext {
     return r;
   }
 
+  private allocTexture(): WebGLTexture {
+    const t = this.gl.createTexture();
+    if (!t) throw new Error('Failed to create WebGLTexture');
+    this.liveTextures.add(t);
+    return t;
+  }
+
+  private allocVao(): WebGLVertexArrayObject {
+    const v = this.gl.createVertexArray();
+    if (!v) throw new Error('Failed to create WebGLVertexArrayObject');
+    this.liveVaos.add(v);
+    return v;
+  }
+
+  private allocBuffer(): WebGLBuffer {
+    const b = this.gl.createBuffer();
+    if (!b) throw new Error('Failed to create WebGLBuffer');
+    this.liveBuffers.add(b);
+    return b;
+  }
+
+  private freeFbo(f: WebGLFramebuffer | null): void {
+    if (f && this.liveFbos.delete(f)) {
+      this.gl.deleteFramebuffer(f);
+    }
+  }
+
+  private freeRenderbuffer(r: WebGLRenderbuffer | null): void {
+    if (r && this.liveRenderbuffers.delete(r)) {
+      this.gl.deleteRenderbuffer(r);
+    }
+  }
+
+  private freeTexture(t: WebGLTexture | null): void {
+    if (t && this.liveTextures.delete(t)) {
+      this.gl.deleteTexture(t);
+    }
+  }
+
+  private freeBuffer(b: WebGLBuffer | null): void {
+    if (b && this.liveBuffers.delete(b)) {
+      this.gl.deleteBuffer(b);
+    }
+  }
+
   private initializeGpuObjects(): void {
     const gl = this.gl;
     const rawMaxSamples = Number(gl.getParameter(gl.MAX_SAMPLES) ?? 0);
     this.maxSamples = Number.isFinite(rawMaxSamples) ? Math.min(4, Math.max(0, rawMaxSamples)) : 0;
     this.fbWidth = 0;
     this.fbHeight = 0;
+    this.mainFboBytes = 0;
     this.thumbWidth = 0;
     this.thumbHeight = 0;
+    this.compareWidth = 0;
+    this.compareHeight = 0;
 
     this.flatProg = createProgram(
       gl,
@@ -230,6 +341,9 @@ export class SharedGpuContext {
         'u_allowWipeout',
         'u_showText',
         'u_forceOpaque',
+        'u_renderMode',
+        'u_wipeoutEraseAlpha',
+        'u_colorOverride',
       ],
       true,
     );
@@ -248,6 +362,8 @@ export class SharedGpuContext {
         'u_showText',
         'u_activeViewportId',
         'u_forceOpaque',
+        'u_renderMode',
+        'u_colorOverride',
       ],
       true,
     );
@@ -262,6 +378,9 @@ export class SharedGpuContext {
         'u_bgColor',
         'u_activeViewportId',
         'u_forceOpaque',
+        'u_renderMode',
+        'u_wipeoutEraseAlpha',
+        'u_colorOverride',
       ],
       true,
     );
@@ -281,6 +400,8 @@ export class SharedGpuContext {
         'u_showText',
         'u_activeViewportId',
         'u_forceOpaque',
+        'u_renderMode',
+        'u_colorOverride',
       ],
       true,
     );
@@ -288,7 +409,15 @@ export class SharedGpuContext {
       gl,
       TEXT_VERT_SRC,
       TEXT_FRAG_SRC,
-      ['u_rteToClip', 'u_lightBg', 'u_enforceContrast', 'u_bgColor', 'u_atlas'],
+      [
+        'u_rteToClip',
+        'u_lightBg',
+        'u_enforceContrast',
+        'u_bgColor',
+        'u_atlas',
+        'u_renderMode',
+        'u_colorOverride',
+      ],
       true,
     );
     this.clipProg = createProgram(gl, CLIP_VERT_SRC, CLIP_FRAG_SRC, ['u_rteToClip'], false);
@@ -296,7 +425,16 @@ export class SharedGpuContext {
       gl,
       IMAGE_VERT_SRC,
       IMAGE_FRAG_SRC,
-      ['u_rteToClip', 'u_layerId', 'u_orderAndFlags', 'u_imageTex', 'u_alpha', 'u_forceOpaque'],
+      [
+        'u_rteToClip',
+        'u_layerId',
+        'u_orderAndFlags',
+        'u_imageTex',
+        'u_alpha',
+        'u_forceOpaque',
+        'u_renderMode',
+        'u_colorOverride',
+      ],
       true,
     );
 
@@ -352,9 +490,33 @@ export class SharedGpuContext {
     this.livePrograms.clear();
     this.liveFbos.clear();
     this.liveRenderbuffers.clear();
+    this.liveTextures.clear();
+    this.liveVaos.clear();
+    this.liveBuffers.clear();
     this.fboThumb = null;
     this.thumbColorRb = null;
     this.thumbDepthStencilRb = null;
+    this.diffCompositeProg = null;
+    this.overlayCompositeProg = null;
+    this.hotspotReduceProg = null;
+    this.fullscreenVao = null;
+    this.rectClipVao = null;
+    this.rectClipVbo = null;
+    this.texCompareA = null;
+    this.texCompareB = null;
+    this.fboCompareResolveA = null;
+    this.fboCompareResolveB = null;
+    this.fboHotspot512 = null;
+    this.texHotspotA = null;
+    this.texHotspotB = null;
+    this.texHotspotDiff512 = null;
+    this.hotspotDepthStencilRb = null;
+    this.fboHotspot64 = null;
+    this.texHotspot64 = null;
+    this.pboHotspot64 = null;
+    this.pendingHotspotSync = null;
+    this.emitSharedBytes('compare-fbo', 0);
+    this.emitSharedBytes('hotspot-fbo', 0);
 
     this.initializeGpuObjects();
     this.contextGeneration += 1;
@@ -454,7 +616,277 @@ export class SharedGpuContext {
 
     const msaaMult = Math.max(1, this.maxSamples);
     const fboBytes = w * h * 4 * (msaaMult * 2 + 1);
+    this.mainFboBytes = fboBytes;
     this.emitSharedBytes('main-fbo', fboBytes);
+  }
+
+  getMainFboBytes(): number {
+    return this.mainFboBytes;
+  }
+
+  /** Lazily compiles compare/overlay/hotspot fullscreen programs and empty fullscreen VAO. */
+  ensureComparePrograms(): CompareProgramBundle {
+    const gl = this.gl;
+    if (!this.diffCompositeProg) {
+      this.diffCompositeProg = createProgram(
+        gl,
+        FULLSCREEN_QUAD_VERT_SRC,
+        DIFF_COMPOSITE_FRAG_SRC,
+        [
+          'u_texA',
+          'u_texB',
+          'u_texSize',
+          'u_dpr',
+          'u_bgColor',
+          'u_colorAdded',
+          'u_colorRemoved',
+          'u_colorUnchanged',
+          'u_showAdded',
+          'u_showRemoved',
+          'u_showUnchanged',
+          'u_curtainEnabled',
+          'u_curtainX',
+          'u_hotspotEncode',
+        ],
+        false,
+      );
+      this.livePrograms.add(this.diffCompositeProg.program);
+    }
+    if (!this.overlayCompositeProg) {
+      this.overlayCompositeProg = createProgram(
+        gl,
+        FULLSCREEN_QUAD_VERT_SRC,
+        OVERLAY_COMPOSITE_FRAG_SRC,
+        ['u_sheetTex', 'u_opacityScale'],
+        false,
+      );
+      this.livePrograms.add(this.overlayCompositeProg.program);
+    }
+    if (!this.hotspotReduceProg) {
+      this.hotspotReduceProg = createProgram(
+        gl,
+        FULLSCREEN_QUAD_VERT_SRC,
+        HOTSPOT_REDUCE_FRAG_SRC,
+        ['u_sourceTex'],
+        false,
+      );
+      this.livePrograms.add(this.hotspotReduceProg.program);
+    }
+    if (!this.fullscreenVao) {
+      this.fullscreenVao = this.allocVao();
+    }
+    return {
+      diffCompositeProg: this.diffCompositeProg,
+      overlayCompositeProg: this.overlayCompositeProg,
+      hotspotReduceProg: this.hotspotReduceProg,
+      fullscreenVao: this.fullscreenVao,
+    };
+  }
+
+  /** Lazily allocates a 4-vertex dynamic VAO/VBO for rotated Paper-Space rectangular viewport stencil clipping. */
+  ensureRectClipResources(): { vao: WebGLVertexArrayObject; vbo: WebGLBuffer } {
+    const gl = this.gl;
+    if (!this.rectClipVao || !this.rectClipVbo) {
+      this.rectClipVbo = this.allocBuffer();
+      this.rectClipVao = this.allocVao();
+      gl.bindVertexArray(this.rectClipVao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.rectClipVbo);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 8, 0);
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    }
+    return { vao: this.rectClipVao, vbo: this.rectClipVbo };
+  }
+
+  private configureRgba8Texture(tex: WebGLTexture, w: number, h: number): void {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA ?? 0x1908, gl.UNSIGNED_BYTE, null);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  /**
+   * Lazily allocates the two single-sample `RGBA8` textures (`texCompareA` / `texCompareB`) and
+   * their resolve FBOs (`fboCompareResolveA` / `fboCompareResolveB`), reused by both Diff Mode and
+   * Multi-Overlay Mode (`texSheetScratch` / `texOverlayAccum`).
+   */
+  ensureCompareTextures(width: number, height: number): CompareTextureBundle {
+    const w = Math.max(1, Math.floor(width));
+    const h = Math.max(1, Math.floor(height));
+    const gl = this.gl;
+
+    if (!this.texCompareA || !this.texCompareB || !this.fboCompareResolveA || !this.fboCompareResolveB) {
+      this.texCompareA = this.allocTexture();
+      this.texCompareB = this.allocTexture();
+      this.fboCompareResolveA = this.allocFbo();
+      this.fboCompareResolveB = this.allocFbo();
+      this.compareWidth = 0;
+      this.compareHeight = 0;
+    }
+
+    if (w !== this.compareWidth || h !== this.compareHeight) {
+      this.compareWidth = w;
+      this.compareHeight = h;
+
+      this.configureRgba8Texture(this.texCompareA, w, h);
+      this.configureRgba8Texture(this.texCompareB, w, h);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboCompareResolveA);
+      gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texCompareA, 0);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboCompareResolveB);
+      gl.framebufferTexture2D?.(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.texCompareB, 0);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      this.emitSharedBytes('compare-fbo', 2 * w * h * 4);
+    }
+
+    return {
+      width: this.compareWidth,
+      height: this.compareHeight,
+      texCompareA: this.texCompareA,
+      texCompareB: this.texCompareB,
+      fboCompareResolveA: this.fboCompareResolveA,
+      fboCompareResolveB: this.fboCompareResolveB,
+    };
+  }
+
+  /** Releases compare/overlay textures & FBOs immediately on exiting compare/overlay mode. */
+  releaseCompareTextures(): void {
+    this.freeFbo(this.fboCompareResolveA);
+    this.freeFbo(this.fboCompareResolveB);
+    this.freeTexture(this.texCompareA);
+    this.freeTexture(this.texCompareB);
+    this.fboCompareResolveA = null;
+    this.fboCompareResolveB = null;
+    this.texCompareA = null;
+    this.texCompareB = null;
+    this.compareWidth = 0;
+    this.compareHeight = 0;
+    this.emitSharedBytes('compare-fbo', 0);
+  }
+
+  /**
+   * Lazily allocates dedicated `512×512` (`RGBA8 + DEPTH24_STENCIL8`) and `64×64` Max-Reduction
+   * hotspot buffers plus a `16 KiB` `PIXEL_PACK_BUFFER` for non-blocking async readback.
+   */
+  ensureHotspotFramebuffers(): HotspotFramebufferBundle {
+    const gl = this.gl;
+    const renderSize = 512;
+    const gridSize = 64;
+
+    if (
+      !this.fboHotspot512 ||
+      !this.texHotspotA ||
+      !this.texHotspotB ||
+      !this.texHotspotDiff512 ||
+      !this.hotspotDepthStencilRb ||
+      !this.fboHotspot64 ||
+      !this.texHotspot64
+    ) {
+      this.fboHotspot512 = this.allocFbo();
+      this.texHotspotA = this.allocTexture();
+      this.texHotspotB = this.allocTexture();
+      this.texHotspotDiff512 = this.allocTexture();
+      this.hotspotDepthStencilRb = this.allocRenderbuffer();
+      this.fboHotspot64 = this.allocFbo();
+      this.texHotspot64 = this.allocTexture();
+
+      this.configureRgba8Texture(this.texHotspotA, renderSize, renderSize);
+      this.configureRgba8Texture(this.texHotspotB, renderSize, renderSize);
+      this.configureRgba8Texture(this.texHotspotDiff512, renderSize, renderSize);
+      this.configureRgba8Texture(this.texHotspot64, gridSize, gridSize);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHotspot512);
+      gl.framebufferTexture2D?.(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        this.texHotspotA,
+        0,
+      );
+      gl.bindRenderbuffer(gl.RENDERBUFFER, this.hotspotDepthStencilRb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH24_STENCIL8, renderSize, renderSize);
+      gl.framebufferRenderbuffer(
+        gl.FRAMEBUFFER,
+        gl.DEPTH_STENCIL_ATTACHMENT,
+        gl.RENDERBUFFER,
+        this.hotspotDepthStencilRb,
+      );
+      gl.bindRenderbuffer(gl.RENDERBUFFER, null);
+
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHotspot64);
+      gl.framebufferTexture2D?.(
+        gl.FRAMEBUFFER,
+        gl.COLOR_ATTACHMENT0,
+        gl.TEXTURE_2D,
+        this.texHotspot64,
+        0,
+      );
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      if (typeof gl.PIXEL_PACK_BUFFER === 'number') {
+        this.pboHotspot64 = this.allocBuffer();
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, this.pboHotspot64);
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, gridSize * gridSize * 4, gl.STREAM_READ ?? 0x88e1);
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+      }
+
+      // 3 x 512x512 RGBA8 (3 MiB) + 512x512 DEPTH24_STENCIL8 (1 MiB) + 64x64 RGBA8 (16 KiB) + 16 KiB PBO
+      const hotspotBytes = renderSize * renderSize * 16 + gridSize * gridSize * 8;
+      this.emitSharedBytes('hotspot-fbo', hotspotBytes);
+    }
+
+    return {
+      renderSize,
+      gridSize,
+      fboHotspot512: this.fboHotspot512,
+      texHotspotA: this.texHotspotA,
+      texHotspotB: this.texHotspotB,
+      texHotspotDiff512: this.texHotspotDiff512,
+      depthStencilRb512: this.hotspotDepthStencilRb,
+      fboHotspot64: this.fboHotspot64,
+      texHotspot64: this.texHotspot64,
+      pboHotspot64: this.pboHotspot64,
+    };
+  }
+
+  setPendingHotspotSync(sync: WebGLSync | null): void {
+    if (this.pendingHotspotSync && this.pendingHotspotSync !== sync) {
+      this.gl.deleteSync?.(this.pendingHotspotSync);
+    }
+    this.pendingHotspotSync = sync;
+  }
+
+  getPendingHotspotSync(): WebGLSync | null {
+    return this.pendingHotspotSync;
+  }
+
+  /** Releases dedicated hotspot FBOs, textures, PBO, and any in-flight GPU fence sync. */
+  releaseHotspotFramebuffers(): void {
+    this.setPendingHotspotSync(null);
+    this.freeFbo(this.fboHotspot512);
+    this.freeFbo(this.fboHotspot64);
+    this.freeTexture(this.texHotspotA);
+    this.freeTexture(this.texHotspotB);
+    this.freeTexture(this.texHotspotDiff512);
+    this.freeTexture(this.texHotspot64);
+    this.freeRenderbuffer(this.hotspotDepthStencilRb);
+    this.freeBuffer(this.pboHotspot64);
+    this.fboHotspot512 = null;
+    this.fboHotspot64 = null;
+    this.texHotspotA = null;
+    this.texHotspotB = null;
+    this.texHotspotDiff512 = null;
+    this.texHotspot64 = null;
+    this.hotspotDepthStencilRb = null;
+    this.pboHotspot64 = null;
+    this.emitSharedBytes('hotspot-fbo', 0);
   }
 
   /** Ensures lazy offscreen `fboThumb` (`RGBA8` + `DEPTH24_STENCIL8`) for zero-extra-context thumbnails. */
@@ -554,12 +986,15 @@ export class SharedGpuContext {
 
   /** Returns the total number of live WebGL2 handles owned directly by this `SharedGpuContext`. */
   getAllocatedResourceCount(): number {
-    const texCount = this.glyphAtlas?.getTexture() ? 1 : 0;
+    const texCount = (this.glyphAtlas?.getTexture() ? 1 : 0) + this.liveTextures.size;
     return (
       this.livePrograms.size +
       this.liveFbos.size +
       this.liveRenderbuffers.size +
-      texCount
+      this.liveVaos.size +
+      this.liveBuffers.size +
+      texCount +
+      (this.pendingHotspotSync ? 1 : 0)
     );
   }
 
@@ -573,7 +1008,14 @@ export class SharedGpuContext {
       this.canvas.removeEventListener('webglcontextrestored', this.onCanvasContextRestoredBound);
     }
 
+    this.setPendingHotspotSync(null);
+
     gl.useProgram(null);
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    if (typeof gl.PIXEL_PACK_BUFFER === 'number') {
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.bindRenderbuffer(gl.RENDERBUFFER, null);
     gl.activeTexture(gl.TEXTURE0);
@@ -583,6 +1025,15 @@ export class SharedGpuContext {
     }
 
     this.glyphAtlas.dispose();
+
+    for (const tex of this.liveTextures) gl.deleteTexture(tex);
+    this.liveTextures.clear();
+
+    for (const buf of this.liveBuffers) gl.deleteBuffer(buf);
+    this.liveBuffers.clear();
+
+    for (const vao of this.liveVaos) gl.deleteVertexArray(vao);
+    this.liveVaos.clear();
 
     for (const rb of this.liveRenderbuffers) gl.deleteRenderbuffer(rb);
     this.liveRenderbuffers.clear();
@@ -596,6 +1047,24 @@ export class SharedGpuContext {
     this.fboThumb = null;
     this.thumbColorRb = null;
     this.thumbDepthStencilRb = null;
+    this.diffCompositeProg = null;
+    this.overlayCompositeProg = null;
+    this.hotspotReduceProg = null;
+    this.fullscreenVao = null;
+    this.rectClipVao = null;
+    this.rectClipVbo = null;
+    this.texCompareA = null;
+    this.texCompareB = null;
+    this.fboCompareResolveA = null;
+    this.fboCompareResolveB = null;
+    this.fboHotspot512 = null;
+    this.texHotspotA = null;
+    this.texHotspotB = null;
+    this.texHotspotDiff512 = null;
+    this.hotspotDepthStencilRb = null;
+    this.fboHotspot64 = null;
+    this.texHotspot64 = null;
+    this.pboHotspot64 = null;
     this.contextLostListeners.clear();
     this.contextRestoredListeners.clear();
     this.atlasInvalidatedListeners.clear();

@@ -21,6 +21,15 @@ import {
   type XcfIndexedPayload,
 } from 'xcad-wasm-worker';
 import { CadCamera } from './camera.js';
+import {
+  computeInitialSheetAlignment,
+  computeUnionExtentsWcs,
+  createIdentityAlignment,
+  evaluateCompareVramBudget,
+  invertAlignmentWorld,
+  solveSimilarity2PtAlignment,
+  transformPointByAlignment,
+} from './compare-overlay.js';
 import { SharedGpuContext } from './gpu-context.js';
 import type { XCadClient } from './index.js';
 import {
@@ -38,17 +47,31 @@ import {
 import { XCadWebGL2Renderer, resolveEffectiveImageHash } from './renderer.js';
 import { GpuResourcePool } from './resource-pool.js';
 import {
+  MAX_GLOBAL_TILE_CONCURRENCY,
+  MultiSceneTileScheduler,
   TileStreamer,
   buildTileDescriptorsFromLod0,
+  type MultiSceneSheetStreamTarget,
   type TileStreamDescriptor,
 } from './tile-streamer.js';
 import {
+  MAX_OVERLAY_SHEETS,
   SNAP_MASK_ALL,
   type BackgroundTheme,
+  type CompareOverlayMode,
+  type CompareOverlayState,
+  type CompareVramBudgetAssessment,
+  type CrossSheetSnapResult,
+  type DiffCompareConfig,
+  type DiffHotspot,
   type FlyToBboxOptions,
+  type InitialAlignmentResult,
+  type MultiOverlayConfig,
+  type OverlaySheetLayerConfig,
   type PickPrimitiveOptions,
   type PickPrimitiveResult,
   type ScreenRect,
+  type SheetAlignmentTransform,
   type SnapKindName,
   type SnapQueryOptions,
   type SnapQueryResult,
@@ -256,6 +279,15 @@ export class XCadViewer {
   private snapAperturePx = 12;
   private readonly measurementStore = new MeasurementSessionStore();
 
+  private compareMode: CompareOverlayMode = 'none';
+  private diffConfig: DiffCompareConfig | null = null;
+  private overlayConfig: MultiOverlayConfig | null = null;
+  private diffHotspots: DiffHotspot[] = [];
+  private compareVramAssessment: CompareVramBudgetAssessment | null = null;
+  private readonly comparePinnedKeys = new Set<string>();
+  private readonly multiTileScheduler: MultiSceneTileScheduler;
+  private hotspotPollRafId: number | null = null;
+
   private readonly onPointerDownBound: (ev: PointerEvent) => void;
   private readonly onPointerMoveBound: (ev: PointerEvent) => void;
   private readonly onPointerUpBound: (ev: PointerEvent) => void;
@@ -298,6 +330,17 @@ export class XCadViewer {
       resourcePool: this.resourcePool,
     });
     this.activeSceneKey = this.renderer.getDefaultSceneKey();
+
+    this.multiTileScheduler = new MultiSceneTileScheduler({
+      maxGlobalConcurrency: MAX_GLOBAL_TILE_CONCURRENCY,
+      onSyncStateChange: (syncing) => {
+        if (this.disposed) return;
+        this.emitCompareOverlayState();
+        if (!syncing && this.compareMode === 'diff' && this.diffConfig) {
+          this.refreshDiffHotspots();
+        }
+      },
+    });
 
     if (options.sharedWorkerBridge) {
       this.workerBridge = options.sharedWorkerBridge;
@@ -1541,20 +1584,31 @@ export class XCadViewer {
 
   setLayerVisibility(layerId: number, visible: boolean): void {
     this.assertActive();
-    this.renderer.setLayerVisibility(layerId, visible, this.activeSceneKey);
-    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
-    if (activeRecord) {
+    this.setSceneLayerVisibility(this.activeSceneKey, layerId, visible);
+  }
+
+  /** Sets layer visibility on any loaded scene (used by both active view and compare/overlay sheets). */
+  setSceneLayerVisibility(sceneKey: string, layerId: number, visible: boolean): void {
+    this.assertActive();
+    this.renderer.setLayerVisibility(layerId, visible, sceneKey);
+    const rec = this.sceneRecords.get(sceneKey);
+    if (rec) {
       const id = layerId & 0xffff;
       const wordIdx = id >>> 5;
       const bitMask = (1 << (id & 31)) >>> 0;
-      const prev = activeRecord.layerVisibleBitset[wordIdx] ?? 0;
-      activeRecord.layerVisibleBitset[wordIdx] = visible
-        ? (prev | bitMask) >>> 0
-        : (prev & ~bitMask) >>> 0;
+      const prev = rec.layerVisibleBitset[wordIdx] ?? 0;
+      rec.layerVisibleBitset[wordIdx] = visible ? (prev | bitMask) >>> 0 : (prev & ~bitMask) >>> 0;
+      for (const lyr of rec.layers) {
+        if (lyr.layerId === layerId) {
+          lyr.runtimeVisible = visible;
+        }
+      }
     }
-    for (const lyr of this.layers) {
-      if (lyr.layerId === layerId) {
-        lyr.runtimeVisible = visible;
+    if (sceneKey === this.activeSceneKey) {
+      for (const lyr of this.layers) {
+        if (lyr.layerId === layerId) {
+          lyr.runtimeVisible = visible;
+        }
       }
     }
     this.renderNow();
@@ -1569,6 +1623,505 @@ export class XCadViewer {
       lyr.runtimeVisible = visible;
     }
     this.renderNow();
+  }
+
+  // ==================== B-16 COMPARE & MULTI-OVERLAY ENGINE ====================
+
+  getCompareOverlayState(): CompareOverlayState {
+    return {
+      mode: this.compareMode,
+      diff: this.diffConfig
+        ? {
+            ...this.diffConfig,
+            alignment: {
+              scale: this.diffConfig.alignment.scale,
+              rotationRad: this.diffConfig.alignment.rotationRad,
+              translationWcs: [
+                this.diffConfig.alignment.translationWcs[0],
+                this.diffConfig.alignment.translationWcs[1],
+              ],
+            },
+            visibility: { ...this.diffConfig.visibility },
+          }
+        : null,
+      overlay: this.overlayConfig
+        ? {
+            sheets: this.overlayConfig.sheets.map((s) => ({
+              ...s,
+              tintRgba: [s.tintRgba[0], s.tintRgba[1], s.tintRgba[2], s.tintRgba[3]],
+              alignment: {
+                scale: s.alignment.scale,
+                rotationRad: s.alignment.rotationRad,
+                translationWcs: [s.alignment.translationWcs[0], s.alignment.translationWcs[1]],
+              },
+            })),
+          }
+        : null,
+      hotspots: this.diffHotspots.map((h) => ({
+        ...h,
+        bboxWcs: [h.bboxWcs[0], h.bboxWcs[1], h.bboxWcs[2], h.bboxWcs[3]],
+        centerWcs: [h.centerWcs[0], h.centerWcs[1]],
+      })),
+      tilesSyncing: this.multiTileScheduler.isTilesSyncing(),
+      vramAssessment: this.compareVramAssessment ? { ...this.compareVramAssessment } : null,
+    };
+  }
+
+  isCompareTilesSyncing(): boolean {
+    return this.multiTileScheduler.isTilesSyncing();
+  }
+
+  getDiffHotspots(): readonly DiffHotspot[] {
+    return this.diffHotspots;
+  }
+
+  private emitCompareOverlayState(): void {
+    this.options.onCompareOverlayStateChange?.(this.getCompareOverlayState());
+  }
+
+  private isSceneParticipatingInCompare(sceneKey: string): boolean {
+    if (this.compareMode === 'diff' && this.diffConfig) {
+      return (
+        this.diffConfig.baseSceneKey === sceneKey ||
+        this.diffConfig.targetSceneKey === sceneKey
+      );
+    }
+    if (this.compareMode === 'overlay' && this.overlayConfig) {
+      return this.overlayConfig.sheets.some((s) => s.sceneKey === sceneKey);
+    }
+    return false;
+  }
+
+  private syncComparePinnedScenes(nextKeys: readonly string[]): void {
+    const nextSet = new Set(nextKeys);
+    for (const prev of Array.from(this.comparePinnedKeys)) {
+      if (!nextSet.has(prev)) {
+        this.comparePinnedKeys.delete(prev);
+        this.resourcePool.unpinScene(prev);
+      }
+    }
+    for (const key of nextSet) {
+      if (!this.comparePinnedKeys.has(key)) {
+        this.comparePinnedKeys.add(key);
+        this.resourcePool.pinScene(key);
+      }
+      const rec = this.sceneRecords.get(key);
+      if (rec) {
+        this.ensureRecordSnapScene(rec);
+      }
+    }
+  }
+
+  private assessCompareVram(
+    sceneKeys: readonly string[],
+    includeHotspotFbo: boolean,
+    candidateAdditionalSceneKey?: string,
+  ): CompareVramBudgetAssessment {
+    let pinnedBytes = 0;
+    const seen = new Set<string>();
+    for (const key of sceneKeys) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const resident = this.resourcePool.getScene(key);
+      if (resident) pinnedBytes += resident.getTrackedGpuBytes();
+    }
+    const candidateBytes =
+      candidateAdditionalSceneKey && !seen.has(candidateAdditionalSceneKey)
+        ? (this.resourcePool.getScene(candidateAdditionalSceneKey)?.getTrackedGpuBytes() ?? 0)
+        : 0;
+
+    return evaluateCompareVramBudget({
+      cssWidth: this.camera.viewportWidth,
+      cssHeight: this.camera.viewportHeight,
+      dpr: this.camera.dpr,
+      mainFboBytes: this.sharedContext.getMainFboBytes(),
+      glyphAtlasBytes: this.sharedContext.glyphAtlas.getAllocatedBytes(),
+      pinnedSceneBytes: pinnedBytes,
+      candidateAdditionalSceneBytes: candidateBytes,
+      includeHotspotFbo,
+      budgetBytes: this.resourcePool.getBudgetBytes(),
+    });
+  }
+
+  private syncMultiSceneTileScheduler(): void {
+    if (this.compareMode === 'none') {
+      this.multiTileScheduler.clear();
+      return;
+    }
+    const targets: MultiSceneSheetStreamTarget[] = [];
+    const participating = new Set<string>();
+
+    if (this.compareMode === 'diff' && this.diffConfig) {
+      const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
+      const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
+      if (baseRec) {
+        participating.add(baseRec.sceneKey);
+        targets.push({
+          sceneKey: baseRec.sceneKey,
+          streamer: baseRec.tileStreamer,
+          originF64: baseRec.summary.head.originF64,
+          alignment: createIdentityAlignment(),
+        });
+      }
+      if (targetRec) {
+        participating.add(targetRec.sceneKey);
+        targets.push({
+          sceneKey: targetRec.sceneKey,
+          streamer: targetRec.tileStreamer,
+          originF64: targetRec.summary.head.originF64,
+          alignment: this.diffConfig.alignment,
+        });
+      }
+    } else if (this.compareMode === 'overlay' && this.overlayConfig) {
+      for (let i = 0; i < this.overlayConfig.sheets.length; i += 1) {
+        const cfg = this.overlayConfig.sheets[i]!;
+        const rec = this.sceneRecords.get(cfg.sceneKey);
+        if (!rec) continue;
+        participating.add(rec.sceneKey);
+        targets.push({
+          sceneKey: rec.sceneKey,
+          streamer: rec.tileStreamer,
+          originF64: rec.summary.head.originF64,
+          alignment: i === 0 ? createIdentityAlignment() : cfg.alignment,
+        });
+      }
+    }
+
+    // Suspend only non-participating background tabs' streamers.
+    for (const [key, rec] of this.sceneRecords.entries()) {
+      if (!participating.has(key)) {
+        rec.tileStreamer?.suspend();
+      }
+    }
+
+    this.multiTileScheduler.setActiveSheets(targets);
+    this.multiTileScheduler.updateCamera(this.camera);
+  }
+
+  /** Computes Model-Space explicit `$INSUNITS` auto-alignment guard between two loaded scenes. */
+  computeAutoSheetAlignment(
+    baseSceneKey: string,
+    targetSceneKey: string,
+  ): InitialAlignmentResult {
+    const baseRec = this.sceneRecords.get(baseSceneKey);
+    const targetRec = this.sceneRecords.get(targetSceneKey);
+    if (!baseRec || !targetRec) {
+      return {
+        alignment: createIdentityAlignment(),
+        autoScaled: false,
+        requiresManualRegistration: true,
+        reason: 'unitless-or-unknown',
+      };
+    }
+    return computeInitialSheetAlignment(baseRec.summary.head, targetRec.summary.head);
+  }
+
+  /**
+   * Solves closed-form `f64` 2-point similarity `(b1, b2) -> (a1, a2)` via WASM.
+   * If `baseSceneKey` and `targetSceneKey` match the active Diff or Overlay config, applies immediately.
+   */
+  registerSheetAlignment2Pt(
+    baseSceneKey: string,
+    targetSceneKey: string,
+    a1Wcs: readonly [number, number],
+    a2Wcs: readonly [number, number],
+    b1Wcs: readonly [number, number],
+    b2Wcs: readonly [number, number],
+  ): SheetAlignmentTransform | null {
+    this.assertActive();
+    const solved = solveSimilarity2PtAlignment(a1Wcs, a2Wcs, b1Wcs, b2Wcs);
+    if (!solved) return null;
+
+    if (
+      this.compareMode === 'diff' &&
+      this.diffConfig &&
+      this.diffConfig.baseSceneKey === baseSceneKey &&
+      this.diffConfig.targetSceneKey === targetSceneKey
+    ) {
+      this.updateDiffCompare({ alignment: solved });
+    } else if (this.compareMode === 'overlay' && this.overlayConfig) {
+      const idx = this.overlayConfig.sheets.findIndex((s) => s.sceneKey === targetSceneKey);
+      if (idx > 0) {
+        const nextSheets = this.overlayConfig.sheets.map((s, i) =>
+          i === idx ? { ...s, alignment: solved } : s,
+        );
+        this.updateMultiOverlay(nextSheets);
+      }
+    }
+    return solved;
+  }
+
+  /**
+   * Cross-sheet inverse OSnap helper:
+   * Maps Sheet A WCS cursor through `T_align^{-1}` into Sheet B native WCS space, scales aperture
+   * by `r_A / max(scale, 1e-9)`, and queries Sheet B's `WasmSnapScene` with Sheet B's own
+   * `layerVisibleBitset` and `VPT0` clip filter!
+   */
+  queryCrossSheetSnapAtWorld(
+    worldAX: number,
+    worldAY: number,
+    targetSceneKey: string,
+    alignment: SheetAlignmentTransform,
+    options: SnapQueryOptions = {},
+  ): CrossSheetSnapResult | null {
+    this.assertActive();
+    const apertureA =
+      options.radiusWorld !== undefined
+        ? options.radiusWorld
+        : this.snapAperturePx / Math.max(1e-9, this.camera.scale);
+    const inv = invertAlignmentWorld(alignment, [worldAX, worldAY], apertureA);
+    if (!inv) return null;
+
+    const basePtB = options.basePointWorld
+      ? invertAlignmentWorld(alignment, [options.basePointWorld.x, options.basePointWorld.y], 0)
+      : null;
+
+    const hit = this.querySnapAtWorld(inv.worldB[0], inv.worldB[1], {
+      ...options,
+      sceneKey: targetSceneKey,
+      radiusWorld: inv.scaledAperture,
+      ...(basePtB ? { basePointWorld: { x: basePtB.worldB[0], y: basePtB.worldB[1] } } : {}),
+    });
+    if (!hit) return null;
+
+    return {
+      targetHit: hit,
+      alignedWorldA: transformPointByAlignment(alignment, [hit.x, hit.y]),
+    };
+  }
+
+  /** Cross-sheet inverse OSnap helper from CSS canvas pixel coordinates. */
+  queryCrossSheetSnapAtScreen(
+    screenX: number,
+    screenY: number,
+    targetSceneKey: string,
+    alignment: SheetAlignmentTransform,
+    options: SnapQueryOptions = {},
+  ): CrossSheetSnapResult | null {
+    const worldA = this.camera.screenToWorld(screenX, screenY);
+    return this.queryCrossSheetSnapAtWorld(
+      worldA.x,
+      worldA.y,
+      targetSceneKey,
+      alignment,
+      options,
+    );
+  }
+
+  /** Activates Mode 1 (`Diff Mode`) with scene pinning, 4K VRAM guard, multi-tile scheduling, and hotspot scan. */
+  enterDiffCompare(
+    baseSceneKey: string,
+    targetSceneKey: string,
+    options: Partial<Omit<DiffCompareConfig, 'baseSceneKey' | 'targetSceneKey'>> = {},
+  ): CompareOverlayState {
+    this.assertActive();
+    const autoAlign = options.alignment
+      ? options.alignment
+      : this.computeAutoSheetAlignment(baseSceneKey, targetSceneKey).alignment;
+
+    this.compareMode = 'diff';
+    this.overlayConfig = null;
+    this.diffConfig = {
+      baseSceneKey,
+      targetSceneKey,
+      alignment: {
+        scale: autoAlign.scale,
+        rotationRad: autoAlign.rotationRad,
+        translationWcs: [autoAlign.translationWcs[0], autoAlign.translationWcs[1]],
+      },
+      visibility: {
+        added: options.visibility?.added ?? true,
+        removed: options.visibility?.removed ?? true,
+        unchanged: options.visibility?.unchanged ?? true,
+      },
+      ...(options.palette ? { palette: { ...options.palette } } : {}),
+      curtainEnabled: options.curtainEnabled ?? false,
+      curtainX: Math.min(1, Math.max(0, options.curtainX ?? 0.5)),
+    };
+
+    this.compareVramAssessment = this.assessCompareVram([baseSceneKey, targetSceneKey], true);
+    this.syncComparePinnedScenes([baseSceneKey, targetSceneKey]);
+    this.syncMultiSceneTileScheduler();
+    this.renderNow();
+    this.refreshDiffHotspots();
+    this.emitCompareOverlayState();
+    return this.getCompareOverlayState();
+  }
+
+  /** Updates Diff Mode parameters (visibility toggles, curtain slider, palette, or alignment). */
+  updateDiffCompare(
+    patch: Partial<Omit<DiffCompareConfig, 'baseSceneKey' | 'targetSceneKey'>>,
+  ): CompareOverlayState {
+    this.assertActive();
+    if (this.compareMode !== 'diff' || !this.diffConfig) {
+      return this.getCompareOverlayState();
+    }
+    const alignmentChanged = patch.alignment !== undefined;
+    this.diffConfig = {
+      ...this.diffConfig,
+      ...(patch.alignment
+        ? {
+            alignment: {
+              scale: patch.alignment.scale,
+              rotationRad: patch.alignment.rotationRad,
+              translationWcs: [
+                patch.alignment.translationWcs[0],
+                patch.alignment.translationWcs[1],
+              ],
+            },
+          }
+        : {}),
+      ...(patch.visibility ? { visibility: { ...this.diffConfig.visibility, ...patch.visibility } } : {}),
+      ...(patch.palette ? { palette: { ...this.diffConfig.palette, ...patch.palette } } : {}),
+      ...(patch.curtainEnabled !== undefined ? { curtainEnabled: patch.curtainEnabled } : {}),
+      ...(patch.curtainX !== undefined
+        ? { curtainX: Math.min(1, Math.max(0, patch.curtainX)) }
+        : {}),
+    };
+    if (alignmentChanged) {
+      this.syncMultiSceneTileScheduler();
+      this.refreshDiffHotspots();
+    }
+    this.renderNow();
+    this.emitCompareOverlayState();
+    return this.getCompareOverlayState();
+  }
+
+  /** Activates Mode 2 (`Multi-Overlay Mode`, up to 4 sheets) with upfront 4K VRAM guard & pinning. */
+  enterMultiOverlay(sheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
+    this.assertActive();
+    this.cancelHotspotPoll();
+    this.diffHotspots = [];
+    this.diffConfig = null;
+    return this.applyMultiOverlaySheets(sheets);
+  }
+
+  /** Updates the active Multi-Overlay sheet stack (up to 4 sheets). */
+  updateMultiOverlay(sheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
+    this.assertActive();
+    return this.applyMultiOverlaySheets(sheets);
+  }
+
+  private applyMultiOverlaySheets(rawSheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
+    const capped = rawSheets.slice(0, MAX_OVERLAY_SHEETS);
+    const accepted: OverlaySheetLayerConfig[] = [];
+    let latestAssessment: CompareVramBudgetAssessment | null = null;
+
+    for (const sheet of capped) {
+      const existingKeys = accepted.map((s) => s.sceneKey);
+      const assessment = this.assessCompareVram(existingKeys, false, sheet.sceneKey);
+      latestAssessment = assessment;
+      if (!assessment.canAddSheet && accepted.length >= 2) {
+        break;
+      }
+      accepted.push({
+        sceneKey: sheet.sceneKey,
+        visible: sheet.visible,
+        opacity: Math.min(1, Math.max(0, sheet.opacity)),
+        tintRgba: [sheet.tintRgba[0], sheet.tintRgba[1], sheet.tintRgba[2], sheet.tintRgba[3]],
+        alignment: {
+          scale: sheet.alignment.scale,
+          rotationRad: sheet.alignment.rotationRad,
+          translationWcs: [sheet.alignment.translationWcs[0], sheet.alignment.translationWcs[1]],
+        },
+      });
+    }
+
+    this.compareMode = 'overlay';
+    this.overlayConfig = { sheets: accepted };
+    this.compareVramAssessment =
+      latestAssessment ?? this.assessCompareVram(accepted.map((s) => s.sceneKey), false);
+    this.syncComparePinnedScenes(accepted.map((s) => s.sceneKey));
+    this.syncMultiSceneTileScheduler();
+    this.renderNow();
+    this.emitCompareOverlayState();
+    return this.getCompareOverlayState();
+  }
+
+  /** Exits Diff / Multi-Overlay mode, unpins scenes, detaches scheduler, and releases compare/hotspot FBOs. */
+  exitCompareOverlay(): CompareOverlayState {
+    this.cancelHotspotPoll();
+    this.compareMode = 'none';
+    this.diffConfig = null;
+    this.overlayConfig = null;
+    this.diffHotspots = [];
+    this.compareVramAssessment = null;
+    this.syncComparePinnedScenes([]);
+    this.multiTileScheduler.clear();
+    if (!this.disposed) {
+      this.renderer.releaseCompareResources();
+      this.renderNow();
+      this.updateActiveTileStreamer();
+      this.emitCompareOverlayState();
+    }
+    return this.getCompareOverlayState();
+  }
+
+  /** Runs full-extent `512×512 -> 64×64` Max-Reduction hotspot scan and polls async PBO readback. */
+  refreshDiffHotspots(): DiffHotspot[] {
+    if (this.disposed || this.compareMode !== 'diff' || !this.diffConfig) {
+      return this.diffHotspots;
+    }
+    const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
+    const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
+    if (!baseRec || !targetRec) return this.diffHotspots;
+
+    const unionExtents = computeUnionExtentsWcs(
+      baseRec.extents,
+      targetRec.extents,
+      this.diffConfig.alignment,
+    );
+    const started = this.renderer.beginHotspotScan(
+      this.diffConfig.baseSceneKey,
+      this.diffConfig.targetSceneKey,
+      this.diffConfig.alignment,
+      unionExtents,
+    );
+    if (!started) return this.diffHotspots;
+
+    const immediate = this.renderer.pollHotspotScanResult();
+    if (immediate !== null) {
+      this.diffHotspots = immediate;
+      this.emitCompareOverlayState();
+      return this.diffHotspots;
+    }
+
+    this.scheduleHotspotPoll();
+    return this.diffHotspots;
+  }
+
+  private scheduleHotspotPoll(): void {
+    this.cancelHotspotPoll();
+    if (typeof requestAnimationFrame !== 'function') return;
+    const tick = () => {
+      this.hotspotPollRafId = null;
+      if (this.disposed || this.compareMode !== 'diff') return;
+      const result = this.renderer.pollHotspotScanResult();
+      if (result !== null) {
+        this.diffHotspots = result;
+        this.emitCompareOverlayState();
+      } else {
+        this.hotspotPollRafId = requestAnimationFrame(tick);
+      }
+    };
+    this.hotspotPollRafId = requestAnimationFrame(tick);
+  }
+
+  private cancelHotspotPoll(): void {
+    if (this.hotspotPollRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.hotspotPollRafId);
+      this.hotspotPollRafId = null;
+    }
+  }
+
+  /** Flies the camera to the `index`-th detected diff hotspot (`0`-based, wrapping around). */
+  async flyToDiffHotspot(index: number, options: FlyToBboxOptions = {}): Promise<void> {
+    this.assertActive();
+    if (this.diffHotspots.length === 0) return;
+    const len = this.diffHotspots.length;
+    const safeIdx = ((Math.trunc(index) % len) + len) % len;
+    const target = this.diffHotspots[safeIdx]!;
+    await this.flyToBbox(target.bboxWcs, { padding: 2.2, ...options });
   }
 
   fitExtents(): void {
@@ -1880,7 +2433,7 @@ export class XCadViewer {
             record.snapPacks.set(tileId + 1, indexedTile.snapPackBuffer);
             record.snapScene?.mount_slot(tileId + 1, new Uint8Array(indexedTile.snapPackBuffer));
           }
-          if (this.activeSceneKey === sceneKey) {
+          if (this.activeSceneKey === sceneKey || this.isSceneParticipatingInCompare(sceneKey)) {
             this.scheduleRender();
           }
         },
@@ -1900,7 +2453,11 @@ export class XCadViewer {
           void this.reloadSceneForDrift(record, activeClient);
         },
         onProgress: (progress) => {
-          if (!this.disposed && this.activeSceneKey === sceneKey) {
+          if (this.disposed) return;
+          if (this.compareMode !== 'none') {
+            this.multiTileScheduler.notifyStreamerProgress();
+          }
+          if (this.activeSceneKey === sceneKey) {
             this.options.onTileProgress?.(progress);
           }
         },
@@ -1997,6 +2554,15 @@ export class XCadViewer {
       }
     } catch {
       // Transient reload failures leave the current LOD0 frame intact.
+    } finally {
+      // If no metadata drift triggered a scene replacement, resume streaming so a single tile error cannot pause the streamer permanently.
+      if (!this.disposed && this.sceneRecords.get(record.sceneKey) === record) {
+        if (this.compareMode !== 'none') {
+          this.updateActiveTileStreamer();
+        } else if (this.activeSceneKey === record.sceneKey) {
+          record.tileStreamer?.updateViewport(record.camera);
+        }
+      }
     }
   }
 
@@ -2094,6 +2660,18 @@ export class XCadViewer {
 
   /** Closes a tab/layout scene, freeing GPU VBOs/textures, aborting tile fetches, and evicting worker cache. */
   closeScene(sceneKey: string): void {
+    if (this.isSceneParticipatingInCompare(sceneKey)) {
+      if (this.compareMode === 'overlay' && this.overlayConfig) {
+        const remaining = this.overlayConfig.sheets.filter((s) => s.sceneKey !== sceneKey);
+        if (remaining.length >= 2) {
+          this.applyMultiOverlaySheets(remaining);
+        } else {
+          this.exitCompareOverlay();
+        }
+      } else {
+        this.exitCompareOverlay();
+      }
+    }
     const record = this.sceneRecords.get(sceneKey);
     if (record) {
       this.clearRecordUpgradeTimer(record);
@@ -2255,6 +2833,10 @@ export class XCadViewer {
   }
 
   private updateActiveTileStreamer(): void {
+    if (this.compareMode !== 'none') {
+      this.multiTileScheduler.updateCamera(this.camera);
+      return;
+    }
     const record = this.sceneRecords.get(this.activeSceneKey);
     record?.tileStreamer?.updateViewport(this.camera);
   }
@@ -2294,6 +2876,27 @@ export class XCadViewer {
 
   renderNow(): void {
     if (this.disposed) return;
+    const dprScale = this.compareVramAssessment?.compareDprScale;
+    if (this.compareMode === 'diff' && this.diffConfig) {
+      this.renderer.renderDiffCompare(
+        this.camera,
+        this.canvas.width,
+        this.canvas.height,
+        this.diffConfig,
+        dprScale,
+      );
+      return;
+    }
+    if (this.compareMode === 'overlay' && this.overlayConfig) {
+      this.renderer.renderMultiOverlay(
+        this.camera,
+        this.canvas.width,
+        this.canvas.height,
+        this.overlayConfig,
+        dprScale,
+      );
+      return;
+    }
     this.renderer.render(this.camera, this.canvas.width, this.canvas.height);
   }
 
@@ -2413,6 +3016,15 @@ export class XCadViewer {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+
+    this.cancelHotspotPoll();
+    this.syncComparePinnedScenes([]);
+    this.multiTileScheduler.dispose();
+    this.compareMode = 'none';
+    this.diffConfig = null;
+    this.overlayConfig = null;
+    this.diffHotspots = [];
+    this.compareVramAssessment = null;
 
     this.cancelFlyAnimation();
     if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {

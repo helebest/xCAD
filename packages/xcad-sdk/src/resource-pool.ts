@@ -170,7 +170,7 @@ export class GpuResourcePool {
     return true;
   }
 
-  /** Pins a scene so `enforceLimits()` will not evict it (e.g. during offscreen thumbnail rendering). */
+  /** Pins a scene so `enforceLimits()` will not evict it (e.g. during offscreen thumbnail rendering or compare/overlay). */
   pinScene(sceneKey: string): void {
     this.pinnedKeys.add(sceneKey);
   }
@@ -178,6 +178,14 @@ export class GpuResourcePool {
   unpinScene(sceneKey: string): void {
     this.pinnedKeys.delete(sceneKey);
     this.enforceLimits();
+  }
+
+  isScenePinned(sceneKey: string): boolean {
+    return this.pinnedKeys.has(sceneKey);
+  }
+
+  getPinnedSceneKeys(): string[] {
+    return Array.from(this.pinnedKeys);
   }
 
   removeScene(sceneKey: string): void {

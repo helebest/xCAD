@@ -61,6 +61,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 
 export * from './types.js';
 export * from './measurement.js';
+export * from './compare-overlay.js';
 export { CadCamera } from './camera.js';
 export {
   ATLAS_SIZE,
@@ -82,6 +83,9 @@ export {
 } from './shaders.js';
 export {
   SharedGpuContext,
+  type CompareProgramBundle,
+  type CompareTextureBundle,
+  type HotspotFramebufferBundle,
   type ProgramInfo,
   type SharedGpuContextOptions,
 } from './gpu-context.js';
@@ -93,9 +97,14 @@ export {
   type GpuResourcePoolOptions,
 } from './resource-pool.js';
 export {
+  GlobalTileConcurrencyLimiter,
+  MAX_GLOBAL_TILE_CONCURRENCY,
   MAX_TILE_CONCURRENCY,
+  MultiSceneTileScheduler,
   TileStreamer,
   buildTileDescriptorsFromLod0,
+  type MultiSceneSheetStreamTarget,
+  type MultiSceneTileSchedulerOptions,
   type TileFetchClientLike,
   type TileStreamDescriptor,
   type TileStreamerOptions,

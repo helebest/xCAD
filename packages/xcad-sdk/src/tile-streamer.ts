@@ -1,8 +1,59 @@
 import type { SharedXcfWorkerBridge, XcfIndexedPayload, XcfTileMeta } from 'xcad-wasm-worker';
 import type { CadCamera } from './camera.js';
-import type { TileStreamProgress } from './types.js';
+import { mapCameraViewportToSheetRteRect } from './compare-overlay.js';
+import type { SheetAlignmentTransform, TileStreamProgress } from './types.js';
 
 export const MAX_TILE_CONCURRENCY = 4;
+/** Global maximum concurrent tile fetches across all active compare/overlay sheets. */
+export const MAX_GLOBAL_TILE_CONCURRENCY = 6;
+
+export class GlobalTileConcurrencyLimiter {
+  private readonly maxConcurrency: number;
+  private activeCount = 0;
+  private readonly waiters = new Set<() => void>();
+
+  constructor(maxConcurrency = MAX_GLOBAL_TILE_CONCURRENCY) {
+    this.maxConcurrency = Math.max(1, maxConcurrency);
+  }
+
+  getActiveCount(): number {
+    return this.activeCount;
+  }
+
+  getMaxConcurrency(): number {
+    return this.maxConcurrency;
+  }
+
+  tryAcquire(onSlotAvailable: () => void): boolean {
+    if (this.activeCount < this.maxConcurrency) {
+      this.activeCount += 1;
+      return true;
+    }
+    this.waiters.add(onSlotAvailable);
+    return false;
+  }
+
+  release(): void {
+    if (this.activeCount > 0) {
+      this.activeCount -= 1;
+    }
+    if (this.activeCount < this.maxConcurrency && this.waiters.size > 0) {
+      const nextWaiters = Array.from(this.waiters);
+      this.waiters.clear();
+      for (const wake of nextWaiters) {
+        if (this.activeCount >= this.maxConcurrency) {
+          this.waiters.add(wake);
+        } else {
+          wake();
+        }
+      }
+    }
+  }
+
+  removeWaiter(onSlotAvailable: () => void): void {
+    this.waiters.delete(onSlotAvailable);
+  }
+}
 
 export interface TileFetchClientLike {
   fetchTileXcf(tileUrl: string, signal?: AbortSignal): Promise<ArrayBuffer>;
@@ -22,6 +73,7 @@ export interface TileStreamerOptions {
   client: TileFetchClientLike;
   workerBridge: Pick<SharedXcfWorkerBridge, 'mountTile'>;
   concurrency?: number;
+  globalLimiter?: GlobalTileConcurrencyLimiter;
   onTileReady: (tileId: number, indexedTile: XcfIndexedPayload) => void;
   onTileError?: (tileId: number, err: Error) => void;
   onProgress?: (progress: TileStreamProgress) => void;
@@ -81,6 +133,8 @@ export class TileStreamer {
   private readonly mountedTileIds = new Set<number>();
   private readonly inFlight = new Map<number, AbortController>();
   private pendingQueue: TileStreamDescriptor[] = [];
+  private globalLimiter: GlobalTileConcurrencyLimiter | null;
+  private readonly onGlobalSlotAvailableBound: () => void;
   private disposed = false;
 
   constructor(options: TileStreamerOptions) {
@@ -88,12 +142,29 @@ export class TileStreamer {
     this.client = options.client;
     this.workerBridge = options.workerBridge;
     this.concurrency = Math.max(1, options.concurrency ?? MAX_TILE_CONCURRENCY);
+    this.globalLimiter = options.globalLimiter ?? null;
     this.onTileReady = options.onTileReady;
     this.onTileError = options.onTileError ?? null;
     this.onProgress = options.onProgress ?? null;
+    this.onGlobalSlotAvailableBound = () => {
+      this.pumpQueue();
+    };
     for (const tile of options.tiles) {
       this.tilesById.set(tile.tileId, tile);
     }
+  }
+
+  setGlobalLimiter(limiter: GlobalTileConcurrencyLimiter | null): void {
+    if (this.globalLimiter === limiter) return;
+    this.globalLimiter?.removeWaiter(this.onGlobalSlotAvailableBound);
+    this.globalLimiter = limiter;
+    if (!this.disposed && this.pendingQueue.length > 0) {
+      this.pumpQueue();
+    }
+  }
+
+  isSyncing(): boolean {
+    return this.inFlight.size > 0 || this.pendingQueue.length > 0;
   }
 
   getProgress(): TileStreamProgress {
@@ -134,6 +205,18 @@ export class TileStreamer {
       cxRte + halfWWorld,
       cyRte + halfHWorld,
     ];
+    this.updateViewportRect(viewRte);
+  }
+
+  /**
+   * Drives progressive tile streaming directly from an explicit local RTE bounding rect
+   * `[minX, minY, maxX, maxY]` (used by `MultiSceneTileScheduler` after `T_align^{-1}` mapping).
+   */
+  updateViewportRect(viewRte: readonly [number, number, number, number]): void {
+    if (this.disposed || this.tilesById.size === 0) return;
+
+    const cxRte = (viewRte[0] + viewRte[2]) * 0.5;
+    const cyRte = (viewRte[1] + viewRte[3]) * 0.5;
 
     // 1. Abort any in-flight tile whose bbox no longer intersects the visible viewport.
     for (const [tileId, controller] of Array.from(this.inFlight.entries())) {
@@ -144,7 +227,7 @@ export class TileStreamer {
       }
     }
 
-    // 2. Gather visible unmounted & non-in-flight tiles and sort by ascending distance to camera center.
+    // 2. Gather visible unmounted & non-in-flight tiles and sort by ascending distance to viewport center.
     const candidates: Array<{ desc: TileStreamDescriptor; distSq: number }> = [];
     for (const desc of this.tilesById.values()) {
       if (this.mountedTileIds.has(desc.tileId)) continue;
@@ -173,15 +256,24 @@ export class TileStreamer {
   private pumpQueue(): void {
     if (this.disposed) return;
     while (this.inFlight.size < this.concurrency && this.pendingQueue.length > 0) {
-      const next = this.pendingQueue.shift()!;
+      const next = this.pendingQueue[0]!;
       if (this.mountedTileIds.has(next.tileId) || this.inFlight.has(next.tileId)) {
+        this.pendingQueue.shift();
         continue;
       }
-      this.startTileFetch(next);
+      const limiter = this.globalLimiter;
+      if (limiter && !limiter.tryAcquire(this.onGlobalSlotAvailableBound)) {
+        break;
+      }
+      this.pendingQueue.shift();
+      this.startTileFetch(next, limiter);
     }
   }
 
-  private startTileFetch(desc: TileStreamDescriptor): void {
+  private startTileFetch(
+    desc: TileStreamDescriptor,
+    acquiredLimiter: GlobalTileConcurrencyLimiter | null,
+  ): void {
     const ac = new AbortController();
     this.inFlight.set(desc.tileId, ac);
 
@@ -209,6 +301,7 @@ export class TileStreamer {
         if (this.inFlight.get(desc.tileId) === ac) {
           this.inFlight.delete(desc.tileId);
         }
+        acquiredLimiter?.release();
         if (!this.disposed) {
           this.pumpQueue();
           this.emitProgress();
@@ -226,6 +319,7 @@ export class TileStreamer {
   }
 
   cancelAll(): void {
+    this.globalLimiter?.removeWaiter(this.onGlobalSlotAvailableBound);
     for (const ac of this.inFlight.values()) {
       ac.abort();
     }
@@ -237,6 +331,122 @@ export class TileStreamer {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelAll();
+    this.globalLimiter = null;
     this.mountedTileIds.clear();
+  }
+}
+
+export interface MultiSceneSheetStreamTarget {
+  sceneKey: string;
+  streamer: TileStreamer | null;
+  originF64: readonly [number, number];
+  alignment: SheetAlignmentTransform;
+}
+
+export interface MultiSceneTileSchedulerOptions {
+  maxGlobalConcurrency?: number;
+  onSyncStateChange?: (tilesSyncing: boolean) => void;
+}
+
+/**
+ * Coordinates progressive `TileStreamer`s across all active compare/overlay sheets:
+ * - Enforces a shared global concurrency cap (`MAX_GLOBAL_TILE_CONCURRENCY = 6`)
+ * - Maps the main camera viewport corners through each sheet's `T_align_k^{-1}` into local RTE bounds
+ * - Tracks aggregate `tilesSyncing` state and emits transitions for automatic hotspot refresh
+ */
+export class MultiSceneTileScheduler {
+  private readonly limiter: GlobalTileConcurrencyLimiter;
+  private readonly onSyncStateChange: ((tilesSyncing: boolean) => void) | null;
+  private targets: MultiSceneSheetStreamTarget[] = [];
+  private tilesSyncing = false;
+  private disposed = false;
+
+  constructor(options: MultiSceneTileSchedulerOptions = {}) {
+    this.limiter = new GlobalTileConcurrencyLimiter(
+      options.maxGlobalConcurrency ?? MAX_GLOBAL_TILE_CONCURRENCY,
+    );
+    this.onSyncStateChange = options.onSyncStateChange ?? null;
+  }
+
+  getActiveSceneKeys(): string[] {
+    return this.targets.map((t) => t.sceneKey);
+  }
+
+  isTilesSyncing(): boolean {
+    return this.tilesSyncing;
+  }
+
+  setActiveSheets(sheets: readonly MultiSceneSheetStreamTarget[]): void {
+    if (this.disposed) return;
+    const nextStreamers = new Set<TileStreamer>();
+    for (const s of sheets) {
+      if (s.streamer) nextStreamers.add(s.streamer);
+    }
+    for (const prev of this.targets) {
+      if (prev.streamer && !nextStreamers.has(prev.streamer)) {
+        prev.streamer.setGlobalLimiter(null);
+      }
+    }
+    this.targets = sheets.map((s) => ({
+      sceneKey: s.sceneKey,
+      streamer: s.streamer,
+      originF64: [s.originF64[0], s.originF64[1]],
+      alignment: {
+        scale: s.alignment.scale,
+        rotationRad: s.alignment.rotationRad,
+        translationWcs: [s.alignment.translationWcs[0], s.alignment.translationWcs[1]],
+      },
+    }));
+    for (const s of this.targets) {
+      s.streamer?.setGlobalLimiter(this.limiter);
+    }
+    this.recomputeSyncState();
+  }
+
+  updateCamera(baseCamera: CadCamera): void {
+    if (this.disposed) return;
+    for (const target of this.targets) {
+      if (!target.streamer) continue;
+      const rect = mapCameraViewportToSheetRteRect(
+        baseCamera,
+        target.originF64,
+        target.alignment,
+      );
+      target.streamer.updateViewportRect(rect);
+    }
+    this.recomputeSyncState();
+  }
+
+  notifyStreamerProgress(): void {
+    if (this.disposed) return;
+    this.recomputeSyncState();
+  }
+
+  private recomputeSyncState(): void {
+    let syncing = false;
+    for (const t of this.targets) {
+      if (t.streamer?.isSyncing()) {
+        syncing = true;
+        break;
+      }
+    }
+    if (syncing !== this.tilesSyncing) {
+      this.tilesSyncing = syncing;
+      this.onSyncStateChange?.(syncing);
+    }
+  }
+
+  clear(): void {
+    for (const prev of this.targets) {
+      prev.streamer?.setGlobalLimiter(null);
+    }
+    this.targets = [];
+    this.recomputeSyncState();
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.clear();
   }
 }

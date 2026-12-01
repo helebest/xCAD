@@ -499,6 +499,143 @@ impl ViewportProjection {
     }
 }
 
+/// Minimum pair span (`||delta|| > 1e-9`) required for 2-point 2D similarity registration.
+pub const SIMILARITY_DEGENERATE_EPS: f64 = 1.0e-9;
+
+/// Double-precision 2D similarity transform `p_A = scale * R(rotation_rad) * p_B + translation_wcs`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Similarity2d {
+    pub scale: f64,
+    pub rotation_rad: f64,
+    pub translation_wcs: [f64; 2],
+}
+
+impl Similarity2d {
+    #[must_use]
+    pub const fn identity() -> Self {
+        Self {
+            scale: 1.0,
+            rotation_rad: 0.0,
+            translation_wcs: [0.0, 0.0],
+        }
+    }
+
+    /// Maps a 2D WCS point from Sheet B into Sheet A WCS coordinates.
+    #[must_use]
+    pub fn transform_point_wcs(self, p_b: [f64; 2]) -> [f64; 2] {
+        let (sin_t, cos_t) = self.rotation_rad.sin_cos();
+        let rx = cos_t * p_b[0] - sin_t * p_b[1];
+        let ry = sin_t * p_b[0] + cos_t * p_b[1];
+        [
+            self.scale * rx + self.translation_wcs[0],
+            self.scale * ry + self.translation_wcs[1],
+        ]
+    }
+
+    /// Maps a 2D WCS point from Sheet A back into Sheet B WCS coordinates (`T_align^{-1}`).
+    #[must_use]
+    pub fn inverse_transform_point_wcs(self, p_a: [f64; 2]) -> Option<[f64; 2]> {
+        if !self.scale.is_finite() || self.scale.abs() <= SIMILARITY_DEGENERATE_EPS {
+            return None;
+        }
+        let dx = p_a[0] - self.translation_wcs[0];
+        let dy = p_a[1] - self.translation_wcs[1];
+        let inv_s = 1.0 / self.scale;
+        let (sin_t, cos_t) = self.rotation_rad.sin_cos();
+        Some([
+            (cos_t * dx + sin_t * dy) * inv_s,
+            (-sin_t * dx + cos_t * dy) * inv_s,
+        ])
+    }
+
+    /// Computes the CPU `f64` RTE residual `delta_{kA} = s * R(theta) * O_k + t_wcs - O_A`
+    /// so subsequent local-to-base RTE GPU transforms avoid `f32` geodetic cancellation.
+    #[must_use]
+    pub fn rte_residual_f64(self, origin_a: [f64; 2], origin_b: [f64; 2]) -> [f64; 2] {
+        let mapped_origin_b = self.transform_point_wcs(origin_b);
+        [
+            mapped_origin_b[0] - origin_a[0],
+            mapped_origin_b[1] - origin_a[1],
+        ]
+    }
+
+    /// Builds the `Mat3d` mapping Sheet B local RTE coordinates directly to Sheet A local RTE coordinates.
+    #[must_use]
+    pub fn rte_to_base_rte_mat3(self, origin_a: [f64; 2], origin_b: [f64; 2]) -> Mat3d {
+        let (sin_t, cos_t) = self.rotation_rad.sin_cos();
+        let sc = self.scale * cos_t;
+        let ss = self.scale * sin_t;
+        let delta = self.rte_residual_f64(origin_a, origin_b);
+        Mat3d::from_rows([[sc, -ss, delta[0]], [ss, sc, delta[1]], [0.0, 0.0, 1.0]])
+    }
+}
+
+/// Closed-form `f64` 2D similarity solver mapping `(b1, b2) -> (a1, a2)`.
+/// Rejects non-finite inputs or degenerate pairs (`||a2 - a1|| <= 1e-9` or `||b2 - b1|| <= 1e-9`).
+#[must_use]
+pub fn solve_similarity_2pt(
+    a1: [f64; 2],
+    a2: [f64; 2],
+    b1: [f64; 2],
+    b2: [f64; 2],
+) -> Option<Similarity2d> {
+    if !(a1[0].is_finite()
+        && a1[1].is_finite()
+        && a2[0].is_finite()
+        && a2[1].is_finite()
+        && b1[0].is_finite()
+        && b1[1].is_finite()
+        && b2[0].is_finite()
+        && b2[1].is_finite())
+    {
+        return None;
+    }
+
+    let da_x = a2[0] - a1[0];
+    let da_y = a2[1] - a1[1];
+    let db_x = b2[0] - b1[0];
+    let db_y = b2[1] - b1[1];
+    let hypot2 = |x: f64, y: f64| -> f64 {
+        let ax = x.abs();
+        let ay = y.abs();
+        let m = ax.max(ay);
+        if m == 0.0 {
+            0.0
+        } else {
+            let rx = ax / m;
+            let ry = ay / m;
+            m * (rx * rx + ry * ry).sqrt()
+        }
+    };
+    let len_a = hypot2(da_x, da_y);
+    let len_b = hypot2(db_x, db_y);
+    if !len_a.is_finite()
+        || !len_b.is_finite()
+        || len_a <= SIMILARITY_DEGENERATE_EPS
+        || len_b <= SIMILARITY_DEGENERATE_EPS
+    {
+        return None;
+    }
+
+    let scale = len_a / len_b;
+    let dot = db_x * da_x + db_y * da_y;
+    let cross = db_x * da_y - db_y * da_x;
+    let rotation_rad = cross.atan2(dot);
+    let (sin_t, cos_t) = rotation_rad.sin_cos();
+
+    let tx = a1[0] - scale * (cos_t * b1[0] - sin_t * b1[1]);
+    let ty = a1[1] - scale * (sin_t * b1[0] + cos_t * b1[1]);
+    if !(scale.is_finite() && rotation_rad.is_finite() && tx.is_finite() && ty.is_finite()) {
+        return None;
+    }
+
+    Some(Similarity2d {
+        scale,
+        rotation_rad,
+        translation_wcs: [tx, ty],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,6 +780,115 @@ mod tests {
                     roundtrip_wcs
                 );
             }
+        }
+    }
+
+    #[test]
+    fn solve_similarity_2pt_maps_pairs_and_rejects_degenerate_inputs() {
+        let b1 = [10.0, 20.0];
+        let b2 = [30.0, 20.0];
+        // Scale 2.5, rotate +90 deg, translate (100, -50):
+        // R(90) * [10,20] = [-20,10] * 2.5 = [-50, 25] + [100, -50] = [50, -25]
+        // R(90) * [30,20] = [-20,30] * 2.5 = [-50, 75] + [100, -50] = [50, 25]
+        let a1 = [50.0, -25.0];
+        let a2 = [50.0, 25.0];
+        let sim = solve_similarity_2pt(a1, a2, b1, b2).expect("valid 2-point pair must solve");
+        assert!((sim.scale - 2.5).abs() < 1e-12);
+        assert!((sim.rotation_rad - core::f64::consts::FRAC_PI_2).abs() < 1e-12);
+        assert!((sim.translation_wcs[0] - 100.0).abs() < 1e-12);
+        assert!((sim.translation_wcs[1] - (-50.0)).abs() < 1e-12);
+
+        let mapped1 = sim.transform_point_wcs(b1);
+        let mapped2 = sim.transform_point_wcs(b2);
+        assert!((mapped1[0] - a1[0]).abs() < 1e-12);
+        assert!((mapped1[1] - a1[1]).abs() < 1e-12);
+        assert!((mapped2[0] - a2[0]).abs() < 1e-12);
+        assert!((mapped2[1] - a2[1]).abs() < 1e-12);
+
+        // Degenerate A or B pairs (||delta|| <= 1e-9) and non-finite coordinates must return None.
+        assert!(solve_similarity_2pt(a1, [a1[0] + 1e-10, a1[1]], b1, b2).is_none());
+        assert!(solve_similarity_2pt(a1, a2, b1, [b1[0], b1[1] + 5e-10]).is_none());
+        assert!(solve_similarity_2pt([f64::NAN, 0.0], a2, b1, b2).is_none());
+        assert!(solve_similarity_2pt(a1, a2, b1, [f64::INFINITY, 0.0]).is_none());
+    }
+
+    // P-14: [-1e7, 1e7]^2 geodetic coordinates with arbitrary rotation, scale, and translation
+    // solve cleanly via `solve_similarity_2pt` and reconstruct via `rte_to_base_rte_mat3` with error < 1e-6.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn p14_geodetic_similarity_2pt_and_rte_residual_precision(
+            oa_x in -1.0e7f64..1.0e7f64,
+            oa_y in -1.0e7f64..1.0e7f64,
+            ob_x in -1.0e7f64..1.0e7f64,
+            ob_y in -1.0e7f64..1.0e7f64,
+            b1_lx in -5.0e3f64..5.0e3f64,
+            b1_ly in -5.0e3f64..5.0e3f64,
+            dx_b in 1.0f64..5.0e3f64,
+            dy_b in -5.0e3f64..5.0e3f64,
+            scale in 0.01f64..100.0f64,
+            theta in -core::f64::consts::PI..core::f64::consts::PI,
+            shift_lx in -2.0e3f64..2.0e3f64,
+            shift_ly in -2.0e3f64..2.0e3f64,
+            probe_lx in -5.0e3f64..5.0e3f64,
+            probe_ly in -5.0e3f64..5.0e3f64,
+        ) {
+            let origin_a = [oa_x.round(), oa_y.round()];
+            let origin_b = [ob_x.round(), ob_y.round()];
+
+            let (sin_t, cos_t) = theta.sin_cos();
+            let b1_rte = [b1_lx, b1_ly];
+            let b2_rte = [b1_lx + dx_b, b1_ly + dy_b];
+            let probe_b_rte = [probe_lx, probe_ly];
+
+            let map_local_to_a_rte = |p_b_rte: [f64; 2]| -> [f64; 2] {
+                let rx = cos_t * p_b_rte[0] - sin_t * p_b_rte[1];
+                let ry = sin_t * p_b_rte[0] + cos_t * p_b_rte[1];
+                [scale * rx + shift_lx, scale * ry + shift_ly]
+            };
+
+            let a1_rte_true = map_local_to_a_rte(b1_rte);
+            let a2_rte_true = map_local_to_a_rte(b2_rte);
+            let probe_a_rte_true = map_local_to_a_rte(probe_b_rte);
+
+            let a1_wcs = [origin_a[0] + a1_rte_true[0], origin_a[1] + a1_rte_true[1]];
+            let a2_wcs = [origin_a[0] + a2_rte_true[0], origin_a[1] + a2_rte_true[1]];
+            let b1_wcs = [origin_b[0] + b1_rte[0], origin_b[1] + b1_rte[1]];
+            let b2_wcs = [origin_b[0] + b2_rte[0], origin_b[1] + b2_rte[1]];
+
+            let solved = solve_similarity_2pt(a1_wcs, a2_wcs, b1_wcs, b2_wcs)
+                .expect("non-degenerate geodetic pair must solve");
+
+            prop_assert!((solved.scale - scale).abs() / scale.max(1.0) < 1.0e-6);
+
+            // Check local RTE matrix reconstruction (eliminates f32 geodetic cancellation).
+            let m_b_to_a = solved.rte_to_base_rte_mat3(origin_a, origin_b);
+            let recon_a_rte = m_b_to_a.transform_point2(probe_b_rte);
+            let err_x = (recon_a_rte[0] - probe_a_rte_true[0]).abs();
+            let err_y = (recon_a_rte[1] - probe_a_rte_true[1]).abs();
+            prop_assert!(
+                err_x < 1.0e-6 && err_y < 1.0e-6,
+                "RTE reconstruction error ({}, {}) >= 1e-6 (true={:?}, recon={:?})",
+                err_x,
+                err_y,
+                probe_a_rte_true,
+                recon_a_rte
+            );
+
+            // Check inverse WCS round-trip for cross-sheet OSnap.
+            let probe_a_wcs = [origin_a[0] + probe_a_rte_true[0], origin_a[1] + probe_a_rte_true[1]];
+            let inv_b_wcs = solved
+                .inverse_transform_point_wcs(probe_a_wcs)
+                .expect("valid similarity must invert");
+            let probe_b_wcs = [origin_b[0] + probe_b_rte[0], origin_b[1] + probe_b_rte[1]];
+            prop_assert!(
+                (inv_b_wcs[0] - probe_b_wcs[0]).abs() < 1.0e-6
+                    && (inv_b_wcs[1] - probe_b_wcs[1]).abs() < 1.0e-6,
+                "inverse WCS error exceeded 1e-6: expected {:?}, got {:?}",
+                probe_b_wcs,
+                inv_b_wcs
+            );
         }
     }
 }

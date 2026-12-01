@@ -104,6 +104,7 @@ uniform int u_allowWipeout;
 uniform int u_showText;
 
 out vec4 v_color;
+flat out int v_isWipeout;
 
 void main() {
   uint layerId = a_layerVp & 65535u;
@@ -114,6 +115,7 @@ void main() {
   if (viewportId != u_activeViewportId || !isLayerVisible(layerId) || (u_showText == 0 && isGlyphStroke)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0);
+    v_isWipeout = 0;
     return;
   }
 
@@ -123,6 +125,7 @@ void main() {
 
   bool isAci7 = (flags & 1u) != 0u;
   bool isWipeout = (u_allowWipeout != 0) && ((flags & 2u) != 0u);
+  v_isWipeout = isWipeout ? 1 : 0;
   if (isWipeout) {
     v_color = vec4(u_bgColor.rgb, 1.0);
   } else {
@@ -146,6 +149,7 @@ uniform vec4 u_bgColor;
 uniform uint u_activeViewportId;
 
 out vec4 v_color;
+flat out int v_isWipeout;
 
 void main() {
   uint layerId = a_layerVp & 65535u;
@@ -153,6 +157,7 @@ void main() {
   if (viewportId != u_activeViewportId || !isLayerVisible(layerId)) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     v_color = vec4(0.0);
+    v_isWipeout = 0;
     return;
   }
 
@@ -164,6 +169,7 @@ void main() {
   uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
   bool isWipeout = (flags & 2u) != 0u;
+  v_isWipeout = isWipeout ? 1 : 0;
   if (isWipeout) {
     v_color = vec4(u_bgColor.rgb, 1.0);
   } else {
@@ -174,17 +180,49 @@ void main() {
 
 export const TRI_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec4 v_color;
+flat in int v_isWipeout;
 uniform int u_forceOpaque;
+uniform int u_renderMode;
+uniform int u_wipeoutEraseAlpha;
+uniform vec4 u_colorOverride;
 out vec4 outColor;
 
 void main() {
+  // WIPEOUT guard runs strictly BEFORE u_forceOpaque and alpha discard so wipeouts
+  // write hardware depth to occlude same-sheet geometry while emitting zero coverage/alpha.
+  if ((u_renderMode != 0 || u_wipeoutEraseAlpha != 0) && v_isWipeout != 0) {
+    outColor = vec4(0.0);
+    return;
+  }
+  if (u_renderMode == 1) {
+    if (u_forceOpaque != 0) {
+      outColor = vec4(0.0, 1.0, 0.0, 1.0);
+    } else {
+      if (v_color.a <= 0.001) discard;
+      outColor = vec4(0.0, v_color.a, 0.0, v_color.a);
+    }
+    return;
+  }
+  if (u_renderMode == 2) {
+    if (u_forceOpaque != 0) {
+      outColor = vec4(1.0, 0.0, 0.0, 1.0);
+    } else {
+      if (v_color.a <= 0.001) discard;
+      outColor = vec4(v_color.a, 0.0, 0.0, v_color.a);
+    }
+    return;
+  }
+  vec3 rgb = (v_isWipeout == 0 && u_colorOverride.a > 0.001)
+    ? mix(v_color.rgb, u_colorOverride.rgb, u_colorOverride.a)
+    : v_color.rgb;
   if (u_forceOpaque != 0) {
-    outColor = vec4(v_color.rgb, 1.0);
+    outColor = vec4(rgb, 1.0);
   } else {
     if (v_color.a <= 0.001) discard;
-    outColor = v_color;
+    outColor = vec4(rgb, v_color.a);
   }
 }
 `;
@@ -242,9 +280,12 @@ void main() {
 
 export const DOT_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec4 v_color;
 uniform int u_forceOpaque;
+uniform int u_renderMode;
+uniform vec4 u_colorOverride;
 out vec4 outColor;
 
 void main() {
@@ -252,11 +293,23 @@ void main() {
   if (dot(d, d) > 0.25) {
     discard;
   }
+  if (u_renderMode != 0) {
+    if (u_forceOpaque != 0) {
+      outColor = vec4(1.0, 0.0, 0.0, 1.0);
+    } else {
+      if (v_color.a <= 0.001) discard;
+      outColor = vec4(v_color.a, 0.0, 0.0, v_color.a);
+    }
+    return;
+  }
+  vec3 rgb = (u_colorOverride.a > 0.001)
+    ? mix(v_color.rgb, u_colorOverride.rgb, u_colorOverride.a)
+    : v_color.rgb;
   if (u_forceOpaque != 0) {
-    outColor = vec4(v_color.rgb, 1.0);
+    outColor = vec4(rgb, 1.0);
   } else {
     if (v_color.a <= 0.001) discard;
-    outColor = v_color;
+    outColor = vec4(rgb, v_color.a);
   }
 }
 `;
@@ -368,22 +421,37 @@ void main() {
 
 export const LINE_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec4 v_color;
 in vec2 v_dotUv;
 flat in int v_isDot;
 uniform int u_forceOpaque;
+uniform int u_renderMode;
+uniform vec4 u_colorOverride;
 out vec4 outColor;
 
 void main() {
   if (v_isDot != 0 && dot(v_dotUv, v_dotUv) > 1.0) {
     discard;
   }
+  if (u_renderMode != 0) {
+    if (u_forceOpaque != 0) {
+      outColor = vec4(1.0, 0.0, 0.0, 1.0);
+    } else {
+      if (v_color.a <= 0.001) discard;
+      outColor = vec4(v_color.a, 0.0, 0.0, v_color.a);
+    }
+    return;
+  }
+  vec3 rgb = (u_colorOverride.a > 0.001)
+    ? mix(v_color.rgb, u_colorOverride.rgb, u_colorOverride.a)
+    : v_color.rgb;
   if (u_forceOpaque != 0) {
-    outColor = vec4(v_color.rgb, 1.0);
+    outColor = vec4(rgb, 1.0);
   } else {
     if (v_color.a <= 0.001) discard;
-    outColor = v_color;
+    outColor = vec4(rgb, v_color.a);
   }
 }
 `;
@@ -430,12 +498,15 @@ void main() {
 
 export const TEXT_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2DArray;
 
 in vec2 v_uv;
 in vec4 v_color;
 flat in float v_atlasPage;
 uniform sampler2DArray u_atlas;
+uniform int u_renderMode;
+uniform vec4 u_colorOverride;
 out vec4 outColor;
 
 void main() {
@@ -466,7 +537,14 @@ void main() {
 
   float alpha = cov * v_color.a;
   if (alpha <= 0.01) discard;
-  outColor = vec4(v_color.rgb, alpha);
+  if (u_renderMode != 0) {
+    outColor = vec4(alpha, 0.0, 0.0, alpha);
+    return;
+  }
+  vec3 rgb = (u_colorOverride.a > 0.001)
+    ? mix(v_color.rgb, u_colorOverride.rgb, u_colorOverride.a)
+    : v_color.rgb;
+  outColor = vec4(rgb, alpha);
 }
 `;
 
@@ -496,21 +574,36 @@ void main() {
 
 export const IMAGE_FRAG_SRC = `#version 300 es
 precision highp float;
+precision highp int;
 
 in vec2 v_uv;
 uniform sampler2D u_imageTex;
 uniform float u_alpha;
 uniform int u_forceOpaque;
+uniform int u_renderMode;
+uniform vec4 u_colorOverride;
 out vec4 outColor;
 
 void main() {
   vec4 tex = texture(u_imageTex, v_uv);
   float a = tex.a * u_alpha;
+  if (u_renderMode != 0) {
+    if (u_forceOpaque != 0) {
+      outColor = vec4(0.0, 1.0, 0.0, 1.0);
+    } else {
+      if (a <= 0.004) discard;
+      outColor = vec4(0.0, a, 0.0, a);
+    }
+    return;
+  }
+  vec3 rgb = (u_colorOverride.a > 0.001)
+    ? mix(tex.rgb, u_colorOverride.rgb, u_colorOverride.a)
+    : tex.rgb;
   if (u_forceOpaque != 0) {
-    outColor = vec4(tex.rgb, 1.0);
+    outColor = vec4(rgb, 1.0);
   } else {
     if (a <= 0.004) discard;
-    outColor = vec4(tex.rgb, a);
+    outColor = vec4(rgb, a);
   }
 }
 `;
@@ -532,5 +625,187 @@ precision highp float;
 out vec4 outColor;
 void main() {
   outColor = vec4(1.0);
+}
+`;
+
+/** Zero-VBO full-screen triangle vertex shader for diff/overlay compositing & hotspot reduction. */
+export const FULLSCREEN_QUAD_VERT_SRC = `#version 300 es
+precision highp float;
+
+out vec2 v_uv;
+
+void main() {
+  vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  v_uv = pos * 0.5 + 0.5;
+  gl_Position = vec4(pos, 0.0, 1.0);
+}
+`;
+
+/**
+ * Dual-channel (`R` = stroke/text, `G` = fill/raster) DPR-adaptive coverage diff compositor:
+ * - Neighborhood radius `rad = clamp(int(ceil(u_dpr)), 1, 3)` suppresses MSAA subpixel false positives.
+ * - Strictly prioritizes stroke (`R`) diff over fill (`G`) diff so added/removed text over solid fills is detected.
+ * - Supports per-category visibility toggles, split curtain (`u_curtainX`), and `u_hotspotEncode` mask output.
+ */
+export const DIFF_COMPOSITE_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_uv;
+uniform sampler2D u_texA;
+uniform sampler2D u_texB;
+uniform vec2 u_texSize;
+uniform float u_dpr;
+uniform vec4 u_bgColor;
+uniform vec4 u_colorAdded;
+uniform vec4 u_colorRemoved;
+uniform vec4 u_colorUnchanged;
+uniform int u_showAdded;
+uniform int u_showRemoved;
+uniform int u_showUnchanged;
+uniform int u_curtainEnabled;
+uniform float u_curtainX;
+uniform int u_hotspotEncode;
+
+out vec4 outColor;
+
+void main() {
+  ivec2 maxCoord = max(ivec2(0), ivec2(u_texSize) - ivec2(1));
+  ivec2 px = clamp(ivec2(v_uv * u_texSize), ivec2(0), maxCoord);
+  int rad = clamp(int(ceil(u_dpr)), 1, 3);
+
+  vec2 covA = texelFetch(u_texA, px, 0).rg;
+  vec2 covB = texelFetch(u_texB, px, 0).rg;
+  vec2 maxA = covA;
+  vec2 maxB = covB;
+
+  for (int dy = -3; dy <= 3; dy += 1) {
+    if (dy < -rad || dy > rad) continue;
+    for (int dx = -3; dx <= 3; dx += 1) {
+      if (dx < -rad || dx > rad) continue;
+      if (dx == 0 && dy == 0) continue;
+      ivec2 q = clamp(px + ivec2(dx, dy), ivec2(0), maxCoord);
+      maxA = max(maxA, texelFetch(u_texA, q, 0).rg);
+      maxB = max(maxB, texelFetch(u_texB, q, 0).rg);
+    }
+  }
+
+  const float THRESH = 0.12;
+  bool sA = covA.r > THRESH;
+  bool sB = covB.r > THRESH;
+  bool strokeAdded = sB && (maxA.r <= THRESH);
+  bool strokeRemoved = sA && (maxB.r <= THRESH);
+  bool strokeUnchanged = (sA && maxB.r > THRESH) || (sB && maxA.r > THRESH);
+
+  bool fA = covA.g > THRESH;
+  bool fB = covB.g > THRESH;
+  bool fillAdded = fB && (maxA.g <= THRESH);
+  bool fillRemoved = fA && (maxB.g <= THRESH);
+  bool fillUnchanged = (fA && maxB.g > THRESH) || (fB && maxA.g > THRESH);
+
+  bool isAdded = false;
+  bool isRemoved = false;
+  bool isUnchanged = false;
+  float strength = 0.0;
+
+  if (strokeAdded || strokeRemoved || strokeUnchanged) {
+    isAdded = strokeAdded;
+    isRemoved = strokeRemoved;
+    isUnchanged = !strokeAdded && !strokeRemoved && strokeUnchanged;
+    strength = isAdded ? covB.r : (isRemoved ? covA.r : max(covA.r, covB.r));
+  } else if (fillAdded || fillRemoved || fillUnchanged) {
+    isAdded = fillAdded;
+    isRemoved = fillRemoved;
+    isUnchanged = !fillAdded && !fillRemoved && fillUnchanged;
+    strength = isAdded ? covB.g : (isRemoved ? covA.g : max(covA.g, covB.g));
+  }
+
+  if (u_hotspotEncode != 0) {
+    float rOut = isAdded ? 1.0 : 0.0;
+    float gOut = isRemoved ? 1.0 : 0.0;
+    outColor = vec4(rOut, gOut, 0.0, max(rOut, gOut));
+    return;
+  }
+
+  // Split curtain mode: left side displays Sheet A (Removed + Unchanged), right side Sheet B (Added + Unchanged).
+  if (u_curtainEnabled != 0) {
+    if (v_uv.x < u_curtainX) {
+      isAdded = false;
+      if (!sA && !fA) {
+        isRemoved = false;
+        isUnchanged = false;
+      }
+    } else {
+      isRemoved = false;
+      if (!sB && !fB) {
+        isAdded = false;
+        isUnchanged = false;
+      }
+    }
+  }
+
+  vec3 rgb = u_bgColor.rgb;
+  if (isAdded && isRemoved) {
+    if (u_showAdded != 0 && u_showRemoved != 0) {
+      vec3 mixed = 0.5 * (u_colorAdded.rgb + u_colorRemoved.rgb);
+      rgb = mix(rgb, mixed, clamp(strength, 0.0, 1.0));
+    } else if (u_showAdded != 0) {
+      rgb = mix(rgb, u_colorAdded.rgb, clamp(strength * u_colorAdded.a, 0.0, 1.0));
+    } else if (u_showRemoved != 0) {
+      rgb = mix(rgb, u_colorRemoved.rgb, clamp(strength * u_colorRemoved.a, 0.0, 1.0));
+    }
+  } else if (isAdded) {
+    if (u_showAdded != 0) {
+      rgb = mix(rgb, u_colorAdded.rgb, clamp(strength * u_colorAdded.a, 0.0, 1.0));
+    }
+  } else if (isRemoved) {
+    if (u_showRemoved != 0) {
+      rgb = mix(rgb, u_colorRemoved.rgb, clamp(strength * u_colorRemoved.a, 0.0, 1.0));
+    }
+  } else if (isUnchanged) {
+    if (u_showUnchanged != 0) {
+      rgb = mix(rgb, u_colorUnchanged.rgb, clamp(strength * u_colorUnchanged.a, 0.0, 1.0));
+    }
+  }
+
+  outColor = vec4(rgb, 1.0);
+}
+`;
+
+/** GPU `8×8` Max-Reduction shader downsampling `512×512` diff mask into `64×64` without diluting 1px lines. */
+export const HOTSPOT_REDUCE_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+
+in vec2 v_uv;
+uniform sampler2D u_sourceTex;
+out vec4 outColor;
+
+void main() {
+  ivec2 basePx = ivec2(floor(gl_FragCoord.xy)) * 8;
+  vec4 acc = vec4(0.0);
+  for (int dy = 0; dy < 8; dy += 1) {
+    for (int dx = 0; dx < 8; dx += 1) {
+      acc = max(acc, texelFetch(u_sourceTex, basePx + ivec2(dx, dy), 0));
+    }
+  }
+  outColor = acc;
+}
+`;
+
+/** Single-pass resolved-sheet compositor for up to 4-sheet Multi-Overlay (`u_opacityScale`). */
+export const OVERLAY_COMPOSITE_FRAG_SRC = `#version 300 es
+precision highp float;
+
+in vec2 v_uv;
+uniform sampler2D u_sheetTex;
+uniform float u_opacityScale;
+out vec4 outColor;
+
+void main() {
+  vec4 tex = texture(u_sheetTex, v_uv);
+  float a = clamp(tex.a * u_opacityScale, 0.0, 1.0);
+  if (a <= 0.001) discard;
+  outColor = vec4(tex.rgb, a);
 }
 `;
