@@ -55,6 +55,7 @@ const props = defineProps<{
   selectedId: string | null;
   reviewerRole: ReviewerRole;
   reviewerSub?: string;
+  submittingReplyIds?: readonly string[];
   client: XCadClient;
   snapshotCache: SnapshotBlobLruCache;
   activeDocId: string | null;
@@ -227,7 +228,8 @@ function setReplyDraft(annotationId: string, value: string): void {
 function isReplyComposerDisabled(item: AnnotationItem): boolean {
   return (
     item.annotationId.startsWith('local-ann-') ||
-    submittingReplyIds.value.has(item.annotationId)
+    submittingReplyIds.value.has(item.annotationId) ||
+    Boolean(props.submittingReplyIds?.includes(item.annotationId))
   );
 }
 

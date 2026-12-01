@@ -385,6 +385,19 @@ describe('MarkupListPanel.vue (filters, auth Blob snapshots, role transitions & 
       (wrapper.get('[data-testid="markup-reply-input-local-ann-99"]').element as HTMLInputElement).disabled,
     ).toBe(true);
 
+    // Parent-driven submittingReplyIds (e.g. during 409 overwrite retry) disables composer too
+    await wrapper.setProps({
+      items: [openAnn],
+      selectedId: 'ann-open',
+      submittingReplyIds: ['ann-open'],
+    });
+    expect(
+      (wrapper.get('[data-testid="markup-reply-input-ann-open"]').element as HTMLInputElement).disabled,
+    ).toBe(true);
+    expect(
+      (wrapper.get('[data-testid="btn-send-reply-ann-open"]').element as HTMLButtonElement).disabled,
+    ).toBe(true);
+
     cache.dispose();
     wrapper.unmount();
   });
@@ -893,5 +906,168 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
 
     window.history.replaceState({}, '', '/');
     wrapper.unmount();
+  });
+
+  it('ignores echoed annotation.cleared after local Clear All HTTP resolves so post-clear annotations survive', async () => {
+    const sockets: Array<{
+      onopen: ((ev: unknown) => void) | null;
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      onclose: ((ev: unknown) => void) | null;
+      onerror: ((ev: unknown) => void) | null;
+      readyState: number;
+      send: (d: string) => void;
+      close: () => void;
+    }> = [];
+    const origWs = globalThis.WebSocket;
+    (globalThis as unknown as Record<string, unknown>)['WebSocket'] = class MockRoomWs {
+      readyState = 1;
+      onopen: ((ev: unknown) => void) | null = null;
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onclose: ((ev: unknown) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor() {
+        sockets.push(this);
+        queueMicrotask(() => this.onopen?.({}));
+      }
+      send(): void {}
+      close(): void {
+        this.readyState = 3;
+      }
+    };
+
+    try {
+      const initialAnn = makeAnnotation({
+        annotationId: 'ann-pre-clear',
+        docId: 'doc-clear-echo',
+        contentText: '清屏前批注',
+      });
+      const postClearAnn = makeAnnotation({
+        annotationId: 'ann-post-clear',
+        docId: 'doc-clear-echo',
+        contentText: '清屏后新建批注',
+        itemRev: 1,
+      });
+      const docDetail: DrawingDetailDto = {
+        docId: 'doc-clear-echo',
+        title: 'clear.dxf',
+        revId: 'rev-1',
+        revNo: 1,
+        sourceSha256: 'sha1',
+        sourceFormat: 'dxf',
+        status: 'ready',
+        createdAtMs: 100,
+        layouts: [
+          {
+            layoutId: 'lay-1',
+            layoutIndex: 0,
+            name: 'Model',
+            isPaper: false,
+            primCount: 4,
+            xcfRawLen: 64,
+            xcfStoredLen: 64,
+            etag: 'e1',
+            xcfUrl: '/api/v1/drawings/doc-clear-echo/layouts/lay-1/xcf',
+          },
+        ],
+      };
+
+      const clearAnnotations = vi.fn(async () => ({ deletedCount: 1 }));
+      const stubClient = {
+        isDisposed: () => false,
+        dispose: vi.fn(),
+        getBaseUrl: () => 'http://127.0.0.1:8090',
+        getAuthToken: () => undefined,
+        setUserIdentity: vi.fn(),
+        getCoreHandshake: vi.fn(async () => 'xcad-core:0.1.0'),
+        checkServerHealth: vi.fn(async () => ({ status: 'ok', engine: 'xcad', xcfVersion: 1 })),
+        getSession: vi.fn(async () => ({
+          authMode: 'open',
+          userSub: 'u-1',
+          userName: '王校审',
+          userRole: 'reviewer',
+          watermarkEnforced: false,
+        })),
+        getDrawing: vi.fn(async () => docDetail),
+        listRevisions: vi.fn(async () => []),
+        fetchLayoutXcf: vi.fn(async () => new ArrayBuffer(32)),
+        listAnnotations: vi.fn(async () => [initialAnn]),
+        listBookmarks: vi.fn(async () => []),
+        clearAnnotations,
+        fetchSnapshotBlob: vi.fn(async () => new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' })),
+      } as unknown as XCadClient;
+
+      window.history.replaceState({}, '', '/?docId=doc-clear-echo');
+      const wrapper = mount(App, { props: { client: stubClient } });
+      await flushPromises();
+      await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+      await flushPromises();
+      expect(wrapper.find('[data-testid="markup-list-row-ann-pre-clear"]').exists()).toBe(true);
+
+      // Enter markup mode & confirm Clear All -> HTTP DELETE resolves BEFORE WS echo arrives
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-testid="btn-markup-clear-all"]').trigger('click');
+      await flushPromises();
+      const clearDialogEl = wrapper.get('[data-testid="clear-markups-dialog"]').element as HTMLDialogElement;
+      clearDialogEl.returnValue = 'confirm';
+      clearDialogEl.dispatchEvent(new Event('close'));
+      await flushPromises();
+      expect(clearAnnotations).toHaveBeenCalledTimes(1);
+
+      // Deliver a post-clear annotation.created followed by the delayed local annotation.cleared echo
+      const ws = sockets[sockets.length - 1]!;
+      expect(ws).toBeDefined();
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'annotation.created',
+          annotation: {
+            annotationId: postClearAnn.annotationId,
+            docId: postClearAnn.docId,
+            createdRevId: postClearAnn.createdRevId,
+            anchoredRevId: postClearAnn.anchoredRevId,
+            layoutName: postClearAnn.layoutName,
+            kind: postClearAnn.kind,
+            anchorMode: postClearAnn.anchor.mode,
+            entityHandleHex: postClearAnn.anchor.entityHandleHex,
+            viewportId: postClearAnn.anchor.viewportId,
+            entityGeomHash32: postClearAnn.anchor.entityGeomHash32,
+            entityBboxWcs: postClearAnn.anchor.entityBboxWcs,
+            anchorWcs: postClearAnn.anchor.anchorWcs,
+            geometry: postClearAnn.geometry,
+            style: postClearAnn.style,
+            contentText: postClearAnn.contentText,
+            status: postClearAnn.status,
+            severity: postClearAnn.severity,
+            assignee: postClearAnn.assignee,
+            authorSub: postClearAnn.authorSub,
+            authorName: postClearAnn.authorName,
+            authorRole: postClearAnn.authorRole,
+            snapshotHashHex: null,
+            itemRev: 1,
+            createdAtMs: 200,
+            updatedAtMs: 200,
+            replies: [],
+          },
+        }),
+      });
+      await flushPromises();
+      expect(wrapper.find('[data-testid="markup-list-row-ann-post-clear"]').exists()).toBe(true);
+
+      // Delayed WS echo of our own Clear All must be ignored as a no-op -> post-clear annotation survives!
+      ws.onmessage?.({
+        data: JSON.stringify({
+          type: 'annotation.cleared',
+          docId: 'doc-clear-echo',
+          layoutName: 'Model',
+        }),
+      });
+      await flushPromises();
+      expect(wrapper.find('[data-testid="markup-list-row-ann-post-clear"]').exists()).toBe(true);
+
+      window.history.replaceState({}, '', '/');
+      wrapper.unmount();
+    } finally {
+      (globalThis as unknown as Record<string, unknown>)['WebSocket'] = origWs;
+    }
   });
 });

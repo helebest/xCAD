@@ -394,6 +394,30 @@ const annotationLastLocalAckedRev = new Map<string, number>();
 const annotationPendingCount = new Map<string, number>();
 const clearEpochByLayout = new Map<string, number>();
 const clearBarrierByLayout = new Map<string, Promise<void>>();
+const pendingLocalClearEchoCountByLayout = new Map<string, number>();
+const submittingReplyIds = ref<string[]>([]);
+
+function addSubmittingReplyId(id: string): void {
+  if (!submittingReplyIds.value.includes(id)) {
+    submittingReplyIds.value = [...submittingReplyIds.value, id];
+  }
+}
+
+function removeSubmittingReplyId(id: string): void {
+  if (submittingReplyIds.value.includes(id)) {
+    submittingReplyIds.value = submittingReplyIds.value.filter((x) => x !== id);
+  }
+}
+
+function mergeAnnotationReplies(
+  a?: readonly NonNullable<AnnotationItem['replies']>[number][],
+  b?: readonly NonNullable<AnnotationItem['replies']>[number][],
+): NonNullable<AnnotationItem['replies']> {
+  const byId = new Map<string, NonNullable<AnnotationItem['replies']>[number]>();
+  for (const r of a ?? []) byId.set(r.replyId, r);
+  for (const r of b ?? []) byId.set(r.replyId, r);
+  return Array.from(byId.values()).sort((x, y) => x.createdAtMs - y.createdAtMs);
+}
 const bookmarkMutationChains = new Map<string, Promise<void>>();
 const bookmarkChainRootById = new Map<string, string>();
 const bookmarkChainDocId = new Map<string, string>();
@@ -1525,23 +1549,28 @@ async function handleConflictOverwriteLocal(): Promise<void> {
   try {
     if (c.pendingAction.kind === 'reply') {
       const action = c.pendingAction;
-      const res = await client.addAnnotationReply(c.docId, c.annotationId, {
-        body: action.body,
-        ...(action.statusTransition ? { statusTransition: action.statusTransition } : {}),
-        baseRev: c.latest.itemRev,
-      });
-      action.onSuccess?.();
-      if (action.statusTransition) {
-        const prevAck = annotationLastLocalAckedRev.get(res.annotation.annotationId) ?? 0;
-        if (res.annotation.itemRev > prevAck) {
-          annotationLastLocalAckedRev.set(res.annotation.annotationId, res.annotation.itemRev);
+      addSubmittingReplyId(c.annotationId);
+      try {
+        const res = await client.addAnnotationReply(c.docId, c.annotationId, {
+          body: action.body,
+          ...(action.statusTransition ? { statusTransition: action.statusTransition } : {}),
+          baseRev: c.latest.itemRev,
+        });
+        action.onSuccess?.();
+        if (action.statusTransition) {
+          const prevAck = annotationLastLocalAckedRev.get(res.annotation.annotationId) ?? 0;
+          if (res.annotation.itemRev > prevAck) {
+            annotationLastLocalAckedRev.set(res.annotation.annotationId, res.annotation.itemRev);
+          }
         }
-      }
-      if (activeDrawing.value?.docId === c.docId && activeLayoutName.value === c.layoutName) {
-        const cur = markupManager.get(res.annotation.annotationId);
-        const merged = cur?.drift ? { ...res.annotation, drift: cur.drift } : res.annotation;
-        markupManager.upsert(merged, false);
-        markupVersion.value += 1;
+        if (activeDrawing.value?.docId === c.docId && activeLayoutName.value === c.layoutName) {
+          const cur = markupManager.get(res.annotation.annotationId);
+          const merged = cur?.drift ? { ...res.annotation, drift: cur.drift } : res.annotation;
+          markupManager.upsert(merged, false);
+          markupVersion.value += 1;
+        }
+      } finally {
+        removeSubmittingReplyId(c.annotationId);
       }
       return;
     }
@@ -1621,6 +1650,7 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
         ) {
           return null;
         }
+        activeViewer.renderNow();
         markupOverlayRef.value?.redraw();
         return cropCanvasesForBboxToPng(
           activeViewer.getCanvasElement(),
@@ -1650,12 +1680,19 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
       ) {
         const cur = markupManager.get(result.annotation.annotationId);
         if (cur) {
+          const hasUnackedLocalEdits =
+            (annotationPendingCount.get(getAnnotationChainRoot(cur.annotationId)) ?? 0) > 0 ||
+            conflictBanner.value?.annotationId === cur.annotationId;
           markupManager.upsert(
             {
               ...cur,
               snapshotHashHex: result.snapshot.snapshotHashHex,
-              itemRev: Math.max(cur.itemRev, result.annotation.itemRev),
-              updatedAtMs: Math.max(cur.updatedAtMs, result.annotation.updatedAtMs),
+              ...(hasUnackedLocalEdits
+                ? {}
+                : {
+                    itemRev: Math.max(cur.itemRev, result.annotation.itemRev),
+                    updatedAtMs: Math.max(cur.updatedAtMs, result.annotation.updatedAtMs),
+                  }),
             },
             false,
           );
@@ -1872,6 +1909,15 @@ function handleConfirmClearAllMarkups(): void {
     const layoutKey = makeLayoutEpochKey(docId, layoutName);
     const nextEpoch = (clearEpochByLayout.get(layoutKey) ?? 0) + 1;
     clearEpochByLayout.set(layoutKey, nextEpoch);
+    pendingLocalClearEchoCountByLayout.set(
+      layoutKey,
+      (pendingLocalClearEchoCountByLayout.get(layoutKey) ?? 0) + 1,
+    );
+    const decrementLocalClearEcho = () => {
+      const rem = (pendingLocalClearEchoCountByLayout.get(layoutKey) ?? 0) - 1;
+      if (rem <= 0) pendingLocalClearEchoCountByLayout.delete(layoutKey);
+      else pendingLocalClearEchoCountByLayout.set(layoutKey, rem);
+    };
     // Fence Clear All behind pre-clear annotation chains & any previous clear barrier, and expose
     // clearBarrierByLayout so post-clear POSTs and GET refreshes wait until bulk DELETE finishes.
     const inFlight: Promise<void>[] = [];
@@ -1891,10 +1937,14 @@ function handleConfirmClearAllMarkups(): void {
       if (inFlight.length > 0) {
         await Promise.allSettled(inFlight);
       }
-      if (client.isDisposed()) return;
+      if (client.isDisposed()) {
+        decrementLocalClearEcho();
+        return;
+      }
       try {
         await client.clearAnnotations(docId, layoutName);
       } catch (err) {
+        decrementLocalClearEcho();
         surfaceMarkupApiError(err, docId, layoutName);
       }
     })().finally(() => {
@@ -2225,12 +2275,13 @@ async function handleAddAnnotationReply(payload: {
     return;
   }
   const serverId = resolveAnnotationServerId(payload.annotationId);
-  if (serverId.startsWith('local-ann-')) {
+  if (serverId.startsWith('local-ann-') || submittingReplyIds.value.includes(serverId)) {
     payload.onSettled?.();
     return;
   }
   const cur = markupManager.get(serverId);
   const baseRev = Math.max(cur?.itemRev ?? 1, annotationLastLocalAckedRev.get(serverId) ?? 1);
+  addSubmittingReplyId(serverId);
   try {
     const res = await client.addAnnotationReply(docId, serverId, {
       body: payload.body,
@@ -2262,6 +2313,7 @@ async function handleAddAnnotationReply(payload: {
       surfaceMarkupApiError(err, docId, layoutName);
     }
   } finally {
+    removeSubmittingReplyId(serverId);
     payload.onSettled?.();
   }
 }
@@ -2392,6 +2444,7 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
   const seq = ++markupSyncSeq;
   markupSyncInFlight.value = true;
   const syncWsBuffer: CollabAnnotationEvent[] = [];
+  let needsFollowUpSync = false;
   try {
     const barrier = clearBarrierByLayout.get(makeLayoutEpochKey(docId, layoutName));
     if (barrier) {
@@ -2426,12 +2479,18 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
       deferredSyncAfterDrag = true;
       return;
     }
-    // Replay any WS annotation events received while GET was in-flight in arrival order (zero livelock).
+    // If buffer overflowed (>256) or a remote clear raced GET, run one clean follow-up sync instead of blind clear replay.
+    if (syncWsBuffer.length > 256 || syncWsBuffer.some((e) => e.type === 'annotation.cleared')) {
+      needsFollowUpSync = true;
+      return;
+    }
+    // Replay WS annotation events received while GET was in-flight in arrival order (zero livelock).
     const mergedById = new Map<string, AnnotationItem>();
     for (const a of anns) {
       mergedById.set(a.annotationId, a);
     }
     const normLayout = layoutName.normalize('NFC').trim();
+    let needsTargetRevDriftPoll = false;
     for (const ev of syncWsBuffer) {
       if (
         ev.type === 'annotation.created' ||
@@ -2447,15 +2506,41 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
           (prev.anchoredRevId !== ann.anchoredRevId ||
             prev.anchor.entityHandleHex !== ann.anchor.entityHandleHex ||
             prev.anchor.entityGeomHash32 !== ann.anchor.entityGeomHash32);
-        const nextAnn =
-          !ann.drift && !anchorChanged && prev?.drift ? { ...ann, drift: prev.drift } : ann;
+        const mergedReplies =
+          prev && ann.itemRev === prev.itemRev
+            ? mergeAnnotationReplies(prev.replies, ann.replies)
+            : ann.replies;
+        const nextAnn: AnnotationItem = {
+          ...(!ann.drift && !anchorChanged && prev?.drift ? { ...ann, drift: prev.drift } : ann),
+          ...(mergedReplies ? { replies: mergedReplies } : {}),
+        };
         mergedById.set(ann.annotationId, nextAnn);
+        if (
+          ev.type === 'annotation.created' &&
+          ann.anchor.mode === 'entity' &&
+          targetRevId &&
+          ann.anchoredRevId !== targetRevId &&
+          !nextAnn.drift
+        ) {
+          needsTargetRevDriftPoll = true;
+        }
       } else if (ev.type === 'annotation.deleted') {
         if (ev.layoutName && ev.layoutName.normalize('NFC').trim() !== normLayout) continue;
         mergedById.delete(ev.annotationId);
-      } else if (ev.type === 'annotation.cleared') {
-        if (ev.docId !== docId || ev.layoutName.normalize('NFC').trim() !== normLayout) continue;
-        mergedById.clear();
+      }
+    }
+    // Preserve newer locally-acknowledged HTTP PATCHes that completed while GET was in flight.
+    for (const [id, mergedAnn] of Array.from(mergedById.entries())) {
+      const curLocal = markupManager.get(id);
+      if (
+        curLocal &&
+        curLocal.itemRev > mergedAnn.itemRev &&
+        (annotationLastLocalAckedRev.get(id) ?? 0) >= curLocal.itemRev
+      ) {
+        mergedById.set(id, {
+          ...curLocal,
+          replies: mergeAnnotationReplies(curLocal.replies, mergedAnn.replies),
+        });
       }
     }
     const mergedAnns = Array.from(mergedById.values());
@@ -2485,7 +2570,7 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
     selectedMarkupId.value = markupManager.getSelectedId();
     markupVersion.value += 1;
 
-    if (mergedAnns.some((a) => Boolean(a.drift?.driftPending))) {
+    if (needsTargetRevDriftPoll || mergedAnns.some((a) => Boolean(a.drift?.driftPending))) {
       scheduleDriftPendingPoll();
     } else {
       cancelDriftPendingPoll();
@@ -2511,6 +2596,9 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
     }
     if (seq === markupSyncSeq) {
       markupSyncInFlight.value = false;
+    }
+    if (needsFollowUpSync && !componentUnmounted && !client.isDisposed()) {
+      void syncMarkupsAndBookmarksForActiveLayout();
     }
   }
 }
@@ -4939,6 +5027,13 @@ async function activateDrawingLayout(
     syncLayoutPrimCount(committedDoc.docId, layout.layoutId, summary);
     resetSearchForSceneChange();
     syncCameraSnapshot();
+    if (
+      committedDoc.rasterBindings &&
+      committedDoc.rasterBindings !== loadDoc.rasterBindings &&
+      Object.keys(committedDoc.rasterBindings).length > 0
+    ) {
+      void viewer.updateRasterBindings(committedDoc.rasterBindings, sceneKey, client);
+    }
     void refreshSceneThumbnail(sceneKey);
     if (searchPanelOpen.value) {
       void ensureSearchIndexAndRun();
@@ -5194,6 +5289,9 @@ async function closeDrawing(docId: string): Promise<void> {
   const evictClosedDocMarkupMaps = () => {
     for (const key of Array.from(clearEpochByLayout.keys())) {
       if (key.startsWith(docEpochPrefix)) clearEpochByLayout.delete(key);
+    }
+    for (const key of Array.from(pendingLocalClearEchoCountByLayout.keys())) {
+      if (key.startsWith(docEpochPrefix)) pendingLocalClearEchoCountByLayout.delete(key);
     }
     const closingAnnRoots = new Set<string>();
     for (const [root, ownerDoc] of Array.from(annotationChainDocId.entries())) {
@@ -6034,7 +6132,9 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
   if (ev.type === 'annotation.created' || ev.type === 'annotation.updated' || ev.type === 'annotation.replied') {
     const ann = ev.annotation;
     if (ann.docId !== curDocId || ann.layoutName.normalize('NFC').trim() !== curLayout) return;
-    inFlightSyncWsBuffer?.push(ev);
+    if (inFlightSyncWsBuffer && inFlightSyncWsBuffer.length <= 256) {
+      inFlightSyncWsBuffer.push(ev);
+    }
     const existing = markupManager.get(ann.annotationId);
     if (existing && ann.itemRev < existing.itemRev) {
       return;
@@ -6046,7 +6146,14 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
       // while cancel/zero-delta flushes the stashed remote state immediately.
       const prevStashed = stashedRemoteDuringDrag.get(ann.annotationId);
       if (!prevStashed || ann.itemRev >= prevStashed.itemRev) {
-        stashedRemoteDuringDrag.set(ann.annotationId, ann);
+        const mergedStashedReplies =
+          prevStashed && ann.itemRev === prevStashed.itemRev
+            ? mergeAnnotationReplies(prevStashed.replies, ann.replies)
+            : ann.replies;
+        stashedRemoteDuringDrag.set(ann.annotationId, {
+          ...ann,
+          ...(mergedStashedReplies ? { replies: mergedStashedReplies } : {}),
+        });
       }
     } else {
       const anchorChanged =
@@ -6054,8 +6161,14 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
         (existing.anchoredRevId !== ann.anchoredRevId ||
           existing.anchor.entityHandleHex !== ann.anchor.entityHandleHex ||
           existing.anchor.entityGeomHash32 !== ann.anchor.entityGeomHash32);
-      const merged =
-        !ann.drift && !anchorChanged && existing?.drift ? { ...ann, drift: existing.drift } : ann;
+      const mergedReplies =
+        existing && ann.itemRev === existing.itemRev
+          ? mergeAnnotationReplies(existing.replies, ann.replies)
+          : ann.replies;
+      const merged: AnnotationItem = {
+        ...(!ann.drift && !anchorChanged && existing?.drift ? { ...ann, drift: existing.drift } : ann),
+        ...(mergedReplies ? { replies: mergedReplies } : {}),
+      };
       markupManager.upsert(merged, false);
       if (anchorChanged) {
         void syncMarkupsAndBookmarksForActiveLayout();
@@ -6071,7 +6184,9 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.deleted') {
     if (ev.layoutName && ev.layoutName.normalize('NFC').trim() !== curLayout) return;
-    inFlightSyncWsBuffer?.push(ev);
+    if (inFlightSyncWsBuffer && inFlightSyncWsBuffer.length <= 256) {
+      inFlightSyncWsBuffer.push(ev);
+    }
     stashedRemoteDuringDrag.delete(ev.annotationId);
     for (const [k, g] of Array.from(remoteGripGhostsMap.entries())) {
       if (g.annotationId === ev.annotationId) {
@@ -6086,17 +6201,25 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.cleared') {
     if (ev.docId !== curDocId || ev.layoutName.normalize('NFC').trim() !== curLayout) return;
-    inFlightSyncWsBuffer?.push(ev);
+    const layoutName = activeLayoutName.value;
+    const layoutKey = makeLayoutEpochKey(curDocId, layoutName);
+    const pendingEchoes = pendingLocalClearEchoCountByLayout.get(layoutKey) ?? 0;
+    if (pendingEchoes > 0) {
+      // Echo of our own local Clear All (even if HTTP resolved before WS arrived):
+      // handleConfirmClearAllMarkups already bumped clearEpochByLayout and cleared history.
+      if (pendingEchoes === 1) pendingLocalClearEchoCountByLayout.delete(layoutKey);
+      else pendingLocalClearEchoCountByLayout.set(layoutKey, pendingEchoes - 1);
+      return;
+    }
+    if (inFlightSyncWsBuffer && inFlightSyncWsBuffer.length <= 256) {
+      inFlightSyncWsBuffer.push(ev);
+    }
     stashedRemoteDuringDrag.clear();
     if (remoteGripGhostsMap.size > 0) {
       remoteGripGhostsMap.clear();
       collabVersion.value += 1;
     }
-    const layoutName = activeLayoutName.value;
-    const layoutKey = makeLayoutEpochKey(curDocId, layoutName);
-    if (!clearBarrierByLayout.has(layoutKey)) {
-      clearEpochByLayout.set(layoutKey, (clearEpochByLayout.get(layoutKey) ?? 0) + 1);
-    }
+    clearEpochByLayout.set(layoutKey, (clearEpochByLayout.get(layoutKey) ?? 0) + 1);
     const activeEpoch = clearEpochByLayout.get(layoutKey) ?? 0;
     // Preserve ONLY post-clear local optimistic creates belonging to the post-clear epoch.
     const pendingLocalAnns = markupManager.list(layoutName).filter((item) => {
@@ -7293,6 +7416,7 @@ onUnmounted(() => {
       :selected-id="selectedMarkupId"
       :reviewer-role="reviewerRole"
       :reviewer-sub="reviewerSub"
+      :submitting-reply-ids="submittingReplyIds"
       :client="client"
       :snapshot-cache="snapshotBlobCache"
       :active-doc-id="activeDocId"
