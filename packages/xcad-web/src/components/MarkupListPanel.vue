@@ -1,0 +1,574 @@
+<script setup lang="ts">
+import {
+  RiAlertLine,
+  RiChat3Line,
+  RiCheckDoubleLine,
+  RiFocus3Line,
+  RiImage2Line,
+  RiLinksLine,
+  RiRefreshLine,
+  RiSendPlane2Line,
+} from '@remixicon/vue';
+import type {
+  AnnotationItem,
+  DriftState,
+  MarkupSeverity,
+  MarkupStatus,
+  ReviewerRole,
+  XCadClient,
+} from '@xcad/sdk';
+import { computed, ref, watch } from 'vue';
+import { MARKUP_KIND_LABELS } from '../markup-overlay';
+import type { SnapshotBlobLruCache } from '../snapshot-blob-cache';
+import { Badge } from './ui/badge';
+import { Button, IconButton } from './ui/button';
+import { FloatingPanel } from './ui/floating-panel';
+import { Input } from './ui/input';
+import { ScrollArea } from './ui/scroll-area';
+
+const STATUS_LABELS: Readonly<Record<MarkupStatus, string>> = {
+  open: '待处理',
+  replied: '已回复',
+  resolved: '已改待核',
+  closed: '已关闭',
+  reopened: '已重开',
+};
+
+const SEVERITY_LABELS: Readonly<Record<MarkupSeverity, string>> = {
+  info: '提示',
+  minor: '一般',
+  major: '重要',
+  critical: '严重',
+};
+
+const DRIFT_LABELS: Readonly<Record<DriftState, string>> = {
+  intact: '正常',
+  moved: '已平移',
+  reshaped: '已改形',
+  missing_entity: '图元已删',
+  manual_wcs: '空间锚点',
+};
+
+const props = defineProps<{
+  open: boolean;
+  items: readonly AnnotationItem[];
+  selectedId: string | null;
+  reviewerRole: ReviewerRole;
+  reviewerSub?: string;
+  submittingReplyIds?: readonly string[];
+  client: XCadClient;
+  snapshotCache: SnapshotBlobLruCache;
+  activeDocId: string | null;
+  activeRevNo: number | null;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  focus: [item: AnnotationItem];
+  select: [annotationId: string];
+  addReply: [
+    payload: {
+      annotationId: string;
+      body: string;
+      statusTransition?: MarkupStatus | null;
+      onSuccess?: () => void;
+      onSettled?: () => void;
+    },
+  ];
+  transitionStatus: [payload: { annotationId: string; status: MarkupStatus }];
+  reanchorSingle: [annotationId: string];
+  reanchorBatchMoved: [];
+}>();
+
+const statusFilter = ref<'all' | MarkupStatus>('all');
+const severityFilter = ref<'all' | MarkupSeverity>('all');
+const driftFilter = ref<'all' | DriftState>('all');
+const assigneeFilter = ref('');
+const replyDrafts = ref<Record<string, string>>({});
+const submittingReplyIds = ref<Set<string>>(new Set());
+const snapshotTick = ref(0);
+const inspectingSnapshotId = ref<string | null>(null);
+
+const canWrite = computed(() => props.reviewerRole !== 'viewer');
+const canCloseOrReopen = computed(
+  () => props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin',
+);
+const canResolve = computed(
+  () =>
+    props.reviewerRole === 'designer' ||
+    props.reviewerRole === 'reviewer' ||
+    props.reviewerRole === 'admin',
+);
+
+function canReanchorItem(item: AnnotationItem): boolean {
+  if (props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin') {
+    return true;
+  }
+  if (props.reviewerRole === 'designer') {
+    return Boolean(props.reviewerSub) && item.authorSub === props.reviewerSub;
+  }
+  return false;
+}
+
+const driftPendingCount = computed(
+  () => props.items.filter((a) => Boolean(a.drift?.driftPending)).length,
+);
+
+const movedAnnotations = computed(() =>
+  props.items.filter((a) => a.drift?.state === 'moved' && !a.drift.driftPending),
+);
+
+const reanchorableMovedAnnotations = computed(() =>
+  movedAnnotations.value.filter((a) => canReanchorItem(a)),
+);
+
+const filteredItems = computed(() => {
+  const assigneeNeedle = assigneeFilter.value.trim().toLowerCase();
+  return props.items.filter((item) => {
+    if (statusFilter.value !== 'all' && item.status !== statusFilter.value) return false;
+    if (severityFilter.value !== 'all' && item.severity !== severityFilter.value) return false;
+    if (driftFilter.value !== 'all') {
+      const state = item.drift?.state ?? (item.anchor.mode === 'entity' ? 'intact' : 'manual_wcs');
+      if (state !== driftFilter.value) return false;
+    }
+    if (assigneeNeedle) {
+      const hay = `${item.assignee} ${item.authorName}`.toLowerCase();
+      if (!hay.includes(assigneeNeedle)) return false;
+    }
+    return true;
+  });
+});
+
+function driftBadgeClass(item: AnnotationItem): string {
+  const d = item.drift;
+  if (!d) return 'text-text-secondary';
+  if (d.driftPending) return 'text-text-secondary';
+  if (d.state === 'moved' || d.state === 'reshaped') return 'text-status-warning';
+  if (d.state === 'missing_entity') return 'text-status-danger';
+  if (d.state === 'intact') return 'text-status-success';
+  return 'text-text-secondary';
+}
+
+function driftBadgeText(item: AnnotationItem): string {
+  const d = item.drift;
+  if (!d) return item.anchor.mode === 'entity' ? '实体锚定' : '空间锚点';
+  if (d.driftPending) return '漂移计算中';
+  return DRIFT_LABELS[d.state] ?? d.state;
+}
+
+function statusBadgeClass(status: MarkupStatus): string {
+  if (status === 'closed') return 'text-status-success';
+  if (status === 'resolved' || status === 'replied') return 'text-foreground';
+  if (status === 'reopened') return 'text-status-warning';
+  return 'text-status-danger';
+}
+
+async function ensureSnapshotLoaded(item: AnnotationItem): Promise<void> {
+  if (!item.snapshotHashHex || !props.activeDocId) return;
+  if (props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex)) return;
+  await props.snapshotCache.getOrFetch(
+    props.client,
+    item.docId,
+    item.snapshotHashHex,
+  );
+  snapshotTick.value += 1;
+}
+
+function getSnapshotBlobUrl(item: AnnotationItem): string | null {
+  void snapshotTick.value;
+  if (!item.snapshotHashHex) return null;
+  return props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex);
+}
+
+watch(
+  () => [props.open, props.selectedId, props.activeDocId, props.items] as const,
+  ([isOpen, selId, _docId, items]) => {
+    snapshotTick.value += 1;
+    if (!isOpen) return;
+    if (selId) {
+      const sel = items.find((i) => i.annotationId === selId);
+      if (sel?.snapshotHashHex) {
+        void ensureSnapshotLoaded(sel);
+      }
+    }
+    // Prefetch up to first 6 visible thumbnails with snapshotHashHex so thumbnails render smoothly
+    let count = 0;
+    for (const item of items) {
+      if (item.snapshotHashHex && count < 6) {
+        count += 1;
+        void ensureSnapshotLoaded(item);
+      }
+    }
+  },
+  { immediate: true, deep: true },
+);
+
+function handleRowClick(item: AnnotationItem): void {
+  emit('select', item.annotationId);
+  emit('focus', item);
+  if (item.snapshotHashHex) {
+    void ensureSnapshotLoaded(item);
+  }
+}
+
+function getReplyDraft(annotationId: string): string {
+  return replyDrafts.value[annotationId] ?? '';
+}
+
+function setReplyDraft(annotationId: string, value: string): void {
+  if (!value) {
+    const next = { ...replyDrafts.value };
+    delete next[annotationId];
+    replyDrafts.value = next;
+  } else {
+    replyDrafts.value = { ...replyDrafts.value, [annotationId]: value };
+  }
+}
+
+function isReplyComposerDisabled(item: AnnotationItem): boolean {
+  return (
+    item.annotationId.startsWith('local-ann-') ||
+    submittingReplyIds.value.has(item.annotationId) ||
+    Boolean(props.submittingReplyIds?.includes(item.annotationId))
+  );
+}
+
+function handleSubmitReply(item: AnnotationItem): void {
+  if (!canWrite.value || isReplyComposerDisabled(item)) return;
+  const text = getReplyDraft(item.annotationId).trim();
+  if (!text) return;
+  const annId = item.annotationId;
+  const nextSubmitting = new Set(submittingReplyIds.value);
+  nextSubmitting.add(annId);
+  submittingReplyIds.value = nextSubmitting;
+  const shouldTransitionReplied = item.status === 'open' || item.status === 'reopened';
+  emit('addReply', {
+    annotationId: annId,
+    body: text,
+    ...(shouldTransitionReplied ? { statusTransition: 'replied' as const } : {}),
+    onSuccess: () => {
+      if (getReplyDraft(annId).trim() === text) {
+        setReplyDraft(annId, '');
+      }
+    },
+    onSettled: () => {
+      if (submittingReplyIds.value.has(annId)) {
+        const updated = new Set(submittingReplyIds.value);
+        updated.delete(annId);
+        submittingReplyIds.value = updated;
+      }
+    },
+  });
+}
+</script>
+
+<template>
+  <FloatingPanel
+    :open="open"
+    title="批注列表"
+    title-id="markup-list-panel-title"
+    close-label="关闭批注列表"
+    close-test-id="btn-close-markup-list"
+    placement="top-right"
+    class="max-h-[min(560px,calc(100vh-124px))]"
+    data-testid="markup-list-panel"
+    @close="emit('close')"
+  >
+    <template #icon>
+      <RiChat3Line class="w-[15px] h-[15px] text-text-secondary shrink-0" aria-hidden="true" />
+    </template>
+    <template #title-meta>
+      <Badge mono data-testid="markup-list-count">{{ filteredItems.length }}/{{ items.length }}</Badge>
+    </template>
+
+    <!-- Multi-dimensional filters (compact, 1px hairline dividers, zero nested cards) -->
+    <div class="flex flex-col gap-1.5 px-3 py-2 border-b border-border shrink-0">
+      <div class="grid grid-cols-3 gap-1">
+        <select
+          v-model="statusFilter"
+          aria-label="按流转状态筛选"
+          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:border-accent"
+          data-testid="markup-filter-status"
+        >
+          <option value="all">全部状态</option>
+          <option value="open">待处理</option>
+          <option value="replied">已回复</option>
+          <option value="resolved">已改待核</option>
+          <option value="closed">已关闭</option>
+          <option value="reopened">已重开</option>
+        </select>
+
+        <select
+          v-model="severityFilter"
+          aria-label="按严重度筛选"
+          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:border-accent"
+          data-testid="markup-filter-severity"
+        >
+          <option value="all">全部等级</option>
+          <option value="info">提示</option>
+          <option value="minor">一般</option>
+          <option value="major">重要</option>
+          <option value="critical">严重</option>
+        </select>
+
+        <select
+          v-model="driftFilter"
+          aria-label="按五态漂移筛选"
+          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:border-accent"
+          data-testid="markup-filter-drift"
+        >
+          <option value="all">全部漂移</option>
+          <option value="intact">正常</option>
+          <option value="moved">已平移</option>
+          <option value="reshaped">已改形</option>
+          <option value="missing_entity">图元已删</option>
+          <option value="manual_wcs">空间锚点</option>
+        </select>
+      </div>
+
+      <Input
+        v-model="assigneeFilter"
+        placeholder="筛选责任人或提出人..."
+        data-testid="markup-filter-assignee"
+      />
+    </div>
+
+    <!-- Drift pending & batch re-snap action bar -->
+    <div
+      v-if="driftPendingCount > 0 || movedAnnotations.length > 0"
+      class="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-border bg-surface shrink-0"
+      data-testid="markup-drift-action-bar"
+    >
+      <span
+        v-if="driftPendingCount > 0"
+        class="inline-flex items-center gap-1 text-meta text-text-secondary"
+        data-testid="drift-pending-indicator"
+      >
+        <RiRefreshLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <span>{{ driftPendingCount }} 条漂移计算中...</span>
+      </span>
+      <span v-else class="inline-flex items-center gap-1 text-meta text-status-warning">
+        <RiLinksLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        <span>{{ movedAnnotations.length }} 条图元已平移</span>
+      </span>
+
+      <Button
+        v-if="reanchorableMovedAnnotations.length > 0"
+        variant="primary"
+        size="sm"
+        class="shrink-0"
+        data-testid="btn-batch-reanchor-moved"
+        @click="emit('reanchorBatchMoved')"
+      >
+        一键跟随吸附 ({{ reanchorableMovedAnnotations.length }})
+      </Button>
+    </div>
+
+    <ScrollArea class="flex-1 min-h-0">
+      <div
+        v-if="filteredItems.length === 0"
+        class="px-3 py-6 text-center text-control text-text-secondary"
+        data-testid="markup-list-empty"
+      >
+        暂无符合条件的批注记录。
+      </div>
+
+      <ul v-else class="m-0 p-0 list-none divide-y divide-border" data-testid="markup-list-items">
+        <li
+          v-for="item in filteredItems"
+          :key="item.annotationId"
+          class="flex flex-col transition-colors duration-150 ease-out"
+          :class="selectedId === item.annotationId ? 'bg-surface-hover' : 'hover:bg-surface-hover'"
+          :data-testid="`markup-list-row-${item.annotationId}`"
+          :data-drift-state="item.drift?.state ?? (item.anchor.mode === 'entity' ? 'intact' : 'manual_wcs')"
+          :data-status="item.status"
+        >
+          <!-- Summary row -->
+          <div class="flex items-start justify-between gap-2 px-3 py-2">
+            <button
+              type="button"
+              class="flex-1 min-w-0 flex flex-col items-start gap-1 border-0 bg-transparent p-0 text-left cursor-pointer text-foreground"
+              :data-testid="`markup-row-focus-${item.annotationId}`"
+              @click="handleRowClick(item)"
+            >
+              <div class="flex items-center gap-1.5 flex-wrap w-full">
+                <span class="text-control font-medium text-foreground truncate">
+                  {{ item.contentText || MARKUP_KIND_LABELS[item.kind] }}
+                </span>
+                <span class="text-meta shrink-0" :class="statusBadgeClass(item.status)" data-testid="markup-row-status">
+                  {{ STATUS_LABELS[item.status] }}
+                </span>
+              </div>
+
+              <div class="flex items-center gap-1.5 flex-wrap text-meta text-text-secondary">
+                <span>{{ MARKUP_KIND_LABELS[item.kind] }}</span>
+                <span>{{ SEVERITY_LABELS[item.severity] }}</span>
+                <span>{{ item.authorName }}</span>
+                <span v-if="item.assignee">指派: {{ item.assignee }}</span>
+                <span
+                  class="font-mono"
+                  :class="driftBadgeClass(item)"
+                  :data-testid="`markup-drift-badge-${item.annotationId}`"
+                >
+                  {{ driftBadgeText(item) }}
+                </span>
+              </div>
+            </button>
+
+            <div class="flex items-center gap-1 shrink-0">
+              <IconButton
+                label="飞行聚焦至该批注"
+                :data-testid="`btn-focus-markup-${item.annotationId}`"
+                @click="handleRowClick(item)"
+              >
+                <RiFocus3Line class="w-3.5 h-3.5" aria-hidden="true" />
+              </IconButton>
+            </div>
+          </div>
+
+          <!-- Per-item drift guidance & single re-snap button -->
+          <div
+            v-if="item.drift && !item.drift.driftPending && (item.drift.state === 'moved' || item.drift.state === 'reshaped' || item.drift.state === 'missing_entity')"
+            class="flex items-center justify-between gap-2 px-3 pb-2"
+          >
+            <span
+              class="inline-flex items-center gap-1 text-meta min-w-0 truncate"
+              :class="item.drift.state === 'missing_entity' ? 'text-status-danger' : 'text-status-warning'"
+            >
+              <RiAlertLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span v-if="item.drift.state === 'moved'" class="truncate">锚定构件已平移</span>
+              <span v-else-if="item.drift.state === 'reshaped'" class="truncate">构件已改形，请对照快照复核</span>
+              <span v-else class="truncate">锚定构件已删除，请核查快照</span>
+            </span>
+
+            <Button
+              v-if="item.drift.state === 'moved' && canReanchorItem(item)"
+              variant="outline"
+              size="sm"
+              class="shrink-0"
+              :data-testid="`btn-reanchor-${item.annotationId}`"
+              @click.stop="emit('reanchorSingle', item.annotationId)"
+            >
+              一键跟随吸附
+            </Button>
+            <Button
+              v-else-if="item.snapshotHashHex"
+              variant="outline"
+              size="sm"
+              class="shrink-0"
+              :data-testid="`btn-inspect-v1-snapshot-${item.annotationId}`"
+              @click.stop="
+                emit('select', item.annotationId);
+                inspectingSnapshotId =
+                  inspectingSnapshotId === item.annotationId ? null : item.annotationId;
+                void ensureSnapshotLoaded(item);
+              "
+            >
+              <RiImage2Line class="w-3.5 h-3.5" aria-hidden="true" />
+              <span>核对快照</span>
+            </Button>
+          </div>
+
+          <!-- Expanded detail & workflow thread for selected annotation -->
+          <div
+            v-if="selectedId === item.annotationId"
+            class="flex flex-col gap-2 px-3 pb-2.5 pt-1.5 border-t border-border"
+            :data-testid="`markup-detail-${item.annotationId}`"
+          >
+            <!-- Authenticated vol=3 problem snapshot thumbnail (Blob URL ONLY, never raw img src) -->
+            <div v-if="item.snapshotHashHex" class="flex flex-col gap-1">
+              <div class="flex items-center justify-between text-meta text-text-secondary">
+                <span>问题局部快照</span>
+                <span class="font-mono">{{ item.snapshotHashHex.slice(0, 8) }}</span>
+              </div>
+              <img
+                v-if="getSnapshotBlobUrl(item)"
+                :src="getSnapshotBlobUrl(item)!"
+                alt="批注问题局部快照"
+                class="w-full rounded-sm border border-border object-contain bg-background"
+                :class="inspectingSnapshotId === item.annotationId ? 'max-h-[200px]' : 'max-h-[120px]'"
+                :data-testid="`markup-snapshot-img-${item.annotationId}`"
+              />
+              <span v-else class="text-meta text-text-secondary">快照加载中...</span>
+            </div>
+
+            <!-- Role-gated status transition actions -->
+            <div v-if="canWrite" class="flex items-center gap-1 flex-wrap">
+              <Button
+                v-if="canResolve && item.status !== 'resolved' && item.status !== 'closed'"
+                variant="outline"
+                size="sm"
+                :data-testid="`btn-status-resolved-${item.annotationId}`"
+                @click="emit('transitionStatus', { annotationId: item.annotationId, status: 'resolved' })"
+              >
+                <RiCheckDoubleLine class="w-3.5 h-3.5" aria-hidden="true" />
+                <span>标记已改</span>
+              </Button>
+              <Button
+                v-if="canCloseOrReopen && item.status !== 'closed'"
+                variant="primary"
+                size="sm"
+                :data-testid="`btn-status-closed-${item.annotationId}`"
+                @click="emit('transitionStatus', { annotationId: item.annotationId, status: 'closed' })"
+              >
+                复核关闭
+              </Button>
+              <Button
+                v-if="canCloseOrReopen && (item.status === 'closed' || item.status === 'resolved')"
+                variant="outline"
+                size="sm"
+                :data-testid="`btn-status-reopened-${item.annotationId}`"
+                @click="emit('transitionStatus', { annotationId: item.annotationId, status: 'reopened' })"
+              >
+                驳回重开
+              </Button>
+            </div>
+
+            <!-- Replies thread -->
+            <div
+              v-if="item.replies && item.replies.length > 0"
+              class="flex flex-col divide-y divide-border border-t border-border pt-1"
+              :data-testid="`markup-replies-${item.annotationId}`"
+            >
+              <div
+                v-for="rep in item.replies"
+                :key="rep.replyId"
+                class="py-1.5 flex flex-col gap-0.5"
+              >
+                <div class="flex items-center justify-between gap-1 text-meta text-text-secondary">
+                  <span class="font-medium text-foreground">{{ rep.authorName }}</span>
+                  <span v-if="rep.statusTransition">{{ STATUS_LABELS[rep.statusTransition] }}</span>
+                </div>
+                <p class="m-0 text-control text-foreground break-words">{{ rep.body }}</p>
+              </div>
+            </div>
+
+            <!-- Reply composer -->
+            <div v-if="canWrite" class="flex items-center gap-1 pt-0.5">
+              <Input
+                :model-value="getReplyDraft(item.annotationId)"
+                :disabled="isReplyComposerDisabled(item)"
+                :placeholder="
+                  item.annotationId.startsWith('local-ann-')
+                    ? '批注保存中，请稍候...'
+                    : '输入校审回复...'
+                "
+                :data-testid="`markup-reply-input-${item.annotationId}`"
+                @update:model-value="setReplyDraft(item.annotationId, String($event))"
+                @keydown.enter.prevent="handleSubmitReply(item)"
+              />
+              <IconButton
+                label="发送回复"
+                :disabled="isReplyComposerDisabled(item) || !getReplyDraft(item.annotationId).trim()"
+                :data-testid="`btn-send-reply-${item.annotationId}`"
+                @click="handleSubmitReply(item)"
+              >
+                <RiSendPlane2Line class="w-3.5 h-3.5" aria-hidden="true" />
+              </IconButton>
+            </div>
+          </div>
+        </li>
+      </ul>
+    </ScrollArea>
+  </FloatingPanel>
+</template>

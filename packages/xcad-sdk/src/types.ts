@@ -62,6 +62,24 @@ export interface DrawingDetailDto {
   rasterBindings?: Record<string, string>;
 }
 
+export interface RevisionSummaryDto {
+  revId: string;
+  docId: string;
+  revNo: number;
+  sourceSha256: string;
+  sourceFormat: string;
+  status: string;
+  createdAtMs: number;
+}
+
+export interface SnapshotUploadDto {
+  snapshotHashHex: string;
+  mimeType: string;
+  width: number;
+  height: number;
+  url: string;
+}
+
 export interface TileManifestEntryDto {
   tileId: number;
   hilbertCode: number;
