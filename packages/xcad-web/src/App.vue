@@ -40,10 +40,14 @@ import GridOverviewPanel, { type GridOverviewItem } from './components/GridOverv
 import LayerPanel from './components/LayerPanel.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
+import { Badge } from './components/ui/badge';
+import { Button, IconButton } from './components/ui/button';
+import { FloatingToolbar, ToolbarSeparator } from './components/ui/toolbar';
 import {
   chunkCompanionImageUploads,
   partitionUploadFilesWithSniff,
 } from './file-grouping';
+import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
 import { computeMatchFocusRteBbox, drawSearchHighlights } from './search-highlight';
 
 const THEME_STORAGE_KEY = 'xcad-color-scheme';
@@ -1097,32 +1101,66 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  if (ev.key !== 'Escape') return;
-  if (contextMenu.value.open) {
-    closeContextMenu();
+  if (ev.key === 'F3') {
+    ev.preventDefault();
+    if (searchPanelOpen.value && searchResults.value.length > 0) {
+      handleStepSearchResult(ev.shiftKey ? -1 : 1);
+    }
     return;
   }
-  if (searchPanelOpen.value) {
-    searchPanelOpen.value = false;
-    redrawSearchOverlay();
+
+  if (ev.key === 'Escape') {
+    if (contextMenu.value.open) {
+      closeContextMenu();
+      return;
+    }
+    if (searchPanelOpen.value) {
+      searchPanelOpen.value = false;
+      redrawSearchOverlay();
+      return;
+    }
+    if (gridOverviewOpen.value) {
+      gridOverviewOpen.value = false;
+      return;
+    }
+    if (activeTool.value === 'zoom-window') {
+      activeTool.value = 'pan';
+      windowZoomRect.value = null;
+      viewer?.setTool('pan');
+      return;
+    }
+    if (layerPanelOpen.value) {
+      layerPanelOpen.value = false;
+      return;
+    }
+    if (errorMessage.value) {
+      errorMessage.value = null;
+    }
     return;
   }
-  if (gridOverviewOpen.value) {
-    gridOverviewOpen.value = false;
+
+  // Strictly shield single-key CAD shortcuts inside editable fields, open modal dialogs, or modifier chords.
+  if (
+    ev.ctrlKey ||
+    ev.metaKey ||
+    ev.altKey ||
+    settingsOpen.value ||
+    hasOpenModalDialog() ||
+    isEditableEventTarget(ev.target)
+  ) {
     return;
   }
-  if (activeTool.value === 'zoom-window') {
-    activeTool.value = 'pan';
-    windowZoomRect.value = null;
-    viewer?.setTool('pan');
-    return;
-  }
-  if (layerPanelOpen.value) {
-    layerPanelOpen.value = false;
-    return;
-  }
-  if (errorMessage.value) {
-    errorMessage.value = null;
+
+  const key = ev.key.toLowerCase();
+  if (key === 'f') {
+    ev.preventDefault();
+    handleFitExtents();
+  } else if (key === 'z') {
+    ev.preventDefault();
+    handleToggleZoomWindow();
+  } else if (key === 'l') {
+    ev.preventDefault();
+    layerPanelOpen.value = !layerPanelOpen.value;
   }
 }
 
@@ -1250,7 +1288,7 @@ onUnmounted(() => {
 
 <template>
   <div
-    class="workbench-root"
+    class="workbench-root relative w-full h-full overflow-hidden bg-background text-foreground select-none"
     @dragenter.prevent="handleDragEnter"
     @dragover.prevent
     @dragleave="handleDragLeave"
@@ -1279,11 +1317,11 @@ onUnmounted(() => {
     />
 
     <!-- Full-bleed WebGL2 CAD Canvas -->
-    <main class="canvas-stage">
+    <main class="relative w-full h-full">
       <canvas
         ref="canvasRef"
-        class="cad-canvas"
-        :class="{ 'cursor-crosshair': activeTool === 'zoom-window' }"
+        class="cad-canvas block w-full h-full touch-none"
+        :class="activeTool === 'zoom-window' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'"
         data-testid="cad-canvas"
         @contextmenu="handleCanvasContextMenu"
       ></canvas>
@@ -1291,7 +1329,7 @@ onUnmounted(() => {
       <!-- Oriented CHR0 Search Highlight 2D Overlay Canvas -->
       <canvas
         ref="searchOverlayCanvasRef"
-        class="search-overlay-canvas"
+        class="absolute inset-0 w-full h-full pointer-events-none z-[12]"
         :data-highlight-count="highlightDrawCount"
         data-testid="search-highlight-canvas"
         aria-hidden="true"
@@ -1300,7 +1338,7 @@ onUnmounted(() => {
       <!-- Window-zoom selection overlay -->
       <div
         v-if="windowZoomRect"
-        class="zoom-window-box"
+        class="fixed pointer-events-none z-[15] border border-dashed border-accent bg-surface opacity-45"
         :style="{
           left: `${windowZoomRect.x}px`,
           top: `${windowZoomRect.y}px`,
@@ -1313,64 +1351,73 @@ onUnmounted(() => {
       <!-- Subtle empty-state onboarding capsule when no drawing is open -->
       <div
         v-if="!activeDrawing && !isLoadingDrawing && !gridOverviewOpen"
-        class="empty-prompt"
+        class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-2 px-6 py-5 max-w-[calc(100vw-32px)] text-center bg-surface backdrop-blur-md border border-border rounded-lg shadow-window"
         data-testid="empty-prompt"
       >
-        <p class="empty-title">打开 DWG 或 DXF 图纸开始浏览</p>
-        <p class="empty-sub">支持多图批量拖入、关联光栅配图、渐进瓦片加载与全文文字检索</p>
-        <p v-if="webglError" class="empty-warning" data-testid="webgl-warning">
+        <p class="m-0 text-section font-medium text-foreground">打开 DWG 或 DXF 图纸开始浏览</p>
+        <p class="m-0 mb-1.5 text-body text-text-secondary">
+          支持多图批量拖入、关联光栅配图、渐进瓦片加载与全文文字检索
+        </p>
+        <p v-if="webglError" class="m-0 mb-1 text-meta text-status-warning" data-testid="webgl-warning">
           WebGL2 不可用：{{ webglError }}
         </p>
-        <button
-          type="button"
-          class="primary-btn"
+        <Button
+          variant="primary"
+          size="lg"
           data-testid="empty-open-btn"
           @click="triggerFileDialog"
         >
-          <RiFolderOpenLine class="icon-sm" aria-hidden="true" />
+          <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
           <span>打开图纸</span>
-        </button>
+        </Button>
       </div>
 
       <!-- Drag-and-drop overlay -->
-      <div v-if="isDragOver" class="drop-overlay" data-testid="drop-overlay" aria-hidden="true">
-        <div class="drop-card">
-          <RiFolderOpenLine class="icon-md" aria-hidden="true" />
-          <span class="drop-label">释放文件以打开图纸或绑定关联光栅图</span>
+      <div
+        v-if="isDragOver"
+        class="fixed inset-3 z-[45] flex items-center justify-center bg-surface opacity-95 border-2 border-dashed border-accent rounded-lg pointer-events-none"
+        data-testid="drop-overlay"
+        aria-hidden="true"
+      >
+        <div class="inline-flex items-center gap-2 px-4 py-3 border border-border rounded-md bg-surface-elevated text-foreground shadow-window">
+          <RiFolderOpenLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+          <span class="text-section font-medium">释放文件以打开图纸或绑定关联光栅图</span>
         </div>
       </div>
     </main>
 
     <!-- Top Floating Capsule Row -->
-    <header class="top-row">
-      <div class="capsule left-capsule">
-        <div class="brand-group">
-          <span class="brand-name">xCAD</span>
-          <span class="brand-version tabular-nums">v{{ SDK_VERSION.slice(0, 3) }}</span>
+    <header class="fixed top-3 left-3 right-3 z-20 flex items-center justify-between gap-2 pointer-events-none max-[640px]:top-2 max-[640px]:left-2 max-[640px]:right-2 max-[640px]:flex-wrap max-[640px]:gap-1.5">
+      <FloatingToolbar
+        label="图纸文件与视图"
+        class="shrink-0 max-[640px]:max-w-full"
+      >
+        <div class="inline-flex items-baseline gap-1.5 px-1.5 shrink-0">
+          <span class="font-medium text-foreground">xCAD</span>
+          <Badge mono>v{{ SDK_VERSION.slice(0, 3) }}</Badge>
         </div>
-        <span class="hairline-v" aria-hidden="true"></span>
-        <button
-          type="button"
-          class="capsule-btn"
+        <ToolbarSeparator />
+        <Button
+          variant="ghost"
+          size="md"
           data-testid="btn-open-drawing"
           @click="triggerFileDialog"
         >
-          <RiFolderOpenLine class="icon-sm" aria-hidden="true" />
+          <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
           <span>打开图纸</span>
-        </button>
-        <button
-          type="button"
-          class="capsule-btn"
-          :class="{ 'is-active': gridOverviewOpen }"
-          :aria-pressed="gridOverviewOpen"
+        </Button>
+        <Button
+          variant="ghost"
+          size="md"
+          :pressed="gridOverviewOpen"
           aria-label="切换视图"
           data-testid="btn-toggle-grid"
           @click="handleToggleGridOverview"
         >
-          <RiLayoutGridLine class="icon-sm" aria-hidden="true" />
-          <span class="btn-label-hide-xs">切换视图</span>
-        </button>
-      </div>
+          <RiLayoutGridLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+          <span class="max-[640px]:hidden">切换视图</span>
+        </Button>
+      </FloatingToolbar>
 
       <!-- Center Detached Multi-Drawing Tab Strip (B-01) -->
       <DrawingTabStrip
@@ -1382,144 +1429,153 @@ onUnmounted(() => {
         @upload-missing-images="triggerCompanionUpload"
       />
 
-      <div class="right-capsules">
-        <div
+      <div class="pointer-events-auto flex items-center gap-1.5 shrink-0 min-w-0 max-[640px]:max-w-full max-[640px]:flex-wrap">
+        <FloatingToolbar
           v-if="activeDrawing && activeDrawing.layouts.length > 0"
-          class="capsule layout-capsule"
-          role="group"
-          aria-label="布局切换"
+          label="布局切换"
+          class="layout-capsule overflow-x-auto max-w-[min(320px,calc(100vw-160px))] max-[640px]:max-w-[calc(100vw-120px)]"
           data-testid="layout-switcher"
         >
-          <button
+          <Button
             v-for="lay in activeDrawing.layouts"
             :key="lay.layoutId"
-            type="button"
-            class="capsule-btn"
-            :class="{ 'is-active': lay.layoutId === activeLayoutId }"
-            :aria-pressed="lay.layoutId === activeLayoutId"
+            variant="ghost"
+            size="md"
+            :pressed="lay.layoutId === activeLayoutId"
             :data-testid="`layout-btn-${lay.name}`"
             @click="loadLayout(lay)"
           >
             {{ lay.name }}
-          </button>
-        </div>
+          </Button>
+        </FloatingToolbar>
 
-        <button
-          type="button"
-          class="capsule capsule-btn"
-          :class="{ 'is-active': layerPanelOpen }"
+        <Button
+          variant="capsule"
+          size="md"
+          :pressed="layerPanelOpen"
           aria-label="图层管理"
           :aria-expanded="layerPanelOpen"
+          class="min-h-[38px] px-2.5 py-1"
           data-testid="btn-layer-manager"
           @click="layerPanelOpen = !layerPanelOpen"
         >
-          <RiStackLine class="icon-sm" aria-hidden="true" />
-          <span class="btn-label-hide-xs">图层管理</span>
-          <span class="meta-count tabular-nums">{{ visibleLayerCount }}/{{ layers.length }}</span>
-        </button>
+          <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+          <span class="max-[640px]:hidden">图层管理</span>
+          <span
+            class="font-mono text-meta tabular-nums"
+            :class="layerPanelOpen ? 'text-accent-foreground' : 'text-text-secondary'"
+          >
+            {{ visibleLayerCount }}/{{ layers.length }}
+          </span>
+        </Button>
 
-        <button
-          type="button"
-          class="capsule capsule-btn"
+        <Button
+          variant="capsule"
+          size="md"
           aria-label="显示设置"
           :aria-expanded="settingsOpen"
+          class="min-h-[38px] px-2.5 py-1"
           data-testid="btn-display-settings"
           @click="openDisplaySettings"
         >
-          <RiEqualizer2Line class="icon-sm" aria-hidden="true" />
-          <span class="btn-label-hide-xs">显示设置</span>
-        </button>
+          <RiEqualizer2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+          <span class="max-[640px]:hidden">显示设置</span>
+        </Button>
       </div>
     </header>
 
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->
     <div
       v-if="activeDrawing && activeMissingImages.length > 0 && !gridOverviewOpen"
-      class="missing-banner"
+      class="fixed top-[58px] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
       role="status"
       data-testid="missing-images-banner"
     >
-      <RiImageAddLine class="icon-sm missing-icon" aria-hidden="true" />
-      <span class="missing-text">
+      <RiImageAddLine class="w-[15px] h-[15px] text-status-warning shrink-0" aria-hidden="true" />
+      <span class="text-control text-foreground truncate">
         缺失 {{ activeMissingImages.length }} 张关联光栅图（{{ activeMissingImages.slice(0, 2).join('、') }}）
       </span>
-      <button
-        type="button"
-        class="missing-action-btn"
+      <Button
+        variant="outline"
+        size="sm"
+        class="min-h-6 px-2 py-0.5 bg-surface-hover font-medium hover:bg-accent hover:text-accent-foreground"
         data-testid="btn-upload-missing-images"
         @click="triggerCompanionUpload(activeDrawing.docId)"
       >
         补传配图
-      </button>
+      </Button>
     </div>
 
     <!-- Non-blocking Error Notification Toast -->
     <div
       v-if="errorMessage"
-      class="error-toast"
+      class="fixed top-[60px] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
       role="alert"
       aria-live="assertive"
       data-testid="error-banner"
     >
-      <RiErrorWarningLine class="icon-sm error-icon" aria-hidden="true" />
-      <span class="error-text">{{ errorMessage }}</span>
-      <button
-        type="button"
-        class="capsule-icon-btn"
-        aria-label="关闭错误提示"
+      <RiErrorWarningLine class="w-[15px] h-[15px] text-status-danger shrink-0" aria-hidden="true" />
+      <span class="text-control text-foreground break-words">{{ errorMessage }}</span>
+      <IconButton
+        label="关闭错误提示"
+        class="min-w-6 min-h-6"
         data-testid="error-dismiss"
         @click="errorMessage = null"
       >
-        <RiCloseLine class="icon-sm" aria-hidden="true" />
-      </button>
+        <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+      </IconButton>
     </div>
 
     <!-- Left Floating Vertical Tool Rail (M1 + M2d implemented controls ONLY) -->
-    <nav class="left-rail" aria-label="画布工具栏" data-testid="left-tool-rail">
-      <button
-        type="button"
-        class="rail-tile"
+    <FloatingToolbar
+      orientation="vertical"
+      label="画布工具栏"
+      class="fixed left-3 top-1/2 -translate-y-1/2 z-20 max-[640px]:left-2 max-[640px]:p-0.5"
+      data-testid="left-tool-rail"
+    >
+      <Button
+        variant="rail"
+        size="rail"
         data-testid="tool-fit"
         @click="handleFitExtents"
       >
-        <RiAspectRatioLine class="icon-md" aria-hidden="true" />
-        <span class="rail-label">全图显示</span>
-      </button>
-      <button
-        type="button"
-        class="rail-tile"
-        :class="{ 'is-active': activeTool === 'zoom-window' }"
-        :aria-pressed="activeTool === 'zoom-window'"
+        <RiAspectRatioLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="rail-label whitespace-nowrap leading-tight">全图显示</span>
+      </Button>
+      <Button
+        variant="rail"
+        size="rail"
+        :pressed="activeTool === 'zoom-window'"
         data-testid="tool-zoom-window"
         @click="handleToggleZoomWindow"
       >
-        <RiZoomInLine class="icon-md" aria-hidden="true" />
-        <span class="rail-label">窗口放大</span>
-      </button>
-      <button
-        type="button"
-        class="rail-tile"
-        :class="{ 'is-active': isFullscreen }"
-        :aria-pressed="isFullscreen"
+        <RiZoomInLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="rail-label whitespace-nowrap leading-tight">窗口放大</span>
+      </Button>
+      <Button
+        variant="rail"
+        size="rail"
+        :pressed="isFullscreen"
         data-testid="tool-fullscreen"
         @click="handleToggleFullscreen"
       >
-        <RiFullscreenExitLine v-if="isFullscreen" class="icon-md" aria-hidden="true" />
-        <RiFullscreenLine v-else class="icon-md" aria-hidden="true" />
-        <span class="rail-label">{{ isFullscreen ? '退出全屏' : '全屏显示' }}</span>
-      </button>
-      <button
-        type="button"
-        class="rail-tile"
-        :class="{ 'is-active': searchPanelOpen }"
-        :aria-pressed="searchPanelOpen"
+        <RiFullscreenExitLine v-if="isFullscreen" class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <RiFullscreenLine v-else class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="rail-label whitespace-nowrap leading-tight">
+          {{ isFullscreen ? '退出全屏' : '全屏显示' }}
+        </span>
+      </Button>
+      <Button
+        variant="rail"
+        size="rail"
+        :pressed="searchPanelOpen"
         data-testid="tool-search"
         @click="handleToggleSearchPanel"
       >
-        <RiSearchLine class="icon-md" aria-hidden="true" />
-        <span class="rail-label">搜索查找</span>
-      </button>
-    </nav>
+        <RiSearchLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="rail-label whitespace-nowrap leading-tight">搜索查找</span>
+      </Button>
+    </FloatingToolbar>
 
     <!-- Bottom-Right Detached 4:3 Interactive Minimap (B-11) -->
     <MinimapOverlay
@@ -1532,34 +1588,37 @@ onUnmounted(() => {
     />
 
     <!-- Bottom Floating Coordinate & Telemetry Capsule -->
-    <footer class="bottom-capsule" data-testid="status-capsule">
-      <span class="telemetry-item tabular-nums" data-testid="coord-readout">
+    <footer
+      class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2.5 max-w-[calc(100vw-24px)] px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:bottom-2 max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
+      data-testid="status-capsule"
+    >
+      <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="coord-readout">
         <template v-if="pointerWorld">
           X {{ pointerWorld.x.toFixed(2) }} · Y {{ pointerWorld.y.toFixed(2) }}
         </template>
         <template v-else>X -- · Y --</template>
       </span>
-      <span class="hairline-v" aria-hidden="true"></span>
-      <span class="telemetry-item tabular-nums" data-testid="zoom-readout">
+      <ToolbarSeparator />
+      <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="zoom-readout">
         {{ Math.round(zoomPercent) }}%
       </span>
       <template v-if="activeLayout">
-        <span class="hairline-v hide-xs" aria-hidden="true"></span>
-        <span class="telemetry-item hide-xs" data-testid="layout-readout">
+        <ToolbarSeparator class="max-[640px]:hidden" />
+        <span class="font-mono text-meta text-foreground whitespace-nowrap max-[640px]:hidden" data-testid="layout-readout">
           {{ activeLayout.name }}
         </span>
-        <span class="hairline-v hide-xs" aria-hidden="true"></span>
-        <span class="telemetry-item tabular-nums hide-xs" data-testid="prim-readout">
+        <ToolbarSeparator class="max-[640px]:hidden" />
+        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="prim-readout">
           {{ totalPrimitiveCount }} 图元
         </span>
       </template>
       <template v-if="tileProgress && tileProgress.totalTiles > 0">
-        <span class="hairline-v hide-xs" aria-hidden="true"></span>
-        <span class="telemetry-item tabular-nums hide-xs" data-testid="tile-progress-readout">
+        <ToolbarSeparator class="max-[640px]:hidden" />
+        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="tile-progress-readout">
           瓦片 {{ tileProgress.mountedTiles }}/{{ tileProgress.totalTiles }}
         </span>
       </template>
-      <span v-if="isLoadingDrawing" class="telemetry-status" data-testid="loading-indicator">
+      <span v-if="isLoadingDrawing" class="text-meta text-text-secondary whitespace-nowrap" data-testid="loading-indicator">
         加载中...
       </span>
     </footer>
@@ -1641,483 +1700,15 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.workbench-root {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  overflow: hidden;
-  background: var(--color-background);
-  color: var(--color-foreground);
-  user-select: none;
-}
-
-.canvas-stage {
-  position: relative;
-  width: 100%;
-  height: 100%;
-}
-
-.cad-canvas {
-  display: block;
-  width: 100%;
-  height: 100%;
-  cursor: grab;
-  touch-action: none;
-}
-
-.cad-canvas:active {
-  cursor: grabbing;
-}
-
-.cad-canvas.cursor-crosshair {
-  cursor: crosshair;
-}
-
-.search-overlay-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  pointer-events: none;
-  z-index: 12;
-}
-
-.zoom-window-box {
-  position: fixed;
-  pointer-events: none;
-  z-index: 15;
-  border: 1px dashed var(--color-accent);
-  background: var(--color-surface);
-  opacity: 0.45;
-}
-
-.empty-prompt {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  z-index: 15;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  padding: 20px 24px;
-  max-width: calc(100vw - 32px);
-  text-align: center;
-  background: var(--color-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-window);
-}
-
-.empty-title {
-  margin: 0;
-  font-size: var(--text-section);
-  font-weight: var(--weight-medium);
-  color: var(--color-foreground);
-}
-
-.empty-sub {
-  margin: 0 0 6px;
-  font-size: var(--text-body);
-  color: var(--color-text-secondary);
-}
-
-.empty-warning {
-  margin: 0 0 4px;
-  font-size: var(--text-meta);
-  color: var(--color-status-warning);
-}
-
-.drop-overlay {
-  position: fixed;
-  inset: 12px;
-  z-index: 45;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--color-surface);
-  opacity: 0.94;
-  border: 2px dashed var(--color-accent);
-  border-radius: var(--radius-lg);
-  pointer-events: none;
-}
-
-.drop-card {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 18px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface-elevated);
-  color: var(--color-foreground);
-  box-shadow: var(--shadow-window);
-}
-
-.drop-label {
-  font-size: var(--text-section);
-  font-weight: var(--weight-medium);
-}
-
-.primary-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 6px 14px;
-  border: 1px solid var(--color-accent);
-  border-radius: var(--radius-sm);
-  background: var(--color-accent);
-  color: var(--color-accent-foreground);
-  font-size: var(--text-control);
-  font-weight: var(--weight-medium);
-  cursor: pointer;
-  transition: opacity var(--transition-fast);
-}
-
-.primary-btn:hover {
-  opacity: 0.9;
-}
-
-.top-row {
-  position: fixed;
-  top: 12px;
-  left: 12px;
-  right: 12px;
-  z-index: 20;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  pointer-events: none;
-}
-
-.capsule {
-  pointer-events: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px;
-  background: var(--color-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-capsule);
-}
-
-.left-capsule {
-  flex-shrink: 0;
-}
-
-.right-capsules {
-  pointer-events: auto;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-  min-width: 0;
-}
-
 .layout-capsule {
-  overflow-x: auto;
-  max-width: min(320px, calc(100vw - 160px));
   scrollbar-width: none;
 }
 
-.brand-group {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 5px;
-  padding: 0 6px;
-  flex-shrink: 0;
-}
-
-.brand-name {
-  font-weight: var(--weight-medium);
-  color: var(--color-foreground);
-}
-
-.brand-version {
-  font-family: var(--font-mono);
-  font-size: var(--text-meta);
-  color: var(--color-text-secondary);
-}
-
-.hairline-v {
-  width: 1px;
-  height: 14px;
-  background: var(--color-border);
-  flex-shrink: 0;
-}
-
-.capsule-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-height: 28px;
-  padding: 4px 9px;
-  border: none;
-  background: transparent;
-  color: var(--color-foreground);
-  font-size: var(--text-control);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
-}
-
-.capsule-btn:hover {
-  background: var(--color-surface-hover);
-}
-
-.capsule-btn.is-active {
-  background: var(--color-accent);
-  color: var(--color-accent-foreground);
-  font-weight: var(--weight-medium);
-}
-
-.capsule-btn.is-active .meta-count {
-  color: var(--color-accent-foreground);
-}
-
-.capsule-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 24px;
-  min-height: 24px;
-  border: none;
-  background: transparent;
-  color: var(--color-text-secondary);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-}
-
-.capsule-icon-btn:hover {
-  background: var(--color-surface-hover);
-  color: var(--color-foreground);
-}
-
-.meta-count {
-  font-family: var(--font-mono);
-  font-size: var(--text-meta);
-  color: var(--color-text-secondary);
-}
-
-.missing-banner {
-  position: fixed;
-  top: 58px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 25;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: min(520px, calc(100vw - 24px));
-  padding: 6px 10px;
-  background: var(--color-surface-elevated);
-  border: 1px solid var(--color-status-warning);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-capsule);
-}
-
-.missing-icon {
-  color: var(--color-status-warning);
-}
-
-.missing-text {
-  font-size: var(--text-control);
-  color: var(--color-foreground);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.missing-action-btn {
-  border: 1px solid var(--color-border);
-  background: var(--color-surface-hover);
-  color: var(--color-foreground);
-  font-size: var(--text-meta);
-  font-weight: var(--weight-medium);
-  padding: 3px 8px;
-  min-height: 24px;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  white-space: nowrap;
-  flex-shrink: 0;
-  transition: background-color var(--transition-fast);
-}
-
-.missing-action-btn:hover {
-  background: var(--color-accent);
-  color: var(--color-accent-foreground);
-}
-
-.error-toast {
-  position: fixed;
-  top: 60px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 35;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: min(560px, calc(100vw - 24px));
-  padding: 8px 12px;
-  background: var(--color-surface-elevated);
-  border: 1px solid var(--color-status-danger);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-window);
-}
-
-.error-icon {
-  color: var(--color-status-danger);
-}
-
-.error-text {
-  font-size: var(--text-control);
-  color: var(--color-foreground);
-  word-break: break-word;
-}
-
-.left-rail {
-  position: fixed;
-  left: 12px;
-  top: 50%;
-  transform: translateY(-50%);
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  padding: 4px;
-  background: var(--color-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-capsule);
-}
-
-.rail-tile {
-  width: 60px;
-  min-height: 48px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
-  padding: 6px 4px;
-  border: none;
-  background: transparent;
-  color: var(--color-text-secondary);
-  font-size: var(--text-meta);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color var(--transition-fast), color var(--transition-fast);
+.layout-capsule::-webkit-scrollbar {
+  display: none;
 }
 
 .rail-label {
   white-space: nowrap;
-}
-
-.rail-tile:hover {
-  background: var(--color-surface-hover);
-  color: var(--color-foreground);
-}
-
-.rail-tile.is-active {
-  background: var(--color-accent);
-  color: var(--color-accent-foreground);
-  font-weight: var(--weight-medium);
-}
-
-.bottom-capsule {
-  position: fixed;
-  bottom: 12px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 20;
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  max-width: calc(100vw - 24px);
-  padding: 6px 12px;
-  background: var(--color-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-capsule);
-}
-
-.telemetry-item {
-  font-family: var(--font-mono);
-  font-size: var(--text-meta);
-  color: var(--color-foreground);
-  white-space: nowrap;
-}
-
-.telemetry-status {
-  font-size: var(--text-meta);
-  color: var(--color-text-secondary);
-  white-space: nowrap;
-}
-
-.icon-sm {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-}
-
-.icon-md {
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-}
-
-.tabular-nums {
-  font-variant-numeric: tabular-nums;
-}
-
-@media (max-width: 640px) {
-  .top-row {
-    top: 8px;
-    left: 8px;
-    right: 8px;
-    flex-wrap: wrap;
-    gap: 6px;
-  }
-  .left-capsule {
-    max-width: 100%;
-  }
-  .right-capsules {
-    max-width: 100%;
-    flex-wrap: wrap;
-  }
-  .layout-capsule {
-    max-width: calc(100vw - 120px);
-  }
-  .btn-label-hide-xs,
-  .hide-xs {
-    display: none;
-  }
-  .left-rail {
-    left: 8px;
-    padding: 3px;
-  }
-  .rail-tile {
-    width: 56px;
-    min-height: 44px;
-    font-size: var(--text-meta);
-    white-space: nowrap;
-  }
-  .bottom-capsule {
-    bottom: 8px;
-    gap: 8px;
-    padding: 5px 10px;
-  }
 }
 </style>

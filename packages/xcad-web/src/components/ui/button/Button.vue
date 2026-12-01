@@ -1,0 +1,120 @@
+<script setup lang="ts">
+import { cva, type VariantProps } from 'class-variance-authority';
+import { computed, useAttrs } from 'vue';
+import { cn } from '../../../lib/utils';
+
+defineOptions({ inheritAttrs: false });
+
+const buttonVariants = cva(
+  [
+    'inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer select-none',
+    'rounded-sm text-control font-normal transition-colors duration-150 ease-out',
+    'active:scale-[0.98] motion-reduce:transition-none motion-reduce:active:scale-100',
+    'disabled:opacity-45 disabled:cursor-not-allowed disabled:pointer-events-none',
+    'aria-[disabled=true]:opacity-45 aria-[disabled=true]:cursor-not-allowed',
+  ],
+  {
+    variants: {
+      variant: {
+        ghost: [
+          'border border-transparent bg-transparent text-foreground hover:bg-surface-hover',
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:font-medium',
+        ],
+        subtle: [
+          'border border-transparent bg-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground',
+          'aria-[pressed=true]:text-foreground',
+        ],
+        capsule: [
+          'border border-border bg-surface backdrop-blur-md text-foreground rounded-md shadow-capsule',
+          'hover:bg-surface-hover',
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:border-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:border-accent data-[state=on]:font-medium',
+        ],
+        outline: [
+          'border border-border bg-transparent text-foreground hover:bg-surface-hover',
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:border-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:border-accent data-[state=on]:font-medium',
+        ],
+        primary:
+          'border border-accent bg-accent text-accent-foreground font-medium hover:opacity-90',
+        danger:
+          'border border-status-danger bg-transparent text-status-danger hover:bg-surface-hover',
+        rail: [
+          'flex-col gap-1 border border-transparent bg-transparent text-text-secondary text-meta',
+          'hover:bg-surface-hover hover:text-foreground',
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:font-medium',
+        ],
+      },
+      size: {
+        sm: 'min-w-7 min-h-7 px-2 py-1 text-meta',
+        md: 'min-w-7 min-h-7 px-2.5 py-1 text-control',
+        lg: 'min-w-8 min-h-8 px-3.5 py-1.5 text-control',
+        icon: 'min-w-7 min-h-7 p-0',
+        rail: 'w-[60px] min-h-[48px] px-1 py-1.5 max-[640px]:w-[56px] max-[640px]:min-h-[44px]',
+      },
+    },
+    defaultVariants: {
+      variant: 'ghost',
+      size: 'md',
+    },
+  },
+);
+
+export type ButtonVariants = VariantProps<typeof buttonVariants>;
+
+const props = withDefaults(
+  defineProps<{
+    variant?: ButtonVariants['variant'];
+    size?: ButtonVariants['size'];
+    type?: 'button' | 'submit' | 'reset';
+    pressed?: boolean | undefined;
+    disabled?: boolean;
+    ariaDisabled?: boolean;
+    class?: string | undefined;
+  }>(),
+  {
+    variant: 'ghost',
+    size: 'md',
+    type: 'button',
+    disabled: false,
+    ariaDisabled: false,
+  },
+);
+
+const emit = defineEmits<{
+  click: [ev: MouseEvent];
+}>();
+
+const attrs = useAttrs();
+
+const forwardedAttrs = computed(() => {
+  const { class: _c, onClick: _oc, ...rest } = attrs as Record<string, unknown>;
+  return rest;
+});
+
+function handleClick(ev: MouseEvent): void {
+  if (props.ariaDisabled || props.disabled) {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    return;
+  }
+  emit('click', ev);
+}
+</script>
+
+<template>
+  <button
+    v-bind="forwardedAttrs"
+    :type="type"
+    :disabled="disabled || undefined"
+    :aria-disabled="ariaDisabled ? 'true' : undefined"
+    :aria-pressed="pressed !== undefined ? (pressed ? 'true' : 'false') : undefined"
+    :data-state="pressed !== undefined ? (pressed ? 'on' : 'off') : undefined"
+    :class="cn(buttonVariants({ variant, size }), props.class, attrs.class as string | undefined)"
+    @click="handleClick"
+  >
+    <slot />
+  </button>
+</template>

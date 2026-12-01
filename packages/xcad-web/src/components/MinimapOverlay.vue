@@ -64,7 +64,6 @@ function drawViewportRect(): void {
   const [x0, y0] = thumbCam.worldToScreen(vMinX, vMaxY);
   const [x1, y1] = thumbCam.worldToScreen(vMaxX, vMinY);
 
-  // Intersect both projected viewport corners against the minimap frame before sizing.
   const minX = Math.max(1, Math.min(cssW - 1, Math.min(x0, x1)));
   const maxX = Math.max(1, Math.min(cssW - 1, Math.max(x0, x1)));
   const minY = Math.max(1, Math.min(cssH - 1, Math.min(y0, y1)));
@@ -152,21 +151,21 @@ onMounted(() => {
 <template>
   <aside
     v-if="visible"
-    class="minimap-capsule"
+    class="fixed right-3 bottom-3 z-20 w-[192px] aspect-[4/3] bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule overflow-hidden max-[640px]:w-[136px] max-[640px]:right-2 max-[640px]:bottom-[50px]"
     aria-label="小地图导航"
     data-testid="minimap-overlay"
   >
-    <div class="minimap-viewport">
+    <div class="relative w-full h-full bg-background">
       <img
         v-if="thumbnailUrl"
         :src="thumbnailUrl"
         alt="全图缩略图"
-        class="minimap-thumb"
+        class="absolute inset-0 w-full h-full object-contain pointer-events-none select-none"
         draggable="false"
       />
       <canvas
         ref="canvasRef"
-        class="minimap-canvas"
+        class="absolute inset-0 w-full h-full block cursor-crosshair touch-none"
         width="192"
         height="144"
         data-testid="minimap-canvas"
@@ -178,55 +177,3 @@ onMounted(() => {
     </div>
   </aside>
 </template>
-
-<style scoped>
-.minimap-capsule {
-  position: fixed;
-  right: 12px;
-  bottom: 12px;
-  z-index: 20;
-  width: 192px;
-  aspect-ratio: 4 / 3;
-  background: var(--color-surface);
-  backdrop-filter: blur(12px);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-capsule);
-  overflow: hidden;
-}
-
-.minimap-viewport {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  background: var(--color-background);
-}
-
-.minimap-thumb {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  pointer-events: none;
-  user-select: none;
-}
-
-.minimap-canvas {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  display: block;
-  cursor: crosshair;
-  touch-action: none;
-}
-
-@media (max-width: 640px) {
-  .minimap-capsule {
-    width: 136px;
-    right: 8px;
-    bottom: 50px;
-  }
-}
-</style>
