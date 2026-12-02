@@ -3349,33 +3349,85 @@ export class XCadViewer {
       ...(activeRecord?.extents ?? this.sceneExtents),
     ] as [number, number, number, number];
 
+    const expandAlignedExtents = (
+      acc: [number, number, number, number] | null,
+      ext: readonly [number, number, number, number],
+      alignment: SheetAlignmentTransform | null,
+    ): [number, number, number, number] => {
+      const corners: ReadonlyArray<[number, number]> = [
+        [ext[0], ext[1]],
+        [ext[2], ext[1]],
+        [ext[2], ext[3]],
+        [ext[0], ext[3]],
+      ];
+      let minX = acc ? acc[0] : Number.POSITIVE_INFINITY;
+      let minY = acc ? acc[1] : Number.POSITIVE_INFINITY;
+      let maxX = acc ? acc[2] : Number.NEGATIVE_INFINITY;
+      let maxY = acc ? acc[3] : Number.NEGATIVE_INFINITY;
+      for (const pt of corners) {
+        const mapped = alignment ? transformPointByAlignment(alignment, pt) : pt;
+        if (mapped[0] < minX) minX = mapped[0];
+        if (mapped[1] < minY) minY = mapped[1];
+        if (mapped[0] > maxX) maxX = mapped[0];
+        if (mapped[1] > maxY) maxY = mapped[1];
+      }
+      if (!Number.isFinite(minX) || !Number.isFinite(minY)) return fallback;
+      if (maxX - minX < 1e-6) maxX = minX + 1e-6;
+      if (maxY - minY < 1e-6) maxY = minY + 1e-6;
+      return [minX, minY, maxX, maxY];
+    };
+
     if (this.compareMode === 'diff' && this.diffConfig) {
       const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
       const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
-      if (baseRec && targetRec) {
-        return computeUnionExtentsWcs(
-          baseRec.extents,
-          targetRec.extents,
-          this.diffConfig.alignment,
-        );
-      }
+      let acc: [number, number, number, number] | null = null;
+      if (baseRec) acc = expandAlignedExtents(acc, baseRec.extents, null);
+      if (targetRec) acc = expandAlignedExtents(acc, targetRec.extents, this.diffConfig.alignment);
+      if (acc) return acc;
     } else if (this.compareMode === 'overlay' && this.overlayConfig && this.overlayConfig.sheets.length > 0) {
-      const baseSheet = this.overlayConfig.sheets[0]!;
-      const baseRec = this.sceneRecords.get(baseSheet.sceneKey);
-      let union: [number, number, number, number] = baseRec
-        ? ([...baseRec.extents] as [number, number, number, number])
-        : fallback;
-      for (let i = 1; i < this.overlayConfig.sheets.length; i += 1) {
+      let acc: [number, number, number, number] | null = null;
+      for (let i = 0; i < this.overlayConfig.sheets.length; i += 1) {
         const sheet = this.overlayConfig.sheets[i]!;
-        if (!sheet.visible) continue;
+        if (!sheet.visible || sheet.opacity <= 0.001) continue;
         const rec = this.sceneRecords.get(sheet.sceneKey);
         if (!rec) continue;
-        union = computeUnionExtentsWcs(union, rec.extents, sheet.alignment);
+        acc = expandAlignedExtents(acc, rec.extents, i === 0 ? null : sheet.alignment);
       }
-      return union;
+      if (acc) return acc;
     }
 
     return fallback;
+  }
+
+  private mapBboxWcsInverse(
+    bboxWcs: readonly [number, number, number, number],
+    alignment: SheetAlignmentTransform,
+  ): [number, number, number, number] {
+    const invAlign = invertAlignmentTransform(alignment);
+    if (!invAlign) {
+      return [bboxWcs[0], bboxWcs[1], bboxWcs[2], bboxWcs[3]];
+    }
+    const corners: ReadonlyArray<[number, number]> = [
+      [bboxWcs[0], bboxWcs[1]],
+      [bboxWcs[2], bboxWcs[1]],
+      [bboxWcs[2], bboxWcs[3]],
+      [bboxWcs[0], bboxWcs[3]],
+    ];
+    let minX = Number.POSITIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxX = Number.NEGATIVE_INFINITY;
+    let maxY = Number.NEGATIVE_INFINITY;
+    for (const pt of corners) {
+      const inv = transformPointByAlignment(invAlign, pt);
+      if (inv[0] < minX) minX = inv[0];
+      if (inv[1] < minY) minY = inv[1];
+      if (inv[0] > maxX) maxX = inv[0];
+      if (inv[1] > maxY) maxY = inv[1];
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY)) {
+      return [bboxWcs[0], bboxWcs[1], bboxWcs[2], bboxWcs[3]];
+    }
+    return [minX, minY, maxX, maxY];
   }
 
   /**
@@ -3390,12 +3442,19 @@ export class XCadViewer {
     options: CaptureViewerViewportOptions = {},
   ): Promise<CaptureViewportResult> {
     this.assertActive();
+    const startSceneKey = this.activeSceneKey;
+    const startCompareMode = this.compareMode;
+    const startDiffCfg = this.diffConfig;
+    const startOverlayCfg = this.overlayConfig;
+    const logicalViewportWidth = this.camera.viewportWidth;
+
     const scope = options.scope ?? 'current';
     const plotStyle = options.plotStyle ?? 'color';
     const paperThemeOverride: 'light' | undefined =
       options.paperThemeOverride ?? (plotStyle === 'monochrome' ? 'light' : undefined);
 
-    const baseW = Math.max(1, Math.round(this.camera.viewportWidth || this.canvas.width || 1280));
+    const maxCapDim = Math.min(4096, this.sharedContext.getMaxRenderbufferSize());
+    const baseW = Math.max(1, Math.round(logicalViewportWidth || this.canvas.width || 1280));
     const baseH = Math.max(1, Math.round(this.camera.viewportHeight || this.canvas.height || 720));
     let targetAspect = baseW / baseH;
 
@@ -3417,33 +3476,33 @@ export class XCadViewer {
       reqW = options.width;
       reqH = options.height;
     } else if (options.maxDimension !== undefined && options.width === undefined && options.height === undefined) {
-      const maxD = Math.max(64, Math.min(4096, Math.round(options.maxDimension)));
+      const maxD = Math.max(1, Math.min(maxCapDim, Math.round(options.maxDimension)));
       if (targetAspect >= 1) {
         reqW = maxD;
-        reqH = Math.max(64, Math.round(maxD / targetAspect));
+        reqH = Math.max(1, Math.round(maxD / targetAspect));
       } else {
         reqH = maxD;
-        reqW = Math.max(64, Math.round(maxD * targetAspect));
+        reqW = Math.max(1, Math.round(maxD * targetAspect));
       }
     } else if (options.width !== undefined) {
       reqW = options.width;
-      reqH = Math.max(64, Math.round(reqW / targetAspect));
+      reqH = Math.max(1, Math.round(reqW / targetAspect));
     } else if (options.height !== undefined) {
       reqH = options.height;
-      reqW = Math.max(64, Math.round(reqH * targetAspect));
+      reqW = Math.max(1, Math.round(reqH * targetAspect));
     } else {
       reqW = Math.max(baseW, Math.round(this.canvas.width || baseW));
-      reqH = Math.max(64, Math.round(reqW / targetAspect));
+      reqH = Math.max(1, Math.round(reqW / targetAspect));
     }
 
-    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+    const activeRecord = this.sceneRecords.get(startSceneKey);
     const capCam = new CadCamera();
     capCam.originX = this.camera.originX;
     capCam.originY = this.camera.originY;
     capCam.centerX = this.camera.centerX;
     capCam.centerY = this.camera.centerY;
 
-    const clamped = resolveCaptureDimensions(reqW, reqH, 4096);
+    const clamped = resolveCaptureDimensions(reqW, reqH, maxCapDim);
     capCam.setViewport(clamped.width, clamped.height, 1);
 
     let captureBboxWcs: readonly [number, number, number, number];
@@ -3454,7 +3513,7 @@ export class XCadViewer {
       capCam.fitExtents(options.windowBboxWcs, 0.0);
       captureBboxWcs = options.windowBboxWcs;
     } else {
-      const scaleX = clamped.width / Math.max(1, this.camera.viewportWidth);
+      const scaleX = clamped.width / Math.max(1, logicalViewportWidth);
       const scaleY = clamped.height / Math.max(1, this.camera.viewportHeight);
       capCam.scale = this.camera.scale * Math.min(scaleX, scaleY);
       capCam.fitScale = this.camera.fitScale * Math.min(scaleX, scaleY);
@@ -3469,29 +3528,48 @@ export class XCadViewer {
     }
 
     // Ensure progressive detail tiles intersecting the capture camera are mounted before readback.
+    // For aligned/transformed secondary compare sheets, inverse-map captureBboxWcs into each sheet's native WCS.
     try {
-      if (this.compareMode !== 'none') {
+      if (startCompareMode !== 'none') {
         this.multiTileScheduler.updateCamera(capCam);
-        const participatingKeys = new Set<string>();
-        if (this.compareMode === 'diff' && this.diffConfig) {
-          participatingKeys.add(this.diffConfig.baseSceneKey);
-          participatingKeys.add(this.diffConfig.targetSceneKey);
-        } else if (this.compareMode === 'overlay' && this.overlayConfig) {
-          for (const sheet of this.overlayConfig.sheets) {
-            if (sheet.visible) participatingKeys.add(sheet.sceneKey);
+        const waitTargets: Array<{ sceneKey: string; bbox: readonly [number, number, number, number] }> = [];
+        if (startCompareMode === 'diff' && startDiffCfg) {
+          waitTargets.push({ sceneKey: startDiffCfg.baseSceneKey, bbox: captureBboxWcs });
+          waitTargets.push({
+            sceneKey: startDiffCfg.targetSceneKey,
+            bbox: this.mapBboxWcsInverse(captureBboxWcs, startDiffCfg.alignment),
+          });
+        } else if (startCompareMode === 'overlay' && startOverlayCfg) {
+          for (let i = 0; i < startOverlayCfg.sheets.length; i += 1) {
+            const sheet = startOverlayCfg.sheets[i]!;
+            if (!sheet.visible || sheet.opacity <= 0.001) continue;
+            waitTargets.push({
+              sceneKey: sheet.sceneKey,
+              bbox: i === 0 ? captureBboxWcs : this.mapBboxWcsInverse(captureBboxWcs, sheet.alignment),
+            });
           }
         }
         await Promise.all(
-          Array.from(participatingKeys).map((sk) =>
-            this.waitForRegionTilesReady(captureBboxWcs, 1500, sk),
-          ),
+          waitTargets.map((t) => this.waitForRegionTilesReady(t.bbox, 1500, t.sceneKey)),
         );
       } else {
         activeRecord?.tileStreamer?.updateViewport(capCam);
-        await this.waitForRegionTilesReady(captureBboxWcs, 1500, this.activeSceneKey);
+        await this.waitForRegionTilesReady(captureBboxWcs, 1500, startSceneKey);
       }
     } finally {
-      this.updateActiveTileStreamer();
+      if (!this.disposed) {
+        this.updateActiveTileStreamer();
+      }
+    }
+
+    if (
+      this.disposed ||
+      this.activeSceneKey !== startSceneKey ||
+      this.compareMode !== startCompareMode ||
+      this.diffConfig !== startDiffCfg ||
+      this.overlayConfig !== startOverlayCfg
+    ) {
+      throw new Error('Capture superseded by concurrent scene or compare state change');
     }
 
     let cropRectTopLeftPx: readonly [number, number, number, number] | undefined;
@@ -3509,15 +3587,15 @@ export class XCadViewer {
     }
 
     const rgba = this.renderer.captureToRgba(capCam, clamped.width, clamped.height, {
-      sceneKey: this.activeSceneKey,
+      sceneKey: startSceneKey,
       plotStyle,
       ...(paperThemeOverride ? { paperThemeOverride } : {}),
       plottableOnly: Boolean(options.plottableOnly),
-      logicalViewportWidth: this.camera.viewportWidth,
+      logicalViewportWidth,
       ...(cropRectTopLeftPx ? { cropRectTopLeftPx } : {}),
-      compareMode: this.compareMode,
-      diffConfig: this.diffConfig,
-      overlayConfig: this.overlayConfig,
+      compareMode: startCompareMode,
+      diffConfig: startDiffCfg,
+      overlayConfig: startOverlayCfg,
     });
 
     const outCanvas = document.createElement('canvas');

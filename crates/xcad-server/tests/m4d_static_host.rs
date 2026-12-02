@@ -63,6 +63,8 @@ async fn static_host_serves_spa_mimes_csp_and_bypasses_bearer_auth_for_assets() 
     cfg.embed_allowed_origins = vec![
         "https://host.example.com".to_string(),
         "http://localhost:8080".to_string(),
+        "http://[::1]:5173".to_string(),
+        "http://[::1]".to_string(),
         "https://*.wildcard.example.com".to_string(),
         "https://user@host.example.com".to_string(),
         "https://host.example.com?q=1".to_string(),
@@ -88,7 +90,7 @@ async fn static_host_serves_spa_mimes_csp_and_bypasses_bearer_auth_for_assets() 
         root.headers()
             .get("content-security-policy")
             .and_then(|v| v.to_str().ok()),
-        Some("frame-ancestors 'self' https://host.example.com http://localhost:8080")
+        Some("frame-ancestors 'self' https://host.example.com http://localhost:8080 http://[::1]:5173 http://[::1]")
     );
     let body = to_bytes(root.into_body(), 64 * 1024).await.unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains("xCAD SPA"));

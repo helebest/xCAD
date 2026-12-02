@@ -57,11 +57,33 @@ pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
         if after_scheme.is_empty() || after_scheme.contains('/') {
             continue;
         }
-        let host_part = after_scheme.split(':').next().unwrap_or("");
+        let (host_part, port_opt) = if let Some(rest) = after_scheme.strip_prefix('[') {
+            let Some((ipv6_host, after_bracket)) = rest.split_once(']') else {
+                continue;
+            };
+            if ipv6_host.is_empty()
+                || !ipv6_host
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+            {
+                continue;
+            }
+            if after_bracket.is_empty() {
+                (ipv6_host, None)
+            } else if let Some(port_str) = after_bracket.strip_prefix(':') {
+                (ipv6_host, Some(port_str))
+            } else {
+                continue;
+            }
+        } else if let Some((h, p)) = after_scheme.split_once(':') {
+            (h, Some(p))
+        } else {
+            (after_scheme, None)
+        };
         if host_part.is_empty() {
             continue;
         }
-        if let Some((_, port_str)) = after_scheme.split_once(':') {
+        if let Some(port_str) = port_opt {
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }

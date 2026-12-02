@@ -610,8 +610,10 @@ function drawDraftGeometry(
 export interface DrawMeasurementOverlayOptions {
   /** Override backing-store DPR (pass `1` for offscreen high-DPI capture canvases). */
   dprOverride?: number;
-  /** Use crisp light-paper halo (`white`) & dark callout ink (`black`) for monochrome/white-paper print. */
+  /** Use crisp light-paper halo (`white`) & readable callout pill contrast on white/light paper. */
   paperLight?: boolean;
+  /** Force pure black ink (`black`) for measurement strokes when exporting in monochrome CAD plot style. */
+  monochrome?: boolean;
   /** Draw Canvas 2D value+unit callout pills at each measurement anchor (for static capture/print export). */
   drawCalloutLabels?: boolean;
 }
@@ -628,6 +630,24 @@ function readCanvasMonoFont(weight: 400 | 500, sizePx: number): string {
   return family ? `${weight} ${clamped}px ${family}` : `${weight} ${clamped}px`;
 }
 
+function isPointInPolygon2D(
+  pt: readonly [number, number],
+  poly: readonly [number, number][],
+): boolean {
+  let inside = false;
+  const px = pt[0];
+  const py = pt[1];
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const xi = poly[i]![0];
+    const yi = poly[i]![1];
+    const xj = poly[j]![0];
+    const yj = poly[j]![1];
+    const intersects = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
 function drawMeasurementCalloutPill(
   ctx: CanvasRenderingContext2D,
   camera: CadCamera,
@@ -635,9 +655,17 @@ function drawMeasurementCalloutPill(
   pillBg: string,
   pillBorder: string,
   pillText: string,
+  clipPoly: readonly [number, number][] | null,
 ): void {
   const anchorRte = computeMeasurementAnchorRte(item.record);
+  if (clipPoly && clipPoly.length >= 3 && !isPointInPolygon2D(anchorRte, clipPoly)) {
+    return;
+  }
   const [ax, ay] = rteToScreen(camera, anchorRte);
+  // Cull off-viewport / off-window measurement anchors so pills never pile along the export border.
+  if (ax < 0 || ax > camera.viewportWidth || ay < 0 || ay > camera.viewportHeight) {
+    return;
+  }
   const cx = ax + item.record.calloutOffsetPx[0];
   const cy = ay + item.record.calloutOffsetPx[1] - 18;
   const label = formatEvaluatedPrimary(item);
@@ -649,8 +677,19 @@ function drawMeasurementCalloutPill(
   const padX = 8;
   const pillW = Math.max(40, Math.ceil(metrics.width + padX * 2));
   const pillH = 22;
-  const left = Math.max(4, Math.min(camera.viewportWidth - pillW - 4, cx - pillW * 0.5));
-  const top = Math.max(4, Math.min(camera.viewportHeight - pillH - 4, cy - pillH * 0.5));
+  const rawLeft = cx - pillW * 0.5;
+  const rawTop = cy - pillH * 0.5;
+  if (
+    rawLeft + pillW < 0 ||
+    rawLeft > camera.viewportWidth ||
+    rawTop + pillH < 0 ||
+    rawTop > camera.viewportHeight
+  ) {
+    ctx.restore();
+    return;
+  }
+  const left = Math.max(4, Math.min(camera.viewportWidth - pillW - 4, rawLeft));
+  const top = Math.max(4, Math.min(camera.viewportHeight - pillH - 4, rawTop));
 
   ctx.globalAlpha = 0.96;
   ctx.fillStyle = pillBg;
@@ -718,12 +757,17 @@ export function drawMeasurementOverlay(
   }
 
   const paperLight = Boolean(options?.paperLight);
-  const primaryColor = paperLight ? 'black' : readSemanticTokenColor('--color-sheet-tint-1');
-  const areaColor = paperLight ? 'black' : readSemanticTokenColor('--color-sheet-tint-4');
+  const monochrome = Boolean(options?.monochrome);
+  const primaryColor = monochrome ? 'black' : readSemanticTokenColor('--color-sheet-tint-1');
+  const areaColor = monochrome ? 'black' : readSemanticTokenColor('--color-sheet-tint-4');
   const selectedColor = readSemanticTokenColor('--color-status-warning');
   const haloColor = paperLight ? 'white' : readSemanticTokenColor('--color-background');
   const pillBg = paperLight ? 'white' : readSemanticTokenColor('--color-surface-elevated');
-  const pillBorder = paperLight ? 'black' : readSemanticTokenColor('--color-border');
+  const pillBorder = monochrome
+    ? 'black'
+    : paperLight
+      ? readSemanticTokenColor('--color-sheet-tint-1')
+      : readSemanticTokenColor('--color-border');
   const pillText = paperLight ? 'black' : readSemanticTokenColor('--color-foreground');
 
   ctx.scale(dpr, dpr);
@@ -758,7 +802,7 @@ export function drawMeasurementOverlay(
       clipPoly,
     );
     if (options?.drawCalloutLabels) {
-      drawMeasurementCalloutPill(ctx, camera, item, pillBg, pillBorder, pillText);
+      drawMeasurementCalloutPill(ctx, camera, item, pillBg, pillBorder, pillText, clipPoly);
     }
   }
 

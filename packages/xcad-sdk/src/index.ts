@@ -666,6 +666,7 @@ export class XCadClient {
       userName?: string;
       userRole?: ReviewerRole;
       watermarkEnforced?: boolean;
+      docScope?: string | null;
       embedAllowedOrigins?: string[];
     };
     const out: SessionInfoDto = {
@@ -674,6 +675,7 @@ export class XCadClient {
       userName: raw.user?.displayName ?? raw.userName ?? '审图员',
       userRole: raw.user?.role ?? raw.userRole ?? 'reviewer',
       watermarkEnforced: Boolean(raw.watermarkEnforced),
+      docScope: typeof raw.docScope === 'string' && raw.docScope.trim().length > 0 ? raw.docScope.trim() : null,
     };
     if (raw.embedAllowedOrigins) {
       out.embedAllowedOrigins = raw.embedAllowedOrigins;

@@ -325,6 +325,23 @@ async function handlePrint(): Promise<void> {
 }
 
 watch(
+  () => [props.open, props.watermarkEnabled, props.watermarkEnforced] as const,
+  ([isOpen, wmEnabled, wmEnforced], prev) => {
+    const wasOpen = prev?.[0] ?? false;
+    const prevWmEnabled = prev?.[1];
+    const prevWmEnforced = prev?.[2];
+    if (
+      (isOpen && !wasOpen) ||
+      wmEnabled !== prevWmEnabled ||
+      wmEnforced !== prevWmEnforced
+    ) {
+      includeWatermark.value = Boolean(wmEnforced || wmEnabled);
+    }
+  },
+  { immediate: true },
+);
+
+watch(
   () =>
     [
       props.open,
@@ -335,15 +352,13 @@ watch(
       props.watermarkEnforced,
       props.windowCropBbox,
     ] as const,
-  ([isOpen, _docId, _revId, _layoutName, wmEnabled, wmEnforced, crop]) => {
-    includeWatermark.value = Boolean(wmEnforced || wmEnabled);
-    if (crop && isOpen && scope.value === 'window') {
+  ([isOpen, _docId, _revId, _layoutName, _wmEnabled, _wmEnforced, crop]) => {
+    if (!isOpen) return;
+    if (crop && scope.value === 'window') {
       void refreshPreview();
       return;
     }
-    if (isOpen) {
-      void refreshPreview();
-    }
+    void refreshPreview();
   },
   { immediate: true },
 );
@@ -385,7 +400,14 @@ onUnmounted(() => {
           </span>
         </div>
 
-        <div class="flex-1 flex items-center justify-center p-4 min-h-[220px]">
+        <div class="flex-1 flex flex-col items-center justify-center gap-2 p-4 min-h-[220px]">
+          <div
+            v-if="errorMsg && !loading"
+            class="text-control text-status-danger text-center"
+            data-testid="print-preview-error"
+          >
+            {{ errorMsg }}
+          </div>
           <img
             v-if="preview && !loading"
             :src="preview.dataUrl"
@@ -401,14 +423,7 @@ onUnmounted(() => {
             正在离屏渲染高清出图预览…
           </div>
           <div
-            v-else-if="errorMsg"
-            class="text-control text-status-danger text-center"
-            data-testid="print-preview-error"
-          >
-            {{ errorMsg }}
-          </div>
-          <div
-            v-else
+            v-else-if="!errorMsg"
             class="flex flex-col items-center gap-2 text-center text-control text-text-secondary"
             data-testid="print-preview-empty"
           >

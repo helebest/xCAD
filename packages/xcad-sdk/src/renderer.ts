@@ -2167,7 +2167,7 @@ export class XCadWebGL2Renderer {
       }
     };
 
-    let usedCompareComposite = false;
+    let usedOverlayComposite = false;
     const result = this.ctx.withTransientCaptureFbo(width, height, options.samples, (targetFbo, w, h) => {
       const capCam = buildCaptureCamera(w, h);
       const effDpr = Math.max(1, w / Math.max(1, options.logicalViewportWidth ?? camera.viewportWidth));
@@ -2178,7 +2178,6 @@ export class XCadWebGL2Renderer {
         const sceneA = this.ensureSceneReadyForComposite(diffCfg.baseSceneKey);
         const sceneB = this.ensureSceneReadyForComposite(diffCfg.targetSceneKey);
         if (sceneA && sceneB) {
-          usedCompareComposite = true;
           const progs = this.ctx.ensureComparePrograms();
           let tmpA: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
           let tmpB: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
@@ -2300,7 +2299,7 @@ export class XCadWebGL2Renderer {
 
       // Multi-Overlay capture (color & monochrome): composite into transient scratch/accum textures.
       if (compareMode === 'overlay' && options.overlayConfig) {
-        usedCompareComposite = true;
+        usedOverlayComposite = true;
         const overlayCfg = options.overlayConfig;
         const progs = this.ctx.ensureComparePrograms();
         let tmpScratch: { tex: WebGLTexture; fbo: WebGLFramebuffer } | null = null;
@@ -2441,8 +2440,9 @@ export class XCadWebGL2Renderer {
       });
     });
 
-    // Convert composited Compare Diff/Overlay output to perceptual luminance grayscale when monochrome is requested.
-    if (monochrome && usedCompareComposite) {
+    // Convert composited Multi-Overlay output to perceptual luminance grayscale when monochrome is requested.
+    // (Monochrome Diff already renders exact grayscale [0.06, 0.42, 0.74] on pure white [1,1,1,1].)
+    if (monochrome && usedOverlayComposite) {
       const px = result.pixels;
       for (let i = 0; i < px.length; i += 4) {
         const lum = Math.round(0.2126 * px[i]! + 0.7152 * px[i + 1]! + 0.0722 * px[i + 2]!);

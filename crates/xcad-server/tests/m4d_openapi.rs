@@ -448,7 +448,6 @@ async fn openapi_snapshot_read_and_invalid_cursor_or_open_token_guards() {
             Request::builder()
                 .method(Method::POST)
                 .uri("/openapi/v1/sessions/token")
-                .header("x-xcad-user-role", "admin")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({ "sub": "u1", "displayName": "U1", "role": "viewer" }).to_string(),
@@ -648,9 +647,15 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
     assert!(child_exp <= parent_exp);
     assert!(child_json["ttlSecs"].as_u64().unwrap() <= 120);
 
-    // 3. Invalid `sub` (> 128 bytes or containing control chars) MUST return 400 (never silently truncate/collide!).
+    // 3. Invalid `sub` (> 128 bytes or containing control chars, including trailing '\n') MUST return 400.
     let long_sub = "a".repeat(129);
-    for bad_sub in [long_sub.as_str(), "user\nnewline", "user\0nul", "   "] {
+    for bad_sub in [
+        long_sub.as_str(),
+        "victim\n",
+        "user\nnewline",
+        "user\0nul",
+        "   ",
+    ] {
         let bad_resp = app
             .clone()
             .oneshot(
@@ -701,5 +706,32 @@ async fn session_token_minting_enforces_admin_only_watermark_inheritance_exp_cap
         spec["paths"]["/openapi/v1/drawings"]["get"]["responses"]["200"]["content"]
             ["application/json"]["schema"]["$ref"],
         "#/components/schemas/PaginatedDrawings"
+    );
+    assert_eq!(
+        spec["paths"]["/openapi/v1/drawings/{docId}/annotations/{annotationId}"]["patch"]
+            ["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ConflictResponse"
+    );
+    assert_eq!(
+        spec["paths"]["/openapi/v1/drawings/{docId}/annotations/{annotationId}/status"]["post"]
+            ["responses"]["409"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ConflictResponse"
+    );
+    assert_eq!(
+        spec["components"]["schemas"]["CreateAnnotationRequest"]["required"],
+        json!(["kind", "anchorWcs", "geometry"])
+    );
+    assert_eq!(
+        spec["components"]["schemas"]["SessionTokenRequest"]["properties"]["ttlSecs"]["minimum"],
+        60
+    );
+    assert_eq!(
+        spec["components"]["schemas"]["SessionTokenRequest"]["properties"]["ttlSecs"]["maximum"],
+        3600
+    );
+    assert!(
+        spec["paths"]["/openapi/v1/drawings"]["post"]["requestBody"]["content"]
+            ["multipart/form-data"]["schema"]["properties"]["images"]
+            .is_object()
     );
 }

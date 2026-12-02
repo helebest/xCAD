@@ -507,6 +507,12 @@ async fn openapi_issue_session_token_handler(
     Extension(identity): Extension<SessionIdentity>,
     AppJson(body): AppJson<IssueSessionTokenRequest>,
 ) -> Result<(StatusCode, Json<IssuedSessionTokenDto>), ApiError> {
+    let AuthMode::Bearer { ref secret } = state.auth_mode else {
+        return Err(ApiError::bad_request(
+            "Session token issuance requires XCAD_AUTH_MODE=bearer",
+        ));
+    };
+
     if identity.doc_scope.is_some() {
         return Err(AuthError::ForbiddenScope.into());
     }
@@ -515,17 +521,14 @@ async fn openapi_issue_session_token_handler(
         return Err(AuthError::ForbiddenRole.into());
     }
 
-    let AuthMode::Bearer { ref secret } = state.auth_mode else {
+    if body.sub.len() > 128 || body.sub.chars().any(char::is_control) {
         return Err(ApiError::bad_request(
-            "Session token issuance requires XCAD_AUTH_MODE=bearer",
+            "sub must be <= 128 UTF-8 bytes and contain no control characters",
         ));
-    };
-
+    }
     let sub = body.sub.trim();
-    if sub.is_empty() || sub.len() > 128 || sub.chars().any(char::is_control) {
-        return Err(ApiError::bad_request(
-            "sub must be non-empty, <= 128 UTF-8 bytes, and contain no control characters",
-        ));
+    if sub.is_empty() {
+        return Err(ApiError::bad_request("sub must be non-empty"));
     }
     let sub = sub.to_string();
     let display_name = body
@@ -707,16 +710,24 @@ pub fn build_openapi_3_1_spec() -> Value {
                 },
                 "CreateAnnotationRequest": {
                     "type": "object",
-                    "required": ["layoutName", "kind", "geometry"],
+                    "required": ["kind", "anchorWcs", "geometry"],
                     "properties": {
-                        "layoutName": { "type": "string" },
+                        "revId": { "type": ["string", "null"] },
+                        "layoutId": { "type": ["string", "null"] },
+                        "layoutName": { "type": ["string", "null"] },
                         "kind": { "type": "string" },
                         "anchorMode": { "type": "string", "enum": ["entity", "manual_wcs"] },
                         "anchorWcs": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "entityHandleHex": { "type": ["string", "null"] },
+                        "viewportId": { "type": "integer" },
+                        "entityGeomHash32": { "type": "integer" },
+                        "entityBboxWcs": { "type": ["array", "null"], "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
                         "geometry": { "type": "object" },
                         "style": { "type": "object" },
                         "contentText": { "type": "string" },
-                        "severity": { "type": "string" }
+                        "severity": { "type": "string" },
+                        "assignee": { "type": ["string", "null"] },
+                        "snapshotHashHex": { "type": ["string", "null"] }
                     }
                 },
                 "PatchAnnotationRequest": {
@@ -745,7 +756,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "role": { "type": "string", "enum": ["viewer", "designer", "reviewer", "admin"] },
                         "docScope": { "type": ["string", "null"] },
                         "watermarkEnforced": { "type": "boolean" },
-                        "ttlSecs": { "type": "integer", "minimum": 1, "maximum": 86400 }
+                        "ttlSecs": { "type": "integer", "minimum": 60, "maximum": 3600 }
                     }
                 },
                 "SessionTokenResponse": {
@@ -761,6 +772,17 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "role": { "type": "string", "enum": ["viewer", "designer", "reviewer", "admin"] },
                         "docScope": { "type": ["string", "null"] },
                         "watermarkEnforced": { "type": "boolean" }
+                    }
+                },
+                "ConflictResponse": {
+                    "type": "object",
+                    "required": ["error", "message", "conflictingFields", "latest", "deleted"],
+                    "properties": {
+                        "error": { "type": "string" },
+                        "message": { "type": "string" },
+                        "conflictingFields": { "type": "array", "items": { "type": "string" } },
+                        "latest": { "$ref": "#/components/schemas/Annotation" },
+                        "deleted": { "type": "boolean" }
                     }
                 },
                 "ApiError": {
@@ -809,7 +831,10 @@ pub fn build_openapi_3_1_spec() -> Value {
                                 "schema": {
                                     "type": "object",
                                     "required": ["file"],
-                                    "properties": { "file": { "type": "string", "format": "binary" } }
+                                    "properties": {
+                                        "file": { "type": "string", "format": "binary" },
+                                        "images": { "type": "array", "items": { "type": "string", "format": "binary" } }
+                                    }
                                 }
                             }
                         }
@@ -866,7 +891,10 @@ pub fn build_openapi_3_1_spec() -> Value {
                                 "schema": {
                                     "type": "object",
                                     "required": ["file"],
-                                    "properties": { "file": { "type": "string", "format": "binary" } }
+                                    "properties": {
+                                        "file": { "type": "string", "format": "binary" },
+                                        "images": { "type": "array", "items": { "type": "string", "format": "binary" } }
+                                    }
                                 }
                             }
                         }
@@ -961,7 +989,7 @@ pub fn build_openapi_3_1_spec() -> Value {
                         },
                         "409": {
                             "description": "Concurrent field conflict",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConflictResponse" } } }
                         }
                     }
                 }
@@ -981,6 +1009,10 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "200": {
                             "description": "Annotation status updated",
                             "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Annotation" } } }
+                        },
+                        "409": {
+                            "description": "Concurrent status transition conflict",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConflictResponse" } } }
                         }
                     }
                 }

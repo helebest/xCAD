@@ -63,6 +63,7 @@ import {
   type DiffHotspot,
   type DiffVisibilityToggles,
   type DrawingDetailDto,
+  type EmbedBridgeHandlers,
   type EvaluatedMeasurement,
   type HealthStatus,
   type LayoutDto,
@@ -6158,27 +6159,8 @@ watch([activeDocId, activeLayoutName, activeRevId], () => {
   printWindowCropBbox.value = null;
 });
 
-function extractBearerDocScope(token: string | undefined): string | null {
-  if (!token || !token.startsWith('v2.')) return null;
-  const parts = token.split('.');
-  if (parts.length !== 4) return null;
-  const hex = parts[1]!;
-  if (hex.length === 0 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(hex)) return null;
-  try {
-    const bytes = new Uint8Array(hex.length / 2);
-    for (let i = 0; i < hex.length; i += 2) {
-      bytes[i / 2] = Number.parseInt(hex.slice(i, i + 2), 16);
-    }
-    const claims = JSON.parse(new TextDecoder().decode(bytes)) as {
-      doc_scope?: unknown;
-      docScope?: unknown;
-    };
-    const scope = claims.doc_scope ?? claims.docScope;
-    return typeof scope === 'string' && scope.trim().length > 0 ? scope.trim() : null;
-  } catch {
-    return null;
-  }
-}
+const activeDocScope = ref<string | null>(null);
+let embedInitQueue: Promise<unknown> = Promise.resolve();
 
 function handleOpenPrintDialog(): void {
   if (printCropActive.value) {
@@ -6213,6 +6195,7 @@ function createOverlayCaptureCallbacks(
   includeMarkups: boolean,
   includeMeasurements: boolean,
   paperLight: boolean,
+  monochrome: boolean,
 ) {
   const drawMarkups =
     includeMarkups && markupsVisible.value && activeMarkupItems.value.length > 0
@@ -6249,7 +6232,7 @@ function createOverlayCaptureCallbacks(
             null,
             null,
             getViewportClipPolygonRte,
-            { dprOverride: 1, paperLight, drawCalloutLabels: true },
+            { dprOverride: 1, paperLight, monochrome, drawCalloutLabels: true },
           );
           ctx2d.drawImage(tmp, 0, 0, width, height);
         }
@@ -6265,11 +6248,13 @@ async function handleCapturePrintPreview(
     throw new Error('渲染引擎尚未就绪');
   }
   syncWatermarkOverlay();
-  const paperLight = req.plotStyle === 'monochrome' || resolvedTheme.value === 'light';
+  const monochrome = req.plotStyle === 'monochrome';
+  const paperLight = monochrome || resolvedTheme.value === 'light';
   const { drawMarkups, drawMeasurements } = createOverlayCaptureCallbacks(
     req.includeMarkups,
     req.includeMeasurements,
     paperLight,
+    monochrome,
   );
   const res = await viewer.captureViewport({
     scope: req.scope,
@@ -6299,6 +6284,7 @@ function applySessionMetadata(session: {
   userName?: string;
   userRole?: ReviewerRole;
   watermarkEnforced?: boolean;
+  docScope?: string | null;
   embedAllowedOrigins?: string[];
 }): void {
   if (session.authMode) authMode.value = session.authMode;
@@ -6308,6 +6294,9 @@ function applySessionMetadata(session: {
     stampCustomAuthor.value = session.userName;
   }
   if (session.userSub) reviewerSub.value = session.userSub;
+  if (session.docScope !== undefined) {
+    activeDocScope.value = session.docScope;
+  }
   if (session.watermarkEnforced) {
     watermarkEnforced.value = true;
     watermarkEnabled.value = true;
@@ -6316,6 +6305,76 @@ function applySessionMetadata(session: {
     embedAllowedOrigins.value = [...session.embedAllowedOrigins];
   }
   syncWatermarkOverlay();
+}
+
+async function handleSerializedEmbedInit(
+  payload: Parameters<NonNullable<EmbedBridgeHandlers['onInit']>>[0],
+): Promise<{ initialized: boolean; authMode: string; watermarkEnforced: boolean }> {
+  if (payload.bearerToken && typeof client.setAuthToken === 'function') {
+    const prevToken = typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
+    const prevSub = reviewerSub.value;
+    const prevDocScope = activeDocScope.value;
+    client.setAuthToken(payload.bearerToken);
+    let session: Awaited<ReturnType<typeof client.getSession>>;
+    try {
+      session = await client.getSession();
+    } catch (err) {
+      client.setAuthToken(prevToken);
+      throw err;
+    }
+    if (!componentUnmounted && !client.isDisposed()) {
+      const nextDocScope = session.docScope ?? null;
+      const subChanged = Boolean(session.userSub && prevSub && session.userSub !== prevSub);
+      const scopeChanged = Boolean(
+        prevToken && prevToken !== payload.bearerToken && nextDocScope !== prevDocScope,
+      );
+      applySessionMetadata(session);
+      initOrUpdateEmbedBridge();
+      if (subChanged || scopeChanged) {
+        // Always invalidate any in-flight openDrawingById/loadLayout from the prior session,
+        // even when no tabs have mounted yet.
+        loadRequestSeq += 1;
+        if (drawings.value.length > 0) {
+          const openIds = drawings.value.map((d) => d.docId);
+          for (const openId of openIds) {
+            await closeDrawing(openId);
+          }
+        }
+      }
+      collabClient?.dispose();
+      collabClient = null;
+      initCollabClient();
+      const activeCollab = collabClient as CollabRoomClient | null;
+      if (!subChanged && !scopeChanged && activeDocId.value) {
+        activeCollab?.connect(activeDocId.value, activeLayoutName.value);
+      }
+    }
+  }
+  if (payload.theme) {
+    setThemePreference(payload.theme);
+  }
+  if (payload.watermark) {
+    const wm: Partial<WatermarkConfig> = payload.watermark;
+    if (typeof wm.enabled === 'boolean') handleSetWatermarkEnabled(wm.enabled);
+    if (typeof wm.opacity === 'number') handleSetWatermarkOpacity(wm.opacity);
+    if (typeof wm.angleDeg === 'number') handleSetWatermarkAngleDeg(wm.angleDeg);
+  }
+  if (payload.docId) {
+    await openDrawingById(payload.docId, payload.revId, true);
+    if (payload.layoutName && activeDrawing.value) {
+      const match = activeDrawing.value.layouts.find(
+        (l) => l.name.toLowerCase() === payload.layoutName!.toLowerCase(),
+      );
+      if (match) {
+        await loadLayout(match, true);
+      }
+    }
+  }
+  return {
+    initialized: true,
+    authMode: authMode.value,
+    watermarkEnforced: watermarkEnforced.value,
+  };
 }
 
 function initOrUpdateEmbedBridge(): void {
@@ -6335,67 +6394,12 @@ function initOrUpdateEmbedBridge(): void {
   embedBridge = new XCadEmbedBridge({
     ...policy,
     handlers: {
-      onInit: async (payload) => {
-        if (payload.bearerToken && typeof client.setAuthToken === 'function') {
-          const prevToken = typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
-          const prevSub = reviewerSub.value;
-          client.setAuthToken(payload.bearerToken);
-          let session: Awaited<ReturnType<typeof client.getSession>>;
-          try {
-            session = await client.getSession();
-          } catch (err) {
-            client.setAuthToken(prevToken);
-            throw err;
-          }
-          if (!componentUnmounted && !client.isDisposed()) {
-            const subChanged = Boolean(session.userSub && prevSub && session.userSub !== prevSub);
-            const scopeChanged = Boolean(
-              prevToken &&
-                prevToken !== payload.bearerToken &&
-                extractBearerDocScope(prevToken) !== extractBearerDocScope(payload.bearerToken),
-            );
-            applySessionMetadata(session);
-            initOrUpdateEmbedBridge();
-            if ((subChanged || scopeChanged) && drawings.value.length > 0) {
-              const openIds = drawings.value.map((d) => d.docId);
-              for (const openId of openIds) {
-                await closeDrawing(openId);
-              }
-            }
-            collabClient?.dispose();
-            collabClient = null;
-            initCollabClient();
-            const activeCollab = collabClient as CollabRoomClient | null;
-            if (!subChanged && !scopeChanged && activeDocId.value) {
-              activeCollab?.connect(activeDocId.value, activeLayoutName.value);
-            }
-          }
-        }
-        if (payload.theme) {
-          setThemePreference(payload.theme);
-        }
-        if (payload.watermark) {
-          const wm: Partial<WatermarkConfig> = payload.watermark;
-          if (typeof wm.enabled === 'boolean') handleSetWatermarkEnabled(wm.enabled);
-          if (typeof wm.opacity === 'number') handleSetWatermarkOpacity(wm.opacity);
-          if (typeof wm.angleDeg === 'number') handleSetWatermarkAngleDeg(wm.angleDeg);
-        }
-        if (payload.docId) {
-          await openDrawingById(payload.docId, payload.revId, true);
-          if (payload.layoutName && activeDrawing.value) {
-            const match = activeDrawing.value.layouts.find(
-              (l) => l.name.toLowerCase() === payload.layoutName!.toLowerCase(),
-            );
-            if (match) {
-              await loadLayout(match, true);
-            }
-          }
-        }
-        return {
-          initialized: true,
-          authMode: authMode.value,
-          watermarkEnforced: watermarkEnforced.value,
-        };
+      onInit: (payload) => {
+        const next = embedInitQueue
+          .catch(() => {})
+          .then(() => handleSerializedEmbedInit(payload));
+        embedInitQueue = next;
+        return next;
       },
       onOpenDrawing: async ({ docId, revId, layoutName }) => {
         await openDrawingById(docId, revId, true);
@@ -6459,14 +6463,16 @@ function initOrUpdateEmbedBridge(): void {
         }
         syncWatermarkOverlay();
         const opts: CaptureViewportOptions = options ?? {};
+        const monochrome = opts.plotStyle === 'monochrome';
         const paperLight =
-          opts.plotStyle === 'monochrome' ||
+          monochrome ||
           opts.paperThemeOverride === 'light' ||
           resolvedTheme.value === 'light';
         const { drawMarkups, drawMeasurements } = createOverlayCaptureCallbacks(
           opts.includeMarkups !== false,
           opts.includeMeasurements !== false,
           paperLight,
+          monochrome,
         );
         const cap = await viewer.captureViewport({
           ...opts,

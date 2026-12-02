@@ -524,6 +524,7 @@ describe('O-02 / O-04 transient capture FBO, monochrome print shaders, and compo
             authMode: 'bearer',
             user: { sub: 'u-1', displayName: 'Host', role: 'reviewer' },
             watermarkEnforced: true,
+            docScope: 'doc-scoped-99',
             embedAllowedOrigins: ['https://host.example.com'],
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -541,6 +542,7 @@ describe('O-02 / O-04 transient capture FBO, monochrome print shaders, and compo
     const session = await client.getSession();
     expect(session.userName).toBe('Host');
     expect(session.watermarkEnforced).toBe(true);
+    expect(session.docScope).toBe('doc-scoped-99');
     expect(authHeaders[1]).toBe('Bearer v2.secret-token-xyz');
     expect(urls).toEqual([
       'http://127.0.0.1:8090/api/v1/embed/config',
@@ -565,6 +567,23 @@ describe('O-02 / O-04 transient capture FBO, monochrome print shaders, and compo
       }),
     ).toThrow(/incomplete/i);
     expect(ctx.getAllocatedResourceCount()).toBe(beforeHandles);
+
+    // Partial allocation failure: 2nd createRenderbuffer returns null -> already-allocated FBO + 1st RBO are freed with 0 leaks!
+    gl.checkFramebufferStatus = () => 0x8cd5;
+    let rbCalls = 0;
+    const origCreateRb = gl.createRenderbuffer;
+    gl.createRenderbuffer = () => {
+      rbCalls += 1;
+      if (rbCalls === 2) return null;
+      return origCreateRb.call(gl);
+    };
+    expect(() =>
+      ctx.withTransientCaptureFbo(256, 256, 4, () => {
+        // should never draw on partial allocation failure
+      }),
+    ).toThrow(/Renderbuffer/i);
+    expect(ctx.getAllocatedResourceCount()).toBe(beforeHandles);
+    gl.createRenderbuffer = origCreateRb;
     ctx.dispose();
   });
 

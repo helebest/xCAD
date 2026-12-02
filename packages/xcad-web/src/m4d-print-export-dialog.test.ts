@@ -245,6 +245,7 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     cam.fitExtents([0, 0, 100, 100], 0.1);
 
     const drawnTexts: string[] = [];
+    const strokeStyles: string[] = [];
     const fakeCtx = {
       save: vi.fn(),
       restore: vi.fn(),
@@ -257,7 +258,7 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
       arc: vi.fn(),
       rect: vi.fn(),
       roundRect: vi.fn(),
-      stroke: vi.fn(),
+      stroke: vi.fn(() => strokeStyles.push(String(fakeCtx.strokeStyle))),
       fill: vi.fn(),
       setLineDash: vi.fn(),
       measureText: vi.fn((txt: string) => ({ width: txt.length * 8 })),
@@ -319,11 +320,88 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     const count = drawMeasurementOverlay(fakeCanvas, cam, [item], null, null, undefined, {
       dprOverride: 1,
       paperLight: true,
+      monochrome: false,
       drawCalloutLabels: true,
     });
     expect(count).toBe(1);
     expect(fakeCanvas.width).toBe(800);
     expect(fakeCanvas.height).toBe(600);
     expect(drawnTexts).toContain('50.00 mm');
+    // Color light-paper export MUST preserve semantic stroke color rather than forcing black!
+    expect(strokeStyles).not.toContain('black');
+
+    // Off-viewport measurement MUST be culled instead of piling along the border!
+    const lengthRecord = item.record;
+    if (lengthRecord.kind !== 'length') throw new Error('expected length record');
+    const offscreenItem: EvaluatedMeasurement = {
+      ...item,
+      record: {
+        ...lengthRecord,
+        id: 'm-offscreen',
+        p0Rte: [5000, 5000],
+        p1Rte: [5050, 5000],
+      },
+      primaryFormatted: '999.00 mm',
+    };
+    drawnTexts.length = 0;
+    strokeStyles.length = 0;
+    drawMeasurementOverlay(fakeCanvas, cam, [item, offscreenItem], null, null, undefined, {
+      dprOverride: 1,
+      paperLight: true,
+      monochrome: true,
+      drawCalloutLabels: true,
+    });
+    expect(drawnTexts).toContain('50.00 mm');
+    expect(drawnTexts).not.toContain('999.00 mm');
+    expect(strokeStyles).toContain('black');
+  });
+
+  it('PrintExportDialog preserves manual watermark toggle across doc/layout changes and renders decode error visibly', async () => {
+    const capturePreview = vi.fn(
+      async (req: PrintExportRequest): Promise<PrintExportPreviewResult> => ({
+        width: 800,
+        height: 600,
+        dataUrl: MOCK_DATA_URL,
+        blob: new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
+        watermarkApplied: req.includeWatermark,
+      }),
+    );
+
+    const wrapper = mount(PrintExportDialog, {
+      props: {
+        open: true,
+        docId: 'doc-1',
+        revId: 'rev-1',
+        docTitle: 'Plan.dwg',
+        layoutName: 'Model',
+        watermarkEnabled: false,
+        watermarkEnforced: false,
+        capturePreview,
+      },
+      attachTo: document.body,
+    });
+    await flushPromises();
+
+    // User manually turns watermark ON inside open dialog
+    const wmSwitch = wrapper.get('[data-testid="toggle-print-watermark"]');
+    await wmSwitch.setValue(true);
+    await flushPromises();
+    expect((wmSwitch.element as HTMLInputElement).checked).toBe(true);
+
+    // Changing layoutName while dialog stays open refreshes preview WITHOUT overwriting user's watermark toggle!
+    await wrapper.setProps({ layoutName: 'Layout1' });
+    await flushPromises();
+    expect((wmSwitch.element as HTMLInputElement).checked).toBe(true);
+
+    // Simulate image decode failure during print -> error banner renders visibly even though preview is non-null!
+    const origDecode = HTMLImageElement.prototype.decode;
+    HTMLImageElement.prototype.decode = vi.fn().mockRejectedValue(new Error('corrupt image'));
+    await wrapper.get('[data-testid="btn-trigger-print"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="print-preview-error"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="print-preview-error"]').text()).toContain('解码失败');
+
+    HTMLImageElement.prototype.decode = origDecode;
+    wrapper.unmount();
   });
 });

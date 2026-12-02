@@ -1024,6 +1024,13 @@ export class SharedGpuContext {
     return { width: w, height: h, bitmap, imageData };
   }
 
+  /** Returns the GPU hardware `GL_MAX_RENDERBUFFER_SIZE` (fallback `4096` if unavailable). */
+  getMaxRenderbufferSize(): number {
+    if (this.disposed || this.contextLost) return 4096;
+    const raw = Number(this.gl.getParameter(this.gl.MAX_RENDERBUFFER_SIZE ?? 0x84e8) ?? 4096);
+    return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 4096;
+  }
+
   /**
    * Allocates an isolated transient offscreen capture FBO (with adaptive `2x/4x` MSAA +
    * single-sample resolve FBO), executes `drawFn(fboTarget, w, h)`, blits MSAA -> resolve,
@@ -1044,9 +1051,7 @@ export class SharedGpuContext {
       throw new Error('SharedGpuContext is unavailable for offscreen capture');
     }
     const gl = this.gl;
-    const rawMaxRb = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE ?? 0x84e8) ?? 4096);
-    const maxDim =
-      Number.isFinite(rawMaxRb) && rawMaxRb > 0 ? Math.min(Math.floor(rawMaxRb), 4096) : 4096;
+    const maxDim = Math.min(this.getMaxRenderbufferSize(), 4096);
 
     let w = Math.max(1, Math.floor(requestedWidth));
     let h = Math.max(1, Math.floor(requestedHeight));
