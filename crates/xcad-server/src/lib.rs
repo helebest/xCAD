@@ -3,8 +3,10 @@ pub mod auth;
 pub mod collab;
 pub mod converter;
 pub mod drift;
+pub mod openapi;
 pub mod raster;
 pub mod scheduler;
+pub mod static_host;
 
 use crate::auth::{
     authorize_request_identity, now_unix_secs, AuthError, AuthMode, SessionIdentity,
@@ -70,6 +72,8 @@ pub struct ServerConfig {
     pub watermark_force: bool,
     /// Explicit parent origins permitted to embed xCAD via `iframe` (`XCAD_EMBED_ALLOWED_ORIGINS`).
     pub embed_allowed_origins: Vec<String>,
+    /// Optional static frontend bundle directory (`XCAD_STATIC_DIR` or `./web-dist`, `S-01`).
+    pub static_dir: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -83,6 +87,7 @@ impl ServerConfig {
             progressive_threshold_prims: xcad_vectorizer::COMPACT_PRIMITIVE_THRESHOLD,
             watermark_force: false,
             embed_allowed_origins: Vec::new(),
+            static_dir: None,
         }
     }
 }
@@ -106,6 +111,7 @@ pub struct AppState {
     pub progressive_threshold_prims: usize,
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
+    pub static_root: Option<Arc<PathBuf>>,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     _ephemeral_dir: Option<Arc<TempDir>>,
 }
@@ -124,6 +130,12 @@ impl AppState {
         let pack = Arc::new(PackStore::open(pack_dir)?);
         let scheduler = Arc::new(ConversionScheduler::new(config.max_concurrent_conversions));
         let collab = Arc::new(CollabHub::new());
+        let embed_allowed_origins =
+            static_host::sanitize_embed_allowed_origins(&config.embed_allowed_origins);
+        let static_root = match config.static_dir {
+            Some(dir) if dir.is_dir() => std::fs::canonicalize(&dir).ok().map(Arc::new),
+            _ => None,
+        };
 
         let state = Self {
             repo,
@@ -135,7 +147,8 @@ impl AppState {
             max_upload_bytes: config.max_upload_bytes,
             progressive_threshold_prims: config.progressive_threshold_prims,
             watermark_force: config.watermark_force,
-            embed_allowed_origins: Arc::new(config.embed_allowed_origins),
+            embed_allowed_origins: Arc::new(embed_allowed_origins),
+            static_root,
             clock: Arc::new(now_unix_secs),
             _ephemeral_dir: None,
         };
@@ -857,6 +870,26 @@ pub struct SessionResponseDto {
     pub embed_allowed_origins: Vec<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedConfigDto {
+    pub auth_mode: &'static str,
+    pub watermark_enforced: bool,
+    pub embed_allowed_origins: Vec<String>,
+}
+
+async fn embed_config_handler(State(state): State<AppState>) -> Json<EmbedConfigDto> {
+    let auth_mode = match state.auth_mode {
+        AuthMode::Open => "open",
+        AuthMode::Bearer { .. } => "bearer",
+    };
+    Json(EmbedConfigDto {
+        auth_mode,
+        watermark_enforced: state.watermark_force,
+        embed_allowed_origins: (*state.embed_allowed_origins).clone(),
+    })
+}
+
 async fn session_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
@@ -881,10 +914,12 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
         return next.run(req).await;
     }
 
-    // Strictly scope auth interception to `/api/v1/*` (exempt `/api/v1/health`)
+    // Strictly scope auth interception to `/api/v1/*` (exempt `/api/v1/health` and `/api/v1/embed/config`)
     // and `/openapi/v1/*` (exempt `GET /openapi/v1/openapi.json`).
     // `/ws/v1/collab`, `/healthz`, and static routes pass through untouched.
-    let requires_api_auth = (path.starts_with("/api/v1/") && path != "/api/v1/health")
+    let requires_api_auth = (path.starts_with("/api/v1/")
+        && path != "/api/v1/health"
+        && path != "/api/v1/embed/config")
         || (path.starts_with("/openapi/v1/")
             && !(method == Method::GET && path == "/openapi/v1/openapi.json"));
     if !requires_api_auth {
@@ -2847,9 +2882,10 @@ async fn get_search_xcf_handler(
 /// Builds the Axum router with explicit `AppState`.
 /// CORS middleware is mounted outermost (last `.layer(...)`) so `OPTIONS` preflight never hits auth `401`.
 pub fn build_app_router_with_state(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/healthz", get(health_handler))
         .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/embed/config", get(embed_config_handler))
         .route("/api/v1/session", get(session_handler))
         .route("/ws/v1/collab", get(collab::ws_collab_handler))
         .route(
@@ -2924,7 +2960,14 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         .route(
             "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf",
             get(get_search_xcf_handler),
-        )
+        );
+    let router = openapi::mount_openapi_routes(router);
+    let router = if state.static_root.is_some() {
+        router.fallback(static_host::static_fallback_handler)
+    } else {
+        router
+    };
+    router
         .layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES))
         .layer(middleware::from_fn_with_state(
             state.clone(),

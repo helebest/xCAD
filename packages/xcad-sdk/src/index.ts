@@ -108,6 +108,9 @@ export * from './markup/deserialize.js';
 export * from './markup/manager.js';
 export * from './collab/collab-client.js';
 export * from './collab/snapshot-crop.js';
+export * from './watermark.js';
+export * from './capture.js';
+export * from './embed-bridge.js';
 export { CadCamera } from './camera.js';
 export {
   ATLAS_SIZE,
@@ -167,10 +170,16 @@ export {
   computeHairlineCutoff01mm,
   computeImageClipStencilFunc,
   resolveEffectiveImageHash,
+  type CaptureSceneRenderOptions,
   type Pass2Batch,
+  type SceneRenderPassOptions,
   type TileGpuSlot,
 } from './renderer.js';
-export { XCadViewer, type LoadSceneOptions } from './viewer.js';
+export {
+  XCadViewer,
+  type CaptureViewerViewportOptions,
+  type LoadSceneOptions,
+} from './viewer.js';
 export {
   SharedXcfWorkerBridge,
   makeSceneKey,
@@ -188,7 +197,7 @@ export {
 export class XCadClient {
   private readonly baseUrl: string;
   private readonly fetchFn: typeof fetch;
-  private readonly authToken: string | undefined;
+  private authToken: string | undefined;
   private userSub: string | undefined;
   private userName: string | undefined;
   private userRole: ReviewerRole | undefined;
@@ -201,6 +210,13 @@ export class XCadClient {
     this.userSub = options.userSub;
     this.userName = options.userName;
     this.userRole = options.userRole;
+  }
+
+  /** Updates the in-memory Bearer token (used by `XCadEmbedBridge` `xcad:init` handoff). */
+  setAuthToken(token: string | undefined): void {
+    this.assertActive();
+    const trimmed = token?.trim();
+    this.authToken = trimmed && trimmed.length > 0 ? trimmed : undefined;
   }
 
   /** Updates Open-mode reviewer identity headers (`X-XCad-User-*`, RFC 3986 encoded). */
@@ -605,6 +621,34 @@ export class XCadClient {
     return response.blob();
   }
 
+  /** Queries public pre-auth embed policy (`GET /api/v1/embed/config`) for Bearer-mode iframe bootstrap (`S-02`). */
+  async getEmbedConfig(): Promise<{
+    authMode: 'open' | 'bearer';
+    watermarkEnforced: boolean;
+    embedAllowedOrigins: string[];
+  }> {
+    this.assertActive();
+    const response = await this.fetchFn(this.resolveUrl('/api/v1/embed/config'), {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to fetch embed config'));
+    }
+    const raw = (await response.json()) as {
+      authMode?: string;
+      watermarkEnforced?: boolean;
+      embedAllowedOrigins?: string[];
+    };
+    return {
+      authMode: raw.authMode === 'bearer' ? 'bearer' : 'open',
+      watermarkEnforced: Boolean(raw.watermarkEnforced),
+      embedAllowedOrigins: Array.isArray(raw.embedAllowedOrigins)
+        ? raw.embedAllowedOrigins.map(String)
+        : [],
+    };
+  }
+
   /** Queries `GET /api/v1/session` for active auth mode, reviewer role, and watermark policy. */
   async getSession(): Promise<SessionInfoDto> {
     this.assertActive();
@@ -622,6 +666,7 @@ export class XCadClient {
       userName?: string;
       userRole?: ReviewerRole;
       watermarkEnforced?: boolean;
+      docScope?: string | null;
       embedAllowedOrigins?: string[];
     };
     const out: SessionInfoDto = {
@@ -630,6 +675,7 @@ export class XCadClient {
       userName: raw.user?.displayName ?? raw.userName ?? '审图员',
       userRole: raw.user?.role ?? raw.userRole ?? 'reviewer',
       watermarkEnforced: Boolean(raw.watermarkEnforced),
+      docScope: typeof raw.docScope === 'string' && raw.docScope.trim().length > 0 ? raw.docScope.trim() : null,
     };
     if (raw.embedAllowedOrigins) {
       out.embedAllowedOrigins = raw.embedAllowedOrigins;

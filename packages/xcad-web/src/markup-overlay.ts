@@ -563,6 +563,13 @@ function drawRemoteCursors(
  * 5-state drift guides, remote Grip drag ghost geometry, and remote reviewer cursor nameplates
  * onto a DPR-scaled 2D overlay canvas using semantic CSS tokens exclusively.
  */
+export interface DrawMarkupOverlayOptions {
+  /** Override backing-store DPR (pass `1` for offscreen high-DPI capture canvases). */
+  dprOverride?: number;
+  /** Use crisp light-paper halo (`white`) & dark text (`black`) when compositing onto white print paper. */
+  paperLight?: boolean;
+}
+
 export function drawMarkupOverlay(
   canvas: HTMLCanvasElement,
   camera: CadCamera,
@@ -573,8 +580,14 @@ export function drawMarkupOverlay(
   draft: MarkupDraftOverlay | null,
   getViewportClipPolygonWcs?: (viewportId: number) => readonly [number, number][] | null,
   collab?: MarkupCollabOverlayData,
+  options?: DrawMarkupOverlayOptions,
 ): number {
-  const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
+  const dpr =
+    options?.dprOverride !== undefined && Number.isFinite(options.dprOverride) && options.dprOverride > 0
+      ? options.dprOverride
+      : typeof window !== 'undefined'
+        ? Math.max(1, window.devicePixelRatio || 1)
+        : 1;
   const cssW = Math.max(1, Math.round(camera.viewportWidth));
   const cssH = Math.max(1, Math.round(camera.viewportHeight));
   const pxW = Math.round(cssW * dpr);
@@ -597,10 +610,11 @@ export function drawMarkupOverlay(
     return 0;
   }
 
-  const haloColor = readSemanticTokenColor('--color-background');
+  const paperLight = Boolean(options?.paperLight);
+  const haloColor = paperLight ? 'white' : readSemanticTokenColor('--color-background');
   const gripBlue = readSemanticTokenColor('--color-markup-blue');
-  const surfaceColor = readSemanticTokenColor('--color-surface-elevated');
-  const fgColor = readSemanticTokenColor('--color-foreground');
+  const surfaceColor = paperLight ? 'white' : readSemanticTokenColor('--color-surface-elevated');
+  const fgColor = paperLight ? 'black' : readSemanticTokenColor('--color-foreground');
   const warningColor = readSemanticTokenColor('--color-status-warning');
   const dangerColor = readSemanticTokenColor('--color-status-danger');
 

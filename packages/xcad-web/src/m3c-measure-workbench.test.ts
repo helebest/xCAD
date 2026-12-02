@@ -386,7 +386,7 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     const client = createStubClient();
     const wrapper = mount(App, { props: { client }, attachTo: document.body });
 
-    expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(7);
+    expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
     const measureBtn = wrapper.get('[data-testid="tool-measure"]');
     expect(measureBtn.attributes('aria-pressed')).toBe('false');
     expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);

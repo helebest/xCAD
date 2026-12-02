@@ -174,6 +174,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(rail.classes().join(' ')).toContain('overflow-y-auto');
     const railTestIds = rail.findAll('button').map((b) => b.attributes('data-testid'));
     expect(railTestIds).toEqual([
+      'tool-export-print',
       'tool-fit',
       'tool-zoom-window',
       'tool-fullscreen',

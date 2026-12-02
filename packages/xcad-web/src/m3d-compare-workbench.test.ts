@@ -291,7 +291,7 @@ describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
     });
     await flushPromises();
 
-    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(7);
+    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(8);
     const compareBtn = wrapper.get('[data-testid="btn-compare-drawings"]');
     expect(compareBtn.attributes('aria-pressed')).toBe('false');
     expect(wrapper.find('[data-testid="compare-reg-canvas"]').exists()).toBe(true);

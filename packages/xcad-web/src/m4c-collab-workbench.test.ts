@@ -542,8 +542,8 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     });
     await flushPromises();
 
-    // Left tool rail MUST stay strictly 7 entries in M4c
-    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(7);
+    // Left tool rail holds the complete 8 entries in M4d (export-print added as 1st entry)
+    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(8);
 
     // Open MarkupListPanel & select the annotation
     await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');

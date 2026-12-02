@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { RiLockLine } from '@remixicon/vue';
 import type { BackgroundTheme, HealthStatus } from '@xcad/sdk';
 import { Dialog } from './ui/dialog';
 import { Slider } from './ui/slider';
@@ -16,6 +17,10 @@ const props = withDefaults(
     lineweightScale?: number;
     showText?: boolean;
     showMinimap?: boolean;
+    watermarkEnabled?: boolean;
+    watermarkEnforced?: boolean;
+    watermarkOpacity?: number;
+    watermarkAngleDeg?: number;
     wasmHandshake: string;
     wasmError: string | null;
     serverHealth: HealthStatus | null;
@@ -27,6 +32,10 @@ const props = withDefaults(
     lineweightScale: 1.0,
     showText: true,
     showMinimap: true,
+    watermarkEnabled: false,
+    watermarkEnforced: false,
+    watermarkOpacity: 0.16,
+    watermarkAngleDeg: -28,
   },
 );
 
@@ -38,12 +47,20 @@ const emit = defineEmits<{
   commitLineweightScale: [];
   'update:showText': [value: boolean];
   'update:showMinimap': [value: boolean];
+  'update:watermarkEnabled': [value: boolean];
+  'update:watermarkOpacity': [value: number];
+  'update:watermarkAngleDeg': [value: number];
 }>();
 
 function handleThemeChange(val: string): void {
   if (val === 'dark' || val === 'light' || val === 'gray' || val === 'system') {
     emit('update:themePreference', val);
   }
+}
+
+function handleWatermarkToggle(val: boolean): void {
+  if (props.watermarkEnforced) return;
+  emit('update:watermarkEnabled', val);
 }
 </script>
 
@@ -150,6 +167,88 @@ function handleThemeChange(val: string): void {
         data-testid="toggle-show-minimap"
         @update:model-value="emit('update:showMinimap', $event)"
       />
+    </div>
+
+    <div class="flex flex-col gap-2.5 px-4 py-3 border-b border-border" data-testid="watermark-settings-section">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-col gap-0.5">
+          <label for="toggle-watermark" class="text-body font-medium text-foreground">
+            防截屏动态水印
+          </label>
+          <div
+            v-if="props.watermarkEnforced"
+            class="inline-flex items-center gap-1 text-meta text-status-warning"
+            data-testid="watermark-enforced-badge"
+          >
+            <RiLockLine class="w-3 h-3 shrink-0" aria-hidden="true" />
+            <span>已由服务端策略强制锁定，不可关闭</span>
+          </div>
+          <div v-else class="text-meta text-text-secondary">
+            预览、区域截图与打印三端一致斜向平铺
+          </div>
+        </div>
+        <Switch
+          id="toggle-watermark"
+          :model-value="props.watermarkEnforced || props.watermarkEnabled"
+          :disabled="props.watermarkEnforced"
+          data-testid="toggle-watermark"
+          @update:model-value="handleWatermarkToggle"
+        />
+      </div>
+
+      <div
+        v-if="props.watermarkEnforced || props.watermarkEnabled"
+        class="flex flex-wrap items-center justify-between gap-3 pt-1"
+      >
+        <label for="watermark-opacity-slider" class="text-control text-text-secondary">
+          水印不透明度
+        </label>
+        <div class="inline-flex items-center gap-2">
+          <Slider
+            id="watermark-opacity-slider"
+            :model-value="props.watermarkOpacity"
+            :min="props.watermarkEnforced ? 0.08 : 0.04"
+            :max="0.4"
+            :step="0.02"
+            :decimals="2"
+            data-testid="watermark-opacity-slider"
+            @update:model-value="emit('update:watermarkOpacity', $event)"
+          />
+          <span
+            class="min-w-[38px] text-right font-mono text-control text-foreground tabular-nums"
+            data-testid="watermark-opacity-readout"
+          >
+            {{ Math.round(props.watermarkOpacity * 100) }}%
+          </span>
+        </div>
+      </div>
+
+      <div
+        v-if="props.watermarkEnforced || props.watermarkEnabled"
+        class="flex flex-wrap items-center justify-between gap-3"
+      >
+        <label for="watermark-angle-slider" class="text-control text-text-secondary">
+          水印倾斜角度
+        </label>
+        <div class="inline-flex items-center gap-2">
+          <Slider
+            id="watermark-angle-slider"
+            :model-value="props.watermarkAngleDeg"
+            :min="-45"
+            :max="45"
+            :step="1"
+            :decimals="0"
+            data-testid="watermark-angle-slider"
+            @update:model-value="emit('update:watermarkAngleDeg', $event)"
+          />
+          <span
+            class="min-w-[38px] text-right font-mono text-control text-foreground tabular-nums"
+            data-testid="watermark-angle-readout"
+          >
+            {{ Math.round(props.watermarkAngleDeg) }}°
+          </span>
+        </div>
+      </div>
     </div>
 
     <div class="flex flex-col px-4 pt-2.5 pb-3.5 gap-1.5" data-testid="diagnostics-section">

@@ -285,6 +285,7 @@ export interface SessionInfoDto {
   userName: string;
   userRole: ReviewerRole;
   watermarkEnforced: boolean;
+  docScope?: string | null;
   embedAllowedOrigins?: string[];
 }
 
