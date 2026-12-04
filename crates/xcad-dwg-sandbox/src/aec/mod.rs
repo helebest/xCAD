@@ -11,6 +11,7 @@ pub mod bitstream;
 pub mod cipher;
 pub mod class_registry;
 pub mod mep;
+pub mod sheet;
 pub mod topology;
 
 use arch::parse_arch_entity_with_proxy;
@@ -145,14 +146,48 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         return;
     }
 
+    // Track layout block names so we solve each layout once and sync its mirror block without double work.
+    let layout_block_names: HashSet<String> = doc
+        .layouts
+        .iter()
+        .map(|l| l.block_name.to_ascii_uppercase())
+        .collect();
+
+    let has_sheet = doc.blocks.values().any(|b| {
+        b.entities.iter().any(|e| {
+            matches!(
+                &e.kind,
+                CadEntityKind::CustomProxy(c)
+                    if AecClassKind::from_dxf_name(&c.dxf_class_name) == Some(AecClassKind::Sheet)
+            )
+        })
+    }) || doc.layouts.iter().any(|l| {
+        l.entities.iter().any(|e| {
+            matches!(
+                &e.kind,
+                CadEntityKind::CustomProxy(c)
+                    if AecClassKind::from_dxf_name(&c.dxf_class_name) == Some(AecClassKind::Sheet)
+            )
+        })
+    });
+    let snapshot_blocks = if has_sheet {
+        doc.blocks
+            .iter()
+            .filter(|(k, _)| !layout_block_names.contains(&k.to_ascii_uppercase()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    } else {
+        std::collections::BTreeMap::new()
+    };
+
     // Read-only metadata snapshot for handle/codepage/layer/symbol-table lookups during expansion.
     let snapshot_doc = CadDocument {
         source_format: doc.source_format.clone(),
         header: doc.header.clone(),
         layers: doc.layers.clone(),
         linetypes: Vec::new(),
-        styles: Vec::new(),
-        blocks: std::collections::BTreeMap::new(),
+        styles: doc.styles.clone(),
+        blocks: snapshot_blocks,
         layouts: Vec::new(),
         layer_table_order: doc.layer_table_order.clone(),
         linetype_table_order: doc.linetype_table_order.clone(),
@@ -160,18 +195,15 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         style_handle_names: doc.style_handle_names.clone(),
         layer_handle_names: doc.layer_handle_names.clone(),
         image_defs: std::collections::BTreeMap::new(),
+        insert_spatial_filters: std::collections::BTreeMap::new(),
+        style_meta: std::collections::BTreeMap::new(),
+        linetype_complex_elements: std::collections::BTreeMap::new(),
+        polyline_vertex_widths: std::collections::BTreeMap::new(),
     };
 
     let mut new_styles: Vec<CadTextStyle> = Vec::new();
     let mut needs_hidden_linetype = false;
     let mut remaining_entity_budget = MAX_DOCUMENT_EXPANDED_ENTITIES;
-
-    // Track layout block names so we solve each layout once and sync its mirror block without double work.
-    let layout_block_names: HashSet<String> = doc
-        .layouts
-        .iter()
-        .map(|l| l.block_name.to_ascii_uppercase())
-        .collect();
 
     // 1. Expand & topology-solve every non-layout CadBlock definition ONCE.
     for (blk_name, blk) in &mut doc.blocks {
@@ -835,6 +867,36 @@ mod tests {
                 w.write_rc(1);
                 w.write_2rd([0.0, 0.0]);
             }
+            AecClassKind::DrawingName => {
+                write_basic_hdr(&mut w);
+                w.write_bs(2);
+                w.write_3bd([0.0, 0.0, 0.0]);
+                w.write_string("FLOOR PLAN");
+                w.write_string("1:100");
+                w.write_bd(0.0);
+                w.write_bd(5.0);
+                w.write_bd(3.5);
+                w.write_bd(0.7);
+                w.write_bd(0.7);
+                w.push_handle(0);
+                w.push_handle(0);
+                w.write_bit(1);
+                w.write_bs(1);
+                w.write_bs(7);
+                w.write_3bd([1000.0, 500.0, 0.0]);
+            }
+            AecClassKind::Arrow => {
+                write_basic_hdr(&mut w);
+                w.write_rc(1);
+                w.push_handle(0);
+                w.write_bd(3.0);
+                w.write_rc(2);
+                w.write_rc(1);
+                w.write_string("UP");
+                w.write_3bd([500.0, 150.0, 0.0]);
+                w.write_curve_loop_2d(false, &[([0.0, 0.0], 0.0), ([1000.0, 0.0], 0.0)]);
+                w.write_bd(3.0);
+            }
             AecClassKind::HvacDuct => {
                 write_prop_map_hdr(&mut w, [0.0, 0.0, 3200.0], [3000.0, 0.0, 3200.0], 500.0);
                 write_pipe_base_empty(&mut w);
@@ -894,6 +956,86 @@ mod tests {
                 write_prop_map_hdr(&mut w, [0.0, 0.0, 2900.0], [3000.0, 0.0, 2900.0], 300.0);
                 write_pipe_base_empty(&mut w);
                 w.write_bs(1);
+            }
+            AecClassKind::EFitting => {
+                w.write_rc(6);
+                w.write_bd(100.0);
+                w.write_bd(0.0);
+                w.write_rc(0);
+                w.write_bl(0);
+                w.write_string("TDBXDATAMAP_BLOCK_BEGIN_");
+                w.write_string("Mid$point3d");
+                w.write_bl(0x4005);
+                w.write_3bd([0.0, 0.0, 2800.0]);
+                w.write_string("connectPoint1$point3d");
+                w.write_bl(0x4005);
+                w.write_3bd([1000.0, 0.0, 2800.0]);
+                w.write_string("connectPoint2$point3d");
+                w.write_bl(0x4005);
+                w.write_3bd([0.0, 1000.0, 2800.0]);
+                w.write_string("B$double");
+                w.write_bl(5);
+                w.write_bd(300.0);
+                w.write_string("TDBXDATAMAP_BLOCK_END_");
+            }
+            AecClassKind::Sheet => {
+                write_basic_hdr(&mut w);
+                w.write_rc(1); // sheet_ver = 1 (< 5 -> no top sub_ver)
+                               // default CellAttr ver=1 (<3), mask=0
+                w.write_rc(1);
+                w.write_rc(0);
+                // outer_border LineStyle ver=1 (<2), mode=0
+                w.write_rc(1);
+                w.write_rc(0);
+                // inner_horiz LineStyle ver=1 (<2), mode=0
+                w.write_rc(1);
+                w.write_rc(0);
+                // TitleHeader: Row(ver=1, LineStyle(1,0), row_type=0, row_h=8, extra=0), Cell(ver=1, merge=0, CellAttr(1,0), ""), ver=1, show_title=0
+                w.write_rc(1);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_rc(0);
+                w.write_bd(8.0);
+                w.write_rc(0);
+                w.write_rc(1);
+                w.write_bs(0);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_string("");
+                w.write_rc(1);
+                w.write_rc(0);
+                // n_cols = 1 (u8 for sheet_ver=1)
+                w.write_rc(1);
+                // Col ver=1: CellAttr(1,0), LineStyle(1,0), flags=0, width=20
+                w.write_rc(1);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_rc(0);
+                w.write_bd(20.0);
+                // n_rows = 1 (u8)
+                w.write_rc(1);
+                // Row ver=1: LineStyle(1,0), row_type=0, row_h=8, extra=0
+                w.write_rc(1);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_rc(0);
+                w.write_bd(8.0);
+                w.write_rc(0);
+                // n_merged = 0 (u16)
+                w.write_bs(0);
+                // 1x Cell ver=1: merge=0, CellAttr(1,0), "A1"
+                w.write_rc(1);
+                w.write_bs(0);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_string("A1");
+                // default_row_h, corner_mode, ins_pt, rot_rad
+                w.write_bd(8.0);
+                w.write_rc(1);
+                w.write_3bd([0.0, 0.0, 0.0]);
+                w.write_bd(0.0);
             }
         }
         w.finish(kind.canonical_dxf_name())

@@ -497,6 +497,13 @@ pub(crate) fn parse_arch_entity_with_proxy(
         AecClassKind::MultiLeader => {
             parse_multileader(raw, &header, common, doc).map(ArchParsedItem::Entities)
         }
+        AecClassKind::Sheet => {
+            crate::aec::sheet::parse_sheet(raw, &header, common, doc).map(ArchParsedItem::Entities)
+        }
+        AecClassKind::DrawingName => {
+            parse_drawing_name(raw, &header, common, doc).map(ArchParsedItem::Entities)
+        }
+        AecClassKind::Arrow => parse_arrow(raw, &header, common, doc).map(ArchParsedItem::Entities),
         _ => Err(AecError::InvalidPayload("non-architectural class kind")),
     }?;
     validate_arch_parsed_item(&item)?;
@@ -3076,12 +3083,34 @@ fn parse_aec_text(
         (0.0, 0.0)
     };
 
+    let s = header.paper_scale();
     let h = if height > 1.0e-4 {
-        height
+        if height < 500.0 {
+            height * s
+        } else {
+            height
+        }
     } else {
-        3.5 * header.paper_scale()
+        3.5 * s
     };
     let style = resolve_style_name(doc, style_id);
+    let style_rec = if style_id != 0 {
+        doc.style_handle_names.get(&style_id).and_then(|name| {
+            doc.styles
+                .iter()
+                .find(|st| st.name.eq_ignore_ascii_case(name))
+        })
+    } else {
+        None
+    };
+    let width_factor = style_rec
+        .map(|st| st.width_factor)
+        .filter(|wf| wf.is_finite() && *wf > 1.0e-4)
+        .unwrap_or(0.7);
+    let oblique_rad = style_rec
+        .map(|st| st.oblique_rad)
+        .filter(|ob| ob.is_finite())
+        .unwrap_or(0.0);
     let mut out = Vec::new();
 
     // Optional background wipeout mask
@@ -3131,22 +3160,26 @@ fn parse_aec_text(
             4 => (0, 2),
             5 => (1, 2),
             6 => (2, 2),
-            8 => (1, 0),
-            9 => (2, 0),
+            7 => (0, 1),
+            8 => (1, 1),
+            9 => (2, 1),
             _ => (0, 0),
         };
-        out.push(make_text(
-            common,
-            [pos[0], pos[1]],
-            pos[2],
-            h,
-            rot,
-            0.7,
-            horiz_align,
-            vert_align,
-            style,
-            text_str,
-        ));
+        out.push(CadEntity {
+            common: common.clone(),
+            kind: CadEntityKind::Text {
+                ins_pt: [pos[0], pos[1], pos[2]],
+                align_pt: [pos[0], pos[1]],
+                height: h.max(1.0),
+                rotation_rad: rot,
+                width_factor,
+                oblique_rad,
+                horiz_align,
+                vert_align,
+                style,
+                raw_text: text_str,
+            },
+        });
     }
 
     Ok(out)
@@ -3208,10 +3241,10 @@ fn parse_multileader(
 ) -> Result<Vec<CadEntity>, AecError> {
     let symb = AecSymbWithTextHeader::read(raw, &header.stamp)?;
     let ml_ver = raw.read_rc()?;
-    if ml_ver == 0 || ml_ver > 4 {
+    if ml_ver == 0 || ml_ver > 5 {
         return Err(AecError::UnsupportedVersion(u16::from(ml_ver)));
     }
-    let cur = AecCipherCursor::for_segment(raw, u16::from(ml_ver), 4, &header.stamp)?;
+    let cur = AecCipherCursor::for_segment(raw, u16::from(ml_ver), 5, &header.stamp)?;
     let _ml_flags = cur.read_u8(raw)?;
     let shelf_pt = cur.read_point2d(raw)?;
     let shelf_len_paper = cur.read_f64(raw)?;
@@ -3219,6 +3252,9 @@ fn parse_multileader(
     let top_str = raw.read_string()?;
     let bottom_str = raw.read_string()?;
     let n_pts = usize::from(cur.read_u8(raw)?);
+    if n_pts > 32 {
+        return Err(AecError::InvalidCount(n_pts));
+    }
     let Some(req_bits) = n_pts.checked_mul(128) else {
         return Err(AecError::InvalidCount(n_pts));
     };
@@ -3246,15 +3282,56 @@ fn parse_multileader(
     };
 
     let s = header.paper_scale();
-    let shelf_len = if shelf_len_paper.abs() > 1.0e-4 {
+    let text_h = symb.text_height * s;
+    let max_chars = top_str
+        .chars()
+        .count()
+        .max(bottom_str.chars().count())
+        .max(2);
+    let has_explicit_shelf = shelf_len_paper.is_finite() && shelf_len_paper.abs() > 1.0e-6;
+    let shelf_len = if !has_explicit_shelf {
+        (max_chars as f64) * 0.85 * text_h
+    } else if shelf_len_paper.abs() < 500.0 {
         shelf_len_paper * s
     } else {
-        15.0 * s
+        shelf_len_paper
     };
-    let text_h = symb.text_height * s;
     let gap = text_gap_paper.abs().max(0.5) * s;
     let arrow_r = arrow_size_paper.abs() * s * 0.5;
     let style = resolve_style_name(doc, symb.text_style_id);
+    let base_wf = if symb.width_factor.is_finite() && symb.width_factor > 1.0e-4 {
+        symb.width_factor
+    } else if symb.text_style_id != 0 {
+        doc.style_handle_names
+            .get(&symb.text_style_id)
+            .and_then(|name| {
+                doc.styles
+                    .iter()
+                    .find(|st| st.name.eq_ignore_ascii_case(name))
+            })
+            .map(|st| st.width_factor)
+            .filter(|wf| wf.is_finite() && *wf > 1.0e-4)
+            .unwrap_or(0.7)
+    } else {
+        0.7
+    };
+    let avail = (shelf_len.abs() - 2.0 * gap).max(text_h);
+    let fit_wf = |text: &str| -> f64 {
+        if !has_explicit_shelf {
+            return base_wf;
+        }
+        let chars = text.chars().count().max(1) as f64;
+        let est_w = chars * 0.75 * text_h * base_wf;
+        if est_w > avail && est_w > 1.0e-6 {
+            if base_wf <= 0.40 {
+                base_wf
+            } else {
+                (base_wf * (avail / est_w)).clamp(0.40, base_wf)
+            }
+        } else {
+            base_wf
+        }
+    };
     let z = header.base_elev;
 
     let mut out = Vec::new();
@@ -3294,13 +3371,14 @@ fn parse_multileader(
     }
 
     if !top_str.trim().is_empty() {
+        let wf = fit_wf(&top_str);
         out.push(make_text(
             &text_common,
             [text_x, shelf_pt[1] + gap],
             z,
             text_h,
             0.0,
-            symb.width_factor,
+            wf,
             0,
             0,
             style.clone(),
@@ -3308,15 +3386,344 @@ fn parse_multileader(
         ));
     }
     if !bottom_str.trim().is_empty() {
+        let wf = fit_wf(&bottom_str);
         out.push(make_text(
             &text_common,
             [text_x, shelf_pt[1] - gap - text_h],
             z,
             text_h,
             0.0,
-            symb.width_factor,
+            wf,
             0,
             0,
+            style,
+            bottom_str,
+        ));
+    }
+
+    Ok(out)
+}
+
+fn parse_drawing_name(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+    doc: &CadDocument,
+) -> Result<Vec<CadEntity>, AecError> {
+    let dn_ver = raw.read_bs()? as i16;
+    if !(0..=4).contains(&dn_ver) {
+        return Err(AecError::UnsupportedVersion(dn_ver as u16));
+    }
+    let cur = AecCipherCursor::for_segment(raw, dn_ver as u16, 4, &header.stamp)?;
+
+    let legacy_pt = cur.read_point3d(raw)?;
+    let title_str = raw.read_string()?;
+    let scale_str = raw.read_string()?;
+    let rot_rad = cur.read_f64(raw)?;
+    let title_h_raw = cur.read_f64(raw)?;
+    let scale_h_raw = cur.read_f64(raw)?;
+    let title_wf_raw = cur.read_f64(raw)?;
+    let scale_wf_raw = cur.read_f64(raw)?;
+    let title_style_id = raw.pop_handle();
+    let scale_style_id = raw.pop_handle();
+    let show_scale = cur.read_bool(raw)?;
+    let align_flags = cur.read_u16(raw)?;
+    let color_idx = cur.read_u16(raw)?;
+    let insert_pt2 = if dn_ver > 1 && raw.remaining_bits() >= 6 {
+        cur.read_point3d(raw).ok()
+    } else {
+        None
+    };
+
+    let anchor = if let Some(pt2) = insert_pt2 {
+        if pt2[0].is_finite()
+            && pt2[1].is_finite()
+            && (pt2[0].abs() > 1.0e-6 || pt2[1].abs() > 1.0e-6)
+        {
+            pt2
+        } else {
+            legacy_pt
+        }
+    } else {
+        legacy_pt
+    };
+    validate_aec_pt3(anchor)?;
+
+    let s = header.paper_scale();
+    let title_h = if title_h_raw.is_finite() && title_h_raw > 1.0e-4 {
+        if title_h_raw < 500.0 {
+            title_h_raw * s
+        } else {
+            title_h_raw
+        }
+    } else {
+        5.0 * s
+    };
+    let scale_h = if scale_h_raw.is_finite() && scale_h_raw > 1.0e-4 {
+        if scale_h_raw < 500.0 {
+            scale_h_raw * s
+        } else {
+            scale_h_raw
+        }
+    } else {
+        3.5 * s
+    };
+    validate_aec_dim(title_h)?;
+    validate_aec_dim(scale_h)?;
+
+    let title_style = resolve_style_name(doc, title_style_id);
+    let scale_style = resolve_style_name(doc, scale_style_id);
+    let style_wf = |handle: u64, raw_wf: f64| -> f64 {
+        if raw_wf.is_finite() && raw_wf > 1.0e-4 {
+            raw_wf
+        } else if handle != 0 {
+            doc.style_handle_names
+                .get(&handle)
+                .and_then(|name| {
+                    doc.styles
+                        .iter()
+                        .find(|st| st.name.eq_ignore_ascii_case(name))
+                })
+                .map(|st| st.width_factor)
+                .filter(|wf| wf.is_finite() && *wf > 1.0e-4)
+                .unwrap_or(0.7)
+        } else {
+            0.7
+        }
+    };
+    let title_wf = style_wf(title_style_id, title_wf_raw);
+    let scale_wf = style_wf(scale_style_id, scale_wf_raw);
+
+    let mut draw_common = common.clone();
+    if (1..=255).contains(&color_idx) {
+        draw_common.color = CadColor::Aci(color_idx as u8);
+    }
+
+    let rot = if rot_rad.is_finite() { rot_rad } else { 0.0 };
+    let (sin_r, cos_r) = rot.sin_cos();
+    let to_world = |lx: f64, ly: f64| -> [f64; 2] {
+        [
+            anchor[0] + lx * cos_r - ly * sin_r,
+            anchor[1] + lx * sin_r + ly * cos_r,
+        ]
+    };
+    let z = if anchor[2].is_finite() && anchor[2].abs() > 1.0e-6 {
+        anchor[2]
+    } else {
+        header.base_elev
+    };
+
+    let title_trimmed = title_str.trim();
+    let scale_trimmed = scale_str.trim();
+    let title_chars = title_trimmed.chars().count().max(2) as f64;
+    let scale_chars = if show_scale && !scale_trimmed.is_empty() {
+        scale_trimmed.chars().count() as f64
+    } else {
+        0.0
+    };
+    let est_title_w = title_chars * 0.85 * title_h * title_wf;
+    let est_scale_w = scale_chars * 0.85 * scale_h * scale_wf;
+    let line_len = est_title_w.max(est_scale_w).max(4.0 * title_h);
+    let (horiz_align, x0, x1) = match align_flags {
+        1 => (1u16, -0.5 * line_len, 0.5 * line_len),
+        2 => (2u16, -line_len, 0.0),
+        _ => (0u16, 0.0, line_len),
+    };
+    let gap = (0.25 * title_h).max(0.5 * s);
+    let line_sep = (0.20 * title_h).max(0.4 * s);
+    let heavy_w = (0.12 * title_h).max(0.35 * s);
+
+    let mut out = Vec::with_capacity(4);
+    if !title_trimmed.is_empty() {
+        out.push(make_text(
+            &draw_common,
+            to_world(0.0, gap),
+            z,
+            title_h,
+            rot,
+            title_wf,
+            horiz_align,
+            1,
+            title_style,
+            title_str,
+        ));
+    }
+
+    let u0 = to_world(x0, 0.0);
+    let u1 = to_world(x1, 0.0);
+    out.push(make_polyline(
+        &draw_common,
+        vec![
+            CadPolylineVertex {
+                x: u0[0],
+                y: u0[1],
+                bulge: 0.0,
+            },
+            CadPolylineVertex {
+                x: u1[0],
+                y: u1[1],
+                bulge: 0.0,
+            },
+        ],
+        false,
+        heavy_w,
+        z,
+    ));
+    out.push(make_line(
+        &draw_common,
+        to_world(x0, -line_sep),
+        to_world(x1, -line_sep),
+        z,
+    ));
+
+    if show_scale && !scale_trimmed.is_empty() {
+        out.push(make_text(
+            &draw_common,
+            to_world(0.0, -line_sep - gap - scale_h),
+            z,
+            scale_h,
+            rot,
+            scale_wf,
+            horiz_align,
+            0,
+            scale_style,
+            scale_str,
+        ));
+    }
+
+    Ok(out)
+}
+
+fn parse_arrow(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+    doc: &CadDocument,
+) -> Result<Vec<CadEntity>, AecError> {
+    let symb = AecSymbWithTextHeader::read(raw, &header.stamp)?;
+    let ar_ver = raw.read_rc()?;
+    if ar_ver == 0 || ar_ver > 6 {
+        return Err(AecError::UnsupportedVersion(u16::from(ar_ver)));
+    }
+    let cur = AecCipherCursor::for_segment(raw, u16::from(ar_ver), 6, &header.stamp)?;
+
+    let _style_code = cur.read_u8(raw)?;
+    let label_str = raw.read_string()?;
+    let text_pos = cur.read_point3d(raw)?;
+    let loop_2d = raw.read_curve_loop_2d()?;
+    let arrow_size_raw = if ar_ver > 1 && raw.remaining_bits() >= 2 {
+        cur.read_f64(raw)?
+    } else {
+        3.0
+    };
+    let _sub_style = if ar_ver > 2 && raw.remaining_bits() >= 2 {
+        cur.read_u8(raw)?
+    } else {
+        0
+    };
+    let (_slope, has_bottom, bottom_str, bottom_pos) = if ar_ver > 3 && raw.remaining_bits() >= 8 {
+        let slope = cur.read_f64(raw)?;
+        let has_b = cur.read_bool(raw)?;
+        let b_str = raw.read_string()?;
+        let b_pos = cur.read_point3d(raw)?;
+        (slope, has_b, b_str, b_pos)
+    } else {
+        (0.0, false, String::new(), [0.0; 3])
+    };
+
+    if loop_2d.vertices.len() < 2 {
+        return Ok(Vec::new());
+    }
+    validate_curve_loop(&loop_2d)?;
+
+    let s = header.paper_scale();
+    let z = header.base_elev;
+    let mut out = Vec::with_capacity(4);
+
+    let verts: Vec<CadPolylineVertex> = loop_2d
+        .vertices
+        .iter()
+        .map(|v| CadPolylineVertex {
+            x: v.pt[0],
+            y: v.pt[1],
+            bulge: v.bulge,
+        })
+        .collect();
+    out.push(make_polyline(common, verts, loop_2d.is_closed, 0.0, z));
+
+    let n = loop_2d.vertices.len();
+    let prev = &loop_2d.vertices[n - 2];
+    let tip = loop_2d.vertices[n - 1].pt;
+    let dx = tip[0] - prev.pt[0];
+    let dy = tip[1] - prev.pt[1];
+    if dx.hypot(dy) > 1.0e-6 {
+        let chord_ang = dy.atan2(dx);
+        let arr_ang = if prev.bulge.is_finite() && prev.bulge.abs() > 1.0e-9 {
+            chord_ang + 2.0 * prev.bulge.atan()
+        } else {
+            chord_ang
+        };
+        let (sin_a, cos_a) = arr_ang.sin_cos();
+        let dir = [cos_a, sin_a];
+        let nrm = [-sin_a, cos_a];
+
+        let raw_sz = if arrow_size_raw.is_finite() && arrow_size_raw > 1.0e-4 {
+            arrow_size_raw
+        } else {
+            3.0
+        };
+        let len = if raw_sz < 500.0 { raw_sz * s } else { raw_sz };
+        let half_w = (2.0 / 15.0) * len;
+        let base = [tip[0] - len * dir[0], tip[1] - len * dir[1]];
+        let p1 = [base[0] + half_w * nrm[0], base[1] + half_w * nrm[1]];
+        let p2 = [base[0] - half_w * nrm[0], base[1] - half_w * nrm[1]];
+        out.push(CadEntity {
+            common: common.clone(),
+            kind: CadEntityKind::Solid {
+                elevation: z,
+                corners: [tip, p1, p2, p2],
+            },
+        });
+    }
+
+    let text_h = symb.text_height * s;
+    let style = resolve_style_name(doc, symb.text_style_id);
+    let wf = if symb.width_factor.is_finite() && symb.width_factor > 1.0e-4 {
+        symb.width_factor
+    } else {
+        0.7
+    };
+    let mut text_common = common.clone();
+    if (1..=255).contains(&symb.text_color) {
+        text_common.color = CadColor::Aci(symb.text_color as u8);
+    }
+
+    if !label_str.trim().is_empty() {
+        validate_aec_pt3(text_pos)?;
+        out.push(make_text(
+            &text_common,
+            [text_pos[0], text_pos[1]],
+            z,
+            text_h,
+            0.0,
+            wf,
+            1,
+            2,
+            style.clone(),
+            label_str,
+        ));
+    }
+    if has_bottom && !bottom_str.trim().is_empty() {
+        validate_aec_pt3(bottom_pos)?;
+        out.push(make_text(
+            &text_common,
+            [bottom_pos[0], bottom_pos[1]],
+            z,
+            text_h,
+            0.0,
+            wf,
+            1,
+            2,
             style,
             bottom_str,
         ));

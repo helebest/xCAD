@@ -130,8 +130,19 @@ impl TextFontResources {
         self.shx_font.has_glyph(ch as u32)
     }
 
-    fn measure_char_advance(&self, ch: char) -> f64 {
-        if self.routes_to_shx(ch) {
+    /// Style-aware XOR routing predicate: when `prefer_ttf_ascii` is `true` (TrueType CJK/TTF
+    /// `STYLE`), printable ASCII (`0x20..=0x7E`) routes to `TXT0` with proportional half-width
+    /// metrics instead of wide monospaced SHX strokes.
+    #[must_use]
+    pub fn routes_to_shx_with_mode(&self, ch: char, prefer_ttf_ascii: bool) -> bool {
+        if prefer_ttf_ascii && (0x20..=0x7E).contains(&(ch as u32)) {
+            return false;
+        }
+        self.routes_to_shx(ch)
+    }
+
+    fn measure_char_advance(&self, ch: char, prefer_ttf_ascii: bool) -> f64 {
+        if self.routes_to_shx_with_mode(ch, prefer_ttf_ascii) {
             self.shx_font
                 .eval_glyph(ch as u32)
                 .map(|g| g.advance)
@@ -140,6 +151,55 @@ impl TextFontResources {
             self.ttf_char_advance(ch)
         }
     }
+}
+
+/// Returns `true` when a `STYLE` resolves to a TrueType / OpenType font (non-empty `ttf_family`
+/// or `.ttf`/`.ttc`/`.otf` / common CJK TrueType font stem), indicating printable ASCII should
+/// use proportional half-width TrueType metrics instead of SHX stroke widths.
+#[must_use]
+pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
+    if !ttf_family.trim().is_empty() {
+        return true;
+    }
+    let lower = font_file.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf") {
+        return true;
+    }
+    if lower.ends_with(".shx") {
+        return false;
+    }
+    let stem = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    matches!(
+        stem,
+        "simhei"
+            | "simsun"
+            | "nsimsun"
+            | "msyh"
+            | "msyhbd"
+            | "kaiti"
+            | "simkai"
+            | "fangsong"
+            | "simfang"
+            | "stsong"
+            | "stheiti"
+            | "stkaiti"
+            | "stfangso"
+            | "deng"
+            | "dengb"
+            | "dengl"
+            | "noto sans sc"
+            | "source han sans sc"
+            | "microsoft yahei"
+            | "黑体"
+            | "宋体"
+            | "新宋体"
+            | "微软雅黑"
+            | "楷体"
+            | "仿宋"
+    )
 }
 
 fn locate_open_asset(filename: &str) -> Option<std::path::PathBuf> {
@@ -186,16 +246,37 @@ fn format_span_text(span: &DecodedTextSpan) -> String {
     }
 }
 
+fn inline_font_prefers_ttf(font_override: Option<&str>, base_prefer_ttf: bool) -> bool {
+    let Some(raw) = font_override.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base_prefer_ttf;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.ends_with(".shx") {
+        return false;
+    }
+    if lower.ends_with(".ttf")
+        || lower.ends_with(".ttc")
+        || lower.ends_with(".otf")
+        || !raw.contains('.')
+        || is_truetype_cjk_style(raw, "")
+    {
+        return true;
+    }
+    base_prefer_ttf
+}
+
 fn measure_paragraph_width(
     fonts: &TextFontResources,
     para: &[DecodedTextSpan],
     h0: f64,
     wf0: f64,
+    prefer_ttf_ascii: bool,
 ) -> f64 {
     let mut w = 0.0f64;
     let inv_h = 1.0 / fonts.shx_font.above.max(1.0);
     let mut shx_state = ShxEvalState::default();
     for span in para {
+        let span_prefer_ttf = inline_font_prefers_ttf(span.style.font.as_deref(), prefer_ttf_ascii);
         let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
             * span.style.height_factor.clamp(0.05, 50.0);
         let eff_wf = (wf0 * span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
@@ -209,7 +290,7 @@ fn measure_paragraph_width(
             if ch.is_control() {
                 continue;
             }
-            if fonts.routes_to_shx(ch) {
+            if fonts.routes_to_shx_with_mode(ch, span_prefer_ttf) {
                 let prev_x_norm = shx_state.pen_x * inv_h;
                 if let Some(g) =
                     fonts
@@ -241,6 +322,35 @@ enum HorizAlign {
     Right,
 }
 
+/// Estimates the total rendered horizontal advance width of a single-line CAD text string.
+#[must_use]
+pub fn measure_single_line_text_width(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_font: &str,
+    prefer_ttf_ascii: bool,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    height: f64,
+    width_factor: f64,
+) -> f64 {
+    let h0 = if height.is_finite() && height > 1.0e-6 {
+        height
+    } else {
+        2.5
+    };
+    let wf0 = if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor.clamp(0.05, 20.0)
+    } else {
+        1.0
+    };
+    let block = decode_single_line_text_for_font(raw_text, style_font, codepage_enc);
+    block
+        .paragraphs
+        .first()
+        .map(|p| measure_paragraph_width(fonts, p, h0, wf0, prefer_ttf_ascii))
+        .unwrap_or(0.0)
+}
+
 /// Layouts and routes a CAD single-line `TEXT` entity using font-aware `%%` decoding
 /// (`style_font` + `codepage_enc`), honoring `horiz_align` (`72`), `vert_align` (`73`), and `align_pt`.
 #[must_use]
@@ -249,6 +359,41 @@ pub fn route_single_line_text_for_style(
     fonts: &TextFontResources,
     raw_text: &str,
     style_font: &str,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+) -> RoutedTextOutput {
+    route_single_line_text_for_style_with_ttf(
+        fonts,
+        raw_text,
+        style_font,
+        is_truetype_cjk_style(style_font, ""),
+        codepage_enc,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+    )
+}
+
+/// Layouts and routes a CAD single-line `TEXT` entity with explicit TrueType ASCII mode control.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn route_single_line_text_for_style_with_ttf(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_font: &str,
+    prefer_ttf_ascii: bool,
     codepage_enc: &'static xcad_dwg_sandbox::Encoding,
     ins_pt: [f64; 2],
     align_pt: [f64; 2],
@@ -271,6 +416,7 @@ pub fn route_single_line_text_for_style(
         oblique_rad,
         horiz_align,
         vert_align,
+        prefer_ttf_ascii,
     )
 }
 
@@ -302,6 +448,7 @@ pub fn route_single_line_text_aligned(
         oblique_rad,
         horiz_align,
         vert_align,
+        false,
     )
 }
 
@@ -317,6 +464,7 @@ fn route_single_line_block_aligned(
     oblique_rad: f64,
     horiz_align: u16,
     vert_align: u16,
+    prefer_ttf_ascii: bool,
 ) -> RoutedTextOutput {
     let h0 = if height.is_finite() && height > 1.0e-6 {
         height
@@ -352,7 +500,7 @@ fn route_single_line_block_aligned(
             let natural_w = block
                 .paragraphs
                 .first()
-                .map(|p| measure_paragraph_width(fonts, p, h0, wf0))
+                .map(|p| measure_paragraph_width(fonts, p, h0, wf0, prefer_ttf_ascii))
                 .unwrap_or(0.0);
             if natural_w > 1.0e-6 {
                 let ratio = (span_len / natural_w).clamp(0.05, 20.0);
@@ -392,6 +540,7 @@ fn route_single_line_block_aligned(
         oblique_rad,
         1.0,
         h_align,
+        prefer_ttf_ascii,
     )
 }
 
@@ -435,6 +584,35 @@ pub fn route_mtext(
     width_factor: f64,
     oblique_rad: f64,
     attachment: u16,
+) -> RoutedTextOutput {
+    route_mtext_with_ttf(
+        fonts,
+        raw_text,
+        anchor,
+        height,
+        rect_width,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        attachment,
+        false,
+    )
+}
+
+/// Layouts and routes a CAD `MTEXT` entity with explicit TrueType ASCII mode control.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn route_mtext_with_ttf(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    anchor: [f64; 2],
+    height: f64,
+    rect_width: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    attachment: u16,
+    prefer_ttf_ascii: bool,
 ) -> RoutedTextOutput {
     let decoded = decode_mtext(raw_text);
     let mut wrapped_paragraphs = Vec::new();
@@ -484,6 +662,7 @@ pub fn route_mtext(
         oblique_rad,
         1.45,
         h_align,
+        prefer_ttf_ascii,
     )
 }
 
@@ -498,6 +677,7 @@ fn route_decoded_block(
     base_oblique_rad: f64,
     line_spacing_factor: f64,
     h_align: HorizAlign,
+    prefer_ttf_ascii: bool,
 ) -> RoutedTextOutput {
     route_decoded_block_grouped(
         fonts,
@@ -510,6 +690,7 @@ fn route_decoded_block(
         base_oblique_rad,
         line_spacing_factor,
         h_align,
+        prefer_ttf_ascii,
     )
 }
 
@@ -525,6 +706,7 @@ fn route_decoded_block_grouped(
     base_oblique_rad: f64,
     line_spacing_factor: f64,
     h_align: HorizAlign,
+    prefer_ttf_ascii: bool,
 ) -> RoutedTextOutput {
     let mut out = RoutedTextOutput::default();
     let h0 = if base_height.is_finite() && base_height > 1.0e-6 {
@@ -571,7 +753,9 @@ fn route_decoded_block_grouped(
         }
         let line_w = match h_align {
             HorizAlign::Left => 0.0,
-            HorizAlign::Center | HorizAlign::Right => measure_paragraph_width(fonts, para, h0, wf0),
+            HorizAlign::Center | HorizAlign::Right => {
+                measure_paragraph_width(fonts, para, h0, wf0, prefer_ttf_ascii)
+            }
         };
         let mut cursor_x = match h_align {
             HorizAlign::Left => 0.0,
@@ -585,6 +769,8 @@ fn route_decoded_block_grouped(
         let mut para_char_boxes: Vec<RoutedCharBox> = Vec::new();
 
         for span in para {
+            let span_prefer_ttf =
+                inline_font_prefers_ttf(span.style.font.as_deref(), prefer_ttf_ascii);
             let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
                 * span.style.height_factor.clamp(0.05, 50.0);
             let eff_wf = (wf0 * span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
@@ -633,7 +819,7 @@ fn route_decoded_block_grouped(
                 let inner_w: f64 = text_str
                     .chars()
                     .filter(|c| !c.is_control())
-                    .map(|c| fonts.measure_char_advance(c) * inner_h * eff_wf)
+                    .map(|c| fonts.measure_char_advance(c, span_prefer_ttf) * inner_h * eff_wf)
                     .sum();
                 let mut inner_x = cx - 0.5 * inner_w;
                 let inner_y = cy - 0.5 * inner_h;
@@ -647,7 +833,7 @@ fn route_decoded_block_grouped(
                         (dir_v[0] + dir_u[0] * shear) * inner_h,
                         (dir_v[1] + dir_u[1] * shear) * inner_h,
                     ];
-                    if fonts.routes_to_shx(ch) {
+                    if fonts.routes_to_shx_with_mode(ch, span_prefer_ttf) {
                         if let Some(glyph) = fonts.shx_font.eval_glyph(ch as u32) {
                             for s in &glyph.strokes {
                                 let map_inner = |gx: f64, gy: f64| -> [f64; 2] {
@@ -749,7 +935,7 @@ fn route_decoded_block_grouped(
                         anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
                         anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
                     ];
-                    if fonts.routes_to_shx(ch) {
+                    if fonts.routes_to_shx_with_mode(ch, span_prefer_ttf) {
                         flush_ttf(&mut ttf_acc, ttf_start_x, &mut ttf_adv_units, &mut out);
                         let start_x_norm = shx_state.pen_x * inv_shx_h;
                         if let Some(glyph) =

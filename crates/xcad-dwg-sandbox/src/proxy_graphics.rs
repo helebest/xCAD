@@ -116,6 +116,10 @@ pub fn expand_custom_proxies_fallback(doc: &mut CadDocument) {
         style_handle_names: std::collections::BTreeMap::new(),
         layer_handle_names: std::collections::BTreeMap::new(),
         image_defs: std::collections::BTreeMap::new(),
+        insert_spatial_filters: std::collections::BTreeMap::new(),
+        style_meta: std::collections::BTreeMap::new(),
+        linetype_complex_elements: std::collections::BTreeMap::new(),
+        polyline_vertex_widths: std::collections::BTreeMap::new(),
     };
 
     let mut new_styles: Vec<CadTextStyle> = Vec::new();

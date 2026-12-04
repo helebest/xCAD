@@ -29,6 +29,9 @@ pub enum AecClassKind {
     AecMText,
     BlockInsert,
     MultiLeader,
+    Sheet,
+    DrawingName,
+    Arrow,
     HvacDuct,
     VentPipe,
     DuctElbow,
@@ -37,6 +40,7 @@ pub enum AecClassKind {
     Pipe,
     DoubleLinePipe,
     CableTray,
+    EFitting,
 }
 
 impl AecClassKind {
@@ -69,6 +73,9 @@ impl AecClassKind {
             "TCH_MTEXT" => Some(Self::AecMText),
             "TCH_BLOCK_INSERT" => Some(Self::BlockInsert),
             "TCH_MULTILEADER" => Some(Self::MultiLeader),
+            "TCH_SHEET" => Some(Self::Sheet),
+            "TCH_DRAWINGNAME" => Some(Self::DrawingName),
+            "TCH_ARROW" => Some(Self::Arrow),
             "TCH_DBHVACDUCT" => Some(Self::HvacDuct),
             "TCH_VENTPIPE" => Some(Self::VentPipe),
             "TCH_DUCTELBOW" => Some(Self::DuctElbow),
@@ -77,6 +84,7 @@ impl AecClassKind {
             "TCH_PIPE" => Some(Self::Pipe),
             "TCH_DOUBLELINEPIPE" => Some(Self::DoubleLinePipe),
             "TCH_CABLETRY" => Some(Self::CableTray),
+            "TCH_EFITTING" => Some(Self::EFitting),
             _ => None,
         }
     }
@@ -110,6 +118,9 @@ impl AecClassKind {
             Self::AecMText => "TCH_MTEXT",
             Self::BlockInsert => "TCH_BLOCK_INSERT",
             Self::MultiLeader => "TCH_MULTILEADER",
+            Self::Sheet => "TCH_SHEET",
+            Self::DrawingName => "TCH_DRAWINGNAME",
+            Self::Arrow => "TCH_ARROW",
             Self::HvacDuct => "TCH_DBHVACDUCT",
             Self::VentPipe => "TCH_VENTPIPE",
             Self::DuctElbow => "TCH_DUCTELBOW",
@@ -118,6 +129,7 @@ impl AecClassKind {
             Self::Pipe => "TCH_PIPE",
             Self::DoubleLinePipe => "TCH_DOUBLELINEPIPE",
             Self::CableTray => "TCH_CABLETRY",
+            Self::EFitting => "TCH_EFITTING",
         }
     }
 
@@ -150,6 +162,9 @@ impl AecClassKind {
             Self::AecMText,
             Self::BlockInsert,
             Self::MultiLeader,
+            Self::Sheet,
+            Self::DrawingName,
+            Self::Arrow,
             Self::HvacDuct,
             Self::VentPipe,
             Self::DuctElbow,
@@ -158,6 +173,7 @@ impl AecClassKind {
             Self::Pipe,
             Self::DoubleLinePipe,
             Self::CableTray,
+            Self::EFitting,
         ]
     }
 
@@ -174,6 +190,7 @@ impl AecClassKind {
                 | Self::Pipe
                 | Self::DoubleLinePipe
                 | Self::CableTray
+                | Self::EFitting
         )
     }
 }
