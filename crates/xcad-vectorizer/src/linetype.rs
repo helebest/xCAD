@@ -14,6 +14,51 @@ use xcad_dwg_sandbox::{CadLinetype, CadLinetypeElement};
 pub const MAX_LTYPE_SEGMENTS: usize = 2_048;
 /// Maximum number of embedded complex text placements per polyline (prevents text bombs).
 pub const MAX_LTYPE_TEXTS: usize = 512;
+/// Maximum UTF-8 byte length kept for a single embedded complex linetype text string.
+pub const MAX_LTYPE_SINGLE_TEXT_BYTES: usize = 256;
+/// Maximum cumulative UTF-8 text bytes emitted across all placements of a single polyline.
+pub const MAX_LTYPE_TEXT_BYTES: usize = 65_536;
+
+/// Per-entity cumulative budget for embedded complex-linetype text placements and UTF-8 bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinetypeTextBudget {
+    pub remaining_texts: usize,
+    pub remaining_bytes: usize,
+}
+
+impl Default for LinetypeTextBudget {
+    fn default() -> Self {
+        Self {
+            remaining_texts: MAX_LTYPE_TEXTS,
+            remaining_bytes: MAX_LTYPE_TEXT_BYTES,
+        }
+    }
+}
+
+impl LinetypeTextBudget {
+    #[inline]
+    fn try_consume(&mut self, text_byte_len: usize) -> bool {
+        if self.remaining_texts == 0 || text_byte_len > self.remaining_bytes {
+            return false;
+        }
+        self.remaining_texts -= 1;
+        self.remaining_bytes -= text_byte_len;
+        true
+    }
+}
+
+/// Truncates `text` to at most `max_bytes` UTF-8 bytes on a valid character boundary.
+#[must_use]
+pub fn truncate_ltype_text(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
 
 /// A single expanded line or dot segment produced by linetype expansion.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,7 +70,8 @@ pub struct StyledSegment {
 }
 
 /// A single embedded complex `LTYPE` text placement evaluated at the end cursor of its element.
-#[derive(Clone, Debug, PartialEq)]
+/// References `CadDocument::linetype_complex_elements` by `spec_idx` to avoid cloning strings.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ComplexTextPlacement {
     /// Cursor position `(ax, ay)` at the end of the complex element.
     pub cursor_pos: [f64; 2],
@@ -33,8 +79,8 @@ pub struct ComplexTextPlacement {
     pub seg_angle_rad: f64,
     /// Raw DXF group `74` complex flag bitmask (`0x01` abs rot, `0x02` text, `0x04` shape, `0x08` upright).
     pub complex_flag: u16,
-    /// Complex element parameters from `CadDocument::linetype_complex_elements`.
-    pub spec: CadComplexLinetypeElement,
+    /// Index into `CadDocument::linetype_complex_elements` slice for this linetype.
+    pub spec_idx: usize,
 }
 
 /// Combined output of linetype expansion: drawn dash/dot segments plus embedded complex text placements.
@@ -231,21 +277,22 @@ pub fn compute_effective_ltscale(
 }
 
 #[derive(Clone, Copy)]
-struct PreparedElem<'a> {
+struct PreparedElem {
     /// Positive = dash, `0.0` = dot (only when `complex_flag == 0`), negative = open gap.
     /// For `complex_flag != 0`, always `<= 0.0` so gaps are never bridged by dashes or dots.
     length: f64,
     complex_flag: u16,
-    complex_spec: Option<&'a CadComplexLinetypeElement>,
+    complex_idx: usize,
+    text_byte_len: usize,
 }
 
 /// Sanitizes linetype elements, preserving complex element metadata and total period `40`.
 /// Returns `None` if the linetype is effectively continuous.
-fn prepare_pattern_with_complex<'a>(
-    lt: &'a CadLinetype,
-    complex_elems: Option<&'a [Option<CadComplexLinetypeElement>]>,
+fn prepare_pattern_with_complex(
+    lt: &CadLinetype,
+    complex_elems: Option<&[Option<CadComplexLinetypeElement>]>,
     scale: f64,
-) -> Option<(Vec<PreparedElem<'a>>, f64)> {
+) -> Option<(Vec<PreparedElem>, f64)> {
     if !scale.is_finite() || scale <= 1.0e-9 || lt.elements.is_empty() {
         return None;
     }
@@ -263,12 +310,16 @@ fn prepare_pattern_with_complex<'a>(
             .and_then(|o| o.as_ref());
         if e.complex_flag != 0 {
             let gap = scaled.abs();
-            let has_text = (e.complex_flag & 0x02) != 0 && spec.is_some_and(|s| !s.text.is_empty());
+            let text_byte_len = spec
+                .map(|s| truncate_ltype_text(&s.text, MAX_LTYPE_SINGLE_TEXT_BYTES).len())
+                .unwrap_or(0);
+            let has_text = (e.complex_flag & 0x02) != 0 && text_byte_len > 0;
             if gap > 1.0e-12 || has_text {
                 elems.push(PreparedElem {
                     length: -gap,
                     complex_flag: e.complex_flag,
-                    complex_spec: spec,
+                    complex_idx: idx,
+                    text_byte_len,
                 });
                 elem_sum += gap;
                 has_gap_or_dot = true;
@@ -281,7 +332,8 @@ fn prepare_pattern_with_complex<'a>(
         elems.push(PreparedElem {
             length: scaled,
             complex_flag: 0,
-            complex_spec: None,
+            complex_idx: idx,
+            text_byte_len: 0,
         });
         elem_sum += scaled.abs();
     }
@@ -301,7 +353,8 @@ fn prepare_pattern_with_complex<'a>(
         elems.push(PreparedElem {
             length: -(declared_period - elem_sum),
             complex_flag: 0,
-            complex_spec: None,
+            complex_idx: usize::MAX,
+            text_byte_len: 0,
         });
     }
 
@@ -356,6 +409,28 @@ pub fn expand_linetype_polyline_with_complex(
     effective_scale: f64,
     plinegen: bool,
 ) -> ExpandedLinetype {
+    let mut text_budget = LinetypeTextBudget::default();
+    expand_linetype_polyline_with_complex_budget(
+        points,
+        linetype,
+        complex_elems,
+        effective_scale,
+        plinegen,
+        &mut text_budget,
+    )
+}
+
+/// Expands a 2D polyline according to a CAD linetype definition while deducting embedded complex
+/// text placements and UTF-8 bytes from a caller-provided per-entity `text_budget`.
+#[must_use]
+pub fn expand_linetype_polyline_with_complex_budget(
+    points: &[[f64; 2]],
+    linetype: Option<&CadLinetype>,
+    complex_elems: Option<&[Option<CadComplexLinetypeElement>]>,
+    effective_scale: f64,
+    plinegen: bool,
+    text_budget: &mut LinetypeTextBudget,
+) -> ExpandedLinetype {
     if points.len() < 2 {
         return ExpandedLinetype::default();
     }
@@ -393,7 +468,7 @@ pub fn expand_linetype_polyline_with_complex(
     };
 
     if plinegen {
-        expand_continuous_path(points, &elems, period)
+        expand_continuous_path(points, &elems, period, text_budget)
     } else {
         let mut out = ExpandedLinetype::default();
         let edge_count = points.len() - 1;
@@ -419,7 +494,6 @@ pub fn expand_linetype_polyline_with_complex(
             }
             let budget =
                 MAX_LTYPE_SEGMENTS.saturating_sub(out.segments.len() + remaining_edges - 1);
-            let text_budget = MAX_LTYPE_TEXTS.saturating_sub(out.texts.len());
             let sub = expand_single_segment(w[0], w[1], &elems, period, budget.max(1), text_budget);
             out.segments.extend(sub.segments);
             out.texts.extend(sub.texts);
@@ -437,6 +511,26 @@ pub fn expand_linetype_path_spans(
     linetype: Option<&CadLinetype>,
     complex_elems: Option<&[Option<CadComplexLinetypeElement>]>,
     effective_scale: f64,
+) -> ExpandedLinetypeSpans {
+    let mut text_budget = LinetypeTextBudget::default();
+    expand_linetype_path_spans_with_budget(
+        points,
+        linetype,
+        complex_elems,
+        effective_scale,
+        &mut text_budget,
+    )
+}
+
+/// Expands a polyline path into arc-length dash/dot intervals while deducting embedded complex
+/// text placements and UTF-8 bytes from a caller-provided per-entity `text_budget`.
+#[must_use]
+pub fn expand_linetype_path_spans_with_budget(
+    points: &[[f64; 2]],
+    linetype: Option<&CadLinetype>,
+    complex_elems: Option<&[Option<CadComplexLinetypeElement>]>,
+    effective_scale: f64,
+    text_budget: &mut LinetypeTextBudget,
 ) -> ExpandedLinetypeSpans {
     if points.len() < 2 {
         return ExpandedLinetypeSpans::default();
@@ -536,18 +630,17 @@ pub fn expand_linetype_path_spans(
             }
             if e.complex_flag != 0 {
                 cursor = (cursor + (-e.length)).min(total_len);
-                if (e.complex_flag & 0x02) != 0 && out.texts.len() < MAX_LTYPE_TEXTS {
-                    if let Some(spec) = e.complex_spec {
-                        if !spec.text.is_empty() {
-                            let (cursor_pos, seg_angle_rad) = sample_pos_and_angle(cursor);
-                            out.texts.push(ComplexTextPlacement {
-                                cursor_pos,
-                                seg_angle_rad,
-                                complex_flag: e.complex_flag,
-                                spec: spec.clone(),
-                            });
-                        }
-                    }
+                if (e.complex_flag & 0x02) != 0
+                    && e.text_byte_len > 0
+                    && text_budget.try_consume(e.text_byte_len)
+                {
+                    let (cursor_pos, seg_angle_rad) = sample_pos_and_angle(cursor);
+                    out.texts.push(ComplexTextPlacement {
+                        cursor_pos,
+                        seg_angle_rad,
+                        complex_flag: e.complex_flag,
+                        spec_idx: e.complex_idx,
+                    });
                 }
             } else if e.length > 0.0 {
                 let next = (cursor + e.length).min(total_len);
@@ -599,10 +692,10 @@ pub fn expand_linetype_path_spans(
 fn expand_single_segment(
     p0: [f64; 2],
     p1: [f64; 2],
-    elems: &[PreparedElem<'_>],
+    elems: &[PreparedElem],
     period: f64,
     budget: usize,
-    text_budget: usize,
+    text_budget: &mut LinetypeTextBudget,
 ) -> ExpandedLinetype {
     if !p0[0].is_finite() || !p0[1].is_finite() || !p1[0].is_finite() || !p1[1].is_finite() {
         return ExpandedLinetype::default();
@@ -702,17 +795,16 @@ fn expand_single_segment(
             }
             if e.complex_flag != 0 {
                 cursor = (cursor + (-e.length)).min(total_len);
-                if (e.complex_flag & 0x02) != 0 && out.texts.len() < text_budget {
-                    if let Some(spec) = e.complex_spec {
-                        if !spec.text.is_empty() {
-                            out.texts.push(ComplexTextPlacement {
-                                cursor_pos: sample(cursor),
-                                seg_angle_rad,
-                                complex_flag: e.complex_flag,
-                                spec: spec.clone(),
-                            });
-                        }
-                    }
+                if (e.complex_flag & 0x02) != 0
+                    && e.text_byte_len > 0
+                    && text_budget.try_consume(e.text_byte_len)
+                {
+                    out.texts.push(ComplexTextPlacement {
+                        cursor_pos: sample(cursor),
+                        seg_angle_rad,
+                        complex_flag: e.complex_flag,
+                        spec_idx: e.complex_idx,
+                    });
                 }
             } else if e.length > 0.0 {
                 let next = (cursor + e.length).min(total_len);
@@ -769,8 +861,9 @@ fn expand_single_segment(
 /// Expands a multi-vertex polyline continuously (`PLINEGEN == 1`) with symmetric endpoint balance.
 fn expand_continuous_path(
     points: &[[f64; 2]],
-    elems: &[PreparedElem<'_>],
+    elems: &[PreparedElem],
     period: f64,
+    text_budget: &mut LinetypeTextBudget,
 ) -> ExpandedLinetype {
     let mut cum_len = Vec::with_capacity(points.len());
     cum_len.push(0.0f64);
@@ -901,17 +994,16 @@ fn expand_continuous_path(
             }
             if e.complex_flag != 0 {
                 cursor = (cursor + (-e.length)).min(total_len);
-                if (e.complex_flag & 0x02) != 0 && out.texts.len() < MAX_LTYPE_TEXTS {
-                    if let Some(spec) = e.complex_spec {
-                        if !spec.text.is_empty() {
-                            out.texts.push(ComplexTextPlacement {
-                                cursor_pos: sample_at(cursor),
-                                seg_angle_rad: sample_angle_at(cursor),
-                                complex_flag: e.complex_flag,
-                                spec: spec.clone(),
-                            });
-                        }
-                    }
+                if (e.complex_flag & 0x02) != 0
+                    && e.text_byte_len > 0
+                    && text_budget.try_consume(e.text_byte_len)
+                {
+                    out.texts.push(ComplexTextPlacement {
+                        cursor_pos: sample_at(cursor),
+                        seg_angle_rad: sample_angle_at(cursor),
+                        complex_flag: e.complex_flag,
+                        spec_idx: e.complex_idx,
+                    });
                 }
             } else if e.length > 0.0 {
                 let next = (cursor + e.length).min(total_len);

@@ -15,7 +15,7 @@ use crate::ir::{
     CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
     CadPolylineVertex,
 };
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 /// Maximum nested block expansion depth enforced when resolving custom `BlockInsert` references.
 pub const MAX_BLOCK_DEPTH: usize = 32;
@@ -452,6 +452,7 @@ pub(crate) fn parse_arch_entity_with_proxy(
         }
         AecClassKind::Column => parse_column(raw, &header, common).map(ArchParsedItem::Column),
         AecClassKind::Slab => parse_slab(raw, &header, common).map(ArchParsedItem::Entities),
+        AecClassKind::Space => parse_space(raw, &header, common).map(ArchParsedItem::Entities),
         AecClassKind::AxisLabel => {
             parse_axis_label(raw, &header, common, doc).map(ArchParsedItem::Entities)
         }
@@ -467,9 +468,8 @@ pub(crate) fn parse_arch_entity_with_proxy(
         AecClassKind::DrawingIndex => {
             parse_drawing_index(raw, &header, common, doc).map(ArchParsedItem::Entities)
         }
-        AecClassKind::Cut | AecClassKind::Rupture => {
-            parse_cut_rupture(raw, &header, common).map(ArchParsedItem::Entities)
-        }
+        AecClassKind::Cut => parse_cut_rupture(raw, &header, common).map(ArchParsedItem::Entities),
+        AecClassKind::Rupture => parse_rupture(raw, &header, common).map(ArchParsedItem::Entities),
         AecClassKind::SymbSection => {
             parse_symb_section(raw, &header, common, doc).map(ArchParsedItem::Entities)
         }
@@ -488,6 +488,19 @@ pub(crate) fn parse_arch_entity_with_proxy(
         AecClassKind::LineStair => {
             parse_line_stair(raw, &header, common).map(ArchParsedItem::Entities)
         }
+        AecClassKind::MultiStair => {
+            parse_multi_stair(raw, &header, common).map(ArchParsedItem::Entities)
+        }
+        AecClassKind::Handrail => {
+            parse_handrail(raw, &header, common).map(ArchParsedItem::Entities)
+        }
+        AecClassKind::PathArray => {
+            parse_path_array(raw, &header, common).map(ArchParsedItem::Entities)
+        }
+        AecClassKind::NorthThumb => {
+            parse_north_thumb(raw, &header, common).map(ArchParsedItem::Entities)
+        }
+        AecClassKind::Apron => parse_apron(raw, &header, common).map(ArchParsedItem::Entities),
         AecClassKind::AecText => {
             parse_aec_text(raw, &header, common, doc, false).map(ArchParsedItem::Entities)
         }
@@ -2075,8 +2088,8 @@ fn parse_dimension(
         AecCipherCursor::for_segment(raw, u16::from(dim_ver), u16::from(max_ver), &header.stamp)?;
 
     let base_pt = cur.read_point3d(raw)?;
-    let dim_dist = cur.read_f64(raw)?;
-    let dim_angle = cur.read_f64(raw)?;
+    let raw_angle = cur.read_f64(raw)?;
+    let dim_line_dist = cur.read_f64(raw)?;
     if !is_dim2 && dim_ver < 2 {
         let _ = cur.read_f64(raw)?;
     }
@@ -2089,15 +2102,22 @@ fn parse_dimension(
     for _ in 0..n_intervals {
         intervals.push(cur.read_f64(raw)?);
     }
-    let dim_flags = cur.read_u16(raw)?;
+    let dim_flags = if raw.remaining_bits() >= 2 {
+        cur.read_u16(raw)?
+    } else {
+        0
+    };
 
     let mut offsets: std::collections::HashMap<usize, [f64; 2]> = std::collections::HashMap::new();
-    if (dim_flags & 2) != 0 {
+    if (dim_flags & 2) != 0 && raw.remaining_bits() >= 2 {
         let m = usize::from(cur.read_u16(raw)?);
         if m > MAX_ARRAY_ITEMS {
             return Err(AecError::InvalidCount(m));
         }
         for _ in 0..m {
+            if raw.remaining_bits() < 2 {
+                break;
+            }
             let idx = usize::from(cur.read_u16(raw)?);
             let pt = cur.read_point2d(raw)?;
             offsets.insert(idx, pt);
@@ -2105,12 +2125,15 @@ fn parse_dimension(
     }
 
     let mut overrides: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
-    if (dim_flags & 4) != 0 {
+    if (dim_flags & 4) != 0 && (is_dim2 || dim_ver > 1) && raw.remaining_bits() >= 2 {
         let k = usize::from(cur.read_u16(raw)?);
         if k > MAX_ARRAY_ITEMS {
             return Err(AecError::InvalidCount(k));
         }
         for _ in 0..k {
+            if raw.remaining_bits() < 2 {
+                break;
+            }
             let idx = usize::from(cur.read_u16(raw)?);
             let txt = raw.read_string()?;
             overrides.insert(idx, txt);
@@ -2119,6 +2142,16 @@ fn parse_dimension(
 
     let s = header.paper_scale();
     let z = base_pt[2];
+    let dim_angle = if raw_angle.is_finite() {
+        raw_angle.rem_euclid(TAU)
+    } else {
+        0.0
+    };
+    let world_dim_offset = if dim_line_dist.is_finite() {
+        dim_line_dist * s
+    } else {
+        6.0 * s
+    };
     let (sa, ca) = dim_angle.sin_cos();
     let tx = ca;
     let ty = sa;
@@ -2126,36 +2159,51 @@ fn parse_dimension(
     let ny = ca;
     let total_len: f64 = intervals.iter().sum();
 
-    let dim_origin = [base_pt[0] + nx * dim_dist, base_pt[1] + ny * dim_dist];
+    let dim_origin = [
+        base_pt[0] + nx * world_dim_offset,
+        base_pt[1] + ny * world_dim_offset,
+    ];
     let dim_end = [
         dim_origin[0] + tx * total_len,
         dim_origin[1] + ty * total_len,
     ];
 
+    let dimasz = 2.0 * s;
+    let dist_sign = if world_dim_offset < 0.0 { -1.0 } else { 1.0 };
+
     let mut out = Vec::new();
     if total_len.abs() > 1.0e-6 {
-        // Continuous dimension line
-        out.push(make_line(common, dim_origin, dim_end, z));
+        // Continuous dimension line with architectural end overhang
+        out.push(make_line(
+            common,
+            [dim_origin[0] - tx * dimasz, dim_origin[1] - ty * dimasz],
+            [dim_end[0] + tx * dimasz, dim_end[1] + ty * dimasz],
+            z,
+        ));
     }
 
-    let tick_half = 1.25 * s;
-    let tick_w = 0.33 * 2.5 * s;
+    let tick_half = dimasz * std::f64::consts::FRAC_1_SQRT_2;
+    let tick_w = 0.33 * dimasz;
     let tick_angle = dim_angle + FRAC_PI_4;
     let (ts, tc) = tick_angle.sin_cos();
-    let ext_over = 1.5 * s;
-    let text_h = 3.0 * s;
+    let text_h = 2.5 * s;
 
     let mut rot = dim_angle;
-    if rot > FRAC_PI_2 || rot <= -FRAC_PI_2 {
-        rot += PI;
+    if rot > FRAC_PI_2 && rot <= PI + FRAC_PI_2 {
+        rot -= PI;
+    } else if rot > PI + FRAC_PI_2 {
+        rot -= TAU;
     }
+    let (v_up_s, v_up_c) = rot.sin_cos();
+    let v_up_x = -v_up_s;
+    let v_up_y = v_up_c;
 
     let mut acc = 0.0;
     for i in 0..=intervals.len() {
         let wp0 = [base_pt[0] + tx * acc, base_pt[1] + ty * acc];
         let wp1 = [
-            dim_origin[0] + tx * acc + nx * (if dim_dist >= 0.0 { ext_over } else { -ext_over }),
-            dim_origin[1] + ty * acc + ny * (if dim_dist >= 0.0 { ext_over } else { -ext_over }),
+            dim_origin[0] + tx * acc + nx * (dist_sign * dimasz),
+            dim_origin[1] + ty * acc + ny * (dist_sign * dimasz),
         ];
         // Witness line
         out.push(make_line(common, wp0, wp1, z));
@@ -2185,14 +2233,21 @@ fn parse_dimension(
             let iv = intervals[i];
             let mid = acc + iv * 0.5;
             let text_pos = offsets.get(&i).copied().unwrap_or([
-                dim_origin[0] + tx * mid + nx * (text_h * 0.7),
-                dim_origin[1] + ty * mid + ny * (text_h * 0.7),
+                dim_origin[0] + tx * mid + v_up_x * (text_h * 0.7),
+                dim_origin[1] + ty * mid + v_up_y * (text_h * 0.7),
             ]);
+            let default_num = format!("{}", iv.abs().round() as i64);
             let label = overrides
                 .get(&i)
-                .cloned()
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("{}", iv.abs().round() as i64));
+                .filter(|ov| !ov.is_empty())
+                .map(|ov| {
+                    if ov.contains("<>") {
+                        ov.replace("<>", &default_num)
+                    } else {
+                        ov.clone()
+                    }
+                })
+                .unwrap_or(default_num);
             out.push(make_text(
                 common,
                 text_pos,
@@ -2501,6 +2556,112 @@ fn parse_cut_rupture(
     Ok(out)
 }
 
+fn parse_rupture(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let ver = raw.read_rc()?;
+    if ver == 0 || ver > 3 {
+        return Err(AecError::UnsupportedVersion(u16::from(ver)));
+    }
+    if ver == 1 {
+        // Legacy v1 rupture curve-loop layout
+        let cur = AecCipherCursor::for_segment(raw, u16::from(ver), 2, &header.stamp)?;
+        let loop_2d = raw.read_curve_loop_2d()?;
+        let cut_mode = cur.read_u8(raw)?;
+        let n = loop_2d.vertices.len();
+        let edge_count = if loop_2d.is_closed {
+            n
+        } else {
+            n.saturating_sub(1)
+        };
+        let mut edge_vis = Vec::with_capacity(edge_count);
+        for _ in 0..edge_count {
+            if raw.remaining_bits() >= 1 {
+                edge_vis.push(cur.read_bool(raw).unwrap_or(true));
+            } else {
+                edge_vis.push(true);
+            }
+        }
+        let z = header.base_elev;
+        let zig_size = 2.0 * header.paper_scale();
+        let mut out = Vec::new();
+        for (i, &vis) in edge_vis.iter().enumerate() {
+            if !vis || n < 2 {
+                continue;
+            }
+            let a = loop_2d.vertices[i].pt;
+            let b = loop_2d.vertices[(i + 1) % n].pt;
+            emit_break_segment(common, a, b, z, cut_mode, zig_size, &mut out);
+        }
+        return Ok(out);
+    }
+
+    // Standard v2..=3 rupture symbol: p1 (2D), p2 (2D), cut_mode (u8)
+    let cur = AecCipherCursor::for_segment(raw, u16::from(ver), 2, &header.stamp)?;
+    let p1 = cur.read_point2d(raw)?;
+    let p2 = cur.read_point2d(raw)?;
+    validate_aec_pt2(p1)?;
+    validate_aec_pt2(p2)?;
+    let cut_mode = if raw.remaining_bits() >= 2 {
+        cur.read_u8(raw).unwrap_or(2)
+    } else {
+        2
+    };
+    let z = header.base_elev;
+    let zig_size = 2.0 * header.paper_scale();
+    let mut out = Vec::new();
+    emit_break_segment(common, p1, p2, z, cut_mode, zig_size, &mut out);
+    Ok(out)
+}
+
+fn emit_break_segment(
+    common: &CadEntityCommon,
+    a: [f64; 2],
+    b: [f64; 2],
+    z: f64,
+    cut_mode: u8,
+    zig_size: f64,
+    out: &mut Vec<CadEntity>,
+) {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let l = dx.hypot(dy);
+    if l <= 1.0e-4 {
+        return;
+    }
+    if cut_mode == 2 {
+        let tx = dx / l;
+        let ty = dy / l;
+        let nx = -ty;
+        let ny = tx;
+        let mid = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+        let z_len = (l * 0.08).min(zig_size);
+        let p1 = [mid[0] - tx * z_len, mid[1] - ty * z_len];
+        let p2 = [
+            mid[0] - tx * (z_len * 0.3) + nx * z_len,
+            mid[1] - ty * (z_len * 0.3) + ny * z_len,
+        ];
+        let p3 = [
+            mid[0] + tx * (z_len * 0.3) - nx * z_len,
+            mid[1] + ty * (z_len * 0.3) - ny * z_len,
+        ];
+        let p4 = [mid[0] + tx * z_len, mid[1] + ty * z_len];
+        let verts = [a, p1, p2, p3, p4, b]
+            .into_iter()
+            .map(|p| CadPolylineVertex {
+                x: p[0],
+                y: p[1],
+                bulge: 0.0,
+            })
+            .collect();
+        out.push(make_polyline(common, verts, false, 0.0, z));
+    } else {
+        out.push(make_line(common, a, b, z));
+    }
+}
+
 fn parse_symb_section(
     raw: &mut AecBitStreamReader<'_>,
     header: &AecEntityHeader,
@@ -2778,21 +2939,60 @@ fn parse_rect_stair(
     let tread_w = cur.read_f64(raw)?;
     let flight_w = cur.read_f64(raw)?;
     let well_w = cur.read_f64(raw)?;
-    let steps1 = usize::from(cur.read_u16(raw)?).clamp(2, MAX_STAIR_STEPS);
-    let steps2 = usize::from(cur.read_u16(raw)?).clamp(0, MAX_STAIR_STEPS);
-    let landing1_w = cur.read_f64(raw)?;
-    let landing2_w = cur.read_f64(raw)?;
-    let floor_mode = cur.read_u8(raw)?;
-    let _up_dir = cur.read_u8(raw)?;
-    let handrail_w = if raw.remaining_bits() >= 2 {
+    let (steps1_raw, steps2_raw) = if ver == 1 {
+        (
+            usize::from(cur.read_u16(raw)?),
+            usize::from(cur.read_u16(raw)?),
+        )
+    } else {
+        (
+            usize::from(cur.read_u8(raw)?),
+            usize::from(cur.read_u8(raw)?),
+        )
+    };
+    let steps1 = steps1_raw.clamp(2, 60);
+    let steps2 = steps2_raw.clamp(0, 60);
+    let landing1_w = if ver == 1 && raw.remaining_bits() >= 2 {
+        cur.read_f64(raw).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let landing2_w = if ver == 1 && raw.remaining_bits() >= 2 {
+        cur.read_f64(raw).unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let floor_mode = if ver == 1 && raw.remaining_bits() >= 2 {
+        cur.read_u8(raw).unwrap_or(1)
+    } else {
+        1
+    };
+    let _up_dir = if ver == 1 && raw.remaining_bits() >= 2 {
+        cur.read_u8(raw).unwrap_or(0)
+    } else {
+        0
+    };
+    let handrail_w = if ver == 1 && raw.remaining_bits() >= 2 {
         cur.read_f64(raw).unwrap_or(60.0)
     } else {
         60.0
     };
 
-    let tw = if tread_w > 10.0 { tread_w } else { 280.0 };
-    let fw = if flight_w > 50.0 { flight_w } else { 1200.0 };
-    let ww = well_w.max(0.0);
+    let tw = if tread_w.is_finite() && tread_w > 0.0 {
+        tread_w.clamp(100.0, 1000.0)
+    } else {
+        280.0
+    };
+    let fw = if flight_w.is_finite() && flight_w > 0.0 {
+        flight_w.clamp(300.0, 10_000.0)
+    } else {
+        1200.0
+    };
+    let ww = if well_w.is_finite() {
+        well_w.clamp(0.0, 5000.0)
+    } else {
+        0.0
+    };
     let hr = (if handrail_w > 1.0 { handrail_w } else { 60.0 }).min(fw * 0.25);
     let z = origin[2];
     let (sr, cr) = rot_angle.sin_cos();
@@ -3011,40 +3211,78 @@ fn parse_line_stair(
 ) -> Result<Vec<CadEntity>, AecError> {
     let stair = AecStairHeader::read(raw, &header.stamp)?;
     let ver = raw.read_rc()?;
-    if ver == 0 || ver > 3 {
+    if ver == 0 || ver > 4 {
         return Err(AecError::UnsupportedVersion(u16::from(ver)));
     }
     let cur = AecCipherCursor::for_segment(raw, u16::from(ver), 3, &header.stamp)?;
-    let origin = cur.read_point3d(raw)?;
-    let rot_angle = cur.read_f64(raw)?;
-    let flight_w = cur.read_f64(raw)?;
+    let (origin, rot_angle, flight_w, run_along_y) = if ver == 1 {
+        let origin = cur.read_point3d(raw)?;
+        let rot_angle = cur.read_f64(raw)?;
+        let flight_w = cur.read_f64(raw)?;
+        (origin, rot_angle, flight_w, false)
+    } else {
+        let flight_w = cur.read_f64(raw)?;
+        let _run_len = cur.read_f64(raw)?;
+        let origin = cur.read_point3d(raw)?;
+        let rot_angle = if raw.remaining_bits() >= 2 {
+            cur.read_f64(raw).unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        (origin, rot_angle, flight_w, true)
+    };
+    validate_aec_pt3(origin)?;
+    let rot_angle = if rot_angle.is_finite() {
+        rot_angle
+    } else {
+        0.0
+    };
 
-    let steps = usize::from(stair.steps).clamp(2, MAX_STAIR_STEPS);
-    let tw = if stair.tread_w > 10.0 {
-        stair.tread_w
+    let steps = usize::from(stair.steps).clamp(3, 60);
+    let tw = if stair.tread_w.is_finite() && stair.tread_w > 0.0 {
+        stair.tread_w.clamp(100.0, 1000.0)
     } else {
         280.0
     };
-    let fw = if flight_w > 50.0 { flight_w } else { 1200.0 };
+    let fw = if flight_w.is_finite() && flight_w > 0.0 {
+        flight_w.clamp(300.0, 10_000.0)
+    } else {
+        1200.0
+    };
     let total_run = tw * (steps as f64);
+    let step_d = tw;
     let z = origin[2];
     let (sr, cr) = rot_angle.sin_cos();
     let xform = |lx: f64, ly: f64| [origin[0] + lx * cr - ly * sr, origin[1] + lx * sr + ly * cr];
 
     let mut out = Vec::with_capacity(steps + 5);
-    for i in 0..=steps {
-        let x = tw * (i as f64);
-        out.push(make_line(common, xform(x, 0.0), xform(x, fw), z));
+    if run_along_y {
+        for i in 0..=steps {
+            let y = step_d * (i as f64);
+            out.push(make_line(common, xform(0.0, y), xform(fw, y), z));
+        }
+        out.push(make_line(common, xform(0.0, 0.0), xform(0.0, total_run), z));
+        out.push(make_line(common, xform(fw, 0.0), xform(fw, total_run), z));
+        out.push(make_line(
+            common,
+            xform(fw * 0.5, 0.0),
+            xform(fw * 0.5, total_run),
+            z,
+        ));
+    } else {
+        for i in 0..=steps {
+            let x = step_d * (i as f64);
+            out.push(make_line(common, xform(x, 0.0), xform(x, fw), z));
+        }
+        out.push(make_line(common, xform(0.0, 0.0), xform(total_run, 0.0), z));
+        out.push(make_line(common, xform(0.0, fw), xform(total_run, fw), z));
+        out.push(make_line(
+            common,
+            xform(0.0, fw * 0.5),
+            xform(total_run, fw * 0.5),
+            z,
+        ));
     }
-    out.push(make_line(common, xform(0.0, 0.0), xform(total_run, 0.0), z));
-    out.push(make_line(common, xform(0.0, fw), xform(total_run, fw), z));
-    // Centerline direction arrow
-    out.push(make_line(
-        common,
-        xform(0.0, fw * 0.5),
-        xform(total_run, fw * 0.5),
-        z,
-    ));
     Ok(out)
 }
 
@@ -3730,6 +3968,344 @@ fn parse_arrow(
     }
 
     Ok(out)
+}
+
+fn parse_space(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let sp_ver = raw.read_rc()?;
+    if sp_ver == 0 || sp_ver > 8 {
+        return Err(AecError::UnsupportedVersion(u16::from(sp_ver)));
+    }
+    let cur = AecCipherCursor::for_segment(raw, u16::from(sp_ver), 7, &header.stamp)?;
+    let _space_flags = cur.read_u16(raw)?;
+    let label_pt = cur.read_point3d(raw)?;
+    let room_name = raw.read_string()?;
+    let room_num = raw.read_string()?;
+    for _ in 0..10 {
+        if raw.remaining_bits() < 2 {
+            break;
+        }
+        let _ = cur.read_f64(raw)?;
+    }
+    let outer_loop = if raw.remaining_bits() >= 16 {
+        raw.read_curve_loop_2d().ok()
+    } else {
+        None
+    };
+
+    let s = header.paper_scale();
+    let text_h = 3.5 * s;
+    let z = if label_pt[2].is_finite() && label_pt[2].abs() > 1.0e-6 {
+        label_pt[2]
+    } else {
+        header.base_elev
+    };
+
+    let mut out = Vec::new();
+    let has_name = !room_name.trim().is_empty();
+    let has_num = !room_num.trim().is_empty();
+    if has_name || has_num {
+        validate_aec_pt3(label_pt)?;
+    }
+    if has_name {
+        out.push(make_text(
+            common,
+            [label_pt[0], label_pt[1]],
+            z,
+            text_h,
+            0.0,
+            0.7,
+            1,
+            2,
+            "Standard".to_string(),
+            room_name,
+        ));
+    }
+    if has_num {
+        out.push(make_text(
+            common,
+            [label_pt[0], label_pt[1] - 1.25 * text_h],
+            z,
+            0.8 * text_h,
+            0.0,
+            0.7,
+            1,
+            2,
+            "Standard".to_string(),
+            room_num,
+        ));
+    }
+
+    if !has_name {
+        if let Some(lp) = outer_loop {
+            if lp.vertices.len() >= 3 && validate_curve_loop(&lp).is_ok() {
+                let verts: Vec<CadPolylineVertex> = lp
+                    .vertices
+                    .iter()
+                    .map(|v| CadPolylineVertex {
+                        x: v.pt[0],
+                        y: v.pt[1],
+                        bulge: v.bulge,
+                    })
+                    .collect();
+                out.push(make_polyline(common, verts, true, 0.0, z));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+type PolyCurve3dPath = (Vec<([f64; 3], f64)>, bool);
+
+fn read_polycurve_3d_path(raw: &mut AecBitStreamReader<'_>) -> Result<PolyCurve3dPath, AecError> {
+    let pc_ver = raw.read_rc()?;
+    if pc_ver > 4 {
+        return Err(AecError::UnsupportedVersion(u16::from(pc_ver)));
+    }
+    let n_i32 = raw.read_bl()?;
+    if n_i32 < 0 {
+        return Err(AecError::InvalidCount(0));
+    }
+    let n = n_i32 as usize;
+    if n > MAX_CURVE_LOOP_VERTS {
+        return Err(AecError::InvalidCount(n));
+    }
+    let Some(min_bits) = n.checked_mul(8) else {
+        return Err(AecError::InvalidCount(n));
+    };
+    if min_bits > raw.remaining_bits() {
+        return Err(AecError::UnexpectedEof);
+    }
+    let mut verts = Vec::with_capacity(n);
+    for _ in 0..n {
+        let pt = raw.read_3bd()?;
+        validate_aec_pt3(pt)?;
+        let bulge = raw.read_bd()?;
+        if !bulge.is_finite() {
+            return Err(AecError::InvalidPayload("non-finite polycurve bulge"));
+        }
+        verts.push((pt, bulge));
+    }
+    let is_closed = if raw.remaining_bits() >= 1 {
+        raw.read_bit()? != 0
+    } else {
+        false
+    };
+    Ok((verts, is_closed))
+}
+
+fn emit_polycurve_3d_path(
+    common: &CadEntityCommon,
+    header: &AecEntityHeader,
+    verts: &[([f64; 3], f64)],
+    is_closed: bool,
+) -> Vec<CadEntity> {
+    if verts.len() < 2 {
+        return Vec::new();
+    }
+    let z0 = if verts[0].0[2].is_finite() {
+        verts[0].0[2]
+    } else {
+        header.base_elev
+    };
+    let is_const_z = verts
+        .iter()
+        .all(|&(pt, _)| pt[2].is_finite() && (pt[2] - z0).abs() <= 1.0e-3);
+    if is_const_z {
+        let z = if z0.abs() > 1.0e-6 {
+            z0
+        } else {
+            header.base_elev
+        };
+        let pl_verts: Vec<CadPolylineVertex> = verts
+            .iter()
+            .map(|&(pt, bulge)| CadPolylineVertex {
+                x: pt[0],
+                y: pt[1],
+                bulge,
+            })
+            .collect();
+        return vec![make_polyline(common, pl_verts, is_closed, 0.0, z)];
+    }
+
+    // Mixed-Z path: decide per segment so constant-Z bulged landings retain exact arc bulges
+    // while sloped segments emit 3D Lines preserving per-vertex elevations.
+    let seg_count = if is_closed {
+        verts.len()
+    } else {
+        verts.len() - 1
+    };
+    let mut out = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
+        let (a, bulge) = verts[i];
+        let b = verts[(i + 1) % verts.len()].0;
+        let level_seg = (a[2] - b[2]).abs() <= 1.0e-3;
+        if level_seg && bulge.is_finite() && bulge.abs() > 1.0e-6 {
+            out.push(make_polyline(
+                common,
+                vec![
+                    CadPolylineVertex {
+                        x: a[0],
+                        y: a[1],
+                        bulge,
+                    },
+                    CadPolylineVertex {
+                        x: b[0],
+                        y: b[1],
+                        bulge: 0.0,
+                    },
+                ],
+                false,
+                0.0,
+                a[2],
+            ));
+        } else {
+            out.push(CadEntity {
+                common: common.clone(),
+                kind: CadEntityKind::Line { start: a, end: b },
+            });
+        }
+    }
+    out
+}
+
+fn parse_handrail(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let hr_ver = raw.read_rc()?;
+    if hr_ver > 8 {
+        return Err(AecError::UnsupportedVersion(u16::from(hr_ver)));
+    }
+    let _style_flag = raw.read_rc()?;
+    let _post_flag = raw.read_rc()?;
+    let (verts, is_closed) = read_polycurve_3d_path(raw)?;
+    Ok(emit_polycurve_3d_path(common, header, &verts, is_closed))
+}
+
+fn parse_path_array(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let (verts, is_closed) = read_polycurve_3d_path(raw)?;
+    Ok(emit_polycurve_3d_path(common, header, &verts, is_closed))
+}
+
+fn parse_apron(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let (verts, is_closed) = read_polycurve_3d_path(raw)?;
+    Ok(emit_polycurve_3d_path(common, header, &verts, is_closed))
+}
+
+fn parse_north_thumb(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let ver = raw.read_rc()?;
+    if ver == 0 || ver > 5 {
+        return Err(AecError::UnsupportedVersion(u16::from(ver)));
+    }
+    let cur = AecCipherCursor::for_segment(raw, u16::from(ver), 5, &header.stamp)?;
+    let center = cur.read_point2d(raw)?;
+    validate_aec_pt2(center)?;
+    let raw_r = if raw.remaining_bits() >= 2 {
+        cur.read_f64(raw).unwrap_or(12.0)
+    } else {
+        12.0
+    };
+    let raw_angle = if raw.remaining_bits() >= 2 {
+        cur.read_f64(raw).unwrap_or(FRAC_PI_2)
+    } else {
+        FRAC_PI_2
+    };
+
+    let s = header.paper_scale();
+    let r = if raw_r.is_finite() && raw_r > 1.0e-4 {
+        if raw_r < 500.0 {
+            raw_r * s
+        } else {
+            raw_r
+        }
+    } else {
+        12.0 * s
+    };
+    validate_aec_dim(r)?;
+    let angle = if raw_angle.is_finite() {
+        raw_angle
+    } else {
+        FRAC_PI_2
+    };
+    let (sa, ca) = angle.sin_cos();
+    let dir = [ca, sa];
+    let nrm = [-sa, ca];
+    let z = header.base_elev;
+
+    let tip = [
+        center[0] + dir[0] * (1.15 * r),
+        center[1] + dir[1] * (1.15 * r),
+    ];
+    let tail_l = [
+        center[0] - dir[0] * (0.75 * r) + nrm[0] * (0.35 * r),
+        center[1] - dir[1] * (0.75 * r) + nrm[1] * (0.35 * r),
+    ];
+    let tail_r = [
+        center[0] - dir[0] * (0.75 * r) - nrm[0] * (0.35 * r),
+        center[1] - dir[1] * (0.75 * r) - nrm[1] * (0.35 * r),
+    ];
+    let notch = [
+        center[0] - dir[0] * (0.3 * r),
+        center[1] - dir[1] * (0.3 * r),
+    ];
+
+    let mut out = Vec::with_capacity(4);
+    out.push(CadEntity {
+        common: common.clone(),
+        kind: CadEntityKind::Circle {
+            center: [center[0], center[1], z],
+            radius: r,
+        },
+    });
+    out.push(CadEntity {
+        common: common.clone(),
+        kind: CadEntityKind::Solid {
+            elevation: z,
+            corners: [tip, tail_l, notch, tail_r],
+        },
+    });
+    out.push(make_text(
+        common,
+        [
+            center[0] + dir[0] * (1.45 * r),
+            center[1] + dir[1] * (1.45 * r),
+        ],
+        z,
+        (0.55 * r).max(1.0),
+        angle - FRAC_PI_2,
+        0.7,
+        1,
+        2,
+        "Standard".to_string(),
+        "N".to_string(),
+    ));
+    Ok(out)
+}
+
+fn parse_multi_stair(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    parse_rect_stair(raw, header, common, false)
 }
 
 #[cfg(test)]

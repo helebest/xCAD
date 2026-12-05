@@ -21,6 +21,7 @@ const MAX_SHEET_CELLS: usize = 32_768;
 const MAX_SHEET_MERGES: usize = 4_096;
 const MAX_SHEET_EXPANDED_ENTITIES: usize = 200_000;
 const MAX_SHEET_TOTAL_VERTICES: usize = 1_000_000;
+const MAX_SHEET_TOTAL_TEXT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SHEET_BLOCK_DEPTH: usize = 16;
 const MAX_SHEET_MINSERT_INSTANCES: usize = 256;
 const MAX_SHEET_TOTAL_BLOCK_VISITS: usize = 16_384;
@@ -45,6 +46,18 @@ fn reserve_vertices(total_vertices: &mut usize, count: usize) -> Result<(), AecE
         ));
     }
     *total_vertices = next;
+    Ok(())
+}
+
+#[inline]
+fn reserve_text_bytes(total_text_bytes: &mut usize, bytes: usize) -> Result<(), AecError> {
+    let next = total_text_bytes.saturating_add(bytes);
+    if next > MAX_SHEET_TOTAL_TEXT_BYTES {
+        return Err(AecError::InvalidPayload(
+            "schedule table expanded text byte count exceeds safety cap",
+        ));
+    }
+    *total_text_bytes = next;
     Ok(())
 }
 
@@ -359,7 +372,9 @@ fn effective_line_style<'a>(
     override_style: &'a SheetLineStyle,
     fallback_style: &'a SheetLineStyle,
 ) -> &'a SheetLineStyle {
-    if override_style.mode == 0 {
+    // Mode 0 (default) and mode 2 on a row/col record inherit the table-level inner grid style;
+    // a grid line is hidden only when the resolved table-level style itself has mode 2.
+    if override_style.mode == 0 || override_style.mode == 2 {
         fallback_style
     } else {
         override_style
@@ -638,6 +653,7 @@ pub fn parse_sheet(
     let mut out = Vec::new();
     let mut total_block_visits = 0usize;
     let mut total_vertices = 0usize;
+    let mut total_text_bytes = 0usize;
 
     // 1. Outer border rectangle
     if !outer_border_style.is_hidden() {
@@ -711,6 +727,12 @@ pub fn parse_sheet(
 
     // 4. Optional title header above the grid (`ly in [h_grid, h_grid + title_h]`)
     if title_header.show_title != 0 {
+        let div_style = effective_line_style(&title_header.row.line_style, &inner_horiz_style);
+        if !div_style.is_hidden() {
+            let p0 = xform.to_world(0.0, h_grid);
+            let p1 = xform.to_world(w_grid, h_grid);
+            emit_styled_segment(&mut out, common, div_style, p0, p1, 0.0, s)?;
+        }
         let title_h_raw = if title_header.row.row_h.is_finite() && title_header.row.row_h > 1.0e-6 {
             title_header.row.row_h
         } else {
@@ -730,6 +752,7 @@ pub fn parse_sheet(
             s,
             &mut total_block_visits,
             &mut total_vertices,
+            &mut total_text_bytes,
         )?;
     }
 
@@ -753,6 +776,7 @@ pub fn parse_sheet(
                 s,
                 &mut total_block_visits,
                 &mut total_vertices,
+                &mut total_text_bytes,
             )?;
         }
     }
@@ -774,6 +798,7 @@ pub fn parse_sheet(
             s,
             &mut total_block_visits,
             &mut total_vertices,
+            &mut total_text_bytes,
         )?;
     }
 
@@ -792,6 +817,7 @@ fn emit_cell_contents(
     scale: f64,
     total_block_visits: &mut usize,
     total_vertices: &mut usize,
+    total_text_bytes: &mut usize,
 ) -> Result<(), AecError> {
     let trimmed = cell.cell_text.trim();
     if trimmed.is_empty() && cell.block_or_field_id == 0 {
@@ -811,6 +837,7 @@ fn emit_cell_contents(
             scale,
             total_block_visits,
             total_vertices,
+            total_text_bytes,
         );
     }
 
@@ -827,8 +854,11 @@ fn emit_cell_contents(
         style,
         cell_box,
         scale,
+        total_text_bytes,
     )
 }
+
+const SHEET_MIN_EXTENT_EPS: f64 = 1.0e-6;
 
 #[allow(clippy::too_many_arguments)]
 fn emit_cell_text(
@@ -840,10 +870,11 @@ fn emit_cell_text(
     resolved: ResolvedCellStyle,
     cell_box: [f64; 4],
     scale: f64,
+    total_text_bytes: &mut usize,
 ) -> Result<(), AecError> {
     let [x0, y0, x1, y1] = cell_box;
-    let box_w = (x1 - x0).max(1.0);
-    let box_h = (y1 - y0).max(1.0);
+    let box_w = (x1 - x0).max(SHEET_MIN_EXTENT_EPS);
+    let box_h = (y1 - y0).max(SHEET_MIN_EXTENT_EPS);
 
     let text_h = if resolved.text_h_paper.is_finite() && resolved.text_h_paper > 1.0e-4 {
         if resolved.text_h_paper < 500.0 {
@@ -854,7 +885,7 @@ fn emit_cell_text(
     } else {
         3.5 * scale
     };
-    let text_h = text_h.max(1.0);
+    let text_h = text_h.max(SHEET_MIN_EXTENT_EPS);
 
     let (style_name, style_wf, oblique_rad) = if resolved.style_id != 0 {
         if let Some(name) = doc.style_handle_names.get(&resolved.style_id) {
@@ -897,7 +928,7 @@ fn emit_cell_text(
     }
 
     let pad = (resolved.margin_ratio.clamp(0.0, 0.35) * text_h).min(box_w * 0.25);
-    let avail_w = (box_w - 2.0 * pad).max(1.0);
+    let avail_w = (box_w - 2.0 * pad).max(SHEET_MIN_EXTENT_EPS);
     let base_wf = style_wf.clamp(0.35, 1.0);
     let max_chars = lines
         .iter()
@@ -927,6 +958,10 @@ fn emit_cell_text(
     let total_block_h = line_step * ((lines.len() - 1) as f64);
 
     for (idx, line) in lines.iter().enumerate() {
+        reserve_text_bytes(
+            total_text_bytes,
+            line.len().saturating_add(style_name.len()),
+        )?;
         let ly = match vert_align {
             3 => anchor_y_base - (idx as f64) * line_step,
             1 => anchor_y_base + ((lines.len() - 1 - idx) as f64) * line_step,
@@ -958,6 +993,7 @@ fn emit_cell_text(
 struct ParsedBlockDirective {
     block_name: Option<String>,
     flag: i32,
+    text_style: Option<String>,
     overrides: BTreeMap<String, String>,
 }
 
@@ -978,6 +1014,7 @@ fn parse_block_directive(raw: &str) -> ParsedBlockDirective {
 
     let mut block_name = None;
     let mut flag = 0i32;
+    let mut text_style = None;
     let mut overrides = BTreeMap::new();
 
     if let Some(meta) = blocks.first() {
@@ -1005,7 +1042,14 @@ fn parse_block_directive(raw: &str) -> ParsedBlockDirective {
             };
             let key = k.trim();
             let val = v.trim();
-            if !key.is_empty() {
+            if key.is_empty() {
+                continue;
+            }
+            if key.eq_ignore_ascii_case("$TEXTSTYLE$") {
+                if !val.is_empty() {
+                    text_style = Some(val.to_string());
+                }
+            } else {
                 overrides.insert(key.to_string(), val.to_string());
             }
         }
@@ -1014,6 +1058,7 @@ fn parse_block_directive(raw: &str) -> ParsedBlockDirective {
     ParsedBlockDirective {
         block_name,
         flag,
+        text_style,
         overrides,
     }
 }
@@ -1284,6 +1329,58 @@ impl BBox2d {
     }
 }
 
+/// Computes the exact 2D bounding box of a transformed parametric circular/elliptical arc
+/// `P(t) = c + a * cos(t) + b * sin(t)` over `t in [start, end]` (CCW sweep), including
+/// endpoints and only those X/Y analytical extrema that lie inside the sweep.
+fn include_conic_arc_bbox(
+    bbox: &mut BBox2d,
+    c: [f64; 2],
+    a: [f64; 2],
+    b: [f64; 2],
+    start: f64,
+    end: f64,
+    is_full: bool,
+) {
+    if is_full {
+        let rx = a[0].hypot(b[0]);
+        let ry = a[1].hypot(b[1]);
+        bbox.include([c[0] - rx, c[1] - ry]);
+        bbox.include([c[0] + rx, c[1] + ry]);
+        return;
+    }
+    let tau = std::f64::consts::TAU;
+    let sweep = {
+        let raw = end - start;
+        if raw < 0.0 {
+            raw.rem_euclid(tau)
+        } else {
+            raw
+        }
+    };
+    if sweep >= tau - 1.0e-6 {
+        let rx = a[0].hypot(b[0]);
+        let ry = a[1].hypot(b[1]);
+        bbox.include([c[0] - rx, c[1] - ry]);
+        bbox.include([c[0] + rx, c[1] + ry]);
+        return;
+    }
+    let eval = |t: f64| -> [f64; 2] {
+        let (st, ct) = t.sin_cos();
+        [c[0] + a[0] * ct + b[0] * st, c[1] + a[1] * ct + b[1] * st]
+    };
+    bbox.include(eval(start));
+    bbox.include(eval(start + sweep));
+
+    let tx = b[0].atan2(a[0]);
+    let ty = b[1].atan2(a[1]);
+    for cand in [tx, tx + std::f64::consts::PI, ty, ty + std::f64::consts::PI] {
+        let delta = (cand - start).rem_euclid(tau);
+        if delta <= sweep + 1.0e-9 {
+            bbox.include(eval(cand));
+        }
+    }
+}
+
 fn compute_block_bbox_2d(
     block: &CadBlock,
     doc: &CadDocument,
@@ -1364,22 +1461,34 @@ fn accumulate_block_bbox_2d(
                     }
                 }
             }
-            CadEntityKind::Circle { center, radius }
-            | CadEntityKind::Arc { center, radius, .. } => {
+            CadEntityKind::Circle { center, radius } => {
                 let r = radius.abs();
                 let c = xf.map_pt(center[0], center[1]);
                 let ax = xf.map_vec(r, 0.0);
                 let ay = xf.map_vec(0.0, r);
-                let rx = ax[0].hypot(ay[0]);
-                let ry = ax[1].hypot(ay[1]);
-                bbox.include([c[0] - rx, c[1] - ry]);
-                bbox.include([c[0] + rx, c[1] + ry]);
+                include_conic_arc_bbox(bbox, c, ax, ay, 0.0, std::f64::consts::TAU, true);
+            }
+            CadEntityKind::Arc {
+                center,
+                radius,
+                start_angle_rad,
+                end_angle_rad,
+            } => {
+                let r = radius.abs();
+                let c = xf.map_pt(center[0], center[1]);
+                let ax = xf.map_vec(r, 0.0);
+                let ay = xf.map_vec(0.0, r);
+                let is_full = !start_angle_rad.is_finite()
+                    || !end_angle_rad.is_finite()
+                    || (end_angle_rad - start_angle_rad).abs() >= std::f64::consts::TAU - 1.0e-6;
+                include_conic_arc_bbox(bbox, c, ax, ay, *start_angle_rad, *end_angle_rad, is_full);
             }
             CadEntityKind::Ellipse {
                 center,
                 major_axis,
                 axis_ratio,
-                ..
+                start_param,
+                end_param,
             } => {
                 let ratio = if axis_ratio.is_finite() && *axis_ratio > 0.0 {
                     axis_ratio.min(1.0)
@@ -1389,10 +1498,10 @@ fn accumulate_block_bbox_2d(
                 let c = xf.map_pt(center[0], center[1]);
                 let a = xf.map_vec(major_axis[0], major_axis[1]);
                 let b = xf.map_vec(-major_axis[1] * ratio, major_axis[0] * ratio);
-                let rx = a[0].hypot(b[0]);
-                let ry = a[1].hypot(b[1]);
-                bbox.include([c[0] - rx, c[1] - ry]);
-                bbox.include([c[0] + rx, c[1] + ry]);
+                let is_full = !start_param.is_finite()
+                    || !end_param.is_finite()
+                    || (end_param - start_param).abs() >= std::f64::consts::TAU - 1.0e-6;
+                include_conic_arc_bbox(bbox, c, a, b, *start_param, *end_param, is_full);
             }
             CadEntityKind::Solid { corners, .. } => {
                 for c in corners {
@@ -1652,6 +1761,7 @@ fn emit_embedded_block_cell(
     scale: f64,
     total_block_visits: &mut usize,
     total_vertices: &mut usize,
+    total_text_bytes: &mut usize,
 ) -> Result<(), AecError> {
     let dir = parse_block_directive(&cell.cell_text);
     let Some(block) = resolve_sheet_block(doc, cell.block_or_field_id, dir.block_name.as_deref())
@@ -1672,6 +1782,7 @@ fn emit_embedded_block_cell(
                     resolved,
                     cell_box,
                     scale,
+                    total_text_bytes,
                 )?;
             }
         }
@@ -1684,20 +1795,19 @@ fn emit_embedded_block_cell(
     };
 
     let [x0, y0, x1, y1] = cell_box;
-    let box_w = (x1 - x0).max(1.0);
-    let box_h = (y1 - y0).max(1.0);
-    let pad = (box_w.min(box_h) * 0.08).max(1.0);
-    let inner_w = (box_w - 2.0 * pad).max(1.0);
-    let inner_h = (box_h - 2.0 * pad).max(1.0);
+    let box_w = (x1 - x0).max(SHEET_MIN_EXTENT_EPS);
+    let box_h = (y1 - y0).max(SHEET_MIN_EXTENT_EPS);
+    let pad = box_w.min(box_h) * 0.08;
+    let inner_w = (box_w - 2.0 * pad).max(SHEET_MIN_EXTENT_EPS);
+    let inner_h = (box_h - 2.0 * pad).max(SHEET_MIN_EXTENT_EPS);
 
     let bw = (max_x - min_x).max(1.0e-6);
     let bh = (max_y - min_y).max(1.0e-6);
-    let fit_scale = (inner_w / bw).min(inner_h / bh);
-    let uniform_scale = if (dir.flag & 1) != 0 {
-        fit_scale.min(1.0)
-    } else {
-        fit_scale
-    };
+    // Bit 0 (`flag & 1`) requests auto-fit to the cell (including scaling up normalized ~1x1
+    // equipment symbols into millimeter cells), while bits 1/4 preserve uniform aspect ratio.
+    let _ = dir.flag;
+    let _ = &dir.text_style;
+    let uniform_scale = (inner_w / bw).min(inner_h / bh);
 
     let bcx = 0.5 * (min_x + max_x);
     let bcy = 0.5 * (min_y + max_y);
@@ -1732,6 +1842,7 @@ fn emit_embedded_block_cell(
         0,
         total_block_visits,
         total_vertices,
+        total_text_bytes,
         &mut active_blocks,
     )?;
 
@@ -1742,7 +1853,27 @@ fn emit_embedded_block_cell(
             .or_else(|| dir.overrides.values().find(|v| !v.is_empty()))
         {
             if !val.is_empty() {
-                emit_cell_text(out, base_common, doc, xform, val, resolved, cell_box, scale)?;
+                let mut sym_style = resolved;
+                // Keep fallback attribute label inside the framed symbol box
+                let max_h_paper = if scale > SHEET_MIN_EXTENT_EPS {
+                    (0.45 * inner_h) / scale
+                } else {
+                    resolved.text_h_paper
+                };
+                if sym_style.text_h_paper > max_h_paper && max_h_paper > 1.0e-4 {
+                    sym_style.text_h_paper = max_h_paper;
+                }
+                emit_cell_text(
+                    out,
+                    base_common,
+                    doc,
+                    xform,
+                    val,
+                    sym_style,
+                    cell_box,
+                    scale,
+                    total_text_bytes,
+                )?;
             }
         }
     }
@@ -1915,6 +2046,7 @@ fn emit_block_entities_recursive(
     depth: usize,
     total_block_visits: &mut usize,
     total_vertices: &mut usize,
+    total_text_bytes: &mut usize,
     active_blocks: &mut Vec<String>,
 ) -> Result<(), AecError> {
     if depth > MAX_SHEET_BLOCK_DEPTH {
@@ -2240,25 +2372,25 @@ fn emit_block_entities_recursive(
                 raw_text,
             } => {
                 let trimmed_raw = raw_text.trim();
-                let substituted = dir
-                    .overrides
-                    .get(trimmed_raw)
-                    .or_else(|| {
-                        dir.overrides
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_raw))
-                            .map(|(_, v)| v)
-                    })
-                    .cloned();
-                let final_text = if let Some(val) = substituted {
+                let substituted = dir.overrides.get(trimmed_raw).or_else(|| {
+                    dir.overrides
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_raw))
+                        .map(|(_, v)| v)
+                });
+                let final_ref: &str = if let Some(val) = substituted {
                     *matched_override = true;
-                    val
+                    val.as_str()
                 } else {
-                    raw_text.clone()
+                    raw_text.as_str()
                 };
-                if final_text.trim().is_empty() {
+                if final_ref.trim().is_empty() {
                     continue;
                 }
+                reserve_text_bytes(
+                    total_text_bytes,
+                    final_ref.len().saturating_add(style.len()),
+                )?;
                 let p_ins = xf.map_pt(ins_pt[0], ins_pt[1]);
                 let p_align = xf.map_pt(align_pt[0], align_pt[1]);
                 push_bounded(
@@ -2268,14 +2400,14 @@ fn emit_block_entities_recursive(
                         kind: CadEntityKind::Text {
                             ins_pt: [p_ins[0], p_ins[1], z],
                             align_pt: p_align,
-                            height: (height * s_eff).max(1.0),
+                            height: (height * s_eff).max(SHEET_MIN_EXTENT_EPS),
                             rotation_rad: map_angle(*rotation_rad),
                             width_factor: *width_factor,
                             oblique_rad: *oblique_rad,
                             horiz_align: *horiz_align,
                             vert_align: *vert_align,
                             style: style.clone(),
-                            raw_text: final_text,
+                            raw_text: final_ref.to_string(),
                         },
                     },
                 )?;
@@ -2290,25 +2422,25 @@ fn emit_block_entities_recursive(
                 raw_text,
             } => {
                 let trimmed_raw = raw_text.trim();
-                let substituted = dir
-                    .overrides
-                    .get(trimmed_raw)
-                    .or_else(|| {
-                        dir.overrides
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_raw))
-                            .map(|(_, v)| v)
-                    })
-                    .cloned();
-                let final_text = if let Some(val) = substituted {
+                let substituted = dir.overrides.get(trimmed_raw).or_else(|| {
+                    dir.overrides
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(trimmed_raw))
+                        .map(|(_, v)| v)
+                });
+                let final_ref: &str = if let Some(val) = substituted {
                     *matched_override = true;
-                    val
+                    val.as_str()
                 } else {
-                    raw_text.clone()
+                    raw_text.as_str()
                 };
-                if final_text.trim().is_empty() {
+                if final_ref.trim().is_empty() {
                     continue;
                 }
+                reserve_text_bytes(
+                    total_text_bytes,
+                    final_ref.len().saturating_add(style.len()),
+                )?;
                 let p = xf.map_pt(ins_pt[0], ins_pt[1]);
                 let dir_in = if x_axis_dir[0].is_finite()
                     && x_axis_dir[1].is_finite()
@@ -2332,11 +2464,11 @@ fn emit_block_entities_recursive(
                         kind: CadEntityKind::MText {
                             ins_pt: [p[0], p[1], z],
                             x_axis_dir: norm_dir,
-                            height: (height * s_eff).max(1.0),
+                            height: (height * s_eff).max(SHEET_MIN_EXTENT_EPS),
                             rect_width: (rect_width * s_eff).abs(),
                             attachment: *attachment,
                             style: style.clone(),
-                            raw_text: final_text,
+                            raw_text: final_ref.to_string(),
                         },
                     },
                 )?;
@@ -2406,6 +2538,7 @@ fn emit_block_entities_recursive(
                                     depth + 1,
                                     total_block_visits,
                                     total_vertices,
+                                    total_text_bytes,
                                     active_blocks,
                                 ) {
                                     grid_res = Err(e);
@@ -2430,6 +2563,7 @@ fn emit_block_entities_recursive(
                         depth + 1,
                         total_block_visits,
                         total_vertices,
+                        total_text_bytes,
                         active_blocks,
                     )?;
                 }

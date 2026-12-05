@@ -1037,6 +1037,110 @@ mod tests {
                 w.write_3bd([0.0, 0.0, 0.0]);
                 w.write_bd(0.0);
             }
+            AecClassKind::Space => {
+                write_basic_hdr(&mut w);
+                w.write_rc(5);
+                w.write_bs(0);
+                w.write_3bd([5000.0, 5000.0, 0.0]);
+                w.write_string("1001");
+                w.write_string("ROOM");
+                for _ in 0..10 {
+                    w.write_bd(0.0);
+                }
+                w.write_curve_loop_2d(
+                    true,
+                    &[
+                        ([0.0, 0.0], 0.0),
+                        ([4000.0, 0.0], 0.0),
+                        ([4000.0, 3000.0], 0.0),
+                        ([0.0, 3000.0], 0.0),
+                    ],
+                );
+            }
+            AecClassKind::MultiStair => {
+                write_basic_hdr(&mut w);
+                w.write_rc(1);
+                w.push_handle(0);
+                w.write_rc(2);
+                w.write_3bd([0.0, 0.0, 0.0]);
+                w.write_bd(0.0);
+                w.write_bd(3000.0);
+                w.write_bd(280.0);
+                w.write_bd(1200.0);
+                w.write_bd(200.0);
+                w.write_bs(8);
+                w.write_bs(8);
+                w.write_bd(1200.0);
+                w.write_bd(1200.0);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_bd(60.0);
+            }
+            AecClassKind::Handrail => {
+                write_basic_hdr(&mut w);
+                w.write_rc(2);
+                w.write_rc(2);
+                w.write_rc(2);
+                w.write_rc(0);
+                w.write_bl(2);
+                w.write_3bd([0.0, 0.0, 0.0]);
+                w.write_bd(0.0);
+                w.write_3bd([2400.0, 0.0, 900.0]);
+                w.write_bd(0.0);
+                w.write_bit(0);
+            }
+            AecClassKind::PathArray | AecClassKind::Apron => {
+                write_basic_hdr(&mut w);
+                w.write_rc(0);
+                w.write_bl(2);
+                w.write_3bd([0.0, 0.0, 0.0]);
+                w.write_bd(0.0);
+                w.write_3bd([3000.0, 0.0, 0.0]);
+                w.write_bd(0.0);
+                w.write_bit(0);
+            }
+            AecClassKind::NorthThumb => {
+                write_basic_hdr(&mut w);
+                w.write_rc(1);
+                w.write_2rd([1000.0, 1000.0]);
+                w.write_bd(12.0);
+                w.write_bd(std::f64::consts::FRAC_PI_2);
+            }
+            AecClassKind::PipeFitting => {
+                write_basic_hdr(&mut w);
+                for b in [1u8, 0, 1, 1, 6, 1, 0, 0] {
+                    w.write_rc(b);
+                }
+                w.write_bd(0.0);
+                w.write_3bd([1200.0, 800.0, 0.0]);
+            }
+            AecClassKind::PipeValve => {
+                write_basic_hdr(&mut w);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_3bd([1200.0, 800.0, 0.0]);
+                w.write_3bd([1.0, 0.0, 0.0]);
+                w.push_handle(0);
+                w.write_rc(1);
+                w.push_handle(0x700);
+                w.push_handle(0);
+                w.write_string("V1");
+                w.write_bd(200.0);
+                w.write_bd(120.0);
+            }
+            AecClassKind::Equipment => {
+                write_basic_hdr(&mut w);
+                w.write_rc(1);
+                w.write_rc(1);
+                w.write_rc(0);
+                w.write_string("");
+                w.write_rc(3);
+                w.write_string("EQ");
+                w.write_3bd([1200.0, 800.0, 0.0]);
+                w.write_3bd([1200.0, 800.0, 0.0]);
+                w.write_3bd([1.0, 0.0, 0.0]);
+                w.push_handle(0x700);
+            }
         }
         w.finish(kind.canonical_dxf_name())
     }

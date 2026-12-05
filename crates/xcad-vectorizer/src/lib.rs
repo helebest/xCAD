@@ -18,9 +18,10 @@ use crate::analytic::{
 };
 
 use crate::linetype::{
-    compute_effective_ltscale, expand_linetype_path_spans, expand_linetype_polyline_with_complex,
-    is_patterned_linetype_with_complex, ComplexTextPlacement, LinetypeTable, StyledSegment,
-    StyledSpan,
+    compute_effective_ltscale, expand_linetype_path_spans, expand_linetype_path_spans_with_budget,
+    expand_linetype_polyline_with_complex, expand_linetype_polyline_with_complex_budget,
+    is_patterned_linetype_with_complex, truncate_ltype_text, ComplexTextPlacement, LinetypeTable,
+    LinetypeTextBudget, StyledSegment, StyledSpan, MAX_LTYPE_SINGLE_TEXT_BYTES,
 };
 use crate::pat::{clip_hatch_pattern_ocs_filtered, HatchClipOutcome, PatLibrary, ResolvedPattern};
 use crate::progressive::{
@@ -311,6 +312,15 @@ struct RawLinePrim {
     entity_idx: u32,
 }
 
+/// Candidate 1-px hairline centerline recorded alongside opaque wide-polyline `TRI0` ribbons.
+/// Promoted to `LIN0` after layout extents are finalized iff `eff_width < layout_span / 250.0`,
+/// preventing sub-pixel MSAA dimming when ribbons shrink below 1 px at extents or moderate zoom.
+#[derive(Clone, Debug)]
+struct RawWideCenterline {
+    line: RawLinePrim,
+    eff_width: f64,
+}
+
 #[derive(Clone, Debug)]
 struct RawTriPrim {
     v0: [f64; 2],
@@ -457,8 +467,15 @@ struct RawRingPrim {
     flags: u8,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TopLevelModelEntity {
+    bbox: [f64; 4],
+    prim_count: usize,
+}
+
 struct LayoutCollector {
     lines: Vec<RawLinePrim>,
+    wide_centerlines: Vec<RawWideCenterline>,
     tris: Vec<RawTriPrim>,
     texts: Vec<RawTextPrim>,
     images: Vec<RawImagePrim>,
@@ -469,6 +486,11 @@ struct LayoutCollector {
     search_runs: Vec<RawSearchRun>,
     referenced_rasters: BTreeSet<String>,
     entities: Vec<RawEntityMeta>,
+    /// Per-top-level Model Space entity aggregate WCS bbox & primitive count, used for
+    /// entity-level outlier-resistant extents so a single stray `INSERT` expanding into
+    /// hundreds of thousands of child primitives counts as one top-level entity.
+    top_level_model_entities: Vec<TopLevelModelEntity>,
+    active_top_level_bbox: Option<[f64; 4]>,
     next_order: u64,
     expanded_blocks: usize,
     max_primitives: usize,
@@ -502,6 +524,7 @@ impl LayoutCollector {
     fn new(max_primitives: usize, max_blocks: usize) -> Self {
         Self {
             lines: Vec::new(),
+            wide_centerlines: Vec::new(),
             tris: Vec::new(),
             texts: Vec::new(),
             images: Vec::new(),
@@ -512,6 +535,8 @@ impl LayoutCollector {
             search_runs: Vec::new(),
             referenced_rasters: BTreeSet::new(),
             entities: Vec::new(),
+            top_level_model_entities: Vec::new(),
+            active_top_level_bbox: None,
             next_order: 1,
             expanded_blocks: 0,
             max_primitives,
@@ -742,11 +767,22 @@ impl LayoutCollector {
             return Ok(());
         }
         if !self.clip_stack.is_empty() {
-            if is_wcs_aabb_strictly_inside_clip_on_plane(
+            let strictly_inside_by_aabb = is_wcs_aabb_strictly_inside_clip_on_plane(
                 prim.bbox_out,
                 self.active_z_plane,
                 &self.clip_stack,
-            ) {
+            );
+            // When an inverted clip hole overlaps the ring's AABB (e.g. inside a concave notch or
+            // between disjoint hatch islands) without touching ANY contour loop, every loop is
+            // strictly disjoint from every inverted hole and the ring remains completely unchanged.
+            let mut remaining_pair_ops = MAX_DISJOINT_PAIR_OPS;
+            let unchanged_by_disjoint_inverted_clips = !strictly_inside_by_aabb
+                && self.clip_stack.iter().all(ClipVolume::is_inverted)
+                && self.clip_stack.iter().all(|vol| {
+                    let hole_wcs = vol.boundary_wcs_on_plane(self.active_z_plane);
+                    all_loops_strictly_disjoint(&prim.loops, &hole_wcs, &mut remaining_pair_ops)
+                });
+            if strictly_inside_by_aabb || unchanged_by_disjoint_inverted_clips {
                 if self.deferred_proj.is_some() {
                     let o = self.project_deferred([0.0, 0.0]);
                     let ux = self.project_deferred([1.0, 0.0]);
@@ -813,7 +849,10 @@ impl LayoutCollector {
                     {
                         let hole_wcs =
                             self.clip_stack[0].boundary_wcs_on_plane(self.active_z_plane);
-                        if polygon_strictly_contains_polygon(&prim.loops[0], &hole_wcs) {
+                        let contain_ops = prim.loops[0].len().saturating_mul(hole_wcs.len());
+                        if contain_ops <= remaining_pair_ops
+                            && polygon_strictly_contains_polygon(&prim.loops[0], &hole_wcs)
+                        {
                             let outer_mapped: Vec<[f64; 2]> = prim.loops[0]
                                 .iter()
                                 .map(|&p| self.project_deferred(p))
@@ -825,11 +864,56 @@ impl LayoutCollector {
                             let outer_loop = clean_closed_loop(&outer_mapped);
                             let hole_loop = clean_closed_loop(&hole_mapped);
                             if outer_loop.len() >= 3 && hole_loop.len() >= 3 {
-                                let (a_o, p_o, c_o, bbox_o) =
+                                // Preserve analytic outer metrics (exact pi*r^2 / 2*pi*r for
+                                // circles/arcs in Model Space and similarity viewports) instead
+                                // of degrading to inscribed-polygon loop_metrics.
+                                let (_, tess_p_o, _, tess_bbox_o) =
                                     crate::analytic::loop_metrics(&outer_loop);
-                                let (a_h, p_h, c_h, _) = crate::analytic::loop_metrics(&hole_loop);
+                                let (a_o, p_o, c_o, bbox_o) = if self.deferred_proj.is_some() {
+                                    let o = self.project_deferred([0.0, 0.0]);
+                                    let ux = self.project_deferred([1.0, 0.0]);
+                                    let vy = self.project_deferred([0.0, 1.0]);
+                                    let du = [ux[0] - o[0], ux[1] - o[1]];
+                                    let dv = [vy[0] - o[0], vy[1] - o[1]];
+                                    let jac_det = (du[0] * dv[1] - du[1] * dv[0]).abs();
+                                    if !jac_det.is_finite() || jac_det <= 1.0e-18 {
+                                        return Ok(());
+                                    }
+                                    let lu = du[0].hypot(du[1]);
+                                    let lv = dv[0].hypot(dv[1]);
+                                    let dot_uv = du[0] * dv[0] + du[1] * dv[1];
+                                    let is_similarity = (lu - lv).abs()
+                                        <= 1.0e-6 * lu.max(lv).max(1.0)
+                                        && dot_uv.abs() <= 1.0e-6 * lu * lv;
+                                    let p_outer = if is_similarity {
+                                        prim.perimeter_f64 * 0.5 * (lu + lv)
+                                    } else {
+                                        tess_p_o
+                                    };
+                                    (
+                                        prim.area_f64 * jac_det,
+                                        p_outer,
+                                        self.project_deferred(prim.centroid_out),
+                                        tess_bbox_o,
+                                    )
+                                } else {
+                                    (
+                                        prim.area_f64,
+                                        prim.perimeter_f64,
+                                        prim.centroid_out,
+                                        prim.bbox_out,
+                                    )
+                                };
+                                let (signed_a_h, p_h, c_h, _) =
+                                    crate::analytic::loop_metrics(&hole_loop);
+                                let a_h = signed_a_h.abs();
                                 let net_area = a_o - a_h;
-                                if net_area > 1.0e-12 {
+                                if net_area > 1.0e-12
+                                    && c_o[0].is_finite()
+                                    && c_o[1].is_finite()
+                                    && c_h[0].is_finite()
+                                    && c_h[1].is_finite()
+                                {
                                     let centroid = [
                                         (a_o * c_o[0] - a_h * c_h[0]) / net_area,
                                         (a_o * c_o[1] - a_h * c_h[1]) / net_area,
@@ -866,8 +950,9 @@ impl LayoutCollector {
                     if ring_loop.len() < 3 {
                         continue;
                     }
-                    let (area_f64, perimeter_f64, centroid_out, bbox_out) =
+                    let (signed_area, perimeter_f64, centroid_out, bbox_out) =
                         crate::analytic::loop_metrics(&ring_loop);
+                    let area_f64 = signed_area.abs();
                     if area_f64 > 1.0e-12 {
                         self.push_ring_unclipped(RawRingPrim {
                             bbox_out,
@@ -921,6 +1006,17 @@ impl LayoutCollector {
             self.min_y = self.min_y.min(p[1]);
             self.max_y = self.max_y.max(p[1]);
         }
+        match &mut self.active_top_level_bbox {
+            Some(b) => {
+                b[0] = b[0].min(p[0]);
+                b[1] = b[1].min(p[1]);
+                b[2] = b[2].max(p[0]);
+                b[3] = b[3].max(p[1]);
+            }
+            None => {
+                self.active_top_level_bbox = Some([p[0], p[1], p[0], p[1]]);
+            }
+        }
     }
 
     fn begin_entity(
@@ -970,6 +1066,97 @@ impl LayoutCollector {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_wide_ribbon_centerline(
+        &mut self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        edge_left: [f64; 2],
+        edge_right: [f64; 2],
+        style: ResolvedStyle,
+        viewport_id: u8,
+        raw_order: u64,
+        entity_idx: u32,
+    ) {
+        // Only opaque ribbons need a hairline backup; translucent ribbons would double-blend.
+        if style.rgba[3] < 255 || self.wide_centerlines.len() >= self.max_primitives {
+            return;
+        }
+        if !is_sane_wcs_pt(p0)
+            || !is_sane_wcs_pt(p1)
+            || !is_sane_wcs_pt(edge_left)
+            || !is_sane_wcs_pt(edge_right)
+        {
+            return;
+        }
+        let el = self.project_deferred(edge_left);
+        let er = self.project_deferred(edge_right);
+        let eff_width = (el[0] - er[0]).hypot(el[1] - er[1]);
+        if !eff_width.is_finite() || eff_width <= 1.0e-9 {
+            return;
+        }
+        // Carry `LINE_FLAG_LINETYPE_DASH` so `xcad-core::snap` (`LIN0_SKIP_MASK`) skips this
+        // visual hairline backup and relies exclusively on the logical `SEG0` / `ARC0` emitted
+        // by the wide polyline (zero double-counting in snap/length measurement).
+        let flags = LINE_FLAG_LINETYPE_DASH | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        let template = RawLinePrim {
+            p0,
+            p1,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            lwt_01mm: 0,
+            raw_order,
+            flags,
+            entity_idx,
+        };
+        if !self.clip_stack.is_empty() {
+            let clipped = clip_segment_wcs_on_plane(p0, p1, self.active_z_plane, &self.clip_stack);
+            for (cp0, cp1) in clipped {
+                let q0 = self.project_deferred(cp0);
+                let q1 = self.project_deferred(cp1);
+                self.push_wide_ribbon_centerline_unclipped(
+                    RawLinePrim {
+                        p0: q0,
+                        p1: q1,
+                        ..template
+                    },
+                    eff_width,
+                );
+            }
+        } else {
+            let q0 = self.project_deferred(p0);
+            let q1 = self.project_deferred(p1);
+            self.push_wide_ribbon_centerline_unclipped(
+                RawLinePrim {
+                    p0: q0,
+                    p1: q1,
+                    ..template
+                },
+                eff_width,
+            );
+        }
+    }
+
+    fn push_wide_ribbon_centerline_unclipped(&mut self, line: RawLinePrim, eff_width: f64) {
+        if self.wide_centerlines.len() >= self.max_primitives
+            || !is_sane_wcs_pt(line.p0)
+            || !is_sane_wcs_pt(line.p1)
+        {
+            return;
+        }
+        if self.culled_by_viewport(
+            line.p0[0].min(line.p1[0]),
+            line.p0[1].min(line.p1[1]),
+            line.p0[0].max(line.p1[0]),
+            line.p0[1].max(line.p1[1]),
+        ) {
+            return;
+        }
+        self.wide_centerlines
+            .push(RawWideCenterline { line, eff_width });
     }
 
     fn push_line(&mut self, prim: RawLinePrim) -> Result<(), VectorizeError> {
@@ -1963,6 +2150,8 @@ fn vectorize_single_layout_bundle_inner(
             linetype: "CONTINUOUS".to_string(),
         };
         for ent in &layout.entities {
+            collector.active_top_level_bbox = None;
+            let start_prims = collector.total_prims();
             emit_entity(
                 &ctx,
                 ent,
@@ -1972,6 +2161,14 @@ fn vectorize_single_layout_bundle_inner(
                 0,
                 &mut collector,
             )?;
+            let prim_count = collector.total_prims().saturating_sub(start_prims);
+            if prim_count > 0 {
+                if let Some(bbox) = collector.active_top_level_bbox.take() {
+                    collector
+                        .top_level_model_entities
+                        .push(TopLevelModelEntity { bbox, prim_count });
+                }
+            }
         }
     }
 
@@ -2005,6 +2202,22 @@ fn vectorize_single_layout_bundle_inner(
         raw_extents
     };
     let origin = compute_rte_origin(extents);
+
+    // Promote opaque wide-ribbon hairline centerlines for ribbons narrow enough to suffer
+    // sub-pixel MSAA dimming at extents or moderate zoom (`eff_width < layout_span / 250.0`),
+    // while keeping broad decorative bands (`>= 0.4%` of layout extents) as pure `TRI0`.
+    let layout_span = (extents[2] - extents[0]).max(extents[3] - extents[1]);
+    if layout_span.is_finite() && layout_span > 1.0e-6 && !collector.wide_centerlines.is_empty() {
+        let thin_ribbon_thresh = layout_span / 250.0;
+        let wide_centerlines = std::mem::take(&mut collector.wide_centerlines);
+        for cl in wide_centerlines {
+            if cl.eff_width < thin_ribbon_thresh
+                && collector.total_prims() < collector.max_primitives
+            {
+                collector.lines.push(cl.line);
+            }
+        }
+    }
 
     let head = XcfSceneHead {
         wcs_extents: extents,
@@ -3017,6 +3230,7 @@ fn emit_entity(
                             let txt_res = emit_complex_linetype_texts(
                                 ctx,
                                 &visible_texts,
+                                lt_complex,
                                 out_ltscale,
                                 &map_vert,
                                 style,
@@ -3090,6 +3304,7 @@ fn emit_entity(
                             emit_complex_linetype_texts(
                                 ctx,
                                 &expanded.texts,
+                                lt_complex,
                                 out_ltscale,
                                 &|p| p,
                                 style,
@@ -3218,6 +3433,7 @@ fn emit_entity(
                             emit_complex_linetype_texts(
                                 ctx,
                                 &expanded.texts,
+                                lt_complex,
                                 ocs_ltscale,
                                 &map_ocs,
                                 style,
@@ -3227,6 +3443,7 @@ fn emit_entity(
                             )?;
                         }
                     } else {
+                        let mut ltype_text_budget = LinetypeTextBudget::default();
                         for i in 0..edge_count {
                             let edge_pts = tessellate_lwpolyline_edge(
                                 vertices[i],
@@ -3235,12 +3452,13 @@ fn emit_entity(
                                 in_paper_viewport,
                             );
                             let is_curved_edge = edge_pts.len() > 2;
-                            let expanded = expand_linetype_polyline_with_complex(
+                            let expanded = expand_linetype_polyline_with_complex_budget(
                                 &edge_pts,
                                 lt_def,
                                 lt_complex,
                                 ocs_ltscale,
                                 is_curved_edge,
+                                &mut ltype_text_budget,
                             );
                             emit_wide_styled_segments(
                                 &expanded.segments,
@@ -3257,6 +3475,7 @@ fn emit_entity(
                                 emit_complex_linetype_texts(
                                     ctx,
                                     &expanded.texts,
+                                    lt_complex,
                                     ocs_ltscale,
                                     &map_ocs,
                                     style,
@@ -3376,9 +3595,11 @@ fn emit_entity(
                         }
                     }
 
+                    let chord_budget = out.max_primitives.saturating_sub(out.total_prims());
                     if !patterned {
-                        // Continuous variable-width polyline: collect across all edges so inner
-                        // corners trim and outer corners receive bevel joins (including closed loop).
+                        // Continuous variable-width polyline: collect across all edges bounded by
+                        // remaining primitive budget so inner corners trim and outer corners receive
+                        // bevel joins without unbounded pre-allocation.
                         let mut chords: Vec<VarWidthChord> = Vec::new();
                         let mut s_cursor = 0.0f64;
                         for (i, &eflag) in edge_extra_flags.iter().enumerate() {
@@ -3395,8 +3616,9 @@ fn emit_entity(
                                 w1,
                                 s_cursor,
                                 eflag,
+                                chord_budget,
                                 &mut chords,
-                            );
+                            )?;
                         }
                         if s_cursor > 1.0e-12 {
                             let single = [StyledSpan {
@@ -3419,7 +3641,8 @@ fn emit_entity(
                             )?;
                         }
                     } else if *plinegen {
-                        let mut full_pts: Vec<[f64; 2]> = Vec::with_capacity(vertices.len());
+                        let mut full_pts: Vec<[f64; 2]> =
+                            Vec::with_capacity(vertices.len().min(chord_budget.saturating_add(1)));
                         let mut chords: Vec<VarWidthChord> = Vec::new();
                         let mut s_cursor = 0.0f64;
                         for (i, &eflag) in edge_extra_flags.iter().enumerate() {
@@ -3430,16 +3653,17 @@ fn emit_entity(
                                 in_paper_viewport,
                             );
                             let (w0, w1) = edge_width_pair(i);
-                            let skip = usize::from(i > 0);
-                            full_pts.extend_from_slice(&edge_pts[skip..]);
                             s_cursor = push_edge_var_width_chords(
                                 &edge_pts,
                                 w0,
                                 w1,
                                 s_cursor,
                                 eflag,
+                                chord_budget,
                                 &mut chords,
-                            );
+                            )?;
+                            let skip = usize::from(i > 0);
+                            full_pts.extend_from_slice(&edge_pts[skip..]);
                         }
                         let expanded =
                             expand_linetype_path_spans(&full_pts, lt_def, lt_complex, ocs_ltscale);
@@ -3460,6 +3684,7 @@ fn emit_entity(
                             emit_complex_linetype_texts(
                                 ctx,
                                 &expanded.texts,
+                                lt_complex,
                                 ocs_ltscale,
                                 &map_ocs,
                                 style,
@@ -3469,6 +3694,7 @@ fn emit_entity(
                             )?;
                         }
                     } else {
+                        let mut ltype_text_budget = LinetypeTextBudget::default();
                         for (i, &eflag) in edge_extra_flags.iter().enumerate() {
                             let edge_pts = tessellate_lwpolyline_edge(
                                 vertices[i],
@@ -3477,23 +3703,28 @@ fn emit_entity(
                                 in_paper_viewport,
                             );
                             let (w0, w1) = edge_width_pair(i);
-                            let mut chords = Vec::with_capacity(edge_pts.len().saturating_sub(1));
+                            let edge_budget = out.max_primitives.saturating_sub(out.total_prims());
+                            let mut chords = Vec::with_capacity(
+                                edge_pts.len().saturating_sub(1).min(edge_budget),
+                            );
                             let total_len = push_edge_var_width_chords(
                                 &edge_pts,
                                 w0,
                                 w1,
                                 0.0,
                                 eflag,
+                                edge_budget,
                                 &mut chords,
-                            );
+                            )?;
                             if total_len <= 1.0e-12 {
                                 continue;
                             }
-                            let expanded = expand_linetype_path_spans(
+                            let expanded = expand_linetype_path_spans_with_budget(
                                 &edge_pts,
                                 lt_def,
                                 lt_complex,
                                 ocs_ltscale,
+                                &mut ltype_text_budget,
                             );
                             emit_var_width_chords_with_spans(
                                 &chords,
@@ -3512,6 +3743,7 @@ fn emit_entity(
                                 emit_complex_linetype_texts(
                                     ctx,
                                     &expanded.texts,
+                                    lt_complex,
                                     ocs_ltscale,
                                     &map_ocs,
                                     style,
@@ -3587,6 +3819,7 @@ fn emit_entity(
                 } else {
                     // `PLINEGEN == 0` or continuous linetype: emit per CAD edge so conformal bulge chords
                     // receive `LINE_FLAG_ARC_TESSELLATION` while straight edges keep exact snap semantics.
+                    let mut ltype_text_budget = LinetypeTextBudget::default();
                     for i in 0..edge_count {
                         let a = vertices[i];
                         let b = vertices[(i + 1) % vertices.len()];
@@ -3637,7 +3870,7 @@ fn emit_entity(
                             }
                         }
                         let is_curved_edge = edge_pts.len() > 2;
-                        emit_styled_polyline_with_flags(
+                        emit_styled_polyline_with_flags_and_budget(
                             ctx,
                             &edge_pts,
                             lt_def,
@@ -3649,6 +3882,7 @@ fn emit_entity(
                             extra_flags,
                             extra_flags == 0 && !fallback_seg0,
                             entity_idx,
+                            &mut ltype_text_budget,
                             out,
                         )?;
                     }
@@ -4937,6 +5171,16 @@ impl WideRibbonEmitter {
             dir: [tx, ty],
             len,
         };
+        out.push_wide_ribbon_centerline(
+            to_out(a),
+            to_out(b),
+            to_out(curr.a_left),
+            to_out(curr.a_right),
+            self.style,
+            self.viewport_id,
+            self.order,
+            self.entity_idx,
+        );
 
         if self.closed {
             if let Some(mut prev) = self.prev_seg.take() {
@@ -5076,16 +5320,18 @@ struct VarWidthChord {
     extra_line_flags: u8,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_edge_var_width_chords(
     edge_pts: &[[f64; 2]],
     w0: f64,
     w1: f64,
     start_s: f64,
     extra_line_flags: u8,
+    max_chords: usize,
     out_chords: &mut Vec<VarWidthChord>,
-) -> f64 {
+) -> Result<f64, VectorizeError> {
     if edge_pts.len() < 2 {
-        return start_s;
+        return Ok(start_s);
     }
     let mut edge_len = 0.0f64;
     for w in edge_pts.windows(2) {
@@ -5095,7 +5341,7 @@ fn push_edge_var_width_chords(
         }
     }
     if edge_len <= 1.0e-12 {
-        return start_s;
+        return Ok(start_s);
     }
     let mut local_s = 0.0f64;
     let mut cur_s = start_s;
@@ -5103,6 +5349,11 @@ fn push_edge_var_width_chords(
         let d = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
         if !d.is_finite() || d <= 1.0e-12 {
             continue;
+        }
+        if out_chords.len() >= max_chords {
+            return Err(VectorizeError::BudgetExceeded(format!(
+                "variable-width polyline chord count exceeded layout primitive cap ({max_chords})"
+            )));
         }
         let t0 = (local_s / edge_len).clamp(0.0, 1.0);
         let t1 = ((local_s + d) / edge_len).clamp(0.0, 1.0);
@@ -5120,7 +5371,7 @@ fn push_edge_var_width_chords(
         local_s += d;
         cur_s += d;
     }
-    cur_s
+    Ok(cur_s)
 }
 
 #[derive(Clone, Copy)]
@@ -5300,6 +5551,21 @@ impl VarWidthRibbonEmitter {
             hw0,
             hw1,
         };
+        let (edge_l, edge_r) = if hw0 >= hw1 {
+            (curr.a_left, curr.a_right)
+        } else {
+            (curr.b_left, curr.b_right)
+        };
+        out.push_wide_ribbon_centerline(
+            to_out(a),
+            to_out(b),
+            to_out(edge_l),
+            to_out(edge_r),
+            self.style,
+            self.viewport_id,
+            self.order,
+            self.entity_idx,
+        );
         if self.closed {
             if let Some(mut prev) = self.prev_seg.take() {
                 self.resolve_and_emit_join(&mut prev, &mut curr, to_out, out)?;
@@ -5413,6 +5679,17 @@ where
             flags: tri_flags,
             entity_idx,
         })?;
+        let (edge_l, edge_r) = if hw0 >= hw1 { (a_l, a_r) } else { (b_l, b_r) };
+        out.push_wide_ribbon_centerline(
+            to_out(p0),
+            to_out(p1),
+            edge_l,
+            edge_r,
+            style,
+            viewport_id,
+            order,
+            entity_idx,
+        );
     } else if hw1 > 1.0e-9 {
         let a_m = to_out(p0);
         let b_l = to_out([p1[0] + nx * hw1, p1[1] + ny * hw1]);
@@ -5428,6 +5705,16 @@ where
             flags: tri_flags,
             entity_idx,
         })?;
+        out.push_wide_ribbon_centerline(
+            a_m,
+            to_out(p1),
+            b_l,
+            b_r,
+            style,
+            viewport_id,
+            order,
+            entity_idx,
+        );
     } else {
         let a_l = to_out([p0[0] + nx * hw0, p0[1] + ny * hw0]);
         let a_r = to_out([p0[0] - nx * hw0, p0[1] - ny * hw0]);
@@ -5443,6 +5730,16 @@ where
             flags: tri_flags,
             entity_idx,
         })?;
+        out.push_wide_ribbon_centerline(
+            to_out(p0),
+            b_m,
+            a_l,
+            a_r,
+            style,
+            viewport_id,
+            order,
+            entity_idx,
+        );
     }
     Ok(())
 }
@@ -5707,6 +6004,7 @@ fn push_text_clipped_split(
 fn emit_complex_linetype_texts<F>(
     ctx: &EmitContext<'_>,
     placements: &[ComplexTextPlacement],
+    lt_complex: Option<&[Option<xcad_dwg_sandbox::ir::CadComplexLinetypeElement>]>,
     ltscale: f64,
     map_pt: &F,
     style: ResolvedStyle,
@@ -5717,15 +6015,25 @@ fn emit_complex_linetype_texts<F>(
 where
     F: Fn([f64; 2]) -> [f64; 2],
 {
+    let Some(specs) = lt_complex else {
+        return Ok(());
+    };
     if placements.is_empty() || !ltscale.is_finite() || ltscale <= 1.0e-9 {
         return Ok(());
     }
     let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
     for pl in placements {
-        if (pl.complex_flag & 0x02) == 0 || pl.spec.text.is_empty() {
+        if (pl.complex_flag & 0x02) == 0 {
             continue;
         }
-        let style_upper = pl.spec.style_name.trim().to_ascii_uppercase();
+        let Some(spec) = specs.get(pl.spec_idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        let label_text = truncate_ltype_text(&spec.text, MAX_LTYPE_SINGLE_TEXT_BYTES);
+        if label_text.is_empty() {
+            continue;
+        }
+        let style_upper = spec.style_name.trim().to_ascii_uppercase();
         let ts = ctx.style_map.get(&style_upper);
         let style_meta = ctx.doc.style_meta.get(&style_upper);
         let style_fixed_h = style_meta
@@ -5737,8 +6045,8 @@ where
         } else {
             1.0
         };
-        let elem_scale = if pl.spec.scale.is_finite() && pl.spec.scale > 0.0 {
-            pl.spec.scale
+        let elem_scale = if spec.scale.is_finite() && spec.scale > 0.0 {
+            spec.scale
         } else {
             1.0
         };
@@ -5776,13 +6084,13 @@ where
         let (sin_s, cos_s) = theta_seg.sin_cos();
         let t_vec = [cos_s, sin_s];
         let n_vec = [-sin_s, cos_s];
-        let off_x = if pl.spec.offset_x.is_finite() {
-            pl.spec.offset_x * ltscale
+        let off_x = if spec.offset_x.is_finite() {
+            spec.offset_x * ltscale
         } else {
             0.0
         };
-        let off_y = if pl.spec.offset_y.is_finite() {
-            pl.spec.offset_y * ltscale
+        let off_y = if spec.offset_y.is_finite() {
+            spec.offset_y * ltscale
         } else {
             0.0
         };
@@ -5790,8 +6098,8 @@ where
             pl.cursor_pos[0] + off_x * t_vec[0] + off_y * n_vec[0],
             pl.cursor_pos[1] + off_x * t_vec[1] + off_y * n_vec[1],
         ];
-        let spec_rot = if pl.spec.rotation_rad.is_finite() {
-            pl.spec.rotation_rad
+        let spec_rot = if spec.rotation_rad.is_finite() {
+            spec.rotation_rad
         } else {
             0.0
         };
@@ -5806,7 +6114,7 @@ where
             if cos_r < -1.0e-6 || (cos_r.abs() <= 1.0e-6 && sin_r < -1.0e-6) {
                 let w_est = measure_single_line_text_width(
                     ctx.fonts,
-                    &pl.spec.text,
+                    label_text,
                     style_font,
                     prefer_ttf_ascii,
                     codepage_enc,
@@ -5825,7 +6133,7 @@ where
 
         let routed = route_single_line_text_for_style_with_ttf(
             ctx.fonts,
-            &pl.spec.text,
+            label_text,
             style_font,
             prefer_ttf_ascii,
             codepage_enc,
@@ -5954,24 +6262,459 @@ fn for_each_model_prim_bbox(collector: &LayoutCollector, mut f: impl FnMut([f64;
     }
 }
 
-/// Computes an outlier-resistant Model Space `wcs_extents` bounding box when a layout has
-/// at least 64 primitives and sparse distant outliers (`< 5%`) inflate either raw span to
-/// `> 4.0 * core_span` while `>= 90%` of primitives fall within the expanded `P02..P98` cluster.
+const MAX_DISJOINT_PAIR_OPS: usize = 65_536;
+
+fn polygon_aabb(poly: &[[f64; 2]]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in poly {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+/// Returns `true` iff EVERY contour loop in `loops` is strictly disjoint from `hole` within the
+/// shared `remaining_pair_ops` budget.
+fn all_loops_strictly_disjoint(
+    loops: &[Vec<[f64; 2]>],
+    hole: &[[f64; 2]],
+    remaining_pair_ops: &mut usize,
+) -> bool {
+    if loops.is_empty() || hole.len() < 3 {
+        return false;
+    }
+    let hole_aabb = polygon_aabb(hole);
+    if !hole_aabb[0].is_finite() {
+        return false;
+    }
+    loops
+        .iter()
+        .all(|lp| polygons_strictly_disjoint_with_budget(lp, hole, hole_aabb, remaining_pair_ops))
+}
+
+/// Returns `true` iff simple 2D polygons `a` and `b` are strictly disjoint (no shared/touching
+/// vertices or edges and neither polygon encloses any vertex of the other).
 ///
-/// Uses bounded-memory strided quantile sampling (`<= 65,536` centroids, `O(M)` `select_nth_unstable`)
-/// plus a zero-allocation streaming Pass 2 so multi-million-primitive scenes consume `<= 1 MiB` RAM.
+/// Uses an `O(n + m)` AABB fast-exit and caps exact pairwise checks against `remaining_pair_ops`
+/// (`MAX_DISJOINT_PAIR_OPS = 65,536`), falling back conservatively to `false` for adversarial
+/// high-vertex pairs whose AABBs overlap.
+fn polygons_strictly_disjoint_with_budget(
+    a: &[[f64; 2]],
+    b: &[[f64; 2]],
+    bb: [f64; 4],
+    remaining_pair_ops: &mut usize,
+) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    let ba = polygon_aabb(a);
+    if !ba[0].is_finite() || !bb[0].is_finite() {
+        return false;
+    }
+    if ba[2] < bb[0] - 1.0e-9
+        || bb[2] < ba[0] - 1.0e-9
+        || ba[3] < bb[1] - 1.0e-9
+        || bb[3] < ba[1] - 1.0e-9
+    {
+        return true;
+    }
+    let pair_ops = a.len().saturating_mul(b.len());
+    if pair_ops > *remaining_pair_ops {
+        *remaining_pair_ops = 0;
+        return false;
+    }
+    *remaining_pair_ops -= pair_ops;
+    let point_on_seg = |p: [f64; 2], s0: [f64; 2], s1: [f64; 2]| -> bool {
+        let dx = s1[0] - s0[0];
+        let dy = s1[1] - s0[1];
+        let len_sq = dx * dx + dy * dy;
+        let eps = 1.0e-9 * len_sq.sqrt().max(1.0);
+        if len_sq <= 1.0e-18 {
+            return (p[0] - s0[0]).hypot(p[1] - s0[1]) <= 1.0e-9;
+        }
+        let cross = ((p[0] - s0[0]) * dy - (p[1] - s0[1]) * dx).abs();
+        if cross > eps * len_sq.sqrt() {
+            return false;
+        }
+        let dot = (p[0] - s0[0]) * dx + (p[1] - s0[1]) * dy;
+        dot >= -eps * len_sq.sqrt() && dot <= len_sq + eps * len_sq.sqrt()
+    };
+    let point_in_or_on_poly = |p: [f64; 2], poly: &[[f64; 2]]| -> bool {
+        let n = poly.len();
+        let mut inside = false;
+        for i in 0..n {
+            let v0 = poly[i];
+            let v1 = poly[(i + 1) % n];
+            if point_on_seg(p, v0, v1) {
+                return true;
+            }
+            let cond = (v0[1] > p[1]) != (v1[1] > p[1]);
+            if cond {
+                let x_int = v0[0] + (p[1] - v0[1]) * (v1[0] - v0[0]) / (v1[1] - v0[1]);
+                if p[0] < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    };
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let segs_intersect = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]| -> bool {
+        if a0[0].max(a1[0]) < b0[0].min(b1[0]) - 1.0e-9
+            || b0[0].max(b1[0]) < a0[0].min(a1[0]) - 1.0e-9
+            || a0[1].max(a1[1]) < b0[1].min(b1[1]) - 1.0e-9
+            || b0[1].max(b1[1]) < a0[1].min(a1[1]) - 1.0e-9
+        {
+            return false;
+        }
+        let o1 = orient(a0, a1, b0);
+        let o2 = orient(a0, a1, b1);
+        let o3 = orient(b0, b1, a0);
+        let o4 = orient(b0, b1, a1);
+        if (o1 > 0.0 && o2 < 0.0 || o1 < 0.0 && o2 > 0.0)
+            && (o3 > 0.0 && o4 < 0.0 || o3 < 0.0 && o4 > 0.0)
+        {
+            return true;
+        }
+        point_on_seg(b0, a0, a1)
+            || point_on_seg(b1, a0, a1)
+            || point_on_seg(a0, b0, b1)
+            || point_on_seg(a1, b0, b1)
+    };
+
+    for &p in a {
+        if point_in_or_on_poly(p, b) {
+            return false;
+        }
+    }
+    for &p in b {
+        if point_in_or_on_poly(p, a) {
+            return false;
+        }
+    }
+    let na = a.len();
+    let nb = b.len();
+    for i in 0..na {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % na];
+        for j in 0..nb {
+            let b0 = b[j];
+            let b1 = b[(j + 1) % nb];
+            if segs_intersect(a0, a1, b0, b1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Scale-invariant entity-level Model Space extents outlier filter (`P05..P95` core +
+/// 8-connected spatial cluster rescue + core primitive-mass guard).
+///
+/// Uses bounded strided quantile sampling (`<= 65,536` entities, `O(M)` `select_nth_unstable_by`)
+/// and zero-copy streaming classification so million-entity drawings consume `<= 3 MiB` RAM.
+fn compute_entity_level_robust_extents(
+    top_level_entities: &[TopLevelModelEntity],
+    raw_extents: [f64; 4],
+) -> Option<[f64; 4]> {
+    const MIN_ENTITIES: usize = 20;
+    const MAX_SAMPLE: usize = 65_536;
+    if top_level_entities.len() < MIN_ENTITIES {
+        return None;
+    }
+
+    let is_valid_ent = |ent: &TopLevelModelEntity| -> Option<([f64; 4], f64, f64)> {
+        let [b0, b1, b2, b3] = ent.bbox;
+        if !b0.is_finite() || !b1.is_finite() || !b2.is_finite() || !b3.is_finite() {
+            return None;
+        }
+        let cx = 0.5 * (b0 + b2);
+        let cy = 0.5 * (b1 + b3);
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        Some(([b0, b1, b2, b3], cx, cy))
+    };
+
+    // Pass 1: count valid finite top-level entities with zero allocation.
+    let mut n = 0usize;
+    for ent in top_level_entities {
+        if is_valid_ent(ent).is_some() {
+            n += 1;
+        }
+    }
+    if n < MIN_ENTITIES {
+        return None;
+    }
+
+    // Pass 2: bounded-memory strided quantile sample (`<= MAX_SAMPLE` centers, `<= 2*MAX_SAMPLE` endpoints).
+    let sample_cap = n.min(MAX_SAMPLE);
+    let mut xs: Vec<f64> = Vec::with_capacity(sample_cap);
+    let mut ys: Vec<f64> = Vec::with_capacity(sample_cap);
+    let mut x_ends: Vec<f64> = Vec::with_capacity(sample_cap * 2);
+    let mut y_ends: Vec<f64> = Vec::with_capacity(sample_cap * 2);
+
+    let mut valid_idx = 0usize;
+    let mut next_sample_idx = 0usize;
+    for ent in top_level_entities {
+        let Some(([b0, b1, b2, b3], cx, cy)) = is_valid_ent(ent) else {
+            continue;
+        };
+        if valid_idx == next_sample_idx && xs.len() < sample_cap {
+            xs.push(cx);
+            ys.push(cy);
+            x_ends.push(b0);
+            x_ends.push(b2);
+            y_ends.push(b1);
+            y_ends.push(b3);
+            next_sample_idx = (xs.len() * n) / sample_cap;
+        }
+        valid_idx += 1;
+    }
+
+    let m = xs.len();
+    if m < MIN_ENTITIES {
+        return None;
+    }
+
+    // Extract p05, median, and p95 in O(M) via `select_nth_unstable_by` without full sorting.
+    let p05_idx = ((m as f64) * 0.05).floor() as usize;
+    let med_idx = m / 2;
+    let p95_idx = (((m as f64) * 0.95).floor() as usize).min(m - 1);
+
+    xs.select_nth_unstable_by(p05_idx, f64::total_cmp);
+    let xp05 = xs[p05_idx];
+    xs[p05_idx..].select_nth_unstable_by(med_idx - p05_idx, f64::total_cmp);
+    let med_x = xs[med_idx];
+    let xp95 = *xs[med_idx..]
+        .select_nth_unstable_by(p95_idx - med_idx, f64::total_cmp)
+        .1;
+
+    ys.select_nth_unstable_by(p05_idx, f64::total_cmp);
+    let yp05 = ys[p05_idx];
+    ys[p05_idx..].select_nth_unstable_by(med_idx - p05_idx, f64::total_cmp);
+    let med_y = ys[med_idx];
+    let yp95 = *ys[med_idx..]
+        .select_nth_unstable_by(p95_idx - med_idx, f64::total_cmp)
+        .1;
+
+    let e_len = x_ends.len();
+    let ep05_idx = ((e_len as f64) * 0.05).floor() as usize;
+    let ep95_idx = (((e_len as f64) * 0.95).floor() as usize).min(e_len - 1);
+    x_ends.select_nth_unstable_by(ep05_idx, f64::total_cmp);
+    let x_ep05 = x_ends[ep05_idx];
+    let x_ep95 = *x_ends[ep05_idx..]
+        .select_nth_unstable_by(ep95_idx - ep05_idx, f64::total_cmp)
+        .1;
+
+    y_ends.select_nth_unstable_by(ep05_idx, f64::total_cmp);
+    let y_ep05 = y_ends[ep05_idx];
+    let y_ep95 = *y_ends[ep05_idx..]
+        .select_nth_unstable_by(ep95_idx - ep05_idx, f64::total_cmp)
+        .1;
+
+    let center_span = (xp95 - xp05).max(yp95 - yp05);
+    let end_span = (x_ep95 - x_ep05).max(y_ep95 - y_ep05);
+    let core_span = center_span.max(end_span).max(1.0);
+
+    let raw_span = (raw_extents[2] - raw_extents[0])
+        .max(raw_extents[3] - raw_extents[1])
+        .max(0.0);
+    if raw_span <= core_span * 4.5 {
+        return Some(raw_extents);
+    }
+
+    let core_min_x = x_ep05 - core_span * 0.5;
+    let core_max_x = x_ep95 + core_span * 0.5;
+    let core_min_y = y_ep05 - core_span * 0.5;
+    let core_max_y = y_ep95 + core_span * 0.5;
+
+    let max_dist = core_span * 5.0;
+    let max_ent_span = max_dist * 2.0;
+    let max_baseline_span = core_span * 1000.0;
+    let max_cluster_coord_dist = core_span * 200.0;
+    let max_sparse_prim_cluster_dist = core_span * 50.0;
+
+    let mut in_min_x = f64::INFINITY;
+    let mut in_min_y = f64::INFINITY;
+    let mut in_max_x = f64::NEG_INFINITY;
+    let mut in_max_y = f64::NEG_INFINITY;
+    let mut in_count = 0usize;
+    let mut in_prim_weight = 0u128;
+    let mut total_all_prim_weight = 0u128;
+    let mut total_valid_prim_weight = 0u128;
+    let mut candidates_prim_weight = 0u128;
+    // Stores indices into `top_level_entities` only for the sparse candidate set (zero full copy).
+    let mut candidates: Vec<usize> = Vec::new();
+
+    for (idx, ent) in top_level_entities.iter().enumerate() {
+        let Some(([b0, b1, b2, b3], cx, cy)) = is_valid_ent(ent) else {
+            continue;
+        };
+        let bw = (b2 - b0).max(0.0);
+        let bh = (b3 - b1).max(0.0);
+        let w = ent.prim_count.max(1) as u128;
+        total_all_prim_weight = total_all_prim_weight.saturating_add(w);
+        let dx = (cx - med_x).abs();
+        let dy = (cy - med_y).abs();
+        let intersects_core =
+            b2 >= core_min_x && b0 <= core_max_x && b3 >= core_min_y && b1 <= core_max_y;
+        let is_normal_inlier =
+            dx <= max_dist && dy <= max_dist && bw <= max_ent_span && bh <= max_ent_span;
+        let is_core_baseline = intersects_core
+            && dx <= max_dist
+            && dy <= max_dist
+            && bw <= max_baseline_span
+            && bh <= max_baseline_span;
+
+        if is_normal_inlier || is_core_baseline {
+            in_min_x = in_min_x.min(b0);
+            in_min_y = in_min_y.min(b1);
+            in_max_x = in_max_x.max(b2);
+            in_max_y = in_max_y.max(b3);
+            in_count += 1;
+            in_prim_weight = in_prim_weight.saturating_add(w);
+            total_valid_prim_weight = total_valid_prim_weight.saturating_add(w);
+        } else if bw <= max_ent_span
+            && bh <= max_ent_span
+            && dx <= max_cluster_coord_dist
+            && dy <= max_cluster_coord_dist
+        {
+            candidates.push(idx);
+            total_valid_prim_weight = total_valid_prim_weight.saturating_add(w);
+            candidates_prim_weight = candidates_prim_weight.saturating_add(w);
+        }
+    }
+
+    // Rescue substantial secondary clusters (e.g. multi-sheet layouts or single-INSERT sheets)
+    // via entity count OR primitive weight, while discarding isolated drafting garbage.
+    let min_cluster_ents = 10usize.max((n * 2).div_ceil(100));
+    let min_cluster_prims = 10u128.max(total_valid_prim_weight.saturating_mul(2).div_ceil(100));
+    if candidates.len() >= min_cluster_ents || candidates_prim_weight >= min_cluster_prims {
+        let cell_size = core_span * 2.0;
+        let mut cell_map: std::collections::BTreeMap<(i64, i64), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for &cand_idx in &candidates {
+            let [b0, b1, b2, b3] = top_level_entities[cand_idx].bbox;
+            let cx = 0.5 * (b0 + b2);
+            let cy = 0.5 * (b1 + b3);
+            let gx = ((cx - med_x) / cell_size).floor() as i64;
+            let gy = ((cy - med_y) / cell_size).floor() as i64;
+            cell_map.entry((gx, gy)).or_default().push(cand_idx);
+        }
+
+        let mut visited: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
+        let keys: Vec<(i64, i64)> = cell_map.keys().copied().collect();
+        for start_key in keys {
+            if !visited.insert(start_key) {
+                continue;
+            }
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(start_key);
+            let mut comp_items: Vec<usize> = Vec::new();
+            let mut comp_prim_weight = 0u128;
+
+            while let Some((cx_cell, cy_cell)) = queue.pop_front() {
+                if let Some(items) = cell_map.get(&(cx_cell, cy_cell)) {
+                    for &item_idx in items {
+                        comp_items.push(item_idx);
+                        comp_prim_weight = comp_prim_weight
+                            .saturating_add(top_level_entities[item_idx].prim_count.max(1) as u128);
+                    }
+                }
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        if ox == 0 && oy == 0 {
+                            continue;
+                        }
+                        let nk = (cx_cell + ox, cy_cell + oy);
+                        if cell_map.contains_key(&nk) && visited.insert(nk) {
+                            queue.push_back(nk);
+                        }
+                    }
+                }
+            }
+
+            let rescue_by_entities = comp_items.len() >= min_cluster_ents;
+            let rescue_by_prims = comp_prim_weight >= min_cluster_prims
+                && comp_items.iter().all(|&item_idx| {
+                    let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
+                    let cx = 0.5 * (b0 + b2);
+                    let cy = 0.5 * (b1 + b3);
+                    (cx - med_x).abs() <= max_sparse_prim_cluster_dist
+                        && (cy - med_y).abs() <= max_sparse_prim_cluster_dist
+                });
+            if rescue_by_entities || rescue_by_prims {
+                for &item_idx in &comp_items {
+                    let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
+                    in_min_x = in_min_x.min(b0);
+                    in_min_y = in_min_y.min(b1);
+                    in_max_x = in_max_x.max(b2);
+                    in_max_y = in_max_y.max(b3);
+                }
+                in_count += comp_items.len();
+                in_prim_weight = in_prim_weight.saturating_add(comp_prim_weight);
+            }
+        }
+    }
+
+    let min_in_count = (n * 85).div_ceil(100);
+    // Require kept core + rescued clusters to retain >= 85% of top-level entities AND
+    // substantial primitive mass (>= 20% of all primitives OR >= 10,000 real core primitives).
+    // This protects drawings where one valid main-plan INSERT sits alongside sparse origin ticks
+    // (tiny core prim mass) while still rejecting a single astronomically scaled stray INSERT
+    // whose tessellation inflates to >50% of total primitives around a dense real drawing core.
+    let core_has_substantial_prims =
+        in_prim_weight.saturating_mul(5) >= total_all_prim_weight || in_prim_weight >= 10_000;
+    if in_count >= min_in_count
+        && in_count < n
+        && core_has_substantial_prims
+        && in_min_x.is_finite()
+        && in_min_y.is_finite()
+        && in_max_x.is_finite()
+        && in_max_y.is_finite()
+    {
+        Some([in_min_x, in_min_y, in_max_x, in_max_y])
+    } else {
+        Some(raw_extents)
+    }
+}
+
+/// Computes an outlier-resistant Model Space `wcs_extents` bounding box when a layout has
+/// at least 64 primitives.
+///
+/// Prefers entity-level `P05..P95` + spatial cluster filtering when `>= 20` top-level
+/// Model Space entities exist (so a single stray `INSERT` expanding into `> 5%` of total
+/// primitives cannot poison `wcs_extents` or `origin_f64`), and falls back to bounded-memory
+/// primitive-level `Q02..Q98` filtering for drawings with `< 20` top-level entities.
 fn compute_outlier_resistant_model_extents(
     collector: &LayoutCollector,
     raw_extents: [f64; 4],
 ) -> [f64; 4] {
     const MIN_PRIMS_FOR_OUTLIER_FILTER: usize = 64;
     const MAX_SAMPLE: usize = 65_536;
+    if !raw_extents.iter().all(|v| v.is_finite()) {
+        return raw_extents;
+    }
     let total_est = collector.lines.len()
         + collector.tris.len()
         + collector.texts.len()
         + collector.images.len();
     if total_est < MIN_PRIMS_FOR_OUTLIER_FILTER {
         return raw_extents;
+    }
+
+    if let Some(robust) =
+        compute_entity_level_robust_extents(&collector.top_level_model_entities, raw_extents)
+    {
+        return robust;
     }
 
     let mut total_count = 0usize;
@@ -6108,9 +6851,49 @@ fn emit_styled_polyline_with_flags(
     entity_idx: u32,
     out: &mut LayoutCollector,
 ) -> Result<(), VectorizeError> {
+    let mut text_budget = LinetypeTextBudget::default();
+    emit_styled_polyline_with_flags_and_budget(
+        ctx,
+        pts,
+        lt_def,
+        lt_complex,
+        eff_ltscale,
+        plinegen,
+        style,
+        order,
+        extra_flags,
+        emit_logical_segs_if_patterned,
+        entity_idx,
+        &mut text_budget,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_styled_polyline_with_flags_and_budget(
+    ctx: &EmitContext<'_>,
+    pts: &[[f64; 2]],
+    lt_def: Option<&xcad_dwg_sandbox::CadLinetype>,
+    lt_complex: Option<&[Option<xcad_dwg_sandbox::ir::CadComplexLinetypeElement>]>,
+    eff_ltscale: f64,
+    plinegen: bool,
+    style: ResolvedStyle,
+    order: u64,
+    extra_flags: u8,
+    emit_logical_segs_if_patterned: bool,
+    entity_idx: u32,
+    text_budget: &mut LinetypeTextBudget,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
     let patterned = is_patterned_linetype_with_complex(lt_def, lt_complex, eff_ltscale);
-    let expanded =
-        expand_linetype_polyline_with_complex(pts, lt_def, lt_complex, eff_ltscale, plinegen);
+    let expanded = expand_linetype_polyline_with_complex_budget(
+        pts,
+        lt_def,
+        lt_complex,
+        eff_ltscale,
+        plinegen,
+        text_budget,
+    );
     let base_flags = (if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 })
         | extra_flags
         | if patterned {
@@ -6136,6 +6919,7 @@ fn emit_styled_polyline_with_flags(
         emit_complex_linetype_texts(
             ctx,
             &expanded.texts,
+            lt_complex,
             eff_ltscale,
             &|p| p,
             style,

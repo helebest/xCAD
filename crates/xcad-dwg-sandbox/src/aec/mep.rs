@@ -118,7 +118,10 @@ pub fn parse_mep_entity(
     // and decode into physically sane entities; corrupt proxies fall through to native parsing.
     if matches!(
         kind,
-        AecClassKind::DuctElbow | AecClassKind::DuctTapered | AecClassKind::HvacFitting
+        AecClassKind::DuctElbow
+            | AecClassKind::DuctTapered
+            | AecClassKind::HvacFitting
+            | AecClassKind::PipeFitting
     ) && custom.proxy_graphics.len() > 8
     {
         let decoded = ProxyGraphicsDecoder::decode(&custom.proxy_graphics, common, doc);
@@ -148,6 +151,15 @@ pub fn parse_mep_entity(
         }
         AecClassKind::Pipe => parse_pipe(raw, &header, common, false),
         AecClassKind::DoubleLinePipe => parse_pipe(raw, &header, common, true),
+        AecClassKind::PipeFitting => {
+            parse_pipe_fitting(raw, &header, common).map(|entities| MepParsedItem::Entities {
+                entities,
+                synthetic_styles: Vec::new(),
+                used_proxy_fallback: false,
+            })
+        }
+        AecClassKind::PipeValve => parse_pipe_valve(custom, raw, &header, common, doc),
+        AecClassKind::Equipment => parse_equipment(custom, raw, &header, common, doc),
         AecClassKind::CableTray => {
             parse_cable_tray(raw, &header, common).map(|s| MepParsedItem::Segment(Box::new(s)))
         }
@@ -562,45 +574,94 @@ fn parse_pipe(
     is_double_line: bool,
 ) -> Result<MepParsedItem, AecError> {
     let proto = AecPipeProtoHeader::read(raw, &header.stamp)?;
-    let pipe_ver = raw.read_rc()?;
-    if pipe_ver == 0 || pipe_ver > 4 {
-        return Err(AecError::UnsupportedVersion(u16::from(pipe_ver)));
-    }
-    let cur = AecCipherCursor::for_segment(raw, u16::from(pipe_ver), 3, &header.stamp)?;
-    let nom_dia = cur.read_f64(raw)?;
-    let _slope = cur.read_f64(raw)?;
-    let mut start_elev = cur.read_f64(raw)?;
-    let mut end_elev = cur.read_f64(raw)?;
-    if pipe_ver == 1 {
-        if start_elev > 20.0 {
-            start_elev /= 100.0;
-        }
-        if end_elev > 10.0 {
-            end_elev /= 100.0;
-        }
-    }
-    let _pipe_flags = cur.read_u16(raw)?;
-    let dia_spec_str = raw.read_string()?;
-    let _txt_param = cur.read_f64(raw)?;
-    let _txt_offset = cur.read_f64(raw)?;
-
-    let outer_dia = if is_double_line {
-        let dl_ver = raw.read_rc()?;
-        if dl_ver == 0 || dl_ver > 3 {
-            return Err(AecError::UnsupportedVersion(u16::from(dl_ver)));
-        }
-        let dl_cur = AecCipherCursor::for_segment(raw, u16::from(dl_ver), 3, &header.stamp)?;
-        let od = dl_cur.read_f64(raw)?;
-        let _wall_thick = dl_cur.read_f64(raw)?;
-        let _dl_flags = dl_cur.read_u16(raw)?;
-        if od.abs() > 1.0 {
-            od.abs()
-        } else {
-            nom_dia.abs().max(100.0)
-        }
+    let mut nom_dia = prop_f64_any(
+        &header.prop_map,
+        &header.prop_map,
+        &header.prop_table,
+        "PIPE_OUTER_DN",
+    )
+    .unwrap_or(0.0);
+    let mut start_elev = 0.0;
+    let mut end_elev = 0.0;
+    let mut dia_spec_str = match header.prop_table.entries.get("LINKED_DIM_TEXT") {
+        Some(AecPropValue::String(s)) => s.clone(),
+        _ => String::new(),
+    };
+    let mut outer_dia = if is_double_line {
+        nom_dia.abs().max(100.0)
     } else {
         nom_dia.abs().max(50.0)
     };
+
+    if let Ok(pipe_ver) = raw.read_rc() {
+        if (1..=4).contains(&pipe_ver) {
+            if let Ok(cur) =
+                AecCipherCursor::for_segment(raw, u16::from(pipe_ver), 3, &header.stamp)
+            {
+                if let (Ok(nd), Ok(_slope), Ok(mut se), Ok(mut ee)) = (
+                    cur.read_f64(raw),
+                    cur.read_f64(raw),
+                    cur.read_f64(raw),
+                    cur.read_f64(raw),
+                ) {
+                    if pipe_ver == 1 {
+                        if se > 20.0 {
+                            se /= 100.0;
+                        }
+                        if ee > 10.0 {
+                            ee /= 100.0;
+                        }
+                    }
+                    if nd.is_finite() && nd.abs() < 1.0e5 {
+                        nom_dia = nd;
+                    }
+                    if nom_dia.abs() > 1.0 {
+                        outer_dia = if is_double_line {
+                            nom_dia.abs().max(100.0)
+                        } else {
+                            nom_dia.abs().max(50.0)
+                        };
+                    }
+                    if se.is_finite() && se.abs() < 1.0e6 {
+                        start_elev = se;
+                    }
+                    if ee.is_finite() && ee.abs() < 1.0e6 {
+                        end_elev = ee;
+                    }
+                    if let Ok(_pipe_flags) = cur.read_u16(raw) {
+                        if let Ok(ds) = raw.read_string() {
+                            if !ds.trim().is_empty() {
+                                dia_spec_str = ds;
+                            }
+                        }
+                        let _ = cur.read_f64(raw);
+                        let _ = cur.read_f64(raw);
+                        if is_double_line {
+                            if let Ok(dl_ver) = raw.read_rc() {
+                                if (1..=3).contains(&dl_ver) {
+                                    if let Ok(dl_cur) = AecCipherCursor::for_segment(
+                                        raw,
+                                        u16::from(dl_ver),
+                                        3,
+                                        &header.stamp,
+                                    ) {
+                                        if let Ok(od) = dl_cur.read_f64(raw) {
+                                            let _ = dl_cur.read_f64(raw);
+                                            let _ = dl_cur.read_u16(raw);
+                                            if od.is_finite() && od.abs() > 1.0 && od.abs() < 1.0e5
+                                            {
+                                                outer_dia = od.abs();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     let mut sp = proto.start_pt;
     let mut ep = proto.end_pt;
@@ -875,6 +936,300 @@ fn parse_efitting(
     }
 
     Ok(out)
+}
+
+fn try_validated_proxy_fallback(
+    custom: &CadCustomEntity,
+    common: &CadEntityCommon,
+    doc: &CadDocument,
+) -> Option<MepParsedItem> {
+    if custom.proxy_graphics.len() > 8 {
+        let decoded = ProxyGraphicsDecoder::decode(&custom.proxy_graphics, common, doc);
+        if !decoded.entities.is_empty() && validate_aec_entities(&decoded.entities).is_ok() {
+            return Some(MepParsedItem::Entities {
+                entities: decoded.entities,
+                synthetic_styles: decoded.synthetic_styles,
+                used_proxy_fallback: true,
+            });
+        }
+    }
+    None
+}
+
+/// Converts millimeter-authored symbol block scales into the entity's drawing units
+/// (meter-unit blocks report `unit_scale < 5.0`, e.g. `0.5` for 1:500 meters).
+#[inline]
+fn symbol_block_unit_scale(header: &AecEntityHeader) -> f64 {
+    if header.unit_scale > 0.0 && header.unit_scale < 5.0 {
+        0.001
+    } else {
+        1.0
+    }
+}
+
+fn parse_pipe_valve(
+    custom: &CadCustomEntity,
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+    doc: &CadDocument,
+) -> Result<MepParsedItem, AecError> {
+    let bv = raw.read_rc()?;
+    if bv > 3 {
+        return Err(AecError::UnsupportedVersion(u16::from(bv)));
+    }
+    let bf = AecCipherCursor::for_segment(raw, u16::from(bv), 3, &header.stamp)?;
+    let _base_flag = bf.read_u8(raw)?;
+    let pos = bf.read_point3d(raw)?;
+    let dir = bf.read_vec3d(raw)?;
+    let _host_pipe_id = raw.pop_handle();
+
+    let vv = raw.read_rc()?;
+    if vv > 4 {
+        return Err(AecError::UnsupportedVersion(u16::from(vv)));
+    }
+    let vf = AecCipherCursor::for_segment(raw, u16::from(vv), 3, &header.stamp)?;
+    let block_2d_id = raw.pop_handle();
+    let _block_3d_id = raw.pop_handle();
+    let label_str = if raw.remaining_bits() >= 2 {
+        raw.read_string().unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let val_len = if raw.remaining_bits() >= 2 {
+        vf.read_f64(raw).unwrap_or(200.0)
+    } else {
+        200.0
+    };
+    let _val_width = if raw.remaining_bits() >= 2 {
+        vf.read_f64(raw).unwrap_or(120.0)
+    } else {
+        120.0
+    };
+
+    validate_aec_pt3(pos)?;
+    let rot = if dir[0].is_finite() && dir[1].is_finite() && dir[0].hypot(dir[1]) > 1.0e-6 {
+        dir[1].atan2(dir[0])
+    } else {
+        0.0
+    };
+
+    let blk_scale = symbol_block_unit_scale(header);
+    if block_2d_id != 0 {
+        if let Some(block_name) = doc.block_handle_names.get(&block_2d_id) {
+            return Ok(MepParsedItem::Entities {
+                entities: vec![CadEntity {
+                    common: common.clone(),
+                    kind: CadEntityKind::Insert {
+                        block_name: block_name.clone(),
+                        ins_pt: pos,
+                        scale: [blk_scale, blk_scale, blk_scale],
+                        rotation_rad: rot,
+                        num_cols: 1,
+                        num_rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        attribs: Vec::new(),
+                    },
+                }],
+                synthetic_styles: Vec::new(),
+                used_proxy_fallback: false,
+            });
+        }
+    }
+
+    if let Some(proxy_item) = try_validated_proxy_fallback(custom, common, doc) {
+        return Ok(proxy_item);
+    }
+
+    let hw = if val_len.is_finite() && val_len > 1.0e-3 {
+        (val_len * 0.5).clamp(80.0 * blk_scale, 600.0 * blk_scale)
+    } else {
+        120.0 * blk_scale
+    };
+    let hh = hw * 0.6;
+    let (uy, ux) = rot.sin_cos();
+    let vx = -uy;
+    let vy = ux;
+    let z = pos[2];
+
+    let p1 = [pos[0] - hw * ux - hh * vx, pos[1] - hw * uy - hh * vy];
+    let p2 = [pos[0] - hw * ux + hh * vx, pos[1] - hw * uy + hh * vy];
+    let p3 = [pos[0] + hw * ux - hh * vx, pos[1] + hw * uy - hh * vy];
+    let p4 = [pos[0] + hw * ux + hh * vx, pos[1] + hw * uy + hh * vy];
+
+    let mut out = vec![
+        make_line(common, p1, p2, z),
+        make_line(common, p3, p4, z),
+        make_line(common, p1, p4, z),
+        make_line(common, p2, p3, z),
+    ];
+    if !label_str.trim().is_empty() {
+        let th = (2.2 * header.paper_scale()).clamp(100.0 * blk_scale, 500.0 * blk_scale);
+        out.push(make_text(
+            common,
+            [pos[0] + vx * (hh + th * 0.6), pos[1] + vy * (hh + th * 0.6)],
+            z,
+            th,
+            0.0,
+            label_str,
+        ));
+    }
+    Ok(MepParsedItem::Entities {
+        entities: out,
+        synthetic_styles: Vec::new(),
+        used_proxy_fallback: false,
+    })
+}
+
+fn parse_equipment(
+    custom: &CadCustomEntity,
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+    doc: &CadDocument,
+) -> Result<MepParsedItem, AecError> {
+    let eq_ver = raw.read_rc()?;
+    if eq_ver == 0 || eq_ver > 5 {
+        return Err(AecError::UnsupportedVersion(u16::from(eq_ver)));
+    }
+    let _b1 = raw.read_rc()?;
+    let mode = raw.read_rc()?;
+
+    let (pos, dir) = if mode == 0 {
+        let _s1 = raw.read_string()?;
+        let _b3 = raw.read_rc()?;
+        let _sym_name = raw.read_string()?;
+        let pos = raw.read_3bd()?;
+        let _pos2 = raw.read_3bd()?;
+        let dir = if raw.remaining_bits() >= 6 {
+            raw.read_3bd().unwrap_or([1.0, 0.0, 0.0])
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        (pos, dir)
+    } else {
+        for _ in 0..5 {
+            let _ = raw.read_rc()?;
+        }
+        let _d0 = raw.read_bd()?;
+        let pos = raw.read_3bd()?;
+        let dir = if raw.remaining_bits() >= 6 {
+            raw.read_3bd().unwrap_or([1.0, 0.0, 0.0])
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        (pos, dir)
+    };
+
+    validate_aec_pt3(pos)?;
+    let rot = if dir[0].is_finite() && dir[1].is_finite() && dir[0].hypot(dir[1]) > 1.0e-6 {
+        dir[1].atan2(dir[0])
+    } else {
+        0.0
+    };
+
+    let blk_scale = symbol_block_unit_scale(header);
+    // Resolve the 2D plan symbol block from linked handles (first valid non-zero block reference).
+    for &h in &custom.linked_handles {
+        if h != 0 {
+            if let Some(block_name) = doc.block_handle_names.get(&h) {
+                return Ok(MepParsedItem::Entities {
+                    entities: vec![CadEntity {
+                        common: common.clone(),
+                        kind: CadEntityKind::Insert {
+                            block_name: block_name.clone(),
+                            ins_pt: pos,
+                            scale: [blk_scale, blk_scale, blk_scale],
+                            rotation_rad: rot,
+                            num_cols: 1,
+                            num_rows: 1,
+                            col_spacing: 0.0,
+                            row_spacing: 0.0,
+                            attribs: Vec::new(),
+                        },
+                    }],
+                    synthetic_styles: Vec::new(),
+                    used_proxy_fallback: false,
+                });
+            }
+        }
+    }
+
+    if let Some(proxy_item) = try_validated_proxy_fallback(custom, common, doc) {
+        return Ok(proxy_item);
+    }
+
+    // Fallback when no linked block definition or proxy graphics are available: circle + crosshairs.
+    let r = (2.0 * header.paper_scale()).clamp(100.0 * blk_scale, 400.0 * blk_scale);
+    let z = pos[2];
+    let (sa, ca) = rot.sin_cos();
+    let nx = -sa;
+    let ny = ca;
+    Ok(MepParsedItem::Entities {
+        entities: vec![
+            CadEntity {
+                common: common.clone(),
+                kind: CadEntityKind::Circle {
+                    center: pos,
+                    radius: r,
+                },
+            },
+            make_line(
+                common,
+                [pos[0] - ca * r, pos[1] - sa * r],
+                [pos[0] + ca * r, pos[1] + sa * r],
+                z,
+            ),
+            make_line(
+                common,
+                [pos[0] - nx * r, pos[1] - ny * r],
+                [pos[0] + nx * r, pos[1] + ny * r],
+                z,
+            ),
+        ],
+        synthetic_styles: Vec::new(),
+        used_proxy_fallback: false,
+    })
+}
+
+fn parse_pipe_fitting(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Result<Vec<CadEntity>, AecError> {
+    let pf_ver = raw.read_rc()?;
+    if pf_ver == 0 || pf_ver > 5 {
+        return Err(AecError::UnsupportedVersion(u16::from(pf_ver)));
+    }
+    for _ in 0..7 {
+        let _ = raw.read_rc()?;
+    }
+    let _d0 = raw.read_bd()?;
+    let center = raw.read_3bd()?;
+    validate_aec_pt3(center)?;
+
+    let blk_scale = symbol_block_unit_scale(header);
+    let r = (0.75 * header.paper_scale()).clamp(45.0 * blk_scale, 150.0 * blk_scale);
+    let z = center[2];
+    Ok(vec![
+        CadEntity {
+            common: common.clone(),
+            kind: CadEntityKind::Circle { center, radius: r },
+        },
+        make_line(
+            common,
+            [center[0] - r, center[1]],
+            [center[0] + r, center[1]],
+            z,
+        ),
+        make_line(
+            common,
+            [center[0], center[1] - r],
+            [center[0], center[1] + r],
+            z,
+        ),
+    ])
 }
 
 /// Emits 2D MEP geometry applying under-crossing intervals `occluded_intervals` (`[t0, t1]` along length `[0, L]`):
