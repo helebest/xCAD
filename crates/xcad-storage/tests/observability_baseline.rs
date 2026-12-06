@@ -169,6 +169,53 @@ fn log2_histogram_percentiles_and_prometheus_exposition_are_accurate() {
 }
 
 #[test]
+fn concurrent_histogram_scrape_preserves_inf_bucket_equals_count_invariant() {
+    let hist = Arc::new(Log2Histogram::new());
+    let done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(5));
+
+    let mut writers = Vec::with_capacity(4);
+    for t in 0..4u64 {
+        let h = Arc::clone(&hist);
+        let b = Arc::clone(&barrier);
+        let d = Arc::clone(&done);
+        writers.push(thread::spawn(move || {
+            b.wait();
+            let mut v = 1u64 + t * 17;
+            while !d.load(Ordering::Relaxed) {
+                h.record_us(v & 0xFFFF);
+                v = v.wrapping_mul(6364136223846793005).wrapping_add(1);
+            }
+        }));
+    }
+
+    barrier.wait();
+    let mut prom = String::with_capacity(1024);
+    for _ in 0..5_000 {
+        let snap = hist.snapshot();
+        let sum_buckets: u64 = snap.buckets.iter().sum();
+        assert_eq!(snap.count, sum_buckets);
+
+        prom.clear();
+        hist.write_prometheus(&mut prom, "m", "concurrent");
+        let mut inf_val = None;
+        let mut cnt_val = None;
+        for line in prom.lines() {
+            if let Some(rest) = line.strip_prefix("m_bucket{le=\"+Inf\"} ") {
+                inf_val = rest.parse::<u64>().ok();
+            } else if let Some(rest) = line.strip_prefix("m_count ") {
+                cnt_val = rest.parse::<u64>().ok();
+            }
+        }
+        assert_eq!(inf_val, cnt_val, "mismatch in scrape:\n{prom}");
+    }
+    done.store(true, Ordering::Relaxed);
+    for w in writers {
+        w.join().expect("writer join");
+    }
+}
+
+#[test]
 fn storage_telemetry_captures_mixed_read_write_baseline_metrics() {
     let dir = TempDir::new().expect("tempdir");
     let db_path = dir.path().join("xcad_obs_baseline.sqlite3");

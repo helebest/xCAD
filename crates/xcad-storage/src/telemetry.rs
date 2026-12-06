@@ -55,7 +55,6 @@ pub struct HistogramSnapshot {
 
 /// Lock-free base-2 logarithmic latency histogram in microseconds.
 pub struct Log2Histogram {
-    count: AtomicU64,
     sum_us: AtomicU64,
     max_us: AtomicU64,
     buckets: [AtomicU64; HIST_BUCKETS],
@@ -71,7 +70,6 @@ impl Log2Histogram {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            count: AtomicU64::new(0),
             sum_us: AtomicU64::new(0),
             max_us: AtomicU64::new(0),
             buckets: [
@@ -108,14 +106,12 @@ impl Log2Histogram {
     pub fn record_us(&self, us: u64) {
         let idx = bucket_index_for_us(us);
         self.buckets[idx].fetch_add(1, Ordering::Relaxed);
-        self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_us.fetch_add(us, Ordering::Relaxed);
         self.max_us.fetch_max(us, Ordering::Relaxed);
     }
 
     /// Resets all counters and buckets to zero.
     pub fn reset(&self) {
-        self.count.store(0, Ordering::Relaxed);
         self.sum_us.store(0, Ordering::Relaxed);
         self.max_us.store(0, Ordering::Relaxed);
         for b in &self.buckets {
@@ -124,25 +120,27 @@ impl Log2Histogram {
     }
 
     /// Captures a point-in-time [`HistogramSnapshot`] including P50, P95, and P99 estimates.
+    ///
+    /// `count` is derived directly from `buckets` so `count == buckets.iter().sum()` and
+    /// Prometheus `_bucket{le="+Inf"} == _count` always hold even under concurrent writers.
     #[must_use]
     pub fn snapshot(&self) -> HistogramSnapshot {
         let mut buckets = [0u64; HIST_BUCKETS];
-        let mut bucket_sum = 0u64;
+        let mut count = 0u64;
         for (i, b) in self.buckets.iter().enumerate() {
             let v = b.load(Ordering::Relaxed);
             buckets[i] = v;
-            bucket_sum = bucket_sum.saturating_add(v);
+            count = count.saturating_add(v);
         }
-        let count = self.count.load(Ordering::Relaxed).max(bucket_sum);
-        let sum_us = self.sum_us.load(Ordering::Relaxed);
-        let max_us = self.max_us.load(Ordering::Relaxed);
         if count == 0 {
             return HistogramSnapshot::default();
         }
+        let sum_us = self.sum_us.load(Ordering::Relaxed);
+        let max_us = self.max_us.load(Ordering::Relaxed);
         let avg_us = sum_us / count;
-        let p50_us = percentile_from_buckets(&buckets, bucket_sum, 50, max_us);
-        let p95_us = percentile_from_buckets(&buckets, bucket_sum, 95, max_us);
-        let p99_us = percentile_from_buckets(&buckets, bucket_sum, 99, max_us);
+        let p50_us = percentile_from_buckets(&buckets, count, 50, max_us);
+        let p95_us = percentile_from_buckets(&buckets, count, 95, max_us);
+        let p99_us = percentile_from_buckets(&buckets, count, 99, max_us);
         HistogramSnapshot {
             count,
             sum_us,
@@ -171,7 +169,7 @@ impl Log2Histogram {
             }
         }
         let _ = writeln!(out, "{metric_name}_sum {}", snap.sum_us);
-        let _ = writeln!(out, "{metric_name}_count {}", snap.count);
+        let _ = writeln!(out, "{metric_name}_count {}", cumulative);
     }
 }
 
