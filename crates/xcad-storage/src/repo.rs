@@ -1,10 +1,12 @@
+use crate::telemetry::DbTelemetry;
 use crate::StorageError;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
@@ -717,9 +719,58 @@ pub struct IncompleteLayoutRecord {
     pub title: String,
 }
 
+struct ReadConnGuard<'a> {
+    guard: MutexGuard<'a, Connection>,
+    telemetry: &'a DbTelemetry,
+    exec_start: Instant,
+}
+
+impl Deref for ReadConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl Drop for ReadConnGuard<'_> {
+    fn drop(&mut self) {
+        let exec_us = u64::try_from(self.exec_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.telemetry.read_exec_us.record_us(exec_us);
+    }
+}
+
+struct WriteConnGuard<'a> {
+    guard: MutexGuard<'a, Connection>,
+    telemetry: &'a DbTelemetry,
+    exec_start: Instant,
+}
+
+impl Deref for WriteConnGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl DerefMut for WriteConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for WriteConnGuard<'_> {
+    fn drop(&mut self) {
+        let exec_us = u64::try_from(self.exec_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.telemetry.write_exec_us.record_us(exec_us);
+    }
+}
+
 /// Thread-safe SQLite WAL metadata repository for xCAD documents, revisions, and layouts.
 pub struct StorageRepo {
     conn: Mutex<Connection>,
+    telemetry: Arc<DbTelemetry>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -844,15 +895,49 @@ impl StorageRepo {
 
         Ok(Self {
             conn: Mutex::new(conn),
+            telemetry: Arc::new(DbTelemetry::new()),
+        })
+    }
+
+    /// Returns a shared handle to the lock-free database latency telemetry.
+    #[must_use]
+    pub fn telemetry(&self) -> &Arc<DbTelemetry> {
+        &self.telemetry
+    }
+
+    fn lock_read(&self) -> Result<ReadConnGuard<'_>, StorageError> {
+        let wait_start = Instant::now();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.telemetry.read_lock_wait_us.record_us(wait_us);
+        Ok(ReadConnGuard {
+            guard,
+            telemetry: &self.telemetry,
+            exec_start: Instant::now(),
+        })
+    }
+
+    fn lock_write(&self) -> Result<WriteConnGuard<'_>, StorageError> {
+        let wait_start = Instant::now();
+        let guard = self
+            .conn
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.telemetry.write_lock_wait_us.record_us(wait_us);
+        Ok(WriteConnGuard {
+            guard,
+            telemetry: &self.telemetry,
+            exec_start: Instant::now(),
         })
     }
 
     /// Returns the highest applied schema migration version.
     pub fn schema_version(&self) -> Result<i64, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let ver: Option<i64> = conn.query_row(
             "SELECT MAX(version) FROM xcad_schema_migrations",
             [],
@@ -863,10 +948,7 @@ impl StorageRepo {
 
     /// Returns the active SQLite `journal_mode` pragma string (expected `"wal"`).
     pub fn journal_mode(&self) -> Result<String, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mode: String = conn.query_row("PRAGMA journal_mode;", [], |row| row.get(0))?;
         Ok(mode)
     }
@@ -878,10 +960,7 @@ impl StorageRepo {
         rev: &NewRevisionInput,
         layouts: &[NewLayoutInput],
     ) -> Result<(), StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction()?;
 
         tx.execute(
@@ -951,10 +1030,7 @@ impl StorageRepo {
         &self,
         doc_scope: Option<&str>,
     ) -> Result<Vec<DocumentSummary>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut out = Vec::new();
         if let Some(scope) = doc_scope {
             let mut stmt = conn.prepare(
@@ -986,10 +1062,7 @@ impl StorageRepo {
         &self,
         doc_id: &str,
     ) -> Result<Option<DocumentDetail>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
 
         let doc = conn
             .query_row(
@@ -1069,10 +1142,7 @@ impl StorageRepo {
         doc_id: &str,
         layout_id: &str,
     ) -> Result<Option<LayoutRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let layout = conn
             .query_row(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
@@ -1104,10 +1174,7 @@ impl StorageRepo {
         raster_assets: &[RasterAssetRecord],
         raster_refs: &[(String, u64)],
     ) -> Result<(), StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         tx.execute(
@@ -1219,10 +1286,7 @@ impl StorageRepo {
         layout_id: &str,
         tiles: &[NewLayoutTileInput],
     ) -> Result<(), StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "DELETE FROM xcad_layout_tiles WHERE layout_id = ?1",
@@ -1247,10 +1311,7 @@ impl StorageRepo {
         raw_len: u64,
         etag_xxh3: u64,
     ) -> Result<(), StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         conn.execute(
             "UPDATE xcad_layout_tiles
              SET xcf_vol_seq = ?1, xcf_offset = ?2, xcf_stored_len = ?3,
@@ -1271,10 +1332,7 @@ impl StorageRepo {
 
     /// Marks a single tile as `'failed'`.
     pub fn mark_tile_failed(&self, layout_id: &str, tile_id: u16) -> Result<(), StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         conn.execute(
             "UPDATE xcad_layout_tiles SET state = 'failed' WHERE layout_id = ?1 AND tile_id = ?2",
             params![layout_id, i64::from(tile_id)],
@@ -1292,10 +1350,7 @@ impl StorageRepo {
         raw_len: u64,
         search_etag: &str,
     ) -> Result<(), StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         conn.execute(
             "UPDATE xcad_layouts
              SET search_vol_seq = ?1, search_offset = ?2, search_stored_len = ?3,
@@ -1315,10 +1370,7 @@ impl StorageRepo {
 
     /// Marks a layout's background `search.xcf` persistence as failed using the `'failed'` sentinel.
     pub fn mark_layout_search_failed(&self, layout_id: &str) -> Result<(), StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         conn.execute(
             "UPDATE xcad_layouts
              SET search_vol_seq = 0, search_offset = 0, search_stored_len = 0,
@@ -1331,10 +1383,7 @@ impl StorageRepo {
 
     /// Marks a layout and any incomplete tiles as `'failed'` inside a single transaction.
     pub fn mark_layout_failed(&self, layout_id: &str) -> Result<(), StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "UPDATE xcad_layouts
@@ -1360,10 +1409,7 @@ impl StorageRepo {
         tiles: &[NewLayoutTileInput],
         increment_generation: bool,
     ) -> Result<i64, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let current_gen: i64 = tx.query_row(
@@ -1429,10 +1475,7 @@ impl StorageRepo {
         raster_assets: &[RasterAssetRecord],
         raster_refs: &[(String, u64)],
     ) -> Result<(), StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         tx.execute(
@@ -1549,10 +1592,7 @@ impl StorageRepo {
         tiles: &[NewLayoutTileInput],
         increment_generation: bool,
     ) -> Result<i64, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let current_gen: i64 = tx.query_row(
@@ -1621,10 +1661,7 @@ impl StorageRepo {
         raw_len: u64,
         etag_xxh3: u64,
     ) -> Result<bool, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_gen: Option<i64> = tx
             .query_row(
@@ -1662,10 +1699,7 @@ impl StorageRepo {
         tile_id: u16,
         expected_gen: i64,
     ) -> Result<bool, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_gen: Option<i64> = tx
             .query_row(
@@ -1697,10 +1731,7 @@ impl StorageRepo {
         raw_len: u64,
         search_etag: &str,
     ) -> Result<bool, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         let changed = conn.execute(
             "UPDATE xcad_layouts
              SET search_vol_seq = ?1, search_offset = ?2, search_stored_len = ?3,
@@ -1725,10 +1756,7 @@ impl StorageRepo {
         layout_id: &str,
         expected_gen: i64,
     ) -> Result<bool, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         let changed = conn.execute(
             "UPDATE xcad_layouts
              SET search_vol_seq = 0, search_offset = 0, search_stored_len = 0,
@@ -1745,10 +1773,7 @@ impl StorageRepo {
         layout_id: &str,
         encoder_version: i64,
     ) -> Result<(), StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         conn.execute(
             "UPDATE xcad_layouts SET encoder_version = ?1 WHERE layout_id = ?2",
             params![encoder_version, layout_id],
@@ -1764,10 +1789,7 @@ impl StorageRepo {
         rev_id: &str,
         target_version: i64,
     ) -> Result<usize, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         let changed = conn.execute(
             "UPDATE xcad_layouts
              SET encoder_version = ?1
@@ -1783,10 +1805,7 @@ impl StorageRepo {
         &self,
         target_version: i64,
     ) -> Result<Vec<OutdatedRevisionRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT r.doc_id, r.rev_id, d.title, r.source_format,
                     r.source_vol_seq, r.source_offset, r.source_stored_len,
@@ -1809,10 +1828,7 @@ impl StorageRepo {
         rev_id: &str,
         target_version: i64,
     ) -> Result<Option<OutdatedRevisionRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT r.doc_id, r.rev_id, d.title, r.source_format,
                     r.source_vol_seq, r.source_offset, r.source_stored_len,
@@ -1836,10 +1852,7 @@ impl StorageRepo {
         doc_id: &str,
         layout_id: &str,
     ) -> Result<Option<(LayoutRecord, Vec<LayoutTileRecord>)>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let layout = conn
             .query_row(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
@@ -1883,10 +1896,7 @@ impl StorageRepo {
         layout_id: &str,
         tile_id: u16,
     ) -> Result<Option<(LayoutRecord, LayoutTileRecord)>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let layout = conn
             .query_row(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
@@ -1923,10 +1933,7 @@ impl StorageRepo {
 
     /// Scans for layouts stuck in `conversion_state = 'building'` or carrying any `'building'` tile.
     pub fn list_incomplete_layouts(&self) -> Result<Vec<IncompleteLayoutRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT r.doc_id, r.rev_id, l.layout_id, l.layout_index, l.name, l.is_paper,
                     r.source_vol_seq, r.source_offset, r.source_stored_len, r.source_format,
@@ -1974,10 +1981,7 @@ impl StorageRepo {
         &self,
         asset_hash64: u64,
     ) -> Result<Option<RasterAssetRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let rec = conn
             .query_row(
                 "SELECT asset_hash64, mime_type, width, height, vol_seq, offset, stored_len
@@ -1998,10 +2002,7 @@ impl StorageRepo {
         assets: &[RasterAssetRecord],
         refs: &[(String, u64)],
     ) -> Result<(), StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for asset in assets {
             insert_raster_asset_row(&tx, asset)?;
@@ -2033,10 +2034,7 @@ impl StorageRepo {
         doc_id: &str,
         asset_hash64: u64,
     ) -> Result<Option<RasterAssetRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let rec = conn
             .query_row(
                 "SELECT a.asset_hash64, a.mime_type, a.width, a.height,
@@ -2058,10 +2056,7 @@ impl StorageRepo {
         &self,
         rev_id: &str,
     ) -> Result<BTreeMap<String, u64>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT normalized_basename, asset_hash64
              FROM xcad_rev_raster_refs
@@ -2086,10 +2081,7 @@ impl StorageRepo {
         &self,
         rev_id: &str,
     ) -> Result<Vec<String>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT normalized_basename
              FROM xcad_rev_expected_rasters
@@ -2109,10 +2101,7 @@ impl StorageRepo {
         &self,
         doc_id: &str,
     ) -> Result<Vec<RevisionRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
                     source_vol_seq, source_offset, source_stored_len, status, created_at_ms
@@ -2134,10 +2123,7 @@ impl StorageRepo {
         doc_id: &str,
         rev_id: &str,
     ) -> Result<Option<DocumentDetail>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let doc = conn
             .query_row(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
@@ -2192,10 +2178,7 @@ impl StorageRepo {
         layout_name: &str,
     ) -> Result<Option<LayoutRecord>, StorageError> {
         let target_norm = normalize_layout_name(layout_name);
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut stmt = conn.prepare(
             "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                     l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
@@ -2232,10 +2215,7 @@ impl StorageRepo {
         raster_assets: &[RasterAssetRecord],
         raster_refs: &[(String, u64)],
     ) -> Result<Option<i64>, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let doc_exists: Option<i64> = tx
@@ -2376,10 +2356,7 @@ impl StorageRepo {
             _ => None,
         };
 
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
 
         let mut items = Vec::with_capacity(capped + 1);
         match (doc_scope, parsed_cursor) {
@@ -2454,10 +2431,7 @@ impl StorageRepo {
         &self,
         snapshot_hash64: u64,
     ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let rec = conn
             .query_row(
                 "SELECT snapshot_hash64, mime_type, width, height, vol_seq, offset, stored_len
@@ -2478,10 +2452,7 @@ impl StorageRepo {
         snapshot: &ReviewSnapshotRecord,
         created_at_ms: i64,
     ) -> Result<bool, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let doc_exists: Option<i64> = tx
@@ -2525,10 +2496,7 @@ impl StorageRepo {
         doc_id: &str,
         snapshot_hash64: u64,
     ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let rec = conn
             .query_row(
                 "SELECT s.snapshot_hash64, s.mime_type, s.width, s.height,
@@ -2549,10 +2517,7 @@ impl StorageRepo {
         input: &NewBookmarkInput,
     ) -> Result<BookmarkRecord, StorageError> {
         let layout_name = normalize_layout_name(&input.layout_name);
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         conn.execute(
             "INSERT INTO xcad_bookmarks (
                 bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
@@ -2584,10 +2549,7 @@ impl StorageRepo {
         doc_id: &str,
         layout_name: Option<&str>,
     ) -> Result<Vec<BookmarkRecord>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut out = Vec::new();
         if let Some(raw_layout) = layout_name {
             let norm = normalize_layout_name(raw_layout);
@@ -2624,10 +2586,7 @@ impl StorageRepo {
         title: Option<&str>,
         bbox_wcs_json: Option<&str>,
     ) -> Result<Option<BookmarkRecord>, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(
@@ -2658,10 +2617,7 @@ impl StorageRepo {
 
     /// Deletes a bookmark belonging to `doc_id`. Returns `true` if a row was deleted.
     pub fn delete_bookmark(&self, doc_id: &str, bookmark_id: &str) -> Result<bool, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_write()?;
         let changed = conn.execute(
             "DELETE FROM xcad_bookmarks WHERE doc_id = ?1 AND bookmark_id = ?2",
             params![doc_id, bookmark_id],
@@ -2686,10 +2642,7 @@ impl StorageRepo {
             StorageError::InvalidInput(format!("failed serializing field_revs: {e}"))
         })?;
 
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         if let Some(snap_hash) = input.snapshot_hash64 {
@@ -2780,10 +2733,7 @@ impl StorageRepo {
         doc_id: &str,
         annotation_id: &str,
     ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let Some(ann) = query_annotation_row(&conn, doc_id, annotation_id)? else {
             return Ok(None);
         };
@@ -2800,10 +2750,7 @@ impl StorageRepo {
         doc_id: &str,
         annotation_id: &str,
     ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let rec = query_annotation_row(&conn, doc_id, annotation_id)?;
         let Some(ann) = rec else {
             return Ok(None);
@@ -2820,10 +2767,7 @@ impl StorageRepo {
         doc_id: &str,
         layout_name: Option<&str>,
     ) -> Result<Vec<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let conn = self.lock_read()?;
         let mut anns = Vec::new();
         let mut replies_by_ann: std::collections::HashMap<String, Vec<AnnotationReplyRecord>> =
             std::collections::HashMap::new();
@@ -2928,10 +2872,7 @@ impl StorageRepo {
                 "baseRev must be >= 1".to_string(),
             ));
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
@@ -3145,10 +3086,7 @@ impl StorageRepo {
                 ));
             }
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
@@ -3248,10 +3186,7 @@ impl StorageRepo {
                 "baseRev must be >= 1".to_string(),
             ));
         }
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
@@ -3310,10 +3245,7 @@ impl StorageRepo {
         annotation_id: &str,
         deleted_at_ms: i64,
     ) -> Result<AnnotationMutationOutcome, StorageError> {
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let Some(mut cur) = query_annotation_row(&tx, doc_id, annotation_id)? else {
@@ -3345,10 +3277,7 @@ impl StorageRepo {
         deleted_at_ms: i64,
     ) -> Result<usize, StorageError> {
         let norm = normalize_layout_name(layout_name);
-        let mut conn = self
-            .conn
-            .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+        let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
             "UPDATE xcad_annotations
