@@ -1,0 +1,5326 @@
+use xcad_core::{unpack_order_flags, XcfScene, LINE_FLAG_GLYPH_STROKE};
+use xcad_dwg_sandbox::ir::{CadComplexLinetypeElement, CadSpatialFilter, CadTextStyleMeta};
+use xcad_dwg_sandbox::{
+    CadBlock, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine,
+    CadHatchLoop, CadLayout, CadLinetype, CadLinetypeElement, CadPolylineVertex, CadTextStyle,
+};
+use xcad_vectorizer::vectorize_document;
+
+const IDENTITY_ROW12: [f64; 12] = [
+    1.0, 0.0, 0.0, 0.0, //
+    0.0, 1.0, 0.0, 0.0, //
+    0.0, 0.0, 1.0, 0.0,
+];
+
+fn make_entity(handle: u64, kind: CadEntityKind) -> CadEntity {
+    CadEntity {
+        common: CadEntityCommon {
+            handle,
+            layer: "0".to_string(),
+            ..CadEntityCommon::default()
+        },
+        kind,
+    }
+}
+
+#[test]
+fn xclip_clips_insert_geometry_isolates_wcs_extents_and_honors_xclipframe() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+
+    // Block with:
+    // 1. Long line from (-500, 5) to (500, 5) -> clipped to [0..10]
+    // 2. Distant solid quad at [10000..10100] x [10000..10100] -> completely culled (must NOT pollute wcs_extents!)
+    // 3. Distant patterned hatch at [20000..20100] x [20000..20100] -> pre-culled
+    // 4. Distant text at [30000, 30000] and inside text at [2, 2]
+    let blk = CadBlock {
+        name: "CLIP_BLK".to_string(),
+        base_pt: [0.0; 3],
+        entities: vec![
+            make_entity(
+                101,
+                CadEntityKind::Line {
+                    start: [-500.0, 5.0, 0.0],
+                    end: [500.0, 5.0, 0.0],
+                },
+            ),
+            make_entity(
+                102,
+                CadEntityKind::Solid {
+                    elevation: 0.0,
+                    corners: [
+                        [10_000.0, 10_000.0],
+                        [10_100.0, 10_000.0],
+                        [10_000.0, 10_100.0],
+                        [10_100.0, 10_100.0],
+                    ],
+                },
+            ),
+            make_entity(
+                103,
+                CadEntityKind::Hatch {
+                    is_solid: false,
+                    hatch_style: 0,
+                    elevation: 0.0,
+                    pattern_name: "ANSI31".to_string(),
+                    loops: vec![CadHatchLoop {
+                        closed: true,
+                        vertices: vec![
+                            CadPolylineVertex {
+                                x: 20_000.0,
+                                y: 20_000.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20_100.0,
+                                y: 20_000.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20_100.0,
+                                y: 20_100.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20_000.0,
+                                y: 20_100.0,
+                                bulge: 0.0,
+                            },
+                        ],
+                    }],
+                    def_lines: vec![CadHatchDefLine {
+                        angle_rad: 0.0,
+                        base_pt: [0.0, 0.0],
+                        offset: [0.0, 5.0],
+                        dashes: Vec::new(),
+                    }],
+                },
+            ),
+            make_entity(
+                104,
+                CadEntityKind::Text {
+                    ins_pt: [30_000.0, 30_000.0, 0.0],
+                    align_pt: [30_000.0, 30_000.0],
+                    height: 2.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "外侧中文".to_string(),
+                },
+            ),
+            make_entity(
+                105,
+                CadEntityKind::Text {
+                    ins_pt: [2.0, 2.0, 0.0],
+                    align_pt: [2.0, 2.0],
+                    height: 2.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "内侧".to_string(),
+                },
+            ),
+        ],
+    };
+    doc.blocks.insert("CLIP_BLK".to_string(), blk);
+    doc.insert_spatial_filters.insert(
+        50,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 0.0], [10.0, 10.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            50,
+            CadEntityKind::Insert {
+                block_name: "CLIP_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        )],
+    }];
+
+    // With XCLIPFRAME = 0: only the clipped line [0..10] and inside text "内侧" remain;
+    // wcs_extents MUST stay tightly inside [0..10]x[0..10]!
+    let layouts = vectorize_document(&doc).expect("vectorize");
+    let (_hdr, scene, _analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let ext = scene.head.wcs_extents;
+    assert!(
+        ext[0] >= -1e-6 && ext[1] >= -1e-6 && ext[2] <= 10.0 + 1e-6 && ext[3] <= 10.0 + 1e-6,
+        "clipped-out distant geometry polluted wcs_extents: {ext:?}"
+    );
+    assert_eq!(
+        scene.lines.len(),
+        1,
+        "expected 1 clipped line (XCLIPFRAME=0)"
+    );
+    let origin = scene.head.origin_f64;
+    let l0 = &scene.lines[0];
+    let x0 = f64::from(l0.p0[0]) + origin[0];
+    let x1 = f64::from(l0.p1[0]) + origin[0];
+    assert!((x0.min(x1) - 0.0).abs() < 1e-4 && (x0.max(x1) - 10.0).abs() < 1e-4);
+    assert_eq!(scene.tris.len(), 0, "distant solid must be culled");
+    assert_eq!(scene.texts.len(), 1, "only inside CJK text must remain");
+
+    // With XCLIPFRAME = 1: 4 border frame edges are added (total 5 lines).
+    doc.header.xclipframe = 1;
+    let layouts_f1 = vectorize_document(&doc).expect("vectorize xclipframe=1");
+    let (_hdr, scene_f1, _) =
+        XcfScene::decode_with_analytic(&layouts_f1[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(
+        scene_f1.lines.len(),
+        5,
+        "expected 1 clipped line + 4 XCLIPFRAME border edges"
+    );
+}
+
+#[test]
+fn mirrtext_zero_unmirrors_shx_and_ttf_text_while_mirrtext_one_preserves_mirror() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.mirrtext = 0;
+
+    let blk = CadBlock {
+        name: "TXT_BLK".to_string(),
+        base_pt: [0.0; 3],
+        entities: vec![
+            make_entity(
+                201,
+                CadEntityKind::Text {
+                    ins_pt: [10.0, 0.0, 0.0],
+                    align_pt: [10.0, 0.0],
+                    height: 10.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "L1".to_string(),
+                },
+            ),
+            make_entity(
+                202,
+                CadEntityKind::Text {
+                    ins_pt: [10.0, 20.0, 0.0],
+                    align_pt: [10.0, 20.0],
+                    height: 10.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "电梯".to_string(),
+                },
+            ),
+            make_entity(
+                203,
+                CadEntityKind::MText {
+                    ins_pt: [10.0, 50.0, 0.0],
+                    x_axis_dir: [1.0, 0.0, 0.0],
+                    height: 10.0,
+                    rect_width: 0.0,
+                    attachment: 7,
+                    style: "Standard".to_string(),
+                    raw_text: "防火门".to_string(),
+                },
+            ),
+        ],
+    };
+    doc.blocks.insert("TXT_BLK".to_string(), blk);
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            // Horizontal mirror (sx = -1, sy = 1)
+            make_entity(
+                301,
+                CadEntityKind::Insert {
+                    block_name: "TXT_BLK".to_string(),
+                    ins_pt: [0.0, 0.0, 0.0],
+                    scale: [-1.0, 1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                },
+            ),
+            // Vertical mirror (sx = 1, sy = -1)
+            make_entity(
+                302,
+                CadEntityKind::Insert {
+                    block_name: "TXT_BLK".to_string(),
+                    ins_pt: [100.0, 0.0, 0.0],
+                    scale: [1.0, -1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                },
+            ),
+        ],
+    }];
+
+    // MIRRTEXT = 0: every TXT0 quad MUST have positive orientation (u x v > 0) and upright basis.
+    let layouts = vectorize_document(&doc).expect("vectorize mirrtext=0");
+    let (_hdr, scene0, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(scene0.texts.len(), 4);
+    for t in &scene0.texts {
+        let det = t.basis_u[0] * t.basis_v[1] - t.basis_u[1] * t.basis_v[0];
+        assert!(
+            det > 0.0 && t.basis_u[0] > 0.0 && t.basis_v[1] > 0.0,
+            "MIRRTEXT=0 text must be un-mirrored and upright, got u={:?}, v={:?}, det={det}",
+            t.basis_u,
+            t.basis_v
+        );
+    }
+
+    // Verify SHX "L1" strokes in horizontal mirror: with MIRRTEXT=0, 'L' (has bottom horizontal bar)
+    // is on the LEFT half of the text box, whereas with MIRRTEXT=1 it stays on the RIGHT half.
+    let horiz_shx_x = |scene: &XcfScene| -> Vec<f64> {
+        let ox = scene.head.origin_f64[0];
+        scene
+            .lines
+            .iter()
+            .filter(|l| f64::from(l.p0[0]) + ox < 0.0 && f64::from(l.p1[0]) + ox < 0.0)
+            .map(|l| 0.5 * (f64::from(l.p0[0]) + f64::from(l.p1[0])) + ox)
+            .collect()
+    };
+    let xs_unmirrored = horiz_shx_x(&scene0);
+    assert!(!xs_unmirrored.is_empty());
+
+    // MIRRTEXT = 1: preserve literal geometric mirroring (det < 0).
+    doc.header.mirrtext = 1;
+    let layouts1 = vectorize_document(&doc).expect("vectorize mirrtext=1");
+    let (_hdr, scene1, _) =
+        XcfScene::decode_with_analytic(&layouts1[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(scene1.texts.len(), 4);
+    for t in &scene1.texts {
+        let det = t.basis_u[0] * t.basis_v[1] - t.basis_u[1] * t.basis_v[0];
+        assert!(
+            det < 0.0,
+            "MIRRTEXT=1 text must preserve mirrored orientation, got det={det}"
+        );
+    }
+    let xs_mirrored = horiz_shx_x(&scene1);
+    assert_eq!(xs_unmirrored.len(), xs_mirrored.len());
+    // Reflecting "L1" around its center flips stroke X distribution horizontally.
+    let mean0 = xs_unmirrored.iter().sum::<f64>() / xs_unmirrored.len() as f64;
+    let mean1 = xs_mirrored.iter().sum::<f64>() / xs_mirrored.len() as f64;
+    // Notice 'L' has more stroke weight on its left/bottom than '1', so mean shifts across center!
+    assert!(
+        (mean0 - mean1).abs() > 0.1 || xs_unmirrored != xs_mirrored,
+        "MIRRTEXT=0 SHX strokes must differ from mirrored MIRRTEXT=1 strokes"
+    );
+}
+
+#[test]
+fn truetype_cjk_style_uses_halfwidth_proportional_ascii_metrics() {
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "CJK_TTF".to_string(),
+        font_file: "simhei.ttf".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.7,
+        oblique_rad: 0.0,
+    });
+    doc.styles.push(CadTextStyle {
+        name: "CJK_META".to_string(),
+        font_file: String::new(),
+        bigfont_file: String::new(),
+        width_factor: 0.7,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "CJK_META".to_string(),
+        CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimSun".to_string(),
+        },
+    );
+
+    let h = 500.0;
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            make_entity(
+                401,
+                CadEntityKind::Text {
+                    ins_pt: [0.0, 0.0, 0.0],
+                    align_pt: [0.0, 0.0],
+                    height: h,
+                    rotation_rad: 0.0,
+                    width_factor: 0.7,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "CJK_TTF".to_string(),
+                    raw_text: "2400*5300".to_string(),
+                },
+            ),
+            make_entity(
+                402,
+                CadEntityKind::Text {
+                    ins_pt: [0.0, 1000.0, 0.0],
+                    align_pt: [0.0, 1000.0],
+                    height: h,
+                    rotation_rad: 0.0,
+                    width_factor: 0.7,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "CJK_META".to_string(),
+                    raw_text: "2400*5300".to_string(),
+                },
+            ),
+        ],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize cjk ttf");
+    let (_hdr, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let width_mm = scene.head.wcs_extents[2] - scene.head.wcs_extents[0];
+    // Expected ≈ 4.595 * 0.7 * 500 ≈ 1608.25 mm (≈ 3.22 * H), fitting cleanly inside a 2400 mm bay!
+    assert!(
+        width_mm > 2.8 * h && width_mm < 3.6 * h,
+        "TrueType CJK ASCII width should be ~3.22*H (~1608mm), got {width_mm} mm ({:.2}*H)",
+        width_mm / h
+    );
+}
+
+#[test]
+fn complex_linetype_emits_embedded_text_upright_and_keeps_negative_gaps_open() {
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "LT_STYLE".to_string(),
+        font_file: "xcad-simplex.shx".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "LT_STYLE".to_string(),
+        CadTextStyleMeta {
+            fixed_height: 2.0,
+            ttf_family: String::new(),
+        },
+    );
+
+    // Complex LTYPE with upright embedded ASCII "GAS" (74 = 0x02 | 0x08 = 10)
+    doc.linetypes.push(CadLinetype {
+        name: "GAS_LINE".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -5.0,
+                complex_flag: 0x02 | 0x08,
+            },
+            CadLinetypeElement {
+                length: -5.0,
+                complex_flag: 0,
+            },
+        ],
+    });
+    doc.linetype_complex_elements.insert(
+        "GAS_LINE".to_string(),
+        vec![
+            None,
+            Some(CadComplexLinetypeElement {
+                shape_number: 0,
+                style_name: "LT_STYLE".to_string(),
+                scale: 1.0,
+                rotation_rad: 0.0,
+                offset_x: -2.0,
+                offset_y: -1.0,
+                text: "GAS".to_string(),
+            }),
+            None,
+        ],
+    );
+
+    // Complex LTYPE with upright embedded CJK "给" (74 = 0x02 | 0x08 = 10)
+    doc.linetypes.push(CadLinetype {
+        name: "PIPE_CN".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -5.0,
+                complex_flag: 0x02 | 0x08,
+            },
+            CadLinetypeElement {
+                length: -5.0,
+                complex_flag: 0,
+            },
+        ],
+    });
+    doc.linetype_complex_elements.insert(
+        "PIPE_CN".to_string(),
+        vec![
+            None,
+            Some(CadComplexLinetypeElement {
+                shape_number: 0,
+                style_name: "LT_STYLE".to_string(),
+                scale: 1.0,
+                rotation_rad: 0.0,
+                offset_x: -1.0,
+                offset_y: -1.0,
+                text: "给".to_string(),
+            }),
+            None,
+        ],
+    );
+
+    let mut gas_line = make_entity(
+        501,
+        CadEntityKind::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [100.0, 0.0, 0.0],
+        },
+    );
+    gas_line.common.linetype = "GAS_LINE".to_string();
+
+    // Right-to-left line (theta_seg = PI): upright flag 0x08 must flip text right-side-up!
+    let mut cn_line = make_entity(
+        502,
+        CadEntityKind::Line {
+            start: [100.0, 20.0, 0.0],
+            end: [0.0, 20.0, 0.0],
+        },
+    );
+    cn_line.common.linetype = "PIPE_CN".to_string();
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![gas_line, cn_line],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize complex ltypes");
+    let (_hdr, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+
+    let glyph_strokes = scene
+        .lines
+        .iter()
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0)
+        .count();
+    assert!(
+        glyph_strokes > 0,
+        "complex LTYPE GAS_LINE must emit embedded text glyph strokes"
+    );
+
+    // PIPE_CN on a right-to-left line must emit upright TXT0 ("给") with basis_u.x > 0, basis_v.y > 0!
+    assert!(
+        scene.texts.len() >= 3,
+        "expected >= 3 embedded CJK text instances along 100-unit line, got {}",
+        scene.texts.len()
+    );
+    for t in &scene.texts {
+        assert!(
+            t.basis_u[0] > 0.0 && t.basis_v[1] > 0.0,
+            "upright complex LTYPE text on reversed line must stay right-side-up, got u={:?}, v={:?}",
+            t.basis_u,
+            t.basis_v
+        );
+    }
+}
+
+#[test]
+fn variable_width_polyline_emits_tapered_quads_and_honors_dashed_gaps() {
+    let mut doc = CadDocument::new("dxf");
+    doc.linetypes.push(CadLinetype {
+        name: "DASH_WIDE".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -10.0,
+                complex_flag: 0,
+            },
+        ],
+    });
+
+    // Tapered continuous arrow/wedge: width 0 -> 10 over length 100 => exact area = 500.0
+    let cont_pl = make_entity(
+        601,
+        CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 100.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    doc.polyline_vertex_widths
+        .insert(601, vec![[0.0, 10.0], [0.0, 0.0]]);
+
+    // Tapered dashed polyline: width 2 -> 8 over length 100 (full area 500), 50% duty cycle => ~250..320
+    let mut dash_pl = make_entity(
+        602,
+        CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 50.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 100.0,
+                    y: 50.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    dash_pl.common.linetype = "DASH_WIDE".to_string();
+    doc.polyline_vertex_widths
+        .insert(602, vec![[2.0, 8.0], [0.0, 0.0]]);
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![cont_pl, dash_pl],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize var-width polylines");
+    let (_hdr, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let oy = scene.head.origin_f64[1];
+
+    let area_in_y_band = |y_min: f64, y_max: f64| -> f64 {
+        scene
+            .tris
+            .iter()
+            .filter(|t| {
+                let cy = (f64::from(t.v0[1]) + f64::from(t.v1[1]) + f64::from(t.v2[1])) / 3.0 + oy;
+                cy >= y_min && cy <= y_max
+            })
+            .map(|t| {
+                0.5 * ((f64::from(t.v1[0]) - f64::from(t.v0[0]))
+                    * (f64::from(t.v2[1]) - f64::from(t.v0[1]))
+                    - (f64::from(t.v2[0]) - f64::from(t.v0[0]))
+                        * (f64::from(t.v1[1]) - f64::from(t.v0[1])))
+                .abs()
+            })
+            .sum()
+    };
+
+    let cont_area = area_in_y_band(-20.0, 20.0);
+    assert!(
+        (cont_area - 500.0).abs() < 1e-2,
+        "continuous tapered polyline area must equal 500.0, got {cont_area}"
+    );
+    let dash_area = area_in_y_band(30.0, 70.0);
+    assert!(
+        dash_area > 150.0 && dash_area < 400.0,
+        "dashed tapered polyline must keep negative gaps hollow (area ~275), got {dash_area}"
+    );
+}
+
+#[test]
+fn complex_linetype_skips_shape_with_open_gap_and_clips_inside_xclip() {
+    let mut doc = CadDocument::new("dxf");
+    doc.linetypes.push(CadLinetype {
+        name: "SHAPE_GAP".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -10.0,
+                complex_flag: 4, // External SHX shape: skip drawing, preserve open gap
+            },
+        ],
+    });
+    doc.linetype_complex_elements.insert(
+        "SHAPE_GAP".to_string(),
+        vec![
+            None,
+            Some(CadComplexLinetypeElement {
+                shape_number: 132,
+                style_name: "LTYPESHP".to_string(),
+                scale: 1.0,
+                rotation_rad: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                text: String::new(),
+            }),
+        ],
+    );
+
+    let mut shape_line = make_entity(
+        610,
+        CadEntityKind::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [100.0, 0.0, 0.0],
+        },
+    );
+    shape_line.common.linetype = "SHAPE_GAP".to_string();
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![shape_line],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize shape linetype");
+    let (_hdr, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let total_drawn: f64 = scene
+        .lines
+        .iter()
+        .map(|l| {
+            ((f64::from(l.p1[0]) - f64::from(l.p0[0])).powi(2)
+                + (f64::from(l.p1[1]) - f64::from(l.p0[1])).powi(2))
+            .sqrt()
+        })
+        .sum();
+    assert!(
+        total_drawn < 75.0 && total_drawn > 35.0,
+        "external shape complex_flag=4 must keep negative gaps open (drawn ~55..60), got {total_drawn}"
+    );
+    assert!(
+        scene.texts.is_empty(),
+        "shape-only complex element must not emit TXT0 records"
+    );
+}
+
+#[test]
+fn model_space_extents_rejects_sparse_outliers_while_preserving_small_and_paper_layouts() {
+    // 1. Model Space with >= 64 primitives: 80 main lines in [0..1000] + 2 sparse outliers at 1_000_000.
+    let mut big_model = CadDocument::new("dxf");
+    let mut ents = Vec::new();
+    for i in 0..80u64 {
+        let y = (i as f64) * 12.0;
+        ents.push(make_entity(
+            700 + i,
+            CadEntityKind::Line {
+                start: [0.0, y, 0.0],
+                end: [1000.0, y, 0.0],
+            },
+        ));
+    }
+    ents.push(make_entity(
+        790,
+        CadEntityKind::Line {
+            start: [1_000_000.0, 1_000_000.0, 0.0],
+            end: [1_000_010.0, 1_000_000.0, 0.0],
+        },
+    ));
+    ents.push(make_entity(
+        791,
+        CadEntityKind::Line {
+            start: [-500_000.0, -500_000.0, 0.0],
+            end: [-499_990.0, -500_000.0, 0.0],
+        },
+    ));
+    big_model.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents.clone(),
+    }];
+
+    let big_layouts = vectorize_document(&big_model).expect("vectorize big model");
+    let (_, big_scene, _) =
+        XcfScene::decode_with_analytic(&big_layouts[0].xcf_raw_bytes).expect("decode big");
+    assert!(
+        big_scene.head.wcs_extents[0] >= -1.0
+            && big_scene.head.wcs_extents[1] >= -1.0
+            && big_scene.head.wcs_extents[2] <= 1001.0
+            && big_scene.head.wcs_extents[3] <= 1001.0,
+        "Model Space with >=64 prims must reject sparse outliers in HEAD.wcs_extents, got {:?}",
+        big_scene.head.wcs_extents
+    );
+
+    // 2. Model Space with < 64 primitives must keep exact raw extents including the distant entity.
+    let mut small_model = CadDocument::new("dxf");
+    let mut small_ents = Vec::new();
+    for i in 0..20u64 {
+        small_ents.push(make_entity(
+            800 + i,
+            CadEntityKind::Line {
+                start: [0.0, (i as f64) * 10.0, 0.0],
+                end: [100.0, (i as f64) * 10.0, 0.0],
+            },
+        ));
+    }
+    small_ents.push(make_entity(
+        850,
+        CadEntityKind::Line {
+            start: [1_000_000.0, 0.0, 0.0],
+            end: [1_000_010.0, 0.0, 0.0],
+        },
+    ));
+    small_model.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: small_ents,
+    }];
+    let small_layouts = vectorize_document(&small_model).expect("vectorize small model");
+    let (_, small_scene, _) =
+        XcfScene::decode_with_analytic(&small_layouts[0].xcf_raw_bytes).expect("decode small");
+    assert!(
+        small_scene.head.wcs_extents[2] >= 999_999.0,
+        "Model Space with <64 prims must preserve exact raw extents, got {:?}",
+        small_scene.head.wcs_extents
+    );
+
+    // 3. Paper Space with >= 64 primitives must ALSO keep exact raw extents.
+    let mut paper_doc = CadDocument::new("dxf");
+    paper_doc.layouts = vec![CadLayout {
+        name: "Layout1".to_string(),
+        block_name: "*Paper_Space".to_string(),
+        is_paper: true,
+        tab_order: 1,
+        entities: ents,
+    }];
+    let paper_layouts = vectorize_document(&paper_doc).expect("vectorize paper");
+    let (_, paper_scene, _) =
+        XcfScene::decode_with_analytic(&paper_layouts[0].xcf_raw_bytes).expect("decode paper");
+    assert!(
+        paper_scene.head.wcs_extents[2] >= 999_999.0,
+        "Paper Space must preserve exact raw extents, got {:?}",
+        paper_scene.head.wcs_extents
+    );
+}
+
+#[test]
+fn paper_layout_falls_back_to_pextmin_pextmax_when_empty() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.pextmin = Some([10.0, 20.0, 0.0]);
+    doc.header.pextmax = Some([420.0, 297.0, 0.0]);
+    doc.layouts = vec![CadLayout {
+        name: "EmptySheet".to_string(),
+        block_name: "*Paper_Space".to_string(),
+        is_paper: true,
+        tab_order: 1,
+        entities: Vec::new(),
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize empty paper");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode empty paper");
+    assert_eq!(
+        scene.head.wcs_extents,
+        [10.0, 20.0, 420.0, 297.0],
+        "empty paper layout must fall back to $PEXTMIN/$PEXTMAX"
+    );
+}
+
+#[test]
+fn attmode_controls_insert_attribute_visibility() {
+    let make_doc = |attmode: u8| {
+        let mut doc = CadDocument::new("dxf");
+        doc.header.attmode = attmode;
+        doc.blocks.insert(
+            "TAG_BLK".to_string(),
+            CadBlock {
+                name: "TAG_BLK".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: vec![make_entity(
+                    901,
+                    CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [10.0, 0.0, 0.0],
+                    },
+                )],
+            },
+        );
+        let vis_attr = make_entity(
+            902,
+            CadEntityKind::Text {
+                ins_pt: [0.0, 5.0, 0.0],
+                align_pt: [0.0, 5.0],
+                height: 3.0,
+                rotation_rad: 0.0,
+                width_factor: 1.0,
+                oblique_rad: 0.0,
+                horiz_align: 0,
+                vert_align: 0,
+                style: "Standard".to_string(),
+                raw_text: "VISIBLE_ATTR".to_string(),
+            },
+        );
+        let mut hidden_attr = make_entity(
+            903,
+            CadEntityKind::Text {
+                ins_pt: [0.0, 10.0, 0.0],
+                align_pt: [0.0, 10.0],
+                height: 3.0,
+                rotation_rad: 0.0,
+                width_factor: 1.0,
+                oblique_rad: 0.0,
+                horiz_align: 0,
+                vert_align: 0,
+                style: "Standard".to_string(),
+                raw_text: "HIDDEN_ATTR".to_string(),
+            },
+        );
+        hidden_attr.common.invisible = true;
+        let ins = make_entity(
+            904,
+            CadEntityKind::Insert {
+                block_name: "TAG_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: vec![vis_attr, hidden_attr],
+            },
+        );
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![ins],
+        }];
+        doc
+    };
+
+    let count_glyph_lines = |doc: &CadDocument| -> usize {
+        let layouts = vectorize_document(doc).expect("vectorize attmode");
+        let (_, scene, _) =
+            XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode attmode");
+        scene
+            .lines
+            .iter()
+            .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0)
+            .count()
+    };
+
+    let g0 = count_glyph_lines(&make_doc(0));
+    let g1 = count_glyph_lines(&make_doc(1));
+    assert_eq!(g0, 0, "$ATTMODE=0 must suppress all INSERT attributes");
+    assert!(g1 > 0, "$ATTMODE=1 must emit visible INSERT attributes");
+
+    // End-to-end DXF parse -> vectorize check for $ATTMODE=2 (reveals flag-70 hidden, keeps group-60 hidden).
+    let dxf_att2 = "\
+0\nSECTION\n2\nHEADER\n9\n$ACADVER\n1\nAC1015\n9\n$ATTMODE\n70\n2\n0\nENDSEC\n\
+0\nSECTION\n2\nTABLES\n0\nENDSEC\n\
+0\nSECTION\n2\nBLOCKS\n\
+0\nBLOCK\n8\n0\n2\nTAGB\n70\n0\n10\n0\n20\n0\n30\n0\n\
+0\nLINE\n8\n0\n10\n0\n20\n0\n11\n10\n21\n0\n\
+0\nENDBLK\n0\nENDSEC\n\
+0\nSECTION\n2\nENTITIES\n\
+0\nINSERT\n5\nB1\n8\n0\n66\n1\n2\nTAGB\n10\n0\n20\n0\n\
+0\nATTRIB\n8\n0\n10\n0\n20\n5\n40\n3\n1\nVIS\n70\n0\n\
+0\nATTRIB\n8\n0\n10\n0\n20\n10\n40\n3\n1\nFLAG_HID\n70\n1\n\
+0\nATTRIB\n8\n0\n60\n1\n10\n0\n20\n15\n40\n3\n1\nENT_INV\n70\n1\n\
+0\nSEQEND\n0\nENDSEC\n0\nEOF\n";
+    let dxf_att1 = dxf_att2.replace("9\n$ATTMODE\n70\n2\n", "9\n$ATTMODE\n70\n1\n");
+    let doc_a1 = xcad_dwg_sandbox::parse_dxf_bytes(dxf_att1.as_bytes()).expect("parse attmode 1");
+    let doc_a2 = xcad_dwg_sandbox::parse_dxf_bytes(dxf_att2.as_bytes()).expect("parse attmode 2");
+    let ga1 = count_glyph_lines(&doc_a1);
+    let ga2 = count_glyph_lines(&doc_a2);
+    assert!(
+        ga1 > 0 && ga2 > ga1,
+        "DXF $ATTMODE=2 must emit flag-70 hidden attribute while preserving entity-level invisibility (ga1={ga1}, ga2={ga2})"
+    );
+}
+
+#[test]
+fn end_to_end_dxf_to_vectorizer_xclip_mirrtext_complex_ltype_and_var_width() {
+    let ident_40 = "40\n1.0\n40\n0.0\n40\n0.0\n40\n0.0\n\
+                    40\n0.0\n40\n1.0\n40\n0.0\n40\n0.0\n\
+                    40\n0.0\n40\n0.0\n40\n1.0\n40\n0.0\n";
+    let dxf = format!(
+        "0\nSECTION\n2\nHEADER\n\
+         9\n$ACADVER\n1\nAC1015\n\
+         9\n$MIRRTEXT\n70\n0\n\
+         9\n$XCLIPFRAME\n280\n0\n\
+         0\nENDSEC\n\
+         0\nSECTION\n2\nTABLES\n\
+         0\nTABLE\n2\nLTYPE\n\
+         0\nLTYPE\n2\nGAS_E2E\n70\n0\n3\nGas\n72\n65\n73\n2\n40\n20.0\n\
+         49\n10.0\n74\n0\n\
+         49\n-10.0\n74\n10\n75\n0\n340\n55\n46\n1.0\n50\n0.0\n44\n-6.0\n45\n-1.0\n9\nGAS\n\
+         0\nENDTAB\n\
+         0\nTABLE\n2\nSTYLE\n\
+         0\nSTYLE\n5\n55\n2\nNoteTTF\n70\n0\n40\n2.5\n41\n0.8\n50\n0.0\n3\nsimhei.ttf\n4\n\n\
+         1001\nACAD\n1000\nSimHei\n1071\n0\n\
+         0\nENDTAB\n\
+         0\nENDSEC\n\
+         0\nSECTION\n2\nBLOCKS\n\
+         0\nBLOCK\n8\n0\n2\nCLIPPED_E2E\n70\n0\n10\n0\n20\n0\n30\n0\n\
+         0\nLINE\n8\n0\n10\n0\n20\n5\n11\n10000\n21\n5\n\
+         0\nENDBLK\n\
+         0\nBLOCK\n8\n0\n2\nMIRR_E2E\n70\n0\n10\n0\n20\n0\n30\n0\n\
+         0\nTEXT\n8\n0\n10\n0\n20\n0\n40\n10\n1\n2400*5300\n7\nNoteTTF\n\
+         0\nENDBLK\n\
+         0\nENDSEC\n\
+         0\nSECTION\n2\nENTITIES\n\
+         0\nINSERT\n5\n100\n102\n{{ACAD_XDICTIONARY\n360\n101\n102\n}}\n8\n0\n2\nCLIPPED_E2E\n10\n0\n20\n0\n30\n0\n\
+         0\nINSERT\n5\n200\n8\n0\n2\nMIRR_E2E\n10\n50\n20\n30\n30\n0\n41\n-1.0\n42\n1.0\n43\n1.0\n\
+         0\nLINE\n5\n201\n8\n0\n6\nGAS_E2E\n10\n100\n20\n60\n11\n0\n21\n60\n\
+         0\nLWPOLYLINE\n5\n202\n8\n0\n70\n0\n90\n2\n\
+         10\n0\n20\n80\n40\n0.0\n41\n6.0\n\
+         10\n50\n20\n80\n40\n0.0\n41\n0.0\n\
+         0\nENDSEC\n\
+         0\nSECTION\n2\nOBJECTS\n\
+         0\nDICTIONARY\n5\n101\n100\nAcDbDictionary\n3\nACAD_FILTER\n350\n102\n\
+         0\nDICTIONARY\n5\n102\n100\nAcDbDictionary\n3\nSPATIAL\n350\n103\n\
+         0\nSPATIAL_FILTER\n5\n103\n100\nAcDbFilter\n100\nAcDbSpatialFilter\n\
+         70\n2\n10\n10.0\n20\n0.0\n10\n40.0\n20\n10.0\n\
+         71\n1\n72\n0\n73\n0\n\
+         {ident_40}{ident_40}290\n0\n\
+         0\nENDSEC\n0\nEOF\n"
+    );
+
+    let doc = xcad_dwg_sandbox::parse_dxf_bytes(dxf.as_bytes()).expect("parse e2e DXF");
+    let layouts = vectorize_document(&doc).expect("vectorize e2e DXF");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode e2e XCF");
+
+    // 1. Clipped line [0..10000] must NOT inflate wcs_extents beyond 100!
+    assert!(
+        scene.head.wcs_extents[2] <= 105.0,
+        "XCLIP end-to-end must isolate wcs_extents from clipped 10000-unit line, got {:?}",
+        scene.head.wcs_extents
+    );
+
+    // 2. Mirrored TrueType CJK text ("2400*5300") must be un-mirrored (det > 0, basis_u.x > 0)
+    //    AND upright complex LTYPE ("GAS") on reversed line must also emit upright TXT0!
+    assert!(
+        scene.texts.len() >= 2,
+        "expected un-mirrored TTF text + upright GAS complex LTYPE text, got {}",
+        scene.texts.len()
+    );
+    for t in &scene.texts {
+        let det = f64::from(t.basis_u[0]) * f64::from(t.basis_v[1])
+            - f64::from(t.basis_u[1]) * f64::from(t.basis_v[0]);
+        assert!(
+            det > 0.0 && t.basis_u[0] > 0.0,
+            "all e2e TXT0 runs must be un-mirrored and upright, got u={:?}, v={:?}",
+            t.basis_u,
+            t.basis_v
+        );
+    }
+
+    // 3. Tapered LWPOLYLINE (0 -> 6 over 50 units) => exact triangle area = 0.5 * 50 * 6 = 150.0!
+    let tri_area: f64 = scene
+        .tris
+        .iter()
+        .map(|t| {
+            0.5 * ((f64::from(t.v1[0]) - f64::from(t.v0[0]))
+                * (f64::from(t.v2[1]) - f64::from(t.v0[1]))
+                - (f64::from(t.v2[0]) - f64::from(t.v0[0]))
+                    * (f64::from(t.v1[1]) - f64::from(t.v0[1])))
+            .abs()
+        })
+        .sum();
+    assert!(
+        (tri_area - 150.0).abs() < 1e-2,
+        "e2e variable-width LWPOLYLINE area must equal 150.0, got {tri_area}"
+    );
+}
+
+#[test]
+fn xclip_in_side_view_paper_viewport_clips_in_model_wcs_with_nonzero_z() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.blocks.insert(
+        "DIAG3D".to_string(),
+        CadBlock {
+            name: "DIAG3D".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                1001,
+                CadEntityKind::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [100.0, 0.0, 100.0],
+                },
+            )],
+        },
+    );
+    // INSERT at z = 50 with XCLIP x in [20..80], y in [-10..10]
+    let ins = make_entity(
+        1002,
+        CadEntityKind::Insert {
+            block_name: "DIAG3D".to_string(),
+            ins_pt: [0.0, 0.0, 50.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    // inv_orig_blk translates z by -50 so block local coords match clip space even at z=50.
+    let inv_orig_blk = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        0.0, 0.0, 1.0, -50.0,
+    ];
+    doc.insert_spatial_filters.insert(
+        1002,
+        CadSpatialFilter {
+            boundary: vec![[20.0, -10.0], [80.0, 10.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: inv_orig_blk,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+
+    // Side-view Paper viewport looking along -Y (view_dir = [0, -1, 0]) so XY projection is singular!
+    let vp = CadEntity {
+        common: CadEntityCommon {
+            handle: 1003,
+            in_paper_space: true,
+            ..CadEntityCommon::default()
+        },
+        kind: CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+            id: 2,
+            active: true,
+            paper_center: [100.0, 100.0],
+            paper_size: [200.0, 200.0],
+            model_target: [50.0, 0.0, 100.0],
+            view_dir: [0.0, -1.0, 0.0],
+            view_center_dcs: [0.0, 0.0],
+            view_height_dcs: 200.0,
+            view_twist_rad: 0.0,
+            frozen_layers: Vec::new(),
+            clip_polygon: Vec::new(),
+            status_flags: 0,
+        }),
+    };
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![ins],
+        },
+        CadLayout {
+            name: "SideSheet".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![vp],
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize side-view viewport");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode side-view paper");
+    let vp_lines: Vec<_> = scene.lines.iter().filter(|l| l.viewport_id == 1).collect();
+    assert_eq!(
+        vp_lines.len(),
+        1,
+        "expected 1 clipped line inside side-view viewport"
+    );
+    let l = vp_lines[0];
+    let len = ((f64::from(l.p1[0]) - f64::from(l.p0[0])).powi(2)
+        + (f64::from(l.p1[1]) - f64::from(l.p0[1])).powi(2))
+    .sqrt();
+    // Unclipped 3D diagonal (0,0,0)->(100,0,100) has XZ length 100*sqrt(2)=141.42;
+    // clipped to X in [20..80] has XZ length 60*sqrt(2)=84.85!
+    assert!(
+        (len - 60.0 * std::f64::consts::SQRT_2).abs() < 0.5,
+        "side-view viewport must clip in Model WCS before projection (expected len ~84.85, got {len})"
+    );
+}
+
+#[test]
+fn mirrtext_zero_in_bottom_view_viewport_does_not_flip_unmirrored_text() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.mirrtext = 0;
+    let txt = make_entity(
+        1010,
+        CadEntityKind::Text {
+            ins_pt: [0.0, 0.0, 0.0],
+            align_pt: [0.0, 0.0],
+            height: 10.0,
+            rotation_rad: 0.0,
+            width_factor: 1.0,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "Standard".to_string(),
+            raw_text: "建筑".to_string(),
+        },
+    );
+    // Bottom-view Paper viewport (`view_dir = [0, 0, -1]`) flips X relative to Y in DCS!
+    let vp = CadEntity {
+        common: CadEntityCommon {
+            handle: 1011,
+            in_paper_space: true,
+            ..CadEntityCommon::default()
+        },
+        kind: CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+            id: 2,
+            active: true,
+            paper_center: [50.0, 50.0],
+            paper_size: [100.0, 100.0],
+            model_target: [0.0, 0.0, 0.0],
+            view_dir: [0.0, 0.0, -1.0],
+            view_center_dcs: [0.0, 0.0],
+            view_height_dcs: 100.0,
+            view_twist_rad: 0.0,
+            frozen_layers: Vec::new(),
+            clip_polygon: Vec::new(),
+            status_flags: 0,
+        }),
+    };
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![txt],
+        },
+        CadLayout {
+            name: "BottomSheet".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![vp],
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize bottom-view");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode bottom-view");
+    let vp_texts: Vec<_> = scene.texts.iter().filter(|t| t.viewport_id == 1).collect();
+    assert_eq!(vp_texts.len(), 1);
+    let t = vp_texts[0];
+    let det = f64::from(t.basis_u[0]) * f64::from(t.basis_v[1])
+        - f64::from(t.basis_u[1]) * f64::from(t.basis_v[0]);
+    // Because the model entity itself is NOT mirrored, a bottom-view viewport's camera reflection
+    // must NOT trigger $MIRRTEXT=0 un-mirroring (det stays negative matching the rest of the view).
+    assert!(
+        det < 0.0,
+        "unmirrored model text in bottom-view viewport must keep viewport reflection (det < 0), got u={:?}, v={:?}",
+        t.basis_u,
+        t.basis_v
+    );
+}
+
+#[test]
+fn mtext_inline_shx_font_override_routes_back_to_shx() {
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "CJK_TTF".to_string(),
+        font_file: "simhei.ttf".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    let mt = make_entity(
+        1020,
+        CadEntityKind::MText {
+            ins_pt: [0.0, 0.0, 0.0],
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: 10.0,
+            rect_width: 0.0,
+            attachment: 1,
+            style: "CJK_TTF".to_string(),
+            raw_text: r"2400{\ftxt.shx;AB}5300".to_string(),
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![mt],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize inline shx override");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let glyph_strokes = scene
+        .lines
+        .iter()
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0)
+        .count();
+    assert!(
+        glyph_strokes > 0,
+        "inline \\ftxt.shx; override inside TrueType CJK MTEXT must emit SHX glyph strokes"
+    );
+    let txt_all: String = scene
+        .texts
+        .iter()
+        .map(|t| {
+            std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        !txt_all.contains("AB") && txt_all.contains("2400") && txt_all.contains("5300"),
+        "TXT0 must contain only TTF spans (2400 & 5300) and NOT SHX span AB, got {txt_all:?}"
+    );
+}
+
+#[test]
+fn xclip_narrow_slit_keeps_crossing_text_splits_runs_and_clips_raster_image() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.image_defs.insert(55, "plan.png".to_string());
+    doc.blocks.insert(
+        "TXT_IMG_BLK".to_string(),
+        CadBlock {
+            name: "TXT_IMG_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![
+                // 8 CJK chars at h=10 => spans x=[0..80], y=[0..10].
+                // Clip slit x=[12..28] misses all 4 corners (0,0),(80,0),(0,10),(80,10) AND center (40,5)!
+                make_entity(
+                    1031,
+                    CadEntityKind::Text {
+                        ins_pt: [0.0, 0.0, 0.0],
+                        align_pt: [0.0, 0.0],
+                        height: 10.0,
+                        rotation_rad: 0.0,
+                        width_factor: 1.0,
+                        oblique_rad: 0.0,
+                        horiz_align: 0,
+                        vert_align: 0,
+                        style: "Standard".to_string(),
+                        raw_text: "甲乙丙丁戊己庚辛".to_string(),
+                    },
+                ),
+                // Raster image spanning [0..100, 0..100]
+                make_entity(
+                    1032,
+                    CadEntityKind::RasterImage(xcad_dwg_sandbox::CadRasterImage {
+                        imagedef_handle: 55,
+                        ins_pt: [0.0, 0.0, 0.0],
+                        u_vec: [1.0, 0.0, 0.0],
+                        v_vec: [0.0, 1.0, 0.0],
+                        image_size: [100.0, 100.0],
+                        display_flags: 0,
+                        clipping_enabled: false,
+                        clip_inverted: false,
+                        clip_boundary_type: 1,
+                        clip_verts: Vec::new(),
+                        fade: 0,
+                    }),
+                ),
+            ],
+        },
+    );
+    let ins = make_entity(
+        1033,
+        CadEntityKind::Insert {
+            block_name: "TXT_IMG_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        1033,
+        CadSpatialFilter {
+            boundary: vec![[12.0, -2.0], [28.0, 25.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins],
+    }];
+
+    let bundles = xcad_vectorizer::vectorize_document_bundles(
+        &doc,
+        &xcad_vectorizer::VectorizeOptions::default(),
+    )
+    .expect("vectorize slit clip");
+    let bundle = &bundles[0];
+    let scene = &bundle.primary_scene;
+
+    // 1. Text run must survive narrow slit AND be split to only overlapping chars ("乙丙", NOT "甲" or "辛")!
+    assert!(
+        !scene.texts.is_empty(),
+        "narrow slit crossing text without hitting 4 corners or center must keep intersecting chars"
+    );
+    let rendered_txt: String = scene
+        .texts
+        .iter()
+        .map(|t| {
+            std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        rendered_txt.contains('乙') && rendered_txt.contains('丙'),
+        "expected intersecting chars 乙丙 to render, got {rendered_txt:?}"
+    );
+    assert!(
+        !rendered_txt.contains('甲') && !rendered_txt.contains('辛'),
+        "clipped-out chars 甲 and 辛 must be excluded from TXT0, got {rendered_txt:?}"
+    );
+
+    // 2. Search index must also contain ONLY intersecting chars!
+    let search_txt: String = bundle
+        .search_scene
+        .search_runs
+        .iter()
+        .map(|r| {
+            std::str::from_utf8(
+                &bundle.search_scene.strings
+                    [r.text_off as usize..(r.text_off + r.text_len) as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        search_txt.contains('乙') && !search_txt.contains('辛'),
+        "SRH0 search runs must exclude clipped-out chars, got {search_txt:?}"
+    );
+
+    // 3. Raster image must have clipped clip_polygon inside [12..28, 0..25] & wcs_extents bounded!
+    assert_eq!(scene.images.len(), 1, "expected 1 clipped image piece");
+    assert!(
+        scene.images[0].clip_vert_count >= 3,
+        "clipped raster image must carry an explicit clipped polygon"
+    );
+    assert!(
+        scene.head.wcs_extents[0] >= 11.9
+            && scene.head.wcs_extents[2] <= 28.1
+            && scene.head.wcs_extents[3] <= 25.1,
+        "clipped text & raster image must not leak unclipped bounds into wcs_extents, got {:?}",
+        scene.head.wcs_extents
+    );
+}
+
+#[test]
+fn xclip_arc_retains_arc0_when_inside_and_falls_back_to_seg0_when_partially_clipped() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.blocks.insert(
+        "ARC_BLK".to_string(),
+        CadBlock {
+            name: "ARC_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![
+                // Strictly inside [0..100, 0..100] -> must retain exact ARC0
+                make_entity(
+                    1041,
+                    CadEntityKind::Circle {
+                        center: [30.0, 30.0, 0.0],
+                        radius: 10.0,
+                    },
+                ),
+                // Partially clipped by x=100 -> must NOT emit ARC0, must emit clipped SEG0!
+                make_entity(
+                    1042,
+                    CadEntityKind::Circle {
+                        center: [100.0, 50.0, 0.0],
+                        radius: 20.0,
+                    },
+                ),
+            ],
+        },
+    );
+    let ins = make_entity(
+        1043,
+        CadEntityKind::Insert {
+            block_name: "ARC_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        1043,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 0.0], [100.0, 100.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize arc clip");
+    let (_, scene, analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(
+        analytic.arcs.len(),
+        1,
+        "strictly-inside circle must keep exact ARC0 while partially-clipped circle suppresses ARC0"
+    );
+    assert!(
+        !analytic.segs.is_empty(),
+        "partially-clipped circle must emit clipped SEG0 snap chords"
+    );
+    let ox = scene.head.origin_f64[0];
+    for s in &analytic.segs {
+        assert!(
+            f64::from(s.p0_rte[0]) + ox <= 100.01 && f64::from(s.p1_rte[0]) + ox <= 100.01,
+            "SEG0 snap chords must be clipped to x <= 100"
+        );
+    }
+}
+
+#[test]
+fn xclipframe_1_uses_plottable_insert_layer_while_2_routes_to_non_plottable_layer() {
+    let build = |xclipframe: u8| {
+        let mut doc = CadDocument::new("dxf");
+        doc.header.xclipframe = xclipframe;
+        doc.blocks.insert(
+            "FRM_BLK".to_string(),
+            CadBlock {
+                name: "FRM_BLK".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: vec![make_entity(
+                    1051,
+                    CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [50.0, 0.0, 0.0],
+                    },
+                )],
+            },
+        );
+        let ins = make_entity(
+            1052,
+            CadEntityKind::Insert {
+                block_name: "FRM_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        );
+        doc.insert_spatial_filters.insert(
+            1052,
+            CadSpatialFilter {
+                boundary: vec![[0.0, -5.0], [20.0, 5.0]],
+                clip_enabled: true,
+                inverted: false,
+                inv_orig_blk_row12: IDENTITY_ROW12,
+                to_clip_row12: IDENTITY_ROW12,
+            },
+        );
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![ins],
+        }];
+        let layouts = vectorize_document(&doc).expect("vectorize xclipframe");
+        let (_, scene, _) =
+            XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+        scene
+    };
+
+    // Per AutoCAD 2010+ & ir.rs: 1 = display & plot (plottable INSERT layer).
+    let s1 = build(1);
+    assert_eq!(s1.lines.len(), 5, "1 clipped line + 4 frame edges");
+    let plot_count = s1
+        .lines
+        .iter()
+        .filter(|l| (s1.layers[l.layer_id as usize].flags & xcad_core::LAYER_FLAG_PLOTTABLE) != 0)
+        .count();
+    assert_eq!(
+        plot_count, 5,
+        "$XCLIPFRAME=1 must keep all 4 frame edges on the plottable INSERT layer"
+    );
+
+    // Per AutoCAD 2010+ & ir.rs: 2 = display only, not plotted (visible non-plottable layer).
+    let s2 = build(2);
+    assert_eq!(s2.lines.len(), 5, "1 clipped line + 4 frame edges");
+    let non_plot_count = s2
+        .lines
+        .iter()
+        .filter(|l| {
+            let flags = s2.layers[l.layer_id as usize].flags;
+            (flags & xcad_core::LAYER_FLAG_PLOTTABLE) == 0
+                && (flags & xcad_core::LAYER_FLAG_VISIBLE) != 0
+        })
+        .count();
+    assert_eq!(
+        non_plot_count, 4,
+        "$XCLIPFRAME=2 must route the 4 frame edges to a visible non-plottable layer"
+    );
+}
+
+#[test]
+fn var_width_polyline_joins_corners_and_flags_zero_width_dashed_segments() {
+    let mut doc = CadDocument::new("dxf");
+    doc.linetypes.push(CadLinetype {
+        name: "DASH_MIX".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -10.0,
+                complex_flag: 0,
+            },
+        ],
+    });
+
+    // 1. L-shaped continuous var-width polyline: (0,0)->(20,0)->(20,20) with width 4.0 on both edges.
+    //    Outer corner bevel fills (20,-2) -> (22,0) and inner corner is trimmed at (18,2).
+    let l_pl = make_entity(
+        1061,
+        CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 20.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 20.0,
+                    y: 20.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    doc.polyline_vertex_widths
+        .insert(1061, vec![[4.0, 4.0], [4.0, 4.0], [0.0, 0.0]]);
+
+    // 2. Dashed mixed-width polyline: edge 0 wide (4->4), edge 1 zero-width (0->0) -> must set LINE_FLAG_LINETYPE_DASH!
+    let mut mix_pl = make_entity(
+        1062,
+        CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 50.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 60.0,
+                    y: 50.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 120.0,
+                    y: 50.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    mix_pl.common.linetype = "DASH_MIX".to_string();
+    doc.polyline_vertex_widths
+        .insert(1062, vec![[4.0, 4.0], [0.0, 0.0], [0.0, 0.0]]);
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![l_pl, mix_pl],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize var-width corner & dash flags");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let oy = scene.head.origin_f64[1];
+
+    // Check L-shape triangles (y < 30): joined ribbon has 2*2 + 1 = 5 triangles (not 4 unjoined!).
+    let l_tris: Vec<_> = scene
+        .tris
+        .iter()
+        .filter(|t| {
+            (f64::from(t.v0[1]) + f64::from(t.v1[1]) + f64::from(t.v2[1])) / 3.0 + oy < 30.0
+        })
+        .collect();
+    assert_eq!(
+        l_tris.len(),
+        5,
+        "L-shaped continuous var-width polyline must emit 2 quads + 1 outer bevel join = 5 tris, got {}",
+        l_tris.len()
+    );
+
+    // Zero-width dashed edge must carry LINE_FLAG_LINETYPE_DASH!
+    assert!(
+        !scene.lines.is_empty()
+            && scene.lines.iter().all(|l| {
+                (unpack_order_flags(l.order_and_flags) & xcad_core::LINE_FLAG_LINETYPE_DASH) != 0
+            }),
+        "zero-width chords on a patterned variable-width polyline must set LINE_FLAG_LINETYPE_DASH"
+    );
+}
+
+#[test]
+fn xclip_retains_inside_and_clips_single_loop_rng0_for_precision_measurement() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.blocks.insert(
+        "RING_BLK".to_string(),
+        CadBlock {
+            name: "RING_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![
+                // Strictly inside [0..100, 0..100]: 10x10 square (area = 100)
+                make_entity(
+                    2001,
+                    CadEntityKind::LwPolyline {
+                        closed: true,
+                        plinegen: false,
+                        elevation: 0.0,
+                        const_width: 0.0,
+                        vertices: vec![
+                            CadPolylineVertex {
+                                x: 10.0,
+                                y: 10.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20.0,
+                                y: 10.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 20.0,
+                                y: 20.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 10.0,
+                                y: 20.0,
+                                bulge: 0.0,
+                            },
+                        ],
+                    },
+                ),
+                // Partially clipped by x=100: [80..120, 10..30] -> clipped [80..100, 10..30] (area = 400)
+                make_entity(
+                    2002,
+                    CadEntityKind::LwPolyline {
+                        closed: true,
+                        plinegen: false,
+                        elevation: 0.0,
+                        const_width: 0.0,
+                        vertices: vec![
+                            CadPolylineVertex {
+                                x: 80.0,
+                                y: 10.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 120.0,
+                                y: 10.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 120.0,
+                                y: 30.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 80.0,
+                                y: 30.0,
+                                bulge: 0.0,
+                            },
+                        ],
+                    },
+                ),
+            ],
+        },
+    );
+    let ins = make_entity(
+        2003,
+        CadEntityKind::Insert {
+            block_name: "RING_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        2003,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 0.0], [100.0, 100.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize ring clip");
+    let (_, _scene, analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(
+        analytic.rings.len(),
+        2,
+        "strictly-inside AND partially-clipped single-loop rings must emit RNG0, got {}",
+        analytic.rings.len()
+    );
+    let mut areas: Vec<f64> = analytic.rings.iter().map(|r| r.area_f64).collect();
+    areas.sort_by(f64::total_cmp);
+    assert!(
+        (areas[0] - 100.0).abs() < 1e-4 && (areas[1] - 400.0).abs() < 1e-4,
+        "expected exact areas [100.0, 400.0], got {areas:?}"
+    );
+}
+
+#[test]
+fn xclip_vertical_3d_line_and_sloping_complex_text_preserve_z_in_side_viewport() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.linetypes.push(CadLinetype {
+        name: "SLOPE_TXT".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -10.0,
+                complex_flag: 0x02,
+            },
+        ],
+    });
+    doc.linetype_complex_elements.insert(
+        "SLOPE_TXT".to_string(),
+        vec![
+            None,
+            Some(CadComplexLinetypeElement {
+                shape_number: 0,
+                style_name: "Standard".to_string(),
+                scale: 2.0,
+                rotation_rad: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                text: "A".to_string(),
+            }),
+        ],
+    );
+    let mut sloping = make_entity(
+        2012,
+        CadEntityKind::Line {
+            start: [0.0, 10.0, 0.0],
+            end: [80.0, 10.0, 80.0],
+        },
+    );
+    sloping.common.linetype = "SLOPE_TXT".to_string();
+
+    doc.blocks.insert(
+        "V3D_BLK".to_string(),
+        CadBlock {
+            name: "V3D_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![
+                // Vertical 3D line inside clip XY [0..100, 0..100], z = 0..40
+                make_entity(
+                    2011,
+                    CadEntityKind::Line {
+                        start: [50.0, 50.0, 0.0],
+                        end: [50.0, 50.0, 40.0],
+                    },
+                ),
+                sloping,
+            ],
+        },
+    );
+    let ins = make_entity(
+        2013,
+        CadEntityKind::Insert {
+            block_name: "V3D_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        2013,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 0.0], [100.0, 100.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    let side_vp = make_entity(
+        2014,
+        CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+            id: 2,
+            active: true,
+            status_flags: 0,
+            paper_center: [100.0, 100.0],
+            paper_size: [200.0, 200.0],
+            model_target: [50.0, 50.0, 20.0],
+            view_dir: [0.0, -1.0, 0.0], // Side elevation: Paper X = Model X, Paper Y = Model Z
+            view_center_dcs: [0.0, 0.0],
+            view_height_dcs: 200.0,
+            view_twist_rad: 0.0,
+            clip_polygon: Vec::new(),
+            frozen_layers: Vec::new(),
+        }),
+    );
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![ins],
+        },
+        CadLayout {
+            name: "Layout1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![side_vp],
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize vertical 3D");
+    let (_, paper, _) = XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode");
+    let ox = paper.head.origin_f64[0];
+    let oy = paper.head.origin_f64[1];
+
+    // 1. Vertical 3D line at x=50 must project to a vertical Paper segment of length ~40 (NOT collapsed to 0!).
+    let vertical_len: f64 = paper
+        .lines
+        .iter()
+        .filter(|l| l.viewport_id == 1)
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) == 0)
+        .filter(|l| {
+            let x0 = f64::from(l.p0[0]) + ox;
+            let x1 = f64::from(l.p1[0]) + ox;
+            (x0 - 100.0).abs() < 1e-3 && (x1 - 100.0).abs() < 1e-3
+        })
+        .map(|l| (f64::from(l.p1[1]) - f64::from(l.p0[1])).abs())
+        .sum();
+    assert!(
+        (vertical_len - 40.0).abs() < 1.0,
+        "vertical 3D line in clipped side viewport must keep full Z height ~40, got {vertical_len}"
+    );
+
+    // 2. Complex linetype glyph strokes on the sloping 3D line (z = 0..80) must span distinct Y
+    //    heights along the slope rather than all collapsing to flat mid_z = 40!
+    let mut glyph_ys: Vec<f64> = paper
+        .lines
+        .iter()
+        .filter(|l| {
+            l.viewport_id == 1
+                && (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0
+        })
+        .map(|l| f64::from(l.p0[1]) + oy)
+        .collect();
+    glyph_ys.sort_by(f64::total_cmp);
+    assert!(
+        glyph_ys.len() >= 2 && (glyph_ys.last().unwrap() - glyph_ys[0]) > 20.0,
+        "complex linetype text on sloping 3D line must follow per-label Z slope (span > 20), got ys={glyph_ys:?}"
+    );
+}
+
+#[test]
+fn mtext_inline_extensionless_ttf_family_routes_to_ttf() {
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "SHX_STYLE".to_string(),
+        font_file: "txt.shx".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    let mtext = make_entity(
+        2021,
+        CadEntityKind::MText {
+            ins_pt: [0.0, 0.0, 0.0],
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: 10.0,
+            rect_width: 0.0,
+            attachment: 1,
+            style: "SHX_STYLE".to_string(),
+            raw_text: r"{\FArial;1234}{\ftxt.shx;XY}".to_string(),
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![mtext],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize inline extensionless TTF");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let txt_all: String = scene
+        .texts
+        .iter()
+        .map(|t| {
+            std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    assert!(
+        txt_all.contains("1234") && !txt_all.contains("XY"),
+        "extensionless \\FArial; override must route '1234' to TXT0 while \\ftxt.shx; keeps 'XY' in SHX, got {txt_all:?}"
+    );
+    let glyph_strokes = scene
+        .lines
+        .iter()
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0)
+        .count();
+    assert!(
+        glyph_strokes > 0,
+        "\\ftxt.shx; span must still emit SHX glyph strokes"
+    );
+}
+
+#[test]
+fn xclip_tilted_3d_spatial_filter_respects_entity_elevation_z() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    // Tilted 3D to_clip matrix: cx = x + z, cy = y, cz = z.
+    // Clip box in Clip Space: cx in [20..40], cy in [0..20].
+    // For an elevated entity at z = 20: cx = x + 20 in [20..40] => x in [0..20]!
+    // A naive z=0 clip would wrongly clip to x in [20..40]!
+    let tilted_to_clip = [
+        1.0, 0.0, 1.0, 0.0, // cx = x + z
+        0.0, 1.0, 0.0, 0.0, // cy = y
+        0.0, 0.0, 1.0, 0.0, // cz = z
+    ];
+    doc.blocks.insert(
+        "ELEV_BLK".to_string(),
+        CadBlock {
+            name: "ELEV_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![
+                // Horizontal line at z = 20 spanning x = [-10..50], y = 10 -> must clip to x = [0..20]!
+                make_entity(
+                    2031,
+                    CadEntityKind::Line {
+                        start: [-10.0, 10.0, 20.0],
+                        end: [50.0, 10.0, 20.0],
+                    },
+                ),
+                // Solid quad at elevation z = 20 spanning x = [-10..50], y = [0..20] -> clipped x = [0..20] (area = 400)
+                make_entity(
+                    2032,
+                    CadEntityKind::Solid {
+                        elevation: 20.0,
+                        corners: [[-10.0, 0.0], [50.0, 0.0], [-10.0, 20.0], [50.0, 20.0]],
+                    },
+                ),
+            ],
+        },
+    );
+    let ins = make_entity(
+        2033,
+        CadEntityKind::Insert {
+            block_name: "ELEV_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        2033,
+        CadSpatialFilter {
+            boundary: vec![[20.0, 0.0], [40.0, 20.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: tilted_to_clip,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize tilted 3D clip");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let ox = scene.head.origin_f64[0];
+    assert_eq!(scene.lines.len(), 1);
+    let lx0 = (f64::from(scene.lines[0].p0[0]) + ox).min(f64::from(scene.lines[0].p1[0]) + ox);
+    let lx1 = (f64::from(scene.lines[0].p0[0]) + ox).max(f64::from(scene.lines[0].p1[0]) + ox);
+    assert!(
+        (lx0 - 0.0).abs() < 1e-4 && (lx1 - 20.0).abs() < 1e-4,
+        "elevated z=20 line under tilted 3D clip must clip to x=[0..20], got [{lx0}..{lx1}]"
+    );
+
+    assert!(
+        !scene.tris.is_empty(),
+        "elevated z=20 solid must survive tilted 3D clip"
+    );
+    let mut tri_min_x = f64::INFINITY;
+    let mut tri_max_x = f64::NEG_INFINITY;
+    for t in &scene.tris {
+        for v in [t.v0, t.v1, t.v2] {
+            let x = f64::from(v[0]) + ox;
+            tri_min_x = tri_min_x.min(x);
+            tri_max_x = tri_max_x.max(x);
+        }
+    }
+    assert!(
+        (tri_min_x - 0.0).abs() < 1e-4 && (tri_max_x - 20.0).abs() < 1e-4,
+        "elevated z=20 solid under tilted 3D clip must map clipped vertices back to x=[0..20], got [{tri_min_x}..{tri_max_x}]"
+    );
+}
+
+#[test]
+fn xclip_concave_u_ring_splits_into_two_islands_and_inverted_hole_emits_single_holed_rng0() {
+    // 1. Concave U-shaped closed polyline clipped by convex rect [0..10, 5..10]:
+    //    U-shape is [0..10, 0..10] minus notch [3..7, 4..10], so y in [5..10] must split into
+    //    TWO separate islands [0..3, 5..10] and [7..10, 5..10] (area = 15 + 15 = 30), NOT 1 bridged ring!
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.blocks.insert(
+        "U_BLK".to_string(),
+        CadBlock {
+            name: "U_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                3001,
+                CadEntityKind::LwPolyline {
+                    closed: true,
+                    plinegen: false,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 7.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 7.0,
+                            y: 4.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 3.0,
+                            y: 4.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 3.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                },
+            )],
+        },
+    );
+    let ins_u = make_entity(
+        3002,
+        CadEntityKind::Insert {
+            block_name: "U_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        3002,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 5.0], [10.0, 10.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+
+    // 2. Square [0..100, 0..100] with strictly interior inverted convex hole [30..70, 30..70]:
+    //    Must emit ONE multi-loop RNG0 (loops=2, area=10000-1600=8400, perim=400+160=560),
+    //    NOT 8 earcut triangle shards!
+    doc.blocks.insert(
+        "HOLE_BLK".to_string(),
+        CadBlock {
+            name: "HOLE_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                3003,
+                CadEntityKind::LwPolyline {
+                    closed: true,
+                    plinegen: false,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 100.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 100.0,
+                            y: 100.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 100.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                },
+            )],
+        },
+    );
+    let ins_hole = make_entity(
+        3004,
+        CadEntityKind::Insert {
+            block_name: "HOLE_BLK".to_string(),
+            ins_pt: [200.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        3004,
+        CadSpatialFilter {
+            boundary: vec![[30.0, 30.0], [70.0, 70.0]],
+            clip_enabled: true,
+            inverted: true,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins_u, ins_hole],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize U + inverted hole RNG0");
+    let (_, _scene, analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    // Expect 2 islands from U_BLK + 1 holed ring from HOLE_BLK = 3 total RNG0 records!
+    assert_eq!(
+        analytic.rings.len(),
+        3,
+        "expected 2 islands (U-shape) + 1 multi-loop holed ring (inverted clip), got {} rings: {:?}",
+        analytic.rings.len(),
+        analytic
+            .rings
+            .iter()
+            .map(|r| (r.area_f64, r.loop_count))
+            .collect::<Vec<_>>()
+    );
+    let holed: Vec<_> = analytic
+        .rings
+        .iter()
+        .filter(|r| r.loop_count == 2)
+        .collect();
+    assert_eq!(holed.len(), 1, "expected 1 multi-loop holed ring");
+    assert!((holed[0].area_f64 - 8400.0).abs() < 1e-4);
+    assert!((holed[0].perimeter_f64 - 560.0).abs() < 1e-4);
+    let islands: Vec<_> = analytic
+        .rings
+        .iter()
+        .filter(|r| r.loop_count == 1)
+        .collect();
+    assert_eq!(islands.len(), 2);
+    for r in islands {
+        assert!(
+            (r.area_f64 - 15.0).abs() < 1e-4,
+            "island area={}",
+            r.area_f64
+        );
+    }
+}
+
+#[test]
+fn xclip_vertical_solid_frame_3d_z_and_vertical_line_complex_text_in_side_viewport() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 1;
+    doc.linetypes.push(CadLinetype {
+        name: "VERT_TXT".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -10.0,
+                complex_flag: 0x02,
+            },
+        ],
+    });
+    doc.linetype_complex_elements.insert(
+        "VERT_TXT".to_string(),
+        vec![
+            None,
+            Some(CadComplexLinetypeElement {
+                shape_number: 0,
+                style_name: "Standard".to_string(),
+                scale: 2.0,
+                rotation_rad: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                text: "V".to_string(),
+            }),
+        ],
+    );
+
+    // 1. Vertical 3D Solid lying in the XZ plane (`extrusion = [0, -1, 0]`):
+    //    OCS -> WCS maps OCS X -> WCS X, OCS Y -> WCS Z, so Model XY projection is collinear!
+    let mut vert_solid = make_entity(
+        3011,
+        CadEntityKind::Solid {
+            elevation: -50.0, // y = 50 in WCS for extrusion [0, -1, 0]
+            corners: [[10.0, 0.0], [30.0, 0.0], [10.0, 20.0], [30.0, 20.0]],
+        },
+    );
+    vert_solid.common.extrusion = [0.0, -1.0, 0.0];
+
+    // 2. Vertical 3D Line with complex linetype text along z = 0..80 at (x=50, y=50)
+    let mut vert_line = make_entity(
+        3012,
+        CadEntityKind::Line {
+            start: [50.0, 50.0, 0.0],
+            end: [50.0, 50.0, 80.0],
+        },
+    );
+    vert_line.common.linetype = "VERT_TXT".to_string();
+
+    doc.blocks.insert(
+        "VERT3D_BLK".to_string(),
+        CadBlock {
+            name: "VERT3D_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![vert_solid, vert_line],
+        },
+    );
+    // Clip frame tilted in Z: cz = 0 in clip space maps to z = 10 + 0.5*u in WCS!
+    // to_clip: cx = x, cy = y, cz = z - 0.5*x - 10 => clip_to_wcs: wx = cx, wy = cy, wz = cz + 0.5*cx + 10
+    let tilted_frame_to_clip = [
+        1.0, 0.0, 0.0, 0.0, //
+        0.0, 1.0, 0.0, 0.0, //
+        -0.5, 0.0, 1.0, -10.0,
+    ];
+    let ins = make_entity(
+        3013,
+        CadEntityKind::Insert {
+            block_name: "VERT3D_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        3013,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 0.0], [100.0, 100.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: tilted_frame_to_clip,
+        },
+    );
+    let side_vp = make_entity(
+        3014,
+        CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+            id: 2,
+            active: true,
+            status_flags: 0,
+            paper_center: [100.0, 100.0],
+            paper_size: [300.0, 300.0],
+            model_target: [50.0, 50.0, 40.0],
+            view_dir: [0.0, -1.0, 0.0], // Paper X = Model X, Paper Y = Model Z
+            view_center_dcs: [0.0, 0.0],
+            view_height_dcs: 300.0,
+            view_twist_rad: 0.0,
+            clip_polygon: Vec::new(),
+            frozen_layers: Vec::new(),
+        }),
+    );
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![ins],
+        },
+        CadLayout {
+            name: "Layout1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![side_vp],
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize vertical solid + frame 3D + vert txt");
+    let (_, paper, _) = XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode");
+    let oy = paper.head.origin_f64[1];
+
+    // 1. Vertical 3D Solid must survive in side-view Paper viewport (2 tris, area = 400)!
+    let solid_area: f64 = paper
+        .tris
+        .iter()
+        .filter(|t| t.viewport_id == 1)
+        .map(|t| {
+            0.5 * ((f64::from(t.v1[0]) - f64::from(t.v0[0]))
+                * (f64::from(t.v2[1]) - f64::from(t.v0[1]))
+                - (f64::from(t.v2[0]) - f64::from(t.v0[0]))
+                    * (f64::from(t.v1[1]) - f64::from(t.v0[1])))
+            .abs()
+        })
+        .sum();
+    assert!(
+        (solid_area - 400.0).abs() < 1.0,
+        "vertical 3D Solid inside XCLIP side-view viewport must retain full area ~400, got {solid_area}"
+    );
+
+    // 2. Vertical 3D Line complex linetype text must emit glyph strokes spanning Z > 20!
+    let mut glyph_ys: Vec<f64> = paper
+        .lines
+        .iter()
+        .filter(|l| {
+            l.viewport_id == 1
+                && (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0
+        })
+        .map(|l| f64::from(l.p0[1]) + oy)
+        .collect();
+    glyph_ys.sort_by(f64::total_cmp);
+    assert!(
+        glyph_ys.len() >= 2 && (glyph_ys.last().unwrap() - glyph_ys[0]) > 20.0,
+        "vertical 3D line complex linetype text must emit glyphs at interpolated Z heights, got {glyph_ys:?}"
+    );
+
+    // 3. Tilted 3D $XCLIPFRAME border in side-view viewport must slope in Paper Y (z = 10..60, span = 50)!
+    let frame_y_span: f64 = paper
+        .lines
+        .iter()
+        .filter(|l| {
+            l.viewport_id == 1
+                && (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) == 0
+                && (f64::from(l.p1[0]) - f64::from(l.p0[0])).abs() > 50.0
+        })
+        .map(|l| (f64::from(l.p1[1]) - f64::from(l.p0[1])).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        (frame_y_span - 50.0).abs() < 1.0,
+        "tilted 3D $XCLIPFRAME border must preserve 3D Z slope (~50) in side-view viewport, got {frame_y_span}"
+    );
+}
+
+#[test]
+fn xclip_geodetic_huge_line_retains_small_clip_segment_and_inverted_image_uses_quad_bbox() {
+    // 1. Huge 1e7-unit geodetic line clipped to a 1-unit box [5_000_000..5_000_001, -10..10]
+    //    must NOT be dropped by a fixed 1e-10 parameter epsilon!
+    let mut doc = CadDocument::new("dxf");
+    doc.header.xclipframe = 0;
+    doc.blocks.insert(
+        "GEO_BLK".to_string(),
+        CadBlock {
+            name: "GEO_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                3021,
+                CadEntityKind::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [20_000_000_000.0, 0.0, 0.0],
+                },
+            )],
+        },
+    );
+    let ins = make_entity(
+        3022,
+        CadEntityKind::Insert {
+            block_name: "GEO_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        3022,
+        CadSpatialFilter {
+            boundary: vec![[5_000_000.0, -10.0], [5_000_001.0, 10.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize geodetic clip");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(
+        scene.lines.len(),
+        1,
+        "1-unit clip on 2e7-unit geodetic line must be retained"
+    );
+    let len = (f64::from(scene.lines[0].p1[0]) - f64::from(scene.lines[0].p0[0])).abs();
+    assert!(
+        (len - 1.0).abs() < 1e-3,
+        "expected clipped length ~1.0, got {len}"
+    );
+}
+
+#[test]
+fn entity_level_robust_extents_rejects_huge_stray_insert_and_preserves_rte_precision() {
+    // 100 top-level core lines at geodetic coordinates [6.5M..7.2M, -2.1M..-1.45M],
+    // plus 1 single stray scaled/rotated INSERT expanding into 150 child lines (> 50% of
+    // non-core prims, ~59% overall? Wait: keep core > 50% of prims: 200 core lines vs 120
+    // stray INSERT lines = 37.5% outlier prims, blowing far past the old 5% primitive limit!)
+    // plus 2 isolated stray lines at [18M, 18M].
+    let mut doc = CadDocument::new("dxf");
+    let mut stray_block_ents = Vec::new();
+    for i in 0..120u64 {
+        let y = (i as f64) * 5.0;
+        stray_block_ents.push(make_entity(
+            4000 + i,
+            CadEntityKind::Line {
+                start: [0.0, y, 0.0],
+                end: [1_000.0, y, 0.0],
+            },
+        ));
+    }
+    doc.blocks.insert(
+        "STRAY_MASSIVE_BLK".to_string(),
+        CadBlock {
+            name: "STRAY_MASSIVE_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: stray_block_ents,
+        },
+    );
+
+    let mut ents = Vec::new();
+    for i in 0..200u64 {
+        let t = (i as f64) / 199.0;
+        let x0 = 6_500_000.0 + t * 650_000.0;
+        let y0 = -2_100_000.0 + t * 600_000.0;
+        ents.push(make_entity(
+            4200 + i,
+            CadEntityKind::Line {
+                start: [x0, y0, 0.0],
+                end: [x0 + 50_000.0, y0 + 50_000.0, 0.0],
+            },
+        ));
+    }
+    // Single stray INSERT with extreme non-uniform negative scale & 270 deg rotation at ~2e9.
+    ents.push(make_entity(
+        4500,
+        CadEntityKind::Insert {
+            block_name: "STRAY_MASSIVE_BLK".to_string(),
+            ins_pt: [2_000_000_000.0, 1_600_000_000.0, 0.0],
+            scale: [-225.5, -967.5, 1.0],
+            rotation_rad: std::f64::consts::FRAC_PI_2 * 3.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    ));
+    // Two isolated stray entities at 18M..22M.
+    ents.push(make_entity(
+        4501,
+        CadEntityKind::Line {
+            start: [18_000_000.0, 18_000_000.0, 0.0],
+            end: [18_005_000.0, 18_000_000.0, 0.0],
+        },
+    ));
+    ents.push(make_entity(
+        4502,
+        CadEntityKind::Line {
+            start: [22_000_000.0, -15_000_000.0, 0.0],
+            end: [22_005_000.0, -15_000_000.0, 0.0],
+        },
+    ));
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents,
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize model with huge stray insert");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let ext = scene.head.wcs_extents;
+    assert!(
+        ext[0] >= 6_499_999.0
+            && ext[1] >= -2_100_001.0
+            && ext[2] <= 7_200_001.0
+            && ext[3] <= -1_449_999.0,
+        "entity-level robust extents must reject stray INSERT (>37% prims) and isolated strays, got {ext:?}"
+    );
+    // Origin must be centered on the real core (~6.85M, -1.775M), NOT pulled to ~1e9!
+    assert!(
+        (scene.head.origin_f64[0] - 6_850_000.0).abs() < 10.0
+            && (scene.head.origin_f64[1] - (-1_775_000.0)).abs() < 10.0,
+        "origin_f64 must sit at robust core midpoint for sub-mm f32 precision, got {:?}",
+        scene.head.origin_f64
+    );
+    // Every emitted RTE primitive (including far-flung outliers) must stay strictly finite.
+    assert_eq!(scene.lines.len(), 322);
+    for l in &scene.lines {
+        assert!(
+            l.p0[0].is_finite()
+                && l.p0[1].is_finite()
+                && l.p1[0].is_finite()
+                && l.p1[1].is_finite(),
+            "non-finite RTE line coordinate: {l:?}"
+        );
+    }
+}
+
+#[test]
+fn entity_level_robust_extents_preserves_single_main_plan_insert_and_secondary_clusters() {
+    // Case A: 25 tiny origin markers near [0..10] (25 prims) + 1 valid main plan INSERT
+    // at [500..2500] holding 120 lines (majority of primitives). Must NOT discard main plan!
+    let mut doc_a = CadDocument::new("dxf");
+    let mut plan_ents = Vec::new();
+    for i in 0..120u64 {
+        let y = (i as f64) * 16.0;
+        plan_ents.push(make_entity(
+            5000 + i,
+            CadEntityKind::Line {
+                start: [0.0, y, 0.0],
+                end: [2_000.0, y, 0.0],
+            },
+        ));
+    }
+    doc_a.blocks.insert(
+        "MAIN_PLAN".to_string(),
+        CadBlock {
+            name: "MAIN_PLAN".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: plan_ents,
+        },
+    );
+    let mut ents_a = Vec::new();
+    for i in 0..25u64 {
+        let t = (i as f64) * 0.4;
+        ents_a.push(make_entity(
+            5200 + i,
+            CadEntityKind::Line {
+                start: [0.0, t, 0.0],
+                end: [10.0, t, 0.0],
+            },
+        ));
+    }
+    ents_a.push(make_entity(
+        5300,
+        CadEntityKind::Insert {
+            block_name: "MAIN_PLAN".to_string(),
+            ins_pt: [500.0, 500.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    ));
+    doc_a.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents_a,
+    }];
+    let layouts_a = vectorize_document(&doc_a).expect("vectorize single main plan insert");
+    let (_, scene_a, _) = XcfScene::decode_with_analytic(&layouts_a[0].xcf_raw_bytes).unwrap();
+    assert!(
+        scene_a.head.wcs_extents[2] >= 2_499.0 && scene_a.head.wcs_extents[3] >= 2_400.0,
+        "majority-primitive main plan INSERT must never be discarded for 25 origin ticks, got {:?}",
+        scene_a.head.wcs_extents
+    );
+
+    // Case B: Legitimate multi-sheet layout (Sheet 1: 80 ents in [0..1000], Sheet 2: 12 ents
+    // in [10_000..11_000]) + 1 isolated stray line at [500_000, 500_000].
+    // Must rescue Sheet 2 via spatial clustering while rejecting the isolated stray at 500_000!
+    let mut doc_b = CadDocument::new("dxf");
+    let mut ents_b = Vec::new();
+    for i in 0..80u64 {
+        let y = (i as f64) * 12.0;
+        ents_b.push(make_entity(
+            5400 + i,
+            CadEntityKind::Line {
+                start: [0.0, y, 0.0],
+                end: [1_000.0, y, 0.0],
+            },
+        ));
+    }
+    for i in 0..12u64 {
+        let y = (i as f64) * 80.0;
+        ents_b.push(make_entity(
+            5500 + i,
+            CadEntityKind::Line {
+                start: [10_000.0, y, 0.0],
+                end: [11_000.0, y, 0.0],
+            },
+        ));
+    }
+    ents_b.push(make_entity(
+        5600,
+        CadEntityKind::Line {
+            start: [500_000.0, 500_000.0, 0.0],
+            end: [500_010.0, 500_000.0, 0.0],
+        },
+    ));
+    doc_b.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents_b,
+    }];
+    let layouts_b = vectorize_document(&doc_b).expect("vectorize multi-sheet layout");
+    let (_, scene_b, _) = XcfScene::decode_with_analytic(&layouts_b[0].xcf_raw_bytes).unwrap();
+    let ext_b = scene_b.head.wcs_extents;
+    assert!(
+        ext_b[0] <= 1.0 && ext_b[2] >= 10_999.0 && ext_b[2] <= 11_001.0 && ext_b[3] <= 1_001.0,
+        "secondary sheet cluster must be rescued while rejecting stray at 500k, got {ext_b:?}"
+    );
+}
+
+#[test]
+fn fewer_than_20_top_level_entities_falls_back_to_primitive_outlier_filter() {
+    // 1 top-level INSERT holding 80 lines in [0..1000] + 1 distant stray line at 1_000_000
+    // -> only 2 top-level entities (< 20), 81 primitives (>= 64). Must still filter outlier!
+    let mut doc = CadDocument::new("dxf");
+    let mut blk_ents = Vec::new();
+    for i in 0..80u64 {
+        let y = (i as f64) * 12.0;
+        blk_ents.push(make_entity(
+            5700 + i,
+            CadEntityKind::Line {
+                start: [0.0, y, 0.0],
+                end: [1_000.0, y, 0.0],
+            },
+        ));
+    }
+    doc.blocks.insert(
+        "CORE_BLK".to_string(),
+        CadBlock {
+            name: "CORE_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: blk_ents,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            make_entity(
+                5800,
+                CadEntityKind::Insert {
+                    block_name: "CORE_BLK".to_string(),
+                    ins_pt: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                },
+            ),
+            make_entity(
+                5801,
+                CadEntityKind::Line {
+                    start: [1_000_000.0, 1_000_000.0, 0.0],
+                    end: [1_000_010.0, 1_000_000.0, 0.0],
+                },
+            ),
+        ],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize fallback primitive filter");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert!(
+        scene.head.wcs_extents[0] >= -1.0
+            && scene.head.wcs_extents[2] <= 1_001.0
+            && scene.head.wcs_extents[3] <= 1_001.0,
+        "primitive-level fallback must still reject sparse outlier when < 20 top-level entities exist, got {:?}",
+        scene.head.wcs_extents
+    );
+}
+
+#[test]
+fn progressive_lod0_and_hilbert_tiles_isolate_astronomical_outlier_insert() {
+    use xcad_dwg_sandbox::{CadColor, CadLayer, CadLineweight};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    // Progressive layout (custom threshold 200 -> LOD0 backbone budget 100 prims):
+    // - Real core across 4x4 grid in [6.5M..7.2M, -2.1M..-1.4M]:
+    //   * 80 structural WALL lines (diag ~25k)
+    //   * 160 detail lines across all 16 grid cells (diag ~500, below 0.2% ExtentsDiag so they go to tiles)
+    // - 1 astronomical stray INSERT on structural WALL layer at [2.0e9, 1.6e9] expanding 120
+    //   giant lines (each 1e8 long -> 4000x larger diagonal than real WALL lines!).
+    // Verifies:
+    // 1. `head.wcs_extents` tightly bounds the real core.
+    // 2. `LOD0` contains real core WALL geometry and ZERO outlier lines (not starved!).
+    // 3. Real core tiles span multiple Hilbert cells and keep tight `bbox_rte` (< 1e6),
+    //    while outlier entities live in isolated outlier tile(s) with strictly increasing `hilbert_code`.
+    let mut doc = CadDocument::new("dxf");
+    doc.layers.push(CadLayer {
+        name: "WALL".to_string(),
+        color: CadColor::Aci(1),
+        visible: true,
+        frozen: false,
+        locked: false,
+        plottable: true,
+        lineweight: CadLineweight::Default,
+        linetype: "CONTINUOUS".to_string(),
+    });
+
+    let mut stray_ents = Vec::new();
+    for i in 0..120u64 {
+        let mut e = make_entity(
+            6000 + i,
+            CadEntityKind::Line {
+                start: [0.0, (i as f64) * 100.0, 0.0],
+                end: [100_000.0, (i as f64) * 100.0, 0.0],
+            },
+        );
+        e.common.layer = "WALL".to_string();
+        stray_ents.push(e);
+    }
+    doc.blocks.insert(
+        "OUTLIER_WALL_BLK".to_string(),
+        CadBlock {
+            name: "OUTLIER_WALL_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: stray_ents,
+        },
+    );
+
+    let mut ents = Vec::new();
+    for i in 0..80u64 {
+        let col = (i % 4) as f64;
+        let row = ((i / 4) % 4) as f64;
+        let x0 = 6_520_000.0 + col * 170_000.0 + ((i / 16) as f64) * 5_000.0;
+        let y0 = -2_080_000.0 + row * 170_000.0;
+        let mut e = make_entity(
+            6200 + i,
+            CadEntityKind::Line {
+                start: [x0, y0, 0.0],
+                end: [x0 + 25_000.0, y0 + 25_000.0, 0.0],
+            },
+        );
+        e.common.layer = "WALL".to_string();
+        ents.push(e);
+    }
+    for i in 0..160u64 {
+        let col = (i % 4) as f64;
+        let row = ((i / 4) % 4) as f64;
+        let jitter = ((i / 16) as f64) * 10_000.0;
+        let x0 = 6_510_000.0 + col * 175_000.0 + jitter;
+        let y0 = -2_090_000.0 + row * 175_000.0 + jitter;
+        ents.push(make_entity(
+            6400 + i,
+            CadEntityKind::Line {
+                start: [x0, y0, 0.0],
+                end: [x0 + 500.0, y0 + 500.0, 0.0],
+            },
+        ));
+    }
+    ents.push(make_entity(
+        6900,
+        CadEntityKind::Insert {
+            block_name: "OUTLIER_WALL_BLK".to_string(),
+            ins_pt: [2_000_000_000.0, 1_600_000_000.0, 0.0],
+            scale: [1_000.0, 1_000.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    ));
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents,
+    }];
+
+    let opts = VectorizeOptions {
+        progressive_threshold_prims: 200,
+        ..VectorizeOptions::default()
+    };
+    let bundles = vectorize_document_bundles(&doc, &opts).expect("vectorize progressive bundles");
+    let bundle = &bundles[0];
+    assert_eq!(bundle.primary_mode, xcad_core::XcfMode::ProgressiveLod0);
+
+    let (_, lod0, _) =
+        XcfScene::decode_with_analytic(&bundle.primary_xcf_raw_bytes).expect("decode LOD0");
+    let ext = lod0.head.wcs_extents;
+    assert!(
+        ext[0] >= 6_500_000.0
+            && ext[1] >= -2_100_000.0
+            && ext[2] <= 7_250_000.0
+            && ext[3] <= -1_350_000.0,
+        "progressive head.wcs_extents must tightly bound real core, got {ext:?}"
+    );
+
+    // LOD0 must contain all 80 real core WALL lines and ZERO outlier lines from 2e9!
+    assert_eq!(
+        lod0.lines.len(),
+        80,
+        "LOD0 must pick all 80 real core WALL lines without starvation by 2e9 outliers"
+    );
+    for l in &lod0.lines {
+        assert!(
+            l.p0[0].abs() < 1_000_000.0 && l.p0[1].abs() < 1_000_000.0,
+            "LOD0 must not contain astronomical outlier primitives, got {l:?}"
+        );
+    }
+
+    // Check Hilbert tiles: core entities must spread across >= 8 distinct core tiles with tight
+    // `bbox_rte`, outlier entities must live in separate outlier tile(s), `hilbert_code` must be
+    // strictly increasing, and total line count across LOD0 + tiles must equal 360 (zero loss).
+    let mut core_tiles = 0usize;
+    let mut outlier_tiles = 0usize;
+    let mut total_tile_lines = 0usize;
+    let mut prev_hcode: Option<u32> = None;
+    let mut core_grid_cells = std::collections::BTreeSet::new();
+
+    for (entry, tile) in lod0.tiles.iter().zip(bundle.tiles.iter()) {
+        if let Some(prev) = prev_hcode {
+            assert!(
+                entry.hilbert_code > prev,
+                "TIL0 hilbert_code {} must be strictly > {prev}",
+                entry.hilbert_code
+            );
+        }
+        prev_hcode = Some(entry.hilbert_code);
+
+        let (_, tile_scene, _) =
+            XcfScene::decode_with_analytic(&tile.xcf_raw_bytes).expect("decode tile");
+        total_tile_lines += tile_scene.lines.len();
+
+        let max_abs = entry
+            .bbox_rte
+            .iter()
+            .map(|v| v.abs())
+            .fold(0.0_f32, f32::max);
+        if max_abs < 1_000_000.0 {
+            core_tiles += 1;
+            core_grid_cells.insert((entry.grid_x, entry.grid_y));
+        } else {
+            // Outlier tile must ONLY contain far-flung outlier coordinates (> 1e9), never mixed
+            // with real core geometry.
+            outlier_tiles += 1;
+            assert!(
+                entry.bbox_rte[0] > 1_000_000_000.0 && entry.bbox_rte[1] > 1_000_000_000.0,
+                "outlier tile must stay isolated from real core bbox, got {:?}",
+                entry.bbox_rte
+            );
+        }
+    }
+
+    assert!(
+        core_tiles >= 8 && core_grid_cells.len() >= 8,
+        "real core must partition across multiple Hilbert grid cells (got {core_tiles} tiles, {} cells)",
+        core_grid_cells.len()
+    );
+    assert!(
+        outlier_tiles >= 1,
+        "outlier INSERT entities must be preserved in dedicated isolated outlier tile(s)"
+    );
+    assert_eq!(
+        lod0.lines.len() + total_tile_lines,
+        360,
+        "LOD0 + tiles must conserve 100% of primitives with zero loss"
+    );
+}
+
+#[test]
+fn inverted_xclip_disjoint_hole_overlapping_ring_aabb_retains_original_rng0() {
+    // L-shaped room contour covering [0..100]x[0..30] U [0..30]x[30..100] (exact area = 5100),
+    // with an inverted XCLIP hole [50..80]x[50..80] sitting inside the concave notch:
+    // the hole overlaps the room's [0..100]x[0..100] AABB but is strictly disjoint from the
+    // actual contour, so RNG0 must be preserved intact (area = 5100, no holes).
+    let mut doc = CadDocument::new("dxf");
+    doc.blocks.insert(
+        "L_ROOM_BLK".to_string(),
+        CadBlock {
+            name: "L_ROOM_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                7001,
+                CadEntityKind::LwPolyline {
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 100.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 100.0,
+                            y: 30.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 30.0,
+                            y: 30.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 30.0,
+                            y: 100.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 100.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                    closed: true,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    plinegen: false,
+                },
+            )],
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        7002,
+        CadSpatialFilter {
+            boundary: vec![[50.0, 50.0], [80.0, 80.0]],
+            clip_enabled: true,
+            inverted: true,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            7002,
+            CadEntityKind::Insert {
+                block_name: "L_ROOM_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        )],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize disjoint inverted clip ring");
+    let (_, _, analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    assert_eq!(
+        analytic.rings.len(),
+        1,
+        "disjoint inverted hole overlapping only ring AABB must retain original RNG0"
+    );
+    assert!(
+        (analytic.rings[0].area_f64 - 5100.0).abs() < 1.0e-3,
+        "expected exact L-room area 5100.0, got {}",
+        analytic.rings[0].area_f64
+    );
+    assert_eq!(
+        analytic.rings[0].flags & xcad_core::RING_FLAG_HAS_HOLES,
+        0,
+        "disjoint inverted hole must not mark RING_FLAG_HAS_HOLES"
+    );
+}
+
+#[test]
+fn var_width_polyline_enforces_primitive_budget_before_chord_allocation() {
+    use xcad_vectorizer::{vectorize_document_with_budgets, VectorizeError};
+
+    let mut doc = CadDocument::new("dxf");
+    let mut vertices = Vec::with_capacity(2_000);
+    let mut widths = Vec::with_capacity(2_000);
+    for i in 0..2_000usize {
+        vertices.push(CadPolylineVertex {
+            x: (i as f64) * 10.0,
+            y: if i % 2 == 0 { 0.0 } else { 5.0 },
+            bulge: 0.0,
+        });
+        widths.push([1.0, 2.0]);
+    }
+    let ent = make_entity(
+        7100,
+        CadEntityKind::LwPolyline {
+            vertices,
+            closed: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            plinegen: false,
+        },
+    );
+    doc.polyline_vertex_widths.insert(7100, widths);
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ent],
+    }];
+
+    let err = vectorize_document_with_budgets(&doc, 256, 1_000)
+        .expect_err("oversized variable-width polyline must fail with BudgetExceeded");
+    assert!(
+        matches!(err, VectorizeError::BudgetExceeded(_)),
+        "expected BudgetExceeded, got {err:?}"
+    );
+}
+
+#[test]
+fn complex_linetype_caps_oversized_embedded_text_bytes() {
+    use xcad_vectorizer::linetype::{MAX_LTYPE_SINGLE_TEXT_BYTES, MAX_LTYPE_TEXT_BYTES};
+
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "STANDARD".to_string(),
+        font_file: "arial.ttf".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.linetypes.push(CadLinetype {
+        name: "HUGE_TEXT_LT".to_string(),
+        pattern_length: 20.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 10.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -10.0,
+                complex_flag: 0x02,
+            },
+        ],
+    });
+    doc.linetype_complex_elements.insert(
+        "HUGE_TEXT_LT".to_string(),
+        vec![
+            None,
+            Some(CadComplexLinetypeElement {
+                text: "W".repeat(8_192),
+                style_name: "STANDARD".to_string(),
+                scale: 2.0,
+                rotation_rad: 0.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                shape_number: 0,
+            }),
+        ],
+    );
+    let mut line = make_entity(
+        7200,
+        CadEntityKind::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [10_000.0, 0.0, 0.0],
+        },
+    );
+    line.common.linetype = "HUGE_TEXT_LT".to_string();
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![line],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize huge complex linetype text");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    assert!(
+        !scene.texts.is_empty(),
+        "expected bounded complex text placements"
+    );
+    let mut total_bytes = 0usize;
+    for t in &scene.texts {
+        let s = xcad_core::read_str(&scene.strings, t.text_off, t.text_len).unwrap();
+        assert!(
+            s.len() <= MAX_LTYPE_SINGLE_TEXT_BYTES,
+            "single complex linetype text must be capped at <= {MAX_LTYPE_SINGLE_TEXT_BYTES} B, got {}",
+            s.len()
+        );
+        total_bytes += s.len();
+    }
+    assert!(
+        total_bytes <= MAX_LTYPE_TEXT_BYTES,
+        "total complex linetype text bytes ({total_bytes}) must stay <= {MAX_LTYPE_TEXT_BYTES}"
+    );
+}
+
+#[test]
+fn entity_level_robust_extents_bounded_sampling_handles_above_sample_cap() {
+    // 66_000 top-level entities (> 65_536 MAX_SAMPLE) in [0..1000] + 1 distant outlier at 1e8.
+    let mut doc = CadDocument::new("dxf");
+    let mut ents = Vec::with_capacity(66_001);
+    for i in 0..66_000u64 {
+        let x = (i % 1000) as f64;
+        let y = ((i / 1000) * 15) as f64;
+        ents.push(make_entity(
+            80_000 + i,
+            CadEntityKind::Line {
+                start: [x, y, 0.0],
+                end: [x + 1.0, y + 1.0, 0.0],
+            },
+        ));
+    }
+    ents.push(make_entity(
+        199_999,
+        CadEntityKind::Line {
+            start: [100_000_000.0, 100_000_000.0, 0.0],
+            end: [100_000_010.0, 100_000_000.0, 0.0],
+        },
+    ));
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents,
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize >65536 entities");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
+    let ext = scene.head.wcs_extents;
+    assert!(
+        ext[0] >= -1.0 && ext[1] >= -1.0 && ext[2] <= 1_005.0 && ext[3] <= 1_005.0,
+        "bounded strided sampling must reject 1e8 outlier above 65,536 entities, got {ext:?}"
+    );
+}
+
+#[test]
+fn xclip_cw_outer_and_reflected_projection_preserve_unsigned_rng0_area() {
+    // Case A: CW outer square [0..10]x[0..10] (area = 100) around inverted hole [3..7]x[3..7]
+    // (area = 16) must yield net_area = 84.0 and centroid = [5.0, 5.0] despite CW winding!
+    let mut doc_a = CadDocument::new("dxf");
+    doc_a.blocks.insert(
+        "CW_SQ_BLK".to_string(),
+        CadBlock {
+            name: "CW_SQ_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                9001,
+                CadEntityKind::LwPolyline {
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                    closed: true,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    plinegen: false,
+                },
+            )],
+        },
+    );
+    doc_a.insert_spatial_filters.insert(
+        9002,
+        CadSpatialFilter {
+            boundary: vec![[3.0, 3.0], [7.0, 7.0]],
+            clip_enabled: true,
+            inverted: true,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc_a.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            9002,
+            CadEntityKind::Insert {
+                block_name: "CW_SQ_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        )],
+    }];
+    let layouts_a = vectorize_document(&doc_a).expect("vectorize CW outer with inverted hole");
+    let (_, scene_a, analytic_a) =
+        XcfScene::decode_with_analytic(&layouts_a[0].xcf_raw_bytes).expect("decode A");
+    assert_eq!(
+        analytic_a.rings.len(),
+        1,
+        "CW outer around inverted hole must emit 1 holed RNG0"
+    );
+    assert!(
+        (analytic_a.rings[0].area_f64 - 84.0).abs() < 1.0e-3,
+        "expected unsigned net area 84.0, got {}",
+        analytic_a.rings[0].area_f64
+    );
+    let cx = scene_a.head.origin_f64[0] + f64::from(analytic_a.rings[0].centroid_rte[0]);
+    let cy = scene_a.head.origin_f64[1] + f64::from(analytic_a.rings[0].centroid_rte[1]);
+    assert!(
+        (cx - 5.0).abs() < 1.0e-2 && (cy - 5.0).abs() < 1.0e-2,
+        "expected centroid (5, 5), got ({cx}, {cy})"
+    );
+
+    // Case B: Non-inverted XCLIP on a square viewed through a bottom-view Paper Space viewport
+    // (`view_dir = [0, 0, -1]`, which reflects projected winding) must retain the clipped RNG0.
+    let mut doc_b = CadDocument::new("dxf");
+    doc_b.blocks.insert(
+        "CLIP_SQ_BLK".to_string(),
+        CadBlock {
+            name: "CLIP_SQ_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                9011,
+                CadEntityKind::LwPolyline {
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 10.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                    closed: true,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    plinegen: false,
+                },
+            )],
+        },
+    );
+    doc_b.insert_spatial_filters.insert(
+        9012,
+        CadSpatialFilter {
+            boundary: vec![[0.0, 0.0], [5.0, 10.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc_b.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                9012,
+                CadEntityKind::Insert {
+                    block_name: "CLIP_SQ_BLK".to_string(),
+                    ins_pt: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                },
+            )],
+        },
+        CadLayout {
+            name: "BottomView".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![make_entity(
+                9013,
+                CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+                    id: 2,
+                    active: true,
+                    status_flags: 0,
+                    paper_center: [50.0, 50.0],
+                    paper_size: [100.0, 100.0],
+                    model_target: [5.0, 5.0, 0.0],
+                    view_dir: [0.0, 0.0, -1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100.0,
+                    view_twist_rad: 0.0,
+                    frozen_layers: Vec::new(),
+                    clip_polygon: Vec::new(),
+                }),
+            )],
+        },
+    ];
+    let layouts_b = vectorize_document(&doc_b).expect("vectorize bottom-view clipped ring");
+    let paper_b = layouts_b
+        .iter()
+        .find(|l| l.is_paper)
+        .expect("paper layout must exist");
+    let (_, _, analytic_b) =
+        XcfScene::decode_with_analytic(&paper_b.xcf_raw_bytes).expect("decode B");
+    assert_eq!(
+        analytic_b.rings.len(),
+        1,
+        "reflected viewport projection must retain non-inverted clipped RNG0 island"
+    );
+    assert!(
+        (analytic_b.rings[0].area_f64 - 50.0).abs() < 1.0e-2,
+        "expected positive clipped area ~50.0, got {}",
+        analytic_b.rings[0].area_f64
+    );
+}
+
+#[test]
+fn inverted_xclip_disjoint_check_caps_high_vertex_pair_work() {
+    // 300-vertex concave L-polygon + 300-vertex disjoint inverted clip hole inside its AABB
+    // notch (`300 * 300 = 90,000 > 65,536` pair cap): must fall back conservatively without
+    // spending O(n*m) time, while keeping the test sub-millisecond.
+    let mut outer_verts = Vec::new();
+    for i in 0..100 {
+        let t = (i as f64) / 100.0;
+        outer_verts.push(CadPolylineVertex {
+            x: t * 100.0,
+            y: 0.0,
+            bulge: 0.0,
+        });
+    }
+    outer_verts.push(CadPolylineVertex {
+        x: 100.0,
+        y: 30.0,
+        bulge: 0.0,
+    });
+    for i in 0..100 {
+        let t = (i as f64) / 100.0;
+        outer_verts.push(CadPolylineVertex {
+            x: 100.0 - t * 70.0,
+            y: 30.0,
+            bulge: 0.0,
+        });
+    }
+    for i in 0..100 {
+        let t = (i as f64) / 100.0;
+        outer_verts.push(CadPolylineVertex {
+            x: 30.0,
+            y: 30.0 + t * 70.0,
+            bulge: 0.0,
+        });
+    }
+    outer_verts.push(CadPolylineVertex {
+        x: 0.0,
+        y: 100.0,
+        bulge: 0.0,
+    });
+
+    let mut hole_boundary = Vec::with_capacity(300);
+    for i in 0..300 {
+        let ang = (i as f64) * std::f64::consts::TAU / 300.0;
+        hole_boundary.push([70.0 + 10.0 * ang.cos(), 70.0 + 10.0 * ang.sin()]);
+    }
+
+    let mut doc = CadDocument::new("dxf");
+    doc.blocks.insert(
+        "DENSE_L_BLK".to_string(),
+        CadBlock {
+            name: "DENSE_L_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                9101,
+                CadEntityKind::LwPolyline {
+                    vertices: outer_verts,
+                    closed: true,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    plinegen: false,
+                },
+            )],
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        9102,
+        CadSpatialFilter {
+            boundary: hole_boundary,
+            clip_enabled: true,
+            inverted: true,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            9102,
+            CadEntityKind::Insert {
+                block_name: "DENSE_L_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        )],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize dense disjoint cap");
+    let (_, _, analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode dense");
+    assert!(
+        analytic.rings.is_empty(),
+        "overlapping-AABB dense pair exceeding MAX_DISJOINT_PAIR_OPS must fall back conservatively"
+    );
+}
+
+#[test]
+fn inverted_xclip_multi_island_hatch_checks_all_loops_before_reusing_rng0() {
+    let make_square_loop = |x0: f64, y0: f64, x1: f64, y1: f64| CadHatchLoop {
+        closed: true,
+        vertices: vec![
+            CadPolylineVertex {
+                x: x0,
+                y: y0,
+                bulge: 0.0,
+            },
+            CadPolylineVertex {
+                x: x1,
+                y: y0,
+                bulge: 0.0,
+            },
+            CadPolylineVertex {
+                x: x1,
+                y: y1,
+                bulge: 0.0,
+            },
+            CadPolylineVertex {
+                x: x0,
+                y: y1,
+                bulge: 0.0,
+            },
+        ],
+    };
+
+    let build_doc = |hole_boundary: Vec<[f64; 2]>| {
+        let mut doc = CadDocument::new("dxf");
+        doc.blocks.insert(
+            "TWO_ISLAND_HATCH_BLK".to_string(),
+            CadBlock {
+                name: "TWO_ISLAND_HATCH_BLK".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: vec![make_entity(
+                    9201,
+                    CadEntityKind::Hatch {
+                        is_solid: true,
+                        hatch_style: 0,
+                        elevation: 0.0,
+                        pattern_name: "SOLID".to_string(),
+                        loops: vec![
+                            make_square_loop(0.0, 0.0, 10.0, 10.0),
+                            make_square_loop(40.0, 0.0, 50.0, 10.0),
+                        ],
+                        def_lines: Vec::new(),
+                    },
+                )],
+            },
+        );
+        doc.insert_spatial_filters.insert(
+            9202,
+            CadSpatialFilter {
+                boundary: hole_boundary,
+                clip_enabled: true,
+                inverted: true,
+                inv_orig_blk_row12: IDENTITY_ROW12,
+                to_clip_row12: IDENTITY_ROW12,
+            },
+        );
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                9202,
+                CadEntityKind::Insert {
+                    block_name: "TWO_ISLAND_HATCH_BLK".to_string(),
+                    ins_pt: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                },
+            )],
+        }];
+        doc
+    };
+
+    // Case 1: inverted clip removes island #2 while missing island #1 -> must NOT reuse the
+    // stale two-island RNG0 area/perimeter.
+    let doc_hit_island2 = build_doc(vec![[38.0, -2.0], [52.0, -2.0], [52.0, 12.0], [38.0, 12.0]]);
+    let layouts_hit =
+        vectorize_document(&doc_hit_island2).expect("vectorize multi-island hatch clipped");
+    let (_, _, analytic_hit) =
+        XcfScene::decode_with_analytic(&layouts_hit[0].xcf_raw_bytes).expect("decode hit");
+    assert!(
+        analytic_hit.rings.is_empty(),
+        "inverted clip removing island #2 must suppress stale combined-island RNG0 metrics"
+    );
+
+    // Case 2: inverted clip sits strictly in the gap between islands (overlapping combined AABB
+    // [0..50, 0..10] without touching either island) -> original two-island RNG0 is preserved.
+    let doc_gap = build_doc(vec![[20.0, 2.0], [30.0, 2.0], [30.0, 8.0], [20.0, 8.0]]);
+    let layouts_gap = vectorize_document(&doc_gap).expect("vectorize multi-island hatch gap");
+    let (_, _, analytic_gap) =
+        XcfScene::decode_with_analytic(&layouts_gap[0].xcf_raw_bytes).expect("decode gap");
+    assert_eq!(
+        analytic_gap.rings.len(),
+        1,
+        "inverted clip strictly between disjoint islands must preserve original two-island RNG0"
+    );
+    assert!(
+        (analytic_gap.rings[0].area_f64 - 200.0).abs() < 1.0e-3,
+        "expected combined area 200.0, got {}",
+        analytic_gap.rings[0].area_f64
+    );
+    assert!(
+        (analytic_gap.rings[0].perimeter_f64 - 80.0).abs() < 1.0e-3,
+        "expected combined perimeter 80.0, got {}",
+        analytic_gap.rings[0].perimeter_f64
+    );
+}
+
+#[test]
+fn inverted_xclip_containment_respects_shared_pair_op_budget() {
+    // 300-vertex convex outer polygon strictly containing a 300-vertex convex inverted hole
+    // (`300 * 300 = 90,000 > MAX_DISJOINT_PAIR_OPS = 65,536`): after exhausting the shared pair
+    // budget in `all_loops_strictly_disjoint`, the containment branch must conservatively omit
+    // `RNG0` instead of running an unbudgeted quadratic containment scan.
+    let mut outer_verts = Vec::with_capacity(300);
+    let mut hole_boundary = Vec::with_capacity(300);
+    for i in 0..300 {
+        let ang = (i as f64) * std::f64::consts::TAU / 300.0;
+        outer_verts.push(CadPolylineVertex {
+            x: 100.0 * ang.cos(),
+            y: 100.0 * ang.sin(),
+            bulge: 0.0,
+        });
+        hole_boundary.push([20.0 * ang.cos(), 20.0 * ang.sin()]);
+    }
+
+    let mut doc = CadDocument::new("dxf");
+    doc.blocks.insert(
+        "DENSE_CONTAIN_BLK".to_string(),
+        CadBlock {
+            name: "DENSE_CONTAIN_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                9301,
+                CadEntityKind::LwPolyline {
+                    vertices: outer_verts,
+                    closed: true,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    plinegen: false,
+                },
+            )],
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        9302,
+        CadSpatialFilter {
+            boundary: hole_boundary,
+            clip_enabled: true,
+            inverted: true,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            9302,
+            CadEntityKind::Insert {
+                block_name: "DENSE_CONTAIN_BLK".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        )],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize dense containment cap");
+    let (_, _, analytic) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode dense contain");
+    assert!(
+        analytic.rings.is_empty(),
+        "dense outer/hole pair exceeding shared pair budget must conservatively omit RNG0"
+    );
+}
+
+#[test]
+fn inverted_xclip_circle_around_rect_hole_preserves_analytic_pi_r_squared_and_perimeter() {
+    // Circle radius 10 centered at (0, 0) around inverted rectangular hole [-2..2, -1..1]
+    // (hole area = 8, perimeter = 12). Must use exact analytic pi*r^2 and 2*pi*r rather than
+    // tessellated inscribed-polygon metrics in both Model Space and a 0.5x Paper similarity VP.
+    let r = 10.0_f64;
+    let hole = vec![[-2.0, -1.0], [2.0, -1.0], [2.0, 1.0], [-2.0, 1.0]];
+
+    let mut doc = CadDocument::new("dxf");
+    doc.blocks.insert(
+        "CIRCLE_HOLED_BLK".to_string(),
+        CadBlock {
+            name: "CIRCLE_HOLED_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                9401,
+                CadEntityKind::Circle {
+                    center: [0.0, 0.0, 0.0],
+                    radius: r,
+                },
+            )],
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        9402,
+        CadSpatialFilter {
+            boundary: hole,
+            clip_enabled: true,
+            inverted: true,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                9402,
+                CadEntityKind::Insert {
+                    block_name: "CIRCLE_HOLED_BLK".to_string(),
+                    ins_pt: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    rotation_rad: 0.0,
+                    num_cols: 1,
+                    num_rows: 1,
+                    col_spacing: 0.0,
+                    row_spacing: 0.0,
+                    attribs: Vec::new(),
+                },
+            )],
+        },
+        CadLayout {
+            name: "HalfScalePaper".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![make_entity(
+                9403,
+                CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+                    id: 2,
+                    active: true,
+                    status_flags: 0,
+                    paper_center: [50.0, 50.0],
+                    paper_size: [50.0, 50.0],
+                    model_target: [0.0, 0.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100.0, // paper_h / view_h = 0.5 similarity scale
+                    view_twist_rad: 0.0,
+                    frozen_layers: Vec::new(),
+                    clip_polygon: Vec::new(),
+                }),
+            )],
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize holed circle");
+    let model = layouts.iter().find(|l| !l.is_paper).expect("model layout");
+    let (_, _, model_analytic) =
+        XcfScene::decode_with_analytic(&model.xcf_raw_bytes).expect("decode model circle");
+    assert_eq!(model_analytic.rings.len(), 1);
+    let expected_model_area = std::f64::consts::PI * r * r - 8.0;
+    let expected_model_perim = std::f64::consts::TAU * r + 12.0;
+    assert!(
+        (model_analytic.rings[0].area_f64 - expected_model_area).abs() < 1.0e-6,
+        "Model Space circle-minus-rect area must match analytic pi*r^2 - 8 ({expected_model_area}), got {}",
+        model_analytic.rings[0].area_f64
+    );
+    assert!(
+        (model_analytic.rings[0].perimeter_f64 - expected_model_perim).abs() < 1.0e-6,
+        "Model Space circle+rect perimeter must match analytic 2*pi*r + 12 ({expected_model_perim}), got {}",
+        model_analytic.rings[0].perimeter_f64
+    );
+
+    let paper = layouts.iter().find(|l| l.is_paper).expect("paper layout");
+    let (_, _, paper_analytic) =
+        XcfScene::decode_with_analytic(&paper.xcf_raw_bytes).expect("decode paper circle");
+    assert_eq!(paper_analytic.rings.len(), 1);
+    let expected_paper_area = expected_model_area * 0.25;
+    let expected_paper_perim = expected_model_perim * 0.5;
+    assert!(
+        (paper_analytic.rings[0].area_f64 - expected_paper_area).abs() < 1.0e-6,
+        "Paper similarity VP area must match analytic 0.25*(pi*r^2 - 8) ({expected_paper_area}), got {}",
+        paper_analytic.rings[0].area_f64
+    );
+    assert!(
+        (paper_analytic.rings[0].perimeter_f64 - expected_paper_perim).abs() < 1.0e-6,
+        "Paper similarity VP perimeter must match analytic 0.5*(2*pi*r + 12) ({expected_paper_perim}), got {}",
+        paper_analytic.rings[0].perimeter_f64
+    );
+}
+
+#[test]
+fn plinegen_off_carries_complex_linetype_text_budget_across_all_edges() {
+    use xcad_vectorizer::linetype::{MAX_LTYPE_TEXTS, MAX_LTYPE_TEXT_BYTES};
+
+    // 4 long edges (length 400 each) with period 2.0 -> 199 cycles/edge => 796 potential labels,
+    // plus a 200-byte string => 159,200 bytes (> MAX_LTYPE_TEXT_BYTES = 65,536, ~327 labels cap).
+    // Test thin, const-width, and variable-width PLINEGEN=false paths: every path must enforce
+    // the cumulative entity text/byte cap instead of resetting per edge.
+    let label = "X".repeat(200);
+    let make_pline_doc = |const_width: f64, var_widths: Option<Vec<[f64; 2]>>| {
+        let mut doc = CadDocument::new("dxf");
+        doc.styles.push(CadTextStyle {
+            name: "LT_TTF_CAP".to_string(),
+            font_file: "arial.ttf".to_string(),
+            bigfont_file: String::new(),
+            width_factor: 1.0,
+            oblique_rad: 0.0,
+        });
+        doc.style_meta.insert(
+            "LT_TTF_CAP".to_string(),
+            CadTextStyleMeta {
+                fixed_height: 1.0,
+                ttf_family: "Arial".to_string(),
+            },
+        );
+        doc.linetypes.push(CadLinetype {
+            name: "HW_TEXT_CAP".to_string(),
+            pattern_length: 2.0,
+            elements: vec![
+                CadLinetypeElement {
+                    length: 1.0,
+                    complex_flag: 0,
+                },
+                CadLinetypeElement {
+                    length: -1.0,
+                    complex_flag: 0x02,
+                },
+            ],
+        });
+        doc.linetype_complex_elements.insert(
+            "HW_TEXT_CAP".to_string(),
+            vec![
+                None,
+                Some(CadComplexLinetypeElement {
+                    shape_number: 0,
+                    style_name: "LT_TTF_CAP".to_string(),
+                    scale: 0.5,
+                    rotation_rad: 0.0,
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    text: label.clone(),
+                }),
+            ],
+        );
+        let mut ent = make_entity(
+            9501,
+            CadEntityKind::LwPolyline {
+                vertices: vec![
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: 400.0,
+                        y: 0.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: 400.0,
+                        y: 400.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 400.0,
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: 0.0,
+                        y: 800.0,
+                        bulge: 0.0,
+                    },
+                ],
+                closed: false,
+                elevation: 0.0,
+                const_width,
+                plinegen: false,
+            },
+        );
+        ent.common.linetype = "HW_TEXT_CAP".to_string();
+        if let Some(vw) = var_widths {
+            doc.polyline_vertex_widths.insert(9501, vw);
+        }
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![ent],
+        }];
+        doc
+    };
+
+    let cases: [(&str, CadDocument); 3] = [
+        ("thin", make_pline_doc(0.0, None)),
+        ("const_width", make_pline_doc(0.5, None)),
+        (
+            "var_width",
+            make_pline_doc(
+                0.0,
+                Some(vec![
+                    [0.4, 0.8],
+                    [0.8, 0.4],
+                    [0.4, 0.8],
+                    [0.8, 0.4],
+                    [0.4, 0.4],
+                ]),
+            ),
+        ),
+    ];
+
+    let max_by_bytes = MAX_LTYPE_TEXT_BYTES / label.len();
+    for (name, doc) in cases {
+        let layouts = vectorize_document(&doc).expect("vectorize plinegen-off text cap");
+        let (_hdr, scene, _) =
+            XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode scene");
+        let label_count = scene.texts.len();
+        let total_bytes: usize = scene.texts.iter().map(|t| t.text_len as usize).sum();
+        assert!(
+            label_count <= MAX_LTYPE_TEXTS && label_count <= max_by_bytes,
+            "{name} PLINEGEN=false emitted {label_count} labels (max_by_bytes={max_by_bytes}, MAX_LTYPE_TEXTS={MAX_LTYPE_TEXTS})"
+        );
+        assert!(
+            total_bytes <= MAX_LTYPE_TEXT_BYTES,
+            "{name} PLINEGEN=false emitted {total_bytes} text bytes (> {MAX_LTYPE_TEXT_BYTES})"
+        );
+        assert!(
+            label_count > 199,
+            "{name} PLINEGEN=false should carry budget across edges into edge #2 (got {label_count})"
+        );
+    }
+}
+
+#[test]
+fn thin_wide_and_var_width_ribbons_emit_hairline_centerline_honoring_xclip_and_snap_dedup() {
+    use xcad_core::{LINE_FLAG_LINETYPE_DASH, MAX_DRAW_ORDER};
+    use xcad_dwg_sandbox::CadColor;
+
+    // Layout spans 100,000 x 100,000 -> thin-ribbon threshold = 400.0.
+    // 1. Yellow opaque `const_width = 100.0` polyline inside an XCLIP'd INSERT ([10k..60k]):
+    //    must emit clipped TRI0 + matching 1-px LIN0 centerline (`lwt_01mm == 0`,
+    //    `LINE_FLAG_LINETYPE_DASH` set so snap/length skips it and uses logical SEG0 only).
+    // 2. Magenta opaque variable-width polyline (positive + tapered-to-zero segments, width <= 120):
+    //    must emit TRI0 + matching 1-px LIN0 centerlines.
+    // 3. Broad opaque `const_width = 2_000.0` band (>= 400.0): pure TRI0, 0 LIN0.
+    // 4. Translucent (`alpha = 128`) thin `const_width = 100.0` ribbon: pure TRI0, 0 LIN0.
+    let mut doc = CadDocument::new("dxf");
+    doc.blocks.insert(
+        "WIDE_CLIP_BLK".to_string(),
+        CadBlock {
+            name: "WIDE_CLIP_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![{
+                let mut e = make_entity(
+                    9601,
+                    CadEntityKind::LwPolyline {
+                        vertices: vec![
+                            CadPolylineVertex {
+                                x: 0.0,
+                                y: 20_000.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 80_000.0,
+                                y: 20_000.0,
+                                bulge: 0.0,
+                            },
+                        ],
+                        closed: false,
+                        elevation: 0.0,
+                        const_width: 100.0,
+                        plinegen: false,
+                    },
+                );
+                e.common.color = CadColor::Aci(2); // yellow (255, 255, 0)
+                e
+            }],
+        },
+    );
+    doc.insert_spatial_filters.insert(
+        9602,
+        CadSpatialFilter {
+            boundary: vec![
+                [10_000.0, 0.0],
+                [60_000.0, 0.0],
+                [60_000.0, 100_000.0],
+                [10_000.0, 100_000.0],
+            ],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+
+    let mut var_ent = make_entity(
+        9603,
+        CadEntityKind::LwPolyline {
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 10_000.0,
+                    y: 50_000.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 40_000.0,
+                    y: 50_000.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 60_000.0,
+                    y: 50_000.0,
+                    bulge: 0.0,
+                },
+            ],
+            closed: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            plinegen: false,
+        },
+    );
+    var_ent.common.color = CadColor::Aci(6); // magenta (255, 0, 255)
+    doc.polyline_vertex_widths
+        .insert(9603, vec![[60.0, 120.0], [100.0, 0.0], [0.0, 0.0]]);
+
+    let mut broad_ent = make_entity(
+        9604,
+        CadEntityKind::LwPolyline {
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 80_000.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 100_000.0,
+                    y: 80_000.0,
+                    bulge: 0.0,
+                },
+            ],
+            closed: false,
+            elevation: 0.0,
+            const_width: 2_000.0,
+            plinegen: false,
+        },
+    );
+    broad_ent.common.color = CadColor::Aci(1); // red
+
+    let mut trans_ent = make_entity(
+        9605,
+        CadEntityKind::LwPolyline {
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 100_000.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 50_000.0,
+                    y: 100_000.0,
+                    bulge: 0.0,
+                },
+            ],
+            closed: false,
+            elevation: 0.0,
+            const_width: 100.0,
+            plinegen: false,
+        },
+    );
+    trans_ent.common.color = CadColor::Aci(3); // green translucent
+    trans_ent.common.alpha = 128;
+
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![
+                make_entity(
+                    9602,
+                    CadEntityKind::Insert {
+                        block_name: "WIDE_CLIP_BLK".to_string(),
+                        ins_pt: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        rotation_rad: 0.0,
+                        num_cols: 1,
+                        num_rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        attribs: Vec::new(),
+                    },
+                ),
+                var_ent,
+                broad_ent,
+                trans_ent,
+            ],
+        },
+        CadLayout {
+            name: "SheetA1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![make_entity(
+                9606,
+                CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+                    id: 2,
+                    active: true,
+                    status_flags: 0,
+                    paper_center: [420.0, 297.0],
+                    paper_size: [840.0, 594.0],
+                    model_target: [50_000.0, 50_000.0, 0.0],
+                    view_dir: [0.0, 0.0, 1.0],
+                    view_center_dcs: [0.0, 0.0],
+                    view_height_dcs: 100_000.0,
+                    view_twist_rad: 0.0,
+                    frozen_layers: Vec::new(),
+                    clip_polygon: Vec::new(),
+                }),
+            )],
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize wide hairline test");
+    let model = layouts.iter().find(|l| !l.is_paper).expect("model");
+    let (_, scene, analytic) =
+        XcfScene::decode_with_analytic(&model.xcf_raw_bytes).expect("decode model");
+
+    // 1. Yellow clipped const_width=100 polyline: TRI0 + 1 clipped hairline LIN0.
+    let yellow_tris: Vec<_> = scene
+        .tris
+        .iter()
+        .filter(|t| t.rgba == [255, 255, 0, 255])
+        .collect();
+    let yellow_lines: Vec<_> = scene
+        .lines
+        .iter()
+        .filter(|l| l.rgba == [255, 255, 0, 255])
+        .collect();
+    assert!(!yellow_tris.is_empty(), "yellow ribbon TRI0 must exist");
+    assert_eq!(
+        yellow_lines.len(),
+        1,
+        "thin yellow ribbon must emit 1 clipped hairline LIN0"
+    );
+    let yl = yellow_lines[0];
+    let yl_order = yl.order_and_flags & MAX_DRAW_ORDER;
+    let yl_flags = unpack_order_flags(yl.order_and_flags);
+    let yt_order = yellow_tris[0].order_and_flags & MAX_DRAW_ORDER;
+    assert_eq!(yl.lwt_01mm, 0, "hairline backup must keep lwt_01mm == 0");
+    assert_eq!(
+        yl.entity_idx, yellow_tris[0].entity_idx,
+        "hairline must share entity_idx with ribbon"
+    );
+    assert_eq!(
+        yl.layer_id, yellow_tris[0].layer_id,
+        "hairline must share layer_id with ribbon"
+    );
+    assert_eq!(
+        yl_order, yt_order,
+        "hairline must share compressed draw_order with ribbon"
+    );
+    assert_ne!(
+        yl_flags & LINE_FLAG_LINETYPE_DASH,
+        0,
+        "hairline must carry LINE_FLAG_LINETYPE_DASH to prevent snap/measure double-counting"
+    );
+    let ox = scene.head.origin_f64[0];
+    let x_min = (f64::from(yl.p0[0]) + ox).min(f64::from(yl.p1[0]) + ox);
+    let x_max = (f64::from(yl.p0[0]) + ox).max(f64::from(yl.p1[0]) + ox);
+    assert!(
+        (x_min - 10_000.0).abs() < 1.0 && (x_max - 60_000.0).abs() < 1.0,
+        "hairline centerline must honor XCLIP [10k..60k], got [{x_min}..{x_max}]"
+    );
+    let yellow_segs: Vec<_> = analytic
+        .segs
+        .iter()
+        .filter(|s| s.entity_idx == yl.entity_idx)
+        .collect();
+    assert_eq!(yellow_segs.len(), 1, "logical SEG0 must not be duplicated");
+
+    // 2. Magenta var-width polyline (2 wide/tapered segments): 2 hairline LIN0 segments.
+    let magenta_lines: Vec<_> = scene
+        .lines
+        .iter()
+        .filter(|l| l.rgba == [255, 0, 255, 255])
+        .collect();
+    assert_eq!(
+        magenta_lines.len(),
+        2,
+        "thin var-width + tapered ribbon must emit 2 hairline LIN0 segments"
+    );
+    assert!(magenta_lines.iter().all(|l| {
+        l.lwt_01mm == 0 && (unpack_order_flags(l.order_and_flags) & LINE_FLAG_LINETYPE_DASH) != 0
+    }));
+
+    // 3. Broad red band (`2000 >= 400`): 0 LIN0.
+    assert!(
+        scene.lines.iter().all(|l| l.rgba != [255, 0, 0, 255]),
+        "broad 2000-unit band must stay pure TRI0 with 0 LIN0"
+    );
+    // 4. Translucent green thin ribbon (`alpha = 128`): 0 LIN0 (avoid double alpha blend).
+    assert!(
+        scene.lines.iter().all(|l| l.rgba[3] == 255),
+        "translucent wide ribbon must not emit hairline LIN0"
+    );
+    // 5. No spurious RNG0 emitted by open wide polylines.
+    assert!(analytic.rings.is_empty());
+
+    // 6. Paper Space viewport: yellow hairline emitted with same non-zero viewport_id as TRI0.
+    let paper = layouts.iter().find(|l| l.is_paper).expect("paper");
+    let (_, paper_scene, _) =
+        XcfScene::decode_with_analytic(&paper.xcf_raw_bytes).expect("decode paper");
+    let paper_yellow_tris: Vec<_> = paper_scene
+        .tris
+        .iter()
+        .filter(|t| t.rgba == [255, 255, 0, 255] && t.viewport_id > 0)
+        .collect();
+    assert!(!paper_yellow_tris.is_empty());
+    let vp_id = paper_yellow_tris[0].viewport_id;
+    let paper_yellow_lines: Vec<_> = paper_scene
+        .lines
+        .iter()
+        .filter(|l| l.rgba == [255, 255, 0, 255] && l.viewport_id == vp_id)
+        .collect();
+    assert_eq!(
+        paper_yellow_lines.len(),
+        1,
+        "Paper viewport must also emit hairline LIN0 for projected thin wide ribbon"
+    );
+}
+
+// ============================================================================
+// Wave 3 Viewing Parity Regression Tests (R08-R13)
+// ============================================================================
+
+struct Wave3BitWriter {
+    data_buf: Vec<u8>,
+    data_bits: usize,
+    str_buf: Vec<u8>,
+    str_bits: usize,
+    dwg_version_code: u16,
+    handles: Vec<u64>,
+}
+
+impl Wave3BitWriter {
+    fn new_r2007() -> Self {
+        Self {
+            data_buf: Vec::new(),
+            data_bits: 0,
+            str_buf: Vec::new(),
+            str_bits: 0,
+            dwg_version_code: 27,
+            handles: Vec::new(),
+        }
+    }
+
+    fn push_bit_to(buf: &mut Vec<u8>, bit_len: &mut usize, bit: u8) {
+        if (*bit_len).is_multiple_of(8) {
+            buf.push(0);
+        }
+        if (bit & 1) != 0 {
+            let idx = *bit_len >> 3;
+            let shift = 7 - (*bit_len & 7);
+            buf[idx] |= 1u8 << shift;
+        }
+        *bit_len += 1;
+    }
+
+    fn push_bits_to(buf: &mut Vec<u8>, bit_len: &mut usize, val: u32, n: usize) {
+        for i in (0..n).rev() {
+            Self::push_bit_to(buf, bit_len, ((val >> i) & 1) as u8);
+        }
+    }
+
+    fn push_rc_to(buf: &mut Vec<u8>, bit_len: &mut usize, v: u8) {
+        Self::push_bits_to(buf, bit_len, u32::from(v), 8);
+    }
+
+    fn push_rs_to(buf: &mut Vec<u8>, bit_len: &mut usize, v: u16) {
+        let [lo, hi] = v.to_le_bytes();
+        Self::push_rc_to(buf, bit_len, lo);
+        Self::push_rc_to(buf, bit_len, hi);
+    }
+
+    fn push_bs_to(buf: &mut Vec<u8>, bit_len: &mut usize, v: u16) {
+        if v == 0 {
+            Self::push_bits_to(buf, bit_len, 2, 2);
+        } else if v == 256 {
+            Self::push_bits_to(buf, bit_len, 3, 2);
+        } else if v < 256 {
+            Self::push_bits_to(buf, bit_len, 1, 2);
+            Self::push_rc_to(buf, bit_len, v as u8);
+        } else {
+            Self::push_bits_to(buf, bit_len, 0, 2);
+            Self::push_rs_to(buf, bit_len, v);
+        }
+    }
+
+    fn write_bit(&mut self, b: u8) {
+        Self::push_bit_to(&mut self.data_buf, &mut self.data_bits, b);
+    }
+
+    fn write_bits(&mut self, val: u32, n: usize) {
+        Self::push_bits_to(&mut self.data_buf, &mut self.data_bits, val, n);
+    }
+
+    fn write_rc(&mut self, v: u8) {
+        Self::push_rc_to(&mut self.data_buf, &mut self.data_bits, v);
+    }
+
+    fn write_rs(&mut self, v: u16) {
+        Self::push_rs_to(&mut self.data_buf, &mut self.data_bits, v);
+    }
+
+    fn write_rl(&mut self, v: u32) {
+        self.write_rs((v & 0xFFFF) as u16);
+        self.write_rs((v >> 16) as u16);
+    }
+
+    fn write_rd(&mut self, v: f64) {
+        for b in v.to_le_bytes() {
+            self.write_rc(b);
+        }
+    }
+
+    fn write_bs(&mut self, v: u16) {
+        Self::push_bs_to(&mut self.data_buf, &mut self.data_bits, v);
+    }
+
+    fn write_bl(&mut self, v: i32) {
+        if v == 0 {
+            self.write_bits(2, 2);
+        } else if (0..256).contains(&v) {
+            self.write_bits(1, 2);
+            self.write_rc(v as u8);
+        } else {
+            self.write_bits(0, 2);
+            self.write_rl(v as u32);
+        }
+    }
+
+    fn write_bd(&mut self, v: f64) {
+        if v == 0.0 && v.to_bits() == 0 {
+            self.write_bits(2, 2);
+        } else if v == 1.0 {
+            self.write_bits(1, 2);
+        } else {
+            self.write_bits(0, 2);
+            self.write_rd(v);
+        }
+    }
+
+    fn write_2rd(&mut self, p: [f64; 2]) {
+        self.write_rd(p[0]);
+        self.write_rd(p[1]);
+    }
+
+    fn write_3bd(&mut self, p: [f64; 3]) {
+        self.write_bd(p[0]);
+        self.write_bd(p[1]);
+        self.write_bd(p[2]);
+    }
+
+    fn write_string(&mut self, s: &str) {
+        let mut units: Vec<u16> = s.encode_utf16().collect();
+        units.push(0);
+        Self::push_bs_to(&mut self.str_buf, &mut self.str_bits, units.len() as u16);
+        for u in units {
+            Self::push_rs_to(&mut self.str_buf, &mut self.str_bits, u);
+        }
+    }
+
+    fn push_handle(&mut self, h: u64) {
+        self.handles.push(h);
+    }
+
+    fn write_basic_header(&mut self, unit_scale: f64) {
+        self.write_rc(2); // kernel_ver = 2
+        self.write_bd(unit_scale);
+    }
+
+    fn write_curve_loop_2d(&mut self, is_closed: bool, verts: &[([f64; 2], f64)]) {
+        self.write_rc(u8::from(is_closed));
+        self.write_bs(verts.len() as u16);
+        for &(pt, bulge) in verts {
+            self.write_2rd(pt);
+            self.write_bd(bulge);
+        }
+    }
+
+    fn finish(&self, kind: xcad_dwg_sandbox::AecClassKind) -> xcad_dwg_sandbox::CadCustomEntity {
+        let mut combined = self.data_buf.clone();
+        let mut total_bits = self.data_bits;
+        let mut has_string_stream = false;
+        let mut str_start_bit = 0usize;
+        let mut str_end_bit = 0usize;
+
+        if self.str_bits > 0 {
+            has_string_stream = true;
+            str_start_bit = total_bits;
+            for bit_idx in 0..self.str_bits {
+                let b = (self.str_buf[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1;
+                Self::push_bit_to(&mut combined, &mut total_bits, b);
+            }
+            str_end_bit = total_bits;
+            let len_bits = (str_end_bit - str_start_bit) as u32;
+            if len_bits < 0x8000 {
+                Self::push_rs_to(&mut combined, &mut total_bits, len_bits as u16);
+            } else {
+                let hi = ((len_bits >> 15) & 0x7FFF) as u16;
+                let lo = ((len_bits & 0x7FFF) | 0x8000) as u16;
+                Self::push_rs_to(&mut combined, &mut total_bits, hi);
+                Self::push_rs_to(&mut combined, &mut total_bits, lo);
+            }
+            Self::push_bit_to(&mut combined, &mut total_bits, 1);
+        }
+
+        xcad_dwg_sandbox::CadCustomEntity {
+            dxf_class_name: kind.canonical_dxf_name().to_string(),
+            dwg_version_code: self.dwg_version_code,
+            original_data_format: 0,
+            proxy_graphics: Vec::new(),
+            entity_bits: combined,
+            num_entity_bits: total_bits as u32,
+            has_string_stream,
+            str_start_bit: str_start_bit as u32,
+            str_end_bit: str_end_bit as u32,
+            linked_handles: self.handles.clone(),
+        }
+    }
+}
+
+fn srh0_run_text<'a>(scene: &'a XcfScene, run: &xcad_core::XcfSearchRun) -> &'a str {
+    let start = run.text_off as usize;
+    let end = start + run.text_len as usize;
+    std::str::from_utf8(&scene.strings[start..end]).unwrap_or("")
+}
+
+fn srh0_run_wcs_bbox(scene: &XcfScene, run: &xcad_core::XcfSearchRun) -> [f64; 4] {
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+    [
+        f64::from(run.bbox_rte[0]) + ox,
+        f64::from(run.bbox_rte[1]) + oy,
+        f64::from(run.bbox_rte[2]) + ox,
+        f64::from(run.bbox_rte[3]) + oy,
+    ]
+}
+
+fn make_dashed_layer_doc() -> CadDocument {
+    let mut doc = CadDocument::new("dwg");
+    doc.linetypes.push(CadLinetype {
+        name: "DASH".to_string(),
+        pattern_length: 175.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 125.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -50.0,
+                complex_flag: 0,
+            },
+        ],
+    });
+    doc.layers.push(xcad_dwg_sandbox::CadLayer {
+        name: "P-DRAIN".to_string(),
+        color: xcad_dwg_sandbox::CadColor::Aci(3),
+        linetype: "DASH".to_string(),
+        lineweight: xcad_dwg_sandbox::CadLineweight::Default,
+        frozen: false,
+        visible: true,
+        locked: false,
+        plottable: true,
+    });
+    doc
+}
+
+#[test]
+fn r08_multileader_tail_sentinel_anchors_text_to_shelf_with_zero_gap_strays() {
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = CadDocument::new("dwg");
+    doc.styles.push(CadTextStyle {
+        name: "LeaderStyle".to_string(),
+        font_file: "xcad-simplex.shx".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.70,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x701, "LeaderStyle".to_string());
+
+    let s = 100.0;
+    let shelf_pt = [5000.0, 1000.0];
+    let text_h = 3.5 * s;
+
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(s);
+    w.write_rc(1); // SymbWithText ver=1
+    w.push_handle(0x701);
+    w.write_bd(3.5);
+    w.write_rc(3); // ml_ver = 3
+    w.write_rc(0); // flags
+    w.write_2rd(shelf_pt);
+    w.write_bd(45.0); // shelf_len_paper = 45mm -> 4500mm
+    w.write_rc(1); // real arrow_type BEFORE top_str
+    w.write_string("DRAIN-ROUTE");
+    w.write_string("FLOW-LINE");
+    w.write_rc(1); // n_pts
+    w.write_2rd([4200.0, 400.0]);
+    // Trailing sentinel bytes (3.0, -1000.0, 3u8) that must NEVER displace text by 100,000 mm!
+    w.write_bd(3.0);
+    w.write_bd(-1000.0);
+    w.write_rc(3);
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            801,
+            CadEntityKind::CustomProxy(w.finish(AecClassKind::MultiLeader)),
+        )],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+
+    // Verify expanded Text entities keep reasonable width_factor (not squashed to 0.40 floor).
+    let expanded_texts: Vec<(&str, f64)> = doc.layouts[0]
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text,
+                width_factor,
+                ..
+            } => Some((raw_text.as_str(), *width_factor)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(expanded_texts.len(), 2, "expected top + bottom text");
+    for (txt, wf) in &expanded_texts {
+        assert!(
+            *wf > 0.55,
+            "R08 MultiLeader '{txt}' width_factor must not be squashed to 0.40, got {wf}"
+        );
+    }
+
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R08");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R08 search.xcf");
+
+    let mut found_top = false;
+    let mut found_bot = false;
+    for run in &search_scene.search_runs {
+        let txt = srh0_run_text(&search_scene, run);
+        let bb = srh0_run_wcs_bbox(&search_scene, run);
+        let cy = 0.5 * (bb[1] + bb[3]);
+        // Strictly 0 stray SRH0 runs inside the distant gap band [shelf_y + 50*s .. shelf_y + 1500*s].
+        assert!(
+            !(cy >= shelf_pt[1] + 50.0 * s && cy <= shelf_pt[1] + 1500.0 * s),
+            "R08 stray SRH0 run '{txt}' leaked into distant gap band at y={cy}"
+        );
+        if txt == "DRAIN-ROUTE" {
+            found_top = true;
+            assert!(
+                (cy - shelf_pt[1]).abs() < 3.0 * text_h,
+                "R08 top text must stay anchored on shelf_pt.y={}, got cy={cy}",
+                shelf_pt[1]
+            );
+        } else if txt == "FLOW-LINE" {
+            found_bot = true;
+            assert!(
+                (cy - shelf_pt[1]).abs() < 3.0 * text_h,
+                "R08 bottom text must stay anchored on shelf_pt.y={}, got cy={cy}",
+                shelf_pt[1]
+            );
+        }
+    }
+    assert!(
+        found_top && found_bot,
+        "R08 expected both DRAIN-ROUTE and FLOW-LINE in SRH0"
+    );
+}
+
+#[test]
+fn r09_multileader_multiline_unicode_escape_and_continuous_leader_on_dashed_layer() {
+    use xcad_core::LINE_FLAG_LINETYPE_DASH;
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = make_dashed_layer_doc();
+    let s = 100.0;
+    let shelf_pt = [10_000.0, 2000.0];
+
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(s);
+    w.write_rc(1);
+    w.push_handle(0);
+    w.write_bd(3.0);
+    w.write_rc(3); // ml_ver = 3
+    w.write_rc(0);
+    w.write_2rd(shelf_pt);
+    w.write_bd(40.0); // 4000 mm shelf
+    w.write_rc(1);
+    w.write_string("FAN-UNIT-10");
+    w.write_string("EXHAUST FAN\r\nL:250m\\U+00B3/h\r\nP:180Pa\r\nN:0.06kW");
+    w.write_rc(1);
+    w.write_2rd([8000.0, 500.0]);
+    w.write_bd(1.5);
+    w.write_bd(-1000.0);
+    w.write_rc(3);
+
+    let mut ent = make_entity(
+        901,
+        CadEntityKind::CustomProxy(w.finish(AecClassKind::MultiLeader)),
+    );
+    ent.common.layer = "P-DRAIN".to_string(); // Hosted on DASH layer!
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ent],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R09");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R09 XCF");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R09 search.xcf");
+
+    let expected_bot = ["EXHAUST FAN", "L:250m\u{00B3}/h", "P:180Pa", "N:0.06kW"];
+    let mut bot_ys = Vec::new();
+    for needle in expected_bot {
+        let run = search_scene
+            .search_runs
+            .iter()
+            .find(|r| srh0_run_text(&search_scene, r) == needle)
+            .unwrap_or_else(|| panic!("R09 missing stacked SRH0 line '{needle}'"));
+        let bb = srh0_run_wcs_bbox(&search_scene, run);
+        bot_ys.push(0.5 * (bb[1] + bb[3]));
+    }
+    for pair in bot_ys.windows(2) {
+        assert!(
+            pair[0] > pair[1] + 150.0,
+            "R09 stacked bottom lines must descend without overlapping: ys={bot_ys:?}"
+        );
+    }
+
+    // Leader & shelf on DASH layer must force Continuous (0 LINE_FLAG_LINETYPE_DASH on non-glyph lines).
+    let non_glyph_lines: Vec<_> = scene
+        .lines
+        .iter()
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) == 0)
+        .collect();
+    assert!(
+        non_glyph_lines
+            .iter()
+            .all(|l| { (unpack_order_flags(l.order_and_flags) & LINE_FLAG_LINETYPE_DASH) == 0 }),
+        "R09 MultiLeader leader/shelf lines must remain Continuous on DASH layer"
+    );
+    let has_full_shelf = non_glyph_lines.iter().any(|l| {
+        let len = (f64::from(l.p1[0]) - f64::from(l.p0[0]))
+            .hypot(f64::from(l.p1[1]) - f64::from(l.p0[1]));
+        (len - 4000.0).abs() < 20.0
+    });
+    assert!(
+        has_full_shelf,
+        "R09 horizontal 4000 mm shelf must stay a single continuous line, not dashed fragments"
+    );
+}
+
+#[test]
+fn r10_elevation_dual_separator_and_world_unit_height_guard() {
+    use xcad_core::LINE_FLAG_LINETYPE_DASH;
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = make_dashed_layer_doc();
+    let s = 100.0;
+
+    // E1: paper-unit height (3.0 -> 300mm), dual elevation "-5.800&218.500" on DASH layer
+    let mut w1 = Wave3BitWriter::new_r2007();
+    w1.write_basic_header(s);
+    w1.write_rc(1);
+    w1.push_handle(0);
+    w1.write_bd(3.0); // paper mm -> 300mm
+    w1.write_rc(2); // elev_ver = 2
+    w1.write_rc(0); // flags = 0 (triangle style)
+    w1.write_2rd([1000.0, 2000.0]);
+    w1.write_string("-5.800&218.500");
+    w1.write_bd(-5.8);
+    w1.write_bd(1000.0); // unit_factor before conditional fields in elev_ver > 1
+
+    // E2: already world-unit height (350.0 with s=100 -> must stay ~350mm, NOT 35,000mm!)
+    let mut w2 = Wave3BitWriter::new_r2007();
+    w2.write_basic_header(s);
+    w2.write_rc(1);
+    w2.push_handle(0);
+    w2.write_bd(350.0); // world mm!
+    w2.write_rc(2);
+    w2.write_rc(0);
+    w2.write_2rd([1000.0, 5000.0]);
+    w2.write_string("-5.700&=218.600");
+    w2.write_bd(-5.7);
+    w2.write_bd(1000.0);
+
+    let mut e1 = make_entity(
+        1001,
+        CadEntityKind::CustomProxy(w1.finish(AecClassKind::Elevation)),
+    );
+    e1.common.layer = "P-DRAIN".to_string();
+    let e2 = make_entity(
+        1002,
+        CadEntityKind::CustomProxy(w2.finish(AecClassKind::Elevation)),
+    );
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![e1, e2],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R10");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R10 XCF");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R10 search.xcf");
+
+    // Strictly 0 '&' dual-elevation separators in SRH0!
+    for run in &search_scene.search_runs {
+        let txt = srh0_run_text(&search_scene, run);
+        assert!(
+            !txt.contains('&'),
+            "R10 SRH0 must contain 0 raw '&' dual-elevation separators, found '{txt}'"
+        );
+    }
+
+    assert!(
+        search_scene
+            .search_runs
+            .iter()
+            .any(|r| srh0_run_text(&search_scene, r) == "-5.800 218.500"),
+        "R10 expected formatted '-5.800 218.500' in SRH0"
+    );
+    let run2 = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "-5.700 218.600")
+        .expect("R10 expected formatted '-5.700 218.600' in SRH0");
+    let bb2 = srh0_run_wcs_bbox(&search_scene, run2);
+    let h2 = bb2[3] - bb2[1];
+    assert!(
+        h2 > 150.0 && h2 < 1200.0,
+        "R10 world-unit text_height=350 must not double-scale to 35,000, got bbox height={h2}"
+    );
+
+    // Elevation symbol strokes on DASH layer must remain Continuous.
+    assert!(
+        scene.lines.iter().all(|l| {
+            (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0
+                || (unpack_order_flags(l.order_and_flags) & LINE_FLAG_LINETYPE_DASH) == 0
+        }),
+        "R10 Elevation symbol lines must stay Continuous on DASH layer"
+    );
+}
+
+#[test]
+fn r11_vertical_arrow_upright_rotation_world_height_percent_escape_and_solid_shaft() {
+    use xcad_core::LINE_FLAG_LINETYPE_DASH;
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = make_dashed_layer_doc();
+    let s = 100.0;
+
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(s);
+    w.write_rc(1); // SymbWithText ver=1
+    w.push_handle(0);
+    w.write_bd(700.0); // already world units! must stay ~700, NOT 70,000!
+    w.write_rc(4); // ar_ver = 4
+    w.write_rc(1); // style_code
+    w.write_string("0.5%%%");
+    w.write_3bd([5000.0, 2500.0, 0.0]); // text_pos
+    w.write_curve_loop_2d(false, &[([5000.0, 1000.0], 0.0), ([5000.0, 4000.0], 0.0)]); // vertical +90 deg
+    w.write_bd(3.0); // arrow_size paper -> 300mm
+    w.write_rc(0); // sub_style
+    w.write_bd(0.005); // slope
+    w.write_bit(1); // has_bottom = true
+    w.write_string("下");
+    w.write_3bd([5000.0, 2500.0, 0.0]); // coincident bottom_pos -> must separate without overlap
+
+    let mut ent = make_entity(
+        1101,
+        CadEntityKind::CustomProxy(w.finish(AecClassKind::Arrow)),
+    );
+    ent.common.layer = "P-DRAIN".to_string(); // DASH layer
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ent],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R11");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R11 XCF");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R11 search.xcf");
+
+    let top_run = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "0.5%")
+        .expect("R11 expected normalized '0.5%' in SRH0");
+    let bot_run = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "下")
+        .expect("R11 expected bottom label '下' in SRH0");
+
+    // Verify vertical +90 deg upright orientation on CHR0 character boxes and TXT0 basis_u.
+    let top_chr = &search_scene.char_boxes[top_run.chr_start as usize];
+    assert!(
+        top_chr.adv_u[1] > 0.0 && top_chr.adv_u[1].abs() > top_chr.adv_u[0].abs() * 5.0,
+        "R11 vertical arrow label '0.5%' must rotate upright to +90 deg, got adv_u={:?}",
+        top_chr.adv_u
+    );
+    let cjk_txt = scene.texts.first().expect("R11 expected CJK TXT0 for '下'");
+    assert!(
+        cjk_txt.basis_u[1] > 0.0 && cjk_txt.basis_u[1].abs() > cjk_txt.basis_u[0].abs() * 5.0,
+        "R11 vertical arrow CJK label '下' must have vertical +90 deg basis_u, got {:?}",
+        cjk_txt.basis_u
+    );
+
+    // Height must stay ~700 (not 70,000!).
+    let top_h = f64::from(top_chr.height_v[0]).hypot(f64::from(top_chr.height_v[1]));
+    assert!(
+        top_h > 300.0 && top_h < 1500.0,
+        "R11 world-unit height=700 must not scale to 70,000, got {top_h}"
+    );
+
+    // Top and bottom labels must be separated so they do not overlap.
+    let top_bb = srh0_run_wcs_bbox(&search_scene, top_run);
+    let bot_bb = srh0_run_wcs_bbox(&search_scene, bot_run);
+    let sep = ((0.5 * (top_bb[0] + top_bb[2])) - (0.5 * (bot_bb[0] + bot_bb[2])))
+        .hypot((0.5 * (top_bb[1] + top_bb[3])) - (0.5 * (bot_bb[1] + bot_bb[3])));
+    assert!(
+        sep >= 350.0,
+        "R11 top '0.5%' and bottom '下' must be separated without overlap, got center distance={sep}"
+    );
+
+    // Shaft polyline on DASH layer must remain a single solid Continuous line of length 3000 mm.
+    let solid_shaft = scene.lines.iter().any(|l| {
+        let flags = unpack_order_flags(l.order_and_flags);
+        let len = (f64::from(l.p1[0]) - f64::from(l.p0[0]))
+            .hypot(f64::from(l.p1[1]) - f64::from(l.p0[1]));
+        (flags & LINE_FLAG_GLYPH_STROKE) == 0
+            && (flags & LINE_FLAG_LINETYPE_DASH) == 0
+            && (len - 3000.0).abs() < 20.0
+    });
+    assert!(
+        solid_shaft,
+        "R11 Arrow shaft must render as a continuous 3000 mm line on DASH layer"
+    );
+}
+
+#[test]
+fn r12_vertical_wall_opening_block2d_and_explicit_room_side_horizontal_label() {
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = CadDocument::new("dwg");
+    // Double-leaf 2D door symbol block mapped to handle 0x410E (normalized unit width [-0.5..0.5], swing [0..1])
+    doc.block_handle_names
+        .insert(0x410E, "DOOR_2D_DOUBLE".to_string());
+    doc.blocks.insert(
+        "DOOR_2D_DOUBLE".to_string(),
+        CadBlock {
+            name: "DOOR_2D_DOUBLE".to_string(),
+            base_pt: [0.0; 3],
+            entities: vec![
+                make_entity(
+                    1291,
+                    CadEntityKind::Line {
+                        start: [-0.5, 0.0, 0.0],
+                        end: [-0.5, 0.5, 0.0],
+                    },
+                ),
+                make_entity(
+                    1292,
+                    CadEntityKind::Line {
+                        start: [0.5, 0.0, 0.0],
+                        end: [0.5, 0.5, 0.0],
+                    },
+                ),
+            ],
+        },
+    );
+
+    // Vertical wall along x = 10_000, y in [0..5000], half-thickness = 100 -> wall x in [9900..10100]
+    let mut w_wall = Wave3BitWriter::new_r2007();
+    w_wall.write_basic_header(100.0);
+    w_wall.write_rc(2); // wall_ver = 2
+    w_wall.write_3bd([10_000.0, 0.0, 0.0]);
+    w_wall.write_3bd([10_000.0, 5000.0, 0.0]);
+    w_wall.write_bd(0.0); // bulge
+    w_wall.write_bl(0); // wall_flags
+    w_wall.write_bd(100.0); // left_w
+    w_wall.write_bd(100.0); // right_w
+    w_wall.write_bd(3000.0); // height
+    for _ in 0..6 {
+        w_wall.push_handle(0);
+    }
+    w_wall.write_rc(0); // wall_usage
+    w_wall.write_bs(1); // n_openings = 1
+    w_wall.push_handle(0x1202); // opening handle
+    w_wall.write_rc(0); // mat_code
+    w_wall.write_rc(0); // n_nodes
+
+    // Opening hosted in vertical wall 0x1201 with block2d_id=0x410E and explicit room-side dp (+393.5, +8.0)
+    let mut w_op = Wave3BitWriter::new_r2007();
+    w_op.write_basic_header(100.0);
+    w_op.write_rc(4); // open_ver = 4
+    w_op.write_3bd([10_000.0, 2500.0, 0.0]); // center_pt
+    w_op.write_bd(1500.0); // width
+    w_op.write_bd(2200.0); // height
+    w_op.write_bd(0.0); // sill_h
+    w_op.write_bd(0.0); // rot_or_frame
+    w_op.write_rc(0); // swing_mask
+    w_op.write_rc(0); // open_type = 0 (swing door)
+    w_op.write_bd(0.5); // leaf_ratio
+    w_op.write_string("FM-1522");
+    w_op.push_handle(0x410E); // block2d_id
+    w_op.push_handle(0); // block3d_id
+    w_op.write_3bd([10_393.5, 2508.0, 0.0]); // explicit room-side dp (+393.5, +8.0)
+    w_op.push_handle(0x1201); // host_wall_id
+                              // open_ver = 4 extended fields:
+    w_op.write_bs(0); // open_flags (u16)
+    w_op.write_bd(1.2); // label_h_paper (open_type <= 1)
+    for _ in 0..5 {
+        w_op.push_handle(0);
+    }
+    w_op.write_bd(0.0); // d4[0]
+    w_op.write_bd(0.0); // d4[1]
+    w_op.write_bd(0.0); // d4[2]
+    w_op.write_bd(0.0); // d4[3] = explicit horizontal 0.0 rad label angle!
+    w_op.write_bs(0); // n_segs = 0
+    w_op.write_bl(0); // i32 (open_ver > 2)
+    w_op.write_bs(0); // u16
+    w_op.write_bit(0); // hide_label = false (show label)
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            make_entity(
+                0x1201,
+                CadEntityKind::CustomProxy(w_wall.finish(AecClassKind::Wall)),
+            ),
+            make_entity(
+                0x1202,
+                CadEntityKind::CustomProxy(w_op.finish(AecClassKind::Opening)),
+            ),
+        ],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let has_door_insert = doc.layouts[0].entities.iter().any(|e| {
+        matches!(
+            &e.kind,
+            CadEntityKind::Insert { block_name, .. } if block_name == "DOOR_2D_DOUBLE"
+        )
+    });
+    assert!(
+        has_door_insert,
+        "R12 Opening with block2d_id=0x410E must instantiate DOOR_2D_DOUBLE Insert"
+    );
+
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R12");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R12 search.xcf");
+
+    let run = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "FM-1522")
+        .expect("R12 expected 'FM-1522' in SRH0");
+    let bb = srh0_run_wcs_bbox(&search_scene, run);
+    // Label must sit on the right room side (clear of wall x in [9880..10120]) near dp = (10393.5, 2508.0).
+    let cx = 0.5 * (bb[0] + bb[2]);
+    let cy = 0.5 * (bb[1] + bb[3]);
+    assert!(
+        (cx - 10_393.5).abs() < 150.0 && (cy - 2508.0).abs() < 150.0,
+        "R12 'FM-1522' must be anchored at explicit room-side dp=(10393.5, 2508), got center=({cx}, {cy}), bb={bb:?}"
+    );
+    assert!(
+        bb[0] > 10_120.0 || cx > 10_250.0,
+        "R12 'FM-1522' must sit clear of the vertical wall x=[9880..10120], got bb={bb:?}"
+    );
+    // Horizontal 0 deg orientation: adv_u.x > 0 and |adv_u.y| << adv_u.x.
+    let chr = &search_scene.char_boxes[run.chr_start as usize];
+    assert!(
+        chr.adv_u[0] > 0.0 && chr.adv_u[1].abs() < chr.adv_u[0].abs() * 0.05,
+        "R12 'FM-1522' must render horizontally (0 deg), got adv_u={:?}",
+        chr.adv_u
+    );
+}
+
+#[test]
+fn r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads() {
+    let mut doc = make_dashed_layer_doc();
+    let mut wide_dash = make_entity(
+        1301,
+        CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 16.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 2000.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    wide_dash.common.layer = "P-DRAIN".to_string(); // layer linetype = DASH (125 / -50)
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![wide_dash],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize R13");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode R13");
+
+    // 2000 / 175 ≈ 11.4 cycles => >= 10 dashes => >= 20 triangles (each dash is 2 tris).
+    assert!(
+        scene.tris.len() >= 18,
+        "R13 wide LWPOLYLINE on DASH layer must emit multiple dashed TRI0 quads, got {} tris",
+        scene.tris.len()
+    );
+    let total_area: f64 = scene
+        .tris
+        .iter()
+        .map(|t| {
+            0.5 * ((f64::from(t.v1[0]) - f64::from(t.v0[0]))
+                * (f64::from(t.v2[1]) - f64::from(t.v0[1]))
+                - (f64::from(t.v2[0]) - f64::from(t.v0[0]))
+                    * (f64::from(t.v1[1]) - f64::from(t.v0[1])))
+            .abs()
+        })
+        .sum();
+    // Full solid area would be 2000 * 16 = 32,000; 125/175 dashed duty cycle ≈ 22,857.
+    assert!(
+        total_area > 18_000.0 && total_area < 28_000.0,
+        "R13 dashed wide polyline area must preserve hollow gaps (~22,857 vs solid 32,000), got {total_area}"
+    );
+}

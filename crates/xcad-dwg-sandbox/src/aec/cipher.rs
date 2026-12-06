@@ -815,9 +815,9 @@ impl AecSymbWithTextHeader {
         let (width_factor, sub_style_id) = if ver > 1 {
             let wf = cur.read_f64(raw)?;
             let sub_id = raw.pop_handle();
-            (if wf > 1.0e-6 { wf } else { 0.7 }, sub_id)
+            (if wf > 1.0e-6 { wf } else { 0.0 }, sub_id)
         } else {
-            (0.7, 0)
+            (0.0, 0)
         };
         let text_color = if ver > 2 { cur.read_u16(raw)? } else { 256 };
         Ok(Self {

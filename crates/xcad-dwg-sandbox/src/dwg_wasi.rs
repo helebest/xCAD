@@ -13,9 +13,10 @@
 use crate::dxf::{encoding_from_dwg_codepage_num, encoding_from_dwgcodepage};
 use crate::ir::{
     chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
-    CadCustomEntity, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine,
-    CadHatchLoop, CadLayer, CadLayout, CadLinetype, CadLinetypeElement, CadLineweight,
-    CadPolylineVertex, CadRasterImage, CadTextStyle, CadViewport, SandboxError,
+    CadComplexLinetypeElement, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon,
+    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLinetype,
+    CadLinetypeElement, CadLineweight, CadPolylineVertex, CadRasterImage, CadSpatialFilter,
+    CadTextStyle, CadTextStyleMeta, CadViewport, SandboxError,
 };
 use encoding_rs::{Encoding, WINDOWS_1252};
 use sha2::{Digest, Sha256};
@@ -46,7 +47,8 @@ pub const LARGE_DWG_WASM_TIMEOUT: Duration = Duration::from_secs(60);
 const EPOCH_TICK_MS: u64 = 250;
 
 const XDW_MAGIC: &[u8; 4] = b"XDW1";
-const XDW_VERSION: u16 = 4;
+const XDW_MIN_VERSION: u16 = 4;
+const XDW_VERSION: u16 = 5;
 const ENGINE_CONFIG_SALT: &str = "xcad-wasi-v1:cranelift:epoch=true:bulk-memory=true";
 /// Hard upper bound on XDW1 payload read back from WASI linear memory (`256 MiB`).
 pub const MAX_XDW_HOST_BYTES: usize = 256 * 1024 * 1024;
@@ -396,9 +398,8 @@ impl WasiDwgSandbox {
         Self { config }
     }
 
-    /// Parses binary DWG bytes inside an isolated Wasmtime WASI instance with
-    /// memory limit and epoch timeout fuse.
-    pub fn parse_dwg_bytes(&self, dwg_bytes: &[u8]) -> Result<CadDocument, SandboxError> {
+    /// Executes the Wasmtime WASI DWG decoder and returns the raw `XDW1` stream bytes.
+    pub fn parse_dwg_to_xdw_stream(&self, dwg_bytes: &[u8]) -> Result<Vec<u8>, SandboxError> {
         if dwg_bytes.len() < 6 || &dwg_bytes[0..4] != b"AC10" {
             return Err(SandboxError::MalformedInput(
                 "input does not start with valid AC10xx DWG magic".to_string(),
@@ -549,7 +550,13 @@ impl WasiDwgSandbox {
             .read(&store, out_ptr_usize, &mut xdw_buf)
             .map_err(|e| SandboxError::WasmRuntime(format!("failed reading XDW1 output: {e}")))?;
         let _ = free_fn.call(&mut store, out_ptr);
+        Ok(xdw_buf)
+    }
 
+    /// Parses binary DWG bytes inside an isolated Wasmtime WASI instance with
+    /// memory limit and epoch timeout fuse.
+    pub fn parse_dwg_bytes(&self, dwg_bytes: &[u8]) -> Result<CadDocument, SandboxError> {
+        let xdw_buf = self.parse_dwg_to_xdw_stream(dwg_bytes)?;
         let dwg_ver_str = core::str::from_utf8(&dwg_bytes[0..6])
             .unwrap_or("AC1015")
             .to_string();
@@ -954,14 +961,15 @@ pub fn extract_unknown_entity_custom_handles(
     out
 }
 
-fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, SandboxError> {
+/// Decodes an `XDW1` binary stream (v4 or v5) produced by the WASI bridge into a `CadDocument`.
+pub fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, SandboxError> {
     let mut r = XdwReader::new(bytes);
     let magic = r.read_exact(4)?;
     if magic != XDW_MAGIC {
         return Err(SandboxError::MalformedInput("invalid XDW1 magic".into()));
     }
     let version = r.u16()?;
-    if version != XDW_VERSION {
+    if !(XDW_MIN_VERSION..=XDW_VERSION).contains(&version) {
         return Err(SandboxError::MalformedInput(format!(
             "unsupported XDW1 version {version}"
         )));
@@ -977,6 +985,28 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
     let extmin = [r.f64()?, r.f64()?, r.f64()?];
     let extmax = [r.f64()?, r.f64()?, r.f64()?];
     let dwgcodepage_str = r.read_string()?;
+
+    let (mirrtext, xclipframe, attmode, pextmin, pextmax) = if version >= 5 {
+        let mt = if r.u8()? != 0 { 1u8 } else { 0u8 };
+        let xcf = r.u8()?;
+        let am = r.u8()?.min(2);
+        let pmin = [r.f64()?, r.f64()?, r.f64()?];
+        let pmax = [r.f64()?, r.f64()?, r.f64()?];
+        let valid_pext = pmin.iter().all(|v| v.is_finite())
+            && pmax.iter().all(|v| v.is_finite())
+            && pmax[0] >= pmin[0]
+            && pmax[1] >= pmin[1]
+            && pmax[2] >= pmin[2]
+            && pmin[0].abs() < 1.0e19
+            && pmax[0].abs() < 1.0e19;
+        if valid_pext {
+            (mt, xcf, am, Some(pmin), Some(pmax))
+        } else {
+            (mt, xcf, am, None, None)
+        }
+    } else {
+        (0u8, 0u8, 1u8, None, None)
+    };
 
     // Select host-side legacy codepage decoder (e.g. ANSI_936 / codepage 30 -> GB18030).
     let legacy_enc = if !dwgcodepage_str.trim().is_empty() {
@@ -1001,6 +1031,11 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
     doc.header.measurement = measurement;
     doc.header.extmin = extmin;
     doc.header.extmax = extmax;
+    doc.header.mirrtext = mirrtext;
+    doc.header.xclipframe = xclipframe;
+    doc.header.attmode = attmode;
+    doc.header.pextmin = pextmin;
+    doc.header.pextmax = pextmax;
 
     // 1. Layers
     let num_layers = r.u32()?;
@@ -1049,6 +1084,12 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
         let pattern_length = r.f64()?.abs();
         let num_dashes = r.u32()?;
         let mut elements = Vec::with_capacity(r.bounded_capacity(num_dashes, 10));
+        let mut complex_elements: Vec<Option<CadComplexLinetypeElement>> = if version >= 5 {
+            Vec::with_capacity(r.bounded_capacity(num_dashes, 11))
+        } else {
+            Vec::new()
+        };
+        let mut has_any_complex = false;
         for _ in 0..num_dashes {
             let length = r.f64()?;
             let complex_flag = r.u16()?;
@@ -1056,8 +1097,36 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
                 length,
                 complex_flag,
             });
+            if version >= 5 {
+                let has_complex = r.u8()? != 0;
+                if has_complex {
+                    let shape_number = r.u16()?;
+                    let style_name = r.read_string()?;
+                    let scale = r.f64()?;
+                    let rotation_rad = r.f64()?;
+                    let offset_x = r.f64()?;
+                    let offset_y = r.f64()?;
+                    let text = r.read_string()?;
+                    has_any_complex = true;
+                    complex_elements.push(Some(CadComplexLinetypeElement {
+                        shape_number,
+                        style_name,
+                        scale: if scale > 0.0 { scale } else { 1.0 },
+                        rotation_rad,
+                        offset_x,
+                        offset_y,
+                        text,
+                    }));
+                } else {
+                    complex_elements.push(None);
+                }
+            }
         }
         if !name.is_empty() {
+            if has_any_complex {
+                doc.linetype_complex_elements
+                    .insert(name.to_ascii_uppercase(), complex_elements);
+            }
             doc.linetypes.push(CadLinetype {
                 name,
                 pattern_length,
@@ -1075,9 +1144,25 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
         let bigfont_file = r.read_string()?;
         let width_factor = r.f64()?;
         let oblique_rad = r.f64()?;
+        let (fixed_height, ttf_family) = if version >= 5 {
+            let fh = r.f64()?.max(0.0);
+            let fam = r.read_string()?.trim().to_string();
+            (fh, fam)
+        } else {
+            (0.0, String::new())
+        };
         if !name.is_empty() {
             if handle != 0 {
                 doc.style_handle_names.insert(handle, name.clone());
+            }
+            if fixed_height > 0.0 || !ttf_family.is_empty() {
+                doc.style_meta.insert(
+                    name.to_ascii_uppercase(),
+                    CadTextStyleMeta {
+                        fixed_height,
+                        ttf_family,
+                    },
+                );
             }
             doc.styles.push(CadTextStyle {
                 name,
@@ -1164,7 +1249,14 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
 
         let mut entities = Vec::with_capacity(r.bounded_capacity(num_entities, 32));
         for _ in 0..num_entities {
-            if let Some(ent) = read_xdw_entity(&mut r, is_paper, &blk_name, 0)? {
+            if let Some(ent) = read_xdw_entity(
+                &mut r,
+                version,
+                is_paper,
+                &blk_name,
+                0,
+                &mut doc.polyline_vertex_widths,
+            )? {
                 entities.push(ent);
             }
         }
@@ -1205,6 +1297,48 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
         }
     }
 
+    // 7. INSERT / MINSERT spatial filters (XDW v5)
+    if version >= 5 {
+        const MAX_TOTAL_SPATIAL_FILTER_VERTS: usize = 250_000;
+        let num_sf = r.u32()?;
+        let mut total_sf_verts: usize = 0;
+        for _ in 0..num_sf {
+            let ins_handle = r.u64()?;
+            let clip_enabled = r.u8()? != 0;
+            let inverted = r.u8()? != 0;
+            let num_pts = r.u32()?;
+            let next_total = total_sf_verts.saturating_add(num_pts as usize);
+            if next_total > MAX_TOTAL_SPATIAL_FILTER_VERTS {
+                break;
+            }
+            let mut boundary = Vec::with_capacity(r.bounded_capacity(num_pts, 16));
+            for _ in 0..num_pts {
+                boundary.push([r.f64()?, r.f64()?]);
+            }
+            let mut inv_orig_blk_row12 = [0.0f64; 12];
+            for slot in &mut inv_orig_blk_row12 {
+                *slot = r.f64()?;
+            }
+            let mut to_clip_row12 = [0.0f64; 12];
+            for slot in &mut to_clip_row12 {
+                *slot = r.f64()?;
+            }
+            if ins_handle != 0 {
+                total_sf_verts = next_total;
+                doc.insert_spatial_filters.insert(
+                    ins_handle,
+                    CadSpatialFilter {
+                        boundary,
+                        clip_enabled,
+                        inverted,
+                        inv_orig_blk_row12,
+                        to_clip_row12,
+                    },
+                );
+            }
+        }
+    }
+
     doc.layouts.sort_by_key(|l| (l.is_paper, l.tab_order));
     if doc.layouts.is_empty() {
         doc.layouts.push(CadLayout {
@@ -1222,9 +1356,11 @@ fn decode_xdw1_stream(bytes: &[u8], dwg_ver_str: &str) -> Result<CadDocument, Sa
 
 fn read_xdw_entity(
     r: &mut XdwReader<'_>,
+    version: u16,
     in_paper_space: bool,
     owner_block: &str,
     depth: u8,
+    polyline_vertex_widths: &mut std::collections::BTreeMap<u64, Vec<[f64; 2]>>,
 ) -> Result<Option<CadEntity>, SandboxError> {
     if depth > 4 {
         return Err(SandboxError::MalformedInput(
@@ -1294,6 +1430,18 @@ fn read_xdw_entity(
                     bulge: r.f64()?,
                 });
             }
+            if version >= 5 {
+                let has_widths = r.u8()? != 0;
+                if has_widths {
+                    let mut widths = Vec::with_capacity(r.bounded_capacity(n, 16));
+                    for _ in 0..n {
+                        widths.push([r.f64()?.max(0.0), r.f64()?.max(0.0)]);
+                    }
+                    if handle != 0 && widths.iter().any(|w| w[0] > 0.0 || w[1] > 0.0) {
+                        polyline_vertex_widths.insert(handle, widths);
+                    }
+                }
+            }
             let (closed, plinegen) = CadDocument::decode_dwg_lwpolyline_flags(flag);
             CadEntityKind::LwPolyline {
                 closed,
@@ -1315,6 +1463,18 @@ fn read_xdw_entity(
                     y: r.f64()?,
                     bulge: r.f64()?,
                 });
+            }
+            if version >= 5 {
+                let has_widths = r.u8()? != 0;
+                if has_widths {
+                    let mut widths = Vec::with_capacity(r.bounded_capacity(n, 16));
+                    for _ in 0..n {
+                        widths.push([r.f64()?.max(0.0), r.f64()?.max(0.0)]);
+                    }
+                    if handle != 0 && widths.iter().any(|w| w[0] > 0.0 || w[1] > 0.0) {
+                        polyline_vertex_widths.insert(handle, widths);
+                    }
+                }
             }
             CadEntityKind::LwPolyline {
                 closed: (flag & 0x01) != 0,
@@ -1428,7 +1588,14 @@ fn read_xdw_entity(
             let num_attribs = r.u32()?;
             let mut attribs = Vec::with_capacity(r.bounded_capacity(num_attribs, 32));
             for _ in 0..num_attribs {
-                if let Some(attr) = read_xdw_entity(r, in_paper_space, owner_block, depth + 1)? {
+                if let Some(attr) = read_xdw_entity(
+                    r,
+                    version,
+                    in_paper_space,
+                    owner_block,
+                    depth + 1,
+                    polyline_vertex_widths,
+                )? {
                     attribs.push(attr);
                 }
             }

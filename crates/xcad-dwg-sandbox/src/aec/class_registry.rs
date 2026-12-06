@@ -12,6 +12,7 @@ pub enum AecClassKind {
     BandWindow,
     Column,
     Slab,
+    Space,
     AxisLabel,
     Dimension2,
     Dimension,
@@ -25,10 +26,18 @@ pub enum AecClassKind {
     RectStair,
     ArcStair,
     LineStair,
+    MultiStair,
+    Handrail,
+    PathArray,
+    NorthThumb,
+    Apron,
     AecText,
     AecMText,
     BlockInsert,
     MultiLeader,
+    Sheet,
+    DrawingName,
+    Arrow,
     HvacDuct,
     VentPipe,
     DuctElbow,
@@ -36,7 +45,11 @@ pub enum AecClassKind {
     HvacFitting,
     Pipe,
     DoubleLinePipe,
+    PipeFitting,
+    PipeValve,
+    Equipment,
     CableTray,
+    EFitting,
 }
 
 impl AecClassKind {
@@ -52,6 +65,7 @@ impl AecClassKind {
             "TCH_BAND_WINDOW" => Some(Self::BandWindow),
             "TCH_COLUMN" => Some(Self::Column),
             "TCH_SLAB" => Some(Self::Slab),
+            "TCH_SPACE" => Some(Self::Space),
             "TCH_AXIS_LABEL" => Some(Self::AxisLabel),
             "TCH_DIMENSION2" => Some(Self::Dimension2),
             "TCH_DIMENSION" => Some(Self::Dimension),
@@ -65,10 +79,18 @@ impl AecClassKind {
             "TCH_RECTSTAIR" => Some(Self::RectStair),
             "TCH_ARCSTAIR" => Some(Self::ArcStair),
             "TCH_LINESTAIR" => Some(Self::LineStair),
+            "TCH_MULTISTAIR" => Some(Self::MultiStair),
+            "TCH_HANDRAIL" => Some(Self::Handrail),
+            "TCH_PATH_ARRAY" => Some(Self::PathArray),
+            "TCH_NORTHTHUMB" => Some(Self::NorthThumb),
+            "TCH_APRON" => Some(Self::Apron),
             "TCH_TEXT" => Some(Self::AecText),
             "TCH_MTEXT" => Some(Self::AecMText),
             "TCH_BLOCK_INSERT" => Some(Self::BlockInsert),
             "TCH_MULTILEADER" => Some(Self::MultiLeader),
+            "TCH_SHEET" => Some(Self::Sheet),
+            "TCH_DRAWINGNAME" => Some(Self::DrawingName),
+            "TCH_ARROW" => Some(Self::Arrow),
             "TCH_DBHVACDUCT" => Some(Self::HvacDuct),
             "TCH_VENTPIPE" => Some(Self::VentPipe),
             "TCH_DUCTELBOW" => Some(Self::DuctElbow),
@@ -76,7 +98,11 @@ impl AecClassKind {
             "TCH_DBHFITTING" => Some(Self::HvacFitting),
             "TCH_PIPE" => Some(Self::Pipe),
             "TCH_DOUBLELINEPIPE" => Some(Self::DoubleLinePipe),
+            "TCH_PIPEFITTING" => Some(Self::PipeFitting),
+            "TCH_PIPEVALVE" => Some(Self::PipeValve),
+            "TCH_EQUIPMENT" => Some(Self::Equipment),
             "TCH_CABLETRY" => Some(Self::CableTray),
+            "TCH_EFITTING" => Some(Self::EFitting),
             _ => None,
         }
     }
@@ -93,6 +119,7 @@ impl AecClassKind {
             Self::BandWindow => "TCH_BAND_WINDOW",
             Self::Column => "TCH_COLUMN",
             Self::Slab => "TCH_SLAB",
+            Self::Space => "TCH_SPACE",
             Self::AxisLabel => "TCH_AXIS_LABEL",
             Self::Dimension2 => "TCH_DIMENSION2",
             Self::Dimension => "TCH_DIMENSION",
@@ -106,10 +133,18 @@ impl AecClassKind {
             Self::RectStair => "TCH_RECTSTAIR",
             Self::ArcStair => "TCH_ARCSTAIR",
             Self::LineStair => "TCH_LINESTAIR",
+            Self::MultiStair => "TCH_MULTISTAIR",
+            Self::Handrail => "TCH_HANDRAIL",
+            Self::PathArray => "TCH_PATH_ARRAY",
+            Self::NorthThumb => "TCH_NORTHTHUMB",
+            Self::Apron => "TCH_APRON",
             Self::AecText => "TCH_TEXT",
             Self::AecMText => "TCH_MTEXT",
             Self::BlockInsert => "TCH_BLOCK_INSERT",
             Self::MultiLeader => "TCH_MULTILEADER",
+            Self::Sheet => "TCH_SHEET",
+            Self::DrawingName => "TCH_DRAWINGNAME",
+            Self::Arrow => "TCH_ARROW",
             Self::HvacDuct => "TCH_DBHVACDUCT",
             Self::VentPipe => "TCH_VENTPIPE",
             Self::DuctElbow => "TCH_DUCTELBOW",
@@ -117,7 +152,11 @@ impl AecClassKind {
             Self::HvacFitting => "TCH_DBHFITTING",
             Self::Pipe => "TCH_PIPE",
             Self::DoubleLinePipe => "TCH_DOUBLELINEPIPE",
+            Self::PipeFitting => "TCH_PIPEFITTING",
+            Self::PipeValve => "TCH_PIPEVALVE",
+            Self::Equipment => "TCH_EQUIPMENT",
             Self::CableTray => "TCH_CABLETRY",
+            Self::EFitting => "TCH_EFITTING",
         }
     }
 
@@ -133,6 +172,7 @@ impl AecClassKind {
             Self::BandWindow,
             Self::Column,
             Self::Slab,
+            Self::Space,
             Self::AxisLabel,
             Self::Dimension2,
             Self::Dimension,
@@ -146,10 +186,18 @@ impl AecClassKind {
             Self::RectStair,
             Self::ArcStair,
             Self::LineStair,
+            Self::MultiStair,
+            Self::Handrail,
+            Self::PathArray,
+            Self::NorthThumb,
+            Self::Apron,
             Self::AecText,
             Self::AecMText,
             Self::BlockInsert,
             Self::MultiLeader,
+            Self::Sheet,
+            Self::DrawingName,
+            Self::Arrow,
             Self::HvacDuct,
             Self::VentPipe,
             Self::DuctElbow,
@@ -157,7 +205,11 @@ impl AecClassKind {
             Self::HvacFitting,
             Self::Pipe,
             Self::DoubleLinePipe,
+            Self::PipeFitting,
+            Self::PipeValve,
+            Self::Equipment,
             Self::CableTray,
+            Self::EFitting,
         ]
     }
 
@@ -173,7 +225,11 @@ impl AecClassKind {
                 | Self::HvacFitting
                 | Self::Pipe
                 | Self::DoubleLinePipe
+                | Self::PipeFitting
+                | Self::PipeValve
+                | Self::Equipment
                 | Self::CableTray
+                | Self::EFitting
         )
     }
 }

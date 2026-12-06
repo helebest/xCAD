@@ -32,7 +32,7 @@
 #define XDW_MAGIC_1 'D'
 #define XDW_MAGIC_2 'W'
 #define XDW_MAGIC_3 '1'
-#define XDW_VERSION 4
+#define XDW_VERSION 5
 
 #define ENC_RAW_CODEPAGE 0
 #define ENC_UTF8 1
@@ -372,6 +372,23 @@ resolve_style_name (ByteBuf *b, Dwg_Data *dwg, BITCODE_H ref)
         }
     }
   bb_cstr_utf8 (b, "Standard");
+}
+
+static void
+resolve_style_name_or_empty (ByteBuf *b, Dwg_Data *dwg, BITCODE_H ref)
+{
+  if (ref)
+    {
+      Dwg_Object *obj = dwg_ref_object_silent (dwg, ref);
+      if (obj && obj->supertype == DWG_SUPERTYPE_OBJECT
+          && obj->fixedtype == DWG_TYPE_STYLE && obj->tio.object
+          && obj->tio.object->tio.STYLE && obj->tio.object->tio.STYLE->name)
+        {
+          bb_dwg_text (b, dwg, obj->tio.object->tio.STYLE->name);
+          return;
+        }
+    }
+  bb_bytes (b, ENC_UTF8, NULL, 0);
 }
 
 static int
@@ -754,8 +771,11 @@ emit_attrib_object (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *aobj, uint8_t *
       seen[aobj->index] = 1;
     }
   const Dwg_Entity_ATTRIB *a = aobj->tio.entity->tio.ATTRIB;
-  if ((a->flags & 1u) != 0)
-    return 0; /* invisible ATTRIB */
+  uint16_t attmode = (uint16_t)dwg->header_vars.ATTMODE;
+  if (attmode == 0u)
+    return 0; /* $ATTMODE=0 hides all ATTRIBs */
+  if (attmode != 2u && (a->flags & 1u) != 0)
+    return 0; /* $ATTMODE=1 (normal) hides flag-invisible ATTRIBs */
 
   /* R2018+ multiline ATTRIB stores its formatted payload in embedded MTEXT (`mtext_type > 1`). */
   if (a->mtext_type > 1 && dwg_text_is_nonempty (dwg, a->mtext.text))
@@ -1410,6 +1430,42 @@ emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_blo
             bb_f64 (b, e->points[i].y);
             bb_f64 (b, bulge);
           }
+        int has_widths = 0;
+        if (e->widths && e->num_widths > 0)
+          {
+            uint32_t nw = e->num_widths < n ? e->num_widths : n;
+            for (uint32_t i = 0; i < nw; i++)
+              {
+                double sw = e->widths[i].start;
+                double ew = e->widths[i].end;
+                if ((isfinite (sw) && sw > 0.0) || (isfinite (ew) && ew > 0.0))
+                  {
+                    has_widths = 1;
+                    break;
+                  }
+              }
+          }
+        if (has_widths)
+          {
+            bb_u8 (b, 1);
+            for (uint32_t i = 0; i < n; i++)
+              {
+                double sw = (e->widths && i < e->num_widths && isfinite (e->widths[i].start)
+                             && e->widths[i].start > 0.0)
+                                ? e->widths[i].start
+                                : 0.0;
+                double ew = (e->widths && i < e->num_widths && isfinite (e->widths[i].end)
+                             && e->widths[i].end > 0.0)
+                                ? e->widths[i].end
+                                : 0.0;
+                bb_f64 (b, sw);
+                bb_f64 (b, ew);
+              }
+          }
+        else
+          {
+            bb_u8 (b, 0);
+          }
         return 1;
       }
     case DWG_TYPE_POLYLINE_2D:
@@ -1424,6 +1480,9 @@ emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_blo
         size_t count_pos = b->len;
         bb_u32 (b, 0);
         uint32_t count = 0;
+        double *widths = NULL;
+        size_t widths_cap = 0;
+        int has_widths = 0;
         if (e->num_owned > 0 && e->vertex)
           {
             for (BITCODE_BL i = 0; i < e->num_owned && count < 200000; i++)
@@ -1437,6 +1496,29 @@ emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_blo
                     bb_f64 (b, v->point.x);
                     bb_f64 (b, v->point.y);
                     bb_f64 (b, v->bulge);
+                    double sw = (isfinite (v->start_width) && v->start_width > 0.0)
+                                    ? v->start_width
+                                    : 0.0;
+                    double ew = (isfinite (v->end_width) && v->end_width > 0.0)
+                                    ? v->end_width
+                                    : 0.0;
+                    if (sw > 0.0 || ew > 0.0)
+                      has_widths = 1;
+                    if ((size_t)count + 1u > widths_cap)
+                      {
+                        size_t next_cap = widths_cap ? widths_cap * 2u : 16u;
+                        double *nw = (double *)realloc (widths, next_cap * 2u * sizeof (double));
+                        if (nw)
+                          {
+                            widths = nw;
+                            widths_cap = next_cap;
+                          }
+                      }
+                    if (widths && (size_t)count < widths_cap)
+                      {
+                        widths[(size_t)count * 2u + 0u] = sw;
+                        widths[(size_t)count * 2u + 1u] = ew;
+                      }
                     count++;
                   }
               }
@@ -1459,6 +1541,29 @@ emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_blo
                     bb_f64 (b, v->point.x);
                     bb_f64 (b, v->point.y);
                     bb_f64 (b, v->bulge);
+                    double sw = (isfinite (v->start_width) && v->start_width > 0.0)
+                                    ? v->start_width
+                                    : 0.0;
+                    double ew = (isfinite (v->end_width) && v->end_width > 0.0)
+                                    ? v->end_width
+                                    : 0.0;
+                    if (sw > 0.0 || ew > 0.0)
+                      has_widths = 1;
+                    if ((size_t)count + 1u > widths_cap)
+                      {
+                        size_t next_cap = widths_cap ? widths_cap * 2u : 16u;
+                        double *nw = (double *)realloc (widths, next_cap * 2u * sizeof (double));
+                        if (nw)
+                          {
+                            widths = nw;
+                            widths_cap = next_cap;
+                          }
+                      }
+                    if (widths && (size_t)count < widths_cap)
+                      {
+                        widths[(size_t)count * 2u + 0u] = sw;
+                        widths[(size_t)count * 2u + 1u] = ew;
+                      }
                     count++;
                   }
                 if (vo->fixedtype == DWG_TYPE_SEQEND
@@ -1480,6 +1585,20 @@ emit_entity (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *obj, int is_layout_blo
               }
           }
         bb_patch_u32 (b, count_pos, count);
+        if (has_widths && widths && (size_t)count <= widths_cap)
+          {
+            bb_u8 (b, 1);
+            for (uint32_t wi = 0; wi < count; wi++)
+              {
+                bb_f64 (b, widths[(size_t)wi * 2u + 0u]);
+                bb_f64 (b, widths[(size_t)wi * 2u + 1u]);
+              }
+          }
+        else
+          {
+            bb_u8 (b, 0);
+          }
+        free (widths);
         return 1;
       }
     case DWG_TYPE_CIRCLE:
@@ -2490,6 +2609,417 @@ emit_block_entities (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *bh_obj,
   bb_patch_u32 (b, count_pos, emitted);
 }
 
+static void
+write_style_ttf_family (ByteBuf *b, Dwg_Data *dwg, const Dwg_Object *o)
+{
+  if (!o || o->supertype != DWG_SUPERTYPE_OBJECT || !o->tio.object
+      || !o->tio.object->eed || o->tio.object->num_eed == 0)
+    {
+      bb_bytes (b, ENC_UTF8, NULL, 0);
+      return;
+    }
+  BITCODE_BL limit = o->tio.object->num_eed > 4096u ? 4096u : o->tio.object->num_eed;
+  for (BITCODE_BL i = 0; i < limit; i++)
+    {
+      const Dwg_Eed *eed = &o->tio.object->eed[i];
+      if (!eed->data || eed->data->code != 0)
+        continue;
+      Dwg_Object_Ref ref;
+      memset (&ref, 0, sizeof (ref));
+      ref.handleref = eed->handle;
+      if (!dwg_resolve_handleref (&ref, o) || ref.absolute_ref == 0)
+        continue;
+      Dwg_Object *app = dwg_resolve_handle_silent (dwg, ref.absolute_ref);
+      if (!app || app->supertype != DWG_SUPERTYPE_OBJECT
+          || app->fixedtype != DWG_TYPE_APPID || !app->tio.object
+          || !app->tio.object->tio.APPID)
+        continue;
+      if (!dwg_text_ascii_ci_eq (dwg, app->tio.object->tio.APPID->name, "ACAD"))
+        continue;
+
+      if (eed->data->u.eed_0.is_tu)
+        {
+          uint16_t ulen = eed->data->u.eed_0_r2007.length;
+          if (ulen > 0 && ulen <= 1024u)
+            {
+              DWGCHAR *tmp = (DWGCHAR *)calloc ((size_t)ulen + 1u, sizeof (DWGCHAR));
+              if (tmp)
+                {
+                  memcpy (tmp, eed->data->u.eed_0_r2007.string, (size_t)ulen * sizeof (DWGCHAR));
+                  char *utf8 = bit_convert_TU (tmp);
+                  free (tmp);
+                  if (utf8)
+                    {
+                      bb_cstr_utf8 (b, utf8);
+                      free (utf8);
+                      return;
+                    }
+                }
+            }
+        }
+      else
+        {
+          uint16_t rlen = eed->data->u.eed_0.length;
+          if (rlen > 0 && rlen <= 1024u)
+            {
+              size_t actual = 0;
+              while (actual < (size_t)rlen && eed->data->u.eed_0.string[actual] != '\0')
+                actual++;
+              if (actual > 0)
+                {
+                  bb_bytes (b, ENC_RAW_CODEPAGE,
+                            (const uint8_t *)eed->data->u.eed_0.string, actual);
+                  return;
+                }
+            }
+        }
+      break;
+    }
+  bb_bytes (b, ENC_UTF8, NULL, 0);
+}
+
+static BITCODE_H
+dict_find_entry (Dwg_Data *dwg, BITCODE_H dict_ref, const char *key)
+{
+  if (!dict_ref || !key)
+    return NULL;
+  Dwg_Object *dobj = dwg_ref_object_silent (dwg, dict_ref);
+  if (!dobj || dobj->supertype != DWG_SUPERTYPE_OBJECT
+      || dobj->fixedtype != DWG_TYPE_DICTIONARY || !dobj->tio.object
+      || !dobj->tio.object->tio.DICTIONARY)
+    return NULL;
+  const Dwg_Object_DICTIONARY *d = dobj->tio.object->tio.DICTIONARY;
+  if (!d->texts || !d->itemhandles || d->numitems == 0)
+    return NULL;
+  BITCODE_BL n = d->numitems > 65536u ? 65536u : d->numitems;
+  for (BITCODE_BL i = 0; i < n; i++)
+    {
+      if (d->texts[i] && dwg_text_ascii_ci_eq (dwg, d->texts[i], key))
+        return d->itemhandles[i];
+    }
+  return NULL;
+}
+
+static int
+bit_tu_terminated_in_area (const uint8_t *area, size_t area_len, const uint8_t *p)
+{
+  if (!area || !p || area_len < 2u)
+    return 0;
+  uintptr_t base = (uintptr_t)area;
+  uintptr_t end = base + (uintptr_t)area_len;
+  uintptr_t ptr = (uintptr_t)p;
+  if (end < base || ptr < base || ptr >= end)
+    return 0;
+  size_t rem = (size_t)(end - ptr);
+  for (size_t off = 0; off + 2u <= rem; off += 2u)
+    {
+      if (p[off] == 0u && p[off + 1u] == 0u)
+        return 1;
+    }
+  return 0;
+}
+
+static void
+bb_ltype_dash_text (ByteBuf *b, const Dwg_Data *dwg, const Dwg_Object_LTYPE *lt,
+                    const BITCODE_T text)
+{
+  if (!lt || !lt->strings_area || !text)
+    {
+      bb_bytes (b, ENC_UTF8, NULL, 0);
+      return;
+    }
+  const uint8_t *area = (const uint8_t *)lt->strings_area;
+  const uint8_t *p = (const uint8_t *)text;
+  if (is_r2007_plus (dwg))
+    {
+      if (!bit_tu_terminated_in_area (area, 512u, p))
+        {
+          bb_bytes (b, ENC_UTF8, NULL, 0);
+          return;
+        }
+      size_t rem = (size_t)(((uintptr_t)area + 512u) - (uintptr_t)p);
+      uint16_t aligned_tu[256];
+      size_t units = 0;
+      for (size_t off = 0; off + 2u <= rem && units < 255u; off += 2u)
+        {
+          uint16_t u = (uint16_t)p[off] | ((uint16_t)p[off + 1u] << 8);
+          aligned_tu[units++] = u;
+          if (u == 0u)
+            break;
+        }
+      aligned_tu[units] = 0u;
+      char *utf8 = bit_convert_TU ((BITCODE_TU)aligned_tu);
+      if (utf8)
+        {
+          bb_cstr_utf8 (b, utf8);
+          free (utf8);
+        }
+      else
+        {
+          bb_bytes (b, ENC_UTF8, NULL, 0);
+        }
+    }
+  else
+    {
+      uintptr_t base = (uintptr_t)area;
+      uintptr_t end = base + 256u;
+      uintptr_t ptr = (uintptr_t)p;
+      if (end < base || ptr < base || ptr >= end)
+        {
+          bb_bytes (b, ENC_RAW_CODEPAGE, NULL, 0);
+          return;
+        }
+      size_t rem = (size_t)(end - ptr);
+      size_t len = strnlen ((const char *)p, rem);
+      bb_bytes (b, ENC_RAW_CODEPAGE, p, len);
+    }
+}
+
+static char
+ascii_upper_char (char c)
+{
+  return (c >= 'a' && c <= 'z') ? (char)(c - ('a' - 'A')) : c;
+}
+
+static int
+resbuf_str_ascii_ci_eq (const Dwg_Resbuf *rb, const char *target)
+{
+  if (!rb || !target)
+    return 0;
+  size_t tlen = strlen (target);
+  if (rb->value.str.is_tu)
+    {
+      if (!rb->value.str.u.wdata)
+        return 0;
+      size_t start = 0;
+      size_t end = (size_t)rb->value.str.size;
+      while (start < end
+             && (rb->value.str.u.wdata[start] == ' '
+                 || rb->value.str.u.wdata[start] == '\t'
+                 || rb->value.str.u.wdata[start] == '\r'
+                 || rb->value.str.u.wdata[start] == '\n'))
+        start++;
+      while (end > start
+             && (rb->value.str.u.wdata[end - 1u] == 0
+                 || rb->value.str.u.wdata[end - 1u] == ' '
+                 || rb->value.str.u.wdata[end - 1u] == '\t'
+                 || rb->value.str.u.wdata[end - 1u] == '\r'
+                 || rb->value.str.u.wdata[end - 1u] == '\n'))
+        end--;
+      if (end - start != tlen)
+        return 0;
+      for (size_t i = 0; i < tlen; i++)
+        {
+          uint16_t ch = (uint16_t)rb->value.str.u.wdata[start + i];
+          if (ch > 0x7Fu)
+            return 0;
+          if (ascii_upper_char ((char)ch) != ascii_upper_char (target[i]))
+            return 0;
+        }
+      return 1;
+    }
+  else
+    {
+      if (!rb->value.str.u.data)
+        return 0;
+      size_t start = 0;
+      size_t end = (size_t)rb->value.str.size;
+      while (start < end
+             && (rb->value.str.u.data[start] == ' '
+                 || rb->value.str.u.data[start] == '\t'
+                 || rb->value.str.u.data[start] == '\r'
+                 || rb->value.str.u.data[start] == '\n'))
+        start++;
+      while (end > start
+             && (rb->value.str.u.data[end - 1u] == '\0'
+                 || rb->value.str.u.data[end - 1u] == ' '
+                 || rb->value.str.u.data[end - 1u] == '\t'
+                 || rb->value.str.u.data[end - 1u] == '\r'
+                 || rb->value.str.u.data[end - 1u] == '\n'))
+        end--;
+      if (end - start != tlen)
+        return 0;
+      for (size_t i = 0; i < tlen; i++)
+        {
+          if (ascii_upper_char (rb->value.str.u.data[start + i])
+              != ascii_upper_char (target[i]))
+            return 0;
+        }
+      return 1;
+    }
+}
+
+static void
+emit_insert_spatial_filters (ByteBuf *b, Dwg_Data *dwg)
+{
+  static const double ident_row12[12] = {
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0
+  };
+  size_t sf_cnt_pos = b->len;
+  bb_u32 (b, 0);
+  uint32_t sf_cnt = 0;
+
+  for (BITCODE_BL i = 0; i < dwg->num_objects; i++)
+    {
+      const Dwg_Object *o = &dwg->object[i];
+      if (o->supertype != DWG_SUPERTYPE_ENTITY || !o->tio.entity
+          || (o->fixedtype != DWG_TYPE_INSERT && o->fixedtype != DWG_TYPE_MINSERT)
+          || o->handle.value == 0)
+        continue;
+      const Dwg_Object_Entity *ent = o->tio.entity;
+      if (ent->is_xdic_missing || !ent->xdicobjhandle)
+        continue;
+      BITCODE_H filter_dict = dict_find_entry (dwg, ent->xdicobjhandle, "ACAD_FILTER");
+      BITCODE_H sf_ref = dict_find_entry (dwg, filter_dict, "SPATIAL");
+      if (!sf_ref)
+        continue;
+      Dwg_Object *sf_obj = dwg_ref_object_silent (dwg, sf_ref);
+      if (!sf_obj || sf_obj->supertype != DWG_SUPERTYPE_OBJECT
+          || sf_obj->fixedtype != DWG_TYPE_SPATIAL_FILTER || !sf_obj->tio.object
+          || !sf_obj->tio.object->tio.SPATIAL_FILTER)
+        continue;
+      const Dwg_Object_SPATIAL_FILTER *sf = sf_obj->tio.object->tio.SPATIAL_FILTER;
+
+      uint8_t clip_enabled = sf->display_boundary_on ? 1u : 0u;
+      uint8_t inverted = 0u;
+
+      /* Optional ACAD_XREC_ROUNDTRIP XRECORD for inverted clip boundary override. */
+      double *sec_pts = NULL;
+      uint32_t sec_npts = 0;
+      double *fb_pts = NULL;
+      uint32_t fb_npts = 0;
+      int saw_102_section = 0;
+      int has_inv_section = 0;
+      int in_inv_section = 0;
+      if (!sf_obj->tio.object->is_xdic_missing && sf_obj->tio.object->xdicobjhandle)
+        {
+          BITCODE_H xrec_ref = dict_find_entry (dwg, sf_obj->tio.object->xdicobjhandle,
+                                                "ACAD_XREC_ROUNDTRIP");
+          Dwg_Object *xobj = xrec_ref ? dwg_ref_object_silent (dwg, xrec_ref) : NULL;
+          if (xobj && xobj->supertype == DWG_SUPERTYPE_OBJECT
+              && xobj->fixedtype == DWG_TYPE_XRECORD && xobj->tio.object
+              && xobj->tio.object->tio.XRECORD)
+            {
+              const Dwg_Object_XRECORD *xr = xobj->tio.object->tio.XRECORD;
+              int have_flag = 0;
+              int first_flag = 0;
+              int32_t expected_pts = -1;
+              uint32_t sec_cap = 0;
+              uint32_t fb_cap = 0;
+              uint32_t guard = 0;
+              for (const Dwg_Resbuf *rb = xr->xdata; rb && guard < 65536u; rb = rb->nextrb, guard++)
+                {
+                  if (rb->type == 102)
+                    {
+                      saw_102_section = 1;
+                      if (resbuf_str_ascii_ci_eq (rb, "ACAD_INVERTEDCLIP_ROUNDTRIP"))
+                        {
+                          has_inv_section = 1;
+                          in_inv_section = 1;
+                        }
+                      else
+                        {
+                          in_inv_section = 0;
+                        }
+                    }
+                  else if (!saw_102_section && !have_flag && (rb->type == 70 || rb->type == 1070))
+                    {
+                      have_flag = 1;
+                      first_flag = (int)rb->value.i16;
+                    }
+                  else if (!saw_102_section && expected_pts < 0 && (rb->type == 90 || rb->type == 1071))
+                    {
+                      expected_pts = rb->value.i32 > 65536 ? 65536 : rb->value.i32;
+                    }
+                  else if (rb->type == 10 || rb->type == 1010)
+                    {
+                      if (in_inv_section)
+                        {
+                          if (sec_npts < 65536u)
+                            {
+                              if (sec_npts >= sec_cap)
+                                {
+                                  uint32_t next_cap = sec_cap ? sec_cap * 2u : 8u;
+                                  double *np = (double *)realloc (
+                                      sec_pts, (size_t)next_cap * 2u * sizeof (double));
+                                  if (!np)
+                                    break;
+                                  sec_pts = np;
+                                  sec_cap = next_cap;
+                                }
+                              sec_pts[(size_t)sec_npts * 2u + 0u] = rb->value.pt[0];
+                              sec_pts[(size_t)sec_npts * 2u + 1u] = rb->value.pt[1];
+                              sec_npts++;
+                            }
+                        }
+                      else if (!saw_102_section
+                               && (expected_pts < 0 || (int32_t)fb_npts < expected_pts)
+                               && fb_npts < 65536u)
+                        {
+                          if (fb_npts >= fb_cap)
+                            {
+                              uint32_t next_cap = fb_cap ? fb_cap * 2u : 8u;
+                              double *np = (double *)realloc (
+                                  fb_pts, (size_t)next_cap * 2u * sizeof (double));
+                              if (!np)
+                                break;
+                              fb_pts = np;
+                              fb_cap = next_cap;
+                            }
+                          fb_pts[(size_t)fb_npts * 2u + 0u] = rb->value.pt[0];
+                          fb_pts[(size_t)fb_npts * 2u + 1u] = rb->value.pt[1];
+                          fb_npts++;
+                        }
+                    }
+                }
+              if (has_inv_section || (!saw_102_section && have_flag && first_flag == 1))
+                inverted = 1u;
+            }
+        }
+
+      const double *override_pts = has_inv_section ? sec_pts : fb_pts;
+      uint32_t override_npts = has_inv_section ? sec_npts : fb_npts;
+
+      bb_u64 (b, (uint64_t)o->handle.value);
+      bb_u8 (b, clip_enabled);
+      bb_u8 (b, inverted);
+      if (inverted && override_pts && override_npts >= 2u)
+        {
+          bb_u32 (b, override_npts);
+          for (uint32_t p = 0; p < override_npts; p++)
+            {
+              bb_f64 (b, override_pts[(size_t)p * 2u + 0u]);
+              bb_f64 (b, override_pts[(size_t)p * 2u + 1u]);
+            }
+        }
+      else
+        {
+          uint32_t npts = (sf->clip_verts && sf->num_clip_verts > 0)
+                              ? (sf->num_clip_verts > 65536u ? 65536u : (uint32_t)sf->num_clip_verts)
+                              : 0u;
+          bb_u32 (b, npts);
+          for (uint32_t p = 0; p < npts; p++)
+            {
+              bb_f64 (b, sf->clip_verts[p].x);
+              bb_f64 (b, sf->clip_verts[p].y);
+            }
+        }
+      free (sec_pts);
+      free (fb_pts);
+
+      const double *inv_m = sf->inverse_transform ? sf->inverse_transform : ident_row12;
+      const double *clip_m = sf->transform ? sf->transform : ident_row12;
+      for (int k = 0; k < 12; k++)
+        bb_f64 (b, inv_m[k]);
+      for (int k = 0; k < 12; k++)
+        bb_f64 (b, clip_m[k]);
+      sf_cnt++;
+    }
+  bb_patch_u32 (b, sf_cnt_pos, sf_cnt);
+}
+
 static int
 serialize_dwg (Dwg_Data *dwg, ByteBuf *b)
 {
@@ -2513,6 +3043,17 @@ serialize_dwg (Dwg_Data *dwg, ByteBuf *b)
   bb_f64 (b, dwg->header_vars.EXTMAX.y);
   bb_f64 (b, dwg->header_vars.EXTMAX.z);
   bb_dwg_tv (b, dwg, dwg->header_vars.DWGCODEPAGE);
+
+  /* XDW v5 header extensions */
+  bb_u8 (b, (uint8_t)(dwg->header_vars.MIRRTEXT ? 1 : 0));
+  bb_u8 (b, (uint8_t)dwg->header_vars.XCLIPFRAME);
+  bb_u8 (b, (uint8_t)(dwg->header_vars.ATTMODE <= 2 ? dwg->header_vars.ATTMODE : 1));
+  bb_f64 (b, dwg->header_vars.PEXTMIN.x);
+  bb_f64 (b, dwg->header_vars.PEXTMIN.y);
+  bb_f64 (b, dwg->header_vars.PEXTMIN.z);
+  bb_f64 (b, dwg->header_vars.PEXTMAX.x);
+  bb_f64 (b, dwg->header_vars.PEXTMAX.y);
+  bb_f64 (b, dwg->header_vars.PEXTMAX.z);
 
   /* 1. Layers */
   size_t lyr_cnt_pos = b->len;
@@ -2564,8 +3105,27 @@ serialize_dwg (Dwg_Data *dwg, ByteBuf *b)
           bb_u32 (b, nd);
           for (uint32_t d = 0; d < nd; d++)
             {
+              uint16_t sf = (uint16_t)lt->dashes[d].shape_flag;
               bb_f64 (b, lt->dashes[d].length);
-              bb_u16 (b, (uint16_t)lt->dashes[d].shape_flag);
+              bb_u16 (b, sf);
+              if ((sf & 0x06u) != 0)
+                {
+                  bb_u8 (b, 1);
+                  bb_u16 (b, (uint16_t)lt->dashes[d].complex_shapecode);
+                  resolve_style_name_or_empty (b, dwg, lt->dashes[d].style);
+                  bb_f64 (b, lt->dashes[d].scale > 0.0 ? lt->dashes[d].scale : 1.0);
+                  bb_f64 (b, lt->dashes[d].rotation);
+                  bb_f64 (b, lt->dashes[d].x_offset);
+                  bb_f64 (b, lt->dashes[d].y_offset);
+                  if ((sf & 0x02u) != 0 && lt->dashes[d].text)
+                    bb_ltype_dash_text (b, dwg, lt, lt->dashes[d].text);
+                  else
+                    bb_bytes (b, ENC_UTF8, NULL, 0);
+                }
+              else
+                {
+                  bb_u8 (b, 0);
+                }
             }
           lt_cnt++;
         }
@@ -2589,6 +3149,8 @@ serialize_dwg (Dwg_Data *dwg, ByteBuf *b)
           bb_dwg_text (b, dwg, st->bigfont_file);
           bb_f64 (b, st->width_factor > 0.0 ? st->width_factor : 1.0);
           bb_f64 (b, st->oblique_angle);
+          bb_f64 (b, (isfinite (st->text_size) && st->text_size >= 0.0) ? st->text_size : 0.0);
+          write_style_ttf_family (b, dwg, o);
           st_cnt++;
         }
     }
@@ -2673,6 +3235,10 @@ serialize_dwg (Dwg_Data *dwg, ByteBuf *b)
   bb_patch_u32 (b, blk_cnt_pos, blk_cnt);
   free (seen);
   owner_index_free (&oidx);
+
+  /* 7. INSERT / MINSERT spatial filters (XDW v5) */
+  emit_insert_spatial_filters (b, dwg);
+
   return b->oom ? -2 : 0;
 }
 

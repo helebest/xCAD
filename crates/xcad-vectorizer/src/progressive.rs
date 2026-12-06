@@ -25,6 +25,10 @@ pub const HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS: usize = 400_000;
 pub const HILBERT_SUBCHUNK_TARGET_PRIMS: usize = 250_000;
 /// Hard cap on total progressive tiles per layout (`frame_id = 1..=64` fits cleanly in 8-bit `entity_ref`).
 pub const MAX_PROGRESSIVE_TILES: usize = 64;
+/// High bit on pre-shift cell keys marking dedicated out-of-extents outlier buckets so far-flung
+/// outlier entities never contaminate real in-extents corner tiles' `bbox_rte` while preserving
+/// strictly increasing `u32` `hilbert_code` ordering (`(OUTLIER_HCODE_FLAG << 8) == 1 << 28`).
+const OUTLIER_HCODE_FLAG: u32 = 1 << 20;
 
 /// Normalizes a CAD `IMAGEDEF` path or uploaded raster filename to its canonical match key:
 /// splits on both `/` and `\`, takes the final segment, applies Unicode NFC normalization,
@@ -72,13 +76,15 @@ pub(crate) fn subchunk_hilbert_cells(
         })
         .collect();
 
-    // If oversized cells need more slots than currently free (e.g. a full 64-cell 8x8 grid
-    // containing a 2M-prim dense cell), coalesce adjacent tiny Hilbert neighbors whose combined
-    // load stays <= `target / 2` so oversized cells are never starved of split slots.
-    let needed_extra: usize = entries
+    // If oversized in-extents cells need more slots than currently free (e.g. a full 64-cell 8x8
+    // grid containing a 2M-prim dense cell), coalesce adjacent tiny Hilbert neighbors whose
+    // combined load stays <= `target / 2` so oversized in-extents cells are never starved of split
+    // slots. Out-of-extents outlier buckets (`OUTLIER_HCODE_FLAG`) must NOT force real in-extents
+    // cells to coalesce just to create extra split slots for far-flung outliers.
+    let needed_extra_core: usize = entries
         .iter()
-        .map(|&(_, _, _, ref ents, prims, _)| {
-            if prims > trigger_prims && ents.len() > 1 {
+        .map(|&(hcode, _, _, ref ents, prims, _)| {
+            if (hcode & OUTLIER_HCODE_FLAG) == 0 && prims > trigger_prims && ents.len() > 1 {
                 prims.div_ceil(target).min(ents.len()).saturating_sub(1)
             } else {
                 0
@@ -86,9 +92,15 @@ pub(crate) fn subchunk_hilbert_cells(
         })
         .sum();
     let tiny_merge_cap = (target / 2).max(1);
-    while max_tiles.saturating_sub(entries.len()) < needed_extra && entries.len() >= 2 {
+    while (entries.len() > max_tiles || max_tiles.saturating_sub(entries.len()) < needed_extra_core)
+        && entries.len() >= 2
+    {
         let mut best_pair: Option<(usize, usize)> = None;
         for i in 0..(entries.len() - 1) {
+            // Never merge an in-extents cell with a dedicated out-of-extents outlier bucket.
+            if (entries[i].0 & OUTLIER_HCODE_FLAG) != (entries[i + 1].0 & OUTLIER_HCODE_FLAG) {
+                continue;
+            }
             let p_a = entries[i].4;
             let p_b = entries[i + 1].4;
             if p_a > trigger_prims || p_b > trigger_prims {
@@ -110,32 +122,64 @@ pub(crate) fn subchunk_hilbert_cells(
         entries[idx].4 = entries[idx].4.saturating_add(next_entry.4);
     }
 
+    // Hard safety cap: if `entries.len() > max_tiles` (for example all 64 cells of an 8x8 grid
+    // are occupied plus dedicated outlier bucket(s)), coalesce the smallest adjacent same-partition
+    // pair first (falling back to any adjacent pair only if unavoidable) so `<= max_tiles` holds.
+    while entries.len() > max_tiles && entries.len() >= 2 {
+        let mut best_same: Option<(usize, usize)> = None;
+        let mut best_any: Option<(usize, usize)> = None;
+        for i in 0..(entries.len() - 1) {
+            let combined = entries[i].4.saturating_add(entries[i + 1].4);
+            if best_any.is_none_or(|(_, best_sum)| combined < best_sum) {
+                best_any = Some((i, combined));
+            }
+            if (entries[i].0 & OUTLIER_HCODE_FLAG) == (entries[i + 1].0 & OUTLIER_HCODE_FLAG)
+                && best_same.is_none_or(|(_, best_sum)| combined < best_sum)
+            {
+                best_same = Some((i, combined));
+            }
+        }
+        let Some((idx, _)) = best_same.or(best_any) else {
+            break;
+        };
+        let next_entry = entries.remove(idx + 1);
+        entries[idx].3.extend(next_entry.3);
+        entries[idx].4 = entries[idx].4.saturating_add(next_entry.4);
+    }
+
     let mut extra_budget = max_tiles.saturating_sub(entries.len());
     if extra_budget > 0 {
-        // Greedily allocate extra tile slots to oversized cells with the highest current
-        // primitives-per-chunk ratio (tie-breaking deterministically by ascending `hcode`).
-        while extra_budget > 0 {
-            let mut best_idx: Option<usize> = None;
-            let mut best_load: usize = 0;
-            for (i, &(_, _, _, ref ents, prims, chunks)) in entries.iter().enumerate() {
-                if prims <= trigger_prims || ents.len() <= chunks {
-                    continue;
+        // Greedily allocate extra tile slots to oversized in-extents cells FIRST, then use any
+        // leftover budget for oversized outlier buckets (`OUTLIER_HCODE_FLAG`), breaking ties
+        // deterministically by ascending `hcode`.
+        for want_outlier in [false, true] {
+            while extra_budget > 0 {
+                let mut best_idx: Option<usize> = None;
+                let mut best_load: usize = 0;
+                for (i, &(hcode, _, _, ref ents, prims, chunks)) in entries.iter().enumerate() {
+                    let is_outlier = (hcode & OUTLIER_HCODE_FLAG) != 0;
+                    if is_outlier != want_outlier {
+                        continue;
+                    }
+                    if prims <= trigger_prims || ents.len() <= chunks {
+                        continue;
+                    }
+                    let desired = prims.div_ceil(target).min(ents.len());
+                    if chunks >= desired {
+                        continue;
+                    }
+                    let load = prims.div_ceil(chunks);
+                    if load > best_load {
+                        best_load = load;
+                        best_idx = Some(i);
+                    }
                 }
-                let desired = prims.div_ceil(target).min(ents.len());
-                if chunks >= desired {
-                    continue;
-                }
-                let load = prims.div_ceil(chunks);
-                if load > best_load {
-                    best_load = load;
-                    best_idx = Some(i);
-                }
+                let Some(idx) = best_idx else {
+                    break;
+                };
+                entries[idx].5 += 1;
+                extra_budget -= 1;
             }
-            let Some(idx) = best_idx else {
-                break;
-            };
-            entries[idx].5 += 1;
-            extra_budget -= 1;
         }
     }
 
@@ -499,6 +543,23 @@ pub(crate) fn partition_progressive_layout_with_analytic(
     let extents_dy = (input.extents[3] - input.extents[1]).abs();
     let extents_diag = extents_dx.hypot(extents_dy) as f32;
 
+    // Identify entities that overlap the robust `wcs_extents` window (with a small 1% tolerance).
+    // Far-flung outlier entities lying completely outside `wcs_extents` must NOT outrank real
+    // in-extents geometry during `LOD0` backbone selection or pollute real Hilbert tile bboxes.
+    let ext_pad_x = extents_dx * 0.01 + 1.0e-6;
+    let ext_pad_y = extents_dy * 0.01 + 1.0e-6;
+    let in_extents: Vec<bool> = input
+        .raw_entities
+        .iter()
+        .map(|meta| {
+            meta.has_bounds
+                && meta.max_x >= input.extents[0] - ext_pad_x
+                && meta.min_x <= input.extents[2] + ext_pad_x
+                && meta.max_y >= input.extents[1] - ext_pad_y
+                && meta.min_y <= input.extents[3] + ext_pad_y
+        })
+        .collect();
+
     let ent_diags: Vec<f32> = input
         .xcf_entities
         .iter()
@@ -527,12 +588,16 @@ pub(crate) fn partition_progressive_layout_with_analytic(
     }
 
     // Tier 0b: Paper viewport border frames (`entity_kind == 13`) followed by `WIPEOUT` masks
-    // (`entity_kind == 9`), both bounded by `LOD0_TIER0_HARD_CAP_PRIMS` (`250,000`) so excess
-    // viewport borders or wipeouts spill into spatial tiles rather than bloating LOD0.
+    // (`entity_kind == 9`), both bounded by `LOD0_TIER0_HARD_CAP_PRIMS` (`250,000`) and
+    // restricted to in-extents entities so excess or far-flung outlier wipeouts spill cleanly
+    // into their own spatial tiles rather than bloating LOD0.
     let mut tier0_capped = lod0_prims >= LOD0_TIER0_HARD_CAP_PRIMS;
     for target_kind in [13u8, 9u8] {
         for (idx, ent) in input.raw_entities.iter().enumerate() {
-            if in_lod0[idx] || ent.entity_kind != target_kind {
+            if in_lod0[idx]
+                || ent.entity_kind != target_kind
+                || (ent.has_bounds && !in_extents[idx])
+            {
                 continue;
             }
             let cost = ent_prim_counts[idx];
@@ -573,10 +638,11 @@ pub(crate) fn partition_progressive_layout_with_analytic(
                 .then_with(|| a.cmp(b))
         };
 
-        // Tier 1: Structural layers >= 0.2% ExtentsDiag.
+        // Tier 1: Structural layers >= 0.2% ExtentsDiag (in-extents only).
         let mut tier1: Vec<usize> = (0..n_entities)
             .filter(|&i| {
                 !in_lod0[i]
+                    && in_extents[i]
                     && ent_diags[i] >= min_diag_02
                     && structural_flags
                         .get(input.raw_entities[i].layer_id as usize)
@@ -593,10 +659,11 @@ pub(crate) fn partition_progressive_layout_with_analytic(
             }
         }
 
-        // Tier 2: Large title text entities (height >= 0.4% ExtentsDiag).
+        // Tier 2: Large title text entities (height >= 0.4% ExtentsDiag, in-extents only).
         let mut tier2: Vec<usize> = (0..n_entities)
             .filter(|&i| {
                 !in_lod0[i]
+                    && in_extents[i]
                     && (input.raw_entities[i].entity_kind == 10
                         || input.raw_entities[i].entity_kind == 11)
                     && input.raw_entities[i].max_text_height >= min_title_h
@@ -611,9 +678,9 @@ pub(crate) fn partition_progressive_layout_with_analytic(
             }
         }
 
-        // Tier 3: Remaining entities >= 0.2% ExtentsDiag.
+        // Tier 3: Remaining in-extents entities >= 0.2% ExtentsDiag.
         let mut tier3: Vec<usize> = (0..n_entities)
-            .filter(|&i| !in_lod0[i] && ent_diags[i] >= min_diag_02)
+            .filter(|&i| !in_lod0[i] && in_extents[i] && ent_diags[i] >= min_diag_02)
             .collect();
         tier3.sort_unstable_by(cmp_det);
         for i in tier3 {
@@ -666,7 +733,15 @@ pub(crate) fn partition_progressive_layout_with_analytic(
             };
             let gx = ((u * f64::from(grid_dim)).floor() as u32).min(grid_dim - 1);
             let gy = ((v * f64::from(grid_dim)).floor() as u32).min(grid_dim - 1);
-            let hcode = xy_to_hilbert(grid_dim, gx, gy);
+            let base_hcode = xy_to_hilbert(grid_dim, gx, gy);
+            // Isolate out-of-extents outlier entities into dedicated outlier Hilbert buckets so
+            // they never inflate edge cells' `bbox_rte` or force unnecessary tile fetches when
+            // viewing the robust drawing core.
+            let hcode = if meta.has_bounds && !in_extents[idx] {
+                OUTLIER_HCODE_FLAG | base_hcode
+            } else {
+                base_hcode
+            };
             cell_entities
                 .entry(hcode)
                 .or_insert_with(|| (gx as u8, gy as u8, Vec::new()))

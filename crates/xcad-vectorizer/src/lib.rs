@@ -10,6 +10,7 @@ pub mod pat;
 pub mod progressive;
 pub mod text_layout;
 pub mod triangulate;
+pub mod xclip;
 
 use crate::analytic::{
     bulge_arc_params, clean_closed_loop, closed_lwpolyline_metrics, ellipse_area_and_perimeter,
@@ -17,8 +18,10 @@ use crate::analytic::{
 };
 
 use crate::linetype::{
-    compute_effective_ltscale, expand_linetype_polyline, is_patterned_linetype, LinetypeTable,
-    StyledSegment,
+    compute_effective_ltscale, expand_linetype_path_spans, expand_linetype_path_spans_with_budget,
+    expand_linetype_polyline_with_complex, expand_linetype_polyline_with_complex_budget,
+    is_patterned_linetype_with_complex, truncate_ltype_text, ComplexTextPlacement, LinetypeTable,
+    LinetypeTextBudget, StyledSegment, StyledSpan, MAX_LTYPE_SINGLE_TEXT_BYTES,
 };
 use crate::pat::{clip_hatch_pattern_ocs_filtered, HatchClipOutcome, PatLibrary, ResolvedPattern};
 use crate::progressive::{
@@ -31,11 +34,19 @@ pub use crate::progressive::{
     MAX_PROGRESSIVE_TILES, TILE_GRID_8X8_THRESHOLD_PRIMS,
 };
 use crate::text_layout::{
-    route_mtext, route_single_line_text_for_style, RoutedCharBox, TextFontResources,
+    is_truetype_cjk_style, measure_single_line_text_width, route_mtext_with_ttf,
+    route_single_line_text_for_style_with_ttf, RoutedCharBox, TextFontResources,
 };
 use crate::triangulate::{
     normalize_hatch_rings_for_pattern, normalize_hatch_shapes_styled,
     triangulate_hatch_loops_styled, triangulate_single_ring,
+};
+use crate::xclip::{
+    clip_polygon_wcs_on_plane, clip_segment_params_wcs3, clip_segment_wcs_on_plane,
+    clip_simple_rings_no_earcut_on_plane, clip_text_quad_bounds_wcs_on_plane,
+    clip_triangle_wcs_on_plane, intersect_polygon_2d, is_wcs_aabb_culled_on_plane,
+    is_wcs_aabb_strictly_inside_clip_on_plane, polygon_strictly_contains_polygon,
+    subtract_polygon_2d, ClipVolume, Mat4d,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
@@ -285,6 +296,7 @@ struct ResolvedStyle {
     layer_id: u16,
     layer_frozen: bool,
     layer_visible: bool,
+    layer_plottable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -298,6 +310,15 @@ struct RawLinePrim {
     raw_order: u64,
     flags: u8,
     entity_idx: u32,
+}
+
+/// Candidate 1-px hairline centerline recorded alongside opaque wide-polyline `TRI0` ribbons.
+/// Promoted to `LIN0` after layout extents are finalized iff `eff_width < layout_span / 250.0`,
+/// preventing sub-pixel MSAA dimming when ribbons shrink below 1 px at extents or moderate zoom.
+#[derive(Clone, Debug)]
+struct RawWideCenterline {
+    line: RawLinePrim,
+    eff_width: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -446,8 +467,15 @@ struct RawRingPrim {
     flags: u8,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TopLevelModelEntity {
+    bbox: [f64; 4],
+    prim_count: usize,
+}
+
 struct LayoutCollector {
     lines: Vec<RawLinePrim>,
+    wide_centerlines: Vec<RawWideCenterline>,
     tris: Vec<RawTriPrim>,
     texts: Vec<RawTextPrim>,
     images: Vec<RawImagePrim>,
@@ -458,6 +486,11 @@ struct LayoutCollector {
     search_runs: Vec<RawSearchRun>,
     referenced_rasters: BTreeSet<String>,
     entities: Vec<RawEntityMeta>,
+    /// Per-top-level Model Space entity aggregate WCS bbox & primitive count, used for
+    /// entity-level outlier-resistant extents so a single stray `INSERT` expanding into
+    /// hundreds of thousands of child primitives counts as one top-level entity.
+    top_level_model_entities: Vec<TopLevelModelEntity>,
+    active_top_level_bbox: Option<[f64; 4]>,
     next_order: u64,
     expanded_blocks: usize,
     max_primitives: usize,
@@ -478,12 +511,20 @@ struct LayoutCollector {
     empty_proxy_stubs: HashSet<(usize, usize)>,
     /// Cumulative `CHR0` character box counter enforcing `MAX_SEARCH_CHAR_BOXES`.
     total_search_char_boxes: usize,
+    /// Active nested `XCLIP` (`SPATIAL_FILTER`) clip stack in Model WCS coordinates.
+    clip_stack: Vec<ClipVolume>,
+    /// Active entity plane `z(wx, wy) = a * wx + b * wy + c` in Model WCS for 3D-aware XCLIP.
+    active_z_plane: [f64; 3],
+    /// Deferred Paper-Space viewport projection applied AFTER Model-WCS `XCLIP` clipping.
+    /// Stores `(proj, [a, b, c])` where `z(wx, wy) = a * wx + b * wy + c`.
+    deferred_proj: Option<(ViewportProjection, [f64; 3])>,
 }
 
 impl LayoutCollector {
     fn new(max_primitives: usize, max_blocks: usize) -> Self {
         Self {
             lines: Vec::new(),
+            wide_centerlines: Vec::new(),
             tris: Vec::new(),
             texts: Vec::new(),
             images: Vec::new(),
@@ -494,6 +535,8 @@ impl LayoutCollector {
             search_runs: Vec::new(),
             referenced_rasters: BTreeSet::new(),
             entities: Vec::new(),
+            top_level_model_entities: Vec::new(),
+            active_top_level_bbox: None,
             next_order: 1,
             expanded_blocks: 0,
             max_primitives,
@@ -507,6 +550,19 @@ impl LayoutCollector {
             cumulative_hatch_segments: 0,
             empty_proxy_stubs: HashSet::new(),
             total_search_char_boxes: 0,
+            clip_stack: Vec::new(),
+            active_z_plane: [0.0, 0.0, 0.0],
+            deferred_proj: None,
+        }
+    }
+
+    #[inline]
+    fn project_deferred(&self, p: [f64; 2]) -> [f64; 2] {
+        if let Some((proj, zp)) = self.deferred_proj {
+            let z = zp[0] * p[0] + zp[1] * p[1] + zp[2];
+            proj.wcs_to_layout([p[0], p[1], z])
+        } else {
+            p
         }
     }
 
@@ -547,23 +603,68 @@ impl LayoutCollector {
         Ok(())
     }
 
-    fn push_arc(&mut self, prim: RawArcPrim) -> Result<(), VectorizeError> {
+    fn push_arc(&mut self, mut prim: RawArcPrim) -> Result<bool, VectorizeError> {
         if !is_sane_wcs_pt(prim.center_out)
             || !prim.radius_out.is_finite()
             || prim.radius_out <= 1.0e-9
             || prim.radius_out > MAX_SANE_WCS_COORD
         {
-            return Ok(());
+            return Ok(false);
         }
-        let [ax0, ay0, ax1, ay1] = swept_arc_bbox_f64(
+        let is_full = (prim.flags & ARC_FLAG_FULL_CIRCLE) != 0;
+        let mut bbox = swept_arc_bbox_f64(
             prim.center_out,
             prim.radius_out,
             prim.start_angle_rad,
             prim.sweep_angle_rad,
-            (prim.flags & ARC_FLAG_FULL_CIRCLE) != 0,
+            is_full,
         );
+        if !self.clip_stack.is_empty() {
+            // Retain exact analytic ARC0 only when the entire arc is strictly inside all active
+            // XCLIP volumes; partially-clipped arcs return `false` so callers fall back to clipped SEG0.
+            if !is_wcs_aabb_strictly_inside_clip_on_plane(
+                bbox,
+                self.active_z_plane,
+                &self.clip_stack,
+            ) {
+                return Ok(false);
+            }
+            if self.deferred_proj.is_some() {
+                let Some(proj_arc) = extract_conformal_arc(
+                    prim.center_out,
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    prim.radius_out,
+                    prim.start_angle_rad,
+                    prim.sweep_angle_rad,
+                    is_full,
+                    &|p| self.project_deferred(p),
+                ) else {
+                    return Ok(false);
+                };
+                prim.center_out = proj_arc.center_out;
+                prim.radius_out = proj_arc.radius_out;
+                prim.start_angle_rad = proj_arc.start_angle_rad;
+                prim.sweep_angle_rad = proj_arc.sweep_angle_rad;
+                if !is_sane_wcs_pt(prim.center_out)
+                    || !prim.radius_out.is_finite()
+                    || prim.radius_out <= 1.0e-9
+                    || prim.radius_out > MAX_SANE_WCS_COORD
+                {
+                    return Ok(false);
+                }
+                bbox = swept_arc_bbox_f64(
+                    prim.center_out,
+                    prim.radius_out,
+                    prim.start_angle_rad,
+                    prim.sweep_angle_rad,
+                    is_full,
+                );
+            }
+        }
+        let [ax0, ay0, ax1, ay1] = bbox;
         if self.culled_by_viewport(ax0, ay0, ax1, ay1) {
-            return Ok(());
+            return Ok(true);
         }
         self.check_analytic_budget(1)?;
         if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
@@ -571,10 +672,37 @@ impl LayoutCollector {
             ent.include_pt([ax1, ay1]);
         }
         self.arcs.push(prim);
-        Ok(())
+        Ok(true)
     }
 
     fn push_snap_seg(&mut self, prim: RawSnapSegPrim) -> Result<(), VectorizeError> {
+        if !is_sane_wcs_pt(prim.p0) || !is_sane_wcs_pt(prim.p1) {
+            return Ok(());
+        }
+        if !self.clip_stack.is_empty() {
+            let clipped =
+                clip_segment_wcs_on_plane(prim.p0, prim.p1, self.active_z_plane, &self.clip_stack);
+            for (p0, p1) in clipped {
+                let q0 = self.project_deferred(p0);
+                let q1 = self.project_deferred(p1);
+                self.push_snap_seg_unclipped(RawSnapSegPrim {
+                    p0: q0,
+                    p1: q1,
+                    ..prim
+                })?;
+            }
+            return Ok(());
+        }
+        let q0 = self.project_deferred(prim.p0);
+        let q1 = self.project_deferred(prim.p1);
+        self.push_snap_seg_unclipped(RawSnapSegPrim {
+            p0: q0,
+            p1: q1,
+            ..prim
+        })
+    }
+
+    fn push_snap_seg_unclipped(&mut self, prim: RawSnapSegPrim) -> Result<(), VectorizeError> {
         if !is_sane_wcs_pt(prim.p0) || !is_sane_wcs_pt(prim.p1) {
             return Ok(());
         }
@@ -595,7 +723,7 @@ impl LayoutCollector {
         Ok(())
     }
 
-    fn push_ring(&mut self, prim: RawRingPrim) -> Result<(), VectorizeError> {
+    fn push_ring_unclipped(&mut self, prim: RawRingPrim) -> Result<(), VectorizeError> {
         if prim.loops.is_empty()
             || !prim.area_f64.is_finite()
             || prim.area_f64 < 0.0
@@ -624,6 +752,225 @@ impl LayoutCollector {
         }
         self.rings.push(prim);
         Ok(())
+    }
+
+    fn push_ring(&mut self, mut prim: RawRingPrim) -> Result<(), VectorizeError> {
+        if prim.loops.is_empty()
+            || !prim.area_f64.is_finite()
+            || prim.area_f64 < 0.0
+            || !prim.perimeter_f64.is_finite()
+            || prim.perimeter_f64 < 0.0
+            || !is_sane_wcs_pt([prim.bbox_out[0], prim.bbox_out[1]])
+            || !is_sane_wcs_pt([prim.bbox_out[2], prim.bbox_out[3]])
+            || !is_sane_wcs_pt(prim.centroid_out)
+        {
+            return Ok(());
+        }
+        if !self.clip_stack.is_empty() {
+            let strictly_inside_by_aabb = is_wcs_aabb_strictly_inside_clip_on_plane(
+                prim.bbox_out,
+                self.active_z_plane,
+                &self.clip_stack,
+            );
+            // When an inverted clip hole overlaps the ring's AABB (e.g. inside a concave notch or
+            // between disjoint hatch islands) without touching ANY contour loop, every loop is
+            // strictly disjoint from every inverted hole and the ring remains completely unchanged.
+            let mut remaining_pair_ops = MAX_DISJOINT_PAIR_OPS;
+            let unchanged_by_disjoint_inverted_clips = !strictly_inside_by_aabb
+                && self.clip_stack.iter().all(ClipVolume::is_inverted)
+                && self.clip_stack.iter().all(|vol| {
+                    let hole_wcs = vol.boundary_wcs_on_plane(self.active_z_plane);
+                    all_loops_strictly_disjoint(&prim.loops, &hole_wcs, &mut remaining_pair_ops)
+                });
+            if strictly_inside_by_aabb || unchanged_by_disjoint_inverted_clips {
+                if self.deferred_proj.is_some() {
+                    let o = self.project_deferred([0.0, 0.0]);
+                    let ux = self.project_deferred([1.0, 0.0]);
+                    let vy = self.project_deferred([0.0, 1.0]);
+                    let du = [ux[0] - o[0], ux[1] - o[1]];
+                    let dv = [vy[0] - o[0], vy[1] - o[1]];
+                    let jac_det = (du[0] * dv[1] - du[1] * dv[0]).abs();
+                    if !jac_det.is_finite() || jac_det <= 1.0e-18 {
+                        return Ok(());
+                    }
+                    let lu = du[0].hypot(du[1]);
+                    let lv = dv[0].hypot(dv[1]);
+                    let dot_uv = du[0] * dv[0] + du[1] * dv[1];
+                    let is_similarity = (lu - lv).abs() <= 1.0e-6 * lu.max(lv).max(1.0)
+                        && dot_uv.abs() <= 1.0e-6 * lu * lv;
+                    let mut proj_loops = Vec::with_capacity(prim.loops.len());
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    let mut perim = 0.0_f64;
+                    for lp in &prim.loops {
+                        let mapped: Vec<[f64; 2]> =
+                            lp.iter().map(|&p| self.project_deferred(p)).collect();
+                        if mapped.len() < 3 || !mapped.iter().all(|&p| is_sane_wcs_pt(p)) {
+                            continue;
+                        }
+                        for i in 0..mapped.len() {
+                            let a = mapped[i];
+                            let b = mapped[(i + 1) % mapped.len()];
+                            min_x = min_x.min(a[0]);
+                            min_y = min_y.min(a[1]);
+                            max_x = max_x.max(a[0]);
+                            max_y = max_y.max(a[1]);
+                            perim += (b[0] - a[0]).hypot(b[1] - a[1]);
+                        }
+                        proj_loops.push(mapped);
+                    }
+                    if proj_loops.is_empty() || !min_x.is_finite() {
+                        return Ok(());
+                    }
+                    prim.loops = proj_loops;
+                    prim.bbox_out = [min_x, min_y, max_x, max_y];
+                    prim.area_f64 *= jac_det;
+                    prim.perimeter_f64 = if is_similarity {
+                        prim.perimeter_f64 * 0.5 * (lu + lv)
+                    } else {
+                        perim
+                    };
+                    prim.centroid_out = self.project_deferred(prim.centroid_out);
+                }
+                return self.push_ring_unclipped(prim);
+            }
+            // Partially clipped single-loop ring:
+            // - For inverted clips: NEVER emit earcut triangle shards as separate RNG0 rooms.
+            //   When a single convex inverted hole lies strictly inside the outer ring, emit ONE
+            //   multi-loop holed `RawRingPrim`; otherwise suppress `RNG0`.
+            // - For non-inverted clips: clip cleanly without earcutting holes into shards.
+            if prim.loops.len() == 1 {
+                if self.clip_stack.iter().any(ClipVolume::is_inverted) {
+                    if self.clip_stack.len() == 1
+                        && self.clip_stack[0].is_inverted()
+                        && self.clip_stack[0].is_convex()
+                    {
+                        let hole_wcs =
+                            self.clip_stack[0].boundary_wcs_on_plane(self.active_z_plane);
+                        let contain_ops = prim.loops[0].len().saturating_mul(hole_wcs.len());
+                        if contain_ops <= remaining_pair_ops
+                            && polygon_strictly_contains_polygon(&prim.loops[0], &hole_wcs)
+                        {
+                            let outer_mapped: Vec<[f64; 2]> = prim.loops[0]
+                                .iter()
+                                .map(|&p| self.project_deferred(p))
+                                .collect();
+                            let hole_mapped: Vec<[f64; 2]> = hole_wcs
+                                .into_iter()
+                                .map(|p| self.project_deferred(p))
+                                .collect();
+                            let outer_loop = clean_closed_loop(&outer_mapped);
+                            let hole_loop = clean_closed_loop(&hole_mapped);
+                            if outer_loop.len() >= 3 && hole_loop.len() >= 3 {
+                                // Preserve analytic outer metrics (exact pi*r^2 / 2*pi*r for
+                                // circles/arcs in Model Space and similarity viewports) instead
+                                // of degrading to inscribed-polygon loop_metrics.
+                                let (_, tess_p_o, _, tess_bbox_o) =
+                                    crate::analytic::loop_metrics(&outer_loop);
+                                let (a_o, p_o, c_o, bbox_o) = if self.deferred_proj.is_some() {
+                                    let o = self.project_deferred([0.0, 0.0]);
+                                    let ux = self.project_deferred([1.0, 0.0]);
+                                    let vy = self.project_deferred([0.0, 1.0]);
+                                    let du = [ux[0] - o[0], ux[1] - o[1]];
+                                    let dv = [vy[0] - o[0], vy[1] - o[1]];
+                                    let jac_det = (du[0] * dv[1] - du[1] * dv[0]).abs();
+                                    if !jac_det.is_finite() || jac_det <= 1.0e-18 {
+                                        return Ok(());
+                                    }
+                                    let lu = du[0].hypot(du[1]);
+                                    let lv = dv[0].hypot(dv[1]);
+                                    let dot_uv = du[0] * dv[0] + du[1] * dv[1];
+                                    let is_similarity = (lu - lv).abs()
+                                        <= 1.0e-6 * lu.max(lv).max(1.0)
+                                        && dot_uv.abs() <= 1.0e-6 * lu * lv;
+                                    let p_outer = if is_similarity {
+                                        prim.perimeter_f64 * 0.5 * (lu + lv)
+                                    } else {
+                                        tess_p_o
+                                    };
+                                    (
+                                        prim.area_f64 * jac_det,
+                                        p_outer,
+                                        self.project_deferred(prim.centroid_out),
+                                        tess_bbox_o,
+                                    )
+                                } else {
+                                    (
+                                        prim.area_f64,
+                                        prim.perimeter_f64,
+                                        prim.centroid_out,
+                                        prim.bbox_out,
+                                    )
+                                };
+                                let (signed_a_h, p_h, c_h, _) =
+                                    crate::analytic::loop_metrics(&hole_loop);
+                                let a_h = signed_a_h.abs();
+                                let net_area = a_o - a_h;
+                                if net_area > 1.0e-12
+                                    && c_o[0].is_finite()
+                                    && c_o[1].is_finite()
+                                    && c_h[0].is_finite()
+                                    && c_h[1].is_finite()
+                                {
+                                    let centroid = [
+                                        (a_o * c_o[0] - a_h * c_h[0]) / net_area,
+                                        (a_o * c_o[1] - a_h * c_h[1]) / net_area,
+                                    ];
+                                    self.push_ring_unclipped(RawRingPrim {
+                                        bbox_out: bbox_o,
+                                        area_f64: net_area,
+                                        perimeter_f64: p_o + p_h,
+                                        centroid_out: centroid,
+                                        loops: vec![outer_loop, hole_loop],
+                                        entity_idx: prim.entity_idx,
+                                        layer_id: prim.layer_id,
+                                        viewport_id: prim.viewport_id,
+                                        flags: prim.flags | RING_FLAG_HAS_HOLES,
+                                    })?;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
+                let pieces = clip_simple_rings_no_earcut_on_plane(
+                    &prim.loops[0],
+                    self.active_z_plane,
+                    &self.clip_stack,
+                );
+                for piece_wcs in pieces {
+                    let mapped: Vec<[f64; 2]> = piece_wcs
+                        .into_iter()
+                        .map(|p| self.project_deferred(p))
+                        .collect();
+                    let ring_loop = clean_closed_loop(&mapped);
+                    if ring_loop.len() < 3 {
+                        continue;
+                    }
+                    let (signed_area, perimeter_f64, centroid_out, bbox_out) =
+                        crate::analytic::loop_metrics(&ring_loop);
+                    let area_f64 = signed_area.abs();
+                    if area_f64 > 1.0e-12 {
+                        self.push_ring_unclipped(RawRingPrim {
+                            bbox_out,
+                            area_f64,
+                            perimeter_f64,
+                            centroid_out,
+                            loops: vec![ring_loop],
+                            entity_idx: prim.entity_idx,
+                            layer_id: prim.layer_id,
+                            viewport_id: prim.viewport_id,
+                            flags: prim.flags & !RING_FLAG_HAS_HOLES,
+                        })?;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        self.push_ring_unclipped(prim)
     }
 
     fn record_block_instance(&mut self) -> Result<(), VectorizeError> {
@@ -658,6 +1005,17 @@ impl LayoutCollector {
             self.max_x = self.max_x.max(p[0]);
             self.min_y = self.min_y.min(p[1]);
             self.max_y = self.max_y.max(p[1]);
+        }
+        match &mut self.active_top_level_bbox {
+            Some(b) => {
+                b[0] = b[0].min(p[0]);
+                b[1] = b[1].min(p[1]);
+                b[2] = b[2].max(p[0]);
+                b[3] = b[3].max(p[1]);
+            }
+            None => {
+                self.active_top_level_bbox = Some([p[0], p[1], p[0], p[1]]);
+            }
         }
     }
 
@@ -710,7 +1068,125 @@ impl LayoutCollector {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn push_wide_ribbon_centerline(
+        &mut self,
+        p0: [f64; 2],
+        p1: [f64; 2],
+        edge_left: [f64; 2],
+        edge_right: [f64; 2],
+        style: ResolvedStyle,
+        viewport_id: u8,
+        raw_order: u64,
+        entity_idx: u32,
+    ) {
+        // Only opaque ribbons need a hairline backup; translucent ribbons would double-blend.
+        if style.rgba[3] < 255 || self.wide_centerlines.len() >= self.max_primitives {
+            return;
+        }
+        if !is_sane_wcs_pt(p0)
+            || !is_sane_wcs_pt(p1)
+            || !is_sane_wcs_pt(edge_left)
+            || !is_sane_wcs_pt(edge_right)
+        {
+            return;
+        }
+        let el = self.project_deferred(edge_left);
+        let er = self.project_deferred(edge_right);
+        let eff_width = (el[0] - er[0]).hypot(el[1] - er[1]);
+        if !eff_width.is_finite() || eff_width <= 1.0e-9 {
+            return;
+        }
+        // Carry `LINE_FLAG_LINETYPE_DASH` so `xcad-core::snap` (`LIN0_SKIP_MASK`) skips this
+        // visual hairline backup and relies exclusively on the logical `SEG0` / `ARC0` emitted
+        // by the wide polyline (zero double-counting in snap/length measurement).
+        let flags = LINE_FLAG_LINETYPE_DASH | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        let template = RawLinePrim {
+            p0,
+            p1,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            lwt_01mm: 0,
+            raw_order,
+            flags,
+            entity_idx,
+        };
+        if !self.clip_stack.is_empty() {
+            let clipped = clip_segment_wcs_on_plane(p0, p1, self.active_z_plane, &self.clip_stack);
+            for (cp0, cp1) in clipped {
+                let q0 = self.project_deferred(cp0);
+                let q1 = self.project_deferred(cp1);
+                self.push_wide_ribbon_centerline_unclipped(
+                    RawLinePrim {
+                        p0: q0,
+                        p1: q1,
+                        ..template
+                    },
+                    eff_width,
+                );
+            }
+        } else {
+            let q0 = self.project_deferred(p0);
+            let q1 = self.project_deferred(p1);
+            self.push_wide_ribbon_centerline_unclipped(
+                RawLinePrim {
+                    p0: q0,
+                    p1: q1,
+                    ..template
+                },
+                eff_width,
+            );
+        }
+    }
+
+    fn push_wide_ribbon_centerline_unclipped(&mut self, line: RawLinePrim, eff_width: f64) {
+        if self.wide_centerlines.len() >= self.max_primitives
+            || !is_sane_wcs_pt(line.p0)
+            || !is_sane_wcs_pt(line.p1)
+        {
+            return;
+        }
+        if self.culled_by_viewport(
+            line.p0[0].min(line.p1[0]),
+            line.p0[1].min(line.p1[1]),
+            line.p0[0].max(line.p1[0]),
+            line.p0[1].max(line.p1[1]),
+        ) {
+            return;
+        }
+        self.wide_centerlines
+            .push(RawWideCenterline { line, eff_width });
+    }
+
     fn push_line(&mut self, prim: RawLinePrim) -> Result<(), VectorizeError> {
+        if !is_sane_wcs_pt(prim.p0) || !is_sane_wcs_pt(prim.p1) {
+            return Ok(());
+        }
+        if !self.clip_stack.is_empty() {
+            let clipped =
+                clip_segment_wcs_on_plane(prim.p0, prim.p1, self.active_z_plane, &self.clip_stack);
+            for (p0, p1) in clipped {
+                let q0 = self.project_deferred(p0);
+                let q1 = self.project_deferred(p1);
+                self.push_line_unclipped(RawLinePrim {
+                    p0: q0,
+                    p1: q1,
+                    ..prim
+                })?;
+            }
+            return Ok(());
+        }
+        let q0 = self.project_deferred(prim.p0);
+        let q1 = self.project_deferred(prim.p1);
+        self.push_line_unclipped(RawLinePrim {
+            p0: q0,
+            p1: q1,
+            ..prim
+        })
+    }
+
+    fn push_line_unclipped(&mut self, prim: RawLinePrim) -> Result<(), VectorizeError> {
         if !is_sane_wcs_pt(prim.p0) || !is_sane_wcs_pt(prim.p1) {
             return Ok(());
         }
@@ -744,6 +1220,40 @@ impl LayoutCollector {
         if !is_sane_wcs_pt(prim.v0) || !is_sane_wcs_pt(prim.v1) || !is_sane_wcs_pt(prim.v2) {
             return Ok(());
         }
+        if !self.clip_stack.is_empty() {
+            let clipped = clip_triangle_wcs_on_plane(
+                [prim.v0, prim.v1, prim.v2],
+                self.active_z_plane,
+                &self.clip_stack,
+            );
+            for [v0, v1, v2] in clipped {
+                let q0 = self.project_deferred(v0);
+                let q1 = self.project_deferred(v1);
+                let q2 = self.project_deferred(v2);
+                self.push_tri_unclipped(RawTriPrim {
+                    v0: q0,
+                    v1: q1,
+                    v2: q2,
+                    ..prim
+                })?;
+            }
+            return Ok(());
+        }
+        let q0 = self.project_deferred(prim.v0);
+        let q1 = self.project_deferred(prim.v1);
+        let q2 = self.project_deferred(prim.v2);
+        self.push_tri_unclipped(RawTriPrim {
+            v0: q0,
+            v1: q1,
+            v2: q2,
+            ..prim
+        })
+    }
+
+    fn push_tri_unclipped(&mut self, prim: RawTriPrim) -> Result<(), VectorizeError> {
+        if !is_sane_wcs_pt(prim.v0) || !is_sane_wcs_pt(prim.v1) || !is_sane_wcs_pt(prim.v2) {
+            return Ok(());
+        }
         if self.culled_by_viewport(
             prim.v0[0].min(prim.v1[0]).min(prim.v2[0]),
             prim.v0[1].min(prim.v1[1]).min(prim.v2[1]),
@@ -773,7 +1283,7 @@ impl LayoutCollector {
         Ok(())
     }
 
-    fn push_text(&mut self, prim: RawTextPrim) -> Result<(), VectorizeError> {
+    fn push_text(&mut self, mut prim: RawTextPrim) -> Result<(), VectorizeError> {
         if !is_sane_wcs_pt(prim.anchor)
             || !is_sane_wcs_pt(prim.basis_u)
             || !is_sane_wcs_pt(prim.basis_v)
@@ -798,22 +1308,81 @@ impl LayoutCollector {
         if !corners.iter().all(|&c| is_sane_wcs_pt(c)) {
             return Ok(());
         }
+        let clipped_bounds = if !self.clip_stack.is_empty() {
+            let Some(b) =
+                clip_text_quad_bounds_wcs_on_plane(corners, self.active_z_plane, &self.clip_stack)
+            else {
+                return Ok(());
+            };
+            Some(b)
+        } else {
+            None
+        };
+
+        // Project anchor/basis into Paper Space if deferred viewport projection is active.
+        if self.deferred_proj.is_some() {
+            let a_out = self.project_deferred(prim.anchor);
+            let u_out = self.project_deferred([
+                prim.anchor[0] + prim.basis_u[0],
+                prim.anchor[1] + prim.basis_u[1],
+            ]);
+            let v_out = self.project_deferred([
+                prim.anchor[0] + prim.basis_v[0],
+                prim.anchor[1] + prim.basis_v[1],
+            ]);
+            prim.anchor = a_out;
+            prim.basis_u = [u_out[0] - a_out[0], u_out[1] - a_out[1]];
+            prim.basis_v = [v_out[0] - a_out[0], v_out[1] - a_out[1]];
+            if !is_sane_wcs_pt(prim.anchor)
+                || !is_sane_wcs_pt(prim.basis_u)
+                || !is_sane_wcs_pt(prim.basis_v)
+            {
+                return Ok(());
+            }
+        }
+
+        let bound_pts: [[f64; 2]; 4] = if let Some([bx0, by0, bx1, by1]) = clipped_bounds {
+            [
+                self.project_deferred([bx0, by0]),
+                self.project_deferred([bx1, by0]),
+                self.project_deferred([bx0, by1]),
+                self.project_deferred([bx1, by1]),
+            ]
+        } else {
+            let u_out = [prim.basis_u[0] * adv, prim.basis_u[1] * adv];
+            let v_out = prim.basis_v;
+            [
+                prim.anchor,
+                [prim.anchor[0] + u_out[0], prim.anchor[1] + u_out[1]],
+                [prim.anchor[0] + v_out[0], prim.anchor[1] + v_out[1]],
+                [
+                    prim.anchor[0] + u_out[0] + v_out[0],
+                    prim.anchor[1] + u_out[1] + v_out[1],
+                ],
+            ]
+        };
+        if !bound_pts.iter().all(|&c| is_sane_wcs_pt(c)) {
+            return Ok(());
+        }
+
+        let u_out = [prim.basis_u[0] * adv, prim.basis_u[1] * adv];
+        let v_out = prim.basis_v;
         let cull_corners = [
             [
-                prim.anchor[0] - 0.5 * v_vec[0],
-                prim.anchor[1] - 0.5 * v_vec[1],
+                prim.anchor[0] - 0.5 * v_out[0],
+                prim.anchor[1] - 0.5 * v_out[1],
             ],
             [
-                prim.anchor[0] + u_vec[0] - 0.5 * v_vec[0],
-                prim.anchor[1] + u_vec[1] - 0.5 * v_vec[1],
+                prim.anchor[0] + u_out[0] - 0.5 * v_out[0],
+                prim.anchor[1] + u_out[1] - 0.5 * v_out[1],
             ],
             [
-                prim.anchor[0] + 1.25 * v_vec[0],
-                prim.anchor[1] + 1.25 * v_vec[1],
+                prim.anchor[0] + 1.25 * v_out[0],
+                prim.anchor[1] + 1.25 * v_out[1],
             ],
             [
-                prim.anchor[0] + u_vec[0] + 1.25 * v_vec[0],
-                prim.anchor[1] + u_vec[1] + 1.25 * v_vec[1],
+                prim.anchor[0] + u_out[0] + 1.25 * v_out[0],
+                prim.anchor[1] + u_out[1] + 1.25 * v_out[1],
             ],
         ];
         if self.culled_by_viewport(
@@ -838,12 +1407,12 @@ impl LayoutCollector {
         }
         self.check_prim_budget(1)?;
         if prim.viewport_id == 0 {
-            for c in corners {
+            for c in bound_pts {
                 self.include_layout_pt(c);
             }
         }
         if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
-            for c in corners {
+            for c in bound_pts {
                 ent.include_pt(c);
             }
             ent.mix_f64(prim.anchor[0]);
@@ -882,6 +1451,114 @@ impl LayoutCollector {
         if !corners.iter().all(|&c| is_sane_wcs_pt(c)) {
             return Ok(());
         }
+
+        if !self.clip_stack.is_empty() {
+            // Intersect/subtract the image boundary (and any entity-level clip polygon) against the
+            // active XCLIP stack so raster images clip cleanly without leaking unclipped bounds.
+            let img_rect = [corners[0], corners[1], corners[3], corners[2]];
+            let base_polys: Vec<Vec<[f64; 2]>> = if prim.clip_polygon.len() >= 3 {
+                if (prim.flags & IMG_FLAG_CLIP_INVERTED) != 0 {
+                    subtract_polygon_2d(&img_rect, &prim.clip_polygon)
+                } else {
+                    intersect_polygon_2d(&img_rect, &prim.clip_polygon)
+                }
+            } else {
+                vec![img_rect.to_vec()]
+            };
+
+            let mut clipped_rings: Vec<Vec<[f64; 2]>> = Vec::new();
+            for poly in &base_polys {
+                clipped_rings.extend(clip_polygon_wcs_on_plane(
+                    poly,
+                    self.active_z_plane,
+                    &self.clip_stack,
+                ));
+            }
+            if clipped_rings.is_empty() {
+                return Ok(());
+            }
+
+            let origin_out = self.project_deferred(prim.origin);
+            let pu_out = self.project_deferred([
+                prim.origin[0] + prim.u_extent[0],
+                prim.origin[1] + prim.u_extent[1],
+            ]);
+            let pv_out = self.project_deferred([
+                prim.origin[0] + prim.v_extent[0],
+                prim.origin[1] + prim.v_extent[1],
+            ]);
+            let u_extent_out = [pu_out[0] - origin_out[0], pu_out[1] - origin_out[1]];
+            let v_extent_out = [pv_out[0] - origin_out[0], pv_out[1] - origin_out[1]];
+            if !is_sane_wcs_pt(origin_out)
+                || !is_sane_wcs_pt(u_extent_out)
+                || !is_sane_wcs_pt(v_extent_out)
+            {
+                return Ok(());
+            }
+
+            let piece_flags = prim.flags & !IMG_FLAG_CLIP_INVERTED;
+            for ring_wcs in clipped_rings {
+                let ring_out: Vec<[f64; 2]> = ring_wcs
+                    .into_iter()
+                    .map(|p| self.project_deferred(p))
+                    .collect();
+                if ring_out.len() < 3 || !ring_out.iter().all(|&p| is_sane_wcs_pt(p)) {
+                    continue;
+                }
+                let rmin_x = ring_out.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
+                let rmin_y = ring_out.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min);
+                let rmax_x = ring_out
+                    .iter()
+                    .map(|c| c[0])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let rmax_y = ring_out
+                    .iter()
+                    .map(|c| c[1])
+                    .fold(f64::NEG_INFINITY, f64::max);
+                if self.culled_by_viewport(rmin_x, rmin_y, rmax_x, rmax_y) {
+                    continue;
+                }
+                self.check_prim_budget(1)?;
+                if prim.viewport_id == 0 {
+                    for &pt in &ring_out {
+                        self.include_layout_pt(pt);
+                    }
+                }
+                if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
+                    for &pt in &ring_out {
+                        ent.include_pt(pt);
+                    }
+                    ent.mix_f64(origin_out[0]);
+                    ent.mix_f64(origin_out[1]);
+                    ent.mix_f64(u_extent_out[0]);
+                    ent.mix_f64(u_extent_out[1]);
+                    ent.mix_f64(v_extent_out[0]);
+                    ent.mix_f64(v_extent_out[1]);
+                    ent.mix_bytes(prim.name.as_bytes());
+                }
+                if !prim.name.is_empty() {
+                    self.referenced_rasters.insert(prim.name.clone());
+                }
+                self.images.push(RawImagePrim {
+                    origin: origin_out,
+                    u_extent: u_extent_out,
+                    v_extent: v_extent_out,
+                    asset_hash64: prim.asset_hash64,
+                    clip_polygon: ring_out,
+                    raw_order: prim.raw_order,
+                    flags: piece_flags,
+                    entity_idx: prim.entity_idx,
+                    name: prim.name.clone(),
+                    pixel_width: prim.pixel_width,
+                    pixel_height: prim.pixel_height,
+                    layer_id: prim.layer_id,
+                    viewport_id: prim.viewport_id,
+                    alpha: prim.alpha,
+                });
+            }
+            return Ok(());
+        }
+
         let min_x = corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min);
         let min_y = corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min);
         let max_x = corners
@@ -1060,7 +1737,7 @@ pub fn vectorize_single_layout_bundle(
     let pat_lib = PatLibrary::with_defaults();
     let mut ltypes = LinetypeTable::with_defaults();
     ltypes.extend_from_doc(&doc.linetypes);
-    let (ordered_layers, layer_index) = build_layer_table(doc);
+    let (ordered_layers, layer_index, xclip_noplot_layer_id) = build_layer_table(doc);
     let style_map: HashMap<String, &xcad_dwg_sandbox::CadTextStyle> = doc
         .styles
         .iter()
@@ -1096,6 +1773,7 @@ pub fn vectorize_single_layout_bundle(
         model_entities,
         &ordered_layers,
         &layer_index,
+        xclip_noplot_layer_id,
         &ltypes,
         &pat_lib,
         &style_map,
@@ -1106,7 +1784,9 @@ pub fn vectorize_single_layout_bundle(
     )
 }
 
-fn build_layer_table(doc: &CadDocument) -> (Vec<CadLayer>, HashMap<String, (u16, CadLayer)>) {
+type LayerTableMap = HashMap<String, (u16, CadLayer)>;
+
+fn build_layer_table(doc: &CadDocument) -> (Vec<CadLayer>, LayerTableMap, Option<u16>) {
     let mut layer_index: HashMap<String, (u16, CadLayer)> = HashMap::new();
     let mut ordered_layers: Vec<CadLayer> = Vec::new();
     for lyr in &doc.layers {
@@ -1122,7 +1802,56 @@ fn build_layer_table(doc: &CadDocument) -> (Vec<CadLayer>, HashMap<String, (u16,
         layer_index.insert("0".to_string(), (0, def.clone()));
         ordered_layers.push(def);
     }
-    (ordered_layers, layer_index)
+
+    // `$XCLIPFRAME == 2` (AutoCAD 2010+ & `ir.rs`): clip frames are visible on screen but NOT plotted.
+    // Reuse an existing visible non-frozen non-plottable `Defpoints` layer if present,
+    // or lazily allocate a visible non-plottable layer when spatial filters exist.
+    let xclip_noplot_layer_id =
+        if doc.header.xclipframe == 2 && !doc.insert_spatial_filters.is_empty() {
+            if let Some(&(id, ref lyr)) = layer_index.get("DEFPOINTS") {
+                if lyr.visible && !lyr.frozen && !lyr.plottable {
+                    Some(id)
+                } else if ordered_layers.len() < u16::MAX as usize {
+                    let new_id = ordered_layers.len() as u16;
+                    let noplot = CadLayer {
+                        name: "$XCLIPFRAME_NOPLOT".to_string(),
+                        visible: true,
+                        frozen: false,
+                        locked: false,
+                        plottable: false,
+                        color: CadColor::Aci(7),
+                        lineweight: CadLineweight::Default,
+                        linetype: "CONTINUOUS".to_string(),
+                    };
+                    layer_index.insert("$XCLIPFRAME_NOPLOT".to_string(), (new_id, noplot.clone()));
+                    ordered_layers.push(noplot);
+                    Some(new_id)
+                } else {
+                    None
+                }
+            } else if ordered_layers.len() < u16::MAX as usize {
+                let new_id = ordered_layers.len() as u16;
+                let noplot = CadLayer {
+                    name: "Defpoints".to_string(),
+                    visible: true,
+                    frozen: false,
+                    locked: false,
+                    plottable: false,
+                    color: CadColor::Aci(7),
+                    lineweight: CadLineweight::Default,
+                    linetype: "CONTINUOUS".to_string(),
+                };
+                layer_index.insert("DEFPOINTS".to_string(), (new_id, noplot.clone()));
+                ordered_layers.push(noplot);
+                Some(new_id)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    (ordered_layers, layer_index, xclip_noplot_layer_id)
 }
 
 /// Vectorizes all layouts of a `CadDocument` into `VectorizedLayoutBundle`s with explicit safety budgets.
@@ -1137,7 +1866,7 @@ pub fn vectorize_document_bundles_with_budgets(
     let mut ltypes = LinetypeTable::with_defaults();
     ltypes.extend_from_doc(&doc.linetypes);
 
-    let (ordered_layers, layer_index) = build_layer_table(doc);
+    let (ordered_layers, layer_index, xclip_noplot_layer_id) = build_layer_table(doc);
 
     let style_map: HashMap<String, &xcad_dwg_sandbox::CadTextStyle> = doc
         .styles
@@ -1163,6 +1892,7 @@ pub fn vectorize_document_bundles_with_budgets(
             model_entities,
             &ordered_layers,
             &layer_index,
+            xclip_noplot_layer_id,
             &ltypes,
             &pat_lib,
             &style_map,
@@ -1189,6 +1919,7 @@ pub fn vectorize_document_bundles_with_budgets(
             &[],
             &ordered_layers,
             &layer_index,
+            xclip_noplot_layer_id,
             &ltypes,
             &pat_lib,
             &style_map,
@@ -1210,6 +1941,7 @@ fn vectorize_single_layout_bundle_inner(
     model_entities: &[CadEntity],
     ordered_layers: &[CadLayer],
     layer_index: &HashMap<String, (u16, CadLayer)>,
+    xclip_noplot_layer_id: Option<u16>,
     ltypes: &LinetypeTable,
     pat_lib: &PatLibrary,
     style_map: &HashMap<String, &xcad_dwg_sandbox::CadTextStyle>,
@@ -1318,6 +2050,7 @@ fn vectorize_single_layout_bundle_inner(
             let ctx = EmitContext {
                 doc,
                 layer_index,
+                xclip_noplot_layer_id,
                 ltypes,
                 pat_lib,
                 style_map,
@@ -1336,7 +2069,15 @@ fn vectorize_single_layout_bundle_inner(
                 linetype: "CONTINUOUS".to_string(),
             };
             for ent in model_entities {
-                emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
+                emit_entity(
+                    &ctx,
+                    ent,
+                    Mat3d::identity(),
+                    (1.0, 0.0),
+                    &inherited,
+                    0,
+                    &mut collector,
+                )?;
             }
         }
         collector.active_cull_aabb = None;
@@ -1347,6 +2088,7 @@ fn vectorize_single_layout_bundle_inner(
         let ctx = EmitContext {
             doc,
             layer_index,
+            xclip_noplot_layer_id,
             ltypes,
             pat_lib,
             style_map,
@@ -1374,13 +2116,22 @@ fn vectorize_single_layout_bundle_inner(
                     continue;
                 }
             }
-            emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
+            emit_entity(
+                &ctx,
+                ent,
+                Mat3d::identity(),
+                (1.0, 0.0),
+                &inherited,
+                0,
+                &mut collector,
+            )?;
         }
     } else {
         // Model space (`layout_kind == 0`, `viewport_id = 0`).
         let ctx = EmitContext {
             doc,
             layer_index,
+            xclip_noplot_layer_id,
             ltypes,
             pat_lib,
             style_map,
@@ -1399,21 +2150,74 @@ fn vectorize_single_layout_bundle_inner(
             linetype: "CONTINUOUS".to_string(),
         };
         for ent in &layout.entities {
-            emit_entity(&ctx, ent, Mat3d::identity(), &inherited, 0, &mut collector)?;
+            collector.active_top_level_bbox = None;
+            let start_prims = collector.total_prims();
+            emit_entity(
+                &ctx,
+                ent,
+                Mat3d::identity(),
+                (1.0, 0.0),
+                &inherited,
+                0,
+                &mut collector,
+            )?;
+            let prim_count = collector.total_prims().saturating_sub(start_prims);
+            if prim_count > 0 {
+                if let Some(bbox) = collector.active_top_level_bbox.take() {
+                    collector
+                        .top_level_model_entities
+                        .push(TopLevelModelEntity { bbox, prim_count });
+                }
+            }
         }
     }
 
-    let extents = if collector.has_extents {
+    let raw_extents = if collector.has_extents {
         [
             collector.min_x,
             collector.min_y,
             collector.max_x,
             collector.max_y,
         ]
+    } else if layout.is_paper {
+        match (doc.header.pextmin, doc.header.pextmax) {
+            (Some(pmin), Some(pmax))
+                if pmin[0].is_finite()
+                    && pmin[1].is_finite()
+                    && pmax[0].is_finite()
+                    && pmax[1].is_finite()
+                    && pmax[0] > pmin[0]
+                    && pmax[1] > pmin[1] =>
+            {
+                [pmin[0], pmin[1], pmax[0], pmax[1]]
+            }
+            _ => [0.0, 0.0, 0.0, 0.0],
+        }
     } else {
         [0.0, 0.0, 0.0, 0.0]
     };
+    let extents = if !layout.is_paper && collector.has_extents {
+        compute_outlier_resistant_model_extents(&collector, raw_extents)
+    } else {
+        raw_extents
+    };
     let origin = compute_rte_origin(extents);
+
+    // Promote opaque wide-ribbon hairline centerlines for ribbons narrow enough to suffer
+    // sub-pixel MSAA dimming at extents or moderate zoom (`eff_width < layout_span / 250.0`),
+    // while keeping broad decorative bands (`>= 0.4%` of layout extents) as pure `TRI0`.
+    let layout_span = (extents[2] - extents[0]).max(extents[3] - extents[1]);
+    if layout_span.is_finite() && layout_span > 1.0e-6 && !collector.wide_centerlines.is_empty() {
+        let thin_ribbon_thresh = layout_span / 250.0;
+        let wide_centerlines = std::mem::take(&mut collector.wide_centerlines);
+        for cl in wide_centerlines {
+            if cl.eff_width < thin_ribbon_thresh
+                && collector.total_prims() < collector.max_primitives
+            {
+                collector.lines.push(cl.line);
+            }
+        }
+    }
 
     let head = XcfSceneHead {
         wcs_extents: extents,
@@ -1939,6 +2743,7 @@ fn vectorize_single_layout_bundle_inner(
 struct EmitContext<'a> {
     doc: &'a CadDocument,
     layer_index: &'a HashMap<String, (u16, CadLayer)>,
+    xclip_noplot_layer_id: Option<u16>,
     ltypes: &'a LinetypeTable,
     pat_lib: &'a PatLibrary,
     style_map: &'a HashMap<String, &'a xcad_dwg_sandbox::CadTextStyle>,
@@ -2030,16 +2835,60 @@ impl<'a> EmitContext<'a> {
                 layer_id,
                 layer_frozen: layer_rec.frozen,
                 layer_visible: layer_rec.visible,
+                layer_plottable: layer_rec.plottable,
             },
             resolved_lt,
         ))
     }
 }
 
+/// Computes an affine plane `z(x, y) = a * x + b * y + c` passing through 3 WCS points.
+/// Falls back to constant `z = p0[2]` when the XY projection is degenerate.
+fn affine_z_plane_from_3pts(p0: [f64; 3], p1: [f64; 3], p2: [f64; 3]) -> [f64; 3] {
+    let dx1 = p1[0] - p0[0];
+    let dy1 = p1[1] - p0[1];
+    let dz1 = p1[2] - p0[2];
+    let dx2 = p2[0] - p0[0];
+    let dy2 = p2[1] - p0[1];
+    let dz2 = p2[2] - p0[2];
+    let det = dx1 * dy2 - dy1 * dx2;
+    if det.is_finite() && det.abs() > 1.0e-18 {
+        let a = (dz1 * dy2 - dy1 * dz2) / det;
+        let b = (dx1 * dz2 - dz1 * dx2) / det;
+        let c = p0[2] - a * p0[0] - b * p0[1];
+        if a.is_finite() && b.is_finite() && c.is_finite() {
+            return [a, b, c];
+        }
+    }
+    [0.0, 0.0, if p0[2].is_finite() { p0[2] } else { 0.0 }]
+}
+
+/// Runs `f` with `out.active_z_plane` set to `z_plane` and `out.deferred_proj` set to
+/// `proj.map(|p| (p, z_plane))`, restoring both unconditionally even on early error return.
+fn with_entity_plane<F, R>(
+    out: &mut LayoutCollector,
+    z_plane: [f64; 3],
+    proj: Option<ViewportProjection>,
+    f: F,
+) -> R
+where
+    F: FnOnce(&mut LayoutCollector) -> R,
+{
+    let prev_plane = out.active_z_plane;
+    let prev_proj = out.deferred_proj;
+    out.active_z_plane = z_plane;
+    out.deferred_proj = proj.map(|p| (p, z_plane));
+    let res = f(out);
+    out.active_z_plane = prev_plane;
+    out.deferred_proj = prev_proj;
+    res
+}
+
 fn emit_entity(
     ctx: &EmitContext<'_>,
     ent: &CadEntity,
     xform: Mat3d,
+    z_xform: (f64, f64),
     inherited: &InheritedProps,
     depth: usize,
     out: &mut LayoutCollector,
@@ -2053,6 +2902,7 @@ fn emit_entity(
 
     let vp_scale = ctx.projection.map(|p| p.scale_f64).unwrap_or(1.0);
     let in_paper_viewport = ctx.projection.is_some();
+    let defer_vp = !out.clip_stack.is_empty() && ctx.projection.is_some();
     let total_scale = mat3_max_scale(xform) * vp_scale;
     let eff_ltscale = compute_effective_ltscale(
         ctx.doc.header.ltscale,
@@ -2061,16 +2911,43 @@ fn emit_entity(
         ctx.doc.header.psltscale,
         vp_scale,
     );
+    let out_ltscale = if defer_vp {
+        eff_ltscale / vp_scale.max(1.0e-9)
+    } else {
+        eff_ltscale
+    };
     let lt_def = ctx.ltypes.get(&resolved_lt_name);
+    let lt_complex = ctx
+        .doc
+        .linetype_complex_elements
+        .get(&resolved_lt_name.trim().to_ascii_uppercase())
+        .map(Vec::as_slice);
     let extrusion = ent.common.extrusion;
     let start_ent_len = out.entities.len();
 
-    // WCS 3D point -> block 2D affine -> viewport 3D projection.
-    let to_out_wcs = |pt_wcs: [f64; 3]| -> [f64; 2] {
+    let to_wcs3 = |pt_wcs: [f64; 3]| -> [f64; 3] {
         let w = xform.transform_point2([pt_wcs[0], pt_wcs[1]]);
-        ctx.project_pt(w, pt_wcs[2])
+        [w[0], w[1], z_xform.0 * pt_wcs[2] + z_xform.1]
     };
-    // OCS 2D+elev point -> AAA OCS->WCS -> block 2D affine -> viewport 3D projection.
+    let ocs_z_plane = |elev: f64| -> [f64; 3] {
+        let p0 = to_wcs3(ocs_to_wcs([0.0, 0.0, elev], extrusion));
+        let p1 = to_wcs3(ocs_to_wcs([1.0, 0.0, elev], extrusion));
+        let p2 = to_wcs3(ocs_to_wcs([0.0, 1.0, elev], extrusion));
+        affine_z_plane_from_3pts(p0, p1, p2)
+    };
+    let wcs_const_z_plane = |elev: f64| -> [f64; 3] { [0.0, 0.0, z_xform.0 * elev + z_xform.1] };
+    let deferred_proj = if defer_vp { ctx.projection } else { None };
+
+    // WCS 3D point -> Model WCS (if `defer_vp`) or projected output space.
+    let to_out_wcs = |pt_wcs: [f64; 3]| -> [f64; 2] {
+        let w = to_wcs3(pt_wcs);
+        if defer_vp {
+            [w[0], w[1]]
+        } else {
+            ctx.project_pt([w[0], w[1]], w[2])
+        }
+    };
+    // OCS 2D+elev point -> AAA OCS->WCS -> Model WCS (if `defer_vp`) or projected output space.
     let to_out_ocs = |pt_ocs: [f64; 2], elev: f64| -> [f64; 2] {
         let wcs = ocs_to_wcs([pt_ocs[0], pt_ocs[1], elev], extrusion);
         to_out_wcs(wcs)
@@ -2134,6 +3011,11 @@ fn emit_entity(
                 } else {
                     1.0
                 };
+                let sz = if scale[2].is_finite() && scale[2].abs() > 1e-9 {
+                    scale[2]
+                } else {
+                    1.0
+                };
                 let (sin_r, cos_r) = rotation_rad.sin_cos();
 
                 // Build OCS-to-WCS 2D linear matrix for mirrored/rotated extrusion (e.g. [0, 0, -1]).
@@ -2143,6 +3025,12 @@ fn emit_entity(
                     [ax[1], ay[1], ins_pt[2] * az[1]],
                     [0.0, 0.0, 1.0],
                 ]);
+                let local_z_scale = sz * if az[2].abs() > 1.0e-9 { az[2] } else { 1.0 };
+                let local_z_off = ins_pt[2] * az[2] - block.base_pt[2] * local_z_scale;
+                let child_z_xform = (
+                    z_xform.0 * local_z_scale,
+                    z_xform.1 + z_xform.0 * local_z_off,
+                );
 
                 for r in 0..rows {
                     for c in 0..cols {
@@ -2157,35 +3045,307 @@ fn emit_entity(
                             * Mat3d::from_scale_2d(sx, sy)
                             * Mat3d::from_translation_2d(-block.base_pt[0], -block.base_pt[1]);
                         let child_xform = xform * local_m;
-                        for child in &block.entities {
-                            emit_entity(ctx, child, child_xform, &next_inherited, depth + 1, out)?;
+                        let mut pushed_clip = false;
+                        if let Some(sf) = ctx.doc.insert_spatial_filters.get(&ent.common.handle) {
+                            if sf.clip_enabled {
+                                let world_ins_4x4 = Mat4d::from_mat3d_with_z(
+                                    child_xform,
+                                    child_z_xform.0,
+                                    child_z_xform.1,
+                                );
+                                if let Some(vol) = ClipVolume::new(
+                                    &sf.boundary,
+                                    sf.inverted,
+                                    &sf.inv_orig_blk_row12,
+                                    &sf.to_clip_row12,
+                                    world_ins_4x4,
+                                ) {
+                                    // Emit $XCLIPFRAME border polyline when frame visibility is enabled
+                                    // (AutoCAD 2010+ & `ir.rs`):
+                                    // 1 = display and plot (route to INSERT's resolved layer);
+                                    // 2 = display but do NOT plot (route to visible non-plottable layer).
+                                    if ctx.doc.header.xclipframe == 1
+                                        || ctx.doc.header.xclipframe == 2
+                                    {
+                                        let frame_pts3 = vol.boundary_wcs3();
+                                        if frame_pts3.len() >= 3 {
+                                            let frame_layer_id = if ctx.doc.header.xclipframe == 2
+                                                && style.layer_plottable
+                                            {
+                                                ctx.xclip_noplot_layer_id.unwrap_or(style.layer_id)
+                                            } else {
+                                                style.layer_id
+                                            };
+                                            let frame_ent_idx = out.begin_entity(
+                                                ent.common.handle,
+                                                frame_layer_id,
+                                                1,
+                                                ctx.viewport_id,
+                                            );
+                                            let frame_order = out.alloc_order();
+                                            let frame_flags =
+                                                if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+                                            for i in 0..frame_pts3.len() {
+                                                let a3 = frame_pts3[i];
+                                                let b3 = frame_pts3[(i + 1) % frame_pts3.len()];
+                                                for (t0, t1) in clip_segment_params_wcs3(
+                                                    a3,
+                                                    b3,
+                                                    &out.clip_stack,
+                                                ) {
+                                                    let q0 = [
+                                                        a3[0] + (b3[0] - a3[0]) * t0,
+                                                        a3[1] + (b3[1] - a3[1]) * t0,
+                                                        a3[2] + (b3[2] - a3[2]) * t0,
+                                                    ];
+                                                    let q1 = [
+                                                        a3[0] + (b3[0] - a3[0]) * t1,
+                                                        a3[1] + (b3[1] - a3[1]) * t1,
+                                                        a3[2] + (b3[2] - a3[2]) * t1,
+                                                    ];
+                                                    out.push_line_unclipped(RawLinePrim {
+                                                        p0: ctx.project_pt([q0[0], q0[1]], q0[2]),
+                                                        p1: ctx.project_pt([q1[0], q1[1]], q1[2]),
+                                                        rgba: style.rgba,
+                                                        layer_id: frame_layer_id,
+                                                        viewport_id: ctx.viewport_id,
+                                                        lwt_01mm: style.lwt_01mm,
+                                                        raw_order: frame_order,
+                                                        flags: frame_flags,
+                                                        entity_idx: frame_ent_idx,
+                                                    })?;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    out.clip_stack.push(vol);
+                                    pushed_clip = true;
+                                }
+                            }
                         }
+                        let mut cell_res = Ok(());
+                        for child in &block.entities {
+                            if let Err(err) = emit_entity(
+                                ctx,
+                                child,
+                                child_xform,
+                                child_z_xform,
+                                &next_inherited,
+                                depth + 1,
+                                out,
+                            ) {
+                                cell_res = Err(err);
+                                break;
+                            }
+                        }
+                        if pushed_clip {
+                            out.clip_stack.pop();
+                        }
+                        cell_res?;
                     }
                 }
             }
             // Owned ATTRIB entities are positioned in the INSERT's enclosing space (`xform`),
             // not the block definition's local space (`child_xform`), while inheriting ByBlock/layer-0 props.
-            for attr in attribs {
-                emit_entity(ctx, attr, xform, &next_inherited, depth + 1, out)?;
+            // Honor `$ATTMODE`: 0 = all off; 1/2 = honor per-entity `invisible` (parsers resolve
+            // `ATTRIB` flag 70 bit 0 under mode 1 vs 2 while preserving explicit group 60 invisibility).
+            if ctx.doc.header.attmode != 0 {
+                for attr in attribs {
+                    emit_entity(ctx, attr, xform, z_xform, &next_inherited, depth + 1, out)?;
+                }
             }
         }
         CadEntityKind::Line { start, end } => {
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 1, ctx.viewport_id);
             let order = out.alloc_order();
-            let p0 = to_out_wcs(*start);
-            let p1 = to_out_wcs(*end);
-            emit_styled_polyline(
-                &[p0, p1],
-                lt_def,
-                eff_ltscale,
-                false,
-                style,
-                ctx.viewport_id,
-                order,
-                entity_idx,
-                out,
-            )?;
+            let w0 = to_wcs3(*start);
+            let w1 = to_wcs3(*end);
+            if !out.clip_stack.is_empty() && (w0[2] - w1[2]).abs() > 1.0e-9 {
+                let p0_w = [w0[0], w0[1]];
+                let p1_w = [w1[0], w1[1]];
+                let dxy = [p1_w[0] - p0_w[0], p1_w[1] - p0_w[1]];
+                let dxy_len_sq = dxy[0] * dxy[0] + dxy[1] * dxy[1];
+                let patterned = is_patterned_linetype_with_complex(lt_def, lt_complex, out_ltscale);
+                let base_flags = (if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 })
+                    | if patterned {
+                        LINE_FLAG_LINETYPE_DASH
+                    } else {
+                        0
+                    };
+                let project_3d = |q: [f64; 3]| -> [f64; 2] { ctx.project_pt([q[0], q[1]], q[2]) };
+
+                if dxy_len_sq <= 1.0e-24 {
+                    // Vertical 3D line: expand linetype along Z and clip full 3D segment
+                    // `[w0[0], w0[1], sz0] -> [w0[0], w0[1], sz1]` without collapsing Z.
+                    let expanded = expand_linetype_polyline_with_complex(
+                        &[[0.0, w0[2]], [0.0, w1[2]]],
+                        lt_def,
+                        lt_complex,
+                        out_ltscale,
+                        false,
+                    );
+                    for seg in expanded.segments {
+                        let flags = base_flags | if seg.is_dot { LINE_FLAG_DOT_POINT } else { 0 };
+                        let a3 = [w0[0], w0[1], seg.p0[1]];
+                        let b3 = [w0[0], w0[1], seg.p1[1]];
+                        for (t0, t1) in clip_segment_params_wcs3(a3, b3, &out.clip_stack) {
+                            let q0_w = [a3[0], a3[1], a3[2] + (b3[2] - a3[2]) * t0];
+                            let q1_w = [a3[0], a3[1], a3[2] + (b3[2] - a3[2]) * t1];
+                            out.push_line_unclipped(RawLinePrim {
+                                p0: project_3d(q0_w),
+                                p1: project_3d(q1_w),
+                                rgba: style.rgba,
+                                layer_id: style.layer_id,
+                                viewport_id: ctx.viewport_id,
+                                lwt_01mm: style.lwt_01mm,
+                                raw_order: order,
+                                flags,
+                                entity_idx,
+                            })?;
+                        }
+                    }
+                    if !expanded.texts.is_empty() {
+                        let visible_texts: Vec<ComplexTextPlacement> = expanded
+                            .texts
+                            .iter()
+                            .filter(|pl| {
+                                out.clip_stack
+                                    .iter()
+                                    .all(|v| v.keeps_wcs_pt3([w0[0], w0[1], pl.cursor_pos[1]]))
+                            })
+                            .cloned()
+                            .collect();
+                        if !visible_texts.is_empty() {
+                            let p_z0 = project_3d([w0[0], w0[1], w0[2]]);
+                            let p_z1 = project_3d([w0[0], w0[1], w0[2] + 1.0]);
+                            let ez = [p_z1[0] - p_z0[0], p_z1[1] - p_z0[1]];
+                            let ex = [ez[1], -ez[0]];
+                            let map_vert = |p: [f64; 2]| -> [f64; 2] {
+                                let base = project_3d([w0[0], w0[1], p[1]]);
+                                [base[0] + p[0] * ex[0], base[1] + p[0] * ex[1]]
+                            };
+                            // Labels are already 3D-clipped against `out.clip_stack` above.
+                            let saved_clip = std::mem::take(&mut out.clip_stack);
+                            let txt_res = emit_complex_linetype_texts(
+                                ctx,
+                                &visible_texts,
+                                lt_complex,
+                                out_ltscale,
+                                &map_vert,
+                                style,
+                                order,
+                                entity_idx,
+                                out,
+                            );
+                            out.clip_stack = saved_clip;
+                            txt_res?;
+                        }
+                    }
+                    if patterned {
+                        for (t0, t1) in clip_segment_params_wcs3(w0, w1, &out.clip_stack) {
+                            let q0_w = [w0[0], w0[1], w0[2] + (w1[2] - w0[2]) * t0];
+                            let q1_w = [w0[0], w0[1], w0[2] + (w1[2] - w0[2]) * t1];
+                            out.push_snap_seg_unclipped(RawSnapSegPrim {
+                                p0: project_3d(q0_w),
+                                p1: project_3d(q1_w),
+                                entity_idx,
+                                layer_id: style.layer_id,
+                                viewport_id: ctx.viewport_id,
+                            })?;
+                        }
+                    }
+                } else {
+                    // Sloping 3D line: exact affine plane z(x, y) follows the line's slope so both
+                    // 3D segments and embedded complex linetype text labels keep per-point Z.
+                    let dz = w1[2] - w0[2];
+                    let pa = dxy[0] * dz / dxy_len_sq;
+                    let pb = dxy[1] * dz / dxy_len_sq;
+                    let pc = w0[2] - pa * p0_w[0] - pb * p0_w[1];
+                    let slope_plane = [pa, pb, pc];
+                    let z_at_xy = |p: [f64; 2]| -> f64 { pa * p[0] + pb * p[1] + pc };
+                    let expanded = expand_linetype_polyline_with_complex(
+                        &[p0_w, p1_w],
+                        lt_def,
+                        lt_complex,
+                        out_ltscale,
+                        false,
+                    );
+                    for seg in expanded.segments {
+                        let flags = base_flags | if seg.is_dot { LINE_FLAG_DOT_POINT } else { 0 };
+                        let a3 = [seg.p0[0], seg.p0[1], z_at_xy(seg.p0)];
+                        let b3 = [seg.p1[0], seg.p1[1], z_at_xy(seg.p1)];
+                        for (t0, t1) in clip_segment_params_wcs3(a3, b3, &out.clip_stack) {
+                            let q0_w = [
+                                a3[0] + (b3[0] - a3[0]) * t0,
+                                a3[1] + (b3[1] - a3[1]) * t0,
+                                a3[2] + (b3[2] - a3[2]) * t0,
+                            ];
+                            let q1_w = [
+                                a3[0] + (b3[0] - a3[0]) * t1,
+                                a3[1] + (b3[1] - a3[1]) * t1,
+                                a3[2] + (b3[2] - a3[2]) * t1,
+                            ];
+                            out.push_line_unclipped(RawLinePrim {
+                                p0: project_3d(q0_w),
+                                p1: project_3d(q1_w),
+                                rgba: style.rgba,
+                                layer_id: style.layer_id,
+                                viewport_id: ctx.viewport_id,
+                                lwt_01mm: style.lwt_01mm,
+                                raw_order: order,
+                                flags,
+                                entity_idx,
+                            })?;
+                        }
+                    }
+                    if !expanded.texts.is_empty() {
+                        with_entity_plane(out, slope_plane, deferred_proj, |out| {
+                            emit_complex_linetype_texts(
+                                ctx,
+                                &expanded.texts,
+                                lt_complex,
+                                out_ltscale,
+                                &|p| p,
+                                style,
+                                order,
+                                entity_idx,
+                                out,
+                            )
+                        })?;
+                    }
+                    if patterned {
+                        for (t0, t1) in clip_segment_params_wcs3(w0, w1, &out.clip_stack) {
+                            let q0_w = [w0[0] + dxy[0] * t0, w0[1] + dxy[1] * t0, w0[2] + dz * t0];
+                            let q1_w = [w0[0] + dxy[0] * t1, w0[1] + dxy[1] * t1, w0[2] + dz * t1];
+                            out.push_snap_seg_unclipped(RawSnapSegPrim {
+                                p0: project_3d(q0_w),
+                                p1: project_3d(q1_w),
+                                entity_idx,
+                                layer_id: style.layer_id,
+                                viewport_id: ctx.viewport_id,
+                            })?;
+                        }
+                    }
+                }
+            } else {
+                let p0 = to_out_wcs(*start);
+                let p1 = to_out_wcs(*end);
+                with_entity_plane(out, [0.0, 0.0, w0[2]], deferred_proj, |out| {
+                    emit_styled_polyline(
+                        ctx,
+                        &[p0, p1],
+                        lt_def,
+                        lt_complex,
+                        out_ltscale,
+                        false,
+                        style,
+                        order,
+                        entity_idx,
+                        out,
+                    )
+                })?;
+            }
         }
         CadEntityKind::LwPolyline {
             closed,
@@ -2206,69 +3366,60 @@ fn emit_entity(
                 vertices.len().saturating_sub(1)
             };
             let map_ocs = |p: [f64; 2]| to_out_ocs(p, *elevation);
-            if const_width.is_finite() && *const_width > 1.0e-6 {
-                let hw = *const_width * 0.5;
-                let mut tri_flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
-                if style.rgba[3] < 255 {
-                    tri_flags |= TRI_FLAG_TRANSLUCENT;
-                }
-                let ocs_ltscale = eff_ltscale / total_scale.max(1.0e-9);
-                if !is_patterned_linetype(lt_def, ocs_ltscale) {
-                    // Continuous wide polyline fast path: stream edge-by-edge in O(1) join state
-                    // without materializing all tessellated chords or segment quads in memory.
-                    let mut emitter = WideRibbonEmitter::new(
-                        *closed,
-                        hw,
-                        style,
-                        ctx.viewport_id,
-                        order,
-                        tri_flags,
-                        entity_idx,
-                    );
-                    for i in 0..edge_count {
-                        let edge_pts = tessellate_lwpolyline_edge(
-                            vertices[i],
-                            vertices[(i + 1) % vertices.len()],
-                            total_scale,
-                            in_paper_viewport,
-                        );
-                        for w in edge_pts.windows(2) {
-                            emitter.push_segment(w[0], w[1], &map_ocs, out)?;
-                        }
+            let var_widths = ctx.doc.polyline_vertex_widths.get(&ent.common.handle);
+            let has_var_width = var_widths.is_some_and(|vw| {
+                vw.iter().take(edge_count).any(|w| {
+                    (w[0].is_finite() && w[0] > 1.0e-6) || (w[1].is_finite() && w[1] > 1.0e-6)
+                })
+            });
+            with_entity_plane(out, ocs_z_plane(*elevation), deferred_proj, |out| {
+                if const_width.is_finite() && *const_width > 1.0e-6 {
+                    let hw = *const_width * 0.5;
+                    let mut tri_flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                    if style.rgba[3] < 255 {
+                        tri_flags |= TRI_FLAG_TRANSLUCENT;
                     }
-                    emitter.finish(&map_ocs, out)?;
-                } else if *plinegen {
-                    let ocs_pts =
-                        tessellate_lwpolyline(vertices, *closed, total_scale, in_paper_viewport);
-                    let segs = expand_linetype_polyline(&ocs_pts, lt_def, ocs_ltscale, true);
-                    emit_wide_styled_segments(
-                        &segs,
-                        hw,
-                        &map_ocs,
-                        style,
-                        ctx.viewport_id,
-                        order,
-                        tri_flags,
-                        entity_idx,
-                        out,
-                    )?;
-                } else {
-                    for i in 0..edge_count {
-                        let edge_pts = tessellate_lwpolyline_edge(
-                            vertices[i],
-                            vertices[(i + 1) % vertices.len()],
+                    let ocs_ltscale = eff_ltscale / total_scale.max(1.0e-9);
+                    if !is_patterned_linetype_with_complex(lt_def, lt_complex, ocs_ltscale) {
+                        // Continuous wide polyline fast path: stream edge-by-edge in O(1) join state
+                        // without materializing all tessellated chords or segment quads in memory.
+                        let mut emitter = WideRibbonEmitter::new(
+                            *closed,
+                            hw,
+                            style,
+                            ctx.viewport_id,
+                            order,
+                            tri_flags,
+                            entity_idx,
+                        );
+                        for i in 0..edge_count {
+                            let edge_pts = tessellate_lwpolyline_edge(
+                                vertices[i],
+                                vertices[(i + 1) % vertices.len()],
+                                total_scale,
+                                in_paper_viewport,
+                            );
+                            for w in edge_pts.windows(2) {
+                                emitter.push_segment(w[0], w[1], &map_ocs, out)?;
+                            }
+                        }
+                        emitter.finish(&map_ocs, out)?;
+                    } else if *plinegen {
+                        let ocs_pts = tessellate_lwpolyline(
+                            vertices,
+                            *closed,
                             total_scale,
                             in_paper_viewport,
                         );
-                        let is_curved_edge = edge_pts.len() > 2;
-                        let segs = expand_linetype_polyline(
-                            &edge_pts,
+                        let expanded = expand_linetype_polyline_with_complex(
+                            &ocs_pts,
                             lt_def,
+                            lt_complex,
                             ocs_ltscale,
-                            is_curved_edge,
+                            true,
                         );
                         emit_wide_styled_segments(
-                            &segs,
+                            &expanded.segments,
                             hw,
                             &map_ocs,
                             style,
@@ -2278,179 +3429,489 @@ fn emit_entity(
                             entity_idx,
                             out,
                         )?;
+                        if !expanded.texts.is_empty() {
+                            emit_complex_linetype_texts(
+                                ctx,
+                                &expanded.texts,
+                                lt_complex,
+                                ocs_ltscale,
+                                &map_ocs,
+                                style,
+                                order,
+                                entity_idx,
+                                out,
+                            )?;
+                        }
+                    } else {
+                        let mut ltype_text_budget = LinetypeTextBudget::default();
+                        for i in 0..edge_count {
+                            let edge_pts = tessellate_lwpolyline_edge(
+                                vertices[i],
+                                vertices[(i + 1) % vertices.len()],
+                                total_scale,
+                                in_paper_viewport,
+                            );
+                            let is_curved_edge = edge_pts.len() > 2;
+                            let expanded = expand_linetype_polyline_with_complex_budget(
+                                &edge_pts,
+                                lt_def,
+                                lt_complex,
+                                ocs_ltscale,
+                                is_curved_edge,
+                                &mut ltype_text_budget,
+                            );
+                            emit_wide_styled_segments(
+                                &expanded.segments,
+                                hw,
+                                &map_ocs,
+                                style,
+                                ctx.viewport_id,
+                                order,
+                                tri_flags,
+                                entity_idx,
+                                out,
+                            )?;
+                            if !expanded.texts.is_empty() {
+                                emit_complex_linetype_texts(
+                                    ctx,
+                                    &expanded.texts,
+                                    lt_complex,
+                                    ocs_ltscale,
+                                    &map_ocs,
+                                    style,
+                                    order,
+                                    entity_idx,
+                                    out,
+                                )?;
+                            }
+                        }
                     }
-                }
-                // Emit logical centerline snap geometry into ARC0 / SEG0 while keeping LIN0 empty!
-                for i in 0..edge_count {
-                    let a = vertices[i];
-                    let b = vertices[(i + 1) % vertices.len()];
-                    if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
-                        if let Some(arc) = extract_conformal_arc(
-                            c,
-                            [1.0, 0.0],
-                            [0.0, 1.0],
-                            r,
-                            start_a,
-                            theta,
-                            false,
-                            &map_ocs,
-                        ) {
-                            out.push_arc(RawArcPrim {
-                                center_out: arc.center_out,
-                                radius_out: arc.radius_out,
-                                start_angle_rad: arc.start_angle_rad,
-                                sweep_angle_rad: arc.sweep_angle_rad,
+                    // Emit logical centerline snap geometry into ARC0 / SEG0 while keeping LIN0 empty!
+                    for i in 0..edge_count {
+                        let a = vertices[i];
+                        let b = vertices[(i + 1) % vertices.len()];
+                        if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
+                            if let Some(arc) = extract_conformal_arc(
+                                c,
+                                [1.0, 0.0],
+                                [0.0, 1.0],
+                                r,
+                                start_a,
+                                theta,
+                                false,
+                                &map_ocs,
+                            ) {
+                                if out.push_arc(RawArcPrim {
+                                    center_out: arc.center_out,
+                                    radius_out: arc.radius_out,
+                                    start_angle_rad: arc.start_angle_rad,
+                                    sweep_angle_rad: arc.sweep_angle_rad,
+                                    entity_idx,
+                                    layer_id: style.layer_id,
+                                    viewport_id: ctx.viewport_id,
+                                    flags: 0,
+                                })? {
+                                    continue;
+                                }
+                            }
+                        }
+                        let edge_pts =
+                            tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport);
+                        for w in edge_pts.windows(2) {
+                            out.push_snap_seg(RawSnapSegPrim {
+                                p0: map_ocs(w[0]),
+                                p1: map_ocs(w[1]),
                                 entity_idx,
                                 layer_id: style.layer_id,
                                 viewport_id: ctx.viewport_id,
-                                flags: 0,
                             })?;
-                            continue;
                         }
                     }
-                    let edge_pts = tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport);
-                    for w in edge_pts.windows(2) {
-                        out.push_snap_seg(RawSnapSegPrim {
-                            p0: map_ocs(w[0]),
-                            p1: map_ocs(w[1]),
+                } else if has_var_width {
+                    let vw = var_widths.map(Vec::as_slice).unwrap_or(&[]);
+                    let mut tri_flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                    if style.rgba[3] < 255 {
+                        tri_flags |= TRI_FLAG_TRANSLUCENT;
+                    }
+                    let ocs_ltscale = eff_ltscale / total_scale.max(1.0e-9);
+                    let patterned =
+                        is_patterned_linetype_with_complex(lt_def, lt_complex, ocs_ltscale);
+                    let edge_width_pair = |idx: usize| -> (f64, f64) {
+                        let pair = vw.get(idx).copied().unwrap_or([0.0, 0.0]);
+                        let w0 = if pair[0].is_finite() && pair[0] > 0.0 {
+                            pair[0]
+                        } else {
+                            0.0
+                        };
+                        let w1 = if pair[1].is_finite() && pair[1] > 0.0 {
+                            pair[1]
+                        } else {
+                            0.0
+                        };
+                        (w0, w1)
+                    };
+                    // Emit logical centerline snap geometry into ARC0 / SEG0 first so zero-width
+                    // bulged chords receive exact `LINE_FLAG_ARC_TESSELLATION` when ARC0 was emitted.
+                    let mut edge_extra_flags: Vec<u8> = vec![0u8; edge_count];
+                    for (i, flag_slot) in edge_extra_flags.iter_mut().enumerate() {
+                        let a = vertices[i];
+                        let b = vertices[(i + 1) % vertices.len()];
+                        if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
+                            if let Some(arc) = extract_conformal_arc(
+                                c,
+                                [1.0, 0.0],
+                                [0.0, 1.0],
+                                r,
+                                start_a,
+                                theta,
+                                false,
+                                &map_ocs,
+                            ) {
+                                if out.push_arc(RawArcPrim {
+                                    center_out: arc.center_out,
+                                    radius_out: arc.radius_out,
+                                    start_angle_rad: arc.start_angle_rad,
+                                    sweep_angle_rad: arc.sweep_angle_rad,
+                                    entity_idx,
+                                    layer_id: style.layer_id,
+                                    viewport_id: ctx.viewport_id,
+                                    flags: 0,
+                                })? {
+                                    *flag_slot = LINE_FLAG_ARC_TESSELLATION;
+                                    continue;
+                                }
+                            }
+                        }
+                        let edge_pts =
+                            tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport);
+                        for w in edge_pts.windows(2) {
+                            out.push_snap_seg(RawSnapSegPrim {
+                                p0: map_ocs(w[0]),
+                                p1: map_ocs(w[1]),
+                                entity_idx,
+                                layer_id: style.layer_id,
+                                viewport_id: ctx.viewport_id,
+                            })?;
+                        }
+                    }
+
+                    let chord_budget = out.max_primitives.saturating_sub(out.total_prims());
+                    if !patterned {
+                        // Continuous variable-width polyline: collect across all edges bounded by
+                        // remaining primitive budget so inner corners trim and outer corners receive
+                        // bevel joins without unbounded pre-allocation.
+                        let mut chords: Vec<VarWidthChord> = Vec::new();
+                        let mut s_cursor = 0.0f64;
+                        for (i, &eflag) in edge_extra_flags.iter().enumerate() {
+                            let edge_pts = tessellate_lwpolyline_edge(
+                                vertices[i],
+                                vertices[(i + 1) % vertices.len()],
+                                total_scale,
+                                in_paper_viewport,
+                            );
+                            let (w0, w1) = edge_width_pair(i);
+                            s_cursor = push_edge_var_width_chords(
+                                &edge_pts,
+                                w0,
+                                w1,
+                                s_cursor,
+                                eflag,
+                                chord_budget,
+                                &mut chords,
+                            )?;
+                        }
+                        if s_cursor > 1.0e-12 {
+                            let single = [StyledSpan {
+                                s0: 0.0,
+                                s1: s_cursor,
+                                is_dot: false,
+                            }];
+                            emit_var_width_chords_with_spans(
+                                &chords,
+                                &single,
+                                false,
+                                *closed,
+                                &map_ocs,
+                                style,
+                                ctx.viewport_id,
+                                order,
+                                tri_flags,
+                                entity_idx,
+                                out,
+                            )?;
+                        }
+                    } else if *plinegen {
+                        let mut full_pts: Vec<[f64; 2]> =
+                            Vec::with_capacity(vertices.len().min(chord_budget.saturating_add(1)));
+                        let mut chords: Vec<VarWidthChord> = Vec::new();
+                        let mut s_cursor = 0.0f64;
+                        for (i, &eflag) in edge_extra_flags.iter().enumerate() {
+                            let edge_pts = tessellate_lwpolyline_edge(
+                                vertices[i],
+                                vertices[(i + 1) % vertices.len()],
+                                total_scale,
+                                in_paper_viewport,
+                            );
+                            let (w0, w1) = edge_width_pair(i);
+                            s_cursor = push_edge_var_width_chords(
+                                &edge_pts,
+                                w0,
+                                w1,
+                                s_cursor,
+                                eflag,
+                                chord_budget,
+                                &mut chords,
+                            )?;
+                            let skip = usize::from(i > 0);
+                            full_pts.extend_from_slice(&edge_pts[skip..]);
+                        }
+                        let expanded =
+                            expand_linetype_path_spans(&full_pts, lt_def, lt_complex, ocs_ltscale);
+                        emit_var_width_chords_with_spans(
+                            &chords,
+                            &expanded.spans,
+                            true,
+                            false,
+                            &map_ocs,
+                            style,
+                            ctx.viewport_id,
+                            order,
+                            tri_flags,
                             entity_idx,
-                            layer_id: style.layer_id,
-                            viewport_id: ctx.viewport_id,
-                        })?;
+                            out,
+                        )?;
+                        if !expanded.texts.is_empty() {
+                            emit_complex_linetype_texts(
+                                ctx,
+                                &expanded.texts,
+                                lt_complex,
+                                ocs_ltscale,
+                                &map_ocs,
+                                style,
+                                order,
+                                entity_idx,
+                                out,
+                            )?;
+                        }
+                    } else {
+                        let mut ltype_text_budget = LinetypeTextBudget::default();
+                        for (i, &eflag) in edge_extra_flags.iter().enumerate() {
+                            let edge_pts = tessellate_lwpolyline_edge(
+                                vertices[i],
+                                vertices[(i + 1) % vertices.len()],
+                                total_scale,
+                                in_paper_viewport,
+                            );
+                            let (w0, w1) = edge_width_pair(i);
+                            let edge_budget = out.max_primitives.saturating_sub(out.total_prims());
+                            let mut chords = Vec::with_capacity(
+                                edge_pts.len().saturating_sub(1).min(edge_budget),
+                            );
+                            let total_len = push_edge_var_width_chords(
+                                &edge_pts,
+                                w0,
+                                w1,
+                                0.0,
+                                eflag,
+                                edge_budget,
+                                &mut chords,
+                            )?;
+                            if total_len <= 1.0e-12 {
+                                continue;
+                            }
+                            let expanded = expand_linetype_path_spans_with_budget(
+                                &edge_pts,
+                                lt_def,
+                                lt_complex,
+                                ocs_ltscale,
+                                &mut ltype_text_budget,
+                            );
+                            emit_var_width_chords_with_spans(
+                                &chords,
+                                &expanded.spans,
+                                true,
+                                false,
+                                &map_ocs,
+                                style,
+                                ctx.viewport_id,
+                                order,
+                                tri_flags,
+                                entity_idx,
+                                out,
+                            )?;
+                            if !expanded.texts.is_empty() {
+                                emit_complex_linetype_texts(
+                                    ctx,
+                                    &expanded.texts,
+                                    lt_complex,
+                                    ocs_ltscale,
+                                    &map_ocs,
+                                    style,
+                                    order,
+                                    entity_idx,
+                                    out,
+                                )?;
+                            }
+                        }
                     }
-                }
-            } else if *plinegen && is_patterned_linetype(lt_def, eff_ltscale) {
-                let mut full_pts = Vec::with_capacity(vertices.len());
-                for i in 0..edge_count {
-                    let a = vertices[i];
-                    let b = vertices[(i + 1) % vertices.len()];
-                    let edge_pts = tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport);
-                    let start_idx = usize::from(i > 0);
-                    for p in edge_pts.iter().skip(start_idx) {
-                        full_pts.push(map_ocs(*p));
-                    }
-                    if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
-                        if let Some(arc) = extract_conformal_arc(
-                            c,
-                            [1.0, 0.0],
-                            [0.0, 1.0],
-                            r,
-                            start_a,
-                            theta,
-                            false,
-                            &map_ocs,
-                        ) {
-                            out.push_arc(RawArcPrim {
-                                center_out: arc.center_out,
-                                radius_out: arc.radius_out,
-                                start_angle_rad: arc.start_angle_rad,
-                                sweep_angle_rad: arc.sweep_angle_rad,
+                } else if *plinegen
+                    && is_patterned_linetype_with_complex(lt_def, lt_complex, out_ltscale)
+                {
+                    let mut full_pts = Vec::with_capacity(vertices.len());
+                    for i in 0..edge_count {
+                        let a = vertices[i];
+                        let b = vertices[(i + 1) % vertices.len()];
+                        let edge_pts =
+                            tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport);
+                        let start_idx = usize::from(i > 0);
+                        for p in edge_pts.iter().skip(start_idx) {
+                            full_pts.push(map_ocs(*p));
+                        }
+                        if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
+                            if let Some(arc) = extract_conformal_arc(
+                                c,
+                                [1.0, 0.0],
+                                [0.0, 1.0],
+                                r,
+                                start_a,
+                                theta,
+                                false,
+                                &map_ocs,
+                            ) {
+                                if out.push_arc(RawArcPrim {
+                                    center_out: arc.center_out,
+                                    radius_out: arc.radius_out,
+                                    start_angle_rad: arc.start_angle_rad,
+                                    sweep_angle_rad: arc.sweep_angle_rad,
+                                    entity_idx,
+                                    layer_id: style.layer_id,
+                                    viewport_id: ctx.viewport_id,
+                                    flags: 0,
+                                })? {
+                                    continue;
+                                }
+                            }
+                        }
+                        for w in edge_pts.windows(2) {
+                            out.push_snap_seg(RawSnapSegPrim {
+                                p0: map_ocs(w[0]),
+                                p1: map_ocs(w[1]),
                                 entity_idx,
                                 layer_id: style.layer_id,
                                 viewport_id: ctx.viewport_id,
-                                flags: 0,
                             })?;
-                            continue;
                         }
                     }
-                    for w in edge_pts.windows(2) {
-                        out.push_snap_seg(RawSnapSegPrim {
-                            p0: map_ocs(w[0]),
-                            p1: map_ocs(w[1]),
-                            entity_idx,
-                            layer_id: style.layer_id,
-                            viewport_id: ctx.viewport_id,
-                        })?;
-                    }
-                }
-                emit_styled_polyline_with_flags(
-                    &full_pts,
-                    lt_def,
-                    eff_ltscale,
-                    true,
-                    style,
-                    ctx.viewport_id,
-                    order,
-                    0,
-                    false,
-                    entity_idx,
-                    out,
-                )?;
-            } else {
-                // `PLINEGEN == 0` or continuous linetype: emit per CAD edge so conformal bulge chords
-                // receive `LINE_FLAG_ARC_TESSELLATION` while straight edges keep exact snap semantics.
-                for i in 0..edge_count {
-                    let a = vertices[i];
-                    let b = vertices[(i + 1) % vertices.len()];
-                    let mut extra_flags = 0u8;
-                    if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
-                        if let Some(arc) = extract_conformal_arc(
-                            c,
-                            [1.0, 0.0],
-                            [0.0, 1.0],
-                            r,
-                            start_a,
-                            theta,
-                            false,
-                            &map_ocs,
-                        ) {
-                            out.push_arc(RawArcPrim {
-                                center_out: arc.center_out,
-                                radius_out: arc.radius_out,
-                                start_angle_rad: arc.start_angle_rad,
-                                sweep_angle_rad: arc.sweep_angle_rad,
-                                entity_idx,
-                                layer_id: style.layer_id,
-                                viewport_id: ctx.viewport_id,
-                                flags: 0,
-                            })?;
-                            extra_flags = LINE_FLAG_ARC_TESSELLATION;
-                        }
-                    }
-                    let edge_pts: Vec<[f64; 2]> =
-                        tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport)
-                            .into_iter()
-                            .map(&map_ocs)
-                            .collect();
-                    let is_curved_edge = edge_pts.len() > 2;
                     emit_styled_polyline_with_flags(
-                        &edge_pts,
+                        ctx,
+                        &full_pts,
                         lt_def,
-                        eff_ltscale,
-                        is_curved_edge,
+                        lt_complex,
+                        out_ltscale,
+                        true,
                         style,
-                        ctx.viewport_id,
                         order,
-                        extra_flags,
-                        extra_flags == 0,
+                        0,
+                        false,
                         entity_idx,
                         out,
                     )?;
+                } else {
+                    // `PLINEGEN == 0` or continuous linetype: emit per CAD edge so conformal bulge chords
+                    // receive `LINE_FLAG_ARC_TESSELLATION` while straight edges keep exact snap semantics.
+                    let mut ltype_text_budget = LinetypeTextBudget::default();
+                    for i in 0..edge_count {
+                        let a = vertices[i];
+                        let b = vertices[(i + 1) % vertices.len()];
+                        let mut extra_flags = 0u8;
+                        let mut had_conformal_arc = false;
+                        if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
+                            if let Some(arc) = extract_conformal_arc(
+                                c,
+                                [1.0, 0.0],
+                                [0.0, 1.0],
+                                r,
+                                start_a,
+                                theta,
+                                false,
+                                &map_ocs,
+                            ) {
+                                had_conformal_arc = true;
+                                if out.push_arc(RawArcPrim {
+                                    center_out: arc.center_out,
+                                    radius_out: arc.radius_out,
+                                    start_angle_rad: arc.start_angle_rad,
+                                    sweep_angle_rad: arc.sweep_angle_rad,
+                                    entity_idx,
+                                    layer_id: style.layer_id,
+                                    viewport_id: ctx.viewport_id,
+                                    flags: 0,
+                                })? {
+                                    extra_flags = LINE_FLAG_ARC_TESSELLATION;
+                                }
+                            }
+                        }
+                        let edge_pts: Vec<[f64; 2]> =
+                            tessellate_lwpolyline_edge(a, b, total_scale, in_paper_viewport)
+                                .into_iter()
+                                .map(&map_ocs)
+                                .collect();
+                        let fallback_seg0 =
+                            had_conformal_arc && extra_flags == 0 && !out.clip_stack.is_empty();
+                        if fallback_seg0 {
+                            for w in edge_pts.windows(2) {
+                                out.push_snap_seg(RawSnapSegPrim {
+                                    p0: w[0],
+                                    p1: w[1],
+                                    entity_idx,
+                                    layer_id: style.layer_id,
+                                    viewport_id: ctx.viewport_id,
+                                })?;
+                            }
+                        }
+                        let is_curved_edge = edge_pts.len() > 2;
+                        emit_styled_polyline_with_flags_and_budget(
+                            ctx,
+                            &edge_pts,
+                            lt_def,
+                            lt_complex,
+                            out_ltscale,
+                            is_curved_edge,
+                            style,
+                            order,
+                            extra_flags,
+                            extra_flags == 0 && !fallback_seg0,
+                            entity_idx,
+                            &mut ltype_text_budget,
+                            out,
+                        )?;
+                    }
                 }
-            }
-            if *closed && vertices.len() >= 2 {
-                let tess_out: Vec<[f64; 2]> =
-                    tessellate_lwpolyline(vertices, true, total_scale, in_paper_viewport)
-                        .into_iter()
-                        .map(&map_ocs)
-                        .collect();
-                let ring_loop = clean_closed_loop(&tess_out);
-                if let Some((area_f64, perimeter_f64, centroid_out, bbox_out)) =
-                    closed_lwpolyline_metrics(vertices, &ring_loop, &map_ocs)
-                {
-                    out.push_ring(RawRingPrim {
-                        bbox_out,
-                        area_f64,
-                        perimeter_f64,
-                        centroid_out,
-                        loops: vec![ring_loop],
-                        entity_idx,
-                        layer_id: style.layer_id,
-                        viewport_id: ctx.viewport_id,
-                        flags: 0,
-                    })?;
+                if *closed && vertices.len() >= 2 {
+                    let tess_out: Vec<[f64; 2]> =
+                        tessellate_lwpolyline(vertices, true, total_scale, in_paper_viewport)
+                            .into_iter()
+                            .map(&map_ocs)
+                            .collect();
+                    let ring_loop = clean_closed_loop(&tess_out);
+                    if let Some((area_f64, perimeter_f64, centroid_out, bbox_out)) =
+                        closed_lwpolyline_metrics(vertices, &ring_loop, &map_ocs)
+                    {
+                        out.push_ring(RawRingPrim {
+                            bbox_out,
+                            area_f64,
+                            perimeter_f64,
+                            centroid_out,
+                            loops: vec![ring_loop],
+                            entity_idx,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                            flags: 0,
+                        })?;
+                    }
                 }
-            }
+                Ok::<(), VectorizeError>(())
+            })?;
         }
         CadEntityKind::Circle { center, radius } => {
             if *radius <= 1.0e-9 {
@@ -2460,91 +3921,110 @@ fn emit_entity(
                 out.begin_entity(ent.common.handle, style.layer_id, 3, ctx.viewport_id);
             let order = out.alloc_order();
             let map_ocs = |p: [f64; 2]| to_out_ocs(p, center[2]);
-            let conformal = extract_conformal_arc(
-                [center[0], center[1]],
-                [1.0, 0.0],
-                [0.0, 1.0],
-                *radius,
-                0.0,
-                TAU,
-                true,
-                &map_ocs,
-            );
-            let extra_flags = if let Some(arc) = conformal {
-                out.push_arc(RawArcPrim {
-                    center_out: arc.center_out,
-                    radius_out: arc.radius_out,
-                    start_angle_rad: arc.start_angle_rad,
-                    sweep_angle_rad: arc.sweep_angle_rad,
-                    entity_idx,
-                    layer_id: style.layer_id,
-                    viewport_id: ctx.viewport_id,
-                    flags: ARC_FLAG_FULL_CIRCLE,
-                })?;
-                LINE_FLAG_ARC_TESSELLATION
-            } else {
-                0
-            };
-            let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
-            let pts = tessellate_arc(
-                [center[0], center[1]],
-                *radius,
-                0.0,
-                TAU,
-                tol,
-                in_paper_viewport,
-            );
-            let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
-            let ring_loop = clean_closed_loop(&projected);
-            if ring_loop.len() >= 3 {
-                let c_out = map_ocs([center[0], center[1]]);
-                let (area_f64, perimeter_f64, bbox_out) = if let Some(arc) = conformal {
-                    (
-                        std::f64::consts::PI * arc.radius_out * arc.radius_out,
-                        TAU * arc.radius_out,
-                        [
-                            arc.center_out[0] - arc.radius_out,
-                            arc.center_out[1] - arc.radius_out,
-                            arc.center_out[0] + arc.radius_out,
-                            arc.center_out[1] + arc.radius_out,
-                        ],
-                    )
-                } else {
-                    let p_u = map_ocs([center[0] + *radius, center[1]]);
-                    let p_v = map_ocs([center[0], center[1] + *radius]);
-                    let u = [p_u[0] - c_out[0], p_u[1] - c_out[1]];
-                    let v = [p_v[0] - c_out[0], p_v[1] - c_out[1]];
-                    let (a, p) = ellipse_area_and_perimeter(u, v);
-                    let (_, _, _, b) = crate::analytic::loop_metrics(&ring_loop);
-                    (a, p, b)
-                };
-                if area_f64 > 1.0e-12 {
-                    out.push_ring(RawRingPrim {
-                        bbox_out,
-                        area_f64,
-                        perimeter_f64,
-                        centroid_out: c_out,
-                        loops: vec![ring_loop],
+            with_entity_plane(out, ocs_z_plane(center[2]), deferred_proj, |out| {
+                let conformal = extract_conformal_arc(
+                    [center[0], center[1]],
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    *radius,
+                    0.0,
+                    TAU,
+                    true,
+                    &map_ocs,
+                );
+                let extra_flags = if let Some(arc) = conformal {
+                    if out.push_arc(RawArcPrim {
+                        center_out: arc.center_out,
+                        radius_out: arc.radius_out,
+                        start_angle_rad: arc.start_angle_rad,
+                        sweep_angle_rad: arc.sweep_angle_rad,
                         entity_idx,
                         layer_id: style.layer_id,
                         viewport_id: ctx.viewport_id,
-                        flags: 0,
-                    })?;
+                        flags: ARC_FLAG_FULL_CIRCLE,
+                    })? {
+                        LINE_FLAG_ARC_TESSELLATION
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
+                let pts = tessellate_arc(
+                    [center[0], center[1]],
+                    *radius,
+                    0.0,
+                    TAU,
+                    tol,
+                    in_paper_viewport,
+                );
+                let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
+                let fallback_seg0 =
+                    conformal.is_some() && extra_flags == 0 && !out.clip_stack.is_empty();
+                if fallback_seg0 {
+                    for w in projected.windows(2) {
+                        out.push_snap_seg(RawSnapSegPrim {
+                            p0: w[0],
+                            p1: w[1],
+                            entity_idx,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                        })?;
+                    }
                 }
-            }
-            emit_styled_polyline_with_flags(
-                &projected,
-                lt_def,
-                eff_ltscale,
-                true,
-                style,
-                ctx.viewport_id,
-                order,
-                extra_flags,
-                extra_flags == 0,
-                entity_idx,
-                out,
-            )?;
+                let ring_loop = clean_closed_loop(&projected);
+                if ring_loop.len() >= 3 {
+                    let c_out = map_ocs([center[0], center[1]]);
+                    let (area_f64, perimeter_f64, bbox_out) = if let Some(arc) = conformal {
+                        (
+                            std::f64::consts::PI * arc.radius_out * arc.radius_out,
+                            TAU * arc.radius_out,
+                            [
+                                arc.center_out[0] - arc.radius_out,
+                                arc.center_out[1] - arc.radius_out,
+                                arc.center_out[0] + arc.radius_out,
+                                arc.center_out[1] + arc.radius_out,
+                            ],
+                        )
+                    } else {
+                        let p_u = map_ocs([center[0] + *radius, center[1]]);
+                        let p_v = map_ocs([center[0], center[1] + *radius]);
+                        let u = [p_u[0] - c_out[0], p_u[1] - c_out[1]];
+                        let v = [p_v[0] - c_out[0], p_v[1] - c_out[1]];
+                        let (a, p) = ellipse_area_and_perimeter(u, v);
+                        let (_, _, _, b) = crate::analytic::loop_metrics(&ring_loop);
+                        (a, p, b)
+                    };
+                    if area_f64 > 1.0e-12 {
+                        out.push_ring(RawRingPrim {
+                            bbox_out,
+                            area_f64,
+                            perimeter_f64,
+                            centroid_out: c_out,
+                            loops: vec![ring_loop],
+                            entity_idx,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                            flags: 0,
+                        })?;
+                    }
+                }
+                emit_styled_polyline_with_flags(
+                    ctx,
+                    &projected,
+                    lt_def,
+                    lt_complex,
+                    out_ltscale,
+                    true,
+                    style,
+                    order,
+                    extra_flags,
+                    extra_flags == 0 && !fallback_seg0,
+                    entity_idx,
+                    out,
+                )
+            })?;
         }
         CadEntityKind::Arc {
             center,
@@ -2563,54 +4043,73 @@ fn emit_entity(
                 sweep += TAU;
             }
             let map_ocs = |p: [f64; 2]| to_out_ocs(p, center[2]);
-            let conformal = extract_conformal_arc(
-                [center[0], center[1]],
-                [1.0, 0.0],
-                [0.0, 1.0],
-                *radius,
-                *start_angle_rad,
-                sweep,
-                false,
-                &map_ocs,
-            );
-            let extra_flags = if let Some(arc) = conformal {
-                out.push_arc(RawArcPrim {
-                    center_out: arc.center_out,
-                    radius_out: arc.radius_out,
-                    start_angle_rad: arc.start_angle_rad,
-                    sweep_angle_rad: arc.sweep_angle_rad,
+            with_entity_plane(out, ocs_z_plane(center[2]), deferred_proj, |out| {
+                let conformal = extract_conformal_arc(
+                    [center[0], center[1]],
+                    [1.0, 0.0],
+                    [0.0, 1.0],
+                    *radius,
+                    *start_angle_rad,
+                    sweep,
+                    false,
+                    &map_ocs,
+                );
+                let extra_flags = if let Some(arc) = conformal {
+                    if out.push_arc(RawArcPrim {
+                        center_out: arc.center_out,
+                        radius_out: arc.radius_out,
+                        start_angle_rad: arc.start_angle_rad,
+                        sweep_angle_rad: arc.sweep_angle_rad,
+                        entity_idx,
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        flags: 0,
+                    })? {
+                        LINE_FLAG_ARC_TESSELLATION
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
+                let pts = tessellate_arc(
+                    [center[0], center[1]],
+                    *radius,
+                    *start_angle_rad,
+                    sweep,
+                    tol,
+                    in_paper_viewport,
+                );
+                let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
+                let fallback_seg0 =
+                    conformal.is_some() && extra_flags == 0 && !out.clip_stack.is_empty();
+                if fallback_seg0 {
+                    for w in projected.windows(2) {
+                        out.push_snap_seg(RawSnapSegPrim {
+                            p0: w[0],
+                            p1: w[1],
+                            entity_idx,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                        })?;
+                    }
+                }
+                emit_styled_polyline_with_flags(
+                    ctx,
+                    &projected,
+                    lt_def,
+                    lt_complex,
+                    out_ltscale,
+                    true,
+                    style,
+                    order,
+                    extra_flags,
+                    extra_flags == 0 && !fallback_seg0,
                     entity_idx,
-                    layer_id: style.layer_id,
-                    viewport_id: ctx.viewport_id,
-                    flags: 0,
-                })?;
-                LINE_FLAG_ARC_TESSELLATION
-            } else {
-                0
-            };
-            let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
-            let pts = tessellate_arc(
-                [center[0], center[1]],
-                *radius,
-                *start_angle_rad,
-                sweep,
-                tol,
-                in_paper_viewport,
-            );
-            let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
-            emit_styled_polyline_with_flags(
-                &projected,
-                lt_def,
-                eff_ltscale,
-                true,
-                style,
-                ctx.viewport_id,
-                order,
-                extra_flags,
-                extra_flags == 0,
-                entity_idx,
-                out,
-            )?;
+                    out,
+                )
+            })?;
         }
         CadEntityKind::Ellipse {
             center,
@@ -2629,90 +4128,111 @@ fn emit_entity(
             }
             let is_full = sweep >= TAU - 1.0e-6;
             let map_wcs2 = |p: [f64; 2]| to_out_wcs([p[0], p[1], center[2]]);
-            let extra_flags = if a > 1.0e-9 && (axis_ratio.abs() - 1.0).abs() <= 1.0e-6 {
-                let e1 = [major_axis[0] / a, major_axis[1] / a];
-                let e2 = [-e1[1], e1[0]];
-                if let Some(arc) = extract_conformal_arc(
-                    [center[0], center[1]],
-                    e1,
-                    e2,
-                    a,
-                    *start_param,
-                    if is_full { TAU } else { sweep },
-                    is_full,
-                    &map_wcs2,
-                ) {
-                    out.push_arc(RawArcPrim {
-                        center_out: arc.center_out,
-                        radius_out: arc.radius_out,
-                        start_angle_rad: arc.start_angle_rad,
-                        sweep_angle_rad: arc.sweep_angle_rad,
-                        entity_idx,
-                        layer_id: style.layer_id,
-                        viewport_id: ctx.viewport_id,
-                        flags: if arc.is_full_circle {
-                            ARC_FLAG_FULL_CIRCLE
-                        } else {
-                            0
-                        },
-                    })?;
-                    LINE_FLAG_ARC_TESSELLATION
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            let tol = effective_chord_tol(a.max(1e-6), total_scale, in_paper_viewport);
-            let pts = tessellate_ellipse(
-                [center[0], center[1]],
-                [major_axis[0], major_axis[1]],
-                *axis_ratio,
-                *start_param,
-                *end_param,
-                tol,
-                in_paper_viewport,
-            );
-            let projected: Vec<[f64; 2]> = pts.into_iter().map(map_wcs2).collect();
-            if is_full && a > 1.0e-9 && axis_ratio.abs() > 1.0e-9 {
-                let ring_loop = clean_closed_loop(&projected);
-                if ring_loop.len() >= 3 {
-                    let c_out = map_wcs2([center[0], center[1]]);
-                    let p_u = map_wcs2([center[0] + major_axis[0], center[1] + major_axis[1]]);
-                    let minor = [-major_axis[1] * *axis_ratio, major_axis[0] * *axis_ratio];
-                    let p_v = map_wcs2([center[0] + minor[0], center[1] + minor[1]]);
-                    let u = [p_u[0] - c_out[0], p_u[1] - c_out[1]];
-                    let v = [p_v[0] - c_out[0], p_v[1] - c_out[1]];
-                    let (area_f64, perimeter_f64) = ellipse_area_and_perimeter(u, v);
-                    let (_, _, _, bbox_out) = crate::analytic::loop_metrics(&ring_loop);
-                    if area_f64 > 1.0e-12 {
-                        out.push_ring(RawRingPrim {
-                            bbox_out,
-                            area_f64,
-                            perimeter_f64,
-                            centroid_out: c_out,
-                            loops: vec![ring_loop],
+            with_entity_plane(out, wcs_const_z_plane(center[2]), deferred_proj, |out| {
+                let mut had_conformal_arc = false;
+                let extra_flags = if a > 1.0e-9 && (axis_ratio.abs() - 1.0).abs() <= 1.0e-6 {
+                    let e1 = [major_axis[0] / a, major_axis[1] / a];
+                    let e2 = [-e1[1], e1[0]];
+                    if let Some(arc) = extract_conformal_arc(
+                        [center[0], center[1]],
+                        e1,
+                        e2,
+                        a,
+                        *start_param,
+                        if is_full { TAU } else { sweep },
+                        is_full,
+                        &map_wcs2,
+                    ) {
+                        had_conformal_arc = true;
+                        if out.push_arc(RawArcPrim {
+                            center_out: arc.center_out,
+                            radius_out: arc.radius_out,
+                            start_angle_rad: arc.start_angle_rad,
+                            sweep_angle_rad: arc.sweep_angle_rad,
                             entity_idx,
                             layer_id: style.layer_id,
                             viewport_id: ctx.viewport_id,
-                            flags: 0,
+                            flags: if arc.is_full_circle {
+                                ARC_FLAG_FULL_CIRCLE
+                            } else {
+                                0
+                            },
+                        })? {
+                            LINE_FLAG_ARC_TESSELLATION
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let tol = effective_chord_tol(a.max(1e-6), total_scale, in_paper_viewport);
+                let pts = tessellate_ellipse(
+                    [center[0], center[1]],
+                    [major_axis[0], major_axis[1]],
+                    *axis_ratio,
+                    *start_param,
+                    *end_param,
+                    tol,
+                    in_paper_viewport,
+                );
+                let projected: Vec<[f64; 2]> = pts.into_iter().map(map_wcs2).collect();
+                let fallback_seg0 =
+                    had_conformal_arc && extra_flags == 0 && !out.clip_stack.is_empty();
+                if fallback_seg0 {
+                    for w in projected.windows(2) {
+                        out.push_snap_seg(RawSnapSegPrim {
+                            p0: w[0],
+                            p1: w[1],
+                            entity_idx,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
                         })?;
                     }
                 }
-            }
-            emit_styled_polyline_with_flags(
-                &projected,
-                lt_def,
-                eff_ltscale,
-                true,
-                style,
-                ctx.viewport_id,
-                order,
-                extra_flags,
-                extra_flags == 0,
-                entity_idx,
-                out,
-            )?;
+                if is_full && a > 1.0e-9 && axis_ratio.abs() > 1.0e-9 {
+                    let ring_loop = clean_closed_loop(&projected);
+                    if ring_loop.len() >= 3 {
+                        let c_out = map_wcs2([center[0], center[1]]);
+                        let p_u = map_wcs2([center[0] + major_axis[0], center[1] + major_axis[1]]);
+                        let minor = [-major_axis[1] * *axis_ratio, major_axis[0] * *axis_ratio];
+                        let p_v = map_wcs2([center[0] + minor[0], center[1] + minor[1]]);
+                        let u = [p_u[0] - c_out[0], p_u[1] - c_out[1]];
+                        let v = [p_v[0] - c_out[0], p_v[1] - c_out[1]];
+                        let (area_f64, perimeter_f64) = ellipse_area_and_perimeter(u, v);
+                        let (_, _, _, bbox_out) = crate::analytic::loop_metrics(&ring_loop);
+                        if area_f64 > 1.0e-12 {
+                            out.push_ring(RawRingPrim {
+                                bbox_out,
+                                area_f64,
+                                perimeter_f64,
+                                centroid_out: c_out,
+                                loops: vec![ring_loop],
+                                entity_idx,
+                                layer_id: style.layer_id,
+                                viewport_id: ctx.viewport_id,
+                                flags: 0,
+                            })?;
+                        }
+                    }
+                }
+                emit_styled_polyline_with_flags(
+                    ctx,
+                    &projected,
+                    lt_def,
+                    lt_complex,
+                    out_ltscale,
+                    true,
+                    style,
+                    order,
+                    extra_flags,
+                    extra_flags == 0 && !fallback_seg0,
+                    entity_idx,
+                    out,
+                )
+            })?;
         }
         CadEntityKind::Spline {
             degree,
@@ -2729,44 +4249,109 @@ fn emit_entity(
                 .into_iter()
                 .map(|p| to_out_wcs([p[0], p[1], 0.0]))
                 .collect();
-            emit_styled_polyline(
-                &projected,
-                lt_def,
-                eff_ltscale,
-                true,
-                style,
-                ctx.viewport_id,
-                order,
-                entity_idx,
-                out,
-            )?;
+            with_entity_plane(out, wcs_const_z_plane(0.0), deferred_proj, |out| {
+                emit_styled_polyline(
+                    ctx,
+                    &projected,
+                    lt_def,
+                    lt_complex,
+                    out_ltscale,
+                    true,
+                    style,
+                    order,
+                    entity_idx,
+                    out,
+                )
+            })?;
         }
         CadEntityKind::Solid { elevation, corners } => {
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 7, ctx.viewport_id);
             let order = out.alloc_order();
-            let ring = [
-                to_out_ocs(corners[0], *elevation),
-                to_out_ocs(corners[1], *elevation),
-                to_out_ocs(corners[3], *elevation),
-                to_out_ocs(corners[2], *elevation),
-            ];
-            let tris = triangulate_single_ring(&ring);
             let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
             if style.rgba[3] < 255 {
                 flags |= TRI_FLAG_TRANSLUCENT;
             }
-            for [v0, v1, v2] in tris {
-                out.push_tri(RawTriPrim {
-                    v0,
-                    v1,
-                    v2,
-                    rgba: style.rgba,
-                    layer_id: style.layer_id,
-                    viewport_id: ctx.viewport_id,
-                    raw_order: order,
-                    flags,
-                    entity_idx,
+            let w3 = [
+                to_wcs3(ocs_to_wcs(
+                    [corners[0][0], corners[0][1], *elevation],
+                    extrusion,
+                )),
+                to_wcs3(ocs_to_wcs(
+                    [corners[1][0], corners[1][1], *elevation],
+                    extrusion,
+                )),
+                to_wcs3(ocs_to_wcs(
+                    [corners[3][0], corners[3][1], *elevation],
+                    extrusion,
+                )),
+                to_wcs3(ocs_to_wcs(
+                    [corners[2][0], corners[2][1], *elevation],
+                    extrusion,
+                )),
+            ];
+            let xy_area1 = ((w3[1][0] - w3[0][0]) * (w3[2][1] - w3[0][1])
+                - (w3[2][0] - w3[0][0]) * (w3[1][1] - w3[0][1]))
+                .abs();
+            let xy_area2 = ((w3[2][0] - w3[0][0]) * (w3[3][1] - w3[0][1])
+                - (w3[3][0] - w3[0][0]) * (w3[2][1] - w3[0][1]))
+                .abs();
+            if defer_vp && xy_area1 <= 1.0e-12 && xy_area2 <= 1.0e-12 {
+                // Vertical / Model-XY-collinear 3D Solid inside a clipped Paper viewport:
+                // evaluate visibility in 3D against `out.clip_stack` and project directly to
+                // Paper Space so side-elevation walls do not collapse to zero area in Model XY.
+                let any_vert_kept = w3
+                    .iter()
+                    .any(|&p| out.clip_stack.iter().all(|v| v.keeps_wcs_pt3(p)));
+                let any_edge_kept = any_vert_kept
+                    || (0..4).any(|i| {
+                        !clip_segment_params_wcs3(w3[i], w3[(i + 1) % 4], &out.clip_stack)
+                            .is_empty()
+                    });
+                if any_edge_kept {
+                    let paper_ring = [
+                        ctx.project_pt([w3[0][0], w3[0][1]], w3[0][2]),
+                        ctx.project_pt([w3[1][0], w3[1][1]], w3[1][2]),
+                        ctx.project_pt([w3[2][0], w3[2][1]], w3[2][2]),
+                        ctx.project_pt([w3[3][0], w3[3][1]], w3[3][2]),
+                    ];
+                    for [v0, v1, v2] in triangulate_single_ring(&paper_ring) {
+                        out.push_tri_unclipped(RawTriPrim {
+                            v0,
+                            v1,
+                            v2,
+                            rgba: style.rgba,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                            raw_order: order,
+                            flags,
+                            entity_idx,
+                        })?;
+                    }
+                }
+            } else {
+                let ring = [
+                    to_out_ocs(corners[0], *elevation),
+                    to_out_ocs(corners[1], *elevation),
+                    to_out_ocs(corners[3], *elevation),
+                    to_out_ocs(corners[2], *elevation),
+                ];
+                let tris = triangulate_single_ring(&ring);
+                with_entity_plane(out, ocs_z_plane(*elevation), deferred_proj, |out| {
+                    for [v0, v1, v2] in tris {
+                        out.push_tri(RawTriPrim {
+                            v0,
+                            v1,
+                            v2,
+                            rgba: style.rgba,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                            raw_order: order,
+                            flags,
+                            entity_idx,
+                        })?;
+                    }
+                    Ok::<(), VectorizeError>(())
                 })?;
             }
         }
@@ -2800,169 +4385,219 @@ fn emit_entity(
             }
 
             let map_ocs = |p: [f64; 2]| to_out_ocs(p, *elevation);
+            // Compute transformed hatch AABB first so off-clip hatches consume zero triangulation
+            // or pattern generation budget.
+            let mut b_min_x = f64::INFINITY;
+            let mut b_min_y = f64::INFINITY;
+            let mut b_max_x = f64::NEG_INFINITY;
+            let mut b_max_y = f64::NEG_INFINITY;
+            for lp in &ocs_loops {
+                for &p in lp {
+                    let out_p = map_ocs(p);
+                    if out_p[0].is_finite() && out_p[1].is_finite() {
+                        b_min_x = b_min_x.min(out_p[0]);
+                        b_min_y = b_min_y.min(out_p[1]);
+                        b_max_x = b_max_x.max(out_p[0]);
+                        b_max_y = b_max_y.max(out_p[1]);
+                    }
+                }
+            }
+            let hatch_plane = ocs_z_plane(*elevation);
+            if !b_min_x.is_finite()
+                || (!out.clip_stack.is_empty()
+                    && is_wcs_aabb_culled_on_plane(
+                        [b_min_x, b_min_y, b_max_x, b_max_y],
+                        hatch_plane,
+                        &out.clip_stack,
+                    ))
             {
-                let poly_loops_out: Vec<Vec<[f64; 2]>> = ocs_loops
-                    .iter()
-                    .map(|lp| lp.iter().map(|&p| map_ocs(p)).collect())
-                    .collect();
-                let styled_shapes = normalize_hatch_shapes_styled(&poly_loops_out, *hatch_style);
-                if let Some((
-                    area_f64,
-                    perimeter_f64,
-                    centroid_out,
-                    bbox_out,
-                    loops_out,
-                    has_holes,
-                )) = hatch_shapes_metrics(&styled_shapes)
+                out.prune_empty_entity(start_ent_len);
+                return Ok(());
+            }
+            with_entity_plane(out, hatch_plane, deferred_proj, |out| {
                 {
-                    let ring_flags =
-                        RING_FLAG_IS_HATCH | if has_holes { RING_FLAG_HAS_HOLES } else { 0 };
-                    out.push_ring(RawRingPrim {
-                        bbox_out,
+                    let poly_loops_out: Vec<Vec<[f64; 2]>> = ocs_loops
+                        .iter()
+                        .map(|lp| lp.iter().map(|&p| map_ocs(p)).collect())
+                        .collect();
+                    let styled_shapes =
+                        normalize_hatch_shapes_styled(&poly_loops_out, *hatch_style);
+                    if let Some((
                         area_f64,
                         perimeter_f64,
                         centroid_out,
-                        loops: loops_out,
-                        entity_idx,
-                        layer_id: style.layer_id,
-                        viewport_id: ctx.viewport_id,
-                        flags: ring_flags,
-                    })?;
+                        bbox_out,
+                        loops_out,
+                        has_holes,
+                    )) = hatch_shapes_metrics(&styled_shapes)
+                    {
+                        let ring_flags =
+                            RING_FLAG_IS_HATCH | if has_holes { RING_FLAG_HAS_HOLES } else { 0 };
+                        out.push_ring(RawRingPrim {
+                            bbox_out,
+                            area_f64,
+                            perimeter_f64,
+                            centroid_out,
+                            loops: loops_out,
+                            entity_idx,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                            flags: ring_flags,
+                        })?;
+                    }
                 }
-            }
-            let emit_solid_fallback = |ocs_loops: &[Vec<[f64; 2]>],
-                                       out: &mut LayoutCollector|
-             -> Result<(), VectorizeError> {
-                let poly_loops: Vec<Vec<[f64; 2]>> = ocs_loops
-                    .iter()
-                    .map(|lp| lp.iter().map(|&p| map_ocs(p)).collect())
-                    .collect();
-                let tris = triangulate_hatch_loops_styled(&poly_loops, *hatch_style);
-                let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
-                if style.rgba[3] < 255 {
-                    flags |= TRI_FLAG_TRANSLUCENT;
-                }
-                for [v0, v1, v2] in tris {
-                    out.push_tri(RawTriPrim {
-                        v0,
-                        v1,
-                        v2,
-                        rgba: style.rgba,
-                        layer_id: style.layer_id,
-                        viewport_id: ctx.viewport_id,
-                        raw_order: order,
-                        flags,
-                        entity_idx,
-                    })?;
-                }
-                Ok(())
-            };
+                let emit_solid_fallback = |ocs_loops: &[Vec<[f64; 2]>],
+                                           out: &mut LayoutCollector|
+                 -> Result<(), VectorizeError> {
+                    let poly_loops: Vec<Vec<[f64; 2]>> = ocs_loops
+                        .iter()
+                        .map(|lp| lp.iter().map(|&p| map_ocs(p)).collect())
+                        .collect();
+                    let tris = triangulate_hatch_loops_styled(&poly_loops, *hatch_style);
+                    let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                    if style.rgba[3] < 255 {
+                        flags |= TRI_FLAG_TRANSLUCENT;
+                    }
+                    for [v0, v1, v2] in tris {
+                        out.push_tri(RawTriPrim {
+                            v0,
+                            v1,
+                            v2,
+                            rgba: style.rgba,
+                            layer_id: style.layer_id,
+                            viewport_id: ctx.viewport_id,
+                            raw_order: order,
+                            flags,
+                            entity_idx,
+                        })?;
+                    }
+                    Ok(())
+                };
 
-            if *is_solid {
-                emit_solid_fallback(&ocs_loops, out)?;
-            } else {
-                // Record transformed boundary bounds into ENT0 & HEAD.wcs_extents (respecting
-                // viewport culling) without stroking the boundary loops.
-                let mut b_min_x = f64::INFINITY;
-                let mut b_min_y = f64::INFINITY;
-                let mut b_max_x = f64::NEG_INFINITY;
-                let mut b_max_y = f64::NEG_INFINITY;
-                for lp in &ocs_loops {
-                    for &p in lp {
-                        let out_p = map_ocs(p);
-                        if out_p[0].is_finite() && out_p[1].is_finite() {
-                            b_min_x = b_min_x.min(out_p[0]);
-                            b_min_y = b_min_y.min(out_p[1]);
-                            b_max_x = b_max_x.max(out_p[0]);
-                            b_max_y = b_max_y.max(out_p[1]);
-                        }
-                    }
-                }
-                let hatch_visible = b_min_x.is_finite()
-                    && !out.culled_by_viewport(b_min_x, b_min_y, b_max_x, b_max_y);
-                if hatch_visible {
-                    if ctx.viewport_id == 0 {
-                        out.include_layout_pt([b_min_x, b_min_y]);
-                        out.include_layout_pt([b_max_x, b_max_y]);
-                    }
-                    if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
-                        meta.include_pt([b_min_x, b_min_y]);
-                        meta.include_pt([b_max_x, b_max_y]);
-                    }
-
-                    let resolved_owned: Option<Vec<CadHatchDefLine>>;
-                    let mut force_solid = false;
-                    let active_def_lines: &[CadHatchDefLine] = if !def_lines.is_empty() {
-                        def_lines.as_slice()
+                if *is_solid {
+                    emit_solid_fallback(&ocs_loops, out)?;
+                } else {
+                    // Project hatch AABB corners into Paper Space if deferred viewport projection
+                    // is active so viewport culling always tests Paper-Space coordinates.
+                    let (vb_min_x, vb_min_y, vb_max_x, vb_max_y) = if out.deferred_proj.is_some() {
+                        let cs = [
+                            out.project_deferred([b_min_x, b_min_y]),
+                            out.project_deferred([b_max_x, b_min_y]),
+                            out.project_deferred([b_max_x, b_max_y]),
+                            out.project_deferred([b_min_x, b_max_y]),
+                        ];
+                        (
+                            cs[0][0].min(cs[1][0]).min(cs[2][0]).min(cs[3][0]),
+                            cs[0][1].min(cs[1][1]).min(cs[2][1]).min(cs[3][1]),
+                            cs[0][0].max(cs[1][0]).max(cs[2][0]).max(cs[3][0]),
+                            cs[0][1].max(cs[1][1]).max(cs[2][1]).max(cs[3][1]),
+                        )
                     } else {
-                        let (pat_scale, pat_angle_rad) =
-                            ent.common.hatch_pattern_transform.unwrap_or((1.0, 0.0));
-                        match ctx
-                            .pat_lib
-                            .resolve_deflines(pattern_name, pat_scale, pat_angle_rad)
-                        {
-                            Some(ResolvedPattern::Solid) => {
-                                force_solid = true;
-                                &[]
-                            }
-                            Some(ResolvedPattern::DefLines(v)) => {
-                                resolved_owned = Some(v);
-                                resolved_owned.as_deref().unwrap_or(&[])
-                            }
-                            None => &[],
-                        }
+                        (b_min_x, b_min_y, b_max_x, b_max_y)
                     };
-
-                    if force_solid {
-                        emit_solid_fallback(&ocs_loops, out)?;
-                    } else if !active_def_lines.is_empty() {
-                        let rings = normalize_hatch_rings_for_pattern(&ocs_loops, *hatch_style);
-                        let active_cull = out.active_cull_aabb;
-                        match clip_hatch_pattern_ocs_filtered(
-                            &rings,
-                            active_def_lines,
-                            &mut out.cumulative_hatch_segments,
-                            |p0_ocs, p1_ocs| {
-                                if let Some([cx0, cy0, cx1, cy1]) = active_cull {
-                                    let q0 = map_ocs(p0_ocs);
-                                    let q1 = map_ocs(p1_ocs);
-                                    !(q0[0].max(q1[0]) < cx0
-                                        || q0[0].min(q1[0]) > cx1
-                                        || q0[1].max(q1[1]) < cy0
-                                        || q0[1].min(q1[1]) > cy1)
-                                } else {
-                                    true
-                                }
-                            },
-                        ) {
-                            HatchClipOutcome::FallbackSolid => {
-                                emit_solid_fallback(&ocs_loops, out)?;
+                    let hatch_visible = vb_min_x.is_finite()
+                        && !out.culled_by_viewport(vb_min_x, vb_min_y, vb_max_x, vb_max_y);
+                    if hatch_visible {
+                        if out.clip_stack.is_empty() {
+                            if ctx.viewport_id == 0 {
+                                out.include_layout_pt([b_min_x, b_min_y]);
+                                out.include_layout_pt([b_max_x, b_max_y]);
                             }
-                            HatchClipOutcome::Segments(segs) => {
-                                let base_flags = LINE_FLAG_HATCH_PATTERN
-                                    | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
-                                for seg in segs {
-                                    let p0 = map_ocs(seg.p0);
-                                    let p1 = if seg.is_dot { p0 } else { map_ocs(seg.p1) };
-                                    let flags = base_flags
-                                        | if seg.is_dot { LINE_FLAG_DOT_POINT } else { 0 };
-                                    out.push_line(RawLinePrim {
-                                        p0,
-                                        p1,
-                                        rgba: style.rgba,
-                                        layer_id: style.layer_id,
-                                        viewport_id: ctx.viewport_id,
-                                        lwt_01mm: style.lwt_01mm,
-                                        raw_order: order,
-                                        flags,
-                                        entity_idx,
-                                    })?;
+                            if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                                meta.include_pt([b_min_x, b_min_y]);
+                                meta.include_pt([b_max_x, b_max_y]);
+                            }
+                        }
+
+                        let resolved_owned: Option<Vec<CadHatchDefLine>>;
+                        let mut force_solid = false;
+                        let active_def_lines: &[CadHatchDefLine] = if !def_lines.is_empty() {
+                            def_lines.as_slice()
+                        } else {
+                            let (pat_scale, pat_angle_rad) =
+                                ent.common.hatch_pattern_transform.unwrap_or((1.0, 0.0));
+                            match ctx.pat_lib.resolve_deflines(
+                                pattern_name,
+                                pat_scale,
+                                pat_angle_rad,
+                            ) {
+                                Some(ResolvedPattern::Solid) => {
+                                    force_solid = true;
+                                    &[]
+                                }
+                                Some(ResolvedPattern::DefLines(v)) => {
+                                    resolved_owned = Some(v);
+                                    resolved_owned.as_deref().unwrap_or(&[])
+                                }
+                                None => &[],
+                            }
+                        };
+
+                        if force_solid {
+                            emit_solid_fallback(&ocs_loops, out)?;
+                        } else if !active_def_lines.is_empty() {
+                            let rings = normalize_hatch_rings_for_pattern(&ocs_loops, *hatch_style);
+                            let active_cull = out.active_cull_aabb;
+                            let def_proj = out.deferred_proj;
+                            match clip_hatch_pattern_ocs_filtered(
+                                &rings,
+                                active_def_lines,
+                                &mut out.cumulative_hatch_segments,
+                                |p0_ocs, p1_ocs| {
+                                    if let Some([cx0, cy0, cx1, cy1]) = active_cull {
+                                        let mut q0 = map_ocs(p0_ocs);
+                                        let mut q1 = map_ocs(p1_ocs);
+                                        if let Some((proj, zp)) = def_proj {
+                                            q0 = proj.wcs_to_layout([
+                                                q0[0],
+                                                q0[1],
+                                                zp[0] * q0[0] + zp[1] * q0[1] + zp[2],
+                                            ]);
+                                            q1 = proj.wcs_to_layout([
+                                                q1[0],
+                                                q1[1],
+                                                zp[0] * q1[0] + zp[1] * q1[1] + zp[2],
+                                            ]);
+                                        }
+                                        !(q0[0].max(q1[0]) < cx0
+                                            || q0[0].min(q1[0]) > cx1
+                                            || q0[1].max(q1[1]) < cy0
+                                            || q0[1].min(q1[1]) > cy1)
+                                    } else {
+                                        true
+                                    }
+                                },
+                            ) {
+                                HatchClipOutcome::FallbackSolid => {
+                                    emit_solid_fallback(&ocs_loops, out)?;
+                                }
+                                HatchClipOutcome::Segments(segs) => {
+                                    let base_flags = LINE_FLAG_HATCH_PATTERN
+                                        | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+                                    for seg in segs {
+                                        let p0 = map_ocs(seg.p0);
+                                        let p1 = if seg.is_dot { p0 } else { map_ocs(seg.p1) };
+                                        let flags = base_flags
+                                            | if seg.is_dot { LINE_FLAG_DOT_POINT } else { 0 };
+                                        out.push_line(RawLinePrim {
+                                            p0,
+                                            p1,
+                                            rgba: style.rgba,
+                                            layer_id: style.layer_id,
+                                            viewport_id: ctx.viewport_id,
+                                            lwt_01mm: style.lwt_01mm,
+                                            raw_order: order,
+                                            flags,
+                                            entity_idx,
+                                        })?;
+                                    }
                                 }
                             }
                         }
                     }
                 }
-            }
+                Ok::<(), VectorizeError>(())
+            })?;
         }
         CadEntityKind::Wipeout {
             boundary,
@@ -2979,35 +4614,39 @@ fn emit_entity(
                 .map(|&p| to_out_wcs([p[0], p[1], *elevation]))
                 .collect();
             let tris = triangulate_single_ring(&proj);
-            for [v0, v1, v2] in tris {
-                out.push_tri(RawTriPrim {
-                    v0,
-                    v1,
-                    v2,
-                    rgba: [0, 0, 0, 255],
-                    layer_id: style.layer_id,
-                    viewport_id: ctx.viewport_id,
-                    raw_order: order,
-                    flags: TRI_FLAG_WIPEOUT_MASK,
-                    entity_idx,
-                })?;
-            }
-            let frame_order = out.alloc_order();
-            for i in 0..proj.len() {
-                let p0 = proj[i];
-                let p1 = proj[(i + 1) % proj.len()];
-                out.push_line(RawLinePrim {
-                    p0,
-                    p1,
-                    rgba: style.rgba,
-                    layer_id: style.layer_id,
-                    viewport_id: ctx.viewport_id,
-                    lwt_01mm: style.lwt_01mm,
-                    raw_order: frame_order,
-                    flags: LINE_FLAG_WIPEOUT_FRAME | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
-                    entity_idx,
-                })?;
-            }
+            with_entity_plane(out, wcs_const_z_plane(*elevation), deferred_proj, |out| {
+                for [v0, v1, v2] in tris {
+                    out.push_tri(RawTriPrim {
+                        v0,
+                        v1,
+                        v2,
+                        rgba: [0, 0, 0, 255],
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        raw_order: order,
+                        flags: TRI_FLAG_WIPEOUT_MASK,
+                        entity_idx,
+                    })?;
+                }
+                let frame_order = out.alloc_order();
+                for i in 0..proj.len() {
+                    let p0 = proj[i];
+                    let p1 = proj[(i + 1) % proj.len()];
+                    out.push_line(RawLinePrim {
+                        p0,
+                        p1,
+                        rgba: style.rgba,
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        lwt_01mm: style.lwt_01mm,
+                        raw_order: frame_order,
+                        flags: LINE_FLAG_WIPEOUT_FRAME
+                            | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                        entity_idx,
+                    })?;
+                }
+                Ok::<(), VectorizeError>(())
+            })?;
         }
         CadEntityKind::Text {
             ins_pt,
@@ -3035,7 +4674,8 @@ fn emit_entity(
                 meta.max_text_height = meta.max_text_height.max(eff_h);
             }
             let order = out.alloc_order();
-            let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
+            let style_upper = style_name.to_ascii_uppercase();
+            let ts = ctx.style_map.get(&style_upper);
             let style_font = ts
                 .map(|s| {
                     if !s.bigfont_file.trim().is_empty()
@@ -3047,13 +4687,23 @@ fn emit_entity(
                     }
                 })
                 .unwrap_or("");
+            let ttf_family = ctx
+                .doc
+                .style_meta
+                .get(&style_upper)
+                .map(|m| m.ttf_family.as_str())
+                .unwrap_or("");
+            let prefer_ttf_ascii =
+                is_truetype_cjk_style(ts.map(|s| s.font_file.as_str()).unwrap_or(""), ttf_family)
+                    && (style_font.trim().is_empty() || !is_engineering_rebar_font(style_font));
             let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
             // Per DXF/DWG spec, TEXT group 41 (`width_factor`) and 51 (`oblique_rad`) are final
             // entity-level overrides (never multiplied by or added to `STYLE` defaults).
-            let routed = route_single_line_text_for_style(
+            let routed = route_single_line_text_for_style_with_ttf(
                 ctx.fonts,
                 raw_text,
                 style_font,
+                prefer_ttf_ascii,
                 codepage_enc,
                 [ins_pt[0], ins_pt[1]],
                 *align_pt,
@@ -3064,17 +4714,30 @@ fn emit_entity(
                 *horiz_align,
                 *vert_align,
             );
-            emit_routed_text(
-                ctx,
-                &routed,
-                ins_pt[2],
-                Some(extrusion),
-                xform,
-                style,
-                order,
-                entity_idx,
-                out,
-            )?;
+            let eff_local_rot = if (*horiz_align == 3 || *horiz_align == 5)
+                && ((align_pt[0] - ins_pt[0]).hypot(align_pt[1] - ins_pt[1]) > 1.0e-6)
+            {
+                (align_pt[1] - ins_pt[1]).atan2(align_pt[0] - ins_pt[0])
+            } else if rotation_rad.is_finite() {
+                *rotation_rad
+            } else {
+                0.0
+            };
+            with_entity_plane(out, ocs_z_plane(ins_pt[2]), deferred_proj, |out| {
+                emit_routed_text(
+                    ctx,
+                    &routed,
+                    ins_pt[2],
+                    Some(extrusion),
+                    xform,
+                    z_xform,
+                    eff_local_rot,
+                    style,
+                    order,
+                    entity_idx,
+                    out,
+                )
+            })?;
         }
         CadEntityKind::MText {
             ins_pt,
@@ -3099,9 +4762,19 @@ fn emit_entity(
                 meta.max_text_height = meta.max_text_height.max(eff_h);
             }
             let order = out.alloc_order();
-            let ts = ctx.style_map.get(&style_name.to_ascii_uppercase());
+            let style_upper = style_name.to_ascii_uppercase();
+            let ts = ctx.style_map.get(&style_upper);
+            let font_file = ts.map(|s| s.font_file.as_str()).unwrap_or("");
+            let ttf_family = ctx
+                .doc
+                .style_meta
+                .get(&style_upper)
+                .map(|m| m.ttf_family.as_str())
+                .unwrap_or("");
+            let prefer_ttf_ascii = is_truetype_cjk_style(font_file, ttf_family)
+                && (font_file.trim().is_empty() || !is_engineering_rebar_font(font_file));
             let rot = x_axis_dir[1].atan2(x_axis_dir[0]);
-            let routed = route_mtext(
+            let routed = route_mtext_with_ttf(
                 ctx.fonts,
                 raw_text,
                 [ins_pt[0], ins_pt[1]],
@@ -3111,26 +4784,32 @@ fn emit_entity(
                 ts.map(|s| s.width_factor).unwrap_or(1.0),
                 ts.map(|s| s.oblique_rad).unwrap_or(0.0),
                 *attachment,
+                prefer_ttf_ascii,
             );
-            emit_routed_text(
-                ctx, &routed, ins_pt[2], None, xform, style, order, entity_idx, out,
-            )?;
+            with_entity_plane(out, wcs_const_z_plane(ins_pt[2]), deferred_proj, |out| {
+                emit_routed_text(
+                    ctx, &routed, ins_pt[2], None, xform, z_xform, rot, style, order, entity_idx,
+                    out,
+                )
+            })?;
         }
         CadEntityKind::Point { pos } => {
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 12, ctx.viewport_id);
             let order = out.alloc_order();
             let p = to_out_wcs(*pos);
-            out.push_line(RawLinePrim {
-                p0: p,
-                p1: p,
-                rgba: style.rgba,
-                layer_id: style.layer_id,
-                viewport_id: ctx.viewport_id,
-                lwt_01mm: style.lwt_01mm,
-                raw_order: order,
-                flags: LINE_FLAG_DOT_POINT | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
-                entity_idx,
+            with_entity_plane(out, wcs_const_z_plane(pos[2]), deferred_proj, |out| {
+                out.push_line(RawLinePrim {
+                    p0: p,
+                    p1: p,
+                    rgba: style.rgba,
+                    layer_id: style.layer_id,
+                    viewport_id: ctx.viewport_id,
+                    lwt_01mm: style.lwt_01mm,
+                    raw_order: order,
+                    flags: LINE_FLAG_DOT_POINT | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                    entity_idx,
+                })
             })?;
         }
         CadEntityKind::Viewport(vp) => {
@@ -3171,12 +4850,13 @@ fn emit_entity(
             if border_pts.len() >= 2 {
                 // Keep viewport border continuous unless an explicit non-continuous linetype is set.
                 emit_styled_polyline(
+                    ctx,
                     &border_pts,
                     lt_def,
+                    lt_complex,
                     eff_ltscale,
                     true,
                     style,
-                    ctx.viewport_id,
                     order,
                     entity_idx,
                     out,
@@ -3201,7 +4881,7 @@ fn emit_entity(
                 return Ok(());
             }
             for child in &decoded.entities {
-                emit_entity(ctx, child, xform, inherited, depth + 1, out)?;
+                emit_entity(ctx, child, xform, z_xform, inherited, depth + 1, out)?;
             }
         }
         CadEntityKind::RasterImage(img) => {
@@ -3289,21 +4969,28 @@ fn emit_entity(
             let pixel_width = w_px.round().clamp(1.0, f64::from(u16::MAX)) as u16;
             let pixel_height = h_px.round().clamp(1.0, f64::from(u16::MAX)) as u16;
 
-            out.push_image(RawImagePrim {
-                origin: p0,
-                u_extent,
-                v_extent,
-                asset_hash64,
-                clip_polygon,
-                raw_order: order,
-                flags: img_flags,
-                entity_idx,
-                name: normalized_name,
-                pixel_width,
-                pixel_height,
-                layer_id: style.layer_id,
-                viewport_id: ctx.viewport_id,
-                alpha,
+            let img_plane = affine_z_plane_from_3pts(
+                to_wcs3(img.ins_pt),
+                to_wcs3(u_end_wcs),
+                to_wcs3(v_end_wcs),
+            );
+            with_entity_plane(out, img_plane, deferred_proj, |out| {
+                out.push_image(RawImagePrim {
+                    origin: p0,
+                    u_extent,
+                    v_extent,
+                    asset_hash64,
+                    clip_polygon,
+                    raw_order: order,
+                    flags: img_flags,
+                    entity_idx,
+                    name: normalized_name,
+                    pixel_width,
+                    pixel_height,
+                    layer_id: style.layer_id,
+                    viewport_id: ctx.viewport_id,
+                    alpha,
+                })
             })?;
         }
     }
@@ -3484,6 +5171,16 @@ impl WideRibbonEmitter {
             dir: [tx, ty],
             len,
         };
+        out.push_wide_ribbon_centerline(
+            to_out(a),
+            to_out(b),
+            to_out(curr.a_left),
+            to_out(curr.a_right),
+            self.style,
+            self.viewport_id,
+            self.order,
+            self.entity_idx,
+        );
 
         if self.closed {
             if let Some(mut prev) = self.prev_seg.take() {
@@ -3612,28 +5309,1525 @@ where
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct VarWidthChord {
+    p0: [f64; 2],
+    p1: [f64; 2],
+    s0: f64,
+    s1: f64,
+    hw0: f64,
+    hw1: f64,
+    extra_line_flags: u8,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_edge_var_width_chords(
+    edge_pts: &[[f64; 2]],
+    w0: f64,
+    w1: f64,
+    start_s: f64,
+    extra_line_flags: u8,
+    max_chords: usize,
+    out_chords: &mut Vec<VarWidthChord>,
+) -> Result<f64, VectorizeError> {
+    if edge_pts.len() < 2 {
+        return Ok(start_s);
+    }
+    let mut edge_len = 0.0f64;
+    for w in edge_pts.windows(2) {
+        let d = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        if d.is_finite() && d > 0.0 {
+            edge_len += d;
+        }
+    }
+    if edge_len <= 1.0e-12 {
+        return Ok(start_s);
+    }
+    let mut local_s = 0.0f64;
+    let mut cur_s = start_s;
+    for w in edge_pts.windows(2) {
+        let d = (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]);
+        if !d.is_finite() || d <= 1.0e-12 {
+            continue;
+        }
+        if out_chords.len() >= max_chords {
+            return Err(VectorizeError::BudgetExceeded(format!(
+                "variable-width polyline chord count exceeded layout primitive cap ({max_chords})"
+            )));
+        }
+        let t0 = (local_s / edge_len).clamp(0.0, 1.0);
+        let t1 = ((local_s + d) / edge_len).clamp(0.0, 1.0);
+        let hw0 = 0.5 * (w0 + (w1 - w0) * t0);
+        let hw1 = 0.5 * (w0 + (w1 - w0) * t1);
+        out_chords.push(VarWidthChord {
+            p0: w[0],
+            p1: w[1],
+            s0: cur_s,
+            s1: cur_s + d,
+            hw0,
+            hw1,
+            extra_line_flags,
+        });
+        local_s += d;
+        cur_s += d;
+    }
+    Ok(cur_s)
+}
+
+#[derive(Clone, Copy)]
+struct VarRibbonSeg {
+    a_left: [f64; 2],
+    a_right: [f64; 2],
+    b_left: [f64; 2],
+    b_right: [f64; 2],
+    b_mid: [f64; 2],
+    dir: [f64; 2],
+    len: f64,
+    hw1: f64,
+    hw0: f64,
+}
+
+/// Streaming variable-width polyline ribbon emitter joining consecutive positive-width chords
+/// with inner-corner miter trimming (when adjacent widths match) and outer bevel triangles,
+/// flushing cleanly on zero-width chords or dash gaps so negative gaps stay hollow.
+struct VarWidthRibbonEmitter {
+    closed: bool,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    flags: u8,
+    entity_idx: u32,
+    first_seg: Option<VarRibbonSeg>,
+    prev_seg: Option<VarRibbonSeg>,
+}
+
+impl VarWidthRibbonEmitter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        closed: bool,
+        style: ResolvedStyle,
+        viewport_id: u8,
+        order: u64,
+        flags: u8,
+        entity_idx: u32,
+    ) -> Self {
+        Self {
+            closed,
+            style,
+            viewport_id,
+            order,
+            flags,
+            entity_idx,
+            first_seg: None,
+            prev_seg: None,
+        }
+    }
+
+    fn emit_tri<F>(
+        &self,
+        v0: [f64; 2],
+        v1: [f64; 2],
+        v2: [f64; 2],
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        out.push_tri(RawTriPrim {
+            v0: to_out(v0),
+            v1: to_out(v1),
+            v2: to_out(v2),
+            rgba: self.style.rgba,
+            layer_id: self.style.layer_id,
+            viewport_id: self.viewport_id,
+            raw_order: self.order,
+            flags: self.flags,
+            entity_idx: self.entity_idx,
+        })
+    }
+
+    fn emit_seg_quad<F>(
+        &self,
+        seg: &VarRibbonSeg,
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        self.emit_tri(seg.a_right, seg.b_right, seg.b_left, to_out, out)?;
+        self.emit_tri(seg.a_right, seg.b_left, seg.a_left, to_out, out)
+    }
+
+    fn resolve_and_emit_join<F>(
+        &self,
+        prev: &mut VarRibbonSeg,
+        next: &mut VarRibbonSeg,
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        let cross = prev.dir[0] * next.dir[1] - prev.dir[1] * next.dir[0];
+        let dot = prev.dir[0] * next.dir[0] + prev.dir[1] * next.dir[1];
+        if cross.abs() <= 1.0e-6 {
+            return Ok(());
+        }
+        let widths_match = (prev.hw1 - next.hw0).abs() <= 1.0e-6 && prev.hw1 > 1.0e-9;
+        let can_trim = if widths_match {
+            let trim = prev.hw1 * (1.0 - dot) / cross.abs();
+            trim.is_finite()
+                && dot > -0.95
+                && trim <= prev.len * 0.5
+                && trim <= next.len * 0.5
+                && trim <= prev.hw1 * 4.0
+        } else {
+            false
+        };
+        if cross > 0.0 {
+            let pivot = if can_trim {
+                let trim = prev.hw1 * (1.0 - dot) / cross.abs();
+                let m_in = [
+                    prev.b_left[0] - prev.dir[0] * trim,
+                    prev.b_left[1] - prev.dir[1] * trim,
+                ];
+                prev.b_left = m_in;
+                next.a_left = m_in;
+                m_in
+            } else {
+                prev.b_mid
+            };
+            self.emit_tri(pivot, prev.b_right, next.a_right, to_out, out)?;
+        } else {
+            let pivot = if can_trim {
+                let trim = prev.hw1 * (1.0 - dot) / cross.abs();
+                let m_in = [
+                    prev.b_right[0] - prev.dir[0] * trim,
+                    prev.b_right[1] - prev.dir[1] * trim,
+                ];
+                prev.b_right = m_in;
+                next.a_right = m_in;
+                m_in
+            } else {
+                prev.b_mid
+            };
+            self.emit_tri(pivot, next.a_left, prev.b_left, to_out, out)?;
+        }
+        Ok(())
+    }
+
+    fn push_positive_segment<F>(
+        &mut self,
+        a: [f64; 2],
+        b: [f64; 2],
+        hw0: f64,
+        hw1: f64,
+        to_out: &F,
+        out: &mut LayoutCollector,
+    ) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = dx.hypot(dy);
+        if !len.is_finite() || len <= 1.0e-9 {
+            return Ok(());
+        }
+        let tx = dx / len;
+        let ty = dy / len;
+        let nx = -ty;
+        let ny = tx;
+        let mut curr = VarRibbonSeg {
+            a_left: [a[0] + nx * hw0, a[1] + ny * hw0],
+            a_right: [a[0] - nx * hw0, a[1] - ny * hw0],
+            b_left: [b[0] + nx * hw1, b[1] + ny * hw1],
+            b_right: [b[0] - nx * hw1, b[1] - ny * hw1],
+            b_mid: b,
+            dir: [tx, ty],
+            len,
+            hw0,
+            hw1,
+        };
+        let (edge_l, edge_r) = if hw0 >= hw1 {
+            (curr.a_left, curr.a_right)
+        } else {
+            (curr.b_left, curr.b_right)
+        };
+        out.push_wide_ribbon_centerline(
+            to_out(a),
+            to_out(b),
+            to_out(edge_l),
+            to_out(edge_r),
+            self.style,
+            self.viewport_id,
+            self.order,
+            self.entity_idx,
+        );
+        if self.closed {
+            if let Some(mut prev) = self.prev_seg.take() {
+                self.resolve_and_emit_join(&mut prev, &mut curr, to_out, out)?;
+                self.emit_seg_quad(&prev, to_out, out)?;
+                self.prev_seg = Some(curr);
+            } else if let Some(mut first) = self.first_seg.take() {
+                self.resolve_and_emit_join(&mut first, &mut curr, to_out, out)?;
+                self.first_seg = Some(first);
+                self.prev_seg = Some(curr);
+            } else {
+                self.first_seg = Some(curr);
+            }
+        } else if let Some(mut prev) = self.prev_seg.take() {
+            self.resolve_and_emit_join(&mut prev, &mut curr, to_out, out)?;
+            self.emit_seg_quad(&prev, to_out, out)?;
+            self.prev_seg = Some(curr);
+        } else {
+            self.prev_seg = Some(curr);
+        }
+        Ok(())
+    }
+
+    fn finish<F>(mut self, to_out: &F, out: &mut LayoutCollector) -> Result<(), VectorizeError>
+    where
+        F: Fn([f64; 2]) -> [f64; 2],
+    {
+        if self.closed {
+            match (self.first_seg.take(), self.prev_seg.take()) {
+                (Some(mut first), Some(mut last)) => {
+                    self.resolve_and_emit_join(&mut last, &mut first, to_out, out)?;
+                    self.emit_seg_quad(&last, to_out, out)?;
+                    self.emit_seg_quad(&first, to_out, out)?;
+                }
+                (Some(first), None) => {
+                    self.emit_seg_quad(&first, to_out, out)?;
+                }
+                _ => {}
+            }
+        } else if let Some(last) = self.prev_seg.take() {
+            self.emit_seg_quad(&last, to_out, out)?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tapered_segment<F>(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    hw0: f64,
+    hw1: f64,
+    zero_line_flags: u8,
+    to_out: &F,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    tri_flags: u8,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError>
+where
+    F: Fn([f64; 2]) -> [f64; 2],
+{
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len <= 1.0e-9 {
+        return Ok(());
+    }
+    if hw0 <= 1.0e-9 && hw1 <= 1.0e-9 {
+        let line_flags = zero_line_flags | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        out.push_line(RawLinePrim {
+            p0: to_out(p0),
+            p1: to_out(p1),
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            lwt_01mm: style.lwt_01mm,
+            raw_order: order,
+            flags: line_flags,
+            entity_idx,
+        })?;
+        return Ok(());
+    }
+    let nx = -dy / len;
+    let ny = dx / len;
+    if hw0 > 1.0e-9 && hw1 > 1.0e-9 {
+        let a_l = to_out([p0[0] + nx * hw0, p0[1] + ny * hw0]);
+        let a_r = to_out([p0[0] - nx * hw0, p0[1] - ny * hw0]);
+        let b_l = to_out([p1[0] + nx * hw1, p1[1] + ny * hw1]);
+        let b_r = to_out([p1[0] - nx * hw1, p1[1] - ny * hw1]);
+        out.push_tri(RawTriPrim {
+            v0: a_r,
+            v1: b_r,
+            v2: b_l,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            raw_order: order,
+            flags: tri_flags,
+            entity_idx,
+        })?;
+        out.push_tri(RawTriPrim {
+            v0: a_r,
+            v1: b_l,
+            v2: a_l,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            raw_order: order,
+            flags: tri_flags,
+            entity_idx,
+        })?;
+        let (edge_l, edge_r) = if hw0 >= hw1 { (a_l, a_r) } else { (b_l, b_r) };
+        out.push_wide_ribbon_centerline(
+            to_out(p0),
+            to_out(p1),
+            edge_l,
+            edge_r,
+            style,
+            viewport_id,
+            order,
+            entity_idx,
+        );
+    } else if hw1 > 1.0e-9 {
+        let a_m = to_out(p0);
+        let b_l = to_out([p1[0] + nx * hw1, p1[1] + ny * hw1]);
+        let b_r = to_out([p1[0] - nx * hw1, p1[1] - ny * hw1]);
+        out.push_tri(RawTriPrim {
+            v0: a_m,
+            v1: b_r,
+            v2: b_l,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            raw_order: order,
+            flags: tri_flags,
+            entity_idx,
+        })?;
+        out.push_wide_ribbon_centerline(
+            a_m,
+            to_out(p1),
+            b_l,
+            b_r,
+            style,
+            viewport_id,
+            order,
+            entity_idx,
+        );
+    } else {
+        let a_l = to_out([p0[0] + nx * hw0, p0[1] + ny * hw0]);
+        let a_r = to_out([p0[0] - nx * hw0, p0[1] - ny * hw0]);
+        let b_m = to_out(p1);
+        out.push_tri(RawTriPrim {
+            v0: a_r,
+            v1: b_m,
+            v2: a_l,
+            rgba: style.rgba,
+            layer_id: style.layer_id,
+            viewport_id,
+            raw_order: order,
+            flags: tri_flags,
+            entity_idx,
+        })?;
+        out.push_wide_ribbon_centerline(
+            to_out(p0),
+            b_m,
+            a_l,
+            a_r,
+            style,
+            viewport_id,
+            order,
+            entity_idx,
+        );
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_var_width_chords_with_spans<F>(
+    chords: &[VarWidthChord],
+    spans: &[StyledSpan],
+    patterned: bool,
+    closed: bool,
+    to_out: &F,
+    style: ResolvedStyle,
+    viewport_id: u8,
+    order: u64,
+    tri_flags: u8,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError>
+where
+    F: Fn([f64; 2]) -> [f64; 2],
+{
+    if chords.is_empty() {
+        return Ok(());
+    }
+    let dash_flag = if patterned {
+        LINE_FLAG_LINETYPE_DASH
+    } else {
+        0
+    };
+    let can_close_loop = closed
+        && !patterned
+        && spans.len() == 1
+        && chords.iter().all(|c| c.hw0 > 1.0e-9 && c.hw1 > 1.0e-9);
+    let mut chord_idx = 0usize;
+    for span in spans {
+        if span.is_dot {
+            while chord_idx + 1 < chords.len() && chords[chord_idx].s1 < span.s0 {
+                chord_idx += 1;
+            }
+            let c = chords[chord_idx];
+            let len = (c.s1 - c.s0).max(1.0e-12);
+            let t = ((span.s0 - c.s0) / len).clamp(0.0, 1.0);
+            let cx = c.p0[0] + (c.p1[0] - c.p0[0]) * t;
+            let cy = c.p0[1] + (c.p1[1] - c.p0[1]) * t;
+            let hw = c.hw0 + (c.hw1 - c.hw0) * t;
+            if hw > 1.0e-9 {
+                let c0 = to_out([cx - hw, cy - hw]);
+                let c1 = to_out([cx + hw, cy - hw]);
+                let c2 = to_out([cx + hw, cy + hw]);
+                let c3 = to_out([cx - hw, cy + hw]);
+                out.push_tri(RawTriPrim {
+                    v0: c0,
+                    v1: c1,
+                    v2: c2,
+                    rgba: style.rgba,
+                    layer_id: style.layer_id,
+                    viewport_id,
+                    raw_order: order,
+                    flags: tri_flags,
+                    entity_idx,
+                })?;
+                out.push_tri(RawTriPrim {
+                    v0: c0,
+                    v1: c2,
+                    v2: c3,
+                    rgba: style.rgba,
+                    layer_id: style.layer_id,
+                    viewport_id,
+                    raw_order: order,
+                    flags: tri_flags,
+                    entity_idx,
+                })?;
+            } else {
+                let pt = to_out([cx, cy]);
+                out.push_line(RawLinePrim {
+                    p0: pt,
+                    p1: pt,
+                    rgba: style.rgba,
+                    layer_id: style.layer_id,
+                    viewport_id,
+                    lwt_01mm: style.lwt_01mm,
+                    raw_order: order,
+                    flags: LINE_FLAG_DOT_POINT
+                        | dash_flag
+                        | c.extra_line_flags
+                        | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                    entity_idx,
+                })?;
+            }
+            continue;
+        }
+        if span.s1 <= span.s0 + 1.0e-12 {
+            continue;
+        }
+        while chord_idx < chords.len() && chords[chord_idx].s1 <= span.s0 + 1.0e-12 {
+            chord_idx += 1;
+        }
+        let mut active: Option<(VarWidthRibbonEmitter, [f64; 2])> = None;
+        let mut ci = chord_idx;
+        while ci < chords.len() && chords[ci].s0 < span.s1 - 1.0e-12 {
+            let c = chords[ci];
+            let a = span.s0.max(c.s0);
+            let b = span.s1.min(c.s1);
+            if b > a + 1.0e-12 {
+                let len = (c.s1 - c.s0).max(1.0e-12);
+                let ta = ((a - c.s0) / len).clamp(0.0, 1.0);
+                let tb = ((b - c.s0) / len).clamp(0.0, 1.0);
+                let pa = [
+                    c.p0[0] + (c.p1[0] - c.p0[0]) * ta,
+                    c.p0[1] + (c.p1[1] - c.p0[1]) * ta,
+                ];
+                let pb = [
+                    c.p0[0] + (c.p1[0] - c.p0[0]) * tb,
+                    c.p0[1] + (c.p1[1] - c.p0[1]) * tb,
+                ];
+                let hwa = c.hw0 + (c.hw1 - c.hw0) * ta;
+                let hwb = c.hw0 + (c.hw1 - c.hw0) * tb;
+                if hwa > 1.0e-9 && hwb > 1.0e-9 {
+                    let connected = active.as_ref().is_some_and(|(_, prev_end)| {
+                        (prev_end[0] - pa[0]).abs() <= 1.0e-6
+                            && (prev_end[1] - pa[1]).abs() <= 1.0e-6
+                    });
+                    if !connected {
+                        if let Some((em, _)) = active.take() {
+                            em.finish(to_out, out)?;
+                        }
+                        active = Some((
+                            VarWidthRibbonEmitter::new(
+                                can_close_loop,
+                                style,
+                                viewport_id,
+                                order,
+                                tri_flags,
+                                entity_idx,
+                            ),
+                            pa,
+                        ));
+                    }
+                    if let Some((ref mut em, ref mut last_end)) = active {
+                        em.push_positive_segment(pa, pb, hwa, hwb, to_out, out)?;
+                        *last_end = pb;
+                    }
+                } else {
+                    if let Some((em, _)) = active.take() {
+                        em.finish(to_out, out)?;
+                    }
+                    emit_tapered_segment(
+                        pa,
+                        pb,
+                        hwa,
+                        hwb,
+                        dash_flag | c.extra_line_flags,
+                        to_out,
+                        style,
+                        viewport_id,
+                        order,
+                        tri_flags,
+                        entity_idx,
+                        out,
+                    )?;
+                }
+            }
+            if c.s1 <= span.s1 + 1.0e-12 {
+                ci += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some((em, _)) = active.take() {
+            em.finish(to_out, out)?;
+        }
+        chord_idx = ci.min(chords.len().saturating_sub(1));
+    }
+    Ok(())
+}
+
+/// Emits a `RawTextPrim`, splitting multi-character runs into contiguous visible sub-runs when
+/// an active `XCLIP` stack is present so clipped-out characters are excluded from `TXT0`.
+fn push_text_clipped_split(
+    fonts: &TextFontResources,
+    prim: RawTextPrim,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
+    if out.clip_stack.is_empty() || prim.text.chars().count() <= 1 {
+        return out.push_text(prim);
+    }
+    let raw_adv_sum: f64 = prim.text.chars().map(|c| fonts.ttf_char_advance(c)).sum();
+    let adv_scale = if raw_adv_sum > 1.0e-9 && prim.advance_units.is_finite() {
+        prim.advance_units.max(0.1) / raw_adv_sum
+    } else {
+        1.0
+    };
+    let mut u_cursor = 0.0_f64;
+    let mut sub_start_u = 0.0_f64;
+    let mut sub_adv = 0.0_f64;
+    let mut sub_text = String::new();
+
+    for ch in prim.text.chars() {
+        let du = (fonts.ttf_char_advance(ch) * adv_scale).max(1.0e-6);
+        let c0 = [
+            prim.anchor[0] + prim.basis_u[0] * u_cursor,
+            prim.anchor[1] + prim.basis_u[1] * u_cursor,
+        ];
+        let c1 = [c0[0] + prim.basis_u[0] * du, c0[1] + prim.basis_u[1] * du];
+        let c2 = [c0[0] + prim.basis_v[0], c0[1] + prim.basis_v[1]];
+        let c3 = [c1[0] + prim.basis_v[0], c1[1] + prim.basis_v[1]];
+        if clip_text_quad_bounds_wcs_on_plane([c0, c1, c2, c3], out.active_z_plane, &out.clip_stack)
+            .is_some()
+        {
+            if sub_text.is_empty() {
+                sub_start_u = u_cursor;
+                sub_adv = 0.0;
+            }
+            sub_text.push(ch);
+            sub_adv += du;
+        } else if !sub_text.is_empty() {
+            out.push_text(RawTextPrim {
+                anchor: [
+                    prim.anchor[0] + prim.basis_u[0] * sub_start_u,
+                    prim.anchor[1] + prim.basis_u[1] * sub_start_u,
+                ],
+                basis_u: prim.basis_u,
+                basis_v: prim.basis_v,
+                advance_units: sub_adv.max(0.1),
+                rgba: prim.rgba,
+                is_aci7: prim.is_aci7,
+                layer_id: prim.layer_id,
+                viewport_id: prim.viewport_id,
+                decor_flags: prim.decor_flags,
+                raw_order: prim.raw_order,
+                text: std::mem::take(&mut sub_text),
+                font: prim.font.clone(),
+                entity_idx: prim.entity_idx,
+            })?;
+        }
+        u_cursor += du;
+    }
+    if !sub_text.is_empty() {
+        out.push_text(RawTextPrim {
+            anchor: [
+                prim.anchor[0] + prim.basis_u[0] * sub_start_u,
+                prim.anchor[1] + prim.basis_u[1] * sub_start_u,
+            ],
+            basis_u: prim.basis_u,
+            basis_v: prim.basis_v,
+            advance_units: sub_adv.max(0.1),
+            rgba: prim.rgba,
+            is_aci7: prim.is_aci7,
+            layer_id: prim.layer_id,
+            viewport_id: prim.viewport_id,
+            decor_flags: prim.decor_flags,
+            raw_order: prim.raw_order,
+            text: sub_text,
+            font: prim.font,
+            entity_idx: prim.entity_idx,
+        })?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_complex_linetype_texts<F>(
+    ctx: &EmitContext<'_>,
+    placements: &[ComplexTextPlacement],
+    lt_complex: Option<&[Option<xcad_dwg_sandbox::ir::CadComplexLinetypeElement>]>,
+    ltscale: f64,
+    map_pt: &F,
+    style: ResolvedStyle,
+    order: u64,
+    entity_idx: u32,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError>
+where
+    F: Fn([f64; 2]) -> [f64; 2],
+{
+    let Some(specs) = lt_complex else {
+        return Ok(());
+    };
+    if placements.is_empty() || !ltscale.is_finite() || ltscale <= 1.0e-9 {
+        return Ok(());
+    }
+    let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
+    for pl in placements {
+        if (pl.complex_flag & 0x02) == 0 {
+            continue;
+        }
+        let Some(spec) = specs.get(pl.spec_idx).and_then(Option::as_ref) else {
+            continue;
+        };
+        let label_text = truncate_ltype_text(&spec.text, MAX_LTYPE_SINGLE_TEXT_BYTES);
+        if label_text.is_empty() {
+            continue;
+        }
+        let style_upper = spec.style_name.trim().to_ascii_uppercase();
+        let ts = ctx.style_map.get(&style_upper);
+        let style_meta = ctx.doc.style_meta.get(&style_upper);
+        let style_fixed_h = style_meta
+            .map(|m| m.fixed_height)
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .unwrap_or(0.0);
+        let base_h = if style_fixed_h > 0.0 {
+            style_fixed_h
+        } else {
+            1.0
+        };
+        let elem_scale = if spec.scale.is_finite() && spec.scale > 0.0 {
+            spec.scale
+        } else {
+            1.0
+        };
+        let h_txt = base_h * elem_scale * ltscale;
+        if !h_txt.is_finite() || h_txt <= 1.0e-9 {
+            continue;
+        }
+        let style_font = ts
+            .map(|s| {
+                if !s.bigfont_file.trim().is_empty() && is_engineering_rebar_font(&s.bigfont_file) {
+                    s.bigfont_file.as_str()
+                } else {
+                    s.font_file.as_str()
+                }
+            })
+            .unwrap_or("");
+        let ttf_family = style_meta.map(|m| m.ttf_family.as_str()).unwrap_or("");
+        let prefer_ttf_ascii =
+            is_truetype_cjk_style(ts.map(|s| s.font_file.as_str()).unwrap_or(""), ttf_family)
+                && (style_font.trim().is_empty() || !is_engineering_rebar_font(style_font));
+        let width_factor = ts
+            .map(|s| s.width_factor)
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(1.0);
+        let oblique_rad = ts
+            .map(|s| s.oblique_rad)
+            .filter(|a| a.is_finite())
+            .unwrap_or(0.0);
+
+        let theta_seg = if pl.seg_angle_rad.is_finite() {
+            pl.seg_angle_rad
+        } else {
+            0.0
+        };
+        let (sin_s, cos_s) = theta_seg.sin_cos();
+        let t_vec = [cos_s, sin_s];
+        let n_vec = [-sin_s, cos_s];
+        let off_x = if spec.offset_x.is_finite() {
+            spec.offset_x * ltscale
+        } else {
+            0.0
+        };
+        let off_y = if spec.offset_y.is_finite() {
+            spec.offset_y * ltscale
+        } else {
+            0.0
+        };
+        let p_base = [
+            pl.cursor_pos[0] + off_x * t_vec[0] + off_y * n_vec[0],
+            pl.cursor_pos[1] + off_x * t_vec[1] + off_y * n_vec[1],
+        ];
+        let spec_rot = if spec.rotation_rad.is_finite() {
+            spec.rotation_rad
+        } else {
+            0.0
+        };
+        let theta_raw = if (pl.complex_flag & 0x01) != 0 {
+            spec_rot
+        } else {
+            theta_seg + spec_rot
+        };
+        let (mut theta_txt, mut p_txt) = (theta_raw, p_base);
+        if (pl.complex_flag & 0x08) != 0 {
+            let (sin_r, cos_r) = theta_raw.sin_cos();
+            if cos_r < -1.0e-6 || (cos_r.abs() <= 1.0e-6 && sin_r < -1.0e-6) {
+                let w_est = measure_single_line_text_width(
+                    ctx.fonts,
+                    label_text,
+                    style_font,
+                    prefer_ttf_ascii,
+                    codepage_enc,
+                    h_txt,
+                    width_factor,
+                );
+                let u_raw = [cos_r, sin_r];
+                let v_raw = [-sin_r, cos_r];
+                p_txt = [
+                    p_base[0] + w_est * u_raw[0] + h_txt * v_raw[0],
+                    p_base[1] + w_est * u_raw[1] + h_txt * v_raw[1],
+                ];
+                theta_txt = theta_raw + std::f64::consts::PI;
+            }
+        }
+
+        let routed = route_single_line_text_for_style_with_ttf(
+            ctx.fonts,
+            label_text,
+            style_font,
+            prefer_ttf_ascii,
+            codepage_enc,
+            p_txt,
+            p_txt,
+            h_txt,
+            theta_txt,
+            width_factor,
+            oblique_rad,
+            0,
+            0,
+        );
+        for s in &routed.shx_strokes {
+            out.push_line(RawLinePrim {
+                p0: map_pt(s.p0),
+                p1: map_pt(s.p1),
+                rgba: style.rgba,
+                layer_id: style.layer_id,
+                viewport_id: ctx.viewport_id,
+                lwt_01mm: style.lwt_01mm,
+                raw_order: order,
+                flags: LINE_FLAG_GLYPH_STROKE | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                entity_idx,
+            })?;
+        }
+        for run in &routed.ttf_runs {
+            let p0 = map_pt(run.anchor);
+            let pu = map_pt([
+                run.anchor[0] + run.basis_u[0],
+                run.anchor[1] + run.basis_u[1],
+            ]);
+            let pv = map_pt([
+                run.anchor[0] + run.basis_v[0],
+                run.anchor[1] + run.basis_v[1],
+            ]);
+            push_text_clipped_split(
+                ctx.fonts,
+                RawTextPrim {
+                    anchor: p0,
+                    basis_u: [pu[0] - p0[0], pu[1] - p0[1]],
+                    basis_v: [pv[0] - p0[0], pv[1] - p0[1]],
+                    advance_units: run.advance_units,
+                    rgba: style.rgba,
+                    is_aci7: style.is_aci7,
+                    layer_id: style.layer_id,
+                    viewport_id: ctx.viewport_id,
+                    decor_flags: run.decor_flags,
+                    raw_order: order,
+                    text: run.text.clone(),
+                    font: run.font_name.clone(),
+                    entity_idx,
+                },
+                out,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn for_each_model_prim_bbox(collector: &LayoutCollector, mut f: impl FnMut([f64; 4])) {
+    for l in &collector.lines {
+        if l.viewport_id == 0 {
+            f([
+                l.p0[0].min(l.p1[0]),
+                l.p0[1].min(l.p1[1]),
+                l.p0[0].max(l.p1[0]),
+                l.p0[1].max(l.p1[1]),
+            ]);
+        }
+    }
+    for t in &collector.tris {
+        if t.viewport_id == 0 {
+            f([
+                t.v0[0].min(t.v1[0]).min(t.v2[0]),
+                t.v0[1].min(t.v1[1]).min(t.v2[1]),
+                t.v0[0].max(t.v1[0]).max(t.v2[0]),
+                t.v0[1].max(t.v1[1]).max(t.v2[1]),
+            ]);
+        }
+    }
+    for txt in &collector.texts {
+        if txt.viewport_id == 0 {
+            let adv = txt.advance_units.max(0.1);
+            let c0 = txt.anchor;
+            let c1 = [c0[0] + txt.basis_u[0] * adv, c0[1] + txt.basis_u[1] * adv];
+            let c2 = [c0[0] + txt.basis_v[0], c0[1] + txt.basis_v[1]];
+            let c3 = [c1[0] + txt.basis_v[0], c1[1] + txt.basis_v[1]];
+            f([
+                c0[0].min(c1[0]).min(c2[0]).min(c3[0]),
+                c0[1].min(c1[1]).min(c2[1]).min(c3[1]),
+                c0[0].max(c1[0]).max(c2[0]).max(c3[0]),
+                c0[1].max(c1[1]).max(c2[1]).max(c3[1]),
+            ]);
+        }
+    }
+    for img in &collector.images {
+        if img.viewport_id == 0 {
+            if img.clip_polygon.len() >= 3 && (img.flags & IMG_FLAG_CLIP_INVERTED) == 0 {
+                let mut min_x = f64::INFINITY;
+                let mut min_y = f64::INFINITY;
+                let mut max_x = f64::NEG_INFINITY;
+                let mut max_y = f64::NEG_INFINITY;
+                for &pt in &img.clip_polygon {
+                    min_x = min_x.min(pt[0]);
+                    min_y = min_y.min(pt[1]);
+                    max_x = max_x.max(pt[0]);
+                    max_y = max_y.max(pt[1]);
+                }
+                if min_x.is_finite() {
+                    f([min_x, min_y, max_x, max_y]);
+                }
+            } else {
+                let c0 = img.origin;
+                let c1 = [c0[0] + img.u_extent[0], c0[1] + img.u_extent[1]];
+                let c2 = [c0[0] + img.v_extent[0], c0[1] + img.v_extent[1]];
+                let c3 = [c1[0] + img.v_extent[0], c1[1] + img.v_extent[1]];
+                f([
+                    c0[0].min(c1[0]).min(c2[0]).min(c3[0]),
+                    c0[1].min(c1[1]).min(c2[1]).min(c3[1]),
+                    c0[0].max(c1[0]).max(c2[0]).max(c3[0]),
+                    c0[1].max(c1[1]).max(c2[1]).max(c3[1]),
+                ]);
+            }
+        }
+    }
+}
+
+const MAX_DISJOINT_PAIR_OPS: usize = 65_536;
+
+fn polygon_aabb(poly: &[[f64; 2]]) -> [f64; 4] {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for &p in poly {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    [min_x, min_y, max_x, max_y]
+}
+
+/// Returns `true` iff EVERY contour loop in `loops` is strictly disjoint from `hole` within the
+/// shared `remaining_pair_ops` budget.
+fn all_loops_strictly_disjoint(
+    loops: &[Vec<[f64; 2]>],
+    hole: &[[f64; 2]],
+    remaining_pair_ops: &mut usize,
+) -> bool {
+    if loops.is_empty() || hole.len() < 3 {
+        return false;
+    }
+    let hole_aabb = polygon_aabb(hole);
+    if !hole_aabb[0].is_finite() {
+        return false;
+    }
+    loops
+        .iter()
+        .all(|lp| polygons_strictly_disjoint_with_budget(lp, hole, hole_aabb, remaining_pair_ops))
+}
+
+/// Returns `true` iff simple 2D polygons `a` and `b` are strictly disjoint (no shared/touching
+/// vertices or edges and neither polygon encloses any vertex of the other).
+///
+/// Uses an `O(n + m)` AABB fast-exit and caps exact pairwise checks against `remaining_pair_ops`
+/// (`MAX_DISJOINT_PAIR_OPS = 65,536`), falling back conservatively to `false` for adversarial
+/// high-vertex pairs whose AABBs overlap.
+fn polygons_strictly_disjoint_with_budget(
+    a: &[[f64; 2]],
+    b: &[[f64; 2]],
+    bb: [f64; 4],
+    remaining_pair_ops: &mut usize,
+) -> bool {
+    if a.len() < 3 || b.len() < 3 {
+        return false;
+    }
+    let ba = polygon_aabb(a);
+    if !ba[0].is_finite() || !bb[0].is_finite() {
+        return false;
+    }
+    if ba[2] < bb[0] - 1.0e-9
+        || bb[2] < ba[0] - 1.0e-9
+        || ba[3] < bb[1] - 1.0e-9
+        || bb[3] < ba[1] - 1.0e-9
+    {
+        return true;
+    }
+    let pair_ops = a.len().saturating_mul(b.len());
+    if pair_ops > *remaining_pair_ops {
+        *remaining_pair_ops = 0;
+        return false;
+    }
+    *remaining_pair_ops -= pair_ops;
+    let point_on_seg = |p: [f64; 2], s0: [f64; 2], s1: [f64; 2]| -> bool {
+        let dx = s1[0] - s0[0];
+        let dy = s1[1] - s0[1];
+        let len_sq = dx * dx + dy * dy;
+        let eps = 1.0e-9 * len_sq.sqrt().max(1.0);
+        if len_sq <= 1.0e-18 {
+            return (p[0] - s0[0]).hypot(p[1] - s0[1]) <= 1.0e-9;
+        }
+        let cross = ((p[0] - s0[0]) * dy - (p[1] - s0[1]) * dx).abs();
+        if cross > eps * len_sq.sqrt() {
+            return false;
+        }
+        let dot = (p[0] - s0[0]) * dx + (p[1] - s0[1]) * dy;
+        dot >= -eps * len_sq.sqrt() && dot <= len_sq + eps * len_sq.sqrt()
+    };
+    let point_in_or_on_poly = |p: [f64; 2], poly: &[[f64; 2]]| -> bool {
+        let n = poly.len();
+        let mut inside = false;
+        for i in 0..n {
+            let v0 = poly[i];
+            let v1 = poly[(i + 1) % n];
+            if point_on_seg(p, v0, v1) {
+                return true;
+            }
+            let cond = (v0[1] > p[1]) != (v1[1] > p[1]);
+            if cond {
+                let x_int = v0[0] + (p[1] - v0[1]) * (v1[0] - v0[0]) / (v1[1] - v0[1]);
+                if p[0] < x_int {
+                    inside = !inside;
+                }
+            }
+        }
+        inside
+    };
+    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| -> f64 {
+        (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    };
+    let segs_intersect = |a0: [f64; 2], a1: [f64; 2], b0: [f64; 2], b1: [f64; 2]| -> bool {
+        if a0[0].max(a1[0]) < b0[0].min(b1[0]) - 1.0e-9
+            || b0[0].max(b1[0]) < a0[0].min(a1[0]) - 1.0e-9
+            || a0[1].max(a1[1]) < b0[1].min(b1[1]) - 1.0e-9
+            || b0[1].max(b1[1]) < a0[1].min(a1[1]) - 1.0e-9
+        {
+            return false;
+        }
+        let o1 = orient(a0, a1, b0);
+        let o2 = orient(a0, a1, b1);
+        let o3 = orient(b0, b1, a0);
+        let o4 = orient(b0, b1, a1);
+        if (o1 > 0.0 && o2 < 0.0 || o1 < 0.0 && o2 > 0.0)
+            && (o3 > 0.0 && o4 < 0.0 || o3 < 0.0 && o4 > 0.0)
+        {
+            return true;
+        }
+        point_on_seg(b0, a0, a1)
+            || point_on_seg(b1, a0, a1)
+            || point_on_seg(a0, b0, b1)
+            || point_on_seg(a1, b0, b1)
+    };
+
+    for &p in a {
+        if point_in_or_on_poly(p, b) {
+            return false;
+        }
+    }
+    for &p in b {
+        if point_in_or_on_poly(p, a) {
+            return false;
+        }
+    }
+    let na = a.len();
+    let nb = b.len();
+    for i in 0..na {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % na];
+        for j in 0..nb {
+            let b0 = b[j];
+            let b1 = b[(j + 1) % nb];
+            if segs_intersect(a0, a1, b0, b1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Scale-invariant entity-level Model Space extents outlier filter (`P05..P95` core +
+/// 8-connected spatial cluster rescue + core primitive-mass guard).
+///
+/// Uses bounded strided quantile sampling (`<= 65,536` entities, `O(M)` `select_nth_unstable_by`)
+/// and zero-copy streaming classification so million-entity drawings consume `<= 3 MiB` RAM.
+fn compute_entity_level_robust_extents(
+    top_level_entities: &[TopLevelModelEntity],
+    raw_extents: [f64; 4],
+) -> Option<[f64; 4]> {
+    const MIN_ENTITIES: usize = 20;
+    const MAX_SAMPLE: usize = 65_536;
+    if top_level_entities.len() < MIN_ENTITIES {
+        return None;
+    }
+
+    let is_valid_ent = |ent: &TopLevelModelEntity| -> Option<([f64; 4], f64, f64)> {
+        let [b0, b1, b2, b3] = ent.bbox;
+        if !b0.is_finite() || !b1.is_finite() || !b2.is_finite() || !b3.is_finite() {
+            return None;
+        }
+        let cx = 0.5 * (b0 + b2);
+        let cy = 0.5 * (b1 + b3);
+        if !cx.is_finite() || !cy.is_finite() {
+            return None;
+        }
+        Some(([b0, b1, b2, b3], cx, cy))
+    };
+
+    // Pass 1: count valid finite top-level entities with zero allocation.
+    let mut n = 0usize;
+    for ent in top_level_entities {
+        if is_valid_ent(ent).is_some() {
+            n += 1;
+        }
+    }
+    if n < MIN_ENTITIES {
+        return None;
+    }
+
+    // Pass 2: bounded-memory strided quantile sample (`<= MAX_SAMPLE` centers, `<= 2*MAX_SAMPLE` endpoints).
+    let sample_cap = n.min(MAX_SAMPLE);
+    let mut xs: Vec<f64> = Vec::with_capacity(sample_cap);
+    let mut ys: Vec<f64> = Vec::with_capacity(sample_cap);
+    let mut x_ends: Vec<f64> = Vec::with_capacity(sample_cap * 2);
+    let mut y_ends: Vec<f64> = Vec::with_capacity(sample_cap * 2);
+
+    let mut valid_idx = 0usize;
+    let mut next_sample_idx = 0usize;
+    for ent in top_level_entities {
+        let Some(([b0, b1, b2, b3], cx, cy)) = is_valid_ent(ent) else {
+            continue;
+        };
+        if valid_idx == next_sample_idx && xs.len() < sample_cap {
+            xs.push(cx);
+            ys.push(cy);
+            x_ends.push(b0);
+            x_ends.push(b2);
+            y_ends.push(b1);
+            y_ends.push(b3);
+            next_sample_idx = (xs.len() * n) / sample_cap;
+        }
+        valid_idx += 1;
+    }
+
+    let m = xs.len();
+    if m < MIN_ENTITIES {
+        return None;
+    }
+
+    // Extract p05, median, and p95 in O(M) via `select_nth_unstable_by` without full sorting.
+    let p05_idx = ((m as f64) * 0.05).floor() as usize;
+    let med_idx = m / 2;
+    let p95_idx = (((m as f64) * 0.95).floor() as usize).min(m - 1);
+
+    xs.select_nth_unstable_by(p05_idx, f64::total_cmp);
+    let xp05 = xs[p05_idx];
+    xs[p05_idx..].select_nth_unstable_by(med_idx - p05_idx, f64::total_cmp);
+    let med_x = xs[med_idx];
+    let xp95 = *xs[med_idx..]
+        .select_nth_unstable_by(p95_idx - med_idx, f64::total_cmp)
+        .1;
+
+    ys.select_nth_unstable_by(p05_idx, f64::total_cmp);
+    let yp05 = ys[p05_idx];
+    ys[p05_idx..].select_nth_unstable_by(med_idx - p05_idx, f64::total_cmp);
+    let med_y = ys[med_idx];
+    let yp95 = *ys[med_idx..]
+        .select_nth_unstable_by(p95_idx - med_idx, f64::total_cmp)
+        .1;
+
+    let e_len = x_ends.len();
+    let ep05_idx = ((e_len as f64) * 0.05).floor() as usize;
+    let ep95_idx = (((e_len as f64) * 0.95).floor() as usize).min(e_len - 1);
+    x_ends.select_nth_unstable_by(ep05_idx, f64::total_cmp);
+    let x_ep05 = x_ends[ep05_idx];
+    let x_ep95 = *x_ends[ep05_idx..]
+        .select_nth_unstable_by(ep95_idx - ep05_idx, f64::total_cmp)
+        .1;
+
+    y_ends.select_nth_unstable_by(ep05_idx, f64::total_cmp);
+    let y_ep05 = y_ends[ep05_idx];
+    let y_ep95 = *y_ends[ep05_idx..]
+        .select_nth_unstable_by(ep95_idx - ep05_idx, f64::total_cmp)
+        .1;
+
+    let center_span = (xp95 - xp05).max(yp95 - yp05);
+    let end_span = (x_ep95 - x_ep05).max(y_ep95 - y_ep05);
+    let core_span = center_span.max(end_span).max(1.0);
+
+    let raw_span = (raw_extents[2] - raw_extents[0])
+        .max(raw_extents[3] - raw_extents[1])
+        .max(0.0);
+    if raw_span <= core_span * 4.5 {
+        return Some(raw_extents);
+    }
+
+    let core_min_x = x_ep05 - core_span * 0.5;
+    let core_max_x = x_ep95 + core_span * 0.5;
+    let core_min_y = y_ep05 - core_span * 0.5;
+    let core_max_y = y_ep95 + core_span * 0.5;
+
+    let max_dist = core_span * 5.0;
+    let max_ent_span = max_dist * 2.0;
+    let max_baseline_span = core_span * 1000.0;
+    let max_cluster_coord_dist = core_span * 200.0;
+    let max_sparse_prim_cluster_dist = core_span * 50.0;
+
+    let mut in_min_x = f64::INFINITY;
+    let mut in_min_y = f64::INFINITY;
+    let mut in_max_x = f64::NEG_INFINITY;
+    let mut in_max_y = f64::NEG_INFINITY;
+    let mut in_count = 0usize;
+    let mut in_prim_weight = 0u128;
+    let mut total_all_prim_weight = 0u128;
+    let mut total_valid_prim_weight = 0u128;
+    let mut candidates_prim_weight = 0u128;
+    // Stores indices into `top_level_entities` only for the sparse candidate set (zero full copy).
+    let mut candidates: Vec<usize> = Vec::new();
+
+    for (idx, ent) in top_level_entities.iter().enumerate() {
+        let Some(([b0, b1, b2, b3], cx, cy)) = is_valid_ent(ent) else {
+            continue;
+        };
+        let bw = (b2 - b0).max(0.0);
+        let bh = (b3 - b1).max(0.0);
+        let w = ent.prim_count.max(1) as u128;
+        total_all_prim_weight = total_all_prim_weight.saturating_add(w);
+        let dx = (cx - med_x).abs();
+        let dy = (cy - med_y).abs();
+        let intersects_core =
+            b2 >= core_min_x && b0 <= core_max_x && b3 >= core_min_y && b1 <= core_max_y;
+        let is_normal_inlier =
+            dx <= max_dist && dy <= max_dist && bw <= max_ent_span && bh <= max_ent_span;
+        let is_core_baseline = intersects_core
+            && dx <= max_dist
+            && dy <= max_dist
+            && bw <= max_baseline_span
+            && bh <= max_baseline_span;
+
+        if is_normal_inlier || is_core_baseline {
+            in_min_x = in_min_x.min(b0);
+            in_min_y = in_min_y.min(b1);
+            in_max_x = in_max_x.max(b2);
+            in_max_y = in_max_y.max(b3);
+            in_count += 1;
+            in_prim_weight = in_prim_weight.saturating_add(w);
+            total_valid_prim_weight = total_valid_prim_weight.saturating_add(w);
+        } else if bw <= max_ent_span
+            && bh <= max_ent_span
+            && dx <= max_cluster_coord_dist
+            && dy <= max_cluster_coord_dist
+        {
+            candidates.push(idx);
+            total_valid_prim_weight = total_valid_prim_weight.saturating_add(w);
+            candidates_prim_weight = candidates_prim_weight.saturating_add(w);
+        }
+    }
+
+    // Rescue substantial secondary clusters (e.g. multi-sheet layouts or single-INSERT sheets)
+    // via entity count OR primitive weight, while discarding isolated drafting garbage.
+    let min_cluster_ents = 10usize.max((n * 2).div_ceil(100));
+    let min_cluster_prims = 10u128.max(total_valid_prim_weight.saturating_mul(2).div_ceil(100));
+    if candidates.len() >= min_cluster_ents || candidates_prim_weight >= min_cluster_prims {
+        let cell_size = core_span * 2.0;
+        let mut cell_map: std::collections::BTreeMap<(i64, i64), Vec<usize>> =
+            std::collections::BTreeMap::new();
+        for &cand_idx in &candidates {
+            let [b0, b1, b2, b3] = top_level_entities[cand_idx].bbox;
+            let cx = 0.5 * (b0 + b2);
+            let cy = 0.5 * (b1 + b3);
+            let gx = ((cx - med_x) / cell_size).floor() as i64;
+            let gy = ((cy - med_y) / cell_size).floor() as i64;
+            cell_map.entry((gx, gy)).or_default().push(cand_idx);
+        }
+
+        let mut visited: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
+        let keys: Vec<(i64, i64)> = cell_map.keys().copied().collect();
+        for start_key in keys {
+            if !visited.insert(start_key) {
+                continue;
+            }
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back(start_key);
+            let mut comp_items: Vec<usize> = Vec::new();
+            let mut comp_prim_weight = 0u128;
+
+            while let Some((cx_cell, cy_cell)) = queue.pop_front() {
+                if let Some(items) = cell_map.get(&(cx_cell, cy_cell)) {
+                    for &item_idx in items {
+                        comp_items.push(item_idx);
+                        comp_prim_weight = comp_prim_weight
+                            .saturating_add(top_level_entities[item_idx].prim_count.max(1) as u128);
+                    }
+                }
+                for ox in -1..=1 {
+                    for oy in -1..=1 {
+                        if ox == 0 && oy == 0 {
+                            continue;
+                        }
+                        let nk = (cx_cell + ox, cy_cell + oy);
+                        if cell_map.contains_key(&nk) && visited.insert(nk) {
+                            queue.push_back(nk);
+                        }
+                    }
+                }
+            }
+
+            let rescue_by_entities = comp_items.len() >= min_cluster_ents;
+            let rescue_by_prims = comp_prim_weight >= min_cluster_prims
+                && comp_items.iter().all(|&item_idx| {
+                    let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
+                    let cx = 0.5 * (b0 + b2);
+                    let cy = 0.5 * (b1 + b3);
+                    (cx - med_x).abs() <= max_sparse_prim_cluster_dist
+                        && (cy - med_y).abs() <= max_sparse_prim_cluster_dist
+                });
+            if rescue_by_entities || rescue_by_prims {
+                for &item_idx in &comp_items {
+                    let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
+                    in_min_x = in_min_x.min(b0);
+                    in_min_y = in_min_y.min(b1);
+                    in_max_x = in_max_x.max(b2);
+                    in_max_y = in_max_y.max(b3);
+                }
+                in_count += comp_items.len();
+                in_prim_weight = in_prim_weight.saturating_add(comp_prim_weight);
+            }
+        }
+    }
+
+    let min_in_count = (n * 85).div_ceil(100);
+    // Require kept core + rescued clusters to retain >= 85% of top-level entities AND
+    // substantial primitive mass (>= 20% of all primitives OR >= 10,000 real core primitives).
+    // This protects drawings where one valid main-plan INSERT sits alongside sparse origin ticks
+    // (tiny core prim mass) while still rejecting a single astronomically scaled stray INSERT
+    // whose tessellation inflates to >50% of total primitives around a dense real drawing core.
+    let core_has_substantial_prims =
+        in_prim_weight.saturating_mul(5) >= total_all_prim_weight || in_prim_weight >= 10_000;
+    if in_count >= min_in_count
+        && in_count < n
+        && core_has_substantial_prims
+        && in_min_x.is_finite()
+        && in_min_y.is_finite()
+        && in_max_x.is_finite()
+        && in_max_y.is_finite()
+    {
+        Some([in_min_x, in_min_y, in_max_x, in_max_y])
+    } else {
+        Some(raw_extents)
+    }
+}
+
+/// Computes an outlier-resistant Model Space `wcs_extents` bounding box when a layout has
+/// at least 64 primitives.
+///
+/// Prefers entity-level `P05..P95` + spatial cluster filtering when `>= 20` top-level
+/// Model Space entities exist (so a single stray `INSERT` expanding into `> 5%` of total
+/// primitives cannot poison `wcs_extents` or `origin_f64`), and falls back to bounded-memory
+/// primitive-level `Q02..Q98` filtering for drawings with `< 20` top-level entities.
+fn compute_outlier_resistant_model_extents(
+    collector: &LayoutCollector,
+    raw_extents: [f64; 4],
+) -> [f64; 4] {
+    const MIN_PRIMS_FOR_OUTLIER_FILTER: usize = 64;
+    const MAX_SAMPLE: usize = 65_536;
+    if !raw_extents.iter().all(|v| v.is_finite()) {
+        return raw_extents;
+    }
+    let total_est = collector.lines.len()
+        + collector.tris.len()
+        + collector.texts.len()
+        + collector.images.len();
+    if total_est < MIN_PRIMS_FOR_OUTLIER_FILTER {
+        return raw_extents;
+    }
+
+    if let Some(robust) =
+        compute_entity_level_robust_extents(&collector.top_level_model_entities, raw_extents)
+    {
+        return robust;
+    }
+
+    let mut total_count = 0usize;
+    for_each_model_prim_bbox(collector, |_| total_count += 1);
+    if total_count < MIN_PRIMS_FOR_OUTLIER_FILTER {
+        return raw_extents;
+    }
+
+    let sample_cap = total_count.min(MAX_SAMPLE);
+    let mut xs: Vec<f64> = Vec::with_capacity(sample_cap);
+    let mut ys: Vec<f64> = Vec::with_capacity(sample_cap);
+    let mut idx = 0usize;
+    let mut next_sample_idx = 0usize;
+    for_each_model_prim_bbox(collector, |b| {
+        if idx == next_sample_idx && xs.len() < sample_cap {
+            xs.push(0.5 * (b[0] + b[2]));
+            ys.push(0.5 * (b[1] + b[3]));
+            next_sample_idx = (xs.len() * total_count) / sample_cap;
+        }
+        idx += 1;
+    });
+    let n = total_count;
+    if xs.len() < MIN_PRIMS_FOR_OUTLIER_FILTER {
+        return raw_extents;
+    }
+
+    let m = xs.len();
+    let lo_idx = (((m - 1) as f64) * 0.02).floor() as usize;
+    let hi_idx = ((((m - 1) as f64) * 0.98).ceil() as usize).min(m - 1);
+    xs.select_nth_unstable_by(lo_idx, f64::total_cmp);
+    let q02_x = xs[lo_idx];
+    let q98_x = *xs[lo_idx..]
+        .select_nth_unstable_by(hi_idx - lo_idx, f64::total_cmp)
+        .1;
+    ys.select_nth_unstable_by(lo_idx, f64::total_cmp);
+    let q02_y = ys[lo_idx];
+    let q98_y = *ys[lo_idx..]
+        .select_nth_unstable_by(hi_idx - lo_idx, f64::total_cmp)
+        .1;
+
+    let span_x = (q98_x - q02_x).max(0.0);
+    let span_y = (q98_y - q02_y).max(0.0);
+    let base_scale = span_x.max(span_y).max(1.0e-3);
+    let core_span_x = span_x.max(base_scale * 1.0e-3);
+    let core_span_y = span_y.max(base_scale * 1.0e-3);
+
+    let raw_span_x = (raw_extents[2] - raw_extents[0]).max(0.0);
+    let raw_span_y = (raw_extents[3] - raw_extents[1]).max(0.0);
+    if raw_span_x <= 4.0 * core_span_x && raw_span_y <= 4.0 * core_span_y {
+        return raw_extents;
+    }
+
+    let win_min_x = q02_x - 1.5 * core_span_x;
+    let win_max_x = q98_x + 1.5 * core_span_x;
+    let win_min_y = q02_y - 1.5 * core_span_y;
+    let win_max_y = q98_y + 1.5 * core_span_y;
+
+    let mut in_cluster = 0usize;
+    let mut c_min_x = f64::INFINITY;
+    let mut c_min_y = f64::INFINITY;
+    let mut c_max_x = f64::NEG_INFINITY;
+    let mut c_max_y = f64::NEG_INFINITY;
+    for_each_model_prim_bbox(collector, |b| {
+        let cx = 0.5 * (b[0] + b[2]);
+        let cy = 0.5 * (b[1] + b[3]);
+        if cx >= win_min_x && cx <= win_max_x && cy >= win_min_y && cy <= win_max_y {
+            in_cluster += 1;
+            c_min_x = c_min_x.min(b[0]);
+            c_min_y = c_min_y.min(b[1]);
+            c_max_x = c_max_x.max(b[2]);
+            c_max_y = c_max_y.max(b[3]);
+        }
+    });
+
+    let outliers = n.saturating_sub(in_cluster);
+    if in_cluster > 0
+        && in_cluster * 100 >= n * 90
+        && outliers * 100 < n * 5
+        && c_min_x.is_finite()
+        && c_min_y.is_finite()
+        && c_max_x.is_finite()
+        && c_max_y.is_finite()
+    {
+        [c_min_x, c_min_y, c_max_x, c_max_y]
+    } else {
+        raw_extents
+    }
+}
+
 #[cfg(test)]
 const MAX_HATCH_PATTERN_PRIMS: usize = crate::pat::MAX_PURE_DOT_HATCH_PRIMS;
 
 #[allow(clippy::too_many_arguments)]
 fn emit_styled_polyline(
+    ctx: &EmitContext<'_>,
     pts: &[[f64; 2]],
     lt_def: Option<&xcad_dwg_sandbox::CadLinetype>,
+    lt_complex: Option<&[Option<xcad_dwg_sandbox::ir::CadComplexLinetypeElement>]>,
     eff_ltscale: f64,
     plinegen: bool,
     style: ResolvedStyle,
-    viewport_id: u8,
     order: u64,
     entity_idx: u32,
     out: &mut LayoutCollector,
 ) -> Result<(), VectorizeError> {
     emit_styled_polyline_with_flags(
+        ctx,
         pts,
         lt_def,
+        lt_complex,
         eff_ltscale,
         plinegen,
         style,
-        viewport_id,
         order,
         0,
         true,
@@ -3644,20 +6838,62 @@ fn emit_styled_polyline(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_styled_polyline_with_flags(
+    ctx: &EmitContext<'_>,
     pts: &[[f64; 2]],
     lt_def: Option<&xcad_dwg_sandbox::CadLinetype>,
+    lt_complex: Option<&[Option<xcad_dwg_sandbox::ir::CadComplexLinetypeElement>]>,
     eff_ltscale: f64,
     plinegen: bool,
     style: ResolvedStyle,
-    viewport_id: u8,
     order: u64,
     extra_flags: u8,
     emit_logical_segs_if_patterned: bool,
     entity_idx: u32,
     out: &mut LayoutCollector,
 ) -> Result<(), VectorizeError> {
-    let patterned = is_patterned_linetype(lt_def, eff_ltscale);
-    let segs = expand_linetype_polyline(pts, lt_def, eff_ltscale, plinegen);
+    let mut text_budget = LinetypeTextBudget::default();
+    emit_styled_polyline_with_flags_and_budget(
+        ctx,
+        pts,
+        lt_def,
+        lt_complex,
+        eff_ltscale,
+        plinegen,
+        style,
+        order,
+        extra_flags,
+        emit_logical_segs_if_patterned,
+        entity_idx,
+        &mut text_budget,
+        out,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_styled_polyline_with_flags_and_budget(
+    ctx: &EmitContext<'_>,
+    pts: &[[f64; 2]],
+    lt_def: Option<&xcad_dwg_sandbox::CadLinetype>,
+    lt_complex: Option<&[Option<xcad_dwg_sandbox::ir::CadComplexLinetypeElement>]>,
+    eff_ltscale: f64,
+    plinegen: bool,
+    style: ResolvedStyle,
+    order: u64,
+    extra_flags: u8,
+    emit_logical_segs_if_patterned: bool,
+    entity_idx: u32,
+    text_budget: &mut LinetypeTextBudget,
+    out: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
+    let patterned = is_patterned_linetype_with_complex(lt_def, lt_complex, eff_ltscale);
+    let expanded = expand_linetype_polyline_with_complex_budget(
+        pts,
+        lt_def,
+        lt_complex,
+        eff_ltscale,
+        plinegen,
+        text_budget,
+    );
     let base_flags = (if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 })
         | extra_flags
         | if patterned {
@@ -3665,19 +6901,32 @@ fn emit_styled_polyline_with_flags(
         } else {
             0
         };
-    for seg in segs {
+    for seg in expanded.segments {
         let flags = base_flags | if seg.is_dot { LINE_FLAG_DOT_POINT } else { 0 };
         out.push_line(RawLinePrim {
             p0: seg.p0,
             p1: seg.p1,
             rgba: style.rgba,
             layer_id: style.layer_id,
-            viewport_id,
+            viewport_id: ctx.viewport_id,
             lwt_01mm: style.lwt_01mm,
             raw_order: order,
             flags,
             entity_idx,
         })?;
+    }
+    if !expanded.texts.is_empty() {
+        emit_complex_linetype_texts(
+            ctx,
+            &expanded.texts,
+            lt_complex,
+            eff_ltscale,
+            &|p| p,
+            style,
+            order,
+            entity_idx,
+            out,
+        )?;
     }
     if patterned
         && emit_logical_segs_if_patterned
@@ -3689,7 +6938,7 @@ fn emit_styled_polyline_with_flags(
                 p1: w[1],
                 entity_idx,
                 layer_id: style.layer_id,
-                viewport_id,
+                viewport_id: ctx.viewport_id,
             })?;
         }
     }
@@ -3703,19 +6952,119 @@ fn emit_routed_text(
     z: f64,
     ocs_extrusion: Option<[f64; 3]>,
     xform: Mat3d,
+    z_xform: (f64, f64),
+    local_rot_rad: f64,
     style: ResolvedStyle,
     order: u64,
     entity_idx: u32,
     out: &mut LayoutCollector,
 ) -> Result<(), VectorizeError> {
-    let map_pt = |p: [f64; 2]| -> [f64; 2] {
+    // Evaluate OCS + INSERT affine in Model WCS BEFORE Paper-Space viewport projection so
+    // `$MIRRTEXT == 0` tests strictly the entity/block transform (never flipping unmirrored
+    // model text inside a bottom-view paper viewport with `view_dir = [0, 0, -1]`).
+    let raw_wcs_pt = |p: [f64; 2]| -> [f64; 3] {
         let wcs = if let Some(ext) = ocs_extrusion {
             ocs_to_wcs([p[0], p[1], z], ext)
         } else {
             [p[0], p[1], z]
         };
         let w = xform.transform_point2([wcs[0], wcs[1]]);
-        ctx.project_pt(w, wcs[2])
+        [w[0], w[1], z_xform.0 * wcs[2] + z_xform.1]
+    };
+
+    let unmirror_plane: Option<([f64; 2], [f64; 2])> = if ctx.doc.header.mirrtext == 0 {
+        let rot = if local_rot_rad.is_finite() {
+            local_rot_rad
+        } else {
+            0.0
+        };
+        let (sin_r, cos_r) = rot.sin_cos();
+        let o0 = raw_wcs_pt([0.0, 0.0]);
+        let pu = raw_wcs_pt([cos_r, sin_r]);
+        let pv = raw_wcs_pt([-sin_r, cos_r]);
+        let u_w = [pu[0] - o0[0], pu[1] - o0[1]];
+        let v_w = [pv[0] - o0[0], pv[1] - o0[1]];
+        let det = u_w[0] * v_w[1] - u_w[1] * v_w[0];
+        if det.is_finite() && det < -1.0e-12 {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut include_pt = |pt: [f64; 2]| {
+                if pt[0].is_finite() && pt[1].is_finite() {
+                    min_x = min_x.min(pt[0]);
+                    min_y = min_y.min(pt[1]);
+                    max_x = max_x.max(pt[0]);
+                    max_y = max_y.max(pt[1]);
+                }
+            };
+            for s in &routed.shx_strokes {
+                let p0 = raw_wcs_pt(s.p0);
+                let p1 = raw_wcs_pt(s.p1);
+                include_pt([p0[0], p0[1]]);
+                include_pt([p1[0], p1[1]]);
+            }
+            for run in &routed.ttf_runs {
+                let adv = run.advance_units.max(0.1);
+                let a = raw_wcs_pt(run.anchor);
+                let u_end = raw_wcs_pt([
+                    run.anchor[0] + run.basis_u[0] * adv,
+                    run.anchor[1] + run.basis_u[1] * adv,
+                ]);
+                let v_end = raw_wcs_pt([
+                    run.anchor[0] + run.basis_v[0],
+                    run.anchor[1] + run.basis_v[1],
+                ]);
+                let uv_end = [u_end[0] + v_end[0] - a[0], u_end[1] + v_end[1] - a[1]];
+                include_pt([a[0], a[1]]);
+                include_pt([u_end[0], u_end[1]]);
+                include_pt([v_end[0], v_end[1]]);
+                include_pt(uv_end);
+            }
+            if min_x.is_finite() && max_x.is_finite() {
+                let center = [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)];
+                let v_len = (v_w[0] * v_w[0] + v_w[1] * v_w[1]).sqrt();
+                let u_len = (u_w[0] * u_w[0] + u_w[1] * u_w[1]).sqrt();
+                if v_len > 1.0e-12 && u_len > 1.0e-12 {
+                    // Option A: reflect across line parallel to `v_w` (flips `u_w`, keeps `v_w`).
+                    let n_a = [-v_w[1] / v_len, v_w[0] / v_len];
+                    let dot_ua = u_w[0] * n_a[0] + u_w[1] * n_a[1];
+                    let u_a = [
+                        u_w[0] - 2.0 * dot_ua * n_a[0],
+                        u_w[1] - 2.0 * dot_ua * n_a[1],
+                    ];
+                    let a_upright = u_a[0] > 1.0e-6 || (u_a[0].abs() <= 1.0e-6 && u_a[1] > 0.0);
+                    // Option B: reflect across line parallel to `u_w` (keeps `u_w`, flips `v_w`).
+                    let n_b = [-u_w[1] / u_len, u_w[0] / u_len];
+                    let normal = if a_upright { n_a } else { n_b };
+                    Some((center, normal))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let deferred_active = out.deferred_proj.is_some();
+    let map_pt = |p: [f64; 2]| -> [f64; 2] {
+        let q3 = raw_wcs_pt(p);
+        let q2 = if let Some((c, n)) = unmirror_plane {
+            let d = (q3[0] - c[0]) * n[0] + (q3[1] - c[1]) * n[1];
+            [q3[0] - 2.0 * d * n[0], q3[1] - 2.0 * d * n[1]]
+        } else {
+            [q3[0], q3[1]]
+        };
+        if deferred_active {
+            q2
+        } else {
+            ctx.project_pt(q2, q3[2])
+        }
     };
 
     for s in &routed.shx_strokes {
@@ -3750,33 +7099,172 @@ fn emit_routed_text(
             Some(a) => (aci_to_rgba(a, style.rgba[3]), a == 7),
             None => (style.rgba, style.is_aci7),
         };
-        out.push_text(RawTextPrim {
-            anchor: p0,
-            basis_u: [pu[0] - p0[0], pu[1] - p0[1]],
-            basis_v: [pv[0] - p0[0], pv[1] - p0[1]],
-            advance_units: run.advance_units,
-            rgba,
-            is_aci7,
-            layer_id: style.layer_id,
-            viewport_id: ctx.viewport_id,
-            decor_flags: run.decor_flags,
-            raw_order: order,
-            text: run.text.clone(),
-            font: run.font_name.clone(),
-            entity_idx,
-        })?;
+        push_text_clipped_split(
+            ctx.fonts,
+            RawTextPrim {
+                anchor: p0,
+                basis_u: [pu[0] - p0[0], pu[1] - p0[1]],
+                basis_v: [pv[0] - p0[0], pv[1] - p0[1]],
+                advance_units: run.advance_units,
+                rgba,
+                is_aci7,
+                layer_id: style.layer_id,
+                viewport_id: ctx.viewport_id,
+                decor_flags: run.decor_flags,
+                raw_order: order,
+                text: run.text.clone(),
+                font: run.font_name.clone(),
+                entity_idx,
+            },
+            out,
+        )?;
     }
 
     for srun in &routed.search_runs {
         if srun.text.is_empty() || srun.char_boxes.is_empty() {
             continue;
         }
+        if !out.clip_stack.is_empty() && srun.text.chars().count() == srun.char_boxes.len() {
+            // Split search run into contiguous visible character sub-runs under active XCLIP.
+            let mut sub_text = String::new();
+            let mut sub_boxes: Vec<RoutedCharBox> = Vec::new();
+            let mut sub_min_x = f64::INFINITY;
+            let mut sub_min_y = f64::INFINITY;
+            let mut sub_max_x = f64::NEG_INFINITY;
+            let mut sub_max_y = f64::NEG_INFINITY;
+
+            let flush_sub = |sub_text: &mut String,
+                             sub_boxes: &mut Vec<RoutedCharBox>,
+                             min_x: &mut f64,
+                             min_y: &mut f64,
+                             max_x: &mut f64,
+                             max_y: &mut f64,
+                             out: &mut LayoutCollector|
+             -> Result<(), VectorizeError> {
+                if sub_text.is_empty() || sub_boxes.is_empty() {
+                    sub_text.clear();
+                    sub_boxes.clear();
+                    *min_x = f64::INFINITY;
+                    *min_y = f64::INFINITY;
+                    *max_x = f64::NEG_INFINITY;
+                    *max_y = f64::NEG_INFINITY;
+                    return Ok(());
+                }
+                if min_x.is_finite() && !out.culled_by_viewport(*min_x, *min_y, *max_x, *max_y) {
+                    let next_chr = out.total_search_char_boxes.saturating_add(sub_boxes.len());
+                    if next_chr > MAX_SEARCH_CHAR_BOXES {
+                        return Err(VectorizeError::BudgetExceeded(format!(
+                            "layout search CHR0 char box count exceeded safety cap ({MAX_SEARCH_CHAR_BOXES})"
+                        )));
+                    }
+                    out.total_search_char_boxes = next_chr;
+                    out.search_runs.push(RawSearchRun {
+                        text: std::mem::take(sub_text),
+                        char_boxes: std::mem::take(sub_boxes),
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        entity_idx,
+                    });
+                } else {
+                    sub_text.clear();
+                    sub_boxes.clear();
+                }
+                *min_x = f64::INFINITY;
+                *min_y = f64::INFINITY;
+                *max_x = f64::NEG_INFINITY;
+                *max_y = f64::NEG_INFINITY;
+                Ok(())
+            };
+
+            for (ch, cb) in srun.text.chars().zip(&srun.char_boxes) {
+                let o = map_pt(cb.origin);
+                let ou = map_pt([cb.origin[0] + cb.adv_u[0], cb.origin[1] + cb.adv_u[1]]);
+                let ov = map_pt([cb.origin[0] + cb.height_v[0], cb.origin[1] + cb.height_v[1]]);
+                let adv_u = [ou[0] - o[0], ou[1] - o[1]];
+                let height_v = [ov[0] - o[0], ov[1] - o[1]];
+                let corners = [
+                    o,
+                    ou,
+                    ov,
+                    [o[0] + adv_u[0] + height_v[0], o[1] + adv_u[1] + height_v[1]],
+                ];
+                if !corners.iter().all(|&c| is_sane_wcs_pt(c))
+                    || clip_text_quad_bounds_wcs_on_plane(
+                        corners,
+                        out.active_z_plane,
+                        &out.clip_stack,
+                    )
+                    .is_none()
+                {
+                    flush_sub(
+                        &mut sub_text,
+                        &mut sub_boxes,
+                        &mut sub_min_x,
+                        &mut sub_min_y,
+                        &mut sub_max_x,
+                        &mut sub_max_y,
+                        out,
+                    )?;
+                    continue;
+                }
+                let o_out = out.project_deferred(o);
+                let ou_out = out.project_deferred(ou);
+                let ov_out = out.project_deferred(ov);
+                let adv_out = [ou_out[0] - o_out[0], ou_out[1] - o_out[1]];
+                let hv_out = [ov_out[0] - o_out[0], ov_out[1] - o_out[1]];
+                let out_corners = [
+                    o_out,
+                    ou_out,
+                    ov_out,
+                    [
+                        o_out[0] + adv_out[0] + hv_out[0],
+                        o_out[1] + adv_out[1] + hv_out[1],
+                    ],
+                ];
+                if !out_corners.iter().all(|&c| is_sane_wcs_pt(c)) {
+                    flush_sub(
+                        &mut sub_text,
+                        &mut sub_boxes,
+                        &mut sub_min_x,
+                        &mut sub_min_y,
+                        &mut sub_max_x,
+                        &mut sub_max_y,
+                        out,
+                    )?;
+                    continue;
+                }
+                for c in out_corners {
+                    sub_min_x = sub_min_x.min(c[0]);
+                    sub_min_y = sub_min_y.min(c[1]);
+                    sub_max_x = sub_max_x.max(c[0]);
+                    sub_max_y = sub_max_y.max(c[1]);
+                }
+                sub_text.push(ch);
+                sub_boxes.push(RoutedCharBox {
+                    origin: o_out,
+                    adv_u: adv_out,
+                    height_v: hv_out,
+                });
+            }
+            flush_sub(
+                &mut sub_text,
+                &mut sub_boxes,
+                &mut sub_min_x,
+                &mut sub_min_y,
+                &mut sub_max_x,
+                &mut sub_max_y,
+                out,
+            )?;
+            continue;
+        }
+
         let mut mapped_boxes = Vec::with_capacity(srun.char_boxes.len());
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
         let mut max_y = f64::NEG_INFINITY;
         let mut all_sane = true;
+        let mut any_in_clip = out.clip_stack.is_empty();
         for cb in &srun.char_boxes {
             let o = map_pt(cb.origin);
             let ou = map_pt([cb.origin[0] + cb.adv_u[0], cb.origin[1] + cb.adv_u[1]]);
@@ -3793,19 +7281,47 @@ fn emit_routed_text(
                 all_sane = false;
                 break;
             }
-            for c in corners {
+            if !any_in_clip
+                && clip_text_quad_bounds_wcs_on_plane(corners, out.active_z_plane, &out.clip_stack)
+                    .is_some()
+            {
+                any_in_clip = true;
+            }
+            let o_out = out.project_deferred(o);
+            let ou_out = out.project_deferred(ou);
+            let ov_out = out.project_deferred(ov);
+            let adv_out = [ou_out[0] - o_out[0], ou_out[1] - o_out[1]];
+            let hv_out = [ov_out[0] - o_out[0], ov_out[1] - o_out[1]];
+            let out_corners = [
+                o_out,
+                ou_out,
+                ov_out,
+                [
+                    o_out[0] + adv_out[0] + hv_out[0],
+                    o_out[1] + adv_out[1] + hv_out[1],
+                ],
+            ];
+            if !out_corners.iter().all(|&c| is_sane_wcs_pt(c)) {
+                all_sane = false;
+                break;
+            }
+            for c in out_corners {
                 min_x = min_x.min(c[0]);
                 min_y = min_y.min(c[1]);
                 max_x = max_x.max(c[0]);
                 max_y = max_y.max(c[1]);
             }
             mapped_boxes.push(RoutedCharBox {
-                origin: o,
-                adv_u,
-                height_v,
+                origin: o_out,
+                adv_u: adv_out,
+                height_v: hv_out,
             });
         }
-        if all_sane && min_x.is_finite() && !out.culled_by_viewport(min_x, min_y, max_x, max_y) {
+        if all_sane
+            && any_in_clip
+            && min_x.is_finite()
+            && !out.culled_by_viewport(min_x, min_y, max_x, max_y)
+        {
             let next_chr = out
                 .total_search_char_boxes
                 .saturating_add(mapped_boxes.len());

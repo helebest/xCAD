@@ -104,6 +104,16 @@ pub struct CadHeader {
     pub measurement: u8,
     pub extmin: [f64; 3],
     pub extmax: [f64; 3],
+    /// `$MIRRTEXT` system variable (`0` = preserve readability on mirror, `1` = mirror text).
+    pub mirrtext: u8,
+    /// `$XCLIPFRAME` system variable (`0` = hidden, `1` = display & plot, `2` = display only).
+    pub xclipframe: u8,
+    /// `$ATTMODE` system variable (`0` = hide all, `1` = normal, `2` = show all).
+    pub attmode: u8,
+    /// Paper-space minimum extents (`$PEXTMIN`), when finite and valid.
+    pub pextmin: Option<[f64; 3]>,
+    /// Paper-space maximum extents (`$PEXTMAX`), when finite and valid.
+    pub pextmax: Option<[f64; 3]>,
 }
 
 impl Default for CadHeader {
@@ -117,6 +127,11 @@ impl Default for CadHeader {
             measurement: 1,
             extmin: [0.0; 3],
             extmax: [0.0; 3],
+            mirrtext: 0,
+            xclipframe: 0,
+            attmode: 1,
+            pextmin: None,
+            pextmax: None,
         }
     }
 }
@@ -619,6 +634,66 @@ pub struct CadLayout {
     pub entities: Vec<CadEntity>,
 }
 
+/// Spatial clipping filter (`SPATIAL_FILTER` / `XCLIP`) associated with an `INSERT` entity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CadSpatialFilter {
+    pub boundary: Vec<[f64; 2]>,
+    pub clip_enabled: bool,
+    pub inverted: bool,
+    pub inv_orig_blk_row12: [f64; 12],
+    pub to_clip_row12: [f64; 12],
+}
+
+impl Default for CadSpatialFilter {
+    fn default() -> Self {
+        const IDENTITY_ROW12: [f64; 12] = [
+            1.0, 0.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, 0.0, //
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        Self {
+            boundary: Vec::new(),
+            clip_enabled: false,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        }
+    }
+}
+
+/// Extended metadata for a `STYLE` table entry (fixed height and TrueType family name).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CadTextStyleMeta {
+    pub fixed_height: f64,
+    pub ttf_family: String,
+}
+
+/// Complex embedded shape or text element inside an `LTYPE` pattern definition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CadComplexLinetypeElement {
+    pub shape_number: u16,
+    pub style_name: String,
+    pub scale: f64,
+    pub rotation_rad: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub text: String,
+}
+
+impl Default for CadComplexLinetypeElement {
+    fn default() -> Self {
+        Self {
+            shape_number: 0,
+            style_name: String::new(),
+            scale: 1.0,
+            rotation_rad: 0.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            text: String::new(),
+        }
+    }
+}
+
 /// Unified CAD document produced by either the DXF parser or DWG WASI sandbox.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CadDocument {
@@ -641,6 +716,14 @@ pub struct CadDocument {
     pub layer_handle_names: BTreeMap<u64, String>,
     /// 64-bit `IMAGEDEF` handle -> image file path.
     pub image_defs: BTreeMap<u64, String>,
+    /// `INSERT` entity handle -> associated `SPATIAL_FILTER` clipping data.
+    pub insert_spatial_filters: BTreeMap<u64, CadSpatialFilter>,
+    /// Uppercase `STYLE` name -> extended metadata (`fixed_height`, `ttf_family`).
+    pub style_meta: BTreeMap<String, CadTextStyleMeta>,
+    /// Uppercase `LTYPE` name -> parallel vector of optional complex element descriptors.
+    pub linetype_complex_elements: BTreeMap<String, Vec<Option<CadComplexLinetypeElement>>>,
+    /// `LwPolyline` / 2D `Polyline` entity handle -> per-vertex `[start_width, end_width]` pairs.
+    pub polyline_vertex_widths: BTreeMap<u64, Vec<[f64; 2]>>,
 }
 
 impl CadDocument {
@@ -660,6 +743,10 @@ impl CadDocument {
             style_handle_names: BTreeMap::new(),
             layer_handle_names: BTreeMap::new(),
             image_defs: BTreeMap::new(),
+            insert_spatial_filters: BTreeMap::new(),
+            style_meta: BTreeMap::new(),
+            linetype_complex_elements: BTreeMap::new(),
+            polyline_vertex_widths: BTreeMap::new(),
         }
     }
 
