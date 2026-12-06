@@ -45,18 +45,20 @@ fn build_minimal_dxf_multipart(boundary: &str) -> Vec<u8> {
     build_multipart_upload(boundary, "obs_test.dxf", dxf)
 }
 
-fn parse_server_timing_ms(header_val: &str, metric: &str) -> f64 {
+fn parse_server_timing_ms(header_val: &str, metric: &str) -> Option<f64> {
     let prefix = format!("{metric};dur=");
     for part in header_val.split(',') {
         let trimmed = part.trim();
         if let Some(rest) = trimmed.strip_prefix(&prefix) {
             let num_str = rest.split(';').next().unwrap_or(rest).trim();
             if let Ok(v) = num_str.parse::<f64>() {
-                return v;
+                if v.is_finite() && v >= 0.0 {
+                    return Some(v);
+                }
             }
         }
     }
-    0.0
+    None
 }
 
 #[tokio::test]
@@ -439,9 +441,12 @@ async fn optional_external_corpus_end_to_end_benchmark_and_telemetry_audit() {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-        let parse_ms = parse_server_timing_ms(&st_hdr, "parse");
-        let vec_ms = parse_server_timing_ms(&st_hdr, "vec");
-        let pack_ms = parse_server_timing_ms(&st_hdr, "pack");
+        let parse_ms = parse_server_timing_ms(&st_hdr, "parse")
+            .unwrap_or_else(|| panic!("missing valid parse Server-Timing for {anon_id}: {st_hdr}"));
+        let vec_ms = parse_server_timing_ms(&st_hdr, "vec")
+            .unwrap_or_else(|| panic!("missing valid vec Server-Timing for {anon_id}: {st_hdr}"));
+        let pack_ms = parse_server_timing_ms(&st_hdr, "pack")
+            .unwrap_or_else(|| panic!("missing valid pack Server-Timing for {anon_id}: {st_hdr}"));
 
         let resp_bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let detail: Value = serde_json::from_slice(&resp_bytes).unwrap();
@@ -474,17 +479,22 @@ async fn optional_external_corpus_end_to_end_benchmark_and_telemetry_audit() {
             .get("server-timing")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let xcf_read_ms = parse_server_timing_ms(xcf_st, "pack_read");
+        let xcf_read_ms = parse_server_timing_ms(xcf_st, "pack_read").unwrap_or_else(|| {
+            panic!("missing valid pack_read Server-Timing for {anon_id}: {xcf_st}")
+        });
+        let _ = tiles_url;
 
-        // Wait for any progressive background tiles & search index to finish cleanly
-        if tile_count > 0 {
-            for _ in 0..200 {
+        // Wait for every uploaded layout (primary + secondary), its tiles, and search index to finish
+        for lay_val in layouts {
+            let lay_tiles_url = lay_val["tilesUrl"].as_str().expect("layout tilesUrl");
+            let mut converged = false;
+            for _ in 0..400 {
                 let mf_resp = app
                     .clone()
                     .oneshot(
                         Request::builder()
                             .method("GET")
-                            .uri(tiles_url)
+                            .uri(lay_tiles_url)
                             .body(Body::empty())
                             .unwrap(),
                     )
@@ -493,16 +503,23 @@ async fn optional_external_corpus_end_to_end_benchmark_and_telemetry_audit() {
                 assert_eq!(mf_resp.status(), StatusCode::OK);
                 let mf_bytes = mf_resp.into_body().collect().await.unwrap().to_bytes();
                 let mf: Value = serde_json::from_slice(&mf_bytes).unwrap();
+                let conv_ready = mf["conversionState"].as_str() == Some("ready");
                 let tiles_arr = mf["tiles"].as_array().unwrap();
-                let all_ready = tiles_arr
+                let all_tiles_ready = tiles_arr
                     .iter()
                     .all(|t| t["state"].as_str() == Some("ready"));
-                let search_done = mf["searchState"].as_str() != Some("building");
-                if all_ready && search_done {
+                let search_state = mf["searchState"].as_str().unwrap_or("building");
+                let search_ok = search_state == "ready" || search_state == "none";
+                if conv_ready && all_tiles_ready && search_ok {
+                    converged = true;
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
+            assert!(
+                converged,
+                "layout {lay_tiles_url} did not converge to ready within polling budget for {anon_id}"
+            );
         }
 
         let detected_fmt = detail["sourceFormat"]

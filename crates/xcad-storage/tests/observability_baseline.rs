@@ -293,10 +293,18 @@ fn storage_telemetry_captures_mixed_read_write_baseline_metrics() {
     }
     let wall_s = t0.elapsed().as_secs_f64().max(1e-6);
 
+    // Exercise a stale-generation write that acquires the write lock & runs a check,
+    // but rolls back without committing: write_exec increments while tx_commits_total does not.
+    let stale_committed = repo
+        .mark_tile_ready_for_gen(layout_id, 0, 999, 1, 4096, 16_384, 65_536, 0xDEAD)
+        .expect("stale gen check");
+    assert!(!stale_committed);
+
     let snap = repo.telemetry().snapshot();
-    let expected_writes = (rounds * (64 + 8)) as u64;
-    assert_eq!(snap.write_exec.count, expected_writes);
-    assert_eq!(snap.write_lock_wait.count, expected_writes);
+    let expected_commits = (rounds * (64 + 8)) as u64;
+    assert_eq!(snap.tx_commits_total, expected_commits);
+    assert_eq!(snap.write_exec.count, expected_commits + 1);
+    assert_eq!(snap.write_lock_wait.count, expected_commits + 1);
     assert!(snap.read_exec.count >= (num_readers * 16) as u64);
     assert_eq!(snap.read_exec.count, snap.read_lock_wait.count);
 
@@ -314,6 +322,7 @@ fn storage_telemetry_captures_mixed_read_write_baseline_metrics() {
     repo.telemetry().write_prometheus(&mut prom);
     assert!(prom.contains("xcad_db_read_lock_wait_us_count"));
     assert!(prom.contains("xcad_db_write_exec_us_count"));
+    assert!(prom.contains(&format!("xcad_db_tx_commits_total {expected_commits}")));
 
     if let Ok(json_path) = std::env::var("XCAD_BENCH_JSON_OUT") {
         let payload = format!(

@@ -217,6 +217,7 @@ pub struct DbTelemetrySnapshot {
     pub read_exec: HistogramSnapshot,
     pub write_lock_wait: HistogramSnapshot,
     pub write_exec: HistogramSnapshot,
+    pub tx_commits_total: u64,
 }
 
 /// Lock-free database telemetry collector separating connection/lock acquisition wait time
@@ -227,6 +228,7 @@ pub struct DbTelemetry {
     pub read_exec_us: Log2Histogram,
     pub write_lock_wait_us: Log2Histogram,
     pub write_exec_us: Log2Histogram,
+    pub tx_commits_total: AtomicU64,
 }
 
 impl DbTelemetry {
@@ -237,7 +239,14 @@ impl DbTelemetry {
             read_exec_us: Log2Histogram::new(),
             write_lock_wait_us: Log2Histogram::new(),
             write_exec_us: Log2Histogram::new(),
+            tx_commits_total: AtomicU64::new(0),
         }
+    }
+
+    /// Increments `tx_commits_total` after a database transaction or autocommit write succeeds.
+    #[inline]
+    pub fn record_tx_commit(&self) {
+        self.tx_commits_total.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn reset(&self) {
@@ -245,6 +254,7 @@ impl DbTelemetry {
         self.read_exec_us.reset();
         self.write_lock_wait_us.reset();
         self.write_exec_us.reset();
+        self.tx_commits_total.store(0, Ordering::Relaxed);
     }
 
     #[must_use]
@@ -254,6 +264,7 @@ impl DbTelemetry {
             read_exec: self.read_exec_us.snapshot(),
             write_lock_wait: self.write_lock_wait_us.snapshot(),
             write_exec: self.write_exec_us.snapshot(),
+            tx_commits_total: self.tx_commits_total.load(Ordering::Relaxed),
         }
     }
 
@@ -278,5 +289,12 @@ impl DbTelemetry {
             "xcad_db_write_exec_us",
             "Microseconds spent executing database write transactions/statements.",
         );
+        let commits = self.tx_commits_total.load(Ordering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP xcad_db_tx_commits_total Total successfully committed database write transactions."
+        );
+        let _ = writeln!(out, "# TYPE xcad_db_tx_commits_total counter");
+        let _ = writeln!(out, "xcad_db_tx_commits_total {commits}");
     }
 }
