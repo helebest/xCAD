@@ -36,16 +36,17 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempDir};
 use uuid::Uuid;
 use xcad_core::{XcfMode, XCF_PROTOCOL_VERSION};
 use xcad_dwg_sandbox::CadDocument;
 use xcad_storage::{
-    IncompleteLayoutRecord, LayoutRecord, NewDocumentInput, NewLayoutTileInput, NewLayoutV3Input,
-    NewRevisionInput, OutdatedRevisionRecord, PackStore, RasterAssetRecord, StorageError,
-    StorageRepo, VolumeKind, XcpkCodec, CURRENT_XCF_ENCODER_VERSION,
+    IncompleteLayoutRecord, LayoutRecord, Log2Histogram, NewDocumentInput, NewLayoutTileInput,
+    NewLayoutV3Input, NewRevisionInput, OutdatedRevisionRecord, PackStore, RasterAssetRecord,
+    StorageError, StorageRepo, VolumeKind, XcpkCodec, CURRENT_XCF_ENCODER_VERSION,
 };
 use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
 
@@ -98,6 +99,97 @@ impl Default for ServerConfig {
     }
 }
 
+/// Lock-free in-memory server stage latency histograms and counters exported at `/api/v1/metrics`.
+#[derive(Default)]
+pub struct ServerTelemetry {
+    pub upload_parse_us: Log2Histogram,
+    pub upload_vectorize_us: Log2Histogram,
+    pub upload_pack_us: Log2Histogram,
+    pub xcf_pack_read_us: Log2Histogram,
+    pub scheduler_boost_wait_us: Log2Histogram,
+    pub http_202_building_total: AtomicU64,
+    pub bg_errors_total: AtomicU64,
+}
+
+impl ServerTelemetry {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            upload_parse_us: Log2Histogram::new(),
+            upload_vectorize_us: Log2Histogram::new(),
+            upload_pack_us: Log2Histogram::new(),
+            xcf_pack_read_us: Log2Histogram::new(),
+            scheduler_boost_wait_us: Log2Histogram::new(),
+            http_202_building_total: AtomicU64::new(0),
+            bg_errors_total: AtomicU64::new(0),
+        }
+    }
+
+    /// Records a sanitized system-level background error (never logging drawing titles,
+    /// user identities, or markup bodies) to `stderr` and increments `bg_errors_total`.
+    pub fn record_bg_error(&self, stage: &str, target_id: &str, reason: &str) {
+        self.bg_errors_total.fetch_add(1, AtomicOrdering::Relaxed);
+        let ts_ms = now_epoch_ms();
+        let clean_reason: String = reason
+            .chars()
+            .map(|c| if c.is_control() || c == '"' { ' ' } else { c })
+            .take(256)
+            .collect();
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(
+            stderr,
+            "[xcad-server][ERROR] ts_ms={ts_ms} stage={stage} target={target_id} error=\"{clean_reason}\""
+        );
+    }
+
+    #[must_use]
+    pub fn render_prometheus(&self, repo: &StorageRepo) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(4096);
+        self.upload_parse_us.write_prometheus(
+            &mut out,
+            "xcad_server_upload_parse_us",
+            "Microseconds spent parsing uploaded CAD containers (WASI LibreDWG or DXF).",
+        );
+        self.upload_vectorize_us.write_prometheus(
+            &mut out,
+            "xcad_server_upload_vectorize_us",
+            "Microseconds spent vectorizing primary layout during upload.",
+        );
+        self.upload_pack_us.write_prometheus(
+            &mut out,
+            "xcad_server_upload_pack_us",
+            "Microseconds spent compressing and writing source/XCF slices to XCPK packs.",
+        );
+        self.xcf_pack_read_us.write_prometheus(
+            &mut out,
+            "xcad_server_xcf_pack_read_us",
+            "Microseconds spent reading and transcoding XCF slices from XCPK packs.",
+        );
+        self.scheduler_boost_wait_us.write_prometheus(
+            &mut out,
+            "xcad_server_scheduler_boost_wait_us",
+            "Microseconds foreground GET requests waited on ConversionScheduler boost.",
+        );
+        let c202 = self.http_202_building_total.load(AtomicOrdering::Relaxed);
+        let bg_err = self.bg_errors_total.load(AtomicOrdering::Relaxed);
+        let _ = writeln!(
+            out,
+            "# HELP xcad_server_http_202_building_total Total 202 Accepted building responses."
+        );
+        let _ = writeln!(out, "# TYPE xcad_server_http_202_building_total counter");
+        let _ = writeln!(out, "xcad_server_http_202_building_total {c202}");
+        let _ = writeln!(
+            out,
+            "# HELP xcad_server_bg_errors_total Total sanitized background conversion/storage errors."
+        );
+        let _ = writeln!(out, "# TYPE xcad_server_bg_errors_total counter");
+        let _ = writeln!(out, "xcad_server_bg_errors_total {bg_err}");
+        repo.telemetry().write_prometheus(&mut out);
+        out
+    }
+}
+
 /// Shared runtime state for `xcad-server` handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -106,6 +198,7 @@ pub struct AppState {
     pub converter: Arc<dyn DrawingConverter>,
     pub scheduler: Arc<ConversionScheduler>,
     pub collab: Arc<CollabHub>,
+    pub telemetry: Arc<ServerTelemetry>,
     pub auth_mode: AuthMode,
     pub max_upload_bytes: u64,
     pub progressive_threshold_prims: usize,
@@ -143,6 +236,7 @@ impl AppState {
             converter,
             scheduler,
             collab,
+            telemetry: Arc::new(ServerTelemetry::new()),
             auth_mode: config.auth_mode,
             max_upload_bytes: config.max_upload_bytes,
             progressive_threshold_prims: config.progressive_threshold_prims,
@@ -380,7 +474,12 @@ fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecor
         item.source_offset,
     ) {
         Ok(bytes) => bytes,
-        Err(_) => {
+        Err(err) => {
+            state.telemetry.record_bg_error(
+                "startup_recovery_read_source",
+                &item.layout_id,
+                &err.to_string(),
+            );
             let _ = state.repo.mark_layout_failed(&item.layout_id);
             return;
         }
@@ -391,7 +490,13 @@ fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecor
         .parse_source_bytes(&item.title, &source_bytes)
     {
         Ok(p) => p,
-        Err(_) => {
+        Err(err) => {
+            state.telemetry.record_bg_error(
+                "startup_recovery_parse",
+                &item.layout_id,
+                "source parse failed during startup recovery",
+            );
+            let _ = err;
             let _ = state.repo.mark_layout_failed(&item.layout_id);
             return;
         }
@@ -412,7 +517,13 @@ fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecor
             let idx = usize::try_from(item.layout_index).unwrap_or(0);
             match state.converter.vectorize_layout(&doc, idx, &opts) {
                 Ok(b) => b,
-                Err(_) => {
+                Err(err) => {
+                    state.telemetry.record_bg_error(
+                        "startup_recovery_vectorize",
+                        &item.layout_id,
+                        "layout vectorization failed during startup recovery",
+                    );
+                    let _ = err;
                     let _ = state.repo.mark_layout_failed(&item.layout_id);
                     return;
                 }
@@ -425,13 +536,18 @@ fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecor
             } else if let Some(first) = layouts.into_iter().next() {
                 first
             } else {
+                state.telemetry.record_bg_error(
+                    "startup_recovery_empty_preconverted",
+                    &item.layout_id,
+                    "pre-converted container contained zero layouts",
+                );
                 let _ = state.repo.mark_layout_failed(&item.layout_id);
                 return;
             }
         }
     };
 
-    if persist_and_replace_layout_blocking(
+    if let Err(err) = persist_and_replace_layout_blocking(
         &state.pack,
         &state.repo,
         &item.rev_id,
@@ -439,9 +555,10 @@ fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecor
         item.layout_index,
         bundle,
         true,
-    )
-    .is_err()
-    {
+    ) {
+        state
+            .telemetry
+            .record_bg_error("startup_recovery_persist", &item.layout_id, &err.message);
         let _ = state.repo.mark_layout_failed(&item.layout_id);
     }
 }
@@ -527,6 +644,26 @@ fn persist_and_replace_layout_blocking(
         .map_err(|e| {
             ApiError::internal(format!("failed committing atomic layout replacement: {e}"))
         })
+}
+
+async fn metrics_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+) -> Result<Response, ApiError> {
+    if matches!(state.auth_mode, AuthMode::Bearer { .. })
+        && identity.role != crate::auth::UserRole::Admin
+    {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+    let body = state.telemetry.render_prometheus(&state.repo);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )
+        .body(Body::from(body))
+        .map_err(|e| ApiError::internal(format!("failed building metrics response: {e}")))
 }
 
 /// JSON payload returned by `GET /healthz` and `GET /api/v1/health`.
@@ -949,7 +1086,11 @@ async fn cors_layer(req: Request, next: Next) -> Response {
     };
 
     let expose_retry = is_layout_route || response.headers().contains_key(header::RETRY_AFTER);
+    let has_server_timing = response.headers().contains_key("server-timing");
     let headers = response.headers_mut();
+    if has_server_timing {
+        headers.insert("timing-allow-origin", HeaderValue::from_static("*"));
+    }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_ORIGIN,
         HeaderValue::from_static("*"),
@@ -1008,6 +1149,7 @@ struct UploadCommitResult {
     bg_tiles: Vec<PendingBgTile>,
     bg_search: Option<PendingBgSearch>,
     bg_secondary_layouts: Vec<PendingSecondaryLayout>,
+    server_timing: String,
 }
 
 struct PersistedRasters {
@@ -1111,7 +1253,7 @@ async fn upload_drawing_handler(
     State(state): State<AppState>,
     Extension(identity): Extension<SessionIdentity>,
     multipart: Multipart,
-) -> Result<(StatusCode, Json<DrawingDetailDto>), ApiError> {
+) -> Result<Response, ApiError> {
     if !identity.can_write() {
         return Err(AuthError::ForbiddenRole.into());
     }
@@ -1126,7 +1268,7 @@ async fn upload_revision_handler(
     Extension(identity): Extension<SessionIdentity>,
     AxumPath(doc_id): AxumPath<String>,
     multipart: Multipart,
-) -> Result<(StatusCode, Json<DrawingDetailDto>), ApiError> {
+) -> Result<Response, ApiError> {
     identity.check_doc_scope(&doc_id)?;
     if !identity.can_write() {
         return Err(AuthError::ForbiddenRole.into());
@@ -1138,7 +1280,7 @@ async fn ingest_drawing_multipart(
     state: AppState,
     existing_doc_id: Option<String>,
     mut multipart: Multipart,
-) -> Result<(StatusCode, Json<DrawingDetailDto>), ApiError> {
+) -> Result<Response, ApiError> {
     let mut uploaded_file: Option<(String, NamedTempFile, String, u64)> = None;
     let mut raw_companion_images: Vec<(String, Vec<u8>)> = Vec::new();
 
@@ -1304,6 +1446,7 @@ async fn ingest_drawing_multipart(
         let pack = Arc::clone(&state_for_commit.pack);
         let repo = Arc::clone(&state_for_commit.repo);
         let converter = Arc::clone(&state_for_commit.converter);
+        let telemetry = Arc::clone(&state_for_commit.telemetry);
         let progressive_threshold = state_for_commit.progressive_threshold_prims;
 
         let existing_doc_id_c = existing_doc_id.clone();
@@ -1331,12 +1474,17 @@ async fn ingest_drawing_multipart(
                 }
 
                 // 2. Parse CAD drawing (or validate XCF passthrough) before persisting vol=1 / vol=4.
+                let parse_t0 = Instant::now();
                 let parsed = converter
                     .parse_source(&filename, src_path)
                     .map_err(|e| match e {
                         ConvertError::BadInput(msg) => ApiError::bad_request(msg),
                         ConvertError::Internal(msg) => ApiError::internal(msg),
                     })?;
+                let parse_us = u64::try_from(parse_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                telemetry.upload_parse_us.record_us(parse_us);
+                let mut vec_us = 0u64;
+                let pack_us;
 
                 let doc_id = existing_doc_meta
                     .as_ref()
@@ -1374,6 +1522,7 @@ async fn ingest_drawing_multipart(
                             let (matched_rasters, _matched_hashes, raster_bindings_u64) =
                                 filter_expected_rasters(normalized_rasters, &expected_rasters);
                             // Persist source & matched rasters only after validation succeeds.
+                            let pack_t0 = Instant::now();
                             let src_slice = pack
                                 .append_file_raw(VolumeKind::Source, src_path)
                                 .map_err(|e| {
@@ -1446,6 +1595,9 @@ async fn ingest_drawing_multipart(
                                 layout_inputs.push(lay_in);
                             }
 
+                            pack_us =
+                                u64::try_from(pack_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            telemetry.upload_pack_us.record_us(pack_us);
                             let rev_input = NewRevisionInput {
                                 rev_id: rev_id.clone(),
                                 doc_id: doc_id.clone(),
@@ -1497,7 +1649,14 @@ async fn ingest_drawing_multipart(
 
                             let missing_images =
                                 compute_missing_images(&expected_rasters, &raster_bindings_u64);
+                            let st_hdr = format!(
+                                "parse;dur={:.3}, vec;dur={:.3}, pack;dur={:.3}",
+                                parse_us as f64 / 1000.0,
+                                vec_us as f64 / 1000.0,
+                                pack_us as f64 / 1000.0
+                            );
                             return Ok(UploadCommitResult {
+                                server_timing: st_hdr,
                                 detail: DrawingDetailDto {
                                     doc_id,
                                     title: doc_title,
@@ -1530,6 +1689,7 @@ async fn ingest_drawing_multipart(
                                 doc.layouts.iter().position(|l| !l.is_paper).unwrap_or(0);
 
                             // Vectorize the primary layout synchronously first (validates budgets before vol=1 writes).
+                            let vec_t0 = Instant::now();
                             let primary_bundle = converter
                                 .vectorize_layout(&doc, primary_idx, &opts)
                                 .map_err(|e| match e {
@@ -1557,6 +1717,10 @@ async fn ingest_drawing_multipart(
                                 }
                             }
 
+                            vec_us =
+                                u64::try_from(vec_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            telemetry.upload_vectorize_us.record_us(vec_us);
+                            let pack_t0 = Instant::now();
                             // Persist source slice + companion rasters now that parsing & vectorization succeeded.
                             let src_slice = pack
                                 .append_file_raw(VolumeKind::Source, src_path)
@@ -1833,6 +1997,9 @@ async fn ingest_drawing_multipart(
                                 }
                             }
 
+                            pack_us =
+                                u64::try_from(pack_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            telemetry.upload_pack_us.record_us(pack_us);
                             let rev_input = NewRevisionInput {
                                 rev_id: rev_id.clone(),
                                 doc_id: doc_id.clone(),
@@ -1908,11 +2075,18 @@ async fn ingest_drawing_multipart(
                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
                 };
 
+                let st_hdr = format!(
+                    "parse;dur={:.3}, vec;dur={:.3}, pack;dur={:.3}",
+                    parse_us as f64 / 1000.0,
+                    vec_us as f64 / 1000.0,
+                    pack_us as f64 / 1000.0
+                );
                 Ok(UploadCommitResult {
                     detail,
                     bg_tiles,
                     bg_search,
                     bg_secondary_layouts,
+                    server_timing: st_hdr,
                 })
             })
             .await
@@ -1940,12 +2114,19 @@ async fn ingest_drawing_multipart(
             );
         }
 
-        Ok::<DrawingDetailDto, ApiError>(commit_result.detail)
+        Ok::<(DrawingDetailDto, String), ApiError>((
+            commit_result.detail,
+            commit_result.server_timing,
+        ))
     })
     .await
     .map_err(|e| ApiError::internal(format!("upload commit supervisor failed: {e}")))??;
 
-    Ok((StatusCode::CREATED, Json(detail)))
+    let mut resp = (StatusCode::CREATED, Json(detail.0)).into_response();
+    if let Ok(hv) = HeaderValue::from_str(&detail.1) {
+        resp.headers_mut().insert("server-timing", hv);
+    }
+    Ok(resp)
 }
 
 fn spawn_upload_background_tasks(
@@ -2013,10 +2194,26 @@ async fn run_bg_search_write(state: AppState, job: PendingBgSearch, token: TaskT
         )
     })
     .await;
-    if !matches!(res, Ok(Ok(_))) {
-        let _ = state
-            .repo
-            .mark_layout_search_failed_for_gen(&layout_id, expected_gen);
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            state
+                .telemetry
+                .record_bg_error("bg_search_write", &layout_id, &err.to_string());
+            let _ = state
+                .repo
+                .mark_layout_search_failed_for_gen(&layout_id, expected_gen);
+        }
+        Err(join_err) => {
+            state.telemetry.record_bg_error(
+                "bg_search_write_join",
+                &layout_id,
+                &join_err.to_string(),
+            );
+            let _ = state
+                .repo
+                .mark_layout_search_failed_for_gen(&layout_id, expected_gen);
+        }
     }
     token.finish();
 }
@@ -2048,10 +2245,26 @@ async fn run_bg_tile_write(state: AppState, job: PendingBgTile, token: TaskToken
         )
     })
     .await;
-    if !matches!(res, Ok(Ok(_))) {
-        let _ = state
-            .repo
-            .mark_tile_failed_for_gen(&layout_id, tile_id, expected_gen);
+    match res {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => {
+            let target = format!("{layout_id}:tile_{tile_id}");
+            state
+                .telemetry
+                .record_bg_error("bg_tile_write", &target, &err.to_string());
+            let _ = state
+                .repo
+                .mark_tile_failed_for_gen(&layout_id, tile_id, expected_gen);
+        }
+        Err(join_err) => {
+            let target = format!("{layout_id}:tile_{tile_id}");
+            state
+                .telemetry
+                .record_bg_error("bg_tile_write_join", &target, &join_err.to_string());
+            let _ = state
+                .repo
+                .mark_tile_failed_for_gen(&layout_id, tile_id, expected_gen);
+        }
     }
     token.finish();
 }
@@ -2086,8 +2299,22 @@ async fn run_bg_secondary_layout(state: AppState, job: PendingSecondaryLayout, t
         Ok(())
     })
     .await;
-    if !matches!(res, Ok(Ok(()))) {
-        let _ = state.repo.mark_layout_failed(&layout_id);
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            state
+                .telemetry
+                .record_bg_error("bg_secondary_layout", &layout_id, &err.message);
+            let _ = state.repo.mark_layout_failed(&layout_id);
+        }
+        Err(join_err) => {
+            state.telemetry.record_bg_error(
+                "bg_secondary_layout_join",
+                &layout_id,
+                &join_err.to_string(),
+            );
+            let _ = state.repo.mark_layout_failed(&layout_id);
+        }
     }
     token.finish();
 }
@@ -2534,6 +2761,13 @@ fn if_none_match_matches(header_val: Option<&str>, strong_etag: &str) -> bool {
     })
 }
 
+fn building_202_response_tracked(telemetry: &ServerTelemetry) -> Response {
+    telemetry
+        .http_202_building_total
+        .fetch_add(1, AtomicOrdering::Relaxed);
+    building_202_response()
+}
+
 fn building_202_response() -> Response {
     Response::builder()
         .status(StatusCode::ACCEPTED)
@@ -2545,6 +2779,7 @@ fn building_202_response() -> Response {
 }
 
 async fn serve_ready_xcf_slice(
+    telemetry: Arc<ServerTelemetry>,
     pack: Arc<PackStore>,
     vol_seq: u32,
     offset: u64,
@@ -2578,6 +2813,7 @@ async fn serve_ready_xcf_slice(
         return Ok(resp);
     }
 
+    let pack_read_t0 = Instant::now();
     let payload = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
         let (hdr, stored) = pack
             .read_slice_at(VolumeKind::Xcf2d, vol_seq, offset)
@@ -2620,8 +2856,12 @@ async fn serve_ready_xcf_slice(
     .await
     .map_err(|e| ApiError::internal(format!("pack reader task failed: {e}")))??;
 
+    let pack_read_us = u64::try_from(pack_read_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+    telemetry.xcf_pack_read_us.record_us(pack_read_us);
+    let st_val = format!("pack_read;dur={:.3}", pack_read_us as f64 / 1000.0);
     let mut resp = Response::builder()
         .status(StatusCode::OK)
+        .header("server-timing", st_val)
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::VARY, "Accept-Encoding")
         .header(header::ETAG, &strong_etag)
@@ -2658,10 +2898,15 @@ async fn get_layout_xcf_handler(
     };
 
     if layout.conversion_state == "building" {
+        let boost_t0 = Instant::now();
         let _ = state
             .scheduler
             .boost_and_wait(&TaskKey::Layout(layout_id.clone()), INTERACTIVE_WAIT_BUDGET)
             .await;
+        state
+            .telemetry
+            .scheduler_boost_wait_us
+            .record_us(u64::try_from(boost_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         let repo = Arc::clone(&state.repo);
         let d = doc_id.clone();
@@ -2693,10 +2938,15 @@ async fn get_layout_xcf_handler(
         if let Some(rev_item) = outdated_opt {
             state.schedule_revision_upgrade_if_needed(rev_item);
         }
+        let boost_t0 = Instant::now();
         let _ = state
             .scheduler
             .boost_and_wait(&TaskKey::RevisionUpgrade(rev_id), INTERACTIVE_WAIT_BUDGET)
             .await;
+        state
+            .telemetry
+            .scheduler_boost_wait_us
+            .record_us(u64::try_from(boost_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         let repo = Arc::clone(&state.repo);
         let d = doc_id.clone();
@@ -2709,12 +2959,13 @@ async fn get_layout_xcf_handler(
     }
 
     match layout.conversion_state.as_str() {
-        "building" => Ok(building_202_response()),
+        "building" => Ok(building_202_response_tracked(&state.telemetry)),
         "failed" => Err(ApiError::internal(format!(
             "layout '{layout_id}' conversion failed"
         ))),
         "ready" => {
             serve_ready_xcf_slice(
+                Arc::clone(&state.telemetry),
                 Arc::clone(&state.pack),
                 layout.xcf_vol_seq,
                 layout.xcf_offset,
@@ -2761,10 +3012,15 @@ async fn get_tile_xcf_handler(
         } else {
             TaskKey::Layout(layout_id.clone())
         };
+        let boost_t0 = Instant::now();
         let _ = state
             .scheduler
             .boost_and_wait(&key, INTERACTIVE_WAIT_BUDGET)
             .await;
+        state
+            .telemetry
+            .scheduler_boost_wait_us
+            .record_us(u64::try_from(boost_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         let repo = Arc::clone(&state.repo);
         let d = doc_id.clone();
@@ -2782,13 +3038,14 @@ async fn get_tile_xcf_handler(
 
     let tile = pair.1;
     match tile.state.as_str() {
-        "building" => Ok(building_202_response()),
+        "building" => Ok(building_202_response_tracked(&state.telemetry)),
         "failed" => Err(ApiError::internal(format!(
             "tile '{tile_id}' of layout '{layout_id}' failed"
         ))),
         "ready" => {
             let base_etag = format_hash64_hex(tile.etag_xxh3);
             serve_ready_xcf_slice(
+                Arc::clone(&state.telemetry),
                 Arc::clone(&state.pack),
                 tile.xcf_vol_seq,
                 tile.xcf_offset,
@@ -2838,10 +3095,15 @@ async fn get_search_xcf_handler(
         } else {
             TaskKey::Layout(layout_id.clone())
         };
+        let boost_t0 = Instant::now();
         let _ = state
             .scheduler
             .boost_and_wait(&key, INTERACTIVE_WAIT_BUDGET)
             .await;
+        state
+            .telemetry
+            .scheduler_boost_wait_us
+            .record_us(u64::try_from(boost_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
 
         let reloaded =
             fetch_state(Arc::clone(&state.repo), doc_id.clone(), layout_id.clone()).await?;
@@ -2855,7 +3117,7 @@ async fn get_search_xcf_handler(
     }
 
     match search_state {
-        "building" => Ok(building_202_response()),
+        "building" => Ok(building_202_response_tracked(&state.telemetry)),
         "failed" => Err(ApiError::internal(format!(
             "search index for layout '{layout_id}' failed"
         ))),
@@ -2864,6 +3126,7 @@ async fn get_search_xcf_handler(
         ))),
         "ready" => {
             serve_ready_xcf_slice(
+                Arc::clone(&state.telemetry),
                 Arc::clone(&state.pack),
                 layout.search_vol_seq,
                 layout.search_offset,
@@ -2885,6 +3148,7 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
     let router = Router::new()
         .route("/healthz", get(health_handler))
         .route("/api/v1/health", get(health_handler))
+        .route("/api/v1/metrics", get(metrics_handler))
         .route("/api/v1/embed/config", get(embed_config_handler))
         .route("/api/v1/session", get(session_handler))
         .route("/ws/v1/collab", get(collab::ws_collab_handler))
