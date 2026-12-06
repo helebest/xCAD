@@ -1,0 +1,2097 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { expect, test, type Page } from '@playwright/test';
+
+const repoRoot = path.resolve(import.meta.dirname, '..');
+const classRegistryPath = path.join(
+  repoRoot,
+  'crates',
+  'xcad-dwg-sandbox',
+  'src',
+  'aec',
+  'class_registry.rs',
+);
+
+/**
+ * Loads canonical external DXF class names at runtime from the single allowlisted
+ * `class_registry.rs` source file so zero external class literals appear in `e2e/`.
+ */
+function loadCanonicalClassNames(): Record<string, string> {
+  const src = fs.readFileSync(classRegistryPath, 'utf8');
+  const map: Record<string, string> = {};
+  const fnMatch = src.match(/pub const fn canonical_dxf_name[\s\S]*?\{([\s\S]*?)\n\s*\}/);
+  if (!fnMatch?.[1]) {
+    throw new Error('Failed to locate canonical_dxf_name in class_registry.rs');
+  }
+  const re = /Self::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(fnMatch[1])) !== null) {
+    if (m[1] && m[2]) {
+      map[m[1]] = m[2];
+    }
+  }
+  return map;
+}
+
+const AEC_CLASS_NAMES = loadCanonicalClassNames();
+
+function className(variant: string): string {
+  const name = AEC_CLASS_NAMES[variant];
+  if (!name) {
+    throw new Error(`Missing canonical DXF class name for AecClassKind::${variant}`);
+  }
+  return name;
+}
+
+class DwgBitWriter {
+  private readonly dataBuf: number[] = [];
+  private dataBits = 0;
+  private readonly strBuf: number[] = [];
+  private strBits = 0;
+  private readonly handles: number[] = [];
+
+  private static pushBit(buf: number[], bitLen: number, bit: number): number {
+    if (bitLen % 8 === 0) {
+      buf.push(0);
+    }
+    if ((bit & 1) !== 0) {
+      const idx = bitLen >> 3;
+      const shift = 7 - (bitLen & 7);
+      buf[idx] = (buf[idx] ?? 0) | (1 << shift);
+    }
+    return bitLen + 1;
+  }
+
+  private static pushBits(buf: number[], bitLen: number, val: number, n: number): number {
+    let len = bitLen;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      len = DwgBitWriter.pushBit(buf, len, (val >>> i) & 1);
+    }
+    return len;
+  }
+
+  private static pushRc(buf: number[], bitLen: number, v: number): number {
+    return DwgBitWriter.pushBits(buf, bitLen, v & 0xff, 8);
+  }
+
+  private static pushRs(buf: number[], bitLen: number, v: number): number {
+    let len = DwgBitWriter.pushRc(buf, bitLen, v & 0xff);
+    len = DwgBitWriter.pushRc(buf, len, (v >>> 8) & 0xff);
+    return len;
+  }
+
+  private static pushBs(buf: number[], bitLen: number, v: number): number {
+    if (v === 0) {
+      return DwgBitWriter.pushBits(buf, bitLen, 2, 2);
+    }
+    if (v === 256) {
+      return DwgBitWriter.pushBits(buf, bitLen, 3, 2);
+    }
+    if (v > 0 && v < 256) {
+      const len = DwgBitWriter.pushBits(buf, bitLen, 1, 2);
+      return DwgBitWriter.pushRc(buf, len, v);
+    }
+    const len = DwgBitWriter.pushBits(buf, bitLen, 0, 2);
+    return DwgBitWriter.pushRs(buf, len, v & 0xffff);
+  }
+
+  writeBit(b: number): void {
+    this.dataBits = DwgBitWriter.pushBit(this.dataBuf, this.dataBits, b);
+  }
+
+  writeRc(v: number): void {
+    this.dataBits = DwgBitWriter.pushRc(this.dataBuf, this.dataBits, v);
+  }
+
+  writeRs(v: number): void {
+    this.dataBits = DwgBitWriter.pushRs(this.dataBuf, this.dataBits, v);
+  }
+
+  writeRl(v: number): void {
+    this.writeRs(v & 0xffff);
+    this.writeRs((v >>> 16) & 0xffff);
+  }
+
+  writeRd(v: number): void {
+    const ab = new ArrayBuffer(8);
+    new DataView(ab).setFloat64(0, v, true);
+    const bytes = new Uint8Array(ab);
+    for (let i = 0; i < 8; i += 1) {
+      this.writeRc(bytes[i] ?? 0);
+    }
+  }
+
+  writeBs(v: number): void {
+    this.dataBits = DwgBitWriter.pushBs(this.dataBuf, this.dataBits, v);
+  }
+
+  writeBl(v: number): void {
+    if (v === 0) {
+      this.dataBits = DwgBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
+    } else if (v > 0 && v < 256) {
+      this.dataBits = DwgBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
+      this.writeRc(v);
+    } else {
+      this.dataBits = DwgBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
+      this.writeRl(v >>> 0);
+    }
+  }
+
+  writeBd(v: number): void {
+    if (Object.is(v, 0)) {
+      this.dataBits = DwgBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
+    } else if (v === 1.0) {
+      this.dataBits = DwgBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
+    } else {
+      this.dataBits = DwgBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
+      this.writeRd(v);
+    }
+  }
+
+  write2Rd(x: number, y: number): void {
+    this.writeRd(x);
+    this.writeRd(y);
+  }
+
+  write3Bd(x: number, y: number, z: number): void {
+    this.writeBd(x);
+    this.writeBd(y);
+    this.writeBd(z);
+  }
+
+  writeString(s: string): void {
+    const units: number[] = [];
+    for (let i = 0; i < s.length; i += 1) {
+      units.push(s.charCodeAt(i));
+    }
+    units.push(0);
+    this.strBits = DwgBitWriter.pushBs(this.strBuf, this.strBits, units.length);
+    for (const u of units) {
+      this.strBits = DwgBitWriter.pushRs(this.strBuf, this.strBits, u);
+    }
+  }
+
+  pushHandle(h: number): void {
+    this.handles.push(h);
+  }
+
+  writeBasicHeader(unitScale: number): void {
+    this.writeRc(2); // kernel_ver = 2
+    this.writeBd(unitScale);
+  }
+
+  writeCurveLoop2d(isClosed: boolean, verts: Array<[number, number, number]>): void {
+    this.writeRc(isClosed ? 1 : 0);
+    this.writeBs(verts.length);
+    for (const [x, y, bulge] of verts) {
+      this.write2Rd(x, y);
+      this.writeBd(bulge);
+    }
+  }
+
+  toDxfProxy(handleHex: string, layer: string, classId: number): string {
+    const combined = this.dataBuf.slice();
+    let totalBits = this.dataBits;
+
+    if (this.strBits > 0) {
+      const strStart = totalBits;
+      for (let bitIdx = 0; bitIdx < this.strBits; bitIdx += 1) {
+        const b = ((this.strBuf[bitIdx >> 3] ?? 0) >>> (7 - (bitIdx & 7))) & 1;
+        totalBits = DwgBitWriter.pushBit(combined, totalBits, b);
+      }
+      const lenBits = totalBits - strStart;
+      if (lenBits < 0x8000) {
+        totalBits = DwgBitWriter.pushRs(combined, totalBits, lenBits);
+      } else {
+        const hi = (lenBits >>> 15) & 0x7fff;
+        const lo = (lenBits & 0x7fff) | 0x8000;
+        totalBits = DwgBitWriter.pushRs(combined, totalBits, hi);
+        totalBits = DwgBitWriter.pushRs(combined, totalBits, lo);
+      }
+      totalBits = DwgBitWriter.pushBit(combined, totalBits, 1);
+    }
+
+    const lines = [
+      '0',
+      'ACAD_PROXY_ENTITY',
+      '5',
+      handleHex,
+      '100',
+      'AcDbEntity',
+      '8',
+      layer,
+      '100',
+      'AcDbProxyEntity',
+      '90',
+      '498',
+      '91',
+      String(classId),
+      '95',
+      '27',
+      '70',
+      '0',
+      '93',
+      String(totalBits),
+    ];
+    for (let i = 0; i < combined.length; i += 120) {
+      let hex = '';
+      const end = Math.min(combined.length, i + 120);
+      for (let j = i; j < end; j += 1) {
+        hex += (combined[j] ?? 0).toString(16).toUpperCase().padStart(2, '0');
+      }
+      lines.push('310', hex);
+    }
+    for (const h of this.handles) {
+      lines.push('340', h.toString(16).toUpperCase());
+    }
+    lines.push('94', '0');
+    return lines.join('\r\n');
+  }
+}
+
+function writePropMapHeader(
+  w: DwgBitWriter,
+  props: Array<
+    | { key: string; kind: 'i32'; val: number }
+    | { key: string; kind: 'f64'; val: number }
+    | { key: string; kind: 'pt3'; val: [number, number, number] }
+  >,
+): void {
+  w.writeRc(6);
+  w.writeBd(100.0);
+  w.writeBd(0.0);
+  w.writeRc(0);
+  w.writeBl(0);
+  w.writeString('TDBXDATAMAP_BLOCK_BEGIN_');
+  for (const p of props) {
+    w.writeString(p.key);
+    if (p.kind === 'i32') {
+      w.writeBl(3);
+      w.writeBl(p.val);
+    } else if (p.kind === 'f64') {
+      w.writeBl(5);
+      w.writeBd(p.val);
+    } else {
+      w.writeBl(0x4005);
+      w.write3Bd(p.val[0], p.val[1], p.val[2]);
+    }
+  }
+  w.writeString('TDBXDATAMAP_BLOCK_END_');
+}
+
+function writeEmptyPipeBase(w: DwgBitWriter): void {
+  w.writeBs(1);
+  w.pushHandle(0);
+  w.pushHandle(0);
+  w.writeBs(2);
+  w.writeBl(0);
+  w.writeBl(0);
+}
+
+function dxfSolid(
+  layer: string,
+  aci: number,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  paperSpace = false,
+): string {
+  return [
+    '0',
+    'SOLID',
+    '8',
+    layer,
+    ...(paperSpace ? ['67', '1'] : []),
+    '62',
+    String(aci),
+    '10',
+    String(x0),
+    '20',
+    String(y0),
+    '11',
+    String(x1),
+    '21',
+    String(y0),
+    '12',
+    String(x0),
+    '22',
+    String(y1),
+    '13',
+    String(x1),
+    '23',
+    String(y1),
+  ].join('\r\n');
+}
+
+function classesSection(variants: string[]): string {
+  const lines = ['0', 'SECTION', '2', 'CLASSES'];
+  for (const v of variants) {
+    lines.push('0', 'CLASS', '1', className(v), '91', '1');
+  }
+  lines.push('0', 'ENDSEC');
+  return lines.join('\r\n');
+}
+
+const IDENT_40 = [
+  '40',
+  '1.0',
+  '40',
+  '0.0',
+  '40',
+  '0.0',
+  '40',
+  '0.0',
+  '40',
+  '0.0',
+  '40',
+  '1.0',
+  '40',
+  '0.0',
+  '40',
+  '0.0',
+  '40',
+  '0.0',
+  '40',
+  '0.0',
+  '40',
+  '1.0',
+  '40',
+  '0.0',
+].join('\r\n');
+
+interface RegionColorStats {
+  total: number;
+  redCount: number;
+  greenCount: number;
+  blueCount: number;
+  darkCount: number;
+  nonBgCount: number;
+}
+
+async function waitForDrawingSettled(
+  page: Page,
+  expectedTitle?: string,
+  expectedLayoutName?: string,
+): Promise<void> {
+  await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+  await expect(page.getByTestId('layout-switcher')).toBeVisible();
+  if (expectedTitle) {
+    await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText(expectedTitle);
+  }
+  if (expectedLayoutName) {
+    await expect(page.getByTestId('layout-readout')).toHaveText(expectedLayoutName);
+  }
+}
+
+async function sampleCanvasRegion(
+  page: Page,
+  normRect: { x: number; y: number; w: number; h: number },
+  bgRef: { r: number; g: number; b: number } = { r: 17, g: 19, b: 24 },
+): Promise<RegionColorStats> {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ),
+  );
+
+  return page.evaluate(
+    ({ rect, bg }) => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas is missing or zero-sized');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D scratch context unavailable');
+      ctx.drawImage(canvas, 0, 0);
+
+      const x0 = Math.max(0, Math.floor(rect.x * canvas.width));
+      const y0 = Math.max(0, Math.floor(rect.y * canvas.height));
+      const rw = Math.max(1, Math.min(canvas.width - x0, Math.floor(rect.w * canvas.width)));
+      const rh = Math.max(1, Math.min(canvas.height - y0, Math.floor(rect.h * canvas.height)));
+      const data = ctx.getImageData(x0, y0, rw, rh).data;
+
+      let total = 0;
+      let redCount = 0;
+      let greenCount = 0;
+      let blueCount = 0;
+      let darkCount = 0;
+      let nonBgCount = 0;
+
+      for (let i = 0; i < data.length; i += 4) {
+        const r = data[i] ?? 0;
+        const g = data[i + 1] ?? 0;
+        const b = data[i + 2] ?? 0;
+        total += 1;
+        if (r > 180 && g < 80 && b < 80) redCount += 1;
+        if (g > 180 && r < 80 && b < 80) greenCount += 1;
+        if (b > 180 && r < 80 && g < 80) blueCount += 1;
+        const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        if (luma < 45) darkCount += 1;
+        const dist = Math.abs(r - bg.r) + Math.abs(g - bg.g) + Math.abs(b - bg.b);
+        if (dist > 30) nonBgCount += 1;
+      }
+
+      return { total, redCount, greenCount, blueCount, darkCount, nonBgCount };
+    },
+    { rect: normRect, bg: bgRef },
+  );
+}
+
+async function uploadBuffer(page: Page, name: string, buffer: Buffer): Promise<void> {
+  await page.getByTestId('file-input').setInputFiles({
+    name,
+    mimeType: 'application/octet-stream',
+    buffer,
+  });
+}
+
+async function assertSearchHit(page: Page, query: string): Promise<void> {
+  await page.getByTestId('search-input').fill(query);
+  await expect(page.getByTestId('search-count')).toHaveText('1/1');
+  await expect(page.getByTestId('search-result-0')).toContainText(query);
+}
+
+async function assertSearchMiss(page: Page, query: string): Promise<void> {
+  await page.getByTestId('search-input').fill(query);
+  await expect(page.getByTestId('search-count')).toHaveText('0');
+  await expect(page.getByTestId('search-result-0')).toHaveCount(0);
+}
+
+// ============================================================================
+// Synthetic DXF Builders Covering R01-R12
+// ============================================================================
+
+/**
+ * R01 + R02 + R08 fixture:
+ * - Main plan occupies [0..300000, 0..40000] (lower plan) & [0..300000, 160000..200000] (upper plan)
+ *   with >= 70 entities across all 4 outer quadrants, leaving an empty central band Y in [45000..155000].
+ * - Stray OUTLIER_BLK INSERT at (2.62e9, -2.62e9) must be excluded from Model wcsExtents (R01).
+ * - Nested XCLIP (SPATIAL_FILTER, $XCLIPFRAME=0) clips out gap solid & "XCLIP_GAP_LEAK" text (R02).
+ * - MultiLeader (ml_ver=3, unit_scale=100, shelf_pt=(15000, 15000)) with trailing (3.0, -1000.0, 3u8)
+ *   sentinel stays anchored on shelf_pt instead of flinging +100000 mm into the central empty band (R08).
+ */
+function buildR01R02R08Dxf(): Buffer {
+  const mainEnts: string[] = [];
+  // Four bright corner plan solids so all 4 canvas quadrants render strong non-bg pixels.
+  mainEnts.push(dxfSolid('0', 1, 5_000, 165_000, 115_000, 195_000)); // Upper-left (Red)
+  mainEnts.push(dxfSolid('0', 3, 185_000, 165_000, 295_000, 195_000)); // Upper-right (Green)
+  mainEnts.push(dxfSolid('0', 5, 5_000, 5_000, 115_000, 35_000)); // Lower-left (Blue)
+  mainEnts.push(dxfSolid('0', 2, 185_000, 5_000, 295_000, 35_000)); // Lower-right (Yellow)
+
+  // Dense lower/upper plan lines (>= 70 entities) so robust entity extents discards the 2.62e9 outlier.
+  for (let i = 0; i < 36; i += 1) {
+    const yLo = 2_000 + i * 1_000;
+    const yHi = 162_000 + i * 1_000;
+    mainEnts.push(
+      ['0', 'LINE', '8', '0', '10', '0', '20', String(yLo), '11', '300000', '21', String(yLo)].join(
+        '\r\n',
+      ),
+    );
+    mainEnts.push(
+      ['0', 'LINE', '8', '0', '10', '0', '20', String(yHi), '11', '300000', '21', String(yHi)].join(
+        '\r\n',
+      ),
+    );
+  }
+
+  // R08 MultiLeader with trailing (3.0, -1000.0, 3u8) sentinel.
+  const wMl = new DwgBitWriter();
+  wMl.writeBasicHeader(100.0);
+  wMl.writeRc(1);
+  wMl.pushHandle(0);
+  wMl.writeBd(15.0);
+  wMl.writeRc(3); // ml_ver = 3
+  wMl.writeRc(0);
+  wMl.write2Rd(15_000.0, 15_000.0);
+  wMl.writeBd(250.0); // 25000 mm shelf inside lower plan
+  wMl.writeRc(1); // arrow_type before top_str
+  wMl.writeString('ANCHORED_LEADER');
+  wMl.writeString('SHELF_OK');
+  wMl.writeRc(1);
+  wMl.write2Rd(10_000.0, 8_000.0);
+  wMl.writeBd(3.0);
+  wMl.writeBd(-1000.0); // sentinel tail!
+  wMl.writeRc(3);
+  mainEnts.push(wMl.toDxfProxy('801', '0', 500));
+
+  // R02 Nested XCLIP wrapper INSERT
+  mainEnts.push(
+    ['0', 'INSERT', '5', '200', '8', '0', '2', 'OUTER_CLIP_WRAP', '10', '0', '20', '0', '30', '0'].join(
+      '\r\n',
+    ),
+  );
+
+  // R01 Astronomical 2.62e9 outlier INSERT
+  mainEnts.push(
+    [
+      '0',
+      'INSERT',
+      '5',
+      '300',
+      '8',
+      '0',
+      '2',
+      'OUTLIER_BLK',
+      '10',
+      '2620000000',
+      '20',
+      '-2620000000',
+      '30',
+      '0',
+    ].join('\r\n'),
+  );
+
+  const dxf = [
+    '0',
+    'SECTION',
+    '2',
+    'HEADER',
+    '9',
+    '$ACADVER',
+    '1',
+    'AC1021',
+    '9',
+    '$XCLIPFRAME',
+    '280',
+    '0',
+    '0',
+    'ENDSEC',
+    classesSection(['MultiLeader']),
+    '0',
+    'SECTION',
+    '2',
+    'BLOCKS',
+    '0',
+    'BLOCK',
+    '8',
+    '0',
+    '2',
+    'OUTLIER_BLK',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    dxfSolid('0', 1, 0, 0, 1000, 1000),
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '8',
+    '0',
+    '2',
+    'INNER_CLIP_SRC',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    // Geometry strictly inside the clipped-out central band [55000..145000]: MUST NOT leak!
+    dxfSolid('0', 1, 40_000, 55_000, 260_000, 145_000),
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '10',
+    '150000',
+    '20',
+    '0',
+    '11',
+    '150000',
+    '21',
+    '200000',
+    '0',
+    'TEXT',
+    '8',
+    '0',
+    '10',
+    '100000',
+    '20',
+    '95000',
+    '40',
+    '5000',
+    '1',
+    'XCLIP_GAP_LEAK',
+    // Retained texts inside lower & upper clipped regions: MUST remain searchable!
+    '0',
+    'TEXT',
+    '8',
+    '0',
+    '10',
+    '125000',
+    '20',
+    '15000',
+    '40',
+    '2500',
+    '1',
+    'LOWER_KEEP',
+    '0',
+    'TEXT',
+    '8',
+    '0',
+    '10',
+    '125000',
+    '20',
+    '175000',
+    '40',
+    '2500',
+    '1',
+    'UPPER_KEEP',
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '8',
+    '0',
+    '2',
+    'OUTER_CLIP_WRAP',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'INSERT',
+    '5',
+    '210',
+    '102',
+    '{ACAD_XDICTIONARY',
+    '360',
+    '211',
+    '102',
+    '}',
+    '8',
+    '0',
+    '2',
+    'INNER_CLIP_SRC',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'INSERT',
+    '5',
+    '220',
+    '102',
+    '{ACAD_XDICTIONARY',
+    '360',
+    '221',
+    '102',
+    '}',
+    '8',
+    '0',
+    '2',
+    'INNER_CLIP_SRC',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'ENDBLK',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'ENTITIES',
+    ...mainEnts,
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'OBJECTS',
+    '0',
+    'DICTIONARY',
+    '5',
+    '211',
+    '100',
+    'AcDbDictionary',
+    '3',
+    'ACAD_FILTER',
+    '350',
+    '212',
+    '0',
+    'DICTIONARY',
+    '5',
+    '212',
+    '100',
+    'AcDbDictionary',
+    '3',
+    'SPATIAL',
+    '350',
+    '213',
+    '0',
+    'SPATIAL_FILTER',
+    '5',
+    '213',
+    '100',
+    'AcDbFilter',
+    '100',
+    'AcDbSpatialFilter',
+    '70',
+    '2',
+    '10',
+    '0.0',
+    '20',
+    '0.0',
+    '10',
+    '300000.0',
+    '20',
+    '40000.0',
+    '71',
+    '1',
+    '72',
+    '0',
+    '73',
+    '0',
+    IDENT_40,
+    IDENT_40,
+    '290',
+    '0',
+    '0',
+    'DICTIONARY',
+    '5',
+    '221',
+    '100',
+    'AcDbDictionary',
+    '3',
+    'ACAD_FILTER',
+    '350',
+    '222',
+    '0',
+    'DICTIONARY',
+    '5',
+    '222',
+    '100',
+    'AcDbDictionary',
+    '3',
+    'SPATIAL',
+    '350',
+    '223',
+    '0',
+    'SPATIAL_FILTER',
+    '5',
+    '223',
+    '100',
+    'AcDbFilter',
+    '100',
+    'AcDbSpatialFilter',
+    '70',
+    '2',
+    '10',
+    '0.0',
+    '20',
+    '160000.0',
+    '10',
+    '300000.0',
+    '20',
+    '200000.0',
+    '71',
+    '1',
+    '72',
+    '0',
+    '73',
+    '0',
+    IDENT_40,
+    IDENT_40,
+    '290',
+    '0',
+    '0',
+    'ENDSEC',
+    '0',
+    'EOF',
+    '',
+  ].join('\r\n');
+
+  return Buffer.from(dxf, 'utf8');
+}
+
+/**
+ * R03 + R05 + R06 fixture:
+ * - Layout span [0..100000, 0..100000].
+ * - R05: Thin yellow wide LWPOLYLINE (const_width=80) isolated along Y=50000 (middle band)
+ *   so full-extents zoom proves 1px LIN0 hairline backup remains visible (`nonBgCount > 0`),
+ *   plus complex LTYPE upright embedded text "BC".
+ * - R03: Scaled block OCS HATCH + Sheet schedule table with mode==2 grid & ^B{BLOCK=...} ("ALE").
+ * - R06: Dimension2 + Style=0 trough CableTray + EFitting + 0.001x meter Equipment.
+ */
+function buildR03R05R06Dxf(): Buffer {
+  // Sheet (R03)
+  const wSh = new DwgBitWriter();
+  wSh.writeBasicHeader(150.0);
+  wSh.writeRc(4);
+  wSh.writeRc(1);
+  wSh.writeRc(0);
+  for (let i = 0; i < 3; i += 1) {
+    wSh.writeRc(1);
+    wSh.writeRc(1);
+    wSh.writeBs(0);
+    wSh.pushHandle(0);
+    wSh.writeBd(0.0);
+  }
+  wSh.writeRc(1);
+  wSh.writeRc(1);
+  wSh.writeRc(2);
+  wSh.writeRc(0);
+  wSh.writeBd(7.0);
+  wSh.writeRc(0);
+  wSh.writeRc(1);
+  wSh.writeBs(0);
+  wSh.writeRc(1);
+  wSh.writeRc(0);
+  wSh.writeString('');
+  wSh.writeRc(1);
+  wSh.writeRc(0);
+  wSh.writeBs(2);
+  for (let i = 0; i < 2; i += 1) {
+    wSh.writeRc(1);
+    wSh.writeRc(1);
+    wSh.writeRc(0);
+    wSh.writeRc(1);
+    wSh.writeRc(2);
+    wSh.writeRc(0);
+    wSh.writeBd(12.0);
+  }
+  wSh.writeBs(2);
+  for (let i = 0; i < 2; i += 1) {
+    wSh.writeRc(1);
+    wSh.writeRc(1);
+    wSh.writeRc(2);
+    wSh.writeRc(0);
+    wSh.writeBd(7.0);
+    wSh.writeRc(0);
+  }
+  wSh.writeBs(0);
+  for (const txt of [
+    '^B{BLOCK=UnitEquipBox;FLAG=27;}{$TEXT$=ALE;$TEXTSTYLE$=_TEL_ATTDEF;}',
+    'SCHED-OK',
+    'R1',
+    'R2',
+  ]) {
+    wSh.writeRc(1);
+    wSh.writeBs(0);
+    wSh.writeRc(1);
+    wSh.writeRc(0);
+    wSh.writeString(txt);
+  }
+  wSh.writeBd(7.0);
+  wSh.writeRc(7);
+  wSh.write3Bd(60_000.0, 5_000.0, 0.0);
+  wSh.writeBd(0.0);
+  wSh.writeRc(0);
+
+  // Dimension2 (R06)
+  const wDim = new DwgBitWriter();
+  wDim.writeBasicHeader(150.0);
+  wDim.writeRc(1);
+  wDim.write3Bd(5_000.0, 12_000.0, 0.0);
+  wDim.writeBd(0.0);
+  wDim.writeBd(-15.0);
+  wDim.pushHandle(0);
+  wDim.writeBs(2);
+  wDim.writeBd(8400.0);
+  wDim.writeBd(8400.0);
+  wDim.writeBs(0);
+
+  // Trough CableTray (R06)
+  const wTray = new DwgBitWriter();
+  writePropMapHeader(wTray, [
+    { key: 'Start$point3d', kind: 'pt3', val: [5_000.0, 80_000.0, 0.0] },
+    { key: 'End$point3d', kind: 'pt3', val: [20_000.0, 80_000.0, 0.0] },
+    { key: 'B$double', kind: 'f64', val: 600.0 },
+    { key: 'Style$int', kind: 'i32', val: 0 },
+    { key: 'SegShow$int', kind: 'i32', val: 1 },
+  ]);
+  writeEmptyPipeBase(wTray);
+  wTray.writeBs(1);
+
+  // EFitting (R06)
+  const wEf = new DwgBitWriter();
+  writePropMapHeader(wEf, [
+    { key: 'Mid$point3d', kind: 'pt3', val: [22_000.0, 80_000.0, 0.0] },
+    { key: 'connectPoint1$point3d', kind: 'pt3', val: [24_000.0, 80_000.0, 0.0] },
+    { key: 'connectPoint2$point3d', kind: 'pt3', val: [20_000.0, 80_000.0, 0.0] },
+    { key: 'connectPoint3$point3d', kind: 'pt3', val: [22_000.0, 82_000.0, 0.0] },
+    { key: 'MajBrB$double', kind: 'f64', val: 600.0 },
+    { key: 'db3$double', kind: 'f64', val: 300.0 },
+  ]);
+
+  // Meter-unit Equipment (R06: unit_scale=0.5 < 5.0 -> 0.001x inside 1000x METER_HOST_BLK -> 1:1 mm)
+  const wEq = new DwgBitWriter();
+  wEq.writeBasicHeader(0.5);
+  wEq.writeRc(1);
+  wEq.writeRc(1);
+  wEq.writeRc(1);
+  for (const b of [1, 0, 1, 0, 0]) {
+    wEq.writeRc(b);
+  }
+  wEq.writeBd(0.0);
+  wEq.write3Bd(15.0, 30.0, 0.0); // 15m, 30m -> WCS (15000, 30000) inside 1000x parent block
+  wEq.write3Bd(1.0, 0.0, 0.0);
+  wEq.pushHandle(0);
+  wEq.pushHandle(0x3001);
+
+  const dxf = [
+    '0',
+    'SECTION',
+    '2',
+    'HEADER',
+    '9',
+    '$ACADVER',
+    '1',
+    'AC1021',
+    '0',
+    'ENDSEC',
+    classesSection(['Sheet', 'Dimension2', 'CableTray', 'EFitting', 'Equipment']),
+    '0',
+    'SECTION',
+    '2',
+    'TABLES',
+    '0',
+    'TABLE',
+    '2',
+    'LTYPE',
+    '0',
+    'LTYPE',
+    '2',
+    'WIRE_BC',
+    '70',
+    '0',
+    '3',
+    'Wire BC',
+    '72',
+    '65',
+    '73',
+    '2',
+    '40',
+    '8000.0',
+    '49',
+    '4000.0',
+    '74',
+    '0',
+    '49',
+    '-4000.0',
+    '74',
+    '10',
+    '75',
+    '0',
+    '340',
+    '55',
+    '46',
+    '1.0',
+    '50',
+    '0.0',
+    '44',
+    '-1000.0',
+    '45',
+    '-400.0',
+    '9',
+    'BC',
+    '0',
+    'ENDTAB',
+    '0',
+    'TABLE',
+    '2',
+    'STYLE',
+    '0',
+    'STYLE',
+    '5',
+    '55',
+    '2',
+    'LtTTF',
+    '70',
+    '0',
+    '40',
+    '800.0',
+    '41',
+    '0.8',
+    '50',
+    '0.0',
+    '3',
+    'simhei.ttf',
+    '4',
+    '',
+    '1001',
+    'ACAD',
+    '1000',
+    'SimHei',
+    '1071',
+    '0',
+    '0',
+    'ENDTAB',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'BLOCKS',
+    '0',
+    'BLOCK',
+    '5',
+    '301',
+    '330',
+    '302',
+    '8',
+    '0',
+    '2',
+    'UnitEquipBox',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '10',
+    '-0.65',
+    '20',
+    '0',
+    '11',
+    '0.65',
+    '21',
+    '0',
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '10',
+    '-0.65',
+    '20',
+    '0.65',
+    '11',
+    '0.65',
+    '21',
+    '0.65',
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '8',
+    '0',
+    '2',
+    'HATCH_BLK',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'HATCH',
+    '8',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '210',
+    '0',
+    '220',
+    '0',
+    '230',
+    '1',
+    '2',
+    'ANSI31',
+    '70',
+    '0',
+    '71',
+    '0',
+    '91',
+    '1',
+    '92',
+    '2',
+    '72',
+    '0',
+    '73',
+    '1',
+    '93',
+    '4',
+    '10',
+    '0',
+    '20',
+    '0',
+    '10',
+    '100',
+    '20',
+    '0',
+    '10',
+    '100',
+    '20',
+    '100',
+    '10',
+    '0',
+    '20',
+    '100',
+    '75',
+    '0',
+    '76',
+    '1',
+    '52',
+    '0',
+    '41',
+    '1.0',
+    '77',
+    '0',
+    '78',
+    '1',
+    '53',
+    '45.0',
+    '43',
+    '0.0',
+    '44',
+    '0.0',
+    '45',
+    '-15.0',
+    '46',
+    '15.0',
+    '79',
+    '0',
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '5',
+    '3000',
+    '330',
+    '3001',
+    '8',
+    '0',
+    '2',
+    'EQUIP_SYM_MM',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    dxfSolid('0', 6, -4000, -4000, 4000, 4000),
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '5',
+    '3010',
+    '330',
+    '3011',
+    '8',
+    '0',
+    '2',
+    'METER_HOST_BLK',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    wEq.toDxfProxy('614', '0', 504),
+    '0',
+    'ENDBLK',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'ENTITIES',
+    // Layout outer corners [0..100000, 0..100000]
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '11',
+    '100000',
+    '21',
+    '0',
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '10',
+    '0',
+    '20',
+    '100000',
+    '11',
+    '100000',
+    '21',
+    '100000',
+    // R05 Thin yellow wide LWPOLYLINE isolated at Y=50000 (width=80 under 100k span!)
+    '0',
+    'LWPOLYLINE',
+    '8',
+    '0',
+    '62',
+    '2',
+    '70',
+    '0',
+    '90',
+    '2',
+    '43',
+    '80.0',
+    '10',
+    '5000',
+    '20',
+    '50000',
+    '10',
+    '95000',
+    '20',
+    '50000',
+    // R05 Complex LTYPE upright embedded text "BC" on reversed line
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '6',
+    'WIRE_BC',
+    '10',
+    '85000',
+    '20',
+    '85000',
+    '11',
+    '45000',
+    '21',
+    '85000',
+    // R03 Scaled block OCS HATCH (placed at x=[35000..50000], y=[16000..31000], isolated from R06)
+    '0',
+    'INSERT',
+    '8',
+    '0',
+    '2',
+    'HATCH_BLK',
+    '10',
+    '35000',
+    '20',
+    '16000',
+    '30',
+    '0',
+    '41',
+    '150.0',
+    '42',
+    '150.0',
+    '43',
+    '1.0',
+    // R06 Meter-unit Equipment parent block scaled 1000x (meter -> mm)
+    '0',
+    'INSERT',
+    '8',
+    '0',
+    '2',
+    'METER_HOST_BLK',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '41',
+    '1000.0',
+    '42',
+    '1000.0',
+    '43',
+    '1.0',
+    wSh.toDxfProxy('610', '0', 500),
+    wDim.toDxfProxy('611', '0', 501),
+    wTray.toDxfProxy('612', '0', 502),
+    wEf.toDxfProxy('613', '0', 503),
+    '0',
+    'ENDSEC',
+    '0',
+    'EOF',
+    '',
+  ].join('\r\n');
+
+  return Buffer.from(dxf, 'utf8');
+}
+
+/**
+ * R04 + R09 + R10 + R11 + R12 fixture:
+ * - R04: $ATTMODE=1 (hidden ATTRIB excluded, visible ATTRIB indexed) & $MIRRTEXT=0 ("2400*5300").
+ * - R09: MultiLeader on DASH layer with multiline \r\n + \U+00B3 ("L:250m³/h").
+ * - R10: Elevation with dual-elevation "-5.800&218.500" -> "-5.800 218.500" and world-unit height 350.
+ * - R11: Vertical Arrow (90 deg) with world-unit height 700, "0.5%%%", bottom "下".
+ * - R12: Vertical Wall + Opening with block2d_id (DOOR_2D_DOUBLE), explicit dp (+393.5, +8.0), "FM-1522".
+ */
+function buildR04R09ToR12Dxf(): Buffer {
+  // R09 MultiLeader
+  const wMl = new DwgBitWriter();
+  wMl.writeBasicHeader(100.0);
+  wMl.writeRc(1);
+  wMl.pushHandle(0);
+  wMl.writeBd(3.0);
+  wMl.writeRc(3);
+  wMl.writeRc(0);
+  wMl.write2Rd(2_000.0, 8_000.0);
+  wMl.writeBd(40.0);
+  wMl.writeRc(1);
+  wMl.writeString('FAN-10');
+  wMl.writeString('WALL FAN\r\nL:250m\\U+00B3/h\r\nP:180Pa');
+  wMl.writeRc(1);
+  wMl.write2Rd(1_000.0, 6_500.0);
+  wMl.writeBd(1.5);
+  wMl.writeBd(-1000.0);
+  wMl.writeRc(3);
+
+  // R10 Elevation
+  const wEl = new DwgBitWriter();
+  wEl.writeBasicHeader(100.0);
+  wEl.writeRc(1);
+  wEl.pushHandle(0);
+  wEl.writeBd(350.0);
+  wEl.writeRc(2);
+  wEl.writeRc(0);
+  wEl.write2Rd(8_000.0, 8_000.0);
+  wEl.writeString('-5.800&218.500');
+  wEl.writeBd(-5.8);
+  wEl.writeBd(1000.0);
+
+  // R11 Vertical Arrow
+  const wAr = new DwgBitWriter();
+  wAr.writeBasicHeader(100.0);
+  wAr.writeRc(1);
+  wAr.pushHandle(0);
+  wAr.writeBd(700.0);
+  wAr.writeRc(4);
+  wAr.writeRc(1);
+  wAr.writeString('0.5%%%');
+  wAr.write3Bd(14_000.0, 4_000.0, 0.0);
+  wAr.writeCurveLoop2d(false, [
+    [14_000.0, 2_000.0, 0.0],
+    [14_000.0, 6_000.0, 0.0],
+  ]);
+  wAr.writeBd(3.0);
+  wAr.writeRc(0);
+  wAr.writeBd(0.005);
+  wAr.writeBit(1);
+  wAr.writeString('下');
+  wAr.write3Bd(14_000.0, 4_000.0, 0.0);
+
+  // R12 Vertical Wall + Opening
+  const wWall = new DwgBitWriter();
+  wWall.writeBasicHeader(100.0);
+  wWall.writeRc(2);
+  wWall.write3Bd(18_000.0, 1_000.0, 0.0);
+  wWall.write3Bd(18_000.0, 6_000.0, 0.0);
+  wWall.writeBd(0.0);
+  wWall.writeBl(0);
+  wWall.writeBd(100.0);
+  wWall.writeBd(100.0);
+  wWall.writeBd(3000.0);
+  for (let i = 0; i < 6; i += 1) {
+    wWall.pushHandle(0);
+  }
+  wWall.writeRc(0);
+  wWall.writeBs(1);
+  wWall.pushHandle(0xc02);
+  wWall.writeRc(0);
+  wWall.writeRc(0);
+
+  const wOp = new DwgBitWriter();
+  wOp.writeBasicHeader(100.0);
+  wOp.writeRc(4);
+  wOp.write3Bd(18_000.0, 3_500.0, 0.0);
+  wOp.writeBd(1500.0);
+  wOp.writeBd(2200.0);
+  wOp.writeBd(0.0);
+  wOp.writeBd(0.0);
+  wOp.writeRc(0);
+  wOp.writeRc(0);
+  wOp.writeBd(0.5);
+  wOp.writeString('FM-1522');
+  wOp.pushHandle(0x410e);
+  wOp.pushHandle(0);
+  wOp.write3Bd(18_393.5, 3_508.0, 0.0);
+  wOp.pushHandle(0xc01);
+  wOp.writeBs(0);
+  wOp.writeBd(1.2);
+  for (let i = 0; i < 5; i += 1) {
+    wOp.pushHandle(0);
+  }
+  wOp.writeBd(0.0);
+  wOp.writeBd(0.0);
+  wOp.writeBd(0.0);
+  wOp.writeBd(0.0);
+  wOp.writeBs(0);
+  wOp.writeBl(0);
+  wOp.writeBs(0);
+  wOp.writeBit(0); // hide_label = false (show label)
+
+  const dxf = [
+    '0',
+    'SECTION',
+    '2',
+    'HEADER',
+    '9',
+    '$ACADVER',
+    '1',
+    'AC1021',
+    '9',
+    '$MIRRTEXT',
+    '70',
+    '0',
+    '9',
+    '$ATTMODE',
+    '70',
+    '1',
+    '0',
+    'ENDSEC',
+    classesSection(['MultiLeader', 'Elevation', 'Arrow', 'Wall', 'Opening']),
+    '0',
+    'SECTION',
+    '2',
+    'TABLES',
+    '0',
+    'TABLE',
+    '2',
+    'LTYPE',
+    '0',
+    'LTYPE',
+    '2',
+    'DASH',
+    '70',
+    '0',
+    '3',
+    'Dash',
+    '72',
+    '65',
+    '73',
+    '2',
+    '40',
+    '175.0',
+    '49',
+    '125.0',
+    '74',
+    '0',
+    '49',
+    '-50.0',
+    '74',
+    '0',
+    '0',
+    'ENDTAB',
+    '0',
+    'TABLE',
+    '2',
+    'LAYER',
+    '0',
+    'LAYER',
+    '5',
+    '10',
+    '2',
+    '0',
+    '70',
+    '0',
+    '62',
+    '7',
+    '6',
+    'CONTINUOUS',
+    '0',
+    'LAYER',
+    '5',
+    '11',
+    '2',
+    'P-DRAIN',
+    '70',
+    '0',
+    '62',
+    '3',
+    '6',
+    'DASH',
+    '0',
+    'ENDTAB',
+    '0',
+    'TABLE',
+    '2',
+    'STYLE',
+    '0',
+    'STYLE',
+    '5',
+    '41',
+    '2',
+    'CJK_TTF',
+    '70',
+    '0',
+    '40',
+    '0.0',
+    '41',
+    '0.7',
+    '50',
+    '0.0',
+    '3',
+    'simhei.ttf',
+    '4',
+    '',
+    '1001',
+    'ACAD',
+    '1000',
+    'SimHei',
+    '1071',
+    '0',
+    '0',
+    'ENDTAB',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'BLOCKS',
+    '0',
+    'BLOCK',
+    '8',
+    '0',
+    '2',
+    'BAY_BLK',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'TEXT',
+    '8',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '40',
+    '500',
+    '41',
+    '0.7',
+    '7',
+    'CJK_TTF',
+    '1',
+    '2400*5300',
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '8',
+    '0',
+    '2',
+    'TAG_BLK',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'CIRCLE',
+    '8',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '40',
+    '200',
+    '0',
+    'ENDBLK',
+    '0',
+    'BLOCK',
+    '5',
+    '410D',
+    '330',
+    '410E',
+    '8',
+    '0',
+    '2',
+    'DOOR_2D_DOUBLE',
+    '70',
+    '0',
+    '10',
+    '0',
+    '20',
+    '0',
+    '30',
+    '0',
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '62',
+    '4',
+    '10',
+    '-0.5',
+    '20',
+    '0',
+    '11',
+    '-0.5',
+    '21',
+    '0.5',
+    '0',
+    'LINE',
+    '8',
+    '0',
+    '62',
+    '4',
+    '10',
+    '0.5',
+    '20',
+    '0',
+    '11',
+    '0.5',
+    '21',
+    '0.5',
+    '0',
+    'ENDBLK',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'ENTITIES',
+    // R04 mirrored INSERT
+    '0',
+    'INSERT',
+    '8',
+    '0',
+    '2',
+    'BAY_BLK',
+    '10',
+    '4000',
+    '20',
+    '2000',
+    '30',
+    '0',
+    '41',
+    '-1.0',
+    '42',
+    '1.0',
+    '43',
+    '1.0',
+    // R04 INSERT with visible + hidden ATTRIB
+    '0',
+    'INSERT',
+    '8',
+    '0',
+    '66',
+    '1',
+    '2',
+    'TAG_BLK',
+    '10',
+    '8000',
+    '20',
+    '2000',
+    '30',
+    '0',
+    '0',
+    'ATTRIB',
+    '8',
+    '0',
+    '10',
+    '8000',
+    '20',
+    '2400',
+    '40',
+    '350',
+    '1',
+    'VIS_ATTR_OK',
+    '2',
+    'VIS',
+    '70',
+    '0',
+    '0',
+    'ATTRIB',
+    '8',
+    '0',
+    '10',
+    '8000',
+    '20',
+    '1600',
+    '40',
+    '350',
+    '1',
+    'HID_ATTR_SECRET',
+    '2',
+    'HID',
+    '70',
+    '1',
+    '0',
+    'SEQEND',
+    '8',
+    '0',
+    wMl.toDxfProxy('901', 'P-DRAIN', 500),
+    wEl.toDxfProxy('A01', 'P-DRAIN', 501),
+    wAr.toDxfProxy('B01', 'P-DRAIN', 502),
+    wWall.toDxfProxy('C01', '0', 503),
+    wOp.toDxfProxy('C02', '0', 504),
+    '0',
+    'ENDSEC',
+    '0',
+    'EOF',
+    '',
+  ].join('\r\n');
+
+  return Buffer.from(dxf, 'utf8');
+}
+
+/**
+ * R07 Paper-space multi-viewport fixture with $PEXTMIN/$PEXTMAX and rectangular + polygonal VPC0 clips.
+ */
+function buildR07PaperMultiViewportDxf(): Buffer {
+  const dxf = [
+    '0',
+    'SECTION',
+    '2',
+    'HEADER',
+    '9',
+    '$ACADVER',
+    '1',
+    'AC1021',
+    '9',
+    '$PEXTMIN',
+    '10',
+    '0.0',
+    '20',
+    '0.0',
+    '30',
+    '0.0',
+    '9',
+    '$PEXTMAX',
+    '10',
+    '250.0',
+    '20',
+    '100.0',
+    '30',
+    '0.0',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'TABLES',
+    '0',
+    'TABLE',
+    '2',
+    'LAYER',
+    '0',
+    'LAYER',
+    '2',
+    '0',
+    '70',
+    '0',
+    '62',
+    '7',
+    '6',
+    'CONTINUOUS',
+    '0',
+    'ENDTAB',
+    '0',
+    'ENDSEC',
+    '0',
+    'SECTION',
+    '2',
+    'ENTITIES',
+    dxfSolid('0', 1, -400, -400, 400, 400, false),
+    '0',
+    'LWPOLYLINE',
+    '5',
+    'C1',
+    '8',
+    '0',
+    '67',
+    '1',
+    '62',
+    '8',
+    '90',
+    '3',
+    '70',
+    '1',
+    '10',
+    '150',
+    '20',
+    '0',
+    '10',
+    '250',
+    '20',
+    '0',
+    '10',
+    '200',
+    '20',
+    '100',
+    '0',
+    'VIEWPORT',
+    '5',
+    'A1',
+    '8',
+    '0',
+    '67',
+    '1',
+    '68',
+    '2',
+    '69',
+    '2',
+    '10',
+    '50',
+    '20',
+    '50',
+    '40',
+    '100',
+    '41',
+    '100',
+    '12',
+    '0',
+    '22',
+    '0',
+    '45',
+    '100',
+    '0',
+    'VIEWPORT',
+    '5',
+    'A2',
+    '8',
+    '0',
+    '67',
+    '1',
+    '68',
+    '2',
+    '69',
+    '3',
+    '10',
+    '200',
+    '20',
+    '50',
+    '40',
+    '100',
+    '41',
+    '100',
+    '12',
+    '0',
+    '22',
+    '0',
+    '45',
+    '100',
+    '340',
+    'C1',
+    '0',
+    'ENDSEC',
+    '0',
+    'EOF',
+    '',
+  ].join('\r\n');
+  return Buffer.from(dxf, 'utf8');
+}
+
+// ============================================================================
+// Playwright Chromium WebGL2 Regression Suite (R01-R12)
+// ============================================================================
+
+test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
+  test('R01 + R02 + R08: outlier-resistant Model extents fills quadrants while XCLIP gap and MultiLeader sentinel band remain pixel-clean', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r01_r02_r08_extents_xclip_ml.dxf', buildR01R02R08Dxf());
+    await waitForDrawingSettled(page, 'r01_r02_r08_extents_xclip_ml.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // R01: Model extents excludes 2.62e9 outlier so all 4 primary quadrants render non-bg plan geometry.
+    const topLeft = await sampleCanvasRegion(page, { x: 0.2, y: 0.08, w: 0.25, h: 0.18 });
+    const topRight = await sampleCanvasRegion(page, { x: 0.55, y: 0.08, w: 0.25, h: 0.18 });
+    const botLeft = await sampleCanvasRegion(page, { x: 0.2, y: 0.74, w: 0.25, h: 0.18 });
+    const botRight = await sampleCanvasRegion(page, { x: 0.55, y: 0.74, w: 0.25, h: 0.18 });
+    expect(topLeft.nonBgCount).toBeGreaterThan(200);
+    expect(topRight.nonBgCount).toBeGreaterThan(200);
+    expect(botLeft.nonBgCount).toBeGreaterThan(200);
+    expect(botRight.nonBgCount).toBeGreaterThan(200);
+
+    // R02 + R08: Central gap band between upper & lower plans must have STRICTLY 0 non-background pixels
+    // (proving 0 XCLIP leaks AND 0 MultiLeader -1000.0 stray texts flung into the gap!).
+    const centerGap = await sampleCanvasRegion(page, { x: 0.15, y: 0.4, w: 0.7, h: 0.2 });
+    expect(centerGap.nonBgCount).toBe(0);
+
+    // Search panel verifies anchored MultiLeader and both clipped child regions are indexed
+    // while clipped-out gap text is absent.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+
+    await assertSearchHit(page, 'ANCHORED_LEADER');
+    await assertSearchHit(page, 'LOWER_KEEP');
+    await assertSearchHit(page, 'UPPER_KEEP');
+    await assertSearchMiss(page, 'XCLIP_GAP_LEAK');
+
+    await page.keyboard.press('Escape');
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R03 + R05 + R06: scaled OCS hatch, schedule table, complex LTYPE upright text, thin wide-polyline hairline, and AEC MEP/Dimension2 render visibly', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r03_r05_r06_hatch_sheet_wide.dxf', buildR03R05R06Dxf());
+    await waitForDrawingSettled(page, 'r03_r05_r06_hatch_sheet_wide.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // R05: Thin wide polyline (width=80 under 100,000 layout span) isolated along Y=50,000
+    // MUST remain visible (`nonBgCount > 20`) at full-extents zoom via its 1px LIN0 hairline backup!
+    const thinRibbonStrip = await sampleCanvasRegion(page, { x: 0.3, y: 0.44, w: 0.4, h: 0.12 });
+    expect(thinRibbonStrip.nonBgCount).toBeGreaterThan(20);
+
+    // R03: Scaled block OCS HATCH (x=[35000..50000], y=[16000..31000]) renders crisp patterned
+    // strokes (`nonBgCount > 15`) with open dark gaps (`darkCount > nonBgCount`), never a solid washout!
+    const r03HatchRegion = await sampleCanvasRegion(page, { x: 0.43, y: 0.68, w: 0.07, h: 0.12 });
+    expect(r03HatchRegion.nonBgCount).toBeGreaterThan(15);
+    expect(r03HatchRegion.darkCount).toBeGreaterThan(r03HatchRegion.nonBgCount);
+
+    // R06: Isolated regions for Dimension2 (bottom-left), 0.001x meter Equipment (mid-left),
+    // and trough CableTray + EFitting (top-left) all render visibly on the WebGL2 canvas.
+    // Drawing is 100k x 100k centered in the 16:9 canvas (approx x in [0.24..0.76], y in [0.05..0.95]).
+    const r06DimRegion = await sampleCanvasRegion(page, { x: 0.25, y: 0.8, w: 0.14, h: 0.1 });
+    expect(r06DimRegion.nonBgCount).toBeGreaterThan(10);
+
+    const r06EquipRegion = await sampleCanvasRegion(page, { x: 0.29, y: 0.63, w: 0.08, h: 0.1 });
+    expect(r06EquipRegion.nonBgCount).toBeGreaterThan(50);
+
+    const r06TrayEfRegion = await sampleCanvasRegion(page, { x: 0.25, y: 0.18, w: 0.15, h: 0.1 });
+    expect(r06TrayEfRegion.nonBgCount).toBeGreaterThan(20);
+
+    // R03: Sheet ^B{BLOCK=...} template text "ALE" is searchable while raw $TEXTSTYLE$ token is filtered.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+
+    await assertSearchHit(page, 'ALE');
+    await assertSearchMiss(page, '_TEL_ATTDEF');
+
+    await page.keyboard.press('Escape');
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R04 + R09 + R10 + R11 + R12: ATTMODE hidden attrib excluded while MIRRTEXT upright, MultiLeader multiline Unicode, dual-Elevation, vertical Arrow, and horizontal Opening labels are searchable and visible', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r04_r09_r10_r11_r12_text_aec.dxf', buildR04R09ToR12Dxf());
+    await waitForDrawingSettled(page, 'r04_r09_r10_r11_r12_text_aec.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    const overall = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+    expect(overall.nonBgCount).toBeGreaterThan(100);
+
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+
+    // R04: Positive query first (proving search.xcf loaded), then negative query immediately after
+    // a confirmed 1/1 hit so stale UI state can never false-pass.
+    await assertSearchHit(page, 'VIS_ATTR_OK');
+    await assertSearchMiss(page, 'HID_ATTR_SECRET');
+    await assertSearchHit(page, '2400*5300');
+
+    // R09: MultiLeader multi-line Unicode \U+00B3 decoded to ³.
+    await assertSearchHit(page, 'L:250m\u00B3/h');
+
+    // R10: Dual-elevation formatted with space ("-5.800 218.500"), raw '&' absent.
+    await assertSearchHit(page, '-5.800 218.500');
+    await assertSearchMiss(page, '-5.800&218.500');
+
+    // R11: Vertical Arrow normalized "0.5%" and bottom label "下".
+    await assertSearchHit(page, '0.5%');
+    await assertSearchHit(page, '下');
+
+    // R12: Opening label "FM-1522".
+    await assertSearchHit(page, 'FM-1522');
+
+    await page.keyboard.press('Escape');
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R07: Paper-space layout switch renders multi-viewport clipped drawing cleanly with zero console or page errors', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r07_paper_viewports.dxf', buildR07PaperMultiViewportDxf());
+    await waitForDrawingSettled(page, 'r07_paper_viewports.dxf');
+
+    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await expect(paperBtn).toBeVisible();
+    const paperName = (await paperBtn.textContent())?.trim() ?? 'Layout1';
+    await paperBtn.click();
+    await waitForDrawingSettled(page, 'r07_paper_viewports.dxf', paperName);
+
+    const insideRectVp = await sampleCanvasRegion(page, { x: 0.22, y: 0.45, w: 0.06, h: 0.1 });
+    expect(insideRectVp.redCount).toBeGreaterThan(insideRectVp.total * 0.7);
+
+    const betweenVps = await sampleCanvasRegion(page, { x: 0.47, y: 0.45, w: 0.06, h: 0.1 });
+    expect(betweenVps.redCount).toBe(0);
+
+    const insideTriVp = await sampleCanvasRegion(page, { x: 0.73, y: 0.58, w: 0.05, h: 0.06 });
+    expect(insideTriVp.redCount).toBeGreaterThan(insideTriVp.total * 0.7);
+
+    const outsideTriLeft = await sampleCanvasRegion(page, { x: 0.6, y: 0.28, w: 0.03, h: 0.04 });
+    const outsideTriRight = await sampleCanvasRegion(page, { x: 0.87, y: 0.28, w: 0.03, h: 0.04 });
+    expect(outsideTriLeft.redCount).toBe(0);
+    expect(outsideTriRight.redCount).toBe(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+});

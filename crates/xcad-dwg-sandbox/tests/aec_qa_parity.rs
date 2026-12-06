@@ -4560,3 +4560,1692 @@ fn wave2_r5_polycurve_3d_preserves_curved_level_landing_and_sloped_lines() {
         out.entities[1].kind
     );
 }
+
+#[test]
+fn wave3_r08_multileader_ignores_sentinel_tail_and_uses_header_arrow_type() {
+    let mut doc = CadDocument::new("dwg");
+    doc.styles.push(CadTextStyle {
+        name: "LeaderStyle".to_string(),
+        font_file: "xcad-simplex.shx".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.85,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x801, "LeaderStyle".to_string());
+
+    // 1. ml_ver = 3 with real arrow_type = 1 (circle) BEFORE top_str,
+    //    and trailing (3.0, -1000.0, 3u8) sentinel tail after target_pts.
+    let mut w = BitWriter::new(23, "ANSI_1252");
+    w.write_basic_header(150.0);
+    w.write_rc(1); // SymbWithText ver=1
+    w.push_handle(0x801);
+    w.write_bd(3.5); // text_h = 525.0
+    w.write_rc(3); // ml_ver = 3
+    w.write_rc(0); // flags
+    w.write_2rd([6_525_000.0, -1_975_000.0]); // shelf_pt
+    w.write_bd(40.0); // shelf_len_paper -> 6000 mm
+    w.write_rc(1); // real arrow_type = 1 (dot/circle)
+    w.write_string("FLOW-PATH");
+    w.write_string("NOTE-BELOW");
+    w.write_rc(1); // n_pts
+    w.write_2rd([6_524_000.0, -1_976_000.0]); // target_pt
+    w.write_bd(3.0); // trailing arrow_size_paper (valid in 0.1..=20.0)
+    w.write_bd(-1000.0); // sentinel default — MUST NOT be read as text_gap_paper!
+    w.write_rc(3); // trailing byte — MUST NOT override arrow_type!
+
+    let out = expand_custom_entity(&wrap_custom(w.finish(AecClassKind::MultiLeader)), &doc);
+    assert!(!out.used_proxy_fallback);
+
+    let text_h = 3.5 * 150.0;
+    let bot_h = 0.9 * text_h;
+
+    let top = out
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                height,
+                width_factor,
+                raw_text,
+                ..
+            } if raw_text == "FLOW-PATH" => Some((*ins_pt, *height, *width_factor)),
+            _ => None,
+        })
+        .expect("expected FLOW-PATH top text");
+    assert!(
+        (top.0[0] - 6_525_000.0).abs() < 1e-6,
+        "top text X must anchor at shelf left without sentinel gap offset, got {}",
+        top.0[0]
+    );
+    assert!(
+        (top.0[1] - (-1_975_000.0 + 0.2 * text_h)).abs() < 1e-6,
+        "top text Y must sit at shelf_y + 0.2*text_h, got {}",
+        top.0[1]
+    );
+    assert!(
+        (top.2 - 0.85).abs() < 1e-6,
+        "width_factor must not be crushed to 0.40 by sentinel gap, got {}",
+        top.2
+    );
+
+    let bot = out
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                height,
+                width_factor,
+                raw_text,
+                ..
+            } if raw_text == "NOTE-BELOW" => Some((*ins_pt, *height, *width_factor)),
+            _ => None,
+        })
+        .expect("expected NOTE-BELOW bottom text");
+    assert!(
+        (bot.0[0] - 6_525_000.0).abs() < 1e-6,
+        "bottom text X must anchor at shelf left, got {}",
+        bot.0[0]
+    );
+    assert!(
+        (bot.0[1] - (-1_975_000.0 - 1.15 * bot_h)).abs() < 1e-6,
+        "bottom text Y must sit at shelf_y - 1.15*bot_h, got {}",
+        bot.0[1]
+    );
+    assert!((bot.1 - bot_h).abs() < 1e-6);
+    assert!((bot.2 - 0.85).abs() < 1e-6);
+
+    // Header arrow_type=1 must emit a Circle (not a tick Line from trailing 3u8),
+    // with radius = 3.0 * 150.0 * 0.5 = 225.0.
+    assert!(
+        out.entities.iter().any(|e| matches!(
+            &e.kind,
+            CadEntityKind::Circle { radius, .. } if (*radius - 225.0).abs() < 1e-6
+        )),
+        "header arrow_type=1 must emit Circle arrow with radius 225.0: {:?}",
+        out.entities
+    );
+
+    // 2. Header arrow_type = 0 with trailing (999.0, -1000.0, 1u8) must emit NO arrow Circle/tick.
+    let mut w_none = BitWriter::new(23, "ANSI_1252");
+    w_none.write_basic_header(100.0);
+    w_none.write_rc(1);
+    w_none.push_handle(0x801);
+    w_none.write_bd(3.5);
+    w_none.write_rc(3);
+    w_none.write_rc(0);
+    w_none.write_2rd([1000.0, 2000.0]);
+    w_none.write_bd(30.0);
+    w_none.write_rc(0); // header arrow_type = 0 (none)
+    w_none.write_string("NO-ARROW");
+    w_none.write_string("");
+    w_none.write_rc(1);
+    w_none.write_2rd([500.0, 1500.0]);
+    w_none.write_bd(999.0); // out-of-range arrow size
+    w_none.write_bd(-1000.0);
+    w_none.write_rc(1); // must NOT be read as arrow_type!
+    let out_none =
+        expand_custom_entity(&wrap_custom(w_none.finish(AecClassKind::MultiLeader)), &doc);
+    assert!(
+        !out_none
+            .entities
+            .iter()
+            .any(|e| matches!(e.kind, CadEntityKind::Circle { .. })),
+        "header arrow_type=0 must emit no arrow circle even when tail has 1u8"
+    );
+    let line_count = out_none
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+        .count();
+    assert_eq!(
+        line_count, 2,
+        "header arrow_type=0 must emit only leader + shelf (2 lines)"
+    );
+}
+
+#[test]
+fn wave3_r09_multileader_multiline_unicode_and_continuous_linetype() {
+    let doc = CadDocument::new("dwg");
+
+    let mut w = BitWriter::new(23, "ANSI_1252");
+    w.write_basic_header(100.0);
+    w.write_rc(1);
+    w.push_handle(0);
+    w.write_bd(3.5); // text_h = 350.0, bot_h = 315.0
+    w.write_rc(3); // ml_ver = 3
+    w.write_rc(0);
+    w.write_2rd([2000.0, 4000.0]);
+    w.write_bd(40.0); // shelf_len = 4000.0
+    w.write_rc(1); // circle arrow
+    w.write_string("TOP-1\\PTOP-2");
+    w.write_string("FAN-UNIT\r\nL:250m\\U+00B3/h\r\nP:120Pa\nN:0.06kW");
+    w.write_rc(1);
+    w.write_2rd([1000.0, 3000.0]);
+    w.write_bd(2.0);
+    w.write_bd(-1000.0);
+
+    let mut ent = wrap_custom(w.finish(AecClassKind::MultiLeader));
+    ent.common.layer = "P-DRAIN".to_string();
+    ent.common.linetype = "BYLAYER".to_string();
+
+    let out = expand_custom_entity(&ent, &doc);
+    assert!(!out.used_proxy_fallback);
+
+    // All leader lines, shelf line, and arrow circle MUST force Continuous linetype.
+    let mut geom_count = 0usize;
+    for e in &out.entities {
+        if matches!(
+            e.kind,
+            CadEntityKind::Line { .. } | CadEntityKind::Circle { .. }
+        ) {
+            geom_count += 1;
+            assert_eq!(
+                e.common.linetype, "Continuous",
+                "MultiLeader geometry must force Continuous linetype, got {:?}",
+                e.common.linetype
+            );
+        }
+    }
+    assert_eq!(
+        geom_count, 3,
+        "expected leader line + shelf line + arrow circle"
+    );
+
+    let text_h = 350.0;
+    let bot_h = 0.9 * text_h;
+    let texts: Vec<([f64; 3], f64, &str)> = out
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                height,
+                raw_text,
+                ..
+            } => Some((*ins_pt, *height, raw_text.as_str())),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        texts.len(),
+        6,
+        "expected 2 top lines + 4 bottom lines, got {:?}",
+        texts
+    );
+    // Top lines stacked upward: TOP-1 above TOP-2, TOP-2 sits at shelf_y + 0.2*text_h
+    assert_eq!(texts[0].2, "TOP-1");
+    assert!(
+        (texts[0].0[1] - (4000.0 + 0.2 * text_h + 1.25 * text_h)).abs() < 1e-6,
+        "TOP-1 Y mismatch: {}",
+        texts[0].0[1]
+    );
+    assert_eq!(texts[1].2, "TOP-2");
+    assert!(
+        (texts[1].0[1] - (4000.0 + 0.2 * text_h)).abs() < 1e-6,
+        "TOP-2 Y mismatch: {}",
+        texts[1].0[1]
+    );
+    // Bottom lines stacked downward with \U+00B3 decoded to '³'
+    let expected_bot = ["FAN-UNIT", "L:250m\u{00B3}/h", "P:120Pa", "N:0.06kW"];
+    for (idx, exp) in expected_bot.iter().enumerate() {
+        let (pt, h, txt) = texts[2 + idx];
+        assert_eq!(txt, *exp, "bottom line {idx} text mismatch");
+        assert!((h - bot_h).abs() < 1e-6);
+        let exp_y = 4000.0 - 1.15 * bot_h - (idx as f64) * 1.25 * bot_h;
+        assert!(
+            (pt[1] - exp_y).abs() < 1e-6,
+            "bottom line {idx} Y mismatch: got {}, expected {exp_y}",
+            pt[1]
+        );
+    }
+
+    // Line-count cap: 40 lines must be capped to <= 32 lines
+    let many_lines = (0..40)
+        .map(|i| format!("L{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut w_cap = BitWriter::new(23, "ANSI_1252");
+    w_cap.write_basic_header(100.0);
+    w_cap.write_rc(1);
+    w_cap.push_handle(0);
+    w_cap.write_bd(3.5);
+    w_cap.write_rc(3);
+    w_cap.write_rc(0);
+    w_cap.write_2rd([0.0, 0.0]);
+    w_cap.write_bd(20.0);
+    w_cap.write_rc(2); // tick arrow
+    w_cap.write_string(&many_lines);
+    w_cap.write_string("");
+    w_cap.write_rc(1);
+    w_cap.write_2rd([-500.0, -500.0]);
+    let out_cap = expand_custom_entity(&wrap_custom(w_cap.finish(AecClassKind::MultiLeader)), &doc);
+    let emitted_texts = out_cap
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Text { .. }))
+        .count();
+    assert_eq!(emitted_texts, 32, "multi-line top_str must cap at 32 lines");
+    // Tick arrow line must also be Continuous
+    assert!(out_cap
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+        .all(|e| e.common.linetype == "Continuous"));
+}
+
+#[test]
+fn wave3_r10_elevation_dual_separator_wire_order_world_height_and_continuous() {
+    let doc = CadDocument::new("dwg");
+
+    // 1. elev_ver = 2, flags = 0, unit_factor = 1000.0 right after elev_val,
+    //    dual elevation "-5.800&218.500", host linetype = DASH.
+    let mut w1 = BitWriter::new(23, "ANSI_1252");
+    w1.write_basic_header(100.0);
+    w1.write_rc(1); // SymbWithText ver=1
+    w1.push_handle(0);
+    w1.write_bd(3.5); // paper 3.5 -> 350.0 mm
+    w1.write_rc(2); // elev_ver = 2
+    w1.write_rc(0); // flags = 0
+    w1.write_2rd([10_000.0, 20_000.0]); // base_pt
+    w1.write_string("-5.800&218.500");
+    w1.write_bd(-5.8); // elev_val
+    w1.write_bd(1000.0); // unit_factor (MUST NOT be misread as tri_h = 1000 * 100!)
+
+    let mut e1 = wrap_custom(w1.finish(AecClassKind::Elevation));
+    e1.common.linetype = "DASH".to_string();
+    let out1 = expand_custom_entity(&e1, &doc);
+    assert!(!out1.used_proxy_fallback);
+
+    let (txt1, h1) = out1
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text, height, ..
+            } => Some((raw_text.as_str(), *height)),
+            _ => None,
+        })
+        .expect("expected elevation label");
+    assert_eq!(txt1, "-5.800 218.500");
+    assert!((h1 - 350.0).abs() < 1e-6);
+
+    // Triangle left vertex at base_pt + (-h, +h) where h = (350 * 0.86) = 301.0 (NOT 100,000!).
+    let exp_h = 350.0 * 0.86;
+    assert!(
+        out1.entities.iter().any(|e| matches!(
+            &e.kind,
+            CadEntityKind::Line { start, end }
+                if (start[0] - 10_000.0).abs() < 1e-6
+                    && (start[1] - 20_000.0).abs() < 1e-6
+                    && (end[0] - (10_000.0 - exp_h)).abs() < 1e-6
+                    && (end[1] - (20_000.0 + exp_h)).abs() < 1e-6
+        )),
+        "triangle height must be derived from text_h*0.86 = {exp_h}, not unit_factor=1000: {:?}",
+        out1.entities
+    );
+    assert!(
+        out1.entities
+            .iter()
+            .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+            .all(|e| e.common.linetype == "Continuous"),
+        "Elevation symbol lines must force Continuous linetype"
+    );
+
+    // 2. elev_ver = 2 with flags = 4 | 8: unit_factor comes BEFORE leader_len & rot_angle,
+    //    symb.text_height = 500.0 (already world units -> stays 500.0), "&=" -> " ".
+    let mut w2 = BitWriter::new(23, "ANSI_1252");
+    w2.write_basic_header(100.0);
+    w2.write_rc(1);
+    w2.push_handle(0);
+    w2.write_bd(500.0); // already world units (25 < 500 <= 50*100)
+    w2.write_rc(2); // elev_ver = 2
+    w2.write_rc(4 | 8); // leader_len + rot_angle present
+    w2.write_2rd([0.0, 0.0]);
+    w2.write_string("-5.700&=218.600");
+    w2.write_bd(-5.7);
+    w2.write_bd(1000.0); // unit_factor FIRST
+    w2.write_bd(15.0); // leader_len SECOND
+    w2.write_bd(std::f64::consts::FRAC_PI_2); // rot_angle THIRD
+    let out2 = expand_custom_entity(&wrap_custom(w2.finish(AecClassKind::Elevation)), &doc);
+    let (txt2, h2, rot2) = out2
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text,
+                height,
+                rotation_rad,
+                ..
+            } => Some((raw_text.as_str(), *height, *rotation_rad)),
+            _ => None,
+        })
+        .expect("expected rotated dual elevation label");
+    assert_eq!(txt2, "-5.700 218.600");
+    assert!(
+        (h2 - 500.0).abs() < 1e-6,
+        "world-unit text_height=500 must not be double-scaled to 50000, got {h2}"
+    );
+    assert!(
+        (rot2 - std::f64::consts::FRAC_PI_2).abs() < 1e-6,
+        "rot_angle must be read after unit_factor and leader_len, got {rot2}"
+    );
+
+    // 3. Planar style (flags & 0x10) with corrupt huge text_height > 50*s falls back to 3.5*s,
+    //    and target circle + crosshairs force Continuous linetype.
+    let mut w3 = BitWriter::new(23, "ANSI_1252");
+    w3.write_basic_header(100.0);
+    w3.write_rc(1);
+    w3.push_handle(0);
+    w3.write_bd(99_999.0); // > 50*100 -> fallback 3.5 * 100 = 350.0
+    w3.write_rc(2);
+    w3.write_rc(0x10);
+    w3.write_2rd([500.0, 500.0]);
+    w3.write_string("");
+    w3.write_bd(0.0);
+    w3.write_bd(1000.0);
+    let mut e3 = wrap_custom(w3.finish(AecClassKind::Elevation));
+    e3.common.linetype = "DASH".to_string();
+    let out3 = expand_custom_entity(&e3, &doc);
+    let h3 = out3
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text { height, .. } => Some(*height),
+            _ => None,
+        })
+        .expect("expected planar elevation text");
+    assert!((h3 - 350.0).abs() < 1e-6);
+    assert!(out3
+        .entities
+        .iter()
+        .filter(|e| matches!(
+            e.kind,
+            CadEntityKind::Line { .. } | CadEntityKind::Circle { .. }
+        ))
+        .all(|e| e.common.linetype == "Continuous"));
+}
+
+#[test]
+fn wave3_r11_arrow_upright_rotation_world_height_percent_escape_spacing_and_continuous() {
+    let doc = CadDocument::new("dwg");
+
+    // 1. Downward vertical drainage arrow on DASH linetype with world-unit text_height=700,
+    //    "0.5%%%" label, and coincident top/bottom positions.
+    let mut w1 = BitWriter::new(23, "ANSI_1252");
+    w1.write_basic_header(100.0);
+    w1.write_rc(1);
+    w1.push_handle(0);
+    w1.write_bd(700.0); // world-unit height (must NOT become 70,000!)
+    w1.write_rc(4); // ar_ver = 4
+    w1.write_rc(1); // style_code
+    w1.write_string("0.5%%%");
+    w1.write_3bd([6_524_600.0, -1_972_000.0, 0.0]); // text_pos
+    w1.write_curve_loop_2d(
+        false,
+        &[
+            ([6_525_000.0, -1_970_000.0], 0.0),
+            ([6_525_000.0, -1_974_000.0], 0.0),
+        ],
+    );
+    w1.write_bd(3.0); // arrow_size
+    w1.write_rc(0); // sub_style
+    w1.write_bd(0.005); // slope
+    w1.write_bit(1); // has_bottom = true
+    w1.write_string("DOWN");
+    w1.write_3bd([6_524_600.0, -1_972_000.0, 0.0]); // coincident bottom_pos!
+
+    let mut e1 = wrap_custom(w1.finish(AecClassKind::Arrow));
+    e1.common.linetype = "DASH".to_string();
+    let out1 = expand_custom_entity(&e1, &doc);
+    assert!(!out1.used_proxy_fallback);
+
+    // Shaft polyline must force Continuous linetype.
+    let shaft = out1
+        .entities
+        .iter()
+        .find(|e| matches!(e.kind, CadEntityKind::LwPolyline { .. }))
+        .expect("expected arrow shaft LwPolyline");
+    assert_eq!(shaft.common.linetype, "Continuous");
+
+    let texts1: Vec<([f64; 3], f64, f64, &str)> = out1
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                height,
+                rotation_rad,
+                raw_text,
+                ..
+            } => Some((*ins_pt, *height, *rotation_rad, raw_text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts1.len(), 2, "expected top and bottom labels");
+    assert_eq!(
+        xcad_dwg_sandbox::decode_single_line_text(texts1[0].3).plain_text(),
+        "0.5%",
+        "triple-percent must decode cleanly in single pass to %"
+    );
+    assert_eq!(texts1[1].3, "DOWN");
+    for (pt, h, rot, lbl) in &texts1 {
+        assert!(
+            (*h - 700.0).abs() < 1e-6,
+            "world-unit text_height=700 must not be rescaled for {lbl}, got {h}"
+        );
+        assert!(
+            (*rot - std::f64::consts::FRAC_PI_2).abs() < 1e-6,
+            "vertical arrow label {lbl} must rotate upright to +90 deg, got {rot}"
+        );
+        assert!(
+            (pt[0] - 6_524_600.0).hypot(pt[1] + 1_972_000.0) < 2000.0,
+            "label {lbl} must remain near arrow"
+        );
+    }
+    let sep = (texts1[0].0[0] - texts1[1].0[0]).hypot(texts1[0].0[1] - texts1[1].0[1]);
+    assert!(
+        sep >= 700.0,
+        "coincident bottom_pos must be offset away from top text (sep >= text_h=700), got {sep}"
+    );
+
+    // 2. Far-from-origin upward arrow with zero text_pos=[0,0,0] and "%%c50 0.55%%%"
+    //    preserves %%c while normalizing %%% and guards against origin-flung text.
+    let mut w2 = BitWriter::new(23, "ANSI_1252");
+    w2.write_basic_header(100.0);
+    w2.write_rc(1);
+    w2.push_handle(0);
+    w2.write_bd(3.0); // paper 3.0 -> 300.0
+    w2.write_rc(2); // ar_ver = 2
+    w2.write_rc(1);
+    w2.write_string("%%c50 0.55%%%");
+    w2.write_3bd([0.0, 0.0, 0.0]); // zero origin sentinel!
+    w2.write_curve_loop_2d(
+        false,
+        &[
+            ([6_525_000.0, -1_970_000.0], 0.0),
+            ([6_525_000.0, -1_966_000.0], 0.0),
+        ],
+    );
+    w2.write_bd(3.0);
+    let out2 = expand_custom_entity(&wrap_custom(w2.finish(AecClassKind::Arrow)), &doc);
+    let (pt2, rot2, txt2) = out2
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                rotation_rad,
+                raw_text,
+                ..
+            } => Some((*ins_pt, *rotation_rad, raw_text.as_str())),
+            _ => None,
+        })
+        .expect("expected guarded arrow text");
+    assert_eq!(
+        xcad_dwg_sandbox::decode_single_line_text(txt2).plain_text(),
+        "\u{2300}50 0.55%"
+    );
+    assert!((rot2 - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    let dist_mid = (pt2[0] - 6_525_000.0).hypot(pt2[1] - (-1_968_000.0));
+    assert!(
+        dist_mid < 600.0,
+        "zero text_pos on far-from-origin arrow must fall back near midpoint, got {pt2:?} (dist={dist_mid})"
+    );
+}
+
+fn build_wall_v3(
+    handle: u64,
+    start_pt: [f64; 3],
+    end_pt: [f64; 3],
+    opening_ids: &[u64],
+) -> CadEntity {
+    let mut w = BitWriter::new(23, "ANSI_1252");
+    w.write_basic_header(100.0);
+    w.write_rc(3); // wall_ver = 3
+    w.write_3bd(start_pt);
+    w.write_3bd(end_pt);
+    w.write_bd(0.0); // bulge
+    w.write_bl(0); // flags
+    w.write_bd(100.0); // left_w
+    w.write_bd(100.0); // right_w
+    w.write_bd(3000.0); // height
+    w.write_rc(0); // usage
+    w.write_bs(opening_ids.len() as u16);
+    for &oh in opening_ids {
+        w.push_handle(oh);
+    }
+    w.write_rc(1); // mat_code
+    w.write_rc(0); // n_nodes
+    w.write_bd(0.0); // insul_thick
+    let mut ent = wrap_custom(w.finish(AecClassKind::Wall));
+    ent.common.handle = handle;
+    ent
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_opening_v3(
+    handle: u64,
+    center_pt: [f64; 3],
+    width: f64,
+    rot_or_frame: f64,
+    swing_mask: u8,
+    open_type: u8,
+    leaf_ratio: f64,
+    label: &str,
+    block2d_id: u64,
+    dir_or_label_pt: [f64; 3],
+    host_wall_id: u64,
+    ext: Option<(f64, f64, bool)>, // (label_h_paper, d4_label_rot, show_label)
+) -> CadEntity {
+    let mut w = BitWriter::new(23, "ANSI_1252");
+    w.write_basic_header(100.0);
+    w.write_rc(3); // open_ver = 3
+    w.write_3bd(center_pt);
+    w.write_bd(width);
+    w.write_bd(2200.0); // height
+    w.write_bd(0.0); // sill_h
+    w.write_bd(rot_or_frame);
+    w.write_rc(swing_mask);
+    w.write_rc(open_type);
+    w.write_bd(leaf_ratio);
+    w.write_string(label);
+    w.push_handle(block2d_id);
+    w.push_handle(0); // block3d_id
+    w.write_3bd(dir_or_label_pt);
+    w.push_handle(host_wall_id);
+    if let Some((label_h_paper, d4_rot, show_label)) = ext {
+        w.write_bs(0); // open_flags (u16 for open_ver > 1)
+        if open_type <= 1 {
+            w.write_bd(label_h_paper);
+        }
+        for _ in 0..5 {
+            w.push_handle(0);
+        }
+        w.write_bd(0.0);
+        w.write_bd(0.0);
+        w.write_bd(0.0);
+        w.write_bd(d4_rot);
+        w.write_bs(0); // n_segs = 0
+        w.write_bl(0); // i32
+        w.write_bs(0); // u16
+        w.write_bit(u8::from(!show_label)); // hide_label bit (0 = show, 1 = hide)
+    }
+    let mut ent = wrap_custom(w.finish(AecClassKind::Opening));
+    ent.common.handle = handle;
+    ent
+}
+
+fn register_non_empty_door_block(doc: &mut CadDocument, handle: u64, name: &str) {
+    doc.block_handle_names.insert(handle, name.to_string());
+    doc.blocks.insert(
+        name.to_string(),
+        xcad_dwg_sandbox::CadBlock {
+            name: name.to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::Line {
+                    start: [-0.5, 0.0, 0.0],
+                    end: [0.5, 0.0, 0.0],
+                },
+            }],
+        },
+    );
+}
+
+#[test]
+fn wave3_r12_opening_explicit_dp_anchor_horizontal_label_block2d_and_swing_side() {
+    let cp = [4_730_792.5, 305_910.0, 0.0];
+    let dp_right = [4_731_186.0, 305_910.0, 0.0]; // +393.5 mm right of vertical wall
+
+    // 1. Hosted on downward vertical wall (normal = [+1, 0]) with block2d_id=0x410E and explicit dp + d4[3]=0.0.
+    let mut doc = CadDocument::new("dwg");
+    register_non_empty_door_block(&mut doc, 0x410E, "DOOR_2D_DOUBLE");
+    let wall_down = build_wall_v3(
+        0x11436,
+        [4_730_792.5, 308_000.0, 0.0],
+        [4_730_792.5, 303_000.0, 0.0],
+        &[0x11437],
+    );
+    let op1 = build_opening_v3(
+        0x11437,
+        cp,
+        1500.0,
+        3.0 * std::f64::consts::FRAC_PI_2,
+        1, // bit 0 set, but dp on right side must govern swing_sign!
+        0,
+        0.0,
+        "FM-A1522",
+        0x410E,
+        dp_right,
+        0x11436,
+        Some((3.5, 0.0, true)),
+    );
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![wall_down, op1],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let op1_ents: Vec<&CadEntity> = doc.layouts[0]
+        .entities
+        .iter()
+        .filter(|e| e.common.handle == 0x11437)
+        .collect();
+    // Must emit Insert for DOOR_2D_DOUBLE aligned to vertical wall (-pi/2) with swing_sign = +1.0
+    let ins1 = op1_ents
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Insert {
+                block_name,
+                ins_pt,
+                scale,
+                rotation_rad,
+                ..
+            } => Some((block_name.as_str(), *ins_pt, *scale, *rotation_rad)),
+            _ => None,
+        })
+        .expect("expected 2D door block Insert for resolved block2d_id");
+    assert_eq!(ins1.0, "DOOR_2D_DOUBLE");
+    assert!((ins1.1[0] - cp[0]).abs() < 1e-6 && (ins1.1[1] - cp[1]).abs() < 1e-6);
+    assert!((ins1.2[0] - 1500.0).abs() < 1e-6);
+    assert!(
+        (ins1.2[1] - 1500.0).abs() < 1e-6,
+        "swing_sign must align with dp on +normal (+X) side, got scale {:?}",
+        ins1.2
+    );
+    assert!((ins1.3 + std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    assert!(
+        !op1_ents
+            .iter()
+            .any(|e| matches!(e.kind, CadEntityKind::Arc { .. })),
+        "resolved block2d Insert must not emit duplicate procedural door arcs"
+    );
+    // Label must land directly at dp=[4731186, 305910] with horizontal 0.0 rad rotation
+    let lbl1 = op1_ents
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                height,
+                rotation_rad,
+                raw_text,
+                ..
+            } => Some((*ins_pt, *height, *rotation_rad, raw_text.as_str())),
+            _ => None,
+        })
+        .expect("expected opening label Text");
+    assert_eq!(lbl1.3, "FM-A1522");
+    assert!(
+        (lbl1.0[0] - dp_right[0]).abs() < 1e-6 && (lbl1.0[1] - dp_right[1]).abs() < 1e-6,
+        "label must anchor directly at explicit dp={dp_right:?}, got {:?}",
+        lbl1.0
+    );
+    assert!(
+        lbl1.2.abs() < 1e-6,
+        "label rotation must be 0.0 horizontal from d4[3], got {}",
+        lbl1.2
+    );
+    assert!((lbl1.1 - 350.0).abs() < 1e-6);
+
+    // 2. Upward vertical wall (normal = [-1, 0]) with dp STILL on right (+X) flips swing_sign to -1.0
+    //    so door still swings into +X side!
+    let mut doc_up = CadDocument::new("dwg");
+    register_non_empty_door_block(&mut doc_up, 0x410E, "DOOR_2D_DOUBLE");
+    let wall_up = build_wall_v3(
+        0x11436,
+        [4_730_792.5, 303_000.0, 0.0],
+        [4_730_792.5, 308_000.0, 0.0],
+        &[0x11437],
+    );
+    let op2 = build_opening_v3(
+        0x11437,
+        cp,
+        1500.0,
+        std::f64::consts::FRAC_PI_2,
+        0,
+        0,
+        0.0,
+        "FM-A1522",
+        0x410E,
+        dp_right,
+        0x11436,
+        Some((3.5, 0.0, true)),
+    );
+    doc_up.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![wall_up, op2],
+    });
+    expand_document_custom_entities(&mut doc_up);
+    let ins2_sy = doc_up.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Insert { scale, .. } => Some(scale[1]),
+            _ => None,
+        })
+        .expect("expected Insert for upward wall");
+    assert!(
+        (ins2_sy + 1500.0).abs() < 1e-6,
+        "upward wall normal=[-1,0] with dp on +X must set scale.y = -1500.0, got {ins2_sy}"
+    );
+
+    // 3. show_label = false in open_ver=3 tail suppresses label emission.
+    let op_hidden = build_opening_v3(
+        0x200,
+        cp,
+        900.0,
+        0.0,
+        0,
+        0,
+        0.0,
+        "HIDDEN-LBL",
+        0,
+        dp_right,
+        0,
+        Some((3.5, 0.0, false)),
+    );
+    let out_hidden = expand_custom_entity(&op_hidden, &doc);
+    assert!(
+        !out_hidden
+            .entities
+            .iter()
+            .any(|e| matches!(e.kind, CadEntityKind::Text { .. })),
+        "show_label=false must suppress opening label"
+    );
+
+    // 4. Short synthetic stream (no ext tail), block2d_id=0, open_type=0:
+    //    swing_mask=2 with leaf_ratio=0.0 must draw SINGLE door (1 Arc), NOT double door;
+    //    leaf_ratio=0.5 explicitly in (0.1, 0.9) draws DOUBLE door (2 Arcs).
+    let op_single = build_opening_v3(
+        0x201,
+        [1000.0, 2000.0, 0.0],
+        900.0,
+        std::f64::consts::FRAC_PI_2, // vertical standalone orientation!
+        2,                           // bit 1 set, but leaf_ratio == 0.0!
+        0,
+        0.0,
+        "SINGLE",
+        0,
+        [1400.0, 2000.0, 0.0], // nearby explicit dp right of vertical wall
+        0,
+        None,
+    );
+    let out_single = expand_custom_entity(&op_single, &doc);
+    let single_arcs = out_single
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Arc { .. }))
+        .count();
+    assert_eq!(
+        single_arcs, 1,
+        "open_type=0 with swing_mask=2 and leaf_ratio=0.0 must emit 1 single-door Arc"
+    );
+    // Standalone vertical wall (rot_or_frame=pi/2) with perpendicular dp=[1400,2000] must place label
+    // horizontally (0.0 rad) at dp=[1400,2000] even without ext tail!
+    let single_lbl = out_single
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                rotation_rad,
+                ..
+            } => Some((*ins_pt, *rotation_rad)),
+            _ => None,
+        })
+        .expect("expected SINGLE label");
+    assert!((single_lbl.0[0] - 1400.0).abs() < 1e-6 && (single_lbl.0[1] - 2000.0).abs() < 1e-6);
+    assert!(
+        single_lbl.1.abs() < 1e-6,
+        "perpendicular dp on vertical standalone wall must default to horizontal 0.0 rad, got {}",
+        single_lbl.1
+    );
+
+    let op_double = build_opening_v3(
+        0x202,
+        [1000.0, 2000.0, 0.0],
+        1500.0,
+        0.0,
+        0,
+        0,
+        0.5, // explicitly in (0.1, 0.9)
+        "DOUBLE",
+        0,
+        [1.0, 0.0, 0.0], // unit tangent vector
+        0,
+        None,
+    );
+    let out_double = expand_custom_entity(&op_double, &doc);
+    let double_arcs = out_double
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Arc { .. }))
+        .count();
+    assert_eq!(
+        double_arcs, 2,
+        "open_type=0 with explicit leaf_ratio=0.5 in (0.1, 0.9) must emit 2 double-door Arcs"
+    );
+}
+
+#[test]
+fn wave3_integrated_multileader_elevation_arrow_opening_document() {
+    for kind in [
+        AecClassKind::MultiLeader,
+        AecClassKind::Elevation,
+        AecClassKind::Arrow,
+        AecClassKind::Opening,
+    ] {
+        assert_eq!(
+            AecClassKind::from_dxf_name(kind.canonical_dxf_name()),
+            Some(kind)
+        );
+    }
+
+    let mut doc = CadDocument::new("dwg");
+    register_non_empty_door_block(&mut doc, 0x410E, "DOOR_2D_DOUBLE");
+
+    // 1. MultiLeader on DASH layer: multi-line bottom with \U+00B3 + -1000.0 sentinel tail
+    let mut w_ml = BitWriter::new(23, "ANSI_1252");
+    w_ml.write_basic_header(100.0);
+    w_ml.write_rc(1);
+    w_ml.push_handle(0);
+    w_ml.write_bd(3.5);
+    w_ml.write_rc(3);
+    w_ml.write_rc(0);
+    w_ml.write_2rd([6_525_000.0, -1_975_000.0]);
+    w_ml.write_bd(40.0);
+    w_ml.write_rc(1); // header arrow_type = dot
+    w_ml.write_string("FLOW-ROUTE");
+    w_ml.write_string("FAN-UNIT\r\nL:250m\\U+00B3/h\r\nP:120Pa\r\nN:0.06kW");
+    w_ml.write_rc(1);
+    w_ml.write_2rd([6_524_000.0, -1_976_000.0]);
+    w_ml.write_bd(3.0);
+    w_ml.write_bd(-1000.0);
+    w_ml.write_rc(3);
+    let mut ent_ml = wrap_custom(w_ml.finish(AecClassKind::MultiLeader));
+    ent_ml.common.handle = 0x3001;
+    ent_ml.common.linetype = "DASH".to_string();
+
+    // 2. Dual Elevation with unit_factor=1000.0 and world-unit height=400.0 on DASH layer
+    let mut w_el = BitWriter::new(23, "ANSI_1252");
+    w_el.write_basic_header(100.0);
+    w_el.write_rc(1);
+    w_el.push_handle(0);
+    w_el.write_bd(400.0);
+    w_el.write_rc(2);
+    w_el.write_rc(0);
+    w_el.write_2rd([6_522_000.0, -1_965_000.0]);
+    w_el.write_string("-5.800&218.500");
+    w_el.write_bd(-5.8);
+    w_el.write_bd(1000.0);
+    let mut ent_el = wrap_custom(w_el.finish(AecClassKind::Elevation));
+    ent_el.common.handle = 0x3002;
+    ent_el.common.linetype = "DASH".to_string();
+
+    // 3. Vertical drainage Arrow with world-unit height=700.0, "0.5%%%", coincident bottom "DOWN"
+    let mut w_ar = BitWriter::new(23, "ANSI_1252");
+    w_ar.write_basic_header(100.0);
+    w_ar.write_rc(1);
+    w_ar.push_handle(0);
+    w_ar.write_bd(700.0);
+    w_ar.write_rc(4);
+    w_ar.write_rc(1);
+    w_ar.write_string("0.5%%%");
+    w_ar.write_3bd([6_525_400.0, -1_972_000.0, 0.0]);
+    w_ar.write_curve_loop_2d(
+        false,
+        &[
+            ([6_525_000.0, -1_970_000.0], 0.0),
+            ([6_525_000.0, -1_974_000.0], 0.0),
+        ],
+    );
+    w_ar.write_bd(3.0);
+    w_ar.write_rc(0);
+    w_ar.write_bd(0.005);
+    w_ar.write_bit(1);
+    w_ar.write_string("DOWN");
+    w_ar.write_3bd([6_525_400.0, -1_972_000.0, 0.0]);
+    let mut ent_ar = wrap_custom(w_ar.finish(AecClassKind::Arrow));
+    ent_ar.common.handle = 0x3003;
+    ent_ar.common.linetype = "DASH".to_string();
+
+    // 4. Vertical Wall + hosted Opening with non-empty block2d + explicit dp + horizontal d4[3]=0.0
+    let wall = build_wall_v3(
+        0x3004,
+        [6_523_000.0, -1_976_000.0, 0.0],
+        [6_523_000.0, -1_980_000.0, 0.0],
+        &[0x3005],
+    );
+    let opening = build_opening_v3(
+        0x3005,
+        [6_523_000.0, -1_978_000.0, 0.0],
+        1500.0,
+        3.0 * std::f64::consts::FRAC_PI_2,
+        1,
+        0,
+        0.0,
+        "FM-1522",
+        0x410E,
+        [6_523_393.5, -1_978_000.0, 0.0],
+        0x3004,
+        Some((3.5, 0.0, true)),
+    );
+
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ent_ml, ent_el, ent_ar, wall, opening],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let ents = &doc.layouts[0].entities;
+
+    // MultiLeader checks (R08 + R09)
+    let ml_texts: Vec<([f64; 3], &str)> = ents
+        .iter()
+        .filter(|e| e.common.handle == 0x3001)
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt, raw_text, ..
+            } => Some((*ins_pt, raw_text.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ml_texts.len(), 5, "expected 1 top + 4 bottom stacked lines");
+    assert!(ml_texts.iter().any(|(_, t)| t.contains('\u{00B3}')));
+    assert!(
+        ml_texts
+            .iter()
+            .all(|(p, _)| (p[0] - 6_525_000.0).abs() < 1e-6),
+        "MultiLeader texts must stay at shelf left without sentinel fling"
+    );
+    assert!(ents
+        .iter()
+        .filter(|e| e.common.handle == 0x3001
+            && matches!(
+                e.kind,
+                CadEntityKind::Line { .. } | CadEntityKind::Circle { .. }
+            ))
+        .all(|e| e.common.linetype == "Continuous"));
+
+    // Elevation checks (R10)
+    let el_txt = ents
+        .iter()
+        .filter(|e| e.common.handle == 0x3002)
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text, height, ..
+            } => Some((raw_text.as_str(), *height)),
+            _ => None,
+        })
+        .expect("expected Elevation text");
+    assert_eq!(el_txt.0, "-5.800 218.500");
+    assert!((el_txt.1 - 400.0).abs() < 1e-6);
+    assert!(ents
+        .iter()
+        .filter(|e| e.common.handle == 0x3002 && matches!(e.kind, CadEntityKind::Line { .. }))
+        .all(|e| e.common.linetype == "Continuous"));
+
+    // Arrow checks (R11)
+    assert!(ents
+        .iter()
+        .filter(|e| e.common.handle == 0x3003 && matches!(e.kind, CadEntityKind::LwPolyline { .. }))
+        .all(|e| e.common.linetype == "Continuous"));
+    let ar_texts: Vec<([f64; 3], f64, f64, String)> = ents
+        .iter()
+        .filter(|e| e.common.handle == 0x3003)
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                height,
+                rotation_rad,
+                raw_text,
+                ..
+            } => Some((
+                *ins_pt,
+                *height,
+                *rotation_rad,
+                xcad_dwg_sandbox::decode_single_line_text(raw_text).plain_text(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ar_texts.len(), 2);
+    assert_eq!(ar_texts[0].3, "0.5%");
+    assert_eq!(ar_texts[1].3, "DOWN");
+    assert!((ar_texts[0].1 - 700.0).abs() < 1e-6);
+    assert!((ar_texts[0].2 - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+    let sep = (ar_texts[0].0[0] - ar_texts[1].0[0]).hypot(ar_texts[0].0[1] - ar_texts[1].0[1]);
+    assert!(sep >= 700.0);
+
+    // Opening checks (R12)
+    assert!(ents.iter().any(|e| {
+        e.common.handle == 0x3005
+            && matches!(
+                &e.kind,
+                CadEntityKind::Insert { block_name, scale, .. }
+                    if block_name == "DOOR_2D_DOUBLE" && (scale[1] - 1500.0).abs() < 1e-6
+            )
+    }));
+    assert!(ents.iter().any(|e| {
+        e.common.handle == 0x3005
+            && matches!(
+                &e.kind,
+                CadEntityKind::Text { ins_pt, rotation_rad, raw_text, .. }
+                    if raw_text == "FM-1522"
+                        && (ins_pt[0] - 6_523_393.5).abs() < 1e-6
+                        && (ins_pt[1] + 1_978_000.0).abs() < 1e-6
+                        && rotation_rad.abs() < 1e-6
+            )
+    }));
+}
+
+#[test]
+fn wave3_codex_r12_translated_dp_near_origin_and_unequal_door_ratio() {
+    let mut doc = CadDocument::new("dwg");
+    register_non_empty_door_block(&mut doc, 0x410E, "DOOR_2D_DOUBLE");
+
+    // 1. Finding 1: R12 translated so dp = [5.0, 5.0, 0.0] (dp_mag = 7.07 <= 10.0)
+    //    and center_pt = [-388.5, -3.0, 0.0] on a downward vertical wall (normal = [+1, 0]).
+    //    Must still recognize dp as explicit anchor (identical swing side + horizontal label at (5, 5)).
+    let cp = [-388.5, -3.0, 0.0];
+    let dp_near_origin = [5.0, 5.0, 0.0];
+    let wall_down = build_wall_v3(
+        0x21436,
+        [-388.5, 2000.0, 0.0],
+        [-388.5, -2000.0, 0.0],
+        &[0x21437],
+    );
+    let op = build_opening_v3(
+        0x21437,
+        cp,
+        1500.0,
+        3.0 * std::f64::consts::FRAC_PI_2,
+        1, // bit 0 set, overridden by dp on +normal (+X) side
+        0,
+        0.0,
+        "FM-NEAR-ORIGIN",
+        0x410E,
+        dp_near_origin,
+        0x21436,
+        Some((3.5, 0.0, true)),
+    );
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![wall_down, op],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let op_ents: Vec<&CadEntity> = doc.layouts[0]
+        .entities
+        .iter()
+        .filter(|e| e.common.handle == 0x21437)
+        .collect();
+    let ins_sy = op_ents
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Insert { scale, .. } => Some(scale[1]),
+            _ => None,
+        })
+        .expect("expected 2D door Insert near origin");
+    assert!(
+        (ins_sy - 1500.0).abs() < 1e-6,
+        "translated dp=[5,5] on +normal side must keep swing_sign=+1.0 (scale.y=+1500), got {ins_sy}"
+    );
+    let (lbl_pt, lbl_rot) = op_ents
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                rotation_rad,
+                raw_text,
+                ..
+            } if raw_text == "FM-NEAR-ORIGIN" => Some((*ins_pt, *rotation_rad)),
+            _ => None,
+        })
+        .expect("expected FM-NEAR-ORIGIN label");
+    assert!(
+        (lbl_pt[0] - 5.0).abs() < 1e-6 && (lbl_pt[1] - 5.0).abs() < 1e-6,
+        "translated explicit dp=[5,5] must anchor label at (5,5), got {lbl_pt:?}"
+    );
+    assert!(
+        lbl_rot.abs() < 1e-6,
+        "translated explicit dp label must remain horizontal 0.0 rad, got {lbl_rot}"
+    );
+
+    // 2. Finding 2: open_type == 7 with leaf_ratio = 0.08 renders 8% / 92% unequal leaves (not 50%/50%).
+    let op_unequal = build_opening_v3(
+        0x21438,
+        [1000.0, 2000.0, 0.0],
+        1000.0,
+        0.0,
+        0,
+        7,    // unequal double door
+        0.08, // 8% / 92%
+        "UNEQUAL-7",
+        0,
+        [1.0, 0.0, 0.0],
+        0,
+        None,
+    );
+    let out_unequal = expand_custom_entity(&op_unequal, &doc);
+    let mut arc_radii: Vec<f64> = out_unequal
+        .entities
+        .iter()
+        .filter_map(|e| match e.kind {
+            CadEntityKind::Arc { radius, .. } => Some(radius),
+            _ => None,
+        })
+        .collect();
+    arc_radii.sort_by(|a, b| a.total_cmp(b));
+    assert_eq!(arc_radii.len(), 2, "open_type=7 must emit 2 door arcs");
+    assert!(
+        (arc_radii[0] - 80.0).abs() < 1e-6 && (arc_radii[1] - 920.0).abs() < 1e-6,
+        "open_type=7 leaf_ratio=0.08 must emit 80mm / 920mm radii, got {arc_radii:?}"
+    );
+}
+
+#[test]
+fn wave3_codex_arrow_origin_tail_label_multileader_legacy_v4_and_elevation_amp() {
+    let doc = CadDocument::new("dwg");
+
+    // 1. Finding 3: Arrow (0, 0) -> (2000, 0) with explicit text_pos = (0, 0, 0) preserves tail label at (0, 0).
+    let mut w_ar = BitWriter::new(23, "ANSI_1252");
+    w_ar.write_basic_header(100.0);
+    w_ar.write_rc(1);
+    w_ar.push_handle(0);
+    w_ar.write_bd(3.0);
+    w_ar.write_rc(2);
+    w_ar.write_rc(1);
+    w_ar.write_string("TAIL-ZERO");
+    w_ar.write_3bd([0.0, 0.0, 0.0]);
+    w_ar.write_curve_loop_2d(false, &[([0.0, 0.0], 0.0), ([2000.0, 0.0], 0.0)]);
+    w_ar.write_bd(3.0);
+    let out_ar = expand_custom_entity(&wrap_custom(w_ar.finish(AecClassKind::Arrow)), &doc);
+    let ar_pt = out_ar
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt, raw_text, ..
+            } if raw_text == "TAIL-ZERO" => Some(*ins_pt),
+            _ => None,
+        })
+        .expect("expected TAIL-ZERO text");
+    assert!(
+        ar_pt[0].abs() < 1e-6 && ar_pt[1].abs() < 1e-6,
+        "arrow starting at (0,0) with explicit text_pos=(0,0) must stay at (0,0), got {ar_pt:?}"
+    );
+
+    // 2. Finding 4: ml_ver=4 with pre_arrow_type=0 and legacy tail (1.5, 1.0, 1u8) emits dot Circle and gap_wcs=100,
+    //    while ml_ver=4 with pre_arrow_type=0 and sentinel -1000.0 tail keeps gap_wcs=0 and no dot.
+    let mut w_v4 = BitWriter::new(23, "ANSI_1252");
+    w_v4.write_basic_header(100.0);
+    w_v4.write_rc(1);
+    w_v4.push_handle(0);
+    w_v4.write_bd(3.5);
+    w_v4.write_rc(4); // ml_ver = 4
+    w_v4.write_rc(0);
+    w_v4.write_2rd([5000.0, 1000.0]);
+    w_v4.write_bd(30.0); // shelf_len = 3000.0
+    w_v4.write_rc(0); // pre_arrow_type = 0
+    w_v4.write_string("LEGACY-V4");
+    w_v4.write_string("");
+    w_v4.write_rc(1);
+    w_v4.write_2rd([4500.0, 500.0]);
+    w_v4.write_bd(1.5); // arrow_size_paper
+    w_v4.write_bd(1.0); // valid legacy text_gap_paper in 0.0..=5.0 -> gap_wcs = 100.0
+    w_v4.write_rc(1); // tail_arrow_type = 1 (dot Circle)
+    let out_v4 = expand_custom_entity(&wrap_custom(w_v4.finish(AecClassKind::MultiLeader)), &doc);
+    assert!(
+        out_v4.entities.iter().any(|e| matches!(
+            &e.kind,
+            CadEntityKind::Circle { radius, .. } if (*radius - 75.0).abs() < 1e-6
+        )),
+        "legacy ml_ver=4 with pre_arrow_type=0 and tail_arrow_type=1 must emit dot Circle: {:?}",
+        out_v4.entities
+    );
+    let v4_x = out_v4
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt, raw_text, ..
+            } if raw_text == "LEGACY-V4" => Some(ins_pt[0]),
+            _ => None,
+        })
+        .expect("expected LEGACY-V4 text");
+    assert!(
+        (v4_x - 5100.0).abs() < 1e-6,
+        "legacy ml_ver=4 gap=1.0*100 must shift text_x to 5100.0, got {v4_x}"
+    );
+
+    let mut w_v4_sent = BitWriter::new(23, "ANSI_1252");
+    w_v4_sent.write_basic_header(100.0);
+    w_v4_sent.write_rc(1);
+    w_v4_sent.push_handle(0);
+    w_v4_sent.write_bd(3.5);
+    w_v4_sent.write_rc(4);
+    w_v4_sent.write_rc(0);
+    w_v4_sent.write_2rd([5000.0, 1000.0]);
+    w_v4_sent.write_bd(30.0);
+    w_v4_sent.write_rc(0);
+    w_v4_sent.write_string("SENTINEL-V4");
+    w_v4_sent.write_string("");
+    w_v4_sent.write_rc(1);
+    w_v4_sent.write_2rd([4500.0, 500.0]);
+    w_v4_sent.write_bd(3.0);
+    w_v4_sent.write_bd(-1000.0); // sentinel -> ignored!
+    w_v4_sent.write_rc(1);
+    let out_v4_sent = expand_custom_entity(
+        &wrap_custom(w_v4_sent.finish(AecClassKind::MultiLeader)),
+        &doc,
+    );
+    assert!(
+        !out_v4_sent
+            .entities
+            .iter()
+            .any(|e| matches!(e.kind, CadEntityKind::Circle { .. })),
+        "ml_ver=4 with -1000.0 sentinel tail must not emit dot Circle"
+    );
+    let sent_x = out_v4_sent
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt, raw_text, ..
+            } if raw_text == "SENTINEL-V4" => Some(ins_pt[0]),
+            _ => None,
+        })
+        .expect("expected SENTINEL-V4 text");
+    assert!(
+        (sent_x - 5000.0).abs() < 1e-6,
+        "ml_ver=4 with -1000.0 sentinel tail must keep zero gap shift (5000.0), got {sent_x}"
+    );
+
+    // 3. Finding 5: Elevation replaces "&=" and numeric-bounded "&", while preserving literal "&" in "PUMP & SUMP".
+    let run_elev = |override_str: &str| -> String {
+        let mut w = BitWriter::new(23, "ANSI_1252");
+        w.write_basic_header(100.0);
+        w.write_rc(1);
+        w.push_handle(0);
+        w.write_bd(3.5);
+        w.write_rc(2);
+        w.write_rc(0);
+        w.write_2rd([0.0, 0.0]);
+        w.write_string(override_str);
+        w.write_bd(0.0);
+        w.write_bd(1000.0);
+        let out = expand_custom_entity(&wrap_custom(w.finish(AecClassKind::Elevation)), &doc);
+        out.entities
+            .iter()
+            .find_map(|e| match &e.kind {
+                CadEntityKind::Text { raw_text, .. } => Some(raw_text.clone()),
+                _ => None,
+            })
+            .expect("expected elevation text")
+    };
+    assert_eq!(run_elev("-5.800&218.500"), "-5.800 218.500");
+    assert_eq!(run_elev("-5.700&=218.600"), "-5.700 218.600");
+    assert_eq!(run_elev("PUMP & SUMP"), "PUMP & SUMP");
+}
+
+#[test]
+fn wave3_codex_round2_ml_v1_tail_nonunit_dir_empty_block2d_and_single_pass_percent() {
+    let mut doc = CadDocument::new("dwg");
+
+    // 1. Finding 1: ml_ver = 1 with pre_arrow_type = 0 and legacy tail (1.5, 1.0, 1) emits dot Circle.
+    let mut w_ml1 = BitWriter::new(23, "ANSI_1252");
+    w_ml1.write_basic_header(100.0);
+    w_ml1.write_rc(1);
+    w_ml1.push_handle(0);
+    w_ml1.write_bd(3.5);
+    w_ml1.write_rc(1); // ml_ver = 1
+    w_ml1.write_rc(0);
+    w_ml1.write_2rd([1000.0, 1000.0]);
+    w_ml1.write_bd(20.0);
+    w_ml1.write_rc(0); // pre_arrow_type = 0
+    w_ml1.write_string("YJV-4x25");
+    w_ml1.write_string("SC50-WC");
+    w_ml1.write_rc(1);
+    w_ml1.write_2rd([200.0, 200.0]);
+    w_ml1.write_bd(1.5);
+    w_ml1.write_bd(1.0);
+    w_ml1.write_rc(1); // tail_arrow_type = 1 (dot Circle)
+    let out_ml1 = expand_custom_entity(&wrap_custom(w_ml1.finish(AecClassKind::MultiLeader)), &doc);
+    assert!(
+        out_ml1.entities.iter().any(|e| matches!(
+            &e.kind,
+            CadEntityKind::Circle { radius, .. } if (*radius - 75.0).abs() < 1e-6
+        )),
+        "ml_ver=1 with pre_arrow_type=0 and legacy tail (1.5, 1.0, 1) must emit dot Circle: {:?}",
+        out_ml1.entities
+    );
+
+    // 2. Finding 2: Unhosted !has_ext opening with non-unit direction vector [0.0, 2.0, 0.0]
+    //    must normalize [0, 2] to vertical tangent (0, 1), NOT fall back to horizontal (1, 0).
+    let op_nonunit = build_opening_v3(
+        0x4001,
+        [5000.0, 6000.0, 0.0],
+        1000.0,
+        0.0, // rot_or_frame = 0 (horizontal), must be overridden by legacy dir_vec [0, 2, 0]
+        0,
+        0,
+        0.0,
+        "VERT-DIR",
+        0,
+        [0.0, 2.0, 0.0], // non-unit legacy direction vector along +Y
+        0,
+        None, // !has_ext
+    );
+    let out_nonunit = expand_custom_entity(&op_nonunit, &doc);
+    // Jamb lines for a vertical opening (tx=0, ty=1, nx=-1, ny=0) are horizontal at y = 6000 ± 500!
+    assert!(
+        out_nonunit.entities.iter().any(|e| matches!(
+            &e.kind,
+            CadEntityKind::Line { start, end }
+                if (start[1] - 6500.0).abs() < 1e-6
+                    && (end[1] - 6500.0).abs() < 1e-6
+                    && (start[0] - end[0]).abs() > 100.0
+        )),
+        "unhosted !has_ext opening with dir_vec=[0,2,0] must orient vertically: {:?}",
+        out_nonunit.entities
+    );
+
+    // 3. Finding 3: Empty block2d definition (or missing block2d definition) falls back to procedural
+    //    door leaves + swing arcs instead of emitting an empty Insert.
+    doc.block_handle_names
+        .insert(0x410F, "EMPTY_DOOR_BLK".to_string());
+    doc.blocks.insert(
+        "EMPTY_DOOR_BLK".to_string(),
+        xcad_dwg_sandbox::CadBlock {
+            name: "EMPTY_DOOR_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: Vec::new(), // empty!
+        },
+    );
+    doc.block_handle_names
+        .insert(0x4110, "MISSING_DOOR_BLK".to_string());
+    for blk_h in [0x410F_u64, 0x4110_u64] {
+        let op_empty = build_opening_v3(
+            0x4002,
+            [2000.0, 2000.0, 0.0],
+            900.0,
+            0.0,
+            0,
+            0,
+            0.0,
+            "FALLBACK",
+            blk_h,
+            [1.0, 0.0, 0.0],
+            0,
+            None,
+        );
+        let out_empty = expand_custom_entity(&op_empty, &doc);
+        assert!(
+            !out_empty
+                .entities
+                .iter()
+                .any(|e| matches!(e.kind, CadEntityKind::Insert { .. })),
+            "empty/missing block2d ({blk_h:#x}) must not emit an empty Insert"
+        );
+        assert!(
+            out_empty
+                .entities
+                .iter()
+                .any(|e| matches!(e.kind, CadEntityKind::Arc { .. })),
+            "empty/missing block2d ({blk_h:#x}) must fall back to procedural door Arc"
+        );
+    }
+
+    // 4. Finding 4: Arrow with "%%%%d" does NOT double-decode to '°'; single-pass decode yields "%%d".
+    let mut w_pct = BitWriter::new(23, "ANSI_1252");
+    w_pct.write_basic_header(100.0);
+    w_pct.write_rc(1);
+    w_pct.push_handle(0);
+    w_pct.write_bd(3.0);
+    w_pct.write_rc(2);
+    w_pct.write_rc(1);
+    w_pct.write_string("%%%%d");
+    w_pct.write_3bd([500.0, 150.0, 0.0]);
+    w_pct.write_curve_loop_2d(false, &[([0.0, 0.0], 0.0), ([1000.0, 0.0], 0.0)]);
+    w_pct.write_bd(3.0);
+    let out_pct = expand_custom_entity(&wrap_custom(w_pct.finish(AecClassKind::Arrow)), &doc);
+    let raw_pct = out_pct
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text { raw_text, .. } => Some(raw_text.as_str()),
+            _ => None,
+        })
+        .expect("expected arrow text");
+    assert_eq!(
+        xcad_dwg_sandbox::decode_single_line_text(raw_pct).plain_text(),
+        "%%d",
+        "%%%%d must single-pass decode to literal %%d, not degree symbol"
+    );
+}
+
+#[test]
+fn wave3_codex_round3_meter_opening_proxy_block_fallback_and_legacy_gap_6() {
+    // 1. Meter-scale R12 opening (w = 0.9, cp = [0, 0], dp = [0.3935, 0.008]) behaves
+    //    identically to its millimeter equivalent (swing_sign = +1.0, horizontal label at dp).
+    let mut doc = CadDocument::new("dwg");
+    register_non_empty_door_block(&mut doc, 0x4201, "DOOR_2D_METER");
+    let wall_m = build_wall_v3(
+        0x4202,
+        [0.0, 2.0, 0.0],
+        [0.0, -2.0, 0.0], // downward vertical wall -> normal = [+1, 0]
+        &[0x4203],
+    );
+    let op_m = build_opening_v3(
+        0x4203,
+        [0.0, 0.0, 0.0],
+        0.9, // meter-scale width
+        3.0 * std::f64::consts::FRAC_PI_2,
+        1, // bit 0 set, overridden by dp on +normal side
+        0,
+        0.0,
+        "FM-METER",
+        0x4201,
+        [0.3935, 0.008, 0.0],
+        0x4202,
+        Some((3.5, 0.0, true)),
+    );
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![wall_m, op_m],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let m_ents: Vec<&CadEntity> = doc.layouts[0]
+        .entities
+        .iter()
+        .filter(|e| e.common.handle == 0x4203)
+        .collect();
+    let m_sy = m_ents
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Insert {
+                block_name, scale, ..
+            } if block_name == "DOOR_2D_METER" => Some(scale[1]),
+            _ => None,
+        })
+        .expect("expected meter-scale DOOR_2D_METER Insert");
+    assert!(
+        (m_sy - 0.9).abs() < 1e-6,
+        "meter-scale dp=[0.3935,0.008] must align swing_sign=+1.0 (scale.y=+0.9), got {m_sy}"
+    );
+    let m_lbl = m_ents
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt,
+                rotation_rad,
+                raw_text,
+                ..
+            } if raw_text == "FM-METER" => Some((*ins_pt, *rotation_rad)),
+            _ => None,
+        })
+        .expect("expected FM-METER label");
+    assert!((m_lbl.0[0] - 0.3935).abs() < 1e-6 && (m_lbl.0[1] - 0.008).abs() < 1e-6);
+    assert!(m_lbl.1.abs() < 1e-6);
+
+    // 2. Block containing ONLY an unexpandable unknown CustomProxy with empty proxy_graphics
+    //    must NOT be treated as drawable; Opening must fall back to procedural door Arc.
+    let mut doc_proxy = CadDocument::new("dwg");
+    doc_proxy
+        .block_handle_names
+        .insert(0x4204, "UNEXPANDABLE_PROXY_DOOR".to_string());
+    doc_proxy.blocks.insert(
+        "UNEXPANDABLE_PROXY_DOOR".to_string(),
+        xcad_dwg_sandbox::CadBlock {
+            name: "UNEXPANDABLE_PROXY_DOOR".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![CadEntity {
+                common: CadEntityCommon::default(),
+                kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                    dxf_class_name: "UNKNOWN_OPAQUE_PROXY".to_string(),
+                    dwg_version_code: 23,
+                    original_data_format: 0,
+                    proxy_graphics: Vec::new(),
+                    entity_bits: Vec::new(),
+                    num_entity_bits: 0,
+                    has_string_stream: false,
+                    str_start_bit: 0,
+                    str_end_bit: 0,
+                    linked_handles: Vec::new(),
+                }),
+            }],
+        },
+    );
+    let op_proxy_blk = build_opening_v3(
+        0x4205,
+        [1000.0, 1000.0, 0.0],
+        900.0,
+        0.0,
+        0,
+        0,
+        0.0,
+        "PROXY-FB",
+        0x4204,
+        [1.0, 0.0, 0.0],
+        0,
+        None,
+    );
+    doc_proxy.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![op_proxy_blk],
+    });
+    expand_document_custom_entities(&mut doc_proxy);
+    assert!(
+        !doc_proxy.layouts[0]
+            .entities
+            .iter()
+            .any(|e| matches!(e.kind, CadEntityKind::Insert { .. })),
+        "block containing only unexpandable empty proxy must not emit Insert"
+    );
+    assert!(
+        doc_proxy.layouts[0]
+            .entities
+            .iter()
+            .any(|e| matches!(e.kind, CadEntityKind::Arc { .. })),
+        "block containing only unexpandable empty proxy must fall back to procedural door Arc"
+    );
+
+    // 3. Legacy MultiLeader with pre_arrow_type=0, gap=6.0 (in 0.0..=20.0), tail_arrow=1
+    //    preserves both dot Circle and gap_wcs=600.0.
+    let mut w_gap6 = BitWriter::new(23, "ANSI_1252");
+    w_gap6.write_basic_header(100.0);
+    w_gap6.write_rc(1);
+    w_gap6.push_handle(0);
+    w_gap6.write_bd(3.5);
+    w_gap6.write_rc(4);
+    w_gap6.write_rc(0);
+    w_gap6.write_2rd([5000.0, 1000.0]);
+    w_gap6.write_bd(40.0); // 4000mm shelf
+    w_gap6.write_rc(0); // pre_arrow_type = 0
+    w_gap6.write_string("GAP6");
+    w_gap6.write_string("");
+    w_gap6.write_rc(1);
+    w_gap6.write_2rd([4500.0, 500.0]);
+    w_gap6.write_bd(1.5);
+    w_gap6.write_bd(6.0); // valid legacy gap in 0.0..=20.0 -> gap_wcs = 600.0
+    w_gap6.write_rc(1); // tail dot Circle
+    let out_gap6 =
+        expand_custom_entity(&wrap_custom(w_gap6.finish(AecClassKind::MultiLeader)), &doc);
+    assert!(
+        out_gap6.entities.iter().any(|e| matches!(
+            &e.kind,
+            CadEntityKind::Circle { radius, .. } if (*radius - 75.0).abs() < 1e-6
+        )),
+        "legacy MultiLeader with gap=6.0 must still emit dot Circle"
+    );
+    let gap6_x = out_gap6
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                ins_pt, raw_text, ..
+            } if raw_text == "GAP6" => Some(ins_pt[0]),
+            _ => None,
+        })
+        .expect("expected GAP6 text");
+    assert!(
+        (gap6_x - 5600.0).abs() < 1e-6,
+        "legacy MultiLeader with gap=6.0*100 must shift text_x to 5600.0, got {gap6_x}"
+    );
+
+    // 4. Arrow single-pass Unicode escape: "\\U+005CU+00B3" decodes via decode_single_line_text
+    //    to literal "\\U+00B3" (not double-decoded to '³'), while "\\U+00B3" decodes to '³'.
+    let mut w_uni = BitWriter::new(23, "ANSI_1252");
+    w_uni.write_basic_header(100.0);
+    w_uni.write_rc(1);
+    w_uni.push_handle(0);
+    w_uni.write_bd(3.0);
+    w_uni.write_rc(4);
+    w_uni.write_rc(1);
+    w_uni.write_string("\\U+005CU+00B3");
+    w_uni.write_3bd([500.0, 200.0, 0.0]);
+    w_uni.write_curve_loop_2d(false, &[([0.0, 0.0], 0.0), ([1000.0, 0.0], 0.0)]);
+    w_uni.write_bd(3.0);
+    w_uni.write_rc(0);
+    w_uni.write_bd(0.01);
+    w_uni.write_bit(1);
+    w_uni.write_string("m\\U+00B3/h");
+    w_uni.write_3bd([500.0, -200.0, 0.0]);
+    let out_uni = expand_custom_entity(&wrap_custom(w_uni.finish(AecClassKind::Arrow)), &doc);
+    let uni_texts: Vec<String> = out_uni
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text { raw_text, .. } => {
+                Some(xcad_dwg_sandbox::decode_single_line_text(raw_text).plain_text())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(uni_texts, vec!["\\U+00B3", "m\u{00B3}/h"]);
+}

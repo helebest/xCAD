@@ -4466,3 +4466,861 @@ fn thin_wide_and_var_width_ribbons_emit_hairline_centerline_honoring_xclip_and_s
         "Paper viewport must also emit hairline LIN0 for projected thin wide ribbon"
     );
 }
+
+// ============================================================================
+// Wave 3 Viewing Parity Regression Tests (R08-R13)
+// ============================================================================
+
+struct Wave3BitWriter {
+    data_buf: Vec<u8>,
+    data_bits: usize,
+    str_buf: Vec<u8>,
+    str_bits: usize,
+    dwg_version_code: u16,
+    handles: Vec<u64>,
+}
+
+impl Wave3BitWriter {
+    fn new_r2007() -> Self {
+        Self {
+            data_buf: Vec::new(),
+            data_bits: 0,
+            str_buf: Vec::new(),
+            str_bits: 0,
+            dwg_version_code: 27,
+            handles: Vec::new(),
+        }
+    }
+
+    fn push_bit_to(buf: &mut Vec<u8>, bit_len: &mut usize, bit: u8) {
+        if (*bit_len).is_multiple_of(8) {
+            buf.push(0);
+        }
+        if (bit & 1) != 0 {
+            let idx = *bit_len >> 3;
+            let shift = 7 - (*bit_len & 7);
+            buf[idx] |= 1u8 << shift;
+        }
+        *bit_len += 1;
+    }
+
+    fn push_bits_to(buf: &mut Vec<u8>, bit_len: &mut usize, val: u32, n: usize) {
+        for i in (0..n).rev() {
+            Self::push_bit_to(buf, bit_len, ((val >> i) & 1) as u8);
+        }
+    }
+
+    fn push_rc_to(buf: &mut Vec<u8>, bit_len: &mut usize, v: u8) {
+        Self::push_bits_to(buf, bit_len, u32::from(v), 8);
+    }
+
+    fn push_rs_to(buf: &mut Vec<u8>, bit_len: &mut usize, v: u16) {
+        let [lo, hi] = v.to_le_bytes();
+        Self::push_rc_to(buf, bit_len, lo);
+        Self::push_rc_to(buf, bit_len, hi);
+    }
+
+    fn push_bs_to(buf: &mut Vec<u8>, bit_len: &mut usize, v: u16) {
+        if v == 0 {
+            Self::push_bits_to(buf, bit_len, 2, 2);
+        } else if v == 256 {
+            Self::push_bits_to(buf, bit_len, 3, 2);
+        } else if v < 256 {
+            Self::push_bits_to(buf, bit_len, 1, 2);
+            Self::push_rc_to(buf, bit_len, v as u8);
+        } else {
+            Self::push_bits_to(buf, bit_len, 0, 2);
+            Self::push_rs_to(buf, bit_len, v);
+        }
+    }
+
+    fn write_bit(&mut self, b: u8) {
+        Self::push_bit_to(&mut self.data_buf, &mut self.data_bits, b);
+    }
+
+    fn write_bits(&mut self, val: u32, n: usize) {
+        Self::push_bits_to(&mut self.data_buf, &mut self.data_bits, val, n);
+    }
+
+    fn write_rc(&mut self, v: u8) {
+        Self::push_rc_to(&mut self.data_buf, &mut self.data_bits, v);
+    }
+
+    fn write_rs(&mut self, v: u16) {
+        Self::push_rs_to(&mut self.data_buf, &mut self.data_bits, v);
+    }
+
+    fn write_rl(&mut self, v: u32) {
+        self.write_rs((v & 0xFFFF) as u16);
+        self.write_rs((v >> 16) as u16);
+    }
+
+    fn write_rd(&mut self, v: f64) {
+        for b in v.to_le_bytes() {
+            self.write_rc(b);
+        }
+    }
+
+    fn write_bs(&mut self, v: u16) {
+        Self::push_bs_to(&mut self.data_buf, &mut self.data_bits, v);
+    }
+
+    fn write_bl(&mut self, v: i32) {
+        if v == 0 {
+            self.write_bits(2, 2);
+        } else if (0..256).contains(&v) {
+            self.write_bits(1, 2);
+            self.write_rc(v as u8);
+        } else {
+            self.write_bits(0, 2);
+            self.write_rl(v as u32);
+        }
+    }
+
+    fn write_bd(&mut self, v: f64) {
+        if v == 0.0 && v.to_bits() == 0 {
+            self.write_bits(2, 2);
+        } else if v == 1.0 {
+            self.write_bits(1, 2);
+        } else {
+            self.write_bits(0, 2);
+            self.write_rd(v);
+        }
+    }
+
+    fn write_2rd(&mut self, p: [f64; 2]) {
+        self.write_rd(p[0]);
+        self.write_rd(p[1]);
+    }
+
+    fn write_3bd(&mut self, p: [f64; 3]) {
+        self.write_bd(p[0]);
+        self.write_bd(p[1]);
+        self.write_bd(p[2]);
+    }
+
+    fn write_string(&mut self, s: &str) {
+        let mut units: Vec<u16> = s.encode_utf16().collect();
+        units.push(0);
+        Self::push_bs_to(&mut self.str_buf, &mut self.str_bits, units.len() as u16);
+        for u in units {
+            Self::push_rs_to(&mut self.str_buf, &mut self.str_bits, u);
+        }
+    }
+
+    fn push_handle(&mut self, h: u64) {
+        self.handles.push(h);
+    }
+
+    fn write_basic_header(&mut self, unit_scale: f64) {
+        self.write_rc(2); // kernel_ver = 2
+        self.write_bd(unit_scale);
+    }
+
+    fn write_curve_loop_2d(&mut self, is_closed: bool, verts: &[([f64; 2], f64)]) {
+        self.write_rc(u8::from(is_closed));
+        self.write_bs(verts.len() as u16);
+        for &(pt, bulge) in verts {
+            self.write_2rd(pt);
+            self.write_bd(bulge);
+        }
+    }
+
+    fn finish(&self, kind: xcad_dwg_sandbox::AecClassKind) -> xcad_dwg_sandbox::CadCustomEntity {
+        let mut combined = self.data_buf.clone();
+        let mut total_bits = self.data_bits;
+        let mut has_string_stream = false;
+        let mut str_start_bit = 0usize;
+        let mut str_end_bit = 0usize;
+
+        if self.str_bits > 0 {
+            has_string_stream = true;
+            str_start_bit = total_bits;
+            for bit_idx in 0..self.str_bits {
+                let b = (self.str_buf[bit_idx >> 3] >> (7 - (bit_idx & 7))) & 1;
+                Self::push_bit_to(&mut combined, &mut total_bits, b);
+            }
+            str_end_bit = total_bits;
+            let len_bits = (str_end_bit - str_start_bit) as u32;
+            if len_bits < 0x8000 {
+                Self::push_rs_to(&mut combined, &mut total_bits, len_bits as u16);
+            } else {
+                let hi = ((len_bits >> 15) & 0x7FFF) as u16;
+                let lo = ((len_bits & 0x7FFF) | 0x8000) as u16;
+                Self::push_rs_to(&mut combined, &mut total_bits, hi);
+                Self::push_rs_to(&mut combined, &mut total_bits, lo);
+            }
+            Self::push_bit_to(&mut combined, &mut total_bits, 1);
+        }
+
+        xcad_dwg_sandbox::CadCustomEntity {
+            dxf_class_name: kind.canonical_dxf_name().to_string(),
+            dwg_version_code: self.dwg_version_code,
+            original_data_format: 0,
+            proxy_graphics: Vec::new(),
+            entity_bits: combined,
+            num_entity_bits: total_bits as u32,
+            has_string_stream,
+            str_start_bit: str_start_bit as u32,
+            str_end_bit: str_end_bit as u32,
+            linked_handles: self.handles.clone(),
+        }
+    }
+}
+
+fn srh0_run_text<'a>(scene: &'a XcfScene, run: &xcad_core::XcfSearchRun) -> &'a str {
+    let start = run.text_off as usize;
+    let end = start + run.text_len as usize;
+    std::str::from_utf8(&scene.strings[start..end]).unwrap_or("")
+}
+
+fn srh0_run_wcs_bbox(scene: &XcfScene, run: &xcad_core::XcfSearchRun) -> [f64; 4] {
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+    [
+        f64::from(run.bbox_rte[0]) + ox,
+        f64::from(run.bbox_rte[1]) + oy,
+        f64::from(run.bbox_rte[2]) + ox,
+        f64::from(run.bbox_rte[3]) + oy,
+    ]
+}
+
+fn make_dashed_layer_doc() -> CadDocument {
+    let mut doc = CadDocument::new("dwg");
+    doc.linetypes.push(CadLinetype {
+        name: "DASH".to_string(),
+        pattern_length: 175.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 125.0,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -50.0,
+                complex_flag: 0,
+            },
+        ],
+    });
+    doc.layers.push(xcad_dwg_sandbox::CadLayer {
+        name: "P-DRAIN".to_string(),
+        color: xcad_dwg_sandbox::CadColor::Aci(3),
+        linetype: "DASH".to_string(),
+        lineweight: xcad_dwg_sandbox::CadLineweight::Default,
+        frozen: false,
+        visible: true,
+        locked: false,
+        plottable: true,
+    });
+    doc
+}
+
+#[test]
+fn r08_multileader_tail_sentinel_anchors_text_to_shelf_with_zero_gap_strays() {
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = CadDocument::new("dwg");
+    doc.styles.push(CadTextStyle {
+        name: "LeaderStyle".to_string(),
+        font_file: "xcad-simplex.shx".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.70,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x701, "LeaderStyle".to_string());
+
+    let s = 100.0;
+    let shelf_pt = [5000.0, 1000.0];
+    let text_h = 3.5 * s;
+
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(s);
+    w.write_rc(1); // SymbWithText ver=1
+    w.push_handle(0x701);
+    w.write_bd(3.5);
+    w.write_rc(3); // ml_ver = 3
+    w.write_rc(0); // flags
+    w.write_2rd(shelf_pt);
+    w.write_bd(45.0); // shelf_len_paper = 45mm -> 4500mm
+    w.write_rc(1); // real arrow_type BEFORE top_str
+    w.write_string("DRAIN-ROUTE");
+    w.write_string("FLOW-LINE");
+    w.write_rc(1); // n_pts
+    w.write_2rd([4200.0, 400.0]);
+    // Trailing sentinel bytes (3.0, -1000.0, 3u8) that must NEVER displace text by 100,000 mm!
+    w.write_bd(3.0);
+    w.write_bd(-1000.0);
+    w.write_rc(3);
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            801,
+            CadEntityKind::CustomProxy(w.finish(AecClassKind::MultiLeader)),
+        )],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+
+    // Verify expanded Text entities keep reasonable width_factor (not squashed to 0.40 floor).
+    let expanded_texts: Vec<(&str, f64)> = doc.layouts[0]
+        .entities
+        .iter()
+        .filter_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text,
+                width_factor,
+                ..
+            } => Some((raw_text.as_str(), *width_factor)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(expanded_texts.len(), 2, "expected top + bottom text");
+    for (txt, wf) in &expanded_texts {
+        assert!(
+            *wf > 0.55,
+            "R08 MultiLeader '{txt}' width_factor must not be squashed to 0.40, got {wf}"
+        );
+    }
+
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R08");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R08 search.xcf");
+
+    let mut found_top = false;
+    let mut found_bot = false;
+    for run in &search_scene.search_runs {
+        let txt = srh0_run_text(&search_scene, run);
+        let bb = srh0_run_wcs_bbox(&search_scene, run);
+        let cy = 0.5 * (bb[1] + bb[3]);
+        // Strictly 0 stray SRH0 runs inside the distant gap band [shelf_y + 50*s .. shelf_y + 1500*s].
+        assert!(
+            !(cy >= shelf_pt[1] + 50.0 * s && cy <= shelf_pt[1] + 1500.0 * s),
+            "R08 stray SRH0 run '{txt}' leaked into distant gap band at y={cy}"
+        );
+        if txt == "DRAIN-ROUTE" {
+            found_top = true;
+            assert!(
+                (cy - shelf_pt[1]).abs() < 3.0 * text_h,
+                "R08 top text must stay anchored on shelf_pt.y={}, got cy={cy}",
+                shelf_pt[1]
+            );
+        } else if txt == "FLOW-LINE" {
+            found_bot = true;
+            assert!(
+                (cy - shelf_pt[1]).abs() < 3.0 * text_h,
+                "R08 bottom text must stay anchored on shelf_pt.y={}, got cy={cy}",
+                shelf_pt[1]
+            );
+        }
+    }
+    assert!(
+        found_top && found_bot,
+        "R08 expected both DRAIN-ROUTE and FLOW-LINE in SRH0"
+    );
+}
+
+#[test]
+fn r09_multileader_multiline_unicode_escape_and_continuous_leader_on_dashed_layer() {
+    use xcad_core::LINE_FLAG_LINETYPE_DASH;
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = make_dashed_layer_doc();
+    let s = 100.0;
+    let shelf_pt = [10_000.0, 2000.0];
+
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(s);
+    w.write_rc(1);
+    w.push_handle(0);
+    w.write_bd(3.0);
+    w.write_rc(3); // ml_ver = 3
+    w.write_rc(0);
+    w.write_2rd(shelf_pt);
+    w.write_bd(40.0); // 4000 mm shelf
+    w.write_rc(1);
+    w.write_string("FAN-UNIT-10");
+    w.write_string("EXHAUST FAN\r\nL:250m\\U+00B3/h\r\nP:180Pa\r\nN:0.06kW");
+    w.write_rc(1);
+    w.write_2rd([8000.0, 500.0]);
+    w.write_bd(1.5);
+    w.write_bd(-1000.0);
+    w.write_rc(3);
+
+    let mut ent = make_entity(
+        901,
+        CadEntityKind::CustomProxy(w.finish(AecClassKind::MultiLeader)),
+    );
+    ent.common.layer = "P-DRAIN".to_string(); // Hosted on DASH layer!
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ent],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R09");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R09 XCF");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R09 search.xcf");
+
+    let expected_bot = ["EXHAUST FAN", "L:250m\u{00B3}/h", "P:180Pa", "N:0.06kW"];
+    let mut bot_ys = Vec::new();
+    for needle in expected_bot {
+        let run = search_scene
+            .search_runs
+            .iter()
+            .find(|r| srh0_run_text(&search_scene, r) == needle)
+            .unwrap_or_else(|| panic!("R09 missing stacked SRH0 line '{needle}'"));
+        let bb = srh0_run_wcs_bbox(&search_scene, run);
+        bot_ys.push(0.5 * (bb[1] + bb[3]));
+    }
+    for pair in bot_ys.windows(2) {
+        assert!(
+            pair[0] > pair[1] + 150.0,
+            "R09 stacked bottom lines must descend without overlapping: ys={bot_ys:?}"
+        );
+    }
+
+    // Leader & shelf on DASH layer must force Continuous (0 LINE_FLAG_LINETYPE_DASH on non-glyph lines).
+    let non_glyph_lines: Vec<_> = scene
+        .lines
+        .iter()
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) == 0)
+        .collect();
+    assert!(
+        non_glyph_lines
+            .iter()
+            .all(|l| { (unpack_order_flags(l.order_and_flags) & LINE_FLAG_LINETYPE_DASH) == 0 }),
+        "R09 MultiLeader leader/shelf lines must remain Continuous on DASH layer"
+    );
+    let has_full_shelf = non_glyph_lines.iter().any(|l| {
+        let len = (f64::from(l.p1[0]) - f64::from(l.p0[0]))
+            .hypot(f64::from(l.p1[1]) - f64::from(l.p0[1]));
+        (len - 4000.0).abs() < 20.0
+    });
+    assert!(
+        has_full_shelf,
+        "R09 horizontal 4000 mm shelf must stay a single continuous line, not dashed fragments"
+    );
+}
+
+#[test]
+fn r10_elevation_dual_separator_and_world_unit_height_guard() {
+    use xcad_core::LINE_FLAG_LINETYPE_DASH;
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = make_dashed_layer_doc();
+    let s = 100.0;
+
+    // E1: paper-unit height (3.0 -> 300mm), dual elevation "-5.800&218.500" on DASH layer
+    let mut w1 = Wave3BitWriter::new_r2007();
+    w1.write_basic_header(s);
+    w1.write_rc(1);
+    w1.push_handle(0);
+    w1.write_bd(3.0); // paper mm -> 300mm
+    w1.write_rc(2); // elev_ver = 2
+    w1.write_rc(0); // flags = 0 (triangle style)
+    w1.write_2rd([1000.0, 2000.0]);
+    w1.write_string("-5.800&218.500");
+    w1.write_bd(-5.8);
+    w1.write_bd(1000.0); // unit_factor before conditional fields in elev_ver > 1
+
+    // E2: already world-unit height (350.0 with s=100 -> must stay ~350mm, NOT 35,000mm!)
+    let mut w2 = Wave3BitWriter::new_r2007();
+    w2.write_basic_header(s);
+    w2.write_rc(1);
+    w2.push_handle(0);
+    w2.write_bd(350.0); // world mm!
+    w2.write_rc(2);
+    w2.write_rc(0);
+    w2.write_2rd([1000.0, 5000.0]);
+    w2.write_string("-5.700&=218.600");
+    w2.write_bd(-5.7);
+    w2.write_bd(1000.0);
+
+    let mut e1 = make_entity(
+        1001,
+        CadEntityKind::CustomProxy(w1.finish(AecClassKind::Elevation)),
+    );
+    e1.common.layer = "P-DRAIN".to_string();
+    let e2 = make_entity(
+        1002,
+        CadEntityKind::CustomProxy(w2.finish(AecClassKind::Elevation)),
+    );
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![e1, e2],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R10");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R10 XCF");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R10 search.xcf");
+
+    // Strictly 0 '&' dual-elevation separators in SRH0!
+    for run in &search_scene.search_runs {
+        let txt = srh0_run_text(&search_scene, run);
+        assert!(
+            !txt.contains('&'),
+            "R10 SRH0 must contain 0 raw '&' dual-elevation separators, found '{txt}'"
+        );
+    }
+
+    assert!(
+        search_scene
+            .search_runs
+            .iter()
+            .any(|r| srh0_run_text(&search_scene, r) == "-5.800 218.500"),
+        "R10 expected formatted '-5.800 218.500' in SRH0"
+    );
+    let run2 = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "-5.700 218.600")
+        .expect("R10 expected formatted '-5.700 218.600' in SRH0");
+    let bb2 = srh0_run_wcs_bbox(&search_scene, run2);
+    let h2 = bb2[3] - bb2[1];
+    assert!(
+        h2 > 150.0 && h2 < 1200.0,
+        "R10 world-unit text_height=350 must not double-scale to 35,000, got bbox height={h2}"
+    );
+
+    // Elevation symbol strokes on DASH layer must remain Continuous.
+    assert!(
+        scene.lines.iter().all(|l| {
+            (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) != 0
+                || (unpack_order_flags(l.order_and_flags) & LINE_FLAG_LINETYPE_DASH) == 0
+        }),
+        "R10 Elevation symbol lines must stay Continuous on DASH layer"
+    );
+}
+
+#[test]
+fn r11_vertical_arrow_upright_rotation_world_height_percent_escape_and_solid_shaft() {
+    use xcad_core::LINE_FLAG_LINETYPE_DASH;
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = make_dashed_layer_doc();
+    let s = 100.0;
+
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(s);
+    w.write_rc(1); // SymbWithText ver=1
+    w.push_handle(0);
+    w.write_bd(700.0); // already world units! must stay ~700, NOT 70,000!
+    w.write_rc(4); // ar_ver = 4
+    w.write_rc(1); // style_code
+    w.write_string("0.5%%%");
+    w.write_3bd([5000.0, 2500.0, 0.0]); // text_pos
+    w.write_curve_loop_2d(false, &[([5000.0, 1000.0], 0.0), ([5000.0, 4000.0], 0.0)]); // vertical +90 deg
+    w.write_bd(3.0); // arrow_size paper -> 300mm
+    w.write_rc(0); // sub_style
+    w.write_bd(0.005); // slope
+    w.write_bit(1); // has_bottom = true
+    w.write_string("下");
+    w.write_3bd([5000.0, 2500.0, 0.0]); // coincident bottom_pos -> must separate without overlap
+
+    let mut ent = make_entity(
+        1101,
+        CadEntityKind::CustomProxy(w.finish(AecClassKind::Arrow)),
+    );
+    ent.common.layer = "P-DRAIN".to_string(); // DASH layer
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ent],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R11");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R11 XCF");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R11 search.xcf");
+
+    let top_run = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "0.5%")
+        .expect("R11 expected normalized '0.5%' in SRH0");
+    let bot_run = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "下")
+        .expect("R11 expected bottom label '下' in SRH0");
+
+    // Verify vertical +90 deg upright orientation on CHR0 character boxes and TXT0 basis_u.
+    let top_chr = &search_scene.char_boxes[top_run.chr_start as usize];
+    assert!(
+        top_chr.adv_u[1] > 0.0 && top_chr.adv_u[1].abs() > top_chr.adv_u[0].abs() * 5.0,
+        "R11 vertical arrow label '0.5%' must rotate upright to +90 deg, got adv_u={:?}",
+        top_chr.adv_u
+    );
+    let cjk_txt = scene.texts.first().expect("R11 expected CJK TXT0 for '下'");
+    assert!(
+        cjk_txt.basis_u[1] > 0.0 && cjk_txt.basis_u[1].abs() > cjk_txt.basis_u[0].abs() * 5.0,
+        "R11 vertical arrow CJK label '下' must have vertical +90 deg basis_u, got {:?}",
+        cjk_txt.basis_u
+    );
+
+    // Height must stay ~700 (not 70,000!).
+    let top_h = f64::from(top_chr.height_v[0]).hypot(f64::from(top_chr.height_v[1]));
+    assert!(
+        top_h > 300.0 && top_h < 1500.0,
+        "R11 world-unit height=700 must not scale to 70,000, got {top_h}"
+    );
+
+    // Top and bottom labels must be separated so they do not overlap.
+    let top_bb = srh0_run_wcs_bbox(&search_scene, top_run);
+    let bot_bb = srh0_run_wcs_bbox(&search_scene, bot_run);
+    let sep = ((0.5 * (top_bb[0] + top_bb[2])) - (0.5 * (bot_bb[0] + bot_bb[2])))
+        .hypot((0.5 * (top_bb[1] + top_bb[3])) - (0.5 * (bot_bb[1] + bot_bb[3])));
+    assert!(
+        sep >= 350.0,
+        "R11 top '0.5%' and bottom '下' must be separated without overlap, got center distance={sep}"
+    );
+
+    // Shaft polyline on DASH layer must remain a single solid Continuous line of length 3000 mm.
+    let solid_shaft = scene.lines.iter().any(|l| {
+        let flags = unpack_order_flags(l.order_and_flags);
+        let len = (f64::from(l.p1[0]) - f64::from(l.p0[0]))
+            .hypot(f64::from(l.p1[1]) - f64::from(l.p0[1]));
+        (flags & LINE_FLAG_GLYPH_STROKE) == 0
+            && (flags & LINE_FLAG_LINETYPE_DASH) == 0
+            && (len - 3000.0).abs() < 20.0
+    });
+    assert!(
+        solid_shaft,
+        "R11 Arrow shaft must render as a continuous 3000 mm line on DASH layer"
+    );
+}
+
+#[test]
+fn r12_vertical_wall_opening_block2d_and_explicit_room_side_horizontal_label() {
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = CadDocument::new("dwg");
+    // Double-leaf 2D door symbol block mapped to handle 0x410E (normalized unit width [-0.5..0.5], swing [0..1])
+    doc.block_handle_names
+        .insert(0x410E, "DOOR_2D_DOUBLE".to_string());
+    doc.blocks.insert(
+        "DOOR_2D_DOUBLE".to_string(),
+        CadBlock {
+            name: "DOOR_2D_DOUBLE".to_string(),
+            base_pt: [0.0; 3],
+            entities: vec![
+                make_entity(
+                    1291,
+                    CadEntityKind::Line {
+                        start: [-0.5, 0.0, 0.0],
+                        end: [-0.5, 0.5, 0.0],
+                    },
+                ),
+                make_entity(
+                    1292,
+                    CadEntityKind::Line {
+                        start: [0.5, 0.0, 0.0],
+                        end: [0.5, 0.5, 0.0],
+                    },
+                ),
+            ],
+        },
+    );
+
+    // Vertical wall along x = 10_000, y in [0..5000], half-thickness = 100 -> wall x in [9900..10100]
+    let mut w_wall = Wave3BitWriter::new_r2007();
+    w_wall.write_basic_header(100.0);
+    w_wall.write_rc(2); // wall_ver = 2
+    w_wall.write_3bd([10_000.0, 0.0, 0.0]);
+    w_wall.write_3bd([10_000.0, 5000.0, 0.0]);
+    w_wall.write_bd(0.0); // bulge
+    w_wall.write_bl(0); // wall_flags
+    w_wall.write_bd(100.0); // left_w
+    w_wall.write_bd(100.0); // right_w
+    w_wall.write_bd(3000.0); // height
+    for _ in 0..6 {
+        w_wall.push_handle(0);
+    }
+    w_wall.write_rc(0); // wall_usage
+    w_wall.write_bs(1); // n_openings = 1
+    w_wall.push_handle(0x1202); // opening handle
+    w_wall.write_rc(0); // mat_code
+    w_wall.write_rc(0); // n_nodes
+
+    // Opening hosted in vertical wall 0x1201 with block2d_id=0x410E and explicit room-side dp (+393.5, +8.0)
+    let mut w_op = Wave3BitWriter::new_r2007();
+    w_op.write_basic_header(100.0);
+    w_op.write_rc(4); // open_ver = 4
+    w_op.write_3bd([10_000.0, 2500.0, 0.0]); // center_pt
+    w_op.write_bd(1500.0); // width
+    w_op.write_bd(2200.0); // height
+    w_op.write_bd(0.0); // sill_h
+    w_op.write_bd(0.0); // rot_or_frame
+    w_op.write_rc(0); // swing_mask
+    w_op.write_rc(0); // open_type = 0 (swing door)
+    w_op.write_bd(0.5); // leaf_ratio
+    w_op.write_string("FM-1522");
+    w_op.push_handle(0x410E); // block2d_id
+    w_op.push_handle(0); // block3d_id
+    w_op.write_3bd([10_393.5, 2508.0, 0.0]); // explicit room-side dp (+393.5, +8.0)
+    w_op.push_handle(0x1201); // host_wall_id
+                              // open_ver = 4 extended fields:
+    w_op.write_bs(0); // open_flags (u16)
+    w_op.write_bd(1.2); // label_h_paper (open_type <= 1)
+    for _ in 0..5 {
+        w_op.push_handle(0);
+    }
+    w_op.write_bd(0.0); // d4[0]
+    w_op.write_bd(0.0); // d4[1]
+    w_op.write_bd(0.0); // d4[2]
+    w_op.write_bd(0.0); // d4[3] = explicit horizontal 0.0 rad label angle!
+    w_op.write_bs(0); // n_segs = 0
+    w_op.write_bl(0); // i32 (open_ver > 2)
+    w_op.write_bs(0); // u16
+    w_op.write_bit(0); // hide_label = false (show label)
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            make_entity(
+                0x1201,
+                CadEntityKind::CustomProxy(w_wall.finish(AecClassKind::Wall)),
+            ),
+            make_entity(
+                0x1202,
+                CadEntityKind::CustomProxy(w_op.finish(AecClassKind::Opening)),
+            ),
+        ],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    let has_door_insert = doc.layouts[0].entities.iter().any(|e| {
+        matches!(
+            &e.kind,
+            CadEntityKind::Insert { block_name, .. } if block_name == "DOOR_2D_DOUBLE"
+        )
+    });
+    assert!(
+        has_door_insert,
+        "R12 Opening with block2d_id=0x410E must instantiate DOOR_2D_DOUBLE Insert"
+    );
+
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R12");
+    let (_, search_scene) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R12 search.xcf");
+
+    let run = search_scene
+        .search_runs
+        .iter()
+        .find(|r| srh0_run_text(&search_scene, r) == "FM-1522")
+        .expect("R12 expected 'FM-1522' in SRH0");
+    let bb = srh0_run_wcs_bbox(&search_scene, run);
+    // Label must sit on the right room side (clear of wall x in [9880..10120]) near dp = (10393.5, 2508.0).
+    let cx = 0.5 * (bb[0] + bb[2]);
+    let cy = 0.5 * (bb[1] + bb[3]);
+    assert!(
+        (cx - 10_393.5).abs() < 150.0 && (cy - 2508.0).abs() < 150.0,
+        "R12 'FM-1522' must be anchored at explicit room-side dp=(10393.5, 2508), got center=({cx}, {cy}), bb={bb:?}"
+    );
+    assert!(
+        bb[0] > 10_120.0 || cx > 10_250.0,
+        "R12 'FM-1522' must sit clear of the vertical wall x=[9880..10120], got bb={bb:?}"
+    );
+    // Horizontal 0 deg orientation: adv_u.x > 0 and |adv_u.y| << adv_u.x.
+    let chr = &search_scene.char_boxes[run.chr_start as usize];
+    assert!(
+        chr.adv_u[0] > 0.0 && chr.adv_u[1].abs() < chr.adv_u[0].abs() * 0.05,
+        "R12 'FM-1522' must render horizontally (0 deg), got adv_u={:?}",
+        chr.adv_u
+    );
+}
+
+#[test]
+fn r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads() {
+    let mut doc = make_dashed_layer_doc();
+    let mut wide_dash = make_entity(
+        1301,
+        CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 16.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 2000.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    wide_dash.common.layer = "P-DRAIN".to_string(); // layer linetype = DASH (125 / -50)
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![wide_dash],
+    }];
+
+    let layouts = vectorize_document(&doc).expect("vectorize R13");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode R13");
+
+    // 2000 / 175 ≈ 11.4 cycles => >= 10 dashes => >= 20 triangles (each dash is 2 tris).
+    assert!(
+        scene.tris.len() >= 18,
+        "R13 wide LWPOLYLINE on DASH layer must emit multiple dashed TRI0 quads, got {} tris",
+        scene.tris.len()
+    );
+    let total_area: f64 = scene
+        .tris
+        .iter()
+        .map(|t| {
+            0.5 * ((f64::from(t.v1[0]) - f64::from(t.v0[0]))
+                * (f64::from(t.v2[1]) - f64::from(t.v0[1]))
+                - (f64::from(t.v2[0]) - f64::from(t.v0[0]))
+                    * (f64::from(t.v1[1]) - f64::from(t.v0[1])))
+            .abs()
+        })
+        .sum();
+    // Full solid area would be 2000 * 16 = 32,000; 125/175 dashed duty cycle ≈ 22,857.
+    assert!(
+        total_area > 18_000.0 && total_area < 28_000.0,
+        "R13 dashed wide polyline area must preserve hollow gaps (~22,857 vs solid 32,000), got {total_area}"
+    );
+}

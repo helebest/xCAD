@@ -1,0 +1,152 @@
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R13`)
+
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 13 DWG/DXF viewing, layout, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R13`).
+
+Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
+
+1. **Layer 1 — Vectorizer & AEC Integration** (`crates/xcad-vectorizer/tests/qa_viewing_parity.rs` and `crates/xcad-dwg-sandbox/tests/aec_qa_parity.rs`): verifies `CadDocument` custom-entity expansion, `XCF1` primitive streams (`LIN0`, `TRI0`, `TXT0`, `ARC0`, `RNG0`, `HEAD`), and `SRH0`/`CHR0` search-index geometry.
+2. **Layer 2 — Full Server Pipeline** (`crates/xcad-server/tests/dwg_viewing_regression.rs`): exercises real HTTP uploads (`POST /api/v1/drawings`), DXF parsing, AEC bitstream expansion, vectorization, `PackStore` persistence, SQLite `encoder_version` upgrade behavior, `GET .../xcf`, and `GET .../search.xcf`.
+3. **Layer 3 — Real Browser WebGL2 E2E** (`e2e/dwg-viewing-regression.spec.ts`): uploads synthetic DXF payloads (including binary `ACAD_PROXY_ENTITY` bitstreams resolved at runtime from `crates/xcad-dwg-sandbox/src/aec/class_registry.rs`) into live Chromium WebGL2, verifying canvas pixel regions, `Ctrl+F` `search.xcf` queries, layout switching, and zero runtime console/page errors.
+
+---
+
+## Verification Matrix (`R01`–`R13`)
+
+| Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `R01` | Model extents outlier guard & cache upgrade | Regression locked | `model_space_extents_rejects_sparse_outliers_while_preserving_small_and_paper_layouts`, `entity_level_robust_extents_rejects_huge_stray_insert_and_preserves_rte_precision` | `r01_outlier_block_excluded_from_model_extents_and_stale_encoder_v1_auto_upgrades` | `R01 + R02 + R08` E2E spec |
+| `R02` | Nested `XCLIP` (`SPATIAL_FILTER`) & `$XCLIPFRAME` | Regression locked | `xclip_clips_insert_geometry_isolates_wcs_extents_and_honors_xclipframe`, `xclipframe_1_uses_plottable_insert_layer_while_2_routes_to_non_plottable_layer` | `r02_nested_xclip_zero_gap_leak_in_xcf_and_srh0_and_xclipframe_modes` | `R01 + R02 + R08` E2E spec |
+| `R03` | Scaled block OCS `HATCH` & `Sheet` schedule grid/symbols | Regression locked | `wave2_r4_sheet_v6_row_col_mode2_grid_flag27_upscale_and_textstyle_filter` (`aec_qa_parity.rs`) | `r03_scaled_block_ocs_hatch_and_schedule_sheet_grid_symbols` | `R03 + R05 + R06` E2E spec |
+| `R04` | TrueType CJK ASCII width, `$MIRRTEXT=0`, `$ATTMODE=1` | Regression locked | `truetype_cjk_style_uses_halfwidth_proportional_ascii_metrics`, `mirrtext_zero_unmirrors_shx_and_ttf_text_while_mirrtext_one_preserves_mirror`, `attmode_controls_insert_attribute_visibility` | `r04_truetype_cjk_ascii_width_mirrtext_upright_and_attmode_hidden_attrib` | `R04 + R09 + R10 + R11 + R12` E2E spec |
+| `R05` | Complex `LTYPE` upright text & thin wide-polyline hairline | Regression locked | `complex_linetype_emits_embedded_text_upright_and_keeps_negative_gaps_open`, `thin_wide_and_var_width_ribbons_emit_hairline_centerline_honoring_xclip_and_snap_dedup` | `r05_complex_linetype_upright_text_and_thin_wide_polyline_hairline_backup` | `R03 + R05 + R06` E2E spec |
+| `R06` | `Dimension2` angle/offset order, trough `CableTray`/`EFitting`, `0.001x` meter `Equipment` | Regression locked | `wave2_dimension_angle_before_dist_and_paper_scale_offset`, `slice3_cable_tray_default_flags_trough_style_and_connected_end_caps`, `wave2_r2_equipment_and_valve_meter_unit_scaling_and_proxy_fallback` (`aec_qa_parity.rs`) | `r06_dimension2_order_trough_cable_tray_efitting_and_meter_equipment` | `R03 + R05 + R06` E2E spec |
+| `R07` | Paper-space `$PEXTMIN`/`$PEXTMAX` & multi-viewport clipping | Regression locked | `paper_layout_falls_back_to_pextmin_pextmax_when_empty`, `xclip_in_side_view_paper_viewport_clips_in_model_wcs_with_nonzero_z` | `r07_paper_space_pext_extents_and_multi_viewport_clipping` | `R07` E2E spec |
+| `R08` | `MultiLeader` trailing sentinel guard & shelf anchoring | Regression locked | `r08_multileader_tail_sentinel_anchors_text_to_shelf_with_zero_gap_strays` | `r08_multileader_sentinel_tail_anchors_shelf_and_keeps_gap_band_empty` | `R01 + R02 + R08` E2E spec |
+| `R09` | `MultiLeader` multi-line stacking, `\U+XXXX` decoding & solid leader linetype | Regression locked | `r09_multileader_multiline_unicode_escape_and_continuous_leader_on_dashed_layer` | `r09_multileader_multiline_unicode_escape_and_solid_leader_on_dashed_layer` | `R04 + R09 + R10 + R11 + R12` E2E spec |
+| `R10` | `Elevation` dual-elevation separator formatting & world-unit height guard | Regression locked | `r10_elevation_dual_separator_and_world_unit_height_guard` | `r10_elevation_dual_separator_formatting_and_world_unit_height_guard` | `R04 + R09 + R10 + R11 + R12` E2E spec |
+| `R11` | Vertical `Arrow` upright rotation, world-unit height guard, `%%%` escape & solid shaft | Regression locked | `r11_vertical_arrow_upright_rotation_world_height_percent_escape_and_solid_shaft` | `r11_vertical_arrow_upright_rotation_world_height_percent_escape_and_solid_shaft` | `R04 + R09 + R10 + R11 + R12` E2E spec |
+| `R12` | Vertical-wall `Opening` 2D block binding & explicit room-side horizontal label | Regression locked | `r12_vertical_wall_opening_block2d_and_explicit_room_side_horizontal_label` | `r12_vertical_wall_opening_block2d_and_explicit_room_side_horizontal_label` | `R04 + R09 + R10 + R11 + R12` E2E spec |
+| `R13` | Wide `LWPOLYLINE` on dashed layer (positive native-CAD baseline) | Native baseline preserved | `r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads` | `r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads` | Covered by Layer 1 & Layer 2 deterministic geometry assertions |
+
+---
+
+## Detailed Case Specifications
+
+### `R01` — Model-Space Outlier Extents & Automatic `encoder_version` Cache Upgrade
+- **Input Conditions**:
+  - A `Model` layout containing a dense primary plan (`>= 64` primitives spanning a bounded engineering coordinate region) plus an astronomical stray `INSERT` placed at `~2.62e9` WCS coordinates.
+  - A persisted SQLite `xcad_layouts` record seeded with stale `encoder_version = 1` pointing to an empty legacy `XCF` slice.
+- **Mathematical & Rendering Invariants**:
+  - Robust entity-level extents discard the `2.62e9` outlier so `HEAD.wcs_extents` tightly encloses only the primary drawing cluster (`width < 1.2e6`, `height < 1.0e6`), keeping floating-point RTE precision intact and distributing rendered geometry across all primary canvas quadrants on initial Zoom Extents.
+  - Requesting `/api/v1/drawings/{docId}/layouts/{layoutId}/xcf` automatically detects `encoder_version < CURRENT_XCF_ENCODER_VERSION`, re-encodes from stored source bytes in a single batched pass, updates `encoderVersion == CURRENT_XCF_ENCODER_VERSION`, and returns fresh geometry.
+
+### `R02` — Nested `XCLIP` (`SPATIAL_FILTER`) Isolation & `$XCLIPFRAME` Modes
+- **Input Conditions**:
+  - Nested `INSERT` hierarchies carrying `ACAD_FILTER -> SPATIAL -> SPATIAL_FILTER` clip boundaries leaving an explicit clipped-out gap band between clipped regions, tested under `$XCLIPFRAME = 0`, `1`, and `2`.
+- **Mathematical & Rendering Invariants**:
+  - Strictly `0` `LIN0` segments, `0` `TRI0` triangles, `0` `TXT0` records, and `0` `SRH0` search runs leak into the clipped-out gap band.
+  - `$XCLIPFRAME = 0` emits no boundary frame; `$XCLIPFRAME = 1` emits plottable clip-frame edges; `$XCLIPFRAME = 2` emits non-plottable display-only clip-frame edges.
+  - In WebGL2 E2E, the clipped-out gap band on screen contains `0` non-background pixels.
+
+### `R03` — Scaled Block OCS `HATCH` Non-Degradation & `Sheet` Schedule Table Grid/Symbols
+- **Input Conditions**:
+  - A patterned `HATCH` (`ANSI31`/`ANSI34`) inside a scaled `INSERT` block, plus a custom `Sheet` schedule table (`sheet_ver >= 4`) where table-level inner grid styles are `mode = 1` (visible), per-row/per-column styles use `mode = 2` (inherit table style), and cells contain `^B{BLOCK=...}` embedded legend blocks with template attributes.
+- **Mathematical & Rendering Invariants**:
+  - Patterned hatch lines are evaluated in local block OCS without collapsing into translucent solid washout quads.
+  - `Sheet` expansion emits complete inner horizontal and vertical grid lines via `mode = 2` inheritance and scales/centers embedded legend blocks while preserving explicit template text (and excluding raw internal style tokens).
+
+### `R04` — TrueType CJK Half-Width ASCII Metrics, `$MIRRTEXT = 0`, and `$ATTMODE = 1`
+- **Input Conditions**:
+  - ASCII dimension strings (`"2400*5300"`) using a TrueType CJK style (`width_factor = 0.7`, `height = 500`), mirrored `INSERT` blocks containing SHX and TrueType text with `$MIRRTEXT = 0`, and an `INSERT` carrying both visible (`flags = 0`) and hidden (`flags = 1`) `ATTRIB` entities under `$ATTMODE = 1`.
+- **Mathematical & Rendering Invariants**:
+  - Proportional half-width ASCII advance keeps `"2400*5300"` bounded strictly below `3.6 * H` (`~1608` units at `H = 500`), preventing adjacent-bay spillover.
+  - Under `$MIRRTEXT = 0`, every rendered text quad preserves positive upright determinant (`det(basis_u, basis_v) > 0`, `basis_u.x > 0`, `basis_v.y > 0`).
+  - Under `$ATTMODE = 1`, hidden attributes (`flags & 1 != 0`) are excluded from both `TXT0` rendering and `SRH0` search results, while visible attributes remain rendered and searchable.
+
+### `R05` — Complex `LTYPE` Upright Embedded Text & Thin Wide-Polyline Hairline Backup
+- **Input Conditions**:
+  - A right-to-left line using a complex `LTYPE` carrying upright (`74 = 0x02 | 0x08`) embedded text (`"BC"` / `"SD"` / `"GAS"`) with negative gap spans, plus a narrow wide `LWPOLYLINE` (`const_width = 100` inside a `100,000`-unit layout span).
+- **Mathematical & Rendering Invariants**:
+  - Embedded complex-linetype text stays upright (`basis_u.x > 0`, `basis_v.y > 0`) inside open negative gaps.
+  - Thin wide polylines emit a `1 px` `LIN0` centerline backup (`lwt_01mm == 0`, flagged with `LINE_FLAG_LINETYPE_DASH` to prevent snap/measure double-counting) alongside `TRI0` ribbons so they remain visible (`nonBgCount > 0`) at full-extents WebGL2 zoom without sub-pixel disappearance.
+
+### `R06` — `Dimension2` Wire Order, Trough `CableTray` & `EFitting`, and Meter-Unit `Equipment`
+- **Input Conditions**:
+  - A horizontal `Dimension2` (`dim_angle` preceding `dim_line_dist` in paper scale), a trough-style `CableTray` (`Style = 0` with `SegShow = 1`) paired with a multi-port `EFitting`, and a meter-unit `Equipment` (`unit_scale = 0.5 < 5.0`) linked to a symbol block inside a `1000x` meter-to-millimeter parent block.
+- **Mathematical & Rendering Invariants**:
+  - `Dimension2` produces orthogonal dimension lines anchored cleanly at the expected offset with zero radial fly-lines toward the origin.
+  - Trough `CableTray` (`Style = 0`) emits side rails without ladder rungs, and `EFitting` generates clean multi-port branch geometry.
+  - Meter-unit `Equipment` emits its linked block `INSERT` at `0.001x` scale so millimeter parent transforms yield true `1:1` equipment dimensions.
+
+### `R07` — Paper-Space `$PEXTMIN`/`$PEXTMAX` Extents & Multi-Viewport Clipping
+- **Input Conditions**:
+  - A multi-layout drawing with paper-space `$PEXTMIN`/`$PEXTMAX` header bounds and multiple paper-space `VIEWPORT` entities (rectangular and non-rectangular polygonal `VPC0` clip boundaries) viewing model geometry.
+- **Mathematical & Rendering Invariants**:
+  - Paper-space layouts honor `$PEXTMIN`/`$PEXTMAX` fallback bounds when empty and strictly clip projected model geometry to each viewport's rectangular or polygonal boundary with zero spill outside the clip region.
+  - Switching layouts in the browser workbench commits cleanly with zero console or page errors.
+
+### `R08` — `MultiLeader` Trailing Sentinel Guard (`-1000.0`) & Shelf Anchoring
+- **Input Conditions**:
+  - A `MultiLeader` (`ml_ver = 3`, `unit_scale = 100.0`) carrying the `arrow_type` byte before `top_str` and trailing default sentinel bytes `(3.0, -1000.0, 3u8)` after `target_pts`.
+- **Mathematical & Rendering Invariants**:
+  - Trailing `-1000.0` sentinel bytes are never interpreted as `text_gap_paper`; `top_str` and `bottom_str` remain anchored tightly on `shelf_pt` (`|text_y - shelf_y| < 3 * text_h`).
+  - Strictly `0` stray `SRH0`/`TXT0` runs appear in the distant empty band `[shelf_y + 50 * s .. shelf_y + 1500 * s]` (and `0` non-background pixels appear in the empty inter-plan band in WebGL2 E2E).
+  - `width_factor` is not artificially compressed to the `0.40` floor when the shelf accommodates the text.
+
+### `R09` — `MultiLeader` Multi-Line Stacking, `\U+XXXX` Unicode Decoding & Solid Leader Linetype
+- **Input Conditions**:
+  - A `MultiLeader` placed on a dashed layer (`DASH`, `[125, -50]`) whose `bottom_str` contains `\r\n` line breaks and a Unicode escape `\U+00B3` (`³`).
+- **Mathematical & Rendering Invariants**:
+  - Multi-line strings split into distinct vertically stacked `TXT0` / `SRH0` lines with monotonically decreasing Y baselines and no single-line overlap.
+  - `\U+00B3` decodes end-to-end into `³` in both rendered glyphs and `SRH0` searchable text.
+  - Leader segments, horizontal shelf, and tick/dot symbols force `linetype = "Continuous"`, rendering as solid `LIN0` strokes even when hosted on a dashed layer.
+
+### `R10` — `Elevation` Dual-Elevation `&` / `&=` Separator & World-Unit Height Guard
+- **Input Conditions**:
+  - `Elevation` symbols with dual-elevation override strings (`"-5.800&218.500"` and `"-5.700&=218.600"`), including a case where `symb.text_height` is already stored in world units (`350.0` with `unit_scale = 100.0`).
+- **Mathematical & Rendering Invariants**:
+  - Both `"&="` and `"&"` are formatted as single spaces (`"-5.800 218.500"` and `"-5.700 218.600"`), leaving strictly `0` literal `'&'` dual-elevation separators in `SRH0`.
+  - World-unit `text_height` values are guarded from being multiplied a second time by `unit_scale` (preserving `~350` world height instead of `35,000`).
+  - Elevation triangle and shelf strokes remain solid (`"Continuous"`).
+
+### `R11` — Vertical `Arrow` Upright Rotation, World-Unit Height Guard, `%%%` Escape & Solid Shaft
+- **Input Conditions**:
+  - A vertical (`+90°`) `Arrow` (`ar_ver = 4`, `unit_scale = 100.0`) hosted on a `DASH` layer with world-unit `symb.text_height = 700.0`, top label `"0.5%%%"`, and bottom label `"下"` at coincident coordinates.
+- **Mathematical & Rendering Invariants**:
+  - Both labels align upright along the arrow shaft direction (`+90°`, vertical `basis_u` / `adv_u`) rather than horizontal `0°`.
+  - World-unit `text_height = 700.0` is preserved (`~700`, never `70,000`).
+  - Triple-percent `"0.5%%%"` normalizes cleanly to `"0.5%"`.
+  - Coincident top and bottom label positions are offset apart so `"0.5%"` and `"下"` never overlap.
+  - The arrow shaft polyline forces `linetype = "Continuous"`, remaining a solid line on a dashed layer.
+
+### `R12` — Vertical-Wall `Opening` 2D Door Block & Explicit Room-Side Horizontal Label
+- **Input Conditions**:
+  - A vertical `Wall` hosting an `Opening` (`open_ver = 4`, `open_type = 0`) bound via `block2d_id` to a double-leaf 2D door block, with an explicit room-side anchor `dp` offset `(+393.5, +8.0)` into the right room and extended horizontal label rotation `0.0`.
+- **Mathematical & Rendering Invariants**:
+  - The 2D door block is instantiated on the vertical host wall with swing orientation aligned toward the explicit `dp` room side.
+  - The opening tag (`"FM-1522"`) is placed horizontally (`0°`) at the explicit `dp` room-side coordinates, completely clear of the vertical wall bounding box and jambs with zero overlap.
+
+### `R13` — Wide `LWPOLYLINE` on Dashed Layer (Positive Native-CAD Baseline)
+- **Input Conditions**:
+  - A wide `LWPOLYLINE` (`const_width = 16.0`, length `2000.0`) on a `DASH` layer (`pattern_length = 175.0`, `[125.0, -50.0]`).
+- **Mathematical & Rendering Invariants**:
+  - Preserves native CAD dashed-ribbon semantics: emits multiple discrete dashed `TRI0` quads separated by hollow negative gaps (total triangulated area matches the `125 / 175` dash duty cycle rather than degrading into a single solid continuous rectangle).
+
+---
+
+## Running the Regression Suite
+
+```bash
+# Layer 1: Vectorizer & AEC unit/integration tests
+cargo nextest run --package xcad-vectorizer --test qa_viewing_parity
+cargo nextest run --package xcad-dwg-sandbox --test aec_qa_parity
+
+# Layer 2: Full xcad-server HTTP + PackStore + XCF1 + SRH0 regression suite
+cargo nextest run --package xcad-server --test dwg_viewing_regression
+
+# Layer 3: Real-browser Chromium WebGL2 E2E regression suite
+node e2e/run-e2e.mjs e2e/dwg-viewing-regression.spec.ts
+
+# Original-IP & repository gate verification
+pnpm test:gates
+```

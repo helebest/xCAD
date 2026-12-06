@@ -363,11 +363,17 @@ pub struct OpeningDescriptor {
     pub common: CadEntityCommon,
     pub center_pt: [f64; 3],
     pub width: f64,
+    pub rot_or_frame: f64,
     pub dir_vec: [f64; 3],
     pub swing_mask: u8,
     pub open_type: u8,
     pub leaf_ratio: f64,
     pub label: String,
+    pub block2d_name: Option<String>,
+    pub label_h_paper: Option<f64>,
+    pub explicit_label_rot: Option<f64>,
+    pub show_label: bool,
+    pub has_ext: bool,
     pub host_wall_id: u64,
     pub unit_scale: f64,
 }
@@ -442,7 +448,7 @@ pub(crate) fn parse_arch_entity_with_proxy(
             parse_wall(raw, &header, common, true, has_proxy).map(ArchParsedItem::Wall)
         }
         AecClassKind::Opening | AecClassKind::GroupOpening => {
-            parse_opening(raw, &header, common).map(ArchParsedItem::Opening)
+            parse_opening(raw, &header, common, doc).map(ArchParsedItem::Opening)
         }
         AecClassKind::CornerWindow => {
             parse_corner_window(raw, &header, common, false).map(ArchParsedItem::CornerWindow)
@@ -1342,10 +1348,95 @@ pub fn subtract_intervals(min_t: f64, max_t: f64, cuts: &[(f64, f64)]) -> Vec<(f
     out
 }
 
+struct OpeningExt {
+    label_h_paper: Option<f64>,
+    explicit_label_rot: Option<f64>,
+    show_label: bool,
+}
+
+fn parse_opening_ext(
+    raw: &mut AecBitStreamReader<'_>,
+    cur: &AecCipherCursor,
+    open_ver: u8,
+    open_type: u8,
+) -> Option<OpeningExt> {
+    if raw.remaining_bits() < 2 {
+        return None;
+    }
+    let open_flags: u16 = if open_ver > 1 {
+        cur.read_u16(raw).ok()?
+    } else {
+        u16::from(cur.read_u8(raw).ok()?)
+    };
+    if (open_flags & 1) != 0 {
+        let _ = cur.read_f64(raw).ok()?;
+        let _ = cur.read_f64(raw).ok()?;
+    }
+    let mut label_h_paper = None;
+    if open_type == 4 {
+        let _ = cur.read_u8(raw).ok()?;
+        let _ = cur.read_f64(raw).ok()?;
+        let _ = cur.read_f64(raw).ok()?;
+        let _ = cur.read_f64(raw).ok()?;
+    } else if open_type <= 1 {
+        let h = cur.read_f64(raw).ok()?;
+        if h.is_finite() && h > 1.0e-4 && h <= 100.0 {
+            label_h_paper = Some(h);
+        }
+    } else if open_type == 6 {
+        let _ = cur.read_f64(raw).ok()?;
+    }
+    for _ in 0..5 {
+        let _ = raw.pop_handle();
+    }
+    let mut d4 = [0.0f64; 4];
+    for slot in &mut d4 {
+        *slot = cur.read_f64(raw).ok()?;
+    }
+    let explicit_label_rot = if d4[3].is_finite() && d4[3].abs() <= TAU + 1.0 {
+        Some(d4[3])
+    } else {
+        None
+    };
+    let mut show_label = true;
+    if raw.remaining_bits() >= 2 {
+        if let Ok(n_segs) = cur.read_u16(raw) {
+            if usize::from(n_segs) <= MAX_ARRAY_ITEMS {
+                let mut segs_ok = true;
+                for _ in 0..n_segs {
+                    if cur.read_point2d(raw).is_err()
+                        || cur.read_point2d(raw).is_err()
+                        || cur.read_f64(raw).is_err()
+                    {
+                        segs_ok = false;
+                        break;
+                    }
+                }
+                if segs_ok
+                    && open_ver > 2
+                    && raw.remaining_bits() >= 2
+                    && cur.read_i32(raw).is_ok()
+                    && cur.read_u16(raw).is_ok()
+                {
+                    if let Ok(hide_label) = cur.read_bool(raw) {
+                        show_label = !hide_label;
+                    }
+                }
+            }
+        }
+    }
+    Some(OpeningExt {
+        label_h_paper,
+        explicit_label_rot,
+        show_label,
+    })
+}
+
 fn parse_opening(
     raw: &mut AecBitStreamReader<'_>,
     header: &AecEntityHeader,
     common: &CadEntityCommon,
+    doc: &CadDocument,
 ) -> Result<OpeningDescriptor, AecError> {
     let open_ver = raw.read_rc()?;
     if open_ver == 0 || open_ver > 6 {
@@ -1356,30 +1447,72 @@ fn parse_opening(
     let width = cur.read_f64(raw)?;
     let _height = cur.read_f64(raw)?;
     let _sill_h = cur.read_f64(raw)?;
-    let _frame_t = cur.read_f64(raw)?;
+    let rot_or_frame = cur.read_f64(raw)?;
     let swing_mask = cur.read_u8(raw)?;
     let open_type = cur.read_u8(raw)?;
-    let leaf_ratio = cur.read_f64(raw)?;
+    let raw_leaf_ratio = cur.read_f64(raw)?;
     let label = raw.read_string()?;
-    let _block2d_id = raw.pop_handle();
+    let block2d_id = raw.pop_handle();
     let _block3d_id = raw.pop_handle();
     let dir_vec = cur.read_point3d(raw)?;
     let host_wall_id = raw.pop_handle();
+
+    let block2d_name = if block2d_id != 0 {
+        doc.block_handle_names
+            .get(&block2d_id)
+            .filter(|name| {
+                let upper = name.to_ascii_uppercase();
+                if name.trim().is_empty()
+                    || upper == "*MODEL_SPACE"
+                    || upper.starts_with("*PAPER_SPACE")
+                {
+                    return false;
+                }
+                let blk = doc.blocks.get(name.as_str()).or_else(|| {
+                    doc.blocks
+                        .iter()
+                        .find(|(k, b)| {
+                            k.eq_ignore_ascii_case(name) || b.name.eq_ignore_ascii_case(name)
+                        })
+                        .map(|(_, b)| b)
+                });
+                blk.is_some_and(|b| {
+                    b.entities
+                        .iter()
+                        .any(crate::aec::entity_is_drawable_block_content)
+                })
+            })
+            .cloned()
+    } else {
+        None
+    };
+
+    let ext = parse_opening_ext(raw, &cur, open_ver, open_type);
 
     Ok(OpeningDescriptor {
         handle: common.handle,
         common: common.clone(),
         center_pt,
         width: if width > 1.0e-3 { width } else { 900.0 },
+        rot_or_frame: if rot_or_frame.is_finite() {
+            rot_or_frame
+        } else {
+            0.0
+        },
         dir_vec,
         swing_mask,
         open_type,
-        leaf_ratio: if leaf_ratio > 0.05 && leaf_ratio < 0.95 {
-            leaf_ratio
+        leaf_ratio: if raw_leaf_ratio.is_finite() {
+            raw_leaf_ratio
         } else {
-            0.5
+            0.0
         },
         label,
+        block2d_name,
+        label_h_paper: ext.as_ref().and_then(|e| e.label_h_paper),
+        explicit_label_rot: ext.as_ref().and_then(|e| e.explicit_label_rot),
+        show_label: ext.as_ref().is_none_or(|e| e.show_label),
+        has_ext: ext.is_some() && open_ver >= 2,
         host_wall_id,
         unit_scale: header.paper_scale(),
     })
@@ -1402,6 +1535,23 @@ pub fn emit_opening_geometry(
         200.0
     }) * 0.5;
 
+    let dp_mag = op.dir_vec[0].hypot(op.dir_vec[1]);
+    let cp_mag = op.center_pt[0].hypot(op.center_pt[1]);
+    let dp_is_dir_vec =
+        !op.has_ext && dp_mag > 1.0e-6 && dp_mag <= 100.0 && op.dir_vec[2].abs() <= 1.0e-3;
+    let dp_is_origin_unset = !op.has_ext && dp_mag <= 1.0e-6 && cp_mag > 100.0;
+    let dp_dx = op.dir_vec[0] - op.center_pt[0];
+    let dp_dy = op.dir_vec[1] - op.center_pt[1];
+    let dp_dist = dp_dx.hypot(dp_dy);
+    let dp_min = if op.has_ext { 0.01 * w } else { 10.0 };
+    let dp_max = if op.has_ext {
+        25.0 * w.max(800.0)
+    } else {
+        20_000.0
+    };
+    let dp_is_anchor =
+        !dp_is_dir_vec && !dp_is_origin_unset && dp_dist > dp_min && dp_dist < dp_max;
+
     let (tx, ty) = if let Some([dx, dy]) = wall_dir_override {
         let l = dx.hypot(dy);
         if l > 1.0e-6 {
@@ -1409,13 +1559,15 @@ pub fn emit_opening_geometry(
         } else {
             (1.0, 0.0)
         }
+    } else if dp_is_dir_vec {
+        (op.dir_vec[0] / dp_mag, op.dir_vec[1] / dp_mag)
+    } else if op.rot_or_frame.is_finite() && (0.0..=TAU + 0.01).contains(&op.rot_or_frame) {
+        let (sa, ca) = op.rot_or_frame.sin_cos();
+        (ca, sa)
+    } else if dp_dist > 1.0e-6 {
+        (dp_dx / dp_dist, dp_dy / dp_dist)
     } else {
-        let l = op.dir_vec[0].hypot(op.dir_vec[1]);
-        if l > 1.0e-6 {
-            (op.dir_vec[0] / l, op.dir_vec[1] / l)
-        } else {
-            (1.0, 0.0)
-        }
+        (1.0, 0.0)
     };
     let nx = -ty;
     let ny = tx;
@@ -1428,152 +1580,209 @@ pub fn emit_opening_geometry(
     out.push(make_line(&op.common, pt(-hw, -ht), pt(-hw, ht), z));
     out.push(make_line(&op.common, pt(hw, -ht), pt(hw, ht), z));
 
-    let swing_sign = if (op.swing_mask & 1) != 0 { -1.0 } else { 1.0 };
+    let dot_t = dp_dx * tx + dp_dy * ty;
+    let dot_n = dp_dx * nx + dp_dy * ny;
+    let dot_n_thresh = if op.has_ext { 1.0e-3 * w } else { 1.0 };
+    let swing_sign = if dp_is_anchor && dot_n.abs() > dot_n_thresh {
+        if dot_n >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        }
+    } else if (op.swing_mask & 1) != 0 {
+        -1.0
+    } else {
+        1.0
+    };
     let base_angle = ty.atan2(tx);
 
-    match op.open_type {
-        // Swing door (0) or unequal double door (7)
-        0 | 7 => {
-            if op.open_type == 7 || (op.swing_mask & 2) != 0 {
-                // Double door leaves
-                let w1 = w * op.leaf_ratio;
-                let w2 = w - w1;
-                let hinge1 = pt(-hw, swing_sign * ht);
-                let leaf1_tip = pt(-hw, swing_sign * (ht + w1));
-                out.push(make_line(&op.common, hinge1, leaf1_tip, z));
-                let (a0, a1) = if swing_sign > 0.0 {
-                    (base_angle, base_angle + FRAC_PI_2)
+    if let Some(ref block_name) = op.block2d_name {
+        let hinge_flip = if (op.swing_mask & 2) != 0 { -1.0 } else { 1.0 };
+        out.push(CadEntity {
+            common: op.common.clone(),
+            kind: CadEntityKind::Insert {
+                block_name: block_name.clone(),
+                ins_pt: [cx, cy, z],
+                scale: [w * hinge_flip, swing_sign * w, 1.0],
+                rotation_rad: base_angle,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        });
+    } else {
+        match op.open_type {
+            // Swing door (0) or unequal double door (7)
+            0 | 7 => {
+                let is_double = if op.open_type == 7 {
+                    true
                 } else {
-                    (base_angle - FRAC_PI_2, base_angle)
+                    op.leaf_ratio.is_finite() && op.leaf_ratio > 0.1 && op.leaf_ratio < 0.9
                 };
-                out.push(CadEntity {
-                    common: op.common.clone(),
-                    kind: CadEntityKind::Arc {
-                        center: [hinge1[0], hinge1[1], z],
-                        radius: w1,
-                        start_angle_rad: a0,
-                        end_angle_rad: a1,
-                    },
-                });
+                if is_double {
+                    // Double door leaves
+                    let ratio = if op.leaf_ratio.is_finite()
+                        && op.leaf_ratio > 0.05
+                        && op.leaf_ratio < 0.95
+                    {
+                        op.leaf_ratio
+                    } else {
+                        0.5
+                    };
+                    let w1 = w * ratio;
+                    let w2 = w - w1;
+                    let hinge1 = pt(-hw, swing_sign * ht);
+                    let leaf1_tip = pt(-hw, swing_sign * (ht + w1));
+                    out.push(make_line(&op.common, hinge1, leaf1_tip, z));
+                    let (a0, a1) = if swing_sign > 0.0 {
+                        (base_angle, base_angle + FRAC_PI_2)
+                    } else {
+                        (base_angle - FRAC_PI_2, base_angle)
+                    };
+                    out.push(CadEntity {
+                        common: op.common.clone(),
+                        kind: CadEntityKind::Arc {
+                            center: [hinge1[0], hinge1[1], z],
+                            radius: w1,
+                            start_angle_rad: a0,
+                            end_angle_rad: a1,
+                        },
+                    });
 
-                let hinge2 = pt(hw, swing_sign * ht);
-                let leaf2_tip = pt(hw, swing_sign * (ht + w2));
-                out.push(make_line(&op.common, hinge2, leaf2_tip, z));
-                let (b0, b1) = if swing_sign > 0.0 {
-                    (base_angle + FRAC_PI_2, base_angle + PI)
+                    let hinge2 = pt(hw, swing_sign * ht);
+                    let leaf2_tip = pt(hw, swing_sign * (ht + w2));
+                    out.push(make_line(&op.common, hinge2, leaf2_tip, z));
+                    let (b0, b1) = if swing_sign > 0.0 {
+                        (base_angle + FRAC_PI_2, base_angle + PI)
+                    } else {
+                        (base_angle - PI, base_angle - FRAC_PI_2)
+                    };
+                    out.push(CadEntity {
+                        common: op.common.clone(),
+                        kind: CadEntityKind::Arc {
+                            center: [hinge2[0], hinge2[1], z],
+                            radius: w2,
+                            start_angle_rad: b0,
+                            end_angle_rad: b1,
+                        },
+                    });
                 } else {
-                    (base_angle - PI, base_angle - FRAC_PI_2)
-                };
-                out.push(CadEntity {
-                    common: op.common.clone(),
-                    kind: CadEntityKind::Arc {
-                        center: [hinge2[0], hinge2[1], z],
-                        radius: w2,
-                        start_angle_rad: b0,
-                        end_angle_rad: b1,
-                    },
-                });
-            } else {
-                // Single swing door leaf + 90 deg arc
-                let hinge = pt(-hw, swing_sign * ht);
-                let leaf_tip = pt(-hw, swing_sign * (ht + w));
-                out.push(make_line(&op.common, hinge, leaf_tip, z));
-                let (a0, a1) = if swing_sign > 0.0 {
-                    (base_angle, base_angle + FRAC_PI_2)
-                } else {
-                    (base_angle - FRAC_PI_2, base_angle)
-                };
-                out.push(CadEntity {
-                    common: op.common.clone(),
-                    kind: CadEntityKind::Arc {
-                        center: [hinge[0], hinge[1], z],
-                        radius: w,
-                        start_angle_rad: a0,
-                        end_angle_rad: a1,
-                    },
-                });
+                    // Single swing door leaf + 90 deg arc
+                    let hinge = pt(-hw, swing_sign * ht);
+                    let leaf_tip = pt(-hw, swing_sign * (ht + w));
+                    out.push(make_line(&op.common, hinge, leaf_tip, z));
+                    let (a0, a1) = if swing_sign > 0.0 {
+                        (base_angle, base_angle + FRAC_PI_2)
+                    } else {
+                        (base_angle - FRAC_PI_2, base_angle)
+                    };
+                    out.push(CadEntity {
+                        common: op.common.clone(),
+                        kind: CadEntityKind::Arc {
+                            center: [hinge[0], hinge[1], z],
+                            radius: w,
+                            start_angle_rad: a0,
+                            end_angle_rad: a1,
+                        },
+                    });
+                }
             }
-        }
-        // Standard window: sill lines (±W/2) + double glass lines (±W/6)
-        1 => {
-            let glass_off = ht / 3.0;
-            out.push(make_line(&op.common, pt(-hw, ht), pt(hw, ht), z));
-            out.push(make_line(&op.common, pt(-hw, -ht), pt(hw, -ht), z));
-            out.push(make_line(
-                &op.common,
-                pt(-hw, glass_off),
-                pt(hw, glass_off),
-                z,
-            ));
-            out.push(make_line(
-                &op.common,
-                pt(-hw, -glass_off),
-                pt(hw, -glass_off),
-                z,
-            ));
-        }
-        // Sliding door/window: staggered 0.55 * width tracks at ±W/8
-        2 => {
-            let track_off = ht * 0.25;
-            let leaf_w = w * 0.55;
-            out.push(make_line(
-                &op.common,
-                pt(-hw, track_off),
-                pt(-hw + leaf_w, track_off),
-                z,
-            ));
-            out.push(make_line(
-                &op.common,
-                pt(hw - leaf_w, -track_off),
-                pt(hw, -track_off),
-                z,
-            ));
-        }
-        // Empty hole: jambs only
-        3 => {}
-        // Bay window: U-shaped projection + glazing
-        4 => {
-            let proj = ht * 2.5;
-            let outer = vec![
-                CadPolylineVertex {
-                    x: pt(-hw, ht)[0],
-                    y: pt(-hw, ht)[1],
-                    bulge: 0.0,
-                },
-                CadPolylineVertex {
-                    x: pt(-hw, ht + proj)[0],
-                    y: pt(-hw, ht + proj)[1],
-                    bulge: 0.0,
-                },
-                CadPolylineVertex {
-                    x: pt(hw, ht + proj)[0],
-                    y: pt(hw, ht + proj)[1],
-                    bulge: 0.0,
-                },
-                CadPolylineVertex {
-                    x: pt(hw, ht)[0],
-                    y: pt(hw, ht)[1],
-                    bulge: 0.0,
-                },
-            ];
-            out.push(make_polyline(&op.common, outer, false, 0.0, z));
-            out.push(make_line(&op.common, pt(-hw, -ht), pt(hw, -ht), z));
-        }
-        // Roller shutter / revolving door / other: sill + center line
-        _ => {
-            out.push(make_line(&op.common, pt(-hw, 0.0), pt(hw, 0.0), z));
-            out.push(make_line(&op.common, pt(-hw, ht), pt(hw, ht), z));
-            out.push(make_line(&op.common, pt(-hw, -ht), pt(hw, -ht), z));
+            // Standard window: sill lines (±W/2) + double glass lines (±W/6)
+            1 => {
+                let glass_off = ht / 3.0;
+                out.push(make_line(&op.common, pt(-hw, ht), pt(hw, ht), z));
+                out.push(make_line(&op.common, pt(-hw, -ht), pt(hw, -ht), z));
+                out.push(make_line(
+                    &op.common,
+                    pt(-hw, glass_off),
+                    pt(hw, glass_off),
+                    z,
+                ));
+                out.push(make_line(
+                    &op.common,
+                    pt(-hw, -glass_off),
+                    pt(hw, -glass_off),
+                    z,
+                ));
+            }
+            // Sliding door/window: staggered 0.55 * width tracks at ±W/8
+            2 => {
+                let track_off = ht * 0.25;
+                let leaf_w = w * 0.55;
+                out.push(make_line(
+                    &op.common,
+                    pt(-hw, track_off),
+                    pt(-hw + leaf_w, track_off),
+                    z,
+                ));
+                out.push(make_line(
+                    &op.common,
+                    pt(hw - leaf_w, -track_off),
+                    pt(hw, -track_off),
+                    z,
+                ));
+            }
+            // Empty hole: jambs only
+            3 => {}
+            // Bay window: U-shaped projection + glazing
+            4 => {
+                let proj = ht * 2.5;
+                let outer = vec![
+                    CadPolylineVertex {
+                        x: pt(-hw, ht)[0],
+                        y: pt(-hw, ht)[1],
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: pt(-hw, ht + proj)[0],
+                        y: pt(-hw, ht + proj)[1],
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: pt(hw, ht + proj)[0],
+                        y: pt(hw, ht + proj)[1],
+                        bulge: 0.0,
+                    },
+                    CadPolylineVertex {
+                        x: pt(hw, ht)[0],
+                        y: pt(hw, ht)[1],
+                        bulge: 0.0,
+                    },
+                ];
+                out.push(make_polyline(&op.common, outer, false, 0.0, z));
+                out.push(make_line(&op.common, pt(-hw, -ht), pt(hw, -ht), z));
+            }
+            // Roller shutter / revolving door / other: sill + center line
+            _ => {
+                out.push(make_line(&op.common, pt(-hw, 0.0), pt(hw, 0.0), z));
+                out.push(make_line(&op.common, pt(-hw, ht), pt(hw, ht), z));
+                out.push(make_line(&op.common, pt(-hw, -ht), pt(hw, -ht), z));
+            }
         }
     }
 
-    if !op.label.trim().is_empty() {
-        let mut rot = base_angle;
-        if rot > FRAC_PI_2 || rot <= -FRAC_PI_2 {
-            rot += PI;
-        }
-        let text_h = (2.5 * op.unit_scale).max(120.0);
-        let label_pos = pt(0.0, swing_sign * (ht + text_h * 0.8));
+    if op.show_label && !op.label.trim().is_empty() {
+        let text_h = op
+            .label_h_paper
+            .map(|lh| to_wcs_sym_size(lh, 2.5, op.unit_scale))
+            .unwrap_or_else(|| (2.5 * op.unit_scale).max(120.0));
+        let (label_pos, rot) = if dp_is_anchor {
+            let r = if let Some(exp_rot) = op.explicit_label_rot {
+                normalize_upright_angle(exp_rot)
+            } else if dot_n.abs() > dot_t.abs() {
+                0.0
+            } else {
+                normalize_upright_angle(base_angle)
+            };
+            ([op.dir_vec[0], op.dir_vec[1]], r)
+        } else {
+            (
+                pt(0.0, swing_sign * (ht + text_h * 0.8)),
+                normalize_upright_angle(base_angle),
+            )
+        };
         out.push(make_text(
             &op.common,
             label_pos,
@@ -2267,6 +2476,45 @@ fn parse_dimension(
     Ok(out)
 }
 
+/// Converts a symbol annotation size from paper mm or world units into WCS mm,
+/// preventing double-scaling when the field is already stored in world units.
+fn to_wcs_sym_size(raw_h: f64, default_paper_mm: f64, s: f64) -> f64 {
+    if !raw_h.is_finite() || raw_h <= 1.0e-4 {
+        default_paper_mm * s
+    } else if raw_h <= 25.0 {
+        raw_h * s
+    } else if raw_h <= 50.0 * s {
+        raw_h
+    } else {
+        default_paper_mm * s
+    }
+}
+
+/// Replaces dual-elevation `"&="` separators and numeric-bounded `'&'` separators
+/// with spaces while preserving literal `'&'` in descriptive text overrides.
+fn format_elevation_override(raw: &str) -> String {
+    let decoded = decode_cad_unicode_escapes(raw).replace("&=", " ");
+    if !decoded.contains('&') {
+        return decoded;
+    }
+    let chars: Vec<char> = decoded.chars().collect();
+    let mut out = String::with_capacity(decoded.len());
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '&' {
+            let prev_ok = i > 0 && chars[i - 1].is_ascii_digit();
+            let next_ok = i + 1 < chars.len()
+                && (chars[i + 1].is_ascii_digit()
+                    || matches!(chars[i + 1], '+' | '-' | '\u{00B1}'));
+            if prev_ok && next_ok {
+                out.push(' ');
+                continue;
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn parse_elevation(
     raw: &mut AecBitStreamReader<'_>,
     header: &AecEntityHeader,
@@ -2283,40 +2531,42 @@ fn parse_elevation(
     let base_pt = cur.read_point2d(raw)?;
     let override_str = raw.read_string()?;
     let elev_val = cur.read_f64(raw)?;
-    let leader_len = if (flags & 4) != 0 {
+    let _unit_factor = if elev_ver > 1 && raw.remaining_bits() >= 2 {
+        cur.read_f64(raw).unwrap_or(1000.0)
+    } else {
+        1000.0
+    };
+    let leader_len = if (flags & 4) != 0 && raw.remaining_bits() >= 2 {
         cur.read_f64(raw)?
     } else {
         12.0
     };
-    let rot_angle = if (flags & 8) != 0 {
-        cur.read_f64(raw)?
+    let rot_angle = if (flags & 8) != 0 && raw.remaining_bits() >= 2 {
+        let r = cur.read_f64(raw)?;
+        if r.is_finite() {
+            r
+        } else {
+            0.0
+        }
     } else {
         0.0
     };
-    let tri_h = if elev_ver > 1 && raw.remaining_bits() >= 2 {
-        let v = cur.read_f64(raw).unwrap_or(3.0);
-        if v > 1.0e-4 {
-            v
-        } else {
-            3.0
-        }
-    } else {
-        3.0
-    };
 
     let s = header.paper_scale();
-    let h = tri_h * s;
-    let shelf = (if leader_len.abs() > 1.0e-4 {
-        leader_len
+    let text_h = to_wcs_sym_size(symb.text_height, 3.5, s);
+    let h = (text_h * 0.86).clamp(1.2 * s, 12.0 * s);
+    let shelf = if !leader_len.is_finite() || leader_len.abs() <= 1.0e-4 {
+        12.0 * s
+    } else if leader_len.abs() <= 200.0 {
+        leader_len * s
     } else {
-        12.0
-    }) * s;
-    let text_h = symb.text_height * s;
+        leader_len
+    };
     let style = resolve_style_name(doc, symb.text_style_id);
     let z = header.base_elev;
 
     let label = if !override_str.trim().is_empty() {
-        override_str
+        format_elevation_override(&override_str)
     } else if elev_val.abs() < 5.0e-4 {
         "±0.000".to_string()
     } else {
@@ -2331,26 +2581,29 @@ fn parse_elevation(
         ]
     };
 
+    let mut line_common = common.clone();
+    line_common.linetype = "Continuous".to_string();
+
     let mut out = Vec::new();
     let plan_style = (flags & 0x10) != 0;
     if plan_style {
         // Planar target circle + crosshairs + label
         let r = h * 0.6;
         out.push(CadEntity {
-            common: common.clone(),
+            common: line_common.clone(),
             kind: CadEntityKind::Circle {
                 center: [base_pt[0], base_pt[1], z],
                 radius: r,
             },
         });
         out.push(make_line(
-            common,
+            &line_common,
             xform(-r * 1.4, 0.0),
             xform(r * 1.4, 0.0),
             z,
         ));
         out.push(make_line(
-            common,
+            &line_common,
             xform(0.0, -r * 1.4),
             xform(0.0, r * 1.4),
             z,
@@ -2372,9 +2625,9 @@ fn parse_elevation(
         let left_top = xform(-h, h);
         let right_top = xform(h, h);
         let shelf_end = xform(h + shelf, h);
-        out.push(make_line(common, base_pt, left_top, z));
-        out.push(make_line(common, base_pt, right_top, z));
-        out.push(make_line(common, left_top, shelf_end, z));
+        out.push(make_line(&line_common, base_pt, left_top, z));
+        out.push(make_line(&line_common, base_pt, right_top, z));
+        out.push(make_line(&line_common, left_top, shelf_end, z));
         out.push(make_text(
             common,
             xform(h + shelf * 0.15, h + text_h * 0.25),
@@ -3471,6 +3724,60 @@ fn parse_block_insert(
     }])
 }
 
+/// Maximum number of stacked text lines emitted for a single MultiLeader top or bottom label.
+const MAX_MULTILEADER_LINES: usize = 32;
+
+/// Decodes CAD `\U+XXXX` (4-hex-digit BMP Unicode scalar) escape sequences.
+fn decode_cad_unicode_escapes(input: &str) -> String {
+    if !input.contains("\\U+") && !input.contains("\\u+") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        if bytes[i] == b'\\'
+            && i + 7 <= len
+            && (bytes[i + 1] == b'U' || bytes[i + 1] == b'u')
+            && bytes[i + 2] == b'+'
+        {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 3..i + 7]) {
+                if hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Some(ch) = u32::from_str_radix(hex, 16).ok().and_then(char::from_u32) {
+                        out.push(ch);
+                        i += 7;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Splits a MultiLeader string on `\r\n`, `\n`, `\r`, and CAD `\P` paragraph breaks,
+/// decoding `\U+XXXX` escapes and capping to `MAX_MULTILEADER_LINES`.
+fn split_multileader_lines(raw: &str) -> Vec<String> {
+    let decoded = decode_cad_unicode_escapes(raw);
+    let normalized = decoded
+        .replace("\r\n", "\n")
+        .replace("\\P", "\n")
+        .replace('\r', "\n");
+    let mut lines: Vec<String> = normalized
+        .split('\n')
+        .take(MAX_MULTILEADER_LINES)
+        .map(ToString::to_string)
+        .collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines
+}
+
 fn parse_multileader(
     raw: &mut AecBitStreamReader<'_>,
     header: &AecEntityHeader,
@@ -3486,7 +3793,7 @@ fn parse_multileader(
     let _ml_flags = cur.read_u8(raw)?;
     let shelf_pt = cur.read_point2d(raw)?;
     let shelf_len_paper = cur.read_f64(raw)?;
-    let _align_or_rot = cur.read_u8(raw)?;
+    let pre_arrow_type = cur.read_u8(raw)?;
     let top_str = raw.read_string()?;
     let bottom_str = raw.read_string()?;
     let n_pts = usize::from(cur.read_u8(raw)?);
@@ -3504,27 +3811,44 @@ fn parse_multileader(
         target_pts.push(cur.read_point2d(raw)?);
     }
     let arrow_size_paper = if raw.remaining_bits() >= 2 {
-        cur.read_f64(raw).unwrap_or(1.5)
+        match cur.read_f64(raw) {
+            Ok(v) if v.is_finite() && (0.1..=20.0).contains(&v) => v,
+            _ => 1.5,
+        }
     } else {
         1.5
     };
-    let text_gap_paper = if raw.remaining_bits() >= 2 {
-        cur.read_f64(raw).unwrap_or(1.0)
+    let (arrow_type, legacy_gap_paper) = if pre_arrow_type == 0 && raw.remaining_bits() >= 2 {
+        match cur.read_f64(raw) {
+            Ok(g) if g.is_finite() && (0.0..=20.0).contains(&g) => {
+                let tail_arrow = if raw.remaining_bits() >= 2 {
+                    match cur.read_u8(raw) {
+                        Ok(t) if (1..=4).contains(&t) => t,
+                        _ => 0,
+                    }
+                } else {
+                    0
+                };
+                (tail_arrow, Some(g))
+            }
+            _ => (pre_arrow_type, None),
+        }
     } else {
-        1.0
+        (pre_arrow_type, None)
     };
-    let arrow_type = if raw.remaining_bits() >= 2 {
-        cur.read_u8(raw).unwrap_or(1)
-    } else {
-        1
-    };
+
+    let top_lines = split_multileader_lines(&top_str);
+    let bottom_lines = split_multileader_lines(&bottom_str);
 
     let s = header.paper_scale();
     let text_h = symb.text_height * s;
-    let max_chars = top_str
-        .chars()
-        .count()
-        .max(bottom_str.chars().count())
+    let bot_h = 0.9 * text_h;
+    let max_chars = top_lines
+        .iter()
+        .chain(bottom_lines.iter())
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(2)
         .max(2);
     let has_explicit_shelf = shelf_len_paper.is_finite() && shelf_len_paper.abs() > 1.0e-6;
     let shelf_len = if !has_explicit_shelf {
@@ -3534,7 +3858,6 @@ fn parse_multileader(
     } else {
         shelf_len_paper
     };
-    let gap = text_gap_paper.abs().max(0.5) * s;
     let arrow_r = arrow_size_paper.abs() * s * 0.5;
     let style = resolve_style_name(doc, symb.text_style_id);
     let base_wf = if symb.width_factor.is_finite() && symb.width_factor > 1.0e-4 {
@@ -3553,13 +3876,18 @@ fn parse_multileader(
     } else {
         0.7
     };
-    let avail = (shelf_len.abs() - 2.0 * gap).max(text_h);
-    let fit_wf = |text: &str| -> f64 {
+    let gap_wcs = legacy_gap_paper.map_or(0.0, |g| g * s);
+    let avail = if legacy_gap_paper.is_some() && shelf_len.abs() > 2.0 * gap_wcs + text_h {
+        (shelf_len.abs() - 2.0 * gap_wcs).max(text_h)
+    } else {
+        (shelf_len.abs() * 0.96).max(text_h)
+    };
+    let fit_wf = |text: &str, h: f64| -> f64 {
         if !has_explicit_shelf {
             return base_wf;
         }
         let chars = text.chars().count().max(1) as f64;
-        let est_w = chars * 0.75 * text_h * base_wf;
+        let est_w = chars * 0.75 * h * base_wf;
         if est_w > avail && est_w > 1.0e-6 {
             if base_wf <= 0.40 {
                 base_wf
@@ -3572,16 +3900,19 @@ fn parse_multileader(
     };
     let z = header.base_elev;
 
+    let mut line_common = common.clone();
+    line_common.linetype = "Continuous".to_string();
+
     let mut out = Vec::new();
     let shelf_end = [shelf_pt[0] + shelf_len, shelf_pt[1]];
 
     // Leader segments + optional dot/tick arrow
     for tp in &target_pts {
-        out.push(make_line(common, *tp, shelf_pt, z));
+        out.push(make_line(&line_common, *tp, shelf_pt, z));
         if arrow_r > 1.0e-4 && arrow_type != 0 {
             if arrow_type == 1 {
                 out.push(CadEntity {
-                    common: common.clone(),
+                    common: line_common.clone(),
                     kind: CadEntityKind::Circle {
                         center: [tp[0], tp[1], z],
                         radius: arrow_r,
@@ -3590,7 +3921,7 @@ fn parse_multileader(
             } else {
                 let d = arrow_r;
                 out.push(make_line(
-                    common,
+                    &line_common,
                     [tp[0] - d, tp[1] - d],
                     [tp[0] + d, tp[1] + d],
                     z,
@@ -3600,19 +3931,24 @@ fn parse_multileader(
     }
 
     // Horizontal shelf
-    out.push(make_line(common, shelf_pt, shelf_end, z));
+    out.push(make_line(&line_common, shelf_pt, shelf_end, z));
 
-    let text_x = shelf_pt[0].min(shelf_end[0]) + gap;
+    let text_x = shelf_pt[0].min(shelf_end[0]) + gap_wcs;
     let mut text_common = common.clone();
     if (1..=255).contains(&symb.text_color) {
         text_common.color = CadColor::Aci(symb.text_color as u8);
     }
 
-    if !top_str.trim().is_empty() {
-        let wf = fit_wf(&top_str);
+    let n_top = top_lines.len();
+    for (idx, line) in top_lines.into_iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let wf = fit_wf(&line, text_h);
+        let y = shelf_pt[1] + 0.2 * text_h + ((n_top - 1 - idx) as f64) * 1.25 * text_h;
         out.push(make_text(
             &text_common,
-            [text_x, shelf_pt[1] + gap],
+            [text_x, y],
             z,
             text_h,
             0.0,
@@ -3620,22 +3956,26 @@ fn parse_multileader(
             0,
             0,
             style.clone(),
-            top_str,
+            line,
         ));
     }
-    if !bottom_str.trim().is_empty() {
-        let wf = fit_wf(&bottom_str);
+    for (idx, line) in bottom_lines.into_iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let wf = fit_wf(&line, bot_h);
+        let y = shelf_pt[1] - 1.15 * bot_h - (idx as f64) * 1.25 * bot_h;
         out.push(make_text(
             &text_common,
-            [text_x, shelf_pt[1] - gap - text_h],
+            [text_x, y],
             z,
-            text_h,
+            bot_h,
             0.0,
             wf,
             0,
             0,
-            style,
-            bottom_str,
+            style.clone(),
+            line,
         ));
     }
 
@@ -3832,6 +4172,24 @@ fn parse_drawing_name(
     Ok(out)
 }
 
+/// Normalizes a text rotation angle into `(-FRAC_PI_2, FRAC_PI_2]` so vertical
+/// annotations (`±90°`) always read upright at `+FRAC_PI_2`.
+fn normalize_upright_angle(angle_rad: f64) -> f64 {
+    if !angle_rad.is_finite() {
+        return 0.0;
+    }
+    let mut a = angle_rad.rem_euclid(TAU);
+    if a > PI {
+        a -= TAU;
+    }
+    if a > FRAC_PI_2 + 1.0e-6 {
+        a -= PI;
+    } else if a <= -FRAC_PI_2 + 1.0e-6 {
+        a += PI;
+    }
+    a
+}
+
 fn parse_arrow(
     raw: &mut AecBitStreamReader<'_>,
     header: &AecEntityHeader,
@@ -3878,6 +4236,9 @@ fn parse_arrow(
     let z = header.base_elev;
     let mut out = Vec::with_capacity(4);
 
+    let mut line_common = common.clone();
+    line_common.linetype = "Continuous".to_string();
+
     let verts: Vec<CadPolylineVertex> = loop_2d
         .vertices
         .iter()
@@ -3887,9 +4248,16 @@ fn parse_arrow(
             bulge: v.bulge,
         })
         .collect();
-    out.push(make_polyline(common, verts, loop_2d.is_closed, 0.0, z));
+    out.push(make_polyline(
+        &line_common,
+        verts,
+        loop_2d.is_closed,
+        0.0,
+        z,
+    ));
 
     let n = loop_2d.vertices.len();
+    let start_pt = loop_2d.vertices[0].pt;
     let prev = &loop_2d.vertices[n - 2];
     let tip = loop_2d.vertices[n - 1].pt;
     let dx = tip[0] - prev.pt[0];
@@ -3916,7 +4284,7 @@ fn parse_arrow(
         let p1 = [base[0] + half_w * nrm[0], base[1] + half_w * nrm[1]];
         let p2 = [base[0] - half_w * nrm[0], base[1] - half_w * nrm[1]];
         out.push(CadEntity {
-            common: common.clone(),
+            common: line_common,
             kind: CadEntityKind::Solid {
                 elevation: z,
                 corners: [tip, p1, p2, p2],
@@ -3924,7 +4292,24 @@ fn parse_arrow(
         });
     }
 
-    let text_h = symb.text_height * s;
+    let (dir_dx, dir_dy) = {
+        let odx = tip[0] - start_pt[0];
+        let ody = tip[1] - start_pt[1];
+        if odx.hypot(ody) > 1.0e-6 {
+            (odx, ody)
+        } else {
+            (dx, dy)
+        }
+    };
+    let label_rot = if dir_dx.hypot(dir_dy) > 1.0e-6 {
+        normalize_upright_angle(dir_dy.atan2(dir_dx))
+    } else {
+        0.0
+    };
+    let (sin_l, cos_l) = label_rot.sin_cos();
+    let l_nrm = [-sin_l, cos_l];
+
+    let text_h = to_wcs_sym_size(symb.text_height, 3.0, s);
     let style = resolve_style_name(doc, symb.text_style_id);
     let wf = if symb.width_factor.is_finite() && symb.width_factor > 1.0e-4 {
         symb.width_factor
@@ -3936,14 +4321,31 @@ fn parse_arrow(
         text_common.color = CadColor::Aci(symb.text_color as u8);
     }
 
-    if !label_str.trim().is_empty() {
+    let min_vertex_hypot = loop_2d
+        .vertices
+        .iter()
+        .map(|v| v.pt[0].hypot(v.pt[1]))
+        .fold(f64::INFINITY, f64::min);
+    let all_verts_far_from_origin = min_vertex_hypot > 1000.0_f64.max(5.0 * text_h);
+    let mid = [0.5 * (start_pt[0] + tip[0]), 0.5 * (start_pt[1] + tip[1])];
+    let has_top = !label_str.trim().is_empty();
+    let emit_bottom = has_bottom && !bottom_str.trim().is_empty();
+
+    let mut top_xy = [text_pos[0], text_pos[1]];
+    if has_top {
         validate_aec_pt3(text_pos)?;
+        if all_verts_far_from_origin && top_xy[0].hypot(top_xy[1]) < 1.0e-6 {
+            top_xy = [
+                mid[0] + l_nrm[0] * (0.8 * text_h),
+                mid[1] + l_nrm[1] * (0.8 * text_h),
+            ];
+        }
         out.push(make_text(
             &text_common,
-            [text_pos[0], text_pos[1]],
+            top_xy,
             z,
             text_h,
-            0.0,
+            label_rot,
             wf,
             1,
             2,
@@ -3951,14 +4353,27 @@ fn parse_arrow(
             label_str,
         ));
     }
-    if has_bottom && !bottom_str.trim().is_empty() {
+    if emit_bottom {
         validate_aec_pt3(bottom_pos)?;
+        let mut bot_xy = [bottom_pos[0], bottom_pos[1]];
+        if all_verts_far_from_origin && bot_xy[0].hypot(bot_xy[1]) < 1.0e-6 {
+            bot_xy = [
+                mid[0] - l_nrm[0] * (0.8 * text_h),
+                mid[1] - l_nrm[1] * (0.8 * text_h),
+            ];
+        }
+        if has_top && (bot_xy[0] - top_xy[0]).hypot(bot_xy[1] - top_xy[1]) < 0.5 * text_h {
+            bot_xy = [
+                top_xy[0] - l_nrm[0] * (1.2 * text_h),
+                top_xy[1] - l_nrm[1] * (1.2 * text_h),
+            ];
+        }
         out.push(make_text(
             &text_common,
-            [bottom_pos[0], bottom_pos[1]],
+            bot_xy,
             z,
             text_h,
-            0.0,
+            label_rot,
             wf,
             1,
             2,

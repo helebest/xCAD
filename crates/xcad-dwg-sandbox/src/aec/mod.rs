@@ -126,6 +126,18 @@ fn decode_proxy_fallback(
     AecExpandOutput::default()
 }
 
+/// Returns `true` if `ent` represents drawable block content (i.e. anything other than an
+/// unexpandable unknown `CustomProxy` without valid proxy graphics).
+#[inline]
+pub(crate) fn entity_is_drawable_block_content(ent: &CadEntity) -> bool {
+    !matches!(
+        &ent.kind,
+        CadEntityKind::CustomProxy(c)
+            if c.proxy_graphics.len() <= 8
+                && AecClassKind::from_dxf_name(&c.dxf_class_name).is_none()
+    )
+}
+
 /// Expands all custom and proxy entities across every `CadBlock` and `CadLayout` in `doc`,
 /// executing wall-opening/column clipping and `rstar` MEP crossing resolution ONCE per block
 /// definition and ONCE per layout, preserving source draw order, bounding cumulative expanded
@@ -170,11 +182,56 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
             )
         })
     });
+    let needs_block_presence = !has_sheet
+        && (doc.blocks.values().any(|b| {
+            b.entities.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    CadEntityKind::CustomProxy(c)
+                        if matches!(
+                            AecClassKind::from_dxf_name(&c.dxf_class_name),
+                            Some(AecClassKind::Opening | AecClassKind::GroupOpening)
+                        )
+                )
+            })
+        }) || doc.layouts.iter().any(|l| {
+            l.entities.iter().any(|e| {
+                matches!(
+                    &e.kind,
+                    CadEntityKind::CustomProxy(c)
+                        if matches!(
+                            AecClassKind::from_dxf_name(&c.dxf_class_name),
+                            Some(AecClassKind::Opening | AecClassKind::GroupOpening)
+                        )
+                )
+            })
+        }));
     let snapshot_blocks = if has_sheet {
         doc.blocks
             .iter()
             .filter(|(k, _)| !layout_block_names.contains(&k.to_ascii_uppercase()))
             .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    } else if needs_block_presence {
+        doc.blocks
+            .iter()
+            .filter(|(k, _)| !layout_block_names.contains(&k.to_ascii_uppercase()))
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    crate::ir::CadBlock {
+                        name: v.name.clone(),
+                        base_pt: v.base_pt,
+                        entities: v
+                            .entities
+                            .iter()
+                            .find(|e| entity_is_drawable_block_content(e))
+                            .cloned()
+                            .into_iter()
+                            .collect(),
+                    },
+                )
+            })
             .collect()
     } else {
         std::collections::BTreeMap::new()
