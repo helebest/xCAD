@@ -1017,6 +1017,7 @@ impl StorageRepo {
         }
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1277,6 +1278,7 @@ impl StorageRepo {
         }
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1296,6 +1298,7 @@ impl StorageRepo {
             insert_tile_row(&tx, tile)?;
         }
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1327,6 +1330,7 @@ impl StorageRepo {
                 i64::from(tile_id),
             ],
         )?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1337,6 +1341,7 @@ impl StorageRepo {
             "UPDATE xcad_layout_tiles SET state = 'failed' WHERE layout_id = ?1 AND tile_id = ?2",
             params![layout_id, i64::from(tile_id)],
         )?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1365,6 +1370,7 @@ impl StorageRepo {
                 layout_id,
             ],
         )?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1378,6 +1384,7 @@ impl StorageRepo {
              WHERE layout_id = ?1",
             params![layout_id],
         )?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1398,6 +1405,7 @@ impl StorageRepo {
             params![layout_id],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1460,6 +1468,7 @@ impl StorageRepo {
         }
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(next_gen)
     }
 
@@ -1581,6 +1590,7 @@ impl StorageRepo {
         }
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1644,6 +1654,7 @@ impl StorageRepo {
         }
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(next_gen)
     }
 
@@ -1689,6 +1700,7 @@ impl StorageRepo {
             ],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(changed > 0)
     }
 
@@ -1716,6 +1728,7 @@ impl StorageRepo {
             params![layout_id, i64::from(tile_id)],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(changed > 0)
     }
 
@@ -1747,6 +1760,9 @@ impl StorageRepo {
                 expected_gen,
             ],
         )?;
+        if changed > 0 {
+            self.telemetry.record_tx_commit();
+        }
         Ok(changed > 0)
     }
 
@@ -1764,6 +1780,9 @@ impl StorageRepo {
              WHERE layout_id = ?1 AND layout_generation = ?2",
             params![layout_id, expected_gen],
         )?;
+        if changed > 0 {
+            self.telemetry.record_tx_commit();
+        }
         Ok(changed > 0)
     }
 
@@ -1778,6 +1797,7 @@ impl StorageRepo {
             "UPDATE xcad_layouts SET encoder_version = ?1 WHERE layout_id = ?2",
             params![encoder_version, layout_id],
         )?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -1796,6 +1816,9 @@ impl StorageRepo {
              WHERE rev_id = ?2 AND encoder_version < ?1 AND xcf_stored_len > 0",
             params![target_version, rev_id],
         )?;
+        if changed > 0 {
+            self.telemetry.record_tx_commit();
+        }
         Ok(changed)
     }
 
@@ -2023,6 +2046,7 @@ impl StorageRepo {
             )?;
         }
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(())
     }
 
@@ -2333,6 +2357,7 @@ impl StorageRepo {
         )?;
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(Some(next_rev_no))
     }
 
@@ -2487,6 +2512,7 @@ impl StorageRepo {
             params![doc_id, hash_i64, created_at_ms],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(true)
     }
 
@@ -2532,6 +2558,7 @@ impl StorageRepo {
                 input.created_at_ms,
             ],
         )?;
+        self.telemetry.record_tx_commit();
         Ok(BookmarkRecord {
             bookmark_id: input.bookmark_id.clone(),
             doc_id: input.doc_id.clone(),
@@ -2612,6 +2639,7 @@ impl StorageRepo {
             params![rec.title, rec.bbox_wcs_json, doc_id, bookmark_id],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(Some(rec))
     }
 
@@ -2622,6 +2650,9 @@ impl StorageRepo {
             "DELETE FROM xcad_bookmarks WHERE doc_id = ?1 AND bookmark_id = ?2",
             params![doc_id, bookmark_id],
         )?;
+        if changed > 0 {
+            self.telemetry.record_tx_commit();
+        }
         Ok(changed > 0)
     }
 
@@ -2696,6 +2727,7 @@ impl StorageRepo {
         )?;
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(AnnotationRecord {
             annotation_id: input.annotation_id.clone(),
             doc_id: input.doc_id.clone(),
@@ -3067,6 +3099,7 @@ impl StorageRepo {
             ],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(AnnotationMutationOutcome::Updated(cur))
     }
 
@@ -3149,6 +3182,7 @@ impl StorageRepo {
         }
 
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         let reply = AnnotationReplyRecord {
             reply_id: input.reply_id.clone(),
             annotation_id: annotation_id.to_string(),
@@ -3235,6 +3269,7 @@ impl StorageRepo {
             ],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(AnnotationMutationOutcome::Updated(cur))
     }
 
@@ -3266,6 +3301,7 @@ impl StorageRepo {
             params![deleted_at_ms, cur.item_rev, doc_id, annotation_id],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(AnnotationMutationOutcome::Updated(cur))
     }
 
@@ -3286,6 +3322,7 @@ impl StorageRepo {
             params![deleted_at_ms, doc_id, norm],
         )?;
         tx.commit()?;
+        self.telemetry.record_tx_commit();
         Ok(changed)
     }
 }
