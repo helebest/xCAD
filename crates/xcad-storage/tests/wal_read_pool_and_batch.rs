@@ -142,6 +142,13 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
         drop(tx);
     });
 
+    struct BarrierDropGuard(Arc<Barrier>);
+    impl Drop for BarrierDropGuard {
+        fn drop(&mut self) {
+            self.0.wait();
+        }
+    }
+
     let mut reader_handles = Vec::with_capacity(8);
     for r in 0..8u16 {
         let repo_r = Arc::clone(&repo);
@@ -149,6 +156,7 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
         let h2 = Arc::clone(&readers_finished);
         reader_handles.push(thread::spawn(move || {
             h1.wait();
+            let _finish_on_exit = BarrierDropGuard(h2);
             let t0 = Instant::now();
             for step in 0..25u16 {
                 let detail = repo_r
@@ -180,7 +188,6 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
                 elapsed < Duration::from_secs(2),
                 "WAL read pool blocked on active writer! took {elapsed:?}"
             );
-            h2.wait();
         }));
     }
 
@@ -272,4 +279,92 @@ fn micro_batched_tile_commits_preserve_generation_guard_and_commit_accounting() 
         .all(|t| t.state == "ready" && t.xcf_vol_seq == 2));
     assert_eq!(tiles[0].etag_xxh3, 0xBEEF_0000_0000_0000);
     assert_eq!(tiles[63].etag_xxh3, 0xBEEF_0000_0000_003F);
+}
+
+#[test]
+fn multi_query_reads_preserve_single_wal_snapshot_across_concurrent_replacement() {
+    let dir = TempDir::new().expect("tempdir");
+    let repo = Arc::new(
+        StorageRepo::open(dir.path().join("snapshot_consistency.sqlite3")).expect("open repo"),
+    );
+    seed_progressive_doc(&repo, "doc-s1", "rev-s1", "lay-s1", 4);
+
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut readers = Vec::with_capacity(6);
+    for _ in 0..6 {
+        let repo_r = Arc::clone(&repo);
+        let done_r = Arc::clone(&done);
+        readers.push(thread::spawn(move || {
+            while !done_r.load(std::sync::atomic::Ordering::Acquire) {
+                let (layout, tiles) = repo_r
+                    .list_tiles_for_layout("doc-s1", "lay-s1")
+                    .expect("list_tiles_for_layout")
+                    .expect("layout exists");
+                assert_eq!(
+                    usize::try_from(layout.tile_count).unwrap(),
+                    tiles.len(),
+                    "torn read between layout.tile_count ({}) and tiles.len() ({}) at gen {}",
+                    layout.tile_count,
+                    tiles.len(),
+                    layout.layout_generation
+                );
+                let detail = repo_r
+                    .get_document_detail("doc-s1")
+                    .expect("get_document_detail")
+                    .expect("doc exists");
+                assert_eq!(detail.layouts.len(), 1);
+                assert!(detail.layouts[0].tile_count == 4 || detail.layouts[0].tile_count == 12);
+            }
+        }));
+    }
+
+    for step in 0..60u16 {
+        let k: u16 = if step % 2 == 0 { 12 } else { 4 };
+        let tiles: Vec<NewLayoutTileInput> = (0..k)
+            .map(|tid| NewLayoutTileInput {
+                layout_id: "lay-s1".to_string(),
+                tile_id: tid,
+                rev_id: "rev-s1".to_string(),
+                hilbert_code: u32::from(tid),
+                bbox_rte: [0.0, 0.0, 100.0, 100.0],
+                xcf_vol_seq: 2,
+                xcf_offset: 64 + u64::from(tid) * 512,
+                xcf_stored_len: 256,
+                xcf_raw_len: 1024,
+                etag_xxh3: 0xABCD_0000 | u64::from(tid),
+                prim_count: 4_000,
+                state: "ready".to_string(),
+            })
+            .collect();
+        let lay = NewLayoutV3Input {
+            layout_id: "lay-s1".to_string(),
+            rev_id: "rev-s1".to_string(),
+            layout_index: 0,
+            name: "Model".to_string(),
+            is_paper: false,
+            xcf_vol_seq: 1,
+            xcf_offset: 32,
+            xcf_stored_len: 4096,
+            xcf_raw_len: 16384,
+            etag: format!("{:016x}", step + 1),
+            prim_count: 500_000,
+            xcf_mode: 1,
+            tile_count: u32::from(k),
+            conversion_state: "ready".to_string(),
+            layout_generation: 1,
+            search_vol_seq: 0,
+            search_offset: 0,
+            search_stored_len: 0,
+            search_raw_len: 0,
+            search_etag: String::new(),
+            encoder_version: CURRENT_XCF_ENCODER_VERSION,
+        };
+        repo.replace_layout_v3_atomically(&lay, &tiles, true)
+            .expect("replace layout atomically");
+    }
+
+    done.store(true, std::sync::atomic::Ordering::Release);
+    for rh in readers {
+        rh.join().expect("reader join");
+    }
 }

@@ -90,45 +90,52 @@ fn parse_server_timing_ms(header_val: &str, metric: &str) -> Option<f64> {
     None
 }
 
+fn load_samples_from_dir(dir: &std::path::Path) -> Vec<(String, String, Vec<u8>)> {
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
+        .expect("failed reading configured corpus directory")
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("dwg") || ext.eq_ignore_ascii_case("dxf")
+                })
+        })
+        .collect();
+    paths.sort();
+    let mut samples = Vec::with_capacity(paths.len());
+    for p in paths {
+        let raw = std::fs::read(&p).expect("read corpus drawing");
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dwg")
+            .to_ascii_lowercase();
+        let digest = hex::encode(Sha256::digest(&raw));
+        let anon_id = format!("corpus-{}", &digest[..12]);
+        samples.push((anon_id, ext, raw));
+    }
+    samples.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        !samples.is_empty(),
+        "XCAD_BENCH_CORPUS_DIR contained zero top-level .dwg/.dxf drawings"
+    );
+    samples
+}
+
 fn load_corpus_or_synthetic() -> (Vec<(String, String, Vec<u8>)>, bool) {
-    let mut samples: Vec<(String, String, Vec<u8>)> = Vec::new();
     if let Ok(dir_str) = std::env::var("XCAD_BENCH_CORPUS_DIR") {
         let trimmed = dir_str.trim();
         if !trimmed.is_empty() {
-            let mut paths: Vec<PathBuf> = std::fs::read_dir(trimmed)
-                .expect("failed reading XCAD_BENCH_CORPUS_DIR")
-                .filter_map(|e| e.ok().map(|d| d.path()))
-                .filter(|p| {
-                    p.is_file()
-                        && p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("dwg") || ext.eq_ignore_ascii_case("dxf")
-                        })
-                })
-                .collect();
-            paths.sort();
-            for p in paths {
-                let raw = std::fs::read(&p).expect("read corpus drawing");
-                let ext = p
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("dwg")
-                    .to_ascii_lowercase();
-                let digest = hex::encode(Sha256::digest(&raw));
-                let anon_id = format!("corpus-{}", &digest[..12]);
-                samples.push((anon_id, ext, raw));
-            }
-            samples.sort_by(|a, b| a.0.cmp(&b.0));
+            return (load_samples_from_dir(std::path::Path::new(trimmed)), true);
         }
-    }
-
-    if !samples.is_empty() {
-        return (samples, true);
     }
 
     let synth = build_synthetic_progressive_dxf(160);
     let digest = hex::encode(Sha256::digest(&synth));
-    samples.push((format!("synth-{}", &digest[..12]), "dxf".to_string(), synth));
-    (samples, false)
+    (
+        vec![(format!("synth-{}", &digest[..12]), "dxf".to_string(), synth)],
+        false,
+    )
 }
 
 async fn wait_all_layouts_converged(app: &axum::Router, layouts: &[Value], anon_id: &str) {
@@ -348,6 +355,7 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
     }
 
     state_conc.repo.telemetry().reset();
+    let conc_t0 = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     let http_read_hist = Arc::new(Log2Histogram::new());
     let num_viewers = if is_external_corpus { 12usize } else { 6usize };
@@ -396,7 +404,7 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
         }));
     }
 
-    let conc_t0 = Instant::now();
+    let ingest_t0 = Instant::now();
     for (idx, (anon_id, ext, bytes)) in samples.iter().enumerate() {
         let upload_name = format!("conc-{idx}-{anon_id}.{ext}");
         let body = build_multipart_upload(boundary, &upload_name, bytes);
@@ -449,11 +457,12 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
 
         wait_all_layouts_converged(&app_conc, &layouts, anon_id).await;
     }
-    let ingest_wall_s = conc_t0.elapsed().as_secs_f64().max(1e-6);
+    let ingest_wall_s = ingest_t0.elapsed().as_secs_f64().max(1e-6);
     stop.store(true, Ordering::Release);
     for vt in viewer_tasks {
         vt.await.expect("viewer task join");
     }
+    let active_wall_s = conc_t0.elapsed().as_secs_f64().max(1e-6);
 
     assert_eq!(
         state_conc.telemetry.bg_errors_total.load(Ordering::Relaxed),
@@ -462,8 +471,8 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
 
     let db_snap = state_conc.repo.telemetry().snapshot();
     let http_snap = http_read_hist.snapshot();
-    let db_read_qps = db_snap.read_exec.count as f64 / ingest_wall_s;
-    let viewer_http_qps = http_snap.count as f64 / ingest_wall_s;
+    let db_read_qps = db_snap.read_exec.count as f64 / active_wall_s;
+    let viewer_http_qps = http_snap.count as f64 / active_wall_s;
 
     println!(
         "\n[xcad-corpus-perf] seq_commits={total_seq_commits} seq_converge_ms={total_seq_converge_ms:.2} | \
@@ -510,4 +519,11 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
         std::fs::write(out_path, serde_json::to_string_pretty(&summary).unwrap())
             .expect("write XCAD_CORPUS_PERF_JSON_OUT");
     }
+}
+
+#[test]
+#[should_panic(expected = "XCAD_BENCH_CORPUS_DIR contained zero top-level .dwg/.dxf drawings")]
+fn explicit_empty_corpus_dir_is_rejected() {
+    let empty_dir = TempDir::new().expect("empty tempdir");
+    let _ = load_samples_from_dir(empty_dir.path());
 }
