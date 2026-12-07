@@ -3,7 +3,8 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_core::{XcfCompression, XcfMode, XcfScene};
@@ -13,6 +14,7 @@ use xcad_server::{
     converter::{
         ConversionOutput, ConvertError, DrawingConverter, ParsedDrawing, SandboxVectorizerConverter,
     },
+    scheduler::TaskKey,
     AppState, ServerConfig,
 };
 use xcad_storage::{
@@ -23,7 +25,8 @@ use xcad_storage::{
 struct CountingConverter {
     inner: SandboxVectorizerConverter,
     parse_calls: Arc<AtomicUsize>,
-    fail_mode: Arc<AtomicUsize>, // 0 = ok, 1 = BadInput, 2 = Internal, 3 = slow 400ms
+    fail_mode: Arc<AtomicUsize>, // 0 = ok, 1 = BadInput, 2 = Internal
+    resume_parse: Option<Mutex<mpsc::Receiver<()>>>,
 }
 
 impl DrawingConverter for CountingConverter {
@@ -44,8 +47,13 @@ impl DrawingConverter for CountingConverter {
         match self.fail_mode.load(Ordering::SeqCst) {
             1 => return Err(ConvertError::BadInput("corrupt legacy stub".into())),
             2 => return Err(ConvertError::Internal("transient wasmtime timeout".into())),
-            3 => std::thread::sleep(std::time::Duration::from_millis(400)),
             _ => {}
+        }
+        if let Some(gate) = &self.resume_parse {
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .expect("test must release the successful parse after receiving the v1 frame");
         }
         // Build a synthetic 2-layout CadDocument with a Circle so v2 emits ARC0 + RNG0!
         if bytes == b"SYNTH_2LAYOUT_CAD" {
@@ -165,6 +173,17 @@ fn seed_legacy_v1_drawing(
         .unwrap();
 }
 
+async fn wait_for_revision_upgrade(state: &AppState, rev_id: &str) {
+    let key = TaskKey::RevisionUpgrade(rev_id.to_owned());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while state.scheduler.is_active(&key) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("background revision upgrade did not finish");
+}
+
 #[tokio::test]
 async fn batches_revision_upgrade_in_single_parse_and_skips_xcf_passthrough() {
     let dir = TempDir::new().unwrap();
@@ -195,13 +214,15 @@ async fn batches_revision_upgrade_in_single_parse_and_skips_xcf_passthrough() {
         inner: SandboxVectorizerConverter::default(),
         parse_calls: Arc::clone(&parse_calls),
         fail_mode: Arc::clone(&fail_mode),
+        resume_parse: None,
     });
 
     let cfg = ServerConfig::new(dir.path());
     let state = AppState::from_config(cfg, conv).unwrap();
+    wait_for_revision_upgrade(&state, "rev-cad").await;
     let app = build_app_router_with_state(state);
 
-    // Request Model XCF — boost_and_wait(250ms) waits for single-parse batched upgrade to finish!
+    // The startup upgrade committed both layouts in one parse.
     let resp = app
         .clone()
         .oneshot(
@@ -313,10 +334,10 @@ async fn separates_bad_input_from_transient_internal_error_and_respects_wait_bud
         inner: SandboxVectorizerConverter::default(),
         parse_calls: Arc::new(AtomicUsize::new(0)),
         fail_mode: Arc::new(AtomicUsize::new(1)), // BadInput
+        resume_parse: None,
     });
-    let app_bad = build_app_router_with_state(
-        AppState::from_config(ServerConfig::new(dir_bad.path()), conv_bad).unwrap(),
-    );
+    let state_bad = AppState::from_config(ServerConfig::new(dir_bad.path()), conv_bad).unwrap();
+    let app_bad = build_app_router_with_state(state_bad.clone());
     let resp_bad = app_bad
         .clone()
         .oneshot(
@@ -328,7 +349,8 @@ async fn separates_bad_input_from_transient_internal_error_and_respects_wait_bud
         .await
         .unwrap();
     assert_eq!(resp_bad.status(), StatusCode::OK);
-    let repo_bad = StorageRepo::open(dir_bad.path().join("xcad_meta.sqlite3")).unwrap();
+    wait_for_revision_upgrade(&state_bad, "rev-bad").await;
+    let repo_bad = &state_bad.repo;
     let lay_bad = repo_bad
         .get_layout_for_document("doc-bad", "lay-bad")
         .unwrap()
@@ -347,14 +369,16 @@ async fn separates_bad_input_from_transient_internal_error_and_respects_wait_bud
         &[("lay-int", "Model", false)],
     );
     let fail_mode_int = Arc::new(AtomicUsize::new(2)); // Internal
+    let parse_calls = Arc::new(AtomicUsize::new(0));
+    let (resume_parse, parse_gate) = mpsc::channel();
     let conv_int = Arc::new(CountingConverter {
         inner: SandboxVectorizerConverter::default(),
-        parse_calls: Arc::new(AtomicUsize::new(0)),
+        parse_calls: Arc::clone(&parse_calls),
         fail_mode: Arc::clone(&fail_mode_int),
+        resume_parse: Some(Mutex::new(parse_gate)),
     });
-    let app_int = build_app_router_with_state(
-        AppState::from_config(ServerConfig::new(dir_int.path()), conv_int).unwrap(),
-    );
+    let state_int = AppState::from_config(ServerConfig::new(dir_int.path()), conv_int).unwrap();
+    let app_int = build_app_router_with_state(state_int.clone());
     let resp_int = app_int
         .clone()
         .oneshot(
@@ -366,7 +390,8 @@ async fn separates_bad_input_from_transient_internal_error_and_respects_wait_bud
         .await
         .unwrap();
     assert_eq!(resp_int.status(), StatusCode::OK);
-    let repo_int = StorageRepo::open(dir_int.path().join("xcad_meta.sqlite3")).unwrap();
+    wait_for_revision_upgrade(&state_int, "rev-int").await;
+    let repo_int = &state_int.repo;
     let lay_int = repo_int
         .get_layout_for_document("doc-int", "lay-int")
         .unwrap()
@@ -376,21 +401,44 @@ async fn separates_bad_input_from_transient_internal_error_and_respects_wait_bud
         "transient Internal error must keep encoder_version == 1 for retry"
     );
 
-    // Clear transient fault -> next GET triggers on-demand retry and upgrades to v2!
+    // Hold the successful retry past the interactive deadline. The same GET must start
+    // the upgrade and return the valid old frame before the test releases the parser.
+    let calls_before_retry = parse_calls.load(Ordering::SeqCst);
+    let layout_request = || {
+        Request::builder()
+            .uri("/api/v1/drawings/doc-int/layouts/lay-int/xcf")
+            .body(Body::empty())
+            .unwrap()
+    };
     fail_mode_int.store(0, Ordering::SeqCst);
-    let resp_retry = app_int
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/drawings/doc-int/layouts/lay-int/xcf")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_retry.status(), StatusCode::OK);
-    let retry_bytes = resp_retry.into_body().collect().await.unwrap().to_bytes();
-    let (_, _, retry_analytic) = XcfScene::decode_with_analytic(&retry_bytes).unwrap();
-    assert_eq!(retry_analytic.arcs.len(), 1);
+    let start = std::time::Instant::now();
+    let fallback = tokio::time::timeout(
+        Duration::from_secs(2),
+        app_int.clone().oneshot(layout_request()),
+    )
+    .await
+    .expect("a blocked upgrade must yield the existing v1 frame")
+    .unwrap();
+    assert!(
+        start.elapsed() >= Duration::from_millis(200),
+        "GET returned without waiting for the upgrade"
+    );
+    assert_eq!(fallback.status(), StatusCode::OK);
+    let bytes = fallback.into_body().collect().await.unwrap().to_bytes();
+    let (_, _, old_frame) = XcfScene::decode_with_analytic(&bytes).unwrap();
+    assert!(old_frame.arcs.is_empty());
+    assert_eq!(
+        repo_int
+            .get_layout_for_document("doc-int", "lay-int")
+            .unwrap()
+            .unwrap()
+            .encoder_version,
+        1
+    );
+
+    resume_parse.send(()).unwrap();
+    wait_for_revision_upgrade(&state_int, "rev-int").await;
+    assert_eq!(parse_calls.load(Ordering::SeqCst), calls_before_retry + 1);
     assert_eq!(
         repo_int
             .get_layout_for_document("doc-int", "lay-int")
@@ -399,45 +447,10 @@ async fn separates_bad_input_from_transient_internal_error_and_respects_wait_bud
             .encoder_version,
         CURRENT_XCF_ENCODER_VERSION
     );
-
-    // 3. Slow upgrade (> 250ms): GET returns valid v1 promptly without blocking, then upgrade completes in bg!
-    let dir_slow = TempDir::new().unwrap();
-    seed_legacy_v1_drawing(
-        dir_slow.path(),
-        "doc-slow",
-        "rev-slow",
-        "dxf",
-        b"SYNTH_2LAYOUT_CAD",
-        &[("lay-slow", "Model", false)],
-    );
-    let conv_slow = Arc::new(CountingConverter {
-        inner: SandboxVectorizerConverter::default(),
-        parse_calls: Arc::new(AtomicUsize::new(0)),
-        fail_mode: Arc::new(AtomicUsize::new(3)), // 400ms sleep > 250ms budget
-    });
-    let app_slow = build_app_router_with_state(
-        AppState::from_config(ServerConfig::new(dir_slow.path()), conv_slow).unwrap(),
-    );
-    let resp_slow = app_slow
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/drawings/doc-slow/layouts/lay-slow/xcf")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp_slow.status(), StatusCode::OK);
-    // Wait for background upgrade to finish and confirm v2 is committed.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    let repo_slow = StorageRepo::open(dir_slow.path().join("xcad_meta.sqlite3")).unwrap();
-    assert_eq!(
-        repo_slow
-            .get_layout_for_document("doc-slow", "lay-slow")
-            .unwrap()
-            .unwrap()
-            .encoder_version,
-        CURRENT_XCF_ENCODER_VERSION
-    );
+    let upgraded = app_int.oneshot(layout_request()).await.unwrap();
+    assert_eq!(upgraded.status(), StatusCode::OK);
+    let bytes = upgraded.into_body().collect().await.unwrap().to_bytes();
+    let (_, _, new_frame) = XcfScene::decode_with_analytic(&bytes).unwrap();
+    assert_eq!(new_frame.arcs.len(), 1);
+    assert_eq!(new_frame.rings.len(), 1);
 }
