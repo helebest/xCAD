@@ -538,6 +538,41 @@ fn upsert_raster_assets_and_refs_batches_cached_statements_cleanly() {
 }
 
 #[test]
+fn panicking_tile_write_hook_rolls_back_and_leaves_writer_usable() {
+    let dir = TempDir::new().unwrap();
+    let repo = StorageRepo::open(dir.path().join("hook.sqlite3")).unwrap();
+    seed_progressive_doc(&repo, "doc-hook", "rev-hook", "lay-hook", 1);
+    let tile = TileReadySliceInput {
+        tile_id: 0,
+        vol_seq: 2,
+        offset: 64,
+        stored_len: 512,
+        raw_len: 2048,
+        etag_xxh3: 42,
+    };
+    let commits = repo.telemetry().snapshot().tx_commits_total;
+    repo.set_tile_batch_write_hook(Some(Arc::new(|| panic!("injected hook failure"))));
+    let write = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        repo.mark_tiles_ready_batch_for_gen("lay-hook", 1, &[tile])
+    }));
+    assert_eq!(repo.telemetry().snapshot().tx_commits_total, commits);
+    let (_, row) = repo
+        .get_tile_for_document("doc-hook", "lay-hook", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.state, "building");
+
+    repo.set_tile_batch_write_hook(None);
+    assert_eq!(
+        repo.mark_tiles_ready_batch_for_gen("lay-hook", 1, &[tile])
+            .unwrap(),
+        1
+    );
+    assert_eq!(repo.telemetry().snapshot().tx_commits_total, commits + 1);
+    assert!(write.expect("hook panic escaped the transaction").is_err());
+}
+
+#[test]
 fn micro_batched_tile_commits_preserve_generation_guard_and_commit_accounting() {
     let dir = TempDir::new().expect("tempdir");
     let repo = StorageRepo::open(dir.path().join("batch_tiles.sqlite3")).expect("open repo");

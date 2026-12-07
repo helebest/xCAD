@@ -955,8 +955,9 @@ async fn clicked_staged_tile_0_returns_202_before_independent_write_lock_release
         StatusCode::ACCEPTED,
         "staged tile 0 click must return 202 when SQLite write lock exceeds 250ms budget"
     );
+    // Allow scheduling jitter, but two full 250 ms waits must fail this assertion.
     assert!(
-        click_elapsed >= Duration::from_millis(200) && click_elapsed < Duration::from_millis(600),
+        click_elapsed >= Duration::from_millis(200) && click_elapsed < Duration::from_millis(475),
         "expected ~250ms bounded wait, got {click_elapsed:?}"
     );
 

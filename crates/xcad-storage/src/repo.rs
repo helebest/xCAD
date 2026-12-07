@@ -2025,13 +2025,16 @@ impl StorageRepo {
                 ])?;
             }
         }
-        if let Some(hook) = self
+        let hook = self
             .tile_batch_write_hook
             .lock()
             .ok()
-            .and_then(|g| g.clone())
-        {
-            hook();
+            .and_then(|g| g.clone());
+        if let Some(hook) = hook {
+            // A failing observer must roll back this transaction without poisoning the writer.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hook())).map_err(|_| {
+                StorageError::InvalidInput("tile batch write hook panicked".to_owned())
+            })?;
         }
         tx.commit()?;
         self.telemetry.record_tx_commit();
