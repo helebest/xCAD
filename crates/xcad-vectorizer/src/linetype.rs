@@ -208,7 +208,12 @@ impl LinetypeTable {
     /// Looks up a linetype definition by case-insensitive name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&CadLinetype> {
-        self.entries.get(&name.trim().to_ascii_uppercase())
+        let trimmed = name.trim();
+        if !trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
+            self.entries.get(trimmed)
+        } else {
+            self.entries.get(&trimmed.to_ascii_uppercase())
+        }
     }
 }
 

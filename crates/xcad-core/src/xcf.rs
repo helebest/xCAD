@@ -1164,6 +1164,82 @@ impl XcfScene {
         self.encode_with_analytic(&XcfAnalyticChunks::default(), mode, compression)
     }
 
+    fn encoded_chunk_slices<'a>(
+        &'a self,
+        analytic: &'a XcfAnalyticChunks,
+    ) -> [([u8; 4], &'a [u8]); 19] {
+        [
+            (TAG_HEAD, bytemuck::bytes_of(&self.head)),
+            (TAG_STR0, &self.strings),
+            (TAG_LAY0, bytemuck::cast_slice(&self.layouts)),
+            (TAG_LYR0, bytemuck::cast_slice(&self.layers)),
+            (TAG_VPT0, bytemuck::cast_slice(&self.viewports)),
+            (TAG_VPC0, bytemuck::cast_slice(&self.clip_verts)),
+            (TAG_IMG0, bytemuck::cast_slice(&self.images)),
+            (TAG_TIL0, bytemuck::cast_slice(&self.tiles)),
+            (TAG_LIN0, bytemuck::cast_slice(&self.lines)),
+            (TAG_TRI0, bytemuck::cast_slice(&self.tris)),
+            (TAG_TXT0, bytemuck::cast_slice(&self.texts)),
+            (TAG_ENT0, bytemuck::cast_slice(&self.entities)),
+            (TAG_SRH0, bytemuck::cast_slice(&self.search_runs)),
+            (TAG_CHR0, bytemuck::cast_slice(&self.char_boxes)),
+            (TAG_ARC0, bytemuck::cast_slice(&analytic.arcs)),
+            (TAG_SEG0, bytemuck::cast_slice(&analytic.segs)),
+            (TAG_RNG0, bytemuck::cast_slice(&analytic.rings)),
+            (TAG_RNL0, bytemuck::cast_slice(&analytic.ring_loops)),
+            (TAG_RNV0, bytemuck::cast_slice(&analytic.ring_verts)),
+        ]
+    }
+
+    /// Precomputes the exact `(chunk_count, aligned_raw_byte_len)` for all emitted chunks,
+    /// enforcing per-chunk `u32` payload bounds and `XCF_MAX_RAW_BYTES` prior to allocation.
+    pub fn measure_encoded_chunks(
+        &self,
+        analytic: &XcfAnalyticChunks,
+    ) -> Result<(u32, usize), XcfError> {
+        let chunks = self.encoded_chunk_slices(analytic);
+        let mut chunk_count = 0u32;
+        let mut raw_len = 0usize;
+        let chunk_hdr_len = core::mem::size_of::<XcfChunkHeader>();
+
+        for (idx, &(_tag, payload)) in chunks.iter().enumerate() {
+            if idx > 0 && payload.is_empty() {
+                continue;
+            }
+            let _ = u32::try_from(payload.len()).map_err(|_| XcfError::LengthOverflow)?;
+            let padded = xcf_align8(payload.len());
+            let entry_len = chunk_hdr_len
+                .checked_add(padded)
+                .ok_or(XcfError::LengthOverflow)?;
+            raw_len = raw_len
+                .checked_add(entry_len)
+                .ok_or(XcfError::LengthOverflow)?;
+            chunk_count = chunk_count.checked_add(1).ok_or(XcfError::LengthOverflow)?;
+        }
+
+        if raw_len > XCF_MAX_RAW_BYTES {
+            return Err(XcfError::RawByteLenExceedsLimit(
+                u32::try_from(raw_len).unwrap_or(u32::MAX),
+            ));
+        }
+        Ok((chunk_count, raw_len))
+    }
+
+    fn write_encoded_chunks(
+        &self,
+        analytic: &XcfAnalyticChunks,
+        out: &mut Vec<u8>,
+    ) -> Result<(), XcfError> {
+        let chunks = self.encoded_chunk_slices(analytic);
+        for (idx, &(tag, payload)) in chunks.iter().enumerate() {
+            if idx > 0 && payload.is_empty() {
+                continue;
+            }
+            push_chunk(out, tag, payload)?;
+        }
+        Ok(())
+    }
+
     /// Encodes the scene together with optional analytic geometry chunks (`ARC0`, `SEG0`, `RNG0`, `RNL0`, `RNV0`).
     pub fn encode_with_analytic(
         &self,
@@ -1174,161 +1250,40 @@ impl XcfScene {
         self.validate_invariants_for_mode(mode)?;
         analytic.validate_for_mode(mode)?;
 
-        let mut raw_chunks = Vec::new();
-        let mut chunk_count = 0u32;
-
-        push_chunk(&mut raw_chunks, TAG_HEAD, bytemuck::bytes_of(&self.head))?;
-        chunk_count += 1;
-
-        if !self.strings.is_empty() {
-            push_chunk(&mut raw_chunks, TAG_STR0, &self.strings)?;
-            chunk_count += 1;
-        }
-        if !self.layouts.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_LAY0,
-                bytemuck::cast_slice(&self.layouts),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.layers.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_LYR0,
-                bytemuck::cast_slice(&self.layers),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.viewports.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_VPT0,
-                bytemuck::cast_slice(&self.viewports),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.clip_verts.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_VPC0,
-                bytemuck::cast_slice(&self.clip_verts),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.images.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_IMG0,
-                bytemuck::cast_slice(&self.images),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.tiles.is_empty() {
-            push_chunk(&mut raw_chunks, TAG_TIL0, bytemuck::cast_slice(&self.tiles))?;
-            chunk_count += 1;
-        }
-        if !self.lines.is_empty() {
-            push_chunk(&mut raw_chunks, TAG_LIN0, bytemuck::cast_slice(&self.lines))?;
-            chunk_count += 1;
-        }
-        if !self.tris.is_empty() {
-            push_chunk(&mut raw_chunks, TAG_TRI0, bytemuck::cast_slice(&self.tris))?;
-            chunk_count += 1;
-        }
-        if !self.texts.is_empty() {
-            push_chunk(&mut raw_chunks, TAG_TXT0, bytemuck::cast_slice(&self.texts))?;
-            chunk_count += 1;
-        }
-        if !self.entities.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_ENT0,
-                bytemuck::cast_slice(&self.entities),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.search_runs.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_SRH0,
-                bytemuck::cast_slice(&self.search_runs),
-            )?;
-            chunk_count += 1;
-        }
-        if !self.char_boxes.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_CHR0,
-                bytemuck::cast_slice(&self.char_boxes),
-            )?;
-            chunk_count += 1;
-        }
-        if !analytic.arcs.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_ARC0,
-                bytemuck::cast_slice(&analytic.arcs),
-            )?;
-            chunk_count += 1;
-        }
-        if !analytic.segs.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_SEG0,
-                bytemuck::cast_slice(&analytic.segs),
-            )?;
-            chunk_count += 1;
-        }
-        if !analytic.rings.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_RNG0,
-                bytemuck::cast_slice(&analytic.rings),
-            )?;
-            chunk_count += 1;
-        }
-        if !analytic.ring_loops.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_RNL0,
-                bytemuck::cast_slice(&analytic.ring_loops),
-            )?;
-            chunk_count += 1;
-        }
-        if !analytic.ring_verts.is_empty() {
-            push_chunk(
-                &mut raw_chunks,
-                TAG_RNV0,
-                bytemuck::cast_slice(&analytic.ring_verts),
-            )?;
-            chunk_count += 1;
-        }
-
-        if raw_chunks.len() > XCF_MAX_RAW_BYTES {
-            return Err(XcfError::RawByteLenExceedsLimit(
-                u32::try_from(raw_chunks.len()).unwrap_or(u32::MAX),
-            ));
-        }
-        let raw_byte_len = u32::try_from(raw_chunks.len()).map_err(|_| XcfError::LengthOverflow)?;
+        let (chunk_count, raw_len) = self.measure_encoded_chunks(analytic)?;
+        let raw_byte_len = u32::try_from(raw_len).map_err(|_| XcfError::LengthOverflow)?;
         let mode_flags = XcfHeader::pack_mode_flags(mode, compression);
         let mut header = XcfHeader::new(mode_flags, chunk_count, raw_byte_len, 0);
-        header.checksum_xxh3 = compute_xcf_checksum(&header, &raw_chunks);
 
-        let body = match compression {
-            XcfCompression::Raw => raw_chunks,
-            XcfCompression::Deflate => miniz_oxide::deflate::compress_to_vec_zlib(&raw_chunks, 6),
-            XcfCompression::ZstdNativeOnly => {
-                return Err(XcfError::UnsupportedCompression(
-                    XcfCompression::ZstdNativeOnly as u8,
-                ));
+        match compression {
+            XcfCompression::Raw => {
+                let hdr_len = core::mem::size_of::<XcfHeader>();
+                let total_len = hdr_len
+                    .checked_add(raw_len)
+                    .ok_or(XcfError::LengthOverflow)?;
+                let mut frame = Vec::with_capacity(total_len);
+                frame.extend_from_slice(&[0u8; core::mem::size_of::<XcfHeader>()]);
+                self.write_encoded_chunks(analytic, &mut frame)?;
+                debug_assert_eq!(frame.len(), total_len);
+                header.checksum_xxh3 = compute_xcf_checksum(&header, &frame[hdr_len..]);
+                frame[..hdr_len].copy_from_slice(bytemuck::bytes_of(&header));
+                Ok(frame)
             }
-        };
-
-        let mut frame = Vec::with_capacity(core::mem::size_of::<XcfHeader>() + body.len());
-        frame.extend_from_slice(bytemuck::bytes_of(&header));
-        frame.extend_from_slice(&body);
-        Ok(frame)
+            XcfCompression::Deflate => {
+                let mut raw_chunks = Vec::with_capacity(raw_len);
+                self.write_encoded_chunks(analytic, &mut raw_chunks)?;
+                debug_assert_eq!(raw_chunks.len(), raw_len);
+                header.checksum_xxh3 = compute_xcf_checksum(&header, &raw_chunks);
+                let body = miniz_oxide::deflate::compress_to_vec_zlib(&raw_chunks, 6);
+                let mut frame = Vec::with_capacity(core::mem::size_of::<XcfHeader>() + body.len());
+                frame.extend_from_slice(bytemuck::bytes_of(&header));
+                frame.extend_from_slice(&body);
+                Ok(frame)
+            }
+            XcfCompression::ZstdNativeOnly => Err(XcfError::UnsupportedCompression(
+                XcfCompression::ZstdNativeOnly as u8,
+            )),
+        }
     }
 
     /// Decodes an XCF v1 binary frame from arbitrarily aligned bytes, verifying header,
@@ -2411,5 +2366,119 @@ mod tests {
             bad_til_res.encode(XcfMode::ProgressiveLod0, XcfCompression::Raw),
             Err(XcfError::NonZeroReservedField("XcfTileEntry.reserved"))
         ));
+    }
+
+    #[test]
+    fn raw_single_alloc_encode_matches_measure_and_handles_all_alignments_and_analytic() {
+        for str_len in 0..=17usize {
+            let mut scene = build_sample_scene();
+            let mut pool = XcfStringPool::new();
+            let (m_off, m_len) = pool.push("Model").unwrap();
+            let (l_off, l_len) = pool.push("0").unwrap();
+            let (t_off, t_len) = pool.push("XCAD").unwrap();
+            let (f_off, f_len) = pool.push("Font").unwrap();
+            if str_len > 0 {
+                let extra = "a".repeat(str_len);
+                let _ = pool.push(&extra).unwrap();
+            }
+            scene.strings = pool.into_bytes();
+            scene.layouts[0].name_off = m_off;
+            scene.layouts[0].name_len = m_len;
+            scene.layers[0].name_off = l_off;
+            scene.layers[0].name_len = l_len;
+            scene.texts[0].text_off = t_off;
+            scene.texts[0].text_len = t_len;
+            scene.texts[0].font_off = f_off;
+            scene.texts[0].font_len = f_len;
+
+            let analytic = XcfAnalyticChunks {
+                arcs: vec![XcfArcRecord {
+                    center_rel_f64: [1.0, 2.0],
+                    radius_f64: 5.0,
+                    start_angle_rad: 0.0,
+                    sweep_angle_rad: core::f64::consts::PI,
+                    entity_idx: 0,
+                    layer_id: 0,
+                    viewport_id: 0,
+                    flags: 0,
+                }],
+                segs: vec![XcfSnapSegRecord {
+                    p0_rte: [0.0, 0.0],
+                    p1_rte: [10.0, 0.0],
+                    entity_idx: 0,
+                    layer_id: 0,
+                    viewport_id: 0,
+                    flags: 0,
+                }],
+                rings: vec![XcfRingRecord {
+                    bbox_rte: [0.0, 0.0, 10.0, 10.0],
+                    area_f64: 100.0,
+                    perimeter_f64: 40.0,
+                    centroid_rte: [5.0, 5.0],
+                    loop_start: 0,
+                    loop_count: 1,
+                    entity_idx: 0,
+                    layer_id: 0,
+                    viewport_id: 0,
+                    flags: 0,
+                }],
+                ring_loops: vec![XcfRingLoop {
+                    vert_start: 0,
+                    vert_count: 3,
+                }],
+                ring_verts: vec![
+                    XcfRingVertex {
+                        pos_rte: [0.0, 0.0],
+                    },
+                    XcfRingVertex {
+                        pos_rte: [10.0, 0.0],
+                    },
+                    XcfRingVertex {
+                        pos_rte: [0.0, 10.0],
+                    },
+                ],
+            };
+
+            let (chunk_count, raw_len) = scene
+                .measure_encoded_chunks(&analytic)
+                .expect("measure chunks");
+            let raw_frame = scene
+                .encode_with_analytic(&analytic, XcfMode::Compact, XcfCompression::Raw)
+                .expect("raw encode");
+            assert_eq!(raw_frame.len(), core::mem::size_of::<XcfHeader>() + raw_len);
+            assert_eq!(
+                raw_frame.capacity(),
+                raw_frame.len(),
+                "Raw XCF encode must perform a single exact-capacity allocation"
+            );
+
+            let (hdr, dec_scene, dec_analytic) =
+                XcfScene::decode_with_analytic(&raw_frame).expect("decode raw");
+            assert_eq!(hdr.chunk_count, chunk_count);
+            assert_eq!(hdr.raw_byte_len as usize, raw_len);
+            assert_eq!(dec_scene, scene);
+            assert_eq!(dec_analytic, analytic);
+
+            // Deflate must decode to the exact same scene & analytic payload and header checksum.
+            let def_frame = scene
+                .encode_with_analytic(&analytic, XcfMode::Compact, XcfCompression::Deflate)
+                .expect("deflate encode");
+            let (def_hdr, dec_def_scene, dec_def_analytic) =
+                XcfScene::decode_with_analytic(&def_frame).expect("decode deflate");
+            assert_eq!(def_hdr.chunk_count, chunk_count);
+            assert_eq!(def_hdr.raw_byte_len as usize, raw_len);
+            assert_eq!(dec_def_scene, scene);
+            assert_eq!(dec_def_analytic, analytic);
+
+            // ZstdNativeOnly remains rejected.
+            assert!(matches!(
+                scene.encode_with_analytic(
+                    &analytic,
+                    XcfMode::Compact,
+                    XcfCompression::ZstdNativeOnly
+                ),
+                Err(XcfError::UnsupportedCompression(_))
+            ));
+        }
     }
 }

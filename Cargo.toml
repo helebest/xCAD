@@ -17,6 +17,8 @@ license = "Apache-2.0"
 axum = { version = "0.8", features = ["multipart", "ws"] }
 bytemuck = { version = "1.21", features = ["derive", "extern_crate_alloc"] }
 bytes = "1"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+dhat = "0.3"
 earcutr = "0.5"
 encoding_rs = "0.8"
 flate2 = "1"
@@ -27,6 +29,7 @@ i_overlay = "9.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp"] }
 miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 proptest = "1"
+rayon = "1.10"
 rstar = "0.12"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }

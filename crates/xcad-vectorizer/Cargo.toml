@@ -12,5 +12,22 @@ unicode-normalization.workspace = true
 xcad-core = { path = "../xcad-core" }
 xcad-dwg-sandbox = { path = "../xcad-dwg-sandbox" }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+
 [dev-dependencies]
+criterion.workspace = true
+dhat.workspace = true
+hex.workspace = true
 proptest.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+xxhash-rust.workspace = true
+
+[[bench]]
+name = "vectorizer_parallel_bench"
+harness = false
+
+[[bench]]
+name = "vectorizer_heap_profile"
+harness = false

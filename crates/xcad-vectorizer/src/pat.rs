@@ -3,7 +3,10 @@
 //! solid-fallback state machine.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use xcad_dwg_sandbox::CadHatchDefLine;
+
+const SHARED_HATCH_CAP_BATCH: u64 = 4_096;
 
 const XCAD_PAT_SRC: &str = include_str!("../../../assets/patterns-open/xcad.pat");
 const XCAD_ISO_PAT_SRC: &str = include_str!("../../../assets/patterns-open/xcad-iso.pat");
@@ -275,6 +278,82 @@ pub enum HatchClipOutcome {
     FallbackSolid,
 }
 
+/// Crate-internal outcome extending [`HatchClipOutcome`] with early deferral when concurrent
+/// wave-wide hatch scratch exceeds `HATCH_LAYOUT_SEGMENT_LIMIT`, keeping the public
+/// [`HatchClipOutcome`] enum exhaustive and backward-compatible.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TrackedHatchClipOutcome {
+    Outcome(HatchClipOutcome),
+    DeferredSequentialReplay,
+}
+
+struct SharedHatchTracker<'a> {
+    shared: Option<&'a AtomicU64>,
+    pending: u64,
+    charged: u64,
+    committed: bool,
+}
+
+impl<'a> SharedHatchTracker<'a> {
+    #[inline]
+    fn new(shared: Option<&'a AtomicU64>) -> Self {
+        Self {
+            shared,
+            pending: 0,
+            charged: 0,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    fn charge(&mut self, delta: u64) -> bool {
+        let Some(shared) = self.shared else {
+            return false;
+        };
+        self.pending = self.pending.saturating_add(delta);
+        if self.pending >= SHARED_HATCH_CAP_BATCH {
+            let d = std::mem::take(&mut self.pending);
+            self.charged = self.charged.saturating_add(d);
+            if shared.fetch_add(d, Ordering::Relaxed).saturating_add(d) > HATCH_LAYOUT_SEGMENT_LIMIT
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn flush(&mut self) -> bool {
+        let Some(shared) = self.shared else {
+            return false;
+        };
+        if self.pending > 0 {
+            let d = std::mem::take(&mut self.pending);
+            self.charged = self.charged.saturating_add(d);
+            if shared.fetch_add(d, Ordering::Relaxed).saturating_add(d) > HATCH_LAYOUT_SEGMENT_LIMIT
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SharedHatchTracker<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.charged > 0 {
+            if let Some(shared) = self.shared {
+                shared.fetch_sub(self.charged, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 /// Computes Guard 1's effective per-family scanline density limit `D_eff` from pre-viewport OCS span `E`.
 #[must_use]
 pub fn compute_effective_family_density_limit(ocs_max_span: f64) -> u64 {
@@ -462,13 +541,75 @@ pub fn clip_hatch_pattern_ocs_filtered<F>(
     rings: &[Vec<[f64; 2]>],
     def_lines: &[CadHatchDefLine],
     cumulative_layout_segments: &mut u64,
-    mut span_visible: F,
+    span_visible: F,
 ) -> HatchClipOutcome
 where
     F: FnMut([f64; 2], [f64; 2]) -> bool,
 {
+    let mut unused_peak_probe = 0u64;
+    clip_hatch_pattern_ocs_filtered_tracked(
+        rings,
+        def_lines,
+        cumulative_layout_segments,
+        &mut unused_peak_probe,
+        span_visible,
+    )
+}
+
+/// Identical to [`clip_hatch_pattern_ocs_filtered`], additionally recording into `hatch_peak_probe`
+/// the maximum Guard-2 (`HATCH_LAYOUT_SEGMENT_LIMIT`) probe sum `local_cum + candidate` evaluated
+/// for any non-exempt (`candidate > 2 * M_edges`) hatch check in this shard.
+///
+/// If a parallel shard started from `local_cum = 0` and later merges after prefix `global_cum_before`:
+/// whenever `global_cum_before == 0`, or `*hatch_peak_probe == 0`, or
+/// `global_cum_before.saturating_add(*hatch_peak_probe) <= HATCH_LAYOUT_SEGMENT_LIMIT`,
+/// every Guard-2 branch taken during the shard is mathematically identical to sequential execution.
+#[must_use]
+pub fn clip_hatch_pattern_ocs_filtered_tracked<F>(
+    rings: &[Vec<[f64; 2]>],
+    def_lines: &[CadHatchDefLine],
+    cumulative_layout_segments: &mut u64,
+    hatch_peak_probe: &mut u64,
+    span_visible: F,
+) -> HatchClipOutcome
+where
+    F: FnMut([f64; 2], [f64; 2]) -> bool,
+{
+    match clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap(
+        rings,
+        def_lines,
+        cumulative_layout_segments,
+        hatch_peak_probe,
+        None,
+        span_visible,
+    ) {
+        TrackedHatchClipOutcome::Outcome(out) => out,
+        TrackedHatchClipOutcome::DeferredSequentialReplay => HatchClipOutcome::FallbackSolid,
+    }
+}
+
+/// Identical to [`clip_hatch_pattern_ocs_filtered_tracked`], additionally bounding concurrent
+/// wave-wide non-exempt hatch scratch across parallel workers via `shared_hatch_cap`.
+///
+/// Every `4_096` non-exempt segments/work steps are charged to `shared_hatch_cap` (and released on
+/// fallback or deferral). If the shared counter exceeds `HATCH_LAYOUT_SEGMENT_LIMIT` while the
+/// shard's local probe is still within the limit, returns
+/// [`TrackedHatchClipOutcome::DeferredSequentialReplay`] immediately so the worker frees its
+/// partial `Vec<HatchSegment>` and defers exact Guard-2 adjudication to sequential reduction.
+#[must_use]
+pub(crate) fn clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap<F>(
+    rings: &[Vec<[f64; 2]>],
+    def_lines: &[CadHatchDefLine],
+    cumulative_layout_segments: &mut u64,
+    hatch_peak_probe: &mut u64,
+    shared_hatch_cap: Option<&AtomicU64>,
+    mut span_visible: F,
+) -> TrackedHatchClipOutcome
+where
+    F: FnMut([f64; 2], [f64; 2]) -> bool,
+{
     if rings.is_empty() || def_lines.is_empty() {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     // Compute pre-viewport OCS AABB span `E` and total boundary edge count `M`.
@@ -499,10 +640,10 @@ where
     }
 
     let Some([ox, oy]) = origin_pt else {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     };
     if !ocs_min_x.is_finite() || m_edges == 0 {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     let e_ocs = (ocs_max_x - ocs_min_x).max(ocs_max_y - ocs_min_y);
@@ -543,7 +684,7 @@ where
         let raw_dx = sin_a * dl.offset[0] - cos_a * dl.offset[1];
         let raw_dy = cos_a * dl.offset[0] + sin_a * dl.offset[1];
         if !raw_dx.is_finite() || !raw_dy.is_finite() || raw_dx.abs() <= 1.0e-9 {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
         let (step_x, step_y) = if raw_dx < 0.0 {
             (-raw_dx, -raw_dy)
@@ -575,7 +716,7 @@ where
         // Guard 1: per-family scanline count pre-check (zero intersection or heap work on trigger).
         let row_est = ((x_max - x_min) / step_x).ceil();
         if !row_est.is_finite() || row_est > (d_eff as f64) {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
 
         let bx_raw = sin_a * (dl.base_pt[0] - ox) - cos_a * (dl.base_pt[1] - oy);
@@ -594,7 +735,7 @@ where
             || k_f_min.abs() > 1.0e14
             || k_f_max.abs() > 1.0e14
         {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
         let k_min = (k_f_min - 1.0e-9).ceil() as i64;
         let k_max = (k_f_max + 1.0e-9).floor() as i64;
@@ -602,7 +743,7 @@ where
             continue;
         }
         if (k_max - k_min) as u64 > d_eff + 1 {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
 
         plans.push(FamilyPlan {
@@ -624,7 +765,7 @@ where
     }
 
     if plans.is_empty() {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     // Allocate a SINGLE reusable 1D bucket workspace shared across families one at a time.
@@ -644,6 +785,8 @@ where
             small_exempt_limit,
             &mut workspace,
             cumulative_layout_segments,
+            hatch_peak_probe,
+            shared_hatch_cap,
             &mut span_visible,
         );
     }
@@ -654,6 +797,7 @@ where
     let mut seg_count: u64 = 0;
     let mut work_steps: u64 = 0;
     let mut hits: Vec<f64> = Vec::with_capacity(64);
+    let mut shared_tracker = SharedHatchTracker::new(shared_hatch_cap);
 
     for fam in &plans {
         workspace.populate_for_family(rings, ox, oy, fam);
@@ -684,11 +828,17 @@ where
                 if !use_dashes {
                     seg_count = seg_count.saturating_add(1);
                     work_steps = work_steps.saturating_add(1);
-                    if cumulative_layout_segments.saturating_add(seg_count)
-                        > HATCH_LAYOUT_SEGMENT_LIMIT
-                        && seg_count > small_exempt_limit
-                    {
-                        return HatchClipOutcome::FallbackSolid;
+                    if seg_count > small_exempt_limit {
+                        let probe = cumulative_layout_segments.saturating_add(seg_count);
+                        *hatch_peak_probe = (*hatch_peak_probe).max(probe);
+                        if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
+                            return TrackedHatchClipOutcome::Outcome(
+                                HatchClipOutcome::FallbackSolid,
+                            );
+                        }
+                        if shared_tracker.charge(1) {
+                            return TrackedHatchClipOutcome::DeferredSequentialReplay;
+                        }
                     }
                     segs.push(HatchSegment {
                         p0: p0_span,
@@ -702,7 +852,7 @@ where
                 // (guards both `seg_count` and non-emitting sub-1e-9 dash `work_steps`).
                 let full_cycles_f = (span / fam.period).floor();
                 if !full_cycles_f.is_finite() {
-                    return HatchClipOutcome::FallbackSolid;
+                    return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                 }
                 let full_cycles = if full_cycles_f > (u64::MAX as f64) {
                     u64::MAX
@@ -711,14 +861,24 @@ where
                 };
                 let min_span_steps = full_cycles.saturating_mul(fam.active_in_period as u64);
                 let projected_steps = work_steps.saturating_add(min_span_steps);
-                if cumulative_layout_segments.saturating_add(projected_steps)
-                    > HATCH_LAYOUT_SEGMENT_LIMIT
-                    && projected_steps > small_exempt_limit
-                {
-                    return HatchClipOutcome::FallbackSolid;
+                if projected_steps > small_exempt_limit {
+                    let probe = cumulative_layout_segments.saturating_add(projected_steps);
+                    *hatch_peak_probe = (*hatch_peak_probe).max(probe);
+                    if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
+                        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
+                    }
+                    if let Some(shared) = shared_hatch_cap {
+                        if shared
+                            .load(Ordering::Relaxed)
+                            .saturating_add(min_span_steps)
+                            > HATCH_LAYOUT_SEGMENT_LIMIT
+                        {
+                            return TrackedHatchClipOutcome::DeferredSequentialReplay;
+                        }
+                    }
                 }
                 if projected_steps > HATCH_LAYOUT_SEGMENT_LIMIT {
-                    return HatchClipOutcome::FallbackSolid;
+                    return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                 }
 
                 let t0 = y0 - y_phase;
@@ -730,13 +890,22 @@ where
                 let mut rel = -phase;
                 while rel <= span + 1.0e-9 {
                     let prev_rel = rel;
-                    work_steps = work_steps.saturating_add(fam.active_in_period.max(1) as u64);
-                    if (cumulative_layout_segments.saturating_add(work_steps)
-                        > HATCH_LAYOUT_SEGMENT_LIMIT
-                        && work_steps > small_exempt_limit)
-                        || work_steps > HATCH_LAYOUT_SEGMENT_LIMIT
-                    {
-                        return HatchClipOutcome::FallbackSolid;
+                    let step_w = fam.active_in_period.max(1) as u64;
+                    work_steps = work_steps.saturating_add(step_w);
+                    if work_steps > small_exempt_limit {
+                        let probe = cumulative_layout_segments.saturating_add(work_steps);
+                        *hatch_peak_probe = (*hatch_peak_probe).max(probe);
+                        if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
+                            return TrackedHatchClipOutcome::Outcome(
+                                HatchClipOutcome::FallbackSolid,
+                            );
+                        }
+                        if shared_tracker.charge(step_w) {
+                            return TrackedHatchClipOutcome::DeferredSequentialReplay;
+                        }
+                    }
+                    if work_steps > HATCH_LAYOUT_SEGMENT_LIMIT {
+                        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                     }
                     for &dash in &fam.dl.dashes {
                         if !dash.is_finite() {
@@ -745,11 +914,15 @@ where
                         if dash == 0.0 {
                             if rel >= -1.0e-9 && rel <= span + 1.0e-9 {
                                 seg_count = seg_count.saturating_add(1);
-                                if cumulative_layout_segments.saturating_add(seg_count)
-                                    > HATCH_LAYOUT_SEGMENT_LIMIT
-                                    && seg_count > small_exempt_limit
-                                {
-                                    return HatchClipOutcome::FallbackSolid;
+                                if seg_count > small_exempt_limit {
+                                    let probe =
+                                        cumulative_layout_segments.saturating_add(seg_count);
+                                    *hatch_peak_probe = (*hatch_peak_probe).max(probe);
+                                    if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
+                                        return TrackedHatchClipOutcome::Outcome(
+                                            HatchClipOutcome::FallbackSolid,
+                                        );
+                                    }
                                 }
                                 let pt = fam.inv_scan(ox, oy, xk, y0 + rel.clamp(0.0, span));
                                 segs.push(HatchSegment {
@@ -763,11 +936,15 @@ where
                             let r1 = (rel + dash).min(span);
                             if r1 - r0 > 1.0e-9 {
                                 seg_count = seg_count.saturating_add(1);
-                                if cumulative_layout_segments.saturating_add(seg_count)
-                                    > HATCH_LAYOUT_SEGMENT_LIMIT
-                                    && seg_count > small_exempt_limit
-                                {
-                                    return HatchClipOutcome::FallbackSolid;
+                                if seg_count > small_exempt_limit {
+                                    let probe =
+                                        cumulative_layout_segments.saturating_add(seg_count);
+                                    *hatch_peak_probe = (*hatch_peak_probe).max(probe);
+                                    if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
+                                        return TrackedHatchClipOutcome::Outcome(
+                                            HatchClipOutcome::FallbackSolid,
+                                        );
+                                    }
                                 }
                                 segs.push(HatchSegment {
                                     p0: fam.inv_scan(ox, oy, xk, y0 + r0),
@@ -789,8 +966,13 @@ where
         }
     }
 
+    if seg_count > small_exempt_limit && shared_tracker.flush() {
+        return TrackedHatchClipOutcome::DeferredSequentialReplay;
+    }
+
+    shared_tracker.commit();
     *cumulative_layout_segments = cumulative_layout_segments.saturating_add(seg_count);
-    HatchClipOutcome::Segments(segs)
+    TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(segs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -802,8 +984,10 @@ fn clip_pure_dot_families<F>(
     small_exempt_limit: u64,
     workspace: &mut ScanWorkspace,
     cumulative_layout_segments: &mut u64,
+    hatch_peak_probe: &mut u64,
+    shared_hatch_cap: Option<&AtomicU64>,
     span_visible: &mut F,
-) -> HatchClipOutcome
+) -> TrackedHatchClipOutcome
 where
     F: FnMut([f64; 2], [f64; 2]) -> bool,
 {
@@ -878,7 +1062,7 @@ where
     }
 
     if spans.is_empty() {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     let global_factor = if total_est_dots > MAX_PURE_DOT_HATCH_PRIMS as f64 {
@@ -967,14 +1151,26 @@ where
     }
 
     let dot_len = segs.len() as u64;
-    if cumulative_layout_segments.saturating_add(dot_len) > HATCH_LAYOUT_SEGMENT_LIMIT
-        && dot_len > small_exempt_limit
-    {
-        return HatchClipOutcome::FallbackSolid;
+    if dot_len > small_exempt_limit {
+        let probe = cumulative_layout_segments.saturating_add(dot_len);
+        *hatch_peak_probe = (*hatch_peak_probe).max(probe);
+        if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
+        }
+        if let Some(shared) = shared_hatch_cap {
+            if shared
+                .fetch_add(dot_len, Ordering::Relaxed)
+                .saturating_add(dot_len)
+                > HATCH_LAYOUT_SEGMENT_LIMIT
+            {
+                shared.fetch_sub(dot_len, Ordering::Relaxed);
+                return TrackedHatchClipOutcome::DeferredSequentialReplay;
+            }
+        }
     }
 
     *cumulative_layout_segments = cumulative_layout_segments.saturating_add(dot_len);
-    HatchClipOutcome::Segments(segs)
+    TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(segs))
 }
 
 #[cfg(test)]
@@ -1244,6 +1440,132 @@ mod tests {
         assert!(
             (perp_dist - 0.0625).abs() < 1e-6,
             "ANSI36 dashed row must sit midway (0.0625) between 0.125 continuous rows, got {perp_dist}"
+        );
+    }
+
+    #[test]
+    fn tracked_hatch_probe_records_exact_peaks_for_solid_dashed_dot_and_exempt() {
+        // 1. Small exempt hatch (`seg_count <= 2 * M_edges = 8`): probe stays 0 while `cum` advances.
+        let rings = vec![rect_ring(0.0, 0.0, 10.0, 10.0)];
+        let small_dl = vec![CadHatchDefLine {
+            angle_rad: 0.0,
+            base_pt: [0.0, 1.0],
+            offset: [0.0, 2.5], // 4 scanlines <= 8
+            dashes: Vec::new(),
+        }];
+        let mut cum = 0u64;
+        let mut peak = 0u64;
+        let out = clip_hatch_pattern_ocs_filtered_tracked(
+            &rings,
+            &small_dl,
+            &mut cum,
+            &mut peak,
+            |_, _| true,
+        );
+        assert!(matches!(out, HatchClipOutcome::Segments(ref s) if s.len() == 4));
+        assert_eq!(cum, 4);
+        assert_eq!(
+            peak, 0,
+            "exempt hatch (<= 2*M_edges) must leave hatch_peak_probe at 0"
+        );
+
+        // 2. Non-exempt solid-line hatch (`20` lines > 8): peak records `cum_before + 20`.
+        let med_dl = vec![CadHatchDefLine {
+            angle_rad: 0.0,
+            base_pt: [0.0, 0.25],
+            offset: [0.0, 0.5], // 20 lines
+            dashes: Vec::new(),
+        }];
+        let out2 = clip_hatch_pattern_ocs_filtered_tracked(
+            &rings,
+            &med_dl,
+            &mut cum,
+            &mut peak,
+            |_, _| true,
+        );
+        let HatchClipOutcome::Segments(s2) = out2 else {
+            panic!("expected segments");
+        };
+        assert_eq!(s2.len(), 20);
+        assert_eq!(cum, 24);
+        assert_eq!(peak, 24);
+
+        // 3. Dashed hatch where `work_steps` >= `seg_count` records >= `cum_before + work_steps`.
+        let dash_dl = vec![CadHatchDefLine {
+            angle_rad: 0.0,
+            base_pt: [0.0, 0.5],
+            offset: [0.0, 1.0], // 10 rows
+            dashes: vec![1.0, -1.0],
+        }];
+        let mut cum_d = 0u64;
+        let mut peak_d = 0u64;
+        let out_d = clip_hatch_pattern_ocs_filtered_tracked(
+            &rings,
+            &dash_dl,
+            &mut cum_d,
+            &mut peak_d,
+            |_, _| true,
+        );
+        let HatchClipOutcome::Segments(sd) = out_d else {
+            panic!("expected dashed segments");
+        };
+        assert!(sd.len() > 8);
+        assert!(
+            peak_d >= cum_d,
+            "dashed hatch peak probe ({peak_d}) must cover emitted seg_count ({cum_d})"
+        );
+
+        // 4. Pure-dot hatch records `cum_before + dot_len` when `dot_len > 2 * M_edges`.
+        let dot_rings = vec![rect_ring(0.0, 0.0, 20.0, 20.0)];
+        let dot_dl = vec![CadHatchDefLine {
+            angle_rad: 0.0,
+            base_pt: [0.0, 0.5],
+            offset: [0.0, 1.0],
+            dashes: vec![0.0, -1.0],
+        }];
+        let mut cum_p = 10u64;
+        let mut peak_p = 0u64;
+        let out_p = clip_hatch_pattern_ocs_filtered_tracked(
+            &dot_rings,
+            &dot_dl,
+            &mut cum_p,
+            &mut peak_p,
+            |_, _| true,
+        );
+        let HatchClipOutcome::Segments(sp) = out_p else {
+            panic!("expected pure dots");
+        };
+        assert!(sp.len() > 8);
+        assert_eq!(cum_p, 10 + sp.len() as u64);
+        assert_eq!(peak_p, cum_p);
+    }
+
+    #[test]
+    fn shared_hatch_cap_defers_excess_concurrent_worker_scratch() {
+        let rings = vec![rect_ring(0.0, 0.0, 10_000.0, 100.0)];
+        let dl = vec![CadHatchDefLine {
+            angle_rad: 0.0,
+            base_pt: [0.0, 0.005],
+            offset: [0.0, 0.01], // 10,000 non-exempt scanlines
+            dashes: Vec::new(),
+        }];
+        let shared_cap = AtomicU64::new(HATCH_LAYOUT_SEGMENT_LIMIT - 2_000);
+        let mut local_cum = 0u64;
+        let mut peak = 0u64;
+        let out = clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap(
+            &rings,
+            &dl,
+            &mut local_cum,
+            &mut peak,
+            Some(&shared_cap),
+            |_, _| true,
+        );
+        assert_eq!(out, TrackedHatchClipOutcome::DeferredSequentialReplay);
+        assert_eq!(local_cum, 0);
+        assert_eq!(
+            shared_cap.load(Ordering::Relaxed),
+            HATCH_LAYOUT_SEGMENT_LIMIT - 2_000,
+            "deferred hatch must release its temporary shared charge via RAII Drop"
         );
     }
 }
