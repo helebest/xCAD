@@ -1,16 +1,16 @@
 //! Integration tests for `StorageRepo` WAL read-only connection pool isolation,
-//! `:memory:` fallback, `prepare_cached` consistency, and generation-guarded
-//! micro-batched tile commits (`#26`).
+//! SQLite filename/URI target compatibility, `prepare_cached` consistency, and
+//! generation-guarded micro-batched tile commits (`#26`).
 
-use rusqlite::{Connection, TransactionBehavior};
-use std::sync::{Arc, Barrier};
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use xcad_storage::{
     NewAnnotationInput, NewDocumentInput, NewLayoutTileInput, NewLayoutV3Input, NewRevisionInput,
-    StorageRepo, TileReadySliceInput, ANNOTATION_KINDS, CURRENT_XCF_ENCODER_VERSION,
-    DEFAULT_READ_POOL_SIZE,
+    RasterAssetRecord, StorageRepo, TileReadySliceInput, ANNOTATION_KINDS,
+    CURRENT_XCF_ENCODER_VERSION, DEFAULT_READ_POOL_SIZE, XCAD_SCHEMA_VERSION,
 };
 
 fn seed_progressive_doc(
@@ -115,48 +115,41 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
     })
     .expect("seed annotation");
 
-    // Hold an uncommitted `BEGIN IMMEDIATE` write lock on a separate connection while 8 threads read!
-    let tx_held = Arc::new(Barrier::new(9));
-    let readers_finished = Arc::new(Barrier::new(9));
+    // Hold `repo`'s OWN writer mutex AND an active `BEGIN IMMEDIATE` transaction while
+    // 8 threads read concurrently from the same `StorageRepo`. If `lock_read` ever
+    // regresses to locking `repo.writer`, all 8 readers will block until `release_tx`
+    // and `reader_done_rx.recv_timeout(...)` below will deterministically fail!
+    let (writer_locked_tx, writer_locked_rx) = mpsc::channel::<()>();
+    let (release_writer_tx, release_writer_rx) = mpsc::channel::<()>();
 
-    let db_path_w = db_path.clone();
-    let tx_held_w = Arc::clone(&tx_held);
-    let readers_finished_w = Arc::clone(&readers_finished);
+    let repo_w = Arc::clone(&repo);
     let writer_holder = thread::spawn(move || {
-        let mut ext_writer = Connection::open(&db_path_w).expect("open external writer");
-        ext_writer
-            .busy_timeout(Duration::from_millis(5000))
-            .expect("busy timeout");
-        let tx = ext_writer
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .expect("begin immediate");
-        tx.execute(
-            "INSERT INTO xcad_bookmarks (bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms)
-             VALUES ('bm-uncommitted', 'doc-p1', 'Model', 'Hold', '[0,0,10,10]', 'Writer', 1765100002000)",
-            [],
-        )
-        .expect("uncommitted insert");
-        tx_held_w.wait();
-        // Wait until all 8 reader threads complete their concurrent WAL reads before rolling back!
-        readers_finished_w.wait();
-        drop(tx);
+        repo_w
+            .with_uncommitted_immediate_write(|tx| {
+                tx.execute(
+                    "INSERT INTO xcad_bookmarks (bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms)
+                     VALUES ('bm-uncommitted', 'doc-p1', 'Model', 'Hold', '[0,0,10,10]', 'Writer', 1765100002000)",
+                    [],
+                )?;
+                writer_locked_tx.send(()).expect("signal writer locked");
+                // Keep `repo.writer` mutex + `BEGIN IMMEDIATE` held until main thread confirms
+                // every reader finished (bounded 5s safety ceiling prevents hanging CI forever on regression).
+                let _ = release_writer_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .expect("hold uncommitted immediate write on repo.writer");
     });
 
-    struct BarrierDropGuard(Arc<Barrier>);
-    impl Drop for BarrierDropGuard {
-        fn drop(&mut self) {
-            self.0.wait();
-        }
-    }
+    writer_locked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("writer thread failed to acquire immediate write tx");
 
+    let (reader_done_tx, reader_done_rx) = mpsc::channel::<u16>();
     let mut reader_handles = Vec::with_capacity(8);
     for r in 0..8u16 {
         let repo_r = Arc::clone(&repo);
-        let h1 = Arc::clone(&tx_held);
-        let h2 = Arc::clone(&readers_finished);
+        let done_tx = reader_done_tx.clone();
         reader_handles.push(thread::spawn(move || {
-            h1.wait();
-            let _finish_on_exit = BarrierDropGuard(h2);
             let t0 = Instant::now();
             for step in 0..25u16 {
                 let detail = repo_r
@@ -177,7 +170,7 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
                     .list_annotations("doc-p1", Some("Model"))
                     .expect("list_annotations");
                 assert_eq!(anns.len(), 1);
-                // Snapshot isolation: uncommitted bookmark must NOT be visible to WAL readers
+                // Snapshot isolation: uncommitted bookmark on `repo.writer` must NOT be visible
                 let bms = repo_r
                     .list_bookmarks("doc-p1", Some("Model"))
                     .expect("list_bookmarks");
@@ -186,11 +179,23 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
             let elapsed = t0.elapsed();
             assert!(
                 elapsed < Duration::from_secs(2),
-                "WAL read pool blocked on active writer! took {elapsed:?}"
+                "WAL read pool blocked on active repo.writer! took {elapsed:?}"
             );
+            done_tx.send(r).expect("notify reader done");
         }));
     }
+    drop(reader_done_tx);
 
+    // Every single reader MUST complete while `repo.writer` is STILL locked!
+    for _ in 0..8 {
+        reader_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("concurrent read blocked on StorageRepo writer mutex!");
+    }
+
+    release_writer_tx
+        .send(())
+        .expect("release repo.writer lock");
     for rh in reader_handles {
         rh.join().expect("reader thread join");
     }
@@ -198,20 +203,216 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
 }
 
 #[test]
-fn in_memory_and_custom_pool_size_work_cleanly() {
-    let mem_repo = StorageRepo::open(":memory:").expect("open in-memory repo");
-    assert_eq!(mem_repo.read_pool_size(), 0);
-    seed_progressive_doc(&mem_repo, "doc-mem", "rev-mem", "lay-mem", 4);
-    let detail = mem_repo
-        .get_document_detail("doc-mem")
-        .expect("query mem")
-        .expect("exists");
-    assert_eq!(detail.layouts[0].tile_count, 4);
-
+fn writer_fallback_pool_size_zero_blocks_reads_until_repo_writer_releases() {
     let dir = TempDir::new().expect("tempdir");
+    let repo = Arc::new(
+        StorageRepo::open_with_pool_size(dir.path().join("fallback_zero.sqlite3"), 0)
+            .expect("open pool_size=0 repo"),
+    );
+    assert_eq!(repo.read_pool_size(), 0);
+    seed_progressive_doc(&repo, "doc-z1", "rev-z1", "lay-z1", 2);
+
+    let (locked_tx, locked_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let repo_w = Arc::clone(&repo);
+    let writer_holder = thread::spawn(move || {
+        repo_w
+            .with_uncommitted_immediate_write(|_tx| {
+                locked_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                Ok(())
+            })
+            .unwrap();
+    });
+    locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    let (read_done_tx, read_done_rx) = mpsc::channel::<()>();
+    let repo_r = Arc::clone(&repo);
+    let reader = thread::spawn(move || {
+        let _ = repo_r.get_document_detail("doc-z1").unwrap();
+        read_done_tx.send(()).unwrap();
+    });
+
+    // When reads share `repo.writer` (`pool_size == 0`), the read MUST block until writer releases!
+    assert_eq!(
+        read_done_rx.recv_timeout(Duration::from_millis(60)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    release_tx.send(()).unwrap();
+    read_done_rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("read completes once writer releases");
+    reader.join().unwrap();
+    writer_holder.join().unwrap();
+}
+
+struct SqliteFileCleanupGuard(Vec<PathBuf>);
+impl Drop for SqliteFileCleanupGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+            let mut wal = p.as_os_str().to_os_string();
+            wal.push("-wal");
+            let _ = std::fs::remove_file(PathBuf::from(wal));
+            let mut shm = p.as_os_str().to_os_string();
+            shm.push("-shm");
+            let _ = std::fs::remove_file(PathBuf::from(shm));
+        }
+    }
+}
+
+#[test]
+fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
+    // 1. Empty filename `""` (SQLite private temporary on-disk database)
+    let empty_repo = StorageRepo::open("").expect("open empty filename temp db");
+    assert_eq!(empty_repo.read_pool_size(), 0);
+    assert_eq!(
+        empty_repo.schema_version().expect("empty schema_version"),
+        XCAD_SCHEMA_VERSION
+    );
+    seed_progressive_doc(&empty_repo, "doc-empty", "rev-empty", "lay-empty", 2);
+    assert!(empty_repo
+        .get_document_detail("doc-empty")
+        .unwrap()
+        .is_some());
+
+    // 2. `":memory:"`
+    let mem_repo = StorageRepo::open(":memory:").expect("open :memory:");
+    assert_eq!(mem_repo.read_pool_size(), 0);
+    assert_eq!(
+        mem_repo.schema_version().expect(":memory: schema_version"),
+        XCAD_SCHEMA_VERSION
+    );
+    seed_progressive_doc(&mem_repo, "doc-mem", "rev-mem", "lay-mem", 4);
+    assert_eq!(
+        mem_repo
+            .get_document_detail("doc-mem")
+            .unwrap()
+            .unwrap()
+            .layouts[0]
+            .tile_count,
+        4
+    );
+
+    // 3. `"file:mem?mode=memory"` (URI in-memory private DB) & shared-cache variant
+    for uri_mem in [
+        "file:mem?mode=memory",
+        "file:mem_shared_xcad?mode=memory&cache=shared",
+        "file::memory:",
+    ] {
+        let uri_mem_repo = StorageRepo::open(uri_mem).unwrap_or_else(|e| panic!("{uri_mem}: {e}"));
+        assert_eq!(uri_mem_repo.read_pool_size(), 0);
+        assert_eq!(
+            uri_mem_repo
+                .schema_version()
+                .expect("uri mem schema_version"),
+            XCAD_SCHEMA_VERSION
+        );
+        seed_progressive_doc(&uri_mem_repo, "doc-um", "rev-um", "lay-um", 2);
+        assert!(uri_mem_repo
+            .get_document_detail("doc-um")
+            .unwrap()
+            .is_some());
+    }
+
+    // 4. Relative disk URI `"file:<name>.db?mode=rwc"` (exact `mode=rwc` compatibility check)
+    let rel_filename = format!("xcad_uri_rwc_test_{}.db", std::process::id());
+    let _cleanup = SqliteFileCleanupGuard(vec![PathBuf::from(&rel_filename)]);
+    let rel_uri = format!("file:{rel_filename}?mode=rwc");
+    {
+        let uri_disk_repo = StorageRepo::open(&rel_uri).expect("open relative file:...?mode=rwc");
+        assert_eq!(uri_disk_repo.read_pool_size(), DEFAULT_READ_POOL_SIZE);
+        assert_eq!(
+            uri_disk_repo
+                .schema_version()
+                .expect("disk uri schema_version"),
+            XCAD_SCHEMA_VERSION
+        );
+        seed_progressive_doc(&uri_disk_repo, "doc-uri", "rev-uri", "lay-uri", 4);
+        assert_eq!(
+            uri_disk_repo
+                .get_document_detail("doc-uri")
+                .unwrap()
+                .unwrap()
+                .layouts[0]
+                .tile_count,
+            4
+        );
+    }
+
+    // 5. Nested tempdir disk URI with `?mode=rwc` and custom pool size
+    let dir = TempDir::new().expect("tempdir");
+    let nested_db = dir.path().join("nested_uri").join("uri.db");
+    let nested_slashes = nested_db.to_string_lossy().replace('\\', "/");
+    let nested_uri = if nested_slashes.starts_with('/') {
+        format!("file://{nested_slashes}?mode=rwc")
+    } else {
+        format!("file:///{nested_slashes}?mode=rwc")
+    };
     let custom_repo =
-        StorageRepo::open_with_pool_size(dir.path().join("custom.sqlite3"), 4).expect("custom");
+        StorageRepo::open_with_pool_size(&nested_uri, 4).expect("open nested disk URI");
     assert_eq!(custom_repo.read_pool_size(), 4);
+    assert_eq!(custom_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+    assert!(
+        !Path::new("file:").exists(),
+        "URI open must never create a literal 'file:' directory"
+    );
+}
+
+#[test]
+fn upsert_raster_assets_and_refs_batches_cached_statements_cleanly() {
+    let dir = TempDir::new().expect("tempdir");
+    let repo = StorageRepo::open(dir.path().join("rasters.sqlite3")).expect("open repo");
+    seed_progressive_doc(&repo, "doc-r1", "rev-r1", "lay-r1", 2);
+
+    let assets = vec![
+        RasterAssetRecord {
+            asset_hash64: 0x1111_2222_3333_4444,
+            mime_type: "image/png".to_string(),
+            width: 64,
+            height: 64,
+            vol_seq: 1,
+            offset: 32,
+            stored_len: 512,
+        },
+        RasterAssetRecord {
+            asset_hash64: 0x5555_6666_7777_8888,
+            mime_type: "image/jpeg".to_string(),
+            width: 128,
+            height: 96,
+            vol_seq: 1,
+            offset: 600,
+            stored_len: 1024,
+        },
+    ];
+    let refs = vec![
+        ("logo.png".to_string(), 0x1111_2222_3333_4444),
+        ("site.jpg".to_string(), 0x5555_6666_7777_8888),
+    ];
+    repo.upsert_raster_assets_and_refs("rev-r1", &assets, &refs)
+        .expect("upsert initial rasters");
+
+    // Rebind `logo.png` to the second hash; both hashes must remain authorized in `xcad_rev_raster_access`.
+    repo.upsert_raster_assets_and_refs(
+        "rev-r1",
+        &[],
+        &[("logo.png".to_string(), 0x5555_6666_7777_8888)],
+    )
+    .expect("rebind raster ref");
+
+    let bindings = repo
+        .get_raster_bindings_for_revision("rev-r1")
+        .expect("get bindings");
+    assert_eq!(bindings.get("logo.png"), Some(&0x5555_6666_7777_8888));
+    assert_eq!(bindings.get("site.jpg"), Some(&0x5555_6666_7777_8888));
+    assert!(repo
+        .get_raster_asset_for_document("doc-r1", 0x1111_2222_3333_4444)
+        .unwrap()
+        .is_some());
+    assert!(repo
+        .get_raster_asset_for_document("doc-r1", 0x5555_6666_7777_8888)
+        .unwrap()
+        .is_some());
 }
 
 #[test]
