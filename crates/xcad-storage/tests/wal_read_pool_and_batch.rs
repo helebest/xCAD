@@ -353,6 +353,62 @@ fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
         StorageRepo::open_with_pool_size(&nested_uri, 4).expect("open nested disk URI");
     assert_eq!(custom_repo.read_pool_size(), 4);
     assert_eq!(custom_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+
+    // 6. Percent-encoded `mode=%72%77%63` (`rwc`) and `mode=%72%77` (`rw`) disk URIs
+    let pct_db = dir.path().join("pct_encoded.db");
+    let pct_slashes = pct_db.to_string_lossy().replace('\\', "/");
+    let pct_uri = if pct_slashes.starts_with('/') {
+        format!("file://{pct_slashes}?%6d%6f%64%65=%72%77%63#frag")
+    } else {
+        format!("file:///{pct_slashes}?%6d%6f%64%65=%72%77%63#frag")
+    };
+    let pct_repo =
+        StorageRepo::open_with_pool_size(&pct_uri, 4).expect("open percent-encoded mode=rwc URI");
+    assert_eq!(pct_repo.read_pool_size(), 4);
+    assert_eq!(pct_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+
+    // 7. Disk `cache=shared` URI under concurrent uncommitted write must never return SQLITE_LOCKED
+    let shared_disk_db = dir.path().join("disk_shared_cache.db");
+    let shared_slashes = shared_disk_db.to_string_lossy().replace('\\', "/");
+    let shared_disk_uri = if shared_slashes.starts_with('/') {
+        format!("file://{shared_slashes}?mode=rwc&cache=shared")
+    } else {
+        format!("file:///{shared_slashes}?mode=rwc&cache=shared")
+    };
+    let shared_repo = Arc::new(
+        StorageRepo::open_with_pool_size(&shared_disk_uri, 4).expect("open disk cache=shared URI"),
+    );
+    seed_progressive_doc(&shared_repo, "doc-sc", "rev-sc", "lay-sc", 2);
+    let (sc_locked_tx, sc_locked_rx) = mpsc::channel::<()>();
+    let (sc_rel_tx, sc_rel_rx) = mpsc::channel::<()>();
+    let sr_w = Arc::clone(&shared_repo);
+    let sc_writer = thread::spawn(move || {
+        sr_w.with_uncommitted_immediate_write(|tx| {
+            tx.execute(
+                "INSERT INTO xcad_bookmarks (bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms)
+                 VALUES ('bm-sc', 'doc-sc', 'Model', 'SharedHold', '[0,0,5,5]', 'Writer', 1765100009000)",
+                [],
+            )?;
+            sc_locked_tx.send(()).unwrap();
+            let _ = sc_rel_rx.recv_timeout(Duration::from_secs(3));
+            Ok(())
+        })
+        .unwrap();
+    });
+    sc_locked_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let sr_r = Arc::clone(&shared_repo);
+    let sc_reader = thread::spawn(move || {
+        for _ in 0..10 {
+            let bms = sr_r
+                .list_bookmarks("doc-sc", Some("Model"))
+                .expect("pooled read on cache=shared disk URI must not fail with SQLITE_LOCKED");
+            assert!(bms.is_empty());
+        }
+    });
+    sc_reader.join().expect("cache=shared reader join");
+    sc_rel_tx.send(()).unwrap();
+    sc_writer.join().expect("cache=shared writer join");
+
     assert!(
         !Path::new("file:").exists(),
         "URI open must never create a literal 'file:' directory"

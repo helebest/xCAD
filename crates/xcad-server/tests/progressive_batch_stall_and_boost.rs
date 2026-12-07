@@ -1,6 +1,6 @@
 //! Regression tests for progressive micro-batch tile visibility under stalled sibling
-//! pack writes (`XCAD_MAX_CONCURRENCY=1`) and independent interactive preemption of
-//! clicked tiles inside an active micro-batch (`#26` / PR `#27`).
+//! pack writes (`XCAD_MAX_CONCURRENCY=1`), independent interactive preemption of
+//! clicked tiles inside an active micro-batch, and reserved-interactive-slot release (`#26` / PR `#27`).
 
 use axum::{
     body::Body,
@@ -9,14 +9,15 @@ use axum::{
 use http_body_util::BodyExt;
 use serde_json::Value;
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc, Arc,
 };
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tower::ServiceExt;
 use xcad_server::{
-    build_app_router_with_state, converter::SandboxVectorizerConverter, AppState, ServerConfig,
+    build_app_router_with_state, converter::SandboxVectorizerConverter, scheduler::TaskKey,
+    AppState, ServerConfig,
 };
 use xcad_storage::{PackStore, VolumeKind};
 
@@ -69,7 +70,7 @@ fn build_16_tile_synthetic_dxf(include_paper_layout: bool) -> Vec<u8> {
     s.into_bytes()
 }
 
-async fn wait_layout_all_tiles_ready(app: &axum::Router, tiles_url: &str) {
+async fn wait_layout_all_tiles_ready(app: &axum::Router, tiles_url: &str, require_search: bool) {
     for _ in 0..1_500 {
         let resp = app
             .clone()
@@ -86,8 +87,11 @@ async fn wait_layout_all_tiles_ready(app: &axum::Router, tiles_url: &str) {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let mf: Value = serde_json::from_slice(&bytes).unwrap();
         let tiles = mf["tiles"].as_array().unwrap();
+        let search_state = mf["searchState"].as_str().unwrap_or("building");
+        let search_done = !require_search || search_state == "ready" || search_state == "none";
         if mf["conversionState"].as_str() == Some("ready")
             && tiles.iter().all(|t| t["state"].as_str() == Some("ready"))
+            && search_done
         {
             return;
         }
@@ -106,9 +110,9 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
     let mut state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
 
-    // Pause the 5th Pack data sync:
-    //   #1 = Source DXF (`vol_1`), #2 = Primary LOD0 XCF (`vol_2`),
-    //   #3 = Tile 0 (`vol_2`), #4 = Tile 1 (`vol_2`), #5 = Tile 2 (`vol_2`, PAUSED!).
+    // Pause the 5th Xcf2d Pack data sync:
+    //   #1 = Primary LOD0 XCF (`vol_2`), followed by 3 background Xcf2d slices,
+    //   and #5 = PAUSED!
     let sync_seq = Arc::new(AtomicUsize::new(0));
     let (fifth_paused_tx, fifth_paused_rx) = mpsc::channel::<(VolumeKind, usize)>();
     let (resume_fifth_tx, resume_fifth_rx) = mpsc::channel::<()>();
@@ -161,7 +165,7 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
     assert_eq!(layout["tileCount"].as_u64(), Some(16));
     let tiles_url = layout["tilesUrl"].as_str().unwrap().to_string();
 
-    // Wait on a blocking thread for the 5th Pack sync (Tile 2) to pause.
+    // Wait on a blocking thread for the 5th Xcf2d Pack sync to pause.
     let (paused_kind, paused_n) = tokio::task::spawn_blocking(move || {
         fifth_paused_rx
             .recv_timeout(Duration::from_secs(3))
@@ -172,8 +176,8 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
     assert_eq!(paused_kind, VolumeKind::Xcf2d);
     assert_eq!(paused_n, 5);
 
-    // While the 5th Pack sync (Tile 2) is paused:
-    // 1. Reading the tile manifest MUST already show tiles 0 and 1 as `"ready"` (2 ready tiles)!
+    // While the 5th Xcf2d Pack sync is paused:
+    // 1. Reading the tile manifest MUST already show all previously written tiles as `"ready"`!
     let mf_resp = app
         .clone()
         .oneshot(
@@ -194,8 +198,6 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
         .filter(|t| t["state"].as_str() == Some("ready"))
         .filter_map(|t| t["tileId"].as_u64())
         .collect();
-    // Exactly 4 Xcf2d slices completed before the 5th Xcf2d sync paused:
-    //   1 primary LOD0 XCF + (1 if bg_search ran first else 0) + ready_ids.len() == 4!
     let expected_ready: Vec<u64> = if mf["searchState"].as_str() == Some("ready") {
         vec![0, 1]
     } else {
@@ -224,7 +226,7 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
     assert_eq!(
         t0_resp.status(),
         StatusCode::OK,
-        "tile 0 must return 200 OK while sibling tile 2 is stalled"
+        "tile 0 must return 200 OK while later sibling tile sync is stalled"
     );
     assert!(
         t0_start.elapsed() < Duration::from_millis(100),
@@ -236,7 +238,7 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
 
     // Resume the 5th Pack sync and verify clean convergence across all 16 tiles.
     resume_fifth_tx.send(()).unwrap();
-    wait_layout_all_tiles_ready(&app, &tiles_url).await;
+    wait_layout_all_tiles_ready(&app, &tiles_url, false).await;
     assert_eq!(
         state
             .telemetry
@@ -341,34 +343,58 @@ async fn direct_tile_0_request_during_stalled_sibling_flushes_without_manifest_p
     assert!(t0.elapsed() < Duration::from_millis(80));
 
     resume_tx.send(()).unwrap();
-    wait_layout_all_tiles_ready(&app, &tiles_url).await;
+    wait_layout_all_tiles_ready(&app, &tiles_url, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clicked_later_tile_preempts_earlier_batch_siblings_and_returns_200_independently() {
     let tmp = TempDir::new().expect("tempdir");
     let mut cfg = ServerConfig::new(tmp.path());
-    cfg.max_concurrent_conversions = 1;
+    cfg.max_concurrent_conversions = 2;
     cfg.progressive_threshold_prims = 20;
 
     let mut state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
 
-    // Slow down every tile pack sync (`n >= 3`) by 35 ms so a full 16-tile batch takes ~560 ms
-    // (> 250 ms INTERACTIVE_WAIT_BUDGET), proving tile 14 only returns 200 if preempted & flushed early!
-    let sync_seq = Arc::new(AtomicUsize::new(0));
-    let (tile0_started_tx, tile0_started_rx) = mpsc::channel::<()>();
-    let seq_hook = Arc::clone(&sync_seq);
+    // Hold the single `bg_sem` slot during upload so we can complete `bg_search` deterministically
+    // first, then arm bounded channel gates on the active 16-tile batch with zero timing sleeps!
+    let tok_hold = state.scheduler.register_task(vec![TaskKey::Layout(
+        "hold-bg-before-tile-gate".to_string(),
+    )]);
+    let bg_guard = state.scheduler.acquire_for_task(&tok_hold).await.unwrap();
+
+    let gate_armed = Arc::new(AtomicBool::new(false));
+    let tile_sync_seq = Arc::new(AtomicUsize::new(0));
+    let (tile0_in_sync_tx, tile0_in_sync_rx) = mpsc::channel::<()>();
+    let (release_tile0_tx, release_tile0_rx) = mpsc::channel::<()>();
+    let release_tile0_rx = Arc::new(std::sync::Mutex::new(release_tile0_rx));
+    let (checked_tile10_tx, checked_tile10_rx) = mpsc::channel::<()>();
+    let checked_tile10_rx = Arc::new(std::sync::Mutex::new(checked_tile10_rx));
+
+    let armed_hook = Arc::clone(&gate_armed);
+    let seq_hook = Arc::clone(&tile_sync_seq);
+    let rel_t0_hook = Arc::clone(&release_tile0_rx);
+    let chk_t10_hook = Arc::clone(&checked_tile10_rx);
     state.pack = Arc::new(
         PackStore::open(tmp.path().join("packs"))
             .unwrap()
-            .with_sync_hook(Arc::new(move |_kind, _seq| {
-                let n = seq_hook.fetch_add(1, Ordering::AcqRel) + 1;
-                if n == 3 {
-                    let _ = tile0_started_tx.send(());
+            .with_sync_hook(Arc::new(move |kind, _seq| {
+                if kind != VolumeKind::Xcf2d || !armed_hook.load(Ordering::Acquire) {
+                    return;
                 }
-                if n >= 3 {
-                    std::thread::sleep(Duration::from_millis(35));
+                let k = seq_hook.fetch_add(1, Ordering::AcqRel) + 1;
+                if k == 1 {
+                    // Active append #1 = Tile 0: signal entry and hold until Tile 14 registers boost.
+                    let _ = tile0_in_sync_tx.send(());
+                    if let Ok(rx) = rel_t0_hook.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(3));
+                    }
+                } else if k == 3 {
+                    // Active append #2 = preempted Tile 14 (passes freely);
+                    // Active append #3 = Tile 1 (next unboosted sibling): hold until Tile 10 state is verified!
+                    if let Ok(rx) = chk_t10_hook.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(3));
+                    }
                 }
             })),
     );
@@ -395,6 +421,151 @@ async fn clicked_later_tile_preempts_earlier_batch_siblings_and_returns_200_inde
         )
         .await
         .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::CREATED);
+    let detail: Value =
+        serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let doc_id = detail["docId"].as_str().unwrap().to_string();
+    let layout_id = detail["layouts"][0]["layoutId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tiles_url = detail["layouts"][0]["tilesUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let search_url = detail["layouts"][0]["searchUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Finish `bg_search` via interactive GET before arming the tile-only sync gate.
+    let search_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&search_url)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        search_resp.status() == StatusCode::OK || search_resp.status() == StatusCode::NOT_FOUND
+    );
+
+    gate_armed.store(true, Ordering::Release);
+    drop(bg_guard);
+    tok_hold.finish();
+
+    // Wait for the active tile batch to enter Tile 0's pack sync.
+    tokio::task::spawn_blocking(move || {
+        tile0_in_sync_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("tile 0 must enter pack sync");
+    })
+    .await
+    .unwrap();
+
+    // Spawn `GET .../tiles/14/xcf`, wait until Tile 14's key is marked boosted, then release Tile 0!
+    let app_t14 = app.clone();
+    let uri_t14 = format!("/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles/14/xcf");
+    let t14_task = tokio::spawn(async move {
+        app_t14
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(uri_t14)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+
+    let key_t14 = TaskKey::Tile(layout_id.clone(), 14);
+    let wait_boost_t0 = Instant::now();
+    while !state.scheduler.is_key_boosted(&key_t14) {
+        assert!(
+            wait_boost_t0.elapsed() < Duration::from_secs(2),
+            "timed out waiting for tile 14 boost registration"
+        );
+        tokio::task::yield_now().await;
+    }
+    release_tile0_tx.send(()).unwrap();
+
+    let t14_resp = t14_task.await.unwrap();
+    assert_eq!(
+        t14_resp.status(),
+        StatusCode::OK,
+        "clicked tile 14 must preempt unboosted siblings 1..13 and return 200 OK"
+    );
+
+    // Unboosted siblings 1..13 are gated at sync #3, so tile 10 MUST still be `"building"`!
+    let (_, tile10) = state
+        .repo
+        .get_tile_for_document(&doc_id, &layout_id, 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        tile10.state, "building",
+        "tile 14 must become ready independently before earlier unboosted sibling tile 10"
+    );
+
+    checked_tile10_tx.send(()).unwrap();
+    wait_layout_all_tiles_ready(&app, &tiles_url, true).await;
+    assert_eq!(
+        state
+            .telemetry
+            .bg_errors_total
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn boosted_tile_releases_reserved_interactive_permit_before_unboosted_siblings() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.max_concurrent_conversions = 2; // 1 bg_sem + 1 reserved interactive slot
+    cfg.progressive_threshold_prims = 20;
+
+    let state =
+        AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
+
+    // Saturate the single `bg_sem` slot for the entire first phase so the 16-tile batch stays queued.
+    let tok_bg_hold = state
+        .scheduler
+        .register_task(vec![TaskKey::Layout("long-bg-holder".to_string())]);
+    let bg_guard = state
+        .scheduler
+        .acquire_for_task(&tok_bg_hold)
+        .await
+        .unwrap();
+
+    let app = build_app_router_with_state(state.clone());
+    let boundary = "----xcadInteractiveReleaseBoundary";
+    let body = build_multipart_upload(
+        boundary,
+        "release_slot.dxf",
+        &build_16_tile_synthetic_dxf(false),
+    );
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/drawings")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::CREATED);
     let detail: Value =
         serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
     let doc_id = detail["docId"].as_str().unwrap().to_string();
@@ -407,17 +578,9 @@ async fn clicked_later_tile_preempts_earlier_batch_siblings_and_returns_200_inde
         .unwrap()
         .to_string();
 
-    tokio::task::spawn_blocking(move || {
-        tile0_started_rx
-            .recv_timeout(Duration::from_secs(3))
-            .unwrap();
-    })
-    .await
-    .unwrap();
-
-    // Request tile 14 while tile 0 is still writing: tile 14 must jump ahead of tiles 1..13,
-    // flush immediately upon write, and return `200 OK` well within the 250 ms interactive budget!
-    let req_start = Instant::now();
+    // Click tile 14 while `bg_sem` is saturated: batch borrows the reserved interactive slot,
+    // publishes tile 14 (`200 OK`), and MUST immediately release the reserved interactive slot
+    // rather than holding it across the remaining 15 unboosted siblings!
     let t14_resp = app
         .clone()
         .oneshot(
@@ -431,32 +594,29 @@ async fn clicked_later_tile_preempts_earlier_batch_siblings_and_returns_200_inde
         )
         .await
         .unwrap();
-    assert_eq!(
-        t14_resp.status(),
-        StatusCode::OK,
-        "clicked tile 14 must preempt unboosted siblings and return 200 OK"
-    );
-    assert!(req_start.elapsed() < Duration::from_millis(240));
+    assert_eq!(t14_resp.status(), StatusCode::OK);
 
-    // Confirm unclicked middle tiles (e.g. tile 10) are still `"building"` right after tile 14 succeeded!
+    // Foreground permit acquisition MUST succeed immediately while `bg_guard` is still held
+    // and unboosted sibling tile 10 is still waiting on `bg_sem`!
+    let fg_guard = tokio::time::timeout(
+        Duration::from_millis(100),
+        state.scheduler.acquire_foreground(),
+    )
+    .await
+    .expect("reserved interactive slot must be released immediately after boosted tile completes")
+    .unwrap();
+    drop(fg_guard);
+
     let (_, tile10) = state
         .repo
         .get_tile_for_document(&doc_id, &layout_id, 10)
         .unwrap()
         .unwrap();
-    assert_eq!(
-        tile10.state, "building",
-        "tile 14 must become ready independently before earlier unboosted sibling tile 10"
-    );
+    assert_eq!(tile10.state, "building");
 
-    wait_layout_all_tiles_ready(&app, &tiles_url).await;
-    assert_eq!(
-        state
-            .telemetry
-            .bg_errors_total
-            .load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
+    drop(bg_guard);
+    tok_bg_hold.finish();
+    wait_layout_all_tiles_ready(&app, &tiles_url, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -464,6 +624,9 @@ async fn unstalled_16_tile_import_preserves_three_sqlite_commits() {
     let tmp = TempDir::new().expect("tempdir");
     let mut cfg = ServerConfig::new(tmp.path());
     cfg.progressive_threshold_prims = 20;
+    // Disable real-time stall-watchdog threshold sensitivity on heavily loaded CI runners;
+    // real stall-triggered publication is tested dedicatedly above.
+    cfg.tile_stall_flush_delay = Duration::from_secs(10);
     let state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
     state.repo.telemetry().reset();
@@ -498,7 +661,7 @@ async fn unstalled_16_tile_import_preserves_three_sqlite_commits() {
     assert_eq!(layouts[0]["tileCount"].as_u64(), Some(16));
 
     for lay in layouts {
-        wait_layout_all_tiles_ready(&app, lay["tilesUrl"].as_str().unwrap()).await;
+        wait_layout_all_tiles_ready(&app, lay["tilesUrl"].as_str().unwrap(), true).await;
     }
 
     // 1 initial upload commit + 1 search.xcf commit + 1 batched 16-tile commit = 3 commits (down from 18)!

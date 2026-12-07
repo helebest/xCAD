@@ -44,6 +44,15 @@ pub struct PermitGuard {
     owed_bg: bool,
 }
 
+impl PermitGuard {
+    /// Returns `true` when this guard bypassed a saturated `bg_sem` via `acquire_boosted`
+    /// and is currently occupying the reserved interactive slot.
+    #[must_use]
+    pub fn is_using_reserved_interactive_slot(&self) -> bool {
+        self.owed_bg
+    }
+}
+
 impl Drop for PermitGuard {
     fn drop(&mut self) {
         if let Some(bg) = self.bg.take() {
@@ -86,7 +95,12 @@ impl TaskToken {
         if let Some(tx) = self.done_tx.take() {
             if let Ok(mut guard) = self.scheduler.tasks.lock() {
                 for key in &self.keys {
-                    guard.remove(key);
+                    let still_owned = guard
+                        .get(key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.group_boosted, &self.boosted));
+                    if still_owned {
+                        guard.remove(key);
+                    }
                 }
             }
             let _ = tx.send(true);
@@ -125,7 +139,12 @@ impl SubTaskToken {
     fn complete_inner(&mut self) {
         if let Some(tx) = self.done_tx.take() {
             if let Ok(mut guard) = self.scheduler.tasks.lock() {
-                guard.remove(&self.key);
+                let still_owned = guard
+                    .get(&self.key)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.key_boosted, &self.key_boosted));
+                if still_owned {
+                    guard.remove(&self.key);
+                }
             }
             let _ = tx.send(true);
         }
@@ -334,6 +353,29 @@ impl ConversionScheduler {
         (group_token, sub_tokens)
     }
 
+    /// Atomically synchronizes `group_token`'s boost flag under `self.tasks` lock to match
+    /// whether any remaining active `SubTaskToken` in `remaining_keys` is currently boosted.
+    ///
+    /// Used after yielding a reserved interactive permit once boosted sub-tasks complete so
+    /// unboosted siblings re-queue on `bg_sem` without losing any concurrent boost wakeup.
+    pub fn sync_batch_boost_state(
+        &self,
+        group_token: &TaskToken,
+        remaining_keys: &[TaskKey],
+    ) -> bool {
+        let Ok(guard) = self.tasks.lock() else {
+            return group_token.is_boosted();
+        };
+        let any_boosted = remaining_keys.iter().any(|k| {
+            guard.get(k).is_some_and(|entry| {
+                Arc::ptr_eq(&entry.group_boosted, &group_token.boosted)
+                    && entry.key_boosted.load(Ordering::Acquire)
+            })
+        });
+        group_token.boosted.store(any_boosted, Ordering::Release);
+        any_boosted
+    }
+
     /// Acquires a background permit, or immediately bypasses `bg_sem` to take a
     /// reserved interactive permit if an HTTP request boosts this task to `Priority::Interactive`.
     pub async fn acquire_for_task(&self, token: &TaskToken) -> Result<PermitGuard, &'static str> {
@@ -381,6 +423,20 @@ impl ConversionScheduler {
             .unwrap_or(false)
     }
 
+    /// Returns `true` if `key` is currently registered and marked boosted.
+    #[must_use]
+    pub fn is_key_boosted(&self, key: &TaskKey) -> bool {
+        self.tasks
+            .lock()
+            .ok()
+            .and_then(|guard| {
+                guard
+                    .get(key)
+                    .map(|entry| entry.key_boosted.load(Ordering::Acquire))
+            })
+            .unwrap_or(false)
+    }
+
     /// Boosts the task registered under `key` to `Priority::Interactive` and waits up to
     /// `wait_budget` for it to finish. Returns `true` if the task completed before timeout.
     pub async fn boost_and_wait(&self, key: &TaskKey, wait_budget: Duration) -> bool {
@@ -417,6 +473,7 @@ impl ConversionScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
     use std::time::Instant;
 
     #[tokio::test]
@@ -442,13 +499,27 @@ mod tests {
         let sched2 = Arc::clone(&sched);
         let key_waiting = TaskKey::Tile("lay-1".to_string(), 0);
         let tok_waiting = sched.register_task(vec![key_waiting.clone()]);
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         let worker = tokio::spawn(async move {
-            let _guard = sched2.acquire_for_task(&tok_waiting).await.unwrap();
+            let _guard = {
+                let mut acq_fut = std::pin::pin!(sched2.acquire_for_task(&tok_waiting));
+                let mut parked_sent = Some(parked_tx);
+                std::future::poll_fn(|cx| {
+                    let poll = acq_fut.as_mut().poll(cx);
+                    if poll.is_pending() {
+                        if let Some(tx) = parked_sent.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    poll
+                })
+                .await
+                .unwrap()
+            };
             tok_waiting.finish();
         });
 
-        // Give the worker a moment to park on bg_sem.
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        parked_rx.await.expect("worker must park Pending on bg_sem");
 
         // Boosting key_waiting to Priority::Interactive must bypass bg_sem and finish well within 250ms!
         let completed = sched
@@ -473,10 +544,24 @@ mod tests {
             .collect();
         let (group_tok, mut sub_tokens) = sched.register_task_batch(keys.clone());
 
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         let (stall_tx, stall_rx) = tokio::sync::oneshot::channel::<()>();
         let sched_w = Arc::clone(&sched);
         let worker = tokio::spawn(async move {
-            let _permit = sched_w.acquire_for_task(&group_tok).await.unwrap();
+            let mut acq_fut = std::pin::pin!(sched_w.acquire_for_task(&group_tok));
+            let mut parked_sent = Some(parked_tx);
+            let permit = std::future::poll_fn(|cx| {
+                let poll = acq_fut.as_mut().poll(cx);
+                if poll.is_pending() {
+                    if let Some(tx) = parked_sent.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                poll
+            })
+            .await
+            .unwrap();
+            assert!(permit.is_using_reserved_interactive_slot());
             // Find whichever sub-token was boosted and finish ONLY that one before stalling!
             let boosted_idx = sub_tokens
                 .iter()
@@ -485,13 +570,17 @@ mod tests {
             assert_eq!(boosted_idx, 2);
             let boosted_sub = sub_tokens.remove(boosted_idx);
             boosted_sub.finish();
+            drop(permit);
             let _ = stall_rx.await;
             for rem in sub_tokens {
                 rem.finish();
             }
         });
 
-        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Deterministically verify `acquire_for_task(&group_tok)` polled to `Pending` before boosting.
+        parked_rx
+            .await
+            .expect("group acquisition future must poll Pending before boost");
         assert!(!sched.is_active(&TaskKey::Tile("lay-batch".to_string(), 99)));
         assert!(sched.is_active(&keys[2]));
 
@@ -509,6 +598,35 @@ mod tests {
         let _ = stall_tx.send(());
         worker.await.unwrap();
         tok_blocker.finish();
+    }
+
+    #[tokio::test]
+    async fn finishing_replaced_sub_token_does_not_evict_newer_registration() {
+        let sched = Arc::new(ConversionScheduler::new(2));
+        let key = TaskKey::Tile("lay-replace".to_string(), 0);
+        let (_g1, mut subs1) = sched.register_task_batch(vec![key.clone()]);
+        let old_sub = subs1.pop().unwrap();
+
+        let (_g2, mut subs2) = sched.register_task_batch(vec![key.clone()]);
+        let new_sub = subs2.pop().unwrap();
+
+        // Finishing the older sub-token must NOT remove the newer registration!
+        old_sub.finish();
+        assert!(sched.is_active(&key));
+
+        let sched_b = Arc::clone(&sched);
+        let key_b = key.clone();
+        let waiter = tokio::spawn(async move {
+            sched_b
+                .boost_and_wait(&key_b, Duration::from_millis(200))
+                .await
+        });
+        while !new_sub.is_boosted() {
+            tokio::task::yield_now().await;
+        }
+        new_sub.finish();
+        assert!(waiter.await.unwrap());
+        assert!(!sched.is_active(&key));
     }
 
     #[tokio::test]

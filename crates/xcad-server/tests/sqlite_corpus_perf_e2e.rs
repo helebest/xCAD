@@ -146,7 +146,6 @@ fn histogram_delta_percentiles(
     if total == 0 {
         return (0, 0, 0, 0);
     }
-    // Single-sample exact fast path when sum_us delta gives exact value
     if total == 1 {
         let exact = after.sum_us.saturating_sub(before.sum_us);
         return (1, exact, exact, exact);
@@ -433,11 +432,13 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
         assert_eq!(ar.status(), StatusCode::CREATED);
     }
 
-    state_conc.repo.telemetry().reset();
-    let conc_t0 = Instant::now();
     let stop = Arc::new(AtomicBool::new(false));
     let http_read_hist = Arc::new(Log2Histogram::new());
     let num_viewers = if is_external_corpus { 12usize } else { 6usize };
+    // Warm-up barrier + start barrier guarantee all viewers establish active read load
+    // BEFORE telemetry resets and ingestion begins, and only overlap requests are recorded.
+    let warmup_done = Arc::new(tokio::sync::Barrier::new(num_viewers + 1));
+    let measure_go = Arc::new(tokio::sync::Barrier::new(num_viewers + 1));
 
     let mut viewer_tasks = Vec::with_capacity(num_viewers);
     for v in 0..num_viewers {
@@ -446,10 +447,29 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
         let lay_v = seed_layout_id.clone();
         let stop_v = Arc::clone(&stop);
         let hist_v = Arc::clone(&http_read_hist);
+        let warmup_v = Arc::clone(&warmup_done);
+        let go_v = Arc::clone(&measure_go);
         viewer_tasks.push(tokio::spawn(async move {
+            // 1. Uncounted warm-up read establishing active reader task readiness
+            let warm_resp = app_v
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(format!("/api/v1/drawings/{doc_v}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(warm_resp.status(), StatusCode::OK);
+            let _ = warm_resp.into_body().collect().await.unwrap();
+            warmup_v.wait().await;
+            go_v.wait().await;
+
+            // 2. Overlap measurement loop: record strictly while ingestion is active (`!stop_v`)
             let mut iter = v as u16;
-            let mut completed = 0u64;
-            while !stop_v.load(Ordering::Acquire) || completed < 8 {
+            while !stop_v.load(Ordering::Acquire) {
                 let uri = match iter % 4 {
                     0 => format!("/api/v1/drawings/{doc_v}/layouts/{lay_v}/tiles"),
                     1 if seed_tile_count > 0 => {
@@ -474,16 +494,21 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
                     .unwrap();
                 assert_eq!(resp.status(), StatusCode::OK);
                 let _ = resp.into_body().collect().await.unwrap();
-                let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                hist_v.record_us(elapsed_us);
+                if !stop_v.load(Ordering::Acquire) {
+                    let elapsed_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    hist_v.record_us(elapsed_us);
+                }
                 iter = iter.wrapping_add(1);
-                completed += 1;
                 tokio::task::yield_now().await;
             }
         }));
     }
 
+    warmup_done.wait().await;
+    state_conc.repo.telemetry().reset();
     let ingest_t0 = Instant::now();
+    measure_go.wait().await;
+
     for (idx, (anon_id, ext, bytes)) in samples.iter().enumerate() {
         let upload_name = format!("conc-{idx}-{anon_id}.{ext}");
         let body = build_multipart_upload(boundary, &upload_name, bytes);
@@ -536,22 +561,25 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
 
         wait_all_layouts_converged(&app_conc, &layouts, anon_id).await;
     }
-    let ingest_wall_s = ingest_t0.elapsed().as_secs_f64().max(1e-6);
+
+    // Snapshot overlap interval and telemetry immediately when ingestion completes,
+    // before draining viewer shutdown tasks.
     stop.store(true, Ordering::Release);
+    let ingest_wall_s = ingest_t0.elapsed().as_secs_f64().max(1e-6);
+    let http_snap = http_read_hist.snapshot();
+    let db_snap = state_conc.repo.telemetry().snapshot();
+
     for vt in viewer_tasks {
         vt.await.expect("viewer task join");
     }
-    let active_wall_s = conc_t0.elapsed().as_secs_f64().max(1e-6);
 
     assert_eq!(
         state_conc.telemetry.bg_errors_total.load(Ordering::Relaxed),
         0
     );
 
-    let db_snap = state_conc.repo.telemetry().snapshot();
-    let http_snap = http_read_hist.snapshot();
-    let db_read_qps = db_snap.read_exec.count as f64 / active_wall_s;
-    let viewer_http_qps = http_snap.count as f64 / active_wall_s;
+    let db_read_qps = db_snap.read_exec.count as f64 / ingest_wall_s;
+    let viewer_http_qps = http_snap.count as f64 / ingest_wall_s;
 
     println!(
         "\n[xcad-corpus-perf] seq_commits={total_seq_commits} seq_converge_ms={total_seq_converge_ms:.2} \
