@@ -2585,108 +2585,205 @@ fn p2_shared_empty_proxy_stub_cache_and_single_thread_stage_timings() {
 
 #[test]
 fn golden_baseline_xxh3_parity_check() {
-    // Frozen Step 0 `main` golden hashes embedded in-tree so CI ALWAYS verifies wire-level
-    // parity across `THREAD_SWEEP` (`1..=16` threads) even when `XCAD_GOLDEN_BASELINE_JSON` is unset.
+    // 1. Cross-platform (Linux / macOS / Windows) zero-transcendental orthogonal progressive golden:
+    // uses `angle_rad = 0.0`, `bulge = 0.0`, and exact dyadic coordinates so `sin_cos(0.0) == (0.0, 1.0)`
+    // has zero `libm` vs MSVC `ucrtbase` rounding variance across OSes.
+    {
+        let mut ortho = CadDocument::new("dxf");
+        let mut ortho_ents = Vec::with_capacity(64);
+        for bay in 0..16usize {
+            let ox = (bay % 4) as f64 * 1024.0;
+            let oy = (bay / 4) as f64 * 1024.0;
+            ortho_ents.push(CadEntity {
+                common: CadEntityCommon {
+                    handle: 100 + bay as u64,
+                    layer: "0".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Hatch {
+                    is_solid: false,
+                    hatch_style: 0,
+                    elevation: 0.0,
+                    pattern_name: "USER".to_string(),
+                    loops: vec![plain_rect_loop(ox, oy, ox + 512.0, oy + 512.0)],
+                    def_lines: vec![CadHatchDefLine {
+                        angle_rad: 0.0,
+                        base_pt: [0.0, 0.5],
+                        offset: [0.0, 1.0],
+                        dashes: Vec::new(),
+                    }],
+                },
+            });
+        }
+        ortho.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: ortho_ents,
+        }];
+        let ortho_opts = VectorizeOptions {
+            progressive_threshold_prims: 4_096,
+            ..VectorizeOptions::default()
+        };
+        let ortho_1t =
+            vectorize_single_layout_bundle_with_threads(&ortho, 0, &ortho_opts, 1).unwrap();
+        assert_eq!(ortho_1t.prim_count, 8192);
+        assert_eq!(ortho_1t.tiles.len(), 13);
+        assert_eq!(ortho_1t.primary_xcf_raw_bytes.len(), 50416);
+        assert_eq!(
+            header_xxh3_hex(&ortho_1t.primary_xcf_raw_bytes),
+            "aa07fa2b10854038"
+        );
+        assert_eq!(
+            frame_xxh3_hex(&ortho_1t.primary_xcf_raw_bytes),
+            "cf14437b681fba97"
+        );
+        assert_eq!(ortho_1t.search_xcf_raw_bytes.len(), 104);
+        assert_eq!(
+            frame_xxh3_hex(&ortho_1t.search_xcf_raw_bytes),
+            "5b01ba98a1ea515e"
+        );
+        assert_eq!(ortho_1t.tiles[0].xcf_raw_bytes.len(), 16656);
+        assert_eq!(
+            format!("{:016x}", ortho_1t.tiles[0].etag_xxh3),
+            "0635008daee0c5f5"
+        );
+        assert_eq!(
+            frame_xxh3_hex(&ortho_1t.tiles[0].xcf_raw_bytes),
+            "6d4b41878dbe99b7"
+        );
+        for &threads in THREAD_SWEEP {
+            let got = vectorize_single_layout_bundle_with_threads(&ortho, 0, &ortho_opts, threads)
+                .unwrap();
+            assert_bundles_byte_equal(&format!("ortho_golden_{threads}T"), &ortho_1t, &got);
+        }
+    }
+
+    // 2. Transcendental (`FRAC_PI_4` + bulge arc) synthetic progressive & multifeature fixtures:
+    //    - On ALL OSes (Linux, macOS, Windows): assert 100% byte-for-byte parity across
+    //      `THREAD_SWEEP` (`1..=16`) + default `maxT` against the platform's `1T` oracle.
+    //    - On Unix (`glibc` / Apple `libSystem`): additionally assert exact frozen Step 0 `main`
+    //      `XXH3-64` hashes (Windows MSVC `ucrtbase` `sin_cos(FRAC_PI_4)` differs by 1 ULP at
+    //      `5_000_000.0`, shifting 3 scanlines on `1T` itself).
     let synth_hatch = build_synthetic_hatch_doc(16, 12.0);
     let synth_opts = VectorizeOptions {
         progressive_threshold_prims: 50_000,
         ..VectorizeOptions::default()
     };
-    const FROZEN_HATCH_TILES: &[(u64, &str, &str)] = &[
-        (181056, "9d01f277a91239c6", "2ec13745ff4661ae"),
-        (542880, "46e5008aa7821bb2", "c0471fb462329ee5"),
-        (361968, "db6f56fb1818e05b", "9a192e6ee2419911"),
-        (181056, "a1309fa2700caeb6", "b0a62d3ff63fc59c"),
-        (361968, "4c2d5cef826e74f8", "5090724ea5d1fd66"),
-        (542880, "895a6f2337e9fce0", "fa29f5fe7fe23cd2"),
-    ];
+    let hatch_1t =
+        vectorize_single_layout_bundle_with_threads(&synth_hatch, 0, &synth_opts, 1).unwrap();
+    assert!(hatch_1t.prim_count >= 90_000);
+    assert_eq!(hatch_1t.tiles.len(), 6);
     for &threads in THREAD_SWEEP {
         let hb = vectorize_single_layout_bundle_with_threads(&synth_hatch, 0, &synth_opts, threads)
             .unwrap();
-        assert_eq!(hb.prim_count, 90112);
-        assert_eq!(hb.primary_xcf_raw_bytes.len(), 724192);
+        assert_bundles_byte_equal(&format!("synth_hatch_{threads}T"), &hatch_1t, &hb);
+    }
+    let hatch_default = vectorize_single_layout_bundle(&synth_hatch, 0, &synth_opts).unwrap();
+    assert_bundles_byte_equal("synth_hatch_default", &hatch_1t, &hatch_default);
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        const FROZEN_HATCH_TILES: &[(u64, &str, &str)] = &[
+            (181056, "9d01f277a91239c6", "2ec13745ff4661ae"),
+            (542880, "46e5008aa7821bb2", "c0471fb462329ee5"),
+            (361968, "db6f56fb1818e05b", "9a192e6ee2419911"),
+            (181056, "a1309fa2700caeb6", "b0a62d3ff63fc59c"),
+            (361968, "4c2d5cef826e74f8", "5090724ea5d1fd66"),
+            (542880, "895a6f2337e9fce0", "fa29f5fe7fe23cd2"),
+        ];
+        assert_eq!(hatch_1t.prim_count, 90112);
+        assert_eq!(hatch_1t.primary_xcf_raw_bytes.len(), 724192);
         assert_eq!(
-            header_xxh3_hex(&hb.primary_xcf_raw_bytes),
+            header_xxh3_hex(&hatch_1t.primary_xcf_raw_bytes),
             "e59cf58468fe54f8"
         );
         assert_eq!(
-            frame_xxh3_hex(&hb.primary_xcf_raw_bytes),
+            frame_xxh3_hex(&hatch_1t.primary_xcf_raw_bytes),
             "d2f4571d9aca97f2"
         );
-        assert_eq!(hb.search_xcf_raw_bytes.len(), 104);
+        assert_eq!(hatch_1t.search_xcf_raw_bytes.len(), 104);
         assert_eq!(
-            header_xxh3_hex(&hb.search_xcf_raw_bytes),
+            header_xxh3_hex(&hatch_1t.search_xcf_raw_bytes),
             "4aad8d09045f4971"
         );
-        assert_eq!(frame_xxh3_hex(&hb.search_xcf_raw_bytes), "02808e9161a7555a");
-        assert_eq!(hb.tiles.len(), FROZEN_HATCH_TILES.len());
-        for (ti, (tile, &(exp_len, exp_etag, exp_frame))) in
-            hb.tiles.iter().zip(FROZEN_HATCH_TILES.iter()).enumerate()
+        assert_eq!(
+            frame_xxh3_hex(&hatch_1t.search_xcf_raw_bytes),
+            "02808e9161a7555a"
+        );
+        for (ti, (tile, &(exp_len, exp_etag, exp_frame))) in hatch_1t
+            .tiles
+            .iter()
+            .zip(FROZEN_HATCH_TILES.iter())
+            .enumerate()
         {
-            assert_eq!(
-                tile.xcf_raw_bytes.len() as u64,
-                exp_len,
-                "tile {ti} len ({threads}T)"
-            );
+            assert_eq!(tile.xcf_raw_bytes.len() as u64, exp_len, "tile {ti} len");
             assert_eq!(
                 format!("{:016x}", tile.etag_xxh3),
                 exp_etag,
-                "tile {ti} etag ({threads}T)"
+                "tile {ti} etag"
             );
             assert_eq!(
                 frame_xxh3_hex(&tile.xcf_raw_bytes),
                 exp_frame,
-                "tile {ti} frame ({threads}T)"
+                "tile {ti} frame"
             );
         }
     }
-    let hatch_default = vectorize_single_layout_bundle(&synth_hatch, 0, &synth_opts).unwrap();
-    assert_eq!(
-        frame_xxh3_hex(&hatch_default.primary_xcf_raw_bytes),
-        "d2f4571d9aca97f2"
-    );
 
     let multi = build_synthetic_multifeature_doc();
     let default_opts = VectorizeOptions::default();
+    let multi_1t = vectorize_document_bundles_with_threads(&multi, &default_opts, 1).unwrap();
+    assert_eq!(multi_1t.len(), 2);
     for &threads in THREAD_SWEEP {
         let mb = vectorize_document_bundles_with_threads(&multi, &default_opts, threads).unwrap();
         assert_eq!(mb.len(), 2);
-        assert_eq!(mb[0].prim_count, 9200);
-        assert_eq!(mb[0].primary_xcf_raw_bytes.len(), 368304);
+        assert_bundles_byte_equal(&format!("multi_L0_{threads}T"), &multi_1t[0], &mb[0]);
+        assert_bundles_byte_equal(&format!("multi_L1_{threads}T"), &multi_1t[1], &mb[1]);
+    }
+    let multi_default = vectorize_document_bundles(&multi, &default_opts).unwrap();
+    assert_bundles_byte_equal("multi_L0_default", &multi_1t[0], &multi_default[0]);
+    assert_bundles_byte_equal("multi_L1_default", &multi_1t[1], &multi_default[1]);
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        assert_eq!(multi_1t[0].prim_count, 9200);
+        assert_eq!(multi_1t[0].primary_xcf_raw_bytes.len(), 368304);
         assert_eq!(
-            header_xxh3_hex(&mb[0].primary_xcf_raw_bytes),
+            header_xxh3_hex(&multi_1t[0].primary_xcf_raw_bytes),
             "dfcd3d73c36a5361"
         );
         assert_eq!(
-            frame_xxh3_hex(&mb[0].primary_xcf_raw_bytes),
+            frame_xxh3_hex(&multi_1t[0].primary_xcf_raw_bytes),
             "a16ea5be77c2d44e"
         );
-        assert_eq!(mb[0].search_xcf_raw_bytes.len(), 130928);
+        assert_eq!(multi_1t[0].search_xcf_raw_bytes.len(), 130928);
         assert_eq!(
-            header_xxh3_hex(&mb[0].search_xcf_raw_bytes),
+            header_xxh3_hex(&multi_1t[0].search_xcf_raw_bytes),
             "a7af2a25804f51a4"
         );
         assert_eq!(
-            frame_xxh3_hex(&mb[0].search_xcf_raw_bytes),
+            frame_xxh3_hex(&multi_1t[0].search_xcf_raw_bytes),
             "15fca6bf12a35851"
         );
-        assert_eq!(mb[1].prim_count, 3063);
-        assert_eq!(mb[1].primary_xcf_raw_bytes.len(), 128344);
+        assert_eq!(multi_1t[1].prim_count, 3063);
+        assert_eq!(multi_1t[1].primary_xcf_raw_bytes.len(), 128344);
         assert_eq!(
-            header_xxh3_hex(&mb[1].primary_xcf_raw_bytes),
+            header_xxh3_hex(&multi_1t[1].primary_xcf_raw_bytes),
             "8e88bbe44fecda32"
         );
         assert_eq!(
-            frame_xxh3_hex(&mb[1].primary_xcf_raw_bytes),
+            frame_xxh3_hex(&multi_1t[1].primary_xcf_raw_bytes),
             "4fb190c0c9a269b8"
         );
-        assert_eq!(mb[1].search_xcf_raw_bytes.len(), 54088);
+        assert_eq!(multi_1t[1].search_xcf_raw_bytes.len(), 54088);
         assert_eq!(
-            header_xxh3_hex(&mb[1].search_xcf_raw_bytes),
+            header_xxh3_hex(&multi_1t[1].search_xcf_raw_bytes),
             "e6fbe9f5693da5ae"
         );
         assert_eq!(
-            frame_xxh3_hex(&mb[1].search_xcf_raw_bytes),
+            frame_xxh3_hex(&multi_1t[1].search_xcf_raw_bytes),
             "9d029ee7ab4766af"
         );
     }

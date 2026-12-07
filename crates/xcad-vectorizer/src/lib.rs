@@ -26,7 +26,7 @@ use crate::linetype::{
 };
 use crate::pat::{
     clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap, HatchClipOutcome, PatLibrary,
-    ResolvedPattern, HATCH_LAYOUT_SEGMENT_LIMIT,
+    ResolvedPattern, TrackedHatchClipOutcome, HATCH_LAYOUT_SEGMENT_LIMIT,
 };
 use crate::progressive::{
     build_search_index_scene, encode_progressive_tile_buckets, partition_progressive_buckets,
@@ -6201,17 +6201,21 @@ fn emit_entity(
                                     }
                                 },
                             ) {
-                                HatchClipOutcome::FallbackSolid => {
+                                TrackedHatchClipOutcome::Outcome(
+                                    HatchClipOutcome::FallbackSolid,
+                                ) => {
                                     emit_solid_fallback(&ocs_loops, out)?;
                                 }
-                                HatchClipOutcome::DeferredSequentialReplay => {
+                                TrackedHatchClipOutcome::DeferredSequentialReplay => {
                                     out.needs_hatch_replay = true;
                                     return Err(VectorizeError::BudgetExceeded(
                                         "parallel shard deferred for sequential hatch replay"
                                             .to_string(),
                                     ));
                                 }
-                                HatchClipOutcome::Segments(segs) => {
+                                TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(
+                                    segs,
+                                )) => {
                                     let base_flags = LINE_FLAG_HATCH_PATTERN
                                         | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
                                     for seg in segs {

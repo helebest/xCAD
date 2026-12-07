@@ -276,20 +276,33 @@ pub struct HatchSegment {
 pub enum HatchClipOutcome {
     Segments(Vec<HatchSegment>),
     FallbackSolid,
-    /// Parallel wave-wide shared hatch scratch exceeded `HATCH_LAYOUT_SEGMENT_LIMIT` while local
-    /// shard state remained below the limit; discard worker scratch and replay sequentially.
+}
+
+/// Crate-internal outcome extending [`HatchClipOutcome`] with early deferral when concurrent
+/// wave-wide hatch scratch exceeds `HATCH_LAYOUT_SEGMENT_LIMIT`, keeping the public
+/// [`HatchClipOutcome`] enum exhaustive and backward-compatible.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TrackedHatchClipOutcome {
+    Outcome(HatchClipOutcome),
     DeferredSequentialReplay,
 }
 
 struct SharedHatchTracker<'a> {
     shared: Option<&'a AtomicU64>,
     pending: u64,
+    charged: u64,
+    committed: bool,
 }
 
 impl<'a> SharedHatchTracker<'a> {
     #[inline]
     fn new(shared: Option<&'a AtomicU64>) -> Self {
-        Self { shared, pending: 0 }
+        Self {
+            shared,
+            pending: 0,
+            charged: 0,
+            committed: false,
+        }
     }
 
     #[inline]
@@ -300,6 +313,7 @@ impl<'a> SharedHatchTracker<'a> {
         self.pending = self.pending.saturating_add(delta);
         if self.pending >= SHARED_HATCH_CAP_BATCH {
             let d = std::mem::take(&mut self.pending);
+            self.charged = self.charged.saturating_add(d);
             if shared.fetch_add(d, Ordering::Relaxed).saturating_add(d) > HATCH_LAYOUT_SEGMENT_LIMIT
             {
                 return true;
@@ -315,12 +329,28 @@ impl<'a> SharedHatchTracker<'a> {
         };
         if self.pending > 0 {
             let d = std::mem::take(&mut self.pending);
+            self.charged = self.charged.saturating_add(d);
             if shared.fetch_add(d, Ordering::Relaxed).saturating_add(d) > HATCH_LAYOUT_SEGMENT_LIMIT
             {
                 return true;
             }
         }
         false
+    }
+
+    #[inline]
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SharedHatchTracker<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.charged > 0 {
+            if let Some(shared) = self.shared {
+                shared.fetch_sub(self.charged, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -545,37 +575,41 @@ pub fn clip_hatch_pattern_ocs_filtered_tracked<F>(
 where
     F: FnMut([f64; 2], [f64; 2]) -> bool,
 {
-    clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap(
+    match clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap(
         rings,
         def_lines,
         cumulative_layout_segments,
         hatch_peak_probe,
         None,
         span_visible,
-    )
+    ) {
+        TrackedHatchClipOutcome::Outcome(out) => out,
+        TrackedHatchClipOutcome::DeferredSequentialReplay => HatchClipOutcome::FallbackSolid,
+    }
 }
 
 /// Identical to [`clip_hatch_pattern_ocs_filtered_tracked`], additionally bounding concurrent
 /// wave-wide non-exempt hatch scratch across parallel workers via `shared_hatch_cap`.
 ///
-/// Every `4_096` non-exempt segments/work steps are charged to `shared_hatch_cap`. If the shared
-/// counter exceeds `HATCH_LAYOUT_SEGMENT_LIMIT` while the shard's local probe is still within the
-/// limit, returns [`HatchClipOutcome::DeferredSequentialReplay`] immediately so the worker frees
-/// its partial `Vec<HatchSegment>` and defers exact Guard-2 adjudication to sequential reduction.
+/// Every `4_096` non-exempt segments/work steps are charged to `shared_hatch_cap` (and released on
+/// fallback or deferral). If the shared counter exceeds `HATCH_LAYOUT_SEGMENT_LIMIT` while the
+/// shard's local probe is still within the limit, returns
+/// [`TrackedHatchClipOutcome::DeferredSequentialReplay`] immediately so the worker frees its
+/// partial `Vec<HatchSegment>` and defers exact Guard-2 adjudication to sequential reduction.
 #[must_use]
-pub fn clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap<F>(
+pub(crate) fn clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap<F>(
     rings: &[Vec<[f64; 2]>],
     def_lines: &[CadHatchDefLine],
     cumulative_layout_segments: &mut u64,
     hatch_peak_probe: &mut u64,
     shared_hatch_cap: Option<&AtomicU64>,
     mut span_visible: F,
-) -> HatchClipOutcome
+) -> TrackedHatchClipOutcome
 where
     F: FnMut([f64; 2], [f64; 2]) -> bool,
 {
     if rings.is_empty() || def_lines.is_empty() {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     // Compute pre-viewport OCS AABB span `E` and total boundary edge count `M`.
@@ -606,10 +640,10 @@ where
     }
 
     let Some([ox, oy]) = origin_pt else {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     };
     if !ocs_min_x.is_finite() || m_edges == 0 {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     let e_ocs = (ocs_max_x - ocs_min_x).max(ocs_max_y - ocs_min_y);
@@ -650,7 +684,7 @@ where
         let raw_dx = sin_a * dl.offset[0] - cos_a * dl.offset[1];
         let raw_dy = cos_a * dl.offset[0] + sin_a * dl.offset[1];
         if !raw_dx.is_finite() || !raw_dy.is_finite() || raw_dx.abs() <= 1.0e-9 {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
         let (step_x, step_y) = if raw_dx < 0.0 {
             (-raw_dx, -raw_dy)
@@ -682,7 +716,7 @@ where
         // Guard 1: per-family scanline count pre-check (zero intersection or heap work on trigger).
         let row_est = ((x_max - x_min) / step_x).ceil();
         if !row_est.is_finite() || row_est > (d_eff as f64) {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
 
         let bx_raw = sin_a * (dl.base_pt[0] - ox) - cos_a * (dl.base_pt[1] - oy);
@@ -701,7 +735,7 @@ where
             || k_f_min.abs() > 1.0e14
             || k_f_max.abs() > 1.0e14
         {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
         let k_min = (k_f_min - 1.0e-9).ceil() as i64;
         let k_max = (k_f_max + 1.0e-9).floor() as i64;
@@ -709,7 +743,7 @@ where
             continue;
         }
         if (k_max - k_min) as u64 > d_eff + 1 {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
 
         plans.push(FamilyPlan {
@@ -731,7 +765,7 @@ where
     }
 
     if plans.is_empty() {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     // Allocate a SINGLE reusable 1D bucket workspace shared across families one at a time.
@@ -798,10 +832,12 @@ where
                         let probe = cumulative_layout_segments.saturating_add(seg_count);
                         *hatch_peak_probe = (*hatch_peak_probe).max(probe);
                         if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
-                            return HatchClipOutcome::FallbackSolid;
+                            return TrackedHatchClipOutcome::Outcome(
+                                HatchClipOutcome::FallbackSolid,
+                            );
                         }
                         if shared_tracker.charge(1) {
-                            return HatchClipOutcome::DeferredSequentialReplay;
+                            return TrackedHatchClipOutcome::DeferredSequentialReplay;
                         }
                     }
                     segs.push(HatchSegment {
@@ -816,7 +852,7 @@ where
                 // (guards both `seg_count` and non-emitting sub-1e-9 dash `work_steps`).
                 let full_cycles_f = (span / fam.period).floor();
                 if !full_cycles_f.is_finite() {
-                    return HatchClipOutcome::FallbackSolid;
+                    return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                 }
                 let full_cycles = if full_cycles_f > (u64::MAX as f64) {
                     u64::MAX
@@ -829,7 +865,7 @@ where
                     let probe = cumulative_layout_segments.saturating_add(projected_steps);
                     *hatch_peak_probe = (*hatch_peak_probe).max(probe);
                     if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
-                        return HatchClipOutcome::FallbackSolid;
+                        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                     }
                     if let Some(shared) = shared_hatch_cap {
                         if shared
@@ -837,12 +873,12 @@ where
                             .saturating_add(min_span_steps)
                             > HATCH_LAYOUT_SEGMENT_LIMIT
                         {
-                            return HatchClipOutcome::DeferredSequentialReplay;
+                            return TrackedHatchClipOutcome::DeferredSequentialReplay;
                         }
                     }
                 }
                 if projected_steps > HATCH_LAYOUT_SEGMENT_LIMIT {
-                    return HatchClipOutcome::FallbackSolid;
+                    return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                 }
 
                 let t0 = y0 - y_phase;
@@ -860,14 +896,16 @@ where
                         let probe = cumulative_layout_segments.saturating_add(work_steps);
                         *hatch_peak_probe = (*hatch_peak_probe).max(probe);
                         if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
-                            return HatchClipOutcome::FallbackSolid;
+                            return TrackedHatchClipOutcome::Outcome(
+                                HatchClipOutcome::FallbackSolid,
+                            );
                         }
                         if shared_tracker.charge(step_w) {
-                            return HatchClipOutcome::DeferredSequentialReplay;
+                            return TrackedHatchClipOutcome::DeferredSequentialReplay;
                         }
                     }
                     if work_steps > HATCH_LAYOUT_SEGMENT_LIMIT {
-                        return HatchClipOutcome::FallbackSolid;
+                        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
                     }
                     for &dash in &fam.dl.dashes {
                         if !dash.is_finite() {
@@ -881,7 +919,9 @@ where
                                         cumulative_layout_segments.saturating_add(seg_count);
                                     *hatch_peak_probe = (*hatch_peak_probe).max(probe);
                                     if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
-                                        return HatchClipOutcome::FallbackSolid;
+                                        return TrackedHatchClipOutcome::Outcome(
+                                            HatchClipOutcome::FallbackSolid,
+                                        );
                                     }
                                 }
                                 let pt = fam.inv_scan(ox, oy, xk, y0 + rel.clamp(0.0, span));
@@ -901,7 +941,9 @@ where
                                         cumulative_layout_segments.saturating_add(seg_count);
                                     *hatch_peak_probe = (*hatch_peak_probe).max(probe);
                                     if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
-                                        return HatchClipOutcome::FallbackSolid;
+                                        return TrackedHatchClipOutcome::Outcome(
+                                            HatchClipOutcome::FallbackSolid,
+                                        );
                                     }
                                 }
                                 segs.push(HatchSegment {
@@ -925,11 +967,12 @@ where
     }
 
     if seg_count > small_exempt_limit && shared_tracker.flush() {
-        return HatchClipOutcome::DeferredSequentialReplay;
+        return TrackedHatchClipOutcome::DeferredSequentialReplay;
     }
 
+    shared_tracker.commit();
     *cumulative_layout_segments = cumulative_layout_segments.saturating_add(seg_count);
-    HatchClipOutcome::Segments(segs)
+    TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(segs))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -944,7 +987,7 @@ fn clip_pure_dot_families<F>(
     hatch_peak_probe: &mut u64,
     shared_hatch_cap: Option<&AtomicU64>,
     span_visible: &mut F,
-) -> HatchClipOutcome
+) -> TrackedHatchClipOutcome
 where
     F: FnMut([f64; 2], [f64; 2]) -> bool,
 {
@@ -1019,7 +1062,7 @@ where
     }
 
     if spans.is_empty() {
-        return HatchClipOutcome::Segments(Vec::new());
+        return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(Vec::new()));
     }
 
     let global_factor = if total_est_dots > MAX_PURE_DOT_HATCH_PRIMS as f64 {
@@ -1112,7 +1155,7 @@ where
         let probe = cumulative_layout_segments.saturating_add(dot_len);
         *hatch_peak_probe = (*hatch_peak_probe).max(probe);
         if probe > HATCH_LAYOUT_SEGMENT_LIMIT {
-            return HatchClipOutcome::FallbackSolid;
+            return TrackedHatchClipOutcome::Outcome(HatchClipOutcome::FallbackSolid);
         }
         if let Some(shared) = shared_hatch_cap {
             if shared
@@ -1120,13 +1163,14 @@ where
                 .saturating_add(dot_len)
                 > HATCH_LAYOUT_SEGMENT_LIMIT
             {
-                return HatchClipOutcome::DeferredSequentialReplay;
+                shared.fetch_sub(dot_len, Ordering::Relaxed);
+                return TrackedHatchClipOutcome::DeferredSequentialReplay;
             }
         }
     }
 
     *cumulative_layout_segments = cumulative_layout_segments.saturating_add(dot_len);
-    HatchClipOutcome::Segments(segs)
+    TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(segs))
 }
 
 #[cfg(test)]
@@ -1516,12 +1560,12 @@ mod tests {
             Some(&shared_cap),
             |_, _| true,
         );
-        assert_eq!(out, HatchClipOutcome::DeferredSequentialReplay);
+        assert_eq!(out, TrackedHatchClipOutcome::DeferredSequentialReplay);
         assert_eq!(local_cum, 0);
-        assert!(
-            shared_cap.load(Ordering::Relaxed)
-                <= HATCH_LAYOUT_SEGMENT_LIMIT + SHARED_HATCH_CAP_BATCH,
-            "shared cap must stop worker within one 4096-segment batch"
+        assert_eq!(
+            shared_cap.load(Ordering::Relaxed),
+            HATCH_LAYOUT_SEGMENT_LIMIT - 2_000,
+            "deferred hatch must release its temporary shared charge via RAII Drop"
         );
     }
 }
