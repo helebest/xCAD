@@ -1,5 +1,6 @@
 pub mod pack;
 pub mod repo;
+pub mod telemetry;
 
 pub use pack::{
     PackStore, VolumeKind, XcpkCodec, XcpkSliceHeader, XcpkSliceRef, MAX_SINGLE_SLICE_BYTES,
@@ -15,6 +16,11 @@ pub use repo::{
     OutdatedRevisionRecord, RasterAssetRecord, ReplyMutationOutcome, ReviewSnapshotRecord,
     RevisionRecord, StorageRepo, ANNOTATION_KINDS, CURRENT_XCF_ENCODER_VERSION,
     XCAD_SCHEMA_VERSION,
+};
+
+pub use telemetry::{
+    bucket_upper_bound_us, DbTelemetry, DbTelemetrySnapshot, HistogramSnapshot, Log2Histogram,
+    HIST_BUCKETS,
 };
 
 use std::fmt;
