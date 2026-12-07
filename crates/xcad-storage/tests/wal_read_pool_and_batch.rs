@@ -384,6 +384,8 @@ fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
     assert_eq!(pct_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
 
     // 6b. Non-UTF-8 Unix filename bytes preserve full `DEFAULT_READ_POOL_SIZE` (`16`) WAL read pool
+    //     on Unix filesystems that accept raw non-UTF-8 filenames (Linux ext4/tmpfs/xfs; macOS APFS
+    //     rejects invalid UTF-8 filenames at the kernel level with EILSEQ).
     #[cfg(unix)]
     {
         use std::ffi::OsStr;
@@ -391,15 +393,29 @@ fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
         let non_utf8_file = dir
             .path()
             .join(OsStr::from_bytes(b"xcad_raw_\xFF\xFE.sqlite3"));
-        let non_utf8_repo =
-            StorageRepo::open(&non_utf8_file).expect("open non-UTF-8 Unix disk path");
-        assert_eq!(non_utf8_repo.read_pool_size(), DEFAULT_READ_POOL_SIZE);
-        assert_eq!(non_utf8_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
-        seed_progressive_doc(&non_utf8_repo, "doc-nu8", "rev-nu8", "lay-nu8", 2);
-        assert!(non_utf8_repo
-            .get_document_detail("doc-nu8")
-            .unwrap()
-            .is_some());
+        let fs_allows_non_utf8 = match std::fs::File::create(&non_utf8_file) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&non_utf8_file);
+                true
+            }
+            Err(_) => false,
+        };
+        #[cfg(target_os = "linux")]
+        assert!(
+            fs_allows_non_utf8,
+            "Linux tempdir filesystem should accept raw non-UTF-8 filename bytes"
+        );
+        if fs_allows_non_utf8 {
+            let non_utf8_repo =
+                StorageRepo::open(&non_utf8_file).expect("open non-UTF-8 Unix disk path");
+            assert_eq!(non_utf8_repo.read_pool_size(), DEFAULT_READ_POOL_SIZE);
+            assert_eq!(non_utf8_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+            seed_progressive_doc(&non_utf8_repo, "doc-nu8", "rev-nu8", "lay-nu8", 2);
+            assert!(non_utf8_repo
+                .get_document_detail("doc-nu8")
+                .unwrap()
+                .is_some());
+        }
     }
 
     // 7. Disk `cache=shared` URI under concurrent uncommitted write must never return SQLITE_LOCKED
