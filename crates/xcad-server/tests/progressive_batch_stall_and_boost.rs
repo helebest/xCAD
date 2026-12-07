@@ -88,7 +88,7 @@ async fn wait_layout_all_tiles_ready(app: &axum::Router, tiles_url: &str, requir
         let mf: Value = serde_json::from_slice(&bytes).unwrap();
         let tiles = mf["tiles"].as_array().unwrap();
         let search_state = mf["searchState"].as_str().unwrap_or("building");
-        let search_done = !require_search || search_state == "ready" || search_state == "none";
+        let search_done = !require_search || search_state == "ready";
         if mf["conversionState"].as_str() == Some("ready")
             && tiles.iter().all(|t| t["state"].as_str() == Some("ready"))
             && search_done
@@ -626,7 +626,7 @@ async fn unstalled_16_tile_import_preserves_three_sqlite_commits() {
     cfg.progressive_threshold_prims = 20;
     // Disable real-time stall-watchdog threshold sensitivity on heavily loaded CI runners;
     // real stall-triggered publication is tested dedicatedly above.
-    cfg.tile_stall_flush_delay = Duration::from_secs(10);
+    cfg.tile_stall_flush_delay = Duration::from_secs(3600);
     let state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
     state.repo.telemetry().reset();
@@ -670,4 +670,266 @@ async fn unstalled_16_tile_import_preserves_three_sqlite_commits() {
         commits, 3,
         "expected 3 SQLite commits for unstalled 16-tile import, got {commits}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn manifest_returns_committed_wal_snapshot_before_paused_tile_wal_write_releases() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.max_concurrent_conversions = 1; // XCAD_MAX_CONCURRENCY=1
+    cfg.progressive_threshold_prims = 20;
+
+    let state =
+        AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
+
+    // Pause the server's own next tile-batch metadata WAL write inside its `BEGIN IMMEDIATE`
+    // transaction (`mark_tiles_ready_batch_for_gen`) and verify `GET .../tiles` returns the
+    // already-committed WAL snapshot BEFORE the write lock is released.
+    let paused_once = Arc::new(AtomicBool::new(false));
+    let (wal_paused_tx, wal_paused_rx) = mpsc::channel::<()>();
+    let (release_wal_tx, release_wal_rx) = mpsc::channel::<()>();
+    let release_wal_rx = Arc::new(std::sync::Mutex::new(release_wal_rx));
+
+    let paused_flag = Arc::clone(&paused_once);
+    let rel_hook = Arc::clone(&release_wal_rx);
+    state.repo.set_tile_batch_write_hook(Some(Arc::new(move || {
+        if !paused_flag.swap(true, Ordering::AcqRel) {
+            let _ = wal_paused_tx.send(());
+            if let Ok(rx) = rel_hook.lock() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }
+    })));
+
+    let app = build_app_router_with_state(state.clone());
+    let boundary = "----xcadPausedWalManifestBoundary";
+    let body = build_multipart_upload(
+        boundary,
+        "paused_wal_manifest.dxf",
+        &build_16_tile_synthetic_dxf(false),
+    );
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/drawings")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::CREATED);
+    let detail: Value =
+        serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let tiles_url = detail["layouts"][0]["tilesUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::task::spawn_blocking(move || {
+        wal_paused_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("tile batch WAL write must enter paused hook");
+    })
+    .await
+    .unwrap();
+
+    // While the server's tile metadata WAL write is paused (`release_wal_tx` NOT yet sent!),
+    // `GET .../tiles` MUST complete quickly from the WAL read pool with the committed snapshot!
+    let mf_start = Instant::now();
+    let mf_resp = tokio::time::timeout(
+        Duration::from_millis(200),
+        app.clone().oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&tiles_url)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("manifest GET must complete before paused WAL write releases")
+    .unwrap();
+    assert_eq!(mf_resp.status(), StatusCode::OK);
+    assert!(
+        mf_start.elapsed() < Duration::from_millis(100),
+        "manifest GET waited on paused WAL write: {:?}",
+        mf_start.elapsed()
+    );
+    let mf: Value =
+        serde_json::from_slice(&mf_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(mf["tileCount"].as_u64(), Some(16));
+    assert!(mf["tiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|t| t["state"].as_str() == Some("building")));
+
+    // Release the paused WAL write and verify background commit finishes cleanly.
+    state.repo.set_tile_batch_write_hook(None);
+    release_wal_tx.send(()).unwrap();
+    wait_layout_all_tiles_ready(&app, &tiles_url, true).await;
+    assert_eq!(state.telemetry.bg_errors_total.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clicked_staged_tile_0_returns_202_before_independent_write_lock_releases() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("xcad_meta.sqlite3");
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.max_concurrent_conversions = 1; // XCAD_MAX_CONCURRENCY=1
+    cfg.progressive_threshold_prims = 20;
+    // Hold staged tiles in `ready_unflushed` while Pack sync #5 pauses so clicking tile 0
+    // directly exercises `flush_batch_if_tile_already_appended` under a held external write lock.
+    cfg.tile_stall_flush_delay = Duration::from_secs(30);
+
+    let mut state =
+        AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
+
+    let sync_seq = Arc::new(AtomicUsize::new(0));
+    let (fifth_paused_tx, fifth_paused_rx) = mpsc::channel::<()>();
+    let (resume_pack_tx, resume_pack_rx) = mpsc::channel::<()>();
+    let resume_pack_rx = Arc::new(std::sync::Mutex::new(resume_pack_rx));
+
+    let seq_hook = Arc::clone(&sync_seq);
+    let resume_hook = Arc::clone(&resume_pack_rx);
+    state.pack = Arc::new(
+        PackStore::open(tmp.path().join("packs"))
+            .unwrap()
+            .with_sync_hook(Arc::new(move |kind, _seq| {
+                if kind != VolumeKind::Xcf2d {
+                    return;
+                }
+                let n = seq_hook.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 5 {
+                    let _ = fifth_paused_tx.send(());
+                    if let Ok(rx) = resume_hook.lock() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            })),
+    );
+    let app = build_app_router_with_state(state.clone());
+
+    let boundary = "----xcadStagedTile202Boundary";
+    let body = build_multipart_upload(
+        boundary,
+        "staged_t0_locked.dxf",
+        &build_16_tile_synthetic_dxf(false),
+    );
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/drawings")
+                .header(
+                    "content-type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::CREATED);
+    let detail: Value =
+        serde_json::from_slice(&up_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let doc_id = detail["docId"].as_str().unwrap().to_string();
+    let layout_id = detail["layouts"][0]["layoutId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tiles_url = detail["layouts"][0]["tilesUrl"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Wait until tile 0 is already appended to Pack (`ready_unflushed`) and metadata is uncommitted.
+    tokio::task::spawn_blocking(move || {
+        fifth_paused_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("5th Xcf2d pack sync must pause with tile 0 staged");
+    })
+    .await
+    .unwrap();
+
+    // Hold `BEGIN IMMEDIATE` on an independent SQLite connection so any flush of tile 0 blocks.
+    let (ext_locked_tx, ext_locked_rx) = mpsc::channel::<()>();
+    let (release_ext_tx, release_ext_rx) = mpsc::channel::<()>();
+    let ext_lock_holder = std::thread::spawn(move || {
+        let ext_repo = xcad_storage::StorageRepo::open_with_pool_size(&db_path, 0)
+            .expect("open independent sqlite connection");
+        ext_repo
+            .with_uncommitted_immediate_write(|_tx| {
+                ext_locked_tx.send(()).unwrap();
+                let _ = release_ext_rx.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .expect("external BEGIN IMMEDIATE");
+    });
+    tokio::task::spawn_blocking(move || {
+        ext_locked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("external BEGIN IMMEDIATE must lock");
+    })
+    .await
+    .unwrap();
+
+    // Clicking tile 0 while `BEGIN IMMEDIATE` is STILL held MUST return `202 Accepted` within the
+    // single shared 250 ms interactive budget BEFORE `release_ext_tx` releases the write lock!
+    let t0_uri = format!("/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles/0/xcf");
+    let click_start = Instant::now();
+    let click_resp = tokio::time::timeout(
+        Duration::from_millis(800),
+        app.clone().oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&t0_uri)
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("tile 0 GET must complete within 250ms budget before write lock releases")
+    .unwrap();
+    let click_elapsed = click_start.elapsed();
+    assert_eq!(
+        click_resp.status(),
+        StatusCode::ACCEPTED,
+        "staged tile 0 click must return 202 when SQLite write lock exceeds 250ms budget"
+    );
+    assert!(
+        click_elapsed >= Duration::from_millis(200) && click_elapsed < Duration::from_millis(600),
+        "expected ~250ms bounded wait, got {click_elapsed:?}"
+    );
+
+    // Release external write lock + paused pack sync; background flush completes and tile 0 serves 200 OK.
+    release_ext_tx.send(()).unwrap();
+    resume_pack_tx.send(()).unwrap();
+    tokio::task::spawn_blocking(move || {
+        ext_lock_holder.join().expect("ext_lock_holder join");
+    })
+    .await
+    .unwrap();
+
+    wait_layout_all_tiles_ready(&app, &tiles_url, true).await;
+    let ready_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(&t0_uri)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ready_resp.status(), StatusCode::OK);
+    assert_eq!(state.telemetry.bg_errors_total.load(Ordering::Relaxed), 0);
 }

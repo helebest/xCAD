@@ -354,7 +354,23 @@ fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
     assert_eq!(custom_repo.read_pool_size(), 4);
     assert_eq!(custom_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
 
-    // 6. Percent-encoded `mode=%72%77%63` (`rwc`) and `mode=%72%77` (`rw`) disk URIs
+    // 6. Partially and fully percent-encoded `file:disk.db?mode=%72wc`, `file:disk.db?mo%64e=rwc`,
+    //    and `mode=%72%77` (`rw`) disk URIs
+    let rel_pct_val = format!("xcad_pct_val_{}.db", std::process::id());
+    let rel_pct_key = format!("xcad_pct_key_{}.db", std::process::id());
+    let _pct_cleanup = SqliteFileCleanupGuard(vec![
+        PathBuf::from(&rel_pct_val),
+        PathBuf::from(&rel_pct_key),
+    ]);
+    for rel_pct_uri in [
+        format!("file:{rel_pct_val}?mode=%72wc"),
+        format!("file:{rel_pct_key}?mo%64e=rwc"),
+    ] {
+        let r = StorageRepo::open(&rel_pct_uri).unwrap_or_else(|e| panic!("{rel_pct_uri}: {e}"));
+        assert_eq!(r.read_pool_size(), DEFAULT_READ_POOL_SIZE);
+        assert_eq!(r.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+    }
+
     let pct_db = dir.path().join("pct_encoded.db");
     let pct_slashes = pct_db.to_string_lossy().replace('\\', "/");
     let pct_uri = if pct_slashes.starts_with('/') {
@@ -366,6 +382,25 @@ fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
         StorageRepo::open_with_pool_size(&pct_uri, 4).expect("open percent-encoded mode=rwc URI");
     assert_eq!(pct_repo.read_pool_size(), 4);
     assert_eq!(pct_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+
+    // 6b. Non-UTF-8 Unix filename bytes preserve full `DEFAULT_READ_POOL_SIZE` (`16`) WAL read pool
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8_file = dir
+            .path()
+            .join(OsStr::from_bytes(b"xcad_raw_\xFF\xFE.sqlite3"));
+        let non_utf8_repo =
+            StorageRepo::open(&non_utf8_file).expect("open non-UTF-8 Unix disk path");
+        assert_eq!(non_utf8_repo.read_pool_size(), DEFAULT_READ_POOL_SIZE);
+        assert_eq!(non_utf8_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+        seed_progressive_doc(&non_utf8_repo, "doc-nu8", "rev-nu8", "lay-nu8", 2);
+        assert!(non_utf8_repo
+            .get_document_detail("doc-nu8")
+            .unwrap()
+            .is_some());
+    }
 
     // 7. Disk `cache=shared` URI under concurrent uncommitted write must never return SQLITE_LOCKED
     let shared_disk_db = dir.path().join("disk_shared_cache.db");
