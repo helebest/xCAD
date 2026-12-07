@@ -797,6 +797,15 @@ impl Deref for ReadConnGuard<'_> {
     }
 }
 
+impl DerefMut for ReadConnGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Pooled { conn, .. } => conn.as_mut().expect("pooled SQLite connection active"),
+            Self::WriterFallback { guard, .. } => guard,
+        }
+    }
+}
+
 impl Drop for ReadConnGuard<'_> {
     fn drop(&mut self) {
         match self {
@@ -1206,9 +1215,10 @@ impl StorageRepo {
         &self,
         doc_id: &str,
     ) -> Result<Option<DocumentDetail>, StorageError> {
-        let conn = self.lock_read()?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
 
-        let doc = conn
+        let doc = tx
             .prepare_cached(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                  FROM xcad_documents WHERE doc_id = ?1",
@@ -1229,7 +1239,7 @@ impl StorageRepo {
         };
 
         let revision = if let Some(ref rev_id) = document.latest_rev_id {
-            conn.prepare_cached(
+            tx.prepare_cached(
                 "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
                         source_vol_seq, source_offset, source_stored_len, status, created_at_ms
                  FROM xcad_revisions WHERE rev_id = ?1",
@@ -1255,7 +1265,7 @@ impl StorageRepo {
 
         let mut layouts = Vec::new();
         if let Some(ref rev) = revision {
-            let mut stmt = conn.prepare_cached(
+            let mut stmt = tx.prepare_cached(
                 "SELECT layout_id, rev_id, layout_index, name, is_paper,
                         xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
                         xcf_mode, tile_count, conversion_state, layout_generation,
@@ -1270,6 +1280,7 @@ impl StorageRepo {
                 layouts.push(item?);
             }
         }
+        tx.commit()?;
 
         Ok(Some(DocumentDetail {
             document,
@@ -2061,8 +2072,9 @@ impl StorageRepo {
         doc_id: &str,
         layout_id: &str,
     ) -> Result<Option<(LayoutRecord, Vec<LayoutTileRecord>)>, StorageError> {
-        let conn = self.lock_read()?;
-        let layout = conn
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
+        let layout = tx
             .prepare_cached(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                         l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
@@ -2080,20 +2092,23 @@ impl StorageRepo {
             return Ok(None);
         };
 
-        let mut stmt = conn.prepare_cached(
-            "SELECT layout_id, tile_id, rev_id, hilbert_code,
-                    bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
-                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len,
-                    etag_xxh3, prim_count, state
-             FROM xcad_layout_tiles
-             WHERE layout_id = ?1
-             ORDER BY tile_id ASC",
-        )?;
-        let rows = stmt.query_map(params![layout_id], map_tile_row)?;
         let mut tiles = Vec::new();
-        for row in rows {
-            tiles.push(row?);
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT layout_id, tile_id, rev_id, hilbert_code,
+                        bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
+                        xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len,
+                        etag_xxh3, prim_count, state
+                 FROM xcad_layout_tiles
+                 WHERE layout_id = ?1
+                 ORDER BY tile_id ASC",
+            )?;
+            let rows = stmt.query_map(params![layout_id], map_tile_row)?;
+            for row in rows {
+                tiles.push(row?);
+            }
         }
+        tx.commit()?;
         Ok(Some((layout, tiles)))
     }
 
@@ -2104,8 +2119,9 @@ impl StorageRepo {
         layout_id: &str,
         tile_id: u16,
     ) -> Result<Option<(LayoutRecord, LayoutTileRecord)>, StorageError> {
-        let conn = self.lock_read()?;
-        let layout = conn
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
+        let layout = tx
             .prepare_cached(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                         l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
@@ -2123,7 +2139,7 @@ impl StorageRepo {
             return Ok(None);
         };
 
-        let tile = conn
+        let tile = tx
             .prepare_cached(
                 "SELECT layout_id, tile_id, rev_id, hilbert_code,
                         bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
@@ -2134,6 +2150,7 @@ impl StorageRepo {
             )?
             .query_row(params![layout_id, i64::from(tile_id)], map_tile_row)
             .optional()?;
+        tx.commit()?;
         Ok(tile.map(|t| (layout, t)))
     }
 
@@ -2331,8 +2348,9 @@ impl StorageRepo {
         doc_id: &str,
         rev_id: &str,
     ) -> Result<Option<DocumentDetail>, StorageError> {
-        let conn = self.lock_read()?;
-        let doc = conn
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
+        let doc = tx
             .prepare_cached(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                  FROM xcad_documents WHERE doc_id = ?1",
@@ -2342,7 +2360,7 @@ impl StorageRepo {
         let Some(document) = doc else {
             return Ok(None);
         };
-        let revision = conn
+        let revision = tx
             .prepare_cached(
                 "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
                         source_vol_seq, source_offset, source_stored_len, status, created_at_ms
@@ -2354,21 +2372,24 @@ impl StorageRepo {
         let Some(rev) = revision else {
             return Ok(None);
         };
-        let mut stmt = conn.prepare_cached(
-            "SELECT layout_id, rev_id, layout_index, name, is_paper,
-                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
-                    xcf_mode, tile_count, conversion_state, layout_generation,
-                    search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
-                    encoder_version
-             FROM xcad_layouts
-             WHERE rev_id = ?1
-             ORDER BY layout_index ASC",
-        )?;
-        let rows = stmt.query_map(params![rev.rev_id], map_layout_row)?;
         let mut layouts = Vec::new();
-        for item in rows {
-            layouts.push(item?);
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT layout_id, rev_id, layout_index, name, is_paper,
+                        xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
+                        xcf_mode, tile_count, conversion_state, layout_generation,
+                        search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
+                        encoder_version
+                 FROM xcad_layouts
+                 WHERE rev_id = ?1
+                 ORDER BY layout_index ASC",
+            )?;
+            let rows = stmt.query_map(params![rev.rev_id], map_layout_row)?;
+            for item in rows {
+                layouts.push(item?);
+            }
         }
+        tx.commit()?;
         Ok(Some(DocumentDetail {
             document,
             revision: Some(rev),
@@ -2951,14 +2972,16 @@ impl StorageRepo {
         doc_id: &str,
         annotation_id: &str,
     ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let conn = self.lock_read()?;
-        let Some(ann) = query_annotation_row(&conn, doc_id, annotation_id)? else {
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
+        let Some(ann) = query_annotation_row(&tx, doc_id, annotation_id)? else {
             return Ok(None);
         };
         if ann.deleted_at_ms.is_some() {
             return Ok(None);
         }
-        let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
+        let replies = query_replies_for_annotation(&tx, &ann.annotation_id)?;
+        tx.commit()?;
         Ok(Some((ann, replies)))
     }
 
@@ -2968,12 +2991,14 @@ impl StorageRepo {
         doc_id: &str,
         annotation_id: &str,
     ) -> Result<Option<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let conn = self.lock_read()?;
-        let rec = query_annotation_row(&conn, doc_id, annotation_id)?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
+        let rec = query_annotation_row(&tx, doc_id, annotation_id)?;
         let Some(ann) = rec else {
             return Ok(None);
         };
-        let replies = query_replies_for_annotation(&conn, &ann.annotation_id)?;
+        let replies = query_replies_for_annotation(&tx, &ann.annotation_id)?;
+        tx.commit()?;
         Ok(Some((ann, replies)))
     }
 
@@ -2985,31 +3010,34 @@ impl StorageRepo {
         doc_id: &str,
         layout_name: Option<&str>,
     ) -> Result<Vec<(AnnotationRecord, Vec<AnnotationReplyRecord>)>, StorageError> {
-        let conn = self.lock_read()?;
+        let mut conn = self.lock_read()?;
+        let tx = conn.transaction()?;
         let mut anns = Vec::new();
         let mut replies_by_ann: std::collections::HashMap<String, Vec<AnnotationReplyRecord>> =
             std::collections::HashMap::new();
 
         if let Some(raw_layout) = layout_name {
             let norm = normalize_layout_name(raw_layout);
-            let mut stmt = conn.prepare_cached(
-                "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
-                        kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
-                        entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
-                        content_text, status, severity, assignee,
-                        author_sub, author_name, author_role,
-                        snapshot_hash64, item_rev, field_revs_json,
-                        deleted_at_ms, created_at_ms, updated_at_ms
-                 FROM xcad_annotations
-                 WHERE doc_id = ?1 AND layout_name = ?2 AND deleted_at_ms IS NULL
-                 ORDER BY created_at_ms ASC, annotation_id ASC",
-            )?;
-            let rows = stmt.query_map(params![doc_id, norm], map_annotation_row)?;
-            for item in rows {
-                anns.push(item?);
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                            kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                            entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                            content_text, status, severity, assignee,
+                            author_sub, author_name, author_role,
+                            snapshot_hash64, item_rev, field_revs_json,
+                            deleted_at_ms, created_at_ms, updated_at_ms
+                     FROM xcad_annotations
+                     WHERE doc_id = ?1 AND layout_name = ?2 AND deleted_at_ms IS NULL
+                     ORDER BY created_at_ms ASC, annotation_id ASC",
+                )?;
+                let rows = stmt.query_map(params![doc_id, norm], map_annotation_row)?;
+                for item in rows {
+                    anns.push(item?);
+                }
             }
             if !anns.is_empty() {
-                let mut r_stmt = conn.prepare_cached(
+                let mut r_stmt = tx.prepare_cached(
                     "SELECT r.reply_id, r.annotation_id, r.author_sub, r.author_name,
                             r.author_role, r.body, r.status_transition, r.created_at_ms
                      FROM xcad_annotation_replies r
@@ -3027,24 +3055,26 @@ impl StorageRepo {
                 }
             }
         } else {
-            let mut stmt = conn.prepare_cached(
-                "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
-                        kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
-                        entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
-                        content_text, status, severity, assignee,
-                        author_sub, author_name, author_role,
-                        snapshot_hash64, item_rev, field_revs_json,
-                        deleted_at_ms, created_at_ms, updated_at_ms
-                 FROM xcad_annotations
-                 WHERE doc_id = ?1 AND deleted_at_ms IS NULL
-                 ORDER BY created_at_ms ASC, annotation_id ASC",
-            )?;
-            let rows = stmt.query_map(params![doc_id], map_annotation_row)?;
-            for item in rows {
-                anns.push(item?);
+            {
+                let mut stmt = tx.prepare_cached(
+                    "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                            kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                            entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                            content_text, status, severity, assignee,
+                            author_sub, author_name, author_role,
+                            snapshot_hash64, item_rev, field_revs_json,
+                            deleted_at_ms, created_at_ms, updated_at_ms
+                     FROM xcad_annotations
+                     WHERE doc_id = ?1 AND deleted_at_ms IS NULL
+                     ORDER BY created_at_ms ASC, annotation_id ASC",
+                )?;
+                let rows = stmt.query_map(params![doc_id], map_annotation_row)?;
+                for item in rows {
+                    anns.push(item?);
+                }
             }
             if !anns.is_empty() {
-                let mut r_stmt = conn.prepare_cached(
+                let mut r_stmt = tx.prepare_cached(
                     "SELECT r.reply_id, r.annotation_id, r.author_sub, r.author_name,
                             r.author_role, r.body, r.status_transition, r.created_at_ms
                      FROM xcad_annotation_replies r
@@ -3062,6 +3092,7 @@ impl StorageRepo {
                 }
             }
         }
+        tx.commit()?;
 
         let mut out = Vec::with_capacity(anns.len());
         for ann in anns {
