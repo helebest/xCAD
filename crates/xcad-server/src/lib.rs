@@ -2301,10 +2301,12 @@ async fn run_bg_secondary_layout(state: AppState, job: PendingSecondaryLayout, t
     .await;
     match res {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            state
-                .telemetry
-                .record_bg_error("bg_secondary_layout", &layout_id, &err.message);
+        Ok(Err(_err)) => {
+            state.telemetry.record_bg_error(
+                "bg_secondary_layout",
+                &layout_id,
+                "secondary layout vectorization or persistence failed",
+            );
             let _ = state.repo.mark_layout_failed(&layout_id);
         }
         Err(join_err) => {
