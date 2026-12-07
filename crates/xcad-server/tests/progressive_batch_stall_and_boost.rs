@@ -254,6 +254,8 @@ async fn direct_tile_0_request_during_stalled_sibling_flushes_without_manifest_p
     let mut cfg = ServerConfig::new(tmp.path());
     cfg.max_concurrent_conversions = 1;
     cfg.progressive_threshold_prims = 20;
+    // Exceed the 5s bounded pack gate so the background stall watchdog cannot pre-flush tile 0.
+    cfg.tile_stall_flush_delay = Duration::from_secs(30);
 
     let mut state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
@@ -323,6 +325,15 @@ async fn direct_tile_0_request_during_stalled_sibling_flushes_without_manifest_p
     })
     .await
     .unwrap();
+
+    // Confirm via read-only repository lookup that tile 0 is still uncommitted (`building`)
+    // before the direct tile GET exercises `flush_batch_if_tile_already_appended`.
+    let (_, tile0_before) = state
+        .repo
+        .get_tile_for_document(&doc_id, &layout_id, 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(tile0_before.state, "building");
 
     // Immediately call `GET .../tiles/0/xcf` WITHOUT polling the manifest first.
     let t0 = Instant::now();
@@ -660,8 +671,27 @@ async fn unstalled_16_tile_import_preserves_three_sqlite_commits() {
     assert_eq!(layouts.len(), 1);
     assert_eq!(layouts[0]["tileCount"].as_u64(), Some(16));
 
+    let layout_id = layouts[0]["layoutId"].as_str().unwrap().to_string();
     for lay in layouts {
         wait_layout_all_tiles_ready(&app, lay["tilesUrl"].as_str().unwrap(), true).await;
+    }
+    // Wait until background search and tile-batch tasks finish retiring their tokens so all
+    // post-commit `tx_commits_total` counter increments have completed before sampling.
+    let retire_t0 = Instant::now();
+    while state
+        .scheduler
+        .is_active(&TaskKey::Search(layout_id.clone()))
+        || (0..16u16).any(|tid| {
+            state
+                .scheduler
+                .is_active(&TaskKey::Tile(layout_id.clone(), tid))
+        })
+    {
+        assert!(
+            retire_t0.elapsed() < Duration::from_secs(2),
+            "background tasks did not retire within 2s after manifest convergence"
+        );
+        tokio::task::yield_now().await;
     }
 
     // 1 initial upload commit + 1 search.xcf commit + 1 batched 16-tile commit = 3 commits (down from 18)!

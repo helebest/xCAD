@@ -621,7 +621,12 @@ mod tests {
                 .boost_and_wait(&key_b, Duration::from_millis(200))
                 .await
         });
+        let wait_t0 = Instant::now();
         while !new_sub.is_boosted() {
+            assert!(
+                wait_t0.elapsed() < Duration::from_secs(2),
+                "timed out waiting for newer sub-token boost"
+            );
             tokio::task::yield_now().await;
         }
         new_sub.finish();

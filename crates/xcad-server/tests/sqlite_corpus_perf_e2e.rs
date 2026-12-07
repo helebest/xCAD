@@ -450,8 +450,9 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
         let warmup_v = Arc::clone(&warmup_done);
         let go_v = Arc::clone(&measure_go);
         viewer_tasks.push(tokio::spawn(async move {
-            // 1. Uncounted warm-up read establishing active reader task readiness
-            let warm_resp = app_v
+            // 1. Uncounted warm-up read establishing active reader task readiness.
+            // Reach both barriers before asserting so a warm-up failure never hangs peers.
+            let warm_res = app_v
                 .clone()
                 .oneshot(
                     Request::builder()
@@ -460,12 +461,19 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
                         .body(Body::empty())
                         .unwrap(),
                 )
-                .await
-                .unwrap();
-            assert_eq!(warm_resp.status(), StatusCode::OK);
-            let _ = warm_resp.into_body().collect().await.unwrap();
+                .await;
+            let (warm_status, warm_body_ok) = match warm_res {
+                Ok(resp) => {
+                    let st = resp.status();
+                    let body_ok = resp.into_body().collect().await.is_ok();
+                    (Some(st), body_ok)
+                }
+                Err(_) => (None, false),
+            };
             warmup_v.wait().await;
             go_v.wait().await;
+            assert_eq!(warm_status, Some(StatusCode::OK), "viewer warm-up status");
+            assert!(warm_body_ok, "viewer warm-up body read failed");
 
             // 2. Overlap measurement loop: record strictly while ingestion is active (`!stop_v`)
             let mut iter = v as u16;
