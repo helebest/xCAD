@@ -2,7 +2,8 @@
 //!
 //! Evaluates both:
 //!   1. Single-client sequential upload + progressive Hilbert tile convergence (`converge_ms`,
-//!      `db_tx_commits_delta`, `parse_ms`, `vec_ms`, `pack_ms`, `xcf_read_ms`).
+//!      `db_tx_commits_delta`, `db_read_wait_p50/p95/p99_us`, `db_read_exec_p50_us`, `parse_ms`,
+//!      `vec_ms`, `pack_ms`, `xcf_read_ms`).
 //!   2. Multi-viewer concurrent collaborative read load (`12` concurrent readers polling
 //!      drawing detail, tile manifests, XCF slices, and review annotations) simultaneously
 //!      with progressive multi-drawing ingestion + tile persistence + live annotation writes.
@@ -31,7 +32,7 @@ use tower::ServiceExt;
 use xcad_server::{
     build_app_router_with_state, converter::SandboxVectorizerConverter, AppState, ServerConfig,
 };
-use xcad_storage::Log2Histogram;
+use xcad_storage::{bucket_upper_bound_us, HistogramSnapshot, Log2Histogram, HIST_BUCKETS};
 
 fn build_multipart_upload(boundary: &str, upload_name: &str, payload: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(payload.len() + 256);
@@ -88,6 +89,72 @@ fn parse_server_timing_ms(header_val: &str, metric: &str) -> Option<f64> {
         }
     }
     None
+}
+
+fn percentile_from_delta_buckets(buckets: &[u64; HIST_BUCKETS], total: u64, pct: u64) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    let target = (total.saturating_mul(pct)).div_ceil(100).max(1);
+    let mut highest_nonempty_hi = 0u64;
+    for (i, &cnt) in buckets.iter().enumerate() {
+        if cnt > 0 {
+            highest_nonempty_hi = if i < HIST_BUCKETS - 1 {
+                bucket_upper_bound_us(i)
+            } else {
+                bucket_upper_bound_us(HIST_BUCKETS - 2) * 2
+            };
+        }
+    }
+    let mut cum = 0u64;
+    for (i, &cnt) in buckets.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        let prev_cum = cum;
+        cum = cum.saturating_add(cnt);
+        if cum >= target {
+            let lo = if i == 0 {
+                0
+            } else {
+                bucket_upper_bound_us(i - 1)
+            };
+            let hi = if i < HIST_BUCKETS - 1 {
+                bucket_upper_bound_us(i)
+            } else {
+                highest_nonempty_hi.max(lo)
+            };
+            let rank = target.saturating_sub(prev_cum);
+            let span = hi.saturating_sub(lo);
+            return lo.saturating_add(span.saturating_mul(rank) / cnt.max(1));
+        }
+    }
+    highest_nonempty_hi
+}
+
+fn histogram_delta_percentiles(
+    before: &HistogramSnapshot,
+    after: &HistogramSnapshot,
+) -> (u64, u64, u64, u64) {
+    let mut delta_buckets = [0u64; HIST_BUCKETS];
+    let mut total = 0u64;
+    for (i, slot) in delta_buckets.iter_mut().enumerate() {
+        let d = after.buckets[i].saturating_sub(before.buckets[i]);
+        *slot = d;
+        total = total.saturating_add(d);
+    }
+    if total == 0 {
+        return (0, 0, 0, 0);
+    }
+    // Single-sample exact fast path when sum_us delta gives exact value
+    if total == 1 {
+        let exact = after.sum_us.saturating_sub(before.sum_us);
+        return (1, exact, exact, exact);
+    }
+    let p50 = percentile_from_delta_buckets(&delta_buckets, total, 50);
+    let p95 = percentile_from_delta_buckets(&delta_buckets, total, 95);
+    let p99 = percentile_from_delta_buckets(&delta_buckets, total, 99);
+    (total, p50, p95, p99)
 }
 
 fn load_samples_from_dir(dir: &std::path::Path) -> Vec<(String, String, Vec<u8>)> {
@@ -198,7 +265,7 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
     let mut total_seq_converge_ms = 0.0f64;
 
     for (anon_id, ext, bytes) in &samples {
-        let before_commits = state_seq.repo.telemetry().snapshot().tx_commits_total;
+        let before_snap = state_seq.repo.telemetry().snapshot();
         let upload_name = format!("{anon_id}.{ext}");
         let body = build_multipart_upload(boundary, &upload_name, bytes);
 
@@ -260,8 +327,14 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
             .unwrap_or("");
         let xcf_read_ms = parse_server_timing_ms(xcf_st, "pack_read").expect("pack_read dur");
 
-        let after_commits = state_seq.repo.telemetry().snapshot().tx_commits_total;
-        let commits_delta = after_commits.saturating_sub(before_commits);
+        let after_snap = state_seq.repo.telemetry().snapshot();
+        let commits_delta = after_snap
+            .tx_commits_total
+            .saturating_sub(before_snap.tx_commits_total);
+        let (sample_reads, sample_wait_p50, sample_wait_p95, sample_wait_p99) =
+            histogram_delta_percentiles(&before_snap.read_lock_wait, &after_snap.read_lock_wait);
+        let (_, sample_exec_p50, _, _) =
+            histogram_delta_percentiles(&before_snap.read_exec, &after_snap.read_exec);
         total_seq_commits += commits_delta;
         total_seq_converge_ms += converge_ms;
 
@@ -277,6 +350,11 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
             "converge_ms": (converge_ms * 1000.0).round() / 1000.0,
             "xcf_read_ms": (xcf_read_ms * 1000.0).round() / 1000.0,
             "db_tx_commits": commits_delta,
+            "db_read_count": sample_reads,
+            "db_read_wait_p50_us": sample_wait_p50,
+            "db_read_wait_p95_us": sample_wait_p95,
+            "db_read_wait_p99_us": sample_wait_p99,
+            "db_read_exec_p50_us": sample_exec_p50,
         }));
     }
 
@@ -284,6 +362,7 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
         state_seq.telemetry.bg_errors_total.load(Ordering::Relaxed),
         0
     );
+    let seq_db_snap = state_seq.repo.telemetry().snapshot();
 
     // --- Phase 2: 12 Concurrent Viewers Reading Metadata/Tiles/Annotations During Corpus Ingest ---
     let tmp_conc = TempDir::new().expect("tempdir conc");
@@ -475,9 +554,13 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
     let viewer_http_qps = http_snap.count as f64 / active_wall_s;
 
     println!(
-        "\n[xcad-corpus-perf] seq_commits={total_seq_commits} seq_converge_ms={total_seq_converge_ms:.2} | \
+        "\n[xcad-corpus-perf] seq_commits={total_seq_commits} seq_converge_ms={total_seq_converge_ms:.2} \
+         seq_db_read_wait_p95={}us p99={}us (reads={}) | \
          conc_wall_ms={:.2} viewer_http_qps={viewer_http_qps:.0} viewer_p95_us={} viewer_p99_us={} | \
          db_read_qps={db_read_qps:.0} db_read_wait_p95={}us p99={}us db_commits={}",
+        seq_db_snap.read_lock_wait.p95_us,
+        seq_db_snap.read_lock_wait.p99_us,
+        seq_db_snap.read_exec.count,
         ingest_wall_s * 1000.0,
         http_snap.p95_us,
         http_snap.p99_us,
@@ -491,6 +574,13 @@ async fn progressive_corpus_sequential_and_concurrent_viewer_telemetry_audit() {
             "sequential": {
                 "total_tx_commits": total_seq_commits,
                 "total_converge_ms": (total_seq_converge_ms * 1000.0).round() / 1000.0,
+                "db_read_count": seq_db_snap.read_exec.count,
+                "db_read_wait_p50_us": seq_db_snap.read_lock_wait.p50_us,
+                "db_read_wait_p95_us": seq_db_snap.read_lock_wait.p95_us,
+                "db_read_wait_p99_us": seq_db_snap.read_lock_wait.p99_us,
+                "db_read_wait_max_us": seq_db_snap.read_lock_wait.max_us,
+                "db_read_exec_p50_us": seq_db_snap.read_exec.p50_us,
+                "db_write_exec_p50_us": seq_db_snap.write_exec.p50_us,
                 "samples": seq_json,
             },
             "concurrent": {
