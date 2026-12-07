@@ -2434,8 +2434,9 @@ fn flush_tile_batch_blocking(
     all_flushed
 }
 
-/// Captures any active in-flight tile append alongside queued and staged tiles, moving all
-/// remaining items into `failed_unflushed` and attempting a generation-guarded failure commit.
+/// Captures any active in-flight tile append alongside unprocessed queued tiles into
+/// `failed_unflushed`, preserving already-appended `ready_unflushed` slices so both buffers
+/// flush with the generation guard.
 fn fail_remaining_tile_batch_blocking(
     repo: &StorageRepo,
     telemetry: &ServerTelemetry,
@@ -2456,12 +2457,6 @@ fn fail_remaining_tile_batch_blocking(
             inner.failed_unflushed.push(FailedTilePendingCommit {
                 tile_id: job.tile.tile_id,
                 token: tok,
-            });
-        }
-        for item in std::mem::take(&mut inner.ready_unflushed) {
-            inner.failed_unflushed.push(FailedTilePendingCommit {
-                tile_id: item.slice.tile_id,
-                token: item.token,
             });
         }
         inner.last_step_at = Instant::now();
@@ -2602,12 +2597,28 @@ async fn flush_stalled_batches_for_layout(state: &AppState, layout_id: &str) {
 
         if let Some(commit_elapsed) = commit_elapsed_opt {
             // Background worker is already committing to SQLite: never block manifest reads
-            // behind a paused or contended WAL write (at most a brief 4 ms settle if just started).
+            // behind a paused or contended WAL write (at most a brief 4 ms settle if just started),
+            // re-arming across sibling append notifications until `commit_started_at` clears.
             let settle_rem = MANIFEST_FLUSH_SETTLE_BUDGET
                 .saturating_sub(commit_elapsed)
                 .min(remaining_budget);
-            if !settle_rem.is_zero() {
-                let _ = tokio::time::timeout(settle_rem, &mut notified).await;
+            let settle_deadline = Instant::now() + settle_rem;
+            loop {
+                let rem = settle_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let commit_waiter = batch.progress_notify.notified();
+                tokio::pin!(commit_waiter);
+                commit_waiter.as_mut().enable();
+                let still_committing = batch
+                    .inner
+                    .lock()
+                    .is_ok_and(|inner| inner.commit_started_at.is_some());
+                if !still_committing || tokio::time::timeout(rem, &mut commit_waiter).await.is_err()
+                {
+                    break;
+                }
             }
             continue;
         }
@@ -2632,17 +2643,29 @@ async fn flush_stalled_batches_for_layout(state: &AppState, layout_id: &str) {
             // if the SQLite writer does not settle within `MANIFEST_FLUSH_SETTLE_BUDGET` (`4 ms`).
             let settle_budget = MANIFEST_FLUSH_SETTLE_BUDGET
                 .min(deadline.saturating_duration_since(Instant::now()));
-            let flush_notified = batch.progress_notify.notified();
-            tokio::pin!(flush_notified);
-            flush_notified.as_mut().enable();
+            let settle_deadline = Instant::now() + settle_budget;
             let repo = Arc::clone(&state.repo);
             let telemetry = Arc::clone(&state.telemetry);
             let batch_c = Arc::clone(&batch);
             std::mem::drop(tokio::task::spawn_blocking(move || {
                 let _ = flush_tile_batch_blocking(&repo, &telemetry, &batch_c);
             }));
-            if !settle_budget.is_zero() {
-                let _ = tokio::time::timeout(settle_budget, &mut flush_notified).await;
+            loop {
+                let rem = settle_deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let flush_waiter = batch.progress_notify.notified();
+                tokio::pin!(flush_waiter);
+                flush_waiter.as_mut().enable();
+                let settled = batch.inner.lock().is_ok_and(|inner| {
+                    inner.commit_started_at.is_none()
+                        && inner.ready_unflushed.is_empty()
+                        && inner.failed_unflushed.is_empty()
+                });
+                if settled || tokio::time::timeout(rem, &mut flush_waiter).await.is_err() {
+                    break;
+                }
             }
         }
     }
@@ -2788,27 +2811,39 @@ async fn run_bg_tile_batch_write(
 
     // Retry loop if any terminal-state SQLite write failed transiently so tiles remain
     // retryable and tokens stay active until rows reach `ready` or `failed`.
+    // Keep this retry owner alive while any concurrent flush (`commit_started_at.is_some()`)
+    // owns staged items so a failed concurrent flush cannot restore items without an owner.
     let mut retry_delay = Duration::from_millis(50);
     loop {
-        let has_unflushed = batch.inner.lock().is_ok_and(|inner| {
-            !inner.ready_unflushed.is_empty() || !inner.failed_unflushed.is_empty()
-        });
-        if !has_unflushed {
+        let waiter = batch.progress_notify.notified();
+        tokio::pin!(waiter);
+        waiter.as_mut().enable();
+        let (has_unflushed, committing) = batch
+            .inner
+            .lock()
+            .map(|inner| {
+                (
+                    !inner.ready_unflushed.is_empty() || !inner.failed_unflushed.is_empty(),
+                    inner.commit_started_at.is_some(),
+                )
+            })
+            .unwrap_or((false, false));
+        if !has_unflushed && !committing {
             break;
+        }
+        if committing {
+            let _ = waiter.await;
+            continue;
         }
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_millis(500));
         let repo_r = Arc::clone(&state.repo);
         let tel_r = Arc::clone(&state.telemetry);
         let batch_r = Arc::clone(&batch);
-        let flushed = tokio::task::spawn_blocking(move || {
+        let _ = tokio::task::spawn_blocking(move || {
             flush_tile_batch_blocking(&repo_r, &tel_r, &batch_r)
         })
-        .await
-        .unwrap_or(false);
-        if flushed {
-            break;
-        }
+        .await;
     }
 
     group_token.finish();
