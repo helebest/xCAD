@@ -40,6 +40,14 @@ pub enum StorageError {
     InvalidInput(String),
 }
 
+impl StorageError {
+    /// A contending SQLite connection prevented this transaction from completing.
+    pub fn is_sqlite_busy(&self) -> bool {
+        matches!(self, Self::Sqlite(err) if matches!(err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+    }
+}
+
 impl fmt::Display for StorageError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

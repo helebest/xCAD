@@ -981,7 +981,12 @@ fn percent_decode_uri_bytes(bytes: &[u8]) -> Vec<u8> {
             let hi = (bytes[idx + 1] as char).to_digit(16);
             let lo = (bytes[idx + 2] as char).to_digit(16);
             if let (Some(h), Some(l)) = (hi, lo) {
-                out.push(((h << 4) | l) as u8);
+                let value = ((h << 4) | l) as u8;
+                if value == 0 {
+                    // SQLite ignores the rest of this URI component after %00.
+                    break;
+                }
+                out.push(value);
                 idx += 3;
                 continue;
             }
@@ -1058,52 +1063,43 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
             Some((p, q)) => (p, Some(q)),
             None => (before_frag, None),
         };
-        let decoded_uri_path = percent_decode_uri_bytes(uri_path);
-
-        let is_memory_query = query_opt.is_some_and(|q| {
-            q.split(|&b| b == b'&').any(|kv| {
-                split_once_byte(kv, b'=').is_some_and(|(k, v)| {
-                    percent_decode_uri_bytes(k) == b"mode"
-                        && percent_decode_uri_bytes(v) == b"memory"
-                })
+        let last_mode = query_opt.and_then(|q| {
+            q.rsplit(|&b| b == b'&').find_map(|kv| {
+                let (key, value) = split_once_byte(kv, b'=')?;
+                (percent_decode_uri_bytes(key) == b"mode").then(|| percent_decode_uri_bytes(value))
             })
         });
-        if decoded_uri_path.is_empty() || decoded_uri_path == b":memory:" || is_memory_query {
+        if uri_path.is_empty()
+            || percent_decode_uri_bytes(uri_path) == b":memory:"
+            || last_mode.as_deref() == Some(b"memory")
+        {
             return ClassifiedSqliteTarget {
                 ensure_parent_dir: None,
                 reader_target: None,
             };
         }
 
-        let local_uri_bytes = if let Some(rest) = decoded_uri_path.strip_prefix(b"//localhost/") {
-            if cfg!(windows) && rest.get(1) == Some(&b':') {
-                Some(rest.to_vec())
-            } else {
-                let mut v = Vec::with_capacity(1 + rest.len());
-                v.push(b'/');
-                v.extend_from_slice(rest);
-                Some(v)
+        // SQLite recognizes the authority before it decodes percent escapes in the path.
+        let local_uri_path = match uri_path.strip_prefix(b"//") {
+            Some(rest) => {
+                let end = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+                matches!(&rest[..end], b"" | b"localhost").then_some(&rest[end..])
             }
-        } else if let Some(rest) = decoded_uri_path.strip_prefix(b"///") {
-            if cfg!(windows) && rest.get(1) == Some(&b':') {
-                Some(rest.to_vec())
-            } else {
-                let mut v = Vec::with_capacity(1 + rest.len());
-                v.push(b'/');
-                v.extend_from_slice(rest);
-                Some(v)
-            }
-        } else if decoded_uri_path.starts_with(b"//") {
-            None
-        } else {
-            Some(decoded_uri_path)
+            None => Some(uri_path),
         };
-
-        let ensure_parent_dir = local_uri_bytes.and_then(bytes_to_path_buf).and_then(|lp| {
-            lp.parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .map(Path::to_path_buf)
-        });
+        let ensure_parent_dir = local_uri_path
+            .and_then(|raw| {
+                let mut decoded = percent_decode_uri_bytes(raw);
+                if cfg!(windows) && decoded.starts_with(b"/") && decoded.get(2) == Some(&b':') {
+                    decoded.remove(0);
+                }
+                bytes_to_path_buf(decoded)
+            })
+            .and_then(|lp| {
+                lp.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
 
         let mut ro_uri = Vec::with_capacity(after_scheme.len() + 24);
         ro_uri.extend_from_slice(b"file:");
@@ -1118,7 +1114,7 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
                     Some((raw_k, raw_v)) => {
                         let k = percent_decode_uri_bytes(raw_k);
                         let v = percent_decode_uri_bytes(raw_v);
-                        if k == b"mode" && (v == b"rwc" || v == b"rw") {
+                        if k == b"mode" {
                             ro_uri.extend_from_slice(b"mode=ro");
                         } else if k == b"cache" && v == b"shared" {
                             // Open pooled WAL readers in private cache so an uncommitted write
@@ -4089,6 +4085,26 @@ where
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[cfg(unix)]
+    #[test]
+    fn uri_parent_distinguishes_literal_authority_from_escaped_slashes() {
+        for (uri, parent) in [
+            ("file://localhost/drawings/meta.db", "/drawings"),
+            (
+                "file:%2F%2Flocalhost/drawings/meta.db",
+                "//localhost/drawings",
+            ),
+            ("file:drawings/meta.db%00unused/sub/file", "drawings"),
+        ] {
+            let target = classify_sqlite_open_target(Path::new(uri));
+            assert_eq!(
+                target.ensure_parent_dir.as_deref(),
+                Some(Path::new(parent)),
+                "{uri}"
+            );
+        }
+    }
 
     #[test]
     fn initializes_wal_and_roundtrips_document_revision_layout() {

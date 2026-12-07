@@ -371,6 +371,21 @@ fn sqlite_filename_and_uri_targets_preserve_baseline_compatibility() {
         assert_eq!(r.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
     }
 
+    for options in [
+        "mode=rw%00unused",
+        "mode%00unused=rwc",
+        "mode=memory&mode=rwc",
+    ] {
+        let uri = format!("file:{rel_pct_val}?{options}");
+        let repo = StorageRepo::open(&uri).unwrap_or_else(|e| panic!("{uri}: {e}"));
+        assert_eq!(repo.read_pool_size(), DEFAULT_READ_POOL_SIZE, "{uri}");
+        assert_eq!(repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+    }
+    let memory_last = format!("file:{rel_pct_val}?mode=rwc&mode=memory");
+    let memory_repo = StorageRepo::open(memory_last).unwrap();
+    assert_eq!(memory_repo.read_pool_size(), 0);
+    assert_eq!(memory_repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+
     let pct_db = dir.path().join("pct_encoded.db");
     let pct_slashes = pct_db.to_string_lossy().replace('\\', "/");
     let pct_uri = if pct_slashes.starts_with('/') {

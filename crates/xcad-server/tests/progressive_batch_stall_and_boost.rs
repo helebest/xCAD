@@ -176,6 +176,17 @@ async fn stalled_fifth_pack_sync_publishes_already_written_tiles_and_serves_tile
     assert_eq!(paused_kind, VolumeKind::Xcf2d);
     assert_eq!(paused_n, 5);
 
+    // The background watchdog must publish the prefix even if nobody polls the manifest.
+    // Wait for tile 0's post-commit notification before asserting the committed snapshot.
+    let first_tile = TaskKey::Tile(layout_id.clone(), 0);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.scheduler.is_active(&first_tile) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("watchdog must publish tile 0 while sibling Pack sync is paused");
+
     // While the 5th Xcf2d Pack sync is paused:
     // 1. Reading the tile manifest MUST already show all previously written tiles as `"ready"`!
     let mf_resp = app
@@ -821,6 +832,15 @@ async fn clicked_staged_tile_0_returns_202_before_independent_write_lock_release
     let mut state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
 
+    // Exercise a real SQLITE_BUSY on the server connection before releasing the other writer.
+    // Keep its timeout longer than the interactive budget and shorter than the Pack gate.
+    state
+        .repo
+        .with_uncommitted_immediate_write(|tx| {
+            tx.busy_timeout(Duration::from_millis(650))?;
+            Ok(())
+        })
+        .unwrap();
     let sync_seq = Arc::new(AtomicUsize::new(0));
     let (fifth_paused_tx, fifth_paused_rx) = mpsc::channel::<()>();
     let (resume_pack_tx, resume_pack_rx) = mpsc::channel::<()>();
@@ -914,6 +934,7 @@ async fn clicked_staged_tile_0_returns_202_before_independent_write_lock_release
     // Clicking tile 0 while `BEGIN IMMEDIATE` is STILL held MUST return `202 Accepted` within the
     // single shared 250 ms interactive budget BEFORE `release_ext_tx` releases the write lock!
     let t0_uri = format!("/api/v1/drawings/{doc_id}/layouts/{layout_id}/tiles/0/xcf");
+    let writes_before_click = state.repo.telemetry().snapshot().write_exec.count;
     let click_start = Instant::now();
     let click_resp = tokio::time::timeout(
         Duration::from_millis(800),
@@ -938,6 +959,16 @@ async fn clicked_staged_tile_0_returns_202_before_independent_write_lock_release
         click_elapsed >= Duration::from_millis(200) && click_elapsed < Duration::from_millis(600),
         "expected ~250ms bounded wait, got {click_elapsed:?}"
     );
+
+    // A plain scheduler boost cannot finish a metadata write while the Pack gate is closed.
+    // Observing the attempted transaction proves the direct flush ran and timed out on SQLite.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while state.repo.telemetry().snapshot().write_exec.count == writes_before_click {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the staged tile must attempt its ready transaction before the writer releases");
 
     // Release external write lock + paused pack sync; background flush completes and tile 0 serves 200 OK.
     release_ext_tx.send(()).unwrap();
