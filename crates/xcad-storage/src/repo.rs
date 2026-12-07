@@ -1,11 +1,11 @@
 use crate::telemetry::DbTelemetry;
 use crate::StorageError;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
@@ -14,6 +14,11 @@ pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
 /// Current XCF geometric encoder version (`2`: includes `ARC0`, `SEG0`, `RNG0`/`RNL0`/`RNV0` analytic chunks).
 pub const CURRENT_XCF_ENCODER_VERSION: i64 = 2;
+
+/// Default number of read-only SQLite WAL connections in `StorageRepo`'s read pool.
+pub const DEFAULT_READ_POOL_SIZE: usize = 16;
+
+const PREPARED_STMT_CACHE_CAPACITY: usize = 64;
 
 const SCHEMA_V1_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS xcad_schema_migrations (
@@ -693,6 +698,17 @@ pub struct NewLayoutTileInput {
     pub state: String,
 }
 
+/// Persisted `vol=2` slice locator for a single tile inside `mark_tiles_ready_batch_for_gen`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TileReadySliceInput {
+    pub tile_id: u16,
+    pub vol_seq: u32,
+    pub offset: u64,
+    pub stored_len: u64,
+    pub raw_len: u64,
+    pub etag_xxh3: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RasterAssetRecord {
     pub asset_hash64: u64,
@@ -719,24 +735,98 @@ pub struct IncompleteLayoutRecord {
     pub title: String,
 }
 
-struct ReadConnGuard<'a> {
-    guard: MutexGuard<'a, Connection>,
-    telemetry: &'a DbTelemetry,
-    exec_start: Instant,
+struct ReadPool {
+    conns: Mutex<Vec<Connection>>,
+    available: Condvar,
+    capacity: usize,
+}
+
+impl ReadPool {
+    fn checkout<'a>(
+        &'a self,
+        telemetry: &'a DbTelemetry,
+    ) -> Result<ReadConnGuard<'a>, StorageError> {
+        let wait_start = Instant::now();
+        let mut guard = self
+            .conns
+            .lock()
+            .map_err(|_| StorageError::LockPoisoned("sqlite_read_pool"))?;
+        let conn = loop {
+            if let Some(c) = guard.pop() {
+                break c;
+            }
+            guard = self
+                .available
+                .wait(guard)
+                .map_err(|_| StorageError::LockPoisoned("sqlite_read_pool"))?;
+        };
+        drop(guard);
+        let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        telemetry.read_lock_wait_us.record_us(wait_us);
+        Ok(ReadConnGuard::Pooled {
+            conn: Some(conn),
+            pool: self,
+            telemetry,
+            exec_start: Instant::now(),
+        })
+    }
+}
+
+enum ReadConnGuard<'a> {
+    Pooled {
+        conn: Option<Connection>,
+        pool: &'a ReadPool,
+        telemetry: &'a DbTelemetry,
+        exec_start: Instant,
+    },
+    WriterFallback {
+        guard: MutexGuard<'a, Connection>,
+        telemetry: &'a DbTelemetry,
+        exec_start: Instant,
+    },
 }
 
 impl Deref for ReadConnGuard<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        match self {
+            Self::Pooled { conn, .. } => conn.as_ref().expect("pooled SQLite connection active"),
+            Self::WriterFallback { guard, .. } => guard,
+        }
     }
 }
 
 impl Drop for ReadConnGuard<'_> {
     fn drop(&mut self) {
-        let exec_us = u64::try_from(self.exec_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        self.telemetry.read_exec_us.record_us(exec_us);
+        match self {
+            Self::Pooled {
+                conn,
+                pool,
+                telemetry,
+                exec_start,
+            } => {
+                let exec_us = u64::try_from(exec_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                telemetry.read_exec_us.record_us(exec_us);
+                if let Some(c) = conn.take() {
+                    let mut guard = pool
+                        .conns
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.push(c);
+                    drop(guard);
+                    pool.available.notify_one();
+                }
+            }
+            Self::WriterFallback {
+                telemetry,
+                exec_start,
+                ..
+            } => {
+                let exec_us = u64::try_from(exec_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                telemetry.read_exec_us.record_us(exec_us);
+            }
+        }
     }
 }
 
@@ -767,9 +857,13 @@ impl Drop for WriteConnGuard<'_> {
     }
 }
 
-/// Thread-safe SQLite WAL metadata repository for xCAD documents, revisions, and layouts.
+/// Thread-safe SQLite WAL metadata repository with a dedicated writer connection and
+/// concurrent read-only WAL connection pool.
 pub struct StorageRepo {
-    conn: Mutex<Connection>,
+    // Declared before `writer` so all read-only WAL handles close prior to the writer handle
+    // when dropped (ensures clean `-wal`/`-shm` file release on Windows).
+    readers: Option<ReadPool>,
+    writer: Mutex<Connection>,
     telemetry: Arc<DbTelemetry>,
 }
 
@@ -853,17 +947,37 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
 }
 
 impl StorageRepo {
-    /// Opens or creates the SQLite metadata database, configuring WAL mode and idempotently
-    /// migrating `v1 -> v2` inside an exclusive `BEGIN IMMEDIATE` transaction.
+    /// Opens or creates the SQLite metadata database with `DEFAULT_READ_POOL_SIZE` (`16`)
+    /// concurrent WAL read-only connections and one serialized writer connection.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        Self::open_with_pool_size(db_path, DEFAULT_READ_POOL_SIZE)
+    }
+
+    /// Opens or creates the SQLite metadata database with an explicit WAL read-only pool size
+    /// (`0` or `":memory:"` safely falls back to sharing the writer connection).
+    pub fn open_with_pool_size(
+        db_path: impl AsRef<Path>,
+        read_pool_size: usize,
+    ) -> Result<Self, StorageError> {
         let path = db_path.as_ref();
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+        let is_in_memory = path.as_os_str() == ":memory:";
+        if !is_in_memory {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
         }
-        let mut conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        let writer_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut writer = if is_in_memory {
+            Connection::open_in_memory()?
+        } else {
+            Connection::open_with_flags(path, writer_flags)?
+        };
+        writer.busy_timeout(std::time::Duration::from_millis(5000))?;
+        writer.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
 
         // SQLite can return SQLITE_BUSY immediately (bypassing busy_timeout) when multiple
         // connections concurrently transition a DELETE-mode database to WAL or enter the
@@ -871,7 +985,7 @@ impl StorageRepo {
         const MAX_INIT_ATTEMPTS: usize = 25;
         let mut last_err: Option<rusqlite::Error> = None;
         for attempt in 0..MAX_INIT_ATTEMPTS {
-            match init_and_migrate_conn(&mut conn) {
+            match init_and_migrate_conn(&mut writer) {
                 Ok(()) => {
                     last_err = None;
                     break;
@@ -893,10 +1007,36 @@ impl StorageRepo {
             return Err(StorageError::Sqlite(err));
         }
 
+        let readers = if !is_in_memory && read_pool_size > 0 {
+            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            let mut conns = Vec::with_capacity(read_pool_size);
+            for _ in 0..read_pool_size {
+                let rconn = Connection::open_with_flags(path, ro_flags)?;
+                rconn.busy_timeout(std::time::Duration::from_millis(5000))?;
+                rconn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+                rconn.execute_batch("PRAGMA query_only = ON;")?;
+                conns.push(rconn);
+            }
+            Some(ReadPool {
+                conns: Mutex::new(conns),
+                available: Condvar::new(),
+                capacity: read_pool_size,
+            })
+        } else {
+            None
+        };
+
         Ok(Self {
-            conn: Mutex::new(conn),
+            readers,
+            writer: Mutex::new(writer),
             telemetry: Arc::new(DbTelemetry::new()),
         })
+    }
+
+    /// Returns the number of dedicated WAL read-only connections in the pool (`0` when in-memory).
+    #[must_use]
+    pub fn read_pool_size(&self) -> usize {
+        self.readers.as_ref().map_or(0, |p| p.capacity)
     }
 
     /// Returns a shared handle to the lock-free database latency telemetry.
@@ -906,14 +1046,17 @@ impl StorageRepo {
     }
 
     fn lock_read(&self) -> Result<ReadConnGuard<'_>, StorageError> {
+        if let Some(ref pool) = self.readers {
+            return pool.checkout(&self.telemetry);
+        }
         let wait_start = Instant::now();
         let guard = self
-            .conn
+            .writer
             .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+            .map_err(|_| StorageError::LockPoisoned("sqlite_writer"))?;
         let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.telemetry.read_lock_wait_us.record_us(wait_us);
-        Ok(ReadConnGuard {
+        Ok(ReadConnGuard::WriterFallback {
             guard,
             telemetry: &self.telemetry,
             exec_start: Instant::now(),
@@ -923,9 +1066,9 @@ impl StorageRepo {
     fn lock_write(&self) -> Result<WriteConnGuard<'_>, StorageError> {
         let wait_start = Instant::now();
         let guard = self
-            .conn
+            .writer
             .lock()
-            .map_err(|_| StorageError::LockPoisoned("sqlite_conn"))?;
+            .map_err(|_| StorageError::LockPoisoned("sqlite_writer"))?;
         let wait_us = u64::try_from(wait_start.elapsed().as_micros()).unwrap_or(u64::MAX);
         self.telemetry.write_lock_wait_us.record_us(wait_us);
         Ok(WriteConnGuard {
@@ -1034,7 +1177,7 @@ impl StorageRepo {
         let conn = self.lock_read()?;
         let mut out = Vec::new();
         if let Some(scope) = doc_scope {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                  FROM xcad_documents
                  WHERE doc_id = ?1
@@ -1045,7 +1188,7 @@ impl StorageRepo {
                 out.push(item?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                  FROM xcad_documents
                  ORDER BY created_at_ms DESC, doc_id ASC",
@@ -1066,20 +1209,19 @@ impl StorageRepo {
         let conn = self.lock_read()?;
 
         let doc = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                  FROM xcad_documents WHERE doc_id = ?1",
-                params![doc_id],
-                |row| {
-                    Ok(DocumentSummary {
-                        doc_id: row.get(0)?,
-                        title: row.get(1)?,
-                        latest_rev_id: row.get(2)?,
-                        created_at_ms: row.get(3)?,
-                        updated_at_ms: row.get(4)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![doc_id], |row| {
+                Ok(DocumentSummary {
+                    doc_id: row.get(0)?,
+                    title: row.get(1)?,
+                    latest_rev_id: row.get(2)?,
+                    created_at_ms: row.get(3)?,
+                    updated_at_ms: row.get(4)?,
+                })
+            })
             .optional()?;
 
         let Some(document) = doc else {
@@ -1087,26 +1229,25 @@ impl StorageRepo {
         };
 
         let revision = if let Some(ref rev_id) = document.latest_rev_id {
-            conn.query_row(
+            conn.prepare_cached(
                 "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
                         source_vol_seq, source_offset, source_stored_len, status, created_at_ms
                  FROM xcad_revisions WHERE rev_id = ?1",
-                params![rev_id],
-                |row| {
-                    Ok(RevisionRecord {
-                        rev_id: row.get(0)?,
-                        doc_id: row.get(1)?,
-                        rev_no: row.get(2)?,
-                        source_sha256: row.get(3)?,
-                        source_format: row.get(4)?,
-                        source_vol_seq: row.get::<_, i64>(5)? as u32,
-                        source_offset: row.get::<_, i64>(6)? as u64,
-                        source_stored_len: row.get::<_, i64>(7)? as u64,
-                        status: row.get(8)?,
-                        created_at_ms: row.get(9)?,
-                    })
-                },
-            )
+            )?
+            .query_row(params![rev_id], |row| {
+                Ok(RevisionRecord {
+                    rev_id: row.get(0)?,
+                    doc_id: row.get(1)?,
+                    rev_no: row.get(2)?,
+                    source_sha256: row.get(3)?,
+                    source_format: row.get(4)?,
+                    source_vol_seq: row.get::<_, i64>(5)? as u32,
+                    source_offset: row.get::<_, i64>(6)? as u64,
+                    source_stored_len: row.get::<_, i64>(7)? as u64,
+                    status: row.get(8)?,
+                    created_at_ms: row.get(9)?,
+                })
+            })
             .optional()?
         } else {
             None
@@ -1114,7 +1255,7 @@ impl StorageRepo {
 
         let mut layouts = Vec::new();
         if let Some(ref rev) = revision {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT layout_id, rev_id, layout_index, name, is_paper,
                         xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
                         xcf_mode, tile_count, conversion_state, layout_generation,
@@ -1145,7 +1286,7 @@ impl StorageRepo {
     ) -> Result<Option<LayoutRecord>, StorageError> {
         let conn = self.lock_read()?;
         let layout = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                         l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
                         l.etag, l.prim_count,
@@ -1155,9 +1296,8 @@ impl StorageRepo {
                  FROM xcad_layouts l
                  INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
                  WHERE r.doc_id = ?1 AND l.layout_id = ?2",
-                params![doc_id, layout_id],
-                map_layout_row,
-            )
+            )?
+            .query_row(params![doc_id, layout_id], map_layout_row)
             .optional()?;
         Ok(layout)
     }
@@ -1672,36 +1812,65 @@ impl StorageRepo {
         raw_len: u64,
         etag_xxh3: u64,
     ) -> Result<bool, StorageError> {
+        let changed = self.mark_tiles_ready_batch_for_gen(
+            layout_id,
+            expected_gen,
+            &[TileReadySliceInput {
+                tile_id,
+                vol_seq,
+                offset,
+                stored_len,
+                raw_len,
+                etag_xxh3,
+            }],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Generation-guarded micro-batched tile ready commit: updates all `updates` inside a single
+    /// `BEGIN IMMEDIATE` transaction iff `xcad_layouts.layout_generation == expected_gen`.
+    /// Returns `Ok(0)` without committing if `updates` is empty or generation has drifted.
+    pub fn mark_tiles_ready_batch_for_gen(
+        &self,
+        layout_id: &str,
+        expected_gen: i64,
+        updates: &[TileReadySliceInput],
+    ) -> Result<usize, StorageError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_gen: Option<i64> = tx
-            .query_row(
-                "SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1",
-                params![layout_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1")?
+            .query_row(params![layout_id], |row| row.get(0))
             .optional()?;
         if current_gen != Some(expected_gen) {
-            return Ok(false);
+            return Ok(0);
         }
-        let changed = tx.execute(
-            "UPDATE xcad_layout_tiles
-             SET xcf_vol_seq = ?1, xcf_offset = ?2, xcf_stored_len = ?3,
-                 xcf_raw_len = ?4, etag_xxh3 = ?5, state = 'ready'
-             WHERE layout_id = ?6 AND tile_id = ?7",
-            params![
-                i64::from(vol_seq),
-                i64::try_from(offset).unwrap_or(i64::MAX),
-                i64::try_from(stored_len).unwrap_or(i64::MAX),
-                i64::try_from(raw_len).unwrap_or(i64::MAX),
-                u64_to_sql_i64(etag_xxh3),
-                layout_id,
-                i64::from(tile_id),
-            ],
-        )?;
+        let mut changed_total = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE xcad_layout_tiles
+                 SET xcf_vol_seq = ?1, xcf_offset = ?2, xcf_stored_len = ?3,
+                     xcf_raw_len = ?4, etag_xxh3 = ?5, state = 'ready'
+                 WHERE layout_id = ?6 AND tile_id = ?7",
+            )?;
+            for u in updates {
+                changed_total += stmt.execute(params![
+                    i64::from(u.vol_seq),
+                    i64::try_from(u.offset).unwrap_or(i64::MAX),
+                    i64::try_from(u.stored_len).unwrap_or(i64::MAX),
+                    i64::try_from(u.raw_len).unwrap_or(i64::MAX),
+                    u64_to_sql_i64(u.etag_xxh3),
+                    layout_id,
+                    i64::from(u.tile_id),
+                ])?;
+            }
+        }
         tx.commit()?;
         self.telemetry.record_tx_commit();
-        Ok(changed > 0)
+        Ok(changed_total)
     }
 
     /// Generation-guarded tile failure update.
@@ -1711,25 +1880,41 @@ impl StorageRepo {
         tile_id: u16,
         expected_gen: i64,
     ) -> Result<bool, StorageError> {
+        let changed = self.mark_tiles_failed_batch_for_gen(layout_id, expected_gen, &[tile_id])?;
+        Ok(changed > 0)
+    }
+
+    /// Generation-guarded micro-batched tile failure update inside a single transaction.
+    pub fn mark_tiles_failed_batch_for_gen(
+        &self,
+        layout_id: &str,
+        expected_gen: i64,
+        tile_ids: &[u16],
+    ) -> Result<usize, StorageError> {
+        if tile_ids.is_empty() {
+            return Ok(0);
+        }
         let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current_gen: Option<i64> = tx
-            .query_row(
-                "SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1",
-                params![layout_id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT layout_generation FROM xcad_layouts WHERE layout_id = ?1")?
+            .query_row(params![layout_id], |row| row.get(0))
             .optional()?;
         if current_gen != Some(expected_gen) {
-            return Ok(false);
+            return Ok(0);
         }
-        let changed = tx.execute(
-            "UPDATE xcad_layout_tiles SET state = 'failed' WHERE layout_id = ?1 AND tile_id = ?2",
-            params![layout_id, i64::from(tile_id)],
-        )?;
+        let mut changed_total = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE xcad_layout_tiles SET state = 'failed' WHERE layout_id = ?1 AND tile_id = ?2",
+            )?;
+            for &tid in tile_ids {
+                changed_total += stmt.execute(params![layout_id, i64::from(tid)])?;
+            }
+        }
         tx.commit()?;
         self.telemetry.record_tx_commit();
-        Ok(changed > 0)
+        Ok(changed_total)
     }
 
     /// Generation-guarded search index commit: updates only if `layout_generation == expected_gen`.
@@ -1745,12 +1930,14 @@ impl StorageRepo {
         search_etag: &str,
     ) -> Result<bool, StorageError> {
         let conn = self.lock_write()?;
-        let changed = conn.execute(
-            "UPDATE xcad_layouts
-             SET search_vol_seq = ?1, search_offset = ?2, search_stored_len = ?3,
-                 search_raw_len = ?4, search_etag = ?5
-             WHERE layout_id = ?6 AND layout_generation = ?7",
-            params![
+        let changed = conn
+            .prepare_cached(
+                "UPDATE xcad_layouts
+                 SET search_vol_seq = ?1, search_offset = ?2, search_stored_len = ?3,
+                     search_raw_len = ?4, search_etag = ?5
+                 WHERE layout_id = ?6 AND layout_generation = ?7",
+            )?
+            .execute(params![
                 i64::from(vol_seq),
                 i64::try_from(offset).unwrap_or(i64::MAX),
                 i64::try_from(stored_len).unwrap_or(i64::MAX),
@@ -1758,8 +1945,7 @@ impl StorageRepo {
                 search_etag,
                 layout_id,
                 expected_gen,
-            ],
-        )?;
+            ])?;
         if changed > 0 {
             self.telemetry.record_tx_commit();
         }
@@ -1829,7 +2015,7 @@ impl StorageRepo {
         target_version: i64,
     ) -> Result<Vec<OutdatedRevisionRecord>, StorageError> {
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT r.doc_id, r.rev_id, d.title, r.source_format,
                     r.source_vol_seq, r.source_offset, r.source_stored_len,
                     l.layout_id, l.layout_index, l.name, l.is_paper,
@@ -1852,7 +2038,7 @@ impl StorageRepo {
         target_version: i64,
     ) -> Result<Option<OutdatedRevisionRecord>, StorageError> {
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT r.doc_id, r.rev_id, d.title, r.source_format,
                     r.source_vol_seq, r.source_offset, r.source_stored_len,
                     l.layout_id, l.layout_index, l.name, l.is_paper,
@@ -1877,7 +2063,7 @@ impl StorageRepo {
     ) -> Result<Option<(LayoutRecord, Vec<LayoutTileRecord>)>, StorageError> {
         let conn = self.lock_read()?;
         let layout = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                         l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
                         l.etag, l.prim_count,
@@ -1887,15 +2073,14 @@ impl StorageRepo {
                  FROM xcad_layouts l
                  INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
                  WHERE r.doc_id = ?1 AND l.layout_id = ?2",
-                params![doc_id, layout_id],
-                map_layout_row,
-            )
+            )?
+            .query_row(params![doc_id, layout_id], map_layout_row)
             .optional()?;
         let Some(layout) = layout else {
             return Ok(None);
         };
 
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT layout_id, tile_id, rev_id, hilbert_code,
                     bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
                     xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len,
@@ -1921,7 +2106,7 @@ impl StorageRepo {
     ) -> Result<Option<(LayoutRecord, LayoutTileRecord)>, StorageError> {
         let conn = self.lock_read()?;
         let layout = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                         l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
                         l.etag, l.prim_count,
@@ -1931,25 +2116,23 @@ impl StorageRepo {
                  FROM xcad_layouts l
                  INNER JOIN xcad_revisions r ON r.rev_id = l.rev_id
                  WHERE r.doc_id = ?1 AND l.layout_id = ?2",
-                params![doc_id, layout_id],
-                map_layout_row,
-            )
+            )?
+            .query_row(params![doc_id, layout_id], map_layout_row)
             .optional()?;
         let Some(layout) = layout else {
             return Ok(None);
         };
 
         let tile = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT layout_id, tile_id, rev_id, hilbert_code,
                         bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
                         xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len,
                         etag_xxh3, prim_count, state
                  FROM xcad_layout_tiles
                  WHERE layout_id = ?1 AND tile_id = ?2",
-                params![layout_id, i64::from(tile_id)],
-                map_tile_row,
-            )
+            )?
+            .query_row(params![layout_id, i64::from(tile_id)], map_tile_row)
             .optional()?;
         Ok(tile.map(|t| (layout, t)))
     }
@@ -1957,7 +2140,7 @@ impl StorageRepo {
     /// Scans for layouts stuck in `conversion_state = 'building'` or carrying any `'building'` tile.
     pub fn list_incomplete_layouts(&self) -> Result<Vec<IncompleteLayoutRecord>, StorageError> {
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT r.doc_id, r.rev_id, l.layout_id, l.layout_index, l.name, l.is_paper,
                     r.source_vol_seq, r.source_offset, r.source_stored_len, r.source_format,
                     d.title
@@ -2006,13 +2189,12 @@ impl StorageRepo {
     ) -> Result<Option<RasterAssetRecord>, StorageError> {
         let conn = self.lock_read()?;
         let rec = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT asset_hash64, mime_type, width, height, vol_seq, offset, stored_len
                  FROM xcad_raster_assets
                  WHERE asset_hash64 = ?1",
-                params![u64_to_sql_i64(asset_hash64)],
-                map_raster_asset_row,
-            )
+            )?
+            .query_row(params![u64_to_sql_i64(asset_hash64)], map_raster_asset_row)
             .optional()?;
         Ok(rec)
     }
@@ -2060,7 +2242,7 @@ impl StorageRepo {
     ) -> Result<Option<RasterAssetRecord>, StorageError> {
         let conn = self.lock_read()?;
         let rec = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT a.asset_hash64, a.mime_type, a.width, a.height,
                         a.vol_seq, a.offset, a.stored_len
                  FROM xcad_raster_assets a
@@ -2068,6 +2250,8 @@ impl StorageRepo {
                  INNER JOIN xcad_revisions r ON r.rev_id = ra.rev_id
                  WHERE r.doc_id = ?1 AND a.asset_hash64 = ?2
                  LIMIT 1",
+            )?
+            .query_row(
                 params![doc_id, u64_to_sql_i64(asset_hash64)],
                 map_raster_asset_row,
             )
@@ -2081,7 +2265,7 @@ impl StorageRepo {
         rev_id: &str,
     ) -> Result<BTreeMap<String, u64>, StorageError> {
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT normalized_basename, asset_hash64
              FROM xcad_rev_raster_refs
              WHERE rev_id = ?1
@@ -2106,7 +2290,7 @@ impl StorageRepo {
         rev_id: &str,
     ) -> Result<Vec<String>, StorageError> {
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT normalized_basename
              FROM xcad_rev_expected_rasters
              WHERE rev_id = ?1
@@ -2126,7 +2310,7 @@ impl StorageRepo {
         doc_id: &str,
     ) -> Result<Vec<RevisionRecord>, StorageError> {
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
                     source_vol_seq, source_offset, source_stored_len, status, created_at_ms
              FROM xcad_revisions
@@ -2149,30 +2333,28 @@ impl StorageRepo {
     ) -> Result<Option<DocumentDetail>, StorageError> {
         let conn = self.lock_read()?;
         let doc = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                  FROM xcad_documents WHERE doc_id = ?1",
-                params![doc_id],
-                map_document_row,
-            )
+            )?
+            .query_row(params![doc_id], map_document_row)
             .optional()?;
         let Some(document) = doc else {
             return Ok(None);
         };
         let revision = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT rev_id, doc_id, rev_no, source_sha256, source_format,
                         source_vol_seq, source_offset, source_stored_len, status, created_at_ms
                  FROM xcad_revisions
                  WHERE doc_id = ?1 AND rev_id = ?2",
-                params![doc_id, rev_id],
-                map_revision_row,
-            )
+            )?
+            .query_row(params![doc_id, rev_id], map_revision_row)
             .optional()?;
         let Some(rev) = revision else {
             return Ok(None);
         };
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT layout_id, rev_id, layout_index, name, is_paper,
                     xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
                     xcf_mode, tile_count, conversion_state, layout_generation,
@@ -2203,7 +2385,7 @@ impl StorageRepo {
     ) -> Result<Option<LayoutRecord>, StorageError> {
         let target_norm = normalize_layout_name(layout_name);
         let conn = self.lock_read()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT l.layout_id, l.rev_id, l.layout_index, l.name, l.is_paper,
                     l.xcf_vol_seq, l.xcf_offset, l.xcf_stored_len, l.xcf_raw_len,
                     l.etag, l.prim_count,
@@ -2386,7 +2568,7 @@ impl StorageRepo {
         let mut items = Vec::with_capacity(capped + 1);
         match (doc_scope, parsed_cursor) {
             (Some(scope), Some((ts, id))) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                      FROM xcad_documents
                      WHERE doc_id = ?1
@@ -2400,7 +2582,7 @@ impl StorageRepo {
                 }
             }
             (Some(scope), None) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                      FROM xcad_documents
                      WHERE doc_id = ?1
@@ -2413,7 +2595,7 @@ impl StorageRepo {
                 }
             }
             (None, Some((ts, id))) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                      FROM xcad_documents
                      WHERE created_at_ms < ?1 OR (created_at_ms = ?1 AND doc_id > ?2)
@@ -2426,7 +2608,7 @@ impl StorageRepo {
                 }
             }
             (None, None) => {
-                let mut stmt = conn.prepare(
+                let mut stmt = conn.prepare_cached(
                     "SELECT doc_id, title, latest_rev_id, created_at_ms, updated_at_ms
                      FROM xcad_documents
                      ORDER BY created_at_ms DESC, doc_id ASC
@@ -2458,10 +2640,12 @@ impl StorageRepo {
     ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
         let conn = self.lock_read()?;
         let rec = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT snapshot_hash64, mime_type, width, height, vol_seq, offset, stored_len
                  FROM xcad_review_snapshots
                  WHERE snapshot_hash64 = ?1",
+            )?
+            .query_row(
                 params![u64_to_sql_i64(snapshot_hash64)],
                 map_review_snapshot_row,
             )
@@ -2524,12 +2708,14 @@ impl StorageRepo {
     ) -> Result<Option<ReviewSnapshotRecord>, StorageError> {
         let conn = self.lock_read()?;
         let rec = conn
-            .query_row(
+            .prepare_cached(
                 "SELECT s.snapshot_hash64, s.mime_type, s.width, s.height,
                         s.vol_seq, s.offset, s.stored_len
                  FROM xcad_review_snapshots s
                  INNER JOIN xcad_doc_snapshot_access a ON a.snapshot_hash64 = s.snapshot_hash64
                  WHERE a.doc_id = ?1 AND s.snapshot_hash64 = ?2",
+            )?
+            .query_row(
                 params![doc_id, u64_to_sql_i64(snapshot_hash64)],
                 map_review_snapshot_row,
             )
@@ -2580,7 +2766,7 @@ impl StorageRepo {
         let mut out = Vec::new();
         if let Some(raw_layout) = layout_name {
             let norm = normalize_layout_name(raw_layout);
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
                  FROM xcad_bookmarks
                  WHERE doc_id = ?1 AND layout_name = ?2
@@ -2591,7 +2777,7 @@ impl StorageRepo {
                 out.push(item?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT bookmark_id, doc_id, layout_name, title, bbox_wcs_json, author_name, created_at_ms
                  FROM xcad_bookmarks
                  WHERE doc_id = ?1
@@ -2680,7 +2866,7 @@ impl StorageRepo {
             ensure_doc_snapshot_access(&tx, &input.doc_id, snap_hash)?;
         }
 
-        tx.execute(
+        tx.prepare_cached(
             "INSERT INTO xcad_annotations (
                 annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
                 kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
@@ -2698,33 +2884,33 @@ impl StorageRepo {
                 ?22, 1, ?23,
                 NULL, ?24, ?24
              )",
-            params![
-                input.annotation_id,
-                input.doc_id,
-                input.created_rev_id,
-                input.created_rev_id,
-                layout_name,
-                input.kind,
-                input.anchor_mode,
-                u64_to_sql_i64(input.entity_handle),
-                i64::from(input.viewport_id),
-                i64::from(input.entity_geom_hash32),
-                input.entity_bbox_wcs_json,
-                input.anchor_wcs_json,
-                input.geometry_json,
-                input.style_json,
-                input.content_text,
-                input.status,
-                input.severity,
-                input.assignee,
-                input.author_sub,
-                input.author_name,
-                input.author_role,
-                input.snapshot_hash64.map(u64_to_sql_i64),
-                field_revs_json,
-                input.created_at_ms,
-            ],
-        )?;
+        )?
+        .execute(params![
+            input.annotation_id,
+            input.doc_id,
+            input.created_rev_id,
+            input.created_rev_id,
+            layout_name,
+            input.kind,
+            input.anchor_mode,
+            u64_to_sql_i64(input.entity_handle),
+            i64::from(input.viewport_id),
+            i64::from(input.entity_geom_hash32),
+            input.entity_bbox_wcs_json,
+            input.anchor_wcs_json,
+            input.geometry_json,
+            input.style_json,
+            input.content_text,
+            input.status,
+            input.severity,
+            input.assignee,
+            input.author_sub,
+            input.author_name,
+            input.author_role,
+            input.snapshot_hash64.map(u64_to_sql_i64),
+            field_revs_json,
+            input.created_at_ms,
+        ])?;
 
         tx.commit()?;
         self.telemetry.record_tx_commit();
@@ -2806,7 +2992,7 @@ impl StorageRepo {
 
         if let Some(raw_layout) = layout_name {
             let norm = normalize_layout_name(raw_layout);
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
                         kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
                         entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
@@ -2823,7 +3009,7 @@ impl StorageRepo {
                 anns.push(item?);
             }
             if !anns.is_empty() {
-                let mut r_stmt = conn.prepare(
+                let mut r_stmt = conn.prepare_cached(
                     "SELECT r.reply_id, r.annotation_id, r.author_sub, r.author_name,
                             r.author_role, r.body, r.status_transition, r.created_at_ms
                      FROM xcad_annotation_replies r
@@ -2841,7 +3027,7 @@ impl StorageRepo {
                 }
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
                         kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
                         entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
@@ -2858,7 +3044,7 @@ impl StorageRepo {
                 anns.push(item?);
             }
             if !anns.is_empty() {
-                let mut r_stmt = conn.prepare(
+                let mut r_stmt = conn.prepare_cached(
                     "SELECT r.reply_id, r.annotation_id, r.author_sub, r.author_name,
                             r.author_role, r.body, r.status_transition, r.created_at_ms
                      FROM xcad_annotation_replies r
@@ -3354,7 +3540,7 @@ fn query_annotation_row(
     annotation_id: &str,
 ) -> Result<Option<AnnotationRecord>, StorageError> {
     let rec = conn
-        .query_row(
+        .prepare_cached(
             "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
                     kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
                     entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
@@ -3364,9 +3550,8 @@ fn query_annotation_row(
                     deleted_at_ms, created_at_ms, updated_at_ms
              FROM xcad_annotations
              WHERE doc_id = ?1 AND annotation_id = ?2",
-            params![doc_id, annotation_id],
-            map_annotation_row,
-        )
+        )?
+        .query_row(params![doc_id, annotation_id], map_annotation_row)
         .optional()?;
     Ok(rec)
 }
@@ -3375,7 +3560,7 @@ fn query_replies_for_annotation(
     conn: &Connection,
     annotation_id: &str,
 ) -> Result<Vec<AnnotationReplyRecord>, StorageError> {
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare_cached(
         "SELECT reply_id, annotation_id, author_sub, author_name, author_role,
                 body, status_transition, created_at_ms
          FROM xcad_annotation_replies
@@ -3521,31 +3706,31 @@ fn insert_tile_row(
     tx: &rusqlite::Transaction<'_>,
     tile: &NewLayoutTileInput,
 ) -> Result<(), StorageError> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR REPLACE INTO xcad_layout_tiles (
             layout_id, tile_id, rev_id, hilbert_code,
             bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
             xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len,
             etag_xxh3, prim_count, state
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-        params![
-            tile.layout_id,
-            i64::from(tile.tile_id),
-            tile.rev_id,
-            i64::from(tile.hilbert_code),
-            f64::from(tile.bbox_rte[0]),
-            f64::from(tile.bbox_rte[1]),
-            f64::from(tile.bbox_rte[2]),
-            f64::from(tile.bbox_rte[3]),
-            i64::from(tile.xcf_vol_seq),
-            i64::try_from(tile.xcf_offset).unwrap_or(i64::MAX),
-            i64::try_from(tile.xcf_stored_len).unwrap_or(i64::MAX),
-            i64::try_from(tile.xcf_raw_len).unwrap_or(i64::MAX),
-            u64_to_sql_i64(tile.etag_xxh3),
-            i64::from(tile.prim_count),
-            tile.state,
-        ],
-    )?;
+    )?
+    .execute(params![
+        tile.layout_id,
+        i64::from(tile.tile_id),
+        tile.rev_id,
+        i64::from(tile.hilbert_code),
+        f64::from(tile.bbox_rte[0]),
+        f64::from(tile.bbox_rte[1]),
+        f64::from(tile.bbox_rte[2]),
+        f64::from(tile.bbox_rte[3]),
+        i64::from(tile.xcf_vol_seq),
+        i64::try_from(tile.xcf_offset).unwrap_or(i64::MAX),
+        i64::try_from(tile.xcf_stored_len).unwrap_or(i64::MAX),
+        i64::try_from(tile.xcf_raw_len).unwrap_or(i64::MAX),
+        u64_to_sql_i64(tile.etag_xxh3),
+        i64::from(tile.prim_count),
+        tile.state,
+    ])?;
     Ok(())
 }
 
@@ -3553,20 +3738,20 @@ fn insert_raster_asset_row(
     tx: &rusqlite::Transaction<'_>,
     asset: &RasterAssetRecord,
 ) -> Result<(), StorageError> {
-    tx.execute(
+    tx.prepare_cached(
         "INSERT OR IGNORE INTO xcad_raster_assets (
             asset_hash64, mime_type, width, height, vol_seq, offset, stored_len
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            u64_to_sql_i64(asset.asset_hash64),
-            asset.mime_type,
-            i64::from(asset.width),
-            i64::from(asset.height),
-            i64::from(asset.vol_seq),
-            i64::try_from(asset.offset).unwrap_or(i64::MAX),
-            i64::try_from(asset.stored_len).unwrap_or(i64::MAX),
-        ],
-    )?;
+    )?
+    .execute(params![
+        u64_to_sql_i64(asset.asset_hash64),
+        asset.mime_type,
+        i64::from(asset.width),
+        i64::from(asset.height),
+        i64::from(asset.vol_seq),
+        i64::try_from(asset.offset).unwrap_or(i64::MAX),
+        i64::try_from(asset.stored_len).unwrap_or(i64::MAX),
+    ])?;
     Ok(())
 }
 
