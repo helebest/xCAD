@@ -46,7 +46,8 @@ use xcad_dwg_sandbox::CadDocument;
 use xcad_storage::{
     IncompleteLayoutRecord, LayoutRecord, Log2Histogram, NewDocumentInput, NewLayoutTileInput,
     NewLayoutV3Input, NewRevisionInput, OutdatedRevisionRecord, PackStore, RasterAssetRecord,
-    StorageError, StorageRepo, VolumeKind, XcpkCodec, CURRENT_XCF_ENCODER_VERSION,
+    StorageError, StorageRepo, TileReadySliceInput, VolumeKind, XcpkCodec,
+    CURRENT_XCF_ENCODER_VERSION,
 };
 use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
 
@@ -58,6 +59,8 @@ pub const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 /// Maximum interactive boost wait budget before returning `202 Accepted`.
 const INTERACTIVE_WAIT_BUDGET: Duration = Duration::from_millis(250);
+/// Number of progressive Hilbert tiles grouped per background pack + SQLite commit batch.
+const BG_TILE_WRITE_BATCH_SIZE: usize = 16;
 
 /// Configuration for building an `xcad-server` application instance.
 #[derive(Clone, Debug)]
@@ -2145,14 +2148,36 @@ fn spawn_upload_background_tasks(
         });
     }
 
+    let mut current_batch: Vec<PendingBgTile> = Vec::new();
     for tile_job in bg_tiles {
-        let token = state.scheduler.register_task(vec![TaskKey::Tile(
-            tile_job.layout_id.clone(),
-            tile_job.tile.tile_id,
-        )]);
+        let same_group = current_batch.first().is_none_or(|first| {
+            first.layout_id == tile_job.layout_id
+                && first.expected_generation == tile_job.expected_generation
+                && current_batch.len() < BG_TILE_WRITE_BATCH_SIZE
+        });
+        if !same_group {
+            let batch = std::mem::take(&mut current_batch);
+            let keys: Vec<TaskKey> = batch
+                .iter()
+                .map(|j| TaskKey::Tile(j.layout_id.clone(), j.tile.tile_id))
+                .collect();
+            let token = state.scheduler.register_task(keys);
+            let st = state.clone();
+            tokio::spawn(async move {
+                run_bg_tile_batch_write(st, batch, token).await;
+            });
+        }
+        current_batch.push(tile_job);
+    }
+    if !current_batch.is_empty() {
+        let keys: Vec<TaskKey> = current_batch
+            .iter()
+            .map(|j| TaskKey::Tile(j.layout_id.clone(), j.tile.tile_id))
+            .collect();
+        let token = state.scheduler.register_task(keys);
         let st = state.clone();
         tokio::spawn(async move {
-            run_bg_tile_write(st, tile_job, token).await;
+            run_bg_tile_batch_write(st, current_batch, token).await;
         });
     }
 
@@ -2218,52 +2243,84 @@ async fn run_bg_search_write(state: AppState, job: PendingBgSearch, token: TaskT
     token.finish();
 }
 
-async fn run_bg_tile_write(state: AppState, job: PendingBgTile, token: TaskToken) {
-    let expected_gen = job.expected_generation;
-    let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
-        let _ = state
-            .repo
-            .mark_tile_failed_for_gen(&job.layout_id, job.tile.tile_id, expected_gen);
+async fn run_bg_tile_batch_write(state: AppState, jobs: Vec<PendingBgTile>, token: TaskToken) {
+    let Some(first) = jobs.first() else {
         token.finish();
         return;
     };
+    let layout_id = first.layout_id.clone();
+    let expected_gen = first.expected_generation;
+    let all_tile_ids: Vec<u16> = jobs.iter().map(|j| j.tile.tile_id).collect();
+
+    let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
+        let _ = state
+            .repo
+            .mark_tiles_failed_batch_for_gen(&layout_id, expected_gen, &all_tile_ids);
+        token.finish();
+        return;
+    };
+
     let pack = Arc::clone(&state.pack);
     let repo = Arc::clone(&state.repo);
-    let layout_id = job.layout_id.clone();
-    let tile_id = job.tile.tile_id;
-    let res = tokio::task::spawn_blocking(move || -> Result<bool, StorageError> {
-        let slice = pack.append_zstd(VolumeKind::Xcf2d, &job.tile.xcf_raw_bytes, 3)?;
-        repo.mark_tile_ready_for_gen(
-            &job.layout_id,
-            job.tile.tile_id,
-            expected_gen,
-            slice.vol_seq,
-            slice.offset,
-            slice.stored_len,
-            slice.raw_len,
-            job.tile.etag_xxh3,
-        )
+    let telemetry = Arc::clone(&state.telemetry);
+    let layout_id_bg = layout_id.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
+        let mut ready_updates = Vec::with_capacity(jobs.len());
+        let mut failed_ids = Vec::new();
+
+        for job in jobs {
+            let tid = job.tile.tile_id;
+            match pack.append_zstd(VolumeKind::Xcf2d, &job.tile.xcf_raw_bytes, 3) {
+                Ok(slice) => {
+                    ready_updates.push(TileReadySliceInput {
+                        tile_id: tid,
+                        vol_seq: slice.vol_seq,
+                        offset: slice.offset,
+                        stored_len: slice.stored_len,
+                        raw_len: slice.raw_len,
+                        etag_xxh3: job.tile.etag_xxh3,
+                    });
+                }
+                Err(err) => {
+                    let target = format!("{layout_id_bg}:tile_{tid}");
+                    telemetry.record_bg_error("bg_tile_write", &target, &err.to_string());
+                    failed_ids.push(tid);
+                }
+            }
+        }
+
+        if !ready_updates.is_empty() {
+            repo.mark_tiles_ready_batch_for_gen(&layout_id_bg, expected_gen, &ready_updates)?;
+        }
+        if !failed_ids.is_empty() {
+            let _ = repo.mark_tiles_failed_batch_for_gen(&layout_id_bg, expected_gen, &failed_ids);
+        }
+        Ok(())
     })
     .await;
+
     match res {
-        Ok(Ok(_)) => {}
+        Ok(Ok(())) => {}
         Ok(Err(err)) => {
-            let target = format!("{layout_id}:tile_{tile_id}");
+            let target = format!("{layout_id}:tiles_batch");
             state
                 .telemetry
                 .record_bg_error("bg_tile_write", &target, &err.to_string());
-            let _ = state
-                .repo
-                .mark_tile_failed_for_gen(&layout_id, tile_id, expected_gen);
+            let _ =
+                state
+                    .repo
+                    .mark_tiles_failed_batch_for_gen(&layout_id, expected_gen, &all_tile_ids);
         }
         Err(join_err) => {
-            let target = format!("{layout_id}:tile_{tile_id}");
+            let target = format!("{layout_id}:tiles_batch");
             state
                 .telemetry
                 .record_bg_error("bg_tile_write_join", &target, &join_err.to_string());
-            let _ = state
-                .repo
-                .mark_tile_failed_for_gen(&layout_id, tile_id, expected_gen);
+            let _ =
+                state
+                    .repo
+                    .mark_tiles_failed_batch_for_gen(&layout_id, expected_gen, &all_tile_ids);
         }
     }
     token.finish();
