@@ -64,6 +64,9 @@ const BG_TILE_WRITE_BATCH_SIZE: usize = 16;
 /// Maximum duration a sibling `pack.append_zstd` may block before already-appended tiles
 /// in the same micro-batch are flushed to SQLite so readers never wait on a stalled sibling.
 const BG_TILE_STALL_FLUSH_DELAY: Duration = Duration::from_millis(60);
+/// Brief non-blocking settle window (`4 ms`) for manifest reads to observe a fast background
+/// batch flush without waiting on a paused or contended SQLite writer.
+const MANIFEST_FLUSH_SETTLE_BUDGET: Duration = Duration::from_millis(4);
 
 struct ReadyTilePendingCommit {
     slice: TileReadySliceInput,
@@ -88,7 +91,7 @@ struct TileBatchInner {
     in_flight_append: Option<InFlightTileAppend>,
     worker_active: bool,
     last_step_at: Instant,
-    commit_in_progress: bool,
+    commit_started_at: Option<Instant>,
 }
 
 struct InFlightTileBatch {
@@ -2319,7 +2322,7 @@ fn spawn_single_tile_batch(state: &AppState, jobs: Vec<PendingBgTile>) {
             in_flight_append: None,
             worker_active: false,
             last_step_at: Instant::now(),
-            commit_in_progress: false,
+            commit_started_at: None,
         }),
         commit_mutex: std::sync::Mutex::new(()),
         progress_notify: tokio::sync::Notify::new(),
@@ -2362,7 +2365,7 @@ fn flush_tile_batch_blocking(
         if inner.ready_unflushed.is_empty() && inner.failed_unflushed.is_empty() {
             return true;
         }
-        inner.commit_in_progress = true;
+        inner.commit_started_at = Some(Instant::now());
         (
             std::mem::take(&mut inner.ready_unflushed),
             std::mem::take(&mut inner.failed_unflushed),
@@ -2424,7 +2427,7 @@ fn flush_tile_batch_blocking(
             retry_failed.append(&mut inner.failed_unflushed);
             inner.failed_unflushed = retry_failed;
         }
-        inner.commit_in_progress = false;
+        inner.commit_started_at = None;
         inner.last_step_at = Instant::now();
     }
     batch.progress_notify.notify_waiters();
@@ -2577,7 +2580,7 @@ async fn flush_stalled_batches_for_layout(state: &AppState, layout_id: &str) {
         tokio::pin!(notified);
         notified.as_mut().enable();
 
-        let (has_unflushed, committing, anchor_elapsed, batch_done) = {
+        let (has_unflushed, commit_elapsed_opt, anchor_elapsed, batch_done) = {
             let Ok(inner) = batch.inner.lock() else {
                 continue;
             };
@@ -2589,13 +2592,23 @@ async fn flush_stalled_batches_for_layout(state: &AppState, layout_id: &str) {
             let done = !inner.worker_active
                 && inner.in_flight_append.is_none()
                 && inner.pending_jobs.is_empty();
-            (has, inner.commit_in_progress, elapsed, done)
+            (
+                has,
+                inner.commit_started_at.map(|t| t.elapsed()),
+                elapsed,
+                done,
+            )
         };
 
-        if committing {
-            // Bounded single wait for an in-flight batch commit; if the writer is slow,
-            // fall through immediately to read the already-committed WAL snapshot.
-            let _ = tokio::time::timeout(remaining_budget, &mut notified).await;
+        if let Some(commit_elapsed) = commit_elapsed_opt {
+            // Background worker is already committing to SQLite: never block manifest reads
+            // behind a paused or contended WAL write (at most a brief 4 ms settle if just started).
+            let settle_rem = MANIFEST_FLUSH_SETTLE_BUDGET
+                .saturating_sub(commit_elapsed)
+                .min(remaining_budget);
+            if !settle_rem.is_zero() {
+                let _ = tokio::time::timeout(settle_rem, &mut notified).await;
+            }
             continue;
         }
 
@@ -2615,15 +2628,21 @@ async fn flush_stalled_batches_for_layout(state: &AppState, layout_id: &str) {
         };
 
         if should_flush {
-            let flush_budget = deadline.saturating_duration_since(Instant::now());
-            if !flush_budget.is_zero() {
-                let repo = Arc::clone(&state.repo);
-                let telemetry = Arc::clone(&state.telemetry);
-                let batch_c = Arc::clone(&batch);
-                let mut flush_fut = tokio::task::spawn_blocking(move || {
-                    let _ = flush_tile_batch_blocking(&repo, &telemetry, &batch_c);
-                });
-                let _ = tokio::time::timeout(flush_budget, &mut flush_fut).await;
+            // Trigger detached background flush and return the committed WAL snapshot immediately
+            // if the SQLite writer does not settle within `MANIFEST_FLUSH_SETTLE_BUDGET` (`4 ms`).
+            let settle_budget = MANIFEST_FLUSH_SETTLE_BUDGET
+                .min(deadline.saturating_duration_since(Instant::now()));
+            let flush_notified = batch.progress_notify.notified();
+            tokio::pin!(flush_notified);
+            flush_notified.as_mut().enable();
+            let repo = Arc::clone(&state.repo);
+            let telemetry = Arc::clone(&state.telemetry);
+            let batch_c = Arc::clone(&batch);
+            std::mem::drop(tokio::task::spawn_blocking(move || {
+                let _ = flush_tile_batch_blocking(&repo, &telemetry, &batch_c);
+            }));
+            if !settle_budget.is_zero() {
+                let _ = tokio::time::timeout(settle_budget, &mut flush_notified).await;
             }
         }
     }
