@@ -965,6 +965,26 @@ struct ClassifiedSqliteTarget<'a> {
     reader_target: Option<ReaderOpenSpec<'a>>,
 }
 
+fn percent_decode_uri_component(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%' && idx + 2 < bytes.len() {
+            let hi = (bytes[idx + 1] as char).to_digit(16);
+            let lo = (bytes[idx + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                idx += 3;
+                continue;
+            }
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
     if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" {
         return ClassifiedSqliteTarget {
@@ -983,36 +1003,39 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
                 Some((p, q)) => (p, Some(q)),
                 None => (before_frag, None),
             };
+            let decoded_uri_path = percent_decode_uri_component(uri_path);
 
             let is_memory_query = query_opt.is_some_and(|q| {
                 q.split('&').any(|kv| {
-                    kv.split_once('=')
-                        .is_some_and(|(k, v)| k == "mode" && v == "memory")
+                    kv.split_once('=').is_some_and(|(k, v)| {
+                        percent_decode_uri_component(k) == "mode"
+                            && percent_decode_uri_component(v) == "memory"
+                    })
                 })
             });
-            if uri_path.is_empty() || uri_path == ":memory:" || is_memory_query {
+            if decoded_uri_path.is_empty() || decoded_uri_path == ":memory:" || is_memory_query {
                 return ClassifiedSqliteTarget {
                     ensure_parent_dir: None,
                     reader_target: None,
                 };
             }
 
-            let local_uri_path = if let Some(rest) = uri_path.strip_prefix("//localhost/") {
+            let local_uri_path = if let Some(rest) = decoded_uri_path.strip_prefix("//localhost/") {
                 if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
                     Some(rest.to_string())
                 } else {
                     Some(format!("/{rest}"))
                 }
-            } else if let Some(rest) = uri_path.strip_prefix("///") {
+            } else if let Some(rest) = decoded_uri_path.strip_prefix("///") {
                 if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
                     Some(rest.to_string())
                 } else {
                     Some(format!("/{rest}"))
                 }
-            } else if uri_path.starts_with("//") {
+            } else if decoded_uri_path.starts_with("//") {
                 None
             } else {
-                Some(uri_path.to_string())
+                Some(decoded_uri_path)
             };
 
             let ensure_parent_dir = local_uri_path.and_then(|lp| {
@@ -1022,7 +1045,7 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
                     .map(Path::to_path_buf)
             });
 
-            let mut ro_uri = String::with_capacity(s.len() + 8);
+            let mut ro_uri = String::with_capacity(s.len() + 16);
             ro_uri.push_str("file:");
             ro_uri.push_str(uri_path);
             if let Some(q) = query_opt {
@@ -1032,8 +1055,20 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
                         ro_uri.push('&');
                     }
                     match param.split_once('=') {
-                        Some(("mode", "rwc" | "rw")) => ro_uri.push_str("mode=ro"),
-                        _ => ro_uri.push_str(param),
+                        Some((raw_k, raw_v)) => {
+                            let k = percent_decode_uri_component(raw_k);
+                            let v = percent_decode_uri_component(raw_v);
+                            if k == "mode" && (v == "rwc" || v == "rw") {
+                                ro_uri.push_str("mode=ro");
+                            } else if k == "cache" && v == "shared" {
+                                // Open pooled WAL readers in private cache so an uncommitted write
+                                // on a shared-cache writer never raises table-level SQLITE_LOCKED.
+                                ro_uri.push_str("cache=private");
+                            } else {
+                                ro_uri.push_str(param);
+                            }
+                        }
+                        None => ro_uri.push_str(param),
                     }
                 }
             }
@@ -1123,8 +1158,13 @@ impl StorageRepo {
 
         // `sqlite3_db_filename` (`writer.path()`) is empty for temporary (`""`) and in-memory DBs.
         let writer_has_backing_file = writer.path().is_some_and(|p| !p.is_empty());
+        let writer_is_wal = writer
+            .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+            .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
         let readers = match target.reader_target {
-            Some(ref reader_spec) if writer_has_backing_file && read_pool_size > 0 => {
+            Some(ref reader_spec)
+                if writer_has_backing_file && writer_is_wal && read_pool_size > 0 =>
+            {
                 let mut conns = Vec::with_capacity(read_pool_size);
                 for _ in 0..read_pool_size {
                     let rconn = match reader_spec {
