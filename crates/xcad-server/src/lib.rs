@@ -20,7 +20,7 @@ use crate::raster::{
     has_supported_raster_magic, is_supported_raster_extension, normalize_raster_upload,
     NormalizedRaster, RasterError, MAX_COMPANION_IMAGES, MAX_COMPANION_IMAGE_BYTES,
 };
-use crate::scheduler::{ConversionScheduler, TaskKey, TaskToken};
+use crate::scheduler::{ConversionScheduler, SubTaskToken, TaskKey, TaskToken};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Extension, Multipart, Path as AxumPath, Query, Request, State},
@@ -33,7 +33,7 @@ use axum::{
 use flate2::{write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -61,6 +61,37 @@ pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 const INTERACTIVE_WAIT_BUDGET: Duration = Duration::from_millis(250);
 /// Number of progressive Hilbert tiles grouped per background pack + SQLite commit batch.
 const BG_TILE_WRITE_BATCH_SIZE: usize = 16;
+/// Maximum duration a sibling `pack.append_zstd` may block before already-appended tiles
+/// in the same micro-batch are flushed to SQLite so readers never wait on a stalled sibling.
+const BG_TILE_STALL_FLUSH_DELAY: Duration = Duration::from_millis(60);
+
+struct ReadyTilePendingCommit {
+    slice: TileReadySliceInput,
+    token: SubTaskToken,
+}
+
+struct FailedTilePendingCommit {
+    tile_id: u16,
+    token: SubTaskToken,
+}
+
+struct TileBatchInner {
+    pending_jobs: VecDeque<(PendingBgTile, SubTaskToken)>,
+    ready_unflushed: Vec<ReadyTilePendingCommit>,
+    failed_unflushed: Vec<FailedTilePendingCommit>,
+    in_flight_append: Option<(u16, Instant)>,
+    commit_in_progress: bool,
+}
+
+struct InFlightTileBatch {
+    layout_id: String,
+    expected_generation: i64,
+    inner: std::sync::Mutex<TileBatchInner>,
+    commit_mutex: std::sync::Mutex<()>,
+    progress_notify: tokio::sync::Notify,
+}
+
+type InFlightTileBatchMap = Arc<std::sync::Mutex<HashMap<String, Vec<Arc<InFlightTileBatch>>>>>;
 
 /// Configuration for building an `xcad-server` application instance.
 #[derive(Clone, Debug)]
@@ -208,6 +239,7 @@ pub struct AppState {
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
     pub static_root: Option<Arc<PathBuf>>,
+    in_flight_tile_batches: InFlightTileBatchMap,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     _ephemeral_dir: Option<Arc<TempDir>>,
 }
@@ -246,6 +278,7 @@ impl AppState {
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(embed_allowed_origins),
             static_root,
+            in_flight_tile_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clock: Arc::new(now_unix_secs),
             _ephemeral_dir: None,
         };
@@ -2157,28 +2190,12 @@ fn spawn_upload_background_tasks(
         });
         if !same_group {
             let batch = std::mem::take(&mut current_batch);
-            let keys: Vec<TaskKey> = batch
-                .iter()
-                .map(|j| TaskKey::Tile(j.layout_id.clone(), j.tile.tile_id))
-                .collect();
-            let token = state.scheduler.register_task(keys);
-            let st = state.clone();
-            tokio::spawn(async move {
-                run_bg_tile_batch_write(st, batch, token).await;
-            });
+            spawn_single_tile_batch(state, batch);
         }
         current_batch.push(tile_job);
     }
     if !current_batch.is_empty() {
-        let keys: Vec<TaskKey> = current_batch
-            .iter()
-            .map(|j| TaskKey::Tile(j.layout_id.clone(), j.tile.tile_id))
-            .collect();
-        let token = state.scheduler.register_task(keys);
-        let st = state.clone();
-        tokio::spawn(async move {
-            run_bg_tile_batch_write(st, current_batch, token).await;
-        });
+        spawn_single_tile_batch(state, current_batch);
     }
 
     for sec_job in bg_secondary_layouts {
@@ -2243,87 +2260,413 @@ async fn run_bg_search_write(state: AppState, job: PendingBgSearch, token: TaskT
     token.finish();
 }
 
-async fn run_bg_tile_batch_write(state: AppState, jobs: Vec<PendingBgTile>, token: TaskToken) {
+struct BatchRegistryGuard {
+    registry: InFlightTileBatchMap,
+    layout_id: String,
+    batch: Arc<InFlightTileBatch>,
+}
+
+impl Drop for BatchRegistryGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.registry.lock() {
+            if let Some(list) = map.get_mut(&self.layout_id) {
+                list.retain(|item| !Arc::ptr_eq(item, &self.batch));
+                if list.is_empty() {
+                    map.remove(&self.layout_id);
+                }
+            }
+        }
+    }
+}
+
+fn spawn_single_tile_batch(state: &AppState, jobs: Vec<PendingBgTile>) {
     let Some(first) = jobs.first() else {
-        token.finish();
         return;
     };
     let layout_id = first.layout_id.clone();
-    let expected_gen = first.expected_generation;
-    let all_tile_ids: Vec<u16> = jobs.iter().map(|j| j.tile.tile_id).collect();
+    let expected_generation = first.expected_generation;
+    let keys: Vec<TaskKey> = jobs
+        .iter()
+        .map(|j| TaskKey::Tile(j.layout_id.clone(), j.tile.tile_id))
+        .collect();
+    let (group_token, sub_tokens) = state.scheduler.register_task_batch(keys);
+    let pending_jobs: VecDeque<(PendingBgTile, SubTaskToken)> =
+        jobs.into_iter().zip(sub_tokens).collect();
 
-    let Ok(_permit) = state.scheduler.acquire_for_task(&token).await else {
-        let _ = state
-            .repo
-            .mark_tiles_failed_batch_for_gen(&layout_id, expected_gen, &all_tile_ids);
-        token.finish();
+    let batch = Arc::new(InFlightTileBatch {
+        layout_id: layout_id.clone(),
+        expected_generation,
+        inner: std::sync::Mutex::new(TileBatchInner {
+            pending_jobs,
+            ready_unflushed: Vec::new(),
+            failed_unflushed: Vec::new(),
+            in_flight_append: None,
+            commit_in_progress: false,
+        }),
+        commit_mutex: std::sync::Mutex::new(()),
+        progress_notify: tokio::sync::Notify::new(),
+    });
+
+    if let Ok(mut map) = state.in_flight_tile_batches.lock() {
+        map.entry(layout_id.clone())
+            .or_default()
+            .push(Arc::clone(&batch));
+    }
+
+    let reg_guard = BatchRegistryGuard {
+        registry: Arc::clone(&state.in_flight_tile_batches),
+        layout_id,
+        batch: Arc::clone(&batch),
+    };
+    let st = state.clone();
+    tokio::spawn(async move {
+        run_bg_tile_batch_write(st, batch, group_token, reg_guard).await;
+    });
+}
+
+fn flush_tile_batch_blocking(
+    repo: &StorageRepo,
+    telemetry: &ServerTelemetry,
+    batch: &InFlightTileBatch,
+) {
+    let Ok(_commit_guard) = batch.commit_mutex.lock() else {
+        return;
+    };
+    let (ready_items, failed_items) = {
+        let Ok(mut inner) = batch.inner.lock() else {
+            return;
+        };
+        if inner.ready_unflushed.is_empty() && inner.failed_unflushed.is_empty() {
+            return;
+        }
+        inner.commit_in_progress = true;
+        (
+            std::mem::take(&mut inner.ready_unflushed),
+            std::mem::take(&mut inner.failed_unflushed),
+        )
+    };
+
+    if !ready_items.is_empty() {
+        let updates: Vec<TileReadySliceInput> = ready_items.iter().map(|item| item.slice).collect();
+        if let Err(err) = repo.mark_tiles_ready_batch_for_gen(
+            &batch.layout_id,
+            batch.expected_generation,
+            &updates,
+        ) {
+            let target = format!("{}:tiles_batch", batch.layout_id);
+            telemetry.record_bg_error("bg_tile_write", &target, &err.to_string());
+            let fail_ids: Vec<u16> = updates.iter().map(|u| u.tile_id).collect();
+            let _ = repo.mark_tiles_failed_batch_for_gen(
+                &batch.layout_id,
+                batch.expected_generation,
+                &fail_ids,
+            );
+        }
+        for item in ready_items {
+            item.token.finish();
+        }
+    }
+
+    if !failed_items.is_empty() {
+        let fail_ids: Vec<u16> = failed_items.iter().map(|f| f.tile_id).collect();
+        let _ = repo.mark_tiles_failed_batch_for_gen(
+            &batch.layout_id,
+            batch.expected_generation,
+            &fail_ids,
+        );
+        for item in failed_items {
+            item.token.finish();
+        }
+    }
+
+    if let Ok(mut inner) = batch.inner.lock() {
+        inner.commit_in_progress = false;
+    }
+    batch.progress_notify.notify_waiters();
+}
+
+fn fail_remaining_tile_batch_blocking(repo: &StorageRepo, batch: &InFlightTileBatch) {
+    let Ok(_commit_guard) = batch.commit_mutex.lock() else {
+        return;
+    };
+    let (pending, ready_items, failed_items) = {
+        let Ok(mut inner) = batch.inner.lock() else {
+            return;
+        };
+        inner.in_flight_append = None;
+        (
+            std::mem::take(&mut inner.pending_jobs),
+            std::mem::take(&mut inner.ready_unflushed),
+            std::mem::take(&mut inner.failed_unflushed),
+        )
+    };
+
+    let mut fail_ids = Vec::with_capacity(pending.len() + ready_items.len() + failed_items.len());
+    let mut tokens = Vec::with_capacity(pending.len() + ready_items.len() + failed_items.len());
+    for (job, tok) in pending {
+        fail_ids.push(job.tile.tile_id);
+        tokens.push(tok);
+    }
+    for item in ready_items {
+        fail_ids.push(item.slice.tile_id);
+        tokens.push(item.token);
+    }
+    for item in failed_items {
+        fail_ids.push(item.tile_id);
+        tokens.push(item.token);
+    }
+    if !fail_ids.is_empty() {
+        let _ = repo.mark_tiles_failed_batch_for_gen(
+            &batch.layout_id,
+            batch.expected_generation,
+            &fail_ids,
+        );
+    }
+    for tok in tokens {
+        tok.finish();
+    }
+    batch.progress_notify.notify_waiters();
+}
+
+fn pop_next_tile_job(batch: &InFlightTileBatch) -> Option<(PendingBgTile, SubTaskToken)> {
+    let mut inner = batch.inner.lock().ok()?;
+    let next = if let Some(idx) = inner
+        .pending_jobs
+        .iter()
+        .position(|(_, tok)| tok.is_boosted())
+    {
+        inner.pending_jobs.remove(idx)
+    } else {
+        inner.pending_jobs.pop_front()
+    };
+    if let Some((ref job, _)) = next {
+        inner.in_flight_append = Some((job.tile.tile_id, Instant::now()));
+    } else {
+        inner.in_flight_append = None;
+    }
+    next
+}
+
+fn batch_stall_wait_budget(batch: &InFlightTileBatch) -> Option<Duration> {
+    let inner = batch.inner.lock().ok()?;
+    let has_unflushed = !inner.ready_unflushed.is_empty() || !inner.failed_unflushed.is_empty();
+    if !has_unflushed {
+        return None;
+    }
+    match inner.in_flight_append {
+        Some((_, started_at)) => {
+            Some(BG_TILE_STALL_FLUSH_DELAY.saturating_sub(started_at.elapsed()))
+        }
+        None => Some(Duration::ZERO),
+    }
+}
+
+async fn flush_batch_if_tile_already_appended(
+    state: &AppState,
+    layout_id: &str,
+    tile_id: u16,
+) -> bool {
+    let batches: Vec<Arc<InFlightTileBatch>> = state
+        .in_flight_tile_batches
+        .lock()
+        .ok()
+        .and_then(|map| map.get(layout_id).cloned())
+        .unwrap_or_default();
+
+    for batch in batches {
+        let already_appended = batch.inner.lock().is_ok_and(|inner| {
+            inner
+                .ready_unflushed
+                .iter()
+                .any(|r| r.slice.tile_id == tile_id)
+                || inner.failed_unflushed.iter().any(|f| f.tile_id == tile_id)
+        });
+        if already_appended {
+            let repo = Arc::clone(&state.repo);
+            let telemetry = Arc::clone(&state.telemetry);
+            let _ = tokio::task::spawn_blocking(move || {
+                flush_tile_batch_blocking(&repo, &telemetry, &batch);
+            })
+            .await;
+            return true;
+        }
+    }
+    false
+}
+
+async fn flush_stalled_batches_for_layout(state: &AppState, layout_id: &str) {
+    let batches: Vec<Arc<InFlightTileBatch>> = state
+        .in_flight_tile_batches
+        .lock()
+        .ok()
+        .and_then(|map| map.get(layout_id).cloned())
+        .unwrap_or_default();
+
+    for batch in batches {
+        loop {
+            let notified = batch.progress_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let (has_unflushed, committing, active_append) = {
+                let Ok(inner) = batch.inner.lock() else {
+                    break;
+                };
+                let has = !inner.ready_unflushed.is_empty() || !inner.failed_unflushed.is_empty();
+                (has, inner.commit_in_progress, inner.in_flight_append)
+            };
+
+            if committing {
+                // Wait for the in-flight SQLite batch commit to finish before reading WAL snapshot.
+                let _ = tokio::time::timeout(Duration::from_millis(250), &mut notified).await;
+                continue;
+            }
+
+            if !has_unflushed {
+                break;
+            }
+
+            match active_append {
+                Some((_, started_at)) => {
+                    let elapsed = started_at.elapsed();
+                    if elapsed >= BG_TILE_STALL_FLUSH_DELAY {
+                        let repo = Arc::clone(&state.repo);
+                        let telemetry = Arc::clone(&state.telemetry);
+                        let batch_c = Arc::clone(&batch);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            flush_tile_batch_blocking(&repo, &telemetry, &batch_c);
+                        })
+                        .await;
+                        break;
+                    }
+                    let wait_rem = BG_TILE_STALL_FLUSH_DELAY.saturating_sub(elapsed);
+                    if tokio::time::timeout(wait_rem, &mut notified).await.is_ok() {
+                        // Batch made forward progress normally (unstalled); preserve full micro-batching.
+                        break;
+                    }
+                }
+                None => {
+                    // Worker finished its last append and is about to commit; wait briefly for commit.
+                    if tokio::time::timeout(BG_TILE_STALL_FLUSH_DELAY, &mut notified)
+                        .await
+                        .is_err()
+                    {
+                        let repo = Arc::clone(&state.repo);
+                        let telemetry = Arc::clone(&state.telemetry);
+                        let batch_c = Arc::clone(&batch);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            flush_tile_batch_blocking(&repo, &telemetry, &batch_c);
+                        })
+                        .await;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn run_bg_tile_batch_write(
+    state: AppState,
+    batch: Arc<InFlightTileBatch>,
+    group_token: TaskToken,
+    _reg_guard: BatchRegistryGuard,
+) {
+    let Ok(_permit) = state.scheduler.acquire_for_task(&group_token).await else {
+        fail_remaining_tile_batch_blocking(&state.repo, &batch);
+        group_token.finish();
         return;
     };
 
     let pack = Arc::clone(&state.pack);
     let repo = Arc::clone(&state.repo);
     let telemetry = Arc::clone(&state.telemetry);
-    let layout_id_bg = layout_id.clone();
+    let batch_bg = Arc::clone(&batch);
 
-    let res = tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
-        let mut ready_updates = Vec::with_capacity(jobs.len());
-        let mut failed_ids = Vec::new();
-
-        for job in jobs {
+    let blocking_handle = tokio::task::spawn_blocking(move || {
+        while let Some((job, sub_token)) = pop_next_tile_job(&batch_bg) {
             let tid = job.tile.tile_id;
-            match pack.append_zstd(VolumeKind::Xcf2d, &job.tile.xcf_raw_bytes, 3) {
-                Ok(slice) => {
-                    ready_updates.push(TileReadySliceInput {
-                        tile_id: tid,
-                        vol_seq: slice.vol_seq,
-                        offset: slice.offset,
-                        stored_len: slice.stored_len,
-                        raw_len: slice.raw_len,
-                        etag_xxh3: job.tile.etag_xxh3,
-                    });
+            let append_res = pack.append_zstd(VolumeKind::Xcf2d, &job.tile.xcf_raw_bytes, 3);
+
+            let should_flush_immediately = {
+                let Ok(mut inner) = batch_bg.inner.lock() else {
+                    break;
+                };
+                inner.in_flight_append = None;
+                match append_res {
+                    Ok(slice) => {
+                        inner.ready_unflushed.push(ReadyTilePendingCommit {
+                            slice: TileReadySliceInput {
+                                tile_id: tid,
+                                vol_seq: slice.vol_seq,
+                                offset: slice.offset,
+                                stored_len: slice.stored_len,
+                                raw_len: slice.raw_len,
+                                etag_xxh3: job.tile.etag_xxh3,
+                            },
+                            token: sub_token,
+                        });
+                    }
+                    Err(err) => {
+                        let target = format!("{}:tile_{tid}", batch_bg.layout_id);
+                        telemetry.record_bg_error("bg_tile_write", &target, &err.to_string());
+                        inner.failed_unflushed.push(FailedTilePendingCommit {
+                            tile_id: tid,
+                            token: sub_token,
+                        });
+                    }
                 }
-                Err(err) => {
-                    let target = format!("{layout_id_bg}:tile_{tid}");
-                    telemetry.record_bg_error("bg_tile_write", &target, &err.to_string());
-                    failed_ids.push(tid);
-                }
+                inner.ready_unflushed.iter().any(|r| r.token.is_boosted())
+                    || inner.failed_unflushed.iter().any(|f| f.token.is_boosted())
+            };
+
+            batch_bg.progress_notify.notify_waiters();
+            if should_flush_immediately {
+                flush_tile_batch_blocking(&repo, &telemetry, &batch_bg);
             }
         }
+        flush_tile_batch_blocking(&repo, &telemetry, &batch_bg);
+    });
 
-        if !ready_updates.is_empty() {
-            repo.mark_tiles_ready_batch_for_gen(&layout_id_bg, expected_gen, &ready_updates)?;
-        }
-        if !failed_ids.is_empty() {
-            let _ = repo.mark_tiles_failed_batch_for_gen(&layout_id_bg, expected_gen, &failed_ids);
-        }
-        Ok(())
-    })
-    .await;
-
-    match res {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            let target = format!("{layout_id}:tiles_batch");
-            state
-                .telemetry
-                .record_bg_error("bg_tile_write", &target, &err.to_string());
-            let _ =
-                state
-                    .repo
-                    .mark_tiles_failed_batch_for_gen(&layout_id, expected_gen, &all_tile_ids);
-        }
-        Err(join_err) => {
-            let target = format!("{layout_id}:tiles_batch");
-            state
-                .telemetry
-                .record_bg_error("bg_tile_write_join", &target, &join_err.to_string());
-            let _ =
-                state
-                    .repo
-                    .mark_tiles_failed_batch_for_gen(&layout_id, expected_gen, &all_tile_ids);
+    tokio::pin!(blocking_handle);
+    loop {
+        let notified = batch.progress_notify.notified();
+        tokio::pin!(notified);
+        // Enable waiter BEFORE checking `batch_stall_wait_budget` so no `notify_waiters()` is lost.
+        notified.as_mut().enable();
+        let stall_wait = batch_stall_wait_budget(&batch);
+        tokio::select! {
+            res = &mut blocking_handle => {
+                if let Err(join_err) = res {
+                    let target = format!("{}:tiles_batch", batch.layout_id);
+                    state
+                        .telemetry
+                        .record_bg_error("bg_tile_write_join", &target, &join_err.to_string());
+                    fail_remaining_tile_batch_blocking(&state.repo, &batch);
+                }
+                break;
+            }
+            () = async {
+                match stall_wait {
+                    Some(d) => tokio::time::sleep(d).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if batch_stall_wait_budget(&batch) == Some(Duration::ZERO) {
+                    let repo_f = Arc::clone(&state.repo);
+                    let tel_f = Arc::clone(&state.telemetry);
+                    let batch_f = Arc::clone(&batch);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        flush_tile_batch_blocking(&repo_f, &tel_f, &batch_f);
+                    })
+                    .await;
+                }
+            }
+            () = &mut notified, if stall_wait.is_none() => {}
         }
     }
-    token.finish();
+
+    group_token.finish();
 }
 
 async fn run_bg_secondary_layout(state: AppState, job: PendingSecondaryLayout, token: TaskToken) {
@@ -2692,6 +3035,7 @@ async fn get_layout_tiles_manifest_handler(
     AxumPath((doc_id, layout_id)): AxumPath<(String, String)>,
 ) -> Result<Json<LayoutTilesManifestDto>, ApiError> {
     identity.check_doc_scope(&doc_id)?;
+    flush_stalled_batches_for_layout(&state, &layout_id).await;
     let repo = Arc::clone(&state.repo);
     let doc_id_c = doc_id.clone();
     let layout_id_c = layout_id.clone();
@@ -3063,23 +3407,26 @@ async fn get_tile_xcf_handler(
     };
 
     if pair.1.state == "building" {
-        let key = if state
-            .scheduler
-            .is_active(&TaskKey::Tile(layout_id.clone(), tile_id))
-        {
-            TaskKey::Tile(layout_id.clone(), tile_id)
-        } else {
-            TaskKey::Layout(layout_id.clone())
-        };
-        let boost_t0 = Instant::now();
-        let _ = state
-            .scheduler
-            .boost_and_wait(&key, INTERACTIVE_WAIT_BUDGET)
-            .await;
-        state
-            .telemetry
-            .scheduler_boost_wait_us
-            .record_us(u64::try_from(boost_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        let flushed_ready = flush_batch_if_tile_already_appended(&state, &layout_id, tile_id).await;
+        if !flushed_ready {
+            let key = if state
+                .scheduler
+                .is_active(&TaskKey::Tile(layout_id.clone(), tile_id))
+            {
+                TaskKey::Tile(layout_id.clone(), tile_id)
+            } else {
+                TaskKey::Layout(layout_id.clone())
+            };
+            let boost_t0 = Instant::now();
+            let _ = state
+                .scheduler
+                .boost_and_wait(&key, INTERACTIVE_WAIT_BUDGET)
+                .await;
+            state
+                .telemetry
+                .scheduler_boost_wait_us
+                .record_us(u64::try_from(boost_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+        }
 
         let repo = Arc::clone(&state.repo);
         let d = doc_id.clone();
