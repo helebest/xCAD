@@ -430,6 +430,243 @@ function auditNodeLicenses() {
   return { checked, violations };
 }
 
+function walkThirdPartyEntries(dir, filesOut, symlinksOut) {
+  if (!fs.existsSync(dir)) return;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      symlinksOut.push(full);
+    } else if (entry.isDirectory()) {
+      walkThirdPartyEntries(full, filesOut, symlinksOut);
+    } else if (entry.isFile()) {
+      filesOut.push(full);
+    }
+  }
+}
+
+export function auditThirdPartyLicenses(root = repoRoot) {
+  const tpDir = path.join(root, 'third_party');
+  const violations = [];
+  let tpStat;
+  try {
+    tpStat = fs.lstatSync(tpDir);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') {
+      return { checked: 0, violations };
+    }
+    return {
+      checked: 1,
+      violations: [`[third_party] failed to stat third_party/: ${err?.message ?? String(err)}`],
+    };
+  }
+  if (tpStat.isSymbolicLink()) {
+    return {
+      checked: 1,
+      violations: ['[third_party] third_party/ symlink is forbidden'],
+    };
+  }
+  if (!tpStat.isDirectory()) {
+    return {
+      checked: 1,
+      violations: ['[third_party] third_party must be a directory'],
+    };
+  }
+
+  const allFiles = [];
+  const symlinks = [];
+  walkThirdPartyEntries(tpDir, allFiles, symlinks);
+  let checked = 0;
+  for (const linkPath of symlinks) {
+    checked += 1;
+    const rel = path.relative(root, linkPath).replace(/\\/g, '/');
+    violations.push(`[third_party] ${rel}: symbolic links are forbidden in third_party/`);
+  }
+  if (allFiles.length === 0) {
+    return { checked, violations };
+  }
+
+  const manifestPath = path.join(tpDir, 'LICENSES.json');
+  let manifestEntries = null;
+  if (!fs.existsSync(manifestPath)) {
+    violations.push(
+      '[third_party] third_party/ contains files without a third_party/LICENSES.json SPDX manifest',
+    );
+  } else {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      const entries = Array.isArray(parsed?.assets)
+        ? parsed.assets
+        : Array.isArray(parsed?.entries)
+          ? parsed.entries
+          : null;
+      if (!entries || entries.length === 0) {
+        violations.push(
+          '[third_party] third_party/LICENSES.json must declare a non-empty "assets" (or "entries") array',
+        );
+      } else {
+        manifestEntries = entries;
+      }
+    } catch (err) {
+      violations.push(
+        `[third_party] failed to parse third_party/LICENSES.json: ${err.message}`,
+      );
+    }
+  }
+
+  const copyleftPathPattern =
+    /\b(?:GNU\s+(?:AFFERO\s+|LESSER\s+)?GENERAL\s+PUBLIC\s+LICENSE|(?:AGPL|LGPL|GPL)(?:-[0-9.]+|v[0-9.]+)?)\b/i;
+  const gplNoticePattern =
+    /\bGNU\s+(?:AFFERO\s+|LESSER\s+)?GENERAL\s+PUBLIC\s+LICENSE\b/i;
+  const binaryExts = new Set([
+    '.wasm',
+    '.cwasm',
+    '.so',
+    '.dylib',
+    '.dll',
+    '.exe',
+    '.a',
+    '.lib',
+    '.xz',
+    '.gz',
+    '.bz2',
+    '.zip',
+    '.tar',
+  ]);
+
+  for (const fullPath of allFiles) {
+    checked += 1;
+    const rel = path.relative(root, fullPath).replace(/\\/g, '/');
+    const relInTp = path.relative(tpDir, fullPath).replace(/\\/g, '/');
+    const ext = path.extname(fullPath).toLowerCase();
+    if (copyleftPathPattern.test(rel)) {
+      violations.push(
+        `[third_party] ${rel}: disallowed copyleft (GPL/AGPL/LGPL) filename or path`,
+      );
+      continue;
+    }
+    if (binaryExts.has(ext)) {
+      violations.push(
+        `[third_party] ${rel}: binary or archive artifact is forbidden in third_party/`,
+      );
+      continue;
+    }
+    let raw;
+    try {
+      raw = fs.readFileSync(fullPath);
+    } catch {
+      violations.push(`[third_party] ${rel}: unreadable file in third_party/`);
+      continue;
+    }
+    if (raw.includes(0)) {
+      violations.push(
+        `[third_party] ${rel}: binary (NUL-containing) artifact is forbidden in third_party/`,
+      );
+      continue;
+    }
+    const text = raw.toString('utf8');
+
+    let declaredAllowed = false;
+    let declaredMpl2 = false;
+    if (relInTp === 'LICENSES.json') {
+      // Manifest entries themselves are audited via SPDX expression validation below.
+      if (manifestEntries) {
+        for (const item of manifestEntries) {
+          const expr = item?.license;
+          if (typeof expr !== 'string' || !expr.trim() || !isLicenseExpressionAllowed(expr)) {
+            violations.push(
+              `[third_party] ${rel}: disallowed or missing SPDX license expression "${expr ?? ''}"`,
+            );
+          }
+        }
+        declaredAllowed = true;
+      }
+    } else if (manifestEntries) {
+      const entry = manifestEntries.find(
+        (item) =>
+          item && typeof item.pattern === 'string' && matchAssetPattern(item.pattern, relInTp),
+      );
+      if (!entry) {
+        violations.push(`[third_party] ${rel}: undeclared in third_party/LICENSES.json`);
+        continue;
+      }
+      const expr = entry.license;
+      if (typeof expr !== 'string' || !expr.trim()) {
+        violations.push(
+          `[third_party] ${rel}: missing SPDX license expression in third_party/LICENSES.json`,
+        );
+        continue;
+      }
+      if (!isLicenseExpressionAllowed(expr)) {
+        violations.push(`[third_party] ${rel}: disallowed license "${expr}"`);
+        continue;
+      }
+      declaredAllowed = true;
+      const entryIds = new Set();
+      const entryAst = parseSpdx(tokenizeSpdx(expr));
+      if (entryAst) {
+        collectSpdxIds(entryAst, entryIds);
+      }
+      declaredMpl2 = entryIds.has('MPL-2.0');
+    }
+
+    // Validate every inline `SPDX-License-Identifier:` header even under a permissive manifest.
+    if (relInTp !== 'LICENSES.json') {
+      const spdxHeaderRe = /SPDX-License-Identifier\s*:\s*([^\r\n]+)/gi;
+      let match;
+      let spdxHeaderRejected = false;
+      while ((match = spdxHeaderRe.exec(text)) !== null) {
+        const inlineExpr = match[1]
+          .replace(/(?:\*\/|-->).*$/, '')
+          .trim();
+        if (!inlineExpr || !isLicenseExpressionAllowed(inlineExpr)) {
+          violations.push(
+            `[third_party] ${rel}: disallowed inline SPDX-License-Identifier "${inlineExpr}"`,
+          );
+          spdxHeaderRejected = true;
+        }
+      }
+      if (spdxHeaderRejected) {
+        continue;
+      }
+    }
+
+    // For undeclared files (or when no valid manifest exists), scan strictly for any copyleft token.
+    // For files covered by an allowed SPDX declaration, reject standalone GPL/AGPL/LGPL license
+    // notices; for `MPL-2.0` declarations strip ONLY the standard MPL-2.0 Section 1.12 / Exhibit B
+    // secondary-license compatibility clause so a combined NOTICES file containing a full GPL
+    // license text is still rejected.
+    if (!declaredAllowed) {
+      if (copyleftPathPattern.test(text)) {
+        violations.push(
+          `[third_party] ${rel}: disallowed copyleft (GPL/AGPL/LGPL) reference or license`,
+        );
+      }
+    } else {
+      let noticeScanText = text;
+      if (declaredMpl2) {
+        // Strip ONLY the single-paragraph MPL-2.0 Section 1.12 definition sentence and Exhibit B
+        // secondary-license sentence without ever crossing a blank line (`\r?\n\s*\r?\n`) or EOF.
+        noticeScanText = noticeScanText
+          .replace(
+            /1\.12\.\s*["“]?Secondary\s+License["”]?(?:(?!\r?\n\s*\r?\n)[\s\S]){0,450}?of\s+those\s+licenses\./gi,
+            '',
+          )
+          .replace(
+            /Exhibit\s+B\s*[-–—]\s*["“]?Incompatible\s+With\s+Secondary\s+Licenses["”]?(?:(?!\r?\n\s*\r?\n)[\s\S]){0,450}?v\.\s*2\.0\./gi,
+            '',
+          );
+      }
+      if (gplNoticePattern.test(noticeScanText)) {
+        violations.push(
+          `[third_party] ${rel}: standalone GPL/AGPL/LGPL license notice is disallowed in third_party/`,
+        );
+      }
+    }
+  }
+
+  return { checked, violations };
+}
+
 const isDirectRun =
   process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 
@@ -437,14 +674,16 @@ if (isDirectRun) {
   const cargoResult = auditCargoLicenses();
   const nodeResult = auditNodeLicenses();
   const assetResult = auditAssetLicenses(repoRoot);
+  const thirdPartyResult = auditThirdPartyLicenses(repoRoot);
   const allViolations = [
     ...cargoResult.violations,
     ...nodeResult.violations,
     ...assetResult.violations,
+    ...thirdPartyResult.violations,
   ];
 
   console.log(
-    `[check-licenses] audited ${cargoResult.checked} Cargo crate(s), ${nodeResult.checked} npm package(s), and ${assetResult.checked} asset file(s) offline.`,
+    `[check-licenses] audited ${cargoResult.checked} Cargo crate(s), ${nodeResult.checked} npm package(s), ${assetResult.checked} asset file(s), and ${thirdPartyResult.checked} third_party file(s) offline.`,
   );
 
   if (allViolations.length > 0) {
@@ -456,6 +695,6 @@ if (isDirectRun) {
   }
 
   console.log(
-    '[check-licenses] PASS: all Rust, npm, and assets/** dependencies satisfy permissive license policy.',
+    '[check-licenses] PASS: all Rust, npm, assets/**, and third_party/** dependencies satisfy permissive license policy.',
   );
 }

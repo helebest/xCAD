@@ -6,7 +6,7 @@
 //! `view_center_dcs`/`view_height_dcs`/angle-to-radians normalization, multi-sheet
 //! paper layout ownership (`330`/`410`), and resilient skipping of malformed values (`B-14`).
 
-use crate::dwg_wasi::locate_r2007_string_stream;
+use crate::dwg::locate_r2007_string_stream;
 use crate::ir::{
     chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
     CadComplexLinetypeElement, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon,

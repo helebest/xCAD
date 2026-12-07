@@ -1,8 +1,8 @@
-//! xCAD CAD container sniffer, pure-Rust DXF parser, Wasmtime WASI LibreDWG sandbox,
+//! xCAD CAD container sniffer, pure-Rust DXF parser, pure-Rust native DWG reader,
 //! shared text control code decoder, and safe SHX/BigFont vector font VM.
 
 pub mod aec;
-pub mod dwg_wasi;
+pub mod dwg;
 pub mod dxf;
 pub mod ir;
 pub mod proxy_graphics;
@@ -14,12 +14,13 @@ pub use aec::{
     expand_custom_entity, expand_document_custom_entities, AecBitStreamReader, AecCipherCursor,
     AecClassKind, AecEntityHeader, AecExpandOutput,
 };
-pub use dwg_wasi::{
-    compute_cwasm_cache_key, count_common_entity_handles, effective_sandbox_budget,
-    extract_unknown_entity_custom_handles, locate_r2007_string_stream, resolve_libredwg_wasm_path,
-    CommonEntityHandleFlags, DwgSandboxConfig, WasiDwgSandbox, DEFAULT_WASM_MEMORY_CAP_BYTES,
-    DEFAULT_WASM_TIMEOUT, LARGE_DWG_THRESHOLD_BYTES, LARGE_DWG_WASM_MEMORY_CAP_BYTES,
-    LARGE_DWG_WASM_TIMEOUT, MAX_WASM_MEMORY_CAP_BYTES, MAX_XDW_HOST_BYTES,
+pub use dwg::{
+    collect_bounded_spatial_filters, count_common_entity_handles, effective_sandbox_budget,
+    extract_unknown_entity_custom_handles, locate_r2007_string_stream, parse_dwg_bytes,
+    CommonEntityHandleFlags, DwgRelease, DwgSandboxConfig, DEFAULT_DWG_MEMORY_CAP_BYTES,
+    DEFAULT_DWG_TIMEOUT, DEFAULT_MAX_DWG_OBJECTS, LARGE_DWG_MEMORY_CAP_BYTES,
+    LARGE_DWG_THRESHOLD_BYTES, LARGE_DWG_TIMEOUT, MAX_DWG_MEMORY_CAP_BYTES,
+    MAX_TOTAL_SPATIAL_FILTER_VERTS,
 };
 pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
 pub use encoding_rs::Encoding;
@@ -52,7 +53,7 @@ pub fn parse_cad_bytes(
     config: &DwgSandboxConfig,
 ) -> Result<CadDocument, SandboxError> {
     match sniff_container(bytes) {
-        ContainerFormat::Dwg { .. } => WasiDwgSandbox::new(config.clone()).parse_dwg_bytes(bytes),
+        ContainerFormat::Dwg { .. } => parse_dwg_bytes(bytes, config),
         ContainerFormat::BinaryDxf | ContainerFormat::AsciiDxf { .. } => parse_dxf_bytes(bytes),
         ContainerFormat::Unknown => Err(SandboxError::UnsupportedFormat(
             "unrecognized CAD container magic".to_string(),
@@ -65,10 +66,9 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use std::path::Path;
-    use tempfile::TempDir;
 
     #[test]
-    fn real_wasmtime_parses_r2000_cp936_dwg_and_wrong_extension_magic_sniff() {
+    fn native_rust_dwg_parses_r2000_cp936_dwg_and_wrong_extension_magic_sniff() {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests")
             .join("fixtures")
@@ -81,33 +81,13 @@ mod tests {
             }
         );
 
-        let cache_dir = TempDir::new().unwrap();
-        let cfg = DwgSandboxConfig {
-            cache_dir: Some(cache_dir.path().to_path_buf()),
-            ..DwgSandboxConfig::default()
-        };
-
-        // First call compiles & atomically caches `.cwasm`.
-        let doc1 = parse_cad_bytes(&bytes, &cfg).expect("Wasmtime WASI DWG decode must succeed");
-        let cached_files: Vec<_> = std::fs::read_dir(cache_dir.path())
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("cwasm"))
-            .collect();
-        assert_eq!(
-            cached_files.len(),
-            1,
-            "expected exactly 1 atomic .cwasm cache file"
-        );
-
-        // Clear the in-memory `Arc<Module>` map so the 2nd call genuinely exercises
-        // `Module::deserialize_file` against the `.cwasm` artifact on disk!
-        crate::dwg_wasi::clear_in_memory_module_cache();
-        let doc2 = parse_cad_bytes(&bytes, &cfg)
-            .expect("disk .cwasm deserialization + DWG decode must succeed");
+        let cfg = DwgSandboxConfig::default();
+        let doc1 = parse_cad_bytes(&bytes, &cfg).expect("pure-Rust DWG decode must succeed");
+        let doc2 = parse_dwg_bytes(&bytes, &cfg).expect("direct DWG decode must succeed");
         assert_eq!(doc1.source_format, "dwg");
         assert_eq!(doc2.source_format, "dwg");
         assert_eq!(doc1.header.version, "AC1015");
+        assert_eq!(doc1.layouts.len(), doc2.layouts.len());
 
         let model = doc1
             .layouts
@@ -248,6 +228,20 @@ mod tests {
         ) {
             let _ = sniff_container(&raw);
             let _ = parse_dxf_bytes(&raw);
+
+            // Fuzz the pure-Rust DWG parser with raw and version-prefixed malformed payloads.
+            let dwg_cfg = DwgSandboxConfig {
+                max_memory_bytes: 16 * 1024 * 1024,
+                max_objects: 4_096,
+                ..DwgSandboxConfig::default()
+            };
+            let _ = parse_dwg_bytes(&raw, &dwg_cfg);
+            for magic in [b"AC1015", b"AC1018", b"AC1024", b"AC1027", b"AC1032"] {
+                let mut prefixed = Vec::with_capacity(6 + raw.len());
+                prefixed.extend_from_slice(magic);
+                prefixed.extend_from_slice(&raw);
+                let _ = parse_dwg_bytes(&prefixed, &dwg_cfg);
+            }
 
             let single = decode_single_line_text(&text);
             let _ = single.plain_text();
