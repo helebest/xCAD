@@ -213,10 +213,6 @@ jobs:
           cargo fetch --locked
           node scripts/check-licenses.mjs
 
-      - name: Verify third_party/libredwg-wasi SHA256SUMS
-        shell: bash
-        run: node third_party/libredwg-wasi/build-wasi.mjs --verify
-
       - name: Build WASM core (< 256 KiB)
         run: pnpm build:wasm
 

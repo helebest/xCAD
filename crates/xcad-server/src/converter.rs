@@ -171,7 +171,7 @@ pub trait DrawingConverter: Send + Sync + 'static {
     }
 }
 
-/// Real M1b/M2c converter combining `xcad-dwg-sandbox` (magic sniff + DXF + Wasmtime LibreDWG WASI)
+/// Real M1b/M2c converter combining `xcad-dwg-sandbox` (magic sniff + pure-Rust DXF + pure-Rust DWG)
 /// with `xcad-vectorizer` (block expansion, linetypes, SHX/TTF XOR text, viewport baking,
 /// progressive LOD0 + Hilbert tiles, `search.xcf`, and `IMG0` raster binding)
 /// plus `XCF1` passthrough support.
@@ -209,7 +209,7 @@ impl DrawingConverter for SandboxVectorizerConverter {
             return passthrough_xcf(&bytes);
         }
 
-        // Magic-byte sniffing + WASI DWG / pure-Rust DXF parsing (never relies on filename extension).
+        // Magic-byte sniffing + pure-Rust DWG / DXF parsing (never relies on filename extension).
         let doc = parse_cad_bytes(&bytes, &self.sandbox_config).map_err(|err| match err {
             SandboxError::UnsupportedFormat(m) | SandboxError::MalformedInput(m) => {
                 ConvertError::BadInput(m)

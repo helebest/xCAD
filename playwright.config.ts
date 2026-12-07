@@ -14,10 +14,21 @@ process.env.XCAD_E2E_TEMP_DIR = e2eTempDir;
 const hasExternalCorpus = Boolean(
   process.env.XCAD_EXTERNAL_SAMPLES_DIR && process.env.XCAD_EXTERNAL_SAMPLES_DIR.trim().length > 0,
 );
+const hasGoldenBaseline = Boolean(
+  process.env.XCAD_GOLDEN_BASELINE_DIR && process.env.XCAD_GOLDEN_BASELINE_DIR.trim().length > 0,
+);
+
+const ignoredSpecs: string[] = [];
+if (!hasExternalCorpus) {
+  ignoredSpecs.push('**/external-corpus.spec.ts');
+}
+if (!hasGoldenBaseline) {
+  ignoredSpecs.push('**/dwg-golden-parity.spec.ts');
+}
 
 export default defineConfig({
   testDir: './e2e',
-  testIgnore: hasExternalCorpus ? [] : ['**/external-corpus.spec.ts'],
+  testIgnore: ignoredSpecs,
   globalTeardown: './e2e/global-teardown.ts',
   fullyParallel: false,
   forbidOnly: Boolean(process.env.CI),

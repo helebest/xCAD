@@ -1,0 +1,1059 @@
+//! Decoders for `AcDb:Header`, `AcDb:Classes`, `AcDb:Handles`, and `AcDb:Template`.
+
+use super::bits::{locate_r2007_string_stream, DwgBitReader, DwgRelease};
+use super::{check_deadline, DwgContainer};
+use crate::dxf::encoding_from_dwg_codepage_num;
+use crate::ir::{CadHeader, SandboxError};
+use encoding_rs::Encoding;
+use std::collections::HashMap;
+use std::time::Instant;
+
+const SENTINEL_VARIABLE_BEGIN: [u8; 16] = [
+    0xCF, 0x7B, 0x1F, 0x23, 0xFD, 0xDE, 0x38, 0xA9, 0x5F, 0x7C, 0x68, 0xB8, 0x4E, 0x6D, 0x33, 0x5F,
+];
+
+const SENTINEL_CLASS_BEGIN: [u8; 16] = [
+    0x8D, 0xA1, 0xC4, 0xB8, 0xC4, 0xA9, 0xF8, 0xC5, 0xC0, 0xDC, 0xF4, 0x5F, 0xE7, 0xCF, 0xB6, 0x8A,
+];
+
+const MAX_CLASSES: usize = 65_535;
+const MAX_HANDLES: usize = 4_000_000;
+
+/// Decoded dynamic class definition from `AcDb:Classes` (`class_num >= 500`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DwgClassDef {
+    pub class_num: u16,
+    pub proxy_flags: u16,
+    pub app_name: String,
+    pub cpp_name: String,
+    pub dxf_name: String,
+    pub was_zombie: bool,
+    /// `0x1F2` (498) = entity, `0x1F3` (499) = non-graphical object.
+    pub item_class_id: u16,
+}
+
+/// Decoded header variables plus key symbol table control object handles.
+#[derive(Clone, Debug)]
+pub struct ParsedHeader {
+    pub header: CadHeader,
+    pub legacy_encoding: &'static Encoding,
+    pub block_control_handle: u64,
+    pub layer_control_handle: u64,
+    pub style_control_handle: u64,
+    pub ltype_control_handle: u64,
+    pub appid_control_handle: u64,
+    pub block_record_mspace: u64,
+    pub block_record_pspace: u64,
+}
+
+/// Ordered handle-to-byte-offset map parsed from `AcDb:Handles`.
+#[derive(Clone, Debug)]
+pub struct HandleIndex {
+    pub map: HashMap<u64, usize>,
+    pub ordered: Vec<(u64, usize)>,
+}
+
+fn find_sentinel(haystack: &[u8], needle: &[u8; 16]) -> Option<usize> {
+    haystack.windows(16).position(|w| w == needle)
+}
+
+fn codepage_name(cp_num: u16) -> String {
+    match cp_num {
+        0 => "UTF-8".to_string(),
+        22 | 38 => "ANSI_932".to_string(),
+        24 | 41 => "ANSI_950".to_string(),
+        25 | 26 | 40 | 42 => "ANSI_949".to_string(),
+        28 => "ANSI_1250".to_string(),
+        29 => "ANSI_1251".to_string(),
+        30 => "ANSI_1252".to_string(),
+        31 | 39 => "ANSI_936".to_string(),
+        32 => "ANSI_1253".to_string(),
+        33 => "ANSI_1254".to_string(),
+        34 => "ANSI_1255".to_string(),
+        35 => "ANSI_1256".to_string(),
+        36 => "ANSI_1257".to_string(),
+        37 => "ANSI_874".to_string(),
+        44 => "ANSI_1258".to_string(),
+        other => format!("CP_{other}"),
+    }
+}
+
+/// Decodes `AcDb:Classes` into a vector of dynamic class descriptors (`class_num >= 500`).
+pub fn decode_classes(
+    container: &DwgContainer,
+    legacy_enc: &'static Encoding,
+) -> Result<Vec<DwgClassDef>, SandboxError> {
+    let sec = &container.classes_section;
+    if sec.len() < 20 {
+        return Ok(Vec::new());
+    }
+
+    let (sentinel_start, body_start) = match find_sentinel(sec, &SENTINEL_CLASS_BEGIN) {
+        Some(pos) => (pos, pos + 16),
+        None => {
+            if container.release.is_r2004_plus() {
+                return Ok(Vec::new());
+            }
+            (0, 0)
+        }
+    };
+
+    let mut r = DwgBitReader::new(sec);
+    r.set_bit_pos(body_start * 8)?;
+    let size = r.read_rl()? as usize;
+
+    if !container.release.is_r2004_plus() {
+        // R2000 (AC1015): linear stream of class records until `end_byte - 1`.
+        let end_byte = (body_start + 4).saturating_add(size).min(sec.len());
+        let end_bit = end_byte.saturating_sub(1).saturating_mul(8);
+        let mut classes = Vec::new();
+        while r.bit_pos() < end_bit && classes.len() < MAX_CLASSES {
+            let class_num = r.read_bs()?;
+            let proxy_flags = r.read_bs()?;
+            if r.bit_pos() >= end_byte * 8 {
+                break;
+            }
+            let app_name = r.read_tv(legacy_enc)?;
+            if r.bit_pos() >= end_byte * 8 {
+                break;
+            }
+            let cpp_name = r.read_tv(legacy_enc)?;
+            let dxf_name = r.read_tv(legacy_enc)?;
+            let was_zombie = r.read_b()?;
+            let item_class_id = r.read_bs()?;
+            classes.push(DwgClassDef {
+                class_num,
+                proxy_flags,
+                app_name,
+                cpp_name,
+                dxf_name,
+                was_zombie,
+                item_class_id,
+            });
+        }
+        return Ok(classes);
+    }
+
+    // R2004–R2018+: optional `hsize` (R2010 maint > 3 or R2018+), optional `bitsize` (R2007+).
+    let has_hsize = (container.release >= DwgRelease::R2010 && container.maint_version > 3)
+        || container.release >= DwgRelease::R2018;
+    if has_hsize {
+        let _hsize = r.read_rl()?;
+    }
+
+    let mut str_reader: Option<DwgBitReader<'_>> = None;
+    if container.release.is_r2007_plus() {
+        let bitsize = r.read_rl()? as usize;
+        let header_bits = sentinel_start * 8 + if has_hsize { 192 } else { 160 };
+        let end_bit = header_bits.saturating_add(bitsize);
+        if end_bit <= sec.len().saturating_mul(8) {
+            let (has_str, s_start, s_end) = locate_r2007_string_stream(sec, end_bit as u32, false);
+            if has_str {
+                str_reader = Some(DwgBitReader::with_bit_range(
+                    sec,
+                    s_start as usize,
+                    s_end as usize,
+                ));
+            }
+        }
+    }
+
+    let max_num = r.read_bs()?;
+    let _c0 = r.read_rc()?;
+    let _c1 = r.read_rc()?;
+    let _b = r.read_b()?;
+    if max_num < 500 {
+        return Ok(Vec::new());
+    }
+    let count = usize::from(max_num - 499).min(MAX_CLASSES);
+    let mut classes = Vec::with_capacity(count.min(4096));
+
+    for _ in 0..count {
+        if r.remaining_bits() < 8 {
+            break;
+        }
+        let class_num = r.read_bs()?;
+        let proxy_flags = r.read_bs()?;
+        let app_name = r.read_text(container.release, str_reader.as_mut(), legacy_enc)?;
+        let cpp_name = r.read_text(container.release, str_reader.as_mut(), legacy_enc)?;
+        let dxf_name = r.read_text(container.release, str_reader.as_mut(), legacy_enc)?;
+        let was_zombie = r.read_b()?;
+        let item_class_id = r.read_bs()?;
+        let _num_instances = r.read_bl()?;
+        let _dwg_ver = r.read_bl()?;
+        let _maint_ver = r.read_bl()?;
+        let _unk1 = r.read_bl()?;
+        let _unk2 = r.read_bl()?;
+        classes.push(DwgClassDef {
+            class_num,
+            proxy_flags,
+            app_name,
+            cpp_name,
+            dxf_name,
+            was_zombie,
+            item_class_id,
+        });
+    }
+
+    Ok(classes)
+}
+
+/// Decodes `AcDb:Handles` (chunked big-endian length-prefixed modular delta tables) into
+/// a fast `handle -> objects_section_offset` lookup index, enforcing `max_objects` and `deadline`.
+pub fn decode_handles(
+    container: &DwgContainer,
+    max_objects: usize,
+    deadline: Option<Instant>,
+) -> Result<HandleIndex, SandboxError> {
+    let sec = &container.handles_section;
+    let obj_len = container.objects_section.len();
+    let mut map = HashMap::new();
+    let mut ordered = Vec::new();
+    let mut pos = 0usize;
+    let limit = max_objects.min(MAX_HANDLES);
+
+    while pos + 2 <= sec.len() {
+        check_deadline(deadline, "AcDb:Handles decode")?;
+        let chunk_size = u16::from_be_bytes([sec[pos], sec[pos + 1]]) as usize;
+        if chunk_size <= 2 {
+            break;
+        }
+        if chunk_size > 2040 {
+            return Err(SandboxError::MalformedInput(format!(
+                "invalid DWG handles page size {chunk_size} > 2040"
+            )));
+        }
+        let chunk_end = pos.saturating_add(chunk_size).min(sec.len());
+        let mut r = DwgBitReader::with_bit_range(sec, (pos + 2) * 8, chunk_end * 8);
+        let mut last_handle: u64 = 0;
+        let mut last_offset: i64 = 0;
+
+        while r.remaining_bits() >= 16 {
+            let saved_bit = r.bit_pos();
+            let Ok(mut handle_delta) = r.read_umc() else {
+                break;
+            };
+            if handle_delta == 0 && saved_bit + 8 < r.bit_end() {
+                let _ = r.set_bit_pos(saved_bit + 8);
+                let Ok(retry) = r.read_umc() else {
+                    break;
+                };
+                handle_delta = retry;
+            }
+            let Ok(offset_delta) = r.read_mc() else {
+                break;
+            };
+            last_handle = last_handle.wrapping_add(handle_delta);
+            last_offset = last_offset.wrapping_add(i64::from(offset_delta));
+            if last_handle != 0 && last_offset >= 0 && (last_offset as usize) < obj_len {
+                let off = last_offset as usize;
+                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(last_handle) {
+                    if ordered.len() >= limit {
+                        return Err(SandboxError::MemoryLimitExceeded(format!(
+                            "DWG handle count exceeds configured max_objects limit {max_objects}"
+                        )));
+                    }
+                    e.insert(off);
+                    ordered.push((last_handle, off));
+                    if (ordered.len() & 0xFFF) == 0 {
+                        check_deadline(deadline, "AcDb:Handles decode")?;
+                    }
+                }
+            }
+        }
+
+        // Advance past chunk data + 2-byte CRC16.
+        pos = chunk_end.saturating_add(2);
+    }
+
+    Ok(HandleIndex { map, ordered })
+}
+
+fn decode_template_measurement(container: &DwgContainer) -> u8 {
+    let sec = &container.template_section;
+    if sec.len() < 4 {
+        return 0;
+    }
+    let desc_len = u16::from_le_bytes([sec[0], sec[1]]) as usize;
+    let desc_bytes = if container.release.is_r2007_plus() {
+        desc_len.saturating_mul(2)
+    } else {
+        desc_len
+    };
+    let meas_off = 2usize.saturating_add(desc_bytes);
+    if meas_off + 2 <= sec.len() {
+        let val = u16::from_le_bytes([sec[meas_off], sec[meas_off + 1]]);
+        if val == 0 {
+            0
+        } else {
+            1
+        }
+    } else {
+        0
+    }
+}
+
+fn read_header_handle(
+    dat: &mut DwgBitReader<'_>,
+    hdl: &mut Option<DwgBitReader<'_>>,
+) -> Result<u64, SandboxError> {
+    let h = match hdl.as_mut() {
+        Some(hr) => hr.read_h()?,
+        None => dat.read_h()?,
+    };
+    Ok(h.resolve(0))
+}
+
+/// Decodes `AcDb:Header` variables and key symbol table control handles across R2000–R2018+.
+pub fn decode_header(container: &DwgContainer) -> Result<ParsedHeader, SandboxError> {
+    let release = container.release;
+    let legacy_enc = encoding_from_dwg_codepage_num(container.codepage);
+    let header = CadHeader {
+        version: release.version_str().to_string(),
+        codepage: codepage_name(container.codepage),
+        measurement: decode_template_measurement(container),
+        ..CadHeader::default()
+    };
+
+    let mut out = ParsedHeader {
+        header,
+        legacy_encoding: legacy_enc,
+        block_control_handle: 0,
+        layer_control_handle: 0,
+        style_control_handle: 0,
+        ltype_control_handle: 0,
+        appid_control_handle: 0,
+        block_record_mspace: 0,
+        block_record_pspace: 0,
+    };
+
+    let sec = &container.header_section;
+    let Some(sentinel_start) = find_sentinel(sec, &SENTINEL_VARIABLE_BEGIN) else {
+        return Ok(out);
+    };
+
+    let mut dat = DwgBitReader::new(sec);
+    dat.set_bit_pos((sentinel_start + 16) * 8)?;
+    let _size = dat.read_rl()?;
+
+    let mut hdl: Option<DwgBitReader<'_>> = None;
+    let mut str_reader: Option<DwgBitReader<'_>> = None;
+
+    if release.is_r2007_plus() {
+        let has_hi = container.maint_version > 3 || release >= DwgRelease::R2018;
+        if has_hi {
+            let _bitsize_hi = dat.read_rl()?;
+        }
+        let bitsize = dat.read_rl()? as usize;
+        let base_bit = sentinel_start * 8 + if has_hi { 192 } else { 160 };
+        let hdl_start_bit = base_bit.saturating_add(bitsize);
+        let max_bits = sec.len().saturating_mul(8);
+        if hdl_start_bit <= max_bits {
+            hdl = Some(DwgBitReader::with_bit_range(sec, hdl_start_bit, max_bits));
+            let (has_str, s_start, s_end) =
+                locate_r2007_string_stream(sec, hdl_start_bit as u32, false);
+            if has_str {
+                str_reader = Some(DwgBitReader::with_bit_range(
+                    sec,
+                    s_start as usize,
+                    s_end as usize,
+                ));
+            }
+        }
+    }
+
+    // Validate mandatory early AcDb:Header prefix fields when a non-empty variables body exists;
+    // tolerate partial reads only in trailing version-optional fields.
+    if dat.remaining_bits() > 0 {
+        parse_header_mandatory_prefix(
+            release,
+            legacy_enc,
+            &mut dat,
+            &mut hdl,
+            &mut str_reader,
+            &mut out,
+        )?;
+        let _ = parse_header_optional_tail(
+            release,
+            legacy_enc,
+            &mut dat,
+            &mut hdl,
+            &mut str_reader,
+            &mut out,
+        );
+    }
+    Ok(out)
+}
+
+fn parse_header_mandatory_prefix<'a>(
+    release: DwgRelease,
+    legacy_enc: &'static Encoding,
+    dat: &mut DwgBitReader<'a>,
+    hdl: &mut Option<DwgBitReader<'a>>,
+    str_reader: &mut Option<DwgBitReader<'a>>,
+    out: &mut ParsedHeader,
+) -> Result<(), SandboxError> {
+    if release.is_r2013_plus() {
+        let _required_versions = dat.read_bll()?;
+    }
+
+    // 4 unit ratios
+    for _ in 0..4 {
+        let _ = dat.read_bd()?;
+    }
+    if !release.is_r2007_plus() {
+        for _ in 0..4 {
+            let _ = dat.read_tv(legacy_enc)?;
+        }
+    }
+
+    let _unk8 = dat.read_bl()?;
+    let _unk9 = dat.read_bl()?;
+
+    if release == DwgRelease::R2000 {
+        let _vx_table_record = read_header_handle(dat, hdl)?;
+    }
+
+    let _dimaso = dat.read_b()?;
+    let _dimsho = dat.read_b()?;
+    let _plinegen = dat.read_b()?;
+    let _orthomode = dat.read_b()?;
+    let _regenmode = dat.read_b()?;
+    let _fillmode = dat.read_b()?;
+    let _qtextmode = dat.read_b()?;
+    out.header.psltscale = dat.read_b()?;
+    let _limcheck = dat.read_b()?;
+
+    if release.is_r2004_plus() {
+        let _unk11 = dat.read_b()?;
+    }
+
+    let _usrtimer = dat.read_b()?;
+    let _skpoly = dat.read_b()?;
+    let _angdir = dat.read_b()?;
+    let _splframe = dat.read_b()?;
+    out.header.mirrtext = u8::from(dat.read_b()?);
+    let _worldview = dat.read_b()?;
+    let _tilemode = dat.read_b()?;
+    let _plimcheck = dat.read_b()?;
+    let _visretain = dat.read_b()?;
+    let _dispsilh = dat.read_b()?;
+    let _pellipse = dat.read_b()?;
+
+    let _proxygraphics = dat.read_bs()?;
+    let _treedepth = dat.read_bs()?;
+    let _lunits = dat.read_bs()?;
+    let _luprec = dat.read_bs()?;
+    let _aunits = dat.read_bs()?;
+    let _auprec = dat.read_bs()?;
+    out.header.attmode = (dat.read_bs()? as u8).min(2);
+    let _pdmode = dat.read_bs()?;
+
+    if release.is_r2004_plus() {
+        let _ = dat.read_bl()?;
+        let _ = dat.read_bl()?;
+        let _ = dat.read_bl()?;
+    }
+
+    // USERI1..5 + 14 BS fields = 19 BS values
+    for _ in 0..19 {
+        let _ = dat.read_bs()?;
+    }
+
+    let ltscale = dat.read_bd()?;
+    out.header.ltscale = if ltscale > 0.0 { ltscale } else { 1.0 };
+
+    // TEXTSIZE .. CELTSCALE = 20 BD values
+    for _ in 0..20 {
+        let _ = dat.read_bd()?;
+    }
+
+    if !release.is_r2007_plus() {
+        let _menu = dat.read_tv(legacy_enc)?;
+    }
+
+    // TDUCREATE, TDUUPDATE (each 2x BL)
+    for _ in 0..4 {
+        let _ = dat.read_bl()?;
+    }
+    if release.is_r2004_plus() {
+        for _ in 0..3 {
+            let _ = dat.read_bl()?;
+        }
+    }
+    // TDINDWG, TDUSRTIMER (each 2x BL)
+    for _ in 0..4 {
+        let _ = dat.read_bl()?;
+    }
+
+    let _cecolor = dat.read_cmc(release, str_reader.as_mut(), legacy_enc)?;
+    // HANDSEED is stored inline in the header data stream rather than the separate handle stream.
+    let _handseed = dat.read_h()?;
+
+    let _clayer = read_header_handle(dat, hdl)?;
+    let _textstyle = read_header_handle(dat, hdl)?;
+    let _celtype = read_header_handle(dat, hdl)?;
+    if release.is_r2007_plus() {
+        let _cmaterial = read_header_handle(dat, hdl)?;
+    }
+    let _dimstyle = read_header_handle(dat, hdl)?;
+    let _cmlstyle = read_header_handle(dat, hdl)?;
+
+    Ok(())
+}
+
+fn parse_header_optional_tail<'a>(
+    release: DwgRelease,
+    legacy_enc: &'static Encoding,
+    dat: &mut DwgBitReader<'a>,
+    hdl: &mut Option<DwgBitReader<'a>>,
+    str_reader: &mut Option<DwgBitReader<'a>>,
+    out: &mut ParsedHeader,
+) -> Result<(), SandboxError> {
+    let _psvpscale = dat.read_bd()?;
+
+    // Paper-space extents & UCS
+    let _pinsbase = dat.read_3bd()?;
+    let pextmin = dat.read_3bd()?;
+    let pextmax = dat.read_3bd()?;
+    if pextmax[0] >= pextmin[0]
+        && pextmax[1] >= pextmin[1]
+        && pextmax[2] >= pextmin[2]
+        && pextmin[0].abs() < 1.0e19
+        && pextmax[0].abs() < 1.0e19
+    {
+        out.header.pextmin = Some(pextmin);
+        out.header.pextmax = Some(pextmax);
+    }
+    let _plimmin = dat.read_2rd()?;
+    let _plimmax = dat.read_2rd()?;
+    let _pelevation = dat.read_bd()?;
+    let _pucsorg = dat.read_3bd()?;
+    let _pucsxdir = dat.read_3bd()?;
+    let _pucsydir = dat.read_3bd()?;
+    let _pucsname = read_header_handle(dat, hdl)?;
+    let _pucsorthoref = read_header_handle(dat, hdl)?;
+    let _pucsorthoview = dat.read_bs()?;
+    let _pucsbase = read_header_handle(dat, hdl)?;
+    for _ in 0..6 {
+        let _ = dat.read_3bd()?;
+    }
+
+    // Model-space extents & UCS
+    let _insbase = dat.read_3bd()?;
+    out.header.extmin = dat.read_3bd()?;
+    out.header.extmax = dat.read_3bd()?;
+    let _limmin = dat.read_2rd()?;
+    let _limmax = dat.read_2rd()?;
+    let _elevation = dat.read_bd()?;
+    let _ucsorg = dat.read_3bd()?;
+    let _ucsxdir = dat.read_3bd()?;
+    let _ucsydir = dat.read_3bd()?;
+    let _ucsname = read_header_handle(dat, hdl)?;
+    let _ucsorthoref = read_header_handle(dat, hdl)?;
+    let _ucsorthoview = dat.read_bs()?;
+    let _ucsbase = read_header_handle(dat, hdl)?;
+    for _ in 0..6 {
+        let _ = dat.read_3bd()?;
+    }
+
+    if !release.is_r2007_plus() {
+        let _dimpost = dat.read_tv(legacy_enc)?;
+        let _dimapost = dat.read_tv(legacy_enc)?;
+    }
+
+    // DIMSCALE .. DIMTM (9 BD)
+    for _ in 0..9 {
+        let _ = dat.read_bd()?;
+    }
+    if release.is_r2007_plus() {
+        let _dimfxl = dat.read_bd()?;
+        let _dimjogang = dat.read_bd()?;
+        let _dimtfill = dat.read_bs()?;
+        let _dimtfillclr = dat.read_cmc(release, str_reader.as_mut(), legacy_enc)?;
+    }
+
+    // DIMTOL..DIMSE2 (6 B), DIMTAD/DIMZIN/DIMAZIN (3 BS)
+    for _ in 0..6 {
+        let _ = dat.read_b()?;
+    }
+    for _ in 0..3 {
+        let _ = dat.read_bs()?;
+    }
+    if release.is_r2007_plus() {
+        let _dimarcsym = dat.read_bs()?;
+    }
+
+    // DIMTXT..DIMGAP (8 BD)
+    for _ in 0..8 {
+        let _ = dat.read_bd()?;
+    }
+
+    // DIMALTRND (BD), DIMALT (B), DIMALTD (BS), DIMTOFL/DIMSAH/DIMTIX/DIMSOXD (4 B)
+    let _dimaltrnd = dat.read_bd()?;
+    let _dimalt = dat.read_b()?;
+    let _dimaltd = dat.read_bs()?;
+    for _ in 0..4 {
+        let _ = dat.read_b()?;
+    }
+
+    // DIMCLRD, DIMCLRE, DIMCLRT (3 CMC)
+    for _ in 0..3 {
+        let _ = dat.read_cmc(release, str_reader.as_mut(), legacy_enc)?;
+    }
+
+    // DIMADEC..DIMJUST (11 BS), DIMSD1/DIMSD2 (2 B), DIMTOLJ..DIMALTTZ (4 BS), DIMUPT (B), DIMATFIT (BS)
+    for _ in 0..11 {
+        let _ = dat.read_bs()?;
+    }
+    let _dimsd1 = dat.read_b()?;
+    let _dimsd2 = dat.read_b()?;
+    for _ in 0..4 {
+        let _ = dat.read_bs()?;
+    }
+    let _dimupt = dat.read_b()?;
+    let _dimatfit = dat.read_bs()?;
+
+    if release.is_r2007_plus() {
+        let _dimfxlon = dat.read_b()?;
+    }
+    if release.is_r2010_plus() {
+        let _dimtxtdirection = dat.read_b()?;
+        let _dimaltmzf = dat.read_bd()?;
+        let _dimmzf = dat.read_bd()?;
+    }
+
+    // 5 dim handles (DIMTXSTY, DIMLDRBLK, DIMBLK, DIMBLK1, DIMBLK2)
+    for _ in 0..5 {
+        let _ = read_header_handle(dat, hdl)?;
+    }
+    if release.is_r2007_plus() {
+        // DIMLTYPE, DIMLTEX1, DIMLTEX2
+        for _ in 0..3 {
+            let _ = read_header_handle(dat, hdl)?;
+        }
+    }
+
+    let _dimlwd = dat.read_bs()?;
+    let _dimlwe = dat.read_bs()?;
+
+    // Symbol table control object handles
+    out.block_control_handle = read_header_handle(dat, hdl)?;
+    out.layer_control_handle = read_header_handle(dat, hdl)?;
+    out.style_control_handle = read_header_handle(dat, hdl)?;
+    out.ltype_control_handle = read_header_handle(dat, hdl)?;
+    let _view_ctrl = read_header_handle(dat, hdl)?;
+    let _ucs_ctrl = read_header_handle(dat, hdl)?;
+    let _vport_ctrl = read_header_handle(dat, hdl)?;
+    out.appid_control_handle = read_header_handle(dat, hdl)?;
+    let _dimstyle_ctrl = read_header_handle(dat, hdl)?;
+    if release == DwgRelease::R2000 {
+        let _vx_ctrl = read_header_handle(dat, hdl)?;
+    }
+
+    // Named dictionaries
+    let _dict_group = read_header_handle(dat, hdl)?;
+    let _dict_mlinestyle = read_header_handle(dat, hdl)?;
+    let _dict_named_obj = read_header_handle(dat, hdl)?;
+
+    let _tstackalign = dat.read_bs()?;
+    let _tstacksize = dat.read_bs()?;
+    if !release.is_r2007_plus() {
+        let _hyperlinkbase = dat.read_tv(legacy_enc)?;
+        let _stylesheet = dat.read_tv(legacy_enc)?;
+    }
+    let _dict_layout = read_header_handle(dat, hdl)?;
+    let _dict_plotsettings = read_header_handle(dat, hdl)?;
+    let _dict_plotstylename = read_header_handle(dat, hdl)?;
+
+    if release.is_r2004_plus() {
+        let _dict_material = read_header_handle(dat, hdl)?;
+        let _dict_color = read_header_handle(dat, hdl)?;
+    }
+    if release.is_r2007_plus() {
+        let _dict_visualstyle = read_header_handle(dat, hdl)?;
+    }
+    if release.is_r2013_plus() {
+        let _unk20 = read_header_handle(dat, hdl)?;
+    }
+
+    let _flags = dat.read_bl()?;
+    out.header.ins_units = dat.read_bs()?;
+    let cepsntype = dat.read_bs()?;
+    if cepsntype == 3 {
+        let _cpsnid = read_header_handle(dat, hdl)?;
+    }
+    if !release.is_r2007_plus() {
+        let _fp_guid = dat.read_tv(legacy_enc)?;
+        let _ver_guid = dat.read_tv(legacy_enc)?;
+    }
+
+    if release.is_r2004_plus() {
+        let _sortents = dat.read_rc()?;
+        let _indexctl = dat.read_rc()?;
+        let _hidetext = dat.read_rc()?;
+        out.header.xclipframe = dat.read_rc()?;
+        let _dimassoc = dat.read_rc()?;
+        let _halogap = dat.read_rc()?;
+        let _obscolor = dat.read_bs()?;
+        let _intersectioncolor = dat.read_bs()?;
+        let _obsltype = dat.read_rc()?;
+        let _intersectiondisplay = dat.read_rc()?;
+        if !release.is_r2007_plus() {
+            let _projectname = dat.read_tv(legacy_enc)?;
+        }
+    }
+
+    out.block_record_pspace = read_header_handle(dat, hdl)?;
+    out.block_record_mspace = read_header_handle(dat, hdl)?;
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dwg::container_r2000::unpack_r2000;
+    use std::path::Path;
+
+    #[test]
+    fn decodes_header_classes_and_handles_from_r2000_fixtures() {
+        let fixtures_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures");
+
+        let cp936_bytes =
+            std::fs::read(fixtures_dir.join("sample_r2000_cp936.dwg")).expect("fixture exists");
+        let container = unpack_r2000(&cp936_bytes, 16 * 1024 * 1024, None).expect("R2000 unpack");
+        let hdr = decode_header(&container).expect("header decode");
+        assert_eq!(hdr.header.version, "AC1015");
+        assert_eq!(hdr.legacy_encoding, encoding_rs::GB18030);
+        assert!(hdr.layer_control_handle != 0);
+        assert!(hdr.block_control_handle != 0);
+
+        let classes = decode_classes(&container, hdr.legacy_encoding).expect("classes decode");
+        assert!(
+            classes.is_empty(),
+            "minimal R2000 fixture has 0 dynamic classes (uses fixed type 77 for LWPOLYLINE)"
+        );
+        assert_eq!(hdr.header.measurement, 1);
+
+        let handles = decode_handles(&container, 100_000, None).expect("handles decode");
+        assert!(
+            handles.map.len() >= 10,
+            "expected >= 10 object handles, got {}",
+            handles.map.len()
+        );
+        assert!(handles.map.contains_key(&hdr.layer_control_handle));
+        assert!(handles.map.contains_key(&hdr.block_control_handle));
+    }
+
+    #[test]
+    fn decodes_synthetic_r2000_classes_section() {
+        let mut sec = Vec::new();
+        sec.extend_from_slice(&SENTINEL_CLASS_BEGIN);
+        // Build 1 R2000 class record in MSB-first bits:
+        // class_num=500 (BS: 00 + 500u16 LE), proxy_flags=0 (BS: 10),
+        // app="App" (TV: 01, 3, b"App"), cpp="AcDbLwPolyline", dxf="LWPOLYLINE",
+        // was_zombie=0 (B: 0), item_class_id=0x1F2 (BS: 00 + 0x01F2 LE)
+        struct Bw {
+            buf: Vec<u8>,
+            bits: usize,
+        }
+        impl Bw {
+            fn bit(&mut self, b: u8) {
+                if self.bits.is_multiple_of(8) {
+                    self.buf.push(0);
+                }
+                if (b & 1) != 0 {
+                    self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+                }
+                self.bits += 1;
+            }
+            fn u(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.bit(((v >> i) & 1) as u8);
+                }
+            }
+            fn bs(&mut self, v: u16) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v == 256 {
+                    self.u(3, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.u(u64::from(v), 8);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.u(u64::from(b), 8);
+                    }
+                }
+            }
+            fn tv(&mut self, s: &str) {
+                self.bs((s.len() + 1) as u16);
+                for &b in s.as_bytes() {
+                    self.u(u64::from(b), 8);
+                }
+                self.u(0, 8);
+            }
+        }
+        let mut bw = Bw {
+            buf: Vec::new(),
+            bits: 0,
+        };
+        bw.bs(500);
+        bw.bs(0);
+        bw.tv("App");
+        bw.tv("AcDbPolyline");
+        bw.tv("LWPOLYLINE");
+        bw.bit(0);
+        bw.bs(0x01F2);
+        sec.extend_from_slice(&(bw.buf.len() as u32).to_le_bytes());
+        sec.extend_from_slice(&bw.buf);
+        sec.extend_from_slice(&[0u8; 18]); // CRC + end sentinel placeholder
+
+        let container = DwgContainer {
+            release: DwgRelease::R2000,
+            maint_version: 0,
+            codepage: 30,
+            header_section: Vec::new(),
+            classes_section: sec,
+            handles_section: Vec::new(),
+            objects_section: Vec::new(),
+            template_section: Vec::new(),
+        };
+        let classes = decode_classes(&container, encoding_rs::WINDOWS_1252).expect("classes");
+        assert_eq!(classes.len(), 1);
+        assert_eq!(classes[0].class_num, 500);
+        assert_eq!(classes[0].dxf_name, "LWPOLYLINE");
+        assert_eq!(classes[0].item_class_id, 0x01F2);
+    }
+
+    #[test]
+    fn decodes_r2010_header_variables_and_rejects_truncated_mandatory_prefix() {
+        // Build a synthetic R2010 AcDb:Header section with non-default PSLTSCALE=false,
+        // MIRRTEXT=1, ATTMODE=2, LTSCALE=2.5.
+        struct Bw {
+            buf: Vec<u8>,
+            bits: usize,
+        }
+        impl Bw {
+            fn bit(&mut self, b: bool) {
+                if self.bits.is_multiple_of(8) {
+                    self.buf.push(0);
+                }
+                if b {
+                    self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+                }
+                self.bits += 1;
+            }
+            fn u(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.bit(((v >> i) & 1) != 0);
+                }
+            }
+            fn rc(&mut self, v: u8) {
+                self.u(u64::from(v), 8);
+            }
+            fn bs(&mut self, v: u16) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v == 256 {
+                    self.u(3, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bl(&mut self, v: u32) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.u(2, 2);
+                } else if v == 1.0 {
+                    self.u(1, 2);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+        }
+
+        let mut dat = Bw {
+            buf: Vec::new(),
+            bits: 0,
+        };
+        // 4 unit ratios (BD)
+        for _ in 0..4 {
+            dat.bd(1.0);
+        }
+        // unk8, unk9 (BL)
+        dat.bl(0);
+        dat.bl(0);
+        // dimaso..psltscale..limcheck
+        dat.bit(true); // dimaso
+        dat.bit(true); // dimsho
+        dat.bit(false); // plinegen
+        dat.bit(false); // orthomode
+        dat.bit(true); // regenmode
+        dat.bit(true); // fillmode
+        dat.bit(false); // qtextmode
+        dat.bit(false); // PSLTSCALE = false (non-default!)
+        dat.bit(false); // limcheck
+        dat.bit(false); // unk11 (R2004+)
+        dat.bit(true); // usrtimer
+        dat.bit(false); // skpoly
+        dat.bit(false); // angdir
+        dat.bit(false); // splframe
+        dat.bit(true); // MIRRTEXT = 1 (non-default!)
+        dat.bit(true); // worldview
+        dat.bit(true); // tilemode
+        dat.bit(false); // plimcheck
+        dat.bit(true); // visretain
+        dat.bit(false); // dispsilh
+        dat.bit(false); // pellipse
+                        // proxygraphics..pdmode (8 BS)
+        dat.bs(1); // proxygraphics
+        dat.bs(3020); // treedepth
+        dat.bs(2); // lunits
+        dat.bs(4); // luprec
+        dat.bs(0); // aunits
+        dat.bs(0); // auprec
+        dat.bs(2); // ATTMODE = 2 (non-default!)
+        dat.bs(0); // pdmode
+                   // R2004+ 3 BLs
+        for _ in 0..3 {
+            dat.bl(0);
+        }
+        // 19 BS fields
+        for _ in 0..19 {
+            dat.bs(0);
+        }
+        // LTSCALE = 2.5 (non-default!)
+        dat.bd(2.5);
+        // 20 BD fields
+        for _ in 0..20 {
+            dat.bd(0.0);
+        }
+        // 4 + 3 + 4 = 11 BL fields (TDUCREATE..TDUSRTIMER)
+        for _ in 0..11 {
+            dat.bl(0);
+        }
+        // CECOLOR (CMC: index BS, rgb BL, flag RC)
+        dat.bs(256);
+        dat.bl(0);
+        dat.rc(0);
+        // HANDSEED inline handle (code=0, size=1, val=0x50)
+        dat.rc(0x01);
+        dat.rc(0x50);
+        // Terminator bit (has_string_stream = 0) right before handle stream.
+        // R2007+ AcDb:Header `bitsize` is measured from right after `RL size` (includes the 32-bit `bitsize` field itself).
+        dat.bit(false);
+        let bitsize = (dat.bits + 32) as u32;
+        // Append 6 handles in handle stream (clayer, textstyle, celtype, cmaterial, dimstyle, cmlstyle)
+        for h in [0x10u8, 0x11, 0x12, 0x13, 0x14, 0x15] {
+            dat.rc(0x01);
+            dat.rc(h);
+        }
+
+        let mut sec = Vec::new();
+        sec.extend_from_slice(&SENTINEL_VARIABLE_BEGIN);
+        sec.extend_from_slice(&(dat.buf.len() as u32).to_le_bytes()); // RL size
+        sec.extend_from_slice(&bitsize.to_le_bytes()); // RL bitsize (R2007+, maint=0 -> no hi)
+        sec.extend_from_slice(&dat.buf);
+
+        let container = DwgContainer {
+            release: DwgRelease::R2010,
+            maint_version: 0,
+            codepage: 30,
+            header_section: sec,
+            classes_section: Vec::new(),
+            handles_section: Vec::new(),
+            objects_section: Vec::new(),
+            template_section: Vec::new(),
+        };
+        let parsed = decode_header(&container).expect("decode synthetic R2010 header");
+        assert!(!parsed.header.psltscale);
+        assert_eq!(parsed.header.mirrtext, 1);
+        assert_eq!(parsed.header.attmode, 2);
+        assert!((parsed.header.ltscale - 2.5).abs() < 1e-9);
+
+        // Truncated mandatory prefix must return MalformedInput rather than silently defaulting.
+        let mut trunc_sec = Vec::new();
+        trunc_sec.extend_from_slice(&SENTINEL_VARIABLE_BEGIN);
+        trunc_sec.extend_from_slice(&8u32.to_le_bytes());
+        trunc_sec.extend_from_slice(&16u32.to_le_bytes());
+        trunc_sec.extend_from_slice(&[0u8; 2]);
+        let trunc_container = DwgContainer {
+            release: DwgRelease::R2010,
+            maint_version: 0,
+            codepage: 30,
+            header_section: trunc_sec,
+            classes_section: Vec::new(),
+            handles_section: Vec::new(),
+            objects_section: Vec::new(),
+            template_section: Vec::new(),
+        };
+        assert!(matches!(
+            decode_header(&trunc_container),
+            Err(SandboxError::MalformedInput(_))
+        ));
+    }
+
+    #[test]
+    fn decode_handles_enforces_max_objects_cap_and_timeout() {
+        // Chunk with 3 handle entries: (1,0), (2,4), (3,8)
+        let mut hsec = Vec::new();
+        // chunk body: 3 pairs of (UMC=1, MC=4) -> 6 bytes; chunk_size = 2 + 6 = 8
+        let chunk_body = [0x01u8, 0x00, 0x01, 0x04, 0x01, 0x04];
+        hsec.extend_from_slice(&((2 + chunk_body.len()) as u16).to_be_bytes());
+        hsec.extend_from_slice(&chunk_body);
+        hsec.extend_from_slice(&[0u8; 2]); // CRC16
+        hsec.extend_from_slice(&2u16.to_be_bytes()); // terminating empty chunk
+        hsec.extend_from_slice(&[0u8; 2]);
+
+        let container = DwgContainer {
+            release: DwgRelease::R2010,
+            maint_version: 0,
+            codepage: 30,
+            header_section: Vec::new(),
+            classes_section: Vec::new(),
+            handles_section: hsec,
+            objects_section: vec![0u8; 64],
+            template_section: Vec::new(),
+        };
+
+        let ok = decode_handles(&container, 3, None).expect("3 handles fit limit 3");
+        assert_eq!(ok.ordered.len(), 3);
+
+        assert!(matches!(
+            decode_handles(&container, 2, None),
+            Err(SandboxError::MemoryLimitExceeded(_))
+        ));
+
+        let expired = Instant::now().checked_sub(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            decode_handles(&container, 10, expired),
+            Err(SandboxError::Timeout(_))
+        ));
+    }
+}
