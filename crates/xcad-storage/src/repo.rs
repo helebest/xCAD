@@ -955,6 +955,110 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+enum ReaderOpenSpec<'a> {
+    FilePath(&'a Path),
+    Uri(String),
+}
+
+struct ClassifiedSqliteTarget<'a> {
+    ensure_parent_dir: Option<std::path::PathBuf>,
+    reader_target: Option<ReaderOpenSpec<'a>>,
+}
+
+fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
+    if path.as_os_str().is_empty() || path.as_os_str() == ":memory:" {
+        return ClassifiedSqliteTarget {
+            ensure_parent_dir: None,
+            reader_target: None,
+        };
+    }
+
+    if let Some(s) = path.to_str() {
+        if let Some(after_scheme) = s.strip_prefix("file:") {
+            let (before_frag, frag_opt) = match after_scheme.split_once('#') {
+                Some((b, f)) => (b, Some(f)),
+                None => (after_scheme, None),
+            };
+            let (uri_path, query_opt) = match before_frag.split_once('?') {
+                Some((p, q)) => (p, Some(q)),
+                None => (before_frag, None),
+            };
+
+            let is_memory_query = query_opt.is_some_and(|q| {
+                q.split('&').any(|kv| {
+                    kv.split_once('=')
+                        .is_some_and(|(k, v)| k == "mode" && v == "memory")
+                })
+            });
+            if uri_path.is_empty() || uri_path == ":memory:" || is_memory_query {
+                return ClassifiedSqliteTarget {
+                    ensure_parent_dir: None,
+                    reader_target: None,
+                };
+            }
+
+            let local_uri_path = if let Some(rest) = uri_path.strip_prefix("//localhost/") {
+                if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
+                    Some(rest.to_string())
+                } else {
+                    Some(format!("/{rest}"))
+                }
+            } else if let Some(rest) = uri_path.strip_prefix("///") {
+                if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
+                    Some(rest.to_string())
+                } else {
+                    Some(format!("/{rest}"))
+                }
+            } else if uri_path.starts_with("//") {
+                None
+            } else {
+                Some(uri_path.to_string())
+            };
+
+            let ensure_parent_dir = local_uri_path.and_then(|lp| {
+                Path::new(&lp)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+            });
+
+            let mut ro_uri = String::with_capacity(s.len() + 8);
+            ro_uri.push_str("file:");
+            ro_uri.push_str(uri_path);
+            if let Some(q) = query_opt {
+                ro_uri.push('?');
+                for (idx, param) in q.split('&').enumerate() {
+                    if idx > 0 {
+                        ro_uri.push('&');
+                    }
+                    match param.split_once('=') {
+                        Some(("mode", "rwc" | "rw")) => ro_uri.push_str("mode=ro"),
+                        _ => ro_uri.push_str(param),
+                    }
+                }
+            }
+            if let Some(frag) = frag_opt {
+                ro_uri.push('#');
+                ro_uri.push_str(frag);
+            }
+
+            return ClassifiedSqliteTarget {
+                ensure_parent_dir,
+                reader_target: Some(ReaderOpenSpec::Uri(ro_uri)),
+            };
+        }
+    }
+
+    let ensure_parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    ClassifiedSqliteTarget {
+        ensure_parent_dir,
+        reader_target: Some(ReaderOpenSpec::FilePath(path)),
+    }
+}
+
 impl StorageRepo {
     /// Opens or creates the SQLite metadata database with `DEFAULT_READ_POOL_SIZE` (`16`)
     /// concurrent WAL read-only connections and one serialized writer connection.
@@ -962,29 +1066,30 @@ impl StorageRepo {
         Self::open_with_pool_size(db_path, DEFAULT_READ_POOL_SIZE)
     }
 
-    /// Opens or creates the SQLite metadata database with an explicit WAL read-only pool size
-    /// (`0` or `":memory:"` safely falls back to sharing the writer connection).
+    /// Opens or creates the SQLite metadata database with an explicit WAL read-only pool size.
+    ///
+    /// Connection-private or non-file targets (`""`, `":memory:"`, `file::memory:`, and
+    /// `file:...?mode=memory` URIs) or `read_pool_size == 0` automatically fall back to sharing
+    /// the serialized writer connection; disk `file:` URIs rewrite `mode=rwc`/`mode=rw` to
+    /// `mode=ro` when opening pooled read-only connections.
     pub fn open_with_pool_size(
         db_path: impl AsRef<Path>,
         read_pool_size: usize,
     ) -> Result<Self, StorageError> {
         let path = db_path.as_ref();
-        let is_in_memory = path.as_os_str() == ":memory:";
-        if !is_in_memory {
-            if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
-                    std::fs::create_dir_all(parent)?;
-                }
+        let target = classify_sqlite_open_target(path);
+
+        if let Some(ref parent_dir) = target.ensure_parent_dir {
+            if !parent_dir.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent_dir)?;
             }
         }
+
         let writer_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_URI
             | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut writer = if is_in_memory {
-            Connection::open_in_memory()?
-        } else {
-            Connection::open_with_flags(path, writer_flags)?
-        };
+        let mut writer = Connection::open_with_flags(path, writer_flags)?;
         writer.busy_timeout(std::time::Duration::from_millis(5000))?;
         writer.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
 
@@ -1016,23 +1121,36 @@ impl StorageRepo {
             return Err(StorageError::Sqlite(err));
         }
 
-        let readers = if !is_in_memory && read_pool_size > 0 {
-            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let mut conns = Vec::with_capacity(read_pool_size);
-            for _ in 0..read_pool_size {
-                let rconn = Connection::open_with_flags(path, ro_flags)?;
-                rconn.busy_timeout(std::time::Duration::from_millis(5000))?;
-                rconn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
-                rconn.execute_batch("PRAGMA query_only = ON;")?;
-                conns.push(rconn);
+        // `sqlite3_db_filename` (`writer.path()`) is empty for temporary (`""`) and in-memory DBs.
+        let writer_has_backing_file = writer.path().is_some_and(|p| !p.is_empty());
+        let readers = match target.reader_target {
+            Some(ref reader_spec) if writer_has_backing_file && read_pool_size > 0 => {
+                let mut conns = Vec::with_capacity(read_pool_size);
+                for _ in 0..read_pool_size {
+                    let rconn = match reader_spec {
+                        ReaderOpenSpec::FilePath(p) => Connection::open_with_flags(
+                            p,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )?,
+                        ReaderOpenSpec::Uri(ro_uri) => Connection::open_with_flags(
+                            ro_uri,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY
+                                | OpenFlags::SQLITE_OPEN_URI
+                                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )?,
+                    };
+                    rconn.busy_timeout(std::time::Duration::from_millis(5000))?;
+                    rconn.set_prepared_statement_cache_capacity(PREPARED_STMT_CACHE_CAPACITY);
+                    rconn.execute_batch("PRAGMA query_only = ON;")?;
+                    conns.push(rconn);
+                }
+                Some(ReadPool {
+                    conns: Mutex::new(conns),
+                    available: Condvar::new(),
+                    capacity: read_pool_size,
+                })
             }
-            Some(ReadPool {
-                conns: Mutex::new(conns),
-                available: Condvar::new(),
-                capacity: read_pool_size,
-            })
-        } else {
-            None
+            _ => None,
         };
 
         Ok(Self {
@@ -1040,6 +1158,18 @@ impl StorageRepo {
             writer: Mutex::new(writer),
             telemetry: Arc::new(DbTelemetry::new()),
         })
+    }
+
+    /// Executes `f` while holding `StorageRepo`'s serialized writer mutex and an active
+    /// `BEGIN IMMEDIATE` transaction (rolled back on return unless committed inside `f`).
+    #[doc(hidden)]
+    pub fn with_uncommitted_immediate_write<T, F>(&self, f: F) -> Result<T, StorageError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StorageError>,
+    {
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        f(&tx)
     }
 
     /// Returns the number of dedicated WAL read-only connections in the pool (`0` when in-memory).
@@ -1146,13 +1276,15 @@ impl StorageRepo {
             ],
         )?;
 
-        for lay in layouts {
-            tx.execute(
+        if !layouts.is_empty() {
+            let mut lay_stmt = tx.prepare_cached(
                 "INSERT INTO xcad_layouts (
                     layout_id, rev_id, layout_index, name, is_paper,
                     xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
+            )?;
+            for lay in layouts {
+                lay_stmt.execute(params![
                     lay.layout_id,
                     lay.rev_id,
                     lay.layout_index,
@@ -1164,8 +1296,8 @@ impl StorageRepo {
                     i64::try_from(lay.xcf_raw_len).unwrap_or(i64::MAX),
                     lay.etag,
                     i64::from(lay.prim_count),
-                ],
-            )?;
+                ])?;
+            }
         }
 
         tx.commit()?;
@@ -1360,8 +1492,8 @@ impl StorageRepo {
             ],
         )?;
 
-        for lay in layouts {
-            tx.execute(
+        if !layouts.is_empty() {
+            let mut lay_stmt = tx.prepare_cached(
                 "INSERT INTO xcad_layouts (
                     layout_id, rev_id, layout_index, name, is_paper,
                     xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
@@ -1373,7 +1505,9 @@ impl StorageRepo {
                     ?12, ?13, ?14, ?15,
                     ?16, ?17, ?18, ?19, ?20
                  )",
-                params![
+            )?;
+            for lay in layouts {
+                lay_stmt.execute(params![
                     lay.layout_id,
                     lay.rev_id,
                     lay.layout_index,
@@ -1394,39 +1528,14 @@ impl StorageRepo {
                     i64::try_from(lay.search_stored_len).unwrap_or(i64::MAX),
                     i64::try_from(lay.search_raw_len).unwrap_or(i64::MAX),
                     lay.search_etag,
-                ],
-            )?;
+                ])?;
+            }
         }
 
-        for tile in tiles {
-            insert_tile_row(&tx, tile)?;
-        }
-
-        for basename in expected_rasters {
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_expected_rasters (rev_id, normalized_basename)
-                 VALUES (?1, ?2)",
-                params![rev.rev_id, basename],
-            )?;
-        }
-
-        for asset in raster_assets {
-            insert_raster_asset_row(&tx, asset)?;
-        }
-
-        for (basename, hash64) in raster_refs {
-            let hash_i64 = u64_to_sql_i64(*hash64);
-            tx.execute(
-                "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
-                 VALUES (?1, ?2, ?3)",
-                params![rev.rev_id, basename, hash_i64],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
-                 VALUES (?1, ?2)",
-                params![rev.rev_id, hash_i64],
-            )?;
-        }
+        insert_tile_rows(&tx, tiles)?;
+        insert_expected_raster_rows(&tx, &rev.rev_id, expected_rasters)?;
+        insert_raster_asset_rows(&tx, raster_assets)?;
+        insert_raster_ref_and_access_rows(&tx, &rev.rev_id, raster_refs)?;
 
         tx.commit()?;
         self.telemetry.record_tx_commit();
@@ -1445,9 +1554,7 @@ impl StorageRepo {
             "DELETE FROM xcad_layout_tiles WHERE layout_id = ?1",
             params![layout_id],
         )?;
-        for tile in tiles {
-            insert_tile_row(&tx, tile)?;
-        }
+        insert_tile_rows(&tx, tiles)?;
         tx.commit()?;
         self.telemetry.record_tx_commit();
         Ok(())
@@ -1614,9 +1721,7 @@ impl StorageRepo {
             "DELETE FROM xcad_layout_tiles WHERE layout_id = ?1",
             params![layout.layout_id],
         )?;
-        for tile in tiles {
-            insert_tile_row(&tx, tile)?;
-        }
+        insert_tile_rows(&tx, tiles)?;
 
         tx.commit()?;
         self.telemetry.record_tx_commit();
@@ -1669,76 +1774,11 @@ impl StorageRepo {
             ],
         )?;
 
-        for lay in layouts {
-            tx.execute(
-                "INSERT INTO xcad_layouts (
-                    layout_id, rev_id, layout_index, name, is_paper,
-                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
-                    xcf_mode, tile_count, conversion_state, layout_generation,
-                    search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
-                    encoder_version
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20,
-                    ?21
-                 )",
-                params![
-                    lay.layout_id,
-                    lay.rev_id,
-                    lay.layout_index,
-                    lay.name,
-                    if lay.is_paper { 1i64 } else { 0i64 },
-                    i64::from(lay.xcf_vol_seq),
-                    i64::try_from(lay.xcf_offset).unwrap_or(i64::MAX),
-                    i64::try_from(lay.xcf_stored_len).unwrap_or(i64::MAX),
-                    i64::try_from(lay.xcf_raw_len).unwrap_or(i64::MAX),
-                    lay.etag,
-                    i64::from(lay.prim_count),
-                    i64::from(lay.xcf_mode),
-                    i64::from(lay.tile_count),
-                    lay.conversion_state,
-                    lay.layout_generation,
-                    i64::from(lay.search_vol_seq),
-                    i64::try_from(lay.search_offset).unwrap_or(i64::MAX),
-                    i64::try_from(lay.search_stored_len).unwrap_or(i64::MAX),
-                    i64::try_from(lay.search_raw_len).unwrap_or(i64::MAX),
-                    lay.search_etag,
-                    lay.encoder_version,
-                ],
-            )?;
-        }
-
-        for tile in tiles {
-            insert_tile_row(&tx, tile)?;
-        }
-
-        for basename in expected_rasters {
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_expected_rasters (rev_id, normalized_basename)
-                 VALUES (?1, ?2)",
-                params![rev.rev_id, basename],
-            )?;
-        }
-
-        for asset in raster_assets {
-            insert_raster_asset_row(&tx, asset)?;
-        }
-
-        for (basename, hash64) in raster_refs {
-            let hash_i64 = u64_to_sql_i64(*hash64);
-            tx.execute(
-                "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
-                 VALUES (?1, ?2, ?3)",
-                params![rev.rev_id, basename, hash_i64],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
-                 VALUES (?1, ?2)",
-                params![rev.rev_id, hash_i64],
-            )?;
-        }
+        insert_layout_v3_rows(&tx, layouts)?;
+        insert_tile_rows(&tx, tiles)?;
+        insert_expected_raster_rows(&tx, &rev.rev_id, expected_rasters)?;
+        insert_raster_asset_rows(&tx, raster_assets)?;
+        insert_raster_ref_and_access_rows(&tx, &rev.rev_id, raster_refs)?;
 
         tx.commit()?;
         self.telemetry.record_tx_commit();
@@ -1800,9 +1840,7 @@ impl StorageRepo {
             "DELETE FROM xcad_layout_tiles WHERE layout_id = ?1",
             params![layout.layout_id],
         )?;
-        for tile in tiles {
-            insert_tile_row(&tx, tile)?;
-        }
+        insert_tile_rows(&tx, tiles)?;
 
         tx.commit()?;
         self.telemetry.record_tx_commit();
@@ -2226,24 +2264,8 @@ impl StorageRepo {
     ) -> Result<(), StorageError> {
         let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for asset in assets {
-            insert_raster_asset_row(&tx, asset)?;
-        }
-        for (basename, hash64) in refs {
-            let hash_i64 = u64_to_sql_i64(*hash64);
-            tx.execute(
-                "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
-                 VALUES (?1, ?2, ?3)",
-                params![rev_id, basename, hash_i64],
-            )?;
-            // Append-only authorization set keeps previously embedded IMG0 hashes reachable
-            // even after a basename is rebound to a newer image in Stage 2.
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
-                 VALUES (?1, ?2)",
-                params![rev_id, hash_i64],
-            )?;
-        }
+        insert_raster_asset_rows(&tx, assets)?;
+        insert_raster_ref_and_access_rows(&tx, rev_id, refs)?;
         tx.commit()?;
         self.telemetry.record_tx_commit();
         Ok(())
@@ -2481,76 +2503,11 @@ impl StorageRepo {
             ],
         )?;
 
-        for lay in layouts {
-            tx.execute(
-                "INSERT INTO xcad_layouts (
-                    layout_id, rev_id, layout_index, name, is_paper,
-                    xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
-                    xcf_mode, tile_count, conversion_state, layout_generation,
-                    search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
-                    encoder_version
-                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15,
-                    ?16, ?17, ?18, ?19, ?20,
-                    ?21
-                 )",
-                params![
-                    lay.layout_id,
-                    lay.rev_id,
-                    lay.layout_index,
-                    lay.name,
-                    if lay.is_paper { 1i64 } else { 0i64 },
-                    i64::from(lay.xcf_vol_seq),
-                    i64::try_from(lay.xcf_offset).unwrap_or(i64::MAX),
-                    i64::try_from(lay.xcf_stored_len).unwrap_or(i64::MAX),
-                    i64::try_from(lay.xcf_raw_len).unwrap_or(i64::MAX),
-                    lay.etag,
-                    i64::from(lay.prim_count),
-                    i64::from(lay.xcf_mode),
-                    i64::from(lay.tile_count),
-                    lay.conversion_state,
-                    lay.layout_generation,
-                    i64::from(lay.search_vol_seq),
-                    i64::try_from(lay.search_offset).unwrap_or(i64::MAX),
-                    i64::try_from(lay.search_stored_len).unwrap_or(i64::MAX),
-                    i64::try_from(lay.search_raw_len).unwrap_or(i64::MAX),
-                    lay.search_etag,
-                    lay.encoder_version,
-                ],
-            )?;
-        }
-
-        for tile in tiles {
-            insert_tile_row(&tx, tile)?;
-        }
-
-        for basename in expected_rasters {
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_expected_rasters (rev_id, normalized_basename)
-                 VALUES (?1, ?2)",
-                params![rev.rev_id, basename],
-            )?;
-        }
-
-        for asset in raster_assets {
-            insert_raster_asset_row(&tx, asset)?;
-        }
-
-        for (basename, hash64) in raster_refs {
-            let hash_i64 = u64_to_sql_i64(*hash64);
-            tx.execute(
-                "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
-                 VALUES (?1, ?2, ?3)",
-                params![rev.rev_id, basename, hash_i64],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
-                 VALUES (?1, ?2)",
-                params![rev.rev_id, hash_i64],
-            )?;
-        }
+        insert_layout_v3_rows(&tx, layouts)?;
+        insert_tile_rows(&tx, tiles)?;
+        insert_expected_raster_rows(&tx, &rev.rev_id, expected_rasters)?;
+        insert_raster_asset_rows(&tx, raster_assets)?;
+        insert_raster_ref_and_access_rows(&tx, &rev.rev_id, raster_refs)?;
 
         tx.execute(
             "UPDATE xcad_documents
@@ -3733,56 +3690,160 @@ fn map_revision_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RevisionRecord>
     })
 }
 
-fn insert_tile_row(
+fn insert_layout_v3_rows(
     tx: &rusqlite::Transaction<'_>,
-    tile: &NewLayoutTileInput,
+    layouts: &[NewLayoutV3Input],
 ) -> Result<(), StorageError> {
-    tx.prepare_cached(
+    if layouts.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO xcad_layouts (
+            layout_id, rev_id, layout_index, name, is_paper,
+            xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len, etag, prim_count,
+            xcf_mode, tile_count, conversion_state, layout_generation,
+            search_vol_seq, search_offset, search_stored_len, search_raw_len, search_etag,
+            encoder_version
+         ) VALUES (
+            ?1, ?2, ?3, ?4, ?5,
+            ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14, ?15,
+            ?16, ?17, ?18, ?19, ?20,
+            ?21
+         )",
+    )?;
+    for lay in layouts {
+        stmt.execute(params![
+            lay.layout_id,
+            lay.rev_id,
+            lay.layout_index,
+            lay.name,
+            if lay.is_paper { 1i64 } else { 0i64 },
+            i64::from(lay.xcf_vol_seq),
+            i64::try_from(lay.xcf_offset).unwrap_or(i64::MAX),
+            i64::try_from(lay.xcf_stored_len).unwrap_or(i64::MAX),
+            i64::try_from(lay.xcf_raw_len).unwrap_or(i64::MAX),
+            lay.etag,
+            i64::from(lay.prim_count),
+            i64::from(lay.xcf_mode),
+            i64::from(lay.tile_count),
+            lay.conversion_state,
+            lay.layout_generation,
+            i64::from(lay.search_vol_seq),
+            i64::try_from(lay.search_offset).unwrap_or(i64::MAX),
+            i64::try_from(lay.search_stored_len).unwrap_or(i64::MAX),
+            i64::try_from(lay.search_raw_len).unwrap_or(i64::MAX),
+            lay.search_etag,
+            lay.encoder_version,
+        ])?;
+    }
+    Ok(())
+}
+
+fn insert_tile_rows(
+    tx: &rusqlite::Transaction<'_>,
+    tiles: &[NewLayoutTileInput],
+) -> Result<(), StorageError> {
+    if tiles.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
         "INSERT OR REPLACE INTO xcad_layout_tiles (
             layout_id, tile_id, rev_id, hilbert_code,
             bbox_min_x, bbox_min_y, bbox_max_x, bbox_max_y,
             xcf_vol_seq, xcf_offset, xcf_stored_len, xcf_raw_len,
             etag_xxh3, prim_count, state
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
-    )?
-    .execute(params![
-        tile.layout_id,
-        i64::from(tile.tile_id),
-        tile.rev_id,
-        i64::from(tile.hilbert_code),
-        f64::from(tile.bbox_rte[0]),
-        f64::from(tile.bbox_rte[1]),
-        f64::from(tile.bbox_rte[2]),
-        f64::from(tile.bbox_rte[3]),
-        i64::from(tile.xcf_vol_seq),
-        i64::try_from(tile.xcf_offset).unwrap_or(i64::MAX),
-        i64::try_from(tile.xcf_stored_len).unwrap_or(i64::MAX),
-        i64::try_from(tile.xcf_raw_len).unwrap_or(i64::MAX),
-        u64_to_sql_i64(tile.etag_xxh3),
-        i64::from(tile.prim_count),
-        tile.state,
-    ])?;
+    )?;
+    for tile in tiles {
+        stmt.execute(params![
+            tile.layout_id,
+            i64::from(tile.tile_id),
+            tile.rev_id,
+            i64::from(tile.hilbert_code),
+            f64::from(tile.bbox_rte[0]),
+            f64::from(tile.bbox_rte[1]),
+            f64::from(tile.bbox_rte[2]),
+            f64::from(tile.bbox_rte[3]),
+            i64::from(tile.xcf_vol_seq),
+            i64::try_from(tile.xcf_offset).unwrap_or(i64::MAX),
+            i64::try_from(tile.xcf_stored_len).unwrap_or(i64::MAX),
+            i64::try_from(tile.xcf_raw_len).unwrap_or(i64::MAX),
+            u64_to_sql_i64(tile.etag_xxh3),
+            i64::from(tile.prim_count),
+            tile.state,
+        ])?;
+    }
     Ok(())
 }
 
-fn insert_raster_asset_row(
+fn insert_expected_raster_rows(
     tx: &rusqlite::Transaction<'_>,
-    asset: &RasterAssetRecord,
+    rev_id: &str,
+    expected_rasters: &[String],
 ) -> Result<(), StorageError> {
-    tx.prepare_cached(
+    if expected_rasters.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO xcad_rev_expected_rasters (rev_id, normalized_basename)
+         VALUES (?1, ?2)",
+    )?;
+    for basename in expected_rasters {
+        stmt.execute(params![rev_id, basename])?;
+    }
+    Ok(())
+}
+
+fn insert_raster_asset_rows(
+    tx: &rusqlite::Transaction<'_>,
+    assets: &[RasterAssetRecord],
+) -> Result<(), StorageError> {
+    if assets.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx.prepare_cached(
         "INSERT OR IGNORE INTO xcad_raster_assets (
             asset_hash64, mime_type, width, height, vol_seq, offset, stored_len
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-    )?
-    .execute(params![
-        u64_to_sql_i64(asset.asset_hash64),
-        asset.mime_type,
-        i64::from(asset.width),
-        i64::from(asset.height),
-        i64::from(asset.vol_seq),
-        i64::try_from(asset.offset).unwrap_or(i64::MAX),
-        i64::try_from(asset.stored_len).unwrap_or(i64::MAX),
-    ])?;
+    )?;
+    for asset in assets {
+        stmt.execute(params![
+            u64_to_sql_i64(asset.asset_hash64),
+            asset.mime_type,
+            i64::from(asset.width),
+            i64::from(asset.height),
+            i64::from(asset.vol_seq),
+            i64::try_from(asset.offset).unwrap_or(i64::MAX),
+            i64::try_from(asset.stored_len).unwrap_or(i64::MAX),
+        ])?;
+    }
+    Ok(())
+}
+
+fn insert_raster_ref_and_access_rows(
+    tx: &rusqlite::Transaction<'_>,
+    rev_id: &str,
+    refs: &[(String, u64)],
+) -> Result<(), StorageError> {
+    if refs.is_empty() {
+        return Ok(());
+    }
+    let mut upsert_ref_stmt = tx.prepare_cached(
+        "INSERT OR REPLACE INTO xcad_rev_raster_refs (rev_id, normalized_basename, asset_hash64)
+         VALUES (?1, ?2, ?3)",
+    )?;
+    // Append-only authorization set keeps previously embedded IMG0 hashes reachable
+    // even after a basename is rebound to a newer image in Stage 2.
+    let mut grant_access_stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO xcad_rev_raster_access (rev_id, asset_hash64)
+         VALUES (?1, ?2)",
+    )?;
+    for (basename, hash64) in refs {
+        let hash_i64 = u64_to_sql_i64(*hash64);
+        upsert_ref_stmt.execute(params![rev_id, basename, hash_i64])?;
+        grant_access_stmt.execute(params![rev_id, hash_i64])?;
+    }
     Ok(())
 }
 
