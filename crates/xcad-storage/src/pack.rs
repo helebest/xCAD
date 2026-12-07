@@ -4,7 +4,10 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+/// Optional instrumentation callback invoked right before each pack slice `sync_data()`.
+pub type PackSyncHook = Arc<dyn Fn(VolumeKind, u32) + Send + Sync>;
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 /// Four-byte magic identifier for XCPK pack slice headers.
@@ -295,6 +298,7 @@ pub struct PackStore {
     roll_threshold: u64,
     cursors: Mutex<HashMap<u8, VolumeCursor>>,
     readers: ReadHandlePool,
+    sync_hook: Option<PackSyncHook>,
 }
 
 impl PackStore {
@@ -316,7 +320,16 @@ impl PackStore {
             roll_threshold: roll_threshold.max(HEADER_SIZE_U64 + 1),
             cursors: Mutex::new(cursors),
             readers: ReadHandlePool::new(),
+            sync_hook: None,
         })
+    }
+
+    /// Attaches a deterministic pre-`sync_data()` hook (used by fault-injection / stall tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_sync_hook(mut self, hook: PackSyncHook) -> Self {
+        self.sync_hook = Some(hook);
+        self
     }
 
     /// Returns the filesystem path for a specific logical volume and sequence number.
@@ -512,6 +525,9 @@ impl PackStore {
             return Err(StorageError::Io(err));
         }
         file.flush()?;
+        if let Some(ref hook) = self.sync_hook {
+            hook(kind, target_seq);
+        }
         file.sync_data()?;
 
         if oversized_single_slice {

@@ -1,5 +1,6 @@
 pub mod pack;
 pub mod repo;
+pub mod telemetry;
 
 pub use pack::{
     PackStore, VolumeKind, XcpkCodec, XcpkSliceHeader, XcpkSliceRef, MAX_SINGLE_SLICE_BYTES,
@@ -13,8 +14,13 @@ pub use repo::{
     NewAnnotationReplyInput, NewBookmarkInput, NewDocumentInput, NewLayoutInput,
     NewLayoutTileInput, NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput, OutdatedLayoutItem,
     OutdatedRevisionRecord, RasterAssetRecord, ReplyMutationOutcome, ReviewSnapshotRecord,
-    RevisionRecord, StorageRepo, ANNOTATION_KINDS, CURRENT_XCF_ENCODER_VERSION,
-    XCAD_SCHEMA_VERSION,
+    RevisionRecord, StorageRepo, TileReadySliceInput, ANNOTATION_KINDS,
+    CURRENT_XCF_ENCODER_VERSION, DEFAULT_READ_POOL_SIZE, XCAD_SCHEMA_VERSION,
+};
+
+pub use telemetry::{
+    bucket_upper_bound_us, DbTelemetry, DbTelemetrySnapshot, HistogramSnapshot, Log2Histogram,
+    HIST_BUCKETS,
 };
 
 use std::fmt;
@@ -32,6 +38,14 @@ pub enum StorageError {
     DecompressionFailed(String),
     LockPoisoned(&'static str),
     InvalidInput(String),
+}
+
+impl StorageError {
+    /// A contending SQLite connection prevented this transaction from completing.
+    pub fn is_sqlite_busy(&self) -> bool {
+        matches!(self, Self::Sqlite(err) if matches!(err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)))
+    }
 }
 
 impl fmt::Display for StorageError {
