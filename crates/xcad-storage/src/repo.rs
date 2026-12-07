@@ -868,12 +868,15 @@ impl Drop for WriteConnGuard<'_> {
 
 /// Thread-safe SQLite WAL metadata repository with a dedicated writer connection and
 /// concurrent read-only WAL connection pool.
+type TileBatchWriteHook = Arc<dyn Fn() + Send + Sync>;
+
 pub struct StorageRepo {
     // Declared before `writer` so all read-only WAL handles close prior to the writer handle
     // when dropped (ensures clean `-wal`/`-shm` file release on Windows).
     readers: Option<ReadPool>,
     writer: Mutex<Connection>,
     telemetry: Arc<DbTelemetry>,
+    tile_batch_write_hook: Mutex<Option<TileBatchWriteHook>>,
 }
 
 fn now_epoch_ms() -> i64 {
@@ -957,7 +960,7 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
 
 enum ReaderOpenSpec<'a> {
     FilePath(&'a Path),
-    Uri(String),
+    Uri(std::path::PathBuf),
 }
 
 struct ClassifiedSqliteTarget<'a> {
@@ -965,8 +968,12 @@ struct ClassifiedSqliteTarget<'a> {
     reader_target: Option<ReaderOpenSpec<'a>>,
 }
 
-fn percent_decode_uri_component(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+fn split_once_byte(slice: &[u8], delim: u8) -> Option<(&[u8], &[u8])> {
+    let pos = slice.iter().position(|&b| b == delim)?;
+    Some((&slice[..pos], &slice[pos + 1..]))
+}
+
+fn percent_decode_uri_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0;
     while idx < bytes.len() {
@@ -982,7 +989,56 @@ fn percent_decode_uri_component(raw: &str) -> String {
         out.push(bytes[idx]);
         idx += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+fn path_raw_uri_bytes(path: &Path) -> Option<&[u8]> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(path.as_os_str().as_bytes())
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_str().map(str::as_bytes)
+    }
+}
+
+fn bytes_to_path_buf(bytes: Vec<u8>) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::path::PathBuf::from(OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).ok().map(std::path::PathBuf::from)
+    }
+}
+
+fn connection_has_backing_file(conn: &Connection) -> bool {
+    let Ok(mut stmt) = conn.prepare("PRAGMA database_list;") else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query([]) else {
+        return false;
+    };
+    while let Ok(Some(row)) = rows.next() {
+        let is_main = row
+            .get_ref(1)
+            .ok()
+            .and_then(|v| v.as_bytes().ok())
+            .is_some_and(|name| name == b"main");
+        if is_main {
+            return row
+                .get_ref(2)
+                .ok()
+                .and_then(|v| v.as_bytes().ok())
+                .is_some_and(|file_bytes| !file_bytes.is_empty());
+        }
+    }
+    false
 }
 
 fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
@@ -993,95 +1049,98 @@ fn classify_sqlite_open_target(path: &Path) -> ClassifiedSqliteTarget<'_> {
         };
     }
 
-    if let Some(s) = path.to_str() {
-        if let Some(after_scheme) = s.strip_prefix("file:") {
-            let (before_frag, frag_opt) = match after_scheme.split_once('#') {
-                Some((b, f)) => (b, Some(f)),
-                None => (after_scheme, None),
-            };
-            let (uri_path, query_opt) = match before_frag.split_once('?') {
-                Some((p, q)) => (p, Some(q)),
-                None => (before_frag, None),
-            };
-            let decoded_uri_path = percent_decode_uri_component(uri_path);
+    if let Some(after_scheme) = path_raw_uri_bytes(path).and_then(|b| b.strip_prefix(b"file:")) {
+        let (before_frag, frag_opt) = match split_once_byte(after_scheme, b'#') {
+            Some((b, f)) => (b, Some(f)),
+            None => (after_scheme, None),
+        };
+        let (uri_path, query_opt) = match split_once_byte(before_frag, b'?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (before_frag, None),
+        };
+        let decoded_uri_path = percent_decode_uri_bytes(uri_path);
 
-            let is_memory_query = query_opt.is_some_and(|q| {
-                q.split('&').any(|kv| {
-                    kv.split_once('=').is_some_and(|(k, v)| {
-                        percent_decode_uri_component(k) == "mode"
-                            && percent_decode_uri_component(v) == "memory"
-                    })
+        let is_memory_query = query_opt.is_some_and(|q| {
+            q.split(|&b| b == b'&').any(|kv| {
+                split_once_byte(kv, b'=').is_some_and(|(k, v)| {
+                    percent_decode_uri_bytes(k) == b"mode"
+                        && percent_decode_uri_bytes(v) == b"memory"
                 })
-            });
-            if decoded_uri_path.is_empty() || decoded_uri_path == ":memory:" || is_memory_query {
-                return ClassifiedSqliteTarget {
-                    ensure_parent_dir: None,
-                    reader_target: None,
-                };
-            }
-
-            let local_uri_path = if let Some(rest) = decoded_uri_path.strip_prefix("//localhost/") {
-                if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
-                    Some(rest.to_string())
-                } else {
-                    Some(format!("/{rest}"))
-                }
-            } else if let Some(rest) = decoded_uri_path.strip_prefix("///") {
-                if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') {
-                    Some(rest.to_string())
-                } else {
-                    Some(format!("/{rest}"))
-                }
-            } else if decoded_uri_path.starts_with("//") {
-                None
-            } else {
-                Some(decoded_uri_path)
-            };
-
-            let ensure_parent_dir = local_uri_path.and_then(|lp| {
-                Path::new(&lp)
-                    .parent()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(Path::to_path_buf)
-            });
-
-            let mut ro_uri = String::with_capacity(s.len() + 16);
-            ro_uri.push_str("file:");
-            ro_uri.push_str(uri_path);
-            if let Some(q) = query_opt {
-                ro_uri.push('?');
-                for (idx, param) in q.split('&').enumerate() {
-                    if idx > 0 {
-                        ro_uri.push('&');
-                    }
-                    match param.split_once('=') {
-                        Some((raw_k, raw_v)) => {
-                            let k = percent_decode_uri_component(raw_k);
-                            let v = percent_decode_uri_component(raw_v);
-                            if k == "mode" && (v == "rwc" || v == "rw") {
-                                ro_uri.push_str("mode=ro");
-                            } else if k == "cache" && v == "shared" {
-                                // Open pooled WAL readers in private cache so an uncommitted write
-                                // on a shared-cache writer never raises table-level SQLITE_LOCKED.
-                                ro_uri.push_str("cache=private");
-                            } else {
-                                ro_uri.push_str(param);
-                            }
-                        }
-                        None => ro_uri.push_str(param),
-                    }
-                }
-            }
-            if let Some(frag) = frag_opt {
-                ro_uri.push('#');
-                ro_uri.push_str(frag);
-            }
-
+            })
+        });
+        if decoded_uri_path.is_empty() || decoded_uri_path == b":memory:" || is_memory_query {
             return ClassifiedSqliteTarget {
-                ensure_parent_dir,
-                reader_target: Some(ReaderOpenSpec::Uri(ro_uri)),
+                ensure_parent_dir: None,
+                reader_target: None,
             };
         }
+
+        let local_uri_bytes = if let Some(rest) = decoded_uri_path.strip_prefix(b"//localhost/") {
+            if cfg!(windows) && rest.get(1) == Some(&b':') {
+                Some(rest.to_vec())
+            } else {
+                let mut v = Vec::with_capacity(1 + rest.len());
+                v.push(b'/');
+                v.extend_from_slice(rest);
+                Some(v)
+            }
+        } else if let Some(rest) = decoded_uri_path.strip_prefix(b"///") {
+            if cfg!(windows) && rest.get(1) == Some(&b':') {
+                Some(rest.to_vec())
+            } else {
+                let mut v = Vec::with_capacity(1 + rest.len());
+                v.push(b'/');
+                v.extend_from_slice(rest);
+                Some(v)
+            }
+        } else if decoded_uri_path.starts_with(b"//") {
+            None
+        } else {
+            Some(decoded_uri_path)
+        };
+
+        let ensure_parent_dir = local_uri_bytes.and_then(bytes_to_path_buf).and_then(|lp| {
+            lp.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+
+        let mut ro_uri = Vec::with_capacity(after_scheme.len() + 24);
+        ro_uri.extend_from_slice(b"file:");
+        ro_uri.extend_from_slice(uri_path);
+        if let Some(q) = query_opt {
+            ro_uri.push(b'?');
+            for (idx, param) in q.split(|&b| b == b'&').enumerate() {
+                if idx > 0 {
+                    ro_uri.push(b'&');
+                }
+                match split_once_byte(param, b'=') {
+                    Some((raw_k, raw_v)) => {
+                        let k = percent_decode_uri_bytes(raw_k);
+                        let v = percent_decode_uri_bytes(raw_v);
+                        if k == b"mode" && (v == b"rwc" || v == b"rw") {
+                            ro_uri.extend_from_slice(b"mode=ro");
+                        } else if k == b"cache" && v == b"shared" {
+                            // Open pooled WAL readers in private cache so an uncommitted write
+                            // on a shared-cache writer never raises table-level SQLITE_LOCKED.
+                            ro_uri.extend_from_slice(b"cache=private");
+                        } else {
+                            ro_uri.extend_from_slice(param);
+                        }
+                    }
+                    None => ro_uri.extend_from_slice(param),
+                }
+            }
+        }
+        if let Some(frag) = frag_opt {
+            ro_uri.push(b'#');
+            ro_uri.extend_from_slice(frag);
+        }
+
+        return ClassifiedSqliteTarget {
+            ensure_parent_dir,
+            reader_target: bytes_to_path_buf(ro_uri).map(ReaderOpenSpec::Uri),
+        };
     }
 
     let ensure_parent_dir = path
@@ -1156,8 +1215,10 @@ impl StorageRepo {
             return Err(StorageError::Sqlite(err));
         }
 
-        // `sqlite3_db_filename` (`writer.path()`) is empty for temporary (`""`) and in-memory DBs.
-        let writer_has_backing_file = writer.path().is_some_and(|p| !p.is_empty());
+        // Inspect raw `PRAGMA database_list` filename bytes rather than `writer.path()` (`to_str()`)
+        // so non-UTF-8 Unix disk filenames still populate the WAL read pool while temporary (`""`)
+        // and in-memory DBs report empty filename bytes and fall back to `writer`.
+        let writer_has_backing_file = connection_has_backing_file(&writer);
         let writer_is_wal = writer
             .query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
             .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"));
@@ -1197,7 +1258,18 @@ impl StorageRepo {
             readers,
             writer: Mutex::new(writer),
             telemetry: Arc::new(DbTelemetry::new()),
+            tile_batch_write_hook: Mutex::new(None),
         })
+    }
+
+    /// Installs or clears an optional test synchronization hook invoked inside
+    /// `mark_tiles_ready_batch_for_gen` while its `BEGIN IMMEDIATE` WAL write transaction
+    /// is open and `StorageRepo`'s writer mutex is held.
+    #[doc(hidden)]
+    pub fn set_tile_batch_write_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Ok(mut guard) = self.tile_batch_write_hook.lock() {
+            *guard = hook;
+        }
     }
 
     /// Executes `f` while holding `StorageRepo`'s serialized writer mutex and an active
@@ -1956,6 +2028,14 @@ impl StorageRepo {
                     i64::from(u.tile_id),
                 ])?;
             }
+        }
+        if let Some(hook) = self
+            .tile_batch_write_hook
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            hook();
         }
         tx.commit()?;
         self.telemetry.record_tx_commit();
