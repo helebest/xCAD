@@ -466,6 +466,7 @@ pub(crate) struct PartitionInput<'a> {
 }
 
 /// Output of entity-granularity `LOD0 + Hilbert Tiles` partitioning.
+#[allow(dead_code)]
 pub(crate) struct PartitionOutput {
     pub lod0_lines: Vec<XcfLineRecord>,
     pub lod0_tris: Vec<XcfTriRecord>,
@@ -475,6 +476,33 @@ pub(crate) struct PartitionOutput {
     pub lod0_analytic: XcfAnalyticChunks,
     pub lod0_tile_entries: Vec<XcfTileEntry>,
     pub tiles: Vec<VectorizedTile>,
+    pub entity_remap: Vec<Option<(u8, u32)>>,
+}
+
+/// Intermediate entity-partitioned buckets ready for concurrent Stage 3B-2 sorting & encoding.
+pub(crate) struct TileBucket {
+    pub tile_id: u16,
+    pub grid_x: u8,
+    pub grid_y: u8,
+    pub hilbert_code: u32,
+    pub entities: Vec<XcfEntityRecord>,
+    pub lines: Vec<XcfLineRecord>,
+    pub tris: Vec<XcfTriRecord>,
+    pub texts: Vec<ResolvedTextItem>,
+    pub analytic: XcfAnalyticChunks,
+}
+
+/// Pure Stage 3B-1 output before parallel tile/LOD0 sort & XCF encoding.
+pub(crate) struct PartitionedBuckets {
+    pub head: XcfSceneHead,
+    pub grid_order: u8,
+    pub lod0_lines: Vec<XcfLineRecord>,
+    pub lod0_tris: Vec<XcfTriRecord>,
+    pub lod0_texts: Vec<ResolvedTextItem>,
+    pub lod0_images: Vec<XcfImageRecord>,
+    pub lod0_entities: Vec<XcfEntityRecord>,
+    pub lod0_analytic: XcfAnalyticChunks,
+    pub tile_buckets: Vec<TileBucket>,
     pub entity_remap: Vec<Option<(u8, u32)>>,
 }
 
@@ -488,10 +516,34 @@ pub(crate) fn partition_progressive_layout(
 }
 
 /// Partitions a layout together with its analytic geometry chunks (`ARC0`/`SEG0`/`RNG0`/`RNL0`/`RNV0`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn partition_progressive_layout_with_analytic(
     input: PartitionInput<'_>,
     analytic: XcfAnalyticChunks,
 ) -> Result<PartitionOutput, VectorizeError> {
+    let mut buckets = partition_progressive_buckets(input, analytic);
+    sort_lines_and_tris(&mut buckets.lod0_lines, &mut buckets.lod0_tris);
+    let (lod0_tile_entries, tiles) =
+        encode_progressive_tile_buckets(buckets.head, buckets.grid_order, buckets.tile_buckets, 1)?;
+    Ok(PartitionOutput {
+        lod0_lines: buckets.lod0_lines,
+        lod0_tris: buckets.lod0_tris,
+        lod0_texts: buckets.lod0_texts,
+        lod0_images: buckets.lod0_images,
+        lod0_entities: buckets.lod0_entities,
+        lod0_analytic: buckets.lod0_analytic,
+        lod0_tile_entries,
+        tiles,
+        entity_remap: buckets.entity_remap,
+    })
+}
+
+/// Stage 3B-1: selects `LOD0` tiers, Hilbert sub-chunks, pre-counts per-bucket capacities,
+/// and partitions all geometry and analytic chunks into isolated `LOD0` and `TileBucket` containers.
+pub(crate) fn partition_progressive_buckets(
+    input: PartitionInput<'_>,
+    analytic: XcfAnalyticChunks,
+) -> PartitionedBuckets {
     let n_entities = input.xcf_entities.len();
     let total_prims = input.lines.len() + input.tris.len() + input.texts.len() + input.images.len();
 
@@ -785,15 +837,124 @@ pub(crate) fn partition_progressive_layout_with_analytic(
         tile_entities_buckets.push(local_ents);
     }
 
+    // Pre-count exact per-bucket capacities using `entity_remap` so every `LOD0` and tile vector
+    // is allocated once without dynamic reallocation.
+    let mut lod0_line_cap = 0usize;
+    let mut tile_line_caps = vec![0usize; tile_count];
+    for l in &input.lines {
+        let frame_id = entity_remap
+            .get(l.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .map_or(0, |(fid, _)| fid);
+        if frame_id == 0 {
+            lod0_line_cap += 1;
+        } else {
+            tile_line_caps[(frame_id - 1) as usize] += 1;
+        }
+    }
+
+    let mut lod0_tri_cap = 0usize;
+    let mut tile_tri_caps = vec![0usize; tile_count];
+    for t in &input.tris {
+        let frame_id = entity_remap
+            .get(t.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .map_or(0, |(fid, _)| fid);
+        if frame_id == 0 {
+            lod0_tri_cap += 1;
+        } else {
+            tile_tri_caps[(frame_id - 1) as usize] += 1;
+        }
+    }
+
+    let mut lod0_text_cap = 0usize;
+    let mut tile_text_caps = vec![0usize; tile_count];
+    for txt in &input.texts {
+        let frame_id = entity_remap
+            .get(txt.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .map_or(0, |(fid, _)| fid);
+        if frame_id == 0 {
+            lod0_text_cap += 1;
+        } else {
+            tile_text_caps[(frame_id - 1) as usize] += 1;
+        }
+    }
+
+    let mut lod0_arc_cap = 0usize;
+    let mut tile_arc_caps = vec![0usize; tile_count];
+    for arc in &analytic.arcs {
+        let frame_id = entity_remap
+            .get(arc.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .map_or(0, |(fid, _)| fid);
+        if frame_id == 0 {
+            lod0_arc_cap += 1;
+        } else {
+            tile_arc_caps[(frame_id - 1) as usize] += 1;
+        }
+    }
+
+    let mut lod0_seg_cap = 0usize;
+    let mut tile_seg_caps = vec![0usize; tile_count];
+    for seg in &analytic.segs {
+        let frame_id = entity_remap
+            .get(seg.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .map_or(0, |(fid, _)| fid);
+        if frame_id == 0 {
+            lod0_seg_cap += 1;
+        } else {
+            tile_seg_caps[(frame_id - 1) as usize] += 1;
+        }
+    }
+
+    let mut lod0_ring_caps = (0usize, 0usize, 0usize);
+    let mut tile_ring_caps = vec![(0usize, 0usize, 0usize); tile_count];
+    for ring in &analytic.rings {
+        let frame_id = entity_remap
+            .get(ring.entity_idx as usize)
+            .and_then(|opt| *opt)
+            .map_or(0, |(fid, _)| fid);
+        let orig_l_start = ring.loop_start as usize;
+        let orig_l_end = orig_l_start.saturating_add(ring.loop_count as usize);
+        let Some(orig_loops) = analytic.ring_loops.get(orig_l_start..orig_l_end) else {
+            continue;
+        };
+        let mut valid_loops = 0usize;
+        let mut valid_verts = 0usize;
+        for lp in orig_loops {
+            let v_start = lp.vert_start as usize;
+            let v_end = v_start.saturating_add(lp.vert_count as usize);
+            if let Some(verts) = analytic.ring_verts.get(v_start..v_end) {
+                valid_loops += 1;
+                valid_verts += verts.len();
+            }
+        }
+        if valid_loops > 0 {
+            let caps = if frame_id == 0 {
+                &mut lod0_ring_caps
+            } else {
+                &mut tile_ring_caps[(frame_id - 1) as usize]
+            };
+            caps.0 += 1;
+            caps.1 += valid_loops;
+            caps.2 += valid_verts;
+        }
+    }
+
     // Partition all primitives strictly according to `entity_remap`.
-    let mut lod0_lines = Vec::new();
-    let mut lod0_tris = Vec::new();
-    let mut lod0_texts = Vec::new();
+    let mut lod0_lines = Vec::with_capacity(lod0_line_cap);
+    let mut lod0_tris = Vec::with_capacity(lod0_tri_cap);
+    let mut lod0_texts = Vec::with_capacity(lod0_text_cap);
     let mut lod0_images = Vec::with_capacity(input.images.len());
 
-    let mut tile_lines_buckets: Vec<Vec<XcfLineRecord>> = vec![Vec::new(); tile_count];
-    let mut tile_tris_buckets: Vec<Vec<XcfTriRecord>> = vec![Vec::new(); tile_count];
-    let mut tile_texts_buckets: Vec<Vec<ResolvedTextItem>> = vec![Vec::new(); tile_count];
+    let mut tile_lines_buckets: Vec<Vec<XcfLineRecord>> =
+        tile_line_caps.into_iter().map(Vec::with_capacity).collect();
+    let mut tile_tris_buckets: Vec<Vec<XcfTriRecord>> =
+        tile_tri_caps.into_iter().map(Vec::with_capacity).collect();
+    let mut tile_texts_buckets: Vec<Vec<ResolvedTextItem>> =
+        tile_text_caps.into_iter().map(Vec::with_capacity).collect();
 
     for mut l in input.lines {
         let (frame_id, local_idx) = entity_remap
@@ -844,9 +1005,22 @@ pub(crate) fn partition_progressive_layout_with_analytic(
         lod0_images.push(img);
     }
 
-    let mut lod0_analytic = XcfAnalyticChunks::default();
-    let mut tile_analytic_buckets: Vec<XcfAnalyticChunks> =
-        vec![XcfAnalyticChunks::default(); tile_count];
+    let mut lod0_analytic = XcfAnalyticChunks {
+        arcs: Vec::with_capacity(lod0_arc_cap),
+        segs: Vec::with_capacity(lod0_seg_cap),
+        rings: Vec::with_capacity(lod0_ring_caps.0),
+        ring_loops: Vec::with_capacity(lod0_ring_caps.1),
+        ring_verts: Vec::with_capacity(lod0_ring_caps.2),
+    };
+    let mut tile_analytic_buckets: Vec<XcfAnalyticChunks> = (0..tile_count)
+        .map(|i| XcfAnalyticChunks {
+            arcs: Vec::with_capacity(tile_arc_caps[i]),
+            segs: Vec::with_capacity(tile_seg_caps[i]),
+            rings: Vec::with_capacity(tile_ring_caps[i].0),
+            ring_loops: Vec::with_capacity(tile_ring_caps[i].1),
+            ring_verts: Vec::with_capacity(tile_ring_caps[i].2),
+        })
+        .collect();
 
     for mut arc in analytic.arcs {
         let (frame_id, local_idx) = entity_remap
@@ -917,189 +1091,246 @@ pub(crate) fn partition_progressive_layout_with_analytic(
         }
     }
 
-    // Sort `LOD0` primitives with identical batch ordering as `Compact`.
-    sort_lines_and_tris(&mut lod0_lines, &mut lod0_tris);
-
-    // Assemble and raw-encode all `K` self-contained `ProgressiveTile` frames in memory first
-    // so `TIL0.etag_xxh3 == tile_hdr.checksum_xxh3` and `TIL0.raw_byte_len` are exact.
-    let mut tiles = Vec::with_capacity(tile_count);
-    let mut lod0_tile_entries = Vec::with_capacity(tile_count);
-
-    for (tile_idx, ((tile_id, gx, gy, hcode), tile_ents)) in
+    let mut tile_buckets = Vec::with_capacity(tile_count);
+    for (tile_idx, ((tile_id, grid_x, grid_y, hilbert_code), entities)) in
         tile_meta.into_iter().zip(tile_entities_buckets).enumerate()
     {
-        let mut t_lines = core::mem::take(&mut tile_lines_buckets[tile_idx]);
-        let mut t_tris = core::mem::take(&mut tile_tris_buckets[tile_idx]);
-        let t_text_items = core::mem::take(&mut tile_texts_buckets[tile_idx]);
-        let t_analytic = core::mem::take(&mut tile_analytic_buckets[tile_idx]);
-
-        sort_lines_and_tris(&mut t_lines, &mut t_tris);
-
-        // Compute tight RTE bounding box covering all primitives and entities in this tile.
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut include = |x: f32, y: f32| {
-            if x.is_finite() && y.is_finite() {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-        };
-        for l in &t_lines {
-            include(l.p0[0], l.p0[1]);
-            include(l.p1[0], l.p1[1]);
-        }
-        for t in &t_tris {
-            include(t.v0[0], t.v0[1]);
-            include(t.v1[0], t.v1[1]);
-            include(t.v2[0], t.v2[1]);
-        }
-        for txt in &t_text_items {
-            let adv = txt.advance_units.max(0.1);
-            let ux = txt.basis_u[0] * adv;
-            let uy = txt.basis_u[1] * adv;
-            let vx = txt.basis_v[0];
-            let vy = txt.basis_v[1];
-            include(txt.anchor_rte[0], txt.anchor_rte[1]);
-            include(txt.anchor_rte[0] + ux, txt.anchor_rte[1] + uy);
-            include(txt.anchor_rte[0] + vx, txt.anchor_rte[1] + vy);
-            include(txt.anchor_rte[0] + ux + vx, txt.anchor_rte[1] + uy + vy);
-        }
-        for e in &tile_ents {
-            include(e.bbox_rte[0], e.bbox_rte[1]);
-            include(e.bbox_rte[2], e.bbox_rte[3]);
-        }
-        for s in &t_analytic.segs {
-            include(s.p0_rte[0], s.p0_rte[1]);
-            include(s.p1_rte[0], s.p1_rte[1]);
-        }
-        for a in &t_analytic.arcs {
-            let [ax0, ay0, ax1, ay1] = crate::swept_arc_bbox_f64(
-                a.center_rel_f64,
-                a.radius_f64,
-                a.start_angle_rad,
-                a.sweep_angle_rad,
-                (a.flags & xcad_core::ARC_FLAG_FULL_CIRCLE) != 0,
-            );
-            include(ax0 as f32, ay0 as f32);
-            include(ax1 as f32, ay1 as f32);
-        }
-        for r in &t_analytic.rings {
-            include(r.bbox_rte[0], r.bbox_rte[1]);
-            include(r.bbox_rte[2], r.bbox_rte[3]);
-        }
-        let bbox_rte = if min_x.is_finite() {
-            [min_x, min_y, max_x, max_y]
-        } else {
-            [0.0; 4]
-        };
-
-        // Build tile-local `STR0` only when `TXT0` is non-empty.
-        let mut tile_pool = XcfStringPool::new();
-        let mut t_texts = Vec::with_capacity(t_text_items.len());
-        for txt in t_text_items {
-            let (text_off, text_len) = tile_pool
-                .push(&txt.text)
-                .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-            let (font_off, font_len) = tile_pool
-                .push(&txt.font)
-                .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-            t_texts.push(XcfTextRecord {
-                anchor_rte: txt.anchor_rte,
-                basis_u: txt.basis_u,
-                basis_v: txt.basis_v,
-                rgba: txt.rgba,
-                layer_id: txt.layer_id,
-                viewport_id: txt.viewport_id,
-                decor_flags: txt.decor_flags,
-                order_and_flags: txt.order_and_flags,
-                text_off,
-                text_len,
-                font_off,
-                font_len,
-                entity_idx: txt.entity_idx,
-            });
-        }
-
-        let prim_count =
-            u32::try_from(t_lines.len() + t_tris.len() + t_texts.len()).unwrap_or(u32::MAX);
-        let entity_count = u32::try_from(tile_ents.len()).unwrap_or(u32::MAX);
-
-        let mut tile_scene = XcfScene::empty_model();
-        tile_scene.head = input.head;
-        tile_scene.strings = tile_pool.into_bytes();
-        tile_scene.lines = t_lines;
-        tile_scene.tris = t_tris;
-        tile_scene.texts = t_texts;
-        tile_scene.entities = tile_ents;
-
-        let xcf_raw_bytes = tile_scene
-            .encode_with_analytic(&t_analytic, XcfMode::ProgressiveTile, XcfCompression::Raw)
-            .map_err(|e| VectorizeError::Encode(format!("failed encoding tile {tile_id}: {e}")))?;
-        // Read canonical XXH3-64 checksum from XcfHeader offset 16..24 (zero-padding fixed header).
-        let mut csum_bytes = [0u8; 8];
-        csum_bytes.copy_from_slice(&xcf_raw_bytes[16..24]);
-        let etag_xxh3 = u64::from_le_bytes(csum_bytes);
-        let raw_byte_len = u32::try_from(xcf_raw_bytes.len())
-            .map_err(|_| VectorizeError::Encode("tile raw_byte_len overflow".to_string()))?;
-
-        lod0_tile_entries.push(XcfTileEntry {
-            bbox_rte,
-            hilbert_code: hcode,
-            prim_count,
-            raw_byte_len,
-            entity_count,
-            etag_xxh3,
+        tile_buckets.push(TileBucket {
             tile_id,
-            grid_x: gx,
-            grid_y: gy,
-            grid_order,
-            flags: 0,
-            reserved: [0; 2],
-        });
-
-        tiles.push(VectorizedTile {
-            tile_id,
-            grid_x: gx,
-            grid_y: gy,
-            grid_order,
-            hilbert_code: hcode,
-            bbox_rte,
-            prim_count,
-            entity_count,
-            etag_xxh3,
-            scene: tile_scene,
-            xcf_raw_bytes,
+            grid_x,
+            grid_y,
+            hilbert_code,
+            entities,
+            lines: core::mem::take(&mut tile_lines_buckets[tile_idx]),
+            tris: core::mem::take(&mut tile_tris_buckets[tile_idx]),
+            texts: core::mem::take(&mut tile_texts_buckets[tile_idx]),
+            analytic: core::mem::take(&mut tile_analytic_buckets[tile_idx]),
         });
     }
 
-    Ok(PartitionOutput {
+    PartitionedBuckets {
+        head: input.head,
+        grid_order,
         lod0_lines,
         lod0_tris,
         lod0_texts,
         lod0_images,
         lod0_entities,
         lod0_analytic,
-        lod0_tile_entries,
-        tiles,
+        tile_buckets,
         entity_remap,
-    })
+    }
 }
 
-pub(crate) fn sort_lines_and_tris(lines: &mut [XcfLineRecord], tris: &mut [XcfTriRecord]) {
-    lines.sort_by_key(|l| l.layer_id);
-    tris.sort_by_key(|t| {
-        let flags = unpack_order_flags(t.order_and_flags);
-        let is_translucent = (flags & TRI_FLAG_TRANSLUCENT) != 0;
-        if is_translucent {
-            (1u8, 0u16, unpack_draw_order(t.order_and_flags))
-        } else {
-            (0u8, t.layer_id, 0u32)
+/// Stage 3B-2: sorts, builds tile-local `STR0`, and raw-encodes all `K` isolated `TileBucket`s
+/// concurrently in exact `0..K` order using the active vectorizer thread pool.
+pub(crate) fn encode_progressive_tile_buckets(
+    head: XcfSceneHead,
+    grid_order: u8,
+    tile_buckets: Vec<TileBucket>,
+    threads: usize,
+) -> Result<(Vec<XcfTileEntry>, Vec<VectorizedTile>), VectorizeError> {
+    let tile_count = tile_buckets.len();
+    let encoded = crate::parallel::par_try_map_indexed(threads, tile_buckets, |_idx, bucket| {
+        encode_single_tile_bucket(head, grid_order, bucket, threads)
+    })?;
+    let mut lod0_tile_entries = Vec::with_capacity(tile_count);
+    let mut tiles = Vec::with_capacity(tile_count);
+    for (entry, tile) in encoded {
+        lod0_tile_entries.push(entry);
+        tiles.push(tile);
+    }
+    Ok((lod0_tile_entries, tiles))
+}
+
+fn encode_single_tile_bucket(
+    head: XcfSceneHead,
+    grid_order: u8,
+    bucket: TileBucket,
+    threads: usize,
+) -> Result<(XcfTileEntry, VectorizedTile), VectorizeError> {
+    let TileBucket {
+        tile_id,
+        grid_x: gx,
+        grid_y: gy,
+        hilbert_code: hcode,
+        entities: tile_ents,
+        lines: mut t_lines,
+        tris: mut t_tris,
+        texts: t_text_items,
+        analytic: t_analytic,
+    } = bucket;
+
+    sort_lines_and_tris_with_threads(&mut t_lines, &mut t_tris, threads);
+
+    // Compute tight RTE bounding box covering all primitives and entities in this tile.
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    let mut include = |x: f32, y: f32| {
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
         }
-    });
+    };
+    for l in &t_lines {
+        include(l.p0[0], l.p0[1]);
+        include(l.p1[0], l.p1[1]);
+    }
+    for t in &t_tris {
+        include(t.v0[0], t.v0[1]);
+        include(t.v1[0], t.v1[1]);
+        include(t.v2[0], t.v2[1]);
+    }
+    for txt in &t_text_items {
+        let adv = txt.advance_units.max(0.1);
+        let ux = txt.basis_u[0] * adv;
+        let uy = txt.basis_u[1] * adv;
+        let vx = txt.basis_v[0];
+        let vy = txt.basis_v[1];
+        include(txt.anchor_rte[0], txt.anchor_rte[1]);
+        include(txt.anchor_rte[0] + ux, txt.anchor_rte[1] + uy);
+        include(txt.anchor_rte[0] + vx, txt.anchor_rte[1] + vy);
+        include(txt.anchor_rte[0] + ux + vx, txt.anchor_rte[1] + uy + vy);
+    }
+    for e in &tile_ents {
+        include(e.bbox_rte[0], e.bbox_rte[1]);
+        include(e.bbox_rte[2], e.bbox_rte[3]);
+    }
+    for s in &t_analytic.segs {
+        include(s.p0_rte[0], s.p0_rte[1]);
+        include(s.p1_rte[0], s.p1_rte[1]);
+    }
+    for a in &t_analytic.arcs {
+        let [ax0, ay0, ax1, ay1] = crate::swept_arc_bbox_f64(
+            a.center_rel_f64,
+            a.radius_f64,
+            a.start_angle_rad,
+            a.sweep_angle_rad,
+            (a.flags & xcad_core::ARC_FLAG_FULL_CIRCLE) != 0,
+        );
+        include(ax0 as f32, ay0 as f32);
+        include(ax1 as f32, ay1 as f32);
+    }
+    for r in &t_analytic.rings {
+        include(r.bbox_rte[0], r.bbox_rte[1]);
+        include(r.bbox_rte[2], r.bbox_rte[3]);
+    }
+    let bbox_rte = if min_x.is_finite() {
+        [min_x, min_y, max_x, max_y]
+    } else {
+        [0.0; 4]
+    };
+
+    // Build tile-local `STR0` only when `TXT0` is non-empty.
+    let mut tile_pool = XcfStringPool::new();
+    let mut t_texts = Vec::with_capacity(t_text_items.len());
+    for txt in t_text_items {
+        let (text_off, text_len) = tile_pool
+            .push(&txt.text)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let (font_off, font_len) = tile_pool
+            .push(&txt.font)
+            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        t_texts.push(XcfTextRecord {
+            anchor_rte: txt.anchor_rte,
+            basis_u: txt.basis_u,
+            basis_v: txt.basis_v,
+            rgba: txt.rgba,
+            layer_id: txt.layer_id,
+            viewport_id: txt.viewport_id,
+            decor_flags: txt.decor_flags,
+            order_and_flags: txt.order_and_flags,
+            text_off,
+            text_len,
+            font_off,
+            font_len,
+            entity_idx: txt.entity_idx,
+        });
+    }
+
+    let prim_count =
+        u32::try_from(t_lines.len() + t_tris.len() + t_texts.len()).unwrap_or(u32::MAX);
+    let entity_count = u32::try_from(tile_ents.len()).unwrap_or(u32::MAX);
+
+    let mut tile_scene = XcfScene::empty_model();
+    tile_scene.head = head;
+    tile_scene.strings = tile_pool.into_bytes();
+    tile_scene.lines = t_lines;
+    tile_scene.tris = t_tris;
+    tile_scene.texts = t_texts;
+    tile_scene.entities = tile_ents;
+
+    let xcf_raw_bytes = tile_scene
+        .encode_with_analytic(&t_analytic, XcfMode::ProgressiveTile, XcfCompression::Raw)
+        .map_err(|e| VectorizeError::Encode(format!("failed encoding tile {tile_id}: {e}")))?;
+    // Read canonical XXH3-64 checksum from XcfHeader offset 16..24 (zero-padding fixed header).
+    let mut csum_bytes = [0u8; 8];
+    csum_bytes.copy_from_slice(&xcf_raw_bytes[16..24]);
+    let etag_xxh3 = u64::from_le_bytes(csum_bytes);
+    let raw_byte_len = u32::try_from(xcf_raw_bytes.len())
+        .map_err(|_| VectorizeError::Encode("tile raw_byte_len overflow".to_string()))?;
+
+    let tile_entry = XcfTileEntry {
+        bbox_rte,
+        hilbert_code: hcode,
+        prim_count,
+        raw_byte_len,
+        entity_count,
+        etag_xxh3,
+        tile_id,
+        grid_x: gx,
+        grid_y: gy,
+        grid_order,
+        flags: 0,
+        reserved: [0; 2],
+    };
+
+    let tile = VectorizedTile {
+        tile_id,
+        grid_x: gx,
+        grid_y: gy,
+        grid_order,
+        hilbert_code: hcode,
+        bbox_rte,
+        prim_count,
+        entity_count,
+        etag_xxh3,
+        scene: tile_scene,
+        xcf_raw_bytes,
+    };
+
+    Ok((tile_entry, tile))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn sort_lines_and_tris(lines: &mut [XcfLineRecord], tris: &mut [XcfTriRecord]) {
+    sort_lines_and_tris_with_threads(lines, tris, 1);
+}
+
+pub(crate) fn sort_lines_and_tris_with_threads(
+    lines: &mut [XcfLineRecord],
+    tris: &mut [XcfTriRecord],
+    threads: usize,
+) {
+    crate::parallel::par_join(
+        threads,
+        || crate::parallel::par_sort_by_key(threads, lines, |l| l.layer_id),
+        || {
+            crate::parallel::par_sort_by_key(threads, tris, |t| {
+                let flags = unpack_order_flags(t.order_and_flags);
+                let is_translucent = (flags & TRI_FLAG_TRANSLUCENT) != 0;
+                if is_translucent {
+                    (1u8, 0u16, unpack_draw_order(t.order_and_flags))
+                } else {
+                    (0u8, t.layer_id, 0u32)
+                }
+            });
+        },
+    );
 }
 
 #[cfg(test)]

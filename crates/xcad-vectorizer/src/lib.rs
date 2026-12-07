@@ -6,6 +6,7 @@
 pub mod analytic;
 pub mod cjk_metrics_table;
 pub mod linetype;
+mod parallel;
 pub mod pat;
 pub mod progressive;
 pub mod text_layout;
@@ -23,10 +24,13 @@ use crate::linetype::{
     is_patterned_linetype_with_complex, truncate_ltype_text, ComplexTextPlacement, LinetypeTable,
     LinetypeTextBudget, StyledSegment, StyledSpan, MAX_LTYPE_SINGLE_TEXT_BYTES,
 };
-use crate::pat::{clip_hatch_pattern_ocs_filtered, HatchClipOutcome, PatLibrary, ResolvedPattern};
+use crate::pat::{
+    clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap, HatchClipOutcome, PatLibrary,
+    ResolvedPattern, HATCH_LAYOUT_SEGMENT_LIMIT,
+};
 use crate::progressive::{
-    build_search_index_scene, partition_progressive_layout_with_analytic, sort_lines_and_tris,
-    PartitionInput, ResolvedTextItem,
+    build_search_index_scene, encode_progressive_tile_buckets, partition_progressive_buckets,
+    sort_lines_and_tris_with_threads, PartitionInput, ResolvedTextItem,
 };
 pub use crate::progressive::{
     normalize_raster_basename, xy_to_hilbert, HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
@@ -48,9 +52,13 @@ use crate::xclip::{
     is_wcs_aabb_strictly_inside_clip_on_plane, polygon_strictly_contains_polygon,
     subtract_polygon_2d, ClipVolume, Mat4d,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::fmt;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use xcad_core::{
     aci_to_rgba, arbitrary_axis_basis, compute_rte_origin, pack_order_and_flags, wcs_to_rte, Mat3d,
     ViewportProjection, XcfAnalyticChunks, XcfArcRecord, XcfCompression, XcfEntityRecord,
@@ -279,6 +287,75 @@ pub struct VectorizedLayout {
     pub prim_count: u32,
 }
 
+/// Microsecond stage breakdown for a single layout vectorization pass.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VectorizeStageTimings {
+    pub resource_prep_us: u64,
+    pub expand_map_us: u64,
+    pub reduce_extents_us: u64,
+    pub rte_project_us: u64,
+    pub partition_us: u64,
+    pub sort_encode_us: u64,
+    pub search_encode_us: u64,
+    pub total_us: u64,
+    pub effective_threads: usize,
+    pub shard_count: usize,
+    pub hatch_replayed_shards: usize,
+}
+
+struct StageTimer {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl StageTimer {
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_us(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
+}
+
+struct StaticVectorizerAssets {
+    fonts: TextFontResources,
+    pat_lib: PatLibrary,
+    base_ltypes: LinetypeTable,
+}
+
+fn static_vectorizer_assets() -> &'static StaticVectorizerAssets {
+    static ASSETS: OnceLock<StaticVectorizerAssets> = OnceLock::new();
+    ASSETS.get_or_init(|| StaticVectorizerAssets {
+        fonts: TextFontResources::load_open_assets(),
+        pat_lib: PatLibrary::with_defaults(),
+        base_ltypes: LinetypeTable::with_defaults(),
+    })
+}
+
+fn resolve_doc_linetypes(doc: &CadDocument) -> Cow<'static, LinetypeTable> {
+    let assets = static_vectorizer_assets();
+    if doc.linetypes.is_empty() {
+        Cow::Borrowed(&assets.base_ltypes)
+    } else {
+        let mut owned = assets.base_ltypes.clone();
+        owned.extend_from_doc(&doc.linetypes);
+        Cow::Owned(owned)
+    }
+}
+
 #[derive(Clone, Debug)]
 struct InheritedProps {
     layer: String,
@@ -473,6 +550,224 @@ struct TopLevelModelEntity {
     prim_count: usize,
 }
 
+/// Commutative, associative, cross-architecture (`x86_64` / `aarch64` / `wasm32`) signed-zero
+/// `min`: orders `-0.0 < +0.0` regardless of operand order (unlike x86 SSE2 `MINSD`).
+#[inline]
+fn min_f64_signed(a: f64, b: f64) -> f64 {
+    if a < b || (a == b && a.is_sign_negative()) {
+        a
+    } else {
+        b
+    }
+}
+
+/// Commutative, associative, cross-architecture (`x86_64` / `aarch64` / `wasm32`) signed-zero
+/// `max`: orders `-0.0 < +0.0` regardless of operand order (unlike x86 SSE2 `MAXSD`).
+#[inline]
+fn max_f64_signed(a: f64, b: f64) -> f64 {
+    if a > b || (a == b && a.is_sign_positive()) {
+        a
+    } else {
+        b
+    }
+}
+
+const ABORT_HINT_PRIM_BATCH: usize = 1_024;
+const ABORT_HINT_BLOCK_BATCH: usize = 256;
+
+/// Relaxed cross-shard budget abort hint so parallel workers exit early on MINSERT/primitive bombs.
+/// Exact deterministic error reporting is always adjudicated sequentially during shard reduction.
+struct SharedBudgetAbortHint {
+    aborted: AtomicBool,
+    prims: AtomicUsize,
+    transient_chords: AtomicUsize,
+    analytic: AtomicUsize,
+    blocks: AtomicUsize,
+    chr_boxes: AtomicUsize,
+    hatch_segs: AtomicU64,
+    max_primitives: usize,
+    max_blocks: usize,
+}
+
+impl SharedBudgetAbortHint {
+    #[allow(clippy::too_many_arguments)]
+    fn with_prefix(
+        prefix_prims: usize,
+        prefix_analytic: usize,
+        prefix_blocks: usize,
+        prefix_chr_boxes: usize,
+        prefix_hatch: u64,
+        max_primitives: usize,
+        max_blocks: usize,
+    ) -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            prims: AtomicUsize::new(prefix_prims),
+            transient_chords: AtomicUsize::new(0),
+            analytic: AtomicUsize::new(prefix_analytic),
+            blocks: AtomicUsize::new(prefix_blocks),
+            chr_boxes: AtomicUsize::new(prefix_chr_boxes),
+            hatch_segs: AtomicU64::new(prefix_hatch),
+            max_primitives,
+            max_blocks,
+        }
+    }
+
+    #[inline]
+    fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn trigger_abort(&self) {
+        self.aborted.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn charge_prims(&self, delta: usize) -> bool {
+        if delta > 0
+            && self
+                .prims
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+                .saturating_add(self.transient_chords.load(Ordering::Relaxed))
+                > self.max_primitives
+        {
+            self.trigger_abort();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn charge_transient_chords(&self, delta: usize) -> bool {
+        if delta == 0 {
+            return self.is_aborted();
+        }
+        let new_transient = self
+            .transient_chords
+            .fetch_add(delta, Ordering::Relaxed)
+            .saturating_add(delta);
+        if self
+            .prims
+            .load(Ordering::Relaxed)
+            .saturating_add(new_transient)
+            > self.max_primitives
+        {
+            self.trigger_abort();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn release_transient_chords(&self, delta: usize) {
+        if delta > 0 {
+            self.transient_chords.fetch_sub(delta, Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn charge_analytic(&self, delta: usize) -> bool {
+        if delta > 0
+            && self
+                .analytic
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+                > self.max_primitives
+        {
+            self.trigger_abort();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn charge_blocks(&self, delta: usize) -> bool {
+        if delta > 0
+            && self
+                .blocks
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+                > self.max_blocks
+        {
+            self.trigger_abort();
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn charge_chr_boxes(&self, delta: usize) -> bool {
+        if delta > 0
+            && self
+                .chr_boxes
+                .fetch_add(delta, Ordering::Relaxed)
+                .saturating_add(delta)
+                > MAX_SEARCH_CHAR_BOXES
+        {
+            self.trigger_abort();
+            return true;
+        }
+        false
+    }
+}
+
+/// RAII guard charging live transient `VarWidthChord` buffers across concurrent parallel workers
+/// in `ABORT_HINT_PRIM_BATCH` steps and releasing the charge as soon as the buffer drops.
+struct TransientChordTracker {
+    hint: Option<Arc<SharedBudgetAbortHint>>,
+    charged: usize,
+    pending: usize,
+}
+
+impl TransientChordTracker {
+    #[inline]
+    fn new(hint: Option<Arc<SharedBudgetAbortHint>>) -> Self {
+        Self {
+            hint,
+            charged: 0,
+            pending: 0,
+        }
+    }
+
+    #[inline]
+    fn record_chord(&mut self) -> Result<(), VectorizeError> {
+        let Some(hint) = &self.hint else {
+            return Ok(());
+        };
+        self.pending = self.pending.saturating_add(1);
+        if self.pending >= ABORT_HINT_PRIM_BATCH {
+            if hint.is_aborted() {
+                return Err(VectorizeError::BudgetExceeded(
+                    "parallel shard aborted by shared budget hint".to_string(),
+                ));
+            }
+            let d = std::mem::take(&mut self.pending);
+            self.charged = self.charged.saturating_add(d);
+            if hint.charge_transient_chords(d) {
+                return Err(VectorizeError::BudgetExceeded(
+                    "parallel shard aborted by shared budget hint".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for TransientChordTracker {
+    fn drop(&mut self) {
+        if self.charged > 0 {
+            if let Some(hint) = &self.hint {
+                hint.release_transient_chords(self.charged);
+            }
+        }
+    }
+}
+
+/// Layout-scoped shared negative cache for empty proxy stubs across parallel shards.
+type SharedEmptyProxyStubs = Arc<RwLock<HashSet<(usize, usize)>>>;
+
 struct LayoutCollector {
     lines: Vec<RawLinePrim>,
     wide_centerlines: Vec<RawWideCenterline>,
@@ -495,6 +790,14 @@ struct LayoutCollector {
     expanded_blocks: usize,
     max_primitives: usize,
     max_blocks: usize,
+    /// Prefix offset for sequential single-unit budget replay (`0` on normal runs).
+    prim_budget_offset: usize,
+    /// Prefix offset for sequential single-unit analytic budget replay (`0` on normal runs).
+    analytic_budget_offset: usize,
+    /// Peak transient primitive demand (`total_prims + transient_chords`) observed within a shard,
+    /// ensuring clipped/culled variable-width polylines still trigger exact budget replay when
+    /// `cum_prims + peak_prim_demand > max_primitives`.
+    peak_prim_demand: usize,
     min_x: f64,
     min_y: f64,
     max_x: f64,
@@ -506,9 +809,15 @@ struct LayoutCollector {
     /// Per-layout cumulative hatch segment counter for Guard 2 (`800,000` circuit breaker).
     /// Strictly scoped to a single layout pass for 100% deterministic XCF output.
     cumulative_hatch_segments: u64,
+    /// Peak Guard-2 non-exempt probe observed within a parallel shard (`0` if never probed).
+    hatch_peak_probe: u64,
+    /// Set when a parallel worker deferred a patterned hatch via wave-wide shared hatch cap.
+    needs_hatch_replay: bool,
     /// Cache of `(proxy_graphics.as_ptr() as usize, len)` stubs that decoded to 0 entities,
     /// preventing repeated decoding of unrenderable proxy stubs on every `INSERT`.
     empty_proxy_stubs: HashSet<(usize, usize)>,
+    /// Layout-scoped shared negative cache for empty proxy stubs across parallel shards.
+    shared_empty_proxy_stubs: Option<SharedEmptyProxyStubs>,
     /// Cumulative `CHR0` character box counter enforcing `MAX_SEARCH_CHAR_BOXES`.
     total_search_char_boxes: usize,
     /// Active nested `XCLIP` (`SPATIAL_FILTER`) clip stack in Model WCS coordinates.
@@ -518,6 +827,16 @@ struct LayoutCollector {
     /// Deferred Paper-Space viewport projection applied AFTER Model-WCS `XCLIP` clipping.
     /// Stores `(proj, [a, b, c])` where `z(wx, wy) = a * wx + b * wy + c`.
     deferred_proj: Option<(ViewportProjection, [f64; 3])>,
+    /// Optional relaxed cross-shard abort hint active only during parallel Stage 1 workers.
+    abort_hint: Option<Arc<SharedBudgetAbortHint>>,
+    /// Per-shard uncharged primitive count pending batched flush to `abort_hint`.
+    uncharged_prims: usize,
+    /// Per-shard uncharged analytic record count pending batched flush to `abort_hint`.
+    uncharged_analytic: usize,
+    /// Per-shard uncharged expanded block count pending batched flush to `abort_hint`.
+    uncharged_blocks: usize,
+    /// Per-shard uncharged `CHR0` box count pending batched flush to `abort_hint`.
+    uncharged_chr_boxes: usize,
 }
 
 impl LayoutCollector {
@@ -541,6 +860,9 @@ impl LayoutCollector {
             expanded_blocks: 0,
             max_primitives,
             max_blocks,
+            prim_budget_offset: 0,
+            analytic_budget_offset: 0,
+            peak_prim_demand: 0,
             min_x: 0.0,
             min_y: 0.0,
             max_x: 0.0,
@@ -548,11 +870,107 @@ impl LayoutCollector {
             has_extents: false,
             active_cull_aabb: None,
             cumulative_hatch_segments: 0,
+            hatch_peak_probe: 0,
+            needs_hatch_replay: false,
             empty_proxy_stubs: HashSet::new(),
+            shared_empty_proxy_stubs: None,
             total_search_char_boxes: 0,
             clip_stack: Vec::new(),
             active_z_plane: [0.0, 0.0, 0.0],
             deferred_proj: None,
+            abort_hint: None,
+            uncharged_prims: 0,
+            uncharged_analytic: 0,
+            uncharged_blocks: 0,
+            uncharged_chr_boxes: 0,
+        }
+    }
+
+    fn new_shard(
+        max_primitives: usize,
+        max_blocks: usize,
+        cumulative_hatch_segments: u64,
+        abort_hint: Option<Arc<SharedBudgetAbortHint>>,
+        shared_empty_proxy_stubs: Option<SharedEmptyProxyStubs>,
+    ) -> Self {
+        let mut c = Self::new(max_primitives, max_blocks);
+        c.next_order = 0;
+        c.cumulative_hatch_segments = cumulative_hatch_segments;
+        c.abort_hint = abort_hint;
+        c.shared_empty_proxy_stubs = shared_empty_proxy_stubs;
+        c
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_replay_shard(
+        max_primitives: usize,
+        max_blocks: usize,
+        prim_offset: usize,
+        analytic_offset: usize,
+        expanded_blocks: usize,
+        total_search_char_boxes: usize,
+        cumulative_hatch_segments: u64,
+        shared_empty_proxy_stubs: Option<SharedEmptyProxyStubs>,
+    ) -> Self {
+        let mut c = Self::new(max_primitives, max_blocks);
+        c.next_order = 0;
+        c.prim_budget_offset = prim_offset;
+        c.analytic_budget_offset = analytic_offset;
+        c.expanded_blocks = expanded_blocks;
+        c.total_search_char_boxes = total_search_char_boxes;
+        c.cumulative_hatch_segments = cumulative_hatch_segments;
+        c.shared_empty_proxy_stubs = shared_empty_proxy_stubs;
+        c
+    }
+
+    #[inline]
+    fn is_empty_proxy_stub(&mut self, key: (usize, usize)) -> bool {
+        if self.empty_proxy_stubs.contains(&key) {
+            return true;
+        }
+        if let Some(shared) = &self.shared_empty_proxy_stubs {
+            let hit = shared
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&key);
+            if hit {
+                self.empty_proxy_stubs.insert(key);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn mark_empty_proxy_stub(&mut self, key: (usize, usize)) {
+        self.empty_proxy_stubs.insert(key);
+        if let Some(shared) = &self.shared_empty_proxy_stubs {
+            shared
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(key);
+        }
+    }
+
+    #[inline]
+    fn flush_abort_hint_remainders(&mut self) {
+        if let Some(hint) = &self.abort_hint {
+            if self.uncharged_prims > 0 {
+                let d = std::mem::take(&mut self.uncharged_prims);
+                hint.charge_prims(d);
+            }
+            if self.uncharged_analytic > 0 {
+                let d = std::mem::take(&mut self.uncharged_analytic);
+                hint.charge_analytic(d);
+            }
+            if self.uncharged_blocks > 0 {
+                let d = std::mem::take(&mut self.uncharged_blocks);
+                hint.charge_blocks(d);
+            }
+            if self.uncharged_chr_boxes > 0 {
+                let d = std::mem::take(&mut self.uncharged_chr_boxes);
+                hint.charge_chr_boxes(d);
+            }
         }
     }
 
@@ -579,12 +997,47 @@ impl LayoutCollector {
         self.lines.len() + self.tris.len() + self.texts.len() + self.images.len()
     }
 
-    fn check_prim_budget(&self, extra: usize) -> Result<(), VectorizeError> {
-        if self.total_prims().saturating_add(extra) > self.max_primitives {
+    #[inline]
+    fn remaining_prim_budget(&self) -> usize {
+        self.max_primitives
+            .saturating_sub(self.prim_budget_offset.saturating_add(self.total_prims()))
+    }
+
+    #[inline]
+    fn record_prim_demand(&mut self, extra_demand: usize) {
+        let demand = self.total_prims().saturating_add(extra_demand);
+        if demand > self.peak_prim_demand {
+            self.peak_prim_demand = demand;
+        }
+    }
+
+    fn check_prim_budget(&mut self, extra: usize) -> Result<(), VectorizeError> {
+        if self
+            .prim_budget_offset
+            .saturating_add(self.total_prims())
+            .saturating_add(extra)
+            > self.max_primitives
+        {
             return Err(VectorizeError::BudgetExceeded(format!(
                 "layout primitive count exceeded safety cap ({})",
                 self.max_primitives
             )));
+        }
+        if let Some(hint) = &self.abort_hint {
+            if hint.is_aborted() {
+                return Err(VectorizeError::BudgetExceeded(
+                    "parallel shard aborted by shared budget hint".to_string(),
+                ));
+            }
+            self.uncharged_prims = self.uncharged_prims.saturating_add(extra);
+            if self.uncharged_prims >= ABORT_HINT_PRIM_BATCH {
+                let d = std::mem::take(&mut self.uncharged_prims);
+                if hint.charge_prims(d) {
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -593,13 +1046,61 @@ impl LayoutCollector {
         self.arcs.len() + self.snap_segs.len() + self.rings.len() + self.total_ring_verts
     }
 
-    fn check_analytic_budget(&self, extra: usize) -> Result<(), VectorizeError> {
-        if self.total_analytic_records().saturating_add(extra) > self.max_primitives {
+    fn check_analytic_budget(&mut self, extra: usize) -> Result<(), VectorizeError> {
+        if self
+            .analytic_budget_offset
+            .saturating_add(self.total_analytic_records())
+            .saturating_add(extra)
+            > self.max_primitives
+        {
             return Err(VectorizeError::BudgetExceeded(format!(
                 "layout analytic geometry record count exceeded safety cap ({})",
                 self.max_primitives
             )));
         }
+        if let Some(hint) = &self.abort_hint {
+            if hint.is_aborted() {
+                return Err(VectorizeError::BudgetExceeded(
+                    "parallel shard aborted by shared budget hint".to_string(),
+                ));
+            }
+            self.uncharged_analytic = self.uncharged_analytic.saturating_add(extra);
+            if self.uncharged_analytic >= ABORT_HINT_PRIM_BATCH {
+                let d = std::mem::take(&mut self.uncharged_analytic);
+                if hint.charge_analytic(d) {
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reserve_search_char_boxes(&mut self, extra: usize) -> Result<(), VectorizeError> {
+        let next_chr = self.total_search_char_boxes.saturating_add(extra);
+        if next_chr > MAX_SEARCH_CHAR_BOXES {
+            return Err(VectorizeError::BudgetExceeded(format!(
+                "layout search CHR0 char box count exceeded safety cap ({MAX_SEARCH_CHAR_BOXES})"
+            )));
+        }
+        if let Some(hint) = &self.abort_hint {
+            if hint.is_aborted() {
+                return Err(VectorizeError::BudgetExceeded(
+                    "parallel shard aborted by shared budget hint".to_string(),
+                ));
+            }
+            self.uncharged_chr_boxes = self.uncharged_chr_boxes.saturating_add(extra);
+            if self.uncharged_chr_boxes >= ABORT_HINT_PRIM_BATCH {
+                let d = std::mem::take(&mut self.uncharged_chr_boxes);
+                if hint.charge_chr_boxes(d) {
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+            }
+        }
+        self.total_search_char_boxes = next_chr;
         Ok(())
     }
 
@@ -981,6 +1482,22 @@ impl LayoutCollector {
                 self.max_blocks
             )));
         }
+        if let Some(hint) = &self.abort_hint {
+            if hint.is_aborted() {
+                return Err(VectorizeError::BudgetExceeded(
+                    "parallel shard aborted by shared budget hint".to_string(),
+                ));
+            }
+            self.uncharged_blocks = self.uncharged_blocks.saturating_add(1);
+            if self.uncharged_blocks >= ABORT_HINT_BLOCK_BATCH {
+                let d = std::mem::take(&mut self.uncharged_blocks);
+                if hint.charge_blocks(d) {
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1001,17 +1518,17 @@ impl LayoutCollector {
             self.max_y = p[1];
             self.has_extents = true;
         } else {
-            self.min_x = self.min_x.min(p[0]);
-            self.max_x = self.max_x.max(p[0]);
-            self.min_y = self.min_y.min(p[1]);
-            self.max_y = self.max_y.max(p[1]);
+            self.min_x = min_f64_signed(self.min_x, p[0]);
+            self.max_x = max_f64_signed(self.max_x, p[0]);
+            self.min_y = min_f64_signed(self.min_y, p[1]);
+            self.max_y = max_f64_signed(self.max_y, p[1]);
         }
         match &mut self.active_top_level_bbox {
             Some(b) => {
-                b[0] = b[0].min(p[0]);
-                b[1] = b[1].min(p[1]);
-                b[2] = b[2].max(p[0]);
-                b[3] = b[3].max(p[1]);
+                b[0] = min_f64_signed(b[0], p[0]);
+                b[1] = min_f64_signed(b[1], p[1]);
+                b[2] = max_f64_signed(b[2], p[0]);
+                b[3] = max_f64_signed(b[3], p[1]);
             }
             None => {
                 self.active_top_level_bbox = Some([p[0], p[1], p[0], p[1]]);
@@ -1733,10 +2250,73 @@ pub fn vectorize_single_layout_bundle(
     layout_idx: usize,
     opts: &VectorizeOptions,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
-    let fonts = TextFontResources::load_open_assets();
-    let pat_lib = PatLibrary::with_defaults();
-    let mut ltypes = LinetypeTable::with_defaults();
-    ltypes.extend_from_doc(&doc.linetypes);
+    let (bundle, _timings) =
+        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None)?;
+    Ok(bundle)
+}
+
+/// Vectorizes a single layout (by index in `doc.layouts`) using an explicit worker thread count.
+pub fn vectorize_single_layout_bundle_with_threads(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+    threads: usize,
+) -> Result<VectorizedLayoutBundle, VectorizeError> {
+    let (bundle, _timings) =
+        vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, Some(threads), None)?;
+    Ok(bundle)
+}
+
+/// Vectorizes a single layout (by index in `doc.layouts`) and returns both the `VectorizedLayoutBundle`
+/// and a 7-stage microsecond timing breakdown (`VectorizeStageTimings`).
+pub fn vectorize_single_layout_bundle_profiled(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
+    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, None, None)
+}
+
+/// Vectorizes a single layout (by index in `doc.layouts`) using an explicit worker thread count
+/// and returns both the `VectorizedLayoutBundle` and `VectorizeStageTimings`.
+pub fn vectorize_single_layout_bundle_profiled_with_threads(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+    threads: usize,
+) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
+    vectorize_single_layout_bundle_profiled_inner(doc, layout_idx, opts, Some(threads), None)
+}
+
+/// Test-only hook allowing randomized micro-batch size fuzzing against the single-thread oracle.
+#[doc(hidden)]
+pub fn vectorize_single_layout_bundle_with_batch_size_for_test(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+    threads: usize,
+    micro_batch_size: usize,
+) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
+    vectorize_single_layout_bundle_profiled_inner(
+        doc,
+        layout_idx,
+        opts,
+        Some(threads),
+        Some(micro_batch_size.max(1)),
+    )
+}
+
+fn vectorize_single_layout_bundle_profiled_inner(
+    doc: &CadDocument,
+    layout_idx: usize,
+    opts: &VectorizeOptions,
+    explicit_threads: Option<usize>,
+    force_parallel_batch_size: Option<usize>,
+) -> Result<(VectorizedLayoutBundle, VectorizeStageTimings), VectorizeError> {
+    let total_timer = StageTimer::start();
+    let prep_timer = StageTimer::start();
+    let assets = static_vectorizer_assets();
+    let ltypes = resolve_doc_linetypes(doc);
     let (ordered_layers, layer_index, xclip_noplot_layer_id) = build_layer_table(doc);
     let style_map: HashMap<String, &xcad_dwg_sandbox::CadTextStyle> = doc
         .styles
@@ -1766,22 +2346,38 @@ pub fn vectorize_single_layout_bundle(
             doc.layouts.len()
         )));
     };
-    vectorize_single_layout_bundle_inner(
-        doc,
-        layout,
-        layout_idx as u16,
-        model_entities,
-        &ordered_layers,
-        &layer_index,
-        xclip_noplot_layer_id,
-        &ltypes,
-        &pat_lib,
-        &style_map,
-        &fonts,
-        opts,
-        MAX_LAYOUT_PRIMITIVES,
-        MAX_EXPANDED_BLOCKS,
-    )
+    let resource_prep_us = prep_timer.elapsed_us();
+    let (bundle, mut timings) =
+        parallel::with_vectorizer_pool(explicit_threads, |effective_threads| {
+            let mut timings = VectorizeStageTimings {
+                resource_prep_us,
+                effective_threads,
+                shard_count: 1,
+                ..VectorizeStageTimings::default()
+            };
+            let bundle = vectorize_single_layout_bundle_inner(
+                doc,
+                layout,
+                layout_idx as u16,
+                model_entities,
+                &ordered_layers,
+                &layer_index,
+                xclip_noplot_layer_id,
+                &ltypes,
+                &assets.pat_lib,
+                &style_map,
+                &assets.fonts,
+                opts,
+                MAX_LAYOUT_PRIMITIVES,
+                MAX_EXPANDED_BLOCKS,
+                effective_threads,
+                force_parallel_batch_size,
+                Some(&mut timings),
+            )?;
+            Ok::<_, VectorizeError>((bundle, timings))
+        })?;
+    timings.total_us = total_timer.elapsed_us();
+    Ok((bundle, timings))
 }
 
 type LayerTableMap = HashMap<String, (u16, CadLayer)>;
@@ -1854,6 +2450,22 @@ fn build_layer_table(doc: &CadDocument) -> (Vec<CadLayer>, LayerTableMap, Option
     (ordered_layers, layer_index, xclip_noplot_layer_id)
 }
 
+/// Vectorizes all layouts of a `CadDocument` into `VectorizedLayoutBundle`s using an explicit
+/// worker thread count.
+pub fn vectorize_document_bundles_with_threads(
+    doc: &CadDocument,
+    opts: &VectorizeOptions,
+    threads: usize,
+) -> Result<Vec<VectorizedLayoutBundle>, VectorizeError> {
+    vectorize_document_bundles_with_budgets_and_threads(
+        doc,
+        opts,
+        MAX_LAYOUT_PRIMITIVES,
+        MAX_EXPANDED_BLOCKS,
+        threads,
+    )
+}
+
 /// Vectorizes all layouts of a `CadDocument` into `VectorizedLayoutBundle`s with explicit safety budgets.
 pub fn vectorize_document_bundles_with_budgets(
     doc: &CadDocument,
@@ -1861,10 +2473,36 @@ pub fn vectorize_document_bundles_with_budgets(
     max_primitives: usize,
     max_blocks: usize,
 ) -> Result<Vec<VectorizedLayoutBundle>, VectorizeError> {
-    let fonts = TextFontResources::load_open_assets();
-    let pat_lib = PatLibrary::with_defaults();
-    let mut ltypes = LinetypeTable::with_defaults();
-    ltypes.extend_from_doc(&doc.linetypes);
+    vectorize_document_bundles_with_budgets_inner(doc, opts, max_primitives, max_blocks, None)
+}
+
+/// Vectorizes all layouts of a `CadDocument` into `VectorizedLayoutBundle`s with explicit safety
+/// budgets and worker thread count.
+pub fn vectorize_document_bundles_with_budgets_and_threads(
+    doc: &CadDocument,
+    opts: &VectorizeOptions,
+    max_primitives: usize,
+    max_blocks: usize,
+    threads: usize,
+) -> Result<Vec<VectorizedLayoutBundle>, VectorizeError> {
+    vectorize_document_bundles_with_budgets_inner(
+        doc,
+        opts,
+        max_primitives,
+        max_blocks,
+        Some(threads),
+    )
+}
+
+fn vectorize_document_bundles_with_budgets_inner(
+    doc: &CadDocument,
+    opts: &VectorizeOptions,
+    max_primitives: usize,
+    max_blocks: usize,
+    explicit_threads: Option<usize>,
+) -> Result<Vec<VectorizedLayoutBundle>, VectorizeError> {
+    let assets = static_vectorizer_assets();
+    let ltypes = resolve_doc_linetypes(doc);
 
     let (ordered_layers, layer_index, xclip_noplot_layer_id) = build_layer_table(doc);
 
@@ -1883,54 +2521,748 @@ pub fn vectorize_document_bundles_with_budgets(
 
     let layouts_to_build: Vec<&CadLayout> = doc.layouts.iter().collect();
 
-    let mut results = Vec::new();
-    for (layout_idx, layout) in layouts_to_build.iter().enumerate() {
-        let bundle = vectorize_single_layout_bundle_inner(
-            doc,
-            layout,
-            layout_idx as u16,
-            model_entities,
-            &ordered_layers,
-            &layer_index,
-            xclip_noplot_layer_id,
-            &ltypes,
-            &pat_lib,
-            &style_map,
-            &fonts,
-            opts,
-            max_primitives,
-            max_blocks,
-        )?;
-        results.push(bundle);
+    parallel::with_vectorizer_pool(explicit_threads, |effective_threads| {
+        let mut results = Vec::new();
+        for (layout_idx, layout) in layouts_to_build.iter().enumerate() {
+            let bundle = vectorize_single_layout_bundle_inner(
+                doc,
+                layout,
+                layout_idx as u16,
+                model_entities,
+                &ordered_layers,
+                &layer_index,
+                xclip_noplot_layer_id,
+                &ltypes,
+                &assets.pat_lib,
+                &style_map,
+                &assets.fonts,
+                opts,
+                max_primitives,
+                max_blocks,
+                effective_threads,
+                None,
+                None,
+            )?;
+            results.push(bundle);
+        }
+
+        if results.is_empty() {
+            let empty = CadLayout {
+                name: "Model".to_string(),
+                block_name: "*Model_Space".to_string(),
+                is_paper: false,
+                tab_order: 0,
+                entities: Vec::new(),
+            };
+            results.push(vectorize_single_layout_bundle_inner(
+                doc,
+                &empty,
+                0,
+                &[],
+                &ordered_layers,
+                &layer_index,
+                xclip_noplot_layer_id,
+                &ltypes,
+                &assets.pat_lib,
+                &style_map,
+                &assets.fonts,
+                opts,
+                max_primitives,
+                max_blocks,
+                effective_threads,
+                None,
+                None,
+            )?);
+        }
+
+        Ok(results)
+    })
+}
+
+const DEFAULT_MICRO_BATCH_SIZE: usize = 32;
+
+#[derive(Clone, Debug)]
+enum WorkUnit {
+    Model(Range<usize>),
+    PaperViewport {
+        vp_idx: usize,
+        entity_range: Range<usize>,
+    },
+    PaperDirect(Range<usize>),
+}
+
+struct PaperViewportPrep {
+    vp_id: u8,
+    proj: ViewportProjection,
+    cull_aabb: Option<[f64; 4]>,
+    frozen_layers: HashSet<String>,
+}
+
+enum ShardOutcome {
+    Ready(Box<LayoutCollector>),
+    NeedsHatchReplay,
+    NeedsReplay,
+}
+
+#[inline]
+fn is_heavy_entity(ent: &CadEntity, doc: &CadDocument) -> bool {
+    match &ent.kind {
+        CadEntityKind::Insert {
+            block_name,
+            num_rows,
+            num_cols,
+            ..
+        } => {
+            if (*num_rows).max(1).saturating_mul((*num_cols).max(1)) > 1 {
+                return true;
+            }
+            match doc.blocks.get(block_name) {
+                Some(block) => {
+                    block.entities.len() > 16
+                        || block.entities.iter().any(|child| {
+                            matches!(
+                                child.kind,
+                                CadEntityKind::Insert { .. }
+                                    | CadEntityKind::Hatch { .. }
+                                    | CadEntityKind::CustomProxy(_)
+                            )
+                        })
+                }
+                None => true,
+            }
+        }
+        CadEntityKind::MText { raw_text, .. } => raw_text.len() > 128,
+        CadEntityKind::Spline {
+            control_points,
+            fit_points,
+            ..
+        } => control_points.len().saturating_add(fit_points.len()) > 32,
+        CadEntityKind::CustomProxy(proxy) => !proxy.proxy_graphics.is_empty(),
+        CadEntityKind::Hatch {
+            is_solid, loops, ..
+        } => !*is_solid || loops.iter().map(|l| l.vertices.len()).sum::<usize>() > 128,
+        CadEntityKind::LwPolyline { vertices, .. } => vertices.len() > 128,
+        CadEntityKind::Wipeout { boundary, .. } => boundary.len() > 128,
+        _ => false,
+    }
+}
+
+fn build_slice_ranges(
+    doc: &CadDocument,
+    entities: &[CadEntity],
+    batch_size: usize,
+) -> Vec<Range<usize>> {
+    let step = batch_size.max(1);
+    let mut ranges = Vec::new();
+    let mut batch_start = 0usize;
+    for (idx, ent) in entities.iter().enumerate() {
+        if is_heavy_entity(ent, doc) {
+            if batch_start < idx {
+                ranges.push(batch_start..idx);
+            }
+            ranges.push(idx..(idx + 1));
+            batch_start = idx + 1;
+        } else if idx - batch_start >= step {
+            ranges.push(batch_start..idx);
+            batch_start = idx;
+        }
+    }
+    if batch_start < entities.len() {
+        ranges.push(batch_start..entities.len());
+    }
+    ranges
+}
+
+/// Compact lazy work-unit schedule avoiding eager `vp_count * model_ranges` materialization.
+struct WorkUnitSchedule {
+    is_paper: bool,
+    vp_count: usize,
+    model_ranges: Vec<Range<usize>>,
+    direct_ranges: Vec<Range<usize>>,
+}
+
+impl WorkUnitSchedule {
+    fn build(
+        doc: &CadDocument,
+        is_paper: bool,
+        vp_count: usize,
+        model_entities: &[CadEntity],
+        layout_entities: &[CadEntity],
+        batch_size: usize,
+    ) -> Self {
+        if is_paper {
+            let model_ranges = if vp_count > 0 {
+                build_slice_ranges(doc, model_entities, batch_size)
+            } else {
+                Vec::new()
+            };
+            let direct_ranges = build_slice_ranges(doc, layout_entities, batch_size);
+            Self {
+                is_paper: true,
+                vp_count,
+                model_ranges,
+                direct_ranges,
+            }
+        } else {
+            let direct_ranges = build_slice_ranges(doc, layout_entities, batch_size);
+            Self {
+                is_paper: false,
+                vp_count: 0,
+                model_ranges: Vec::new(),
+                direct_ranges,
+            }
+        }
     }
 
-    if results.is_empty() {
-        let empty = CadLayout {
-            name: "Model".to_string(),
-            block_name: "*Model_Space".to_string(),
-            is_paper: false,
-            tab_order: 0,
-            entities: Vec::new(),
+    #[inline]
+    fn len(&self) -> usize {
+        if self.is_paper {
+            self.vp_count
+                .saturating_mul(self.model_ranges.len())
+                .saturating_add(self.direct_ranges.len())
+        } else {
+            self.direct_ranges.len()
+        }
+    }
+
+    #[inline]
+    fn unit_at(&self, idx: usize) -> WorkUnit {
+        if self.is_paper {
+            let model_len = self.model_ranges.len();
+            let vp_total = self.vp_count.saturating_mul(model_len);
+            if idx < vp_total {
+                let vp_idx = idx / model_len;
+                let r_idx = idx % model_len;
+                WorkUnit::PaperViewport {
+                    vp_idx,
+                    entity_range: self.model_ranges[r_idx].clone(),
+                }
+            } else {
+                WorkUnit::PaperDirect(self.direct_ranges[idx - vp_total].clone())
+            }
+        } else {
+            WorkUnit::Model(self.direct_ranges[idx].clone())
+        }
+    }
+}
+
+#[derive(Default)]
+struct ReduceProgress {
+    cum_prims: usize,
+    cum_analytic: usize,
+    cum_blocks: usize,
+    cum_chr: usize,
+    cum_hatch: u64,
+    hatch_replayed_shards: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_work_unit(
+    unit: &WorkUnit,
+    doc: &CadDocument,
+    layout: &CadLayout,
+    model_entities: &[CadEntity],
+    vp_preps: &[PaperViewportPrep],
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+    xclip_noplot_layer_id: Option<u16>,
+    ltypes: &LinetypeTable,
+    pat_lib: &PatLibrary,
+    style_map: &HashMap<String, &xcad_dwg_sandbox::CadTextStyle>,
+    fonts: &TextFontResources,
+    opts: &VectorizeOptions,
+    no_frozen: &HashSet<String>,
+    collector: &mut LayoutCollector,
+) -> Result<(), VectorizeError> {
+    let inherited = InheritedProps {
+        layer: "0".to_string(),
+        color: CadColor::Aci(7),
+        alpha: 255,
+        lineweight: CadLineweight::Default,
+        linetype: "CONTINUOUS".to_string(),
+    };
+    match unit {
+        WorkUnit::Model(range) => {
+            let ctx = EmitContext {
+                doc,
+                layer_index,
+                xclip_noplot_layer_id,
+                ltypes,
+                pat_lib,
+                style_map,
+                fonts,
+                raster_hashes: &opts.raster_hashes,
+                is_paper_layout: false,
+                viewport_id: 0,
+                projection: None,
+                frozen_layers: no_frozen,
+            };
+            for ent in &layout.entities[range.clone()] {
+                if collector
+                    .abort_hint
+                    .as_ref()
+                    .is_some_and(|h| h.is_aborted())
+                {
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+                collector.active_top_level_bbox = None;
+                let start_prims = collector.total_prims();
+                emit_entity(
+                    &ctx,
+                    ent,
+                    Mat3d::identity(),
+                    (1.0, 0.0),
+                    &inherited,
+                    0,
+                    collector,
+                )?;
+                let prim_count = collector.total_prims().saturating_sub(start_prims);
+                if prim_count > 0 {
+                    if let Some(bbox) = collector.active_top_level_bbox.take() {
+                        collector
+                            .top_level_model_entities
+                            .push(TopLevelModelEntity { bbox, prim_count });
+                    }
+                }
+            }
+        }
+        WorkUnit::PaperViewport {
+            vp_idx,
+            entity_range,
+        } => {
+            let vp = &vp_preps[*vp_idx];
+            collector.active_cull_aabb = vp.cull_aabb;
+            let ctx = EmitContext {
+                doc,
+                layer_index,
+                xclip_noplot_layer_id,
+                ltypes,
+                pat_lib,
+                style_map,
+                fonts,
+                raster_hashes: &opts.raster_hashes,
+                is_paper_layout: true,
+                viewport_id: vp.vp_id,
+                projection: Some(vp.proj),
+                frozen_layers: &vp.frozen_layers,
+            };
+            for ent in &model_entities[entity_range.clone()] {
+                if collector
+                    .abort_hint
+                    .as_ref()
+                    .is_some_and(|h| h.is_aborted())
+                {
+                    collector.active_cull_aabb = None;
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+                emit_entity(
+                    &ctx,
+                    ent,
+                    Mat3d::identity(),
+                    (1.0, 0.0),
+                    &inherited,
+                    0,
+                    collector,
+                )?;
+            }
+            collector.active_cull_aabb = None;
+        }
+        WorkUnit::PaperDirect(range) => {
+            collector.active_cull_aabb = None;
+            let ctx = EmitContext {
+                doc,
+                layer_index,
+                xclip_noplot_layer_id,
+                ltypes,
+                pat_lib,
+                style_map,
+                fonts,
+                raster_hashes: &opts.raster_hashes,
+                is_paper_layout: true,
+                viewport_id: 0,
+                projection: None,
+                frozen_layers: no_frozen,
+            };
+            for ent in &layout.entities[range.clone()] {
+                if collector
+                    .abort_hint
+                    .as_ref()
+                    .is_some_and(|h| h.is_aborted())
+                {
+                    return Err(VectorizeError::BudgetExceeded(
+                        "parallel shard aborted by shared budget hint".to_string(),
+                    ));
+                }
+                if let CadEntityKind::Viewport(vp) = &ent.kind {
+                    if vp.id == 1
+                        || !vp.active
+                        || vp.paper_size[0] <= 1.0e-6
+                        || vp.paper_size[1] <= 1.0e-6
+                    {
+                        continue;
+                    }
+                }
+                emit_entity(
+                    &ctx,
+                    ent,
+                    Mat3d::identity(),
+                    (1.0, 0.0),
+                    &inherited,
+                    0,
+                    collector,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reduce_work_unit_wave(
+    merged: &mut LayoutCollector,
+    progress: &mut ReduceProgress,
+    schedule: &WorkUnitSchedule,
+    wave_start: usize,
+    wave_prefix_hatch: u64,
+    shard_outcomes: Vec<ShardOutcome>,
+    shared_empty_proxy_stubs: &Arc<RwLock<HashSet<(usize, usize)>>>,
+    doc: &CadDocument,
+    layout: &CadLayout,
+    model_entities: &[CadEntity],
+    vp_preps: &[PaperViewportPrep],
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+    xclip_noplot_layer_id: Option<u16>,
+    ltypes: &LinetypeTable,
+    pat_lib: &PatLibrary,
+    style_map: &HashMap<String, &xcad_dwg_sandbox::CadTextStyle>,
+    fonts: &TextFontResources,
+    opts: &VectorizeOptions,
+    no_frozen: &HashSet<String>,
+    max_primitives: usize,
+    max_blocks: usize,
+) -> Result<(), VectorizeError> {
+    let wave_len = shard_outcomes.len();
+    let mut validated_shards: Vec<LayoutCollector> = Vec::with_capacity(wave_len);
+    let mut outcomes_iter = shard_outcomes.into_iter().enumerate();
+    let mut budget_replay_from: Option<usize> = None;
+
+    for (offset, outcome) in outcomes_iter.by_ref() {
+        let unit_idx = wave_start + offset;
+        let mut need_hatch_replay = false;
+        let ready_shard = match outcome {
+            ShardOutcome::NeedsReplay => {
+                budget_replay_from = Some(unit_idx);
+                break;
+            }
+            ShardOutcome::NeedsHatchReplay => {
+                need_hatch_replay = true;
+                None
+            }
+            ShardOutcome::Ready(shard) => {
+                let shard = *shard;
+                let effective_prim_demand = shard.peak_prim_demand.max(shard.total_prims());
+                let exceeds_budget = progress.cum_prims.saturating_add(effective_prim_demand)
+                    > max_primitives
+                    || progress
+                        .cum_analytic
+                        .saturating_add(shard.total_analytic_records())
+                        > max_primitives
+                    || progress.cum_blocks.saturating_add(shard.expanded_blocks) > max_blocks
+                    || progress
+                        .cum_chr
+                        .saturating_add(shard.total_search_char_boxes)
+                        > MAX_SEARCH_CHAR_BOXES;
+                if exceeds_budget {
+                    drop(shard);
+                    budget_replay_from = Some(unit_idx);
+                    break;
+                }
+                let wave_delta_so_far = progress.cum_hatch.saturating_sub(wave_prefix_hatch);
+                if wave_prefix_hatch < HATCH_LAYOUT_SEGMENT_LIMIT
+                    && wave_delta_so_far > 0
+                    && shard.hatch_peak_probe > 0
+                    && shard.hatch_peak_probe.saturating_add(wave_delta_so_far)
+                        > HATCH_LAYOUT_SEGMENT_LIMIT
+                {
+                    need_hatch_replay = true;
+                    None
+                } else {
+                    Some(shard)
+                }
+            }
         };
-        results.push(vectorize_single_layout_bundle_inner(
-            doc,
-            &empty,
-            0,
-            &[],
-            &ordered_layers,
-            &layer_index,
-            xclip_noplot_layer_id,
-            &ltypes,
-            &pat_lib,
-            &style_map,
-            &fonts,
-            opts,
-            max_primitives,
-            max_blocks,
-        )?);
+
+        let accepted = if let Some(shard) = ready_shard {
+            let shard_hatch_delta = shard
+                .cumulative_hatch_segments
+                .saturating_sub(wave_prefix_hatch);
+            progress.cum_prims = progress.cum_prims.saturating_add(shard.total_prims());
+            progress.cum_analytic = progress
+                .cum_analytic
+                .saturating_add(shard.total_analytic_records());
+            progress.cum_blocks = progress.cum_blocks.saturating_add(shard.expanded_blocks);
+            progress.cum_chr = progress
+                .cum_chr
+                .saturating_add(shard.total_search_char_boxes);
+            progress.cum_hatch = progress.cum_hatch.saturating_add(shard_hatch_delta);
+            shard
+        } else {
+            debug_assert!(need_hatch_replay);
+            progress.hatch_replayed_shards += 1;
+            let unit = schedule.unit_at(unit_idx);
+            let mut replay = LayoutCollector::new_replay_shard(
+                max_primitives,
+                max_blocks,
+                progress.cum_prims,
+                progress.cum_analytic,
+                progress.cum_blocks,
+                progress.cum_chr,
+                progress.cum_hatch,
+                Some(Arc::clone(shared_empty_proxy_stubs)),
+            );
+            execute_work_unit(
+                &unit,
+                doc,
+                layout,
+                model_entities,
+                vp_preps,
+                layer_index,
+                xclip_noplot_layer_id,
+                ltypes,
+                pat_lib,
+                style_map,
+                fonts,
+                opts,
+                no_frozen,
+                &mut replay,
+            )?;
+            progress.cum_prims = progress.cum_prims.saturating_add(replay.total_prims());
+            progress.cum_analytic = progress
+                .cum_analytic
+                .saturating_add(replay.total_analytic_records());
+            progress.cum_blocks = replay.expanded_blocks;
+            progress.cum_chr = replay.total_search_char_boxes;
+            progress.cum_hatch = replay.cumulative_hatch_segments;
+            replay
+        };
+
+        validated_shards.push(accepted);
     }
 
-    Ok(results)
+    // Free any remaining speculative suffix shards BEFORE sequential budget replay allocates.
+    drop(outcomes_iter);
+
+    if let Some(start_replay_idx) = budget_replay_from {
+        for unit_idx in start_replay_idx..(wave_start + wave_len) {
+            let unit = schedule.unit_at(unit_idx);
+            let mut replay = LayoutCollector::new_replay_shard(
+                max_primitives,
+                max_blocks,
+                progress.cum_prims,
+                progress.cum_analytic,
+                progress.cum_blocks,
+                progress.cum_chr,
+                progress.cum_hatch,
+                Some(Arc::clone(shared_empty_proxy_stubs)),
+            );
+            execute_work_unit(
+                &unit,
+                doc,
+                layout,
+                model_entities,
+                vp_preps,
+                layer_index,
+                xclip_noplot_layer_id,
+                ltypes,
+                pat_lib,
+                style_map,
+                fonts,
+                opts,
+                no_frozen,
+                &mut replay,
+            )?;
+            progress.cum_prims = progress.cum_prims.saturating_add(replay.total_prims());
+            progress.cum_analytic = progress
+                .cum_analytic
+                .saturating_add(replay.total_analytic_records());
+            progress.cum_blocks = replay.expanded_blocks;
+            progress.cum_chr = replay.total_search_char_boxes;
+            progress.cum_hatch = replay.cumulative_hatch_segments;
+            validated_shards.push(replay);
+        }
+    }
+
+    // Single-pass exact capacity pre-reservation for this wave.
+    let mut cap_lines = 0usize;
+    let mut cap_wide_cl = 0usize;
+    let mut cap_tris = 0usize;
+    let mut cap_texts = 0usize;
+    let mut cap_images = 0usize;
+    let mut cap_arcs = 0usize;
+    let mut cap_snap_segs = 0usize;
+    let mut cap_rings = 0usize;
+    let mut cap_search_runs = 0usize;
+    let mut cap_entities = 0usize;
+    let mut cap_top_level = 0usize;
+    for s in &validated_shards {
+        cap_lines += s.lines.len();
+        cap_wide_cl += s.wide_centerlines.len();
+        cap_tris += s.tris.len();
+        cap_texts += s.texts.len();
+        cap_images += s.images.len();
+        cap_arcs += s.arcs.len();
+        cap_snap_segs += s.snap_segs.len();
+        cap_rings += s.rings.len();
+        cap_search_runs += s.search_runs.len();
+        cap_entities += s.entities.len();
+        cap_top_level += s.top_level_model_entities.len();
+    }
+    let wide_cl_room = merged
+        .max_primitives
+        .saturating_sub(merged.wide_centerlines.len());
+    merged.lines.reserve(cap_lines);
+    merged
+        .wide_centerlines
+        .reserve(cap_wide_cl.min(wide_cl_room));
+    merged.tris.reserve(cap_tris);
+    merged.texts.reserve(cap_texts);
+    merged.images.reserve(cap_images);
+    merged.arcs.reserve(cap_arcs);
+    merged.snap_segs.reserve(cap_snap_segs);
+    merged.rings.reserve(cap_rings);
+    merged.search_runs.reserve(cap_search_runs);
+    merged.entities.reserve(cap_entities);
+    merged.top_level_model_entities.reserve(cap_top_level);
+
+    let mut order_offset: u64 = merged.next_order;
+
+    for shard in validated_shards {
+        let ent_offset = merged.entities.len() as u32;
+
+        // Exhaustive struct destructuring WITHOUT `..` wildcard: any future field added to
+        // `LayoutCollector` causes a compile error here until explicitly merged.
+        let LayoutCollector {
+            lines,
+            wide_centerlines,
+            tris,
+            texts,
+            images,
+            arcs,
+            snap_segs,
+            rings,
+            total_ring_verts,
+            search_runs,
+            referenced_rasters,
+            entities,
+            top_level_model_entities,
+            active_top_level_bbox: _,
+            next_order: local_orders_used,
+            expanded_blocks: _,
+            max_primitives: _,
+            max_blocks: _,
+            prim_budget_offset: _,
+            analytic_budget_offset: _,
+            peak_prim_demand: _,
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            has_extents,
+            active_cull_aabb: _,
+            cumulative_hatch_segments: _,
+            hatch_peak_probe: _,
+            needs_hatch_replay: _,
+            empty_proxy_stubs: _,
+            shared_empty_proxy_stubs: _,
+            total_search_char_boxes: _,
+            clip_stack: _,
+            active_z_plane: _,
+            deferred_proj: _,
+            abort_hint: _,
+            uncharged_prims: _,
+            uncharged_analytic: _,
+            uncharged_blocks: _,
+            uncharged_chr_boxes: _,
+        } = shard;
+
+        for mut l in lines {
+            l.entity_idx = l.entity_idx.saturating_add(ent_offset);
+            l.raw_order = l.raw_order.saturating_add(order_offset);
+            merged.lines.push(l);
+        }
+        for mut cl in wide_centerlines {
+            if merged.wide_centerlines.len() >= merged.max_primitives {
+                break;
+            }
+            cl.line.entity_idx = cl.line.entity_idx.saturating_add(ent_offset);
+            cl.line.raw_order = cl.line.raw_order.saturating_add(order_offset);
+            merged.wide_centerlines.push(cl);
+        }
+        for mut t in tris {
+            t.entity_idx = t.entity_idx.saturating_add(ent_offset);
+            t.raw_order = t.raw_order.saturating_add(order_offset);
+            merged.tris.push(t);
+        }
+        for mut txt in texts {
+            txt.entity_idx = txt.entity_idx.saturating_add(ent_offset);
+            txt.raw_order = txt.raw_order.saturating_add(order_offset);
+            merged.texts.push(txt);
+        }
+        for mut img in images {
+            img.entity_idx = img.entity_idx.saturating_add(ent_offset);
+            img.raw_order = img.raw_order.saturating_add(order_offset);
+            merged.images.push(img);
+        }
+        for mut arc in arcs {
+            arc.entity_idx = arc.entity_idx.saturating_add(ent_offset);
+            merged.arcs.push(arc);
+        }
+        for mut seg in snap_segs {
+            seg.entity_idx = seg.entity_idx.saturating_add(ent_offset);
+            merged.snap_segs.push(seg);
+        }
+        for mut ring in rings {
+            ring.entity_idx = ring.entity_idx.saturating_add(ent_offset);
+            merged.rings.push(ring);
+        }
+        for mut run in search_runs {
+            run.entity_idx = run.entity_idx.saturating_add(ent_offset);
+            merged.search_runs.push(run);
+        }
+        merged.total_ring_verts = merged.total_ring_verts.saturating_add(total_ring_verts);
+        merged.entities.extend(entities);
+        merged
+            .top_level_model_entities
+            .extend(top_level_model_entities);
+        merged.referenced_rasters.extend(referenced_rasters);
+
+        if has_extents {
+            if !merged.has_extents {
+                merged.min_x = min_x;
+                merged.min_y = min_y;
+                merged.max_x = max_x;
+                merged.max_y = max_y;
+                merged.has_extents = true;
+            } else {
+                merged.min_x = min_f64_signed(merged.min_x, min_x);
+                merged.min_y = min_f64_signed(merged.min_y, min_y);
+                merged.max_x = max_f64_signed(merged.max_x, max_x);
+                merged.max_y = max_f64_signed(merged.max_y, max_y);
+            }
+        }
+
+        order_offset = order_offset.saturating_add(local_orders_used);
+    }
+
+    merged.next_order = order_offset;
+    merged.expanded_blocks = progress.cum_blocks;
+    merged.total_search_char_boxes = progress.cum_chr;
+    merged.cumulative_hatch_segments = progress.cum_hatch;
+
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1949,9 +3281,14 @@ fn vectorize_single_layout_bundle_inner(
     opts: &VectorizeOptions,
     max_primitives: usize,
     max_blocks: usize,
+    effective_threads: usize,
+    force_parallel_batch_size: Option<usize>,
+    mut timings: Option<&mut VectorizeStageTimings>,
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
+    let expand_timer = StageTimer::start();
     let mut collector = LayoutCollector::new(max_primitives, max_blocks);
     let mut active_viewports: Vec<(u8, &CadViewport, ViewportProjection)> = Vec::new();
+    let mut vp_preps: Vec<PaperViewportPrep> = Vec::new();
     let no_frozen: HashSet<String> = HashSet::new();
 
     if layout.is_paper {
@@ -2000,12 +3337,10 @@ fn vectorize_single_layout_bundle_inner(
             }
         }
 
-        // 2. Bake visible model-space geometry per active viewport in `f64` (`WCS -> DCS -> Paper`)
-        //    with per-viewport `frozen_layers` filtering, AABB frustum culling on multi-viewport /
-        //    large scenes, and `viewport_id (1..=255)`.
         let enable_vp_cull = active_viewports.len() > 1 || model_entities.len() > 100;
+        vp_preps.reserve(active_viewports.len());
         for (vp_id, vp, proj) in &active_viewports {
-            collector.active_cull_aabb = if enable_vp_cull {
+            let cull_aabb = if enable_vp_cull {
                 let clip_poly = valid_viewport_clip_polygon(&vp.clip_polygon);
                 let (mut vx0, mut vy0, mut vx1, mut vy1) = if !clip_poly.is_empty() {
                     let mut min_x = f64::INFINITY;
@@ -2042,135 +3377,233 @@ fn vectorize_single_layout_bundle_inner(
             } else {
                 None
             };
-            let vp_frozen: HashSet<String> = vp
+            let frozen_layers: HashSet<String> = vp
                 .frozen_layers
                 .iter()
                 .map(|s| s.trim().to_ascii_uppercase())
                 .collect();
-            let ctx = EmitContext {
+            vp_preps.push(PaperViewportPrep {
+                vp_id: *vp_id,
+                proj: *proj,
+                cull_aabb,
+                frozen_layers,
+            });
+        }
+    }
+
+    let mut reduce_stage_us: u64 = 0;
+    let use_parallel_stage1 = if effective_threads <= 1 {
+        false
+    } else if force_parallel_batch_size.is_some() {
+        true
+    } else {
+        let top_entity_count = if layout.is_paper {
+            vp_preps
+                .len()
+                .saturating_mul(model_entities.len())
+                .saturating_add(layout.entities.len())
+        } else {
+            layout.entities.len()
+        };
+        if top_entity_count > DEFAULT_MICRO_BATCH_SIZE * 2 {
+            true
+        } else if layout.is_paper {
+            vp_preps.len() > 1
+                || (!vp_preps.is_empty() && model_entities.iter().any(|e| is_heavy_entity(e, doc)))
+                || layout.entities.iter().any(|e| is_heavy_entity(e, doc))
+        } else {
+            layout.entities.iter().any(|e| is_heavy_entity(e, doc))
+        }
+    };
+
+    let schedule = if use_parallel_stage1 {
+        let batch_size = force_parallel_batch_size.unwrap_or(DEFAULT_MICRO_BATCH_SIZE);
+        let sched = WorkUnitSchedule::build(
+            doc,
+            layout.is_paper,
+            vp_preps.len(),
+            model_entities,
+            &layout.entities,
+            batch_size,
+        );
+        if sched.len() > 1 {
+            Some(sched)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(schedule) = schedule {
+        let shard_count = schedule.len();
+        let wave_size = effective_threads.saturating_mul(256).clamp(512, 4_096);
+        let shared_empty_proxy_stubs = Arc::new(RwLock::new(HashSet::new()));
+        let mut progress = ReduceProgress::default();
+        let mut map_stage_us: u64 = expand_timer.elapsed_us();
+
+        let mut wave_start = 0usize;
+        while wave_start < shard_count {
+            let wave_end = (wave_start + wave_size).min(shard_count);
+            let wave_prefix_hatch = progress.cum_hatch;
+            let wave_timer = StageTimer::start();
+            let abort_hint = Arc::new(SharedBudgetAbortHint::with_prefix(
+                progress.cum_prims,
+                progress.cum_analytic,
+                progress.cum_blocks,
+                progress.cum_chr,
+                wave_prefix_hatch,
+                max_primitives,
+                max_blocks,
+            ));
+            let wave_indices: Vec<usize> = (wave_start..wave_end).collect();
+            let shard_outcomes =
+                parallel::par_map_indexed(effective_threads, wave_indices, |_, idx| {
+                    if abort_hint.is_aborted() {
+                        return ShardOutcome::NeedsReplay;
+                    }
+                    let unit = schedule.unit_at(idx);
+                    let mut local = LayoutCollector::new_shard(
+                        max_primitives,
+                        max_blocks,
+                        wave_prefix_hatch,
+                        Some(Arc::clone(&abort_hint)),
+                        Some(Arc::clone(&shared_empty_proxy_stubs)),
+                    );
+                    let res = execute_work_unit(
+                        &unit,
+                        doc,
+                        layout,
+                        model_entities,
+                        &vp_preps,
+                        layer_index,
+                        xclip_noplot_layer_id,
+                        ltypes,
+                        pat_lib,
+                        style_map,
+                        fonts,
+                        opts,
+                        &no_frozen,
+                        &mut local,
+                    );
+                    match res {
+                        Ok(()) => {
+                            local.flush_abort_hint_remainders();
+                            ShardOutcome::Ready(Box::new(local))
+                        }
+                        Err(_) if local.needs_hatch_replay => ShardOutcome::NeedsHatchReplay,
+                        Err(_) => {
+                            abort_hint.trigger_abort();
+                            ShardOutcome::NeedsReplay
+                        }
+                    }
+                });
+            map_stage_us = map_stage_us.saturating_add(wave_timer.elapsed_us());
+
+            let reduce_wave_timer = StageTimer::start();
+            reduce_work_unit_wave(
+                &mut collector,
+                &mut progress,
+                &schedule,
+                wave_start,
+                wave_prefix_hatch,
+                shard_outcomes,
+                &shared_empty_proxy_stubs,
                 doc,
+                layout,
+                model_entities,
+                &vp_preps,
                 layer_index,
                 xclip_noplot_layer_id,
                 ltypes,
                 pat_lib,
                 style_map,
                 fonts,
-                raster_hashes: &opts.raster_hashes,
-                is_paper_layout: true,
-                viewport_id: *vp_id,
-                projection: Some(*proj),
-                frozen_layers: &vp_frozen,
-            };
-            let inherited = InheritedProps {
-                layer: "0".to_string(),
-                color: CadColor::Aci(7),
-                alpha: 255,
-                lineweight: CadLineweight::Default,
-                linetype: "CONTINUOUS".to_string(),
-            };
-            for ent in model_entities {
-                emit_entity(
-                    &ctx,
-                    ent,
-                    Mat3d::identity(),
-                    (1.0, 0.0),
-                    &inherited,
-                    0,
+                opts,
+                &no_frozen,
+                max_primitives,
+                max_blocks,
+            )?;
+            reduce_stage_us = reduce_stage_us.saturating_add(reduce_wave_timer.elapsed_us());
+            wave_start = wave_end;
+        }
+
+        if let Some(t) = timings.as_deref_mut() {
+            t.expand_map_us = map_stage_us;
+            t.shard_count = shard_count;
+            t.hatch_replayed_shards = progress.hatch_replayed_shards;
+        }
+    } else {
+        // Sequential direct path: iterate layout/model slices directly without materializing WorkUnits.
+        if layout.is_paper {
+            for vp_idx in 0..vp_preps.len() {
+                if !model_entities.is_empty() {
+                    let unit = WorkUnit::PaperViewport {
+                        vp_idx,
+                        entity_range: 0..model_entities.len(),
+                    };
+                    execute_work_unit(
+                        &unit,
+                        doc,
+                        layout,
+                        model_entities,
+                        &vp_preps,
+                        layer_index,
+                        xclip_noplot_layer_id,
+                        ltypes,
+                        pat_lib,
+                        style_map,
+                        fonts,
+                        opts,
+                        &no_frozen,
+                        &mut collector,
+                    )?;
+                }
+            }
+            if !layout.entities.is_empty() {
+                let unit = WorkUnit::PaperDirect(0..layout.entities.len());
+                execute_work_unit(
+                    &unit,
+                    doc,
+                    layout,
+                    model_entities,
+                    &vp_preps,
+                    layer_index,
+                    xclip_noplot_layer_id,
+                    ltypes,
+                    pat_lib,
+                    style_map,
+                    fonts,
+                    opts,
+                    &no_frozen,
                     &mut collector,
                 )?;
             }
-        }
-        collector.active_cull_aabb = None;
-
-        // 3. Emit direct paper-space entities (`viewport_id = 0`), including active Paper Space
-        //    VIEWPORT border frames (VPC0 clip polygon outline or rectangular frame) on each
-        //    viewport's own layer & color so they respect layer visibility/off/frozen state.
-        let ctx = EmitContext {
-            doc,
-            layer_index,
-            xclip_noplot_layer_id,
-            ltypes,
-            pat_lib,
-            style_map,
-            fonts,
-            raster_hashes: &opts.raster_hashes,
-            is_paper_layout: true,
-            viewport_id: 0,
-            projection: None,
-            frozen_layers: &no_frozen,
-        };
-        let inherited = InheritedProps {
-            layer: "0".to_string(),
-            color: CadColor::Aci(7),
-            alpha: 255,
-            lineweight: CadLineweight::Default,
-            linetype: "CONTINUOUS".to_string(),
-        };
-        for ent in &layout.entities {
-            if let CadEntityKind::Viewport(vp) = &ent.kind {
-                if vp.id == 1
-                    || !vp.active
-                    || vp.paper_size[0] <= 1.0e-6
-                    || vp.paper_size[1] <= 1.0e-6
-                {
-                    continue;
-                }
-            }
-            emit_entity(
-                &ctx,
-                ent,
-                Mat3d::identity(),
-                (1.0, 0.0),
-                &inherited,
-                0,
+        } else if !layout.entities.is_empty() {
+            let unit = WorkUnit::Model(0..layout.entities.len());
+            execute_work_unit(
+                &unit,
+                doc,
+                layout,
+                model_entities,
+                &vp_preps,
+                layer_index,
+                xclip_noplot_layer_id,
+                ltypes,
+                pat_lib,
+                style_map,
+                fonts,
+                opts,
+                &no_frozen,
                 &mut collector,
             )?;
         }
-    } else {
-        // Model space (`layout_kind == 0`, `viewport_id = 0`).
-        let ctx = EmitContext {
-            doc,
-            layer_index,
-            xclip_noplot_layer_id,
-            ltypes,
-            pat_lib,
-            style_map,
-            fonts,
-            raster_hashes: &opts.raster_hashes,
-            is_paper_layout: false,
-            viewport_id: 0,
-            projection: None,
-            frozen_layers: &no_frozen,
-        };
-        let inherited = InheritedProps {
-            layer: "0".to_string(),
-            color: CadColor::Aci(7),
-            alpha: 255,
-            lineweight: CadLineweight::Default,
-            linetype: "CONTINUOUS".to_string(),
-        };
-        for ent in &layout.entities {
-            collector.active_top_level_bbox = None;
-            let start_prims = collector.total_prims();
-            emit_entity(
-                &ctx,
-                ent,
-                Mat3d::identity(),
-                (1.0, 0.0),
-                &inherited,
-                0,
-                &mut collector,
-            )?;
-            let prim_count = collector.total_prims().saturating_sub(start_prims);
-            if prim_count > 0 {
-                if let Some(bbox) = collector.active_top_level_bbox.take() {
-                    collector
-                        .top_level_model_entities
-                        .push(TopLevelModelEntity { bbox, prim_count });
-                }
-            }
+        if let Some(t) = timings.as_deref_mut() {
+            t.expand_map_us = expand_timer.elapsed_us();
+            t.shard_count = 1;
         }
     }
+    let reduce_extents_timer = StageTimer::start();
 
     let raw_extents = if collector.has_extents {
         [
@@ -2231,6 +3664,11 @@ fn vectorize_single_layout_bundle_inner(
         reserved: [0; 6],
     };
 
+    if let Some(t) = timings.as_deref_mut() {
+        t.reduce_extents_us = reduce_stage_us.saturating_add(reduce_extents_timer.elapsed_us());
+    }
+    let rte_timer = StageTimer::start();
+
     // Freeze global monotonic 22-bit `draw_order` across ALL primitives (`LIN0`, `TRI0`, `TXT0`, `IMG0`)
     // BEFORE any `LOD0` / tile partitioning so draw order matches `Compact` mode bit-for-bit.
     let n_lines = collector.lines.len();
@@ -2239,12 +3677,17 @@ fn vectorize_single_layout_bundle_inner(
     let n_images = collector.images.len();
     let total_prims = n_lines + n_tris + n_texts + n_images;
 
-    let mut all_orders = Vec::with_capacity(total_prims);
-    all_orders.extend(collector.lines.iter().map(|p| p.raw_order));
-    all_orders.extend(collector.tris.iter().map(|p| p.raw_order));
-    all_orders.extend(collector.texts.iter().map(|p| p.raw_order));
-    all_orders.extend(collector.images.iter().map(|p| p.raw_order));
-    let compressed = compress_draw_orders(&all_orders);
+    let use_direct_order = collector.next_order.saturating_sub(1) <= u64::from(MAX_DRAW_ORDER);
+    let compressed = if use_direct_order {
+        Vec::new()
+    } else {
+        let mut all_orders = Vec::with_capacity(total_prims);
+        all_orders.extend(collector.lines.iter().map(|p| p.raw_order));
+        all_orders.extend(collector.tris.iter().map(|p| p.raw_order));
+        all_orders.extend(collector.texts.iter().map(|p| p.raw_order));
+        all_orders.extend(collector.images.iter().map(|p| p.raw_order));
+        compress_draw_orders(&all_orders)
+    };
 
     let mut pool = XcfStringPool::new();
     let (lay_name_off, lay_name_len) = pool
@@ -2263,6 +3706,11 @@ fn vectorize_single_layout_bundle_inner(
         if let Some(c) = layer_prim_counts.get_mut(l.layer_id as usize) {
             *c = c.saturating_add(1);
         }
+        let draw_order = if use_direct_order {
+            l.raw_order as u32
+        } else {
+            compressed[i]
+        };
         all_xcf_lines.push(XcfLineRecord {
             p0,
             p1,
@@ -2270,7 +3718,7 @@ fn vectorize_single_layout_bundle_inner(
             layer_id: l.layer_id,
             viewport_id: l.viewport_id,
             lwt_01mm: l.lwt_01mm,
-            order_and_flags: pack_order_and_flags(compressed[i], l.flags),
+            order_and_flags: pack_order_and_flags(draw_order, l.flags),
             entity_idx: l.entity_idx,
         });
     }
@@ -2286,6 +3734,11 @@ fn vectorize_single_layout_bundle_inner(
         if let Some(c) = layer_prim_counts.get_mut(t.layer_id as usize) {
             *c = c.saturating_add(1);
         }
+        let draw_order = if use_direct_order {
+            t.raw_order as u32
+        } else {
+            compressed[n_lines + i]
+        };
         all_xcf_tris.push(XcfTriRecord {
             v0,
             v1,
@@ -2294,7 +3747,7 @@ fn vectorize_single_layout_bundle_inner(
             layer_id: t.layer_id,
             viewport_id: t.viewport_id,
             reserved: 0,
-            order_and_flags: pack_order_and_flags(compressed[n_lines + i], t.flags),
+            order_and_flags: pack_order_and_flags(draw_order, t.flags),
             entity_idx: t.entity_idx,
         });
     }
@@ -2316,6 +3769,11 @@ fn vectorize_single_layout_bundle_inner(
             *c = c.saturating_add(1);
         }
         let text_flags = if txt.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        let draw_order = if use_direct_order {
+            txt.raw_order as u32
+        } else {
+            compressed[n_lines + n_tris + i]
+        };
         all_text_items.push(ResolvedTextItem {
             anchor_rte,
             basis_u,
@@ -2325,7 +3783,7 @@ fn vectorize_single_layout_bundle_inner(
             layer_id: txt.layer_id,
             viewport_id: txt.viewport_id,
             decor_flags: txt.decor_flags,
-            order_and_flags: pack_order_and_flags(compressed[n_lines + n_tris + i], text_flags),
+            order_and_flags: pack_order_and_flags(draw_order, text_flags),
             text: txt.text,
             font: txt.font,
             entity_idx: txt.entity_idx,
@@ -2413,6 +3871,11 @@ fn vectorize_single_layout_bundle_inner(
         let (name_off, name_len) = pool
             .push(&img.name)
             .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+        let draw_order = if use_direct_order {
+            img.raw_order as u32
+        } else {
+            compressed[n_lines + n_tris + n_texts + i]
+        };
         all_xcf_images.push(XcfImageRecord {
             origin_rte,
             u_extent,
@@ -2420,10 +3883,7 @@ fn vectorize_single_layout_bundle_inner(
             asset_hash64: img.asset_hash64,
             clip_vert_start,
             clip_vert_count,
-            order_and_flags: pack_order_and_flags(
-                compressed[n_lines + n_tris + n_texts + i],
-                img.flags,
-            ),
+            order_and_flags: pack_order_and_flags(draw_order, img.flags),
             entity_idx: img.entity_idx,
             name_off,
             name_len,
@@ -2606,36 +4066,117 @@ fn vectorize_single_layout_bundle_inner(
         all_xcf_lines.len() + all_xcf_tris.len() + all_text_items.len() + all_xcf_images.len();
     let prim_count = u32::try_from(emitted_total_prims).unwrap_or(u32::MAX);
 
+    if let Some(t) = timings.as_deref_mut() {
+        t.rte_project_us = rte_timer.elapsed_us();
+    }
+    let partition_timer = StageTimer::start();
+
     let (
         primary_mode,
-        primary_lines,
-        primary_tris,
-        primary_text_items,
-        primary_images,
-        primary_entities,
-        primary_analytic,
-        primary_tile_entries,
+        primary_scene,
+        primary_xcf_raw_bytes,
         tiles,
-        entity_remap,
+        search_scene,
+        search_xcf_raw_bytes,
+        sort_encode_us,
+        search_encode_us,
     ) = if emitted_total_prims <= opts.progressive_threshold_prims {
-        sort_lines_and_tris(&mut all_xcf_lines, &mut all_xcf_tris);
         let remap: Vec<Option<(u8, u32)>> = (0..all_xcf_entities.len())
             .map(|i| Some((0u8, i as u32)))
             .collect();
+        if let Some(t) = timings.as_deref_mut() {
+            t.partition_us = partition_timer.elapsed_us();
+        }
+        let search_runs_ref = &collector.search_runs;
+        let layout_name_ref = layout.name.as_str();
+        let is_paper = layout.is_paper;
+
+        let (primary_res, search_res) = parallel::par_join(
+            effective_threads,
+            move || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
+                let st = StageTimer::start();
+                sort_lines_and_tris_with_threads(
+                    &mut all_xcf_lines,
+                    &mut all_xcf_tris,
+                    effective_threads,
+                );
+                let mut primary_texts = Vec::with_capacity(all_text_items.len());
+                for txt in all_text_items {
+                    let (text_off, text_len) = pool
+                        .push(&txt.text)
+                        .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                    let (font_off, font_len) = pool
+                        .push(&txt.font)
+                        .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                    primary_texts.push(XcfTextRecord {
+                        anchor_rte: txt.anchor_rte,
+                        basis_u: txt.basis_u,
+                        basis_v: txt.basis_v,
+                        rgba: txt.rgba,
+                        layer_id: txt.layer_id,
+                        viewport_id: txt.viewport_id,
+                        decor_flags: txt.decor_flags,
+                        order_and_flags: txt.order_and_flags,
+                        text_off,
+                        text_len,
+                        font_off,
+                        font_len,
+                        entity_idx: txt.entity_idx,
+                    });
+                }
+                let primary_scene = XcfScene {
+                    head,
+                    strings: pool.into_bytes(),
+                    layouts: vec![XcfLayoutEntry {
+                        extents_f64: extents,
+                        name_off: lay_name_off,
+                        name_len: lay_name_len,
+                        prim_count,
+                        layout_id,
+                        is_paper: u8::from(is_paper),
+                        flags: 0,
+                    }],
+                    layers: xcf_layers,
+                    viewports: xcf_viewports,
+                    clip_verts: xcf_clip_verts,
+                    lines: all_xcf_lines,
+                    tris: all_xcf_tris,
+                    texts: primary_texts,
+                    entities: all_xcf_entities,
+                    images: all_xcf_images,
+                    tiles: Vec::new(),
+                    search_runs: Vec::new(),
+                    char_boxes: Vec::new(),
+                };
+                let primary_xcf_raw_bytes = primary_scene
+                    .encode_with_analytic(&all_xcf_analytic, XcfMode::Compact, XcfCompression::Raw)
+                    .map_err(|e| {
+                        VectorizeError::Encode(format!(
+                            "failed encoding XCF v1 layout '{layout_name_ref}': {e}"
+                        ))
+                    })?;
+                Ok((primary_scene, primary_xcf_raw_bytes, st.elapsed_us()))
+            },
+            || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
+                let st = StageTimer::start();
+                let (sc, bytes) = build_search_index_scene(head, origin, search_runs_ref, &remap)?;
+                Ok((sc, bytes, st.elapsed_us()))
+            },
+        );
+        let (primary_scene, primary_xcf_raw_bytes, sort_encode_us) = primary_res?;
+        let (search_scene, search_xcf_raw_bytes, search_encode_us) = search_res?;
         (
             XcfMode::Compact,
-            all_xcf_lines,
-            all_xcf_tris,
-            all_text_items,
-            all_xcf_images,
-            all_xcf_entities,
-            all_xcf_analytic,
+            primary_scene,
+            primary_xcf_raw_bytes,
             Vec::new(),
-            Vec::new(),
-            remap,
+            search_scene,
+            search_xcf_raw_bytes,
+            sort_encode_us,
+            search_encode_us,
         )
     } else {
-        let part = partition_progressive_layout_with_analytic(
+        let mut buckets = partition_progressive_buckets(
             PartitionInput {
                 head,
                 extents,
@@ -2649,82 +4190,153 @@ fn vectorize_single_layout_bundle_inner(
                 progressive_threshold_prims: opts.progressive_threshold_prims,
             },
             all_xcf_analytic,
-        )?;
+        );
+        if let Some(t) = timings.as_deref_mut() {
+            t.partition_us = partition_timer.elapsed_us();
+        }
+
+        let tile_buckets = std::mem::take(&mut buckets.tile_buckets);
+        let grid_order = buckets.grid_order;
+        let lod0_text_items = std::mem::take(&mut buckets.lod0_texts);
+        let mut lod0_lines = std::mem::take(&mut buckets.lod0_lines);
+        let mut lod0_tris = std::mem::take(&mut buckets.lod0_tris);
+        let entity_remap = buckets.entity_remap;
+        let search_runs_ref = &collector.search_runs;
+
+        struct Lod0Prepared {
+            lines: Vec<XcfLineRecord>,
+            tris: Vec<XcfTriRecord>,
+            texts: Vec<XcfTextRecord>,
+            strings: Vec<u8>,
+        }
+
+        let ((tiles_res, lod0_prep_res, tiles_lod0_us), search_res) = parallel::par_join(
+            effective_threads,
+            move || {
+                let st = StageTimer::start();
+                let (tiles_res, lod0_prep_res) = parallel::par_join(
+                    effective_threads,
+                    move || {
+                        encode_progressive_tile_buckets(
+                            head,
+                            grid_order,
+                            tile_buckets,
+                            effective_threads,
+                        )
+                    },
+                    move || -> Result<Lod0Prepared, VectorizeError> {
+                        sort_lines_and_tris_with_threads(
+                            &mut lod0_lines,
+                            &mut lod0_tris,
+                            effective_threads,
+                        );
+                        let mut primary_texts = Vec::with_capacity(lod0_text_items.len());
+                        for txt in lod0_text_items {
+                            let (text_off, text_len) = pool
+                                .push(&txt.text)
+                                .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                            let (font_off, font_len) = pool
+                                .push(&txt.font)
+                                .map_err(|e| VectorizeError::Encode(e.to_string()))?;
+                            primary_texts.push(XcfTextRecord {
+                                anchor_rte: txt.anchor_rte,
+                                basis_u: txt.basis_u,
+                                basis_v: txt.basis_v,
+                                rgba: txt.rgba,
+                                layer_id: txt.layer_id,
+                                viewport_id: txt.viewport_id,
+                                decor_flags: txt.decor_flags,
+                                order_and_flags: txt.order_and_flags,
+                                text_off,
+                                text_len,
+                                font_off,
+                                font_len,
+                                entity_idx: txt.entity_idx,
+                            });
+                        }
+                        Ok(Lod0Prepared {
+                            lines: lod0_lines,
+                            tris: lod0_tris,
+                            texts: primary_texts,
+                            strings: pool.into_bytes(),
+                        })
+                    },
+                );
+                (tiles_res, lod0_prep_res, st.elapsed_us())
+            },
+            || -> Result<(XcfScene, Vec<u8>, u64), VectorizeError> {
+                let st = StageTimer::start();
+                let (sc, bytes) =
+                    build_search_index_scene(head, origin, search_runs_ref, &entity_remap)?;
+                Ok((sc, bytes, st.elapsed_us()))
+            },
+        );
+
+        let (primary_tile_entries, tiles) = tiles_res?;
+        let Lod0Prepared {
+            lines: primary_lines,
+            tris: primary_tris,
+            texts: primary_texts,
+            strings,
+        } = lod0_prep_res?;
+        let (search_scene, search_xcf_raw_bytes, search_encode_us) = search_res?;
+
+        let lod0_final_timer = StageTimer::start();
+        let primary_scene = XcfScene {
+            head,
+            strings,
+            layouts: vec![XcfLayoutEntry {
+                extents_f64: extents,
+                name_off: lay_name_off,
+                name_len: lay_name_len,
+                prim_count,
+                layout_id,
+                is_paper: u8::from(layout.is_paper),
+                flags: 0,
+            }],
+            layers: xcf_layers,
+            viewports: xcf_viewports,
+            clip_verts: xcf_clip_verts,
+            lines: primary_lines,
+            tris: primary_tris,
+            texts: primary_texts,
+            entities: buckets.lod0_entities,
+            images: buckets.lod0_images,
+            tiles: primary_tile_entries,
+            search_runs: Vec::new(),
+            char_boxes: Vec::new(),
+        };
+
+        let primary_xcf_raw_bytes = primary_scene
+            .encode_with_analytic(
+                &buckets.lod0_analytic,
+                XcfMode::ProgressiveLod0,
+                XcfCompression::Raw,
+            )
+            .map_err(|e| {
+                VectorizeError::Encode(format!(
+                    "failed encoding XCF v1 layout '{}': {e}",
+                    layout.name
+                ))
+            })?;
+
+        let sort_encode_us = tiles_lod0_us.saturating_add(lod0_final_timer.elapsed_us());
         (
             XcfMode::ProgressiveLod0,
-            part.lod0_lines,
-            part.lod0_tris,
-            part.lod0_texts,
-            part.lod0_images,
-            part.lod0_entities,
-            part.lod0_analytic,
-            part.lod0_tile_entries,
-            part.tiles,
-            part.entity_remap,
+            primary_scene,
+            primary_xcf_raw_bytes,
+            tiles,
+            search_scene,
+            search_xcf_raw_bytes,
+            sort_encode_us,
+            search_encode_us,
         )
     };
 
-    let mut primary_texts = Vec::with_capacity(primary_text_items.len());
-    for txt in primary_text_items {
-        let (text_off, text_len) = pool
-            .push(&txt.text)
-            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-        let (font_off, font_len) = pool
-            .push(&txt.font)
-            .map_err(|e| VectorizeError::Encode(e.to_string()))?;
-        primary_texts.push(XcfTextRecord {
-            anchor_rte: txt.anchor_rte,
-            basis_u: txt.basis_u,
-            basis_v: txt.basis_v,
-            rgba: txt.rgba,
-            layer_id: txt.layer_id,
-            viewport_id: txt.viewport_id,
-            decor_flags: txt.decor_flags,
-            order_and_flags: txt.order_and_flags,
-            text_off,
-            text_len,
-            font_off,
-            font_len,
-            entity_idx: txt.entity_idx,
-        });
+    if let Some(t) = timings {
+        t.sort_encode_us = sort_encode_us;
+        t.search_encode_us = search_encode_us;
     }
-
-    let primary_scene = XcfScene {
-        head,
-        strings: pool.into_bytes(),
-        layouts: vec![XcfLayoutEntry {
-            extents_f64: extents,
-            name_off: lay_name_off,
-            name_len: lay_name_len,
-            prim_count,
-            layout_id,
-            is_paper: u8::from(layout.is_paper),
-            flags: 0,
-        }],
-        layers: xcf_layers,
-        viewports: xcf_viewports,
-        clip_verts: xcf_clip_verts,
-        lines: primary_lines,
-        tris: primary_tris,
-        texts: primary_texts,
-        entities: primary_entities,
-        images: primary_images,
-        tiles: primary_tile_entries,
-        search_runs: Vec::new(),
-        char_boxes: Vec::new(),
-    };
-
-    let primary_xcf_raw_bytes = primary_scene
-        .encode_with_analytic(&primary_analytic, primary_mode, XcfCompression::Raw)
-        .map_err(|e| {
-            VectorizeError::Encode(format!(
-                "failed encoding XCF v1 layout '{}': {e}",
-                layout.name
-            ))
-        })?;
-
-    let (search_scene, search_xcf_raw_bytes) =
-        build_search_index_scene(head, origin, &collector.search_runs, &entity_remap)?;
 
     Ok(VectorizedLayoutBundle {
         name: layout.name.clone(),
@@ -2764,11 +4376,11 @@ impl<'a> EmitContext<'a> {
         }
     }
 
-    fn resolve_layer_and_style(
-        &self,
-        ent: &CadEntity,
-        inherited: &InheritedProps,
-    ) -> Option<(ResolvedStyle, String)> {
+    fn resolve_layer_and_style<'b>(
+        &'b self,
+        ent: &'b CadEntity,
+        inherited: &'b InheritedProps,
+    ) -> Option<(ResolvedStyle, &'b str)> {
         let eff_layer_name = if ent.common.layer.eq_ignore_ascii_case("0")
             && !inherited.layer.eq_ignore_ascii_case("0")
         {
@@ -2776,15 +4388,20 @@ impl<'a> EmitContext<'a> {
         } else {
             ent.common.layer.as_str()
         };
-        let layer_key = eff_layer_name.trim().to_ascii_uppercase();
+        let layer_trimmed = eff_layer_name.trim();
+        let layer_key: Cow<'_, str> = if !layer_trimmed.bytes().any(|b| b.is_ascii_lowercase()) {
+            Cow::Borrowed(layer_trimmed)
+        } else {
+            Cow::Owned(layer_trimmed.to_ascii_uppercase())
+        };
 
-        if self.frozen_layers.contains(&layer_key) {
+        if self.frozen_layers.contains(layer_key.as_ref()) {
             return None;
         }
 
         let (layer_id, layer_rec) = self
             .layer_index
-            .get(&layer_key)
+            .get(layer_key.as_ref())
             .or_else(|| self.layer_index.get("0"))
             .map(|(id, l)| (*id, l))?;
 
@@ -2818,13 +4435,13 @@ impl<'a> EmitContext<'a> {
             _ => DEFAULT_LWT_01MM,
         };
 
-        let lt_upper = ent.common.linetype.trim().to_ascii_uppercase();
-        let resolved_lt = if lt_upper.is_empty() || lt_upper == "BYLAYER" {
-            layer_rec.linetype.clone()
-        } else if lt_upper == "BYBLOCK" {
-            inherited.linetype.clone()
+        let lt_trimmed = ent.common.linetype.trim();
+        let resolved_lt = if lt_trimmed.is_empty() || lt_trimmed.eq_ignore_ascii_case("BYLAYER") {
+            layer_rec.linetype.as_str()
+        } else if lt_trimmed.eq_ignore_ascii_case("BYBLOCK") {
+            inherited.linetype.as_str()
         } else {
-            ent.common.linetype.clone()
+            ent.common.linetype.as_str()
         };
 
         Some((
@@ -2916,12 +4533,15 @@ fn emit_entity(
     } else {
         eff_ltscale
     };
-    let lt_def = ctx.ltypes.get(&resolved_lt_name);
-    let lt_complex = ctx
-        .doc
-        .linetype_complex_elements
-        .get(&resolved_lt_name.trim().to_ascii_uppercase())
-        .map(Vec::as_slice);
+    let lt_def = ctx.ltypes.get(resolved_lt_name);
+    let lt_complex = if ctx.doc.linetype_complex_elements.is_empty() {
+        None
+    } else {
+        ctx.doc
+            .linetype_complex_elements
+            .get(&resolved_lt_name.trim().to_ascii_uppercase())
+            .map(Vec::as_slice)
+    };
     let extrusion = ent.common.extrusion;
     let start_ent_len = out.entities.len();
 
@@ -2991,7 +4611,7 @@ fn emit_entity(
                 },
                 alpha: style.rgba[3],
                 lineweight: CadLineweight::Mm100(style.lwt_01mm),
-                linetype: resolved_lt_name,
+                linetype: resolved_lt_name.to_string(),
             };
             if let Some(block) = ctx.doc.blocks.get(block_name).or_else(|| {
                 ctx.doc
@@ -3595,11 +5215,12 @@ fn emit_entity(
                         }
                     }
 
-                    let chord_budget = out.max_primitives.saturating_sub(out.total_prims());
+                    let chord_budget = out.remaining_prim_budget();
                     if !patterned {
                         // Continuous variable-width polyline: collect across all edges bounded by
                         // remaining primitive budget so inner corners trim and outer corners receive
                         // bevel joins without unbounded pre-allocation.
+                        let mut chord_tracker = TransientChordTracker::new(out.abort_hint.clone());
                         let mut chords: Vec<VarWidthChord> = Vec::new();
                         let mut s_cursor = 0.0f64;
                         for (i, &eflag) in edge_extra_flags.iter().enumerate() {
@@ -3618,8 +5239,10 @@ fn emit_entity(
                                 eflag,
                                 chord_budget,
                                 &mut chords,
+                                &mut chord_tracker,
                             )?;
                         }
+                        out.record_prim_demand(chords.len());
                         if s_cursor > 1.0e-12 {
                             let single = [StyledSpan {
                                 s0: 0.0,
@@ -3641,6 +5264,7 @@ fn emit_entity(
                             )?;
                         }
                     } else if *plinegen {
+                        let mut chord_tracker = TransientChordTracker::new(out.abort_hint.clone());
                         let mut full_pts: Vec<[f64; 2]> =
                             Vec::with_capacity(vertices.len().min(chord_budget.saturating_add(1)));
                         let mut chords: Vec<VarWidthChord> = Vec::new();
@@ -3661,10 +5285,12 @@ fn emit_entity(
                                 eflag,
                                 chord_budget,
                                 &mut chords,
+                                &mut chord_tracker,
                             )?;
                             let skip = usize::from(i > 0);
                             full_pts.extend_from_slice(&edge_pts[skip..]);
                         }
+                        out.record_prim_demand(chords.len());
                         let expanded =
                             expand_linetype_path_spans(&full_pts, lt_def, lt_complex, ocs_ltscale);
                         emit_var_width_chords_with_spans(
@@ -3703,7 +5329,9 @@ fn emit_entity(
                                 in_paper_viewport,
                             );
                             let (w0, w1) = edge_width_pair(i);
-                            let edge_budget = out.max_primitives.saturating_sub(out.total_prims());
+                            let edge_budget = out.remaining_prim_budget();
+                            let mut chord_tracker =
+                                TransientChordTracker::new(out.abort_hint.clone());
                             let mut chords = Vec::with_capacity(
                                 edge_pts.len().saturating_sub(1).min(edge_budget),
                             );
@@ -3715,7 +5343,9 @@ fn emit_entity(
                                 eflag,
                                 edge_budget,
                                 &mut chords,
+                                &mut chord_tracker,
                             )?;
+                            out.record_prim_demand(chords.len());
                             if total_len <= 1.0e-12 {
                                 continue;
                             }
@@ -4539,10 +6169,13 @@ fn emit_entity(
                             let rings = normalize_hatch_rings_for_pattern(&ocs_loops, *hatch_style);
                             let active_cull = out.active_cull_aabb;
                             let def_proj = out.deferred_proj;
-                            match clip_hatch_pattern_ocs_filtered(
+                            let shared_hatch_cap = out.abort_hint.as_deref().map(|h| &h.hatch_segs);
+                            match clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap(
                                 &rings,
                                 active_def_lines,
                                 &mut out.cumulative_hatch_segments,
+                                &mut out.hatch_peak_probe,
+                                shared_hatch_cap,
                                 |p0_ocs, p1_ocs| {
                                     if let Some([cx0, cy0, cx1, cy1]) = active_cull {
                                         let mut q0 = map_ocs(p0_ocs);
@@ -4570,6 +6203,13 @@ fn emit_entity(
                             ) {
                                 HatchClipOutcome::FallbackSolid => {
                                     emit_solid_fallback(&ocs_loops, out)?;
+                                }
+                                HatchClipOutcome::DeferredSequentialReplay => {
+                                    out.needs_hatch_replay = true;
+                                    return Err(VectorizeError::BudgetExceeded(
+                                        "parallel shard deferred for sequential hatch replay"
+                                            .to_string(),
+                                    ));
                                 }
                                 HatchClipOutcome::Segments(segs) => {
                                     let base_flags = LINE_FLAG_HATCH_PATTERN
@@ -4872,12 +6512,12 @@ fn emit_entity(
                 proxy.proxy_graphics.as_ptr() as usize,
                 proxy.proxy_graphics.len(),
             );
-            if out.empty_proxy_stubs.contains(&stub_key) {
+            if out.is_empty_proxy_stub(stub_key) {
                 return Ok(());
             }
             let decoded = ProxyGraphicsDecoder::decode(&proxy.proxy_graphics, &ent.common, ctx.doc);
             if decoded.entities.is_empty() {
-                out.empty_proxy_stubs.insert(stub_key);
+                out.mark_empty_proxy_stub(stub_key);
                 return Ok(());
             }
             for child in &decoded.entities {
@@ -5329,6 +6969,7 @@ fn push_edge_var_width_chords(
     extra_line_flags: u8,
     max_chords: usize,
     out_chords: &mut Vec<VarWidthChord>,
+    chord_tracker: &mut TransientChordTracker,
 ) -> Result<f64, VectorizeError> {
     if edge_pts.len() < 2 {
         return Ok(start_s);
@@ -5355,6 +6996,7 @@ fn push_edge_var_width_chords(
                 "variable-width polyline chord count exceeded layout primitive cap ({max_chords})"
             )));
         }
+        chord_tracker.record_chord()?;
         let t0 = (local_s / edge_len).clamp(0.0, 1.0);
         let t1 = ((local_s + d) / edge_len).clamp(0.0, 1.0);
         let hw0 = 0.5 * (w0 + (w1 - w0) * t0);
@@ -7151,13 +8793,7 @@ fn emit_routed_text(
                     return Ok(());
                 }
                 if min_x.is_finite() && !out.culled_by_viewport(*min_x, *min_y, *max_x, *max_y) {
-                    let next_chr = out.total_search_char_boxes.saturating_add(sub_boxes.len());
-                    if next_chr > MAX_SEARCH_CHAR_BOXES {
-                        return Err(VectorizeError::BudgetExceeded(format!(
-                            "layout search CHR0 char box count exceeded safety cap ({MAX_SEARCH_CHAR_BOXES})"
-                        )));
-                    }
-                    out.total_search_char_boxes = next_chr;
+                    out.reserve_search_char_boxes(sub_boxes.len())?;
                     out.search_runs.push(RawSearchRun {
                         text: std::mem::take(sub_text),
                         char_boxes: std::mem::take(sub_boxes),
@@ -7322,15 +8958,7 @@ fn emit_routed_text(
             && min_x.is_finite()
             && !out.culled_by_viewport(min_x, min_y, max_x, max_y)
         {
-            let next_chr = out
-                .total_search_char_boxes
-                .saturating_add(mapped_boxes.len());
-            if next_chr > MAX_SEARCH_CHAR_BOXES {
-                return Err(VectorizeError::BudgetExceeded(format!(
-                    "layout search CHR0 char box count exceeded safety cap ({MAX_SEARCH_CHAR_BOXES})"
-                )));
-            }
-            out.total_search_char_boxes = next_chr;
+            out.reserve_search_char_boxes(mapped_boxes.len())?;
             out.search_runs.push(RawSearchRun {
                 text: srun.text.clone(),
                 char_boxes: mapped_boxes,
@@ -9393,5 +11021,169 @@ mod tests {
             "patterned symmetric figure-8 hatch must emit clipped lines in both lobes, got {}",
             layouts[0].scene.lines.len()
         );
+    }
+
+    #[test]
+    fn step1_static_assets_oncelock_and_borrowed_linetypes() {
+        let a1 = static_vectorizer_assets();
+        let a2 = static_vectorizer_assets();
+        assert!(
+            std::ptr::eq(a1, a2),
+            "OnceLock assets must share static address"
+        );
+
+        let empty_doc = CadDocument::new("dxf");
+        let lt_borrowed = resolve_doc_linetypes(&empty_doc);
+        assert!(
+            matches!(lt_borrowed, Cow::Borrowed(_)),
+            "empty doc.linetypes must borrow static LinetypeTable without cloning"
+        );
+
+        let mut custom_doc = CadDocument::new("dxf");
+        custom_doc.linetypes.push(xcad_dwg_sandbox::CadLinetype {
+            name: "CUSTOM_STEP1".to_string(),
+            pattern_length: 10.0,
+            elements: vec![
+                xcad_dwg_sandbox::CadLinetypeElement {
+                    length: 5.0,
+                    complex_flag: 0,
+                },
+                xcad_dwg_sandbox::CadLinetypeElement {
+                    length: -5.0,
+                    complex_flag: 0,
+                },
+            ],
+        });
+        let lt_owned = resolve_doc_linetypes(&custom_doc);
+        assert!(
+            matches!(lt_owned, Cow::Owned(_)),
+            "custom doc.linetypes must clone and extend"
+        );
+        assert!(lt_owned.get("  custom_step1 ").is_some());
+        assert!(lt_owned.get("CUSTOM_STEP1").is_some());
+    }
+
+    #[test]
+    fn step1_resolve_layer_and_style_borrows_linetype_with_exact_semantics() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layers = vec![
+            CadLayer {
+                name: "0".to_string(),
+                linetype: "LayerZeroLt".to_string(),
+                ..CadLayer::default()
+            },
+            CadLayer {
+                name: "WALLS".to_string(),
+                linetype: "WallDash".to_string(),
+                ..CadLayer::default()
+            },
+        ];
+        let (_ordered, layer_index, xclip_noplot) = build_layer_table(&doc);
+        let style_map = HashMap::new();
+        let assets = static_vectorizer_assets();
+        let raster_hashes = HashMap::new();
+        let no_frozen = HashSet::new();
+        let ctx = EmitContext {
+            doc: &doc,
+            layer_index: &layer_index,
+            xclip_noplot_layer_id: xclip_noplot,
+            ltypes: &assets.base_ltypes,
+            pat_lib: &assets.pat_lib,
+            style_map: &style_map,
+            fonts: &assets.fonts,
+            raster_hashes: &raster_hashes,
+            is_paper_layout: false,
+            viewport_id: 0,
+            projection: None,
+            frozen_layers: &no_frozen,
+        };
+        let inherited = InheritedProps {
+            layer: "WALLS".to_string(),
+            color: CadColor::Aci(7),
+            alpha: 255,
+            lineweight: CadLineweight::Default,
+            linetype: "BlockDash".to_string(),
+        };
+
+        let make_ent = |layer: &str, lt: &str| CadEntity {
+            common: CadEntityCommon {
+                layer: layer.to_string(),
+                linetype: lt.to_string(),
+                ..CadEntityCommon::default()
+            },
+            kind: CadEntityKind::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+        };
+
+        let e_bylayer = make_ent(" walls ", "  byLayer ");
+        let (st1, lt1) = ctx.resolve_layer_and_style(&e_bylayer, &inherited).unwrap();
+        assert_eq!(st1.layer_id, 1);
+        assert_eq!(lt1, "WallDash");
+
+        let e_byblock = make_ent("0", " ByBlock\t");
+        let (st2, lt2) = ctx.resolve_layer_and_style(&e_byblock, &inherited).unwrap();
+        assert_eq!(st2.layer_id, 1);
+        assert_eq!(lt2, "BlockDash");
+
+        let e_explicit = make_ent("WALLS", "  MyCustomLt ");
+        let (_st3, lt3) = ctx
+            .resolve_layer_and_style(&e_explicit, &inherited)
+            .unwrap();
+        assert_eq!(lt3, "  MyCustomLt ");
+    }
+
+    #[test]
+    fn step1_profiled_matches_unprofiled_and_reports_stage_timings() {
+        let mut doc = CadDocument::new("dxf");
+        doc.layouts = vec![CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: (0..200)
+                .map(|i| CadEntity {
+                    common: CadEntityCommon {
+                        handle: 100 + i as u64,
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Line {
+                        start: [i as f64, 0.0, 0.0],
+                        end: [i as f64 + 10.0, 10.0, 0.0],
+                    },
+                })
+                .collect(),
+        }];
+        let opts = VectorizeOptions::default();
+        let plain = vectorize_single_layout_bundle(&doc, 0, &opts).unwrap();
+        let (profiled, timings) = vectorize_single_layout_bundle_profiled(&doc, 0, &opts).unwrap();
+        assert_eq!(plain.primary_xcf_raw_bytes, profiled.primary_xcf_raw_bytes);
+        assert_eq!(plain.search_xcf_raw_bytes, profiled.search_xcf_raw_bytes);
+        assert!(timings.effective_threads >= 1);
+        assert!(timings.shard_count >= 1);
+        assert_eq!(timings.hatch_replayed_shards, 0);
+
+        let (profiled_1t, timings_1t) =
+            vectorize_single_layout_bundle_profiled_with_threads(&doc, 0, &opts, 1).unwrap();
+        assert_eq!(
+            plain.primary_xcf_raw_bytes,
+            profiled_1t.primary_xcf_raw_bytes
+        );
+        assert_eq!(timings_1t.effective_threads, 1);
+    }
+
+    #[test]
+    fn min_max_f64_signed_is_commutative_and_preserves_negative_zero() {
+        assert_eq!(min_f64_signed(-0.0, 0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(min_f64_signed(0.0, -0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(min_f64_signed(0.0, 0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(min_f64_signed(-0.0, -0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(max_f64_signed(-0.0, 0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(max_f64_signed(0.0, -0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(max_f64_signed(-0.0, -0.0).to_bits(), (-0.0f64).to_bits());
+        assert_eq!(max_f64_signed(0.0, 0.0).to_bits(), 0.0f64.to_bits());
+        assert_eq!(min_f64_signed(-2.0, 3.0), -2.0);
+        assert_eq!(max_f64_signed(-2.0, 3.0), 3.0);
     }
 }
