@@ -563,6 +563,7 @@ impl PendingLayout {
             lim_max,
             ext_min,
             ext_max,
+            ucsicon_off: None,
         }
     }
 }
@@ -839,7 +840,9 @@ fn parse_dxf_stream(
         );
     }
 
-    // Post-resolve viewport frozen layer handles (331/341) and non-rectangular clip boundaries (340).
+    // Post-resolve viewport frozen layer handles (331/341) and clip boundaries (340).
+    // Per-layout VIEWPORT(id=1) `$UCSICON` visibility markers (`#UCSICON:0`/`#UCSICON:1`) are
+    // preserved until layout routing so handleless (`handle == 0`) viewports never collide.
     let resolve_vp = |entities: &mut [CadEntity]| {
         for ent in entities {
             if let CadEntityKind::Viewport(vp) = &mut ent.kind {
@@ -866,12 +869,31 @@ fn parse_dxf_stream(
             }
         }
     };
+    let strip_vp1_ucsicon = |entities: &mut [CadEntity]| -> Option<bool> {
+        let mut found: Option<bool> = None;
+        for ent in entities {
+            if let CadEntityKind::Viewport(vp) = &mut ent.kind {
+                vp.frozen_layers.retain(|item| {
+                    if let Some(flag_str) = item.strip_prefix("#UCSICON:") {
+                        if vp.id == 1 && found.is_none() {
+                            found = Some(flag_str == "0");
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+        found
+    };
 
     resolve_vp(&mut model_entities);
     resolve_vp(&mut paper_entities);
     for blk in doc.blocks.values_mut() {
         resolve_vp(&mut blk.entities);
     }
+    let _ = strip_vp1_ucsicon(&mut model_entities);
 
     // Assemble layouts: Model + multi-sheet Paper layouts routed by `330` owner handle / `410` layout name.
     doc.layouts.push(CadLayout {
@@ -888,7 +910,15 @@ fn parse_dxf_stream(
         .iter()
         .find(|pl| pl.tab_order == 0 || pl.name.eq_ignore_ascii_case("Model"))
     {
-        let meta = model_pl.to_meta();
+        let existing_ucsicon_off = doc
+            .layout_meta
+            .get("*MODEL_SPACE")
+            .and_then(|m| m.ucsicon_off)
+            .or_else(|| doc.layout_meta.get("MODEL").and_then(|m| m.ucsicon_off));
+        let mut meta = model_pl.to_meta();
+        if meta.ucsicon_off.is_none() {
+            meta.ucsicon_off = existing_ucsicon_off;
+        }
         doc.layout_meta
             .insert("*MODEL_SPACE".to_string(), meta.clone());
         doc.layout_meta.insert("MODEL".to_string(), meta);
@@ -931,7 +961,7 @@ fn parse_dxf_stream(
         }
 
         for (pl, mut ents) in paper_defs.into_iter().zip(buckets) {
-            let meta = pl.to_meta();
+            let mut meta = pl.to_meta();
             let resolved_blk = pl.block_handle.and_then(|h| block_handles.get(&h).cloned());
             let blk_name = resolved_blk
                 .clone()
@@ -940,6 +970,9 @@ fn parse_dxf_stream(
                 if !blk.entities.is_empty() && ents.is_empty() {
                     ents = blk.entities.clone();
                 }
+            }
+            if let Some(off) = strip_vp1_ucsicon(&mut ents) {
+                meta.ucsicon_off = Some(off);
             }
             let layout_name = if pl.name.is_empty() {
                 "Layout1".to_string()
@@ -982,19 +1015,33 @@ fn parse_dxf_stream(
                 by_name.push((key, vec![ent]));
             }
         }
-        for (idx, (name, ents)) in by_name.into_iter().enumerate() {
+        for (idx, (name, mut ents)) in by_name.into_iter().enumerate() {
+            let blk_name = if idx == 0 {
+                "*Paper_Space".to_string()
+            } else {
+                format!("*Paper_Space{idx}")
+            };
+            if let Some(off) = strip_vp1_ucsicon(&mut ents) {
+                doc.layout_meta
+                    .entry(name.to_ascii_uppercase())
+                    .or_default()
+                    .ucsicon_off = Some(off);
+                doc.layout_meta
+                    .entry(blk_name.to_ascii_uppercase())
+                    .or_default()
+                    .ucsicon_off = Some(off);
+            }
             doc.layouts.push(CadLayout {
                 name,
-                block_name: if idx == 0 {
-                    "*Paper_Space".to_string()
-                } else {
-                    format!("*Paper_Space{idx}")
-                },
+                block_name: blk_name,
                 is_paper: true,
                 tab_order: (idx + 1) as i16,
                 entities: ents,
             });
         }
+    }
+    for blk in doc.blocks.values_mut() {
+        let _ = strip_vp1_ucsicon(&mut blk.entities);
     }
 
     crate::aec::expand_document_custom_entities(&mut doc);
@@ -1085,6 +1132,11 @@ fn parse_header_section(
             "$TILEMODE" if matches!(code, 70 | 280 | 290) => {
                 if let Some(v) = tok.as_i64() {
                     doc.header.tilemode = if v != 0 { 1 } else { 0 };
+                }
+            }
+            "$UCSICON" if matches!(code, 70 | 280 | 290) => {
+                if let Some(v) = tok.as_i64() {
+                    doc.header.ucsicon = (v & 0xFF) as u8;
                 }
             }
             "$PEXTMIN" => match code {
@@ -1238,6 +1290,7 @@ fn parse_tables_section(
         crate::ir::CadTextStyleFontFlags,
         bool,
     )> = None;
+    let mut cur_vport: Option<(String, Option<i64>)> = None;
     let mut pending_complex_ltypes: Vec<(String, Vec<Option<PendingComplexElem>>)> = Vec::new();
     let mut ltype_record_idx: usize = 0;
     doc.linetype_table_order.clear();
@@ -1257,7 +1310,8 @@ fn parse_tables_section(
             CadTextStyleMeta,
             crate::ir::CadTextStyleFontFlags,
             bool,
-        )>| {
+        )>,
+         cur_vport: &mut Option<(String, Option<i64>)>| {
             if let Some((handle, mut layer, true_rgb)) = cur_layer.take() {
                 if let Some(rgb) = true_rgb {
                     layer.color = CadColor::from_cad_values(7, Some(rgb));
@@ -1302,6 +1356,19 @@ fn parse_tables_section(
                     doc.styles.push(st);
                 }
             }
+            if let Some((vp_name, Some(ucs74))) = cur_vport.take() {
+                if vp_name.eq_ignore_ascii_case("*Active") {
+                    let off = (ucs74 & 1) == 0;
+                    doc.layout_meta
+                        .entry("MODEL".to_string())
+                        .or_default()
+                        .ucsicon_off = Some(off);
+                    doc.layout_meta
+                        .entry("*MODEL_SPACE".to_string())
+                        .or_default()
+                        .ucsicon_off = Some(off);
+                }
+            }
         };
 
     while let Some(tok) = stream.next_token() {
@@ -1315,6 +1382,7 @@ fn parse_tables_section(
                 &mut cur_layer,
                 &mut cur_ltype,
                 &mut cur_style,
+                &mut cur_vport,
             );
             let tag = tok.as_ascii_upper();
             if tag == "ENDSEC" || tag == "EOF" {
@@ -1345,6 +1413,10 @@ fn parse_tables_section(
                         crate::ir::CadTextStyleFontFlags::default(),
                         false,
                     ));
+                }
+                "VPORT" => {
+                    current_record = Some("VPORT".to_string());
+                    cur_vport = Some((String::new(), None));
                 }
                 _ => {
                     current_record = None;
@@ -1546,6 +1618,19 @@ fn parse_tables_section(
                     }
                 }
             }
+            Some("VPORT") => {
+                if let Some((vp_name, ucs74)) = &mut cur_vport {
+                    match code {
+                        2 => *vp_name = tok.as_str(enc).trim().to_string(),
+                        74 => {
+                            if let Some(v) = tok.as_i64() {
+                                *ucs74 = Some(v);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1557,6 +1642,7 @@ fn parse_tables_section(
         &mut cur_layer,
         &mut cur_ltype,
         &mut cur_style,
+        &mut cur_vport,
     );
 
     // Resolve complex LTYPE style handles (340) now that the STYLE table has been parsed.
@@ -2294,8 +2380,10 @@ struct RawEntityAcc {
     i71: i64,
     i72: i64,
     i73: i64,
+    i74: Option<i64>,
     i90: i64,
     has_i68: bool,
+    has_i90: bool,
     has_attribs_follow: bool,
     in_acad_xdictionary: bool,
     ext_dict_handle: Option<u64>,
@@ -3193,9 +3281,15 @@ impl RawEntityAcc {
                     self.i73 = v;
                 }
             }
+            74 if self.kind_name == "VIEWPORT" => {
+                if let Some(v) = tok.as_i64() {
+                    self.i74 = Some(v);
+                }
+            }
             90 => {
                 if let Some(v) = tok.as_i64() {
                     self.i90 = v;
+                    self.has_i90 = true;
                 }
             }
             92 if self.kind_name == "HATCH" => {
@@ -3505,6 +3599,24 @@ impl RawEntityAcc {
                 let mut frozen = self.frozen_layers;
                 if let Some(ch) = self.clip_handle {
                     frozen.push(format!("#CLIP:{ch:x}"));
+                }
+                if self.i69 == 1 {
+                    // On AcDbViewport, group 90 bit 0x20 is the authoritative UCSICON visibility
+                    // bit; group 74 is "display UCS icon at origin" (only used as fallback when
+                    // group 90 is absent in minimal/legacy DXF fixtures).
+                    if self.has_i90 {
+                        frozen.push(if (self.i90 & 0x20) == 0 {
+                            "#UCSICON:0".to_string()
+                        } else {
+                            "#UCSICON:1".to_string()
+                        });
+                    } else if let Some(u74) = self.i74 {
+                        frozen.push(if (u74 & 1) == 0 {
+                            "#UCSICON:0".to_string()
+                        } else {
+                            "#UCSICON:1".to_string()
+                        });
+                    }
                 }
                 let view_dir = if self.has_p16 {
                     self.p16
@@ -4787,5 +4899,135 @@ mod tests {
             .expect("MTEXT 73/44 line spacing must be recorded");
         assert_eq!(ls.style, 2);
         assert!((ls.factor - 1.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r19_dxf_parses_ucsicon_header_vport_74_and_paper_viewport_id1() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$UCSICON\r\n70\r\n0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nVPORT\r\n\
+0\r\nVPORT\r\n2\r\n*Active\r\n74\r\n3\r\n\
+0\r\nENDTAB\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n10\r\n21\r\n0\r\n\
+0\r\nVIEWPORT\r\n5\r\n55\r\n67\r\n1\r\n410\r\nSheetOff\r\n68\r\n1\r\n69\r\n1\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nVIEWPORT\r\n5\r\n56\r\n67\r\n1\r\n410\r\nSheetOn\r\n68\r\n1\r\n69\r\n1\r\n90\r\n32\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(doc.header.ucsicon, 0, "$UCSICON=0 must be parsed");
+        assert_eq!(
+            doc.layout_meta
+                .get("*MODEL_SPACE")
+                .and_then(|m| m.ucsicon_off),
+            Some(false),
+            "*Active VPORT 74=3 must override Model ucsicon_off=false"
+        );
+        assert_eq!(
+            doc.layout_meta.get("SHEETOFF").and_then(|m| m.ucsicon_off),
+            Some(true),
+            "Paper VIEWPORT(id=1) 74=0 must set ucsicon_off=true"
+        );
+        assert_eq!(
+            doc.layout_meta.get("SHEETON").and_then(|m| m.ucsicon_off),
+            Some(false),
+            "Paper VIEWPORT(id=1) 90=0x20 must set ucsicon_off=false"
+        );
+    }
+
+    #[test]
+    fn r19_dxf_preserves_vport_ucsicon_with_model_layout_and_handleless_paper_viewports() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$UCSICON\r\n70\r\n1\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nVPORT\r\n\
+0\r\nVPORT\r\n2\r\n*Active\r\n74\r\n0\r\n\
+0\r\nENDTAB\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n10\r\n21\r\n0\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n410\r\nSheetOff\r\n68\r\n1\r\n69\r\n1\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nVIEWPORT\r\n67\r\n1\r\n410\r\nSheetOn\r\n68\r\n1\r\n69\r\n1\r\n90\r\n32\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+0\r\nLAYOUT\r\n5\r\n200\r\n100\r\nAcDbPlotSettings\r\n44\r\n420.0\r\n45\r\n297.0\r\n72\r\n1\r\n100\r\nAcDbLayout\r\n1\r\nModel\r\n71\r\n0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(doc.header.ucsicon, 1);
+        assert_eq!(
+            doc.layout_meta
+                .get("*MODEL_SPACE")
+                .and_then(|m| m.ucsicon_off),
+            Some(true),
+            "OBJECTS -> LAYOUT(Model) must preserve *Active VPORT 74=0 ucsicon_off=true"
+        );
+        assert_eq!(
+            doc.layout_meta.get("MODEL").and_then(|m| m.ucsicon_off),
+            Some(true),
+            "MODEL layout_meta must preserve *Active VPORT 74=0 ucsicon_off=true"
+        );
+        assert_eq!(
+            doc.layout_meta.get("SHEETOFF").and_then(|m| m.ucsicon_off),
+            Some(true),
+            "handleless Paper VIEWPORT(id=1) 74=0 must not collide with second handleless viewport"
+        );
+        assert_eq!(
+            doc.layout_meta.get("SHEETON").and_then(|m| m.ucsicon_off),
+            Some(false),
+            "handleless Paper VIEWPORT(id=1) 90=0x20 must preserve ucsicon_off=false"
+        );
+        for layout in &doc.layouts {
+            for ent in &layout.entities {
+                if let CadEntityKind::Viewport(vp) = &ent.kind {
+                    assert!(
+                        !vp.frozen_layers.iter().any(|s| s.starts_with("#UCSICON:")),
+                        "internal #UCSICON marker must be stripped from frozen_layers"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn r19_dxf_paper_viewport_status_flags_90_takes_precedence_over_74() {
+        // Real AutoCAD DXF AcDbViewport(69=1) writes 90=819232 (0xC8020, bit 0x20 = UCSICON ON)
+        // alongside 74=0 ("display UCS icon at origin" = false). Group 90 bit 0x20 MUST win over 74.
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n10\r\n21\r\n0\r\n\
+0\r\nVIEWPORT\r\n5\r\n60\r\n67\r\n1\r\n410\r\nRealAcadOn\r\n68\r\n1\r\n69\r\n1\r\n90\r\n819232\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nVIEWPORT\r\n5\r\n61\r\n67\r\n1\r\n410\r\nRealAcadOff\r\n68\r\n1\r\n69\r\n1\r\n90\r\n819200\r\n74\r\n1\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nVIEWPORT\r\n5\r\n62\r\n67\r\n1\r\n410\r\nLegacyFallbackOff\r\n68\r\n1\r\n69\r\n1\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(
+            doc.layout_meta
+                .get("REALACADON")
+                .and_then(|m| m.ucsicon_off),
+            Some(false),
+            "VIEWPORT(69=1, 90=819232, 74=0) must resolve ucsicon_off=false via group 90 bit 0x20"
+        );
+        assert_eq!(
+            doc.layout_meta
+                .get("REALACADOFF")
+                .and_then(|m| m.ucsicon_off),
+            Some(true),
+            "VIEWPORT(69=1, 90=819200, 74=1) must resolve ucsicon_off=true via group 90 bit 0x20"
+        );
+        assert_eq!(
+            doc.layout_meta
+                .get("LEGACYFALLBACKOFF")
+                .and_then(|m| m.ucsicon_off),
+            Some(true),
+            "VIEWPORT(69=1, 74=0) without group 90 must still fall back to group 74"
+        );
     }
 }

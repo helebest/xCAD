@@ -17,6 +17,8 @@ const props = withDefaults(
     lineweightScale?: number;
     showText?: boolean;
     showMinimap?: boolean;
+    showUcsIcon?: boolean;
+    viewRotationDeg?: number;
     watermarkEnabled?: boolean;
     watermarkEnforced?: boolean;
     watermarkOpacity?: number;
@@ -32,6 +34,8 @@ const props = withDefaults(
     lineweightScale: 1.0,
     showText: true,
     showMinimap: true,
+    showUcsIcon: true,
+    viewRotationDeg: 0,
     watermarkEnabled: false,
     watermarkEnforced: false,
     watermarkOpacity: 0.16,
@@ -47,6 +51,8 @@ const emit = defineEmits<{
   commitLineweightScale: [];
   'update:showText': [value: boolean];
   'update:showMinimap': [value: boolean];
+  'update:showUcsIcon': [value: boolean];
+  'update:viewRotationDeg': [value: number];
   'update:watermarkEnabled': [value: boolean];
   'update:watermarkOpacity': [value: number];
   'update:watermarkAngleDeg': [value: number];
@@ -55,6 +61,13 @@ const emit = defineEmits<{
 function handleThemeChange(val: string): void {
   if (val === 'dark' || val === 'light' || val === 'gray' || val === 'system') {
     emit('update:themePreference', val);
+  }
+}
+
+function handleRotationChange(val: string): void {
+  const deg = Number(val);
+  if (deg === 0 || deg === 90 || deg === 180 || deg === 270) {
+    emit('update:viewRotationDeg', deg);
   }
 }
 
@@ -167,6 +180,46 @@ function handleWatermarkToggle(val: boolean): void {
         data-testid="toggle-show-minimap"
         @update:model-value="emit('update:showMinimap', $event)"
       />
+    </div>
+
+    <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-border">
+      <div class="flex flex-col gap-0.5">
+        <label for="toggle-show-ucs-icon" class="text-body font-medium text-foreground">
+          显示坐标轴图标
+        </label>
+        <div class="text-meta text-text-secondary">在左下角显示模型 X/Y 坐标轴或图纸空间三角板</div>
+      </div>
+      <Switch
+        id="toggle-show-ucs-icon"
+        :model-value="props.showUcsIcon"
+        data-testid="toggle-show-ucs-icon"
+        @update:model-value="emit('update:showUcsIcon', $event)"
+      />
+    </div>
+
+    <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-border">
+      <div class="flex flex-col gap-0.5">
+        <div class="text-body font-medium text-foreground">视图旋转</div>
+        <div class="text-meta text-text-secondary">按逆时针方向旋转当前 2D 视图与坐标轴图标</div>
+      </div>
+      <ToggleGroup
+        :model-value="String(props.viewRotationDeg)"
+        label="视图旋转"
+        @update:model-value="handleRotationChange"
+      >
+        <ToggleGroupItem value="0" data-testid="view-rotation-0">
+          0°
+        </ToggleGroupItem>
+        <ToggleGroupItem value="90" data-testid="view-rotation-90">
+          90°
+        </ToggleGroupItem>
+        <ToggleGroupItem value="180" data-testid="view-rotation-180">
+          180°
+        </ToggleGroupItem>
+        <ToggleGroupItem value="270" data-testid="view-rotation-270">
+          270°
+        </ToggleGroupItem>
+      </ToggleGroup>
     </div>
 
     <div class="flex flex-col gap-2.5 px-4 py-3 border-b border-border" data-testid="watermark-settings-section">

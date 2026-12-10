@@ -5483,6 +5483,7 @@ fn r16_multi_sheet_insert_strip_extents_and_uninitialized_paper_viewport_synthes
             lim_max: Some([12.0, 9.0]),
             ext_min: None,
             ext_max: None,
+            ucsicon_off: None,
         },
     );
     // Layout 2: Uninitialized 0-viewport Paper Space with A3 mm limits + valid within-25% ext_min..ext_max
@@ -5495,6 +5496,7 @@ fn r16_multi_sheet_insert_strip_extents_and_uninitialized_paper_viewport_synthes
             lim_max: Some([420.0, 297.0]),
             ext_min: Some([20.0, 15.0]),
             ext_max: Some([400.0, 282.0]),
+            ucsicon_off: None,
         },
     );
 
@@ -5699,6 +5701,7 @@ fn r16_paper_viewport_synthesis_guards_off_viewport_mm_paper_size_depth_cache_an
             lim_max: None,
             ext_min: None,
             ext_max: None,
+            ucsicon_off: None,
         },
     );
 
@@ -6373,5 +6376,107 @@ fn r02_r18_xclip_split_simsun_matches_srh0_family_advances() {
     assert_eq!(
         srh0, txt0,
         "TXT0 and SRH0 must agree identically after family-aware XCLIP splitting"
+    );
+}
+
+#[test]
+fn r19_derived_asymmetric_hatch_trim_and_ucsicon_layout_flag() {
+    let pt = |x: f64, y: f64| CadPolylineVertex { x, y, bulge: 0.0 };
+    // Asymmetric (+1.0 vs +6.0) overshooting flag=33 edges around [0..100, 0..20] (area = 2000).
+    let trimmed_verts = xcad_dwg_sandbox::chain_hatch_loop_edges(vec![
+        vec![pt(106.0, 20.0), pt(-1.0, 20.0)],
+        vec![pt(0.0, -1.0), pt(0.0, 26.0)],
+        vec![pt(-1.0, 0.0), pt(106.0, 0.0)],
+        vec![pt(100.0, 26.0), pt(100.0, -1.0)],
+    ]);
+    assert_eq!(trimmed_verts.len(), 4);
+
+    let mut doc = CadDocument::new("dxf");
+    doc.header.ucsicon = 3; // Model ON by default
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                10,
+                CadEntityKind::Hatch {
+                    pattern_name: "SOLID".to_string(),
+                    is_solid: true,
+                    hatch_style: 0,
+                    elevation: 0.0,
+                    def_lines: Vec::new(),
+                    loops: vec![xcad_dwg_sandbox::CadHatchLoop {
+                        closed: true,
+                        vertices: trimmed_verts,
+                    }],
+                },
+            )],
+        },
+        CadLayout {
+            name: "SheetUcsOff".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: Vec::new(),
+        },
+    ];
+    doc.layout_meta.insert(
+        "SHEETUCSOFF".to_string(),
+        xcad_dwg_sandbox::CadLayoutMeta {
+            ucsicon_off: Some(true),
+            ..xcad_dwg_sandbox::CadLayoutMeta::default()
+        },
+    );
+
+    let layouts = vectorize_document(&doc).expect("vectorize R19");
+    let (_, model_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode Model");
+    let (_, paper_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode SheetUcsOff");
+
+    // 1. Triangulated SOLID hatch area must equal exact 100 * 20 = 2000.0 with zero bowtie hollowing.
+    let mut tri_area = 0.0f64;
+    for t in &model_scene.tris {
+        let ax = f64::from(t.v0[0]);
+        let ay = f64::from(t.v0[1]);
+        let bx = f64::from(t.v1[0]);
+        let by = f64::from(t.v1[1]);
+        let cx = f64::from(t.v2[0]);
+        let cy = f64::from(t.v2[1]);
+        tri_area += 0.5 * ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs();
+    }
+    assert!(
+        (tri_area - 2000.0).abs() < 1.0,
+        "R19 trimmed asymmetric HATCH triangulated area must equal 2000.0, got {tri_area:.2}"
+    );
+
+    // 2. XcfLayoutEntry.flags carries 0 on Model (ON) and LAYOUT_FLAG_UCSICON_OFF on SheetUcsOff (OFF).
+    assert_eq!(model_scene.layouts[0].flags, 0);
+    assert_eq!(
+        paper_scene.layouts[0].flags,
+        xcad_core::LAYOUT_FLAG_UCSICON_OFF
+    );
+}
+
+#[test]
+fn r19_dxf_paper_viewport_90_819232_and_74_0_keeps_lay0_flags_zero() {
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n100\r\n21\r\n0\r\n\
+0\r\nVIEWPORT\r\n5\r\n70\r\n67\r\n1\r\n410\r\nLayout1\r\n68\r\n1\r\n69\r\n1\r\n90\r\n819232\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    let doc = xcad_dwg_sandbox::parse_dxf_bytes(dxf.as_bytes()).expect("parse DXF");
+    let layouts = vectorize_document(&doc).expect("vectorize DXF");
+    let paper = layouts
+        .iter()
+        .find(|l| l.is_paper)
+        .expect("expected paper layout");
+    let (_, paper_scene, _) =
+        XcfScene::decode_with_analytic(&paper.xcf_raw_bytes).expect("decode paper XCF");
+    assert_eq!(
+        paper_scene.layouts[0].flags, 0,
+        "DXF AcDbViewport(69=1, 90=819232, 74=0) must emit LAY0.flags == 0 (UCSICON ON)"
     );
 }

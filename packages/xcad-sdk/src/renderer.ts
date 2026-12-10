@@ -2131,7 +2131,10 @@ export class XCadWebGL2Renderer {
       const srcH = Math.max(1, camera.viewportHeight);
       const scaleX = w / srcW;
       const scaleY = h / srcH;
-      capCam.scale = camera.scale * Math.min(scaleX, scaleY);
+      const scaleRatio = Math.min(scaleX, scaleY);
+      capCam.scale = camera.scale * scaleRatio;
+      capCam.fitScale = camera.fitScale * scaleRatio;
+      capCam.setRotationRad(camera.rotationRad);
       return capCam;
     };
 
@@ -2254,7 +2257,7 @@ export class XCadWebGL2Renderer {
                 rteToClipOverride: matB,
                 effectiveScale: capCam.scale * Math.max(1e-6, Math.abs(diffCfg.alignment.scale)),
                 effectiveDpr: effDpr,
-                rotationSin: Math.sin(diffCfg.alignment.rotationRad),
+                rotationSin: Math.sin(capCam.rotationRad + diffCfg.alignment.rotationRad),
                 skipGlyphFrameTick: true,
               });
             });
@@ -2395,7 +2398,10 @@ export class XCadWebGL2Renderer {
                     ? capCam.scale
                     : capCam.scale * Math.max(1e-6, Math.abs(sheetCfg.alignment.scale)),
                 effectiveDpr: effDpr,
-                rotationSin: k === 0 ? 0 : Math.sin(sheetCfg.alignment.rotationRad),
+                rotationSin:
+                  k === 0
+                    ? Math.sin(capCam.rotationRad)
+                    : Math.sin(capCam.rotationRad + sheetCfg.alignment.rotationRad),
                 skipGlyphFrameTick: k > 0,
               });
             });
@@ -3484,7 +3490,7 @@ export class XCadWebGL2Renderer {
       passOpts?.colorOverride ?? (monochrome ? [0, 0, 0, 1] : ZERO_COLOR_OVERRIDE);
     const effectiveScale = passOpts?.effectiveScale ?? camera.scale;
     const effectiveDpr = passOpts?.effectiveDpr ?? camera.dpr;
-    const rotationSin = passOpts?.rotationSin ?? 0;
+    const rotationSin = passOpts?.rotationSin ?? Math.sin(camera.rotationRad);
 
     const rteToClip = passOpts?.rteToClipOverride ?? camera.getRteToClipMatrix3(this.rteToClipMat);
     const bg: readonly [number, number, number, number] = usePaperLight
@@ -3831,6 +3837,7 @@ export class XCadWebGL2Renderer {
       camera.centerX,
       camera.centerY,
       camera.scale,
+      camera.rotationRad,
       camera.viewportWidth,
       camera.viewportHeight,
       sceneA.getCoverageCacheGen(),
@@ -3906,7 +3913,7 @@ export class XCadWebGL2Renderer {
         rteToClipOverride: matB,
         effectiveScale: camera.scale * Math.max(1e-6, Math.abs(config.alignment.scale)),
         effectiveDpr: effDpr,
-        rotationSin: Math.sin(config.alignment.rotationRad),
+        rotationSin: Math.sin(camera.rotationRad + config.alignment.rotationRad),
         skipGlyphFrameTick: true,
       });
       this.disableClip();
@@ -4083,7 +4090,10 @@ export class XCadWebGL2Renderer {
             ? camera.scale
             : camera.scale * Math.max(1e-6, Math.abs(sheetCfg.alignment.scale)),
         effectiveDpr: effDpr,
-        rotationSin: k === 0 ? 0 : Math.sin(sheetCfg.alignment.rotationRad),
+        rotationSin:
+          k === 0
+            ? Math.sin(camera.rotationRad)
+            : Math.sin(camera.rotationRad + sheetCfg.alignment.rotationRad),
         skipGlyphFrameTick: true,
       });
 

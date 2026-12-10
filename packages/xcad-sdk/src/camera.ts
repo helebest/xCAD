@@ -21,6 +21,12 @@ export class CadCamera {
   dpr = 1;
   originX = 0;
   originY = 0;
+  /** View rotation angle in radians (CCW in CAD world coordinates, default `0`). */
+  rotationRad = 0;
+
+  setRotationRad(rad: number): void {
+    this.rotationRad = Number.isFinite(rad) ? rad : 0;
+  }
 
   setViewport(cssWidth: number, cssHeight: number, dpr: number): void {
     this.viewportWidth = Math.max(1, cssWidth);
@@ -52,12 +58,16 @@ export class CadCamera {
 
     const spanX = Math.max(1e-6, maxX - minX);
     const spanY = Math.max(1e-6, maxY - minY);
+    const cosAbs = Math.abs(Math.cos(this.rotationRad));
+    const sinAbs = Math.abs(Math.sin(this.rotationRad));
+    const rotSpanX = Math.max(1e-6, spanX * cosAbs + spanY * sinAbs);
+    const rotSpanY = Math.max(1e-6, spanX * sinAbs + spanY * cosAbs);
     this.centerX = (minX + maxX) * 0.5;
     this.centerY = (minY + maxY) * 0.5;
 
     const usableW = Math.max(1, this.viewportWidth * (1 - paddingRatio * 2));
     const usableH = Math.max(1, this.viewportHeight * (1 - paddingRatio * 2));
-    const nextScale = Math.min(usableW / spanX, usableH / spanY);
+    const nextScale = Math.min(usableW / rotSpanX, usableH / rotSpanY);
     this.scale = clampScale(Number.isFinite(nextScale) && nextScale > 0 ? nextScale : 1);
     this.fitScale = this.scale;
   }
@@ -65,8 +75,17 @@ export class CadCamera {
   /** Pans the camera by a screen delta in CSS pixels (dragging right moves drawing right). */
   panByScreenDelta(dxCss: number, dyCss: number): void {
     if (!Number.isFinite(dxCss) || !Number.isFinite(dyCss)) return;
-    this.centerX -= dxCss / this.scale;
-    this.centerY += dyCss / this.scale;
+    const vx = -dxCss / this.scale;
+    const vy = dyCss / this.scale;
+    if (Math.abs(this.rotationRad) < 1e-12) {
+      this.centerX += vx;
+      this.centerY += vy;
+      return;
+    }
+    const c = Math.cos(this.rotationRad);
+    const s = Math.sin(this.rotationRad);
+    this.centerX += vx * c + vy * s;
+    this.centerY += -vx * s + vy * c;
   }
 
   /** Zooms by `factor` (> 1 zooms in) anchored at the given CSS cursor position. */
@@ -85,32 +104,72 @@ export class CadCamera {
     const maxSx = Math.max(x0Css, x1Css);
     const minSy = Math.min(y0Css, y1Css);
     const maxSy = Math.max(y0Css, y1Css);
-    if (maxSx - minSx < 4 || maxSy - minSy < 4) return;
+    const winW = maxSx - minSx;
+    const winH = maxSy - minSy;
+    if (winW < 4 || winH < 4) return;
 
-    const p0 = this.screenToWorld(minSx, maxSy);
-    const p1 = this.screenToWorld(maxSx, minSy);
-    const spanX = Math.max(1e-6, Math.abs(p1.x - p0.x));
-    const spanY = Math.max(1e-6, Math.abs(p1.y - p0.y));
-    this.centerX = (p0.x + p1.x) * 0.5;
-    this.centerY = (p0.y + p1.y) * 0.5;
-    this.scale = clampScale(Math.min(this.viewportWidth / spanX, this.viewportHeight / spanY) * 0.96);
+    const center = this.screenToWorld((minSx + maxSx) * 0.5, (minSy + maxSy) * 0.5);
+    this.centerX = center.x;
+    this.centerY = center.y;
+    this.scale = clampScale(
+      this.scale * Math.min(this.viewportWidth / winW, this.viewportHeight / winH) * 0.96,
+    );
+  }
+
+  /**
+   * Returns the world-space axis-aligned bounding box `[minX, minY, maxX, maxY]` tightly
+   * enclosing all 4 viewport corners (exact under arbitrary `rotationRad`).
+   */
+  getVisibleWorldBbox(): [number, number, number, number] {
+    const w = this.viewportWidth;
+    const h = this.viewportHeight;
+    const c0 = this.screenToWorld(0, 0);
+    const c1 = this.screenToWorld(w, 0);
+    const c2 = this.screenToWorld(w, h);
+    const c3 = this.screenToWorld(0, h);
+    return [
+      Math.min(c0.x, c1.x, c2.x, c3.x),
+      Math.min(c0.y, c1.y, c2.y, c3.y),
+      Math.max(c0.x, c1.x, c2.x, c3.x),
+      Math.max(c0.y, c1.y, c2.y, c3.y),
+    ];
   }
 
   /** Converts CSS screen coordinates (origin top-left) to `Float64` WCS coordinates. */
   screenToWorld(screenXCss: number, screenYCss: number): WorldCoords {
-    const dx = screenXCss - this.viewportWidth * 0.5;
-    const dy = this.viewportHeight * 0.5 - screenYCss;
+    const vx = (screenXCss - this.viewportWidth * 0.5) / this.scale;
+    const vy = (this.viewportHeight * 0.5 - screenYCss) / this.scale;
+    if (Math.abs(this.rotationRad) < 1e-12) {
+      return {
+        x: this.centerX + vx,
+        y: this.centerY + vy,
+      };
+    }
+    const c = Math.cos(this.rotationRad);
+    const s = Math.sin(this.rotationRad);
     return {
-      x: this.centerX + dx / this.scale,
-      y: this.centerY + dy / this.scale,
+      x: this.centerX + vx * c + vy * s,
+      y: this.centerY - vx * s + vy * c,
     };
   }
 
   /** Converts `Float64` WCS coordinates to CSS screen coordinates (origin top-left). */
   worldToScreen(wx: number, wy: number): [number, number] {
-    const sx = (wx - this.centerX) * this.scale + this.viewportWidth * 0.5;
-    const sy = this.viewportHeight * 0.5 - (wy - this.centerY) * this.scale;
-    return [sx, sy];
+    const dx = wx - this.centerX;
+    const dy = wy - this.centerY;
+    if (Math.abs(this.rotationRad) < 1e-12) {
+      const sx = dx * this.scale + this.viewportWidth * 0.5;
+      const sy = this.viewportHeight * 0.5 - dy * this.scale;
+      return [sx, sy];
+    }
+    const c = Math.cos(this.rotationRad);
+    const s = Math.sin(this.rotationRad);
+    const vx = dx * c - dy * s;
+    const vy = dx * s + dy * c;
+    return [
+      vx * this.scale + this.viewportWidth * 0.5,
+      this.viewportHeight * 0.5 - vy * this.scale,
+    ];
   }
 
   /**
@@ -118,11 +177,21 @@ export class CadCamera {
    * coordinates (origin bottom-left) for `gl.scissor`.
    */
   rteToFramebufferPx(rx: number, ry: number): [number, number] {
-    const wx = rx + this.originX;
-    const wy = ry + this.originY;
-    const fx = ((wx - this.centerX) * this.scale + this.viewportWidth * 0.5) * this.dpr;
-    const fy = ((wy - this.centerY) * this.scale + this.viewportHeight * 0.5) * this.dpr;
-    return [fx, fy];
+    const dx = rx + this.originX - this.centerX;
+    const dy = ry + this.originY - this.centerY;
+    if (Math.abs(this.rotationRad) < 1e-12) {
+      const fx = (dx * this.scale + this.viewportWidth * 0.5) * this.dpr;
+      const fy = (dy * this.scale + this.viewportHeight * 0.5) * this.dpr;
+      return [fx, fy];
+    }
+    const c = Math.cos(this.rotationRad);
+    const s = Math.sin(this.rotationRad);
+    const vx = dx * c - dy * s;
+    const vy = dx * s + dy * c;
+    return [
+      (vx * this.scale + this.viewportWidth * 0.5) * this.dpr,
+      (vy * this.scale + this.viewportHeight * 0.5) * this.dpr,
+    ];
   }
 
   /**
@@ -135,21 +204,42 @@ export class CadCamera {
     const sy = (2 * this.scale) / this.viewportHeight;
     const relCx = this.centerX - this.originX;
     const relCy = this.centerY - this.originY;
-    const tx = -relCx * sx;
-    const ty = -relCy * sy;
 
+    if (Math.abs(this.rotationRad) < 1e-12) {
+      const tx = -relCx * sx;
+      const ty = -relCy * sy;
+      // Column-major 3x3:
+      // [ sx,  0, tx ]
+      // [  0, sy, ty ]
+      // [  0,  0,  1 ]
+      m[0] = sx;
+      m[1] = 0;
+      m[2] = 0;
+      m[3] = 0;
+      m[4] = sy;
+      m[5] = 0;
+      m[6] = tx;
+      m[7] = ty;
+      m[8] = 1;
+      return m;
+    }
+
+    const c = Math.cos(this.rotationRad);
+    const s = Math.sin(this.rotationRad);
+    const rotCx = relCx * c - relCy * s;
+    const rotCy = relCx * s + relCy * c;
     // Column-major 3x3:
-    // [ sx,  0, tx ]
-    // [  0, sy, ty ]
-    // [  0,  0,  1 ]
-    m[0] = sx;
-    m[1] = 0;
+    // [  sx*c, -sx*s, -sx*rotCx ]
+    // [  sy*s,  sy*c, -sy*rotCy ]
+    // [     0,     0,         1 ]
+    m[0] = sx * c;
+    m[1] = sy * s;
     m[2] = 0;
-    m[3] = 0;
-    m[4] = sy;
+    m[3] = -sx * s;
+    m[4] = sy * c;
     m[5] = 0;
-    m[6] = tx;
-    m[7] = ty;
+    m[6] = -sx * rotCx;
+    m[7] = -sy * rotCy;
     m[8] = 1;
     return m;
   }

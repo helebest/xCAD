@@ -77,6 +77,7 @@ import {
   type MeasureSpaceDescriptor,
   type MeasureToolKind,
   type MeasurementRecord,
+  LAYOUT_FLAG_UCSICON_OFF,
   type MeasurementRecordInput,
   type OverlaySheetLayerConfig,
   type ReviewerRole,
@@ -125,6 +126,7 @@ import ReviewerIdentityCapsule from './components/ReviewerIdentityCapsule.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
+import UcsIconOverlay from './components/UcsIconOverlay.vue';
 import { Badge } from './components/ui/badge';
 import { Button, IconButton } from './components/ui/button';
 import { FloatingToolbar, ToolbarSeparator } from './components/ui/toolbar';
@@ -264,6 +266,8 @@ const showLineweight = ref<boolean>(true);
 const lineweightScale = ref<number>(1.0);
 const showText = ref<boolean>(true);
 const showMinimap = ref<boolean>(true);
+const showUcsIcon = ref<boolean>(true);
+const viewRotationDeg = ref<number>(0);
 const windowZoomRect = ref<ScreenRect | null>(null);
 const contextMenu = ref<{ open: boolean; x: number; y: number }>({ open: false, x: 0, y: 0 });
 
@@ -635,6 +639,24 @@ const activeMeasureUnitMeta = computed<MeasureSceneUnitMeta>(() => ({
 
 const isActivePaperLayout = computed<boolean>(
   () => Boolean(activeLayout.value?.isPaper) || (sceneSummary.value?.head.layoutKind ?? 0) !== 0,
+);
+
+const activeLayoutUcsIconOff = computed<boolean>(() => {
+  const layouts = sceneSummary.value?.layouts;
+  if (!layouts || layouts.length === 0) return false;
+  const activeName = activeLayout.value?.name;
+  const matched =
+    (activeName ? layouts.find((l) => l.name === activeName) : undefined) ?? layouts[0];
+  if (!matched) return false;
+  return Boolean(matched.ucsIconOff) || (matched.flags & LAYOUT_FLAG_UCSICON_OFF) !== 0;
+});
+
+const ucsIconVisible = computed<boolean>(
+  () =>
+    showUcsIcon.value &&
+    !activeLayoutUcsIconOff.value &&
+    Boolean(activeDrawing.value) &&
+    !gridOverviewOpen.value,
 );
 
 const defaultLayoutMeasureSpace = computed<MeasureSpaceDescriptor>(() =>
@@ -4066,6 +4088,18 @@ function setShowText(next: boolean): void {
 
 function setShowMinimap(next: boolean): void {
   showMinimap.value = next;
+}
+
+function setShowUcsIcon(next: boolean): void {
+  showUcsIcon.value = next;
+}
+
+function setViewRotationDeg(deg: number): void {
+  const normalized = ((deg % 360) + 360) % 360;
+  viewRotationDeg.value = normalized;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setViewRotationRad((normalized * Math.PI) / 180);
+  }
 }
 
 function normalizeExtentsFromSummary(summary: ViewerSceneSummary): [number, number, number, number] {
@@ -7774,6 +7808,14 @@ onUnmounted(() => {
       </Button>
     </FloatingToolbar>
 
+    <!-- Bottom-Left Fixed 2D $UCSICON HUD (Model X/Y Axes & Paper Set-Square) -->
+    <UcsIconOverlay
+      :visible="ucsIconVisible"
+      :is-paper="isActivePaperLayout"
+      :rotation-rad="(viewRotationDeg * Math.PI) / 180"
+      :theme="resolvedTheme"
+    />
+
     <!-- Bottom-Right Detached 4:3 Interactive Minimap (B-11) -->
     <MinimapOverlay
       :visible="showMinimap && Boolean(activeDrawing) && !gridOverviewOpen"
@@ -7931,6 +7973,8 @@ onUnmounted(() => {
       :lineweight-scale="lineweightScale"
       :show-text="showText"
       :show-minimap="showMinimap"
+      :show-ucs-icon="showUcsIcon"
+      :view-rotation-deg="viewRotationDeg"
       :watermark-enabled="watermarkEnabled"
       :watermark-enforced="watermarkEnforced"
       :watermark-opacity="watermarkOpacity"
@@ -7948,6 +7992,8 @@ onUnmounted(() => {
       @commit-lineweight-scale="handleLineweightScaleCommit"
       @update:show-text="setShowText"
       @update:show-minimap="setShowMinimap"
+      @update:show-ucs-icon="setShowUcsIcon"
+      @update:view-rotation-deg="setViewRotationDeg"
       @update:watermark-enabled="handleSetWatermarkEnabled"
       @update:watermark-opacity="handleSetWatermarkOpacity"
       @update:watermark-angle-deg="handleSetWatermarkAngleDeg"

@@ -67,8 +67,8 @@ use xcad_core::{
     XcfRingRecord, XcfRingVertex, XcfScene, XcfSceneHead, XcfSnapSegRecord, XcfStringPool,
     XcfTextRecord, XcfTriRecord, XcfViewportRecord, ARC_FLAG_FULL_CIRCLE, IMG_FLAG_ACI7,
     IMG_FLAG_CLIP_INVERTED, IMG_FLAG_TRANSPARENT, LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN,
-    LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LINE_FLAG_ACI7,
-    LINE_FLAG_ARC_TESSELLATION, LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE,
+    LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LAYOUT_FLAG_UCSICON_OFF,
+    LINE_FLAG_ACI7, LINE_FLAG_ARC_TESSELLATION, LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE,
     LINE_FLAG_HATCH_PATTERN, LINE_FLAG_LINETYPE_DASH, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER,
     RING_FLAG_HAS_HOLES, RING_FLAG_IS_HATCH, TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT,
     TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
@@ -4126,6 +4126,11 @@ fn vectorize_single_layout_bundle_inner(
         let search_runs_ref = &collector.search_runs;
         let layout_name_ref = layout.name.as_str();
         let is_paper = layout.is_paper;
+        let layout_flags = if layout_ucsicon_off(doc, layout) {
+            LAYOUT_FLAG_UCSICON_OFF
+        } else {
+            0
+        };
 
         let (primary_res, search_res) = parallel::par_join(
             effective_threads,
@@ -4170,7 +4175,7 @@ fn vectorize_single_layout_bundle_inner(
                         prim_count,
                         layout_id,
                         is_paper: u8::from(is_paper),
-                        flags: 0,
+                        flags: layout_flags,
                     }],
                     layers: xcf_layers,
                     viewports: xcf_viewports,
@@ -4328,7 +4333,11 @@ fn vectorize_single_layout_bundle_inner(
                 prim_count,
                 layout_id,
                 is_paper: u8::from(layout.is_paper),
-                flags: 0,
+                flags: if layout_ucsicon_off(doc, layout) {
+                    LAYOUT_FLAG_UCSICON_OFF
+                } else {
+                    0
+                },
             }],
             layers: xcf_layers,
             viewports: xcf_viewports,
@@ -4386,6 +4395,33 @@ fn vectorize_single_layout_bundle_inner(
         search_xcf_raw_bytes,
         referenced_rasters: collector.referenced_rasters.into_iter().collect(),
     })
+}
+
+/// Resolves whether the 2D `$UCSICON` HUD is hidden (`LAYOUT_FLAG_UCSICON_OFF`) for `layout`.
+fn layout_ucsicon_off(doc: &CadDocument, layout: &CadLayout) -> bool {
+    if let Some(off) = doc
+        .layout_meta
+        .get(&layout.block_name.to_ascii_uppercase())
+        .and_then(|m| m.ucsicon_off)
+    {
+        return off;
+    }
+    if let Some(off) = doc
+        .layout_meta
+        .get(&layout.name.to_ascii_uppercase())
+        .and_then(|m| m.ucsicon_off)
+    {
+        return off;
+    }
+    if layout.is_paper {
+        if let Some(vp1) = layout.entities.iter().find_map(|e| match &e.kind {
+            CadEntityKind::Viewport(vp) if vp.id == 1 && vp.status_flags != 0 => Some(vp),
+            _ => None,
+        }) {
+            return (vp1.status_flags & 0x20) == 0;
+        }
+    }
+    (doc.header.ucsicon & 1) == 0
 }
 
 struct EmitContext<'a> {

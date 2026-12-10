@@ -2729,3 +2729,79 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
     }
     assert!(saw_inline_bold_italic);
 }
+
+#[tokio::test]
+async fn r19_derived_hatch_trimming_and_ucsicon_off_lay0_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    // Multi-layout DXF with:
+    // 1. Model Space: derived flag=33 SOLID HATCH with asymmetric (+1.0 vs +6.0) overshooting edges
+    //    around [0..100, 0..20] (true area = 2000.0) and $UCSICON = 1 (ON).
+    // 2. Paper Space ("SheetNoUcs"): VIEWPORT(id=1) with 74=0 ($UCSICON OFF) -> LAY0 flag bit 0 set.
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+9\r\n$UCSICON\r\n70\r\n3\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nHATCH\r\n8\r\n0\r\n2\r\nSOLID\r\n70\r\n1\r\n71\r\n0\r\n91\r\n1\r\n\
+92\r\n33\r\n93\r\n4\r\n\
+72\r\n1\r\n10\r\n106.0\r\n20\r\n20.0\r\n11\r\n-1.0\r\n21\r\n20.0\r\n\
+72\r\n1\r\n10\r\n0.0\r\n20\r\n-1.0\r\n11\r\n0.0\r\n21\r\n26.0\r\n\
+72\r\n1\r\n10\r\n-1.0\r\n20\r\n0.0\r\n11\r\n106.0\r\n21\r\n0.0\r\n\
+72\r\n1\r\n10\r\n100.0\r\n20\r\n26.0\r\n11\r\n100.0\r\n21\r\n-1.0\r\n\
+97\r\n0\r\n75\r\n0\r\n76\r\n1\r\n98\r\n0\r\n\
+0\r\nVIEWPORT\r\n5\r\n91\r\n67\r\n1\r\n410\r\nSheetNoUcs\r\n68\r\n1\r\n69\r\n1\r\n74\r\n0\r\n10\r\n100.0\r\n20\r\n75.0\r\n40\r\n200.0\r\n41\r\n150.0\r\n45\r\n150.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let up = upload_dxf(&app, "r19_hatch_trim_ucsicon.dxf", dxf).await;
+    let model = up
+        .layouts
+        .iter()
+        .find(|(_, _, is_paper)| !*is_paper)
+        .expect("R19 Model layout");
+    let paper = up
+        .layouts
+        .iter()
+        .find(|(_, name, is_paper)| *is_paper && name == "SheetNoUcs")
+        .expect("R19 Paper layout SheetNoUcs");
+
+    let model_scene = fetch_layout_xcf(&app, &up.doc_id, &model.0).await;
+    let paper_scene = fetch_layout_xcf(&app, &up.doc_id, &paper.0).await;
+
+    // 1. Model HATCH area closes cleanly to 2000.0 (no overshoot spikes or bowtie hollowing).
+    let mut tri_area = 0.0f64;
+    for t in &model_scene.tris {
+        let ax = f64::from(t.v0[0]);
+        let ay = f64::from(t.v0[1]);
+        let bx = f64::from(t.v1[0]);
+        let by = f64::from(t.v1[1]);
+        let cx = f64::from(t.v2[0]);
+        let cy = f64::from(t.v2[1]);
+        tri_area += 0.5 * ((bx - ax) * (cy - ay) - (cx - ax) * (by - ay)).abs();
+    }
+    assert!(
+        (tri_area - 2000.0).abs() < 1.0,
+        "R19 HTTP-uploaded derived HATCH must triangulate to exact 2000.0 area, got {tri_area:.2}"
+    );
+    let ox = model_scene.head.origin_f64[0];
+    let oy = model_scene.head.origin_f64[1];
+    for t in &model_scene.tris {
+        for p in [t.v0, t.v1, t.v2] {
+            let wx = ox + f64::from(p[0]);
+            let wy = oy + f64::from(p[1]);
+            assert!(
+                (-0.01..=100.01).contains(&wx) && (-0.01..=20.01).contains(&wy),
+                "R19 HATCH vertex leaked outside trimmed [0..100, 0..20]: ({wx:.2}, {wy:.2})"
+            );
+        }
+    }
+
+    // 2. LAY0 flags reflect $UCSICON ON on Model (0) and OFF on SheetNoUcs (LAYOUT_FLAG_UCSICON_OFF).
+    assert_eq!(model_scene.layouts[0].flags, 0);
+    assert_eq!(
+        paper_scene.layouts[0].flags,
+        xcad_core::LAYOUT_FLAG_UCSICON_OFF
+    );
+}

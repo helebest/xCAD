@@ -22,6 +22,7 @@ import {
   LAYER_FLAG_LOCKED,
   LAYER_FLAG_PLOTTABLE,
   LAYER_FLAG_VISIBLE,
+  LAYOUT_FLAG_UCSICON_OFF,
   SNAP_CHUNK_ARC0,
   SNAP_CHUNK_LIN0,
   SNAP_CHUNK_RNG0,
@@ -467,6 +468,7 @@ function parseLayoutsMeta(
       const o = slice.byteOffset + i * XCF_LAY0_RECORD_BYTES;
       const nameOff = view.getUint32(o + 32, true);
       const nameLen = view.getUint32(o + 36, true);
+      const flags = view.getUint8(o + 47);
       out.push({
         extentsF64: [
           view.getFloat64(o, true),
@@ -478,7 +480,8 @@ function parseLayoutsMeta(
         primCount: view.getUint32(o + 40, true),
         layoutId: view.getUint16(o + 44, true),
         isPaper: view.getUint8(o + 46) !== 0,
-        flags: view.getUint8(o + 47),
+        flags,
+        ucsIconOff: (flags & LAYOUT_FLAG_UCSICON_OFF) !== 0,
       });
     }
   }

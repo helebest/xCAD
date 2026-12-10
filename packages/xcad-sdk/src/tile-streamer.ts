@@ -237,15 +237,12 @@ export class TileStreamer {
   updateViewport(camera: CadCamera): void {
     if (this.disposed || this.tilesById.size === 0) return;
 
-    const halfWWorld = (camera.viewportWidth * 0.5) / Math.max(1e-9, camera.scale);
-    const halfHWorld = (camera.viewportHeight * 0.5) / Math.max(1e-9, camera.scale);
-    const cxRte = camera.centerX - camera.originX;
-    const cyRte = camera.centerY - camera.originY;
+    const [minX, minY, maxX, maxY] = camera.getVisibleWorldBbox();
     const viewRte: [number, number, number, number] = [
-      cxRte - halfWWorld,
-      cyRte - halfHWorld,
-      cxRte + halfWWorld,
-      cyRte + halfHWorld,
+      minX - camera.originX,
+      minY - camera.originY,
+      maxX - camera.originX,
+      maxY - camera.originY,
     ];
     this.updateViewportRect(viewRte);
   }

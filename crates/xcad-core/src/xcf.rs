@@ -45,6 +45,9 @@ pub const TAG_RNG0: [u8; 4] = *b"RNG0";
 pub const TAG_RNL0: [u8; 4] = *b"RNL0";
 pub const TAG_RNV0: [u8; 4] = *b"RNV0";
 
+// Layout directory flags (`XcfLayoutEntry.flags`).
+pub const LAYOUT_FLAG_UCSICON_OFF: u8 = 1 << 0;
+
 // Layer flags (`XcfLayerRecord.flags`).
 pub const LAYER_FLAG_VISIBLE: u16 = 1 << 0;
 pub const LAYER_FLAG_FROZEN: u16 = 1 << 1;
@@ -1475,6 +1478,9 @@ impl XcfScene {
             return Err(XcfError::NonZeroReservedField("XcfSceneHead.reserved"));
         }
         for lay in &self.layouts {
+            if (lay.flags & !LAYOUT_FLAG_UCSICON_OFF) != 0 {
+                return Err(XcfError::NonZeroReservedField("XcfLayoutEntry.flags"));
+            }
             let _ = read_str(&self.strings, lay.name_off, lay.name_len)?;
         }
         for lyr in &self.layers {
@@ -2487,5 +2493,33 @@ mod tests {
                 Err(XcfError::UnsupportedCompression(_))
             ));
         }
+    }
+
+    #[test]
+    fn r19_layout_flag_ucsicon_off_roundtrips_and_rejects_reserved_bits() {
+        let mut pool = XcfStringPool::default();
+        let (name_off, name_len) = pool.push("Model").unwrap();
+        let mut scene = XcfScene::empty_model();
+        scene.strings = pool.into_bytes();
+        scene.layouts.push(XcfLayoutEntry {
+            extents_f64: [0.0, 0.0, 100.0, 100.0],
+            name_off,
+            name_len,
+            prim_count: 0,
+            layout_id: 0,
+            is_paper: 0,
+            flags: LAYOUT_FLAG_UCSICON_OFF,
+        });
+        let encoded = scene
+            .encode(XcfMode::Compact, XcfCompression::Raw)
+            .expect("LAYOUT_FLAG_UCSICON_OFF must encode");
+        let (_, decoded) = XcfScene::decode(&encoded).expect("decode ok");
+        assert_eq!(decoded.layouts[0].flags, LAYOUT_FLAG_UCSICON_OFF);
+
+        scene.layouts[0].flags = 1 << 1; // reserved bit
+        assert!(matches!(
+            scene.encode(XcfMode::Compact, XcfCompression::Raw),
+            Err(XcfError::NonZeroReservedField("XcfLayoutEntry.flags"))
+        ));
     }
 }

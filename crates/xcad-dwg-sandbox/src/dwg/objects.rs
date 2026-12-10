@@ -60,6 +60,8 @@ pub enum DwgObjectKind {
     Ltype,
     AppIdControl,
     AppId,
+    VportControl,
+    Vport,
     Xrecord,
     Layout,
     ImageDef,
@@ -77,6 +79,7 @@ impl DwgObjectKind {
                 | Self::StyleControl
                 | Self::LtypeControl
                 | Self::AppIdControl
+                | Self::VportControl
         )
     }
 
@@ -254,6 +257,8 @@ pub struct DwgObjectStore {
     pub dictionaries: HashMap<u64, Vec<(String, u64)>>,
     pub spatial_filters: HashMap<u64, DecodedSpatialFilter>,
     pub xrecords: HashMap<u64, Vec<XrecordEntry>>,
+    /// `*Active` `VPORT` `$UCSICON` bits (bit 0 = visibility, bit 1 = origin) when decoded.
+    pub active_vport_ucsicon: Option<u8>,
     /// Total handle entries whose object frame opened cleanly with a matching handle.
     pub recognized_object_count: usize,
 }
@@ -693,6 +698,8 @@ pub fn resolve_object_kind(raw_type: u16, classes: &[DwgClassDef]) -> DwgObjectK
         53 => DwgObjectKind::Style,
         56 => DwgObjectKind::LtypeControl,
         57 => DwgObjectKind::Ltype,
+        64 => DwgObjectKind::VportControl,
+        65 => DwgObjectKind::Vport,
         66 => DwgObjectKind::AppIdControl,
         67 => DwgObjectKind::AppId,
         77 => DwgObjectKind::LwPolyline,
@@ -1173,6 +1180,47 @@ fn decode_appid(
 ) -> Result<String, SandboxError> {
     let _hdr = read_common_object_header(frame, release, false)?;
     read_common_table_flags(frame, release, legacy_enc)
+}
+
+/// Decodes a DWG `VPORT` table entry (type `65`) and returns `(name, ucsicon_bits)` where bit 0 is
+/// UCSICON visibility (`1` = ON, `0` = OFF) and bit 1 is UCSICON-at-origin.
+fn decode_vport_ucsicon(
+    frame: &mut RawObjectFrame<'_>,
+    release: DwgRelease,
+    legacy_enc: &'static Encoding,
+) -> Result<(String, u8), SandboxError> {
+    let _hdr = read_common_object_header(frame, release, false)?;
+    let name = read_common_table_flags(frame, release, legacy_enc)?;
+    let _view_height = frame.dat.read_bd()?;
+    let _aspect_ratio = frame.dat.read_bd()?;
+    let _view_center = frame.dat.read_2rd()?;
+    let _view_target = frame.dat.read_3bd()?;
+    let _view_dir = frame.dat.read_3bd()?;
+    let _view_twist = frame.dat.read_bd()?;
+    let _lens_len = frame.dat.read_bd()?;
+    let _front_clip = frame.dat.read_bd()?;
+    let _back_clip = frame.dat.read_bd()?;
+    for _ in 0..4 {
+        let _view_mode_bit = frame.dat.read_b()?;
+    }
+    let _render_mode = frame.dat.read_rc()?;
+    if release.is_r2007_plus() {
+        let _use_default_lights = frame.dat.read_b()?;
+        let _default_lighting_type = frame.dat.read_rc()?;
+        let _brightness = frame.dat.read_bd()?;
+        let _contrast = frame.dat.read_bd()?;
+        let _ambient_color = frame
+            .dat
+            .read_cmc(release, frame.str_dat.as_mut(), legacy_enc)?;
+    }
+    let _lower_left = frame.dat.read_2rd()?;
+    let _upper_right = frame.dat.read_2rd()?;
+    let _ucsfollow = frame.dat.read_b()?;
+    let _circle_zoom = frame.dat.read_bs()?;
+    let _fast_zoom = frame.dat.read_b()?;
+    let ucsicon_vis = u8::from(frame.dat.read_b()?);
+    let ucsicon_origin = u8::from(frame.dat.read_b()?);
+    Ok((name, ucsicon_vis | (ucsicon_origin << 1)))
 }
 
 fn decode_block_header(
@@ -1760,6 +1808,13 @@ pub fn decode_non_graphical_objects(
                             std::mem::size_of::<(u64, String)>().saturating_add(name.capacity()),
                         )?;
                         store.appids.insert(frame.handle, name);
+                    }
+                }
+            }
+            DwgObjectKind::Vport => {
+                if let Ok((name, ucsicon)) = decode_vport_ucsicon(&mut frame, release, enc) {
+                    if name.eq_ignore_ascii_case("*Active") {
+                        store.active_vport_ucsicon = Some(ucsicon);
                     }
                 }
             }

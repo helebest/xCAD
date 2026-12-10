@@ -112,6 +112,8 @@ pub struct CadHeader {
     pub attmode: u8,
     /// `$TILEMODE` system variable (`1` = Model Space active, `0` = Paper Space active).
     pub tilemode: u8,
+    /// `$UCSICON` system variable (bit 0 = visibility, bit 1 = origin; default `3` = ON at origin).
+    pub ucsicon: u8,
     /// Paper-space minimum extents (`$PEXTMIN`), when finite and valid.
     pub pextmin: Option<[f64; 3]>,
     /// Paper-space maximum extents (`$PEXTMAX`), when finite and valid.
@@ -133,6 +135,7 @@ impl Default for CadHeader {
             xclipframe: 0,
             attmode: 1,
             tilemode: 1,
+            ucsicon: 3,
             pextmin: None,
             pextmax: None,
         }
@@ -287,15 +290,27 @@ pub struct CadHatchDefLine {
 
 /// Chains un-ordered/reversely-oriented non-polyline `HATCH` boundary edge chains into a
 /// contiguous closed loop by greedily selecting the remaining edge with the nearest endpoint
-/// to the current chain tail (reversing the edge when its end is closer than its start).
+/// Five-stage topology chaining and planar intersection trimming for `HATCH` boundary edge loops:
 ///
-/// Uses an `O(N)` sequential fast path when edges already connect head-to-tail within tolerance,
-/// and caps the greedy `O(N^2)` search to `n <= 2048` edges so adversarial unordered inputs
-/// remain strictly bounded in time.
+/// 1. **Stage 1 (`n == 1`)**: returns single-edge loop verbatim.
+/// 2. **Stage 2 (`O(N)` fast path)**: when consecutive edges already connect head-to-tail within
+///    `JOIN_EPS_SQ` and the closing gap is within `head_tail_tol` (or `n > MAX_GREEDY_EDGES`),
+///    concatenates directly with zero perturbation.
+/// 3. **Stage 3 (Greedy endpoint chaining, `n <= 2048`)**: connects unordered/reversed edge chains
+///    by nearest endpoint; returns immediately when every step gap and the closing gap are within
+///    `head_tail_tol`.
+/// 4. **Stage 4 (Planar cross-edge intersection splitting + tail pruning + tightest right-turn
+///    simple face walk, `3 <= segs <= 256`, `total_splits <= 1024`)**: resolves overshooting
+///    derived (`flag = 33`) boundary edges into the largest-area simple Jordan loop (`|A| > 1e-9`)
+///    without bowtie self-crossing.
+/// 5. **Stage 5 (Graceful fallback)**: falls back to the Stage 3 sequence if degenerate or over
+///    complexity caps.
 #[must_use]
 pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPolylineVertex> {
     const JOIN_EPS_SQ: f64 = 1.0e-12;
     const MAX_GREEDY_EDGES: usize = 2048;
+    const MAX_STAGE4_SEGS: usize = 256;
+    const MAX_STAGE4_SPLITS: usize = 1024;
 
     let non_empty: Vec<Vec<CadPolylineVertex>> =
         edges.into_iter().filter(|e| !e.is_empty()).collect();
@@ -309,8 +324,35 @@ pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPoly
     let n = non_empty.len();
     let total_verts: usize = non_empty.iter().map(Vec::len).sum();
 
-    // O(N) fast path: if consecutive edges already connect head-to-tail within JOIN_EPS_SQ,
-    // concatenate directly without any quadratic search.
+    // Scale-adaptive tolerances from edge-chain bounding box diagonal.
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut has_bulge = false;
+    for edge in &non_empty {
+        for v in edge {
+            if v.x.is_finite() && v.y.is_finite() {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
+            if v.bulge.abs() > 1.0e-12 {
+                has_bulge = true;
+            }
+        }
+    }
+    let diag = if min_x.is_finite() && max_x.is_finite() {
+        (max_x - min_x).hypot(max_y - min_y).max(1.0)
+    } else {
+        1.0
+    };
+    let head_tail_tol = (1.0e-4 * diag).max(1.0e-4);
+    let head_tail_tol_sq = head_tail_tol * head_tail_tol;
+
+    // Stage 2: O(N) fast path when consecutive edges already connect head-to-tail within
+    // JOIN_EPS_SQ and close cleanly (or when edge count exceeds MAX_GREEDY_EDGES).
     let already_ordered = non_empty.windows(2).all(|pair| {
         if let (Some(prev_end), Some(next_start)) = (pair[0].last(), pair[1].first()) {
             let dx = next_start.x - prev_end.x;
@@ -320,8 +362,19 @@ pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPoly
             false
         }
     });
+    let ordered_closed = match (
+        non_empty.last().and_then(|e| e.last()),
+        non_empty.first().and_then(|e| e.first()),
+    ) {
+        (Some(tail), Some(head)) => {
+            let dx = head.x - tail.x;
+            let dy = head.y - tail.y;
+            dx * dx + dy * dy <= head_tail_tol_sq
+        }
+        _ => false,
+    };
 
-    if already_ordered || n > MAX_GREEDY_EDGES {
+    if (already_ordered && ordered_closed) || n > MAX_GREEDY_EDGES {
         let mut out: Vec<CadPolylineVertex> = Vec::with_capacity(total_verts);
         for edge in non_empty {
             let skip_first = match (out.last(), edge.first()) {
@@ -337,10 +390,12 @@ pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPoly
         return out;
     }
 
+    // Stage 3: Greedy nearest-endpoint chaining (allowing chain reversal).
     let mut used = vec![false; n];
     let mut out = Vec::with_capacity(total_verts);
     out.extend_from_slice(&non_empty[0]);
     used[0] = true;
+    let mut max_step_gap_sq = 0.0f64;
 
     for _ in 1..n {
         let Some(&tail) = out.last() else {
@@ -375,6 +430,9 @@ pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPoly
             break;
         };
         used[idx] = true;
+        if best_dist_sq > max_step_gap_sq {
+            max_step_gap_sq = best_dist_sq;
+        }
         let edge = &non_empty[idx];
         let skip = usize::from(best_dist_sq <= JOIN_EPS_SQ);
         if best_rev {
@@ -387,7 +445,341 @@ pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPoly
             }
         }
     }
+
+    let closing_gap_sq = match (out.last(), out.first()) {
+        (Some(tail), Some(head)) => (head.x - tail.x).powi(2) + (head.y - tail.y).powi(2),
+        _ => f64::INFINITY,
+    };
+
+    if max_step_gap_sq <= head_tail_tol_sq && closing_gap_sq <= head_tail_tol_sq {
+        return out;
+    }
+
+    // Stage 4: Planar cross-edge intersection splitting + degree-1 tail pruning +
+    // tightest right-turn simple face walk (bounded by segment & split caps).
+    if !has_bulge {
+        if let Some(trimmed) =
+            try_planar_trim_hatch_loop(&non_empty, diag, MAX_STAGE4_SEGS, MAX_STAGE4_SPLITS)
+        {
+            return trimmed;
+        }
+    }
+
+    // Stage 5: Graceful fallback to Stage 3 sequence.
     out
+}
+
+fn try_planar_trim_hatch_loop(
+    chains: &[Vec<CadPolylineVertex>],
+    diag: f64,
+    max_segs: usize,
+    max_splits: usize,
+) -> Option<Vec<CadPolylineVertex>> {
+    use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+    struct RawSeg {
+        a: [f64; 2],
+        b: [f64; 2],
+        len: f64,
+        edge_idx: usize,
+    }
+
+    let mut segs: Vec<RawSeg> = Vec::new();
+    for (edge_idx, chain) in chains.iter().enumerate() {
+        for pair in chain.windows(2) {
+            let a = [pair[0].x, pair[0].y];
+            let b = [pair[1].x, pair[1].y];
+            if !a[0].is_finite() || !a[1].is_finite() || !b[0].is_finite() || !b[1].is_finite() {
+                continue;
+            }
+            let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+            if len <= 1.0e-12 {
+                continue;
+            }
+            segs.push(RawSeg {
+                a,
+                b,
+                len,
+                edge_idx,
+            });
+            if segs.len() > max_segs {
+                return None;
+            }
+        }
+    }
+    if segs.len() < 3 {
+        return None;
+    }
+
+    let snap_tol = (1.0e-5 * diag).max(1.0e-5);
+    let snap_tol_sq = snap_tol * snap_tol;
+
+    // 1. Pairwise cross-edge (`edge_a != edge_b`) intersection splitting.
+    let mut split_params: Vec<Vec<f64>> = vec![vec![0.0, 1.0]; segs.len()];
+    let mut total_splits: usize = 0;
+
+    for i in 0..segs.len() {
+        let sa = &segs[i];
+        let rx = sa.b[0] - sa.a[0];
+        let ry = sa.b[1] - sa.a[1];
+        let eps_t = snap_tol / sa.len;
+        for j in (i + 1)..segs.len() {
+            let sb = &segs[j];
+            if sa.edge_idx == sb.edge_idx {
+                continue;
+            }
+            let sx = sb.b[0] - sb.a[0];
+            let sy = sb.b[1] - sb.a[1];
+            let cross = rx * sy - ry * sx;
+            if cross.abs() <= 1.0e-12 * sa.len * sb.len {
+                continue;
+            }
+            let qpx = sb.a[0] - sa.a[0];
+            let qpy = sb.a[1] - sa.a[1];
+            let t = (qpx * sy - qpy * sx) / cross;
+            let u = (qpx * ry - qpy * rx) / cross;
+            let eps_u = snap_tol / sb.len;
+            if t >= -eps_t && t <= 1.0 + eps_t && u >= -eps_u && u <= 1.0 + eps_u {
+                let tc = t.clamp(0.0, 1.0);
+                let uc = u.clamp(0.0, 1.0);
+                split_params[i].push(tc);
+                split_params[j].push(uc);
+                total_splits = total_splits.saturating_add(2);
+                if total_splits > max_splits {
+                    return None;
+                }
+            }
+        }
+    }
+
+    // 2. Spatial vertex quantization merging (3x3 cell neighborhood check within snap_tol).
+    let origin = segs[0].a;
+    let inv_cell = 1.0 / snap_tol;
+    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let mut nodes: Vec<[f64; 2]> = Vec::new();
+
+    let mut get_node = |pt: [f64; 2]| -> usize {
+        let gx = ((pt[0] - origin[0]) * inv_cell).floor() as i64;
+        let gy = ((pt[1] - origin[1]) * inv_cell).floor() as i64;
+        let mut best: Option<(usize, f64)> = None;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(bucket) = grid.get(&(gx + dx, gy + dy)) {
+                    for &nid in bucket {
+                        let np = nodes[nid];
+                        let d2 = (np[0] - pt[0]).powi(2) + (np[1] - pt[1]).powi(2);
+                        if d2 <= snap_tol_sq && best.map(|(_, bd)| d2 < bd).unwrap_or(true) {
+                            best = Some((nid, d2));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((nid, _)) = best {
+            return nid;
+        }
+        let nid = nodes.len();
+        nodes.push(pt);
+        grid.entry((gx, gy)).or_default().push(nid);
+        nid
+    };
+
+    let mut unique_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for (seg_idx, seg) in segs.iter().enumerate() {
+        let params = &mut split_params[seg_idx];
+        params.sort_by(f64::total_cmp);
+        let min_dt = (snap_tol / seg.len).min(0.25);
+        let mut dedup: Vec<f64> = Vec::with_capacity(params.len());
+        for &p in params.iter() {
+            if let Some(&prev) = dedup.last() {
+                if (p - prev).abs() <= min_dt {
+                    if p == 1.0 {
+                        *dedup.last_mut().unwrap() = 1.0;
+                    }
+                    continue;
+                }
+            }
+            dedup.push(p);
+        }
+        if dedup.len() < 2 {
+            continue;
+        }
+        let mut prev_node = get_node([
+            seg.a[0] + (seg.b[0] - seg.a[0]) * dedup[0],
+            seg.a[1] + (seg.b[1] - seg.a[1]) * dedup[0],
+        ]);
+        for &p in &dedup[1..] {
+            let cur_node = get_node([
+                seg.a[0] + (seg.b[0] - seg.a[0]) * p,
+                seg.a[1] + (seg.b[1] - seg.a[1]) * p,
+            ]);
+            if cur_node != prev_node {
+                let (u, v) = if prev_node < cur_node {
+                    (prev_node, cur_node)
+                } else {
+                    (cur_node, prev_node)
+                };
+                unique_edges.insert((u, v));
+                prev_node = cur_node;
+            }
+        }
+    }
+
+    if unique_edges.len() < 3 {
+        return None;
+    }
+
+    // 3. Iterative degree-1 dangling-tail pruning.
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nodes.len()];
+    for &(u, v) in &unique_edges {
+        adj[u].insert(v);
+        adj[v].insert(u);
+    }
+    let mut queue: VecDeque<usize> = VecDeque::new();
+    for (u, nbrs) in adj.iter().enumerate() {
+        if nbrs.len() == 1 {
+            queue.push_back(u);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        if adj[u].len() != 1 {
+            continue;
+        }
+        let Some(&v) = adj[u].iter().next() else {
+            continue;
+        };
+        adj[u].remove(&v);
+        adj[v].remove(&u);
+        if adj[v].len() == 1 {
+            queue.push_back(v);
+        }
+    }
+
+    // Collect surviving directed half-edges in deterministic order.
+    let mut half_edges: Vec<(usize, usize)> = Vec::new();
+    for (u, nbrs) in adj.iter().enumerate() {
+        for &v in nbrs {
+            half_edges.push((u, v));
+        }
+    }
+    if half_edges.len() < 6 {
+        return None;
+    }
+
+    // 4. Directed half-edge tightest right-turn simple face walk.
+    let tau_full = core::f64::consts::TAU;
+    let max_walk_steps = half_edges.len().saturating_mul(2);
+    let mut visited_he: HashSet<(usize, usize)> = HashSet::with_capacity(half_edges.len());
+    let mut best_loop: Option<(f64, Vec<usize>)> = None;
+
+    let shoelace_abs = |cycle: &[usize]| -> f64 {
+        let base = nodes[cycle[0]];
+        let mut s = 0.0f64;
+        for i in 0..cycle.len() {
+            let p0 = nodes[cycle[i]];
+            let p1 = nodes[cycle[(i + 1) % cycle.len()]];
+            let x0 = p0[0] - base[0];
+            let y0 = p0[1] - base[1];
+            let x1 = p1[0] - base[0];
+            let y1 = p1[1] - base[1];
+            s += x0 * y1 - x1 * y0;
+        }
+        0.5 * s.abs()
+    };
+
+    for &(start_u, start_v) in &half_edges {
+        if visited_he.contains(&(start_u, start_v)) {
+            continue;
+        }
+        let mut prev = start_u;
+        let mut curr = start_v;
+        let mut path: Vec<usize> = vec![start_u];
+        let mut pos_in_path: HashMap<usize, usize> = HashMap::new();
+        pos_in_path.insert(start_u, 0);
+
+        for _ in 0..max_walk_steps {
+            visited_he.insert((prev, curr));
+            if curr == start_u {
+                if path.len() >= 3 {
+                    let area = shoelace_abs(&path);
+                    if area.is_finite()
+                        && area > 1.0e-9
+                        && best_loop.as_ref().map(|(ba, _)| area > *ba).unwrap_or(true)
+                    {
+                        best_loop = Some((area, path));
+                    }
+                }
+                break;
+            }
+            if let Some(&revisit_pos) = pos_in_path.get(&curr) {
+                // Extract clean simple sub-cycle rather than forming a figure-8.
+                let sub = path[revisit_pos..].to_vec();
+                if sub.len() >= 3 {
+                    let area = shoelace_abs(&sub);
+                    if area.is_finite()
+                        && area > 1.0e-9
+                        && best_loop.as_ref().map(|(ba, _)| area > *ba).unwrap_or(true)
+                    {
+                        best_loop = Some((area, sub));
+                    }
+                }
+                break;
+            }
+            pos_in_path.insert(curr, path.len());
+            path.push(curr);
+
+            // Pick outgoing neighbor minimizing clockwise turn angle from incoming back-vector
+            // `alpha_back = atan2(y_prev - y_curr, x_prev - x_curr)`.
+            let nbrs = &adj[curr];
+            if nbrs.is_empty() {
+                break;
+            }
+            let next_node = if nbrs.len() == 1 {
+                *nbrs.iter().next().unwrap()
+            } else {
+                let pc = nodes[curr];
+                let pp = nodes[prev];
+                let alpha_back = (pp[1] - pc[1]).atan2(pp[0] - pc[0]);
+                let mut chosen: Option<(f64, usize)> = None;
+                for &cand in nbrs {
+                    if cand == prev {
+                        continue;
+                    }
+                    let pn = nodes[cand];
+                    let alpha_out = (pn[1] - pc[1]).atan2(pn[0] - pc[0]);
+                    let mut turn = (alpha_back - alpha_out).rem_euclid(tau_full);
+                    if turn <= 1.0e-9 {
+                        turn = tau_full;
+                    }
+                    if chosen.map(|(bt, _)| turn < bt).unwrap_or(true) {
+                        chosen = Some((turn, cand));
+                    }
+                }
+                match chosen {
+                    Some((_, n)) => n,
+                    None => break,
+                }
+            };
+
+            if visited_he.contains(&(curr, next_node)) {
+                break;
+            }
+            prev = curr;
+            curr = next_node;
+        }
+    }
+
+    let (_, cycle) = best_loop?;
+    Some(
+        cycle
+            .into_iter()
+            .map(|nid| CadPolylineVertex {
+                x: nodes[nid][0],
+                y: nodes[nid][1],
+                bulge: 0.0,
+            })
+            .collect(),
+    )
 }
 
 /// Normalized paper-space viewport entity.
@@ -679,6 +1071,8 @@ pub struct CadLayoutMeta {
     pub ext_min: Option<[f64; 2]>,
     /// Layout extents maximum (`15`/`25` in `AcDbLayout`).
     pub ext_max: Option<[f64; 2]>,
+    /// Per-layout `$UCSICON` visibility override (`Some(true)` = hidden, `Some(false)` = visible).
+    pub ucsicon_off: Option<bool>,
 }
 
 /// Extended metadata for a `STYLE` table entry (fixed height and TrueType family name).
@@ -838,5 +1232,185 @@ impl CadDocument {
     #[must_use]
     pub const fn decode_dxf_lwpolyline_flags(flag: u16) -> (bool, bool) {
         ((flag & 0x0001) != 0, (flag & 0x0080) != 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(x: f64, y: f64) -> CadPolylineVertex {
+        CadPolylineVertex { x, y, bulge: 0.0 }
+    }
+
+    fn poly_area(verts: &[CadPolylineVertex]) -> f64 {
+        if verts.is_empty() {
+            return 0.0;
+        }
+        let base = verts[0];
+        let mut s = 0.0;
+        for i in 0..verts.len() {
+            let a = verts[i];
+            let b = verts[(i + 1) % verts.len()];
+            s += (a.x - base.x) * (b.y - base.y) - (b.x - base.x) * (a.y - base.y);
+        }
+        0.5 * s.abs()
+    }
+
+    #[test]
+    fn r19_chain_hatch_loop_edges_trims_symmetric_and_asymmetric_overshoots() {
+        // 1. Symmetric 0.5-unit overshoots on all 4 edges (derived flag=33 bar [-90..-1, 144..148]).
+        let sym_edges = vec![
+            vec![pt(-90.5, 144.0), pt(-0.5, 144.0)],
+            vec![pt(-1.0, 143.5), pt(-1.0, 148.5)],
+            vec![pt(-0.5, 148.0), pt(-90.5, 148.0)],
+            vec![pt(-90.0, 148.5), pt(-90.0, 143.5)],
+        ];
+        let sym_loop = chain_hatch_loop_edges(sym_edges);
+        assert_eq!(
+            sym_loop.len(),
+            4,
+            "symmetric overshoots must prune to exact 4 corners"
+        );
+        assert!(
+            (poly_area(&sym_loop) - 356.0).abs() < 1e-6,
+            "expected area 89 * 4 = 356.0, got {:.6}",
+            poly_area(&sym_loop)
+        );
+        for v in &sym_loop {
+            assert!(
+                (-90.001..=-0.999).contains(&v.x) && (143.999..=148.001).contains(&v.y),
+                "trimmed corner out of true rectangle bounds: {v:?}"
+            );
+        }
+
+        // 2. Asymmetric (+1.0 vs +6.0) overshoots and reversed/unordered edges (zero bowtie hollowing).
+        let asym_edges = vec![
+            vec![pt(106.0, 20.0), pt(-1.0, 20.0)], // top reversed, +6.0 right, +1.0 left
+            vec![pt(0.0, -1.0), pt(0.0, 26.0)],    // left, +1.0 bottom, +6.0 top
+            vec![pt(-1.0, 0.0), pt(106.0, 0.0)],   // bottom
+            vec![pt(100.0, 26.0), pt(100.0, -1.0)], // right reversed
+        ];
+        let asym_loop = chain_hatch_loop_edges(asym_edges);
+        assert_eq!(
+            asym_loop.len(),
+            4,
+            "asymmetric overshoots must prune to exact 4 corners"
+        );
+        assert!(
+            (poly_area(&asym_loop) - 2000.0).abs() < 1e-6,
+            "expected exact 100 x 20 = 2000.0 area, got {:.6}",
+            poly_area(&asym_loop)
+        );
+        for v in &asym_loop {
+            assert!(
+                (-1e-6..=100.0 + 1e-6).contains(&v.x) && (-1e-6..=20.0 + 1e-6).contains(&v.y),
+                "asymmetric trimmed corner leaked overshoot: {v:?}"
+            );
+        }
+
+        // 3. Concave L-shape with overshooting arms trims cleanly to 6 vertices with exact area 300.
+        let l_edges = vec![
+            vec![pt(-2.0, 0.0), pt(22.0, 0.0)],
+            vec![pt(20.0, -2.0), pt(20.0, 12.0)],
+            vec![pt(22.0, 10.0), pt(8.0, 10.0)],
+            vec![pt(10.0, 8.0), pt(10.0, 22.0)],
+            vec![pt(12.0, 20.0), pt(-2.0, 20.0)],
+            vec![pt(0.0, 22.0), pt(0.0, -2.0)],
+        ];
+        let l_loop = chain_hatch_loop_edges(l_edges);
+        assert_eq!(l_loop.len(), 6, "L-shape must prune to exact 6 corners");
+        assert!(
+            (poly_area(&l_loop) - 300.0).abs() < 1e-6,
+            "L-shape area must equal 20*10 + 10*10 = 300.0, got {:.6}",
+            poly_area(&l_loop)
+        );
+    }
+
+    #[test]
+    fn r19_chain_hatch_loop_edges_respects_complexity_caps_without_panic() {
+        // >256 segments with residual gap must gracefully fall back to Stage 3 sequence.
+        let many_segs: Vec<Vec<CadPolylineVertex>> = (0..270)
+            .map(|i| {
+                vec![
+                    pt(f64::from(i) * 10.0, 0.0),
+                    pt(f64::from(i) * 10.0 + 5.0, 0.0),
+                ]
+            })
+            .collect();
+        let fallback = chain_hatch_loop_edges(many_segs);
+        assert_eq!(fallback.len(), 540);
+    }
+
+    #[test]
+    fn r19_chain_hatch_loop_edges_handles_high_survey_coordinates_and_2048_greedy_cap() {
+        // 1. High survey coordinates (1e8, 1e8): asymmetric +1.0/+6.0 overshoots and small 0.5x0.5
+        //    hatch must trim cleanly without f64 shoelace catastrophic cancellation.
+        let ox = 100_000_000.0;
+        let oy = 100_000_000.0;
+        let asym_edges = vec![
+            vec![pt(ox + 106.0, oy + 20.0), pt(ox - 1.0, oy + 20.0)],
+            vec![pt(ox + 0.0, oy - 1.0), pt(ox + 0.0, oy + 26.0)],
+            vec![pt(ox - 1.0, oy + 0.0), pt(ox + 106.0, oy + 0.0)],
+            vec![pt(ox + 100.0, oy + 26.0), pt(ox + 100.0, oy - 1.0)],
+        ];
+        let asym_loop = chain_hatch_loop_edges(asym_edges);
+        assert_eq!(asym_loop.len(), 4);
+        assert!(
+            (poly_area(&asym_loop) - 2000.0).abs() < 1e-4,
+            "expected area 2000.0 at (1e8, 1e8), got {:.6}",
+            poly_area(&asym_loop)
+        );
+        for v in &asym_loop {
+            assert!(
+                (ox - 1e-4..=ox + 100.0 + 1e-4).contains(&v.x)
+                    && (oy - 1e-4..=oy + 20.0 + 1e-4).contains(&v.y),
+                "trimmed corner out of bounds at (1e8, 1e8): {v:?}"
+            );
+        }
+
+        // Small 0.5 x 0.5 rectangle at (1e8, 1e8): absolute x*y has ULP = 2.0, so un-rebased
+        // shoelace collapses area to 0.0 and rejects the valid face.
+        let tiny_edges = vec![
+            vec![pt(ox + 0.7, oy + 0.5), pt(ox - 0.2, oy + 0.5)],
+            vec![pt(ox, oy - 0.2), pt(ox, oy + 0.7)],
+            vec![pt(ox - 0.2, oy), pt(ox + 0.7, oy)],
+            vec![pt(ox + 0.5, oy + 0.7), pt(ox + 0.5, oy - 0.2)],
+        ];
+        let tiny_loop = chain_hatch_loop_edges(tiny_edges);
+        assert_eq!(
+            tiny_loop.len(),
+            4,
+            "small hatch at (1e8, 1e8) must prune to exact 4 corners"
+        );
+        assert!(
+            (poly_area(&tiny_loop) - 0.25).abs() < 1e-5,
+            "expected area 0.25 at (1e8, 1e8), got {:.6}",
+            poly_area(&tiny_loop)
+        );
+
+        // 2. Unordered/reversed clean loop of 1,100 edges (within MAX_GREEDY_EDGES = 2048) must
+        //    chain via Stage 3 rather than skipping to raw Stage 2 concatenation.
+        let count = 1100usize;
+        let mut ring_edges: Vec<Vec<CadPolylineVertex>> = (0..count)
+            .map(|i| {
+                let a0 = (i as f64) * core::f64::consts::TAU / (count as f64);
+                let a1 = (((i + 1) % count) as f64) * core::f64::consts::TAU / (count as f64);
+                let v0 = pt(100.0 * a0.cos(), 100.0 * a0.sin());
+                let v1 = pt(100.0 * a1.cos(), 100.0 * a1.sin());
+                if i % 2 == 1 {
+                    vec![v1, v0]
+                } else {
+                    vec![v0, v1]
+                }
+            })
+            .collect();
+        ring_edges.swap(1, 500);
+        let chained = chain_hatch_loop_edges(ring_edges);
+        assert_eq!(
+            chained.len(),
+            count + 1,
+            "1100-edge unordered/reversed clean ring must deduplicate shared endpoints via Stage 3"
+        );
     }
 }

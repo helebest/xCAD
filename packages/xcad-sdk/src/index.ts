@@ -111,6 +111,7 @@ export * from './collab/snapshot-crop.js';
 export * from './watermark.js';
 export * from './capture.js';
 export * from './embed-bridge.js';
+export * from './ucs-icon.js';
 export { CadCamera } from './camera.js';
 export {
   ASCII_ADVANCE_PER_MILLE,
@@ -193,6 +194,7 @@ export {
   type LoadSceneOptions,
 } from './viewer.js';
 export {
+  LAYOUT_FLAG_UCSICON_OFF,
   SharedXcfWorkerBridge,
   makeSceneKey,
   type SearchIndexSummary,
