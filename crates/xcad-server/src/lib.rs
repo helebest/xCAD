@@ -623,6 +623,61 @@ fn persist_and_replace_layout_blocking(
     bundle: ConvertedLayoutBundle,
     increment_generation: bool,
 ) -> Result<i64, ApiError> {
+    // During an in-place encoder upgrade rebuild (`increment_generation == true`), prepare
+    // `item_rev`-guarded atomic hash + bbox migrations for any existing annotations anchored on
+    // this exact revision/layout so unchanged curves stay `Intact` across encoder upgrades.
+    let annotation_migrations: Vec<xcad_storage::AnnotationEncoderMigration> =
+        if increment_generation {
+            match repo.list_entity_annotations_for_anchored_layout(rev_id, &bundle.name) {
+                Ok(anns) if !anns.is_empty() => {
+                    if let Ok((origin_f64, primary_items)) =
+                        crate::drift::extract_entity_snapshots_with_origin_and_kinds(
+                            &bundle.primary_xcf_raw_bytes,
+                        )
+                    {
+                        let mut snaps = Vec::with_capacity(primary_items.len());
+                        let mut curve_entities = std::collections::HashSet::new();
+                        for (snap, kind) in primary_items {
+                            if matches!(kind, 3..=6) {
+                                curve_entities.insert((snap.viewport_id, snap.handle));
+                            }
+                            snaps.push(snap);
+                        }
+                        for tile in &bundle.tiles {
+                            if let Ok((_, t_items)) =
+                                crate::drift::extract_entity_snapshots_with_origin_and_kinds(
+                                    &tile.xcf_raw_bytes,
+                                )
+                            {
+                                for (snap, kind) in t_items {
+                                    if matches!(kind, 3..=6) {
+                                        curve_entities.insert((snap.viewport_id, snap.handle));
+                                    }
+                                    snaps.push(snap);
+                                }
+                            }
+                        }
+                        let index = crate::drift::build_entity_index(snaps);
+                        anns.iter()
+                            .filter_map(|ann| {
+                                crate::drift::match_upgraded_entity_migration(
+                                    ann,
+                                    origin_f64,
+                                    &index,
+                                    &curve_entities,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
     let primary_slice = pack
         .append_zstd(VolumeKind::Xcf2d, &bundle.primary_xcf_raw_bytes, 3)
         .map_err(|e| ApiError::internal(format!("failed persisting primary XCF slice: {e}")))?;
@@ -691,10 +746,13 @@ fn persist_and_replace_layout_blocking(
         encoder_version: CURRENT_XCF_ENCODER_VERSION,
     };
 
-    repo.replace_layout_v3_atomically(&layout_input, &tile_inputs, increment_generation)
-        .map_err(|e| {
-            ApiError::internal(format!("failed committing atomic layout replacement: {e}"))
-        })
+    repo.replace_layout_v3_with_annotation_migrations(
+        &layout_input,
+        &tile_inputs,
+        increment_generation,
+        &annotation_migrations,
+    )
+    .map_err(|e| ApiError::internal(format!("failed committing atomic layout replacement: {e}")))
 }
 
 async fn metrics_handler(

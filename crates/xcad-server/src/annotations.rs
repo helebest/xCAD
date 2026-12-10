@@ -1,6 +1,7 @@
 use crate::auth::{AuthError, SessionIdentity};
 use crate::drift::{
-    evaluate_annotation_drift_for_layout, load_layout_origin_f64, load_target_layout_entity_index,
+    evaluate_annotation_drift_for_layout, evaluate_annotation_drift_for_layout_versioned,
+    load_layout_origin_and_encoder_version, load_target_layout_entity_index,
     translate_geometry_json, DriftDiagnostic, DriftState, TargetLayoutIndex,
 };
 use crate::{if_none_match_matches, now_epoch_ms, ApiError, AppState};
@@ -826,7 +827,7 @@ type AnnotationWithReplies = (AnnotationRecord, Vec<AnnotationReplyRecord>);
 type LoadedAnnotationRows = Vec<AnnotationWithReplies>;
 type DriftIndexLoadResult = (
     HashMap<String, TargetLayoutIndex>,
-    HashMap<(String, String), Option<[f64; 2]>>,
+    HashMap<(String, String), Option<([f64; 2], i64)>>,
 );
 
 pub(crate) async fn list_annotations_handler(
@@ -971,8 +972,10 @@ async fn finalize_annotation_rows_to_dtos(
                 {
                     continue;
                 }
-                let origin = load_layout_origin_f64(&repo_d, &pack_d, &doc_d, &rev_id, &lay_name);
-                origins.insert((rev_id, lay_name), origin);
+                let origin_and_ver = load_layout_origin_and_encoder_version(
+                    &repo_d, &pack_d, &doc_d, &rev_id, &lay_name,
+                );
+                origins.insert((rev_id, lay_name), origin_and_ver);
             }
             Ok((map, origins))
         })
@@ -1003,13 +1006,20 @@ async fn finalize_annotation_rows_to_dtos(
                 current_geom_hash32: None,
             })
         } else if let Some(target) = indexes.get(&rec.layout_name) {
-            let anchored_origin = anchored_origins
+            let anchored_meta = anchored_origins
                 .get(&(rec.anchored_rev_id.clone(), rec.layout_name.clone()))
                 .copied()
                 .flatten();
-            let d =
-                evaluate_annotation_drift_for_layout(&rec, &target_rev_id, target, anchored_origin)
-                    .map_err(ApiError::internal)?;
+            let anchored_origin = anchored_meta.map(|(o, _)| o);
+            let anchored_ver = anchored_meta.map(|(_, v)| v);
+            let d = evaluate_annotation_drift_for_layout_versioned(
+                &rec,
+                &target_rev_id,
+                target,
+                anchored_origin,
+                anchored_ver,
+            )
+            .map_err(ApiError::internal)?;
             Some(d)
         } else {
             None
@@ -1103,13 +1113,17 @@ pub(crate) async fn reanchor_annotation_handler(
             return Ok(ReanchorStep::Pending(boost_keys));
         }
 
-        let anchored_origin = load_layout_origin_f64(
+        let anchored_meta = load_layout_origin_and_encoder_version(
             &repo,
             &pack,
             &doc_c,
             &existing.anchored_rev_id,
             &existing.layout_name,
         );
+        let anchored_origin = anchored_meta.map(|(o, _)| o);
+        // `POST /reanchor` always requires strict `geom_hash32` evidence (never silently
+        // auto-accepting a cross-revision curve via bbox-only tolerance when interior shape may
+        // have changed). Same-revision encoder upgrades migrate `entity_geom_hash32` atomically.
         let diag =
             evaluate_annotation_drift_for_layout(&existing, &tid_c, &target, anchored_origin)
                 .map_err(ApiError::internal)?;

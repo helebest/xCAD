@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R19`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R21`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 19 DWG/DXF container, viewing, layout, typography, hatch-trimming, 2D HUD, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R19`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 21 DWG/DXF container, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R21`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R19`)
+## Verification Matrix (`R01`–`R21`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -33,6 +33,8 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R17` | Three-tier SHX/BigFont metrics (`0x20`, GB/T 14691, ISOCP, `txt.shx`) & glyph-stroke hairline | Regression locked | `r17_three_tier_shx_and_bigfont_metrics_avoid_double_compression`, `r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance` | `r17_bigfont_space_gb_narrow_metrics_and_glyph_stroke_hairline` | `R17` E2E spec |
 | `R18` | TrueType Cap-Height (`upm/capHeight`), `MTEXT` line spacing, `\P\P` table clearance, `TXT0` family/style & `U+25CB` circle guard | Regression locked | `r18_dxf_style_acad_xdata_isolates_annotative_and_parses_1071_and_mtext_spacing`, `r18_truetype_cap_height_inline_bold_italic_and_mtext_spacing_modes`, `r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance` (+ `@xcad/sdk` `cjk-typography-atlas.test.ts`) | `r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgrade` | `R18` E2E spec |
 | `R19` | Derived `HATCH` planar cross-edge trimming & 2D `$UCSICON` HUD (`LAYOUT_FLAG_UCSICON_OFF`) | Regression locked | `r19_derived_asymmetric_hatch_trim_and_ucsicon_layout_flag` (+ `xcf.rs`, `ir.rs`, `dxf/mod.rs`, `ucs-icon.test.ts`, `ucs-icon-overlay.test.ts`) | `r19_derived_hatch_trimming_and_ucsicon_off_lay0_roundtrip` | `R19` E2E spec |
+| `R20` | World-scale adaptive `SPLINE`/`CIRCLE`/`ARC`/`ELLIPSE` (`$INSUNITS` mm), block spline cache, `2000`-period dash guard & OSnap self-chord filter | Regression locked | `r20_adaptive_arc_circle_ellipse_world_mm_steps_and_quadrant_alignment`, `r20_adaptive_spline_flat_micro_unclamped_hairpin_meter_and_closed_micro`, `r20_block_spline_cache_twelve_inserts_match_single_evaluation_exactly` (+ `curves.rs`, `linetype.rs`, `snap.rs` unit tests) | `r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade` | `R20 + R21` E2E spec |
+| `R21` | Stage 8 post-`f32` RTE sliver elision, explicit-dot preservation & isolated `1-ULP` micro-entity nudge (`encoder_version = 5`) | Regression locked | `r21_post_f32_sliver_elision_keeps_dots_and_nudges_isolated_micro_entities_by_one_ulp` | `r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade` | `R20 + R21` E2E spec |
 
 ---
 
@@ -182,6 +184,24 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 - **Mathematical & Rendering Invariants**:
   - `chain_hatch_loop_edges` Stage 4 splits cross-edge intersections (`3 <= segs <= 256`, `total_splits <= 1024`), merges vertices within `snap_tol = max(1e-5, diag * 1e-5)`, prunes degree-1 dangling tails, and extracts the maximum-area simple Jordan face (`|A| > 1e-9`) with exact area and zero bowtie hollowing (leaving clean Stage 1–3 loops untouched).
   - `XcfLayoutEntry.flags` encodes `LAYOUT_FLAG_UCSICON_OFF` (`1 << 0`) when `$UCSICON` is off for that layout and `0` when on (preserving all existing `XXH3-64` golden hashes and `XcfSceneHead.reserved == [0; 6]`).
+
+### `R20` — World-Scale Adaptive Curves, Block Spline Cache, `2000`-Period Dash Guard & OSnap Self-Chord Filter
+- **Input Conditions**:
+  - Micro (`R = 0.05 mm`) / semicircular (`R = 60`) / large (`R = 100`, `R = 5000`) circles, arcs and ellipses, a `$INSUNITS = 6` (meters) `0.1 m` circle, collinear / `0.04 mm` micro / unclamped / hairpin-fold / closed-micro / rational high-curvature `SPLINE`s, a curved spline block referenced by `12` `INSERT`s, dashed paths longer than `2000` effective pattern periods, and same-entity untagged arc chords next to a real diameter `LINE`.
+- **Mathematical & Rendering Invariants**:
+  - `$INSUNITS` (`0..=24`) resolves to physical mm (`0` / `4` / unknown -> `1.0`; Paper layouts and viewport output already in paper mm).
+  - Circle / arc / ellipse steps follow the `0.05 mm` sagitta `n = ceil(|sweep| / (2 acos(1 - min(0.5, 0.05 / R_mm))))` with closed counts `>= 8` aligned to multiples of `4` (exact quadrant vertices) and open counts aligned even; the locked smoothness floor (`16` closed / `4` open), the legacy relative sagitta floor (`>= 5e-4 * R` Model / `4e-3 * R` Paper viewport, so large radii never exceed the previous encoder's step count) and safety caps (`256` Model / `64` Paper viewport) are preserved, `ARC0` analytic records are 100% retained, and partially `XCLIP`-clipped curves lift to `min(72, ceil(sweep / 5 deg))` steps.
+  - `SPLINE` profiles bound the curve by the **finite** chord `[C(u_min), C(u_max)]` (exact unclamped endpoints, immune to hairpin folds and closed loops); dust (`L_w < 1e-4 mm`) is skipped, degree-1 splines emit their control polyline, flat / micro splines (`d_w <= 1e-3 mm` or `L_w <= 0.05 mm`) emit one exact chord (closed micro loops `P0 -> P_farthest`), and curved splines distribute `0.02 mm` sagitta / `0.25 mm` steps (`[4..=128]`, closed `>= 6`) across all non-degenerate knot spans (`>= 1` interior sample per span) with exact left-limit end closure plus collinear RDP / `O(M)` coalescing.
+  - Block-child splines reuse a per-pass profile + `<= 2` sample-slot cache (global `500,000`-point cap) that is bit-identical to recomputation, keeping `THREAD_SWEEP` (`1..=16`) and golden `XXH3-64` hashes byte-exact.
+  - Any dashed path (including whole-polyline `PLINEGEN = 0` `LWPOLYLINE`) whose length exceeds `2000` effective periods renders continuous; OSnap `Line x Arc` skips same-entity self chords (both endpoints on the circle within `max(2e-3, r * 1e-4)`) while real diameter / secant intersections survive.
+
+### `R21` — Stage 8 Post-`f32` RTE Sliver Elision & Isolated `1-ULP` Micro-Entity Nudge
+- **Input Conditions**:
+  - Geometry at `|x|, |y| ~ 700,000 mm` (one `f32` ULP = `0.0625 mm`): polylines with sub-ULP micro edges, collinear micro tails touching surviving vertices, explicit `POINT` dots, and isolated `0.01 mm` `LINE`s / sub-ULP circles.
+- **Mathematical & Rendering Invariants**:
+  - Explicit dots (`LINE_FLAG_DOT_POINT`: `POINT`, zero-length linetype dots, `HATCH` `DOTS`) stay 100% untouched; every other `LIN0` record satisfies `p0 != p1` after `f32` RTE quantization.
+  - Collapsed non-dot slivers are dropped when their entity keeps another drawable record (non-collapsed `LIN0` or visible non-zero-area quantized `TRI0`; OSnap-only `ARC0` never counts) or a surviving same-layer, same-`viewport_id` line touches the collapsed vertex (indexed in `O(orphans)` memory); truly isolated entities keep exactly one longest (`f64`) representative nudged by exactly one `f32` ULP along its dominant axis (`+-0.0 -> +-f32::MIN_POSITIVE`).
+  - `LAY0.prim_count`, `ENT0`, `Compact` / `ProgressiveLod0` / tiles derive from the surviving records; `CURRENT_XCF_ENCODER_VERSION = 5` auto-upgrades stale `v4` cache rows, hashes curves from tessellation-independent analytic parameters, and preserves `Intact` drift status for unchanged curve annotations across `v4 -> v5` upgrades while still flagging in-place text edits as `Reshaped`.
 
 ---
 

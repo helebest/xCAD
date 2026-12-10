@@ -2618,14 +2618,14 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
     .unwrap();
     let app = build_app_router_with_state(state);
 
-    // Seed stale encoder_version = 3 cache row to verify automatic upgrade to v4.
+    // Seed stale encoder_version = 3 cache row to verify automatic upgrade to the current encoder.
     seed_stale_v2_layout(dir.path(), "doc-r18", "rev-r18", "lay-r18", dxf.as_bytes());
     {
         let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
         repo.set_layout_encoder_version("lay-r18", 3).unwrap();
     }
 
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 4);
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 5);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut upgraded_scene = None;
     let mut upgraded_version = None;
@@ -2656,8 +2656,8 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
 
     assert_eq!(
         upgraded_version,
-        Some(4),
-        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 4"
+        Some(5),
+        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 5"
     );
     let scene = upgraded_scene.expect("R18 upgraded scene must contain TXT0 runs");
     let search = fetch_layout_search(&app, "doc-r18", "lay-r18").await;
@@ -2803,5 +2803,493 @@ async fn r19_derived_hatch_trimming_and_ucsicon_off_lay0_roundtrip() {
     assert_eq!(
         paper_scene.layouts[0].flags,
         xcad_core::LAYOUT_FLAG_UCSICON_OFF
+    );
+}
+
+fn r20_r21_dxf() -> String {
+    let mut blk = String::new();
+    for k in 0..40 {
+        let y = f64::from(k) * 3.0;
+        let pts: [[f64; 2]; 4] = if k % 2 == 0 {
+            [[0.0, y], [1.0, y], [2.0, y], [3.0, y]]
+        } else {
+            [[0.0, y], [0.01, y + 0.01], [0.03, y + 0.01], [0.04, y]]
+        };
+        blk.push_str(
+            "0\r\nSPLINE\r\n8\r\n0\r\n70\r\n8\r\n71\r\n3\r\n72\r\n8\r\n73\r\n4\r\n74\r\n0\r\n",
+        );
+        for kv in [0, 0, 0, 0, 1, 1, 1, 1] {
+            blk.push_str(&format!("40\r\n{kv}.0\r\n"));
+        }
+        for p in pts {
+            blk.push_str(&format!(
+                "10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n",
+                p[0], p[1]
+            ));
+        }
+    }
+    let mut ents = String::new();
+    for i in 0..12 {
+        ents.push_str(&format!(
+            "0\r\nINSERT\r\n8\r\n0\r\n2\r\nSPLBLK\r\n10\r\n{}\r\n20\r\n0.0\r\n30\r\n0.0\r\n",
+            f64::from(i) * 20.0
+        ));
+    }
+    for (side, c) in [(1, -700_000.0f64), (2, 700_000.0f64)] {
+        ents.push_str(&format!(
+            "0\r\nLINE\r\n5\r\nA{side}1\r\n8\r\n0\r\n10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n11\r\n{}\r\n21\r\n{}\r\n31\r\n0.0\r\n",
+            c + 100.0, c + 100.0, c + 100.01, c + 100.0
+        ));
+        ents.push_str(&format!(
+            "0\r\nPOINT\r\n5\r\nA{side}2\r\n8\r\n0\r\n10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n",
+            c + 10.0,
+            c + 10.0
+        ));
+        ents.push_str(&format!(
+            "0\r\nLINE\r\n5\r\nA{side}3\r\n8\r\n0\r\n10\r\n{c}\r\n20\r\n{c}\r\n30\r\n0.0\r\n11\r\n{}\r\n21\r\n{c}\r\n31\r\n0.0\r\n",
+            c + 50.0
+        ));
+        ents.push_str(&format!(
+            "0\r\nLINE\r\n5\r\nA{side}4\r\n8\r\n0\r\n10\r\n{}\r\n20\r\n{c}\r\n30\r\n0.0\r\n11\r\n{}\r\n21\r\n{c}\r\n31\r\n0.0\r\n",
+            c + 50.0,
+            c + 50.001
+        ));
+    }
+    format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1021\r\n9\r\n$INSUNITS\r\n70\r\n4\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n0\r\nBLOCK\r\n8\r\n0\r\n2\r\nSPLBLK\r\n70\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n3\r\nSPLBLK\r\n\
+{blk}0\r\nENDBLK\r\n8\r\n0\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n{ents}0\r\nENDSEC\r\n0\r\nEOF\r\n"
+    )
+}
+
+#[tokio::test]
+async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade() {
+    let dir = TempDir::new().unwrap();
+    let dxf = r20_r21_dxf();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    // Seed a stale encoder_version = 4 cache row and require automatic upgrade to v5.
+    seed_stale_v2_layout(dir.path(), "doc-r20", "rev-r20", "lay-r20", dxf.as_bytes());
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r20", 4).unwrap();
+    }
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 5);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r20", "lay-r20").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        if detail_json["layouts"][0]["encoderVersion"].as_i64() == Some(5)
+            && !candidate.lines.is_empty()
+        {
+            upgraded = Some(candidate);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let scene = upgraded.expect("R20 stale encoder_version = 4 must auto-upgrade to 5");
+    let o = scene.head.origin_f64;
+    let wcs = |p: [f32; 2]| [o[0] + f64::from(p[0]), o[1] + f64::from(p[1])];
+
+    // 1. 12x INSERT spline block (20 flat + 20 micro 4-point cubics): one segment per spline,
+    //    > 85% below the legacy fixed `8 * n_ctrl = 32` segments per spline.
+    let block_lines = scene
+        .lines
+        .iter()
+        .filter(|l| {
+            let a = wcs(l.p0);
+            (-1.0..=300.0).contains(&a[0]) && (-1.0..=130.0).contains(&a[1])
+        })
+        .count();
+    let legacy = 12 * 40 * 32;
+    assert_eq!(
+        block_lines,
+        12 * 40,
+        "every flat/micro block spline must emit 1 segment"
+    );
+    assert!(
+        (block_lines as f64) < 0.15 * legacy as f64,
+        "R20 spline block compression must exceed 85% ({block_lines} vs legacy {legacy})"
+    );
+
+    // 2. Zero non-dot collapsed f32 slivers at |x| = 700,000 mm (ULP = 0.0625 mm).
+    let dot = xcad_core::LINE_FLAG_DOT_POINT;
+    assert_eq!(
+        scene
+            .lines
+            .iter()
+            .filter(|l| (unpack_order_flags(l.order_and_flags) & dot) == 0 && l.p0 == l.p1)
+            .count(),
+        0,
+        "R21 non-dot zero-length slivers must be elided"
+    );
+    let ent_lines = |handle: u64| -> Vec<&xcad_core::XcfLineRecord> {
+        match scene.entities.iter().position(|e| e.handle == handle) {
+            Some(idx) => scene
+                .lines
+                .iter()
+                .filter(|l| l.entity_idx == idx as u32)
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+    for side in [1u64, 2u64] {
+        // Isolated 0.01 mm LINE keeps exactly 1 hairline nudged by 1 f32 ULP.
+        let micro = ent_lines(0xA01 + side * 0x10);
+        assert_eq!(
+            micro.len(),
+            1,
+            "R21 isolated micro LINE must keep 1 segment"
+        );
+        let l = micro[0];
+        let du = (l.p1[0].to_bits() as i64 - l.p0[0].to_bits() as i64).abs()
+            + (l.p1[1].to_bits() as i64 - l.p0[1].to_bits() as i64).abs();
+        assert_eq!(du, 1, "R21 isolated micro LINE nudge must be exactly 1 ULP");
+        // Explicit POINT stays a zero-length DOT record.
+        let pt = ent_lines(0xA02 + side * 0x10);
+        assert_eq!(pt.len(), 1);
+        assert!(pt[0].p0 == pt[0].p1);
+        assert_ne!(unpack_order_flags(pt[0].order_and_flags) & dot, 0);
+        // Long LINE survives; its collinear 0.001 mm tail touching a surviving vertex is dropped.
+        assert_eq!(ent_lines(0xA03 + side * 0x10).len(), 1);
+        assert!(ent_lines(0xA04 + side * 0x10).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn r21_v4_to_v5_upgrade_keeps_unchanged_circle_annotation_intact_while_catching_edits() {
+    let dir = TempDir::new().unwrap();
+    let dxf_v1 = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+9\r\n$INSUNITS\r\n70\r\n4\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nCIRCLE\r\n5\r\n50\r\n8\r\n0\r\n10\r\n100.0\r\n20\r\n100.0\r\n30\r\n0.0\r\n40\r\n50.0\r\n\
+0\r\nELLIPSE\r\n5\r\n52\r\n8\r\n0\r\n10\r\n200.0\r\n20\r\n200.0\r\n30\r\n0.0\r\n11\r\n2.5\r\n21\r\n0.0\r\n31\r\n0.0\r\n40\r\n0.5\r\n41\r\n0.0\r\n42\r\n6.283185307179586\r\n\
+0\r\nTEXT\r\n5\r\n51\r\n8\r\n0\r\n10\r\n300.0\r\n20\r\n100.0\r\n30\r\n0.0\r\n40\r\n10.0\r\n1\r\nDN100\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    // 1. Seed a stale v4 layout and create an annotation anchored on the unchanged CIRCLE (0x50)
+    //    carrying a legacy v4 tessellated hash (0xDEAD_BEE4) plus exact WCS bbox [50, 50, 150, 150].
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r21-drift",
+        "rev-r21-v1",
+        "lay-r21-v1",
+        dxf_v1.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r21-v1", 4).unwrap();
+    }
+    let post_circle_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings/doc-r21-drift/annotations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "revId": "rev-r21-v1",
+                        "layoutName": "Model",
+                        "kind": "leader-arrow",
+                        "anchorMode": "entity",
+                        "entityHandleHex": "0000000000000050",
+                        "viewportId": 0,
+                        "entityGeomHash32": 0xDEAD_BEE4u32,
+                        "entityBboxWcs": [50.0, 50.0, 150.0, 150.0],
+                        "anchorWcs": [100.0, 100.0],
+                        "geometry": {"points": [[100.0, 100.0], [160.0, 160.0]]},
+                        "style": {"color": "red"},
+                        "contentText": "Check valve circle"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_circle_ann.status(), StatusCode::CREATED);
+
+    // Also anchor an annotation on the 5x2.5 mm ELLIPSE (0x52) with a 0.047 mm chord-bbox shift
+    // simulating 23->24 chord count change; same-revision upgrade must migrate BOTH hash & bbox.
+    let post_ellipse_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings/doc-r21-drift/annotations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "revId": "rev-r21-v1",
+                        "layoutName": "Model",
+                        "kind": "leader-arrow",
+                        "anchorMode": "entity",
+                        "entityHandleHex": "0000000000000052",
+                        "viewportId": 0,
+                        "entityGeomHash32": 0xDEAD_BEE5u32,
+                        "entityBboxWcs": [197.547, 198.75, 202.5, 201.25],
+                        "anchorWcs": [200.0, 200.0],
+                        "geometry": {"points": [[200.0, 200.0], [210.0, 210.0]]},
+                        "style": {"color": "red"},
+                        "contentText": "Small ellipse chord shift"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_ellipse_ann.status(), StatusCode::CREATED);
+
+    // 2. Trigger automatic v4 -> v5 rebuild of rev-r21-v1 and wait for encoderVersion == 5.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded = false;
+    while Instant::now() < deadline {
+        let _ = fetch_layout_xcf(&app, "doc-r21-drift", "lay-r21-v1").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r21-drift")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        if detail_json["layouts"][0]["encoderVersion"].as_i64() == Some(CURRENT_XCF_ENCODER_VERSION)
+        {
+            upgraded = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(upgraded, "rev-r21-v1 must upgrade to encoder_version = 5");
+
+    // 3. Query drift on the rebuilt rev-r21-v1 -> circle annotation MUST stay `intact`!
+    let list_v1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings/doc-r21-drift/annotations?targetRevId=rev-r21-v1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_v1.status(), StatusCode::OK);
+    let anns_v1: Value =
+        serde_json::from_slice(&to_bytes(list_v1.into_body(), 65536).await.unwrap()).unwrap();
+    let find_by_handle = |arr: &Value, handle_hex: &str| -> Value {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["entityHandleHex"].as_str() == Some(handle_hex))
+            .expect("annotation by handle")
+            .clone()
+    };
+    let circle_v1 = find_by_handle(&anns_v1, "0000000000000050");
+    let ellipse_v1 = find_by_handle(&anns_v1, "0000000000000052");
+    assert_eq!(
+        circle_v1["drift"]["state"], "intact",
+        "unchanged circle annotation must stay intact after v4 -> v5 rebuild, got {:?}",
+        circle_v1["drift"]
+    );
+    assert_eq!(
+        ellipse_v1["drift"]["state"], "intact",
+        "5x2.5mm ellipse with 0.047mm chord-bbox shift must migrate hash+bbox atomically, got {:?}",
+        ellipse_v1["drift"]
+    );
+
+    // 4. Upload rev2 with the exact same unchanged CIRCLE (0x50) and an in-place edited TEXT
+    //    (0x51: "DN100" -> "DN200"). Also verify cross-encoder fallback (rev1 temporarily marked v4
+    //    with legacy circle hash vs v5 rev2) keeps unchanged circle `intact` while catching the
+    //    in-place text edit as `reshaped`.
+    let v1_scene = fetch_layout_xcf(&app, "doc-r21-drift", "lay-r21-v1").await;
+    let text_ent = v1_scene
+        .entities
+        .iter()
+        .find(|e| e.handle == 0x51)
+        .expect("TEXT 0x51 in rev1");
+    let ox = v1_scene.head.origin_f64[0];
+    let oy = v1_scene.head.origin_f64[1];
+    let text_bbox_wcs = [
+        ox + f64::from(text_ent.bbox_rte[0]),
+        oy + f64::from(text_ent.bbox_rte[1]),
+        ox + f64::from(text_ent.bbox_rte[2]),
+        oy + f64::from(text_ent.bbox_rte[3]),
+    ];
+    let post_text_ann = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings/doc-r21-drift/annotations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "revId": "rev-r21-v1",
+                        "layoutName": "Model",
+                        "kind": "leader-arrow",
+                        "anchorMode": "entity",
+                        "entityHandleHex": "0000000000000051",
+                        "viewportId": 0,
+                        "entityGeomHash32": text_ent.geom_hash32,
+                        "entityBboxWcs": text_bbox_wcs,
+                        "anchorWcs": [300.0, 100.0],
+                        "geometry": {"points": [[300.0, 100.0], [340.0, 130.0]]},
+                        "style": {"color": "red"},
+                        "contentText": "Verify DN label"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_text_ann.status(), StatusCode::CREATED);
+
+    let dxf_v2 = dxf_v1.replace("DN100", "DN200");
+    let mp_v2 = build_multipart_body("r21-v2-boundary", "file", "r21_v2.dxf", dxf_v2.as_bytes());
+    let upload_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings/doc-r21-drift/revisions")
+                .header(
+                    header::CONTENT_TYPE,
+                    "multipart/form-data; boundary=r21-v2-boundary",
+                )
+                .body(Body::from(mp_v2))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(upload_v2.status(), StatusCode::CREATED);
+    let v2_json: Value =
+        serde_json::from_slice(&to_bytes(upload_v2.into_body(), 65536).await.unwrap()).unwrap();
+    let rev2_id = v2_json["revId"].as_str().unwrap().to_string();
+
+    let list_v2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/drawings/doc-r21-drift/annotations?targetRevId={rev2_id}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_v2.status(), StatusCode::OK);
+    let anns_v2: Value =
+        serde_json::from_slice(&to_bytes(list_v2.into_body(), 65536).await.unwrap()).unwrap();
+    let find_state = |arr: &Value, handle_hex: &str| -> String {
+        arr.as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["entityHandleHex"].as_str() == Some(handle_hex))
+            .expect("annotation by handle")["drift"]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(
+        find_state(&anns_v2, "0000000000000050"),
+        "intact",
+        "unchanged circle must remain intact on rev2"
+    );
+    assert_eq!(
+        find_state(&anns_v2, "0000000000000051"),
+        "reshaped",
+        "in-place edited text DN100 -> DN200 must still classify as reshaped"
+    );
+
+    // 5. Cross-encoder check (rev1 marked encoder_version=4 with stale circle hash vs v5 rev2):
+    //    read-only GET shows unchanged circle `intact` & edited text `reshaped`, while `POST /reanchor`
+    //    enforces strict `hash_eq` and rejects un-migrated cross-revision curve hashes with 400.
+    let circle_ann_id = circle_v1["annotationId"].as_str().unwrap().to_string();
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r21-v1", 4).unwrap();
+        repo.update_annotation_geom_hashes_batch(&[(circle_ann_id.clone(), 0xDEAD_BEE4u32)])
+            .unwrap();
+    }
+    let list_cross = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/drawings/doc-r21-drift/annotations?targetRevId={rev2_id}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_cross.status(), StatusCode::OK);
+    let anns_cross: Value =
+        serde_json::from_slice(&to_bytes(list_cross.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(find_state(&anns_cross, "0000000000000050"), "intact");
+    assert_eq!(find_state(&anns_cross, "0000000000000051"), "reshaped");
+
+    let reanchor_cross = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/drawings/doc-r21-drift/annotations/{circle_ann_id}/reanchor"
+                ))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "baseRev": 1,
+                        "targetRevId": rev2_id,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        reanchor_cross.status(),
+        StatusCode::BAD_REQUEST,
+        "POST /reanchor across un-migrated encoder versions must require strict hash_eq"
     );
 }

@@ -83,6 +83,21 @@ pub fn effective_sandbox_budget(config: &DwgSandboxConfig, dwg_len: usize) -> (u
     (mem, timeout)
 }
 
+/// Computes the runtime parse timeout applied by [`parse_dwg_bytes`].
+/// In unoptimized debug builds (`cfg!(debug_assertions)` — e.g. `pnpm dev`), scales the default
+/// timeout by `6x` (`180s` / `360s`) so 30+ MiB industrial DWG bitstreams never false-timeout,
+/// while preserving explicit non-default timeouts (including sub-second unit tests) and keeping
+/// `--release` strict at `30s` / `60s`.
+#[must_use]
+fn effective_parse_timeout(config: &DwgSandboxConfig, dwg_len: usize) -> Duration {
+    let (_, base) = effective_sandbox_budget(config, dwg_len);
+    if cfg!(debug_assertions) && config.timeout == DEFAULT_DWG_TIMEOUT {
+        base.saturating_mul(6)
+    } else {
+        base
+    }
+}
+
 /// Unpacked logical DWG sections produced by the R2000 or R2004+ container decoder.
 #[derive(Debug)]
 pub struct DwgContainer {
@@ -159,7 +174,8 @@ pub fn parse_dwg_bytes(
     }
 
     let release = DwgRelease::from_magic(&bytes[0..6])?;
-    let (mem_cap, timeout) = effective_sandbox_budget(config, bytes.len());
+    let (mem_cap, _) = effective_sandbox_budget(config, bytes.len());
+    let timeout = effective_parse_timeout(config, bytes.len());
     if timeout.is_zero() {
         return Err(SandboxError::Timeout(
             "DWG parser configured with zero timeout budget".to_string(),
@@ -630,6 +646,29 @@ mod tests {
         let (mem, to) = effective_sandbox_budget(&strict_cfg, LARGE_DWG_THRESHOLD_BYTES + 1024);
         assert_eq!(mem, 64 * 1024 * 1024);
         assert_eq!(to, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn r21_debug_parse_timeout_scales_default_timeout_only() {
+        let cfg = DwgSandboxConfig::default();
+        let rt_default = effective_parse_timeout(&cfg, 31 * 1024 * 1024);
+        let rt_large = effective_parse_timeout(&cfg, LARGE_DWG_THRESHOLD_BYTES + 1);
+        if cfg!(debug_assertions) {
+            assert_eq!(rt_default, DEFAULT_DWG_TIMEOUT * 6);
+            assert_eq!(rt_large, LARGE_DWG_TIMEOUT * 6);
+        } else {
+            assert_eq!(rt_default, DEFAULT_DWG_TIMEOUT);
+            assert_eq!(rt_large, LARGE_DWG_TIMEOUT);
+        }
+        let strict_cfg = DwgSandboxConfig {
+            max_memory_bytes: 64 * 1024 * 1024,
+            timeout: Duration::from_secs(10),
+            ..DwgSandboxConfig::default()
+        };
+        assert_eq!(
+            effective_parse_timeout(&strict_cfg, LARGE_DWG_THRESHOLD_BYTES + 1024),
+            Duration::from_secs(10)
+        );
     }
 
     #[test]

@@ -6480,3 +6480,950 @@ fn r19_dxf_paper_viewport_90_819232_and_74_0_keeps_lay0_flags_zero() {
         "DXF AcDbViewport(69=1, 90=819232, 74=0) must emit LAY0.flags == 0 (UCSICON ON)"
     );
 }
+
+fn r20_model_doc(ents: Vec<CadEntity>, ins_units: u16) -> CadDocument {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.ins_units = ins_units;
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: ents,
+    }];
+    doc
+}
+
+fn r20_entity_lines(scene: &XcfScene, entity_idx: u32) -> Vec<([f64; 2], [f64; 2])> {
+    let o = scene.head.origin_f64;
+    scene
+        .lines
+        .iter()
+        .filter(|l| l.entity_idx == entity_idx)
+        .map(|l| {
+            (
+                [o[0] + f64::from(l.p0[0]), o[1] + f64::from(l.p0[1])],
+                [o[0] + f64::from(l.p1[0]), o[1] + f64::from(l.p1[1])],
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn r20_adaptive_arc_circle_ellipse_world_mm_steps_and_quadrant_alignment() {
+    let ents = vec![
+        // 0: micro bolt-hole circle R = 0.05 mm keeps the locked 16-step smoothness floor.
+        make_entity(
+            0x10,
+            CadEntityKind::Circle {
+                center: [0.0, 0.0, 0.0],
+                radius: 0.05,
+            },
+        ),
+        // 1: 0..180 deg semicircle R = 60 -> even step count hitting the 90 deg quadrant vertex.
+        make_entity(
+            0x11,
+            CadEntityKind::Arc {
+                center: [700.0, 100.0, 0.0],
+                radius: 60.0,
+                start_angle_rad: 0.0,
+                end_angle_rad: std::f64::consts::PI,
+            },
+        ),
+        // 2: R = 100 circle keeps <= 0.05 mm sagitta (100 segments, multiple of 4).
+        make_entity(
+            0x12,
+            CadEntityKind::Circle {
+                center: [400.0, 0.0, 0.0],
+                radius: 100.0,
+            },
+        ),
+        // 3: micro ellipse a = 0.04 mm keeps the locked 16-step smoothness floor.
+        make_entity(
+            0x13,
+            CadEntityKind::Ellipse {
+                center: [900.0, 0.0, 0.0],
+                major_axis: [0.04, 0.0, 0.0],
+                axis_ratio: 0.5,
+                start_param: 0.0,
+                end_param: std::f64::consts::TAU,
+            },
+        ),
+    ];
+    let layouts = vectorize_document(&r20_model_doc(ents, 4)).expect("vectorize R20 arcs");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+
+    assert_eq!(
+        r20_entity_lines(&scene, 0).len(),
+        16,
+        "R = 0.05 mm micro circle must stop at the 16-step smoothness floor"
+    );
+    let semi = r20_entity_lines(&scene, 1);
+    assert!(
+        semi.len().is_multiple_of(2),
+        "semicircle step count must be even, got {}",
+        semi.len()
+    );
+    assert!(
+        semi.iter()
+            .any(|(a, _)| (a[0] - 700.0).abs() < 1e-3 && (a[1] - 160.0).abs() < 1e-3),
+        "semicircle must hit exact 90 deg quadrant vertex (700, 160)"
+    );
+    let big = r20_entity_lines(&scene, 2).len();
+    assert_eq!(big % 4, 0, "full circle steps must align to quadrants");
+    let sag = 100.0 * (1.0 - (std::f64::consts::PI / big as f64).cos());
+    assert!(sag <= 0.05, "R = 100 circle sagitta {sag:.4} > 0.05 mm");
+    assert_eq!(
+        r20_entity_lines(&scene, 3).len(),
+        16,
+        "a = 0.04 mm micro ellipse must stop at the 16-step smoothness floor"
+    );
+    // Large R = 5000 mm circles stay at the legacy relative-floor bound (100 aligned steps).
+    let big_doc = r20_model_doc(
+        vec![make_entity(
+            0x21,
+            CadEntityKind::Circle {
+                center: [0.0, 0.0, 0.0],
+                radius: 5000.0,
+            },
+        )],
+        4,
+    );
+    let layouts = vectorize_document(&big_doc).expect("vectorize big circle");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert_eq!(r20_entity_lines(&scene, 0).len(), 100);
+
+    // $INSUNITS = 6 (meters): a 0.1 m circle is R = 100 mm and must NOT be over-flattened.
+    let meter_doc = r20_model_doc(
+        vec![make_entity(
+            0x20,
+            CadEntityKind::Circle {
+                center: [0.0, 0.0, 0.0],
+                radius: 0.1,
+            },
+        )],
+        6,
+    );
+    let layouts = vectorize_document(&meter_doc).expect("vectorize meters");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert_eq!(
+        r20_entity_lines(&scene, 0).len(),
+        100,
+        "0.1 m circle (100 mm) must keep 100 chords under $INSUNITS = 6"
+    );
+}
+
+fn r20_spline(degree: u16, closed: bool, knots: Vec<f64>, ctrl: &[[f64; 2]]) -> CadEntityKind {
+    CadEntityKind::Spline {
+        degree,
+        closed,
+        knots,
+        control_points: ctrl.iter().map(|p| [p[0], p[1], 0.0, 1.0]).collect(),
+        fit_points: Vec::new(),
+    }
+}
+
+#[test]
+fn r20_adaptive_spline_flat_micro_unclamped_hairpin_meter_and_closed_micro() {
+    let clamped4 = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let ents = vec![
+        // 0: collinear cubic -> exactly 1 segment P0 -> P3.
+        make_entity(
+            0x30,
+            r20_spline(
+                3,
+                false,
+                clamped4.clone(),
+                &[[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [30.0, 0.0]],
+            ),
+        ),
+        // 1: curved 0.04 mm micro spline (control polygon 0.048 mm <= 0.05 mm) -> 1 segment.
+        make_entity(
+            0x31,
+            r20_spline(
+                3,
+                false,
+                clamped4.clone(),
+                &[[100.0, 0.0], [100.01, 0.01], [100.03, 0.01], [100.04, 0.0]],
+            ),
+        ),
+        // 2: unclamped quadratic straight spline -> exact domain endpoints [5, 15].
+        make_entity(
+            0x32,
+            r20_spline(
+                2,
+                false,
+                vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+                &[[0.0, 50.0], [10.0, 50.0], [20.0, 50.0]],
+            ),
+        ),
+        // 3: hairpin fold (all on one axis) must NOT be flattened to a 0.01 mm line.
+        make_entity(
+            0x33,
+            r20_spline(
+                3,
+                false,
+                clamped4.clone(),
+                &[[0.0, 80.0], [100.0, 80.0], [100.0, 80.0], [0.01, 80.0]],
+            ),
+        ),
+        // 4: closed micro loop (P0 == P_last) -> 1 non-zero chord P0 -> P_farthest.
+        make_entity(
+            0x34,
+            r20_spline(
+                3,
+                true,
+                clamped4.clone(),
+                &[[200.0, 0.0], [200.01, 0.005], [200.0, 0.015], [200.0, 0.0]],
+            ),
+        ),
+        // 5: high-curvature rational NURBS keeps exact endpoints and bounded smooth sampling.
+        CadEntity {
+            common: CadEntityCommon {
+                handle: 0x35,
+                layer: "0".to_string(),
+                ..CadEntityCommon::default()
+            },
+            kind: CadEntityKind::Spline {
+                degree: 3,
+                closed: false,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+                control_points: vec![
+                    [300.0, 0.0, 0.0, 1.0],
+                    [300.0, 40.0, 0.0, 2.0],
+                    [340.0, 40.0, 0.0, 0.5],
+                    [340.0, 0.0, 0.0, 1.0],
+                    [380.0, 10.0, 0.0, 1.0],
+                ],
+                fit_points: Vec::new(),
+            },
+        },
+    ];
+    let layouts = vectorize_document(&r20_model_doc(ents, 4)).expect("vectorize R20 splines");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4;
+
+    let flat = r20_entity_lines(&scene, 0);
+    assert_eq!(flat.len(), 1, "collinear cubic must emit exactly 1 segment");
+    assert!(near(flat[0].0, [0.0, 0.0]) && near(flat[0].1, [30.0, 0.0]));
+
+    assert_eq!(
+        r20_entity_lines(&scene, 1).len(),
+        1,
+        "0.04 mm micro spline must emit 1 segment"
+    );
+
+    let unclamped = r20_entity_lines(&scene, 2);
+    assert_eq!(unclamped.len(), 1, "unclamped straight spline -> 1 segment");
+    assert!(
+        near(unclamped[0].0, [5.0, 50.0]) && near(unclamped[0].1, [15.0, 50.0]),
+        "unclamped spline must start/end at exact C(u_min)/C(u_max): {:?}",
+        unclamped[0]
+    );
+
+    let hairpin = r20_entity_lines(&scene, 3);
+    assert!(hairpin.len() > 1, "hairpin fold must not be flattened");
+    let max_x = hairpin
+        .iter()
+        .flat_map(|(a, b)| [a[0], b[0]])
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(max_x > 50.0, "hairpin arm must survive, max_x = {max_x:.3}");
+
+    let closed = r20_entity_lines(&scene, 4);
+    assert_eq!(
+        closed.len(),
+        1,
+        "closed micro spline -> 1 representative chord"
+    );
+    assert!(near(closed[0].0, [200.0, 0.0]) && near(closed[0].1, [200.0, 0.015]));
+
+    let nurbs = r20_entity_lines(&scene, 5);
+    assert!(
+        (4..=128).contains(&nurbs.len()),
+        "curved NURBS steps must stay in [4, 128], got {}",
+        nurbs.len()
+    );
+    assert!(near(nurbs[0].0, [300.0, 0.0]));
+    assert!(near(nurbs[nurbs.len() - 1].1, [380.0, 10.0]));
+
+    // $INSUNITS = 6 (meters): a 0.04-unit (40 mm) curved spline must stay curved.
+    let meter = r20_model_doc(
+        vec![make_entity(
+            0x40,
+            r20_spline(
+                3,
+                false,
+                clamped4,
+                &[[0.0, 0.0], [0.01, 0.02], [0.03, 0.02], [0.04, 0.0]],
+            ),
+        )],
+        6,
+    );
+    let layouts = vectorize_document(&meter).expect("vectorize meter spline");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert!(
+        r20_entity_lines(&scene, 0).len() > 1,
+        "40 mm meter-unit curved spline must not be over-flattened"
+    );
+}
+
+#[test]
+fn r20_block_spline_cache_twelve_inserts_match_single_evaluation_exactly() {
+    let mut doc = r20_model_doc(Vec::new(), 4);
+    let spline = make_entity(
+        0x50,
+        r20_spline(
+            3,
+            false,
+            vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            &[
+                [0.0, 0.0],
+                [5.0, 12.0],
+                [15.0, -8.0],
+                [25.0, 9.0],
+                [30.0, 0.0],
+            ],
+        ),
+    );
+    doc.blocks.insert(
+        "SPL_BLK".to_string(),
+        CadBlock {
+            name: "SPL_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![spline.clone()],
+        },
+    );
+    let mut ents = Vec::new();
+    for i in 0..12u64 {
+        ents.push(make_entity(
+            0x100 + i,
+            CadEntityKind::Insert {
+                block_name: "SPL_BLK".to_string(),
+                ins_pt: [100.0 * i as f64, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        ));
+    }
+    doc.layouts[0].entities = ents;
+    let layouts = vectorize_document(&doc).expect("vectorize 12x INSERT");
+    let scene = &layouts[0].scene;
+
+    let mut single = r20_model_doc(vec![spline], 4);
+    single.header = doc.header.clone();
+    let single_layouts = vectorize_document(&single).expect("vectorize single spline");
+    let s_scene = &single_layouts[0].scene;
+    let so = s_scene.head.origin_f64;
+    let reference: Vec<[f64; 4]> = s_scene
+        .lines
+        .iter()
+        .map(|l| {
+            [
+                so[0] + f64::from(l.p0[0]),
+                so[1] + f64::from(l.p0[1]),
+                so[0] + f64::from(l.p1[0]),
+                so[1] + f64::from(l.p1[1]),
+            ]
+        })
+        .collect();
+    assert!(reference.len() >= 4);
+    assert_eq!(scene.lines.len(), reference.len() * 12);
+
+    let o = scene.head.origin_f64;
+    let mut by_entity: std::collections::BTreeMap<u32, Vec<[f64; 4]>> = Default::default();
+    for l in &scene.lines {
+        by_entity.entry(l.entity_idx).or_default().push([
+            o[0] + f64::from(l.p0[0]),
+            o[1] + f64::from(l.p0[1]),
+            o[0] + f64::from(l.p1[0]),
+            o[1] + f64::from(l.p1[1]),
+        ]);
+    }
+    assert_eq!(by_entity.len(), 12);
+    for (inst, lines) in by_entity.values().enumerate() {
+        let dx = 100.0 * inst as f64;
+        assert_eq!(lines.len(), reference.len());
+        for (got, want) in lines.iter().zip(&reference) {
+            for k in 0..4 {
+                let off = if k % 2 == 0 { dx } else { 0.0 };
+                assert!(
+                    (got[k] - (want[k] + off)).abs() < 1e-3,
+                    "instance {inst} diverged from single evaluation: {got:?} vs {want:?}"
+                );
+            }
+        }
+    }
+}
+
+fn r21_find_entity(scene: &XcfScene, handle: u64) -> u32 {
+    scene
+        .entities
+        .iter()
+        .position(|e| e.handle == handle)
+        .unwrap_or_else(|| panic!("entity handle {handle:#x} missing from ENT0")) as u32
+}
+
+#[test]
+fn r21_post_f32_sliver_elision_keeps_dots_and_nudges_isolated_micro_entities_by_one_ulp() {
+    // Two mirrored clusters at (-700,000, -700,000) / (+700,000, +700,000) mm keep the RTE origin near 0 so local
+    // coordinates sit at |x| ~ 700,000 mm where one f32 ULP = 0.0625 mm.
+    let mut ents = Vec::new();
+    for (side, cx) in [(0u64, -700_000.0f64), (1u64, 700_000.0f64)] {
+        let cy = cx;
+        let h = 0x1000 * (side + 1);
+        // Polyline with two sub-ULP micro edges sharing vertices with long edges.
+        ents.push(make_entity(
+            h + 1,
+            CadEntityKind::LwPolyline {
+                closed: false,
+                plinegen: false,
+                elevation: 0.0,
+                const_width: 0.0,
+                vertices: [
+                    [cx, cy],
+                    [cx + 0.001, cy],
+                    [cx + 0.002, cy],
+                    [cx + 50.0, cy],
+                    [cx + 50.0, cy + 50.0],
+                ]
+                .iter()
+                .map(|p| CadPolylineVertex {
+                    x: p[0],
+                    y: p[1],
+                    bulge: 0.0,
+                })
+                .collect(),
+            },
+        ));
+        // Explicit POINT dot stays zero-length.
+        ents.push(make_entity(
+            h + 2,
+            CadEntityKind::Point {
+                pos: [cx + 10.0, cy + 10.0, 0.0],
+            },
+        ));
+        // Isolated 0.01 mm micro LINE.
+        ents.push(make_entity(
+            h + 3,
+            CadEntityKind::Line {
+                start: [cx + 100.0, cy + 100.0, 0.0],
+                end: [cx + 100.01, cy + 100.0, 0.0],
+            },
+        ));
+        // Isolated sub-ULP micro circle (its ARC0 record is OSnap-only, never drawable).
+        ents.push(make_entity(
+            h + 4,
+            CadEntityKind::Circle {
+                center: [cx + 200.0, cy + 200.0, 0.0],
+                radius: 0.01,
+            },
+        ));
+    }
+    let layouts = vectorize_document(&r20_model_doc(ents, 4)).expect("vectorize R21");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert!(
+        scene.head.origin_f64[0].abs() < 1_000.0 && scene.head.origin_f64[1].abs() < 1_000.0,
+        "mirrored clusters must keep the RTE origin near 0, got {:?}",
+        scene.head.origin_f64
+    );
+
+    // 1. Zero non-dot collapsed slivers anywhere in LIN0.
+    let dot_flag = xcad_core::LINE_FLAG_DOT_POINT;
+    let collapsed = scene
+        .lines
+        .iter()
+        .filter(|l| (unpack_order_flags(l.order_and_flags) & dot_flag) == 0 && l.p0 == l.p1)
+        .count();
+    assert_eq!(
+        collapsed, 0,
+        "non-dot zero-length f32 slivers must be elided"
+    );
+
+    for side in 0..2u64 {
+        let h = 0x1000 * (side + 1);
+        // 2. Polyline keeps exactly its 2 long edges.
+        let poly = r21_find_entity(&scene, h + 1);
+        assert_eq!(
+            scene.lines.iter().filter(|l| l.entity_idx == poly).count(),
+            2
+        );
+
+        // 3. Explicit POINT dot is preserved as a zero-length DOT record.
+        let pt = r21_find_entity(&scene, h + 2);
+        let dots: Vec<_> = scene.lines.iter().filter(|l| l.entity_idx == pt).collect();
+        assert_eq!(dots.len(), 1);
+        assert!(dots[0].p0 == dots[0].p1);
+        assert_ne!(unpack_order_flags(dots[0].order_and_flags) & dot_flag, 0);
+
+        // 4./5. Isolated micro LINE and micro circle each keep exactly 1 hairline nudged by 1 ULP.
+        for handle in [h + 3, h + 4] {
+            let e = r21_find_entity(&scene, handle);
+            let kept: Vec<_> = scene.lines.iter().filter(|l| l.entity_idx == e).collect();
+            assert_eq!(
+                kept.len(),
+                1,
+                "isolated micro entity {handle:#x} must keep 1 segment"
+            );
+            let l = kept[0];
+            assert!(
+                l.p0 != l.p1,
+                "isolated micro entity must not collapse into a dot"
+            );
+            let ulp_x = (l.p1[0].to_bits() as i64 - l.p0[0].to_bits() as i64).abs();
+            let ulp_y = (l.p1[1].to_bits() as i64 - l.p0[1].to_bits() as i64).abs();
+            assert_eq!(ulp_x + ulp_y, 1, "nudge must be exactly 1 f32 ULP: {l:?}");
+            let bb = scene.entities[e as usize].bbox_rte;
+            assert!(
+                l.p1[0] >= bb[0] && l.p1[0] <= bb[2] && l.p1[1] >= bb[1] && l.p1[1] <= bb[3],
+                "1-ULP nudged endpoint {:?} must remain inside ENT0 bbox {:?}",
+                l.p1,
+                bb
+            );
+        }
+    }
+
+    // 6. LAY0 prim counts match the surviving records exactly.
+    let total: u32 = scene.layouts[0].prim_count;
+    assert_eq!(
+        total as usize,
+        scene.lines.len() + scene.tris.len() + scene.texts.len() + scene.images.len()
+    );
+}
+
+#[test]
+fn r21_isolated_far_axis_grid_blob_stays_out_of_model_extents() {
+    // Dense core (1,500 polylines in [0..50,000]^2, core_span ~45,000) plus a small 20-line axis-grid
+    // blob parked 260,000 mm away on the same Y band: the blob is far smaller than its gap, so it is
+    // NOT a continuing sheet strip and must stay out of the initial Model extents.
+    let mut ents = Vec::new();
+    for i in 0..1_500u64 {
+        let t = (i as f64) / 1_499.0;
+        let x0 = t * 48_000.0;
+        let y0 = ((i % 50) as f64) * 1_000.0;
+        let verts = (0..20)
+            .map(|k| CadPolylineVertex {
+                x: x0 + (k as f64) * 100.0,
+                y: y0 + if k % 2 == 0 { 0.0 } else { 50.0 },
+                bulge: 0.0,
+            })
+            .collect();
+        ents.push(make_entity(
+            1_000 + i,
+            CadEntityKind::LwPolyline {
+                closed: false,
+                plinegen: false,
+                elevation: 0.0,
+                const_width: 0.0,
+                vertices: verts,
+            },
+        ));
+    }
+    for k in 0..20u64 {
+        let y = (k as f64) * 2_000.0;
+        ents.push(make_entity(
+            8_000 + k,
+            CadEntityKind::Line {
+                start: [-300_000.0, y, 0.0],
+                end: [-260_000.0, y, 0.0],
+            },
+        ));
+    }
+    let layouts = vectorize_document(&r20_model_doc(ents, 4)).expect("vectorize R21 blob");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    let ext = scene.head.wcs_extents;
+    assert!(
+        ext[0] >= -1_000.0 && ext[2] <= 60_000.0,
+        "isolated far axis-grid blob must not stretch Model extents, got {ext:?}"
+    );
+}
+
+#[test]
+fn r20_large_radius_circles_and_arcs_never_exceed_legacy_relative_step_count() {
+    // Legacy Model rule: chord tolerance never drops below 5e-4 * r, so a full circle needs at
+    // most ceil(TAU / (2 * acos(1 - 5e-4))) = 100 steps and a semicircle at most 50.
+    let legacy_max = |sweep: f64| (sweep / (2.0 * (1.0f64 - 5.0e-4).acos())).ceil() as usize;
+    let ents = vec![
+        make_entity(
+            0x60,
+            CadEntityKind::Circle {
+                center: [0.0, 0.0, 0.0],
+                radius: 10_000.0,
+            },
+        ),
+        make_entity(
+            0x61,
+            CadEntityKind::Arc {
+                center: [0.0, 0.0, 0.0],
+                radius: 20_000.0,
+                start_angle_rad: 0.0,
+                end_angle_rad: std::f64::consts::PI,
+            },
+        ),
+        make_entity(
+            0x62,
+            CadEntityKind::Ellipse {
+                center: [0.0, 0.0, 0.0],
+                major_axis: [30_000.0, 0.0, 0.0],
+                axis_ratio: 0.5,
+                start_param: 0.0,
+                end_param: std::f64::consts::TAU,
+            },
+        ),
+    ];
+    let layouts = vectorize_document(&r20_model_doc(ents, 4)).expect("vectorize large radii");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    let full = legacy_max(std::f64::consts::TAU);
+    let half = legacy_max(std::f64::consts::PI);
+    assert_eq!(full, 100);
+    assert!(r20_entity_lines(&scene, 0).len() <= full);
+    assert!(r20_entity_lines(&scene, 1).len() <= half);
+    assert!(r20_entity_lines(&scene, 2).len() <= full);
+}
+
+#[test]
+fn r20_open_ellipse_under_narrow_xclip_lifts_tessellation_steps() {
+    // Non-circular open quarter-ellipse (a=1.0, b=0.5, 0..PI/2) inside a narrow XCLIP slit
+    // spanning the midpoint of the arc: without partial-clip lifting the 4-step open floor leaves
+    // a coarse chord that misses or distorts the narrow slit; lifting produces >= 18 steps on PI/2.
+    let mut doc = r20_model_doc(Vec::new(), 4);
+    doc.blocks.insert(
+        "ELL_BLK".to_string(),
+        CadBlock {
+            name: "ELL_BLK".to_string(),
+            base_pt: [0.0; 3],
+            entities: vec![make_entity(
+                0x70,
+                CadEntityKind::Ellipse {
+                    center: [0.0, 0.0, 0.0],
+                    major_axis: [1.0, 0.0, 0.0],
+                    axis_ratio: 0.5,
+                    start_param: 0.0,
+                    end_param: std::f64::consts::FRAC_PI_2,
+                },
+            )],
+        },
+    );
+    // Clip boundary covers almost all of the ellipse except a tiny corner so the full arc clips
+    // cleanly and reveals the lifted chord density (> 12 clipped chords on PI/2 vs 4 unlifted).
+    doc.insert_spatial_filters.insert(
+        0x71,
+        CadSpatialFilter {
+            boundary: vec![[0.05, 0.05], [1.2, 0.05], [1.2, 0.6], [0.05, 0.6]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts[0].entities = vec![make_entity(
+        0x71,
+        CadEntityKind::Insert {
+            block_name: "ELL_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    )];
+    let layouts = vectorize_document(&doc).expect("vectorize XCLIP ellipse");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert!(
+        scene.lines.len() >= 12,
+        "XCLIP open ellipse must lift tessellation steps (expected >= 12 chords, got {})",
+        scene.lines.len()
+    );
+}
+
+#[test]
+fn r21_sheet_strip_extents_is_symmetric_under_mirroring() {
+    // Core in [0..50,000]^2 (core_span ~ 45,000) + two chained 8-line sheet strips:
+    // Strip A at distance 300k (gap ~250k > 2*45k, but strip span = 140k -> 2*140k = 280k >= 250k -> rescued!)
+    // Strip B chained after Strip A at distance 580k (gap to Strip A = 140k <= 2*140k -> rescued via fixpoint,
+    // even when mirrored to negative X where B's cell key precedes A's!).
+    let build = |sign: f64| -> [f64; 4] {
+        let mut ents = Vec::new();
+        for i in 0..1_500u64 {
+            let t = (i as f64) / 1_499.0;
+            let x0 = sign * (t * 48_000.0);
+            let y0 = ((i % 50) as f64) * 1_000.0;
+            let verts = (0..20)
+                .map(|k| CadPolylineVertex {
+                    x: x0 + sign * (k as f64) * 100.0,
+                    y: y0 + if k % 2 == 0 { 0.0 } else { 50.0 },
+                    bulge: 0.0,
+                })
+                .collect();
+            ents.push(make_entity(
+                1_000 + i,
+                CadEntityKind::LwPolyline {
+                    closed: false,
+                    plinegen: false,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    vertices: verts,
+                },
+            ));
+        }
+        // Strip A: [250k..390k], 10 lines -> span 140k, gap to core = 200k <= 280k.
+        for k in 0..10u64 {
+            let x = sign * (250_000.0 + (k as f64) * 15_000.0);
+            ents.push(make_entity(
+                5_000 + k,
+                CadEntityKind::Line {
+                    start: [x, 0.0, 0.0],
+                    end: [x + sign * 5_000.0, 40_000.0, 0.0],
+                },
+            ));
+        }
+        // Strip B (separated by > 2*core_span cell jump from A, so a separate component):
+        // [580k..720k], 10 lines -> span 140k, gap to core = 530k > 280k, gap to A = 190k <= 280k!
+        for k in 0..10u64 {
+            let x = sign * (580_000.0 + (k as f64) * 15_000.0);
+            ents.push(make_entity(
+                6_000 + k,
+                CadEntityKind::Line {
+                    start: [x, 0.0, 0.0],
+                    end: [x + sign * 5_000.0, 40_000.0, 0.0],
+                },
+            ));
+        }
+        // Far outlier so raw_span triggers robust extents.
+        ents.push(make_entity(
+            9_999,
+            CadEntityKind::Line {
+                start: [sign * 15_000_000.0, 0.0, 0.0],
+                end: [sign * 15_001_000.0, 0.0, 0.0],
+            },
+        ));
+        let layouts = vectorize_document(&r20_model_doc(ents, 4)).expect("vectorize mirrored");
+        let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+        scene.head.wcs_extents
+    };
+
+    let pos = build(1.0);
+    let neg = build(-1.0);
+    assert!(
+        (pos[2] - (-neg[0])).abs() < 1.0 && (pos[0] - (-neg[2])).abs() < 1.0,
+        "mirrored sheet-strip extents must be symmetric: pos={pos:?} vs neg={neg:?}"
+    );
+    assert!(
+        pos[2] > 700_000.0 && neg[0] < -700_000.0,
+        "both chained strips must be rescued regardless of X sign: pos={pos:?}, neg={neg:?}"
+    );
+}
+
+#[test]
+fn r21_stage8_viewport_id_isolation_preserves_paper_orphan_over_projected_vertex() {
+    // Paper Space layout with:
+    // - Two far paper frames at (-700_000, -700_000) and (+700_000, +700_000) so origin ~ (0, 0)
+    //   and 1 f32 ULP at (700_000, 700_000) = 0.0625 mm.
+    // - A Paper Space orphan 0.01 mm LINE (viewport_id = 0) at (700_000, 700_000) on layer "0".
+    // - A Model Space viewport (viewport_id = 1) projecting a surviving long LINE on layer "0"
+    //   that starts at exact paper coordinate (700_000, 700_000).
+    // The viewport_id = 1 line MUST NOT suppress the viewport_id = 0 paper orphan's 1-ULP nudge!
+    let mut doc = CadDocument::new("dxf");
+    doc.header.ins_units = 4;
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                0x801,
+                CadEntityKind::Line {
+                    start: [700_000.0, 700_000.0, 0.0],
+                    end: [700_100.0, 700_000.0, 0.0],
+                },
+            )],
+        },
+        CadLayout {
+            name: "SheetVpIso".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![
+                // Balance origin near (0, 0).
+                make_entity(
+                    0x810,
+                    CadEntityKind::Line {
+                        start: [-700_000.0, -700_000.0, 0.0],
+                        end: [-699_900.0, -700_000.0, 0.0],
+                    },
+                ),
+                // Paper Space (viewport_id = 0) isolated micro LINE at (700_000, 700_000).
+                make_entity(
+                    0x811,
+                    CadEntityKind::Line {
+                        start: [700_000.0, 700_000.0, 0.0],
+                        end: [700_000.01, 700_000.0, 0.0],
+                    },
+                ),
+                // Paper viewport 1:1 projecting Model (700_000, 700_000) onto Paper (700_000, 700_000).
+                CadEntity {
+                    common: CadEntityCommon {
+                        handle: 0x812,
+                        layer: "0".to_string(),
+                        in_paper_space: true,
+                        ..CadEntityCommon::default()
+                    },
+                    kind: CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+                        id: 2,
+                        active: true,
+                        paper_center: [700_050.0, 700_000.0],
+                        paper_size: [200.0, 200.0],
+                        model_target: [700_050.0, 700_000.0, 0.0],
+                        view_dir: [0.0, 0.0, 1.0],
+                        view_center_dcs: [0.0, 0.0],
+                        view_height_dcs: 200.0,
+                        ..xcad_dwg_sandbox::CadViewport::default()
+                    }),
+                },
+            ],
+        },
+    ];
+    let layouts = vectorize_document(&doc).expect("vectorize vp isolation");
+    let (_, paper, _) = XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).unwrap();
+    let orphan_ent = r21_find_entity(&paper, 0x811);
+    let kept: Vec<_> = paper
+        .lines
+        .iter()
+        .filter(|l| l.entity_idx == orphan_ent && l.viewport_id == 0)
+        .collect();
+    assert_eq!(
+        kept.len(),
+        1,
+        "projected viewport_id=1 vertex must NOT suppress paper viewport_id=0 orphan nudge"
+    );
+    assert!(kept[0].p0 != kept[0].p1);
+}
+
+#[test]
+fn r20_plinegen_off_lwpolyline_over_2000_periods_falls_back_to_continuous() {
+    // 300-edge LWPOLYLINE with PLINEGEN = 0, each edge 10 units long, on a period-1.0 dashed
+    // linetype (3,000 total periods > 2,000): whole polyline must fall back to 300 continuous edges.
+    let mut doc = r20_model_doc(Vec::new(), 4);
+    doc.linetypes.push(CadLinetype {
+        name: "R20_SHORT_DASH".to_string(),
+        pattern_length: 1.0,
+        elements: vec![
+            CadLinetypeElement {
+                length: 0.6,
+                complex_flag: 0,
+            },
+            CadLinetypeElement {
+                length: -0.4,
+                complex_flag: 0,
+            },
+        ],
+    });
+    let verts: Vec<CadPolylineVertex> = (0..=300)
+        .map(|i| CadPolylineVertex {
+            x: (i as f64) * 10.0,
+            y: 0.0,
+            bulge: 0.0,
+        })
+        .collect();
+    doc.layouts[0].entities = vec![CadEntity {
+        common: CadEntityCommon {
+            handle: 0x901,
+            layer: "0".to_string(),
+            linetype: "R20_SHORT_DASH".to_string(),
+            ..CadEntityCommon::default()
+        },
+        kind: CadEntityKind::LwPolyline {
+            closed: false,
+            plinegen: false,
+            elevation: 0.0,
+            const_width: 0.0,
+            vertices: verts,
+        },
+    }];
+    let layouts = vectorize_document(&doc).expect("vectorize PLINEGEN=0 3000-period");
+    let (_, scene, _) = XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).unwrap();
+    assert_eq!(
+        scene.lines.len(),
+        300,
+        "PLINEGEN=0 polyline exceeding 2000 total periods must fall back to 300 continuous edges, got {}",
+        scene.lines.len()
+    );
+
+    // Anisotropic INSERT scale (1, 500) stretching bulged PLINEGEN=0 arcs past 2000 periods must
+    // also fall back to continuous chords instead of exploding dashes.
+    let mut aniso_doc = r20_model_doc(Vec::new(), 4);
+    aniso_doc.linetypes = doc.linetypes;
+    aniso_doc.blocks.insert(
+        "BULGE_BLK".to_string(),
+        CadBlock {
+            name: "BULGE_BLK".to_string(),
+            base_pt: [0.0; 3],
+            entities: vec![CadEntity {
+                common: CadEntityCommon {
+                    handle: 0x910,
+                    layer: "0".to_string(),
+                    linetype: "R20_SHORT_DASH".to_string(),
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::LwPolyline {
+                    closed: false,
+                    plinegen: false,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 1.0,
+                        },
+                        CadPolylineVertex {
+                            x: 10.0,
+                            y: 0.0,
+                            bulge: 1.0,
+                        },
+                        CadPolylineVertex {
+                            x: 20.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                },
+            }],
+        },
+    );
+    aniso_doc.layouts[0].entities = vec![make_entity(
+        0x911,
+        CadEntityKind::Insert {
+            block_name: "BULGE_BLK".to_string(),
+            ins_pt: [0.0; 3],
+            scale: [1.0, 500.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    )];
+    let aniso_layouts = vectorize_document(&aniso_doc).expect("vectorize anisotropic bulge");
+    let (_, aniso_scene, _) =
+        XcfScene::decode_with_analytic(&aniso_layouts[0].xcf_raw_bytes).unwrap();
+    assert!(
+        aniso_scene
+            .lines
+            .iter()
+            .all(
+                |l| (unpack_order_flags(l.order_and_flags) & xcad_core::LINE_FLAG_LINETYPE_DASH)
+                    == 0
+            ),
+        "anisotropically stretched bulge exceeding 2000 periods must render continuous"
+    );
+}

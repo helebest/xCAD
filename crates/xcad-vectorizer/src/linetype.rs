@@ -12,6 +12,38 @@ use xcad_dwg_sandbox::{CadLinetype, CadLinetypeElement};
 
 /// Maximum number of line segments emitted by linetype expansion for a single polyline.
 pub const MAX_LTYPE_SEGMENTS: usize = 2_048;
+/// Whole-path dash guard: a path longer than this many effective pattern periods renders as
+/// continuous segments instead of exploding into tens of thousands of micro dashes.
+pub const MAX_DASH_PERIODS_PER_PATH: f64 = 2_000.0;
+
+/// Returns `true` when the total polyline length exceeds `MAX_DASH_PERIODS_PER_PATH` periods.
+fn exceeds_dash_period_cap(points: &[[f64; 2]], period: f64) -> bool {
+    let total: f64 = points
+        .windows(2)
+        .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+        .filter(|d| d.is_finite())
+        .sum();
+    total / period > MAX_DASH_PERIODS_PER_PATH
+}
+
+/// Returns `true` when a whole-entity polyline of length `total_len` exceeds
+/// `MAX_DASH_PERIODS_PER_PATH` effective periods under `linetype` and must fall back to continuous
+/// rendering (used by per-edge `PLINEGEN = 0` polyline loops so total periods stay capped).
+#[must_use]
+pub fn path_exceeds_dash_period_cap(
+    total_len: f64,
+    linetype: Option<&CadLinetype>,
+    complex_elems: Option<&[Option<CadComplexLinetypeElement>]>,
+    effective_scale: f64,
+) -> bool {
+    let Some(lt) = linetype else {
+        return false;
+    };
+    let Some((_, period)) = prepare_pattern_with_complex(lt, complex_elems, effective_scale) else {
+        return false;
+    };
+    total_len.is_finite() && (total_len / period) > MAX_DASH_PERIODS_PER_PATH
+}
 /// Maximum number of embedded complex text placements per polyline (prevents text bombs).
 pub const MAX_LTYPE_TEXTS: usize = 512;
 /// Maximum UTF-8 byte length kept for a single embedded complex linetype text string.
@@ -471,6 +503,9 @@ pub fn expand_linetype_polyline_with_complex_budget(
     else {
         return continuous();
     };
+    if exceeds_dash_period_cap(points, period) {
+        return continuous();
+    }
 
     if plinegen {
         expand_continuous_path(points, &elems, period, text_budget)
@@ -575,6 +610,9 @@ pub fn expand_linetype_path_spans_with_budget(
     else {
         return full_span();
     };
+    if total_len / period > MAX_DASH_PERIODS_PER_PATH {
+        return full_span();
+    }
 
     let drawn_per_cycle = elems
         .iter()
@@ -1082,6 +1120,45 @@ mod tests {
         assert!(csegs.len() >= 4);
         assert!((csegs.first().unwrap().p0[0] - 0.0).abs() < 1e-9);
         assert!((csegs.last().unwrap().p1[0] - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn r20_path_longer_than_2000_periods_falls_back_to_continuous() {
+        let lt = CadLinetype {
+            name: "R20_DASH".to_string(),
+            pattern_length: 1.0,
+            elements: vec![
+                CadLinetypeElement {
+                    length: 0.6,
+                    complex_flag: 0,
+                },
+                CadLinetypeElement {
+                    length: -0.4,
+                    complex_flag: 0,
+                },
+            ],
+        };
+        // 300 edges x 10 units = 3,000 periods (> 2,000): whole path emits continuous edges.
+        let long: Vec<[f64; 2]> = (0..=300).map(|i| [f64::from(i) * 10.0, 0.0]).collect();
+        let segs = expand_linetype_polyline(&long, Some(&lt), 1.0, false);
+        assert_eq!(
+            segs.len(),
+            300,
+            "3,000-period path must fall back to continuous"
+        );
+        for (s, w) in segs.iter().zip(long.windows(2)) {
+            assert!(!s.is_dot && s.p0 == w[0] && s.p1 == w[1]);
+        }
+        let spans = expand_linetype_path_spans(&long, Some(&lt), None, 1.0);
+        assert_eq!(
+            spans.spans.len(),
+            1,
+            "3,000-period span path must be one full span"
+        );
+
+        // 100 edges x 10 units = 1,000 periods (<= 2,000): still dashed.
+        let short: Vec<[f64; 2]> = (0..=100).map(|i| [f64::from(i) * 10.0, 0.0]).collect();
+        assert!(expand_linetype_polyline(&short, Some(&lt), 1.0, false).len() > 100);
     }
 
     #[test]

@@ -8,13 +8,13 @@ pub use pack::{
 };
 pub use repo::{
     format_u64_hex, normalize_layout_name, parse_u64_hex, sql_i64_to_u64, u64_to_sql_i64,
-    AnnotationFieldRevs, AnnotationMutationOutcome, AnnotationPatchInput, AnnotationRecord,
-    AnnotationReplyRecord, BookmarkRecord, DocumentDetail, DocumentPage, DocumentSummary,
-    IncompleteLayoutRecord, LayoutRecord, LayoutTileRecord, NewAnnotationInput,
-    NewAnnotationReplyInput, NewBookmarkInput, NewDocumentInput, NewLayoutInput,
-    NewLayoutTileInput, NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput, OutdatedLayoutItem,
-    OutdatedRevisionRecord, RasterAssetRecord, ReplyMutationOutcome, ReviewSnapshotRecord,
-    RevisionRecord, StorageRepo, TileReadySliceInput, ANNOTATION_KINDS,
+    AnnotationEncoderMigration, AnnotationFieldRevs, AnnotationMutationOutcome,
+    AnnotationPatchInput, AnnotationRecord, AnnotationReplyRecord, BookmarkRecord, DocumentDetail,
+    DocumentPage, DocumentSummary, IncompleteLayoutRecord, LayoutRecord, LayoutTileRecord,
+    NewAnnotationInput, NewAnnotationReplyInput, NewBookmarkInput, NewDocumentInput,
+    NewLayoutInput, NewLayoutTileInput, NewLayoutV2Input, NewLayoutV3Input, NewRevisionInput,
+    OutdatedLayoutItem, OutdatedRevisionRecord, RasterAssetRecord, ReplyMutationOutcome,
+    ReviewSnapshotRecord, RevisionRecord, StorageRepo, TileReadySliceInput, ANNOTATION_KINDS,
     CURRENT_XCF_ENCODER_VERSION, DEFAULT_READ_POOL_SIZE, XCAD_SCHEMA_VERSION,
 };
 
