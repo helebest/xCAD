@@ -6459,3 +6459,24 @@ fn r19_derived_asymmetric_hatch_trim_and_ucsicon_layout_flag() {
         xcad_core::LAYOUT_FLAG_UCSICON_OFF
     );
 }
+
+#[test]
+fn r19_dxf_paper_viewport_90_819232_and_74_0_keeps_lay0_flags_zero() {
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n100\r\n21\r\n0\r\n\
+0\r\nVIEWPORT\r\n5\r\n70\r\n67\r\n1\r\n410\r\nLayout1\r\n68\r\n1\r\n69\r\n1\r\n90\r\n819232\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    let doc = xcad_dwg_sandbox::parse_dxf_bytes(dxf.as_bytes()).expect("parse DXF");
+    let layouts = vectorize_document(&doc).expect("vectorize DXF");
+    let paper = layouts
+        .iter()
+        .find(|l| l.is_paper)
+        .expect("expected paper layout");
+    let (_, paper_scene, _) =
+        XcfScene::decode_with_analytic(&paper.xcf_raw_bytes).expect("decode paper XCF");
+    assert_eq!(
+        paper_scene.layouts[0].flags, 0,
+        "DXF AcDbViewport(69=1, 90=819232, 74=0) must emit LAY0.flags == 0 (UCSICON ON)"
+    );
+}

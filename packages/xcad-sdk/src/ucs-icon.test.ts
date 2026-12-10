@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { cropCanvasesForBboxToPng } from './collab/snapshot-crop.js';
 import {
   CadCamera,
   TileStreamer,
@@ -282,5 +283,51 @@ describe('computeUcsIconGeometry & CadCamera 2D view rotation', () => {
     expect(requested).toContain('tile-7');
     expect(requested).not.toContain('tile-8');
     streamer.dispose();
+  });
+
+  it('bounds all 4 projected WCS corners in cropCanvasesForBboxToPng under 45° camera rotation', async () => {
+    const drawImageCalls: number[][] = [];
+    const origDocument = globalThis.document;
+    (globalThis as unknown as { document: unknown }).document = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          clearRect: () => {},
+          drawImage: (_img: unknown, ...nums: number[]) => {
+            drawImageCalls.push(nums);
+          },
+        }),
+        toBlob: (cb: (b: Blob | null) => void) => cb(new Blob(['png'], { type: 'image/png' })),
+      }),
+    };
+
+    try {
+      const cam = new CadCamera();
+      cam.setViewport(800, 600, 1);
+      cam.setOrigin([0, 0]);
+      cam.centerX = 0;
+      cam.centerY = 0;
+      cam.scale = 1;
+      cam.setRotationRad(Math.PI / 4);
+
+      const fakeWebgl = { width: 800, height: 600 } as unknown as HTMLCanvasElement;
+
+      // Case A: Only corner (180, 180) enters the viewport (sy ≈ +45.4), while (180, 450) and (450, 180)
+      // are both offscreen above (sy ≈ -145.5). 4-corner projection must NOT falsely return null!
+      const partialBlob = await cropCanvasesForBboxToPng(fakeWebgl, null, cam, [180, 180, 450, 450]);
+      expect(partialBlob).not.toBeNull();
+
+      // Case B: Centered square [-100, -100, 100, 100] at 45° has rawTL/rawBR on the same horizontal line (sy=300),
+      // so 4-corner padded height must span > 350 px (2 * 135 * sqrt(2) ≈ 381.8 px), NOT collapse to minCropPx=64!
+      drawImageCalls.length = 0;
+      const centeredBlob = await cropCanvasesForBboxToPng(fakeWebgl, null, cam, [-100, -100, 100, 100]);
+      expect(centeredBlob).not.toBeNull();
+      expect(drawImageCalls.length).toBe(1);
+      const ih = drawImageCalls[0]![3]!;
+      expect(ih).toBeGreaterThan(350);
+    } finally {
+      (globalThis as unknown as { document: unknown }).document = origDocument;
+    }
   });
 });

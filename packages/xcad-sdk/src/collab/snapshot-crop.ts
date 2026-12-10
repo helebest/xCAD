@@ -66,12 +66,25 @@ export async function cropCanvasesForBboxToPng(
   const maxY = Math.max(bboxWcs[1], bboxWcs[3]);
 
   // Reject completely offscreen annotations before applying +35% padding / minCropPx / 4:3 expansion.
-  const rawTL = camera.worldToScreen(minX, maxY);
-  const rawBR = camera.worldToScreen(maxX, minY);
-  const rawMinX = Math.min(rawTL[0], rawBR[0]) * dprX;
-  const rawMaxX = Math.max(rawTL[0], rawBR[0]) * dprX;
-  const rawMinY = Math.min(rawTL[1], rawBR[1]) * dprY;
-  const rawMaxY = Math.max(rawTL[1], rawBR[1]) * dprY;
+  // Project all 4 WCS corners so rotated cameras (e.g. 45°/90°) compute exact screen AABB bounds.
+  const rawCorners = [
+    camera.worldToScreen(minX, minY),
+    camera.worldToScreen(maxX, minY),
+    camera.worldToScreen(maxX, maxY),
+    camera.worldToScreen(minX, maxY),
+  ] as const;
+  let rawMinX = Infinity;
+  let rawMaxX = -Infinity;
+  let rawMinY = Infinity;
+  let rawMaxY = -Infinity;
+  for (const [cx, cy] of rawCorners) {
+    const px = cx * dprX;
+    const py = cy * dprY;
+    if (px < rawMinX) rawMinX = px;
+    if (px > rawMaxX) rawMaxX = px;
+    if (py < rawMinY) rawMinY = py;
+    if (py > rawMaxY) rawMaxY = py;
+  }
   if (rawMaxX <= 0 || rawMinX >= srcW || rawMaxY <= 0 || rawMinY >= srcH) {
     return null;
   }
@@ -81,13 +94,29 @@ export async function cropCanvasesForBboxToPng(
   const padX = spanX * 0.35;
   const padY = spanY * 0.35;
 
-  const pTL = camera.worldToScreen(minX - padX, maxY + padY);
-  const pBR = camera.worldToScreen(maxX + padX, minY - padY);
+  const paddedCorners = [
+    camera.worldToScreen(minX - padX, minY - padY),
+    camera.worldToScreen(maxX + padX, minY - padY),
+    camera.worldToScreen(maxX + padX, maxY + padY),
+    camera.worldToScreen(minX - padX, maxY + padY),
+  ] as const;
+  let padMinX = Infinity;
+  let padMaxX = -Infinity;
+  let padMinY = Infinity;
+  let padMaxY = -Infinity;
+  for (const [cx, cy] of paddedCorners) {
+    const px = cx * dprX;
+    const py = cy * dprY;
+    if (px < padMinX) padMinX = px;
+    if (px > padMaxX) padMaxX = px;
+    if (py < padMinY) padMinY = py;
+    if (py > padMaxY) padMaxY = py;
+  }
 
-  let sx = Math.min(pTL[0], pBR[0]) * dprX;
-  let sy = Math.min(pTL[1], pBR[1]) * dprY;
-  let sw = Math.abs(pBR[0] - pTL[0]) * dprX;
-  let sh = Math.abs(pBR[1] - pTL[1]) * dprY;
+  let sx = padMinX;
+  let sy = padMinY;
+  let sw = padMaxX - padMinX;
+  let sh = padMaxY - padMinY;
 
   const minCropPx = 64 * Math.max(1, dprX);
   if (sw < minCropPx) {

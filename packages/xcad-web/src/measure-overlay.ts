@@ -445,8 +445,9 @@ function drawCommittedRecord(
       }
 
       if (!(record.angleDeg <= 1e-9 && record.isParallel)) {
-        const a1 = -(record.ray1RteAngleRad ?? record.ray1AngleRad);
-        const a2 = -(record.ray2RteAngleRad ?? record.ray2AngleRad);
+        const camRot = camera.rotationRad ?? 0;
+        const a1 = -((record.ray1RteAngleRad ?? record.ray1AngleRad) + camRot);
+        const a2 = -((record.ray2RteAngleRad ?? record.ray2AngleRad) + camRot);
         let ccwDelta = a2 - a1;
         while (ccwDelta > Math.PI) ccwDelta -= Math.PI * 2;
         while (ccwDelta < -Math.PI) ccwDelta += Math.PI * 2;
@@ -481,7 +482,7 @@ function drawCommittedRecord(
       const rRte = getArcRadiusRte(record);
       const radiusPx = Math.max(1, rRte * camera.scale);
       const isFull = Math.abs(record.sweepAngleRad) >= Math.PI * 2 - 1e-4;
-      const startScreen = -record.startAngleRad;
+      const startScreen = -(record.startAngleRad + (camera.rotationRad ?? 0));
       const endScreen = startScreen - record.sweepAngleRad;
 
       strokeWithHalo(

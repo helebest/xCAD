@@ -1,7 +1,9 @@
 import { mount } from '@vue/test-utils';
+import { CadCamera, type EvaluatedMeasurement, type MeasurementRecord } from '@xcad/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import DisplaySettingsDialog from './components/DisplaySettingsDialog.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
+import { drawMeasurementOverlay } from './measure-overlay.js';
 
 function createRecordingCanvasContext() {
   const ops: Array<{ op: string; args: unknown[] }> = [];
@@ -24,6 +26,8 @@ function createRecordingCanvasContext() {
     moveTo: (...args: unknown[]) => ops.push({ op: 'moveTo', args }),
     lineTo: (...args: unknown[]) => ops.push({ op: 'lineTo', args }),
     closePath: () => ops.push({ op: 'closePath', args: [] }),
+    arc: (...args: unknown[]) => ops.push({ op: 'arc', args }),
+    setLineDash: (...args: unknown[]) => ops.push({ op: 'setLineDash', args }),
     stroke: () => ops.push({ op: 'stroke', args: [ctx.strokeStyle] }),
     fill: (...args: unknown[]) => ops.push({ op: 'fill', args: [ctx.fillStyle, ...args] }),
     fillText: (...args: unknown[]) => ops.push({ op: 'fillText', args }),
@@ -115,5 +119,88 @@ describe('UcsIconOverlay & DisplaySettingsDialog UCS controls', () => {
     expect(wrapper.emitted('update:viewRotationDeg')?.[0]).toEqual([90]);
 
     wrapper.unmount();
+  });
+
+  it('rotates arc and angle measurement highlights by camera.rotationRad in renderMeasureOverlay', () => {
+    const rec = createRecordingCanvasContext();
+    const origGetContext = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = vi.fn(
+      () => rec.ctx as unknown as CanvasRenderingContext2D,
+    ) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    try {
+      const canvas = document.createElement('canvas');
+      const cam = new CadCamera();
+      cam.setViewport(800, 600, 1);
+      cam.setOrigin([0, 0]);
+      cam.centerX = 0;
+      cam.centerY = 0;
+      cam.scale = 1;
+      cam.setRotationRad(Math.PI / 2);
+
+      const arcRecord = {
+        id: 'm-arc-1',
+        kind: 'arc',
+        space: { kind: 'model', viewportId: null, isTilted3d: false },
+        centerRte: [0, 0],
+        pointsRte: [
+          [50, 0],
+          [0, 50],
+        ],
+        radiusModel: 50,
+        startAngleRad: 0,
+        sweepAngleRad: Math.PI / 2,
+        arcLengthModel: 25 * Math.PI,
+        chordLengthModel: 50 * Math.SQRT2,
+        calloutOffsetPx: [0, 0],
+        createdAtMs: 1,
+      } as unknown as MeasurementRecord;
+      const angleRecord = {
+        id: 'm-ang-1',
+        kind: 'angle',
+        space: { kind: 'model', viewportId: null, isTilted3d: false },
+        vertexRte: [0, 0],
+        pointsRte: [
+          [60, 0],
+          [0, 0],
+          [0, 60],
+        ],
+        ray1AngleRad: 0,
+        ray2AngleRad: Math.PI / 2,
+        ray1RteAngleRad: 0,
+        ray2RteAngleRad: Math.PI / 2,
+        angleDeg: 90,
+        isParallel: false,
+        calloutOffsetPx: [0, 0],
+        createdAtMs: 2,
+      } as unknown as MeasurementRecord;
+
+      drawMeasurementOverlay(
+        canvas,
+        cam,
+        [
+          { record: arcRecord, primaryText: 'R=50', secondaryText: '' } as unknown as EvaluatedMeasurement,
+          { record: angleRecord, primaryText: '90.0°', secondaryText: '' } as unknown as EvaluatedMeasurement,
+        ],
+        null,
+        null,
+        undefined,
+        { dprOverride: 1 },
+      );
+
+      // Arc highlight radius is 50px; at 90 deg CCW camera rotation, startScreen must be -(0 + pi/2) = -pi/2
+      const arcCall = rec.ops.find((o) => o.op === 'arc' && Number(o.args[2]) === 50);
+      expect(arcCall).toBeDefined();
+      expect(Number(arcCall!.args[3])).toBeCloseTo(-Math.PI / 2, 5);
+      expect(Number(arcCall!.args[4])).toBeCloseTo(-Math.PI, 5);
+
+      // Angle highlight arc radius is 28px; at 90 deg CCW camera rotation, a1 must be -(0 + pi/2) = -pi/2
+      const angleCall = rec.ops.find((o) => o.op === 'arc' && Number(o.args[2]) === 28);
+      expect(angleCall).toBeDefined();
+      expect(Number(angleCall!.args[3])).toBeCloseTo(-Math.PI / 2, 5);
+      expect(Number(angleCall!.args[4])).toBeCloseTo(-Math.PI, 5);
+    } finally {
+      HTMLCanvasElement.prototype.getContext = origGetContext;
+    }
   });
 });

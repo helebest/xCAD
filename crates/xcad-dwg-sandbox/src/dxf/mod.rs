@@ -3601,14 +3601,17 @@ impl RawEntityAcc {
                     frozen.push(format!("#CLIP:{ch:x}"));
                 }
                 if self.i69 == 1 {
-                    if let Some(u74) = self.i74 {
-                        frozen.push(if (u74 & 1) == 0 {
+                    // On AcDbViewport, group 90 bit 0x20 is the authoritative UCSICON visibility
+                    // bit; group 74 is "display UCS icon at origin" (only used as fallback when
+                    // group 90 is absent in minimal/legacy DXF fixtures).
+                    if self.has_i90 {
+                        frozen.push(if (self.i90 & 0x20) == 0 {
                             "#UCSICON:0".to_string()
                         } else {
                             "#UCSICON:1".to_string()
                         });
-                    } else if self.has_i90 {
-                        frozen.push(if (self.i90 & 0x20) == 0 {
+                    } else if let Some(u74) = self.i74 {
+                        frozen.push(if (u74 & 1) == 0 {
                             "#UCSICON:0".to_string()
                         } else {
                             "#UCSICON:1".to_string()
@@ -4990,5 +4993,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn r19_dxf_paper_viewport_status_flags_90_takes_precedence_over_74() {
+        // Real AutoCAD DXF AcDbViewport(69=1) writes 90=819232 (0xC8020, bit 0x20 = UCSICON ON)
+        // alongside 74=0 ("display UCS icon at origin" = false). Group 90 bit 0x20 MUST win over 74.
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n0\r\n11\r\n10\r\n21\r\n0\r\n\
+0\r\nVIEWPORT\r\n5\r\n60\r\n67\r\n1\r\n410\r\nRealAcadOn\r\n68\r\n1\r\n69\r\n1\r\n90\r\n819232\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nVIEWPORT\r\n5\r\n61\r\n67\r\n1\r\n410\r\nRealAcadOff\r\n68\r\n1\r\n69\r\n1\r\n90\r\n819200\r\n74\r\n1\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nVIEWPORT\r\n5\r\n62\r\n67\r\n1\r\n410\r\nLegacyFallbackOff\r\n68\r\n1\r\n69\r\n1\r\n74\r\n0\r\n10\r\n100\r\n20\r\n100\r\n40\r\n200\r\n41\r\n150\r\n45\r\n150\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(
+            doc.layout_meta
+                .get("REALACADON")
+                .and_then(|m| m.ucsicon_off),
+            Some(false),
+            "VIEWPORT(69=1, 90=819232, 74=0) must resolve ucsicon_off=false via group 90 bit 0x20"
+        );
+        assert_eq!(
+            doc.layout_meta
+                .get("REALACADOFF")
+                .and_then(|m| m.ucsicon_off),
+            Some(true),
+            "VIEWPORT(69=1, 90=819200, 74=1) must resolve ucsicon_off=true via group 90 bit 0x20"
+        );
+        assert_eq!(
+            doc.layout_meta
+                .get("LEGACYFALLBACKOFF")
+                .and_then(|m| m.ucsicon_off),
+            Some(true),
+            "VIEWPORT(69=1, 74=0) without group 90 must still fall back to group 74"
+        );
     }
 }

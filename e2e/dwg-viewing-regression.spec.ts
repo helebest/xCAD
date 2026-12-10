@@ -3175,14 +3175,23 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await expect(page.getByTestId('print-export-dialog')).toBeVisible();
     const previewImg = page.getByTestId('print-preview-image');
     await expect(previewImg).toBeVisible();
-    const previewBottomLeftBlue = await previewImg.evaluate((img: HTMLImageElement) => {
-      const w = img.naturalWidth || 400;
-      const h = img.naturalHeight || 300;
+    await expect
+      .poll(() =>
+        previewImg.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0 && img.naturalHeight > 0),
+      )
+      .toBe(true);
+    const previewSample = await previewImg.evaluate(async (img: HTMLImageElement) => {
+      if (typeof img.decode === 'function') {
+        await img.decode();
+      }
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      if (w <= 0 || h <= 0) return { w, h, blueCount: -1 };
       const c = document.createElement('canvas');
       c.width = w;
       c.height = h;
       const ctx = c.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return -1;
+      if (!ctx) return { w, h, blueCount: -1 };
       ctx.drawImage(img, 0, 0, w, h);
       const regionW = Math.max(1, Math.floor(w * 0.16));
       const regionH = Math.max(1, Math.floor(h * 0.2));
@@ -3191,9 +3200,11 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
       for (let i = 0; i < d.length; i += 4) {
         if (d[i + 2]! > d[i]! + 40 && d[i + 2]! > d[i + 1]! + 15) blueCount += 1;
       }
-      return blueCount;
+      return { w, h, blueCount };
     });
-    expect(previewBottomLeftBlue).toBe(0);
+    expect(previewSample.w).toBeGreaterThan(0);
+    expect(previewSample.h).toBeGreaterThan(0);
+    expect(previewSample.blueCount).toBe(0);
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('print-export-dialog')).toBeHidden();
 
