@@ -1,40 +1,67 @@
 ---
 name: xCAD
-description: Precision browser-based 2D/3D CAD viewing, measurement, and collaborative review workbench with detached monochrome floating HUD capsules over a full-bleed WebGL2 canvas.
+title: xCAD Workbench
+version: 2.0.0
+stitch_project_id: "3953867854718077872"
+description: Precision browser-based 2D/3D CAD viewing, measurement, and collaborative review workbench with a Drawing Library + Review Workbench dual-view architecture, three polarity-aware themes (Dark / Light / Eye-Care Gray), precision crosshair X brand identity, and detached floating HUD capsules over a full-bleed WebGL2 canvas.
 colors:
   background: "#111318"
   surface: "rgba(24, 27, 34, 0.9)"
+  surface-dim: "#14171d"
+  surface-container: "#222732"
   surface-elevated: "rgba(30, 34, 43, 0.96)"
   surface-hover: "#252a35"
   foreground: "#f2f4f8"
   text-secondary: "#9aa3b2"
+  text-muted: "#8694a8"
   border: "#2d3340"
+  border-subtle: "#222732"
+  outline: "#606774"
   accent: "#f2f4f8"
   accent-foreground: "#111318"
-  status-success: "#4ade80"
+  focus-accent: "#f59e0b"
+  focus-accent-surface: "rgba(245, 158, 11, 0.14)"
+  focus-accent-border: "#f59e0b"
+  status-success: "#34d399"
   status-warning: "#fbbf24"
   status-danger: "#f87171"
   background-light: "#f8f9fa"
   surface-light: "rgba(255, 255, 255, 0.92)"
+  surface-dim-light: "#f1f3f6"
+  surface-container-light: "#eceff3"
   surface-elevated-light: "rgba(255, 255, 255, 0.97)"
   surface-hover-light: "#eceff3"
   foreground-light: "#14171f"
   text-secondary-light: "#5c6474"
+  text-muted-light: "#596375"
   border-light: "#d8dde6"
+  border-subtle-light: "#e4e8ef"
+  outline-light: "#94a3b8"
   accent-light: "#14171f"
   accent-foreground-light: "#ffffff"
+  focus-accent-light: "#92400e"
+  focus-accent-surface-light: "#fef3c7"
+  focus-accent-border-light: "#d97706"
   status-success-light: "#15803d"
   status-warning-light: "#b45309"
   status-danger-light: "#b91c1c"
   background-gray: "#252a32"
   surface-gray: "rgba(45, 51, 61, 0.92)"
+  surface-dim-gray: "#292f38"
+  surface-container-gray: "#3c4452"
   surface-elevated-gray: "rgba(52, 59, 71, 0.96)"
   surface-hover-gray: "#3c4452"
   foreground-gray: "#eef1f5"
   text-secondary-gray: "#a9b2c1"
+  text-muted-gray: "#adb7c7"
   border-gray: "#464f5e"
+  border-subtle-gray: "#3a4250"
+  outline-gray: "#7b8698"
   accent-gray: "#eef1f5"
   accent-foreground-gray: "#1f242c"
+  focus-accent-gray: "#f59e0b"
+  focus-accent-surface-gray: "rgba(245, 158, 11, 0.16)"
+  focus-accent-border-gray: "#f59e0b"
   diff-added: "#4ade80"
   diff-removed: "#f87171"
   diff-unchanged: "#8b95a5"
@@ -209,25 +236,38 @@ components:
     padding: "4px 8px"
 ---
 
-# Design System: xCAD
+# Design System: xCAD (v2.0.0)
+
+> **Stitch Source of Truth:** Project `MIGRATED COPY of xCAD v1.0` (`3953867854718077872`, Design System `v2.0.0` + 14 interactive visual screens covering Brand Identity, Drawing Library, and Review Workbench across Dark / Light / Eye-Care Gray themes).
 
 ## Overview
 
 **Creative North Star: "The Precision Drafting HUD"**
 
-xCAD is an enterprise-grade, browser-based 2D/3D CAD viewing, true-scale precision measurement, and multi-role collaborative review workbench (`@xcad/web` built on Vue 3, Tailwind CSS v4, Reka UI, and Remix Icon `4.8.0` over the framework-free `@xcad/sdk` WebGL2/WASM engine). Every visual decision serves one operational goal: **the engineering drawing is the artifact, and the interface recedes around it**. Rather than squeezing the CAD viewport with heavy docked toolbars or permanent sidebars, xCAD renders a 100% full-bleed vector canvas and floats compact, frosted monochrome HUD capsules at the perimeter.
+xCAD is an enterprise-grade, browser-based 2D/3D CAD viewing, true-scale precision measurement, and multi-role collaborative review platform (`@xcad/web` built on Vue 3, Tailwind CSS v4, Reka UI, and Remix Icon `4.8.0` over the framework-free `@xcad/sdk` WebGL2/WASM engine). Every visual decision serves one operational goal: **the engineering drawing is the artifact, and the interface recedes around it**. Rather than squeezing the CAD viewport with heavy docked toolbars or permanent sidebars, xCAD cleanly separates multi-drawing management into a dedicated **图纸库（Drawing Library）** view and renders the **审阅台（Review Workbench）** as a 100% full-bleed vector canvas with compact, frosted floating HUD capsules at the perimeter.
 
-Visual authority comes from restraint, optical precision, and strict semantic discipline. UI chrome is strictly achromatic (ink-on-paper in Light mode, chalk-on-obsidian in Dark mode, and balanced slate in Eye-Care Gray mode) so that chromatic meaning is reserved exclusively for system status signals and CAD engineering data—AutoCAD Color Index (ACI) layer strokes, version-diff highlights, multi-discipline sheet tints, OSnap reticles, and review markups.
+Visual authority comes from restraint, optical precision, and strict semantic discipline. UI chrome stays low-glare and neutral across Dark, Light, and Eye-Care Gray themes, pairing high-contrast inverted monochrome primary controls with a single calibrated **Precision Amber (`focus-accent`)** highlight for active review tools, OSnap vertices, and current annotation focus—leaving chromatic bandwidth free for system status signals and CAD engineering data (AutoCAD Color Index layer strokes, version-diff highlights, multi-discipline sheet tints, and 6-color review markups).
 
 All concrete color primitives, typography stacks, pixel scales, radii, and floating shadows live exclusively in `packages/xcad-web/src/styles/foundation.css` and are statically verified in CI by `packages/xcad-web/src/ui-compliance.test.ts` alongside `.agents/rules/ui_design_rules.md`.
 
 **Key Characteristics:**
+- **Dual-View Architecture (`图纸库` | `审阅台`):** Top-level switcher decouples multi-drawing browsing, status filtering, search, and batch upload (`<= 100 MB`) from the distraction-free full-bleed CAD review workbench.
 - **Full-Bleed Canvas Priority:** 100% viewport drawing surface (`100vw × 100vh`) with detached translucent floating HUD capsules (`12px` edge gutter) and zero permanent sidebars.
-- **Monochrome Chrome, Chromatic Engineering Data:** Neutral ink/chalk active accents keep the workbench quiet so CAD geometry, layer colors, diff channels, and 6-color review markups read unmistakably.
+- **Neutral Chrome + Calibrated Amber Focus:** Quiet neutral surfaces paired with a single calibrated amber focus accent (`#f59e0b` dark & gray / `#92400e` text on `#fef3c7` tint with `#d97706` border in light) for active tool state, OSnap focus, and active annotation cues.
 - **Three Polarity-Aware Themes:** Dark (`#111318`), Light (`#f8f9fa`), and Eye-Care Gray (`#252a32`) with automatic system polarity (`light-dark()`) and automatic ACI 7 black/white inversion on the drawing canvas.
 - **Hairline Structural Discipline:** Flat interior surfaces separated by crisp `1px` borders, zero nested cards, zero gradients, zero glow, and zero decorative pills.
 - **Two-Weight Technical Typography:** Regular (`400`) and Medium (`500`) weights only, paired with tabular-numerals monospace telemetry (`JetBrains Mono`) so coordinates, zoom percentages, and measurement readouts never jitter.
-- **Accessible & Snappy by Construction:** Native `<dialog showModal()>` modals, Reka UI accessible popovers/menus/tabs, roving-tabindex floating toolbars, crisp Remix Icons (`Apache-2.0`), and sub-300ms non-bouncing motion.
+- **Accessible & Snappy by Construction:** Native `<dialog showModal()>` modals, Reka UI accessible popovers/menus/tabs, roving-tabindex floating toolbars, crisp Remix Icons (`4.8.0`, `Apache-2.0`), and sub-300ms non-bouncing motion.
+
+## Brand & Logo
+
+- **Visual Construction:** Precision crosshair geometric `X` monogram composed of 45° drafting strokes (`#f2f4f8` on dark / `#14171f` on light), subtle drafting construction lines (`#bec7d7`), and a centered **Precision Amber (`#f59e0b`)** snap vertex; paired with a custom 45° chamfered geometric `xCAD` wordmark where lowercase `x` carries the amber `#f59e0b` accent echoing the center snap vertex.
+- **Three Standard Forms:**
+  1. **Icon Mark (`只显示图形`):** Minimum `20×20px` (HUD) / `32×32px` (App). At small sizes (`<= 24px`, e.g., favicon or collapsed HUD), outer drafting construction lines are hidden automatically to preserve optical crispness while retaining the amber center vertex.
+  2. **Wordmark (`只显示文字`):** Minimum height `18px`, 45° chamfered geometry; used in ultra-compact bars, drawing watermarks, and text-only badges.
+  3. **Primary Lockup (`图形 + 文字组合`):**
+     - **Stacked Equal-Width Lockup:** Splash screens, onboarding empty states, and brand showcases.
+     - **Horizontal Compact Capsule Lockup:** Top-left workbench HUD capsule and Drawing Library header.
 
 ## Colors
 
@@ -235,15 +275,18 @@ xCAD separates **UI chrome** (monochrome neutral hierarchy + 3 semantic status a
 
 At runtime, `packages/xcad-web/index.html` and `foundation.css` default to system polarity (`color-scheme: light dark` via `light-dark()`, falling back to Light `#f8f9fa` when `light-dark()` is unavailable), while the YAML frontmatter exposes the flagship Dark CAD palette (`#111318`) as the primary slots alongside `-light` and `-gray` counterparts for design-tool preview fidelity.
 
-### Primary (Achromatic Accent Polarity)
-- **Obsidian Chalk Accent — Dark Theme** (`#f2f4f8` fill, `#111318` foreground): High-contrast monochrome fill for active tool states (`aria-pressed="true"`), selected drawing/layout tabs, active segmented controls, and primary CTA buttons (`打开图纸`, `应用身份`, `以我的修改覆盖重试`) in Dark mode.
-- **Drafting Ink Accent — Light Theme** (`#14171f` fill, `#ffffff` foreground): Inverted monochrome ink fill for active controls and primary buttons in Light mode.
-- **Slate Mist Accent — Eye-Care Gray Theme** (`#eef1f5` fill, `#1f242c` foreground): Balanced low-glare monochrome fill for long review sessions in Eye-Care Gray mode.
+### Primary (Achromatic Action Polarity & Precision Amber Focus)
+- **Obsidian Chalk Accent — Dark Theme (`accent`):** `#f2f4f8` fill, `#111318` foreground — High-contrast monochrome fill for primary CTA buttons (`添加图纸`, `打开图纸`, `提交`, `应用身份`) and inverted selected tabs in Dark mode.
+- **Drafting Ink Accent — Light Theme (`accent`):** `#14171f` fill, `#ffffff` foreground — Inverted monochrome ink fill for primary buttons in Light mode.
+- **Slate Mist Accent — Eye-Care Gray Theme (`accent`):** `#eef1f5` fill, `#1f242c` foreground — Balanced low-glare monochrome fill for long review sessions in Eye-Care Gray mode.
+- **Precision Amber Focus (`focus-accent` / `focus-accent-surface` / `focus-accent-border`):**
+  - **Dark & Eye-Care Gray:** `#f59e0b` foreground/border with subtle translucent amber tint (`rgba(245, 158, 11, 0.14–0.16)`) for active rail/mode tools, current OSnap vertex, and active annotation/search focus.
+  - **Light Theme (WCAG AA `>= 4.5:1` text / `>= 3:1` border):** `#92400e` active tool text/icon (`6.14:1`) on `#fef3c7` warm tint with `#d97706` border (`3.19:1` on `#ffffff`).
 
 ### Secondary (System Status Signals)
-- **Telemetry Emerald — Status Success** (`#4ade80` dark & gray / `#15803d` light): Healthy server/WebGL diagnostics, live WebSocket collaboration presence dot and peer count, intact entity anchor badges, and closed review states.
-- **Precision Amber — Status Warning** (`#fbbf24` dark & gray / `#b45309` light): Active OSnap reticle indicator in bottom telemetry, missing companion raster image banner, non-blocking measurement notices, 409 collaborative conflict banner, moved/reshaped annotation drift badges, and server-enforced watermark lock badge.
-- **Alert Crimson — Status Danger** (`#f87171` dark & gray / `#b91c1c` light): Destructive actions (`清空全部批注`), blocking error banners, open/unresolved review status badges, and missing-entity drift warnings.
+- **Telemetry Emerald — Status Success** (`#34d399` dark & gray / `#15803d` light): Healthy server/WebGL diagnostics, live WebSocket collaboration presence dot, approved drawing status (`已通过`), resolved review states (`已解决`), and intact entity anchors.
+- **Precision Amber — Status Warning** (`#fbbf24` dark & gray / `#b45309` light): Pending review states (`批注中`, `待处理`), active OSnap indicator, missing companion raster image banner, non-blocking measurement notices, 409 collaborative conflict banner, moved/reshaped annotation drift badges, and server-enforced watermark lock badge.
+- **Alert Crimson — Status Danger** (`#f87171` dark & gray / `#b91c1c` light): Destructive actions (`清空`, `删除`), blocking error banners, and missing-entity drift warnings.
 
 ### Tertiary (Drawing Data Palettes — Canvas & Legend Swatches Only)
 - **Version Diff Channels:** Added (`#4ade80` dark / `#15803d` light / `#5eead4` gray), Removed (`#f87171` dark / `#dc2626` light / `#fb7185` gray), Unchanged (`#8b95a5` dark / `#6b7280` light / `#9ca5b4` gray).
@@ -253,16 +296,17 @@ At runtime, `packages/xcad-web/index.html` and `foundation.css` default to syste
 ### Neutral (Three-Theme Surface & Ink Matrix)
 - **Canvas Backdrop (`background`):** Deep Obsidian (`#111318` dark), Drafting Paper (`#f8f9fa` light), Eye-Care Slate (`#252a32` gray) — full-bleed viewport and input field recess background.
 - **Floating Capsule Surface (`surface`):** Translucent Obsidian (`rgba(24, 27, 34, 0.9)` dark), Frosted White (`rgba(255, 255, 255, 0.92)` light), Translucent Slate (`rgba(45, 51, 61, 0.92)` gray) — detached top/left/bottom capsules paired with `backdrop-filter: blur(12px)`.
+- **Recessed Header / Container Surface (`surface-dim` & `surface-container`):** `#14171d` / `#222732` (dark), `#eceff3` (light), `#3c4452` (gray) — table headers, recessed inputs, secondary chips, and list hover containers.
 - **Elevated Window Surface (`surface-elevated`):** Elevated Obsidian (`rgba(30, 34, 43, 0.96)` dark), Crisp White (`rgba(255, 255, 255, 0.97)` light), Elevated Slate (`rgba(52, 59, 71, 0.96)` gray) — floating inspector windows, popovers, context menus, tooltips, banners, and modal dialogs paired with `backdrop-filter: blur(16px)`.
 - **Interactive Hover Surface (`surface-hover`):** Slate Hover (`#252a35` dark), Mist Hover (`#eceff3` light), Muted Slate Hover (`#3c4452` gray) — subtle hover fills for buttons, list rows, menu items, and subtle badges.
 - **Primary Foreground (`foreground`):** Crisp Chalk (`#f2f4f8` dark), Carbon Ink (`#14171f` light), Soft Chalk (`#eef1f5` gray) — primary labels, active icons, and headings.
-- **Secondary Text (`text-secondary`):** Cool Graphite (`#9aa3b2` dark), Muted Slate (`#5c6474` light), Soft Graphite (`#a9b2c1` gray) — captions, inactive rail labels, metadata, placeholders, and secondary icons.
-- **Structural Hairline Border (`border`):** Hairline Slate (`#2d3340` dark), Technical Rule (`#d8dde6` light), Mid Slate (`#464f5e` gray) — crisp `1px` capsule outlines, toolbar separators, and interior row dividers.
+- **Secondary & Muted Text (`text-secondary` / `text-muted`):** Cool Graphite (`#9aa3b2` / `#8694a8` dark), Muted Slate (`#5c6474` / `#596375` light), Soft Graphite (`#a9b2c1` / `#adb7c7` gray) — captions, inactive rail labels, metadata, placeholders, and disabled/secondary hints (`>= 4.5:1` on `surface-container`).
+- **Structural Hairline Border (`border` / `border-subtle` / `outline`):** Hairline Slate (`#2d3340` / `#222732` / `#606774` dark), Technical Rule (`#d8dde6` / `#e4e8ef` / `#94a3b8` light), Mid Slate (`#464f5e` gray) — crisp `1px` capsule outlines, toolbar separators, interior row dividers, and focus/input outlines.
 - **Modal Backdrop Scrim (`backdrop-scrim`):** `rgba(10, 12, 16, 0.48)` with `backdrop-filter: blur(2px)`.
 - **High-Contrast Scrollbar (`>= 3:1` WCAG 1.4.11):** Thumb `#6d778a` / Track `#1a1e26` (dark), `#697386` / `#eceff3` (light), `#808b9f` / `#2b313b` (gray).
 
 ### Named Rules
-- **The Monochrome Chrome Rule.** UI surfaces, buttons, tabs, and borders stay strictly neutral; saturated hues are reserved exclusively for status signals (`success`, `warning`, `danger`) and CAD drawing/review data.
+- **The Restrained Focus-Accent Rule.** UI surfaces, panels, and borders stay strictly neutral; saturated hues are reserved exclusively for the single calibrated `focus-accent` (amber review/tool focus), system status signals (`success`, `warning`, `danger`), and CAD drawing/review data.
 - **The Single Foundation Rule.** All raw color values live exclusively in `packages/xcad-web/src/styles/foundation.css`. Hardcoded hex, `rgb()`, or `hsl()` literals inside `.vue` or `.ts` files fail automated CI compliance tests.
 - **The ACI 7 Polarity Rule.** Switching between Light, Dark, and Eye-Care Gray updates `data-theme` and `<meta name="color-scheme">` (Eye-Care Gray uses `color-scheme: dark` with `data-theme="gray"`) and automatically inverts AutoCAD ACI 7 geometry and layer swatches so white/black drafting lines remain legible.
 
@@ -288,25 +332,37 @@ At runtime, `packages/xcad-web/index.html` and `foundation.css` default to syste
 
 ## Layout
 
-xCAD uses a **Viewport-Anchored Floating HUD Topology** over an edge-to-edge `100vw × 100vh` (`overflow: hidden`) WebGL2 canvas (`<main>`). Spacing is locked to a strict `4px` base unit (`--spacing: 4px`), with a `12px` outer HUD gutter on desktop (`8px` on viewports `<= 640px`).
+xCAD uses a **Dual-View Architecture (`图纸库` | `审阅台`)** anchored by a compact top header bar, with the **Review Workbench** maintaining a **Viewport-Anchored Floating HUD Topology** over an edge-to-edge `100vw × 100vh` (`overflow: hidden`) WebGL2 canvas (`<main>`). Spacing is locked to a strict `4px` base unit (`--spacing: 4px`), with a `12px` outer HUD gutter on desktop (`8px` on viewports `<= 640px`).
 
-### Spatial Zones & Z-Index Stack
+### View 1: Drawing Library (`图纸库`)
+Dedicated multi-drawing workspace for managing, searching, filtering, and importing engineering drawings before entering the review canvas:
+- **Top Header:** Compact `xCAD` capsule lockup, primary view switcher (`图纸库` | `审阅台`), primary CTA (`添加图纸`), and reviewer identity badge.
+- **Filter & View Bar:** Keyword search input (`搜索图纸名称、图号或审核人...`), review status filters (`全部` / `批注中` / `待审核` / `已通过`), total count (`共 N 份图纸`), and `宫格 | 列表` view switcher.
+- **Grid & List Views:**
+  - **Grid View (`宫格`):** Drawing thumbnail cards with filename, version tag (`V#`), annotation count, reviewer, relative timestamp, quick `打开`, delete, and overflow menu.
+  - **List View (`列表`):** Dense technical table (`图纸名称`, `版本`, `状态`, `批注数`, `审核人`, `更新时间`, `操作`) with `1px` hairline row dividers.
+- **Batch Upload Modal (`添加图纸弹窗`):** Native `<dialog>` supporting multi-file drag-and-drop (`DWG / DXF / PDF`, `<= 100 MB` per file), live parse/thumbnail progress rows, initial review status, and reviewer assignment.
+
+### View 2: Review Workbench (`审阅台`) — Spatial Zones & Z-Index Stack
 1. **Full-Bleed Canvas Stack (`z-0` to `z-[15]`):** Base WebGL2 CAD canvas plus pointer-transparent 2D overlay canvases (search highlights, OSnap reticle, measurement overlay, markup overlay, 2-point registration anchors, diagonal anti-screenshot watermark, dashed selection rectangles, and centered empty-state onboarding card).
-2. **Top Floating Capsule Row (`fixed top-3 left-3 right-3 z-40`, `pointer-events-none` container):**
-   - **Top-Left Capsule:** Brand mark (`xCAD` + mono version badge `v0.1`), vertical hairline separator, `打开图纸`, conditional `上传新版本`, `切换视图` (single/grid overview), and `图纸对比`.
-   - **Top-Center Capsule (`DrawingTabStrip`):** Scrollable multi-drawing tab carousel (`«` tabs `»`) capped at `min(46vw, 620px)` on desktop (`min(40vw, 380px)` at `<= 1024px`), displaying filename truncation, revision tag (`V#`), tile progress, missing-image warning badge, and close button.
-   - **Top-Right Capsules:** `RevisionHistoryPopover`, scrollable `布局切换` capsule (`max-w-[min(320px,calc(100vw-160px))]`), `图层管理` capsule with visible/total counter, `批注列表` capsule with annotation counter, `显示设置` capsule, and `ReviewerIdentityCapsule`.
+2. **Single-Row Compact Top Floating Bar (`fixed top-3 left-3 right-3 z-40`, `pointer-events-none` container):**
+   - **Left:** `xCAD` compact capsule lockup + `图纸库 | 审阅台` switcher + active drawing filename & version badge (`V#`) (with multi-drawing switcher/tab strip support).
+   - **Center:** Model / Layout space segmented switcher (`模型 | 首层平面 | 核心筒详图 ...`).
+   - **Right:** `图层` (Layer Manager), `版本对比` (Compare Overlay), `导出打印` (Print/Export), `显示设置` (Display Settings — Dark/Light/Eye-Care Gray theme, lineweight + scale `1.0x`, drawing text, minimap, dynamic watermark opacity/angle), and `审图人` identity avatar/popover.
 3. **Secondary Contextual Row (`fixed top-[58px] left-1/2 -translate-x-1/2 z-[24]`–`z-[36]`):**
    - Single active contextual sub-toolbar (`MeasureSubToolbar`, `MarkupSubToolbar`, or `CompareSubToolbar`) with optional floating hint pill directly beneath. Automatically shifts left (`lg:left-[calc(50%-156px)]`) when a right-hand floating inspector panel is open.
    - Non-blocking top-center banners: missing companion images (`z-[25]`), measurement notice (`top-[106px] z-[32]`), error alert (`top-[60px] z-[35]`), and 409 conflict resolution (`top-[60px] z-[36]`).
 4. **Left Floating Vertical Tool Rail (`fixed left-3 top-1/2 -translate-y-1/2 z-20`):**
-   - Detached vertical capsule (`rounded-lg`, `max-h-[calc(100dvh-136px)]`, hidden-scrollbar scroll) hosting the 8 core workbench entries in fixed order: `导出打印`, `全图显示`, `窗口放大`, `全屏显示`, `测量`, `批注`, `搜索查找`, `书签管理`.
+   - Detached vertical capsule (`rounded-lg`, `max-h-[calc(100dvh-136px)]`, hidden-scrollbar scroll) hosting the 9 core workbench entries: `全屏`, `全图`, `放大`, `平移`, `测量`, `批注`, `捕捉`, `查找`, `书签`.
 5. **Floating Inspector Panels (`FloatingPanel`, `fixed top-[60px] z-30`):**
-   - `top-right` (`right-3`): `LayerPanel`, `MarkupListPanel`, `CompareOverlayPanel`, `MeasureLedgerPanel`, `BookmarkPanel`.
-   - `top-left` (`left-[84px]`, `left-3` at `<= 640px`): `TextSearchPanel`.
-   - Standard size: `w-[min(300px,calc(100vw-24px))]`, `max-h-[min(440px,calc(100vh-132px))]` (`420px` for `TextSearchPanel`, `560px` for `MarkupListPanel`).
+   - **批注模式 & 批注列表:** 6 markup types (`文字`, `引线`, `云线`, `画线`, `图形 [矩形/圆/椭圆]`, `手绘`), stroke color swatches, hide/clear controls, and review workflow list (`全部` / `待处理` / `已解决` + threaded replies).
+   - **测量模式:** 6 measure types (`长度`, `连续`, `面积`, `角度`, `坐标`, `弧长`), settings (`单位 mm/cm/m/inch`, `比例 1:1~1:200`, `精度 0~0.000`), and live multi-unit equivalent conversion readout.
+   - **图层管理:** Visible/total counter (`10/10`), `全显 / 全隐` batch actions, and per-layer visibility toggles (plus Xref tab).
+   - **捕捉设置:** `启用自动对象捕捉 (F3)`, 8 snap modes (`端点`, `中点`, `交点`, `垂足`, `圆心`, `象限点`, `切点`, `最近点` + `全选 / 清空`), polar tracking (`15° / 30° / 45° / 90°`), aperture size (`12 px`), and snap tooltip toggle.
+   - **查找定位:** Keyword search with matched entity list (entity type, space, and grid-axis context) and one-click `定位`.
+   - **显示设置 / 书签 / 版本对比:** Dedicated floating panels or native `<dialog>` overlays (`w-[min(300px,calc(100vw-24px))]` for inspector panels, `440px`–`780px` for modal dialogs).
 6. **Bottom Floating Elements (`z-20`):**
-   - **Bottom-Center Row (`bottom-3 left-1/2 -translate-x-1/2`):** Detached telemetry capsule (`coord-readout`, space badge, active OSnap label, zoom `%`, layout name, primitive count, tile progress) paired side-by-side (`gap-2`) with `SnapControlCapsule` (`F3` toggle + 7-mode popover).
+   - **Bottom-Center Telemetry Row (`bottom-3 left-1/2 -translate-x-1/2`):** Detached telemetry capsule (`坐标 X/Y`, `缩放比例`, `图元数量`, `瓦片数量`, `捕捉状态`) paired with quick OSnap (`F3`) trigger.
    - **Bottom-Right (`right-3 bottom-3`):** Detached `4:3` interactive `MinimapOverlay` (`192×144px` desktop; `136px` wide at `bottom-[50px]` on `<= 640px`).
 
 ### Responsive Adaptation
@@ -325,7 +381,7 @@ xCAD follows a **Strict Floating-Only Elevation** model. Inside any panel, dialo
 ### Motion Grammar
 - **Fast & Crisp (`--transition-fast: 140ms ease-out`, Tailwind `duration-150 ease-out`):** Color, background, opacity, and chevron rotation transitions complete within `140ms–150ms` using `ease-out` with zero bounce or spring overshoot.
 - **Tactile Press Feedback:** Buttons apply `active:scale-[0.98]` (disabled under `prefers-reduced-motion: reduce`).
-- **Reduced Motion Compliance:** `@media (prefers-reduced-motion: reduce)` collapses all animation and transition durations to `1ms`.
+- **Reduced Motion Compliance:** `@media (prefers-reduced-motion: reduce)` selectively disables spatial `transform`/`scale` press feedback and keyframe animations while preserving crisp, non-spatial color/opacity state feedback.
 
 ### Named Rules
 - **The Floating-Only Shadow Rule.** Shadows appear exclusively on detached floating HUD elements over the canvas. Rows, buttons inside toolbars, list items, and form sections carry zero box-shadow.

@@ -46,15 +46,23 @@ globs: "*.vue, *.css, *.html, packages/xcad-web/**"
 | :--- | :--- |
 | `background` | Full-bleed page and viewport backdrop |
 | `surface` | Floating capsules, menus, drawers, and modals |
+| `surface-dim` | Table headers and secondary panel section headers |
+| `surface-container` | Recessed inputs, subtle chips, and list hover containers |
 | `surface-elevated` | Top-layer flyouts and active floating windows |
 | `surface-hover` | Subtle neutral interactive hover fill |
 | `foreground` | Primary text and active icons |
 | `text-secondary` | Quiet metadata, secondary captions, inactive icons |
+| `text-muted` | Placeholders, disabled labels, and low-priority hints |
 | `border` | Crisp `1px` structural borders and hairline dividers |
-| `accent` | Active or selected emphasis state |
+| `border-subtle` | Weak interior row dividers and subtle table rules |
+| `outline` | Interactive input/control outlines |
+| `accent` | Primary monochrome CTA and inverted selected emphasis |
 | `accent-foreground` | High-contrast text/icon rendered over `accent` |
-| `status-success` | Healthy / connected / completed status signal |
-| `status-warning` | Non-blocking fault-tolerance or caution signal |
+| `focus-accent` | Calibrated amber focus accent for active tools, OSnap vertex, and current review emphasis |
+| `focus-accent-surface` | Soft amber tint background for active tool states (especially Light theme high-contrast active state) |
+| `focus-accent-border` | Crisp amber border for active tool states and review focus |
+| `status-success` | Healthy / connected / approved / resolved status signal |
+| `status-warning` | Non-blocking fault-tolerance, pending review, or caution signal |
 | `status-danger` | Destructive confirmation action (e.g., clear all markups) |
 
 ### Typography Tokens
@@ -81,19 +89,25 @@ globs: "*.vue, *.css, *.html, packages/xcad-web/**"
 
 ---
 
-## Workbench Spatial Topology
+## Workbench Spatial Topology (v2.0.0)
 
-The `@xcad/web` workbench maximizes drawing visibility over a `100%` full-bleed canvas using **detached floating capsules** (never heavy full-width solid bars or permanent canvas-squeezing sidebars):
+The `@xcad/web` application uses a **Dual-View Architecture (`图纸库` | `审阅台`)**, decoupling multi-drawing library management from the full-bleed review canvas, while the **Review Workbench** maximizes drawing visibility over a `100%` full-bleed canvas using **detached floating capsules** (never heavy full-width solid bars or permanent canvas-squeezing sidebars):
 
-1. **Top Floating Capsule Row**:
-   - **Left capsule**: Brand & version (`xCAD v0.1`), `打开图纸`, `图纸对比`, `切换视图` (single / grid overview).
-   - **Center capsule**: Scrollable multi-drawing tab carousel (`«` tabs `»`) with clean filename truncation.
-   - **Right capsules**: Layout switcher (`模型 | 布局一 | 布局二`), `显示设置` (canvas polarity, lineweight, text display, minimap toggle, watermark), and reviewer identity (`审图人员`).
-2. **Secondary Contextual Floating Row**:
-   - **Top-center (contextual)**: `三维浏览` controls when a 3D tab is active (or `图纸对比` controls during comparison).
-   - **Top-right**: `图层管理` (floating window with `图层` & `外部参照` tabs) and `批注列表` (floating workflow list with share permissions & CAD write-back).
-3. **Left Vertical Floating Tool Rail (8 Core Entries, Remix Icon + Short Label)**:
-   - `导出打印`, `全图显示`, `窗口放大`, `全屏显示`, `测量`, `批注`, `搜索查找`, `书签管理`.
-4. **Bottom Floating Elements**:
+1. **Drawing Library View (`图纸库`)**:
+   - **Top bar**: Compact `xCAD` crosshair `X` capsule lockup, primary view switcher (`图纸库 | 审阅台`), primary CTA (`添加图纸` batch upload dialog supporting `<= 100 MB` DWG/DXF/PDF with parse/thumbnail progress, initial review status, and reviewer assignment), and reviewer identity.
+   - **Filter & View toolbar**: Keyword search, status filters (`全部` / `批注中` / `待审核` / `已通过`), total count, and `宫格 | 列表` view switcher.
+2. **Review Workbench (`审阅台`) — Top Floating Capsule Row**:
+   - **Left**: Compact `xCAD` lockup, `图纸库 | 审阅台` view switcher, active drawing filename & version (`V#`) (with multi-drawing switcher/tab strip).
+   - **Center**: Layout switcher (`模型 | 首层平面 | 核心筒详图 ...`).
+   - **Right**: `图层`, `版本对比`, `导出打印`, `显示设置` (Dark / Light / Eye-Care Gray theme switch, lineweight + scale, drawing text, minimap toggle, dynamic watermark opacity/angle), and reviewer identity (`审图人员`).
+3. **Left Vertical Floating Tool Rail (9 Core Entries, Remix Icon + Short Label)**:
+   - `全屏`, `全图`, `放大`, `平移`, `测量`, `批注`, `捕捉`, `查找`, `书签`.
+4. **Contextual Mode & Inspector Floating Panels**:
+   - **批注模式 & 批注列表**: 6 markup types (`文字`, `引线`, `云线`, `画线`, `图形 [矩形/圆/椭圆]`, `手绘`), stroke color, hide/clear, and review workflow list (`全部` / `待处理` / `已解决` + replies).
+   - **测量模式**: 6 measure types (`长度`, `连续`, `面积`, `角度`, `坐标`, `弧长`), unit/scale/precision settings, and live multi-unit equivalent conversion.
+   - **图层管理**: Visible/total counter, `全显 / 全隐`, per-layer visibility, and Xref tab.
+   - **捕捉设置**: `启用自动对象捕捉 (F3)`, 8 snap modes (`端点`, `中点`, `交点`, `垂足`, `圆心`, `象限点`, `切点`, `最近点`), polar tracking (`15° / 30° / 45° / 90°`), aperture size, and tooltip toggle.
+   - **查找定位**: Matched entity list with space/grid-axis context and one-click `定位`.
+5. **Bottom Floating Elements**:
+   - **Bottom-center**: Detached telemetry capsule (`坐标 X/Y`, `缩放比例`, `图元数量`, `瓦片数量`, `捕捉状态`) paired with quick OSnap (`F3`) toggle.
    - **Bottom-right**: Detached `小地图导航` (`4:3` interactive minimap).
-   - **Bottom-center**: Detached `坐标信息` telemetry capsule and `捕捉辅助` control capsule.

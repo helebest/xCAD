@@ -43,7 +43,7 @@ const forwardedAttrs = computed(() => {
       cn(
         'fixed top-[60px] z-30 flex flex-col overflow-hidden',
         'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-132px))]',
-        'bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window',
+        'bg-surface-elevated border border-border rounded-lg shadow-window',
         placement === 'top-right'
           ? 'right-3'
           : 'left-[84px] max-[640px]:left-3',

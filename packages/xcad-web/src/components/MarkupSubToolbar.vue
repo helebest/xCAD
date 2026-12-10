@@ -186,7 +186,7 @@ function handleSelectTool(kind: MarkupKind): void {
           :aria-label="MARKUP_COLOR_LABELS[colorKey]"
           :title="MARKUP_COLOR_LABELS[colorKey]"
           :aria-pressed="activeColor === colorKey"
-          class="inline-flex items-center justify-center min-w-5 min-h-5 rounded-sm border bg-transparent cursor-pointer transition-colors duration-150 ease-out"
+          class="inline-flex items-center justify-center min-w-6 min-h-6 rounded-sm border bg-transparent cursor-pointer transition-colors duration-150 ease-out"
           :class="activeColor === colorKey ? 'border-foreground bg-surface-hover' : 'border-transparent hover:border-border'"
           :data-testid="`markup-color-${colorKey}`"
           @click="emit('update:activeColor', colorKey)"
