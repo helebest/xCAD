@@ -290,6 +290,7 @@ export class XCadViewer {
   private client: XCadClient | null;
 
   private camera: CadCamera;
+  private viewRotationRad = 0;
   private disposed = false;
   private tool: ViewerTool = 'pan';
   private layers: ViewerLayerState[] = [];
@@ -687,16 +688,7 @@ export class XCadViewer {
 
   /** Returns the current camera's visible Layout World bounding box `[minX, minY, maxX, maxY]`. */
   getVisibleWorldBbox(): [number, number, number, number] {
-    const w = this.camera.viewportWidth;
-    const h = this.camera.viewportHeight;
-    const bl = this.camera.screenToWorld(0, h);
-    const tr = this.camera.screenToWorld(w, 0);
-    return [
-      Math.min(bl.x, tr.x),
-      Math.min(bl.y, tr.y),
-      Math.max(bl.x, tr.x),
-      Math.max(bl.y, tr.y),
-    ];
+    return this.camera.getVisibleWorldBbox();
   }
 
   /**
@@ -2476,8 +2468,12 @@ export class XCadViewer {
 
     const targetCx = (minX + maxX) * 0.5;
     const targetCy = (minY + maxY) * 0.5;
-    const spanX = Math.max(1e-3, (maxX - minX) * padding);
-    const spanY = Math.max(1e-3, (maxY - minY) * padding);
+    const rawSpanX = Math.max(1e-3, (maxX - minX) * padding);
+    const rawSpanY = Math.max(1e-3, (maxY - minY) * padding);
+    const absCos = Math.abs(Math.cos(this.camera.rotationRad));
+    const absSin = Math.abs(Math.sin(this.camera.rotationRad));
+    const spanX = Math.max(1e-3, absCos * rawSpanX + absSin * rawSpanY);
+    const spanY = Math.max(1e-3, absSin * rawSpanX + absCos * rawSpanY);
     const targetScale = Math.min(
       1e7,
       Math.max(1e-7, Math.min(this.camera.viewportWidth / spanX, this.camera.viewportHeight / spanY)),
@@ -2653,6 +2649,7 @@ export class XCadViewer {
     const cam =
       options.preserveCamera && prevRecord ? prevRecord.camera : new CadCamera();
     cam.setOrigin(indexed.head.originF64);
+    cam.setRotationRad(this.viewRotationRad);
     const rect = this.canvas.getBoundingClientRect();
     const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
     cam.setViewport(
@@ -2968,6 +2965,7 @@ export class XCadViewer {
 
     this.renderer.setActiveScene(sceneKey);
     this.activeSceneKey = sceneKey;
+    record.camera.setRotationRad(this.viewRotationRad);
     this.camera = record.camera;
     this.layers = record.layers;
     this.sceneExtents = record.extents;
@@ -3040,6 +3038,7 @@ export class XCadViewer {
       const emptyKey = this.renderer.getDefaultSceneKey();
       this.activeSceneKey = emptyKey;
       this.camera = new CadCamera();
+      this.camera.setRotationRad(this.viewRotationRad);
       this.layers = [];
       this.sceneSummary = null;
       this.sceneExtents = [-100, -100, 100, 100];
@@ -3517,14 +3516,8 @@ export class XCadViewer {
       const scaleY = clamped.height / Math.max(1, this.camera.viewportHeight);
       capCam.scale = this.camera.scale * Math.min(scaleX, scaleY);
       capCam.fitScale = this.camera.fitScale * Math.min(scaleX, scaleY);
-      const p0 = capCam.screenToWorld(0, clamped.height);
-      const p1 = capCam.screenToWorld(clamped.width, 0);
-      captureBboxWcs = [
-        Math.min(p0.x, p1.x),
-        Math.min(p0.y, p1.y),
-        Math.max(p0.x, p1.x),
-        Math.max(p0.y, p1.y),
-      ];
+      capCam.rotationRad = this.camera.rotationRad;
+      captureBboxWcs = capCam.getVisibleWorldBbox();
     }
 
     // Ensure progressive detail tiles intersecting the capture camera are mounted before readback.
@@ -4013,6 +4006,25 @@ export class XCadViewer {
     if (this.disposed) return;
     this.renderer.registerWebFontFamily(canonicalName, cssFamily);
     this.scheduleRender();
+  }
+
+  /** Sets 2D view rotation angle in radians (CCW in CAD world space) and redraws immediately. */
+  setViewRotationRad(rad: number): void {
+    if (this.disposed) return;
+    const next = Number.isFinite(rad) ? rad : 0;
+    this.viewRotationRad = next;
+    this.camera.setRotationRad(next);
+    for (const record of this.sceneRecords.values()) {
+      record.camera.setRotationRad(next);
+    }
+    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this.scheduleRender();
+    this.updateActiveTileStreamer();
+  }
+
+  /** Returns current 2D view rotation angle in radians. */
+  getViewRotationRad(): number {
+    return this.viewRotationRad;
   }
 
   /** Alias for `dispose()`. */

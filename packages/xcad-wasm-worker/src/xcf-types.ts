@@ -40,6 +40,9 @@ export const LAYER_FLAG_LOCKED = 1 << 2;
 export const LAYER_FLAG_PLOTTABLE = 1 << 3;
 export const LAYER_FLAG_ACI7 = 1 << 4;
 
+/** Layout flag (`XcfLayoutEntry.flags`): bit 0 hides the 2D `$UCSICON` HUD for this layout. */
+export const LAYOUT_FLAG_UCSICON_OFF = 1 << 0;
+
 export const LINE_FLAG_ACI7 = 1 << 0;
 export const LINE_FLAG_GLYPH_STROKE = 1 << 1;
 export const LINE_FLAG_WIPEOUT_FRAME = 1 << 2;
@@ -127,6 +130,8 @@ export interface XcfLayoutMeta {
   layoutId: number;
   isPaper: boolean;
   flags: number;
+  /** True when `LAYOUT_FLAG_UCSICON_OFF` is set on this layout (`$UCSICON` hidden). */
+  ucsIconOff?: boolean;
 }
 
 export interface XcfLayerMeta {

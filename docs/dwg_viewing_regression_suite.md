@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R18`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R19`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 18 DWG/DXF container, viewing, layout, typography, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R18`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 19 DWG/DXF container, viewing, layout, typography, hatch-trimming, 2D HUD, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R19`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R18`)
+## Verification Matrix (`R01`–`R19`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -32,6 +32,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R16` | Multi-anonymous `*Paper_Space`, strict `$PEXT`, multi-sheet extents & uninitialized default Paper viewport | Regression locked | `r16_dwg_disambiguates_duplicate_paper_space_blocks_strict_pext_and_layout_meta`, `r16_dxf_parses_tilemode_strict_pext_and_layout_plot_limits_extents`, `r16_multi_sheet_insert_strip_extents_and_uninitialized_paper_viewport_synthesis` | `r16_uninitialized_paper_layout_normalizes_imperial_sheet_and_synthesizes_viewport` | `R15 + R16` E2E spec |
 | `R17` | Three-tier SHX/BigFont metrics (`0x20`, GB/T 14691, ISOCP, `txt.shx`) & glyph-stroke hairline | Regression locked | `r17_three_tier_shx_and_bigfont_metrics_avoid_double_compression`, `r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance` | `r17_bigfont_space_gb_narrow_metrics_and_glyph_stroke_hairline` | `R17` E2E spec |
 | `R18` | TrueType Cap-Height (`upm/capHeight`), `MTEXT` line spacing, `\P\P` table clearance, `TXT0` family/style & `U+25CB` circle guard | Regression locked | `r18_dxf_style_acad_xdata_isolates_annotative_and_parses_1071_and_mtext_spacing`, `r18_truetype_cap_height_inline_bold_italic_and_mtext_spacing_modes`, `r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance` (+ `@xcad/sdk` `cjk-typography-atlas.test.ts`) | `r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgrade` | `R18` E2E spec |
+| `R19` | Derived `HATCH` planar cross-edge trimming & 2D `$UCSICON` HUD (`LAYOUT_FLAG_UCSICON_OFF`) | Regression locked | `r19_derived_asymmetric_hatch_trim_and_ucsicon_layout_flag` (+ `xcf.rs`, `ir.rs`, `dxf/mod.rs`, `ucs-icon.test.ts`, `ucs-icon-overlay.test.ts`) | `r19_derived_hatch_trimming_and_ucsicon_off_lay0_roundtrip` | `R19` E2E spec |
 
 ---
 
@@ -174,6 +175,13 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - Standard TrueType `TEXT`/`MTEXT`/`ATTRIB` scale by `upm / capHeight` (`SimHei` `256/178`, `SimSun` `256/179`, `Microsoft YaHei` `2048/1506`), closing `7`-char `SimHei` date `"二○二六年一月"` (`H=282.5208, wf=1.2`) to `3413 ± 25 mm`, while custom AEC single-line text remains at `1.0 em`.
   - `'○'` and `'℃'` route fullwidth to `TXT0`; `TXT0` populates `font_off`/`font_len` (canonical family name) and `decor_flags` (`TEXT_DECOR_BOLD = 0x08`, `TEXT_DECOR_ITALIC = 0x10`); halfwidth Katakana/forms (`U+FF61..=U+FFDC`, `U+FFE8..=U+FFEE`) retain `0.5 em` metrics.
   - `MTEXT` `Exact` steps by `(5 / 3) * H * f`, `AtLeast` TrueType CJK steps by `(325 / 179) * H * f` (inheriting active TrueType CJK pitch on blank `\P\P` rows and sizing each gap from the row being placed), clearing embedded table Y-bands with `0` `TXT0`/`SRH0` full-box hits, and stale `encoder_version = 3` layouts automatically re-vectorize to `CURRENT_XCF_ENCODER_VERSION = 4`.
+
+### `R19` — Derived `HATCH` (`flag = 33`) Cross-Edge Trimming & `$UCSICON` `LAY0` / 2D HUD
+- **Input Conditions**:
+  - Derived (`flag = 33`) `HATCH` boundary loops whose unordered/reversed candidate edges overshoot true corners both symmetrically (`0.5`) and asymmetrically (`+1.0` vs `+6.0`), plus multi-layout drawings specifying `$UCSICON` (`70`), `*Active` `VPORT` (`74` / DWG `VPORT` bits), and Paper `VIEWPORT(id=1)` (`74` / `90` bit `0x20`).
+- **Mathematical & Rendering Invariants**:
+  - `chain_hatch_loop_edges` Stage 4 splits cross-edge intersections (`3 <= segs <= 256`, `total_splits <= 1024`), merges vertices within `snap_tol = max(1e-5, diag * 1e-5)`, prunes degree-1 dangling tails, and extracts the maximum-area simple Jordan face (`|A| > 1e-9`) with exact area and zero bowtie hollowing (leaving clean Stage 1–3 loops untouched).
+  - `XcfLayoutEntry.flags` encodes `LAYOUT_FLAG_UCSICON_OFF` (`1 << 0`) when `$UCSICON` is off for that layout and `0` when on (preserving all existing `XXH3-64` golden hashes and `XcfSceneHead.reserved == [0; 6]`).
 
 ---
 

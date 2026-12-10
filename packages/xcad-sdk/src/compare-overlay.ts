@@ -201,28 +201,49 @@ export function computeAlignedRteToClipMatrix3(
   const sy = (2 * baseCamera.scale) / Math.max(1, baseCamera.viewportHeight);
   const relCx = baseCamera.centerX - originAF64[0];
   const relCy = baseCamera.centerY - originAF64[1];
-
-  const c = Math.cos(alignment.rotationRad);
-  const s = Math.sin(alignment.rotationRad);
-  const sc = alignment.scale * c;
-  const ss = alignment.scale * s;
+  const camRot = baseCamera.rotationRad;
   const [deltaX, deltaY] = computeRteResidualF64(alignment, originAF64, originKF64);
+  const tx0 = deltaX - relCx;
+  const ty0 = deltaY - relCy;
 
-  // Local RTE_k -> RTE_A:
-  //   x_A = sc * x_k - ss * y_k + deltaX
-  //   y_A = ss * x_k + sc * y_k + deltaY
-  // RTE_A -> NDC:
-  //   ndc_x = sx * (x_A - relCx)
-  //   ndc_y = sy * (y_A - relCy)
-  // Column-major 3x3:
-  m[0] = sx * sc;
-  m[1] = sy * ss;
+  if (Math.abs(camRot) < 1e-12) {
+    const c = Math.cos(alignment.rotationRad);
+    const s = Math.sin(alignment.rotationRad);
+    const sc = alignment.scale * c;
+    const ss = alignment.scale * s;
+
+    // Local RTE_k -> RTE_A -> NDC (camera unrotated):
+    m[0] = sx * sc;
+    m[1] = sy * ss;
+    m[2] = 0;
+    m[3] = -sx * ss;
+    m[4] = sy * sc;
+    m[5] = 0;
+    m[6] = sx * tx0;
+    m[7] = sy * ty0;
+    m[8] = 1;
+    return m;
+  }
+
+  // Compose baseCamera.rotationRad into M_{A->clip} * M_{k->A} strictly in Float64.
+  const totalRot = alignment.rotationRad + camRot;
+  const ct = Math.cos(totalRot);
+  const st = Math.sin(totalRot);
+  const sct = alignment.scale * ct;
+  const sst = alignment.scale * st;
+  const cc = Math.cos(camRot);
+  const scam = Math.sin(camRot);
+  const rotTx = tx0 * cc - ty0 * scam;
+  const rotTy = tx0 * scam + ty0 * cc;
+
+  m[0] = sx * sct;
+  m[1] = sy * sst;
   m[2] = 0;
-  m[3] = -sx * ss;
-  m[4] = sy * sc;
+  m[3] = -sx * sst;
+  m[4] = sy * sct;
   m[5] = 0;
-  m[6] = sx * (deltaX - relCx);
-  m[7] = sy * (deltaY - relCy);
+  m[6] = sx * rotTx;
+  m[7] = sy * rotTy;
   m[8] = 1;
   return m;
 }
@@ -236,13 +257,17 @@ export function mapCameraViewportToSheetRteRect(
   originKF64: readonly [number, number],
   alignment: SheetAlignmentTransform,
 ): [number, number, number, number] {
-  const halfW = (baseCamera.viewportWidth * 0.5) / Math.max(1e-9, baseCamera.scale);
-  const halfH = (baseCamera.viewportHeight * 0.5) / Math.max(1e-9, baseCamera.scale);
+  const vw = baseCamera.viewportWidth;
+  const vh = baseCamera.viewportHeight;
+  const p0 = baseCamera.screenToWorld(0, 0);
+  const p1 = baseCamera.screenToWorld(vw, 0);
+  const p2 = baseCamera.screenToWorld(vw, vh);
+  const p3 = baseCamera.screenToWorld(0, vh);
   const cornersA: ReadonlyArray<readonly [number, number]> = [
-    [baseCamera.centerX - halfW, baseCamera.centerY - halfH],
-    [baseCamera.centerX + halfW, baseCamera.centerY - halfH],
-    [baseCamera.centerX + halfW, baseCamera.centerY + halfH],
-    [baseCamera.centerX - halfW, baseCamera.centerY + halfH],
+    [p0.x, p0.y],
+    [p1.x, p1.y],
+    [p2.x, p2.y],
+    [p3.x, p3.y],
   ];
   let minX = Infinity;
   let minY = Infinity;

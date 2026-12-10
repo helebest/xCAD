@@ -3010,4 +3010,210 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R19: derived asymmetric HATCH trims cleanly, 2D UCS HUD renders Model X/Y & Paper blue set-square with rotation, toggle, $UCSICON=0, and print exclusion', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // Synthetic DXF with:
+    // 1. $UCSICON = 1 (HUD visible on Model and Layout1)
+    // 2. Derived flag=33 SOLID HATCH rectangle [2000..8000, 1500..4500] with asymmetric overshoots
+    //    (+600 on top/right, +150 on bottom/left) -> Stage 4 trims to exact filled interior with zero bleed.
+    // 3. Paper Space Layout1 with active viewport viewing Model Space.
+    const r19UcsOnDxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$TILEMODE', '70', '1',
+      '9', '$UCSICON', '70', '1',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'BLOCKS',
+      '0', 'BLOCK', '5', '70', '330', '71', '8', '0', '2', '*Paper_Space', '70', '0',
+      '10', '0', '20', '0', '30', '0',
+      '0', 'ENDBLK', '8', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Outer reference frame [0..10000, 0..6000]
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '10000', '21', '0',
+      '0', 'LINE', '8', '0', '10', '10000', '20', '0', '11', '10000', '21', '6000',
+      '0', 'LINE', '8', '0', '10', '10000', '20', '6000', '11', '0', '21', '6000',
+      '0', 'LINE', '8', '0', '10', '0', '20', '6000', '11', '0', '21', '0',
+      // Derived flag=33 asymmetric overshoot SOLID HATCH (ACI=1 red) covering [2000..8000, 1500..4500]
+      '0', 'HATCH', '8', '0', '62', '1', '2', 'SOLID', '70', '1', '71', '0',
+      '91', '1', '92', '33', '93', '4',
+      // Bottom edge with asymmetric overshoots (-150 left, +600 right)
+      '72', '1', '10', '1850', '20', '1500', '11', '8600', '21', '1500',
+      // Right edge with asymmetric overshoots (-150 bottom, +600 top)
+      '72', '1', '10', '8000', '20', '1350', '11', '8000', '21', '5100',
+      // Top edge with asymmetric overshoots (+600 right, -150 left)
+      '72', '1', '10', '8600', '20', '4500', '11', '1850', '21', '4500',
+      // Left edge with asymmetric overshoots (+600 top, -150 bottom)
+      '72', '1', '10', '2000', '20', '5100', '11', '2000', '21', '1350',
+      '97', '0', '75', '0', '76', '1', '98', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'OBJECTS',
+      '0', 'LAYOUT', '5', '80',
+      '100', 'AcDbPlotSettings', '72', '1',
+      '100', 'AcDbLayout', '1', 'Sheet1', '71', '1',
+      '10', '0.0', '20', '0.0', '11', '420.0', '21', '297.0',
+      '330', '71',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    const r19UcsOffDxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '1000', '21', '1000',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r19_hatch_and_ucsicon.dxf', Buffer.from(r19UcsOnDxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r19_hatch_and_ucsicon.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // 1. Derived asymmetric HATCH center fills solid red cleanly without bowtie hollowing.
+    const hatchCenter = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
+    expect(hatchCenter.redCount).toBeGreaterThan(hatchCenter.total * 0.6);
+
+    // 2. Model Space 2D $UCSICON HUD is visible, non-overlapping with toolbar/status pill, and drawn.
+    const ucsOverlay = page.getByTestId('ucs-icon-overlay');
+    await expect(ucsOverlay).toBeVisible();
+    await expect(ucsOverlay).toHaveAttribute('data-space', 'model');
+    await expect(ucsOverlay).toHaveAttribute('data-rotation-deg', '0');
+
+    const boxes = await page.evaluate(() => {
+      const ucs = document.querySelector('[data-testid="ucs-icon-overlay"]')?.getBoundingClientRect();
+      const rail = document.querySelector('[data-testid="left-tool-rail"]')?.getBoundingClientRect();
+      const status = document.querySelector('[data-testid="status-capsule"]')?.getBoundingClientRect();
+      return { ucs, rail, status };
+    });
+    expect(boxes.ucs && boxes.rail && boxes.status).toBeTruthy();
+    // Clear of left floating tool rail and bottom status capsule.
+    expect(boxes.ucs!.left).toBeGreaterThanOrEqual(boxes.rail!.right - 1);
+    expect(boxes.ucs!.right).toBeLessThanOrEqual(boxes.status!.left + 1);
+
+    const modelHudPixels = await page.evaluate(() => {
+      const c = document.querySelector<HTMLCanvasElement>('[data-testid="ucs-icon-canvas"]');
+      if (!c) return { nonZero: 0, blueCount: 0 };
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { nonZero: 0, blueCount: 0 };
+      const d = ctx.getImageData(0, 0, c.width, c.height).data;
+      let nonZero = 0;
+      let blueCount = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3]! > 20) {
+          nonZero += 1;
+          if (d[i + 2]! > d[i]! + 40 && d[i + 2]! > d[i + 1]! + 15) blueCount += 1;
+        }
+      }
+      return { nonZero, blueCount };
+    });
+    expect(modelHudPixels.nonZero).toBeGreaterThan(100);
+
+    // 3. Rotate view 90 deg CCW via Display Settings -> Model X/Y axes rotate (+X points up).
+    await page.getByTestId('btn-display-settings').click();
+    await expect(page.getByTestId('display-settings-dialog')).toBeVisible();
+    await page.getByTestId('view-rotation-90').click();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('display-settings-dialog')).toBeHidden();
+
+    await expect(ucsOverlay).toHaveAttribute('data-rotation-deg', '90');
+    const originY90 = Number(await ucsOverlay.getAttribute('data-origin-y'));
+    const xTipY90 = Number(await ucsOverlay.getAttribute('data-x-tip-y'));
+    expect(xTipY90).toBeLessThan(originY90 - 30);
+
+    // 4. Switch directly to Paper Space layout while rotated 90 deg -> HUD & camera both stay at 90 deg
+    //    and HUD renders blue 30-60-90 double set-square (--color-markup-blue).
+    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await expect(paperBtn).toBeVisible();
+    const paperName = (await paperBtn.textContent())?.trim() ?? 'Sheet1';
+    await paperBtn.click();
+    await waitForDrawingSettled(page, 'r19_hatch_and_ucsicon.dxf', paperName);
+
+    await expect(ucsOverlay).toHaveAttribute('data-space', 'paper');
+    await expect(ucsOverlay).toHaveAttribute('data-rotation-deg', '90');
+    await expect(ucsOverlay).toHaveAttribute('data-color-token', '--color-markup-blue');
+    const paperHudPixels = await page.evaluate(() => {
+      const c = document.querySelector<HTMLCanvasElement>('[data-testid="ucs-icon-canvas"]');
+      if (!c) return { nonZero: 0, blueCount: 0 };
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return { nonZero: 0, blueCount: 0 };
+      const d = ctx.getImageData(0, 0, c.width, c.height).data;
+      let nonZero = 0;
+      let blueCount = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 3]! > 20) {
+          nonZero += 1;
+          if (d[i + 2]! > d[i]! + 40 && d[i + 2]! > d[i + 1]! + 15) blueCount += 1;
+        }
+      }
+      return { nonZero, blueCount };
+    });
+    expect(paperHudPixels.blueCount).toBeGreaterThan(60);
+
+    // Reset back to 0 deg cleanly on Paper Space.
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('view-rotation-0').click();
+    await page.keyboard.press('Escape');
+    await expect(ucsOverlay).toHaveAttribute('data-rotation-deg', '0');
+
+    // 5. Print/Export preview excludes the DOM UCS HUD (bottom-left of captured PNG has 0 blue HUD pixels).
+    await page.getByTestId('tool-export-print').click();
+    await expect(page.getByTestId('print-export-dialog')).toBeVisible();
+    const previewImg = page.getByTestId('print-preview-image');
+    await expect(previewImg).toBeVisible();
+    const previewBottomLeftBlue = await previewImg.evaluate((img: HTMLImageElement) => {
+      const w = img.naturalWidth || 400;
+      const h = img.naturalHeight || 300;
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return -1;
+      ctx.drawImage(img, 0, 0, w, h);
+      const regionW = Math.max(1, Math.floor(w * 0.16));
+      const regionH = Math.max(1, Math.floor(h * 0.2));
+      const d = ctx.getImageData(0, h - regionH, regionW, regionH).data;
+      let blueCount = 0;
+      for (let i = 0; i < d.length; i += 4) {
+        if (d[i + 2]! > d[i]! + 40 && d[i + 2]! > d[i + 1]! + 15) blueCount += 1;
+      }
+      return blueCount;
+    });
+    expect(previewBottomLeftBlue).toBe(0);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('print-export-dialog')).toBeHidden();
+
+    // 6. Display Settings "显示坐标轴图标" Switch toggles HUD off and back on cleanly.
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('toggle-show-ucs-icon').click();
+    await page.keyboard.press('Escape');
+    await expect(ucsOverlay).toHaveCount(0);
+
+    await page.getByTestId('btn-display-settings').click();
+    await page.getByTestId('toggle-show-ucs-icon').click();
+    await page.keyboard.press('Escape');
+    await expect(ucsOverlay).toBeVisible();
+
+    // 7. Uploading a DXF with $UCSICON = 0 automatically hides the HUD even when user toggle is ON.
+    await uploadBuffer(page, 'r19_ucsicon_off.dxf', Buffer.from(r19UcsOffDxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r19_ucsicon_off.dxf');
+    await expect(ucsOverlay).toHaveCount(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

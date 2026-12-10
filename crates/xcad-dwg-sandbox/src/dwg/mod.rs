@@ -499,15 +499,33 @@ pub fn parse_dwg_bytes(
         )?;
 
         if is_layout {
-            if let Some(lrec) = layout_rec {
-                let meta = CadLayoutMeta {
+            let mut meta = if let Some(lrec) = layout_rec {
+                CadLayoutMeta {
                     paper_size: lrec.paper_size,
                     plot_paper_units: lrec.plot_paper_units,
                     lim_min: lrec.lim_min,
                     lim_max: lrec.lim_max,
                     ext_min: lrec.ext_min,
                     ext_max: lrec.ext_max,
-                };
+                    ucsicon_off: None,
+                }
+            } else {
+                CadLayoutMeta::default()
+            };
+            if !is_paper {
+                if let Some(u) = store.active_vport_ucsicon {
+                    doc.header.ucsicon = u;
+                    meta.ucsicon_off = Some((u & 1) == 0);
+                }
+            } else if let Some(vp1) = block_entities.iter().find_map(|e| match &e.kind {
+                crate::ir::CadEntityKind::Viewport(vp) if vp.id == 1 && vp.status_flags != 0 => {
+                    Some(vp)
+                }
+                _ => None,
+            }) {
+                meta.ucsicon_off = Some((vp1.status_flags & 0x20) == 0);
+            }
+            if layout_rec.is_some() || meta.ucsicon_off.is_some() {
                 doc.layout_meta
                     .insert(blk_key.to_ascii_uppercase(), meta.clone());
                 if !layout_name.is_empty() {

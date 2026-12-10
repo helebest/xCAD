@@ -4,9 +4,11 @@ import { describe, expect, it } from 'vitest';
 import {
   LAYER_FLAG_ACI7,
   LAYER_FLAG_VISIBLE,
+  LAYOUT_FLAG_UCSICON_OFF,
   LINE_FLAG_ACI7,
   TRI_FLAG_TRANSLUCENT,
   XCF_HEADER_BYTES,
+  XCF_LAY0_RECORD_BYTES,
   XCF_LIN0_RECORD_BYTES,
   XCF_LYR0_RECORD_BYTES,
   XCF_MAX_DRAW_ORDER,
@@ -543,5 +545,69 @@ describe('xcad-wasm-worker', () => {
       }),
       { numRuns: 256 },
     );
+  });
+
+  it('decodes LAY0 LAYOUT_FLAG_UCSICON_OFF into per-layout ucsIconOff metadata', async () => {
+    expect(LAYOUT_FLAG_UCSICON_OFF).toBe(1);
+    const enc = new TextEncoder();
+    const sModel = enc.encode('Model');
+    const sSheet = enc.encode('Sheet1');
+    const strPool = new Uint8Array(sModel.byteLength + sSheet.byteLength);
+    strPool.set(sModel, 0);
+    strPool.set(sSheet, sModel.byteLength);
+
+    const head = new Uint8Array(64);
+    const lay = new Uint8Array(XCF_LAY0_RECORD_BYTES * 2);
+    const ldv = new DataView(lay.buffer);
+    // Layout 0: Model, flags = 0 (UCSICON visible)
+    ldv.setUint32(32, 0, true);
+    ldv.setUint32(36, sModel.byteLength, true);
+    ldv.setUint16(44, 0, true);
+    lay[46] = 0;
+    lay[47] = 0;
+    // Layout 1: Sheet1 (Paper), flags = LAYOUT_FLAG_UCSICON_OFF (UCSICON hidden)
+    const o1 = XCF_LAY0_RECORD_BYTES;
+    ldv.setUint32(o1 + 32, sModel.byteLength, true);
+    ldv.setUint32(o1 + 36, sSheet.byteLength, true);
+    ldv.setUint16(o1 + 44, 1, true);
+    lay[o1 + 46] = 1;
+    lay[o1 + 47] = LAYOUT_FLAG_UCSICON_OFF;
+
+    const chunks: Uint8Array[] = [];
+    pushChunk(chunks, 'HEAD', head);
+    pushChunk(chunks, 'STR0', strPool);
+    pushChunk(chunks, 'LAY0', lay);
+
+    const rawByteLen = chunks.reduce((acc, c) => acc + c.byteLength, 0);
+    const rawChunks = new Uint8Array(rawByteLen);
+    let cursor = 0;
+    for (const c of chunks) {
+      rawChunks.set(c, cursor);
+      cursor += c.byteLength;
+    }
+    const header = new Uint8Array(XCF_HEADER_BYTES);
+    header[0] = 'X'.charCodeAt(0);
+    header[1] = 'C'.charCodeAt(0);
+    header[2] = 'F'.charCodeAt(0);
+    header[3] = '1'.charCodeAt(0);
+    const hdv = new DataView(header.buffer);
+    hdv.setUint16(4, 1, true);
+    hdv.setUint16(6, 0, true);
+    hdv.setUint32(8, chunks.length, true);
+    hdv.setUint32(12, rawByteLen, true);
+    const [lo, hi] = await computeXcfRawChecksumParts(header, rawChunks);
+    hdv.setUint32(16, lo, true);
+    hdv.setUint32(20, hi, true);
+    const frame = new Uint8Array(XCF_HEADER_BYTES + rawByteLen);
+    frame.set(header, 0);
+    frame.set(rawChunks, XCF_HEADER_BYTES);
+
+    const indexed = await validateAndIndexXcf(frame.buffer);
+    expect(indexed.layouts.length).toBe(2);
+    expect(indexed.layouts[0]?.flags).toBe(0);
+    expect(indexed.layouts[0]?.ucsIconOff).toBe(false);
+    expect(indexed.layouts[1]?.isPaper).toBe(true);
+    expect(indexed.layouts[1]?.flags).toBe(LAYOUT_FLAG_UCSICON_OFF);
+    expect(indexed.layouts[1]?.ucsIconOff).toBe(true);
   });
 });

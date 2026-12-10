@@ -271,7 +271,9 @@ function createFullMockWebGL2() {
     scissor: () => {},
     blendFuncSeparate: () => {},
     useProgram: () => {},
-    uniformMatrix3fv: () => {},
+    uniformMatrix3fv: (loc: { name?: string } | null, _transpose: boolean, v: Float32Array | number[]) => {
+      if (loc?.name) uniformValues.set(loc.name, Array.from(v));
+    },
     uniform1i: (loc: { name?: string } | null, v: number) => {
       if (loc?.name) uniformValues.set(loc.name, v);
     },
@@ -985,5 +987,117 @@ describe('M2d @xcad/sdk SharedGpuContext, GpuResourcePool, Stencil 0x01/0x02, Ti
     renderer.dispose();
     sharedCtx.dispose();
     expect(sharedCtx.getAllocatedResourceCount()).toBe(0);
+  });
+
+  it('preserves XCadViewer 2D viewRotationRad across loadSceneBuffer, switchScene, and closeScene', async () => {
+    const mock = createFullMockWebGL2();
+    const fakeCanvas = {
+      width: 800,
+      height: 600,
+      clientWidth: 800,
+      clientHeight: 600,
+      getContext: () => mock.gl,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setPointerCapture: () => {},
+      releasePointerCapture: () => {},
+    } as unknown as HTMLCanvasElement;
+    const viewer = new XCadViewer(fakeCanvas, {
+      disableWorker: true,
+    });
+
+    const headA = new Uint8Array(64);
+    const dvA = new DataView(headA.buffer);
+    dvA.setFloat64(0, 0, true);
+    dvA.setFloat64(8, 0, true);
+    dvA.setFloat32(16, 0, true);
+    dvA.setFloat32(20, 0, true);
+    dvA.setFloat32(24, 1000, true);
+    dvA.setFloat32(28, 400, true);
+    dvA.setUint32(44, 0, true);
+    const chunksA: Uint8Array[] = [];
+    pushChunk(chunksA, 'HEAD', headA);
+    const xcfA = await finalizeXcf(XCF_MODE_COMPACT, chunksA);
+
+    const headB = new Uint8Array(64);
+    const dvB = new DataView(headB.buffer);
+    dvB.setFloat64(0, 100, true);
+    dvB.setFloat64(8, 200, true);
+    dvB.setFloat32(16, 0, true);
+    dvB.setFloat32(20, 0, true);
+    dvB.setFloat32(24, 420, true);
+    dvB.setFloat32(28, 297, true);
+    dvB.setUint32(44, 1, true);
+    const chunksB: Uint8Array[] = [];
+    pushChunk(chunksB, 'HEAD', headB);
+    const xcfB = await finalizeXcf(XCF_MODE_COMPACT, chunksB);
+
+    await viewer.loadSceneBuffer('model-scene', xcfA.buffer.slice(0));
+    viewer.setViewRotationRad(Math.PI / 2);
+    expect(viewer.getViewRotationRad()).toBeCloseTo(Math.PI / 2, 6);
+    expect(viewer.getCamera().rotationRad).toBeCloseTo(Math.PI / 2, 6);
+
+    // Loading a new layout scene (Paper Space) must inherit the active 90 deg rotation!
+    await viewer.loadSceneBuffer('paper-scene', xcfB.buffer.slice(0));
+    expect(viewer.getViewRotationRad()).toBeCloseTo(Math.PI / 2, 6);
+    expect(viewer.getCamera().rotationRad).toBeCloseTo(Math.PI / 2, 6);
+
+    // Rotating while on paper-scene must also propagate when switching back to model-scene.
+    viewer.setViewRotationRad(Math.PI);
+    viewer.switchScene('model-scene');
+    expect(viewer.getViewRotationRad()).toBeCloseTo(Math.PI, 6);
+    expect(viewer.getCamera().rotationRad).toBeCloseTo(Math.PI, 6);
+
+    // Closing the active scene must still retain viewer viewRotationRad on the fallback camera.
+    viewer.closeScene('model-scene');
+    expect(viewer.getViewRotationRad()).toBeCloseTo(Math.PI, 6);
+    expect(viewer.getCamera().rotationRad).toBeCloseTo(Math.PI, 6);
+
+    viewer.dispose();
+    expect(mock.totalLive()).toBe(0);
+  });
+
+  it('preserves non-zero camera rotationRad in renderer.captureToRgba offscreen export matrix', async () => {
+    const mock = createFullMockWebGL2();
+    const sharedCtx = new SharedGpuContext(mock.gl);
+    const renderer = new XCadWebGL2Renderer(sharedCtx, { sharedContext: sharedCtx });
+
+    const f1 = await buildLinesXcf([{ lwt: 25 }]);
+    const indexed = await validateAndIndexXcf(f1.buffer.slice(0));
+    renderer.uploadScene(indexed, renderer.getDefaultSceneKey());
+
+    const cam = new CadCamera();
+    cam.setViewport(800, 600, 1);
+    cam.setOrigin([0, 0]);
+    cam.centerX = 50;
+    cam.centerY = 50;
+    cam.scale = 4;
+    cam.fitScale = 2;
+    cam.setRotationRad(Math.PI / 2);
+
+    mock.uniformValues.clear();
+    renderer.captureToRgba(cam, 400, 300);
+
+    const expected = new CadCamera();
+    expected.setViewport(400, 300, 1);
+    expected.setOrigin([0, 0]);
+    expected.centerX = 50;
+    expected.centerY = 50;
+    expected.scale = 2;
+    expected.fitScale = 1;
+    expected.setRotationRad(Math.PI / 2);
+    const expectedMat = expected.getRteToClipMatrix3();
+
+    const actualMat = mock.uniformValues.get('u_rteToClip') as number[] | undefined;
+    expect(actualMat).toBeDefined();
+    expect(actualMat).toHaveLength(9);
+    for (let i = 0; i < 9; i += 1) {
+      expect(actualMat![i]).toBeCloseTo(expectedMat[i]!, 5);
+    }
+
+    renderer.dispose();
+    sharedCtx.dispose();
+    expect(mock.totalLive()).toBe(0);
   });
 });
