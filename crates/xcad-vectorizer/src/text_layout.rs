@@ -166,9 +166,8 @@ pub fn canonical_ttf_family(raw: &str) -> String {
     match stem.as_str() {
         "simsun" | "nsimsun" | "stsong" | "宋体" | "新宋体" => "SimSun".to_string(),
         "simhei" | "stheiti" | "黑体" => "SimHei".to_string(),
-        "fangsong" | "simfang" | "fangsong_gb2312" | "stfangso" | "仿宋" | "仿宋_gb2312" => {
-            "FangSong".to_string()
-        }
+        "fangsong" | "simfang" | "fangsong_gb2312" | "stfangso" | "stfangsong" | "仿宋"
+        | "仿宋_gb2312" => "FangSong".to_string(),
         "kaiti" | "simkai" | "kaiti_gb2312" | "stkaiti" | "楷体" | "楷体_gb2312" => {
             "KaiTi".to_string()
         }
@@ -184,10 +183,12 @@ pub fn canonical_ttf_family(raw: &str) -> String {
         "tahoma" | "tahomabd" => "Tahoma".to_string(),
         "verdana" | "verdanab" | "verdanai" | "verdanaz" => "Verdana".to_string(),
         _ => match lower.as_str() {
-            "simsun" | "nsimsun" | "宋体" | "新宋体" => "SimSun".to_string(),
-            "simhei" | "黑体" => "SimHei".to_string(),
-            "fangsong" | "仿宋" | "仿宋_gb2312" => "FangSong".to_string(),
-            "kaiti" | "楷体" | "楷体_gb2312" => "KaiTi".to_string(),
+            "simsun" | "nsimsun" | "stsong" | "宋体" | "新宋体" => "SimSun".to_string(),
+            "simhei" | "stheiti" | "黑体" => "SimHei".to_string(),
+            "fangsong" | "stfangso" | "stfangsong" | "仿宋" | "仿宋_gb2312" => {
+                "FangSong".to_string()
+            }
+            "kaiti" | "stkaiti" | "楷体" | "楷体_gb2312" => "KaiTi".to_string(),
             "microsoft yahei" | "微软雅黑" => "Microsoft YaHei".to_string(),
             "dengxian" | "等线" => "DengXian".to_string(),
             "noto sans sc" | "notosanssc-xcad" => "NotoSansSC-xCAD".to_string(),
@@ -756,6 +757,7 @@ pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
             | "stheiti"
             | "stkaiti"
             | "stfangso"
+            | "stfangsong"
             | "deng"
             | "dengb"
             | "dengl"
@@ -2610,7 +2612,8 @@ mod tests {
             "Exact must stay fixed at 5/3 * base H (166.67), got {dy_tall_exact:.3}"
         );
 
-        // 6. canonical_ttf_family strips directory path and font file extensions for unknown families.
+        // 6. canonical_ttf_family strips directory path and font file extensions for unknown families,
+        //    and normalizes ST* cross-OS CJK aliases (matching @xcad/sdk).
         assert_eq!(
             canonical_ttf_family(r"C:\Windows\Fonts\Calibri.ttf"),
             "Calibri"
@@ -2620,6 +2623,11 @@ mod tests {
             canonical_ttf_family("/usr/share/fonts/MySans.OTF"),
             "MySans"
         );
+        assert_eq!(canonical_ttf_family("STFangsong"), "FangSong");
+        assert_eq!(canonical_ttf_family("STSong"), "SimSun");
+        assert_eq!(canonical_ttf_family("STHeiti"), "SimHei");
+        assert_eq!(canonical_ttf_family("STKaiti"), "KaiTi");
+        assert!(is_truetype_cjk_style("STFangsong", ""));
 
         // 7. Tier-1 DBCS BigFont keyed by GB18030 code (0xD6D0 = '中') routes to LIN0 strokes.
         let mut dbcs_shx = Vec::new();

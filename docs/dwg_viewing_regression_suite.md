@@ -180,10 +180,12 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 ## Running the Regression Suite
 
 ```bash
-# Layer 1: DWG/DXF container, vectorizer & AEC unit/integration tests
+# Layer 1: DWG/DXF container, vectorizer, SDK & AEC unit/integration tests
 cargo nextest run -p xcad-dwg-sandbox --lib
+cargo nextest run -p xcad-vectorizer --lib
 cargo nextest run --package xcad-vectorizer --test qa_viewing_parity
 cargo nextest run --package xcad-dwg-sandbox --test aec_qa_parity
+pnpm --filter @xcad/sdk test
 
 # Layer 2: Full xcad-server HTTP + PackStore + XCF1 + SRH0 regression suite
 cargo nextest run --package xcad-server --test dwg_viewing_regression
