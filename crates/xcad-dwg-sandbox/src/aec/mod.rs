@@ -257,9 +257,14 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         linetype_complex_elements: std::collections::BTreeMap::new(),
         polyline_vertex_widths: std::collections::BTreeMap::new(),
         layout_meta: std::collections::BTreeMap::new(),
+        style_font_flags: std::collections::BTreeMap::new(),
+        mtext_line_spacing: std::collections::BTreeMap::new(),
+        em_height_text_handles: std::collections::BTreeSet::new(),
     };
 
     let mut new_styles: Vec<CadTextStyle> = Vec::new();
+    let mut em_height_handles: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut next_em_synth_handle: u64 = 0x7FFF_0000_0000_0001;
     let mut needs_hidden_linetype = false;
     let mut remaining_entity_budget = MAX_DOCUMENT_EXPANDED_ENTITIES;
 
@@ -272,6 +277,8 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
             &mut blk.entities,
             &snapshot_doc,
             &mut remaining_entity_budget,
+            &mut em_height_handles,
+            &mut next_em_synth_handle,
         );
         new_styles.append(&mut styles);
         needs_hidden_linetype |= hidden;
@@ -283,6 +290,8 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
             &mut lay.entities,
             &snapshot_doc,
             &mut remaining_entity_budget,
+            &mut em_height_handles,
+            &mut next_em_synth_handle,
         );
         new_styles.append(&mut styles);
         needs_hidden_linetype |= hidden;
@@ -296,6 +305,8 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
             }
         }
     }
+
+    doc.em_height_text_handles.extend(em_height_handles);
 
     // 3. Register any synthesized text styles from proxy fallback.
     for st in new_styles {
@@ -371,6 +382,8 @@ fn expand_entity_container(
     entities: &mut Vec<CadEntity>,
     doc: &CadDocument,
     remaining_budget: &mut usize,
+    em_height_handles: &mut std::collections::BTreeSet<u64>,
+    next_em_synth_handle: &mut u64,
 ) -> (Vec<CadTextStyle>, bool) {
     if !entities
         .iter()
@@ -438,8 +451,20 @@ fn expand_entity_container(
                     custom.proxy_graphics.len() > 8,
                 ) {
                     match parsed {
-                        ArchParsedItem::Entities(ents) => {
+                        ArchParsedItem::Entities(mut ents) => {
                             if !ents.is_empty() {
+                                if kind == AecClassKind::AecText {
+                                    for item in &mut ents {
+                                        if matches!(item.kind, CadEntityKind::Text { .. }) {
+                                            if item.common.handle == 0 {
+                                                item.common.handle = *next_em_synth_handle;
+                                                *next_em_synth_handle =
+                                                    next_em_synth_handle.saturating_add(1);
+                                            }
+                                            em_height_handles.insert(item.common.handle);
+                                        }
+                                    }
+                                }
                                 handled_slot = Some(ContainerSlot::Direct(ents));
                             }
                         }

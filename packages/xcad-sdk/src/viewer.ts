@@ -4008,6 +4008,13 @@ export class XCadViewer {
     void makeSceneKey;
   }
 
+  /** Registers a dynamic WebFont CSS family for a canonical CAD font family and requests a redraw. */
+  registerWebFontFamily(canonicalName: string, cssFamily: string): void {
+    if (this.disposed) return;
+    this.renderer.registerWebFontFamily(canonicalName, cssFamily);
+    this.scheduleRender();
+  }
+
   /** Alias for `dispose()`. */
   destroy(): void {
     this.dispose();

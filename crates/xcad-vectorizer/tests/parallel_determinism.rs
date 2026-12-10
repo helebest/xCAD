@@ -2746,17 +2746,16 @@ fn golden_baseline_xxh3_parity_check() {
     assert_bundles_byte_equal("multi_L0_default", &multi_1t[0], &multi_default[0]);
     assert_bundles_byte_equal("multi_L1_default", &multi_1t[1], &multi_default[1]);
 
-    #[cfg(not(target_os = "windows"))]
     {
         assert_eq!(multi_1t[0].prim_count, 9200);
         assert_eq!(multi_1t[0].primary_xcf_raw_bytes.len(), 368304);
         assert_eq!(
             header_xxh3_hex(&multi_1t[0].primary_xcf_raw_bytes),
-            "dfcd3d73c36a5361"
+            "007cee1f8b49c586"
         );
         assert_eq!(
             frame_xxh3_hex(&multi_1t[0].primary_xcf_raw_bytes),
-            "a16ea5be77c2d44e"
+            "079f54edba6c99c9"
         );
         assert_eq!(multi_1t[0].search_xcf_raw_bytes.len(), 130928);
         assert_eq!(
@@ -2771,11 +2770,11 @@ fn golden_baseline_xxh3_parity_check() {
         assert_eq!(multi_1t[1].primary_xcf_raw_bytes.len(), 128344);
         assert_eq!(
             header_xxh3_hex(&multi_1t[1].primary_xcf_raw_bytes),
-            "8e88bbe44fecda32"
+            "bd7a9d90d435a588"
         );
         assert_eq!(
             frame_xxh3_hex(&multi_1t[1].primary_xcf_raw_bytes),
-            "4fb190c0c9a269b8"
+            "3015cddc7d51093d"
         );
         assert_eq!(multi_1t[1].search_xcf_raw_bytes.len(), 54088);
         assert_eq!(

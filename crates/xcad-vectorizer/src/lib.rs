@@ -38,8 +38,9 @@ pub use crate::progressive::{
     MAX_PROGRESSIVE_TILES, TILE_GRID_8X8_THRESHOLD_PRIMS,
 };
 use crate::text_layout::{
-    is_truetype_cjk_style, measure_single_line_text_width, route_mtext_with_ttf,
-    route_single_line_text_for_style_with_ttf, RoutedCharBox, TextFontResources,
+    is_truetype_cjk_style, measure_single_line_text_width, route_mtext_with_profile,
+    route_single_line_text_for_style_with_ttf, route_single_line_text_with_profile, FontHeightMode,
+    RoutedCharBox, TextFontResources, TextStyleInput,
 };
 use crate::triangulate::{
     normalize_hatch_rings_for_pattern, normalize_hatch_shapes_styled,
@@ -6355,34 +6356,48 @@ fn emit_entity(
             let order = out.alloc_order();
             let style_upper = style_name.to_ascii_uppercase();
             let ts = ctx.style_map.get(&style_upper);
-            let style_font = ts
-                .map(|s| {
-                    if !s.bigfont_file.trim().is_empty()
-                        && is_engineering_rebar_font(&s.bigfont_file)
-                    {
-                        s.bigfont_file.as_str()
-                    } else {
-                        s.font_file.as_str()
-                    }
-                })
-                .unwrap_or("");
+            let font_file = ts.map(|s| s.font_file.as_str()).unwrap_or("");
+            let bigfont_file = ts.map(|s| s.bigfont_file.as_str()).unwrap_or("");
+            let style_font =
+                if !bigfont_file.trim().is_empty() && is_engineering_rebar_font(bigfont_file) {
+                    bigfont_file
+                } else {
+                    font_file
+                };
             let ttf_family = ctx
                 .doc
                 .style_meta
                 .get(&style_upper)
                 .map(|m| m.ttf_family.as_str())
                 .unwrap_or("");
-            let prefer_ttf_ascii =
-                is_truetype_cjk_style(ts.map(|s| s.font_file.as_str()).unwrap_or(""), ttf_family)
-                    && (style_font.trim().is_empty() || !is_engineering_rebar_font(style_font));
+            let font_flags = ctx
+                .doc
+                .style_font_flags
+                .get(&style_upper)
+                .copied()
+                .unwrap_or_default();
+            let height_mode = if ctx.doc.em_height_text_handles.contains(&ent.common.handle) {
+                FontHeightMode::EmHeight
+            } else {
+                FontHeightMode::CapHeight
+            };
             let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
+            let style_input = TextStyleInput {
+                font_file,
+                bigfont_file,
+                ttf_family,
+                bold: font_flags.bold,
+                italic: font_flags.italic,
+                height_mode,
+                codepage_enc: Some(codepage_enc),
+            };
             // Per DXF/DWG spec, TEXT group 41 (`width_factor`) and 51 (`oblique_rad`) are final
             // entity-level overrides (never multiplied by or added to `STYLE` defaults).
-            let routed = route_single_line_text_for_style_with_ttf(
+            let routed = route_single_line_text_with_profile(
                 ctx.fonts,
                 raw_text,
                 style_font,
-                prefer_ttf_ascii,
+                &style_input,
                 codepage_enc,
                 [ins_pt[0], ins_pt[1]],
                 *align_pt,
@@ -6444,18 +6459,41 @@ fn emit_entity(
             let style_upper = style_name.to_ascii_uppercase();
             let ts = ctx.style_map.get(&style_upper);
             let font_file = ts.map(|s| s.font_file.as_str()).unwrap_or("");
+            let bigfont_file = ts.map(|s| s.bigfont_file.as_str()).unwrap_or("");
             let ttf_family = ctx
                 .doc
                 .style_meta
                 .get(&style_upper)
                 .map(|m| m.ttf_family.as_str())
                 .unwrap_or("");
-            let prefer_ttf_ascii = is_truetype_cjk_style(font_file, ttf_family)
-                && (font_file.trim().is_empty() || !is_engineering_rebar_font(font_file));
+            let font_flags = ctx
+                .doc
+                .style_font_flags
+                .get(&style_upper)
+                .copied()
+                .unwrap_or_default();
+            let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
+            let style_input = TextStyleInput {
+                font_file,
+                bigfont_file,
+                ttf_family,
+                bold: font_flags.bold,
+                italic: font_flags.italic,
+                height_mode: FontHeightMode::CapHeight,
+                codepage_enc: Some(codepage_enc),
+            };
+            let line_spacing = ctx
+                .doc
+                .mtext_line_spacing
+                .get(&ent.common.handle)
+                .copied()
+                .unwrap_or_default();
             let rot = x_axis_dir[1].atan2(x_axis_dir[0]);
-            let routed = route_mtext_with_ttf(
+            let routed = route_mtext_with_profile(
                 ctx.fonts,
                 raw_text,
+                &style_input,
+                line_spacing,
                 [ins_pt[0], ins_pt[1]],
                 *height,
                 *rect_width,
@@ -6463,7 +6501,6 @@ fn emit_entity(
                 ts.map(|s| s.width_factor).unwrap_or(1.0),
                 ts.map(|s| s.oblique_rad).unwrap_or(0.0),
                 *attachment,
-                prefer_ttf_ascii,
             );
             with_entity_plane(out, wcs_const_z_plane(ins_pt[2]), deferred_proj, |out| {
                 emit_routed_text(
@@ -7607,7 +7644,11 @@ fn push_text_clipped_split(
     if out.clip_stack.is_empty() || prim.text.chars().count() <= 1 {
         return out.push_text(prim);
     }
-    let raw_adv_sum: f64 = prim.text.chars().map(|c| fonts.ttf_char_advance(c)).sum();
+    let raw_adv_sum: f64 = prim
+        .text
+        .chars()
+        .map(|c| fonts.ttf_char_advance_for_family(&prim.font, c))
+        .sum();
     let adv_scale = if raw_adv_sum > 1.0e-9 && prim.advance_units.is_finite() {
         prim.advance_units.max(0.1) / raw_adv_sum
     } else {
@@ -7619,7 +7660,7 @@ fn push_text_clipped_split(
     let mut sub_text = String::new();
 
     for ch in prim.text.chars() {
-        let du = (fonts.ttf_char_advance(ch) * adv_scale).max(1.0e-6);
+        let du = (fonts.ttf_char_advance_for_family(&prim.font, ch) * adv_scale).max(1.0e-6);
         let c0 = [
             prim.anchor[0] + prim.basis_u[0] * u_cursor,
             prim.anchor[1] + prim.basis_u[1] * u_cursor,
@@ -7834,7 +7875,7 @@ where
                 rgba: style.rgba,
                 layer_id: style.layer_id,
                 viewport_id: ctx.viewport_id,
-                lwt_01mm: style.lwt_01mm,
+                lwt_01mm: 0,
                 raw_order: order,
                 flags: LINE_FLAG_GLYPH_STROKE | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
                 entity_idx,
@@ -8395,6 +8436,68 @@ fn is_valid_2d_bounds(mn: [f64; 2], mx: [f64; 2]) -> bool {
         && mx[1].abs() < 1.0e15
 }
 
+fn is_valid_paper_bounds(mn: [f64; 2], mx: [f64; 2]) -> bool {
+    const MAX_PAPER_BOUND: f64 = 1.0e12;
+    is_valid_2d_bounds(mn, mx)
+        && mn[0].abs() <= MAX_PAPER_BOUND
+        && mx[0].abs() <= MAX_PAPER_BOUND
+        && mn[1].abs() <= MAX_PAPER_BOUND
+        && mx[1].abs() <= MAX_PAPER_BOUND
+}
+
+fn include_bulge_arc_extrema(
+    a: [f64; 2],
+    b: [f64; 2],
+    bulge: f64,
+    elevation: f64,
+    include_ocs: &mut impl FnMut([f64; 3]),
+) {
+    if !bulge.is_finite() || bulge.abs() <= 1.0e-6 {
+        return;
+    }
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let chord = dx.hypot(dy);
+    if !chord.is_finite() || chord <= 1.0e-9 {
+        return;
+    }
+    let theta = 4.0 * bulge.atan();
+    let half_theta = 0.5 * theta;
+    let sin_half = half_theta.sin();
+    if sin_half.abs() <= 1.0e-9 {
+        return;
+    }
+    let radius = (0.5 * chord / sin_half).abs();
+    if !radius.is_finite() || radius > MAX_SANE_WCS_COORD {
+        return;
+    }
+    let cot_half = half_theta.cos() / sin_half;
+    let mx = 0.5 * (a[0] + b[0]);
+    let my = 0.5 * (a[1] + b[1]);
+    let cx = mx - 0.5 * dy * cot_half;
+    let cy = my + 0.5 * dx * cot_half;
+    let start_ang = (a[1] - cy).atan2(a[0] - cx);
+    let end_ang = start_ang + theta;
+    let (lo, hi) = if theta >= 0.0 {
+        (start_ang, end_ang)
+    } else {
+        (end_ang, start_ang)
+    };
+    let tau = core::f64::consts::TAU;
+    for k in 0..4 {
+        let base = (k as f64) * core::f64::consts::FRAC_PI_2;
+        let turns = ((lo - base) / tau).ceil();
+        let cand = base + turns * tau;
+        if cand >= lo - 1.0e-9 && cand <= hi + 1.0e-9 {
+            include_ocs([
+                cx + radius * cand.cos(),
+                cy + radius * cand.sin(),
+                elevation,
+            ]);
+        }
+    }
+}
+
 fn coarse_layer_visible(
     layer_name: &str,
     depth: usize,
@@ -8514,18 +8617,13 @@ fn collect_entity_coarse_box(
                     };
                     if let Some(ni) = next_idx {
                         let b = vertices[ni];
-                        let dx = b.x - v.x;
-                        let dy = b.y - v.y;
-                        let chord = dx.hypot(dy);
-                        if chord > 1.0e-9 {
-                            let sag = 0.5 * chord * v.bulge.abs();
-                            let mx = 0.5 * (v.x + b.x);
-                            let my = 0.5 * (v.y + b.y);
-                            let nx = -dy / chord * v.bulge.signum();
-                            let ny = dx / chord * v.bulge.signum();
-                            include_ocs([mx + nx * sag, my + ny * sag, *elevation]);
-                            include_ocs([mx - nx * sag, my - ny * sag, *elevation]);
-                        }
+                        include_bulge_arc_extrema(
+                            [v.x, v.y],
+                            [b.x, b.y],
+                            v.bulge,
+                            *elevation,
+                            &mut include_ocs,
+                        );
                     }
                 }
             }
@@ -8561,17 +8659,98 @@ fn collect_entity_coarse_box(
         CadEntityKind::Text {
             ins_pt,
             align_pt,
+            height,
+            rotation_rad,
+            width_factor,
             horiz_align,
             vert_align,
+            raw_text,
             ..
         } => {
             include_ocs(*ins_pt);
-            if *horiz_align != 0 || *vert_align != 0 {
+            let h = if height.is_finite() && *height > 0.0 {
+                *height
+            } else {
+                2.5
+            };
+            let wf = if width_factor.is_finite() && *width_factor > 0.05 {
+                width_factor.clamp(0.05, 20.0)
+            } else {
+                1.0
+            };
+            let chars = raw_text.chars().count().max(1) as f64;
+            let est_w = (chars * h * wf * 0.85).min(MAX_SANE_WCS_COORD * 0.1);
+            let (sr, cr) = if rotation_rad.is_finite() {
+                rotation_rad.sin_cos()
+            } else {
+                (0.0, 1.0)
+            };
+            let anchor = if *horiz_align != 0 || *vert_align != 0 {
                 include_ocs([align_pt[0], align_pt[1], ins_pt[2]]);
+                [align_pt[0], align_pt[1]]
+            } else {
+                [ins_pt[0], ins_pt[1]]
+            };
+            let (x0, x1) = match *horiz_align {
+                1 | 4 => (-0.5 * est_w, 0.5 * est_w),
+                2 => (-est_w, 0.0),
+                _ => (0.0, est_w),
+            };
+            let (y0, y1) = match (*horiz_align, *vert_align) {
+                (4, _) | (_, 2) => (-0.5 * h, 0.5 * h),
+                (_, 3) => (-h, 0.0),
+                _ => (0.0, h),
+            };
+            for [lx, ly] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+                include_ocs([
+                    anchor[0] + lx * cr - ly * sr,
+                    anchor[1] + lx * sr + ly * cr,
+                    ins_pt[2],
+                ]);
             }
         }
-        CadEntityKind::MText { ins_pt, .. } => {
+        CadEntityKind::MText {
+            ins_pt,
+            x_axis_dir,
+            height,
+            rect_width,
+            attachment,
+            raw_text,
+            ..
+        } => {
             include(ins_pt[0], ins_pt[1]);
+            let h = if height.is_finite() && *height > 0.0 {
+                *height
+            } else {
+                2.5
+            };
+            let chars = raw_text.chars().count().max(1) as f64;
+            let w = if rect_width.is_finite() && *rect_width > h * 0.5 {
+                *rect_width
+            } else {
+                (chars * h * 0.85).min(MAX_SANE_WCS_COORD * 0.1)
+            };
+            let approx_lines = (raw_text.matches("\\P").count() + 1) as f64;
+            let total_h = (approx_lines * h * 1.67).min(MAX_SANE_WCS_COORD * 0.1);
+            let rot = x_axis_dir[1].atan2(x_axis_dir[0]);
+            let (sr, cr) = if rot.is_finite() {
+                rot.sin_cos()
+            } else {
+                (0.0, 1.0)
+            };
+            let (x0, x1) = match *attachment {
+                2 | 5 | 8 => (-0.5 * w, 0.5 * w),
+                3 | 6 | 9 => (-w, 0.0),
+                _ => (0.0, w),
+            };
+            let (y0, y1) = match *attachment {
+                1..=3 => (-total_h, 0.0),
+                4..=6 => (-0.5 * total_h, 0.5 * total_h),
+                _ => (0.0, total_h),
+            };
+            for [lx, ly] in [[x0, y0], [x1, y0], [x1, y1], [x0, y1]] {
+                include(ins_pt[0] + lx * cr - ly * sr, ins_pt[1] + lx * sr + ly * cr);
+            }
         }
         CadEntityKind::Wipeout { boundary, .. } => {
             for p in boundary {
@@ -8606,50 +8785,46 @@ fn collect_entity_coarse_box(
             row_spacing,
             ..
         } => {
-            if depth >= 4 {
+            if depth >= MAX_BLOCK_DEPTH {
                 return None;
             }
-            let key = block_name.to_ascii_uppercase();
-            let cache_key = (key.clone(), depth);
+            let blk_entry = doc.blocks.get_key_value(block_name).or_else(|| {
+                doc.blocks.iter().find(|(k, b)| {
+                    k.eq_ignore_ascii_case(block_name) || b.name.eq_ignore_ascii_case(block_name)
+                })
+            });
+            let (resolved_key, blk) = blk_entry?;
+            let cache_key = (resolved_key.clone(), depth);
             let cached = if let Some(&res) = block_cache.get(&cache_key) {
                 res
-            } else if visiting.insert(key.clone()) {
-                let blk_opt = doc.blocks.get(block_name).or_else(|| {
-                    doc.blocks
-                        .values()
-                        .find(|b| b.name.eq_ignore_ascii_case(block_name))
-                });
-                let res = if let Some(blk) = blk_opt {
-                    let mut bmin_x = f64::INFINITY;
-                    let mut bmin_y = f64::INFINITY;
-                    let mut bmax_x = f64::NEG_INFINITY;
-                    let mut bmax_y = f64::NEG_INFINITY;
-                    let mut bprims = 0usize;
-                    for child in &blk.entities {
-                        if let Some(([c0, c1, c2, c3], cp)) = collect_entity_coarse_box(
-                            doc,
-                            child,
-                            layer_index,
-                            block_cache,
-                            visiting,
-                            depth + 1,
-                        ) {
-                            bmin_x = bmin_x.min(c0 - blk.base_pt[0]);
-                            bmin_y = bmin_y.min(c1 - blk.base_pt[1]);
-                            bmax_x = bmax_x.max(c2 - blk.base_pt[0]);
-                            bmax_y = bmax_y.max(c3 - blk.base_pt[1]);
-                            bprims = bprims.saturating_add(cp);
-                        }
+            } else if visiting.insert(resolved_key.clone()) {
+                let mut bmin_x = f64::INFINITY;
+                let mut bmin_y = f64::INFINITY;
+                let mut bmax_x = f64::NEG_INFINITY;
+                let mut bmax_y = f64::NEG_INFINITY;
+                let mut bprims = 0usize;
+                for child in &blk.entities {
+                    if let Some(([c0, c1, c2, c3], cp)) = collect_entity_coarse_box(
+                        doc,
+                        child,
+                        layer_index,
+                        block_cache,
+                        visiting,
+                        depth + 1,
+                    ) {
+                        bmin_x = bmin_x.min(c0 - blk.base_pt[0]);
+                        bmin_y = bmin_y.min(c1 - blk.base_pt[1]);
+                        bmax_x = bmax_x.max(c2 - blk.base_pt[0]);
+                        bmax_y = bmax_y.max(c3 - blk.base_pt[1]);
+                        bprims = bprims.saturating_add(cp);
                     }
-                    if bmin_x.is_finite() && bmax_x.is_finite() {
-                        Some(([bmin_x, bmin_y, bmax_x, bmax_y], bprims.max(1)))
-                    } else {
-                        None
-                    }
+                }
+                let res = if bmin_x.is_finite() && bmax_x.is_finite() {
+                    Some(([bmin_x, bmin_y, bmax_x, bmax_y], bprims.max(1)))
                 } else {
                     None
                 };
-                visiting.remove(&key);
+                visiting.remove(resolved_key);
                 block_cache.insert(cache_key, res);
                 res
             } else {
@@ -8775,37 +8950,25 @@ fn synthesize_default_paper_viewport(
         .or_else(|| doc.layout_meta.get(&layout.block_name.to_ascii_uppercase()));
 
     // 4. Resolve sheet bounds (`lim_min..lim_max` -> `paper_size` -> ISO A3 [0,0,420,297]).
+    let valid_paper_size = meta.and_then(|m| m.paper_size).filter(|&[pw, ph]| {
+        pw.is_finite()
+            && ph.is_finite()
+            && pw > 1.0e-6
+            && ph > 1.0e-6
+            && pw <= 1.0e12
+            && ph <= 1.0e12
+    });
     let (mut sx0, mut sy0, mut sx1, mut sy1, from_limits) = if let Some(m) = meta {
         if let (Some(lmin), Some(lmax)) = (m.lim_min, m.lim_max) {
-            if is_valid_2d_bounds(lmin, lmax) {
+            if is_valid_paper_bounds(lmin, lmax) {
                 (lmin[0], lmin[1], lmax[0], lmax[1], true)
-            } else if let Some([pw, ph]) = m.paper_size {
-                if pw.is_finite()
-                    && ph.is_finite()
-                    && pw > 1.0e-6
-                    && ph > 1.0e-6
-                    && pw < 1.0e15
-                    && ph < 1.0e15
-                {
-                    (0.0, 0.0, pw, ph, false)
-                } else {
-                    (0.0, 0.0, 420.0, 297.0, false)
-                }
-            } else {
-                (0.0, 0.0, 420.0, 297.0, false)
-            }
-        } else if let Some([pw, ph]) = m.paper_size {
-            if pw.is_finite()
-                && ph.is_finite()
-                && pw > 1.0e-6
-                && ph > 1.0e-6
-                && pw < 1.0e15
-                && ph < 1.0e15
-            {
+            } else if let Some([pw, ph]) = valid_paper_size {
                 (0.0, 0.0, pw, ph, false)
             } else {
                 (0.0, 0.0, 420.0, 297.0, false)
             }
+        } else if let Some([pw, ph]) = valid_paper_size {
+            (0.0, 0.0, pw, ph, false)
         } else {
             (0.0, 0.0, 420.0, 297.0, false)
         }
@@ -8815,16 +8978,24 @@ fn synthesize_default_paper_viewport(
 
     // Normalize uninitialized Imperial inch paper limits (e.g. 12x9 in -> 304.8x228.6 mm).
     // Only apply to `lim_min..lim_max` (`from_limits`); `paper_size` (DXF 44/45 / DWG plot size)
-    // is always stored in millimeters per specification.
+    // is always stored in millimeters per specification. When `plot_paper_units` is absent, also
+    // verify the limits don't already match a recorded small mm `paper_size` before scaling by 25.4.
     let raw_w = sx1 - sx0;
     let raw_h = sy1 - sy0;
     let plot_units = meta.and_then(|m| m.plot_paper_units);
+    let matches_mm_paper_size = valid_paper_size.is_some_and(|[pw, ph]| {
+        let same_orient =
+            (raw_w - pw).abs() <= pw * 0.25 + 1.0 && (raw_h - ph).abs() <= ph * 0.25 + 1.0;
+        let swapped =
+            (raw_w - ph).abs() <= ph * 0.25 + 1.0 && (raw_h - pw).abs() <= pw * 0.25 + 1.0;
+        same_orient || swapped
+    });
     let mut scaled_imperial = false;
     if from_limits
         && raw_w > 0.0
         && raw_h > 0.0
         && ((plot_units == Some(0) && raw_w <= 120.0 && raw_h <= 120.0)
-            || (plot_units.is_none() && raw_w <= 48.0 && raw_h <= 48.0))
+            || (plot_units.is_none() && !matches_mm_paper_size && raw_w <= 48.0 && raw_h <= 48.0))
     {
         sx0 *= 25.4;
         sy0 *= 25.4;
@@ -9314,7 +9485,7 @@ fn emit_routed_text(
             rgba,
             layer_id: style.layer_id,
             viewport_id: ctx.viewport_id,
-            lwt_01mm: style.lwt_01mm,
+            lwt_01mm: 0,
             raw_order: order,
             flags: LINE_FLAG_GLYPH_STROKE | if is_aci7 { LINE_FLAG_ACI7 } else { 0 },
             entity_idx,

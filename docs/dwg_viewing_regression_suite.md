@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R16`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R18`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 16 DWG/DXF container, viewing, layout, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R16`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 18 DWG/DXF container, viewing, layout, typography, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R18`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R16`)
+## Verification Matrix (`R01`–`R18`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -30,6 +30,8 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R14` | R2004+ incremental container, `AcDb:Handles` microblocks & completeness breaker | Regression locked | `unpack_r2004_handles_incremental_gaps_stale_hdr_offset_and_large_preview`, `decode_handles_handles_microblock_zero_padding_overwrite_and_strict_framing`, `r14_synthetic_incremental_r2004_dwg_recovers_all_entities_and_trips_circuit_breaker` | `r14_incremental_r2004_dwg_uploads_cleanly_and_missing_model_returns_400` | `R14` E2E spec |
 | `R15` | DWG/DXF `DIMENSION COMMON` OCS affine transform (`*Dnnn`) & `encoder_version = 3` | Regression locked | `r15_decode_dimension_parses_r2000_r2010_and_r2018_common_transform`, `r15_dxf_dimension_preserves_clone_ins_pt_ocs_rotation_and_extrusion`, `r15_nested_block_dimension_transform_closes_coordinates` | `r15_nested_block_dimension_positions_lines_and_search_inside_plan` | `R15 + R16` E2E spec |
 | `R16` | Multi-anonymous `*Paper_Space`, strict `$PEXT`, multi-sheet extents & uninitialized default Paper viewport | Regression locked | `r16_dwg_disambiguates_duplicate_paper_space_blocks_strict_pext_and_layout_meta`, `r16_dxf_parses_tilemode_strict_pext_and_layout_plot_limits_extents`, `r16_multi_sheet_insert_strip_extents_and_uninitialized_paper_viewport_synthesis` | `r16_uninitialized_paper_layout_normalizes_imperial_sheet_and_synthesizes_viewport` | `R15 + R16` E2E spec |
+| `R17` | Three-tier SHX/BigFont metrics (`0x20`, GB/T 14691, ISOCP, `txt.shx`) & glyph-stroke hairline | Regression locked | `r17_three_tier_shx_and_bigfont_metrics_avoid_double_compression`, `r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance` | `r17_bigfont_space_gb_narrow_metrics_and_glyph_stroke_hairline` | `R17` E2E spec |
+| `R18` | TrueType Cap-Height (`upm/capHeight`), `MTEXT` line spacing, `\P\P` table clearance, `TXT0` family/style & `U+25CB` circle guard | Regression locked | `r18_dxf_style_acad_xdata_isolates_annotative_and_parses_1071_and_mtext_spacing`, `r18_truetype_cap_height_inline_bold_italic_and_mtext_spacing_modes`, `r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance` (+ `@xcad/sdk` `cjk-typography-atlas.test.ts`) | `r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgrade` | `R18` E2E spec |
 
 ---
 
@@ -62,7 +64,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 - **Input Conditions**:
   - ASCII dimension strings (`"2400*5300"`) using a TrueType CJK style (`width_factor = 0.7`, `height = 500`), mirrored `INSERT` blocks containing SHX and TrueType text with `$MIRRTEXT = 0`, and an `INSERT` carrying both visible (`flags = 0`) and hidden (`flags = 1`) `ATTRIB` entities under `$ATTMODE = 1`.
 - **Mathematical & Rendering Invariants**:
-  - Proportional half-width ASCII advance keeps `"2400*5300"` bounded strictly below `3.6 * H` (`~1608` units at `H = 500`), preventing adjacent-bay spillover.
+  - Proportional half-width ASCII advance under TrueType Cap-Height (`SimHei 256/178`) keeps standard `TEXT` `"2400*5300"` bounded strictly inside a `2400 mm` bay (`~2265 mm`, vs SHX `~2992 mm` spillover), while custom AEC single-line `em_height` text stays in `1400..1850 mm` (`2.8..3.7 * H`).
   - Under `$MIRRTEXT = 0`, every rendered text quad preserves positive upright determinant (`det(basis_u, basis_v) > 0`, `basis_u.x > 0`, `basis_v.y > 0`).
   - Under `$ATTMODE = 1`, hidden attributes (`flags & 1 != 0`) are excluded from both `TXT0` rendering and `SRH0` search results, while visible attributes remain rendered and searchable.
 
@@ -157,14 +159,33 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - Zero-span `$PEXTMIN/$PEXTMAX` normalizes to `None`; multi-sheet horizontal `INSERT` strips retain all sheets while rejecting distant outliers (`R01` & `R07` zero regression).
   - Uninitialized `0`-viewport Paper Space layouts normalize Imperial `12×9 in` limits to `304.8×228.6 mm` and synthesize 1 centered default Model viewport (`0.88×` inset or valid `±25%` `ext_min..ext_max`, `1.02×` robust Model fit), while preserving intentionally blank `TILEMODE == 0` `*PAPER_SPACE` sheets.
 
+### `R17` — Three-Tier SHX/BigFont Metrics (`0x20`, GB/T 14691, ISOCP, `txt.shx`) & Glyph-Stroke Hairline
+- **Input Conditions**:
+  - `TEXT` entities referencing Chinese BigFont styles (`simplex.shx` + `hztxt.shx`), GB/T 14691 narrow styles (`gbenor.shx` + `gbcbig.shx`), `isocp.shx`, and compact `txt.shx`, hosted on heavy lineweight layers (`0.50 mm`), including tightly spaced adjacent labels (`"27/19"` + `"℃"`, `"计算电流"` + `"300A"`) and Tier-1 registered binary `.shx` faces.
+- **Mathematical & Rendering Invariants**:
+  - Unmounted Chinese BigFont ASCII space (`0x20`) measures `64 / 127 H`, GB narrow BigFont measures `99 / 136 H` (`FangSong` family hint; `hztxt`/`tssdchn`/`khz*` emit `SimHei` hint), `gbenor`/`gbeitc` digits average `0.5628 H`, `isocp*`/`isoct*` average `0.67536 H`, and `txt.shx` averages `0.65 H`.
+  - Tier-1 registered native `.shx` faces bypass Tier-2 narrow scaling (zero double compression).
+  - Every `LIN0` record carrying `LINE_FLAG_GLYPH_STROKE` forces `lwt_01mm = 0` (hairline) regardless of layer lineweight while non-glyph geometry preserves layer lineweight.
+
+### `R18` — TrueType Cap-Height (`upm / capHeight`), `MTEXT` Line Spacing, `\P\P` Table Clearance & `TXT0` Family/Style Metadata
+- **Input Conditions**:
+  - `STYLE` tables carrying `"ACAD"` XData (`1000` TrueType family + `1071` bold `0x0200_0000` / italic `0x0100_0000`) alongside `AcadAnnotative` XData, `TEXT` with `'○'` (`U+25CB`) / `'℃'` (`U+2103`), custom AEC single-line text isolated to `1.0 em`, and `MTEXT` with `73=1` (`AtLeast`) / `73=2` (`Exact`), `44` line-spacing factor, `\P\P` blank paragraph rows, and inline `\f<Family>|b1|i1;` overrides, plus a stale `encoder_version = 3` SQLite cache row.
+- **Mathematical & Rendering Invariants**:
+  - Standard TrueType `TEXT`/`MTEXT`/`ATTRIB` scale by `upm / capHeight` (`SimHei` `256/178`, `SimSun` `256/179`, `Microsoft YaHei` `2048/1506`), closing `7`-char `SimHei` date `"二○二六年一月"` (`H=282.5208, wf=1.2`) to `3413 ± 25 mm`, while custom AEC single-line text remains at `1.0 em`.
+  - `'○'` and `'℃'` route fullwidth to `TXT0`; `TXT0` populates `font_off`/`font_len` (canonical family name) and `decor_flags` (`TEXT_DECOR_BOLD = 0x08`, `TEXT_DECOR_ITALIC = 0x10`); halfwidth Katakana/forms (`U+FF61..=U+FFDC`, `U+FFE8..=U+FFEE`) retain `0.5 em` metrics.
+  - `MTEXT` `Exact` steps by `(5 / 3) * H * f`, `AtLeast` TrueType CJK steps by `(325 / 179) * H * f` (inheriting active TrueType CJK pitch on blank `\P\P` rows and sizing each gap from the row being placed), clearing embedded table Y-bands with `0` `TXT0`/`SRH0` full-box hits, and stale `encoder_version = 3` layouts automatically re-vectorize to `CURRENT_XCF_ENCODER_VERSION = 4`.
+
 ---
 
 ## Running the Regression Suite
 
 ```bash
-# Layer 1: Vectorizer & AEC unit/integration tests
+# Layer 1: DWG/DXF container, vectorizer, SDK & AEC unit/integration tests
+cargo nextest run -p xcad-dwg-sandbox --lib
+cargo nextest run -p xcad-vectorizer --lib
 cargo nextest run --package xcad-vectorizer --test qa_viewing_parity
 cargo nextest run --package xcad-dwg-sandbox --test aec_qa_parity
+pnpm --filter @xcad/sdk test
 
 # Layer 2: Full xcad-server HTTP + PackStore + XCF1 + SRH0 regression suite
 cargo nextest run --package xcad-server --test dwg_viewing_regression

@@ -411,11 +411,25 @@ fn truetype_cjk_style_uses_halfwidth_proportional_ascii_metrics() {
     let (_hdr, scene, _) =
         XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode");
     let width_mm = scene.head.wcs_extents[2] - scene.head.wcs_extents[0];
-    // Expected ≈ 4.595 * 0.7 * 500 ≈ 1608.25 mm (≈ 3.22 * H), fitting cleanly inside a 2400 mm bay!
+    // Standard TEXT under Cap Height (`SimHei` 256/178): 9 * 0.5 * 0.7 * 500 * (256/178) ~= 2265 mm,
+    // strictly inside a 2400 mm bay (vs SHX ~2992 mm spillover).
     assert!(
-        width_mm > 2.8 * h && width_mm < 3.6 * h,
-        "TrueType CJK ASCII width should be ~3.22*H (~1608mm), got {width_mm} mm ({:.2}*H)",
+        width_mm > 2150.0 && width_mm < 2350.0,
+        "TrueType CJK standard TEXT Cap-Height ASCII width should be ~2265mm (< 2400mm bay), got {width_mm} mm ({:.2}*H)",
         width_mm / h
+    );
+
+    // Companion 1.0 em custom-AEC single-line text check: tagging handle 401/402 as `em_height`
+    // keeps "2400*5300" strictly in 1400..1850 mm (2.8..3.7 * H).
+    doc.em_height_text_handles.insert(401);
+    doc.em_height_text_handles.insert(402);
+    let em_layouts = vectorize_document(&doc).expect("vectorize cjk ttf em_height");
+    let (_, em_scene, _) =
+        XcfScene::decode_with_analytic(&em_layouts[0].xcf_raw_bytes).expect("decode em");
+    let em_width_mm = em_scene.head.wcs_extents[2] - em_scene.head.wcs_extents[0];
+    assert!(
+        em_width_mm > 2.8 * h && em_width_mm < 3.7 * h,
+        "custom AEC 1.0 em single-line text must stay in 1400..1850 mm (2.8..3.7*H), got {em_width_mm} mm"
     );
 }
 
@@ -5827,5 +5841,537 @@ fn r16_paper_viewport_synthesis_guards_off_viewport_mm_paper_size_depth_cache_an
     assert!(
         (vp_tx - 5_000.0).abs() < 10.0,
         "expected synthesized viewport view_center_dcs.x near elevation 5000.0, got {vp_tx}"
+    );
+}
+
+#[test]
+fn r16_followup_bulge_arc_extrema_text_bounds_and_huge_paper_guard() {
+    // 1. Semi-circular LwPolyline (bulge = 1.0 from [0,0] -> [1000,0]) reaches arc apex y = -500.
+    //    Synthesized Paper viewport must fit the arc apex, not just endpoints y = 0.
+    let mut arc_doc = CadDocument::new("dxf");
+    arc_doc.header.tilemode = 1;
+    arc_doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                10,
+                CadEntityKind::LwPolyline {
+                    closed: false,
+                    plinegen: false,
+                    elevation: 0.0,
+                    const_width: 0.0,
+                    vertices: vec![
+                        CadPolylineVertex {
+                            x: 0.0,
+                            y: 0.0,
+                            bulge: 1.0,
+                        },
+                        CadPolylineVertex {
+                            x: 1_000.0,
+                            y: 0.0,
+                            bulge: 0.0,
+                        },
+                    ],
+                },
+            )],
+        },
+        CadLayout {
+            name: "HugePaper".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: Vec::new(),
+        },
+        CadLayout {
+            name: "TinyMmNoUnits".to_string(),
+            block_name: "*Paper_Space0".to_string(),
+            is_paper: true,
+            tab_order: 2,
+            entities: Vec::new(),
+        },
+    ];
+    // Huge paper bounds (> 1e12) must fall back to ISO A3 [0, 0, 420, 297].
+    arc_doc.layout_meta.insert(
+        "HUGEPAPER".to_string(),
+        xcad_dwg_sandbox::CadLayoutMeta {
+            lim_min: Some([0.0, 0.0]),
+            lim_max: Some([1.0e20, 1.0e20]),
+            ..xcad_dwg_sandbox::CadLayoutMeta::default()
+        },
+    );
+    // No-plot-units layout whose limits match recorded mm paper_size [12, 9] must NOT multiply by 25.4.
+    arc_doc.layout_meta.insert(
+        "TINYMMNOUNITS".to_string(),
+        xcad_dwg_sandbox::CadLayoutMeta {
+            paper_size: Some([12.0, 9.0]),
+            plot_paper_units: None,
+            lim_min: Some([0.0, 0.0]),
+            lim_max: Some([12.0, 9.0]),
+            ..xcad_dwg_sandbox::CadLayoutMeta::default()
+        },
+    );
+
+    let layouts = vectorize_document(&arc_doc).expect("vectorize bulge/paper follow-up");
+    let (_, huge_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode HugePaper");
+    assert_eq!(huge_scene.viewports.len(), 1);
+    let huge_ext = huge_scene.head.wcs_extents;
+    assert!(
+        (huge_ext[2] - huge_ext[0] - 420.0).abs() < 1.0
+            && (huge_ext[3] - huge_ext[1] - 297.0).abs() < 1.0,
+        "huge paper bounds (> 1e12) must fall back to ISO A3 [420x297], got {huge_ext:?}"
+    );
+    let vcy = huge_scene.viewports[0].view_center_dcs[1];
+    assert!(
+        (vcy - (-250.0)).abs() < 20.0,
+        "bulge=1.0 semicircle [0,0]->[1000,0] must include arc apex y=-500 (center y~-250), got {vcy}"
+    );
+
+    let (_, tiny_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[2].xcf_raw_bytes).expect("decode TinyMmNoUnits");
+    let tiny_ext = tiny_scene.head.wcs_extents;
+    assert!(
+        (tiny_ext[2] - tiny_ext[0] - 12.0).abs() < 0.5
+            && (tiny_ext[3] - tiny_ext[1] - 9.0).abs() < 0.5,
+        "no-plot-units limits matching recorded mm paper_size [12, 9] must NOT scale by 25.4, got {tiny_ext:?}"
+    );
+
+    // 2. Text-only Model Space must produce valid coarse bounds and synthesize a centered viewport.
+    let mut txt_doc = CadDocument::new("dxf");
+    txt_doc.header.tilemode = 1;
+    txt_doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![make_entity(
+                20,
+                CadEntityKind::Text {
+                    ins_pt: [2_000.0, 3_000.0, 0.0],
+                    align_pt: [2_000.0, 3_000.0],
+                    height: 200.0,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "Standard".to_string(),
+                    raw_text: "TEXT_ONLY_MODEL".to_string(),
+                },
+            )],
+        },
+        CadLayout {
+            name: "Layout1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: Vec::new(),
+        },
+    ];
+    let txt_layouts = vectorize_document(&txt_doc).expect("vectorize text-only model");
+    let (_, txt_paper, _) =
+        XcfScene::decode_with_analytic(&txt_layouts[1].xcf_raw_bytes).expect("decode txt paper");
+    assert_eq!(txt_paper.viewports.len(), 1);
+    let tvp = &txt_paper.viewports[0];
+    assert!(
+        tvp.view_center_dcs[0] > 2_000.0 && (tvp.view_center_dcs[1] - 3_100.0).abs() < 100.0,
+        "text-only model must center synthesized viewport over text bounds, got {:?}",
+        tvp.view_center_dcs
+    );
+}
+
+#[test]
+fn r17_r18_vectorizer_glyph_hairline_gb_narrow_and_mtext_table_clearance() {
+    let mut doc = CadDocument::new("dxf");
+    doc.layers.push(xcad_dwg_sandbox::CadLayer {
+        name: "HEAVY_TEXT".to_string(),
+        lineweight: xcad_dwg_sandbox::CadLineweight::from_hundredths_mm(50),
+        ..xcad_dwg_sandbox::CadLayer::default()
+    });
+    doc.styles.push(CadTextStyle {
+        name: "GB_NARROW".to_string(),
+        font_file: "gbenor.shx".to_string(),
+        bigfont_file: "gbcbig.shx".to_string(),
+        width_factor: 0.7,
+        oblique_rad: 0.0,
+    });
+    doc.styles.push(CadTextStyle {
+        name: "SONG_BOLD".to_string(),
+        font_file: "".to_string(),
+        bigfont_file: "".to_string(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "SONG_BOLD".to_string(),
+        xcad_dwg_sandbox::CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimSun".to_string(),
+        },
+    );
+    doc.style_font_flags.insert(
+        "SONG_BOLD".to_string(),
+        xcad_dwg_sandbox::CadTextStyleFontFlags {
+            bold: true,
+            italic: true,
+        },
+    );
+    doc.styles.push(CadTextStyle {
+        name: "HEI_STD".to_string(),
+        font_file: "".to_string(),
+        bigfont_file: "".to_string(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "HEI_STD".to_string(),
+        xcad_dwg_sandbox::CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimHei".to_string(),
+        },
+    );
+
+    let mut frame_line = make_entity(
+        1,
+        CadEntityKind::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [2_000.0, 0.0, 0.0],
+        },
+    );
+    frame_line.common.layer = "HEAVY_TEXT".to_string();
+
+    // Adjacent GB narrow label + "℃" placed tightly after expected narrow width.
+    let mut temp_num = make_entity(
+        2,
+        CadEntityKind::Text {
+            ins_pt: [100.0, 100.0, 0.0],
+            align_pt: [100.0, 100.0],
+            height: 250.0,
+            rotation_rad: 0.0,
+            width_factor: 0.7,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "GB_NARROW".to_string(),
+            raw_text: "27/19".to_string(),
+        },
+    );
+    temp_num.common.layer = "HEAVY_TEXT".to_string();
+
+    let mut temp_unit = make_entity(
+        3,
+        CadEntityKind::Text {
+            ins_pt: [650.0, 100.0, 0.0],
+            align_pt: [650.0, 100.0],
+            height: 250.0,
+            rotation_rad: 0.0,
+            width_factor: 0.7,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "GB_NARROW".to_string(),
+            raw_text: "℃".to_string(),
+        },
+    );
+    temp_unit.common.layer = "HEAVY_TEXT".to_string();
+
+    // MTEXT on SONG_BOLD (SimSun, bold+italic) with 4 blank \P rows clearing an embedded table Y-band [8600..9200].
+    let mtext_ent = make_entity(
+        4,
+        CadEntityKind::MText {
+            ins_pt: [5_000.0, 10_000.0, 0.0],
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: 120.0,
+            rect_width: 4_000.0,
+            attachment: 1,
+            style: "SONG_BOLD".to_string(),
+            raw_text: r"表前段落说明\P表前第二行\P\P\P\P\P表后段落说明".to_string(),
+        },
+    );
+
+    // Standard TEXT vs custom AEC em-height TEXT on identical SimHei style.
+    let std_hei = make_entity(
+        5,
+        CadEntityKind::Text {
+            ins_pt: [100.0, 2_000.0, 0.0],
+            align_pt: [100.0, 2_000.0],
+            height: 300.0,
+            rotation_rad: 0.0,
+            width_factor: 1.0,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "HEI_STD".to_string(),
+            raw_text: "2400*5300".to_string(),
+        },
+    );
+    let aec_hei = make_entity(
+        6,
+        CadEntityKind::Text {
+            ins_pt: [100.0, 2_600.0, 0.0],
+            align_pt: [100.0, 2_600.0],
+            height: 300.0,
+            rotation_rad: 0.0,
+            width_factor: 1.0,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "HEI_STD".to_string(),
+            raw_text: "2400*5300".to_string(),
+        },
+    );
+    doc.em_height_text_handles.insert(6);
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![frame_line, temp_num, temp_unit, mtext_ent, std_hei, aec_hei],
+    }];
+
+    let bundles = xcad_vectorizer::vectorize_document_bundles(
+        &doc,
+        &xcad_vectorizer::VectorizeOptions::default(),
+    )
+    .expect("vectorize R17/R18");
+    let scene = &bundles[0].primary_scene;
+    let search = &bundles[0].search_scene;
+
+    // 1. Hairline enforcement: every LINE_FLAG_GLYPH_STROKE has lwt_01mm == 0 while normal frame keeps 50.
+    let mut glyph_stroke_count = 0usize;
+    let mut frame_stroke_count = 0usize;
+    for l in &scene.lines {
+        if (((l.order_and_flags >> 24) as u8) & xcad_core::LINE_FLAG_GLYPH_STROKE) != 0 {
+            glyph_stroke_count += 1;
+            assert_eq!(
+                l.lwt_01mm, 0,
+                "LINE_FLAG_GLYPH_STROKE must always force lwt_01mm = 0 on heavy layers"
+            );
+        } else {
+            frame_stroke_count += 1;
+            assert_eq!(l.lwt_01mm, 50, "non-glyph frame line must keep layer lwt");
+        }
+    }
+    assert!(glyph_stroke_count > 0 && frame_stroke_count == 1);
+
+    // 2. "27/19" (gbenor) must clear "℃" (x=650) cleanly with positive gap, and "℃" carries FangSong hint.
+    let find_run = |needle: &str| {
+        search
+            .search_runs
+            .iter()
+            .find(|r| {
+                std::str::from_utf8(
+                    &search.strings[r.text_off as usize..(r.text_off + r.text_len) as usize],
+                )
+                .unwrap()
+                    == needle
+            })
+            .unwrap_or_else(|| panic!("expected search run {needle:?}"))
+    };
+    let ox = search.head.origin_f64[0];
+    let r_num = find_run("27/19");
+    let r_deg = find_run("℃");
+    let gap = (ox + f64::from(r_deg.bbox_rte[0])) - (ox + f64::from(r_num.bbox_rte[2]));
+    assert!(
+        gap > 10.0,
+        "gbenor narrow '27/19' must clear '℃' with positive gap, got {gap:.2}"
+    );
+    let deg_txt = scene
+        .texts
+        .iter()
+        .find(|t| {
+            std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap()
+                == "℃"
+        })
+        .expect("expected '℃' in TXT0");
+    let deg_font = std::str::from_utf8(
+        &scene.strings[deg_txt.font_off as usize..(deg_txt.font_off + deg_txt.font_len) as usize],
+    )
+    .unwrap();
+    assert_eq!(deg_font, "FangSong");
+
+    // 3. SONG_BOLD MTEXT carries font="SimSun", bold+italic flags, and 0 TXT0/SRH0 full-box hits inside table Y-band [8760..9600].
+    let oy = scene.head.origin_f64[1];
+    let mtext_runs: Vec<_> = scene
+        .texts
+        .iter()
+        .filter(|t| {
+            let txt = std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap();
+            txt.contains("表前") || txt.contains("表后")
+        })
+        .collect();
+    assert_eq!(mtext_runs.len(), 3);
+    for t in &mtext_runs {
+        let fam = std::str::from_utf8(
+            &scene.strings[t.font_off as usize..(t.font_off + t.font_len) as usize],
+        )
+        .unwrap();
+        assert_eq!(fam, "SimSun");
+        assert_eq!(
+            t.decor_flags,
+            xcad_core::TEXT_DECOR_BOLD | xcad_core::TEXT_DECOR_ITALIC
+        );
+        let y0 = oy + f64::from(t.anchor_rte[1]);
+        let y1 = y0 + f64::from(t.basis_v[1]);
+        assert!(
+            y1 <= 8_760.0 || y0 >= 9_600.0,
+            "MTEXT full glyph box [{y0:.2}..{y1:.2}] must clear embedded table Y-band [8760..9600]"
+        );
+    }
+
+    // 4. Custom AEC em-height TEXT (handle 6) stays ~1.0 em while standard SimHei TEXT (handle 5) scales by 256/178.
+    let runs_2400: Vec<_> = search
+        .search_runs
+        .iter()
+        .filter(|r| {
+            std::str::from_utf8(
+                &search.strings[r.text_off as usize..(r.text_off + r.text_len) as usize],
+            )
+            .unwrap()
+                == "2400*5300"
+        })
+        .collect();
+    assert_eq!(runs_2400.len(), 2);
+    let (w_std, w_aec) = if runs_2400[0].bbox_rte[1] < runs_2400[1].bbox_rte[1] {
+        (
+            f64::from(runs_2400[0].bbox_rte[2] - runs_2400[0].bbox_rte[0]),
+            f64::from(runs_2400[1].bbox_rte[2] - runs_2400[1].bbox_rte[0]),
+        )
+    } else {
+        (
+            f64::from(runs_2400[1].bbox_rte[2] - runs_2400[1].bbox_rte[0]),
+            f64::from(runs_2400[0].bbox_rte[2] - runs_2400[0].bbox_rte[0]),
+        )
+    };
+    assert!(
+        (w_aec - 1_350.0).abs() < 15.0 && (w_std / w_aec - (256.0 / 178.0)).abs() < 0.03,
+        "AEC EmHeight text must stay 1.0 em (~1350) while standard SimHei scales by 256/178 (w_std={w_std:.1}, w_aec={w_aec:.1})"
+    );
+}
+
+#[test]
+fn r02_r18_xclip_split_simsun_matches_srh0_family_advances() {
+    // Under SimSun (fixed 0.5 em ASCII), "Wi" occupies [0..0.5 em] ('W') and [0.5..1.0 em] ('i').
+    // Under Noto proportional metrics, 'W' would take ~0.775 em so a clip slit starting at 0.65 em
+    // would wrongly retain 'W' in TXT0 while SRH0 excludes 'W'. Both channels MUST agree ("i").
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "SONG".to_string(),
+        font_file: "".to_string(),
+        bigfont_file: "".to_string(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "SONG".to_string(),
+        xcad_dwg_sandbox::CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimSun".to_string(),
+        },
+    );
+    let h = 100.0;
+    let em = h * (256.0 / 179.0);
+    doc.blocks.insert(
+        "SIMSUN_CLIP_BLK".to_string(),
+        CadBlock {
+            name: "SIMSUN_CLIP_BLK".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![make_entity(
+                1,
+                CadEntityKind::Text {
+                    ins_pt: [0.0, 0.0, 0.0],
+                    align_pt: [0.0, 0.0],
+                    height: h,
+                    rotation_rad: 0.0,
+                    width_factor: 1.0,
+                    oblique_rad: 0.0,
+                    horiz_align: 0,
+                    vert_align: 0,
+                    style: "SONG".to_string(),
+                    raw_text: "Wi".to_string(),
+                },
+            )],
+        },
+    );
+    let ins = make_entity(
+        2,
+        CadEntityKind::Insert {
+            block_name: "SIMSUN_CLIP_BLK".to_string(),
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            num_cols: 1,
+            num_rows: 1,
+            col_spacing: 0.0,
+            row_spacing: 0.0,
+            attribs: Vec::new(),
+        },
+    );
+    // Clip rectangle covers [0.65*em .. 1.2*em] so 'W' ([0..0.5*em]) is completely outside,
+    // while 'i' ([0.5*em..1.0*em]) intersects cleanly.
+    doc.insert_spatial_filters.insert(
+        2,
+        CadSpatialFilter {
+            boundary: vec![[0.65 * em, -50.0], [1.2 * em, 250.0]],
+            clip_enabled: true,
+            inverted: false,
+            inv_orig_blk_row12: IDENTITY_ROW12,
+            to_clip_row12: IDENTITY_ROW12,
+        },
+    );
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![ins],
+    }];
+
+    let bundles = xcad_vectorizer::vectorize_document_bundles(
+        &doc,
+        &xcad_vectorizer::VectorizeOptions::default(),
+    )
+    .expect("vectorize SimSun XCLIP");
+    let scene = &bundles[0].primary_scene;
+    let search = &bundles[0].search_scene;
+
+    let txt0: String = scene
+        .texts
+        .iter()
+        .map(|t| {
+            std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    let srh0: String = search
+        .search_runs
+        .iter()
+        .map(|r| {
+            std::str::from_utf8(
+                &search.strings[r.text_off as usize..(r.text_off + r.text_len) as usize],
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        txt0, "i",
+        "XCLIP split on SimSun 'Wi' at 0.65 em must exclude 'W' and keep only 'i' in TXT0"
+    );
+    assert_eq!(
+        srh0, txt0,
+        "TXT0 and SRH0 must agree identically after family-aware XCLIP splitting"
     );
 }

@@ -350,9 +350,9 @@ pub fn decode_handles(
                         )));
                     }
                     let idx = ordered_slots.len();
+                    ordered_slots.push(Some((last_handle, off)));
                     map.insert(last_handle, off);
                     order_pos.insert(last_handle, idx);
-                    ordered_slots.push(Some((last_handle, off)));
                     if (map.len() & 0xFFF) == 0 {
                         check_deadline(deadline, "AcDb:Handles decode")?;
                     }
@@ -360,9 +360,26 @@ pub fn decode_handles(
             } else if last_handle != 0 {
                 // Keep `ordered_slots` and `order_pos` strictly consistent with `map` when a later
                 // microblock overwrites a previously valid handle with an out-of-range offset.
+                // Never recycle tombstoned slots ahead of surviving handles (which would scramble
+                // legacy POLYLINE/INSERT traversal order); instead compact tombstones in place
+                // when they outnumber live entries.
                 map.remove(&last_handle);
                 if let Some(old_idx) = order_pos.remove(&last_handle) {
                     ordered_slots[old_idx] = None;
+                    if ordered_slots.len() > order_pos.len().saturating_mul(2).saturating_add(64) {
+                        let mut write_idx = 0usize;
+                        for read_idx in 0..ordered_slots.len() {
+                            if let Some((h, off)) = ordered_slots[read_idx] {
+                                if write_idx != read_idx {
+                                    ordered_slots[write_idx] = Some((h, off));
+                                    ordered_slots[read_idx] = None;
+                                }
+                                order_pos.insert(h, write_idx);
+                                write_idx += 1;
+                            }
+                        }
+                        ordered_slots.truncate(write_idx);
+                    }
                 }
                 if !invalid_handles.contains(&last_handle) {
                     if map.len().saturating_add(invalid_handles.len()) >= limit {
@@ -1316,5 +1333,29 @@ mod tests {
         );
         assert_eq!(ov_idx.ordered.len(), ov_idx.map.len());
         assert_eq!(ov_idx.invalid_offset_count, 1);
+
+        // 7. Repeated valid -> invalid -> valid toggling must preserve traversal order
+        //    (re-added handles append AFTER surviving entries, never moving ahead of them)
+        //    and compact tombstones cleanly across many toggles.
+        let mut toggle_buf = Vec::new();
+        push_block(&mut toggle_buf, &[0x10, 0x08, 0x20, 0x08]); // 0x10->8, 0x30->16
+        push_block(&mut toggle_buf, &[0x10, 0xC8, 0x01]); // 0x10 -> invalid (200)
+        push_block(&mut toggle_buf, &[0x10, 0x20]); // 0x10 -> valid again (32)
+                                                    // Trigger tombstone compaction (> 64 tombstones) while keeping 0x30 ahead of 0x10.
+        for _ in 0..70 {
+            push_block(&mut toggle_buf, &[0x10, 0xC8, 0x01]);
+            push_block(&mut toggle_buf, &[0x10, 0x20]);
+        }
+        push_block(&mut toggle_buf, &[]);
+        let tog_idx = decode_handles(&make_container(toggle_buf), 100, None)
+            .expect("valid->invalid->valid toggle must succeed");
+        assert_eq!(tog_idx.map.get(&0x10), Some(&32));
+        assert_eq!(tog_idx.map.get(&0x30), Some(&16));
+        assert_eq!(
+            tog_idx.ordered,
+            vec![(0x30, 16), (0x10, 32)],
+            "re-added handle 0x10 must stay ordered AFTER surviving handle 0x30"
+        );
+        assert_eq!(tog_idx.invalid_offset_count, 0);
     }
 }

@@ -1,4 +1,4 @@
-import { GlyphAtlas } from './glyph-atlas.js';
+import { GlyphAtlas, normalizeCanonicalFontFamily } from './glyph-atlas.js';
 import {
   CLIP_FRAG_SRC,
   CLIP_VERT_SRC,
@@ -196,6 +196,7 @@ export class SharedGpuContext {
   private readonly contextRestoredListeners = new Set<() => void>();
   private readonly atlasInvalidatedListeners = new Set<() => void>();
   private readonly sharedBytesCallbacks = new Set<(key: string, bytes: number) => void>();
+  private readonly registeredWebFonts = new Map<string, string>();
 
   private readonly onCanvasContextLostBound: (ev: Event) => void;
   private readonly onCanvasContextRestoredBound: () => void;
@@ -468,6 +469,20 @@ export class SharedGpuContext {
         this.emitSharedBytes('glyph-atlas', bytes);
       },
     );
+    for (const [canonicalName, cssFamily] of this.registeredWebFonts) {
+      this.glyphAtlas.registerWebFontFamily(canonicalName, cssFamily);
+    }
+  }
+
+  /** Registers a dynamic WebFont family on the shared `GlyphAtlas` (preserved across WebGL context restore). */
+  registerWebFontFamily(canonicalName: string, cssFamily: string): void {
+    const canon = normalizeCanonicalFontFamily(canonicalName);
+    const trimmedCss = cssFamily.trim();
+    if (!canon || !trimmedCss) return;
+    this.registeredWebFonts.set(canon.toLowerCase(), trimmedCss);
+    if (!this.disposed) {
+      this.glyphAtlas.registerWebFontFamily(canon, trimmedCss);
+    }
   }
 
   /** Handles browser `webglcontextlost` event (`preventDefault()` enables automatic restore). */

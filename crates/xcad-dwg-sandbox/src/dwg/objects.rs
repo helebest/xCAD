@@ -416,6 +416,20 @@ impl DwgObjectStore {
         release: DwgRelease,
         legacy_enc: &'static Encoding,
     ) -> String {
+        self.extract_style_ttf_info(style, release, legacy_enc).0
+    }
+
+    /// Resolves `ACAD` EED TrueType family name (`1000`) and `LOGFONT` bold/italic flags (`1071`)
+    /// strictly from `"ACAD"` application EED blocks, isolating non-font apps (e.g. `AcadAnnotative`).
+    #[must_use]
+    pub fn extract_style_ttf_info(
+        &self,
+        style: &DecodedStyle,
+        release: DwgRelease,
+        legacy_enc: &'static Encoding,
+    ) -> (String, crate::ir::CadTextStyleFontFlags) {
+        let mut family = String::new();
+        let mut flags = crate::ir::CadTextStyleFontFlags::default();
         for block in &style.eed {
             let Some(app_name) = self.appids.get(&block.app_handle) else {
                 continue;
@@ -442,7 +456,7 @@ impl DwgObjectStore {
                             }
                             let slice = &raw[pos..pos + byte_len];
                             pos += byte_len;
-                            if units > 0 {
+                            if units > 0 && family.is_empty() {
                                 let mut u16s = Vec::with_capacity(units);
                                 for ch in slice.as_chunks::<2>().0 {
                                     let u = u16::from_le_bytes(*ch);
@@ -453,7 +467,7 @@ impl DwgObjectStore {
                                 }
                                 let fam = String::from_utf16_lossy(&u16s).trim().to_string();
                                 if !fam.is_empty() {
-                                    return fam;
+                                    family = fam;
                                 }
                             }
                         } else {
@@ -468,7 +482,7 @@ impl DwgObjectStore {
                             }
                             let slice = &raw[pos..pos + len];
                             pos += len;
-                            if len > 0 {
+                            if len > 0 && family.is_empty() {
                                 let trimmed = match slice.iter().position(|&b| b == 0) {
                                     Some(p) => &slice[..p],
                                     None => slice,
@@ -476,7 +490,7 @@ impl DwgObjectStore {
                                 let (decoded, _, _) = legacy_enc.decode(trimmed);
                                 let fam = decoded.trim().to_string();
                                 if !fam.is_empty() {
-                                    return fam;
+                                    family = fam;
                                 }
                             }
                         }
@@ -522,17 +536,32 @@ impl DwgObjectStore {
                         pos += 2;
                     }
                     71 => {
-                        // 32-bit integer
+                        // 32-bit integer (group 1071: LOGFONT bold=0x02000000, italic=0x01000000)
                         if pos + 4 > raw.len() {
                             break;
                         }
+                        let raw_flags = u32::from_le_bytes([
+                            raw[pos],
+                            raw[pos + 1],
+                            raw[pos + 2],
+                            raw[pos + 3],
+                        ]);
                         pos += 4;
+                        if (raw_flags & 0x0200_0000) != 0 {
+                            flags.bold = true;
+                        }
+                        if (raw_flags & 0x0100_0000) != 0 {
+                            flags.italic = true;
+                        }
                     }
                     _ => break,
                 }
             }
+            if !family.is_empty() {
+                break;
+            }
         }
-        String::new()
+        (family, flags)
     }
 
     /// Resolves an `INSERT`'s `xdic_handle -> ACAD_FILTER -> SPATIAL -> SPATIAL_FILTER`

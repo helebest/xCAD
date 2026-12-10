@@ -894,6 +894,7 @@ pub fn decode_block_entities(
     in_paper_space: bool,
     seen: &mut HashSet<u64>,
     polyline_vertex_widths: &mut BTreeMap<u64, Vec<[f64; 2]>>,
+    mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
     budget: &mut DecodeBudget,
 ) -> Result<Vec<CadEntity>, SandboxError> {
     let Some(bh) = ctx.store.blocks.get(block_idx) else {
@@ -922,6 +923,7 @@ pub fn decode_block_entities(
                     &mut vp_seq,
                     seen,
                     polyline_vertex_widths,
+                    mtext_line_spacing,
                     budget,
                 ))? {
                     budget.charge_decoded_entities(&decoded)?;
@@ -958,6 +960,7 @@ pub fn decode_block_entities(
                         &mut vp_seq,
                         seen,
                         polyline_vertex_widths,
+                        mtext_line_spacing,
                         budget,
                     ))?
                 {
@@ -998,6 +1001,7 @@ pub fn decode_block_entities(
                     &mut vp_seq,
                     seen,
                     polyline_vertex_widths,
+                    mtext_line_spacing,
                     budget,
                 ))? {
                     budget.charge_decoded_entities(&decoded)?;
@@ -1034,6 +1038,7 @@ pub fn decode_block_entities(
                     &mut vp_seq,
                     seen,
                     polyline_vertex_widths,
+                    mtext_line_spacing,
                     budget,
                 ))? {
                     budget.charge_decoded_entities(&decoded)?;
@@ -1057,6 +1062,7 @@ pub(crate) fn decode_entity_frame(
     vp_seq: &mut i16,
     seen: &mut HashSet<u64>,
     polyline_vertex_widths: &mut BTreeMap<u64, Vec<[f64; 2]>>,
+    mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
     budget: &mut DecodeBudget,
 ) -> Result<Vec<CadEntity>, SandboxError> {
     let (entities, _next) = decode_entity_frame_with_next(
@@ -1069,6 +1075,7 @@ pub(crate) fn decode_entity_frame(
         vp_seq,
         seen,
         polyline_vertex_widths,
+        mtext_line_spacing,
         budget,
     )?;
     Ok(entities)
@@ -1085,6 +1092,7 @@ fn decode_entity_frame_with_next(
     vp_seq: &mut i16,
     seen: &mut HashSet<u64>,
     polyline_vertex_widths: &mut BTreeMap<u64, Vec<[f64; 2]>>,
+    mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
     budget: &mut DecodeBudget,
 ) -> Result<(Vec<CadEntity>, u64), SandboxError> {
     let capture_preview = matches!(
@@ -1147,7 +1155,14 @@ fn decode_entity_frame_with_next(
             vec![decode_text(ctx, frame, &hdr, in_paper_space, block_key)?]
         }
         DwgObjectKind::MText => {
-            vec![decode_mtext(ctx, frame, &hdr, in_paper_space, block_key)?]
+            vec![decode_mtext(
+                ctx,
+                frame,
+                &hdr,
+                in_paper_space,
+                block_key,
+                mtext_line_spacing,
+            )?]
         }
         DwgObjectKind::Attrib => {
             match decode_attrib_entity(ctx, frame, &hdr, in_paper_space, block_key)? {
@@ -1876,6 +1891,7 @@ fn decode_mtext(
     hdr: &CommonEntityHeader,
     in_paper_space: bool,
     block_key: &str,
+    mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
 ) -> Result<CadEntity, SandboxError> {
     let ins_pt = frame.dat.read_3bd()?;
     let extrusion = frame.dat.read_3bd()?;
@@ -1892,6 +1908,25 @@ fn decode_mtext(
     let raw_text = frame
         .dat
         .read_text(ctx.release, frame.str_dat.as_mut(), ctx.legacy_enc)?;
+    if frame.dat.remaining_bits() >= 4 {
+        if let (Ok(raw_ls_style), Ok(raw_ls_factor)) = (frame.dat.read_bs(), frame.dat.read_bd()) {
+            let ls_style = if raw_ls_style == 2 { 2 } else { 1 };
+            let ls_factor = if raw_ls_factor.is_finite() && raw_ls_factor > 0.0 {
+                raw_ls_factor.clamp(0.25, 4.0)
+            } else {
+                1.0
+            };
+            if frame.handle != 0 && (ls_style != 1 || (ls_factor - 1.0).abs() > 1.0e-6) {
+                mtext_line_spacing.insert(
+                    frame.handle,
+                    crate::ir::CadMTextLineSpacing {
+                        style: ls_style,
+                        factor: ls_factor,
+                    },
+                );
+            }
+        }
+    }
     let style_handle = if frame.hdl_dat.remaining_bits() >= 8 {
         frame.hdl_dat.read_h()?.resolve(frame.handle)
     } else {
@@ -2409,7 +2444,12 @@ fn parse_dimension_common(
         [0.0, 0.0, 1.0]
     };
     let _text_midpt = frame.dat.read_2rd()?;
-    let _elevation = frame.dat.read_bd()?;
+    let raw_elevation = frame.dat.read_bd()?;
+    let elevation = if raw_elevation.is_finite() {
+        raw_elevation
+    } else {
+        0.0
+    };
     let _flags_1 = frame.dat.read_rc()?;
     let _user_text = frame
         .dat
@@ -2457,7 +2497,7 @@ fn parse_dimension_common(
         } else {
             0.0
         },
-        0.0,
+        elevation,
     ];
     Ok(DimensionTransform {
         extrusion,
@@ -3843,6 +3883,7 @@ mod tests {
             .expect("model space block");
         let mut seen = HashSet::new();
         let mut widths = BTreeMap::new();
+        let mut mtext_ls = BTreeMap::new();
         let mut budget = DecodeBudget::new(None, 100_000, 64 * 1024 * 1024);
         let entities = decode_block_entities(
             &ctx,
@@ -3853,6 +3894,7 @@ mod tests {
             false,
             &mut seen,
             &mut widths,
+            &mut mtext_ls,
             &mut budget,
         )
         .expect("decode mspace");
@@ -3905,6 +3947,7 @@ mod tests {
             .expect("paper space block");
         let mut seen = HashSet::new();
         let mut widths = BTreeMap::new();
+        let mut mtext_ls = BTreeMap::new();
         let mut budget = DecodeBudget::new(None, 100_000, 64 * 1024 * 1024);
         let entities = decode_block_entities(
             &ctx,
@@ -3915,6 +3958,7 @@ mod tests {
             true,
             &mut seen,
             &mut widths,
+            &mut mtext_ls,
             &mut budget,
         )
         .expect("decode pspace");
@@ -4700,8 +4744,8 @@ mod tests {
             // text_midpt (2RD)
             dw.write_rd(120.0);
             dw.write_rd(45.0);
-            // elevation (BD)
-            dw.write_bd(0.0);
+            // elevation (BD) -> propagates into clone_ins_pt.z
+            dw.write_bd(5.5);
             // flags_1 (RC)
             dw.write_rc(0x20);
             // user_text: TV inline for < R2007, TU in str_dat for R2007+
@@ -4798,6 +4842,7 @@ mod tests {
                     assert_eq!(block_name, "*D63#55");
                     assert!((ins_pt[0] - (-16850.648538)).abs() < 1e-6);
                     assert!((ins_pt[1] - 12202.406535).abs() < 1e-6);
+                    assert!((ins_pt[2] - 5.5).abs() < 1e-9);
                     assert!((scale[0] - 1.0).abs() < 1e-9);
                     assert!((scale[1] - 2.0).abs() < 1e-9);
                     assert!((scale[2] - 1.0).abs() < 1e-9);
