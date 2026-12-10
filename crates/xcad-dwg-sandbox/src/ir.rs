@@ -1,6 +1,6 @@
 //! Unified CAD intermediate representation (IR) shared by the DWG WASI sandbox and DXF parser.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// Structured error returned by container sniffing, DXF parsing, DWG sandbox, or SHX VM.
@@ -688,6 +688,31 @@ pub struct CadTextStyleMeta {
     pub ttf_family: String,
 }
 
+/// Optional TrueType bold/italic flags parsed from `STYLE` `"ACAD"` XData group `1071`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CadTextStyleFontFlags {
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// `MTEXT` line-spacing parameters (`73`: `1=AtLeast`, `2=Exact`; `44`: factor `0.25..=4.0`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CadMTextLineSpacing {
+    /// `1` = AtLeast (default), `2` = Exact.
+    pub style: u16,
+    /// Line spacing factor (default `1.0`, clamped to `0.25..=4.0`).
+    pub factor: f64,
+}
+
+impl Default for CadMTextLineSpacing {
+    fn default() -> Self {
+        Self {
+            style: 1,
+            factor: 1.0,
+        }
+    }
+}
+
 /// Complex embedded shape or text element inside an `LTYPE` pattern definition.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CadComplexLinetypeElement {
@@ -746,6 +771,13 @@ pub struct CadDocument {
     pub polyline_vertex_widths: BTreeMap<u64, Vec<[f64; 2]>>,
     /// Uppercase layout block name (or layout name) -> plot/limits/extents metadata.
     pub layout_meta: BTreeMap<String, CadLayoutMeta>,
+    /// Uppercase `STYLE` name -> TrueType bold/italic flags from `"ACAD"` XData `1071`.
+    pub style_font_flags: BTreeMap<String, CadTextStyleFontFlags>,
+    /// `MTEXT` entity handle -> explicit line spacing style (`73`) & factor (`44`).
+    pub mtext_line_spacing: BTreeMap<u64, CadMTextLineSpacing>,
+    /// Handles of custom AEC single-line text entities whose height is defined in `1.0 em`
+    /// rather than TrueType Cap-Height (`upm / capHeight`).
+    pub em_height_text_handles: BTreeSet<u64>,
 }
 
 impl CadDocument {
@@ -770,6 +802,9 @@ impl CadDocument {
             linetype_complex_elements: BTreeMap::new(),
             polyline_vertex_widths: BTreeMap::new(),
             layout_meta: BTreeMap::new(),
+            style_font_flags: BTreeMap::new(),
+            mtext_line_spacing: BTreeMap::new(),
+            em_height_text_handles: BTreeSet::new(),
         }
     }
 

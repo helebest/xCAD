@@ -1,13 +1,36 @@
 //! Mixed Latin/CJK single-channel text routing (`LIN0 ⊕ TXT0`) with `ttf-parser` `hmtx` metrics,
 //! `±85°` oblique shear clamping, `TEXT` `72/73` alignment, `MTEXT` `1..9` attachment, and `StackStyle`.
 
+use std::collections::HashMap;
 use std::path::Path;
 use ttf_parser::Face;
+use xcad_core::{
+    TEXT_DECOR_BOLD, TEXT_DECOR_ITALIC, TEXT_DECOR_OVERLINE, TEXT_DECOR_STRIKETHROUGH,
+    TEXT_DECOR_UNDERLINE,
+};
 use xcad_dwg_sandbox::{
     build_xcad_simplex_shx, decode_mtext, decode_single_line_text,
-    decode_single_line_text_for_font, is_cjk_char, wrap_mtext_block, DecodedTextBlock,
-    DecodedTextSpan, ShxEvalState, ShxFont, StackStyle,
+    decode_single_line_text_for_font, is_cjk_char, wrap_mtext_block_with_measure,
+    CadMTextLineSpacing, DecodedTextBlock, DecodedTextSpan, InlineStyle, ShxEvalState, ShxFont,
+    StackStyle, REBAR_ALT_PUA_BASE, REBAR_PUA_BASE, STEEL_SECTION_ALT_PUA_BASE,
+    STEEL_SECTION_PUA_BASE,
 };
+
+/// Standard Chinese BigFont ASCII space (`0x20`) advance (`64 / 127 H`).
+pub const BIGFONT_SPACE_ADVANCE_NORM: f64 = 64.0 / 127.0;
+/// GB/T 14691 narrow Chinese BigFont (`gbcbig`/`gbhzfs`/`chineset`) horizontal ratio (`99 / 136`).
+pub const GB_NARROW_CJK_RATIO: f64 = 99.0 / 136.0;
+/// GB/T 14691 B-type narrow Latin SHX (`gbenor`/`gbeitc`) digit average advance (`0.5628 H`).
+pub const GB_NARROW_LATIN_DIGIT_AVG: f64 = 0.5628;
+/// ISO narrow Latin SHX (`isocp*`/`isoct*`) digit average advance (`0.67536 H`).
+pub const ISO_NARROW_LATIN_DIGIT_AVG: f64 = 0.67536;
+/// Compact `txt`/`txt.shx` ASCII digit average advance (`0.65 H`).
+pub const TXT_COMPACT_LATIN_DIGIT_AVG: f64 = 0.65;
+/// Nominal CAD `MTEXT` line pitch (`5 / 3 H`).
+pub const MTEXT_NOMINAL_LINE_PITCH: f64 = 5.0 / 3.0;
+/// TrueType CJK (`SimSun`/`FangSong`/`KaiTi` etc.) `AtLeast` glyph-envelope line pitch
+/// (`(5 / 3) * (195 / 179) = 325 / 179 ≈ 1.81564 H`).
+pub const MTEXT_TT_CJK_ATLEAST_PITCH: f64 = 325.0 / 179.0;
 
 /// Maximum permitted oblique shear angle in degrees (`±85°`).
 pub const MAX_OBLIQUE_DEG: f64 = 85.0;
@@ -59,11 +82,201 @@ pub struct RoutedTtfRun {
     pub color_aci_override: Option<u8>,
 }
 
-/// Font resources shared across a vectorization pass (open SHX + SIL OFL CJK TTF).
+/// Registered Tier-1 TrueType / OpenType binary font face.
+#[derive(Clone, Debug)]
+struct RegisteredTtfFont {
+    bytes: Vec<u8>,
+    face_index: u32,
+    cap_height_ratio: f64,
+}
+
+/// Height interpretation mode for TrueType fonts (`CapHeight` for standard `TEXT`/`MTEXT`/`ATTRIB`,
+/// `EmHeight` = `1.0 em` for custom AEC single-line text and complex linetype symbols).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontHeightMode {
+    #[default]
+    CapHeight,
+    EmHeight,
+}
+
+/// Complete style specification passed from the vectorizer into text layout & routing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TextStyleInput<'a> {
+    pub font_file: &'a str,
+    pub bigfont_file: &'a str,
+    pub ttf_family: &'a str,
+    pub bold: bool,
+    pub italic: bool,
+    pub height_mode: FontHeightMode,
+    pub codepage_enc: Option<&'static xcad_dwg_sandbox::Encoding>,
+}
+
+/// Three-tier font resource resolver shared across a vectorization pass:
+/// - **Tier 1**: registered binary font pools (`shx_pool` / `ttf_pool`, zero double compression on
+///   native narrow fonts);
+/// - **Tier 2**: built-in standard CAD numeric metric profiles (`BigFont`, `GB/T 14691`, `ISOCP`,
+///   `txt.shx`, TrueType `upm / capHeight`);
+/// - **Tier 3**: bundled open assets (`xcad-simplex.shx` + `NotoSansSC-xCAD` metrics).
 pub struct TextFontResources {
     pub shx_font: ShxFont,
+    shx_ref_digit_avg: f64,
+    shx_pool: HashMap<String, ShxFont>,
+    ttf_pool: HashMap<String, RegisteredTtfFont>,
     cjk_ttf_bytes: Option<Vec<u8>>,
     pub cjk_font_name: String,
+}
+
+fn measure_shx_digit_average(font: &ShxFont) -> f64 {
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for d in b'0'..=b'9' {
+        if let Some(g) = font.eval_glyph(u32::from(d)) {
+            if g.advance.is_finite() && g.advance > 0.05 {
+                sum += g.advance;
+                count += 1;
+            }
+        }
+    }
+    if count > 0 {
+        sum / (count as f64)
+    } else {
+        0.79
+    }
+}
+
+fn normalize_font_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    stem.trim().to_ascii_lowercase()
+}
+
+/// Normalizes a raw TrueType font filename or family name to a canonical cross-platform family.
+#[must_use]
+pub fn canonical_ttf_family(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let stem = normalize_font_stem(trimmed);
+    match stem.as_str() {
+        "simsun" | "nsimsun" | "stsong" | "宋体" | "新宋体" => "SimSun".to_string(),
+        "simhei" | "stheiti" | "黑体" => "SimHei".to_string(),
+        "fangsong" | "simfang" | "fangsong_gb2312" | "stfangso" | "仿宋" | "仿宋_gb2312" => {
+            "FangSong".to_string()
+        }
+        "kaiti" | "simkai" | "kaiti_gb2312" | "stkaiti" | "楷体" | "楷体_gb2312" => {
+            "KaiTi".to_string()
+        }
+        "msyh" | "msyhbd" | "microsoft yahei" | "微软雅黑" => "Microsoft YaHei".to_string(),
+        "deng" | "dengb" | "dengl" | "dengxian" | "等线" => "DengXian".to_string(),
+        "arial" | "arialbd" | "ariali" | "arialbi" => "Arial".to_string(),
+        "times" | "timesbd" | "timesi" | "timesbi" | "times new roman" => {
+            "Times New Roman".to_string()
+        }
+        "cour" | "courbd" | "couri" | "courbi" | "courier new" | "courier" => {
+            "Courier New".to_string()
+        }
+        "tahoma" | "tahomabd" => "Tahoma".to_string(),
+        "verdana" | "verdanab" | "verdanai" | "verdanaz" => "Verdana".to_string(),
+        _ => match lower.as_str() {
+            "simsun" | "nsimsun" | "宋体" | "新宋体" => "SimSun".to_string(),
+            "simhei" | "黑体" => "SimHei".to_string(),
+            "fangsong" | "仿宋" | "仿宋_gb2312" => "FangSong".to_string(),
+            "kaiti" | "楷体" | "楷体_gb2312" => "KaiTi".to_string(),
+            "microsoft yahei" | "微软雅黑" => "Microsoft YaHei".to_string(),
+            "dengxian" | "等线" => "DengXian".to_string(),
+            "noto sans sc" | "notosanssc-xcad" => "NotoSansSC-xCAD".to_string(),
+            _ => {
+                // Strip directory path and font file extensions (.ttf/.ttc/.otf/.woff/.woff2/.shx)
+                // while preserving original family name casing.
+                let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+                let cleaned = if let Some((head, ext)) = base.rsplit_once('.') {
+                    if matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "ttf" | "ttc" | "otf" | "woff" | "woff2" | "shx"
+                    ) && !head.trim().is_empty()
+                    {
+                        head.trim()
+                    } else {
+                        base
+                    }
+                } else {
+                    base
+                };
+                cleaned.to_string()
+            }
+        },
+    }
+}
+
+/// Built-in Tier-2 TrueType `unitsPerEm / capHeight` ratio for standard CAD TrueType families.
+#[must_use]
+pub fn builtin_ttf_cap_height_ratio(canonical_family: &str) -> f64 {
+    match canonical_family {
+        "SimSun" | "NSimSun" => 256.0 / 179.0,
+        "FangSong" => 256.0 / 175.0,
+        "SimHei" | "KaiTi" => 256.0 / 178.0,
+        "Microsoft YaHei" => 2048.0 / 1506.0,
+        "DengXian" => 2048.0 / 1456.0,
+        "Arial" | "Tahoma" | "Verdana" => 2048.0 / 1466.0,
+        "Times New Roman" => 2048.0 / 1356.0,
+        "Courier New" => 2048.0 / 1170.0,
+        "NotoSansSC-xCAD" => 1.0,
+        _ => 256.0 / 183.0,
+    }
+}
+
+fn is_cjk_ttf_family(canonical_family: &str) -> bool {
+    matches!(
+        canonical_family,
+        "SimSun"
+            | "NSimSun"
+            | "SimHei"
+            | "FangSong"
+            | "KaiTi"
+            | "Microsoft YaHei"
+            | "DengXian"
+            | "NotoSansSC-xCAD"
+    )
+}
+
+fn is_fixed_halfwidth_cjk_ttf(canonical_family: &str) -> bool {
+    matches!(
+        canonical_family,
+        "SimSun" | "NSimSun" | "SimHei" | "FangSong" | "KaiTi"
+    )
+}
+
+fn is_gb_narrow_bigfont_stem(stem: &str) -> bool {
+    matches!(stem, "gbcbig" | "gbhzfs" | "chineset")
+}
+
+fn is_hei_bigfont_stem(stem: &str) -> bool {
+    stem.starts_with("hztxt") || stem.starts_with("tssdchn") || stem.starts_with("khz")
+}
+
+fn narrow_latin_target_digit_avg(stem: &str) -> Option<f64> {
+    match stem {
+        "gbenor" | "gbeitc" => Some(GB_NARROW_LATIN_DIGIT_AVG),
+        "isocp" | "isocp2" | "isocp3" | "isocpeur" | "isoct" | "isoct2" | "isoct3" | "isocteur" => {
+            Some(ISO_NARROW_LATIN_DIGIT_AVG)
+        }
+        "txt" => Some(TXT_COMPACT_LATIN_DIGIT_AVG),
+        _ => None,
+    }
+}
+
+fn is_engineering_pua_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (REBAR_PUA_BASE..=REBAR_PUA_BASE + 9).contains(&cp)
+        || (REBAR_ALT_PUA_BASE..=REBAR_ALT_PUA_BASE + 9).contains(&cp)
+        || (STEEL_SECTION_PUA_BASE..=STEEL_SECTION_PUA_BASE + 8).contains(&cp)
+        || (STEEL_SECTION_ALT_PUA_BASE..=STEEL_SECTION_ALT_PUA_BASE + 8).contains(&cp)
 }
 
 impl Default for TextFontResources {
@@ -73,8 +286,7 @@ impl Default for TextFontResources {
 }
 
 impl TextFontResources {
-    /// Loads `assets/fonts-open/xcad-simplex.shx` and uses the compiled compact Noto Sans SC
-    /// per-mille metrics table (`cjk_metrics_table.rs`) with graceful fallback.
+    /// Loads `assets/fonts-open/xcad-simplex.shx` and initializes the 3-tier font resolver.
     #[must_use]
     pub fn load_open_assets() -> Self {
         let shx_font = locate_open_asset("xcad-simplex.shx")
@@ -83,18 +295,63 @@ impl TextFontResources {
             .unwrap_or_else(|| {
                 ShxFont::parse(&build_xcad_simplex_shx()).expect("built-in simplex SHX is valid")
             });
+        let shx_ref_digit_avg = measure_shx_digit_average(&shx_font);
 
         Self {
             shx_font,
+            shx_ref_digit_avg,
+            shx_pool: HashMap::new(),
+            ttf_pool: HashMap::new(),
             cjk_ttf_bytes: None,
             cjk_font_name: "NotoSansSC-xCAD".to_string(),
         }
     }
 
-    /// Reads the normalized horizontal advance (`hmtx` advance / `units_per_em`) of `ch`:
-    /// 1. Custom uploaded TrueType font via `ttf-parser` when attached;
-    /// 2. Compiled compact Noto Sans SC Regular (400) `hmtx` metrics table (`< 8 KiB`);
-    /// 3. Standard fallback (`1.0 em` for CJK ideographs, `0.62 em` otherwise).
+    /// Registers a Tier-1 binary `.shx` / BigFont face by filename or stem (e.g. `"gbenor.shx"`,
+    /// `"gbcbig"`). Native registered fonts bypass Tier-2 narrow scaling (zero double compression).
+    pub fn register_shx_font(&mut self, name: &str, font: ShxFont) {
+        let stem = normalize_font_stem(name);
+        if !stem.is_empty() {
+            self.shx_pool.insert(stem, font);
+        }
+    }
+
+    /// Registers a Tier-1 binary `.ttf`/`.ttc`/`.otf` face by family name, measuring its exact
+    /// `unitsPerEm / capHeight` ratio via `ttf-parser` (`'A'` -> `'M'` -> `'H'` -> `OS/2`).
+    pub fn register_ttf_font(&mut self, family: &str, bytes: Vec<u8>, face_index: u32) -> bool {
+        let Ok(face) = Face::parse(&bytes, face_index) else {
+            return false;
+        };
+        let upem = f64::from(face.units_per_em().max(1));
+        let cap_h = ['A', 'M', 'H']
+            .into_iter()
+            .find_map(|c| {
+                face.glyph_index(c)
+                    .and_then(|gid| face.glyph_bounding_box(gid))
+                    .map(|bb| f64::from(bb.y_max))
+                    .filter(|&y| y > 0.0)
+            })
+            .or_else(|| face.capital_height().map(f64::from).filter(|&y| y > 0.0))
+            .unwrap_or(upem);
+        let cap_height_ratio = (upem / cap_h).clamp(0.5, 3.0);
+        let canon = canonical_ttf_family(family);
+        let key = canon.to_ascii_lowercase();
+        if key.is_empty() {
+            return false;
+        }
+        self.ttf_pool.insert(
+            key,
+            RegisteredTtfFont {
+                bytes,
+                face_index,
+                cap_height_ratio,
+            },
+        );
+        true
+    }
+
+    /// Reads the normalized horizontal advance (`hmtx` advance / `units_per_em`) of `ch` using
+    /// Tier-3 / legacy default CJK metrics (`NotoSansSC-xCAD`).
     #[must_use]
     pub fn ttf_char_advance(&self, ch: char) -> f64 {
         if let Some(bytes) = &self.cjk_ttf_bytes {
@@ -120,6 +377,62 @@ impl TextFontResources {
         }
     }
 
+    /// Reads the normalized horizontal advance (`advance / em`) for `ch` under a specific canonical
+    /// TrueType family (`Tier 1 ttf_pool -> Tier 2 built-in CAD profile -> Tier 3 NotoSansSC`).
+    #[must_use]
+    pub fn ttf_char_advance_for_family(&self, canonical_family: &str, ch: char) -> f64 {
+        let key = canonical_family.to_ascii_lowercase();
+        if let Some(reg) = self.ttf_pool.get(&key) {
+            if let Ok(face) = Face::parse(&reg.bytes, reg.face_index) {
+                let upem = f64::from(face.units_per_em().max(1));
+                if let Some(gid) = face.glyph_index(ch) {
+                    if let Some(adv) = face.glyph_hor_advance(gid) {
+                        let norm = f64::from(adv) / upem;
+                        if norm.is_finite() && norm > 0.05 {
+                            return norm;
+                        }
+                    }
+                }
+            }
+        }
+        let cp = ch as u32;
+        // Honour Halfwidth Katakana / Halfwidth Forms (`U+FF61..=U+FFDC`, `U+FFE8..=U+FFEE`)
+        // from the metrics table BEFORE fullwidth CJK / fixed-halfwidth-family fallbacks.
+        if (0xFF61..=0xFFDC).contains(&cp) || (0xFFE8..=0xFFEE).contains(&cp) {
+            return self.ttf_char_advance(ch);
+        }
+        if is_cjk_char(ch) {
+            return 1.0;
+        }
+        if (0x20..=0x7E).contains(&cp) {
+            if is_fixed_halfwidth_cjk_ttf(canonical_family) {
+                return 0.5;
+            }
+            if canonical_family == "Courier New" {
+                return 0.60;
+            }
+        } else if cp > 0x7E && is_fixed_halfwidth_cjk_ttf(canonical_family) {
+            // GB18030 CJK TrueType families (SimSun/SimHei/FangSong/KaiTi) render non-ASCII
+            // typographic symbols (° ± × ≤ ≥ — “ ” … ～) on a full 1.0 em square.
+            return 1.0;
+        }
+        self.ttf_char_advance(ch)
+    }
+
+    /// Resolves the TrueType `upm / capHeight` scaling factor for `canonical_family` under
+    /// `height_mode` (`Tier 1 ttf_pool -> Tier 2 built-in CAD profile`).
+    #[must_use]
+    pub fn ttf_em_scale(&self, canonical_family: &str, height_mode: FontHeightMode) -> f64 {
+        if height_mode == FontHeightMode::EmHeight {
+            return 1.0;
+        }
+        let key = canonical_family.to_ascii_lowercase();
+        if let Some(reg) = self.ttf_pool.get(&key) {
+            return reg.cap_height_ratio;
+        }
+        builtin_ttf_cap_height_ratio(canonical_family)
+    }
+
     /// Returns `true` if `ch` must be routed to `LIN0` (SHX) rather than `TXT0` (TTF/CJK).
     /// This predicate enforces strict XOR (`LIN0 ⊕ TXT0`) per character.
     #[must_use]
@@ -135,20 +448,274 @@ impl TextFontResources {
     /// metrics instead of wide monospaced SHX strokes.
     #[must_use]
     pub fn routes_to_shx_with_mode(&self, ch: char, prefer_ttf_ascii: bool) -> bool {
+        if is_engineering_pua_char(ch) {
+            return self.shx_font.has_glyph(ch as u32);
+        }
         if prefer_ttf_ascii && (0x20..=0x7E).contains(&(ch as u32)) {
             return false;
         }
         self.routes_to_shx(ch)
     }
+}
 
-    fn measure_char_advance(&self, ch: char, prefer_ttf_ascii: bool) -> f64 {
-        if self.routes_to_shx_with_mode(ch, prefer_ttf_ascii) {
-            self.shx_font
+/// Resolved per-span typography channel & scaling parameters derived from `TextStyleInput` +
+/// optional inline `\f<Family>|b|i;` override.
+struct ResolvedSpanFont<'a> {
+    is_truetype: bool,
+    canonical_family: String,
+    em_scale: f64,
+    shx_primary: &'a ShxFont,
+    shx_bigfont: Option<&'a ShxFont>,
+    bigfont_blocks_ascii: bool,
+    latin_x_scale: f64,
+    cjk_x_scale: f64,
+    use_bigfont_space: bool,
+    bold: bool,
+    italic: bool,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+}
+
+impl<'a> ResolvedSpanFont<'a> {
+    fn resolve(
+        fonts: &'a TextFontResources,
+        base: &TextStyleInput<'_>,
+        inline: &InlineStyle,
+    ) -> Self {
+        let bold = inline.bold.unwrap_or(base.bold);
+        let italic = inline.italic.unwrap_or(base.italic);
+        let codepage_enc = base
+            .codepage_enc
+            .unwrap_or_else(|| xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"));
+
+        // Determine if inline `\f...;` overrides the style font.
+        if let Some(ov_raw) = inline
+            .font
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let ov_lower = ov_raw.to_ascii_lowercase();
+            if ov_lower.ends_with(".shx") {
+                return Self::resolve_shx(fonts, ov_raw, "", bold, italic, codepage_enc);
+            }
+            if ov_lower.ends_with(".ttf")
+                || ov_lower.ends_with(".ttc")
+                || ov_lower.ends_with(".otf")
+                || !ov_raw.contains('.')
+                || is_truetype_cjk_style(ov_raw, "")
+            {
+                let fam = canonical_ttf_family(ov_raw);
+                let em_scale = fonts.ttf_em_scale(&fam, base.height_mode);
+                return Self {
+                    is_truetype: true,
+                    canonical_family: fam,
+                    em_scale,
+                    shx_primary: &fonts.shx_font,
+                    shx_bigfont: None,
+                    bigfont_blocks_ascii: false,
+                    latin_x_scale: 1.0,
+                    cjk_x_scale: 1.0,
+                    use_bigfont_space: false,
+                    bold,
+                    italic,
+                    codepage_enc,
+                };
+            }
+        }
+
+        // Base style check: TrueType vs SHX + BigFont.
+        let is_tt = is_truetype_cjk_style(base.font_file, base.ttf_family)
+            && (base.bigfont_file.trim().is_empty());
+        if is_tt {
+            let raw_fam = if !base.ttf_family.trim().is_empty() {
+                base.ttf_family
+            } else {
+                base.font_file
+            };
+            let fam = canonical_ttf_family(raw_fam);
+            let em_scale = fonts.ttf_em_scale(&fam, base.height_mode);
+            return Self {
+                is_truetype: true,
+                canonical_family: fam,
+                em_scale,
+                shx_primary: &fonts.shx_font,
+                shx_bigfont: None,
+                bigfont_blocks_ascii: false,
+                latin_x_scale: 1.0,
+                cjk_x_scale: 1.0,
+                use_bigfont_space: false,
+                bold,
+                italic,
+                codepage_enc,
+            };
+        }
+
+        Self::resolve_shx(
+            fonts,
+            base.font_file,
+            base.bigfont_file,
+            bold,
+            italic,
+            codepage_enc,
+        )
+    }
+
+    fn resolve_shx(
+        fonts: &'a TextFontResources,
+        font_file: &str,
+        bigfont_file: &str,
+        bold: bool,
+        italic: bool,
+        codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    ) -> Self {
+        let p_stem = normalize_font_stem(font_file);
+        let b_stem = normalize_font_stem(bigfont_file);
+
+        // Tier 1 primary SHX lookup: if native font is registered, NEVER apply Tier 2 narrow scale.
+        let (shx_primary, latin_x_scale) = if let Some(native_shx) = fonts.shx_pool.get(&p_stem) {
+            (native_shx, 1.0)
+        } else {
+            let scale = narrow_latin_target_digit_avg(&p_stem)
+                .map(|target| target / fonts.shx_ref_digit_avg.max(0.1))
+                .unwrap_or(1.0);
+            (&fonts.shx_font, scale)
+        };
+
+        let is_gb_narrow = is_gb_narrow_bigfont_stem(&b_stem) || is_gb_narrow_bigfont_stem(&p_stem);
+
+        // Tier 1 BigFont lookup: native registered BigFont bypasses 99/136 compression.
+        let (shx_bigfont, cjk_x_scale, bigfont_blocks_ascii) = if !b_stem.is_empty() {
+            if let Some(native_bf) = fonts.shx_pool.get(&b_stem) {
+                (Some(native_bf), 1.0, is_gb_narrow)
+            } else {
+                (
+                    None,
+                    if is_gb_narrow {
+                        GB_NARROW_CJK_RATIO
+                    } else {
+                        1.0
+                    },
+                    false,
+                )
+            }
+        } else {
+            (
+                None,
+                if is_gb_narrow {
+                    GB_NARROW_CJK_RATIO
+                } else {
+                    1.0
+                },
+                false,
+            )
+        };
+
+        let canonical_family = if is_gb_narrow {
+            "FangSong".to_string()
+        } else if is_hei_bigfont_stem(&b_stem) || is_hei_bigfont_stem(&p_stem) {
+            "SimHei".to_string()
+        } else {
+            fonts.cjk_font_name.clone()
+        };
+
+        // Standard Chinese BigFont (unmounted, non-GB-narrow, non-narrow-Latin) uses 64/127 H space.
+        let use_bigfont_space = shx_bigfont.is_none()
+            && !b_stem.is_empty()
+            && !is_gb_narrow
+            && narrow_latin_target_digit_avg(&p_stem).is_none();
+
+        Self {
+            is_truetype: false,
+            canonical_family,
+            em_scale: 1.0,
+            shx_primary,
+            shx_bigfont,
+            bigfont_blocks_ascii,
+            latin_x_scale,
+            cjk_x_scale,
+            use_bigfont_space,
+            bold,
+            italic,
+            codepage_enc,
+        }
+    }
+
+    /// Resolves the glyph code inside a Tier-1 registered BigFont by first encoding `ch` with the
+    /// active DBCS drawing codepage (e.g. GB18030 `'中'` -> `0xD6D0`) before falling back to
+    /// direct Unicode scalar lookup for Unicode-keyed BigFonts.
+    fn lookup_bigfont_code(&self, ch: char) -> Option<u32> {
+        let bf = self.shx_bigfont?;
+        let cp = ch as u32;
+        if cp < 0x20 || (self.bigfont_blocks_ascii && cp <= 0x7E) {
+            return None;
+        }
+        let mut utf8 = [0u8; 4];
+        let s = ch.encode_utf8(&mut utf8);
+        let (encoded, _, had_unmappable) = self.codepage_enc.encode(s);
+        if !had_unmappable {
+            let dbcs_code = match encoded.as_ref() {
+                [b0, b1] => Some((u32::from(*b0) << 8) | u32::from(*b1)),
+                [b0] => Some(u32::from(*b0)),
+                _ => None,
+            };
+            if let Some(code) = dbcs_code {
+                if bf.has_glyph(code) {
+                    return Some(code);
+                }
+            }
+        }
+        if bf.has_glyph(cp) {
+            return Some(cp);
+        }
+        None
+    }
+
+    fn routes_to_shx(&self, ch: char) -> bool {
+        if is_engineering_pua_char(ch) {
+            return self.shx_primary.has_glyph(ch as u32);
+        }
+        if self.is_truetype {
+            return false;
+        }
+        if self.lookup_bigfont_code(ch).is_some() {
+            return true;
+        }
+        if is_cjk_char(ch) {
+            return false;
+        }
+        self.shx_primary.has_glyph(ch as u32)
+    }
+
+    fn measure_char_world_advance(
+        &self,
+        fonts: &TextFontResources,
+        ch: char,
+        eff_h: f64,
+        eff_wf: f64,
+    ) -> f64 {
+        if ch.is_control() {
+            return 0.0;
+        }
+        if self.routes_to_shx(ch) {
+            if ch == ' ' && self.use_bigfont_space {
+                return BIGFONT_SPACE_ADVANCE_NORM * eff_h * eff_wf;
+            }
+            if let (Some(bf), Some(bf_code)) = (self.shx_bigfont, self.lookup_bigfont_code(ch)) {
+                let adv = bf.eval_glyph(bf_code).map(|g| g.advance).unwrap_or(1.0);
+                return adv * eff_h * eff_wf * self.cjk_x_scale;
+            }
+            let adv = self
+                .shx_primary
                 .eval_glyph(ch as u32)
                 .map(|g| g.advance)
-                .unwrap_or(0.6)
+                .unwrap_or(0.6);
+            adv * eff_h * eff_wf * self.latin_x_scale
+        } else if self.is_truetype {
+            let adv = fonts.ttf_char_advance_for_family(&self.canonical_family, ch);
+            adv * eff_h * self.em_scale * eff_wf
         } else {
-            self.ttf_char_advance(ch)
+            let adv = fonts.ttf_char_advance_for_family(&self.canonical_family, ch);
+            adv * eff_h * eff_wf * self.cjk_x_scale
         }
     }
 }
@@ -171,9 +738,9 @@ pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
     if lower.ends_with(".shx") {
         return false;
     }
-    let stem = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let stem = normalize_font_stem(font_file);
     matches!(
-        stem,
+        stem.as_str(),
         "simhei"
             | "simsun"
             | "nsimsun"
@@ -181,8 +748,10 @@ pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
             | "msyhbd"
             | "kaiti"
             | "simkai"
+            | "kaiti_gb2312"
             | "fangsong"
             | "simfang"
+            | "fangsong_gb2312"
             | "stsong"
             | "stheiti"
             | "stkaiti"
@@ -190,6 +759,17 @@ pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
             | "deng"
             | "dengb"
             | "dengl"
+            | "dengxian"
+            | "arial"
+            | "arialbd"
+            | "ariali"
+            | "arialbi"
+            | "times"
+            | "times new roman"
+            | "tahoma"
+            | "verdana"
+            | "courier new"
+            | "cour"
             | "noto sans sc"
             | "source han sans sc"
             | "microsoft yahei"
@@ -198,7 +778,10 @@ pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
             | "新宋体"
             | "微软雅黑"
             | "楷体"
+            | "楷体_gb2312"
             | "仿宋"
+            | "仿宋_gb2312"
+            | "等线"
     )
 }
 
@@ -246,43 +829,25 @@ fn format_span_text(span: &DecodedTextSpan) -> String {
     }
 }
 
-fn inline_font_prefers_ttf(font_override: Option<&str>, base_prefer_ttf: bool) -> bool {
-    let Some(raw) = font_override.map(str::trim).filter(|s| !s.is_empty()) else {
-        return base_prefer_ttf;
-    };
-    let lower = raw.to_ascii_lowercase();
-    if lower.ends_with(".shx") {
-        return false;
-    }
-    if lower.ends_with(".ttf")
-        || lower.ends_with(".ttc")
-        || lower.ends_with(".otf")
-        || !raw.contains('.')
-        || is_truetype_cjk_style(raw, "")
-    {
-        return true;
-    }
-    base_prefer_ttf
-}
-
-fn measure_paragraph_width(
+fn measure_paragraph_width_with_style(
     fonts: &TextFontResources,
     para: &[DecodedTextSpan],
     h0: f64,
     wf0: f64,
-    prefer_ttf_ascii: bool,
+    style_input: &TextStyleInput<'_>,
 ) -> f64 {
     let mut w = 0.0f64;
-    let inv_h = 1.0 / fonts.shx_font.above.max(1.0);
     let mut shx_state = ShxEvalState::default();
+    let mut active_shx_ptr: Option<*const ShxFont> = None;
     for span in para {
-        let span_prefer_ttf = inline_font_prefers_ttf(span.style.font.as_deref(), prefer_ttf_ascii);
+        let resolved = ResolvedSpanFont::resolve(fonts, style_input, &span.style);
         let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
             * span.style.height_factor.clamp(0.05, 50.0);
         let eff_wf = (wf0 * span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
         let text = format_span_text(span);
         if span.style.circled_chars > 0 && !text.is_empty() {
             shx_state = ShxEvalState::default();
+            active_shx_ptr = None;
             w += 1.4 * eff_h * eff_wf;
             continue;
         }
@@ -290,28 +855,68 @@ fn measure_paragraph_width(
             if ch.is_control() {
                 continue;
             }
-            if fonts.routes_to_shx_with_mode(ch, span_prefer_ttf) {
-                let prev_x_norm = shx_state.pen_x * inv_h;
-                if let Some(g) =
-                    fonts
-                        .shx_font
-                        .eval_glyph_with_state(ch as u32, &mut shx_state, None)
+            if resolved.routes_to_shx(ch) {
+                if ch == ' ' && resolved.use_bigfont_space {
+                    shx_state = ShxEvalState::default();
+                    active_shx_ptr = None;
+                    w += BIGFONT_SPACE_ADVANCE_NORM * eff_h * eff_wf;
+                    continue;
+                }
+                let (font_ref, glyph_code, x_scale) = if let (Some(bf), Some(bf_code)) =
+                    (resolved.shx_bigfont, resolved.lookup_bigfont_code(ch))
                 {
+                    (bf, bf_code, resolved.cjk_x_scale)
+                } else {
+                    (resolved.shx_primary, ch as u32, resolved.latin_x_scale)
+                };
+                let ptr = font_ref as *const ShxFont;
+                if active_shx_ptr != Some(ptr) {
+                    shx_state = ShxEvalState::default();
+                    active_shx_ptr = Some(ptr);
+                }
+                let inv_h = 1.0 / font_ref.above.max(1.0);
+                let prev_x_norm = shx_state.pen_x * inv_h;
+                if let Some(g) = font_ref.eval_glyph_with_state(glyph_code, &mut shx_state, None) {
                     let dx_norm = shx_state.pen_x * inv_h - prev_x_norm;
                     let adv = if dx_norm > 0.0 || g.strokes.is_empty() {
                         dx_norm.max(0.0)
                     } else {
                         g.advance
                     };
-                    w += adv * eff_h * eff_wf;
+                    w += adv * eff_h * eff_wf * x_scale;
                 }
             } else {
                 shx_state = ShxEvalState::default();
-                w += fonts.ttf_char_advance(ch) * eff_h * eff_wf;
+                active_shx_ptr = None;
+                w += resolved.measure_char_world_advance(fonts, ch, eff_h, eff_wf);
             }
         }
     }
     w
+}
+
+fn legacy_style_input(prefer_ttf_ascii: bool) -> TextStyleInput<'static> {
+    if prefer_ttf_ascii {
+        TextStyleInput {
+            font_file: "",
+            bigfont_file: "",
+            ttf_family: "NotoSansSC-xCAD",
+            bold: false,
+            italic: false,
+            height_mode: FontHeightMode::EmHeight,
+            codepage_enc: None,
+        }
+    } else {
+        TextStyleInput {
+            font_file: "",
+            bigfont_file: "",
+            ttf_family: "",
+            bold: false,
+            italic: false,
+            height_mode: FontHeightMode::EmHeight,
+            codepage_enc: None,
+        }
+    }
 }
 
 /// Horizontal text justification mode shared by `TEXT` (`72`) and `MTEXT` (`1..9`).
@@ -333,6 +938,30 @@ pub fn measure_single_line_text_width(
     height: f64,
     width_factor: f64,
 ) -> f64 {
+    let style_input = legacy_style_input(prefer_ttf_ascii);
+    measure_single_line_text_width_with_profile(
+        fonts,
+        raw_text,
+        style_font,
+        &style_input,
+        codepage_enc,
+        height,
+        width_factor,
+    )
+}
+
+/// Estimates the rendered horizontal advance width of a single-line CAD text string using full
+/// 3-tier style metrics.
+#[must_use]
+pub fn measure_single_line_text_width_with_profile(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_font: &str,
+    style_input: &TextStyleInput<'_>,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    height: f64,
+    width_factor: f64,
+) -> f64 {
     let h0 = if height.is_finite() && height > 1.0e-6 {
         height
     } else {
@@ -347,7 +976,7 @@ pub fn measure_single_line_text_width(
     block
         .paragraphs
         .first()
-        .map(|p| measure_paragraph_width(fonts, p, h0, wf0, prefer_ttf_ascii))
+        .map(|p| measure_paragraph_width_with_style(fonts, p, h0, wf0, style_input))
         .unwrap_or(0.0)
 }
 
@@ -452,6 +1081,41 @@ pub fn route_single_line_text_aligned(
     )
 }
 
+/// Layouts and routes a CAD single-line `TEXT` entity using full 3-tier style metrics
+/// (BigFont `0x20`, GB/T 14691 narrow fonts, `isocp`/`txt`, TrueType `upm/capHeight`, bold/italic).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn route_single_line_text_with_profile(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_font: &str,
+    style_input: &TextStyleInput<'_>,
+    codepage_enc: &'static xcad_dwg_sandbox::Encoding,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+) -> RoutedTextOutput {
+    let block = decode_single_line_text_for_font(raw_text, style_font, codepage_enc);
+    route_single_line_block_aligned_with_profile(
+        fonts,
+        &block,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+        style_input,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_single_line_block_aligned(
     fonts: &TextFontResources,
@@ -465,6 +1129,36 @@ fn route_single_line_block_aligned(
     horiz_align: u16,
     vert_align: u16,
     prefer_ttf_ascii: bool,
+) -> RoutedTextOutput {
+    let style_input = legacy_style_input(prefer_ttf_ascii);
+    route_single_line_block_aligned_with_profile(
+        fonts,
+        block,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+        &style_input,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_single_line_block_aligned_with_profile(
+    fonts: &TextFontResources,
+    block: &DecodedTextBlock,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+    style_input: &TextStyleInput<'_>,
 ) -> RoutedTextOutput {
     let h0 = if height.is_finite() && height > 1.0e-6 {
         height
@@ -500,7 +1194,7 @@ fn route_single_line_block_aligned(
             let natural_w = block
                 .paragraphs
                 .first()
-                .map(|p| measure_paragraph_width(fonts, p, h0, wf0, prefer_ttf_ascii))
+                .map(|p| measure_paragraph_width_with_style(fonts, p, h0, wf0, style_input))
                 .unwrap_or(0.0);
             if natural_w > 1.0e-6 {
                 let ratio = (span_len / natural_w).clamp(0.05, 20.0);
@@ -529,18 +1223,20 @@ fn route_single_line_block_aligned(
 
     let (sin_r, cos_r) = eff_rot.sin_cos();
     let shifted_anchor = [anchor[0] - sin_r * y_shift, anchor[1] + cos_r * y_shift];
+    let line_ys = vec![0.0f64; block.paragraphs.len().max(1)];
 
-    route_decoded_block(
+    route_decoded_block_grouped_with_profile(
         fonts,
         block,
+        None,
+        &line_ys,
         shifted_anchor,
         eff_h,
         eff_rot,
         eff_wf,
         oblique_rad,
-        1.0,
         h_align,
-        prefer_ttf_ascii,
+        style_input,
     )
 }
 
@@ -614,6 +1310,57 @@ pub fn route_mtext_with_ttf(
     attachment: u16,
     prefer_ttf_ascii: bool,
 ) -> RoutedTextOutput {
+    let style_input = legacy_style_input(prefer_ttf_ascii);
+    route_mtext_with_profile(
+        fonts,
+        raw_text,
+        &style_input,
+        CadMTextLineSpacing::default(),
+        anchor,
+        height,
+        rect_width,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        attachment,
+    )
+}
+
+/// Layouts and routes a CAD `MTEXT` entity using full 3-tier font metrics, metric-aware atomic
+/// word/kinsoku wrapping (`wrap_mtext_block_with_measure`), and `Exact` (`5/3 * H * f`) /
+/// `AtLeast` (TrueType CJK `970/537 * H * f`) line spacing while preserving `\P\P` blank rows.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn route_mtext_with_profile(
+    fonts: &TextFontResources,
+    raw_text: &str,
+    style_input: &TextStyleInput<'_>,
+    line_spacing: CadMTextLineSpacing,
+    anchor: [f64; 2],
+    height: f64,
+    rect_width: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    attachment: u16,
+) -> RoutedTextOutput {
+    let h0 = if height.is_finite() && height > 1.0e-6 {
+        height
+    } else {
+        2.5
+    };
+    let wf0 = if width_factor.is_finite() && width_factor > 0.05 {
+        width_factor.clamp(0.05, 20.0)
+    } else {
+        1.0
+    };
+    let ls_factor = if line_spacing.factor.is_finite() && line_spacing.factor > 0.0 {
+        line_spacing.factor.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    let is_exact = line_spacing.style == 2;
+
     let decoded = decode_mtext(raw_text);
     let mut wrapped_paragraphs = Vec::new();
     let mut line_para_groups = Vec::new();
@@ -621,7 +1368,16 @@ pub fn route_mtext_with_ttf(
         let single = DecodedTextBlock {
             paragraphs: vec![para.clone()],
         };
-        let sub_wrapped = wrap_mtext_block(&single, height, rect_width);
+        let sub_wrapped = wrap_mtext_block_with_measure(
+            &single,
+            h0,
+            wf0,
+            rect_width,
+            |ch, inline, eff_h, eff_wf| {
+                let resolved = ResolvedSpanFont::resolve(fonts, style_input, inline);
+                resolved.measure_char_world_advance(fonts, ch, eff_h, eff_wf)
+            },
+        );
         for line in sub_wrapped.paragraphs {
             wrapped_paragraphs.push(line);
             line_para_groups.push(src_idx);
@@ -635,14 +1391,73 @@ pub fn route_mtext_with_ttf(
         paragraphs: wrapped_paragraphs,
     };
 
-    let line_step = height.max(0.01) * 1.45;
-    let total_lines = wrapped.paragraphs.len().max(1) as f64;
+    // Compute exact per-line vertical baselines (`line_ys`) under Exact (`73=2`) or AtLeast (`73=1`).
+    // Under AtLeast, each gap between row `idx` and row `idx + 1` is sized from the row being
+    // placed (`idx + 1`) so tall inline spans (`\H...;`) never collide upwards into the prior row;
+    // blank/empty `\P` rows on a TrueType CJK style inherit the active style's CJK glyph-envelope
+    // pitch (`325/179 * H * f`), while pure Latin rows step by `5/3 * H * f`.
+    let base_is_tt_cjk = {
+        let r = ResolvedSpanFont::resolve(fonts, style_input, &InlineStyle::default());
+        r.is_truetype && is_cjk_ttf_family(&r.canonical_family)
+    };
+    let row_metrics = |row: &[DecodedTextSpan]| -> (f64, bool) {
+        let mut line_max_h = h0;
+        let mut has_tt_cjk = false;
+        let mut is_blank = true;
+        for span in row {
+            let sh = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
+                * span.style.height_factor.clamp(0.05, 50.0);
+            if sh > line_max_h {
+                line_max_h = sh;
+            }
+            if !span.text.trim().is_empty() {
+                is_blank = false;
+            }
+            let resolved = ResolvedSpanFont::resolve(fonts, style_input, &span.style);
+            if resolved.is_truetype
+                && is_cjk_ttf_family(&resolved.canonical_family)
+                && span.text.chars().any(is_cjk_char)
+            {
+                has_tt_cjk = true;
+            }
+        }
+        if is_blank && base_is_tt_cjk {
+            has_tt_cjk = true;
+        }
+        (line_max_h, has_tt_cjk)
+    };
+    let row0_max_h = if is_exact {
+        h0
+    } else {
+        row_metrics(&wrapped.paragraphs[0]).0
+    };
+    let mut line_ys = Vec::with_capacity(wrapped.paragraphs.len());
+    let mut cur_y = 0.0f64;
+    for idx in 0..wrapped.paragraphs.len() {
+        line_ys.push(cur_y);
+        if idx + 1 < wrapped.paragraphs.len() {
+            let step = if is_exact {
+                MTEXT_NOMINAL_LINE_PITCH * h0 * ls_factor
+            } else {
+                let (next_max_h, next_has_tt_cjk) = row_metrics(&wrapped.paragraphs[idx + 1]);
+                let pitch = if next_has_tt_cjk {
+                    MTEXT_TT_CJK_ATLEAST_PITCH
+                } else {
+                    MTEXT_NOMINAL_LINE_PITCH
+                };
+                pitch * next_max_h * ls_factor
+            };
+            cur_y -= step;
+        }
+    }
+    let total_span = (-cur_y).max(0.0);
+
     let (sin_r, cos_r) = rotation_rad.sin_cos();
     let up = [-sin_r, cos_r];
     let y_shift = match attachment {
-        1..=3 => -height,                                              // Top
-        4..=6 => (total_lines - 1.0) * 0.5 * line_step - height * 0.5, // Middle
-        _ => (total_lines - 1.0) * line_step,                          // Bottom
+        1..=3 => -row0_max_h,                         // Top
+        4..=6 => 0.5 * total_span - 0.5 * row0_max_h, // Middle
+        _ => total_span,                              // Bottom
     };
     let h_align = match attachment {
         2 | 5 | 8 => HorizAlign::Center,
@@ -651,62 +1466,34 @@ pub fn route_mtext_with_ttf(
     };
     let start_anchor = [anchor[0] + up[0] * y_shift, anchor[1] + up[1] * y_shift];
 
-    route_decoded_block_grouped(
+    route_decoded_block_grouped_with_profile(
         fonts,
         &wrapped,
         Some(&line_para_groups),
+        &line_ys,
         start_anchor,
-        height,
+        h0,
         rotation_rad,
-        width_factor,
+        wf0,
         oblique_rad,
-        1.45,
         h_align,
-        prefer_ttf_ascii,
+        style_input,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
-fn route_decoded_block(
-    fonts: &TextFontResources,
-    block: &DecodedTextBlock,
-    anchor: [f64; 2],
-    base_height: f64,
-    rotation_rad: f64,
-    base_width_factor: f64,
-    base_oblique_rad: f64,
-    line_spacing_factor: f64,
-    h_align: HorizAlign,
-    prefer_ttf_ascii: bool,
-) -> RoutedTextOutput {
-    route_decoded_block_grouped(
-        fonts,
-        block,
-        None,
-        anchor,
-        base_height,
-        rotation_rad,
-        base_width_factor,
-        base_oblique_rad,
-        line_spacing_factor,
-        h_align,
-        prefer_ttf_ascii,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn route_decoded_block_grouped(
+fn route_decoded_block_grouped_with_profile(
     fonts: &TextFontResources,
     block: &DecodedTextBlock,
     line_para_groups: Option<&[usize]>,
+    line_ys: &[f64],
     anchor: [f64; 2],
     base_height: f64,
     rotation_rad: f64,
     base_width_factor: f64,
     base_oblique_rad: f64,
-    line_spacing_factor: f64,
     h_align: HorizAlign,
-    prefer_ttf_ascii: bool,
+    style_input: &TextStyleInput<'_>,
 ) -> RoutedTextOutput {
     let mut out = RoutedTextOutput::default();
     let h0 = if base_height.is_finite() && base_height > 1.0e-6 {
@@ -727,8 +1514,6 @@ fn route_decoded_block_grouped(
     let (sin_r, cos_r) = rot.sin_cos();
     let dir_u = [cos_r, sin_r];
     let dir_v = [-sin_r, cos_r];
-
-    let line_step = h0 * line_spacing_factor;
 
     let mut active_group: Option<usize> = None;
     let mut grouped_search_text = String::new();
@@ -754,7 +1539,7 @@ fn route_decoded_block_grouped(
         let line_w = match h_align {
             HorizAlign::Left => 0.0,
             HorizAlign::Center | HorizAlign::Right => {
-                measure_paragraph_width(fonts, para, h0, wf0, prefer_ttf_ascii)
+                measure_paragraph_width_with_style(fonts, para, h0, wf0, style_input)
             }
         };
         let mut cursor_x = match h_align {
@@ -762,24 +1547,41 @@ fn route_decoded_block_grouped(
             HorizAlign::Center => -0.5 * line_w,
             HorizAlign::Right => -line_w,
         };
-        let line_y = -(line_idx as f64) * line_step;
-        let inv_shx_h = 1.0 / fonts.shx_font.above.max(1.0);
+        let line_y = line_ys
+            .get(line_idx)
+            .copied()
+            .unwrap_or_else(|| -(line_idx as f64) * h0 * MTEXT_NOMINAL_LINE_PITCH);
         let mut shx_state = ShxEvalState::default();
+        let mut active_shx_ptr: Option<*const ShxFont> = None;
         let mut para_search_text = String::new();
         let mut para_char_boxes: Vec<RoutedCharBox> = Vec::new();
 
         for span in para {
-            let span_prefer_ttf =
-                inline_font_prefers_ttf(span.style.font.as_deref(), prefer_ttf_ascii);
+            let resolved = ResolvedSpanFont::resolve(fonts, style_input, &span.style);
             let eff_h = span.style.abs_height.unwrap_or(h0).clamp(1.0e-4, 1.0e6)
                 * span.style.height_factor.clamp(0.05, 50.0);
             let eff_wf = (wf0 * span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
             let eff_oblique =
                 clamp_oblique_rad(base_oblique_rad + span.style.oblique_deg.to_radians());
             let shear = eff_oblique.tan();
-            let decor_flags = u8::from(span.style.underline)
-                | (u8::from(span.style.overline) << 1)
-                | (u8::from(span.style.strikethrough) << 2);
+            let decor_flags = (if span.style.underline {
+                TEXT_DECOR_UNDERLINE
+            } else {
+                0
+            }) | (if span.style.overline {
+                TEXT_DECOR_OVERLINE
+            } else {
+                0
+            }) | (if span.style.strikethrough {
+                TEXT_DECOR_STRIKETHROUGH
+            } else {
+                0
+            }) | (if resolved.bold { TEXT_DECOR_BOLD } else { 0 })
+                | (if resolved.italic {
+                    TEXT_DECOR_ITALIC
+                } else {
+                    0
+                });
             let span_y = line_y + span.style.baseline_shift_ratio * h0;
 
             let text_str = format_span_text(span);
@@ -787,6 +1589,7 @@ fn route_decoded_block_grouped(
 
             if span.style.circled_chars > 0 && !text_str.is_empty() {
                 shx_state = ShxEvalState::default();
+                active_shx_ptr = None;
                 // Circled axis number (`%%146..%%151`): emit enclosing circle + centered scaled text.
                 let radius = 0.6 * eff_h;
                 let cx = cursor_x + radius * eff_wf + 0.1 * eff_h * eff_wf;
@@ -819,7 +1622,7 @@ fn route_decoded_block_grouped(
                 let inner_w: f64 = text_str
                     .chars()
                     .filter(|c| !c.is_control())
-                    .map(|c| fonts.measure_char_advance(c, span_prefer_ttf) * inner_h * eff_wf)
+                    .map(|c| resolved.measure_char_world_advance(fonts, c, inner_h, eff_wf))
                     .sum();
                 let mut inner_x = cx - 0.5 * inner_w;
                 let inner_y = cy - 0.5 * inner_h;
@@ -833,11 +1636,13 @@ fn route_decoded_block_grouped(
                         (dir_v[0] + dir_u[0] * shear) * inner_h,
                         (dir_v[1] + dir_u[1] * shear) * inner_h,
                     ];
-                    if fonts.routes_to_shx_with_mode(ch, span_prefer_ttf) {
-                        if let Some(glyph) = fonts.shx_font.eval_glyph(ch as u32) {
+                    if resolved.routes_to_shx(ch) {
+                        if let Some(glyph) = resolved.shx_primary.eval_glyph(ch as u32) {
                             for s in &glyph.strokes {
                                 let map_inner = |gx: f64, gy: f64| -> [f64; 2] {
-                                    let sx = inner_x + (gx * eff_wf + gy * shear) * inner_h;
+                                    let sx = inner_x
+                                        + (gx * eff_wf * resolved.latin_x_scale + gy * shear)
+                                            * inner_h;
                                     let sy = inner_y + gy * inner_h;
                                     to_world_pt(sx, sy)
                                 };
@@ -847,7 +1652,7 @@ fn route_decoded_block_grouped(
                                     color_aci_override: span.style.color_aci,
                                 });
                             }
-                            let step = glyph.advance * inner_h * eff_wf;
+                            let step = glyph.advance * inner_h * eff_wf * resolved.latin_x_scale;
                             para_search_text.push(ch);
                             para_char_boxes.push(RoutedCharBox {
                                 origin: char_origin,
@@ -857,29 +1662,38 @@ fn route_decoded_block_grouped(
                             inner_x += step;
                         }
                     } else {
-                        let adv_norm = fonts.ttf_char_advance(ch);
-                        let run_anchor = char_origin;
-                        let bu = [dir_u[0] * inner_h * eff_wf, dir_u[1] * inner_h * eff_wf];
+                        let ttf_h = inner_h * resolved.em_scale;
+                        let x_scale = if resolved.is_truetype {
+                            1.0
+                        } else {
+                            resolved.cjk_x_scale
+                        };
+                        let adv_norm =
+                            fonts.ttf_char_advance_for_family(&resolved.canonical_family, ch);
+                        let bu = [
+                            dir_u[0] * ttf_h * eff_wf * x_scale,
+                            dir_u[1] * ttf_h * eff_wf * x_scale,
+                        ];
+                        let bv = [
+                            (dir_v[0] + dir_u[0] * shear) * ttf_h,
+                            (dir_v[1] + dir_u[1] * shear) * ttf_h,
+                        ];
                         out.ttf_runs.push(RoutedTtfRun {
-                            anchor: run_anchor,
+                            anchor: char_origin,
                             basis_u: bu,
-                            basis_v: height_v,
+                            basis_v: bv,
                             advance_units: adv_norm.max(0.1),
                             text: ch.to_string(),
-                            font_name: span
-                                .style
-                                .font
-                                .clone()
-                                .unwrap_or_else(|| fonts.cjk_font_name.clone()),
+                            font_name: resolved.canonical_family.clone(),
                             decor_flags,
                             color_aci_override: span.style.color_aci,
                         });
-                        let step = adv_norm * inner_h * eff_wf;
+                        let step = adv_norm * ttf_h * eff_wf * x_scale;
                         para_search_text.push(ch);
                         para_char_boxes.push(RoutedCharBox {
                             origin: char_origin,
                             adv_u: [dir_u[0] * step, dir_u[1] * step],
-                            height_v,
+                            height_v: bv,
                         });
                         inner_x += step;
                     }
@@ -889,6 +1703,12 @@ fn route_decoded_block_grouped(
                 let mut ttf_acc = String::new();
                 let mut ttf_start_x = cursor_x;
                 let mut ttf_adv_units = 0.0f64;
+                let ttf_h = eff_h * resolved.em_scale;
+                let ttf_x_scale = if resolved.is_truetype {
+                    1.0
+                } else {
+                    resolved.cjk_x_scale
+                };
 
                 let flush_ttf = |ttf_acc: &mut String,
                                  ttf_start_x: f64,
@@ -901,10 +1721,13 @@ fn route_decoded_block_grouped(
                         anchor[0] + dir_u[0] * ttf_start_x + dir_v[0] * span_y,
                         anchor[1] + dir_u[1] * ttf_start_x + dir_v[1] * span_y,
                     ];
-                    let bu = [dir_u[0] * eff_h * eff_wf, dir_u[1] * eff_h * eff_wf];
+                    let bu = [
+                        dir_u[0] * ttf_h * eff_wf * ttf_x_scale,
+                        dir_u[1] * ttf_h * eff_wf * ttf_x_scale,
+                    ];
                     let bv = [
-                        (dir_v[0] + dir_u[0] * shear) * eff_h,
-                        (dir_v[1] + dir_u[1] * shear) * eff_h,
+                        (dir_v[0] + dir_u[0] * shear) * ttf_h,
+                        (dir_v[1] + dir_u[1] * shear) * ttf_h,
                     ];
                     let adv_u = core::mem::take(ttf_adv_units);
                     out.ttf_runs.push(RoutedTtfRun {
@@ -913,19 +1736,19 @@ fn route_decoded_block_grouped(
                         basis_v: bv,
                         advance_units: adv_u.max(0.1),
                         text: core::mem::take(ttf_acc),
-                        font_name: span
-                            .style
-                            .font
-                            .clone()
-                            .unwrap_or_else(|| fonts.cjk_font_name.clone()),
+                        font_name: resolved.canonical_family.clone(),
                         decor_flags,
                         color_aci_override: span.style.color_aci,
                     });
                 };
 
-                let height_v = [
+                let shx_height_v = [
                     (dir_v[0] + dir_u[0] * shear) * eff_h,
                     (dir_v[1] + dir_u[1] * shear) * eff_h,
+                ];
+                let ttf_height_v = [
+                    (dir_v[0] + dir_u[0] * shear) * ttf_h,
+                    (dir_v[1] + dir_u[1] * shear) * ttf_h,
                 ];
                 for ch in text_str.chars() {
                     if ch.is_control() {
@@ -935,17 +1758,42 @@ fn route_decoded_block_grouped(
                         anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
                         anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
                     ];
-                    if fonts.routes_to_shx_with_mode(ch, span_prefer_ttf) {
+                    if resolved.routes_to_shx(ch) {
                         flush_ttf(&mut ttf_acc, ttf_start_x, &mut ttf_adv_units, &mut out);
+                        if ch == ' ' && resolved.use_bigfont_space {
+                            shx_state = ShxEvalState::default();
+                            active_shx_ptr = None;
+                            let step = BIGFONT_SPACE_ADVANCE_NORM * eff_h * eff_wf;
+                            para_search_text.push(ch);
+                            para_char_boxes.push(RoutedCharBox {
+                                origin: char_origin,
+                                adv_u: [dir_u[0] * step, dir_u[1] * step],
+                                height_v: shx_height_v,
+                            });
+                            cursor_x += step;
+                            continue;
+                        }
+                        let (font_ref, glyph_code, x_scale) = if let (Some(bf), Some(bf_code)) =
+                            (resolved.shx_bigfont, resolved.lookup_bigfont_code(ch))
+                        {
+                            (bf, bf_code, resolved.cjk_x_scale)
+                        } else {
+                            (resolved.shx_primary, ch as u32, resolved.latin_x_scale)
+                        };
+                        let ptr = font_ref as *const ShxFont;
+                        if active_shx_ptr != Some(ptr) {
+                            shx_state = ShxEvalState::default();
+                            active_shx_ptr = Some(ptr);
+                        }
+                        let inv_shx_h = 1.0 / font_ref.above.max(1.0);
                         let start_x_norm = shx_state.pen_x * inv_shx_h;
                         if let Some(glyph) =
-                            fonts
-                                .shx_font
-                                .eval_glyph_with_state(ch as u32, &mut shx_state, None)
+                            font_ref.eval_glyph_with_state(glyph_code, &mut shx_state, None)
                         {
                             for s in &glyph.strokes {
                                 let to_world = |lx: f64, ly: f64| -> [f64; 2] {
-                                    let sx = cursor_x + (lx * eff_wf + ly * shear) * eff_h;
+                                    let sx =
+                                        cursor_x + (lx * eff_wf * x_scale + ly * shear) * eff_h;
                                     let sy = span_y + ly * eff_h;
                                     [
                                         anchor[0] + dir_u[0] * sx + dir_v[0] * sy,
@@ -964,30 +1812,32 @@ fn route_decoded_block_grouped(
                             } else {
                                 glyph.advance
                             };
-                            let step = adv * eff_h * eff_wf;
+                            let step = adv * eff_h * eff_wf * x_scale;
                             para_search_text.push(ch);
                             para_char_boxes.push(RoutedCharBox {
                                 origin: char_origin,
                                 adv_u: [dir_u[0] * step, dir_u[1] * step],
-                                height_v,
+                                height_v: shx_height_v,
                             });
                             cursor_x += step;
                         }
                     } else {
                         shx_state = ShxEvalState::default();
+                        active_shx_ptr = None;
                         if ttf_acc.is_empty() {
                             ttf_start_x = cursor_x;
                             ttf_adv_units = 0.0;
                         }
                         ttf_acc.push(ch);
-                        let adv_norm = fonts.ttf_char_advance(ch);
+                        let adv_norm =
+                            fonts.ttf_char_advance_for_family(&resolved.canonical_family, ch);
                         ttf_adv_units += adv_norm;
-                        let step = adv_norm * eff_h * eff_wf;
+                        let step = adv_norm * ttf_h * eff_wf * ttf_x_scale;
                         para_search_text.push(ch);
                         para_char_boxes.push(RoutedCharBox {
                             origin: char_origin,
                             adv_u: [dir_u[0] * step, dir_u[1] * step],
-                            height_v,
+                            height_v: ttf_height_v,
                         });
                         cursor_x += step;
                     }
@@ -1289,8 +2139,12 @@ mod tests {
             raw.extend_from_slice(&(bc.len() as u16).to_le_bytes());
             raw.extend_from_slice(bc);
         }
+        let shx_font = ShxFont::parse(&raw).unwrap();
         let fonts = TextFontResources {
-            shx_font: ShxFont::parse(&raw).unwrap(),
+            shx_ref_digit_avg: measure_shx_digit_average(&shx_font),
+            shx_font,
+            shx_pool: HashMap::new(),
+            ttf_pool: HashMap::new(),
             cjk_ttf_bytes: None,
             cjk_font_name: "Test".to_string(),
         };
@@ -1391,5 +2245,494 @@ mod tests {
         assert!(y_last < y0 - 5.0);
         assert_eq!(routed.search_runs[1].text, "第二段");
         assert_eq!(routed.search_runs[1].char_boxes.len(), 3);
+    }
+
+    #[test]
+    fn r17_three_tier_shx_and_bigfont_metrics_avoid_double_compression() {
+        let mut fonts = TextFontResources::load_open_assets();
+
+        // 1. Standard Chinese BigFont (simplex + hztxt): ASCII 0x20 = 64/127 H & SimHei family hint.
+        let hz_style = TextStyleInput {
+            font_file: "simplex.shx",
+            bigfont_file: "hztxt.shx",
+            ..TextStyleInput::default()
+        };
+        let space_w_hz = measure_single_line_text_width_with_profile(
+            &fonts,
+            "审      定",
+            "simplex.shx",
+            &hz_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            3.5,
+            0.8,
+        );
+        assert!(
+            (14.0..=18.0).contains(&space_w_hz),
+            "BigFont 0x20 (64/127 H) must keep space-padded cell text inside 18.0 units, got {space_w_hz:.3}"
+        );
+        let hz_routed = route_single_line_text_with_profile(
+            &fonts,
+            "审      定",
+            "simplex.shx",
+            &hz_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            [0.0, 0.0],
+            [0.0, 0.0],
+            3.5,
+            0.0,
+            0.8,
+            0.0,
+            0,
+            0,
+        );
+        assert!(
+            !hz_routed.ttf_runs.is_empty()
+                && hz_routed.ttf_runs.iter().all(|r| r.font_name == "SimHei"),
+            "hztxt BigFont must emit SimHei family hint on TXT0 runs"
+        );
+
+        // 2. GB/T 14691 narrow BigFont + narrow Latin (gbenor + gbcbig -> 0.5628 H digits, 99/136 H CJK, FangSong hint).
+        let gb_style = TextStyleInput {
+            font_file: "gbenor.shx",
+            bigfont_file: "gbcbig.shx",
+            ..TextStyleInput::default()
+        };
+        let gb_cjk_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "消防给水系统设计",
+            "gbenor.shx",
+            &gb_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            100.0,
+            1.0,
+        );
+        let expected_gb_cjk = 8.0 * 100.0 * GB_NARROW_CJK_RATIO;
+        assert!(
+            (gb_cjk_w - expected_gb_cjk).abs() < 1.0,
+            "gbcbig narrow CJK width must equal 99/136 H ({expected_gb_cjk:.2}), got {gb_cjk_w:.2}"
+        );
+        let gb_routed = route_single_line_text_with_profile(
+            &fonts,
+            "消防27/19",
+            "gbenor.shx",
+            &gb_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            [0.0, 0.0],
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            1.0,
+            0.0,
+            0,
+            0,
+        );
+        assert!(
+            gb_routed.ttf_runs.iter().all(|r| r.font_name == "FangSong"),
+            "gbcbig BigFont must emit FangSong family hint"
+        );
+        let gb_digits_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "0123456789",
+            "gbenor.shx",
+            &gb_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            10.0,
+            1.0,
+        );
+        assert!(
+            (gb_digits_w - 10.0 * 10.0 * GB_NARROW_LATIN_DIGIT_AVG).abs() < 1.5,
+            "gbenor digit average must match 0.5628 H, got {gb_digits_w:.2}"
+        );
+
+        // 3. Compact txt.shx and narrow isocp.shx Tier-2 profiles.
+        let isocp_style = TextStyleInput {
+            font_file: "isocp.shx",
+            ..TextStyleInput::default()
+        };
+        let isocp_digits_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "0123456789",
+            "isocp.shx",
+            &isocp_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            10.0,
+            1.0,
+        );
+        assert!(
+            (isocp_digits_w - 10.0 * 10.0 * ISO_NARROW_LATIN_DIGIT_AVG).abs() < 1.5,
+            "isocp digit average must match 0.67536 H, got {isocp_digits_w:.2}"
+        );
+        let txt_style = TextStyleInput {
+            font_file: "txt.shx",
+            ..TextStyleInput::default()
+        };
+        let txt_digits_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "0123456789",
+            "txt.shx",
+            &txt_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            10.0,
+            1.0,
+        );
+        assert!(
+            (txt_digits_w - 10.0 * 10.0 * TXT_COMPACT_LATIN_DIGIT_AVG).abs() < 1.5,
+            "txt.shx digit average must match 0.65 H, got {txt_digits_w:.2}"
+        );
+
+        // 4. Tier-1 native registration bypasses Tier-2 narrow scale (zero double compression).
+        let unmounted_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "0123456789",
+            "gbenor.shx",
+            &gb_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            10.0,
+            1.0,
+        );
+        let native_shx = ShxFont::parse(&build_xcad_simplex_shx()).expect("valid simplex shx");
+        let native_expected_w = 10.0 * 10.0 * measure_shx_digit_average(&native_shx);
+        fonts.register_shx_font("gbenor.shx", native_shx);
+        let mounted_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "0123456789",
+            "gbenor.shx",
+            &gb_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            10.0,
+            1.0,
+        );
+        assert!(
+            (mounted_w - native_expected_w).abs() < 1.5 && mounted_w > unmounted_w + 5.0,
+            "Tier-1 registered gbenor.shx must bypass Tier-2 compression (mounted={mounted_w:.2}, native_expected={native_expected_w:.2}, unmounted={unmounted_w:.2})"
+        );
+    }
+
+    #[test]
+    fn r18_truetype_cap_height_inline_bold_italic_and_mtext_spacing_modes() {
+        let fonts = TextFontResources::load_open_assets();
+
+        // 1. SimHei Cap-Height (256/178) on Chinese date with '○' (U+25CB) routed fullwidth to TXT0.
+        let simhei_style = TextStyleInput {
+            ttf_family: "SimHei",
+            bold: true,
+            italic: false,
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        let date_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "二○二六年一月",
+            "",
+            &simhei_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            282.5208,
+            1.2,
+        );
+        let expected_date_w = 7.0 * 282.5208 * 1.2 * (256.0 / 178.0);
+        assert!(
+            (date_w - expected_date_w).abs() < 1.0 && (date_w - 3413.11).abs() < 1.0,
+            "SimHei Cap-Height date width must close to 3413.11 mm, got {date_w:.2}"
+        );
+        let date_out = route_single_line_text_with_profile(
+            &fonts,
+            "二○二六年一月",
+            "",
+            &simhei_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            [0.0, 0.0],
+            [0.0, 0.0],
+            282.5208,
+            0.0,
+            1.2,
+            0.0,
+            0,
+            0,
+        );
+        assert!(
+            date_out.shx_strokes.is_empty(),
+            "'○' and CJK date must route purely to TXT0"
+        );
+        assert_eq!(date_out.ttf_runs.len(), 1);
+        assert_eq!(date_out.ttf_runs[0].font_name, "SimHei");
+        assert_eq!(date_out.ttf_runs[0].decor_flags, TEXT_DECOR_BOLD);
+
+        // 2. '℃' (U+2103) routes fullwidth to TXT0 under SHX style without SHX fallback.
+        let shx_style = TextStyleInput {
+            font_file: "gbenor.shx",
+            bigfont_file: "gbcbig.shx",
+            ..TextStyleInput::default()
+        };
+        let celsius_out = route_single_line_text_with_profile(
+            &fonts,
+            "℃",
+            "gbenor.shx",
+            &shx_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            [0.0, 0.0],
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            1.0,
+            0.0,
+            0,
+            0,
+        );
+        assert!(celsius_out.shx_strokes.is_empty());
+        assert_eq!(celsius_out.ttf_runs.len(), 1);
+        assert_eq!(celsius_out.ttf_runs[0].text, "℃");
+
+        // 3. EmHeight mode stays at 1.0 em (no Cap-Height inflation for custom AEC single-line text).
+        let em_style = TextStyleInput {
+            ttf_family: "SimHei",
+            height_mode: FontHeightMode::EmHeight,
+            ..TextStyleInput::default()
+        };
+        let em_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "2400*5300",
+            "",
+            &em_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            400.0,
+            1.0,
+        );
+        assert!(
+            (em_w - 9.0 * 0.5 * 400.0).abs() < 1.0,
+            "EmHeight mode must keep 9 halfwidth ASCII chars at 1800.0 (1.0 em), got {em_w:.2}"
+        );
+
+        // 4. MTEXT Exact (5/3 * H * f) vs AtLeast (970/537 * H * f) with \P\P blank rows & inline \f bold/italic.
+        let simsun_style = TextStyleInput {
+            ttf_family: "SimSun",
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        let mtext_src = r"第一行说明\P\P{\fSimHei|b1|i1;第三行加粗斜体}";
+        let exact_out = route_mtext_with_profile(
+            &fonts,
+            mtext_src,
+            &simsun_style,
+            CadMTextLineSpacing {
+                style: 2,
+                factor: 1.0,
+            },
+            [0.0, 1000.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        let atleast_out = route_mtext_with_profile(
+            &fonts,
+            mtext_src,
+            &simsun_style,
+            CadMTextLineSpacing {
+                style: 1,
+                factor: 1.0,
+            },
+            [0.0, 1000.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert_eq!(exact_out.ttf_runs.len(), 2);
+        assert_eq!(atleast_out.ttf_runs.len(), 2);
+        let exact_dy = exact_out.ttf_runs[0].anchor[1] - exact_out.ttf_runs[1].anchor[1];
+        let atleast_dy = atleast_out.ttf_runs[0].anchor[1] - atleast_out.ttf_runs[1].anchor[1];
+        assert!(
+            (exact_dy - 2.0 * MTEXT_NOMINAL_LINE_PITCH * 100.0).abs() < 1e-3,
+            "Exact spacing across 1 blank row must be 2 * (5/3) * H, got {exact_dy:.3}"
+        );
+        // Under AtLeast on a TrueType CJK style (SimSun), blank `\P` rows inherit the CJK envelope
+        // pitch so 1 blank row + 1 CJK row step by 2 * MTEXT_TT_CJK_ATLEAST_PITCH * H.
+        let expected_atleast_dy = 2.0 * MTEXT_TT_CJK_ATLEAST_PITCH * 100.0;
+        assert!(
+            (atleast_dy - expected_atleast_dy).abs() < 1e-3,
+            "AtLeast TrueType CJK spacing across 1 blank + 1 CJK row must be 2 * MTEXT_TT_CJK_ATLEAST_PITCH * H, got {atleast_dy:.3}"
+        );
+        assert_eq!(atleast_out.ttf_runs[0].font_name, "SimSun");
+        assert_eq!(atleast_out.ttf_runs[1].font_name, "SimHei");
+        assert_eq!(
+            atleast_out.ttf_runs[1].decor_flags,
+            TEXT_DECOR_BOLD | TEXT_DECOR_ITALIC
+        );
+
+        // 5. AtLeast must size each gap from the NEXT row being placed (taller row 1 = \H300;),
+        //    while Exact keeps base height H=100.
+        let tall_next_src = r"A\P{\H300;B}";
+        let tall_atleast = route_mtext_with_profile(
+            &fonts,
+            tall_next_src,
+            &simsun_style,
+            CadMTextLineSpacing {
+                style: 1,
+                factor: 1.0,
+            },
+            [0.0, 1000.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        let tall_exact = route_mtext_with_profile(
+            &fonts,
+            tall_next_src,
+            &simsun_style,
+            CadMTextLineSpacing {
+                style: 2,
+                factor: 1.0,
+            },
+            [0.0, 1000.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        let dy_tall_atleast =
+            tall_atleast.ttf_runs[0].anchor[1] - tall_atleast.ttf_runs[1].anchor[1];
+        let dy_tall_exact = tall_exact.ttf_runs[0].anchor[1] - tall_exact.ttf_runs[1].anchor[1];
+        assert!(
+            (dy_tall_atleast - MTEXT_NOMINAL_LINE_PITCH * 300.0).abs() < 1e-3,
+            "AtLeast must size gap from NEXT taller row (5/3 * 300 = 500), got {dy_tall_atleast:.3}"
+        );
+        assert!(
+            (dy_tall_exact - MTEXT_NOMINAL_LINE_PITCH * 100.0).abs() < 1e-3,
+            "Exact must stay fixed at 5/3 * base H (166.67), got {dy_tall_exact:.3}"
+        );
+
+        // 6. canonical_ttf_family strips directory path and font file extensions for unknown families.
+        assert_eq!(
+            canonical_ttf_family(r"C:\Windows\Fonts\Calibri.ttf"),
+            "Calibri"
+        );
+        assert_eq!(canonical_ttf_family("calibri.ttf"), "calibri");
+        assert_eq!(
+            canonical_ttf_family("/usr/share/fonts/MySans.OTF"),
+            "MySans"
+        );
+
+        // 7. Tier-1 DBCS BigFont keyed by GB18030 code (0xD6D0 = '中') routes to LIN0 strokes.
+        let mut dbcs_shx = Vec::new();
+        dbcs_shx.extend_from_slice(b"AutoCAD-86 unifont 1.0\r\n\x1a");
+        dbcs_shx.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        let hdr_body: &[u8] = b"DBCS\0\x0a\x00\x00\x00";
+        dbcs_shx.extend_from_slice(&0u16.to_le_bytes());
+        dbcs_shx.extend_from_slice(&(hdr_body.len() as u16).to_le_bytes());
+        dbcs_shx.extend_from_slice(hdr_body);
+        let glyph_body: &[u8] = &[0x08, 10, 0, 0x00];
+        dbcs_shx.extend_from_slice(&0xD6D0u16.to_le_bytes());
+        dbcs_shx.extend_from_slice(&(glyph_body.len() as u16).to_le_bytes());
+        dbcs_shx.extend_from_slice(glyph_body);
+        let parsed_bf = ShxFont::parse(&dbcs_shx).expect("valid synthetic DBCS BigFont");
+        let mut fonts_with_bf = TextFontResources::load_open_assets();
+        fonts_with_bf.register_shx_font("hztxt.shx", parsed_bf);
+        let bf_style = TextStyleInput {
+            font_file: "simplex.shx",
+            bigfont_file: "hztxt.shx",
+            codepage_enc: Some(xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936")),
+            ..TextStyleInput::default()
+        };
+        let bf_out = route_single_line_text_with_profile(
+            &fonts_with_bf,
+            "中",
+            "simplex.shx",
+            &bf_style,
+            xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+            [0.0, 0.0],
+            [0.0, 0.0],
+            10.0,
+            0.0,
+            1.0,
+            0.0,
+            0,
+            0,
+        );
+        assert!(
+            !bf_out.shx_strokes.is_empty() && bf_out.ttf_runs.is_empty(),
+            "Tier-1 DBCS BigFont keyed at 0xD6D0 must hit '中' in LIN0 strokes, got strokes={} ttf={}",
+            bf_out.shx_strokes.len(),
+            bf_out.ttf_runs.len()
+        );
+
+        // 8. Unified family advances for unmounted BigFont fallback ("±0.000中" & "é中" under
+        //    gbcbig->FangSong / hztxt->SimHei) + Halfwidth Katakana (`ｱｲｳ`, U+FF71..U+FF73) = 0.5 em.
+        for (bf_name, expected_fam, expected_scale) in [
+            ("hztxt.shx", "SimHei", 1.0),
+            ("gbcbig.shx", "FangSong", GB_NARROW_CJK_RATIO),
+        ] {
+            let st = TextStyleInput {
+                font_file: "simplex.shx",
+                bigfont_file: bf_name,
+                ..TextStyleInput::default()
+            };
+            let out = route_single_line_text_with_profile(
+                &fonts,
+                "±0.000é中",
+                "simplex.shx",
+                &st,
+                xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"),
+                [0.0, 0.0],
+                [0.0, 0.0],
+                100.0,
+                0.0,
+                1.0,
+                0.0,
+                0,
+                0,
+            );
+            // Every TXT0 run's advance_units must exactly equal sum(ttf_char_advance_for_family(font_name, ch)).
+            for run in &out.ttf_runs {
+                assert_eq!(run.font_name, expected_fam);
+                let expected_adv: f64 = run
+                    .text
+                    .chars()
+                    .map(|c| fonts.ttf_char_advance_for_family(&run.font_name, c))
+                    .sum();
+                assert!(
+                    (run.advance_units - expected_adv).abs() < 1e-6,
+                    "TXT0 advance_units ({:.4}) must match ttf_char_advance_for_family ({:.4}) for {:?} ({})",
+                    run.advance_units,
+                    expected_adv,
+                    run.text,
+                    run.font_name
+                );
+            }
+            // 'é' is outside SHX and routed to TXT0 under fixed-halfwidth CJK family -> 1.0 em * scale.
+            let sr = &out.search_runs[0];
+            let e_idx = sr
+                .text
+                .chars()
+                .position(|c| c == 'é')
+                .expect("é in search run");
+            let e_adv = sr.char_boxes[e_idx].adv_u[0];
+            assert!(
+                (e_adv - 100.0 * expected_scale).abs() < 1e-4,
+                "SRH0 char box for 'é' under {bf_name}->{expected_fam} must equal unified 1.0 em * scale ({:.2}), got {e_adv:.2}",
+                100.0 * expected_scale
+            );
+        }
+
+        // Halfwidth Katakana (`ｱ` U+FF71, `｡` U+FF61) and halfwidth arrow (`￩` U+FFE9) must keep 0.5 em
+        // across both SimSun/SimHei and NotoSansSC-xCAD (never inflated to 1.0 em).
+        for fam in ["SimSun", "SimHei", "FangSong", "NotoSansSC-xCAD"] {
+            for hw in ['｡', 'ｱ', 'ﾝ', '￩'] {
+                let adv = fonts.ttf_char_advance_for_family(fam, hw);
+                assert!(
+                    (adv - 0.5).abs() < 1e-6,
+                    "halfwidth char {hw:?} (U+{:04X}) under {fam} must stay 0.5 em, got {adv}",
+                    hw as u32
+                );
+            }
+        }
     }
 }

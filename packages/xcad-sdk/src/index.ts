@@ -113,6 +113,14 @@ export * from './capture.js';
 export * from './embed-bridge.js';
 export { CadCamera } from './camera.js';
 export {
+  ASCII_ADVANCE_PER_MILLE,
+  NON_FULLWIDTH_RUNS,
+  computeCadCharAdvanceNorm,
+  isCadCjkChar,
+  isFixedHalfwidthCjkFamily,
+  lookupCjkAdvanceNorm,
+} from './cjk-metrics-table.js';
+export {
   ATLAS_SIZE,
   DEFAULT_GLYPH_FONT_FAMILY,
   GLYPH_PADDING_PX,
@@ -121,7 +129,11 @@ export {
   MAX_ATLAS_LAYERS,
   QUANTIZED_FONT_BUCKETS,
   SUBPIXEL_TEXT_CULL_PX,
+  makeGlyphFontKey,
+  normalizeCanonicalFontFamily,
+  resolveGlyphFontStack,
   selectQuantizedFontBucket,
+  type GlyphFontStyle,
   type GlyphMetrics,
   type QuantizedFontBucket,
 } from './glyph-atlas.js';

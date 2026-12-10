@@ -12,9 +12,10 @@ use unicode_normalization::UnicodeNormalization;
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
-/// Current XCF geometric encoder version (`3`: R2004+ incremental container fidelity, full
-/// `DIMENSION COMMON` OCS transform, multi-sheet robust extents, and default Paper Space viewport).
-pub const CURRENT_XCF_ENCODER_VERSION: i64 = 3;
+/// Current XCF geometric encoder version (`4`: CJK/BigFont/GB-narrow & TrueType Cap-Height
+/// typography metrics, exact/AtLeast `MTEXT` line spacing, canonical `TXT0` font/style flags,
+/// and `LINE_FLAG_GLYPH_STROKE` hairline enforcement).
+pub const CURRENT_XCF_ENCODER_VERSION: i64 = 4;
 
 /// Default number of read-only SQLite WAL connections in `StorageRepo`'s read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 16;

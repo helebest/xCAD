@@ -36,6 +36,10 @@ pub struct InlineStyle {
     pub underline: bool,
     pub overline: bool,
     pub strikethrough: bool,
+    /// Optional inline TrueType bold override (`\f...|b1;` / `|b0;`).
+    pub bold: Option<bool>,
+    /// Optional inline TrueType italic override (`\f...|i1;` / `|i0;`).
+    pub italic: Option<bool>,
     /// Baseline vertical offset ratio in multiples of base text height (`+` superscript, `-` subscript).
     pub baseline_shift_ratio: f64,
     /// Circled axis number mode (`0` = none, `1` = 1-char, `2` = 2-char, `3` = 3-char).
@@ -56,6 +60,8 @@ impl Default for InlineStyle {
             underline: false,
             overline: false,
             strikethrough: false,
+            bold: None,
+            italic: None,
             baseline_shift_ratio: 0.0,
             circled_chars: 0,
         }
@@ -744,9 +750,26 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
                     b'f' | b'F' => {
                         flush(&mut cur_text, &mut cur_para, &style);
                         if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
-                            let family = arg.split('|').next().unwrap_or("").trim();
+                            let mut parts = arg.split('|');
+                            let family = parts.next().unwrap_or("").trim();
                             if !family.is_empty() {
                                 style.font = Some(family.to_string());
+                            }
+                            for part in parts {
+                                let p = part.trim();
+                                if let Some(rest) =
+                                    p.strip_prefix('b').or_else(|| p.strip_prefix('B'))
+                                {
+                                    if let Ok(v) = rest.parse::<u8>() {
+                                        style.bold = Some(v != 0);
+                                    }
+                                } else if let Some(rest) =
+                                    p.strip_prefix('i').or_else(|| p.strip_prefix('I'))
+                                {
+                                    if let Ok(v) = rest.parse::<u8>() {
+                                        style.italic = Some(v != 0);
+                                    }
+                                }
                             }
                             i = next_idx;
                         } else {
@@ -894,13 +917,15 @@ fn parse_stacked_arg(arg: &str) -> (String, String, StackStyle) {
 }
 
 /// Returns true if a Unicode scalar value is a CJK ideograph or fullwidth character
-/// eligible for per-character line wrapping in `MTEXT`.
+/// eligible for per-character line wrapping and fullwidth CJK routing in `TEXT`/`MTEXT`.
 #[must_use]
 pub fn is_cjk_char(ch: char) -> bool {
     let cp = ch as u32;
     matches!(
         cp,
-        0x2E80..=0x2EFF
+        0x2103 // '℃' (fullwidth Celsius sign)
+            | 0x25CB // '○' (fullwidth white circle used in Chinese dates)
+            | 0x2E80..=0x2EFF
             | 0x3000..=0x303F
             | 0x3040..=0x30FF
             | 0x31C0..=0x31EF
@@ -908,8 +933,41 @@ pub fn is_cjk_char(ch: char) -> bool {
             | 0x4E00..=0x9FFF
             | 0xF900..=0xFAFF
             | 0xFE30..=0xFE4F
-            | 0xFF00..=0xFFEF
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
             | 0x20000..=0x2A6DF
+    )
+}
+
+/// Returns true if `ch` is line-start-forbidden CJK or ASCII closing punctuation (kinsoku).
+fn is_kinsoku_no_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '》'
+            | '】'
+            | '」'
+            | '』'
+            | '”'
+            | '’'
+            | '·'
+            | '…'
+            | '—'
+            | ','
+            | '.'
+            | ';'
+            | ':'
+            | '!'
+            | '?'
+            | ')'
+            | ']'
+            | '}'
     )
 }
 
@@ -921,6 +979,33 @@ pub fn wrap_mtext_block(
     base_height: f64,
     rect_width: f64,
 ) -> DecodedTextBlock {
+    wrap_mtext_block_with_measure(
+        block,
+        base_height,
+        1.0,
+        rect_width,
+        |c, _style, eff_h, eff_wf| {
+            let unit = if is_cjk_char(c) { 1.0 } else { 0.62 };
+            eff_h * unit * eff_wf
+        },
+    )
+}
+
+/// Style-metric-aware `MTEXT` line wrapper: preserves atomic Latin/numeric/standard-code words
+/// (e.g. `GB50242-2002`, `CJ/T164-2014`), applies CJK per-character wrapping with basic line-start
+/// punctuation avoidance (kinsoku), preserves `\P\P` empty paragraph rows, and measures every
+/// character with caller-provided `measure_char(ch, style, eff_h, eff_wf)`.
+#[must_use]
+pub fn wrap_mtext_block_with_measure<F>(
+    block: &DecodedTextBlock,
+    base_height: f64,
+    base_width_factor: f64,
+    rect_width: f64,
+    mut measure_char: F,
+) -> DecodedTextBlock
+where
+    F: FnMut(char, &InlineStyle, f64, f64) -> f64,
+{
     if !rect_width.is_finite()
         || rect_width <= 0.0
         || !base_height.is_finite()
@@ -928,15 +1013,31 @@ pub fn wrap_mtext_block(
     {
         return block.clone();
     }
+    let wf0 = if base_width_factor.is_finite() && base_width_factor > 0.05 {
+        base_width_factor.clamp(0.05, 20.0)
+    } else {
+        1.0
+    };
 
     let mut out_paragraphs: Vec<Vec<DecodedTextSpan>> = Vec::new();
     for para in &block.paragraphs {
+        // Preserve explicit blank paragraphs (`\P\P`).
+        if para.is_empty() {
+            out_paragraphs.push(Vec::new());
+            continue;
+        }
         let mut cur_line: Vec<DecodedTextSpan> = Vec::new();
         let mut cur_width = 0.0f64;
 
         for span in para {
-            let eff_h = span.style.abs_height.unwrap_or(base_height) * span.style.height_factor;
-            let eff_wf = span.style.width_factor.max(0.05) * span.style.tracking.max(0.25);
+            let eff_h = span
+                .style
+                .abs_height
+                .unwrap_or(base_height)
+                .clamp(1.0e-4, 1.0e6)
+                * span.style.height_factor.clamp(0.05, 50.0);
+            let eff_wf = (wf0 * span.style.width_factor.max(0.05) * span.style.tracking.max(0.25))
+                .clamp(0.05, 20.0);
 
             if span.stacked.is_some() {
                 let sw = eff_h * 0.8 * eff_wf;
@@ -954,10 +1055,8 @@ pub fn wrap_mtext_block(
             for tok in tokens {
                 let tok_w: f64 = tok
                     .chars()
-                    .map(|c| {
-                        let unit = if is_cjk_char(c) { 1.0 } else { 0.62 };
-                        eff_h * unit * eff_wf
-                    })
+                    .filter(|c| !c.is_control())
+                    .map(|c| measure_char(c, &span.style, eff_h, eff_wf))
                     .sum();
 
                 if cur_width > 0.0 && cur_width + tok_w > rect_width {
@@ -977,10 +1076,8 @@ pub fn wrap_mtext_block(
                     }
                     let tw: f64 = trimmed
                         .chars()
-                        .map(|c| {
-                            let unit = if is_cjk_char(c) { 1.0 } else { 0.62 };
-                            eff_h * unit * eff_wf
-                        })
+                        .filter(|c| !c.is_control())
+                        .map(|c| measure_char(c, &span.style, eff_h, eff_wf))
                         .sum();
                     acc.push_str(trimmed);
                     cur_width += tw;
@@ -1009,10 +1106,22 @@ pub fn wrap_mtext_block(
 }
 
 fn tokenize_for_wrap(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+    let mut tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
-        if is_cjk_char(ch) || ch.is_whitespace() {
+        if is_kinsoku_no_start(ch) {
+            if !cur.is_empty() {
+                cur.push(ch);
+            } else if let Some(prev) = tokens.last_mut() {
+                if !prev.chars().all(char::is_whitespace) {
+                    prev.push(ch);
+                } else {
+                    tokens.push(ch.to_string());
+                }
+            } else {
+                tokens.push(ch.to_string());
+            }
+        } else if is_cjk_char(ch) || ch.is_whitespace() {
             if !cur.is_empty() {
                 tokens.push(core::mem::take(&mut cur));
             }
@@ -1139,5 +1248,46 @@ mod tests {
             encoding_rs::GB18030
         );
         assert_eq!(crate::encoding_from_dwgcodepage("CP_0"), encoding_rs::UTF_8);
+    }
+
+    #[test]
+    fn r17_r18_fullwidth_circle_celsius_inline_bold_italic_and_metric_aware_wrapping() {
+        assert!(is_cjk_char('○'), "U+25CB must route as fullwidth CJK");
+        assert!(is_cjk_char('℃'), "U+2103 must route as fullwidth CJK");
+
+        let styled = decode_mtext(r"{\fSimHei|b1|i1;二○二六年一月}\P\P符合GB50242-2002，要求。");
+        assert_eq!(styled.paragraphs.len(), 3, "\\P\\P must preserve blank row");
+        assert!(
+            styled.paragraphs[1].is_empty(),
+            "middle blank row must be empty"
+        );
+        assert_eq!(
+            styled.paragraphs[0][0].style.font.as_deref(),
+            Some("SimHei")
+        );
+        assert_eq!(styled.paragraphs[0][0].style.bold, Some(true));
+        assert_eq!(styled.paragraphs[0][0].style.italic, Some(true));
+
+        let wrapped = wrap_mtext_block_with_measure(&styled, 10.0, 1.0, 95.0, |ch, _st, eh, wf| {
+            eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.55 }
+        });
+        assert!(wrapped.paragraphs.len() >= 4);
+        assert!(
+            wrapped.paragraphs[1].is_empty(),
+            "blank row preserved after wrap"
+        );
+        let joined: Vec<String> = wrapped
+            .paragraphs
+            .iter()
+            .map(|p| p.iter().map(|s| s.text.as_str()).collect::<String>())
+            .collect();
+        // Atomic standard code must not split mid-token, and leading comma must not start a line.
+        assert!(joined.iter().any(|l| l.contains("GB50242-2002")));
+        assert!(
+            joined
+                .iter()
+                .all(|l| !l.starts_with('，') && !l.starts_with('。')),
+            "kinsoku must prevent leading CJK punctuation: {joined:?}"
+        );
     }
 }

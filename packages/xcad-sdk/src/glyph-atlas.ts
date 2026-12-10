@@ -50,6 +50,117 @@ export const DEFAULT_GLYPH_FONT_FAMILY =
 /** Primary lazy-sliced SIL OFL CJK font family name. */
 const PRIMARY_CJK_FONT_FAMILY = 'NotoSansSC-xCAD';
 
+export interface GlyphFontStyle {
+  /** Canonical font family from `TXT0` `font_off`/`font_len` (empty uses atlas default stack). */
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+}
+
+const CANONICAL_FONT_STACKS: ReadonlyMap<string, string> = new Map<string, string>([
+  ['simsun', `'SimSun', 'NSimSun', 'Songti SC', 'STSong', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
+  ['nsimsun', `'NSimSun', 'SimSun', 'Songti SC', 'STSong', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
+  ['simhei', `'SimHei', 'Heiti SC', 'STHeiti', 'PingFang SC', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['fangsong', `'FangSong', 'FangSong_GB2312', 'STFangsong', 'Songti SC', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
+  ['kaiti', `'KaiTi', 'KaiTi_GB2312', 'Kaiti SC', 'STKaiti', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
+  ['microsoft yahei', `'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['dengxian', `'DengXian', 'PingFang SC', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['arial', `'Arial', 'Helvetica Neue', 'Liberation Sans', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['times new roman', `'Times New Roman', 'Times', 'Liberation Serif', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
+  ['courier new', `'Courier New', 'Courier', 'Liberation Mono', '${PRIMARY_CJK_FONT_FAMILY}', monospace`],
+  ['tahoma', `'Tahoma', 'Geneva', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['verdana', `'Verdana', 'Geneva', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+]);
+
+const CANONICAL_FONT_ALIASES: ReadonlyMap<string, string> = new Map<string, string>([
+  ['simsun', 'SimSun'],
+  ['nsimsun', 'NSimSun'],
+  ['stsong', 'SimSun'],
+  ['宋体', 'SimSun'],
+  ['新宋体', 'NSimSun'],
+  ['simhei', 'SimHei'],
+  ['stheiti', 'SimHei'],
+  ['黑体', 'SimHei'],
+  ['fangsong', 'FangSong'],
+  ['fangsong_gb2312', 'FangSong'],
+  ['simfang', 'FangSong'],
+  ['stfangsong', 'FangSong'],
+  ['仿宋', 'FangSong'],
+  ['仿宋_gb2312', 'FangSong'],
+  ['kaiti', 'KaiTi'],
+  ['kaiti_gb2312', 'KaiTi'],
+  ['simkai', 'KaiTi'],
+  ['stkaiti', 'KaiTi'],
+  ['楷体', 'KaiTi'],
+  ['楷体_gb2312', 'KaiTi'],
+  ['microsoft yahei', 'Microsoft YaHei'],
+  ['msyh', 'Microsoft YaHei'],
+  ['微软雅黑', 'Microsoft YaHei'],
+  ['dengxian', 'DengXian'],
+  ['等线', 'DengXian'],
+  ['arial', 'Arial'],
+  ['times new roman', 'Times New Roman'],
+  ['courier new', 'Courier New'],
+  ['tahoma', 'Tahoma'],
+  ['verdana', 'Verdana'],
+  ['notosanssc-xcad', PRIMARY_CJK_FONT_FAMILY],
+  ['noto sans sc', PRIMARY_CJK_FONT_FAMILY],
+]);
+
+function sanitizeCssFamilyName(raw: string): string {
+  return raw.replace(/['"\\\r\n;]/g, '').trim();
+}
+
+/** Normalizes a raw font family string to its canonical family key (or empty string for default). */
+export function normalizeCanonicalFontFamily(raw?: string): string {
+  if (!raw) return '';
+  const trimmed = sanitizeCssFamilyName(raw);
+  if (!trimmed) return '';
+  return CANONICAL_FONT_ALIASES.get(trimmed.toLowerCase()) ?? trimmed;
+}
+
+/**
+ * Builds the deterministic cache key segment (`fontKey`) for `${fontKey}:${bucket}:${char}`.
+ */
+export function makeGlyphFontKey(style?: GlyphFontStyle): string {
+  const family = normalizeCanonicalFontFamily(style?.fontFamily).replace(/:/g, '_');
+  const base = family.length > 0 ? family : 'default';
+  const b = style?.bold ? 'b' : '';
+  const i = style?.italic ? 'i' : '';
+  return b || i ? `${base}|${b}${i}` : base;
+}
+
+/**
+ * Resolves a canonical family name to a cross-platform OS CJK/Latin CSS font-family stack,
+ * keeping `Microsoft YaHei` strictly behind or absent from `SimSun`/`SimHei`/`FangSong`/`KaiTi`
+ * stacks and always terminating with `NotoSansSC-xCAD` + generic fallback.
+ */
+export function resolveGlyphFontStack(
+  canonicalFamily?: string,
+  defaultStack = DEFAULT_GLYPH_FONT_FAMILY,
+  registeredWebFonts?: ReadonlyMap<string, string>,
+): string {
+  const canonical = normalizeCanonicalFontFamily(canonicalFamily);
+  if (!canonical) {
+    return defaultStack;
+  }
+  const lower = canonical.toLowerCase();
+  const registered =
+    registeredWebFonts?.get(lower) ??
+    (canonicalFamily ? registeredWebFonts?.get(canonicalFamily.trim().toLowerCase()) : undefined);
+  const baseStack =
+    canonical === PRIMARY_CJK_FONT_FAMILY
+      ? defaultStack
+      : (CANONICAL_FONT_STACKS.get(lower) ?? `'${canonical}', ${defaultStack}`);
+  if (registered) {
+    const safeWeb = sanitizeCssFamilyName(registered);
+    if (safeWeb.length > 0) {
+      return `'${safeWeb}', ${baseStack}`;
+    }
+  }
+  return baseStack;
+}
+
 interface AtlasPageState {
   shelfX: number;
   shelfY: number;
@@ -68,6 +179,11 @@ function createEmptyPage(frame: number): AtlasPageState {
   };
 }
 
+interface ProvisionalFallbackEntry {
+  fontSpecs: string[];
+  char: string;
+}
+
 /**
  * WebGL2 `TEXTURE_2D_ARRAY` multi-page LRU `GlyphAtlas` (`2048×2048×N` `R8`, `2 px` anti-bleed padding).
  *
@@ -75,15 +191,16 @@ function createEmptyPage(frame: number): AtlasPageState {
  *   (`32 MiB R8`) array texture, deletes the old texture, and increments `generation += 1`.
  * - When all `8` layers fill, evicts the least-recently-used page by `lastUsedFrame` and increments
  *   `generation += 1` so `textCacheKey` automatically rebuilds with valid page indices.
- * - Tracks lazy `unicode-range` `@font-face` (`NotoSansSC-xCAD`) provisional glyphs and evicts
- *   them selectively on `document.fonts` `loadingdone`.
+ * - Tracks lazy `@font-face` (`NotoSansSC-xCAD` and any `registerWebFontFamily` target) provisional
+ *   glyphs and evicts them selectively per family on `document.fonts` `loadingdone`.
  */
 export class GlyphAtlas {
   private readonly gl: WebGL2RenderingContext;
   private texture: WebGLTexture | null;
   private readonly fontFamily: string;
   private readonly cache = new Map<string, GlyphMetrics>();
-  private readonly provisionalFallbackKeys = new Set<string>();
+  private readonly provisionalFallbackKeys = new Map<string, ProvisionalFallbackEntry>();
+  private readonly registeredWebFonts = new Map<string, string>();
   private readonly pendingFontLoads = new Set<string>();
   private readonly scratchCanvas: HTMLCanvasElement | null;
   private readonly scratchCtx: CanvasRenderingContext2D | null;
@@ -254,8 +371,49 @@ export class GlyphAtlas {
   }
 
   /**
-   * Evicts provisional fallback glyphs whose lazy `unicode-range` `@font-face` slice is now
-   * reported loaded by `document.fonts.check(...)`, bumps `generation`, and notifies listeners.
+   * Registers a dynamic WebFont (`@font-face` / `FontFace` CSS family) for a canonical CAD family
+   * (e.g. `registerWebFontFamily('FangSong', 'FangSong-Web')`). Prepends `cssFamily` ahead of the
+   * OS fallback stack, tracks lazy loading per family, and evicts any stale cached glyphs for
+   * `canonicalName` so they re-rasterize cleanly.
+   */
+  registerWebFontFamily(canonicalName: string, cssFamily: string): void {
+    const canonical = normalizeCanonicalFontFamily(canonicalName);
+    const safeCss = sanitizeCssFamilyName(cssFamily);
+    if (!canonical || !safeCss) return;
+    const lower = canonical.toLowerCase();
+    const prev = this.registeredWebFonts.get(lower);
+    this.registeredWebFonts.set(lower, safeCss);
+
+    if (this.disposed || prev === safeCss) return;
+    const lowerKey = lower.replace(/:/g, '_');
+    const toEvict: string[] = [];
+    for (const key of this.cache.keys()) {
+      const sep = key.indexOf(':');
+      if (sep <= 0) continue;
+      const fontKey = key.slice(0, sep);
+      const famPart = fontKey.split('|')[0]!.toLowerCase();
+      if (famPart === lowerKey) {
+        toEvict.push(key);
+      }
+    }
+    if (toEvict.length > 0) {
+      for (const key of toEvict) {
+        this.provisionalFallbackKeys.delete(key);
+        const existing = this.cache.get(key);
+        if (existing) {
+          this.pages[existing.atlasPage]?.keys.delete(key);
+        }
+        this.cache.delete(key);
+      }
+      this.generation += 1;
+      this.onProvisionalEvicted?.();
+    }
+  }
+
+  /**
+   * Evicts provisional fallback glyphs whose lazy `@font-face` (`NotoSansSC-xCAD` or registered
+   * dynamic WebFont family) is now reported loaded by `document.fonts.check(...)`, bumps
+   * `generation`, and notifies listeners.
    */
   evictProvisionalFallbacks(): number {
     if (this.disposed || this.provisionalFallbackKeys.size === 0) return 0;
@@ -265,26 +423,25 @@ export class GlyphAtlas {
       typeof document.fonts.check === 'function';
 
     const readyKeys: string[] = [];
-    for (const key of this.provisionalFallbackKeys) {
+    for (const [key, entry] of this.provisionalFallbackKeys) {
       if (!canCheck) {
         readyKeys.push(key);
         continue;
       }
-      const sep = key.indexOf(':');
-      if (sep <= 0) {
-        readyKeys.push(key);
-        continue;
+      let anyLoaded = false;
+      for (const fontSpec of entry.fontSpecs) {
+        let loaded = true;
+        try {
+          loaded = document.fonts.check(fontSpec, entry.char);
+        } catch {
+          loaded = true;
+        }
+        if (loaded) {
+          anyLoaded = true;
+          break;
+        }
       }
-      const bucket = key.slice(0, sep);
-      const ch = key.slice(sep + 1);
-      const fontSpec = `400 ${bucket}px ${PRIMARY_CJK_FONT_FAMILY}`;
-      let loaded = true;
-      try {
-        loaded = document.fonts.check(fontSpec, ch);
-      } catch {
-        loaded = true;
-      }
-      if (loaded) {
+      if (anyLoaded) {
         readyKeys.push(key);
       }
     }
@@ -344,35 +501,83 @@ export class GlyphAtlas {
     gl.bindTexture(target, null);
   }
 
-  private checkLazyFontSlice(char: string, bucket: QuantizedFontBucket, key: string): void {
-    if (char.trim().length === 0 || !this.fontFamily.includes(PRIMARY_CJK_FONT_FAMILY)) {
+  private checkLazyFontSlice(
+    char: string,
+    bucket: QuantizedFontBucket,
+    key: string,
+    fontStyle?: GlyphFontStyle,
+  ): void {
+    if (char.trim().length === 0) {
       return;
     }
     if (typeof document === 'undefined' || !document.fonts) {
       return;
     }
-    const fontSpec = `400 ${bucket}px ${PRIMARY_CJK_FONT_FAMILY}`;
-    let isLoaded = true;
-    try {
-      if (typeof document.fonts.check === 'function') {
-        isLoaded = document.fonts.check(fontSpec, char);
-      }
-    } catch {
-      isLoaded = true;
+    const canonical = normalizeCanonicalFontFamily(fontStyle?.fontFamily);
+    const lower = canonical.toLowerCase();
+    const registeredCss = lower ? this.registeredWebFonts.get(lower) : undefined;
+    const resolvedStack = resolveGlyphFontStack(
+      fontStyle?.fontFamily,
+      this.fontFamily,
+      this.registeredWebFonts,
+    );
+
+    const cssStyle = fontStyle?.italic ? 'italic ' : '';
+    const cssWeight = fontStyle?.bold ? '700' : '400';
+    const formatCssFamilyToken = (family: string) =>
+      /\s/.test(family) ? `"${family}"` : family;
+
+    // Track BOTH any explicitly registered WebFont family AND the lazy unicode-range
+    // `NotoSansSC-xCAD` fallback behind OS/registered stacks (using its declared `400` weight).
+    const candidates: Array<{ fontSpec: string; loadKey: string }> = [];
+    if (registeredCss && registeredCss !== PRIMARY_CJK_FONT_FAMILY) {
+      const fontSpec = `${cssStyle}${cssWeight} ${bucket}px ${formatCssFamilyToken(registeredCss)}`;
+      candidates.push({
+        fontSpec,
+        loadKey: `${registeredCss}:${cssStyle}${cssWeight}:${char}`,
+      });
     }
-    if (!isLoaded) {
-      this.provisionalFallbackKeys.add(key);
-      if (!this.pendingFontLoads.has(char) && typeof document.fonts.load === 'function') {
-        this.pendingFontLoads.add(char);
-        void Promise.resolve(document.fonts.load(fontSpec, char)).then(
-          () => {
-            this.pendingFontLoads.delete(char);
-          },
-          () => {
-            this.pendingFontLoads.delete(char);
-          },
-        );
+    if (resolvedStack.includes(PRIMARY_CJK_FONT_FAMILY)) {
+      const fontSpec = `400 ${bucket}px ${PRIMARY_CJK_FONT_FAMILY}`;
+      candidates.push({
+        fontSpec,
+        loadKey: `${PRIMARY_CJK_FONT_FAMILY}:400:${char}`,
+      });
+    }
+    if (candidates.length === 0) {
+      return;
+    }
+
+    const unloadedSpecs: string[] = [];
+    for (const candidate of candidates) {
+      let isLoaded = true;
+      try {
+        if (typeof document.fonts.check === 'function') {
+          isLoaded = document.fonts.check(candidate.fontSpec, char);
+        }
+      } catch {
+        isLoaded = true;
       }
+      if (!isLoaded) {
+        unloadedSpecs.push(candidate.fontSpec);
+        if (
+          !this.pendingFontLoads.has(candidate.loadKey) &&
+          typeof document.fonts.load === 'function'
+        ) {
+          this.pendingFontLoads.add(candidate.loadKey);
+          void Promise.resolve(document.fonts.load(candidate.fontSpec, char)).then(
+            () => {
+              this.pendingFontLoads.delete(candidate.loadKey);
+            },
+            () => {
+              this.pendingFontLoads.delete(candidate.loadKey);
+            },
+          );
+        }
+      }
+    }
+    if (unloadedSpecs.length > 0) {
+      this.provisionalFallbackKeys.set(key, { fontSpecs: unloadedSpecs, char });
     }
   }
 
@@ -381,9 +586,14 @@ export class GlyphAtlas {
    * Automatically expands `4 -> 8` layers when initial capacity fills, and evicts the LRU page
    * when all `8` layers fill, incrementing `generation` on both transitions.
    */
-  lookupOrRasterize(char: string, bucket: QuantizedFontBucket): GlyphLookupResult {
+  lookupOrRasterize(
+    char: string,
+    bucket: QuantizedFontBucket,
+    fontStyle?: GlyphFontStyle,
+  ): GlyphLookupResult {
     if (this.disposed || !this.texture) return { status: 'unavailable' };
-    const key = `${bucket}:${char}`;
+    const fontKey = makeGlyphFontKey(fontStyle);
+    const key = `${fontKey}:${bucket}:${char}`;
     const existing = this.cache.get(key);
     if (existing) {
       const page = this.pages[existing.atlasPage];
@@ -393,8 +603,8 @@ export class GlyphAtlas {
       return { status: 'ok', metrics: existing };
     }
 
-    this.checkLazyFontSlice(char, bucket, key);
-    const result = this.rasterizeGlyph(char, bucket, key);
+    this.checkLazyFontSlice(char, bucket, key, fontStyle);
+    const result = this.rasterizeGlyph(char, bucket, key, fontStyle);
     if (result.status === 'ok') {
       this.cache.set(key, result.metrics);
       const page = this.pages[result.metrics.atlasPage];
@@ -409,8 +619,12 @@ export class GlyphAtlas {
   }
 
   /** Convenience wrapper returning `GlyphMetrics | null`. */
-  getOrRasterize(char: string, bucket: QuantizedFontBucket): GlyphMetrics | null {
-    const res = this.lookupOrRasterize(char, bucket);
+  getOrRasterize(
+    char: string,
+    bucket: QuantizedFontBucket,
+    fontStyle?: GlyphFontStyle,
+  ): GlyphMetrics | null {
+    const res = this.lookupOrRasterize(char, bucket, fontStyle);
     return res.status === 'ok' ? res.metrics : null;
   }
 
@@ -498,6 +712,7 @@ export class GlyphAtlas {
     char: string,
     bucket: QuantizedFontBucket,
     _key: string,
+    fontStyle?: GlyphFontStyle,
   ): GlyphLookupResult {
     const ctx = this.scratchCtx;
     const canvas = this.scratchCanvas;
@@ -526,14 +741,22 @@ export class GlyphAtlas {
     const baselineY = Math.round(bucket * 1.08) + pad;
     const drawX = Math.round(bucket * 0.15) + pad;
 
+    const fontStack = resolveGlyphFontStack(
+      fontStyle?.fontFamily,
+      this.fontFamily,
+      this.registeredWebFonts,
+    );
+    const cssStyle = fontStyle?.italic ? 'italic ' : '';
+    const cssWeight = fontStyle?.bold ? '700' : '400';
+
     ctx.clearRect(0, 0, cellW, cellH);
-    ctx.font = `400 ${bucket}px ${this.fontFamily}`;
+    ctx.font = `${cssStyle}${cssWeight} ${bucket}px ${fontStack}`;
     ctx.textBaseline = 'alphabetic';
     ctx.textAlign = 'left';
     ctx.fillStyle = '#ffffff';
 
     const measured = ctx.measureText(char);
-    const advancePx = Math.max(bucket * 0.25, measured.width || bucket * 0.65);
+    let effectiveAdvancePx = Math.max(bucket * 0.25, measured.width || bucket * 0.65);
 
     if (char.trim().length === 0) {
       return {
@@ -544,7 +767,7 @@ export class GlyphAtlas {
           u1: 0,
           v1: 0,
           atlasPage: 0,
-          advanceNorm: advancePx / bucket,
+          advanceNorm: effectiveAdvancePx / bucket,
           widthNorm: 0,
           heightNorm: 0,
           offsetXNorm: 0,
@@ -553,27 +776,59 @@ export class GlyphAtlas {
       };
     }
 
-    ctx.fillText(char, drawX, baselineY);
-    const img = ctx.getImageData(0, 0, cellW, cellH);
-    const data = img.data;
-
-    // Tightly crop non-zero alpha bounding box so glyphs pack efficiently.
-    let minX = cellW;
-    let minY = cellH;
-    let maxX = -1;
-    let maxY = -1;
-    for (let y = 0; y < cellH; y += 1) {
-      for (let x = 0; x < cellW; x += 1) {
-        const a = data[(y * cellW + x) * 4 + 3] ?? 0;
-        if (a > 0) {
-          if (x < minX) minX = x;
-          if (x > maxX) maxX = x;
-          if (y < minY) minY = y;
-          if (y > maxY) maxY = y;
+    const scanAlphaBounds = (pixels: Uint8ClampedArray) => {
+      let bMinX = cellW;
+      let bMinY = cellH;
+      let bMaxX = -1;
+      let bMaxY = -1;
+      for (let y = 0; y < cellH; y += 1) {
+        for (let x = 0; x < cellW; x += 1) {
+          const a = pixels[(y * cellW + x) * 4 + 3] ?? 0;
+          if (a > 0) {
+            if (x < bMinX) bMinX = x;
+            if (x > bMaxX) bMaxX = x;
+            if (y < bMinY) bMinY = y;
+            if (y > bMaxY) bMaxY = y;
+          }
         }
       }
+      return { minX: bMinX, minY: bMinY, maxX: bMaxX, maxY: bMaxY };
+    };
+
+    ctx.fillText(char, drawX, baselineY);
+    let img = ctx.getImageData(0, 0, cellW, cellH);
+    let data = img.data;
+    let bounds = scanAlphaBounds(data);
+
+    // Guard U+25CB ('○'): some fonts draw a small geometric circle (< 0.72 * bucket) instead of
+    // a fullwidth CJK-height ring. Synthesize a crisp 0.82 * bucket vector ring so dates like
+    // "二○二六年" align uniformly with surrounding fullwidth CJK glyphs.
+    const measuredH = bounds.maxY >= bounds.minY ? bounds.maxY - bounds.minY + 1 : 0;
+    if (
+      char === '\u25cb' &&
+      measuredH < 0.72 * bucket &&
+      typeof ctx.beginPath === 'function' &&
+      typeof ctx.arc === 'function' &&
+      typeof ctx.stroke === 'function'
+    ) {
+      effectiveAdvancePx = Math.max(effectiveAdvancePx, bucket);
+      const outerDiam = 0.82 * bucket;
+      const strokeW = Math.max(1.5, bucket * (fontStyle?.bold ? 0.115 : 0.085));
+      const radius = Math.max(1, (outerDiam - strokeW) * 0.5);
+      const cx = drawX + effectiveAdvancePx * 0.5;
+      const cy = baselineY - bucket * 0.38;
+      ctx.clearRect(0, 0, cellW, cellH);
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = strokeW;
+      ctx.stroke();
+      img = ctx.getImageData(0, 0, cellW, cellH);
+      data = img.data;
+      bounds = scanAlphaBounds(data);
     }
 
+    const { minX, minY, maxX, maxY } = bounds;
     if (maxX < minX || maxY < minY) {
       return {
         status: 'ok',
@@ -583,7 +838,7 @@ export class GlyphAtlas {
           u1: 0,
           v1: 0,
           atlasPage: 0,
-          advanceNorm: advancePx / bucket,
+          advanceNorm: effectiveAdvancePx / bucket,
           widthNorm: 0,
           heightNorm: 0,
           offsetXNorm: 0,
@@ -655,7 +910,7 @@ export class GlyphAtlas {
         u1,
         v1,
         atlasPage,
-        advanceNorm: advancePx / bucket,
+        advanceNorm: effectiveAdvancePx / bucket,
         widthNorm: gw / bucket,
         heightNorm: gh / bucket,
         offsetXNorm: (minX - drawX) / bucket,
@@ -678,6 +933,7 @@ export class GlyphAtlas {
     }
     this.cache.clear();
     this.provisionalFallbackKeys.clear();
+    this.registeredWebFonts.clear();
     this.pendingFontLoads.clear();
     this.pages = [];
     if (this.texture) {

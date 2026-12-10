@@ -66,6 +66,12 @@ export const IMG_FLAG_ACI7 = 1 << 0;
 export const IMG_FLAG_TRANSPARENT = 1 << 1;
 export const IMG_FLAG_CLIP_INVERTED = 1 << 2;
 
+export const TEXT_DECOR_UNDERLINE = 1 << 0;
+export const TEXT_DECOR_OVERLINE = 1 << 1;
+export const TEXT_DECOR_STRIKETHROUGH = 1 << 2;
+export const TEXT_DECOR_BOLD = 1 << 3;
+export const TEXT_DECOR_ITALIC = 1 << 4;
+
 export const ENTITY_REF_NONE = 0xffffffff;
 
 export type XcfKnownTag =

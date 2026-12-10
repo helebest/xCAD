@@ -7,7 +7,7 @@ use xcad_storage::{
 #[test]
 fn idempotent_encoder_version_column_and_generation_guarded_writes() {
     assert_eq!(XCAD_SCHEMA_VERSION, 2);
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 3);
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 4);
 
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("legacy_v2.sqlite3");
@@ -154,7 +154,7 @@ fn idempotent_encoder_version_column_and_generation_guarded_writes() {
         .unwrap()
         .unwrap();
     assert_eq!(after_lay.layout_generation, 2);
-    assert_eq!(after_lay.encoder_version, 3);
+    assert_eq!(after_lay.encoder_version, 4);
     assert_eq!(after_lay.search_etag, "search-gen2");
     assert_eq!(after_tile.etag_xxh3, 0x2222);
 
@@ -168,6 +168,6 @@ fn idempotent_encoder_version_column_and_generation_guarded_writes() {
             .unwrap()
             .unwrap()
             .encoder_version,
-        3
+        4
     );
 }

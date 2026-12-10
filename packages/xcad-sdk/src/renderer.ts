@@ -3,6 +3,8 @@ import {
   IMG_FLAG_TRANSPARENT,
   LINE_FLAG_DOT_POINT,
   LINE_FLAG_GLYPH_STROKE,
+  TEXT_DECOR_BOLD,
+  TEXT_DECOR_ITALIC,
   TRI_FLAG_TRANSLUCENT,
   TRI_FLAG_WIPEOUT_MASK,
   XCF_DRAW_ORDER_MASK,
@@ -24,7 +26,15 @@ import {
   createIdentityAlignment,
   extractHotspotsFromGrid64,
 } from './compare-overlay.js';
-import { SUBPIXEL_TEXT_CULL_PX, selectQuantizedFontBucket } from './glyph-atlas.js';
+import {
+  computeCadCharAdvanceNorm,
+  isFixedHalfwidthCjkFamily,
+} from './cjk-metrics-table.js';
+import {
+  SUBPIXEL_TEXT_CULL_PX,
+  selectQuantizedFontBucket,
+  type GlyphFontStyle,
+} from './glyph-atlas.js';
 import { SharedGpuContext } from './gpu-context.js';
 import { normalizeRasterBasename } from './index.js';
 import type { GpuResidentHandle, GpuResourcePool } from './resource-pool.js';
@@ -163,9 +173,11 @@ interface ParsedTextRun {
   a: number;
   layerId: number;
   viewportId: number;
+  decorFlags: number;
   orderAndFlags: number;
   drawOrder: number;
   text: string;
+  fontFamily: string;
 }
 
 interface Pass2PrimMeta {
@@ -1231,14 +1243,21 @@ export class SceneGpuResident implements GpuResidentHandle {
       const count = Math.floor(s.byteLength / XCF_TXT0_RECORD_BYTES);
       for (let i = 0; i < count; i += 1) {
         const o = s.byteOffset + i * XCF_TXT0_RECORD_BYTES;
+        const decorFlags = dv.getUint8(o + 31);
         const orderAndFlags = dv.getUint32(o + 32, true);
         const textOff = dv.getUint32(o + 36, true);
         const textLen = dv.getUint32(o + 40, true);
+        const fontOff = dv.getUint32(o + 44, true);
+        const fontLen = dv.getUint32(o + 48, true);
         const text =
           textLen > 0 && textOff + textLen <= strPool.byteLength
             ? utf8Decoder.decode(strPool.subarray(textOff, textOff + textLen))
             : '';
         if (text.length === 0) continue;
+        const fontFamily =
+          fontLen > 0 && fontOff + fontLen <= strPool.byteLength
+            ? utf8Decoder.decode(strPool.subarray(fontOff, fontOff + fontLen)).trim()
+            : '';
         textRuns.push({
           anchorX: dv.getFloat32(o, true),
           anchorY: dv.getFloat32(o + 4, true),
@@ -1252,9 +1271,11 @@ export class SceneGpuResident implements GpuResidentHandle {
           a: dv.getUint8(o + 27),
           layerId: dv.getUint16(o + 28, true),
           viewportId: dv.getUint8(o + 30),
+          decorFlags,
           orderAndFlags,
           drawOrder: orderAndFlags & XCF_DRAW_ORDER_MASK,
           text,
+          fontFamily,
         });
       }
     }
@@ -1935,6 +1956,13 @@ export class XCadWebGL2Renderer {
 
   setOnGlyphAtlasInvalidated(cb: (() => void) | null): void {
     this.onGlyphAtlasInvalidated = cb;
+  }
+
+  /** Registers a dynamic WebFont CSS family for a canonical CAD font family (hot-swaps cached glyphs). */
+  registerWebFontFamily(canonicalName: string, cssFamily: string): void {
+    if (!this.disposed) {
+      this.ctx.registerWebFontFamily(canonicalName, cssFamily);
+    }
   }
 
   resetGlyphAtlas(): void {
@@ -3095,9 +3123,15 @@ export class XCadWebGL2Renderer {
             continue;
           }
           const bucket = selectQuantizedFontBucket(screenCssHeight * camera.dpr);
+          const fontStyle: GlyphFontStyle = {
+            fontFamily: run.fontFamily,
+            bold: (run.decorFlags & TEXT_DECOR_BOLD) !== 0,
+            italic: (run.decorFlags & TEXT_DECOR_ITALIC) !== 0,
+          };
+          const isFixedHalfwidth = isFixedHalfwidthCjkFamily(run.fontFamily);
           let cursorU = 0;
           for (const ch of run.text) {
-            const res = atlas.lookupOrRasterize(ch, bucket);
+            const res = atlas.lookupOrRasterize(ch, bucket, fontStyle);
             if (atlas.getGeneration() !== startGen) {
               generationChanged = true;
               break outer;
@@ -3109,11 +3143,21 @@ export class XCadWebGL2Renderer {
             }
             if (res.status !== 'ok') continue;
             const m = res.metrics;
+            const cadAdvance = computeCadCharAdvanceNorm(run.fontFamily, ch);
             if (m.widthNorm > 0 && m.heightNorm > 0) {
-              writeGlyphQuadVertices(dv, u8, totalVerts, run, cursorU, m);
+              writeGlyphQuadVertices(
+                dv,
+                u8,
+                totalVerts,
+                run,
+                cursorU,
+                m,
+                cadAdvance,
+                isFixedHalfwidth,
+              );
               totalVerts += TEXT_VERTS_PER_QUAD;
             }
-            cursorU += m.advanceNorm;
+            cursorU += cadAdvance;
           }
         }
         slices.set(batch.batchIdx, { startVert, vertCount: totalVerts - startVert });
@@ -3249,7 +3293,13 @@ export class XCadWebGL2Renderer {
     );
 
     // Pre-split visible runs into scalar arrays so chunk replays index Unicode scalars accurately.
-    const visibleRuns: Array<{ run: ParsedTextRun; bucket: ReturnType<typeof selectQuantizedFontBucket>; chars: string[] }> = [];
+    const visibleRuns: Array<{
+      run: ParsedTextRun;
+      bucket: ReturnType<typeof selectQuantizedFontBucket>;
+      fontStyle: GlyphFontStyle;
+      isFixedHalfwidth: boolean;
+      chars: string[];
+    }> = [];
     for (const run of runs) {
       const screenCssHeight = Math.hypot(run.basisVx, run.basisVy) * effectiveScale;
       if (!Number.isFinite(screenCssHeight) || screenCssHeight < SUBPIXEL_TEXT_CULL_PX) {
@@ -3258,6 +3308,12 @@ export class XCadWebGL2Renderer {
       visibleRuns.push({
         run,
         bucket: selectQuantizedFontBucket(screenCssHeight * camera.dpr),
+        fontStyle: {
+          fontFamily: run.fontFamily,
+          bold: (run.decorFlags & TEXT_DECOR_BOLD) !== 0,
+          italic: (run.decorFlags & TEXT_DECOR_ITALIC) !== 0,
+        },
+        isFixedHalfwidth: isFixedHalfwidthCjkFamily(run.fontFamily),
         chars: Array.from(run.text),
       });
     }
@@ -3284,7 +3340,7 @@ export class XCadWebGL2Renderer {
 
       const ch = entry.chars[charIdx]!;
       const prevGen = atlas.getGeneration();
-      let res = atlas.lookupOrRasterize(ch, entry.bucket);
+      let res = atlas.lookupOrRasterize(ch, entry.bucket, entry.fontStyle);
 
       if (atlas.getGeneration() !== prevGen) {
         scene.textCacheKey = null;
@@ -3322,11 +3378,12 @@ export class XCadWebGL2Renderer {
         chunkStartCharIdx = charIdx;
         chunkStartCursorU = cursorU;
         chunkReplays = 0;
-        res = atlas.lookupOrRasterize(ch, entry.bucket);
+        res = atlas.lookupOrRasterize(ch, entry.bucket, entry.fontStyle);
       }
 
       if (res.status === 'ok') {
         const m = res.metrics;
+        const cadAdvance = computeCadCharAdvanceNorm(entry.run.fontFamily, ch);
         if (m.widthNorm > 0 && m.heightNorm > 0) {
           if (vertCount + TEXT_VERTS_PER_QUAD > maxVerts) {
             this.flushDynamicTextChunk(
@@ -3345,10 +3402,19 @@ export class XCadWebGL2Renderer {
             chunkStartCursorU = cursorU;
             chunkReplays = 0;
           }
-          writeGlyphQuadVertices(dv, u8, vertCount, entry.run, cursorU, m);
+          writeGlyphQuadVertices(
+            dv,
+            u8,
+            vertCount,
+            entry.run,
+            cursorU,
+            m,
+            cadAdvance,
+            entry.isFixedHalfwidth,
+          );
           vertCount += TEXT_VERTS_PER_QUAD;
         }
-        cursorU += m.advanceNorm;
+        cursorU += cadAdvance;
       }
 
       charIdx += 1;
@@ -4406,14 +4472,32 @@ function writeGlyphQuadVertices(
     u1: number;
     v1: number;
     atlasPage: number;
+    advanceNorm: number;
     widthNorm: number;
     heightNorm: number;
     offsetXNorm: number;
     offsetYNorm: number;
   },
+  cadAdvance: number,
+  isFixedHalfwidth: boolean,
 ): void {
-  const x0 = cursorU + m.offsetXNorm;
-  const x1 = x0 + m.widthNorm;
+  // Position the rasterized glyph cleanly within the deterministic CAD advance cell so
+  // OS font substitution (e.g. Noto fallback for SimSun on macOS/Linux) never causes wide
+  // glyphs like 'W' to spill into adjacent cells or narrow glyphs like 'i' to drift.
+  let x0: number;
+  let x1: number;
+  if (cadAdvance > 0 && m.advanceNorm > cadAdvance * 1.08) {
+    const scaleX = cadAdvance / m.advanceNorm;
+    x0 = cursorU + m.offsetXNorm * scaleX;
+    x1 = x0 + m.widthNorm * scaleX;
+  } else if (isFixedHalfwidth && cadAdvance > 0 && m.advanceNorm < cadAdvance * 0.92) {
+    const padX = (cadAdvance - m.advanceNorm) * 0.5;
+    x0 = cursorU + padX + m.offsetXNorm;
+    x1 = x0 + m.widthNorm;
+  } else {
+    x0 = cursorU + m.offsetXNorm;
+    x1 = x0 + m.widthNorm;
+  }
   const y0 = m.offsetYNorm;
   const y1 = y0 + m.heightNorm;
 
@@ -4553,9 +4637,11 @@ export function buildGlobalPass2KWayMerge(
         a: 230,
         layerId: img.layerId,
         viewportId: img.viewportId,
+        decorFlags: 0,
         orderAndFlags: img.orderAndFlags & XCF_DRAW_ORDER_MASK,
         drawOrder: img.drawOrder,
         text: img.name,
+        fontFamily: '',
       });
     }
   }

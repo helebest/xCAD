@@ -990,7 +990,8 @@ async fn r04_truetype_cjk_ascii_width_mirrtext_upright_and_attmode_hidden_attrib
         );
     }
 
-    // 2. Half-width ASCII width of "2400*5300" (h=500, wf=0.7) must fit inside a 2400 mm bay (< 1800 mm).
+    // 2. Half-width ASCII width of standard TEXT "2400*5300" (h=500, wf=0.7, SimHei Cap Height
+    //    256/178) is ~2265 mm — strictly inside a 2400 mm bay (vs SHX ~2992 mm spillover).
     let bay_run = search
         .search_runs
         .iter()
@@ -999,8 +1000,8 @@ async fn r04_truetype_cjk_ascii_width_mirrtext_upright_and_attmode_hidden_attrib
     let bay_bb = run_wcs_bbox(&search, bay_run);
     let bay_w = bay_bb[2] - bay_bb[0];
     assert!(
-        bay_w > 1200.0 && bay_w < 1900.0,
-        "R04 TrueType CJK half-width ASCII '2400*5300' must fit inside 2400mm bay, got width={bay_w}"
+        bay_w > 2150.0 && bay_w < 2380.0,
+        "R04 TrueType CJK standard TEXT Cap-Height '2400*5300' must fit inside 2400mm bay (~2265mm), got width={bay_w}"
     );
 
     // 3. $ATTMODE=1: hidden ATTRIB ("HIDDEN_SECRET", flags=1) excluded from TXT0 and SRH0;
@@ -2346,7 +2347,7 @@ async fn r15_nested_block_dimension_positions_lines_and_search_inside_plan() {
     let app = build_app_router_with_state(state);
     seed_stale_v2_layout(dir.path(), "doc-r15", "rev-r15", "lay-r15", dxf.as_bytes());
 
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 3);
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 3) };
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut upgraded_scene = None;
     let mut upgraded_version = None;
@@ -2482,4 +2483,249 @@ async fn r16_uninitialized_paper_layout_normalizes_imperial_sheet_and_synthesize
         (ext[2] - ext[0] - 304.8).abs() < 1.0 && (ext[3] - ext[1] - 228.6).abs() < 1.0,
         "R16 Imperial 12x9 in paper limits must normalize to 304.8x228.6 mm, got {ext:?}"
     );
+}
+
+#[tokio::test]
+async fn r17_bigfont_space_gb_narrow_metrics_and_glyph_stroke_hairline() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nLAYER\r\n\
+0\r\nLAYER\r\n2\r\nHEAVY_TXT\r\n70\r\n0\r\n62\r\n7\r\n6\r\nContinuous\r\n370\r\n50\r\n\
+0\r\nENDTAB\r\n\
+0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+0\r\nSTYLE\r\n2\r\nHZ_TITLE\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n0.8\r\n3\r\nsimplex.shx\r\n4\r\nhztxt.shx\r\n\
+0\r\nSTYLE\r\n2\r\nGB_NARROW\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n0.7\r\n3\r\ngbenor.shx\r\n4\r\ngbcbig.shx\r\n\
+0\r\nENDTAB\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\nHEAVY_TXT\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n5000.0\r\n21\r\n0.0\r\n\
+0\r\nTEXT\r\n8\r\nHEAVY_TXT\r\n7\r\nHZ_TITLE\r\n10\r\n100.0\r\n20\r\n100.0\r\n40\r\n3.5\r\n41\r\n0.8\r\n1\r\n审      定\r\n\
+0\r\nTEXT\r\n8\r\nHEAVY_TXT\r\n7\r\nGB_NARROW\r\n10\r\n100.0\r\n20\r\n500.0\r\n40\r\n250.0\r\n41\r\n0.7\r\n1\r\n27/19\r\n\
+0\r\nTEXT\r\n8\r\nHEAVY_TXT\r\n7\r\nGB_NARROW\r\n10\r\n650.0\r\n20\r\n500.0\r\n40\r\n250.0\r\n41\r\n0.7\r\n1\r\n℃\r\n\
+0\r\nTEXT\r\n8\r\nHEAVY_TXT\r\n7\r\nGB_NARROW\r\n10\r\n100.0\r\n20\r\n1000.0\r\n40\r\n250.0\r\n41\r\n0.7\r\n1\r\n计算电流\r\n\
+0\r\nTEXT\r\n8\r\nHEAVY_TXT\r\n7\r\nGB_NARROW\r\n10\r\n680.0\r\n20\r\n1000.0\r\n40\r\n250.0\r\n41\r\n0.7\r\n1\r\n300A\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let up = upload_dxf(&app, "r17_gb_narrow_and_hairline.dxf", dxf).await;
+    let model = &up.layouts[0].0;
+    let scene = fetch_layout_xcf(&app, &up.doc_id, model).await;
+    let search = fetch_layout_search(&app, &up.doc_id, model).await;
+
+    // 1. All glyph strokes on HEAVY_TXT (0.50 mm) must have lwt_01mm == 0 while the baseline LINE keeps 50.
+    let mut glyph_lines = 0usize;
+    let mut normal_lines = 0usize;
+    for l in &scene.lines {
+        if (((l.order_and_flags >> 24) as u8) & xcad_core::LINE_FLAG_GLYPH_STROKE) != 0 {
+            glyph_lines += 1;
+            assert_eq!(
+                l.lwt_01mm, 0,
+                "R17 glyph strokes must always emit hairline lwt_01mm == 0"
+            );
+        } else {
+            normal_lines += 1;
+            assert_eq!(l.lwt_01mm, 50, "R17 normal line must keep layer lineweight");
+        }
+    }
+    assert!(glyph_lines > 0 && normal_lines == 1);
+
+    // 2. TXT0 font_off/font_len must tag hztxt -> SimHei and gbcbig -> FangSong.
+    let text_font = |needle: &str| -> String {
+        let rec = scene
+            .texts
+            .iter()
+            .find(|t| {
+                let s = std::str::from_utf8(
+                    &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+                )
+                .unwrap();
+                s.contains(needle)
+            })
+            .unwrap_or_else(|| panic!("R17 expected TXT0 containing {needle:?}"));
+        std::str::from_utf8(
+            &scene.strings[rec.font_off as usize..(rec.font_off + rec.font_len) as usize],
+        )
+        .unwrap()
+        .to_string()
+    };
+    assert_eq!(text_font("审"), "SimHei");
+    assert_eq!(text_font("计算电流"), "FangSong");
+    assert_eq!(text_font("℃"), "FangSong");
+
+    // 3. SRH0 geometry: BigFont space cell <= 18.0, "27/19" clears "℃", and "计算电流" clears "300A".
+    let find_bbox = |needle: &str| {
+        let run = search
+            .search_runs
+            .iter()
+            .find(|r| run_text(&search, r) == needle)
+            .unwrap_or_else(|| panic!("R17 expected SRH0 run {needle:?}"));
+        run_wcs_bbox(&search, run)
+    };
+    let bb_cell = find_bbox("审      定");
+    assert!(
+        bb_cell[2] - bb_cell[0] <= 18.0,
+        "R17 BigFont 0x20 space cell must fit <= 18.0 units, got {:.2}",
+        bb_cell[2] - bb_cell[0]
+    );
+    let bb_num = find_bbox("27/19");
+    let bb_deg = find_bbox("℃");
+    assert!(
+        bb_deg[0] - bb_num[2] > 10.0,
+        "R17 gbenor '27/19' must clear '℃' cleanly (num_max={:.2}, deg_min={:.2})",
+        bb_num[2],
+        bb_deg[0]
+    );
+    let bb_curr = find_bbox("计算电流");
+    let bb_300a = find_bbox("300A");
+    assert!(
+        bb_300a[0] - bb_curr[2] > 10.0,
+        "R17 gbcbig '计算电流' must clear '300A' cleanly (curr_max={:.2}, 300a_min={:.2})",
+        bb_curr[2],
+        bb_300a[0]
+    );
+}
+
+#[tokio::test]
+async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgrade() {
+    let dir = TempDir::new().unwrap();
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+0\r\nSTYLE\r\n2\r\nHEI_BOLD\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n1.0\r\n3\r\n\r\n4\r\n\r\n\
+1001\r\nAcadAnnotative\r\n1000\r\nAnnotativeData\r\n\
+1001\r\nACAD\r\n1000\r\nSimHei\r\n1071\r\n33554432\r\n\
+0\r\nSTYLE\r\n2\r\nSONG_NOTE\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n1.0\r\n3\r\n\r\n4\r\n\r\n\
+1001\r\nACAD\r\n1000\r\nSimSun\r\n1071\r\n0\r\n\
+0\r\nENDTAB\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nTEXT\r\n8\r\n0\r\n7\r\nHEI_BOLD\r\n10\r\n0.0\r\n20\r\n0.0\r\n40\r\n282.5208\r\n41\r\n1.2\r\n1\r\n二○二六年一月\r\n\
+0\r\nMTEXT\r\n8\r\n0\r\n7\r\nSONG_NOTE\r\n10\r\n5000.0\r\n20\r\n10000.0\r\n40\r\n120.0\r\n41\r\n4000.0\r\n71\r\n1\r\n73\r\n1\r\n44\r\n1.0\r\n1\r\n表前说明第一行\\P表前说明第二行\\P\\P\\P\\P\\P{\\fSimHei|b1|i1;表后加粗斜体}\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    // Seed stale encoder_version = 3 cache row to verify automatic upgrade to v4.
+    seed_stale_v2_layout(dir.path(), "doc-r18", "rev-r18", "lay-r18", dxf.as_bytes());
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r18", 3).unwrap();
+    }
+
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 4);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_version = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r18", "lay-r18").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r18")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.texts.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_version = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        upgraded_version,
+        Some(4),
+        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 4"
+    );
+    let scene = upgraded_scene.expect("R18 upgraded scene must contain TXT0 runs");
+    let search = fetch_layout_search(&app, "doc-r18", "lay-r18").await;
+
+    // 1. SimHei bold date "二○二六年一月" closes to 3413 ± 25 mm, carries font="SimHei" & TEXT_DECOR_BOLD.
+    let date_run = search
+        .search_runs
+        .iter()
+        .find(|r| run_text(&search, r) == "二○二六年一月")
+        .expect("R18 expected '二○二六年一月' in SRH0");
+    let date_bb = run_wcs_bbox(&search, date_run);
+    let date_w = date_bb[2] - date_bb[0];
+    assert!(
+        (date_w - 3413.11).abs() <= 25.0,
+        "R18 SimHei date width must close to 3413 ± 25 mm, got {date_w:.2}"
+    );
+    let date_txt = scene
+        .texts
+        .iter()
+        .find(|t| {
+            std::str::from_utf8(
+                &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+            )
+            .unwrap()
+                == "二○二六年一月"
+        })
+        .expect("R18 expected date in TXT0");
+    let date_font = std::str::from_utf8(
+        &scene.strings
+            [date_txt.font_off as usize..(date_txt.font_off + date_txt.font_len) as usize],
+    )
+    .unwrap();
+    assert_eq!(date_font, "SimHei");
+    assert_eq!(
+        date_txt.decor_flags & xcad_core::TEXT_DECOR_BOLD,
+        xcad_core::TEXT_DECOR_BOLD
+    );
+
+    // 2. SimSun MTEXT with 4 blank rows clears embedded table band [8760..9600] (full glyph box) and inline \fSimHei|b1|i1; emits bold+italic.
+    let oy = scene.head.origin_f64[1];
+    let mut saw_inline_bold_italic = false;
+    for t in &scene.texts {
+        let s = std::str::from_utf8(
+            &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+        )
+        .unwrap();
+        let fam = std::str::from_utf8(
+            &scene.strings[t.font_off as usize..(t.font_off + t.font_len) as usize],
+        )
+        .unwrap();
+        if s.contains("表前") || s.contains("表后") {
+            let y0 = oy + f64::from(t.anchor_rte[1]);
+            let y1 = y0 + f64::from(t.basis_v[1]);
+            assert!(
+                y1 <= 8_760.0 || y0 >= 9_600.0,
+                "R18 MTEXT full glyph box [{y0:.2}..{y1:.2}] for {s:?} must clear table Y-band [8760..9600]"
+            );
+            if s.contains("表后加粗斜体") {
+                saw_inline_bold_italic = true;
+                assert_eq!(fam, "SimHei");
+                assert_eq!(
+                    t.decor_flags & (xcad_core::TEXT_DECOR_BOLD | xcad_core::TEXT_DECOR_ITALIC),
+                    xcad_core::TEXT_DECOR_BOLD | xcad_core::TEXT_DECOR_ITALIC
+                );
+            } else {
+                assert_eq!(fam, "SimSun");
+            }
+        }
+    }
+    assert!(saw_inline_bold_italic);
 }

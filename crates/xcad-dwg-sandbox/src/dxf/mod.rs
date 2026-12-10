@@ -581,6 +581,7 @@ struct DxfEntitySidecar {
     entity_clip_polys: HashMap<u64, Vec<[f64; 2]>>,
     insert_ext_dicts: std::collections::BTreeMap<u64, u64>,
     polyline_vertex_widths: std::collections::BTreeMap<u64, Vec<[f64; 2]>>,
+    mtext_line_spacing: std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
     next_synthetic_handle: u64,
 }
 
@@ -590,6 +591,7 @@ impl DxfEntitySidecar {
             entity_clip_polys: HashMap::new(),
             insert_ext_dicts: std::collections::BTreeMap::new(),
             polyline_vertex_widths: std::collections::BTreeMap::new(),
+            mtext_line_spacing: std::collections::BTreeMap::new(),
             next_synthetic_handle: SYNTHETIC_HANDLE_BASE,
         }
     }
@@ -777,6 +779,7 @@ fn parse_dxf_stream(
     }
 
     doc.polyline_vertex_widths = sidecar.polyline_vertex_widths;
+    doc.mtext_line_spacing = sidecar.mtext_line_spacing;
 
     // Post-resolve INSERT extension dictionaries -> ACAD_FILTER -> SPATIAL -> SPATIAL_FILTER
     // (including optional ACAD_XREC_ROUNDTRIP XRECORD inverted clip override), bounded by a
@@ -1228,7 +1231,13 @@ fn parse_tables_section(
     let mut current_record: Option<String> = None;
     let mut cur_layer: Option<(Option<u64>, CadLayer, Option<u32>)> = None;
     let mut cur_ltype: Option<(CadLinetype, Vec<Option<PendingComplexElem>>)> = None;
-    let mut cur_style: Option<(Option<u64>, CadTextStyle, CadTextStyleMeta, bool)> = None;
+    let mut cur_style: Option<(
+        Option<u64>,
+        CadTextStyle,
+        CadTextStyleMeta,
+        crate::ir::CadTextStyleFontFlags,
+        bool,
+    )> = None;
     let mut pending_complex_ltypes: Vec<(String, Vec<Option<PendingComplexElem>>)> = Vec::new();
     let mut ltype_record_idx: usize = 0;
     doc.linetype_table_order.clear();
@@ -1242,7 +1251,13 @@ fn parse_tables_section(
          ltype_record_idx: &mut usize,
          cur_layer: &mut Option<(Option<u64>, CadLayer, Option<u32>)>,
          cur_ltype: &mut Option<(CadLinetype, Vec<Option<PendingComplexElem>>)>,
-         cur_style: &mut Option<(Option<u64>, CadTextStyle, CadTextStyleMeta, bool)>| {
+         cur_style: &mut Option<(
+            Option<u64>,
+            CadTextStyle,
+            CadTextStyleMeta,
+            crate::ir::CadTextStyleFontFlags,
+            bool,
+        )>| {
             if let Some((handle, mut layer, true_rgb)) = cur_layer.take() {
                 if let Some(rgb) = true_rgb {
                     layer.color = CadColor::from_cad_values(7, Some(rgb));
@@ -1270,15 +1285,19 @@ fn parse_tables_section(
                     doc.linetypes.push(lt);
                 }
             }
-            if let Some((handle, st, meta, _)) = cur_style.take() {
+            if let Some((handle, st, meta, font_flags, _)) = cur_style.take() {
                 if !st.name.is_empty() {
                     if let Some(h) = handle {
                         if h != 0 {
                             doc.style_handle_names.insert(h, st.name.clone());
                         }
                     }
+                    let style_upper = st.name.to_ascii_uppercase();
                     if meta.fixed_height > 0.0 || !meta.ttf_family.is_empty() {
-                        doc.style_meta.insert(st.name.to_ascii_uppercase(), meta);
+                        doc.style_meta.insert(style_upper.clone(), meta);
+                    }
+                    if font_flags.bold || font_flags.italic {
+                        doc.style_font_flags.insert(style_upper, font_flags);
                     }
                     doc.styles.push(st);
                 }
@@ -1323,6 +1342,7 @@ fn parse_tables_section(
                         None,
                         CadTextStyle::default(),
                         CadTextStyleMeta::default(),
+                        crate::ir::CadTextStyleFontFlags::default(),
                         false,
                     ));
                 }
@@ -1480,7 +1500,7 @@ fn parse_tables_section(
                 }
             }
             Some("STYLE") => {
-                if let Some((handle, st, meta, in_acad_xdata)) = &mut cur_style {
+                if let Some((handle, st, meta, font_flags, in_acad_xdata)) = &mut cur_style {
                     match code {
                         5 => *handle = tok.as_hex_u64(),
                         2 => st.name = tok.as_str(enc).trim().to_string(),
@@ -1510,6 +1530,17 @@ fn parse_tables_section(
                         }
                         1000 if *in_acad_xdata && meta.ttf_family.is_empty() => {
                             meta.ttf_family = tok.as_str(enc).trim().to_string();
+                        }
+                        1071 if *in_acad_xdata => {
+                            if let Some(raw_flags) = tok.as_i64() {
+                                let bits = raw_flags as u32;
+                                if (bits & 0x0200_0000) != 0 {
+                                    font_flags.bold = true;
+                                }
+                                if (bits & 0x0100_0000) != 0 {
+                                    font_flags.italic = true;
+                                }
+                            }
                         }
                         _ => {}
                     }
@@ -3348,6 +3379,24 @@ impl RawEntityAcc {
                     let rad = self.d50.to_radians();
                     [rad.cos(), rad.sin(), 0.0]
                 };
+                let ls_style: u16 = if self.i73 == 2 { 2 } else { 1 };
+                let ls_factor = if self.d44.is_finite() && self.d44 > 0.0 {
+                    self.d44.clamp(0.25, 4.0)
+                } else {
+                    1.0
+                };
+                if ls_style != 1 || (ls_factor - 1.0).abs() > 1.0e-6 {
+                    if self.common.handle == 0 {
+                        self.common.handle = sidecar.alloc_synthetic_handle();
+                    }
+                    sidecar.mtext_line_spacing.insert(
+                        self.common.handle,
+                        crate::ir::CadMTextLineSpacing {
+                            style: ls_style,
+                            factor: ls_factor,
+                        },
+                    );
+                }
                 CadEntityKind::MText {
                     ins_pt: self.p10,
                     x_axis_dir,
@@ -4697,5 +4746,46 @@ mod tests {
             .expect("LayoutB metadata must be preserved");
         assert_eq!(meta_a.lim_max, Some([420.0, 297.0]));
         assert_eq!(meta_b.lim_max, Some([841.0, 594.0]));
+    }
+
+    #[test]
+    fn r18_dxf_style_acad_xdata_isolates_annotative_and_parses_1071_and_mtext_spacing() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nTABLES\r\n\
+0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+0\r\nSTYLE\r\n2\r\nBoldSong\r\n3\r\nsimsun.ttc\r\n4\r\n\r\n40\r\n0.0\r\n41\r\n1.0\r\n50\r\n0.0\r\n\
+1001\r\nAcadAnnotative\r\n1000\r\nAnnotativeData\r\n1071\r\n50331648\r\n\
+1001\r\nACAD\r\n1000\r\nSimSun\r\n1071\r\n33554432\r\n\
+0\r\nENDTAB\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nMTEXT\r\n5\r\n12A\r\n8\r\n0\r\n7\r\nBoldSong\r\n\
+10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n40\r\n100.0\r\n41\r\n500.0\r\n\
+71\r\n1\r\n73\r\n2\r\n44\r\n1.25\r\n1\r\nLine1\\PLine2\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        let meta = doc
+            .style_meta
+            .get("BOLDSONG")
+            .expect("ACAD 1000 ttf_family must be parsed");
+        assert_eq!(
+            meta.ttf_family, "SimSun",
+            "AcadAnnotative 1000 must be ignored"
+        );
+        let flags = doc
+            .style_font_flags
+            .get("BOLDSONG")
+            .expect("ACAD 1071 bold flag must be parsed");
+        assert!(flags.bold);
+        assert!(
+            !flags.italic,
+            "AcadAnnotative 1071 italic bit must be ignored"
+        );
+        let ls = doc
+            .mtext_line_spacing
+            .get(&0x12A)
+            .expect("MTEXT 73/44 line spacing must be recorded");
+        assert_eq!(ls.style, 2);
+        assert!((ls.factor - 1.25).abs() < 1e-6);
     }
 }

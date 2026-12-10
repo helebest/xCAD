@@ -2644,4 +2644,370 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R17: GB narrow SHX avoids overlap with adjacent ℃ and glyph strokes stay 1px hairline at 3.0x lineweight scale', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const r17Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '4',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'HEAVY_LINE', '70', '0', '62', '1', '6', 'Continuous', '370', '50',
+      '0', 'LAYER', '2', 'SHX_TEXT', '70', '0', '62', '3', '6', 'Continuous', '370', '50',
+      '0', 'LAYER', '2', 'ADJ_SYM', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'TABLE', '2', 'STYLE', '70', '1',
+      '0', 'STYLE', '2', 'GB_NARROW', '70', '0', '40', '0.0', '41', '1.0', '50', '0.0',
+      '71', '0', '42', '600.0', '3', 'gbenor.shx', '4', 'gbcbig.shx',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Corner ticks anchoring deterministic [0..10000, 0..6000] extents.
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '100', '21', '0',
+      '0', 'LINE', '8', '0', '10', '9900', '20', '6000', '11', '10000', '21', '6000',
+      // Heavy 0.50 mm structural red line at Y=4800.
+      '0', 'LINE', '8', 'HEAVY_LINE', '10', '1000', '20', '4800', '11', '9000', '21', '4800',
+      // Pure SHX horizontal dashes on heavy 0.50 mm layer at Y=3200 (must stay 1px hairline).
+      '0', 'TEXT', '8', 'SHX_TEXT', '7', 'GB_NARROW',
+      '10', '1000', '20', '3200', '40', '600', '41', '1.0', '1', '------',
+      // Narrow gbenor.shx label "27/19" (green) next to adjacent "℃" (blue) with clean gap.
+      '0', 'TEXT', '8', 'SHX_TEXT', '7', 'GB_NARROW',
+      '10', '1000', '20', '1200', '40', '600', '41', '1.0', '1', '27/19',
+      '0', 'TEXT', '8', 'ADJ_SYM', '7', 'GB_NARROW',
+      '10', '3050', '20', '1200', '40', '600', '41', '1.0', '1', '℃',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r17_gb_narrow_and_hairline.dxf', Buffer.from(r17Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r17_gb_narrow_and_hairline.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // Enable 3.0x lineweight scale via Display Settings dialog.
+    await page.getByTestId('btn-display-settings').click();
+    await expect(page.getByTestId('display-settings-dialog')).toBeVisible();
+    const slider = page.getByTestId('lineweight-scale-slider');
+    await slider.evaluate((el: HTMLInputElement) => {
+      el.value = '3.0';
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('3.0x');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('display-settings-dialog')).toBeHidden();
+
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+
+    const metrics = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      // 1. Measure red heavy line vertical span (top half y in 0.05..0.40, center x).
+      let redMinY = h;
+      let redMaxY = -1;
+      let redCount = 0;
+      const midX0 = Math.floor(w * 0.45);
+      const midX1 = Math.floor(w * 0.55);
+      for (let y = Math.floor(h * 0.05); y < Math.floor(h * 0.4); y += 1) {
+        for (let x = midX0; x < midX1; x += 1) {
+          const i = (y * w + x) * 4;
+          if (data[i]! > 170 && data[i + 1]! < 90 && data[i + 2]! < 90) {
+            redCount += 1;
+            if (y < redMinY) redMinY = y;
+            if (y > redMaxY) redMaxY = y;
+          }
+        }
+      }
+
+      // 2. Measure green SHX "------" horizontal stroke thickness (y in 0.34..0.58).
+      let dashMinY = h;
+      let dashMaxY = -1;
+      let dashCount = 0;
+      for (let y = Math.floor(h * 0.34); y < Math.floor(h * 0.58); y += 1) {
+        for (let x = Math.floor(w * 0.15); x < Math.floor(w * 0.85); x += 1) {
+          const i = (y * w + x) * 4;
+          if (data[i + 1]! > 160 && data[i]! < 90 && data[i + 2]! < 90) {
+            dashCount += 1;
+            if (y < dashMinY) dashMinY = y;
+            if (y > dashMaxY) dashMaxY = y;
+          }
+        }
+      }
+
+      // 3. Measure green "27/19" maxX vs blue "℃" minX in bottom band (y in 0.62..0.95).
+      let greenMaxX = -1;
+      let greenCount = 0;
+      let blueMinX = w;
+      let blueCount = 0;
+      for (let y = Math.floor(h * 0.62); y < Math.floor(h * 0.95); y += 1) {
+        for (let x = Math.floor(w * 0.05); x < Math.floor(w * 0.95); x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i]!;
+          const g = data[i + 1]!;
+          const b = data[i + 2]!;
+          if (g > 150 && r < 90 && b < 90) {
+            greenCount += 1;
+            if (x > greenMaxX) greenMaxX = x;
+          } else if (b > 150 && r < 110 && g < 110) {
+            blueCount += 1;
+            if (x < blueMinX) blueMinX = x;
+          }
+        }
+      }
+
+      return {
+        redCount,
+        redSpanY: redMaxY >= redMinY ? redMaxY - redMinY + 1 : 0,
+        dashCount,
+        dashSpanY: dashMaxY >= dashMinY ? dashMaxY - dashMinY + 1 : 0,
+        greenCount,
+        blueCount,
+        gapPx: blueMinX - greenMaxX,
+      };
+    });
+
+    expect(metrics.redCount).toBeGreaterThan(100);
+    expect(metrics.dashCount).toBeGreaterThan(20);
+    // Heavy 0.50mm line scaled 3.0x expands to >= 4px while SHX glyph stroke stays crisp hairline (<= 2px).
+    expect(metrics.redSpanY).toBeGreaterThanOrEqual(4);
+    expect(metrics.dashSpanY).toBeLessThanOrEqual(2);
+    expect(metrics.dashSpanY).toBeLessThan(metrics.redSpanY);
+
+    // Narrow "27/19" (green) and adjacent "℃" (blue) render clearly with positive horizontal gap.
+    expect(metrics.greenCount).toBeGreaterThan(25);
+    expect(metrics.blueCount).toBeGreaterThan(20);
+    expect(metrics.gapPx).toBeGreaterThanOrEqual(2);
+
+    // Confirm SRH0 search indexes both labels cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '27/19');
+    await assertSearchHit(page, '℃');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R18: WebGL2 renders full-height U+25CB in 二○二六年 (ratio >= 0.80) and MTEXT \\P\\P clears embedded table band with zero overlap', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const r18Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '4',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'DATE_TXT', '70', '0', '62', '1', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'NOTE_TXT', '70', '0', '62', '3', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'TABLE_BOX', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'TABLE', '2', 'STYLE', '70', '2',
+      '0', 'STYLE', '2', 'HEI_TT', '70', '0', '40', '0.0', '41', '1.0', '50', '0.0',
+      '71', '0', '42', '800.0', '3', 'simhei.ttf', '4', '',
+      '1001', 'ACAD', '1000', 'SimHei', '1071', '0',
+      '0', 'STYLE', '2', 'SONG_TT', '70', '0', '40', '0.0', '41', '1.0', '50', '0.0',
+      '71', '0', '42', '320.0', '3', 'simsun.ttf', '4', '',
+      '1001', 'ACAD', '1000', 'SimSun', '1071', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Corner ticks anchoring [0..10000, 0..10000] extents.
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '100', '21', '0',
+      '0', 'LINE', '8', '0', '10', '9900', '20', '10000', '11', '10000', '21', '10000',
+      // Top red TrueType CJK date "二○二六年" for pixel-level '○' height ratio assertion.
+      '0', 'TEXT', '8', 'DATE_TXT', '7', 'HEI_TT',
+      '10', '1500', '20', '7600', '40', '800', '41', '1.0', '1', '二○二六年',
+      // Embedded blue table border occupying Y = [3850..4850], X = [1000..7500].
+      '0', 'LINE', '8', 'TABLE_BOX', '10', '1000', '20', '3850', '11', '7500', '21', '3850',
+      '0', 'LINE', '8', 'TABLE_BOX', '10', '7500', '20', '3850', '11', '7500', '21', '4850',
+      '0', 'LINE', '8', 'TABLE_BOX', '10', '7500', '20', '4850', '11', '1000', '21', '4850',
+      '0', 'LINE', '8', 'TABLE_BOX', '10', '1000', '20', '4850', '11', '1000', '21', '3850',
+      // Green SimSun AtLeast MTEXT with 4 blank paragraph rows (\P\P\P\P) clearing the table band.
+      '0', 'MTEXT', '8', 'NOTE_TXT', '7', 'SONG_TT',
+      '10', '1200', '20', '6200', '40', '320', '41', '6000',
+      '71', '1', '72', '1', '73', '1', '44', '1.0',
+      '1', '第一行说明\\P第二行说明\\P\\P\\P\\P第六行表下说明',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r18_circle_and_mtext_table.dxf', Buffer.from(r18Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r18_circle_and_mtext_table.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // Wait for fonts & 2 animation frames so GlyphAtlas finishes any lazy CJK slice swaps.
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      // 1. Cluster red glyph columns in top date band (y in 0.04..0.34) for "二○二六年".
+      const topY0 = Math.floor(h * 0.04);
+      const topY1 = Math.floor(h * 0.34);
+      const colMinY = new Int32Array(w).fill(h);
+      const colMaxY = new Int32Array(w).fill(-1);
+      for (let y = topY0; y < topY1; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          if (data[i]! > 150 && data[i + 1]! < 100 && data[i + 2]! < 100) {
+            if (y < colMinY[x]!) colMinY[x] = y;
+            if (y > colMaxY[x]!) colMaxY[x] = y;
+          }
+        }
+      }
+      const glyphBoxes: Array<{ minX: number; maxX: number; minY: number; maxY: number; spanY: number }> = [];
+      let cur: { minX: number; maxX: number; minY: number; maxY: number } | null = null;
+      let gap = 0;
+      for (let x = 0; x < w; x += 1) {
+        const hasPx = colMaxY[x]! >= colMinY[x]!;
+        if (hasPx) {
+          if (!cur) {
+            cur = { minX: x, maxX: x, minY: colMinY[x]!, maxY: colMaxY[x]! };
+          } else {
+            cur.maxX = x;
+            if (colMinY[x]! < cur.minY) cur.minY = colMinY[x]!;
+            if (colMaxY[x]! > cur.maxY) cur.maxY = colMaxY[x]!;
+          }
+          gap = 0;
+        } else if (cur) {
+          gap += 1;
+          if (gap > 2) {
+            if (cur.maxX - cur.minX + 1 >= 6) {
+              glyphBoxes.push({ ...cur, spanY: cur.maxY - cur.minY + 1 });
+            }
+            cur = null;
+            gap = 0;
+          }
+        }
+      }
+      if (cur && cur.maxX - cur.minX + 1 >= 6) {
+        glyphBoxes.push({ ...cur, spanY: cur.maxY - cur.minY + 1 });
+      }
+
+      // 2. Locate blue embedded table box in lower canvas (y in 0.35..0.95).
+      let tblMinX = w;
+      let tblMaxX = -1;
+      let tblMinY = h;
+      let tblMaxY = -1;
+      let blueCount = 0;
+      for (let y = Math.floor(h * 0.35); y < Math.floor(h * 0.95); y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          if (data[i + 2]! > 150 && data[i]! < 100 && data[i + 1]! < 100) {
+            blueCount += 1;
+            if (x < tblMinX) tblMinX = x;
+            if (x > tblMaxX) tblMaxX = x;
+            if (y < tblMinY) tblMinY = y;
+            if (y > tblMaxY) tblMaxY = y;
+          }
+        }
+      }
+
+      // 3. Count green MTEXT pixels above, strictly inside, and below the blue table box.
+      let greenAbove = 0;
+      let greenInsideTable = 0;
+      let greenBelow = 0;
+      for (let y = Math.floor(h * 0.32); y < Math.floor(h * 0.96); y += 1) {
+        for (let x = Math.max(0, tblMinX); x <= Math.min(w - 1, tblMaxX); x += 1) {
+          const i = (y * w + x) * 4;
+          if (data[i + 1]! > 140 && data[i]! < 100 && data[i + 2]! < 100) {
+            if (y < tblMinY - 3) {
+              greenAbove += 1;
+            } else if (y > tblMinY + 3 && y < tblMaxY - 3 && x > tblMinX + 3 && x < tblMaxX - 3) {
+              greenInsideTable += 1;
+            } else if (y > tblMaxY + 3) {
+              greenBelow += 1;
+            }
+          }
+        }
+      }
+
+      return {
+        glyphCount: glyphBoxes.length,
+        circleSpanY: glyphBoxes[1]?.spanY ?? 0,
+        refHanziSpanY: glyphBoxes[4]?.spanY ?? 0,
+        blueCount,
+        greenAbove,
+        greenInsideTable,
+        greenBelow,
+      };
+    });
+
+    // "二○二六年" yields 5 distinct glyph boxes; '○' height ratio vs '年' must be >= 0.80.
+    expect(stats.glyphCount).toBe(5);
+    expect(stats.refHanziSpanY).toBeGreaterThanOrEqual(16);
+    expect(stats.circleSpanY / stats.refHanziSpanY).toBeGreaterThanOrEqual(0.8);
+
+    // Embedded table interior has ZERO green MTEXT overlap while lines render above and below.
+    expect(stats.blueCount).toBeGreaterThan(100);
+    expect(stats.greenAbove).toBeGreaterThan(40);
+    expect(stats.greenInsideTable).toBe(0);
+    expect(stats.greenBelow).toBeGreaterThan(40);
+
+    // Verify SRH0 indexes both the date string and post-table note line.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '二○二六年');
+    await assertSearchHit(page, '第六行表下说明');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

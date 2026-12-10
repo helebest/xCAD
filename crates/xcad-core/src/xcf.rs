@@ -78,6 +78,13 @@ pub const IMG_FLAG_ACI7: u8 = 1 << 0;
 pub const IMG_FLAG_TRANSPARENT: u8 = 1 << 1;
 pub const IMG_FLAG_CLIP_INVERTED: u8 = 1 << 2;
 
+// Text decoration & style flags (`XcfTextRecord.decor_flags`).
+pub const TEXT_DECOR_UNDERLINE: u8 = 1 << 0;
+pub const TEXT_DECOR_OVERLINE: u8 = 1 << 1;
+pub const TEXT_DECOR_STRIKETHROUGH: u8 = 1 << 2;
+pub const TEXT_DECOR_BOLD: u8 = 1 << 3;
+pub const TEXT_DECOR_ITALIC: u8 = 1 << 4;
+
 /// Sentinel value for unbound `XcfSearchRun.entity_ref`.
 pub const ENTITY_REF_NONE: u32 = u32::MAX;
 

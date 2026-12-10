@@ -325,16 +325,20 @@ pub fn parse_dwg_bytes(
             doc.style_handle_names.insert(st.handle, st.name.clone());
         }
         let fixed_height = st.fixed_height.max(0.0);
-        let ttf_family =
-            store.extract_style_ttf_family(st, container.release, header.legacy_encoding);
+        let (ttf_family, font_flags) =
+            store.extract_style_ttf_info(st, container.release, header.legacy_encoding);
+        let style_upper = st.name.to_ascii_uppercase();
         if fixed_height > 0.0 || !ttf_family.is_empty() {
             doc.style_meta.insert(
-                st.name.to_ascii_uppercase(),
+                style_upper.clone(),
                 CadTextStyleMeta {
                     fixed_height,
                     ttf_family,
                 },
             );
+        }
+        if font_flags.bold || font_flags.italic {
+            doc.style_font_flags.insert(style_upper, font_flags);
         }
         doc.styles.push(CadTextStyle {
             name: st.name.clone(),
@@ -490,6 +494,7 @@ pub fn parse_dwg_bytes(
             is_paper,
             &mut seen_entities,
             &mut doc.polyline_vertex_widths,
+            &mut doc.mtext_line_spacing,
             &mut decode_budget,
         )?;
 
