@@ -859,6 +859,19 @@ fn prim_bbox_f32(prim: &CandPrim) -> [f32; 4] {
     }
 }
 
+/// Returns `true` when segment `[p0, p1]` is a discrete chord of `arc` itself: both endpoints lie
+/// on the arc's circle within `max(2e-3, r * 1e-4)`. Such a chord can only touch its own arc at
+/// its endpoints, so `Line x Arc` must skip it to avoid phantom self-intersections.
+fn is_arc_self_chord(p0: [f64; 2], p1: [f64; 2], arc: &XcfArcRecord) -> bool {
+    let r = arc.radius_f64;
+    let tol = (r * 1.0e-4).max(2.0e-3);
+    let on_circle = |p: [f64; 2]| {
+        let d = (p[0] - arc.center_rel_f64[0]).hypot(p[1] - arc.center_rel_f64[1]);
+        (d - r).abs() <= tol
+    };
+    on_circle(p0) && on_circle(p1)
+}
+
 fn line_arc_intersect(p0: [f64; 2], p1: [f64; 2], arc: &XcfArcRecord, out: &mut Vec<[f64; 2]>) {
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
@@ -1524,12 +1537,16 @@ impl SnapScene {
                         (CandPrim::Seg(sa), CandPrim::Arc(ab)) => {
                             let a0 = [f64::from(sa.p0_rte[0]), f64::from(sa.p0_rte[1])];
                             let a1 = [f64::from(sa.p1_rte[0]), f64::from(sa.p1_rte[1])];
-                            line_arc_intersect(a0, a1, &ab, &mut ix_pts);
+                            if !(same_entity && is_arc_self_chord(a0, a1, &ab)) {
+                                line_arc_intersect(a0, a1, &ab, &mut ix_pts);
+                            }
                         }
                         (CandPrim::Arc(aa), CandPrim::Seg(sb)) => {
                             let b0 = [f64::from(sb.p0_rte[0]), f64::from(sb.p0_rte[1])];
                             let b1 = [f64::from(sb.p1_rte[0]), f64::from(sb.p1_rte[1])];
-                            line_arc_intersect(b0, b1, &aa, &mut ix_pts);
+                            if !(same_entity && is_arc_self_chord(b0, b1, &aa)) {
+                                line_arc_intersect(b0, b1, &aa, &mut ix_pts);
+                            }
                         }
                         (CandPrim::Arc(aa), CandPrim::Arc(ab)) => {
                             arc_arc_intersect(&aa, &ab, &mut ix_pts);
@@ -1985,5 +2002,85 @@ impl SnapScene {
             }
         }
         Some(RingPickResult { pick, loops_rte })
+    }
+}
+
+#[cfg(test)]
+mod r20_self_chord_tests {
+    use super::*;
+
+    fn seg(p0: [f32; 2], p1: [f32; 2], entity_idx: u32) -> XcfSnapSegRecord {
+        XcfSnapSegRecord {
+            p0_rte: p0,
+            p1_rte: p1,
+            entity_idx,
+            layer_id: 0,
+            viewport_id: 0,
+            flags: 0,
+        }
+    }
+
+    fn mount(segs: &[XcfSnapSegRecord], arcs: &[XcfArcRecord]) -> SnapScene {
+        let mut b = SnapPackBuilder::new();
+        if !segs.is_empty() {
+            b.begin_seg0();
+            b.push_bytes(bytemuck::cast_slice(segs));
+        }
+        if !arcs.is_empty() {
+            b.begin_arc0();
+            b.push_bytes(bytemuck::cast_slice(arcs));
+        }
+        let mut scene = SnapScene::new();
+        scene.mount_slot(0, &b.finish()).unwrap();
+        scene
+    }
+
+    fn ix_query(scene: &SnapScene, cursor: [f64; 2]) -> Option<SnapHit> {
+        scene.query_snap(&SnapQuery {
+            cursor_rte: cursor,
+            radius_rte: 1.5,
+            mask: SNAP_INTERSECTION,
+            base_point_rte: None,
+            layer_visible_bitset: &[],
+            locked_viewport_id: None,
+        })
+    }
+
+    #[test]
+    fn r20_line_arc_intersection_skips_same_entity_self_chords_but_keeps_real_diameter() {
+        let circle = XcfArcRecord {
+            center_rel_f64: [0.0, 0.0],
+            radius_f64: 10.0,
+            start_angle_rad: 0.0,
+            sweep_angle_rad: TAU,
+            entity_idx: 3,
+            layer_id: 0,
+            viewport_id: 0,
+            flags: ARC_FLAG_FULL_CIRCLE,
+        };
+        // Untagged discrete chords of the SAME circle entity (e.g. legacy caches without
+        // `LINE_FLAG_ARC_TESSELLATION`): both endpoints lie on the circle.
+        let self_chords = [
+            seg([10.0, 0.0], [0.0, 10.0], 3),
+            seg([0.0, 10.0], [-10.0, 0.0], 3),
+        ];
+        let scene = mount(&self_chords, &[circle]);
+        assert!(
+            ix_query(&scene, [10.2, 0.1]).is_none(),
+            "same-entity self chord x own ARC0 must never yield a phantom Intersection"
+        );
+
+        // A real diameter LINE of a DIFFERENT entity (same INSERT block) keeps its true hit.
+        let mut with_diameter = self_chords.to_vec();
+        with_diameter.push(seg([-10.0, 0.0], [10.0, 0.0], 4));
+        let scene = mount(&with_diameter, &[circle]);
+        let hit = ix_query(&scene, [10.2, 0.1]).expect("diameter x circle intersection");
+        assert_eq!(hit.kind, SnapKind::Intersection);
+        assert!((hit.pos_rte[0] - 10.0).abs() < 1e-6 && hit.pos_rte[1].abs() < 1e-6);
+
+        // A same-entity secant whose endpoints are NOT on the circle still intersects.
+        let scene = mount(&[seg([-20.0, 5.0], [20.0, 5.0], 3)], &[circle]);
+        let hit = ix_query(&scene, [8.6, 5.0]).expect("same-entity true secant intersection");
+        assert!((hit.pos_rte[0] - 75.0f64.sqrt()).abs() < 1e-6);
     }
 }

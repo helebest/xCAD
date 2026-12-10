@@ -12,10 +12,11 @@ use unicode_normalization::UnicodeNormalization;
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
-/// Current XCF geometric encoder version (`4`: CJK/BigFont/GB-narrow & TrueType Cap-Height
-/// typography metrics, exact/AtLeast `MTEXT` line spacing, canonical `TXT0` font/style flags,
-/// and `LINE_FLAG_GLYPH_STROKE` hairline enforcement).
-pub const CURRENT_XCF_ENCODER_VERSION: i64 = 4;
+/// Current XCF geometric encoder version (`5`: world-scale adaptive `SPLINE` / `CIRCLE` / `ARC` /
+/// `ELLIPSE` tessellation with `$INSUNITS` mm scaling and block spline caching, `2000`-period
+/// dash guard, and Stage 8 post-`f32` RTE sliver elision with isolated `1-ULP` micro-entity
+/// nudging; `4` added CJK/BigFont/GB-narrow & TrueType Cap-Height typography metrics).
+pub const CURRENT_XCF_ENCODER_VERSION: i64 = 5;
 
 /// Default number of read-only SQLite WAL connections in `StorageRepo`'s read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 16;
@@ -374,6 +375,16 @@ impl AnnotationFieldRevs {
             snapshot: rev,
         }
     }
+}
+
+/// Atomic same-revision encoder upgrade migration for an entity-anchored annotation.
+#[derive(Clone, Debug)]
+pub struct AnnotationEncoderMigration {
+    pub annotation_id: String,
+    pub anchored_rev_id: String,
+    pub expected_item_rev: i64,
+    pub new_geom_hash32: u32,
+    pub new_bbox_wcs_json: String,
 }
 
 /// Persisted CAD review annotation (`xcad_annotations`).
@@ -1903,6 +1914,19 @@ impl StorageRepo {
         tiles: &[NewLayoutTileInput],
         increment_generation: bool,
     ) -> Result<i64, StorageError> {
+        self.replace_layout_v3_with_annotation_migrations(layout, tiles, increment_generation, &[])
+    }
+
+    /// Atomically replaces a layout's primary/tile slices and (in the same `BEGIN IMMEDIATE`
+    /// transaction) applies any `item_rev`-guarded annotation hash+bbox migrations for an
+    /// in-place encoder upgrade of the same revision.
+    pub fn replace_layout_v3_with_annotation_migrations(
+        &self,
+        layout: &NewLayoutV3Input,
+        tiles: &[NewLayoutTileInput],
+        increment_generation: bool,
+        migrations: &[AnnotationEncoderMigration],
+    ) -> Result<i64, StorageError> {
         let mut conn = self.lock_write()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -1951,6 +1975,24 @@ impl StorageRepo {
             params![layout.layout_id],
         )?;
         insert_tile_rows(&tx, tiles)?;
+
+        if !migrations.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE xcad_annotations
+                 SET entity_geom_hash32 = ?1, entity_bbox_wcs_json = ?2
+                 WHERE annotation_id = ?3 AND anchored_rev_id = ?4 AND item_rev = ?5
+                   AND deleted_at_ms IS NULL",
+            )?;
+            for m in migrations {
+                stmt.execute(params![
+                    i64::from(m.new_geom_hash32),
+                    m.new_bbox_wcs_json,
+                    m.annotation_id,
+                    m.anchored_rev_id,
+                    m.expected_item_rev,
+                ])?;
+            }
+        }
 
         tx.commit()?;
         self.telemetry.record_tx_commit();
@@ -3616,6 +3658,62 @@ impl StorageRepo {
              WHERE doc_id = ?2 AND layout_name = ?3 AND deleted_at_ms IS NULL",
             params![deleted_at_ms, doc_id, norm],
         )?;
+        tx.commit()?;
+        self.telemetry.record_tx_commit();
+        Ok(changed)
+    }
+
+    /// Lists active entity-anchored annotations anchored on `(anchored_rev_id, layout_name)`.
+    pub fn list_entity_annotations_for_anchored_layout(
+        &self,
+        anchored_rev_id: &str,
+        layout_name: &str,
+    ) -> Result<Vec<AnnotationRecord>, StorageError> {
+        let norm = normalize_layout_name(layout_name);
+        let conn = self.lock_read()?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                    kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                    entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                    content_text, status, severity, assignee,
+                    author_sub, author_name, author_role,
+                    snapshot_hash64, item_rev, field_revs_json,
+                    deleted_at_ms, created_at_ms, updated_at_ms
+             FROM xcad_annotations
+             WHERE anchored_rev_id = ?1 AND layout_name = ?2
+               AND anchor_mode = 'entity' AND entity_handle != 0
+               AND deleted_at_ms IS NULL",
+        )?;
+        let rows = stmt.query_map(params![anchored_rev_id, norm], map_annotation_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Updates cached `entity_geom_hash32` values after an in-place encoder upgrade rebuild of
+    /// the same revision without altering `item_rev` or annotation geometry.
+    pub fn update_annotation_geom_hashes_batch(
+        &self,
+        updates: &[(String, u32)],
+    ) -> Result<usize, StorageError> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock_write()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE xcad_annotations
+                 SET entity_geom_hash32 = ?1
+                 WHERE annotation_id = ?2 AND deleted_at_ms IS NULL",
+            )?;
+            for (annotation_id, new_hash) in updates {
+                changed += stmt.execute(params![i64::from(*new_hash), annotation_id])?;
+            }
+        }
         tx.commit()?;
         self.telemetry.record_tx_commit();
         Ok(changed)

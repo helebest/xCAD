@@ -1,11 +1,13 @@
 use crate::scheduler::TaskKey;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use xcad_core::{
     decode_header_and_raw_chunks, parse_chunks, XcfEntityRecord, XcfSceneHead, TAG_ENT0, TAG_HEAD,
 };
-use xcad_storage::{AnnotationRecord, PackStore, StorageRepo, VolumeKind};
+use xcad_storage::{
+    AnnotationEncoderMigration, AnnotationRecord, PackStore, StorageRepo, VolumeKind,
+};
 
 /// Exhaustive, mutually exclusive 5-state cross-revision annotation drift classification (`P-16`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +58,11 @@ pub enum TargetLayoutIndex {
     Failed(String),
     Ready {
         origin_f64: [f64; 2],
+        encoder_version: i64,
         index: EntityIndex,
+        /// `(viewport_id, handle)` pairs whose `XcfEntityRecord::entity_kind` is a tessellated
+        /// curve (`3=Circle`, `4=Arc`, `5=Ellipse`, `6=Spline`).
+        curve_entities: HashSet<(u8, u64)>,
     },
 }
 
@@ -78,15 +84,16 @@ pub fn extract_head_origin_from_xcf(xcf_raw_bytes: &[u8]) -> Result<[f64; 2], St
     Err("XCF frame missing HEAD chunk".to_string())
 }
 
-/// Loads `HEAD.origin_f64` for a specific `(doc_id, rev_id, layout_name)` if its primary XCF slice is ready.
+/// Loads `(HEAD.origin_f64, encoder_version)` for a specific `(doc_id, rev_id, layout_name)`
+/// if its primary XCF slice is ready.
 #[must_use]
-pub fn load_layout_origin_f64(
+pub fn load_layout_origin_and_encoder_version(
     repo: &StorageRepo,
     pack: &PackStore,
     doc_id: &str,
     rev_id: &str,
     layout_name: &str,
-) -> Option<[f64; 2]> {
+) -> Option<([f64; 2], i64)> {
     let layout = repo
         .get_layout_by_revision_and_name(doc_id, rev_id, layout_name)
         .ok()??;
@@ -96,14 +103,30 @@ pub fn load_layout_origin_f64(
     let raw = pack
         .read_slice_decoded(VolumeKind::Xcf2d, layout.xcf_vol_seq, layout.xcf_offset)
         .ok()?;
-    extract_head_origin_from_xcf(&raw).ok()
+    let origin = extract_head_origin_from_xcf(&raw).ok()?;
+    Some((origin, layout.encoder_version))
 }
 
-/// Extracts `HEAD.origin_f64` and all non-zero-handle `ENT0` entity snapshots in Layout-World
-/// coordinates (`origin_f64 + bbox_rte`, zero `1 / scale_f64` unprojection).
-pub fn extract_entity_snapshots_with_origin(
+/// Loads `HEAD.origin_f64` for a specific `(doc_id, rev_id, layout_name)` if its primary XCF slice is ready.
+#[must_use]
+pub fn load_layout_origin_f64(
+    repo: &StorageRepo,
+    pack: &PackStore,
+    doc_id: &str,
+    rev_id: &str,
+    layout_name: &str,
+) -> Option<[f64; 2]> {
+    load_layout_origin_and_encoder_version(repo, pack, doc_id, rev_id, layout_name)
+        .map(|(origin, _)| origin)
+}
+
+/// Layout-World entity snapshot paired with its `XcfEntityRecord::entity_kind` code.
+pub type EntitySnapshotWithKind = (EntitySnapshot, u8);
+
+/// Extracts `HEAD.origin_f64` and all non-zero-handle `ENT0` `(EntitySnapshot, entity_kind)` pairs.
+pub fn extract_entity_snapshots_with_origin_and_kinds(
     xcf_raw_bytes: &[u8],
-) -> Result<([f64; 2], Vec<EntitySnapshot>), String> {
+) -> Result<([f64; 2], Vec<EntitySnapshotWithKind>), String> {
     let (hdr, raw_chunks) = decode_header_and_raw_chunks(xcf_raw_bytes)
         .map_err(|e| format!("XCF decode error: {e}"))?;
     let chunks =
@@ -149,17 +172,29 @@ pub fn extract_entity_snapshots_with_origin(
                 origin[0] + f64::from(rec.bbox_rte[2]),
                 origin[1] + f64::from(rec.bbox_rte[3]),
             ];
-            snapshots.push(EntitySnapshot {
-                handle: rec.handle,
-                viewport_id: rec.viewport_id,
-                geom_hash32: rec.geom_hash32,
-                bbox_wcs,
-                max_rte_abs,
-            });
+            snapshots.push((
+                EntitySnapshot {
+                    handle: rec.handle,
+                    viewport_id: rec.viewport_id,
+                    geom_hash32: rec.geom_hash32,
+                    bbox_wcs,
+                    max_rte_abs,
+                },
+                rec.entity_kind,
+            ));
         }
     }
 
     Ok((origin, snapshots))
+}
+
+/// Extracts `HEAD.origin_f64` and all non-zero-handle `ENT0` entity snapshots in Layout-World
+/// coordinates (`origin_f64 + bbox_rte`, zero `1 / scale_f64` unprojection).
+pub fn extract_entity_snapshots_with_origin(
+    xcf_raw_bytes: &[u8],
+) -> Result<([f64; 2], Vec<EntitySnapshot>), String> {
+    extract_entity_snapshots_with_origin_and_kinds(xcf_raw_bytes)
+        .map(|(origin, items)| (origin, items.into_iter().map(|(s, _)| s).collect()))
 }
 
 /// Convenience wrapper returning only the extracted `EntitySnapshot` list.
@@ -206,6 +241,31 @@ pub fn classify_annotation_drift(
     prev_max_rte_abs: f64,
     index: &EntityIndex,
     target_rev_id: &str,
+) -> DriftDiagnostic {
+    classify_annotation_drift_inner(
+        anchor_mode,
+        entity_handle,
+        viewport_id,
+        prev_geom_hash32,
+        prev_bbox_wcs,
+        prev_max_rte_abs,
+        index,
+        target_rev_id,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_annotation_drift_inner(
+    anchor_mode: &str,
+    entity_handle: u64,
+    viewport_id: u8,
+    prev_geom_hash32: u32,
+    prev_bbox_wcs: Option<[f64; 4]>,
+    prev_max_rte_abs: f64,
+    index: &EntityIndex,
+    target_rev_id: &str,
+    allow_hash_mismatch_for_intact: bool,
 ) -> DriftDiagnostic {
     if anchor_mode == "manual_wcs" || entity_handle == 0 {
         return DriftDiagnostic {
@@ -291,7 +351,7 @@ pub fn classify_annotation_drift(
     let eps_size = (4e-3f64).max(2e-5 * m);
 
     let size_eq = (w_cand - w_prev).abs() <= eps_size && (h_cand - h_prev).abs() <= eps_size;
-    let hash_eq = best.geom_hash32 == prev_geom_hash32;
+    let hash_eq = best.geom_hash32 == prev_geom_hash32 || allow_hash_mismatch_for_intact;
 
     if d <= eps_pos && size_eq && hash_eq {
         DriftDiagnostic {
@@ -385,7 +445,15 @@ pub fn load_target_layout_entity_index(
     let primary_raw = pack
         .read_slice_decoded(VolumeKind::Xcf2d, layout.xcf_vol_seq, layout.xcf_offset)
         .map_err(|e| format!("failed reading primary XCF slice: {e}"))?;
-    let (origin_f64, mut all_snaps) = extract_entity_snapshots_with_origin(&primary_raw)?;
+    let (origin_f64, primary_items) = extract_entity_snapshots_with_origin_and_kinds(&primary_raw)?;
+    let mut all_snaps = Vec::with_capacity(primary_items.len());
+    let mut curve_entities: HashSet<(u8, u64)> = HashSet::new();
+    for (snap, kind) in primary_items {
+        if matches!(kind, 3..=6) {
+            curve_entities.insert((snap.viewport_id, snap.handle));
+        }
+        all_snaps.push(snap);
+    }
 
     for tile in tiles {
         if tile.state != "ready" || tile.xcf_vol_seq == 0 || tile.xcf_stored_len == 0 {
@@ -397,13 +465,97 @@ pub fn load_target_layout_entity_index(
         let tile_raw = pack
             .read_slice_decoded(VolumeKind::Xcf2d, tile.xcf_vol_seq, tile.xcf_offset)
             .map_err(|e| format!("failed reading tile {} XCF slice: {e}", tile.tile_id))?;
-        let (_, tile_snaps) = extract_entity_snapshots_with_origin(&tile_raw)?;
-        all_snaps.extend(tile_snaps);
+        let (_, tile_items) = extract_entity_snapshots_with_origin_and_kinds(&tile_raw)?;
+        for (snap, kind) in tile_items {
+            if matches!(kind, 3..=6) {
+                curve_entities.insert((snap.viewport_id, snap.handle));
+            }
+            all_snaps.push(snap);
+        }
     }
 
     Ok(TargetLayoutIndex::Ready {
         origin_f64,
+        encoder_version: layout.encoder_version,
         index: build_entity_index(all_snaps),
+        curve_entities,
+    })
+}
+
+/// Computes an atomic same-revision encoder upgrade migration (`entity_geom_hash32` +
+/// `entity_bbox_wcs_json`, guarded by `anchored_rev_id` & `item_rev`) for an entity-anchored
+/// annotation when the rebuilt entity matches its anchored position/bbox. Curves (`3..=6`) use
+/// a chord-polygon bbox tolerance (`max(0.1, 2% * max_dim)`) so small chord-count shifts migrate.
+#[must_use]
+pub fn match_upgraded_entity_migration(
+    ann: &AnnotationRecord,
+    origin_f64: [f64; 2],
+    index: &EntityIndex,
+    curve_entities: &HashSet<(u8, u64)>,
+) -> Option<AnnotationEncoderMigration> {
+    if ann.anchor_mode == "manual_wcs" || ann.entity_handle == 0 {
+        return None;
+    }
+    let prev_bbox = ann
+        .entity_bbox_wcs_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<[f64; 4]>(s).ok())?;
+    let candidates = index.get(&(ann.viewport_id, ann.entity_handle))?;
+    if candidates.is_empty() {
+        return None;
+    }
+    let (c_prev, w_prev, h_prev) = bbox_center_size(prev_bbox);
+    let mut best = candidates[0];
+    let mut best_dist = f64::INFINITY;
+    let mut best_size_diff = f64::INFINITY;
+    for &cand in candidates {
+        let (c_cand, w_cand, h_cand) = bbox_center_size(cand.bbox_wcs);
+        let dist = (c_cand[0] - c_prev[0]).hypot(c_cand[1] - c_prev[1]);
+        let size_diff = (w_cand - w_prev).abs() + (h_cand - h_prev).abs();
+        if (dist - best_dist).abs() > 1e-9 {
+            if dist < best_dist {
+                best = cand;
+                best_dist = dist;
+                best_size_diff = size_diff;
+            }
+        } else if size_diff < best_size_diff {
+            best = cand;
+            best_dist = dist;
+            best_size_diff = size_diff;
+        }
+    }
+    let (c_cand, w_cand, h_cand) = bbox_center_size(best.bbox_wcs);
+    let d = (c_cand[0] - c_prev[0]).hypot(c_cand[1] - c_prev[1]);
+    let prev_max_rte_abs = (prev_bbox[0] - origin_f64[0])
+        .abs()
+        .max((prev_bbox[1] - origin_f64[1]).abs())
+        .max((prev_bbox[2] - origin_f64[0]).abs())
+        .max((prev_bbox[3] - origin_f64[1]).abs());
+    let m = 1.0f64
+        .max(prev_max_rte_abs.abs())
+        .max(best.max_rte_abs.abs());
+    let mut eps_pos = (2e-3f64).max(1e-5 * m);
+    let mut eps_size = (4e-3f64).max(2e-5 * m);
+    if curve_entities.contains(&(ann.viewport_id, ann.entity_handle)) {
+        let curve_tol = 0.1f64.max(2.0e-2 * w_prev.max(h_prev));
+        eps_pos = eps_pos.max(curve_tol);
+        eps_size = eps_size.max(curve_tol);
+    }
+    let size_eq = (w_cand - w_prev).abs() <= eps_size && (h_cand - h_prev).abs() <= eps_size;
+    if d > eps_pos || !size_eq {
+        return None;
+    }
+    let new_bbox_wcs_json = serde_json::to_string(&best.bbox_wcs).ok()?;
+    let bbox_changed = ann.entity_bbox_wcs_json.as_deref() != Some(new_bbox_wcs_json.as_str());
+    if best.geom_hash32 == ann.entity_geom_hash32 && !bbox_changed {
+        return None;
+    }
+    Some(AnnotationEncoderMigration {
+        annotation_id: ann.annotation_id.clone(),
+        anchored_rev_id: ann.anchored_rev_id.clone(),
+        expected_item_rev: ann.item_rev,
+        new_geom_hash32: best.geom_hash32,
+        new_bbox_wcs_json,
     })
 }
 
@@ -415,6 +567,26 @@ pub fn evaluate_annotation_drift_for_layout(
     target_rev_id: &str,
     target: &TargetLayoutIndex,
     anchored_origin_f64: Option<[f64; 2]>,
+) -> Result<DriftDiagnostic, String> {
+    evaluate_annotation_drift_for_layout_versioned(
+        ann,
+        target_rev_id,
+        target,
+        anchored_origin_f64,
+        None,
+    )
+}
+
+/// Version-aware companion to [`evaluate_annotation_drift_for_layout`]: when the anchored revision
+/// and target revision were built by different XCF encoder versions (e.g. `v4` vs `v5`), unchanged
+/// curve entities (`Circle`, `Arc`, `Ellipse`, `Spline`) stay `Intact` on exact center+size match
+/// while non-curve entities (e.g. in-place `Text` edits) continue requiring strict `geom_hash32`.
+pub fn evaluate_annotation_drift_for_layout_versioned(
+    ann: &AnnotationRecord,
+    target_rev_id: &str,
+    target: &TargetLayoutIndex,
+    anchored_origin_f64: Option<[f64; 2]>,
+    anchored_encoder_version: Option<i64>,
 ) -> Result<DriftDiagnostic, String> {
     if ann.anchor_mode == "manual_wcs" || ann.entity_handle == 0 {
         return Ok(DriftDiagnostic {
@@ -445,7 +617,12 @@ pub fn evaluate_annotation_drift_for_layout(
             current_bbox_wcs: None,
             current_geom_hash32: None,
         }),
-        TargetLayoutIndex::Ready { origin_f64, index } => {
+        TargetLayoutIndex::Ready {
+            origin_f64,
+            encoder_version,
+            index,
+            curve_entities,
+        } => {
             let prev_bbox = ann
                 .entity_bbox_wcs_json
                 .as_deref()
@@ -458,7 +635,10 @@ pub fn evaluate_annotation_drift_for_layout(
                     .max((b[2] - prev_origin[0]).abs())
                     .max((b[3] - prev_origin[1]).abs())
             });
-            Ok(classify_annotation_drift(
+            let allow_curve_hash_mismatch = anchored_encoder_version
+                .is_some_and(|v| v != *encoder_version)
+                && curve_entities.contains(&(ann.viewport_id, ann.entity_handle));
+            Ok(classify_annotation_drift_inner(
                 &ann.anchor_mode,
                 ann.entity_handle,
                 ann.viewport_id,
@@ -467,6 +647,7 @@ pub fn evaluate_annotation_drift_for_layout(
                 prev_max_rte_abs,
                 index,
                 target_rev_id,
+                allow_curve_hash_mismatch,
             ))
         }
     }

@@ -3227,4 +3227,83 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R20 + R21: adaptive block splines render smooth red curves and far-origin f32 clusters render cleanly without fake dots or errors', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const g = (code: number, value: string | number): string => `${code}\r\n${value}\r\n`;
+    const header = g(0, 'SECTION') + g(2, 'HEADER') + g(9, '$ACADVER') + g(1, 'AC1021') + g(9, '$INSUNITS') + g(70, 4) + g(0, 'ENDSEC');
+
+    // R20: a curved rational-free cubic spline block referenced by 12 INSERTs (block cache path).
+    const ctrl: Array<[number, number]> = [
+      [0, 0],
+      [5, 12],
+      [15, -8],
+      [25, 9],
+      [30, 0],
+    ];
+    let spline = g(0, 'SPLINE') + g(8, '0') + g(62, 1) + g(70, 8) + g(71, 3) + g(72, 9) + g(73, 5) + g(74, 0);
+    for (const k of [0, 0, 0, 0, 0.5, 1, 1, 1, 1]) spline += g(40, k);
+    for (const [x, y] of ctrl) spline += g(10, x) + g(20, y) + g(30, 0);
+    let inserts = '';
+    for (let i = 0; i < 12; i += 1) {
+      inserts += g(0, 'INSERT') + g(8, '0') + g(2, 'R20SPL') + g(10, i * 40) + g(20, 0) + g(30, 0);
+    }
+    const r20Dxf =
+      header +
+      g(0, 'SECTION') + g(2, 'BLOCKS') +
+      g(0, 'BLOCK') + g(8, '0') + g(2, 'R20SPL') + g(70, 0) + g(10, 0) + g(20, 0) + g(30, 0) + g(3, 'R20SPL') +
+      spline +
+      g(0, 'ENDBLK') + g(8, '0') + g(0, 'ENDSEC') +
+      g(0, 'SECTION') + g(2, 'ENTITIES') + inserts + g(0, 'ENDSEC') + g(0, 'EOF');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r20_adaptive_splines.dxf', Buffer.from(r20Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r20_adaptive_splines.dxf');
+    const curveBand = await sampleCanvasRegion(page, { x: 0.15, y: 0.3, w: 0.7, h: 0.4 });
+    expect(curveBand.redCount).toBeGreaterThan(50);
+
+    // R21: mirrored clusters at (+-700,000, +-700,000) mm (one f32 ULP = 0.0625 mm) with large red
+    // frames, sub-ULP micro edges, explicit POINT dots, and isolated 0.01 mm LINEs.
+    let far = '';
+    for (const [lo, hi] of [
+      [-700000, -300000],
+      [300000, 700000],
+    ] as const) {
+      const frame: Array<[number, number]> = [
+        [lo, lo],
+        [hi, lo],
+        [hi, hi],
+        [lo, hi],
+      ];
+      far += g(0, 'LWPOLYLINE') + g(8, '0') + g(62, 1) + g(90, 6) + g(70, 1);
+      far += g(10, lo) + g(20, lo) + g(10, lo + 0.001) + g(20, lo);
+      for (const [x, y] of frame.slice(1)) far += g(10, x) + g(20, y);
+      far += g(10, lo) + g(20, lo + 0.002);
+      far += g(0, 'POINT') + g(8, '0') + g(62, 1) + g(10, lo + 10) + g(20, lo + 10) + g(30, 0);
+      far +=
+        g(0, 'LINE') + g(8, '0') + g(62, 1) +
+        g(10, lo + 100) + g(20, lo + 100) + g(30, 0) +
+        g(11, lo + 100.01) + g(21, lo + 100) + g(31, 0);
+    }
+    const r21Dxf = header + g(0, 'SECTION') + g(2, 'ENTITIES') + far + g(0, 'ENDSEC') + g(0, 'EOF');
+
+    await uploadBuffer(page, 'r21_far_origin_f32.dxf', Buffer.from(r21Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r21_far_origin_f32.dxf');
+    // 1 px antialiased ACI 1 hairline frames sit in opposite quadrants of the fitted view.
+    const leftHalf = await sampleCanvasRegion(page, { x: 0, y: 0.5, w: 0.5, h: 0.5 });
+    const rightHalf = await sampleCanvasRegion(page, { x: 0.5, y: 0, w: 0.5, h: 0.5 });
+    expect(leftHalf.nonBgCount).toBeGreaterThan(20);
+    expect(rightHalf.nonBgCount).toBeGreaterThan(20);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

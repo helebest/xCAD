@@ -5,6 +5,7 @@
 
 pub mod analytic;
 pub mod cjk_metrics_table;
+mod curves;
 pub mod linetype;
 mod parallel;
 pub mod pat;
@@ -21,8 +22,9 @@ use crate::analytic::{
 use crate::linetype::{
     compute_effective_ltscale, expand_linetype_path_spans, expand_linetype_path_spans_with_budget,
     expand_linetype_polyline_with_complex, expand_linetype_polyline_with_complex_budget,
-    is_patterned_linetype_with_complex, truncate_ltype_text, ComplexTextPlacement, LinetypeTable,
-    LinetypeTextBudget, StyledSegment, StyledSpan, MAX_LTYPE_SINGLE_TEXT_BYTES,
+    is_patterned_linetype_with_complex, path_exceeds_dash_period_cap, truncate_ltype_text,
+    ComplexTextPlacement, LinetypeTable, LinetypeTextBudget, StyledSegment, StyledSpan,
+    MAX_LTYPE_SINGLE_TEXT_BYTES,
 };
 use crate::pat::{
     clip_hatch_pattern_ocs_filtered_tracked_with_shared_cap, HatchClipOutcome, PatLibrary,
@@ -769,6 +771,19 @@ impl Drop for TransientChordTracker {
 /// Layout-scoped shared negative cache for empty proxy stubs across parallel shards.
 type SharedEmptyProxyStubs = Arc<RwLock<HashSet<(usize, usize)>>>;
 
+/// Global cap on block-local cached spline sample points per collector pass.
+const MAX_CACHED_SPLINE_SAMPLE_PTS: usize = 500_000;
+/// Maximum cached sample-count slots per block spline.
+const MAX_SPLINE_SAMPLE_SLOTS: usize = 2;
+
+/// Block-local (`depth > 0`) spline profile and sampled-point cache entry. Cached values are
+/// pure functions of the immutable block definition, so hits are bit-identical to recomputation
+/// and output stays deterministic across any shard/thread partition.
+struct SplineCacheEntry {
+    profile: Option<curves::SplineLocalProfile>,
+    samples: Vec<(usize, Vec<[f64; 2]>)>,
+}
+
 struct LayoutCollector {
     lines: Vec<RawLinePrim>,
     wide_centerlines: Vec<RawWideCenterline>,
@@ -838,6 +853,10 @@ struct LayoutCollector {
     uncharged_blocks: usize,
     /// Per-shard uncharged `CHR0` box count pending batched flush to `abort_hint`.
     uncharged_chr_boxes: usize,
+    /// Block-local spline cache keyed by the block entity's control-point buffer address.
+    spline_cache: HashMap<usize, SplineCacheEntry>,
+    /// Total cached spline sample points (bounded by `MAX_CACHED_SPLINE_SAMPLE_PTS`).
+    spline_cached_pts: usize,
 }
 
 impl LayoutCollector {
@@ -884,6 +903,8 @@ impl LayoutCollector {
             uncharged_analytic: 0,
             uncharged_blocks: 0,
             uncharged_chr_boxes: 0,
+            spline_cache: HashMap::new(),
+            spline_cached_pts: 0,
         }
     }
 
@@ -1725,10 +1746,14 @@ impl LayoutCollector {
         if let Some(ent) = self.entities.get_mut(prim.entity_idx as usize) {
             ent.include_pt(prim.p0);
             ent.include_pt(prim.p1);
-            ent.mix_f64(prim.p0[0]);
-            ent.mix_f64(prim.p0[1]);
-            ent.mix_f64(prim.p1[0]);
-            ent.mix_f64(prim.p1[1]);
+            // Tessellated curves (3=Circle, 4=Arc, 5=Ellipse, 6=Spline) hash their analytic
+            // definition up-front so chord-count changes never perturb `geom_hash32`.
+            if !matches!(ent.entity_kind, 3..=6) {
+                ent.mix_f64(prim.p0[0]);
+                ent.mix_f64(prim.p0[1]);
+                ent.mix_f64(prim.p1[0]);
+                ent.mix_f64(prim.p1[1]);
+            }
         }
         self.lines.push(prim);
         Ok(())
@@ -3187,6 +3212,8 @@ fn reduce_work_unit_wave(
             uncharged_analytic: _,
             uncharged_blocks: _,
             uncharged_chr_boxes: _,
+            spline_cache: _,
+            spline_cached_pts: _,
         } = shard;
 
         for mut l in lines {
@@ -3732,12 +3759,40 @@ fn vectorize_single_layout_bundle_inner(
 
     let mut layer_prim_counts = vec![0u32; ordered_layers.len()];
 
+    // Stage 8: Post-`f32` RTE sliver elision. Non-dot lines whose quantized endpoints collapse
+    // (`p0 == p1`) are dropped when their entity keeps another drawable primitive or a surviving
+    // same-layer line touches the collapsed vertex; truly isolated micro entities keep exactly
+    // one longest representative nudged by 1 f32 ULP so it never renders as a fake dot.
+    let line_actions = classify_post_f32_line_actions(
+        &collector.lines,
+        &collector.tris,
+        origin,
+        collector.entities.len(),
+    );
+
     let mut all_xcf_lines = Vec::with_capacity(n_lines);
     for (i, l) in collector.lines.into_iter().enumerate() {
+        let action = line_actions[i];
+        if action == LINE_ACTION_DROP {
+            continue;
+        }
         let p0 = wcs_to_rte(l.p0, origin);
-        let p1 = wcs_to_rte(l.p1, origin);
+        let mut p1 = wcs_to_rte(l.p1, origin);
         if !rte_pt_finite(p0) || !rte_pt_finite(p1) {
             continue;
+        }
+        if action == LINE_ACTION_NUDGE {
+            let dx = l.p1[0] - l.p0[0];
+            let dy = l.p1[1] - l.p0[1];
+            if dx.abs() >= dy.abs() {
+                p1[0] = nudge_f32_one_ulp(p1[0], dx >= 0.0);
+            } else {
+                p1[1] = nudge_f32_one_ulp(p1[1], dy >= 0.0);
+            }
+            // Keep ENT0 entity bounds inclusive of the 1-ULP nudged endpoint.
+            if let Some(ent) = collector.entities.get_mut(l.entity_idx as usize) {
+                ent.include_pt([origin[0] + f64::from(p1[0]), origin[1] + f64::from(p1[1])]);
+            }
         }
         if let Some(c) = layer_prim_counts.get_mut(l.layer_id as usize) {
             *c = c.saturating_add(1);
@@ -4593,6 +4648,20 @@ fn emit_entity(
     let in_paper_viewport = ctx.projection.is_some();
     let defer_vp = !out.clip_stack.is_empty() && ctx.projection.is_some();
     let total_scale = mat3_max_scale(xform) * vp_scale;
+    // Output-space units -> physical mm for world-scale adaptive curve tessellation: Model Space
+    // honors `$INSUNITS`; Paper layouts and viewport projections already emit paper millimeters.
+    let unit_to_mm = if in_paper_viewport || ctx.is_paper_layout {
+        1.0
+    } else {
+        curves::resolve_insunits_to_mm(ctx.doc.header.ins_units)
+    };
+    let max_curve_segs: usize = if in_paper_viewport { 64 } else { 256 };
+    // Legacy smoothness floor (`16` closed / `4` open steps) stays locked so tiny circles never
+    // degrade into visible polygons when zoomed; above it the `0.05 mm` sagitta rule governs.
+    let (curve_floor_closed, curve_floor_open): (usize, usize) = (16, 4);
+    // Legacy relative sagitta floor (`>= 5e-4 r` Model / `4e-3 r` Paper viewport) caps large radii
+    // at the legacy step count so no drawing grows primitive counts versus the previous encoder.
+    let curve_rel_floor: f64 = if in_paper_viewport { 4.0e-3 } else { 5.0e-4 };
     let eff_ltscale = compute_effective_ltscale(
         ctx.doc.header.ltscale,
         ent.common.ltscale,
@@ -5135,6 +5204,28 @@ fn emit_entity(
                             )?;
                         }
                     } else {
+                        let total_ocs_len: f64 = (0..edge_count)
+                            .map(|i| {
+                                let a = vertices[i];
+                                let b = vertices[(i + 1) % vertices.len()];
+                                if let Some((_, r, _, theta)) = bulge_arc_params(a, b) {
+                                    r * theta.abs()
+                                } else {
+                                    (b.x - a.x).hypot(b.y - a.y)
+                                }
+                            })
+                            .filter(|d| d.is_finite())
+                            .sum();
+                        let edge_lt_def = if path_exceeds_dash_period_cap(
+                            total_ocs_len,
+                            lt_def,
+                            lt_complex,
+                            ocs_ltscale,
+                        ) {
+                            None
+                        } else {
+                            lt_def
+                        };
                         let mut ltype_text_budget = LinetypeTextBudget::default();
                         for i in 0..edge_count {
                             let edge_pts = tessellate_lwpolyline_edge(
@@ -5146,7 +5237,7 @@ fn emit_entity(
                             let is_curved_edge = edge_pts.len() > 2;
                             let expanded = expand_linetype_polyline_with_complex_budget(
                                 &edge_pts,
-                                lt_def,
+                                edge_lt_def,
                                 lt_complex,
                                 ocs_ltscale,
                                 is_curved_edge,
@@ -5392,6 +5483,28 @@ fn emit_entity(
                             )?;
                         }
                     } else {
+                        let total_ocs_len: f64 = (0..edge_extra_flags.len())
+                            .map(|i| {
+                                let a = vertices[i];
+                                let b = vertices[(i + 1) % vertices.len()];
+                                if let Some((_, r, _, theta)) = bulge_arc_params(a, b) {
+                                    r * theta.abs()
+                                } else {
+                                    (b.x - a.x).hypot(b.y - a.y)
+                                }
+                            })
+                            .filter(|d| d.is_finite())
+                            .sum();
+                        let edge_lt_def = if path_exceeds_dash_period_cap(
+                            total_ocs_len,
+                            lt_def,
+                            lt_complex,
+                            ocs_ltscale,
+                        ) {
+                            None
+                        } else {
+                            lt_def
+                        };
                         let mut ltype_text_budget = LinetypeTextBudget::default();
                         for (i, &eflag) in edge_extra_flags.iter().enumerate() {
                             let edge_pts = tessellate_lwpolyline_edge(
@@ -5423,7 +5536,7 @@ fn emit_entity(
                             }
                             let expanded = expand_linetype_path_spans_with_budget(
                                 &edge_pts,
-                                lt_def,
+                                edge_lt_def,
                                 lt_complex,
                                 ocs_ltscale,
                                 &mut ltype_text_budget,
@@ -5521,6 +5634,53 @@ fn emit_entity(
                 } else {
                     // `PLINEGEN == 0` or continuous linetype: emit per CAD edge so conformal bulge chords
                     // receive `LINE_FLAG_ARC_TESSELLATION` while straight edges keep exact snap semantics.
+                    // Enforce the whole-polyline `2000`-period dash cap before looping per edge.
+                    let edge_lt_def = if lt_def.is_some() {
+                        let total_out_len: f64 = (0..edge_count)
+                            .map(|i| {
+                                let a = vertices[i];
+                                let b = vertices[(i + 1) % vertices.len()];
+                                let p0 = map_ocs([a.x, a.y]);
+                                let p1 = map_ocs([b.x, b.y]);
+                                let approx_arc =
+                                    |q0: [f64; 2], qm: [f64; 2], q1: [f64; 2]| -> f64 {
+                                        let c = (q1[0] - q0[0]).hypot(q1[1] - q0[1]);
+                                        let mx = 0.5 * (q0[0] + q1[0]);
+                                        let my = 0.5 * (q0[1] + q1[1]);
+                                        let s = (qm[0] - mx).hypot(qm[1] - my);
+                                        (c * c + (16.0 / 3.0) * s * s).sqrt()
+                                    };
+                                if let Some((c, r, start_a, theta)) = bulge_arc_params(a, b) {
+                                    let arc_pt = |ang: f64| {
+                                        map_ocs([c[0] + r * ang.cos(), c[1] + r * ang.sin()])
+                                    };
+                                    let pm = arc_pt(start_a + 0.5 * theta);
+                                    if theta.abs() > core::f64::consts::PI {
+                                        let pq1 = arc_pt(start_a + 0.25 * theta);
+                                        let pq3 = arc_pt(start_a + 0.75 * theta);
+                                        approx_arc(p0, pq1, pm) + approx_arc(pm, pq3, p1)
+                                    } else {
+                                        approx_arc(p0, pm, p1)
+                                    }
+                                } else {
+                                    (p1[0] - p0[0]).hypot(p1[1] - p0[1])
+                                }
+                            })
+                            .filter(|d| d.is_finite())
+                            .sum();
+                        if path_exceeds_dash_period_cap(
+                            total_out_len,
+                            lt_def,
+                            lt_complex,
+                            out_ltscale,
+                        ) {
+                            None
+                        } else {
+                            lt_def
+                        }
+                    } else {
+                        None
+                    };
                     let mut ltype_text_budget = LinetypeTextBudget::default();
                     for i in 0..edge_count {
                         let a = vertices[i];
@@ -5575,7 +5735,7 @@ fn emit_entity(
                         emit_styled_polyline_with_flags_and_budget(
                             ctx,
                             &edge_pts,
-                            lt_def,
+                            edge_lt_def,
                             lt_complex,
                             out_ltscale,
                             is_curved_edge,
@@ -5624,6 +5784,15 @@ fn emit_entity(
             let order = out.alloc_order();
             let map_ocs = |p: [f64; 2]| to_out_ocs(p, center[2]);
             with_entity_plane(out, ocs_z_plane(center[2]), deferred_proj, |out| {
+                let hc = out.project_deferred(map_ocs([center[0], center[1]]));
+                let hu = out.project_deferred(map_ocs([center[0] + *radius, center[1]]));
+                let hv = out.project_deferred(map_ocs([center[0], center[1] + *radius]));
+                if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                    meta.mix_bytes(b"CIR");
+                    for v in [hc[0], hc[1], hu[0], hu[1], hv[0], hv[1]] {
+                        meta.mix_f64(v);
+                    }
+                }
                 let conformal = extract_conformal_arc(
                     [center[0], center[1]],
                     [1.0, 0.0],
@@ -5652,18 +5821,23 @@ fn emit_entity(
                 } else {
                     0
                 };
-                let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
-                let pts = tessellate_arc(
-                    [center[0], center[1]],
-                    *radius,
-                    0.0,
-                    TAU,
-                    tol,
-                    in_paper_viewport,
-                );
-                let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
-                let fallback_seg0 =
+                let partial_clip =
                     conformal.is_some() && extra_flags == 0 && !out.clip_stack.is_empty();
+                let mut segs = curves::adaptive_arc_segments(
+                    *radius * total_scale,
+                    TAU,
+                    true,
+                    unit_to_mm,
+                    max_curve_segs,
+                    curve_floor_closed,
+                    curve_rel_floor,
+                );
+                if partial_clip {
+                    segs = curves::lift_partial_clip_steps(segs, TAU);
+                }
+                let pts = curves::tessellate_arc_n([center[0], center[1]], *radius, 0.0, TAU, segs);
+                let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
+                let fallback_seg0 = partial_clip;
                 if fallback_seg0 {
                     for w in projected.windows(2) {
                         out.push_snap_seg(RawSnapSegPrim {
@@ -5746,6 +5920,24 @@ fn emit_entity(
             }
             let map_ocs = |p: [f64; 2]| to_out_ocs(p, center[2]);
             with_entity_plane(out, ocs_z_plane(center[2]), deferred_proj, |out| {
+                let hc = out.project_deferred(map_ocs([center[0], center[1]]));
+                let hu = out.project_deferred(map_ocs([center[0] + *radius, center[1]]));
+                let hv = out.project_deferred(map_ocs([center[0], center[1] + *radius]));
+                if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                    meta.mix_bytes(b"ARC");
+                    for v in [
+                        hc[0],
+                        hc[1],
+                        hu[0],
+                        hu[1],
+                        hv[0],
+                        hv[1],
+                        *start_angle_rad,
+                        sweep,
+                    ] {
+                        meta.mix_f64(v);
+                    }
+                }
                 let conformal = extract_conformal_arc(
                     [center[0], center[1]],
                     [1.0, 0.0],
@@ -5774,18 +5966,29 @@ fn emit_entity(
                 } else {
                     0
                 };
-                let tol = effective_chord_tol(*radius, total_scale, in_paper_viewport);
-                let pts = tessellate_arc(
+                let partial_clip =
+                    conformal.is_some() && extra_flags == 0 && !out.clip_stack.is_empty();
+                let mut segs = curves::adaptive_arc_segments(
+                    *radius * total_scale,
+                    sweep,
+                    false,
+                    unit_to_mm,
+                    max_curve_segs,
+                    curve_floor_open,
+                    curve_rel_floor,
+                );
+                if partial_clip {
+                    segs = curves::lift_partial_clip_steps(segs, sweep);
+                }
+                let pts = curves::tessellate_arc_n(
                     [center[0], center[1]],
                     *radius,
                     *start_angle_rad,
                     sweep,
-                    tol,
-                    in_paper_viewport,
+                    segs,
                 );
                 let projected: Vec<[f64; 2]> = pts.into_iter().map(map_ocs).collect();
-                let fallback_seg0 =
-                    conformal.is_some() && extra_flags == 0 && !out.clip_stack.is_empty();
+                let fallback_seg0 = partial_clip;
                 if fallback_seg0 {
                     for w in projected.windows(2) {
                         out.push_snap_seg(RawSnapSegPrim {
@@ -5870,15 +6073,50 @@ fn emit_entity(
                 } else {
                     0
                 };
-                let tol = effective_chord_tol(a.max(1e-6), total_scale, in_paper_viewport);
-                let pts = tessellate_ellipse(
+                let hc = out.project_deferred(map_wcs2([center[0], center[1]]));
+                let hm = out.project_deferred(map_wcs2([
+                    center[0] + major_axis[0],
+                    center[1] + major_axis[1],
+                ]));
+                let ellipse_max_r = a.max(a * axis_ratio.abs());
+                let ellipse_sweep = if is_full { TAU } else { sweep };
+                if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                    meta.mix_bytes(b"ELL");
+                    for v in [
+                        hc[0],
+                        hc[1],
+                        hm[0],
+                        hm[1],
+                        *axis_ratio,
+                        *start_param,
+                        ellipse_sweep,
+                    ] {
+                        meta.mix_f64(v);
+                    }
+                }
+                let mut segs = curves::adaptive_arc_segments(
+                    ellipse_max_r * total_scale,
+                    ellipse_sweep,
+                    is_full,
+                    unit_to_mm,
+                    max_curve_segs,
+                    if is_full {
+                        curve_floor_closed
+                    } else {
+                        curve_floor_open
+                    },
+                    curve_rel_floor,
+                );
+                if !out.clip_stack.is_empty() && extra_flags == 0 {
+                    segs = curves::lift_partial_clip_steps(segs, ellipse_sweep);
+                }
+                let pts = curves::tessellate_ellipse_n(
                     [center[0], center[1]],
                     [major_axis[0], major_axis[1]],
                     *axis_ratio,
                     *start_param,
-                    *end_param,
-                    tol,
-                    in_paper_viewport,
+                    ellipse_sweep,
+                    segs,
                 );
                 let projected: Vec<[f64; 2]> = pts.into_iter().map(map_wcs2).collect();
                 let fallback_seg0 =
@@ -5943,15 +6181,64 @@ fn emit_entity(
             control_points,
             fit_points,
         } => {
+            // World-scale adaptive spline tessellation with block-local profile/sample cache.
+            let Some((local_pts, eps_mm)) = spline_local_points(
+                out,
+                depth > 0,
+                *degree,
+                *closed,
+                knots,
+                control_points,
+                fit_points,
+                total_scale * unit_to_mm,
+            ) else {
+                return Ok(());
+            };
+            if local_pts.len() < 2 {
+                return Ok(());
+            }
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 6, ctx.viewport_id);
             let order = out.alloc_order();
-            let pts = tessellate_spline(*degree, *closed, knots, control_points, fit_points);
-            let projected: Vec<[f64; 2]> = pts
+            let mut projected: Vec<[f64; 2]> = local_pts
                 .into_iter()
                 .map(|p| to_out_wcs([p[0], p[1], 0.0]))
                 .collect();
+            if eps_mm > 0.0 && projected.len() > 2 {
+                // Physical mm per output unit (deferred viewport output stays in Model WCS).
+                let out_mm = unit_to_mm * if defer_vp { vp_scale.max(1.0e-12) } else { 1.0 };
+                projected = curves::coalesce_collinear_points(&projected, eps_mm / out_mm);
+            }
             with_entity_plane(out, wcs_const_z_plane(0.0), deferred_proj, |out| {
+                let mut h_pts: Vec<[f64; 2]> = Vec::new();
+                if !control_points.is_empty() {
+                    h_pts.extend(
+                        control_points
+                            .iter()
+                            .map(|c| out.project_deferred(to_out_wcs([c[0], c[1], 0.0]))),
+                    );
+                } else {
+                    h_pts.extend(
+                        fit_points
+                            .iter()
+                            .map(|f| out.project_deferred(to_out_wcs([f[0], f[1], 0.0]))),
+                    );
+                }
+                if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
+                    meta.mix_bytes(b"SPL");
+                    meta.mix_u64(u64::from(*degree));
+                    meta.mix_u64(u64::from(*closed));
+                    for &k in knots {
+                        meta.mix_f64(k);
+                    }
+                    for p in h_pts {
+                        meta.mix_f64(p[0]);
+                        meta.mix_f64(p[1]);
+                    }
+                    for c in control_points {
+                        meta.mix_f64(c[3]);
+                    }
+                }
                 emit_styled_polyline(
                     ctx,
                     &projected,
@@ -8374,6 +8661,15 @@ fn compute_entity_level_robust_extents(
             cell_map.entry((gx, gy)).or_default().push(cand_idx);
         }
 
+        struct CandidateComp {
+            items: Vec<usize>,
+            prim_weight: u128,
+            bbox: [f64; 4],
+            rescue_base: bool,
+            strip_eligible: bool,
+            accepted: bool,
+        }
+        let mut components: Vec<CandidateComp> = Vec::new();
         let mut visited: std::collections::BTreeSet<(i64, i64)> = std::collections::BTreeSet::new();
         let keys: Vec<(i64, i64)> = cell_map.keys().copied().collect();
         for start_key in keys {
@@ -8406,6 +8702,19 @@ fn compute_entity_level_robust_extents(
                 }
             }
 
+            let mut bbox = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for &item_idx in &comp_items {
+                let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
+                bbox[0] = bbox[0].min(b0);
+                bbox[1] = bbox[1].min(b1);
+                bbox[2] = bbox[2].max(b2);
+                bbox[3] = bbox[3].max(b3);
+            }
             let rescue_by_entities = comp_items.len() >= min_cluster_ents;
             let rescue_by_prims = comp_prim_weight >= min_cluster_prims
                 && comp_items.iter().all(|&item_idx| {
@@ -8415,7 +8724,7 @@ fn compute_entity_level_robust_extents(
                     (cx - med_x).abs() <= max_sparse_prim_cluster_dist
                         && (cy - med_y).abs() <= max_sparse_prim_cluster_dist
                 });
-            let rescue_by_sheet_strip = (comp_prim_weight >= 256 || comp_items.len() >= 8)
+            let strip_eligible = (comp_prim_weight >= 256 || comp_items.len() >= 8)
                 && comp_items.iter().all(|&item_idx| {
                     let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
                     let cx = 0.5 * (b0 + b2);
@@ -8423,16 +8732,53 @@ fn compute_entity_level_robust_extents(
                     (cx - med_x).abs() <= max_sheet_strip_dist
                         && (cy - med_y).abs() <= max_sheet_strip_dist
                 });
-            if rescue_by_entities || rescue_by_prims || rescue_by_sheet_strip {
-                for &item_idx in &comp_items {
-                    let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
-                    in_min_x = in_min_x.min(b0);
-                    in_min_y = in_min_y.min(b1);
-                    in_max_x = in_max_x.max(b2);
-                    in_max_y = in_max_y.max(b3);
+            components.push(CandidateComp {
+                items: comp_items,
+                prim_weight: comp_prim_weight,
+                bbox,
+                rescue_base: rescue_by_entities || rescue_by_prims,
+                strip_eligible,
+                accepted: false,
+            });
+        }
+
+        // Phase 1 (order-independent): accept entity/primitive-threshold clusters first.
+        for comp in &mut components {
+            if comp.rescue_base {
+                in_min_x = in_min_x.min(comp.bbox[0]);
+                in_min_y = in_min_y.min(comp.bbox[1]);
+                in_max_x = in_max_x.max(comp.bbox[2]);
+                in_max_y = in_max_y.max(comp.bbox[3]);
+                in_count += comp.items.len();
+                in_prim_weight = in_prim_weight.saturating_add(comp.prim_weight);
+                comp.accepted = true;
+            }
+        }
+        // Phase 2 (fixpoint): iteratively accept continuing sheet strips whose gap to the kept
+        // bounds is <= `2 * max(core_span, strip_span)`, independent of cell-traversal order.
+        loop {
+            let mut changed = false;
+            for comp in &mut components {
+                if comp.accepted || !comp.strip_eligible {
+                    continue;
                 }
-                in_count += comp_items.len();
-                in_prim_weight = in_prim_weight.saturating_add(comp_prim_weight);
+                let [c0, c1, c2, c3] = comp.bbox;
+                let gap_x = (c0 - in_max_x).max(in_min_x - c2).max(0.0);
+                let gap_y = (c1 - in_max_y).max(in_min_y - c3).max(0.0);
+                let strip_span = (c2 - c0).max(c3 - c1);
+                if !in_min_x.is_finite() || gap_x.max(gap_y) <= 2.0 * core_span.max(strip_span) {
+                    in_min_x = in_min_x.min(c0);
+                    in_min_y = in_min_y.min(c1);
+                    in_max_x = in_max_x.max(c2);
+                    in_max_y = in_max_y.max(c3);
+                    in_count += comp.items.len();
+                    in_prim_weight = in_prim_weight.saturating_add(comp.prim_weight);
+                    comp.accepted = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -9868,140 +10214,261 @@ fn tessellate_lwpolyline(
     out
 }
 
-/// Adaptive chord-height ellipse tessellation.
-fn tessellate_ellipse(
-    center: [f64; 2],
-    major: [f64; 2],
-    ratio: f64,
-    start_param: f64,
-    end_param: f64,
-    chord_tol: f64,
-    in_paper_viewport: bool,
-) -> Vec<[f64; 2]> {
-    let a = (major[0] * major[0] + major[1] * major[1]).sqrt();
-    if a <= 1.0e-9 {
-        return Vec::new();
-    }
-    let b = (a * ratio.abs()).max(1.0e-9);
-    let rot = major[1].atan2(major[0]);
-    let (sin_r, cos_r) = rot.sin_cos();
+/// Stage 8 line action: drop a redundant collapsed sliver.
+const LINE_ACTION_DROP: u8 = 0;
+/// Stage 8 line action: keep the record verbatim.
+const LINE_ACTION_KEEP: u8 = 1;
+/// Stage 8 line action (transient): collapsed non-dot record pending orphan arbitration.
+const LINE_ACTION_PENDING: u8 = 2;
+/// Stage 8 line action: keep the isolated representative nudged by exactly 1 f32 ULP.
+const LINE_ACTION_NUDGE: u8 = 3;
 
-    let mut sweep = end_param - start_param;
-    if sweep <= 0.0 {
-        sweep += TAU;
+/// Moves `v` by exactly one IEEE-754 binary32 ULP toward `+inf` (`up`) or `-inf`, mapping
+/// `+-0.0` to `+-f32::MIN_POSITIVE` and never producing an infinity or returning `v` itself.
+fn nudge_f32_one_ulp(v: f32, up: bool) -> f32 {
+    if !v.is_finite() {
+        return v;
     }
-    let (floor_ratio, max_segs) = if in_paper_viewport {
-        (0.004, 64usize)
+    if v == 0.0 {
+        return if up {
+            f32::MIN_POSITIVE
+        } else {
+            -f32::MIN_POSITIVE
+        };
+    }
+    let bits = v.to_bits();
+    let away_from_zero = (v > 0.0) == up;
+    if away_from_zero {
+        let next = bits + 1;
+        if (next & 0x7F80_0000) == 0x7F80_0000 {
+            f32::from_bits(bits - 1)
+        } else {
+            f32::from_bits(next)
+        }
+    } else if (bits & 0x7FFF_FFFF) <= 0x0080_0000 {
+        0.0
     } else {
-        (5.0e-4, 256usize)
-    };
-    let tol = chord_tol.max(a * floor_ratio);
-    let cos_arg = (1.0 - tol / a.max(b)).clamp(-1.0, 1.0);
-    let max_step = (2.0 * cos_arg.acos()).max(TAU / (max_segs as f64));
-    let segs = ((sweep / max_step).ceil() as usize).clamp(8, max_segs);
-
-    let mut pts = Vec::with_capacity(segs + 1);
-    for i in 0..=segs {
-        let t = start_param + sweep * (i as f64) / (segs as f64);
-        let lx = a * t.cos();
-        let ly = b * t.sin();
-        pts.push([
-            center[0] + lx * cos_r - ly * sin_r,
-            center[1] + lx * sin_r + ly * cos_r,
-        ]);
+        f32::from_bits(bits - 1)
     }
-    pts
 }
 
-/// Evaluates a B-spline (NURBS / rational De Boor) or falls back cleanly to fit/control polyline.
-fn tessellate_spline(
+/// Two-pass Stage 8 classifier over the merged deterministic line stream.
+///
+/// Pass 1 keeps explicit dots and non-collapsed lines (marking their entities as drawable) and
+/// queues collapsed non-dot lines. Visible `TRI0` triangles with non-zero quantized area also mark
+/// their entities drawable (OSnap-only `ARC0` records never do). Pass 2 drops queued slivers of
+/// drawable entities or touching a surviving same-layer vertex, and keeps exactly one longest
+/// (`f64`) representative per truly isolated entity as [`LINE_ACTION_NUDGE`].
+fn classify_post_f32_line_actions(
+    lines: &[RawLinePrim],
+    tris: &[RawTriPrim],
+    origin: [f64; 2],
+    num_entities: usize,
+) -> Vec<u8> {
+    let mut actions = vec![LINE_ACTION_KEEP; lines.len()];
+    let mut entity_drawable = vec![false; num_entities];
+    let mark = |drawable: &mut Vec<bool>, e: u32| {
+        if let Some(slot) = drawable.get_mut(e as usize) {
+            *slot = true;
+        }
+    };
+
+    for t in tris {
+        if t.rgba[3] == 0 {
+            continue;
+        }
+        let q0 = wcs_to_rte(t.v0, origin);
+        let q1 = wcs_to_rte(t.v1, origin);
+        let q2 = wcs_to_rte(t.v2, origin);
+        let lhs = (f64::from(q1[0]) - f64::from(q0[0])) * (f64::from(q2[1]) - f64::from(q0[1]));
+        let rhs = (f64::from(q1[1]) - f64::from(q0[1])) * (f64::from(q2[0]) - f64::from(q0[0]));
+        if lhs.is_finite() && rhs.is_finite() && lhs != rhs {
+            mark(&mut entity_drawable, t.entity_idx);
+        }
+    }
+
+    let mut pending: Vec<usize> = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let p0 = wcs_to_rte(l.p0, origin);
+        let p1 = wcs_to_rte(l.p1, origin);
+        if !rte_pt_finite(p0) || !rte_pt_finite(p1) {
+            continue;
+        }
+        if (l.flags & LINE_FLAG_DOT_POINT) != 0 || p0 != p1 {
+            mark(&mut entity_drawable, l.entity_idx);
+        } else {
+            actions[i] = LINE_ACTION_PENDING;
+            pending.push(i);
+        }
+    }
+    if pending.is_empty() {
+        return actions;
+    }
+
+    let mut orphans: Vec<usize> = Vec::new();
+    for &i in &pending {
+        let e = lines[i].entity_idx as usize;
+        if entity_drawable.get(e).copied().unwrap_or(false) {
+            actions[i] = LINE_ACTION_DROP;
+        } else {
+            orphans.push(i);
+        }
+    }
+    if orphans.is_empty() {
+        return actions;
+    }
+
+    // Index ONLY the orphan coordinates (`O(orphans)` memory, never `O(survivors)`) keyed by
+    // `(layer_id, viewport_id, qx_bits, qy_bits)` so projected viewport vertices never suppress
+    // paper-space orphans and worst-case memory stays tiny near the 4M primitive cap.
+    let mut orphan_layer_vps: HashSet<(u16, u8)> = HashSet::new();
+    let mut orphan_hits: HashMap<(u16, u8, u32, u32), bool> = HashMap::with_capacity(orphans.len());
+    for &i in &orphans {
+        let l = &lines[i];
+        let q = wcs_to_rte(l.p0, origin);
+        orphan_layer_vps.insert((l.layer_id, l.viewport_id));
+        orphan_hits.insert(
+            (l.layer_id, l.viewport_id, q[0].to_bits(), q[1].to_bits()),
+            false,
+        );
+    }
+    for (j, l) in lines.iter().enumerate() {
+        if actions[j] != LINE_ACTION_KEEP
+            || !orphan_layer_vps.contains(&(l.layer_id, l.viewport_id))
+        {
+            continue;
+        }
+        for p in [wcs_to_rte(l.p0, origin), wcs_to_rte(l.p1, origin)] {
+            if let Some(hit) =
+                orphan_hits.get_mut(&(l.layer_id, l.viewport_id, p[0].to_bits(), p[1].to_bits()))
+            {
+                *hit = true;
+            }
+        }
+    }
+
+    // Deterministic best-representative selection per isolated entity (anonymous records are
+    // keyed by their quantized vertex + layer + viewport) via ordered maps and first-index tie-breaking.
+    let mut best: std::collections::BTreeMap<(u8, u64, u32, u32), (usize, f64)> =
+        std::collections::BTreeMap::new();
+    for &i in &orphans {
+        let l = &lines[i];
+        let q = wcs_to_rte(l.p0, origin);
+        if orphan_hits
+            .get(&(l.layer_id, l.viewport_id, q[0].to_bits(), q[1].to_bits()))
+            .copied()
+            .unwrap_or(false)
+        {
+            actions[i] = LINE_ACTION_DROP;
+            continue;
+        }
+        actions[i] = LINE_ACTION_DROP;
+        let key = if (l.entity_idx as usize) < num_entities {
+            (0u8, u64::from(l.entity_idx), 0, 0)
+        } else {
+            (
+                1u8,
+                (u64::from(l.layer_id) << 8) | u64::from(l.viewport_id),
+                q[0].to_bits(),
+                q[1].to_bits(),
+            )
+        };
+        let len_sq = (l.p1[0] - l.p0[0]).powi(2) + (l.p1[1] - l.p0[1]).powi(2);
+        let entry = best.entry(key).or_insert((i, len_sq));
+        if len_sq > entry.1 {
+            *entry = (i, len_sq);
+        }
+    }
+    for (idx, _) in best.into_values() {
+        actions[idx] = LINE_ACTION_NUDGE;
+    }
+    actions
+}
+
+/// Resolves block-local spline points via the physical-mm decision table, returning the local
+/// polyline plus the collinear-coalescing tolerance in mm (`0.0` = none), or `None` to skip.
+/// Block children (`use_cache`) reuse the cached profile and up to 2 sampled point sets.
+#[allow(clippy::too_many_arguments)]
+fn spline_local_points(
+    out: &mut LayoutCollector,
+    use_cache: bool,
     degree: u16,
     closed: bool,
     knots: &[f64],
     ctrl: &[[f64; 4]],
     fit: &[[f64; 3]],
-) -> Vec<[f64; 2]> {
-    let p = usize::from(degree.clamp(1, 7));
-    if ctrl.len() > p && knots.len() > ctrl.len() + p {
-        let n = ctrl.len() - 1;
-        let t_min = knots[p];
-        let t_max = knots[n + 1];
-        if t_max > t_min && t_min.is_finite() && t_max.is_finite() {
-            let steps = (ctrl.len() * 8).clamp(16, 256);
-            let mut out = Vec::with_capacity(steps + 1);
-            for i in 0..=steps {
-                let t = if i == steps {
-                    t_max
-                } else {
-                    t_min + (t_max - t_min) * (i as f64) / (steps as f64)
-                };
-                if let Some(pt) = eval_nurbs_point(p, knots, ctrl, t) {
-                    out.push(pt);
-                }
-            }
-            if closed && out.len() >= 2 {
-                out.push(out[0]);
-            }
-            if out.len() >= 2 {
-                return out;
-            }
-        }
-    }
-    let mut fallback: Vec<[f64; 2]> = if fit.len() >= 2 {
-        fit.iter().map(|p| [p[0], p[1]]).collect()
+    sigma_mm: f64,
+) -> Option<(Vec<[f64; 2]>, f64)> {
+    let key = ctrl.as_ptr() as usize;
+    let use_cache = use_cache && !ctrl.is_empty();
+    let profile = if use_cache {
+        out.spline_cache
+            .entry(key)
+            .or_insert_with(|| SplineCacheEntry {
+                profile: curves::compute_spline_profile(degree, closed, knots, ctrl),
+                samples: Vec::new(),
+            })
+            .profile
+            .clone()
     } else {
-        ctrl.iter().map(|p| [p[0], p[1]]).collect()
+        curves::compute_spline_profile(degree, closed, knots, ctrl)
     };
-    if closed && fallback.len() >= 2 {
-        fallback.push(fallback[0]);
-    }
-    fallback
-}
-
-fn eval_nurbs_point(p: usize, knots: &[f64], ctrl: &[[f64; 4]], t: f64) -> Option<[f64; 2]> {
-    let n = ctrl.len() - 1;
-    let mut k = p;
-    if t >= knots[n + 1] {
-        k = n;
-    } else {
-        for idx in p..=n {
-            if t >= knots[idx] && t < knots[idx + 1] {
-                k = idx;
-                break;
-            }
+    let close_loop = |pts: &mut Vec<[f64; 2]>| {
+        if closed && pts.len() >= 2 && pts[0] != pts[pts.len() - 1] {
+            pts.push(pts[0]);
+        }
+    };
+    let Some(prof) = profile else {
+        let mut pts: Vec<[f64; 2]> = if fit.len() >= 2 {
+            fit.iter().map(|p| [p[0], p[1]]).collect()
+        } else {
+            ctrl.iter().map(|p| [p[0], p[1]]).collect()
+        };
+        close_loop(&mut pts);
+        return Some((pts, 1.0e-4));
+    };
+    match curves::plan_spline(&prof, ctrl.len(), sigma_mm) {
+        curves::SplinePlan::Skip => None,
+        curves::SplinePlan::Single(a, b) => Some((vec![a, b], 0.0)),
+        curves::SplinePlan::ControlPolyline => {
+            let mut pts: Vec<[f64; 2]> = ctrl.iter().map(|p| [p[0], p[1]]).collect();
+            close_loop(&mut pts);
+            Some((pts, 1.0e-4))
+        }
+        curves::SplinePlan::Sampled(steps) => {
+            let cached = if use_cache {
+                out.spline_cache.get(&key).and_then(|e| {
+                    e.samples
+                        .iter()
+                        .find(|(s, _)| *s == steps)
+                        .map(|(_, v)| v.clone())
+                })
+            } else {
+                None
+            };
+            let mut pts = match cached {
+                Some(v) => v,
+                None => {
+                    let v = curves::sample_spline(&prof, ctrl, steps);
+                    if use_cache
+                        && out.spline_cached_pts.saturating_add(v.len())
+                            <= MAX_CACHED_SPLINE_SAMPLE_PTS
+                    {
+                        if let Some(e) = out.spline_cache.get_mut(&key) {
+                            if e.samples.len() < MAX_SPLINE_SAMPLE_SLOTS {
+                                e.samples.push((steps, v.clone()));
+                                out.spline_cached_pts += v.len();
+                            }
+                        }
+                    }
+                    v
+                }
+            };
+            close_loop(&mut pts);
+            let eps_mm = (0.002 * prof.poly_len * sigma_mm).clamp(1.0e-4, 0.015);
+            Some((pts, eps_mm))
         }
     }
-    let mut d: Vec<[f64; 3]> = (0..=p)
-        .map(|j| {
-            let c = ctrl[k - p + j];
-            let w = if c[3].is_finite() && c[3] > 1.0e-9 {
-                c[3]
-            } else {
-                1.0
-            };
-            [c[0] * w, c[1] * w, w]
-        })
-        .collect();
-
-    for r in 1..=p {
-        for j in (r..=p).rev() {
-            let i = k - p + j;
-            let denom = knots[i + p + 1 - r] - knots[i];
-            let alpha = if denom.abs() > 1.0e-12 {
-                (t - knots[i]) / denom
-            } else {
-                0.0
-            };
-            for c in 0..3 {
-                d[j][c] = (1.0 - alpha) * d[j - 1][c] + alpha * d[j][c];
-            }
-        }
-    }
-    let w = d[p][2];
-    if w.abs() <= 1.0e-12 || !w.is_finite() {
-        return None;
-    }
-    Some([d[p][0] / w, d[p][1] / w])
 }
 
 #[cfg(test)]
