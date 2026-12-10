@@ -6,8 +6,13 @@ use crate::ir::SandboxError;
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// Default total decompressed section memory cap (`256 MiB`).
-pub const DEFAULT_MAX_DECOMP_BYTES: usize = 256 * 1024 * 1024;
+/// Default total decompressed section memory cap (`512 MiB`).
+pub const DEFAULT_MAX_DECOMP_BYTES: usize = 512 * 1024 * 1024;
+/// Per-section page decompression buffer ceiling (`16 MiB`, safely accommodates non-standard
+/// sections such as `31,744 B` `AcDb:Preview` while rejecting decompression bombs).
+const MAX_PAGE_DECOMP_BYTES: usize = 16 * 1024 * 1024;
+/// Hard ceiling on logical `AcDb:Handles` section byte length (`64 MiB`).
+const MAX_HANDLES_SECTION_BYTES: usize = 64 * 1024 * 1024;
 
 const SYSTEM_PAGE_MAP_MAGIC: u32 = 0x4163_0E3B;
 const SECTION_INFO_MAGIC: u32 = 0x4163_003B;
@@ -265,7 +270,14 @@ pub(crate) fn decompress_r2004_lz77_with_deadline(
 #[derive(Clone, Copy, Debug)]
 struct PageMapEntry {
     address: u64,
-    _size: u32,
+    size: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SectionPageRef {
+    page_number: i32,
+    _comp_size: u32,
+    start_offset: u64,
 }
 
 #[derive(Debug)]
@@ -274,7 +286,7 @@ struct SectionDescriptor {
     size: usize,
     max_decomp_size: usize,
     compressed: u32,
-    page_numbers: Vec<i32>,
+    pages: Vec<SectionPageRef>,
 }
 
 /// Unpacks an `AC1018`–`AC1032` paginated DWG container into normalized logical sections.
@@ -310,7 +322,7 @@ pub fn unpack_r2004(
     let section_map_id = read_i32_le(&decrypted, 0x50)?;
     let section_map_rel = read_u64_le(&decrypted, 0x54)?;
     let section_info_id = read_i32_le(&decrypted, 0x5C)?;
-    let section_array_size = read_i32_le(&decrypted, 0x60)?;
+    let _section_array_size = read_i32_le(&decrypted, 0x60)?;
 
     // Locate Section Page Map (system section 0x41630E3B) at `section_map_rel + 0x100`.
     let mut map_addr = section_map_rel
@@ -360,15 +372,24 @@ pub fn unpack_r2004(
 
     let mut page_map_raw = vec![0u8; map_decomp_size];
     if map_comp_type == 2 {
-        decompress_r2004_lz77_with_deadline(
+        let written = decompress_r2004_lz77_with_deadline(
             &bytes[map_data_start..map_data_end],
             &mut page_map_raw,
             0,
             deadline,
         )?;
+        if written < map_decomp_size {
+            return Err(SandboxError::MalformedInput(format!(
+                "R2004+ Section Page Map decompressed {written} bytes (< required {map_decomp_size})"
+            )));
+        }
     } else {
-        let copy_len = map_decomp_size.min(map_comp_size);
-        page_map_raw[..copy_len].copy_from_slice(&bytes[map_data_start..map_data_start + copy_len]);
+        if map_comp_size < map_decomp_size {
+            return Err(SandboxError::MalformedInput(format!(
+                "R2004+ uncompressed Section Page Map {map_comp_size} < {map_decomp_size}"
+            )));
+        }
+        page_map_raw.copy_from_slice(&bytes[map_data_start..map_data_start + map_decomp_size]);
     }
 
     // Parse Section Page Map entries: `(number: i32, size: u32)` with running address starting at 0x100.
@@ -411,11 +432,9 @@ pub fn unpack_r2004(
                 number,
                 PageMapEntry {
                     address: addr,
-                    _size: size,
+                    size,
                 },
             );
-        }
-        if number <= section_array_size {
             running_addr = running_addr.saturating_add(u64::from(size));
         }
     }
@@ -465,15 +484,24 @@ pub fn unpack_r2004(
 
     let mut info_raw = vec![0u8; info_decomp_size];
     if info_comp_type == 2 {
-        decompress_r2004_lz77_with_deadline(
+        let written = decompress_r2004_lz77_with_deadline(
             &bytes[info_data_start..info_data_end],
             &mut info_raw,
             0,
             deadline,
         )?;
+        if written < info_decomp_size {
+            return Err(SandboxError::MalformedInput(format!(
+                "R2004+ Section Info decompressed {written} bytes (< required {info_decomp_size})"
+            )));
+        }
     } else {
-        let copy_len = info_decomp_size.min(info_comp_size);
-        info_raw[..copy_len].copy_from_slice(&bytes[info_data_start..info_data_start + copy_len]);
+        if info_comp_size < info_decomp_size {
+            return Err(SandboxError::MalformedInput(format!(
+                "R2004+ uncompressed Section Info {info_comp_size} < {info_decomp_size}"
+            )));
+        }
+        info_raw.copy_from_slice(&bytes[info_data_start..info_data_start + info_decomp_size]);
     }
 
     let num_desc = (read_u32_le(&info_raw, 0)? as usize).min(MAX_SECTION_DESCRIPTORS);
@@ -482,7 +510,9 @@ pub fn unpack_r2004(
 
     for _ in 0..num_desc {
         if cursor + 96 > info_raw.len() {
-            break;
+            return Err(SandboxError::MalformedInput(
+                "truncated R2004+ Section Info descriptor".into(),
+            ));
         }
         let sec_size = read_u64_le(&info_raw, cursor)? as usize;
         let mut num_pages = read_u32_le(&info_raw, cursor + 8)? as usize;
@@ -504,16 +534,23 @@ pub fn unpack_r2004(
                 "section {name} page count {num_pages} exceeds safety cap"
             )));
         }
+        if max_page_decomp > MAX_PAGE_DECOMP_BYTES {
+            return Err(SandboxError::MalformedInput(format!(
+                "section {name} max_decomp_size {max_page_decomp} exceeds safety cap {MAX_PAGE_DECOMP_BYTES}"
+            )));
+        }
 
-        let mut page_numbers = Vec::with_capacity(num_pages);
+        let mut pages = Vec::with_capacity(num_pages);
         let mut idx = 0usize;
         while idx < num_pages {
             if cursor + 16 > info_raw.len() {
-                break;
+                return Err(SandboxError::MalformedInput(format!(
+                    "truncated R2004+ Section Info page entry for section {name}"
+                )));
             }
             let pnum = read_i32_le(&info_raw, cursor)?;
-            let _psize = read_u32_le(&info_raw, cursor + 4)?;
-            let _paddr = read_u64_le(&info_raw, cursor + 8)?;
+            let psize = read_u32_le(&info_raw, cursor + 4)?;
+            let paddr = read_u64_le(&info_raw, cursor + 8)?;
             cursor += 16;
             if pnum < 0 {
                 // Gap entry: extend loop bound by 1 (up to safety cap) and skip page.
@@ -521,7 +558,11 @@ pub fn unpack_r2004(
                     num_pages += 1;
                 }
             } else {
-                page_numbers.push(pnum);
+                pages.push(SectionPageRef {
+                    page_number: pnum,
+                    _comp_size: psize,
+                    start_offset: paddr,
+                });
             }
             idx += 1;
         }
@@ -531,7 +572,7 @@ pub fn unpack_r2004(
             size: sec_size,
             max_decomp_size: max_page_decomp,
             compressed,
-            page_numbers,
+            pages,
         });
     }
     drop(info_raw);
@@ -600,34 +641,70 @@ fn reassemble_section(
     remaining_budget: usize,
     deadline: Option<Instant>,
 ) -> Result<Vec<u8>, SandboxError> {
-    if desc.page_numbers.is_empty() || desc.size == 0 {
+    if desc.pages.is_empty() || desc.size == 0 {
         return Ok(Vec::new());
     }
 
-    let pages_alloc = desc
-        .page_numbers
-        .len()
-        .checked_mul(desc.max_decomp_size)
-        .ok_or_else(|| SandboxError::MalformedInput("section allocation overflow".into()))?;
-    let alloc_size = if desc.size > pages_alloc {
-        desc.size.saturating_add(desc.max_decomp_size)
-    } else {
-        pages_alloc
-    };
-    if alloc_size == 0 || alloc_size > remaining_budget {
-        return Err(SandboxError::MemoryLimitExceeded(format!(
-            "section {} requires {} bytes (exceeds remaining budget {})",
-            desc.name, alloc_size, remaining_budget
+    let is_handles = desc.name.eq_ignore_ascii_case("AcDb:Handles");
+    if is_handles && desc.size > MAX_HANDLES_SECTION_BYTES {
+        return Err(SandboxError::MalformedInput(format!(
+            "section {} size {} exceeds 64 MiB safety limit",
+            desc.name, desc.size
+        )));
+    }
+    if desc.max_decomp_size == 0 || desc.max_decomp_size > MAX_PAGE_DECOMP_BYTES {
+        return Err(SandboxError::MalformedInput(format!(
+            "section {} has invalid max_decomp_size {}",
+            desc.name, desc.max_decomp_size
         )));
     }
 
-    let mut out = vec![0u8; alloc_size];
+    let live_need = if desc.compressed == 2 {
+        desc.size.checked_add(desc.max_decomp_size).ok_or_else(|| {
+            SandboxError::MemoryLimitExceeded(format!(
+                "section {} live allocation size overflow",
+                desc.name
+            ))
+        })?
+    } else {
+        desc.size
+    };
+    if live_need > remaining_budget {
+        return Err(SandboxError::MemoryLimitExceeded(format!(
+            "section {} requires {} live bytes (exceeds remaining budget {})",
+            desc.name, live_need, remaining_budget
+        )));
+    }
 
-    for &pnum in &desc.page_numbers {
+    let mut out = vec![0u8; desc.size];
+    let mut page_buf = if desc.compressed == 2 {
+        vec![0u8; desc.max_decomp_size]
+    } else {
+        Vec::new()
+    };
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(desc.pages.len());
+
+    for &page_ref in &desc.pages {
         check_deadline(deadline, "R2004+ data page")?;
+        let pnum = page_ref.page_number;
         if pnum == 0 {
             continue;
         }
+        let start_offset = usize::try_from(page_ref.start_offset).map_err(|_| {
+            SandboxError::MalformedInput(format!(
+                "section {} page {pnum} start_offset {} overflows usize",
+                desc.name, page_ref.start_offset
+            ))
+        })?;
+        if start_offset >= desc.size {
+            return Err(SandboxError::MalformedInput(format!(
+                "section {} page {pnum} authoritative start_offset 0x{start_offset:x} exceeds section size 0x{:x}",
+                desc.name, desc.size
+            )));
+        }
+        let expected_len = (desc.size - start_offset).min(desc.max_decomp_size);
+        let dst_end = start_offset + expected_len;
+
         let entry = page_map.get(&pnum).ok_or_else(|| {
             SandboxError::MalformedInput(format!(
                 "section {} references missing page {pnum}",
@@ -649,9 +726,7 @@ fn reassemble_section(
             *word = raw ^ sec_mask;
         }
         let page_type = hdr[0];
-        let data_size = hdr[2] as usize; // compressed size
-        let page_size = hdr[3] as usize; // decompressed size
-        let start_offset = hdr[4] as usize; // offset inside output section
+        let data_size = hdr[2] as usize; // compressed size on disk
 
         if page_type != DATA_PAGE_MAGIC {
             return Err(SandboxError::MalformedInput(format!(
@@ -671,59 +746,62 @@ fn reassemble_section(
                     desc.name
                 )));
             }
-            // In R2004+ data page headers, `hdr[3]` is the padded compressed slot size on disk,
-            // while each page's decompressed destination window is bounded by `desc.max_decomp_size`.
-            let dst_end = start_offset
-                .checked_add(desc.max_decomp_size)
-                .ok_or_else(|| {
-                    SandboxError::MalformedInput("page destination end overflow".into())
-                })?;
-            if start_offset > out.len() || dst_end > out.len() {
-                return Err(SandboxError::MalformedInput(format!(
-                    "section {} page {pnum} destination range 0x{start_offset:x}..0x{dst_end:x} out of bounds",
-                    desc.name
-                )));
-            }
             let written = decompress_r2004_lz77_with_deadline(
                 &file_bytes[payload_start..payload_end],
-                &mut out[..dst_end],
-                start_offset,
+                &mut page_buf,
+                0,
                 deadline,
             )?;
-            let expected_min = desc
-                .size
-                .saturating_sub(start_offset)
-                .min(desc.max_decomp_size);
-            if written < expected_min {
+            if written < expected_len {
                 return Err(SandboxError::MalformedInput(format!(
-                    "section {} page {pnum} decompressed {written} bytes (< required {expected_min})",
+                    "section {} page {pnum} decompressed {written} bytes (< required {expected_len})",
                     desc.name
                 )));
             }
+            out[start_offset..dst_end].copy_from_slice(&page_buf[..expected_len]);
         } else {
-            let copy_len = if start_offset > desc.size {
-                page_size
-            } else {
-                (desc.size - start_offset).min(page_size)
-            };
+            let map_payload_len = (entry.size as usize).saturating_sub(32);
+            let avail_payload = data_size.min(map_payload_len);
+            if avail_payload < expected_len {
+                return Err(SandboxError::MalformedInput(format!(
+                    "section {} uncompressed page {pnum} payload too short ({avail_payload} < required {expected_len}, hdr_size={data_size}, page_map_payload={map_payload_len})",
+                    desc.name
+                )));
+            }
             let payload_end = payload_start
-                .checked_add(copy_len)
+                .checked_add(expected_len)
                 .ok_or_else(|| SandboxError::MalformedInput("page copy overflow".into()))?;
-            if payload_end > file_bytes.len() || start_offset.saturating_add(copy_len) > out.len() {
+            if payload_end > file_bytes.len() {
                 return Err(SandboxError::MalformedInput(format!(
                     "section {} uncompressed page {pnum} out of bounds",
                     desc.name
                 )));
             }
-            out[start_offset..start_offset + copy_len]
-                .copy_from_slice(&file_bytes[payload_start..payload_end]);
+            out[start_offset..dst_end].copy_from_slice(&file_bytes[payload_start..payload_end]);
+        }
+        intervals.push((start_offset, dst_end));
+    }
+
+    if is_handles {
+        intervals.sort_unstable_by_key(|&(start, _)| start);
+        let mut covered_end = 0usize;
+        for (start, end) in intervals {
+            if start != covered_end {
+                return Err(SandboxError::MalformedInput(format!(
+                    "section {} page coverage gap or overlap (expected 0x{covered_end:x}, got 0x{start:x})",
+                    desc.name
+                )));
+            }
+            covered_end = end;
+        }
+        if covered_end != desc.size {
+            return Err(SandboxError::MalformedInput(format!(
+                "section {} incomplete page coverage ({covered_end} != {})",
+                desc.name, desc.size
+            )));
         }
     }
 
-    if desc.size < out.len() {
-        out.truncate(desc.size);
-        out.shrink_to_fit();
-    }
     Ok(out)
 }
 
@@ -971,5 +1049,295 @@ pub(crate) mod tests {
             unpack_r2004(&trunc_dwg, DwgRelease::R2010, 4 * 1024 * 1024, None),
             Err(SandboxError::MalformedInput(_))
         ));
+    }
+
+    #[test]
+    fn unpack_r2004_handles_incremental_gaps_stale_hdr_offset_and_large_preview() {
+        assert_eq!(DEFAULT_MAX_DECOMP_BYTES, 512 * 1024 * 1024);
+
+        // Multi-page objects section (2 pages of 64 bytes each = 128 bytes) written in reverse
+        // physical order with stale/wrong 32-bit `hdr[4]` start_offset, 54 negative gap records,
+        // `lastSectionId < sectionMapId`, `pageNumber > sectionArraySize`, and a 31,744-byte
+        // Preview section (`0x7C00 > 0x7400`).
+        let hdr_bytes = b"HEADER_INC_PAYLOAD_0001".to_vec();
+        let hdl_bytes = b"HANDLES_INC_PAYLOAD_002".to_vec();
+        let mut obj_bytes = Vec::with_capacity(128);
+        for i in 0..128u8 {
+            obj_bytes.push(i.wrapping_mul(3).wrapping_add(7));
+        }
+        let preview_bytes = vec![0x5Au8; 31_744];
+
+        let mut file = vec![0u8; 0x100];
+        file[0..6].copy_from_slice(b"AC1024");
+        file[0x12] = 0;
+        file[0x13..0x15].copy_from_slice(&30u16.to_le_bytes());
+
+        let mut page_map_raw = Vec::new();
+        let mut info_raw = Vec::new();
+        info_raw.extend_from_slice(&4u32.to_le_bytes()); // 4 logical sections
+        info_raw.extend_from_slice(&[0u8; 16]);
+
+        let mut next_page_id: i32 = 1;
+        let push_gap = |file: &mut Vec<u8>, page_map_raw: &mut Vec<u8>, gap_id: i32| {
+            let gap_size = 0x20u32;
+            file.extend_from_slice(&vec![0xEEu8; gap_size as usize]);
+            page_map_raw.extend_from_slice(&gap_id.to_le_bytes());
+            page_map_raw.extend_from_slice(&gap_size.to_le_bytes());
+            page_map_raw.extend_from_slice(&[0u8; 16]);
+        };
+        let push_data_page = |file: &mut Vec<u8>,
+                              page_map_raw: &mut Vec<u8>,
+                              page_id: i32,
+                              sec_id: u32,
+                              payload: &[u8],
+                              stale_hdr_start_offset: u32|
+         -> u32 {
+            let comp = encode_r2004_lz77_literals(payload);
+            let addr = file.len() as u32;
+            let sec_mask = PAGE_HEADER_XOR_BASE ^ addr;
+            let hdr_words: [u32; 8] = [
+                DATA_PAGE_MAGIC,
+                sec_id,
+                comp.len() as u32,
+                payload.len() as u32,
+                stale_hdr_start_offset,
+                0,
+                0,
+                0,
+            ];
+            for w in hdr_words {
+                file.extend_from_slice(&(w ^ sec_mask).to_le_bytes());
+            }
+            file.extend_from_slice(&comp);
+            let total = (32 + comp.len()) as u32;
+            page_map_raw.extend_from_slice(&page_id.to_le_bytes());
+            page_map_raw.extend_from_slice(&total.to_le_bytes());
+            comp.len() as u32
+        };
+
+        // Inject 54 negative gaps interleaved with pages.
+        for g in 1..=27i32 {
+            push_gap(&mut file, &mut page_map_raw, -g);
+        }
+
+        // Write AcDb:Header (page 1)
+        let hdr_pid = next_page_id;
+        next_page_id += 1;
+        let hdr_comp_len =
+            push_data_page(&mut file, &mut page_map_raw, hdr_pid, 1, &hdr_bytes, 999);
+
+        // Write AcDb:AcDbObjects page 1 (logical offset 64..128) BEFORE page 0 (0..64),
+        // with deliberately stale `hdr[4]` values (0 and 64 swapped!).
+        let obj_pid_hi = next_page_id;
+        next_page_id += 1;
+        let obj_comp_hi = push_data_page(
+            &mut file,
+            &mut page_map_raw,
+            obj_pid_hi,
+            3,
+            &obj_bytes[64..128],
+            0,
+        );
+
+        for g in 28..=54i32 {
+            push_gap(&mut file, &mut page_map_raw, -g);
+        }
+
+        // Deliberately use high page numbers > section_array_size (e.g. section_array_size = 4).
+        let obj_pid_lo = 120i32;
+        let obj_comp_lo = push_data_page(
+            &mut file,
+            &mut page_map_raw,
+            obj_pid_lo,
+            3,
+            &obj_bytes[0..64],
+            64,
+        );
+
+        let hdl_pid = 121i32;
+        let hdl_comp_len =
+            push_data_page(&mut file, &mut page_map_raw, hdl_pid, 2, &hdl_bytes, 512);
+
+        let prev_pid = 122i32;
+        let prev_comp_len =
+            push_data_page(&mut file, &mut page_map_raw, prev_pid, 4, &preview_bytes, 0);
+        let _ = next_page_id;
+
+        // Helper to push a section descriptor to info_raw.
+        let push_desc = |info_raw: &mut Vec<u8>,
+                         name: &str,
+                         sec_size: u64,
+                         max_decomp: u32,
+                         sec_id: u32,
+                         pages: &[(i32, u32, u64)]| {
+            info_raw.extend_from_slice(&sec_size.to_le_bytes());
+            info_raw.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+            info_raw.extend_from_slice(&max_decomp.to_le_bytes());
+            info_raw.extend_from_slice(&0u32.to_le_bytes());
+            info_raw.extend_from_slice(&2u32.to_le_bytes());
+            info_raw.extend_from_slice(&sec_id.to_le_bytes());
+            info_raw.extend_from_slice(&0u32.to_le_bytes());
+            let mut nb = [0u8; 64];
+            nb[..name.len()].copy_from_slice(name.as_bytes());
+            info_raw.extend_from_slice(&nb);
+            for &(pid, csz, start_off) in pages {
+                info_raw.extend_from_slice(&pid.to_le_bytes());
+                info_raw.extend_from_slice(&csz.to_le_bytes());
+                info_raw.extend_from_slice(&start_off.to_le_bytes());
+            }
+        };
+
+        push_desc(
+            &mut info_raw,
+            "AcDb:Header",
+            hdr_bytes.len() as u64,
+            hdr_bytes.len() as u32,
+            1,
+            &[(hdr_pid, hdr_comp_len, 0)],
+        );
+        push_desc(
+            &mut info_raw,
+            "AcDb:Handles",
+            hdl_bytes.len() as u64,
+            hdl_bytes.len() as u32,
+            2,
+            &[(hdl_pid, hdl_comp_len, 0)],
+        );
+        push_desc(
+            &mut info_raw,
+            "AcDb:AcDbObjects",
+            obj_bytes.len() as u64,
+            64,
+            3,
+            &[(obj_pid_hi, obj_comp_hi, 64), (obj_pid_lo, obj_comp_lo, 0)],
+        );
+        push_desc(
+            &mut info_raw,
+            "AcDb:Preview",
+            preview_bytes.len() as u64,
+            31_744,
+            4,
+            &[(prev_pid, prev_comp_len, 0)],
+        );
+
+        // Section Info page id = 200 (> lastSectionId = 10 and > sectionArraySize = 4)
+        let info_page_id = 200i32;
+        let info_comp = encode_r2004_lz77_literals(&info_raw);
+        let info_total = (20 + info_comp.len()) as u32;
+        file.extend_from_slice(&SECTION_INFO_MAGIC.to_le_bytes());
+        file.extend_from_slice(&(info_raw.len() as u32).to_le_bytes());
+        file.extend_from_slice(&(info_comp.len() as u32).to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&info_comp);
+        page_map_raw.extend_from_slice(&info_page_id.to_le_bytes());
+        page_map_raw.extend_from_slice(&info_total.to_le_bytes());
+
+        // Section Page Map at EOF
+        let map_page_id = 201i32;
+        let map_addr = file.len() as u64;
+        let map_comp = encode_r2004_lz77_literals(&page_map_raw);
+        file.extend_from_slice(&SYSTEM_PAGE_MAP_MAGIC.to_le_bytes());
+        file.extend_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
+        file.extend_from_slice(&(map_comp.len() as u32).to_le_bytes());
+        file.extend_from_slice(&2u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&map_comp);
+
+        let mut plain_hdr = vec![0u8; 0x80];
+        plain_hdr[0..11].copy_from_slice(b"AcFssFcAJMB");
+        plain_hdr[0x28..0x2C].copy_from_slice(&10u32.to_le_bytes()); // lastSectionId < sectionMapId
+        plain_hdr[0x50..0x54].copy_from_slice(&map_page_id.to_le_bytes());
+        plain_hdr[0x54..0x5C].copy_from_slice(&(map_addr - 0x100).to_le_bytes());
+        plain_hdr[0x5C..0x60].copy_from_slice(&info_page_id.to_le_bytes());
+        plain_hdr[0x60..0x64].copy_from_slice(&4u32.to_le_bytes()); // sectionArraySize < page numbers!
+        let masked = unmask_r2004_header(&plain_hdr);
+        file[0x80..0x100].copy_from_slice(&masked);
+
+        let unpacked = unpack_r2004(&file, DwgRelease::R2010, DEFAULT_MAX_DECOMP_BYTES, None)
+            .expect("incremental R2004 container must unpack losslessly");
+        assert_eq!(unpacked.header_section, hdr_bytes);
+        assert_eq!(unpacked.handles_section, hdl_bytes);
+        assert_eq!(unpacked.objects_section, obj_bytes);
+    }
+
+    #[test]
+    fn reassemble_section_enforces_live_compressed_budget_and_uncompressed_page_bounds() {
+        // 1. Compressed section where desc.size and max_decomp_size each fit in budget
+        //    individually, but their simultaneous live allocation (`out + page_buf`) exceeds budget.
+        let mut page_map = HashMap::new();
+        let compressed_desc = SectionDescriptor {
+            name: "AcDb:AcDbObjects".to_string(),
+            size: 1024,
+            max_decomp_size: 1024,
+            compressed: 2,
+            pages: vec![SectionPageRef {
+                page_number: 1,
+                _comp_size: 16,
+                start_offset: 0,
+            }],
+        };
+        let err = reassemble_section(&[], &compressed_desc, &page_map, 1500, None)
+            .expect_err("live out + page_buf allocation exceeding budget must fail");
+        assert!(matches!(err, SandboxError::MemoryLimitExceeded(_)));
+
+        // 2. Uncompressed page whose stored payload size (`hdr[2]` / page-map size) is shorter
+        //    than `expected_len` must fail instead of reading into subsequent file bytes.
+        let mut file = vec![0u8; 0x200];
+        let page_addr = 0x100usize;
+        let sec_mask = PAGE_HEADER_XOR_BASE ^ (page_addr as u32);
+        let hdr_words: [u32; 8] = [
+            DATA_PAGE_MAGIC,
+            1,
+            16, // hdr[2]: only 16 bytes stored in page payload
+            64,
+            0,
+            0,
+            0,
+            0,
+        ];
+        for (k, w) in hdr_words.iter().enumerate() {
+            file[page_addr + k * 4..page_addr + (k + 1) * 4]
+                .copy_from_slice(&(w ^ sec_mask).to_le_bytes());
+        }
+        file[page_addr + 32..page_addr + 32 + 64].fill(0xAB);
+        page_map.insert(
+            1,
+            PageMapEntry {
+                address: page_addr as u64,
+                size: 32 + 64,
+            },
+        );
+        let uncomp_desc = SectionDescriptor {
+            name: "AcDb:Handles".to_string(),
+            size: 64,
+            max_decomp_size: 64,
+            compressed: 1,
+            pages: vec![SectionPageRef {
+                page_number: 1,
+                _comp_size: 16,
+                start_offset: 0,
+            }],
+        };
+        let err_hdr = reassemble_section(&file, &uncomp_desc, &page_map, 4096, None)
+            .expect_err("uncompressed page shorter in hdr[2] must fail");
+        assert!(matches!(err_hdr, SandboxError::MalformedInput(_)));
+
+        // Also fail when hdr[2] claims 64 bytes but page-map slot size only holds 32 + 16 bytes.
+        let hdr_words_wide: [u32; 8] = [DATA_PAGE_MAGIC, 1, 64, 64, 0, 0, 0, 0];
+        for (k, w) in hdr_words_wide.iter().enumerate() {
+            file[page_addr + k * 4..page_addr + (k + 1) * 4]
+                .copy_from_slice(&(w ^ sec_mask).to_le_bytes());
+        }
+        page_map.insert(
+            1,
+            PageMapEntry {
+                address: page_addr as u64,
+                size: 32 + 16,
+            },
+        );
+        let err_map = reassemble_section(&file, &uncomp_desc, &page_map, 4096, None)
+            .expect_err("uncompressed page shorter in page-map slot must fail");
+        assert!(matches!(err_map, SandboxError::MalformedInput(_)));
     }
 }

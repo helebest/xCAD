@@ -27,8 +27,8 @@ pub use encoding_rs::Encoding;
 pub use ir::{
     chain_hatch_loop_edges, CadBlock, CadColor, CadCustomEntity, CadDocument, CadEntity,
     CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
-    CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex, CadRasterImage,
-    CadTextStyle, CadViewport, SandboxError,
+    CadLayoutMeta, CadLinetype, CadLinetypeElement, CadLineweight, CadPolylineVertex,
+    CadRasterImage, CadTextStyle, CadViewport, SandboxError,
 };
 pub use proxy_graphics::{
     expand_custom_proxies_fallback, ProxyGraphicsDecoder, ProxyGraphicsOutput,

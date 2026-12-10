@@ -2372,6 +2372,101 @@ fn decode_insert(
     })
 }
 
+struct DimensionTransform {
+    extrusion: [f64; 3],
+    ins_pt: [f64; 3],
+    scale: [f64; 3],
+    rotation_rad: f64,
+}
+
+impl Default for DimensionTransform {
+    fn default() -> Self {
+        Self {
+            extrusion: [0.0, 0.0, 1.0],
+            ins_pt: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+        }
+    }
+}
+
+fn parse_dimension_common(
+    release: DwgRelease,
+    frame: &mut RawObjectFrame<'_>,
+    legacy_enc: &'static Encoding,
+) -> Result<DimensionTransform, SandboxError> {
+    if release.is_r2010_plus() {
+        let _class_version = frame.dat.read_rc()?;
+    }
+    let raw_extrusion = frame.dat.read_3bd()?;
+    let extrusion = if raw_extrusion.iter().all(|v| v.is_finite())
+        && (raw_extrusion[0].abs() > 1e-12
+            || raw_extrusion[1].abs() > 1e-12
+            || raw_extrusion[2].abs() > 1e-12)
+    {
+        raw_extrusion
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let _text_midpt = frame.dat.read_2rd()?;
+    let _elevation = frame.dat.read_bd()?;
+    let _flags_1 = frame.dat.read_rc()?;
+    let _user_text = frame
+        .dat
+        .read_text(release, frame.str_dat.as_mut(), legacy_enc)?;
+    let _text_rot = frame.dat.read_bd()?;
+    let _horiz_dir = frame.dat.read_bd()?;
+    let raw_scale = frame.dat.read_3bd()?;
+    let scale = [
+        if raw_scale[0].is_finite() && raw_scale[0] != 0.0 {
+            raw_scale[0]
+        } else {
+            1.0
+        },
+        if raw_scale[1].is_finite() && raw_scale[1] != 0.0 {
+            raw_scale[1]
+        } else {
+            1.0
+        },
+        if raw_scale[2].is_finite() && raw_scale[2] != 0.0 {
+            raw_scale[2]
+        } else {
+            1.0
+        },
+    ];
+    let raw_rot = frame.dat.read_bd()?;
+    let rotation_rad = if raw_rot.is_finite() { raw_rot } else { 0.0 };
+    let _attachment = frame.dat.read_bs()?;
+    let _lspace_style = frame.dat.read_bs()?;
+    let _lspace_factor = frame.dat.read_bd()?;
+    let _act_measurement = frame.dat.read_bd()?;
+    if release.is_r2007_plus() {
+        let _unknown = frame.dat.read_b()?;
+        let _flip_arrow1 = frame.dat.read_b()?;
+        let _flip_arrow2 = frame.dat.read_b()?;
+    }
+    let clone_ins_pt = frame.dat.read_2rd()?;
+    let ins_pt = [
+        if clone_ins_pt[0].is_finite() {
+            clone_ins_pt[0]
+        } else {
+            0.0
+        },
+        if clone_ins_pt[1].is_finite() {
+            clone_ins_pt[1]
+        } else {
+            0.0
+        },
+        0.0,
+    ];
+    Ok(DimensionTransform {
+        extrusion,
+        ins_pt,
+        scale,
+        rotation_rad,
+    })
+}
+
 fn decode_dimension(
     ctx: &EntityDecodeContext<'_>,
     frame: &mut RawObjectFrame<'_>,
@@ -2392,20 +2487,21 @@ fn decode_dimension(
     let Some(block_name) = ctx.store.canonical_block_key(block_handle) else {
         return Ok(None);
     };
+    let dim_xform = parse_dimension_common(ctx.release, frame, ctx.legacy_enc).unwrap_or_default();
     Ok(Some(CadEntity {
         common: make_entity_common(
             ctx,
             frame.handle,
             hdr,
-            [0.0, 0.0, 1.0],
+            dim_xform.extrusion,
             in_paper_space,
             block_key,
         ),
         kind: CadEntityKind::Insert {
             block_name,
-            ins_pt: [0.0, 0.0, 0.0],
-            scale: [1.0, 1.0, 1.0],
-            rotation_rad: 0.0,
+            ins_pt: dim_xform.ins_pt,
+            scale: dim_xform.scale,
+            rotation_rad: dim_xform.rotation_rad,
             num_cols: 1,
             num_rows: 1,
             col_spacing: 0.0,
@@ -4007,6 +4103,7 @@ mod tests {
         let handles = HandleIndex {
             map: HashMap::new(),
             ordered: Vec::new(),
+            invalid_offset_count: 0,
         };
         let mut store = DwgObjectStore::default();
         store.styles.push(super::super::objects::DecodedStyle {
@@ -4173,6 +4270,7 @@ mod tests {
         let handles = HandleIndex {
             map: HashMap::new(),
             ordered: Vec::new(),
+            invalid_offset_count: 0,
         };
         let store = DwgObjectStore::default();
         let ctx = EntityDecodeContext {
@@ -4429,6 +4527,7 @@ mod tests {
         let handles = HandleIndex {
             map: HashMap::new(),
             ordered: Vec::new(),
+            invalid_offset_count: 0,
         };
         let store = DwgObjectStore::default();
         let ctx = EntityDecodeContext {
@@ -4521,6 +4620,7 @@ mod tests {
         let handles = HandleIndex {
             map,
             ordered: vec![(0x30, 0), (0x99, 0)],
+            invalid_offset_count: 0,
         };
         let store = DwgObjectStore::default();
         let ctx = EntityDecodeContext {
@@ -4538,5 +4638,173 @@ mod tests {
             open_entity_by_handle(&ctx, 0x99).is_none(),
             "mismatched handle 0x99 pointing to object 0x30 must be rejected"
         );
+    }
+
+    #[test]
+    fn r15_decode_dimension_parses_r2000_r2010_and_r2018_common_transform() {
+        let mut store = DwgObjectStore::default();
+        store.blocks.push(crate::dwg::objects::DecodedBlockHeader {
+            handle: 0x55,
+            name: "*D63".to_string(),
+            anonymous: true,
+            base_pt: [0.0; 3],
+            owned_entity_handles: Vec::new(),
+            first_entity: 0,
+            last_entity: 0,
+            layout_handle: 0,
+        });
+        store.block_by_handle.insert(0x55, 0);
+
+        let header = ParsedHeader {
+            header: crate::ir::CadHeader::default(),
+            legacy_encoding: encoding_rs::WINDOWS_1252,
+            block_control_handle: 0,
+            layer_control_handle: 0,
+            style_control_handle: 0,
+            ltype_control_handle: 0,
+            appid_control_handle: 0,
+            block_record_mspace: 0,
+            block_record_pspace: 0,
+        };
+        let classes = Vec::new();
+        let handles = HandleIndex {
+            map: HashMap::new(),
+            ordered: Vec::new(),
+            invalid_offset_count: 0,
+        };
+        let hdr = CommonEntityHeader {
+            entmode: 0,
+            color: DwgColorValue::default(),
+            ltype_scale: 1.0,
+            ltype_flags: 0,
+            invisible: false,
+            lineweight: CadLineweight::ByLayer,
+            layer_handle: 0,
+            ltype_handle: 0,
+            owner_handle: 0,
+            next_entity: 0,
+            xdic_handle: 0,
+            preview: Vec::new(),
+            after_common_bit_pos: 0,
+        };
+
+        for release in [DwgRelease::R2000, DwgRelease::R2010, DwgRelease::R2018] {
+            let mut dw = EntityBitWriter::new();
+            if release.is_r2010_plus() {
+                dw.write_rc(0); // class_version
+            }
+            // extrusion (3BD) = [0, 0, -1]
+            dw.write_bd(0.0);
+            dw.write_bd(0.0);
+            dw.write_bd(-1.0);
+            // text_midpt (2RD)
+            dw.write_rd(120.0);
+            dw.write_rd(45.0);
+            // elevation (BD)
+            dw.write_bd(0.0);
+            // flags_1 (RC)
+            dw.write_rc(0x20);
+            // user_text: TV inline for < R2007, TU in str_dat for R2007+
+            let mut sw = EntityBitWriter::new();
+            if release.is_r2007_plus() {
+                sw.write_bs(2);
+                sw.write_rs(b'<' as u16);
+                sw.write_rs(b'>' as u16);
+            } else {
+                dw.write_bs(3);
+                dw.write_bytes(b"<>\0");
+            }
+            // text_rot (BD) & horiz_dir (BD) — must NOT be mistaken for ins_rotation!
+            dw.write_bd(0.3);
+            dw.write_bd(0.7);
+            // ins_scale (3BD) with 0.0 components -> guarded to 1.0!
+            dw.write_bd(0.0);
+            dw.write_bd(2.0);
+            dw.write_bd(0.0);
+            // ins_rotation (BD) = PI/2
+            dw.write_bd(std::f64::consts::FRAC_PI_2);
+            // attachment (BS), lspace_style (BS), lspace_factor (BD), act_measurement (BD)
+            dw.write_bs(5);
+            dw.write_bs(1);
+            dw.write_bd(1.0);
+            dw.write_bd(3000.0);
+            if release.is_r2007_plus() {
+                // unknown (B), flip_arrow1 (B), flip_arrow2 (B)
+                dw.write_bit(false);
+                dw.write_bit(false);
+                dw.write_bit(false);
+            }
+            // clone_ins_pt (2RD)
+            dw.write_rd(-16850.648538);
+            dw.write_rd(12202.406535);
+            let dat_bits = dw.bit_pos;
+            let dat_bytes = dw.finish();
+            let str_bits = sw.bit_pos;
+            let str_bytes = sw.finish();
+
+            // Handle stream: dimstyle (handle 0x40), anonymous block (handle 0x55)
+            let hdl_bytes = vec![0x41u8, 0x40, 0x41, 0x55];
+            let mut frame = RawObjectFrame {
+                raw_type: 21,
+                kind: DwgObjectKind::Dimension(21),
+                handle: 0x439,
+                body: &dat_bytes,
+                bitsize: dat_bits,
+                dat: DwgBitReader::with_bit_range(&dat_bytes, 0, dat_bits),
+                str_dat: if release.is_r2007_plus() {
+                    Some(DwgBitReader::with_bit_range(&str_bytes, 0, str_bits))
+                } else {
+                    None
+                },
+                hdl_dat: DwgBitReader::new(&hdl_bytes),
+                eed: Vec::new(),
+            };
+            let container = DwgContainer {
+                release,
+                maint_version: 0,
+                codepage: 30,
+                header_section: Vec::new(),
+                classes_section: Vec::new(),
+                handles_section: Vec::new(),
+                objects_section: Vec::new(),
+                template_section: Vec::new(),
+            };
+            let ctx = EntityDecodeContext {
+                release,
+                legacy_enc: encoding_rs::WINDOWS_1252,
+                header: &header,
+                classes: &classes,
+                handles: &handles,
+                container: &container,
+                store: &store,
+            };
+
+            let ent = decode_dimension(&ctx, &mut frame, &hdr, 21, false, "B1")
+                .expect("decode_dimension ok")
+                .expect("expected Insert for *D63");
+            assert_eq!(
+                ent.common.extrusion,
+                [0.0, 0.0, -1.0],
+                "release={release:?}"
+            );
+            match ent.kind {
+                CadEntityKind::Insert {
+                    block_name,
+                    ins_pt,
+                    scale,
+                    rotation_rad,
+                    ..
+                } => {
+                    assert_eq!(block_name, "*D63#55");
+                    assert!((ins_pt[0] - (-16850.648538)).abs() < 1e-6);
+                    assert!((ins_pt[1] - 12202.406535).abs() < 1e-6);
+                    assert!((scale[0] - 1.0).abs() < 1e-9);
+                    assert!((scale[1] - 2.0).abs() < 1e-9);
+                    assert!((scale[2] - 1.0).abs() < 1e-9);
+                    assert!((rotation_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+                }
+                other => panic!("expected Insert, got {other:?}"),
+            }
+        }
     }
 }

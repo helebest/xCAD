@@ -5,7 +5,7 @@ use super::{check_deadline, DwgContainer};
 use crate::dxf::encoding_from_dwg_codepage_num;
 use crate::ir::{CadHeader, SandboxError};
 use encoding_rs::Encoding;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const SENTINEL_VARIABLE_BEGIN: [u8; 16] = [
@@ -18,6 +18,27 @@ const SENTINEL_CLASS_BEGIN: [u8; 16] = [
 
 const MAX_CLASSES: usize = 65_535;
 const MAX_HANDLES: usize = 4_000_000;
+const MAX_HANDLES_STREAM_BYTES: usize = 64 * 1024 * 1024;
+const ODA_CRC16_SEED: u16 = 0xC0C1;
+const ODA_CRC16_POLY: u16 = 0xA001;
+
+/// Computes the standard DWG CRC-16 (reflected polynomial `0xA001`) with the given initial seed
+/// (typically `0xC0C1` for `AcDb:Handles` blocks).
+#[must_use]
+pub fn oda_crc16(data: &[u8], seed: u16) -> u16 {
+    let mut crc = seed;
+    for &b in data {
+        crc ^= u16::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ ODA_CRC16_POLY;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    crc
+}
 
 /// Decoded dynamic class definition from `AcDb:Classes` (`class_num >= 500`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +72,8 @@ pub struct ParsedHeader {
 pub struct HandleIndex {
     pub map: HashMap<u64, usize>,
     pub ordered: Vec<(u64, usize)>,
+    /// Count of handle entries dropped because their computed offset fell outside `objects_section`.
+    pub invalid_offset_count: usize,
 }
 
 fn find_sentinel(haystack: &[u8], needle: &[u8; 16]) -> Option<usize> {
@@ -199,7 +222,9 @@ pub fn decode_classes(
 }
 
 /// Decodes `AcDb:Handles` (chunked big-endian length-prefixed modular delta tables) into
-/// a fast `handle -> objects_section_offset` lookup index, enforcing `max_objects` and `deadline`.
+/// a fast `handle -> objects_section_offset` lookup index, enforcing strict `bsz` framing,
+/// `0x00` microblock tail padding, CRC-16 validation, `bsz == 2` termination, latest-microblock
+/// handle overwrite, `max_objects`, and `deadline`.
 pub fn decode_handles(
     container: &DwgContainer,
     max_objects: usize,
@@ -207,66 +232,170 @@ pub fn decode_handles(
 ) -> Result<HandleIndex, SandboxError> {
     let sec = &container.handles_section;
     let obj_len = container.objects_section.len();
-    let mut map = HashMap::new();
-    let mut ordered = Vec::new();
+    if sec.len() > MAX_HANDLES_STREAM_BYTES {
+        return Err(SandboxError::MalformedInput(format!(
+            "AcDb:Handles stream size {} exceeds 64 MiB safety limit",
+            sec.len()
+        )));
+    }
+    if sec.is_empty() {
+        if obj_len == 0 {
+            return Ok(HandleIndex {
+                map: HashMap::new(),
+                ordered: Vec::new(),
+                invalid_offset_count: 0,
+            });
+        }
+        return Err(SandboxError::MalformedInput(
+            "empty AcDb:Handles section for non-empty object stream".into(),
+        ));
+    }
+
+    let mut map: HashMap<u64, usize> = HashMap::new();
+    let mut order_pos: HashMap<u64, usize> = HashMap::new();
+    let mut ordered_slots: Vec<Option<(u64, usize)>> = Vec::new();
+    let mut invalid_handles: HashSet<u64> = HashSet::new();
+    let mut zero_handle_invalid = 0usize;
     let mut pos = 0usize;
     let limit = max_objects.min(MAX_HANDLES);
+    let mut saw_terminator = false;
+    let mut saw_nonzero_crc = false;
+    let mut saw_zero_crc = false;
 
     while pos + 2 <= sec.len() {
         check_deadline(deadline, "AcDb:Handles decode")?;
         let chunk_size = u16::from_be_bytes([sec[pos], sec[pos + 1]]) as usize;
-        if chunk_size <= 2 {
-            break;
-        }
-        if chunk_size > 2040 {
+        if !(2..=2040).contains(&chunk_size) {
             return Err(SandboxError::MalformedInput(format!(
-                "invalid DWG handles page size {chunk_size} > 2040"
+                "invalid DWG handles page size {chunk_size} (expected 2..=2040)"
             )));
         }
-        let chunk_end = pos.saturating_add(chunk_size).min(sec.len());
+        let chunk_end = pos.checked_add(chunk_size).ok_or_else(|| {
+            SandboxError::MalformedInput("AcDb:Handles chunk offset overflow".into())
+        })?;
+        let next_pos = chunk_end.checked_add(2).ok_or_else(|| {
+            SandboxError::MalformedInput("AcDb:Handles CRC offset overflow".into())
+        })?;
+        if next_pos > sec.len() {
+            return Err(SandboxError::MalformedInput(format!(
+                "AcDb:Handles chunk at 0x{pos:x} (bsz={chunk_size}) extends past section EOF"
+            )));
+        }
+
+        // Deliberately allow all-zero CRC fields for writers that omit per-block CRCs; mixed
+        // zero/non-zero streams are rejected, and bsz framing + tail padding remain strictly checked.
+        let stored_crc = u16::from_be_bytes([sec[chunk_end], sec[chunk_end + 1]]);
+        let expected_crc = oda_crc16(&sec[pos..chunk_end], ODA_CRC16_SEED);
+        if stored_crc != 0 {
+            saw_nonzero_crc = true;
+            if stored_crc != expected_crc || saw_zero_crc {
+                return Err(SandboxError::MalformedInput(format!(
+                    "AcDb:Handles chunk CRC-16 mismatch at 0x{pos:x} (stored=0x{stored_crc:04x}, expected=0x{expected_crc:04x})"
+                )));
+            }
+        } else if expected_crc != 0 {
+            saw_zero_crc = true;
+            if saw_nonzero_crc {
+                return Err(SandboxError::MalformedInput(format!(
+                    "AcDb:Handles chunk CRC-16 missing/zeroed at 0x{pos:x} (expected=0x{expected_crc:04x})"
+                )));
+            }
+        }
+
+        if chunk_size == 2 {
+            saw_terminator = true;
+            break;
+        }
+
         let mut r = DwgBitReader::with_bit_range(sec, (pos + 2) * 8, chunk_end * 8);
         let mut last_handle: u64 = 0;
         let mut last_offset: i64 = 0;
 
-        while r.remaining_bits() >= 16 {
-            let saved_bit = r.bit_pos();
-            let Ok(mut handle_delta) = r.read_umc() else {
-                break;
-            };
-            if handle_delta == 0 && saved_bit + 8 < r.bit_end() {
-                let _ = r.set_bit_pos(saved_bit + 8);
-                let Ok(retry) = r.read_umc() else {
+        while r.remaining_bits() >= 8 {
+            let start_bit = r.bit_pos();
+            let handle_delta = r.read_umc()?;
+            let consumed_bytes = (r.bit_pos() - start_bit) >> 3;
+            if handle_delta == 0 {
+                let tail_start = r.bit_pos() >> 3;
+                if consumed_bytes == 1 && sec[tail_start..chunk_end].iter().all(|&b| b == 0) {
+                    // Valid single-byte `0x00` microblock tail padding.
                     break;
-                };
-                handle_delta = retry;
+                }
+                return Err(SandboxError::MalformedInput(format!(
+                    "invalid zero handle delta or non-zero tail padding in AcDb:Handles at 0x{pos:x}"
+                )));
             }
-            let Ok(offset_delta) = r.read_mc() else {
-                break;
-            };
-            last_handle = last_handle.wrapping_add(handle_delta);
-            last_offset = last_offset.wrapping_add(i64::from(offset_delta));
+            if r.remaining_bits() < 8 {
+                return Err(SandboxError::MalformedInput(format!(
+                    "truncated (UMC, MC) pair in AcDb:Handles at 0x{pos:x}"
+                )));
+            }
+            let offset_delta = r.read_mc_i64()?;
+            last_handle = last_handle.checked_add(handle_delta).ok_or_else(|| {
+                SandboxError::MalformedInput("AcDb:Handles handle overflow".into())
+            })?;
+            last_offset = last_offset.checked_add(offset_delta).ok_or_else(|| {
+                SandboxError::MalformedInput("AcDb:Handles offset overflow".into())
+            })?;
             if last_handle != 0 && last_offset >= 0 && (last_offset as usize) < obj_len {
+                invalid_handles.remove(&last_handle);
                 let off = last_offset as usize;
-                if let std::collections::hash_map::Entry::Vacant(e) = map.entry(last_handle) {
-                    if ordered.len() >= limit {
+                if let Some(&existing_idx) = order_pos.get(&last_handle) {
+                    map.insert(last_handle, off);
+                    ordered_slots[existing_idx] = Some((last_handle, off));
+                } else {
+                    if map.len().saturating_add(invalid_handles.len()) >= limit {
                         return Err(SandboxError::MemoryLimitExceeded(format!(
                             "DWG handle count exceeds configured max_objects limit {max_objects}"
                         )));
                     }
-                    e.insert(off);
-                    ordered.push((last_handle, off));
-                    if (ordered.len() & 0xFFF) == 0 {
+                    let idx = ordered_slots.len();
+                    map.insert(last_handle, off);
+                    order_pos.insert(last_handle, idx);
+                    ordered_slots.push(Some((last_handle, off)));
+                    if (map.len() & 0xFFF) == 0 {
                         check_deadline(deadline, "AcDb:Handles decode")?;
                     }
                 }
+            } else if last_handle != 0 {
+                // Keep `ordered_slots` and `order_pos` strictly consistent with `map` when a later
+                // microblock overwrites a previously valid handle with an out-of-range offset.
+                map.remove(&last_handle);
+                if let Some(old_idx) = order_pos.remove(&last_handle) {
+                    ordered_slots[old_idx] = None;
+                }
+                if !invalid_handles.contains(&last_handle) {
+                    if map.len().saturating_add(invalid_handles.len()) >= limit {
+                        return Err(SandboxError::MemoryLimitExceeded(format!(
+                            "DWG handle count exceeds configured max_objects limit {max_objects}"
+                        )));
+                    }
+                    invalid_handles.insert(last_handle);
+                    if (invalid_handles.len() & 0xFFF) == 0 {
+                        check_deadline(deadline, "AcDb:Handles decode")?;
+                    }
+                }
+            } else {
+                zero_handle_invalid = zero_handle_invalid.saturating_add(1);
             }
         }
 
-        // Advance past chunk data + 2-byte CRC16.
-        pos = chunk_end.saturating_add(2);
+        // Unconditionally jump to the exact framed next block (`blockStart + bsz + 2`).
+        pos = next_pos;
     }
 
-    Ok(HandleIndex { map, ordered })
+    if !saw_terminator {
+        return Err(SandboxError::MalformedInput(
+            "AcDb:Handles stream missing terminating bsz == 2 block".into(),
+        ));
+    }
+
+    let ordered: Vec<(u64, usize)> = ordered_slots.into_iter().flatten().collect();
+    Ok(HandleIndex {
+        map,
+        ordered,
+        invalid_offset_count: invalid_handles.len().saturating_add(zero_handle_invalid),
+    })
 }
 
 fn decode_template_measurement(container: &DwgContainer) -> u8 {
@@ -434,7 +563,7 @@ fn parse_header_mandatory_prefix<'a>(
     let _splframe = dat.read_b()?;
     out.header.mirrtext = u8::from(dat.read_b()?);
     let _worldview = dat.read_b()?;
-    let _tilemode = dat.read_b()?;
+    out.header.tilemode = u8::from(dat.read_b()?);
     let _plimcheck = dat.read_b()?;
     let _visretain = dat.read_b()?;
     let _dispsilh = dat.read_b()?;
@@ -516,11 +645,17 @@ fn parse_header_optional_tail<'a>(
     let _pinsbase = dat.read_3bd()?;
     let pextmin = dat.read_3bd()?;
     let pextmax = dat.read_3bd()?;
-    if pextmax[0] >= pextmin[0]
-        && pextmax[1] >= pextmin[1]
+    if pextmin[0].is_finite()
+        && pextmin[1].is_finite()
+        && pextmax[0].is_finite()
+        && pextmax[1].is_finite()
+        && pextmax[0] > pextmin[0] + 1.0e-6
+        && pextmax[1] > pextmin[1] + 1.0e-6
         && pextmax[2] >= pextmin[2]
         && pextmin[0].abs() < 1.0e19
         && pextmax[0].abs() < 1.0e19
+        && pextmin[1].abs() < 1.0e19
+        && pextmax[1].abs() < 1.0e19
     {
         out.header.pextmin = Some(pextmin);
         out.header.pextmax = Some(pextmax);
@@ -1055,5 +1190,131 @@ mod tests {
             decode_handles(&container, 10, expired),
             Err(SandboxError::Timeout(_))
         ));
+    }
+
+    #[test]
+    fn decode_handles_handles_microblock_zero_padding_overwrite_and_strict_framing() {
+        fn test_crc16(data: &[u8]) -> u16 {
+            let mut crc: u16 = 0xC0C1;
+            for &b in data {
+                crc ^= u16::from(b);
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xA001;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            crc
+        }
+        fn push_block(dst: &mut Vec<u8>, body: &[u8]) {
+            let start = dst.len();
+            let bsz = (2 + body.len()) as u16;
+            dst.extend_from_slice(&bsz.to_be_bytes());
+            dst.extend_from_slice(body);
+            let crc = test_crc16(&dst[start..]);
+            dst.extend_from_slice(&crc.to_be_bytes());
+        }
+
+        // Microblock 1: handle 0x10 -> offset 8, handle 0x20 -> offset 16, followed by 3 bytes of 0x00 tail padding.
+        // Microblock 2: handle 0x20 overwritten -> offset 40, plus new handle 0x05 -> offset 24 (non-monotonic across blocks!).
+        let mut hsec = Vec::new();
+        push_block(&mut hsec, &[0x10, 0x08, 0x10, 0x08, 0x00, 0x00, 0x00]);
+        push_block(&mut hsec, &[0x05, 0x18, 0x1B, 0x10]);
+        push_block(&mut hsec, &[]); // bsz == 2 terminator with valid CRC-16
+
+        let make_container = |handles_section: Vec<u8>| DwgContainer {
+            release: DwgRelease::R2010,
+            maint_version: 0,
+            codepage: 30,
+            header_section: Vec::new(),
+            classes_section: Vec::new(),
+            handles_section,
+            objects_section: vec![0u8; 128],
+            template_section: Vec::new(),
+        };
+
+        let idx = decode_handles(&make_container(hsec.clone()), 100, None)
+            .expect("valid incremental microblocks must decode");
+        assert_eq!(idx.map.get(&0x10), Some(&8));
+        assert_eq!(idx.map.get(&0x05), Some(&24));
+        assert_eq!(
+            idx.map.get(&0x20),
+            Some(&40),
+            "later microblock must overwrite earlier handle offset"
+        );
+        assert!(
+            idx.ordered.contains(&(0x20, 40)) && !idx.ordered.contains(&(0x20, 16)),
+            "ordered index must reflect overwritten offset for handle 0x20"
+        );
+
+        // 1. Corrupted CRC-16 must fail closed.
+        let mut bad_crc = hsec.clone();
+        bad_crc[10] ^= 0x01;
+        assert!(matches!(
+            decode_handles(&make_container(bad_crc), 100, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 2. Missing bsz == 2 terminator must fail closed.
+        let mut no_term = Vec::new();
+        push_block(&mut no_term, &[0x10, 0x08]);
+        assert!(matches!(
+            decode_handles(&make_container(no_term), 100, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 3. Non-zero byte after 0x00 tail padding must fail closed.
+        let mut bad_pad = Vec::new();
+        push_block(&mut bad_pad, &[0x10, 0x08, 0x00, 0x01]);
+        push_block(&mut bad_pad, &[]);
+        assert!(matches!(
+            decode_handles(&make_container(bad_pad), 100, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 4. Truncated (UMC, MC) pair (handle delta without MC offset) must fail closed.
+        let mut trunc_pair = Vec::new();
+        push_block(&mut trunc_pair, &[0x10, 0x08, 0x05]);
+        push_block(&mut trunc_pair, &[]);
+        assert!(matches!(
+            decode_handles(&make_container(trunc_pair), 100, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 5. Out-of-range offsets must be counted in `invalid_offset_count` instead of silently dropped.
+        let mut bad_off = Vec::new();
+        // handle 0x10 -> offset 8 (valid), handle 0x11 -> offset 8 + 120 = 128 (>= obj_len 128, invalid),
+        // handle 0x12 -> offset 128 + 1 = 129 (invalid)
+        push_block(&mut bad_off, &[0x10, 0x08, 0x01, 0xF8, 0x00, 0x01, 0x01]);
+        push_block(&mut bad_off, &[]);
+        let bad_idx = decode_handles(&make_container(bad_off), 100, None)
+            .expect("out-of-range offsets are tracked for circuit breaker");
+        assert_eq!(bad_idx.map.len(), 1);
+        assert_eq!(bad_idx.invalid_offset_count, 2);
+
+        // 6. When a later microblock overwrites a previously valid handle with an out-of-range
+        //    offset, both `map` AND `ordered` must drop the superseded entry and count it once.
+        let mut overwrite_bad = Vec::new();
+        // Microblock 1: handle 0x10 -> offset 8 (valid), handle 0x30 -> offset 16 (valid)
+        push_block(&mut overwrite_bad, &[0x10, 0x08, 0x20, 0x08]);
+        // Microblock 2: handle 0x30 -> offset 200 (0xC8: MC = [0xC8, 0x01], >= obj_len 128, invalid)
+        push_block(&mut overwrite_bad, &[0x30, 0xC8, 0x01]);
+        push_block(&mut overwrite_bad, &[]);
+        let ov_idx = decode_handles(&make_container(overwrite_bad), 100, None)
+            .expect("valid->invalid overwrite must compact ordered and count invalid offset");
+        assert_eq!(ov_idx.map.get(&0x10), Some(&8));
+        assert!(
+            !ov_idx.map.contains_key(&0x30),
+            "superseded handle 0x30 must be removed from map"
+        );
+        assert!(
+            !ov_idx.ordered.iter().any(|&(h, _)| h == 0x30),
+            "superseded handle 0x30 must be removed from ordered, got {:?}",
+            ov_idx.ordered
+        );
+        assert_eq!(ov_idx.ordered.len(), ov_idx.map.len());
+        assert_eq!(ov_idx.invalid_offset_count, 1);
     }
 }

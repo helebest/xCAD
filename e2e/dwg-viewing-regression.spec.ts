@@ -2094,4 +2094,554 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R14: synthetic incremental AC1024 DWG recovers Model and Paper tabs and renders overwritten geometry cleanly', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // Pure in-memory synthetic AC1024 incremental DWG builder (negative Page Map gaps,
+    // lastSectionId < sectionMapId, pageNumber > sectionArraySize, 31,744 B AcDb:Preview,
+    // stale hdr[4] startOffset overridden by authoritative Section Info 64-bit startOffset,
+    // AcDb:Handles 0x00 tail-padded microblocks + cross-block handle overwrite + CRC-16).
+    const buildR14IncrementalAc1024Dwg = (): Buffer => {
+      const odaCrc16 = (bytes: Uint8Array): number => {
+        let crc = 0xc0c1;
+        for (const b of bytes) {
+          crc ^= b;
+          for (let i = 0; i < 8; i += 1) {
+            crc = (crc & 1) !== 0 ? ((crc >>> 1) ^ 0xa001) & 0xffff : (crc >>> 1) & 0xffff;
+          }
+        }
+        return crc & 0xffff;
+      };
+      const unmaskR2004Header = (plain: Uint8Array): Uint8Array => {
+        const out = new Uint8Array(plain.length);
+        let seed = 1 >>> 0;
+        for (let i = 0; i < plain.length; i += 1) {
+          seed = (Math.imul(seed, 0x000343fd) + 0x00269ec3) >>> 0;
+          out[i] = (plain[i] ?? 0) ^ ((seed >>> 16) & 0xff);
+        }
+        return out;
+      };
+      const encodeLz77Literals = (raw: Uint8Array): Uint8Array => {
+        const out: number[] = [];
+        if (raw.length <= 18) {
+          out.push(raw.length - 3);
+        } else {
+          out.push(0x00);
+          let rem = raw.length - 18;
+          while (rem > 0xff) {
+            out.push(0x00);
+            rem -= 0xff;
+          }
+          out.push(rem);
+        }
+        for (const b of raw) out.push(b);
+        out.push(0x11);
+        return Uint8Array.from(out);
+      };
+      const encodeMc = (v: number): number[] => {
+        const neg = v < 0;
+        let mag = Math.abs(v);
+        const out: number[] = [];
+        for (;;) {
+          if (mag < 0x40) {
+            out.push((mag & 0x3f) | (neg ? 0x40 : 0));
+            break;
+          }
+          out.push((mag & 0x7f) | 0x80);
+          mag = Math.floor(mag / 128);
+        }
+        return out;
+      };
+      const pushU16Le = (arr: number[], v: number) => {
+        arr.push(v & 0xff, (v >>> 8) & 0xff);
+      };
+      const pushU32Le = (arr: number[], v: number) => {
+        arr.push(v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff);
+      };
+      const pushU64Le = (arr: number[], v: number) => {
+        pushU32Le(arr, v >>> 0);
+        pushU32Le(arr, Math.floor(v / 0x100000000) >>> 0);
+      };
+
+      class Bw {
+        buf: number[] = [];
+        bits = 0;
+        bit(b: boolean) {
+          if (this.bits % 8 === 0) this.buf.push(0);
+          if (b) {
+            const idx = this.bits >> 3;
+            this.buf[idx] = (this.buf[idx] ?? 0) | (1 << (7 - (this.bits & 7)));
+          }
+          this.bits += 1;
+        }
+        u(v: number, n: number) {
+          for (let i = n - 1; i >= 0; i -= 1) this.bit(((v >>> i) & 1) !== 0);
+        }
+        rc(v: number) {
+          this.u(v & 0xff, 8);
+        }
+        rs(v: number) {
+          this.rc(v & 0xff);
+          this.rc((v >>> 8) & 0xff);
+        }
+        bs(v: number) {
+          if (v === 0) this.u(2, 2);
+          else if (v === 256) this.u(3, 2);
+          else if (v < 256) {
+            this.u(1, 2);
+            this.rc(v);
+          } else {
+            this.u(0, 2);
+            this.rs(v);
+          }
+        }
+        bl(v: number) {
+          if (v === 0) this.u(2, 2);
+          else if (v < 256) {
+            this.u(1, 2);
+            this.rc(v);
+          } else {
+            this.u(0, 2);
+            this.rc(v & 0xff);
+            this.rc((v >>> 8) & 0xff);
+            this.rc((v >>> 16) & 0xff);
+            this.rc((v >>> 24) & 0xff);
+          }
+        }
+        bd(v: number) {
+          if (v === 0) this.u(2, 2);
+          else if (v === 1) this.u(1, 2);
+          else {
+            this.u(0, 2);
+            this.rd(v);
+          }
+        }
+        rd(v: number) {
+          const ab = new ArrayBuffer(8);
+          new DataView(ab).setFloat64(0, v, true);
+          for (const b of new Uint8Array(ab)) this.rc(b);
+        }
+        bot(v: number) {
+          this.u(0, 2);
+          this.rc(v);
+        }
+        tu(s: string) {
+          this.bs(s.length);
+          for (let i = 0; i < s.length; i += 1) this.rs(s.charCodeAt(i));
+        }
+        appendBits(other: Bw) {
+          for (let i = 0; i < other.bits; i += 1) {
+            const b = ((other.buf[i >> 3] ?? 0) >>> (7 - (i & 7))) & 1;
+            this.bit(b !== 0);
+          }
+        }
+      }
+
+      const encodeUmc = (val: number): number[] => {
+        const out: number[] = [];
+        let v = val >>> 0;
+        do {
+          let b = v & 0x7f;
+          v >>>= 7;
+          if (v !== 0) b |= 0x80;
+          out.push(b);
+        } while (v !== 0);
+        return out;
+      };
+
+      const packObj = (dat: Bw, strOpt: Bw | null, hdl: Bw): number[] => {
+        const body = new Bw();
+        body.appendBits(dat);
+        if (strOpt) {
+          body.appendBits(strOpt);
+          body.rs(strOpt.bits);
+          body.bit(true);
+        } else {
+          body.bit(false);
+        }
+        const bitsize = body.bits;
+        body.appendBits(hdl);
+        const totalBytes = Math.ceil(body.bits / 8);
+        const hdlBits = totalBytes * 8 - bitsize;
+        while (body.buf.length < totalBytes) body.buf.push(0);
+        const out: number[] = [];
+        pushU16Le(out, totalBytes);
+        out.push(...encodeUmc(hdlBits));
+        out.push(...body.buf);
+        return out;
+      };
+
+      const makeBh = (handle: number, name: string, owned: number[]): number[] => {
+        const d = new Bw();
+        d.bot(49);
+        d.rc(0x01);
+        d.rc(handle);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        for (let i = 0; i < 5; i += 1) d.bit(false);
+        d.bl(owned.length);
+        d.bd(0);
+        d.bd(0);
+        d.bd(0);
+        d.rc(0);
+        d.bl(0);
+        d.bs(0);
+        d.bit(true);
+        d.rc(0);
+        const s = new Bw();
+        s.tu(name);
+        s.tu('');
+        s.tu('');
+        const h = new Bw();
+        h.rc(0x41);
+        h.rc(0x01);
+        h.rc(0x00);
+        h.rc(0x00);
+        for (const oh of owned) {
+          h.rc(0x41);
+          h.rc(oh);
+        }
+        h.rc(0x00);
+        h.rc(0x00);
+        return packObj(d, s, h);
+      };
+
+      const makeLine = (
+        handle: number,
+        x1: number,
+        y1: number,
+        x2: number,
+        y2: number,
+        aci: number,
+      ): number[] => {
+        const d = new Bw();
+        d.bot(19);
+        d.rc(0x01);
+        d.rc(handle);
+        d.bs(0);
+        d.bit(false);
+        d.u(2, 2);
+        d.bl(0);
+        d.bit(true);
+        d.bs(aci);
+        d.bd(1.0);
+        d.u(0, 2);
+        d.u(0, 2);
+        d.u(0, 2);
+        d.rc(0);
+        d.bit(false);
+        d.bit(false);
+        d.bit(false);
+        d.bs(0);
+        d.rc(29);
+        d.bit(true);
+        d.rd(x1);
+        d.u(3, 2);
+        d.rd(x2);
+        d.rd(y1);
+        d.u(3, 2);
+        d.rd(y2);
+        d.bit(true);
+        d.bit(true);
+        const h = new Bw();
+        h.rc(0x41);
+        h.rc(0x10);
+        return packObj(d, null, h);
+      };
+
+      const pushHandleBlock = (dst: number[], body: number[]) => {
+        const bsz = 2 + body.length;
+        const blk = [(bsz >>> 8) & 0xff, bsz & 0xff, ...body];
+        const crc = odaCrc16(Uint8Array.from(blk));
+        dst.push(...blk, (crc >>> 8) & 0xff, crc & 0xff);
+      };
+
+      // Build Model_Space owning 4 unchanged blue perimeter lines (ACI=5) plus handle 0x30:
+      // - Stale microblock 1 record (`l0Old`): green diagonal (ACI=3) top-left -> bottom-right
+      // - Overwritten microblock 2 record (`l0New`): bright red diagonal (ACI=1) bottom-left -> top-right
+      // Only `l0New` uses red and only `l0Old` uses green (and crosses the top-left interior box).
+      const ms = makeBh(0x20, '*Model_Space', [0x30, 0x31, 0x32, 0x33, 0x34]);
+      const ps = makeBh(0x21, '*Paper_Space', []);
+      const l0Old = makeLine(0x30, 150, 450, 850, 150, 3); // stale green diagonal (overwritten!)
+      const l0New = makeLine(0x30, 150, 150, 850, 450, 1); // replacement red diagonal
+      const l1 = makeLine(0x31, 0, 0, 1000, 0, 5);
+      const l2 = makeLine(0x32, 1000, 0, 1000, 600, 5);
+      const l3 = makeLine(0x33, 1000, 600, 0, 600, 5);
+      const l4 = makeLine(0x34, 0, 600, 0, 0, 5);
+
+      const objsArr: number[] = [];
+      objsArr.push(...ms);
+      const psOff = objsArr.length;
+      objsArr.push(...ps);
+      const l0OldOff = objsArr.length;
+      objsArr.push(...l0Old);
+      const l1Off = objsArr.length;
+      objsArr.push(...l1);
+      const l2Off = objsArr.length;
+      objsArr.push(...l2);
+      const l3Off = objsArr.length;
+      objsArr.push(...l3);
+      const l4Off = objsArr.length;
+      objsArr.push(...l4);
+      const l0NewOff = objsArr.length;
+      objsArr.push(...l0New);
+
+      // Split AcDb:Handles into microblock 1 (with 0x00 tail padding) + microblock 2 (overwriting 0x30).
+      const hdlsArr: number[] = [];
+      const b1: number[] = [
+        0x20,
+        ...encodeMc(0),
+        0x01,
+        ...encodeMc(psOff),
+        0x0f,
+        ...encodeMc(l0OldOff - psOff),
+        0x01,
+        ...encodeMc(l1Off - l0OldOff),
+        0x01,
+        ...encodeMc(l2Off - l1Off),
+        0x01,
+        ...encodeMc(l3Off - l2Off),
+        0x01,
+        ...encodeMc(l4Off - l3Off),
+        0x00,
+        0x00,
+      ];
+      pushHandleBlock(hdlsArr, b1);
+      pushHandleBlock(hdlsArr, [0x30, ...encodeMc(l0NewOff)]);
+      pushHandleBlock(hdlsArr, []);
+
+      const hdrBytes = Buffer.from('NO_HEADER_SENTINEL', 'ascii');
+      const hdlBytes = Uint8Array.from(hdlsArr);
+      const objBytes = Uint8Array.from(objsArr);
+      const prevBytes = new Uint8Array(31744).fill(0x5a);
+      const sections: Array<[string, Uint8Array, number]> = [
+        ['AcDb:Header', hdrBytes, hdrBytes.length],
+        ['AcDb:Handles', hdlBytes, hdlBytes.length],
+        ['AcDb:AcDbObjects', objBytes, objBytes.length],
+        ['AcDb:Preview', prevBytes, 31744],
+      ];
+
+      const file: number[] = new Array(0x100).fill(0);
+      const magic = Buffer.from('AC1024', 'ascii');
+      for (let i = 0; i < 6; i += 1) file[i] = magic[i] ?? 0;
+      file[0x13] = 30;
+
+      const pageMapRaw: number[] = [];
+      const infoRaw: number[] = [];
+      pushU32Le(infoRaw, sections.length);
+      for (let i = 0; i < 16; i += 1) infoRaw.push(0);
+
+      // 10 negative free-space gap records (24 bytes each)
+      for (let g = 1; g <= 10; g += 1) {
+        const gsz = 0x20;
+        for (let k = 0; k < gsz; k += 1) file.push(0xcc);
+        pushU32Le(pageMapRaw, (-g) >>> 0);
+        pushU32Le(pageMapRaw, gsz);
+        for (let k = 0; k < 16; k += 1) pageMapRaw.push(0);
+      }
+
+      let nextPid = 80;
+      for (let idx = 0; idx < sections.length; idx += 1) {
+        const [name, payload, maxDecomp] = sections[idx]!;
+        const comp = encodeLz77Literals(payload);
+        const addr = file.length >>> 0;
+        const pid = nextPid;
+        nextPid += 1;
+        const secMask = (0x4164536b ^ addr) >>> 0;
+        const hdrWords = [
+          0x4163043b,
+          idx + 1,
+          comp.length,
+          payload.length,
+          9999, // stale hdr[4] startOffset overridden by Section Info 64-bit startOffset=0!
+          0,
+          0,
+          0,
+        ];
+        for (const w of hdrWords) pushU32Le(file, (w ^ secMask) >>> 0);
+        for (const b of comp) file.push(b);
+        pushU32Le(pageMapRaw, pid);
+        pushU32Le(pageMapRaw, 32 + comp.length);
+
+        pushU64Le(infoRaw, payload.length);
+        pushU32Le(infoRaw, 1);
+        pushU32Le(infoRaw, maxDecomp);
+        pushU32Le(infoRaw, 0);
+        pushU32Le(infoRaw, 2);
+        pushU32Le(infoRaw, idx + 1);
+        pushU32Le(infoRaw, 0);
+        const nb = new Uint8Array(64);
+        Buffer.from(name, 'ascii').copy(nb);
+        for (const b of nb) infoRaw.push(b);
+        pushU32Le(infoRaw, pid);
+        pushU32Le(infoRaw, comp.length);
+        pushU64Le(infoRaw, 0);
+      }
+
+      const infoPid = nextPid;
+      const mapPid = nextPid + 1;
+      const infoComp = encodeLz77Literals(Uint8Array.from(infoRaw));
+      pushU32Le(file, 0x4163003b);
+      pushU32Le(file, infoRaw.length);
+      pushU32Le(file, infoComp.length);
+      pushU32Le(file, 2);
+      pushU32Le(file, 0);
+      for (const b of infoComp) file.push(b);
+      pushU32Le(pageMapRaw, infoPid);
+      pushU32Le(pageMapRaw, 20 + infoComp.length);
+
+      const mapAddr = file.length;
+      const mapComp = encodeLz77Literals(Uint8Array.from(pageMapRaw));
+      pushU32Le(file, 0x41630e3b);
+      pushU32Le(file, pageMapRaw.length);
+      pushU32Le(file, mapComp.length);
+      pushU32Le(file, 2);
+      pushU32Le(file, 0);
+      for (const b of mapComp) file.push(b);
+
+      const plainHdr = new Uint8Array(0x80);
+      Buffer.from('AcFssFcAJMB', 'ascii').copy(plainHdr, 0);
+      const dv = new DataView(plainHdr.buffer);
+      dv.setUint32(0x28, 5, true); // lastSectionId < sectionMapId
+      dv.setInt32(0x50, mapPid, true);
+      dv.setUint32(0x54, (mapAddr - 0x100) >>> 0, true);
+      dv.setUint32(0x58, 0, true);
+      dv.setInt32(0x5c, infoPid, true);
+      dv.setUint32(0x60, 4, true); // sectionArraySize < page numbers
+      const masked = unmaskR2004Header(plainHdr);
+      for (let i = 0; i < 0x80; i += 1) file[0x80 + i] = masked[i] ?? 0;
+
+      return Buffer.from(file);
+    };
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r14_incremental_ac1024.dwg', buildR14IncrementalAc1024Dwg());
+    await waitForDrawingSettled(page, 'r14_incremental_ac1024.dwg');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // Verify both Model and Paper Space layout tabs are present.
+    const layoutBtns = page.locator('[data-testid="layout-switcher"] button');
+    await expect(layoutBtns).toHaveCount(2);
+
+    // Verify unchanged blue outer frame renders, interior region crossed ONLY by handle 0x30
+    // shows replacement red diagonal (`l0New`) with zero stale green pixels, AND top-left interior
+    // corner crossed ONLY by stale `l0Old` remains completely blank (`nonBgCount === 0`).
+    const modelFrame = await sampleCanvasRegion(page, { x: 0.05, y: 0.05, w: 0.9, h: 0.9 });
+    expect(modelFrame.blueCount).toBeGreaterThan(80);
+    expect(modelFrame.greenCount).toBe(0);
+    const modelInterior = await sampleCanvasRegion(page, { x: 0.25, y: 0.25, w: 0.5, h: 0.5 });
+    expect(modelInterior.redCount).toBeGreaterThan(50);
+    expect(modelInterior.greenCount).toBe(0);
+    expect(modelInterior.blueCount).toBe(0);
+    const staleOnlyRegion = await sampleCanvasRegion(page, { x: 0.2, y: 0.2, w: 0.16, h: 0.16 });
+    expect(staleOnlyRegion.nonBgCount).toBe(0);
+    expect(staleOnlyRegion.greenCount).toBe(0);
+
+    // Switch to synthesized Paper Space tab and confirm projected overwritten red diagonal renders
+    // with zero stale green pixels.
+    const paperBtn = layoutBtns.nth(1);
+    const paperName = (await paperBtn.textContent())?.trim() ?? '*Paper_Space';
+    await paperBtn.click();
+    await waitForDrawingSettled(page, 'r14_incremental_ac1024.dwg', paperName);
+    const paperCanvas = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+    expect(paperCanvas.redCount).toBeGreaterThan(30);
+    expect(paperCanvas.greenCount).toBe(0);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R15 + R16: nested-block DIMENSION renders inside plan bounds and uninitialized Imperial 12x9 paper layout synthesizes centered viewport cleanly', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // Synthetic DXF combining R15 (nested-block DIMENSION with clone_ins_pt so red bar sits
+    // inside the plan box [0..10000, 0..6000] rather than flying off to negative Y) and R16
+    // (uninitialized 0-viewport Paper Space layout with Imperial 12x9 in limits and zero-span $PEXT).
+    const r15r16Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$TILEMODE', '70', '1',
+      '9', '$PEXTMIN', '10', '0.0', '20', '0.0', '30', '0.0',
+      '9', '$PEXTMAX', '10', '0.0', '20', '0.0', '30', '0.0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'BLOCKS',
+      '0', 'BLOCK', '5', '70', '330', '71', '8', '0', '2', '*Paper_Space', '70', '0',
+      '10', '0', '20', '0', '30', '0',
+      '0', 'ENDBLK', '8', '0',
+      '0', 'BLOCK', '8', '0', '2', '*D99', '70', '1',
+      '10', '0', '20', '0', '30', '0',
+      dxfSolid('0', 1, 10000, -10000, 14000, -8000),
+      '0', 'TEXT', '8', '0', '10', '11000', '20', '-9500', '40', '400', '1', 'R15_DIM_OK',
+      '0', 'ENDBLK', '8', '0',
+      '0', 'BLOCK', '8', '0', '2', 'UNIT_PLAN', '70', '0',
+      '10', '0', '20', '0', '30', '0',
+      '0', 'LINE', '8', '0', '10', '0', '20', '0', '11', '10000', '21', '0',
+      '0', 'LINE', '8', '0', '10', '10000', '20', '0', '11', '10000', '21', '6000',
+      '0', 'LINE', '8', '0', '10', '10000', '20', '6000', '11', '0', '21', '6000',
+      '0', 'LINE', '8', '0', '10', '0', '20', '6000', '11', '0', '21', '0',
+      // clone_ins_pt = (-7000, +12000) moves *D99 solid from [10k..14k, -10k..-8k] into [3k..7k, 2k..4k] (center of plan!)
+      '0', 'DIMENSION', '5', '901', '8', '0', '2', '*D99',
+      '12', '-7000.0', '22', '12000.0', '32', '0.0',
+      '42', '4000.0', '54', '0.0',
+      '0', 'ENDBLK', '8', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'INSERT', '8', '0', '2', 'UNIT_PLAN', '10', '0', '20', '0', '30', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'OBJECTS',
+      '0', 'LAYOUT', '5', '80',
+      '100', 'AcDbPlotSettings', '72', '0',
+      '100', 'AcDbLayout', '1', 'AutoSheet', '71', '1',
+      '10', '0.0', '20', '0.0', '11', '12.0', '21', '9.0',
+      '330', '71',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r15_r16_dim_and_paper_vp.dxf', Buffer.from(r15r16Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r15_r16_dim_and_paper_vp.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // R15: Red DIMENSION solid must sit centered inside the Model plan box (not flown outside).
+    const modelCenter = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
+    expect(modelCenter.redCount).toBeGreaterThan(modelCenter.total * 0.5);
+
+    // R15: Searchable dimension text must be indexed inside Model Space.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, 'R15_DIM_OK');
+    await page.keyboard.press('Escape');
+
+    // R16: Switch to uninitialized Paper Space layout "AutoSheet" and verify centered Model geometry renders!
+    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await expect(paperBtn).toBeVisible();
+    const paperName = (await paperBtn.textContent())?.trim() ?? 'AutoSheet';
+    await paperBtn.click();
+    await waitForDrawingSettled(page, 'r15_r16_dim_and_paper_vp.dxf', paperName);
+
+    const paperCenter = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
+    expect(paperCenter.redCount).toBeGreaterThan(paperCenter.total * 0.4);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

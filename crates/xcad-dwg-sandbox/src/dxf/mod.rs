@@ -10,7 +10,7 @@ use crate::dwg::locate_r2007_string_stream;
 use crate::ir::{
     chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
     CadComplexLinetypeElement, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon,
-    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLinetype,
+    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLayoutMeta, CadLinetype,
     CadLinetypeElement, CadLineweight, CadPolylineVertex, CadRasterImage, CadSpatialFilter,
     CadTextStyle, CadTextStyleMeta, CadViewport, SandboxError,
 };
@@ -486,11 +486,85 @@ pub fn parse_dxf_bytes(bytes: &[u8]) -> Result<CadDocument, SandboxError> {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct PendingLayout {
     name: String,
     tab_order: i16,
     block_handle: Option<u64>,
+    paper_w: Option<f64>,
+    paper_h: Option<f64>,
+    plot_paper_units: Option<u8>,
+    lim_min_x: Option<f64>,
+    lim_min_y: Option<f64>,
+    lim_max_x: Option<f64>,
+    lim_max_y: Option<f64>,
+    ext_min_x: Option<f64>,
+    ext_min_y: Option<f64>,
+    ext_max_x: Option<f64>,
+    ext_max_y: Option<f64>,
+}
+
+impl PendingLayout {
+    fn to_meta(&self) -> CadLayoutMeta {
+        let paper_size = match (self.paper_w, self.paper_h) {
+            (Some(w), Some(h)) if w.is_finite() && h.is_finite() && w > 1.0e-6 && h > 1.0e-6 => {
+                Some([w, h])
+            }
+            _ => None,
+        };
+        let (lim_min, lim_max) = match (
+            self.lim_min_x,
+            self.lim_min_y,
+            self.lim_max_x,
+            self.lim_max_y,
+        ) {
+            (Some(x0), Some(y0), Some(x1), Some(y1))
+                if x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && x1 > x0 + 1.0e-6
+                    && y1 > y0 + 1.0e-6
+                    && x0.abs() < 1.0e15
+                    && x1.abs() < 1.0e15
+                    && y0.abs() < 1.0e15
+                    && y1.abs() < 1.0e15 =>
+            {
+                (Some([x0, y0]), Some([x1, y1]))
+            }
+            _ => (None, None),
+        };
+        let (ext_min, ext_max) = match (
+            self.ext_min_x,
+            self.ext_min_y,
+            self.ext_max_x,
+            self.ext_max_y,
+        ) {
+            (Some(x0), Some(y0), Some(x1), Some(y1))
+                if x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && x1 > x0 + 1.0e-6
+                    && y1 > y0 + 1.0e-6
+                    && x0.abs() < 1.0e15
+                    && x1.abs() < 1.0e15
+                    && y0.abs() < 1.0e15
+                    && y1.abs() < 1.0e15 =>
+            {
+                (Some([x0, y0]), Some([x1, y1]))
+            }
+            _ => (None, None),
+        };
+        CadLayoutMeta {
+            paper_size,
+            plot_paper_units: self.plot_paper_units,
+            lim_min,
+            lim_max,
+            ext_min,
+            ext_max,
+        }
+    }
 }
 
 struct DxfEntityContext<'a> {
@@ -807,6 +881,15 @@ fn parse_dxf_stream(
 
     let mut pending_layouts = objects_sidecar.layouts;
     pending_layouts.sort_by_key(|l| l.tab_order);
+    if let Some(model_pl) = pending_layouts
+        .iter()
+        .find(|pl| pl.tab_order == 0 || pl.name.eq_ignore_ascii_case("Model"))
+    {
+        let meta = model_pl.to_meta();
+        doc.layout_meta
+            .insert("*MODEL_SPACE".to_string(), meta.clone());
+        doc.layout_meta.insert("MODEL".to_string(), meta);
+    }
     let paper_defs: Vec<PendingLayout> = pending_layouts
         .into_iter()
         .filter(|pl| pl.tab_order != 0 && !pl.name.eq_ignore_ascii_case("Model"))
@@ -845,21 +928,33 @@ fn parse_dxf_stream(
         }
 
         for (pl, mut ents) in paper_defs.into_iter().zip(buckets) {
-            let blk_name = pl
-                .block_handle
-                .and_then(|h| block_handles.get(&h).cloned())
+            let meta = pl.to_meta();
+            let resolved_blk = pl.block_handle.and_then(|h| block_handles.get(&h).cloned());
+            let blk_name = resolved_blk
+                .clone()
                 .unwrap_or_else(|| "*Paper_Space".to_string());
             if let Some(blk) = doc.blocks.get(&blk_name) {
                 if !blk.entities.is_empty() && ents.is_empty() {
                     ents = blk.entities.clone();
                 }
             }
+            let layout_name = if pl.name.is_empty() {
+                "Layout1".to_string()
+            } else {
+                pl.name
+            };
+            // Only index by block_name when the LAYOUT's block handle actually resolved so
+            // multiple layouts with unresolved handles never overwrite each other under `*PAPER_SPACE`.
+            if let Some(resolved) = resolved_blk {
+                doc.layout_meta
+                    .entry(resolved.to_ascii_uppercase())
+                    .or_insert_with(|| meta.clone());
+            }
+            doc.layout_meta
+                .entry(layout_name.to_ascii_uppercase())
+                .or_insert(meta);
             doc.layouts.push(CadLayout {
-                name: if pl.name.is_empty() {
-                    "Layout1".to_string()
-                } else {
-                    pl.name
-                },
+                name: layout_name,
                 block_name: blk_name,
                 is_paper: true,
                 tab_order: pl.tab_order,
@@ -984,6 +1079,11 @@ fn parse_header_section(
                     doc.header.attmode = v.clamp(0, 2) as u8;
                 }
             }
+            "$TILEMODE" if matches!(code, 70 | 280 | 290) => {
+                if let Some(v) = tok.as_i64() {
+                    doc.header.tilemode = if v != 0 { 1 } else { 0 };
+                }
+            }
             "$PEXTMIN" => match code {
                 10 => {
                     if let Some(v) = tok.as_f64() {
@@ -1063,8 +1163,8 @@ fn parse_header_section(
     if let (Some(pmin), Some(pmax)) = (pextmin_raw, pextmax_raw) {
         if pmin.iter().all(|v| v.is_finite())
             && pmax.iter().all(|v| v.is_finite())
-            && pmax[0] >= pmin[0]
-            && pmax[1] >= pmin[1]
+            && pmax[0] > pmin[0] + 1.0e-6
+            && pmax[1] > pmin[1] + 1.0e-6
             && pmax[2] >= pmin[2]
         {
             doc.header.pextmin = Some(pmin);
@@ -1530,11 +1630,7 @@ fn parse_objects_section(
     image_defs: &mut std::collections::BTreeMap<u64, String>,
 ) {
     let mut active_obj = String::new();
-    let mut cur = PendingLayout {
-        name: String::new(),
-        tab_order: 0,
-        block_handle: None,
-    };
+    let mut cur = PendingLayout::default();
     let mut in_acdb_layout = false;
     let mut cur_imagedef_handle: Option<u64> = None;
     let mut cur_imagedef_path = String::new();
@@ -1664,11 +1760,7 @@ fn parse_objects_section(
             }
             active_obj = tag;
             in_acdb_layout = false;
-            cur = PendingLayout {
-                name: String::new(),
-                tab_order: 0,
-                block_handle: None,
-            };
+            cur = PendingLayout::default();
             cur_imagedef_handle = None;
             cur_imagedef_path.clear();
             cur_dict_handle = None;
@@ -1698,8 +1790,45 @@ fn parse_objects_section(
                         in_acdb_layout = true;
                     }
                 }
+                44 if !in_acdb_layout => {
+                    cur.paper_w = tok.as_f64();
+                }
+                45 if !in_acdb_layout => {
+                    cur.paper_h = tok.as_f64();
+                }
+                72 if !in_acdb_layout => {
+                    if let Some(v) = tok.as_i64() {
+                        if (0..=2).contains(&v) {
+                            cur.plot_paper_units = Some(v as u8);
+                        }
+                    }
+                }
                 1 if in_acdb_layout || cur.name.is_empty() => {
                     cur.name = tok.as_str(enc).trim().to_string();
+                }
+                10 if in_acdb_layout => {
+                    cur.lim_min_x = tok.as_f64();
+                }
+                20 if in_acdb_layout => {
+                    cur.lim_min_y = tok.as_f64();
+                }
+                11 if in_acdb_layout => {
+                    cur.lim_max_x = tok.as_f64();
+                }
+                21 if in_acdb_layout => {
+                    cur.lim_max_y = tok.as_f64();
+                }
+                14 if in_acdb_layout => {
+                    cur.ext_min_x = tok.as_f64();
+                }
+                24 if in_acdb_layout => {
+                    cur.ext_min_y = tok.as_f64();
+                }
+                15 if in_acdb_layout => {
+                    cur.ext_max_x = tok.as_f64();
+                }
+                25 if in_acdb_layout => {
+                    cur.ext_max_y = tok.as_f64();
                 }
                 71 if in_acdb_layout => {
                     if let Some(v) = tok.as_i64() {
@@ -2127,6 +2256,7 @@ struct RawEntityAcc {
     d45: f64,
     d50: f64,
     d51: f64,
+    d54: f64,
     i68: i16,
     i69: i16,
     i70: i64,
@@ -2965,6 +3095,11 @@ impl RawEntityAcc {
                     self.d51 = v;
                 }
             }
+            54 => {
+                if let Some(v) = tok.as_f64() {
+                    self.d54 = v;
+                }
+            }
             52 if self.kind_name == "HATCH" => {
                 if let Some(v) = tok.as_f64() {
                     self.hatch_pattern_angle_deg = v;
@@ -3359,13 +3494,41 @@ impl RawEntityAcc {
                 if self.str2.is_empty() {
                     return None;
                 }
-                // Anonymous *D... dimension blocks are already authored in WCS (normal +Z).
-                self.common.extrusion = [0.0, 0.0, 1.0];
+                let ext = self.common.extrusion;
+                if !(ext.iter().all(|v| v.is_finite())
+                    && (ext[0].abs() > 1e-12 || ext[1].abs() > 1e-12 || ext[2].abs() > 1e-12))
+                {
+                    self.common.extrusion = [0.0, 0.0, 1.0];
+                }
+                let ins_pt = [
+                    if self.p12[0].is_finite() {
+                        self.p12[0]
+                    } else {
+                        0.0
+                    },
+                    if self.p12[1].is_finite() {
+                        self.p12[1]
+                    } else {
+                        0.0
+                    },
+                    if self.p12[2].is_finite() {
+                        self.p12[2]
+                    } else {
+                        0.0
+                    },
+                ];
+                let rotation_rad = if self.d54.is_finite() {
+                    self.d54.to_radians()
+                } else {
+                    0.0
+                };
+                // Per DXF AcDbDimension spec, groups 41/42 are line-spacing factor and actual
+                // measurement (not block scale); keep uniform [1, 1, 1] scale.
                 CadEntityKind::Insert {
                     block_name: self.str2,
-                    ins_pt: [0.0, 0.0, 0.0],
+                    ins_pt,
                     scale: [1.0, 1.0, 1.0],
-                    rotation_rad: 0.0,
+                    rotation_rad,
                     num_cols: 1,
                     num_rows: 1,
                     col_spacing: 0.0,
@@ -3894,13 +4057,13 @@ mod tests {
             }
             other => panic!("expected Text from ATTRIB, got {other:?}"),
         }
-        assert_eq!(model[1].common.extrusion, [0.0, 0.0, 1.0]);
+        assert_eq!(model[1].common.extrusion, [0.0, 0.0, -1.0]);
         match &model[1].kind {
             CadEntityKind::Insert {
                 block_name, ins_pt, ..
             } => {
                 assert_eq!(block_name, "*D1");
-                assert_eq!(*ins_pt, [0.0, 0.0, 0.0]);
+                assert_eq!(*ins_pt, [999.0, 888.0, 0.0]);
             }
             other => panic!("expected Insert from DIMENSION, got {other:?}"),
         }
@@ -4411,5 +4574,128 @@ mod tests {
             }
             other => panic!("expected CustomProxy, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn r15_dxf_dimension_preserves_clone_ins_pt_ocs_rotation_and_extrusion() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n8\r\n0\r\n2\r\n*D63\r\n70\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n7550.648538\r\n20\r\n-9702.406035\r\n11\r\n10550.648538\r\n21\r\n-9702.406035\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nDIMENSION\r\n5\r\n439\r\n8\r\n0\r\n2\r\n*D63\r\n\
+10\r\n-6300.0\r\n20\r\n2500.0\r\n30\r\n0.0\r\n\
+12\r\n-16850.648538\r\n22\r\n12202.406535\r\n32\r\n0.0\r\n\
+41\r\n1.0\r\n42\r\n3000.0\r\n\
+51\r\n45.0\r\n53\r\n30.0\r\n54\r\n90.0\r\n\
+210\r\n0.0\r\n220\r\n0.0\r\n230\r\n-1.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF DIMENSION parse must succeed");
+        let model = doc.layouts.iter().find(|l| !l.is_paper).expect("Model");
+        assert_eq!(model.entities.len(), 1);
+        let ent = &model.entities[0];
+        assert_eq!(ent.common.extrusion, [0.0, 0.0, -1.0]);
+        match &ent.kind {
+            CadEntityKind::Insert {
+                block_name,
+                ins_pt,
+                scale,
+                rotation_rad,
+                ..
+            } => {
+                assert_eq!(block_name, "*D63");
+                assert!((ins_pt[0] - (-16850.648538)).abs() < 1e-6);
+                assert!((ins_pt[1] - 12202.406535).abs() < 1e-6);
+                assert_eq!(
+                    *scale,
+                    [1.0, 1.0, 1.0],
+                    "DXF group 42 actual_measurement must not distort scale"
+                );
+                assert!((rotation_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+            }
+            other => panic!("expected Insert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn r16_dxf_parses_tilemode_strict_pext_and_layout_plot_limits_extents() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$TILEMODE\r\n70\r\n0\r\n\
+9\r\n$PEXTMIN\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+9\r\n$PEXTMAX\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n5\r\n70\r\n330\r\n71\r\n8\r\n0\r\n2\r\n*Paper_Space\r\n70\r\n0\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+0\r\nLAYOUT\r\n5\r\n80\r\n\
+100\r\nAcDbPlotSettings\r\n\
+44\r\n297.0\r\n45\r\n210.0\r\n72\r\n0\r\n\
+100\r\nAcDbLayout\r\n\
+1\r\nLayout1\r\n71\r\n1\r\n\
+10\r\n0.0\r\n20\r\n0.0\r\n11\r\n12.0\r\n21\r\n9.0\r\n\
+14\r\n1.0\r\n24\r\n1.0\r\n15\r\n11.0\r\n25\r\n8.0\r\n\
+330\r\n71\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert_eq!(doc.header.tilemode, 0, "$TILEMODE=0 must be parsed");
+        assert_eq!(
+            doc.header.pextmin, None,
+            "zero-span $PEXTMIN/$PEXTMAX [0,0,0] must normalize to None"
+        );
+        assert_eq!(doc.header.pextmax, None);
+        let meta = doc
+            .layout_meta
+            .get("*PAPER_SPACE")
+            .expect("LAYOUT metadata must be recorded for *Paper_Space");
+        assert_eq!(meta.paper_size, Some([297.0, 210.0]));
+        assert_eq!(meta.plot_paper_units, Some(0));
+        assert_eq!(meta.lim_min, Some([0.0, 0.0]));
+        assert_eq!(meta.lim_max, Some([12.0, 9.0]));
+        assert_eq!(meta.ext_min, Some([1.0, 1.0]));
+        assert_eq!(meta.ext_max, Some([11.0, 8.0]));
+    }
+
+    #[test]
+    fn r16_dxf_unresolved_paper_layouts_do_not_clobber_each_other_meta() {
+        let dxf = "\
+0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+0\r\nLAYOUT\r\n5\r\n80\r\n\
+100\r\nAcDbPlotSettings\r\n\
+44\r\n420.0\r\n45\r\n297.0\r\n72\r\n1\r\n\
+100\r\nAcDbLayout\r\n\
+1\r\nLayoutA\r\n71\r\n1\r\n\
+10\r\n0.0\r\n20\r\n0.0\r\n11\r\n420.0\r\n21\r\n297.0\r\n\
+330\r\nAAA1\r\n\
+0\r\nLAYOUT\r\n5\r\n81\r\n\
+100\r\nAcDbPlotSettings\r\n\
+44\r\n841.0\r\n45\r\n594.0\r\n72\r\n1\r\n\
+100\r\nAcDbLayout\r\n\
+1\r\nLayoutB\r\n71\r\n2\r\n\
+10\r\n0.0\r\n20\r\n0.0\r\n11\r\n841.0\r\n21\r\n594.0\r\n\
+330\r\nBBB2\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+        let doc = parse_dxf_bytes(dxf.as_bytes()).expect("DXF parse must succeed");
+        assert!(
+            !doc.layout_meta.contains_key("*PAPER_SPACE"),
+            "unresolved layout block handles must not write under shared *PAPER_SPACE fallback key"
+        );
+        let meta_a = doc
+            .layout_meta
+            .get("LAYOUTA")
+            .expect("LayoutA metadata must be preserved");
+        let meta_b = doc
+            .layout_meta
+            .get("LAYOUTB")
+            .expect("LayoutB metadata must be preserved");
+        assert_eq!(meta_a.lim_max, Some([420.0, 297.0]));
+        assert_eq!(meta_b.lim_max, Some([841.0, 594.0]));
     }
 }

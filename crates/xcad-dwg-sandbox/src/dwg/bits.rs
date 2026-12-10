@@ -561,6 +561,51 @@ impl<'a> DwgBitReader<'a> {
         ))
     }
 
+    /// Reads a signed modular char (`MC`, up to 10 bytes, bit 7 = continuation, final bit 6 = sign)
+    /// into a full 64-bit signed integer (`i64`), supporting object streams larger than `256 MiB`.
+    pub fn read_mc_i64(&mut self) -> Result<i64, SandboxError> {
+        let mut accum = 0u64;
+        for idx in 0..10u32 {
+            let b = self.read_rc()?;
+            if (b & 0x80) == 0 {
+                let negative = (b & 0x40) != 0;
+                let low6 = u64::from(b & 0x3F);
+                if idx == 9 {
+                    if low6 == 0 {
+                        let val = accum as i64;
+                        return Ok(if negative { -val } else { val });
+                    }
+                    if low6 == 1 && accum == 0 && negative {
+                        return Ok(i64::MIN);
+                    }
+                    return Err(SandboxError::MalformedInput(
+                        "DWG 64-bit modular char overflow".into(),
+                    ));
+                }
+                accum |= low6 << (7 * idx);
+                if accum > i64::MAX as u64 {
+                    if negative && accum == (i64::MAX as u64) + 1 {
+                        return Ok(i64::MIN);
+                    }
+                    return Err(SandboxError::MalformedInput(
+                        "DWG 64-bit modular char overflow".into(),
+                    ));
+                }
+                let val = accum as i64;
+                return Ok(if negative { -val } else { val });
+            }
+            if idx == 9 {
+                return Err(SandboxError::MalformedInput(
+                    "DWG 64-bit modular char exceeded 10 bytes".into(),
+                ));
+            }
+            accum |= u64::from(b & 0x7F) << (7 * idx);
+        }
+        Err(SandboxError::MalformedInput(
+            "DWG 64-bit modular char exceeded 10 bytes".into(),
+        ))
+    }
+
     /// Reads an unsigned modular char (`UMC`, up to 10 bytes, bit 7 = continuation).
     pub fn read_umc(&mut self) -> Result<u64, SandboxError> {
         let mut accum = 0u64;
@@ -1109,5 +1154,55 @@ mod tests {
         vw.push_bytes(&[0xCD, 0xBC, 0x00]);
         let mut vr = DwgBitReader::with_bit_range(&vw.buf, 0, vw.bit_len);
         assert_eq!(vr.read_tv(encoding_rs::GB18030).unwrap(), "图");
+    }
+
+    #[test]
+    fn read_mc_i64_supports_64bit_positive_negative_and_rejects_overflow() {
+        fn encode_mc_i64(val: i64) -> Vec<u8> {
+            let neg = val < 0;
+            let mut mag = val.unsigned_abs();
+            let mut out = Vec::new();
+            loop {
+                if mag < 0x40 {
+                    out.push((mag as u8) | if neg { 0x40 } else { 0 });
+                    break;
+                }
+                out.push(((mag & 0x7F) as u8) | 0x80);
+                mag >>= 7;
+            }
+            out
+        }
+
+        for &sample in &[
+            0i64,
+            1,
+            -1,
+            63,
+            -63,
+            64,
+            -64,
+            296_187_031,
+            -296_187_031,
+            3_000_000_000,
+            -3_000_000_000,
+            (1i64 << 62) - 1,
+            -((1i64 << 62) - 1),
+        ] {
+            let encoded = encode_mc_i64(sample);
+            let mut r = DwgBitReader::new(&encoded);
+            assert_eq!(
+                r.read_mc_i64().unwrap(),
+                sample,
+                "round-trip failed for {sample}"
+            );
+        }
+
+        // 10 continuation bytes must fail with MalformedInput.
+        let bad = [0x81u8; 10];
+        let mut r_bad = DwgBitReader::new(&bad);
+        assert!(matches!(
+            r_bad.read_mc_i64(),
+            Err(SandboxError::MalformedInput(_))
+        ));
     }
 }

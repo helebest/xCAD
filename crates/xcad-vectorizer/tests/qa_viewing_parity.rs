@@ -5324,3 +5324,508 @@ fn r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads() {
         "R13 dashed wide polyline area must preserve hollow gaps (~22,857 vs solid 32,000), got {total_area}"
     );
 }
+
+#[test]
+fn r15_nested_block_dimension_transform_closes_coordinates() {
+    // Nested block containing a DXF DIMENSION whose anonymous *D63 block carries
+    // clone_ins_pt = (-16850.648538, +12202.406535, 0) and ocsRotation = 0 deg.
+    // The *D63 dimension line at x in [7550.648538, 10550.648538], y = -9702.406035
+    // must close within < 1e-3 of block-local [-9300, -6300] at y = 2500 -> WCS [216624..219624, 15327].
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n8\r\n0\r\n2\r\n*D63\r\n70\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n7550.648538\r\n20\r\n-9702.406035\r\n11\r\n10550.648538\r\n21\r\n-9702.406035\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nBLOCK\r\n8\r\n0\r\n2\r\nPLAN_UNIT\r\n70\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nDIMENSION\r\n5\r\n439\r\n8\r\n0\r\n2\r\n*D63\r\n\
+12\r\n-16850.648538\r\n22\r\n12202.406535\r\n32\r\n0.0\r\n\
+42\r\n3000.0\r\n54\r\n0.0\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nINSERT\r\n8\r\n0\r\n2\r\nPLAN_UNIT\r\n10\r\n225924.0\r\n20\r\n12827.0\r\n30\r\n0.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let doc = xcad_dwg_sandbox::parse_dxf_bytes(dxf.as_bytes()).expect("parse R15 DXF");
+    let layouts = vectorize_document(&doc).expect("vectorize R15");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode R15");
+    assert_eq!(scene.lines.len(), 1);
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+    let l = &scene.lines[0];
+    let x0 = ox + f64::from(l.p0[0]);
+    let y0 = oy + f64::from(l.p0[1]);
+    let x1 = ox + f64::from(l.p1[0]);
+    let y1 = oy + f64::from(l.p1[1]);
+    assert!(
+        (x0 - 216_624.0).abs() < 1e-2,
+        "expected x0=216624, got {x0}"
+    );
+    assert!(
+        (x1 - 219_624.0).abs() < 1e-2,
+        "expected x1=219624, got {x1}"
+    );
+    assert!((y0 - 15_327.0).abs() < 1e-2, "expected y0=15327, got {y0}");
+    assert!((y1 - 15_327.0).abs() < 1e-2, "expected y1=15327, got {y1}");
+}
+
+#[test]
+fn r16_multi_sheet_insert_strip_extents_and_uninitialized_paper_viewport_synthesis() {
+    use xcad_dwg_sandbox::CadLayoutMeta;
+
+    // 1. Build a 13-sheet horizontal strip spanning ~2.01 km ([-1,186,000 .. +822,000] mm):
+    //    - Dense linework concentrated on sheets 0..3 (~1000 top-level entities -> small core_span ~450 m)
+    //    - Sheets 4..12 represented by moderate-size INSERT blocks (~300 lines each, spaced every 155 m)
+    //    - Plus a single isolated outlier at +15,247,981 mm (19.58 km total raw span)
+    let mut doc = CadDocument::new("dxf");
+    doc.header.tilemode = 1;
+    doc.header.extmin = [-4_340_000.0, -900_000.0, 0.0];
+    doc.header.extmax = [15_247_981.0, 400_000.0, 0.0];
+
+    let mut sheet_block_ents = Vec::new();
+    for i in 0..50u64 {
+        let y = (i as f64) * 800.0;
+        sheet_block_ents.push(make_entity(
+            10_000 + i,
+            CadEntityKind::Line {
+                start: [0.0, y, 0.0],
+                end: [60_000.0, y, 0.0],
+            },
+        ));
+    }
+    doc.blocks.insert(
+        "PIPE_SHEET".to_string(),
+        CadBlock {
+            name: "PIPE_SHEET".to_string(),
+            base_pt: [0.0; 3],
+            entities: sheet_block_ents,
+        },
+    );
+
+    let mut model_ents = Vec::new();
+    // Dense core cluster (1,500 20-vertex polylines = ~28,500 prims in [0..50,000] x [0..50,000]).
+    // core_span ~= 45,000 -> normal inlier max_dist ~= 225,000; min_cluster_ents = 31;
+    // min_cluster_prims ~= 579.
+    for i in 0..1_500u64 {
+        let t = (i as f64) / 1_499.0;
+        let x0 = t * 48_000.0;
+        let y0 = ((i % 50) as f64) * 1_000.0;
+        let verts = (0..20)
+            .map(|k| CadPolylineVertex {
+                x: x0 + (k as f64) * 100.0,
+                y: y0 + if k % 2 == 0 { 0.0 } else { 50.0 },
+                bulge: 0.0,
+            })
+            .collect();
+        model_ents.push(make_entity(
+            1_000 + i,
+            CadEntityKind::LwPolyline {
+                closed: false,
+                plinegen: false,
+                elevation: 0.0,
+                const_width: 0.0,
+                vertices: verts,
+            },
+        ));
+    }
+    // 9 horizontal PIPE_SHEET INSERTs placed strictly OUTSIDE normal-inlier max_dist (~225,000)
+    // and strictly BELOW both legacy cluster thresholds (9 < 31 ents, 450 < 579 prims), yet
+    // within max_sheet_strip_dist (30 * core_span ~= 1,350,000) so ONLY rescue_by_sheet_strip
+    // retains them.
+    for s in 0..9u64 {
+        let sx = 300_000.0 + (s as f64) * 80_000.0;
+        model_ents.push(make_entity(
+            5_000 + s,
+            CadEntityKind::Insert {
+                block_name: "PIPE_SHEET".to_string(),
+                ins_pt: [sx, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        ));
+    }
+    // Isolated far outlier at +15.25M mm (> 200 * core_span) must still be rejected.
+    model_ents.push(make_entity(
+        9_999,
+        CadEntityKind::Line {
+            start: [15_247_000.0, 0.0, 0.0],
+            end: [15_247_981.0, 0.0, 0.0],
+        },
+    ));
+
+    // Layout 1: Uninitialized 0-viewport Paper Space with Imperial 12x9 limits (plot_paper_units=Some(0))
+    doc.layout_meta.insert(
+        "*PAPER_SPACE".to_string(),
+        CadLayoutMeta {
+            paper_size: None,
+            plot_paper_units: Some(0),
+            lim_min: Some([0.0, 0.0]),
+            lim_max: Some([12.0, 9.0]),
+            ext_min: None,
+            ext_max: None,
+        },
+    );
+    // Layout 2: Uninitialized 0-viewport Paper Space with A3 mm limits + valid within-25% ext_min..ext_max
+    doc.layout_meta.insert(
+        "*PAPER_SPACE0".to_string(),
+        CadLayoutMeta {
+            paper_size: Some([420.0, 297.0]),
+            plot_paper_units: Some(1),
+            lim_min: Some([0.0, 0.0]),
+            lim_max: Some([420.0, 297.0]),
+            ext_min: Some([20.0, 15.0]),
+            ext_max: Some([400.0, 282.0]),
+        },
+    );
+
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: model_ents,
+        },
+        CadLayout {
+            name: "Layout1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: Vec::new(),
+        },
+        CadLayout {
+            name: "Layout2".to_string(),
+            block_name: "*Paper_Space0".to_string(),
+            is_paper: true,
+            tab_order: 2,
+            entities: Vec::new(),
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize R16");
+    let (_, model_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[0].xcf_raw_bytes).expect("decode Model");
+    let mext = model_scene.head.wcs_extents;
+    let mspan = mext[2] - mext[0];
+    assert!(
+        mext[0] <= 1_000.0 && mext[2] >= 990_000.0 && mspan <= 1_100_000.0,
+        "R16 Model robust extents must rescue all 9 secondary sheets via sheet-strip branch while rejecting +15.25M outlier, got {mext:?} (span={mspan})"
+    );
+
+    // Layout1: Imperial 12x9 in must normalize to 304.8x228.6 mm with 1 synthesized centered 0.88x viewport.
+    let (_, p1_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode Layout1");
+    assert_eq!(
+        p1_scene.viewports.len(),
+        1,
+        "uninitialized 0-viewport Paper Space must synthesize 1 default Model viewport"
+    );
+    assert!(
+        !p1_scene.lines.is_empty(),
+        "synthesized default Paper viewport must project Model geometry"
+    );
+    let p1_ext = p1_scene.head.wcs_extents;
+    assert!(
+        (p1_ext[2] - p1_ext[0] - 304.8).abs() < 1.0 && (p1_ext[3] - p1_ext[1] - 228.6).abs() < 1.0,
+        "Imperial 12x9 in limits must normalize to 304.8x228.6 mm, got {p1_ext:?}"
+    );
+    let vp1 = &p1_scene.viewports[0];
+    let ox1 = p1_scene.head.origin_f64[0];
+    let oy1 = p1_scene.head.origin_f64[1];
+    let vp1_w = f64::from(vp1.paper_size[0]);
+    let vp1_h = f64::from(vp1.paper_size[1]);
+    let vp1_cx = ox1 + f64::from(vp1.paper_center_rte[0]);
+    let vp1_cy = oy1 + f64::from(vp1.paper_center_rte[1]);
+    assert!(
+        (vp1_w - 304.8 * 0.88).abs() < 0.5,
+        "expected 0.88x sheet width, got {vp1_w}"
+    );
+    assert!(
+        (vp1_h - 228.6 * 0.88).abs() < 0.5,
+        "expected 0.88x sheet height, got {vp1_h}"
+    );
+    assert!((vp1_cx - 152.4).abs() < 0.5 && (vp1_cy - 114.3).abs() < 0.5);
+
+    // Layout2: valid ext_min..ext_max [20,15]..[400,282] within +-25% of [0,0]..[420,297] must be used as viewport frame.
+    let (_, p2_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[2].xcf_raw_bytes).expect("decode Layout2");
+    assert_eq!(p2_scene.viewports.len(), 1);
+    let vp2 = &p2_scene.viewports[0];
+    let vp2_w = f64::from(vp2.paper_size[0]);
+    let vp2_h = f64::from(vp2.paper_size[1]);
+    assert!(
+        (vp2_w - 380.0).abs() < 0.5,
+        "expected ext_min..ext_max width 380, got {vp2_w}"
+    );
+    assert!(
+        (vp2_h - 267.0).abs() < 0.5,
+        "expected ext_min..ext_max height 267, got {vp2_h}"
+    );
+
+    // TILEMODE == 0 blank *PAPER_SPACE must remain blank (0 viewports, 0 lines), while *Paper_Space0 still synthesizes!
+    doc.header.tilemode = 0;
+    let layouts_t0 = vectorize_document(&doc).expect("vectorize R16 tilemode=0");
+    let (_, p1_t0, _) =
+        XcfScene::decode_with_analytic(&layouts_t0[1].xcf_raw_bytes).expect("decode Layout1 t0");
+    assert_eq!(
+        p1_t0.viewports.len(),
+        0,
+        "TILEMODE==0 intentionally blank *Paper_Space must not synthesize a Model viewport"
+    );
+    assert!(p1_t0.lines.is_empty());
+    let (_, p2_t0, _) =
+        XcfScene::decode_with_analytic(&layouts_t0[2].xcf_raw_bytes).expect("decode Layout2 t0");
+    assert_eq!(
+        p2_t0.viewports.len(),
+        1,
+        "non-primary *Paper_Space0 must still synthesize default viewport even under TILEMODE==0"
+    );
+}
+
+#[test]
+fn r16_paper_viewport_synthesis_guards_off_viewport_mm_paper_size_depth_cache_and_lwpoly_elev() {
+    // 1. Explicit turned-OFF Viewport (viewport_id > 1, active: false) must NOT be replaced with
+    //    a synthesized Model viewport.
+    // 2. Small `paper_size` (40x30 mm, without `lim_min/lim_max`) must stay in mm (NOT x25.4).
+    // 3. Depth-truncated nested block lookup at depth=3 must NOT poison top-level depth=0 lookup.
+    // 4. `LwPolyline` with non-zero `elevation` + tilted `extrusion = [1,0,0]` must center the
+    //    synthesized viewport at WCS x = elevation (not 0).
+    let mut doc = CadDocument::new("dxf");
+    doc.header.tilemode = 1;
+
+    // Nested block chain: D0 -> D1 -> D2 -> D3 -> D4 (far geometry at x = [5000, 6000]).
+    doc.blocks.insert(
+        "D4".to_string(),
+        CadBlock {
+            name: "D4".to_string(),
+            base_pt: [0.0; 3],
+            entities: vec![make_entity(
+                10,
+                CadEntityKind::Line {
+                    start: [5_000.0, 0.0, 0.0],
+                    end: [6_000.0, 100.0, 0.0],
+                },
+            )],
+        },
+    );
+    for (parent, child, h) in [
+        ("D3", "D4", 11),
+        ("D2", "D3", 12),
+        ("D1", "D2", 13),
+        ("D0", "D1", 14),
+    ] {
+        doc.blocks.insert(
+            parent.to_string(),
+            CadBlock {
+                name: parent.to_string(),
+                base_pt: [0.0; 3],
+                entities: vec![make_entity(
+                    h,
+                    CadEntityKind::Insert {
+                        block_name: child.to_string(),
+                        ins_pt: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        rotation_rad: 0.0,
+                        num_cols: 1,
+                        num_rows: 1,
+                        col_spacing: 0.0,
+                        row_spacing: 0.0,
+                        attribs: Vec::new(),
+                    },
+                )],
+            },
+        );
+    }
+
+    let model_ents = vec![
+        // Visit D0 first so D3 is visited at depth=3 (where D4 at depth=4 is truncated).
+        make_entity(
+            100,
+            CadEntityKind::Insert {
+                block_name: "D0".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        ),
+        // Then visit D3 directly at depth=0 so D4 at depth=1 MUST be included!
+        make_entity(
+            101,
+            CadEntityKind::Insert {
+                block_name: "D3".to_string(),
+                ins_pt: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                rotation_rad: 0.0,
+                num_cols: 1,
+                num_rows: 1,
+                col_spacing: 0.0,
+                row_spacing: 0.0,
+                attribs: Vec::new(),
+            },
+        ),
+    ];
+
+    doc.layout_meta.insert(
+        "SMALLMM".to_string(),
+        xcad_dwg_sandbox::CadLayoutMeta {
+            paper_size: Some([40.0, 30.0]),
+            plot_paper_units: Some(0),
+            lim_min: None,
+            lim_max: None,
+            ext_min: None,
+            ext_max: None,
+        },
+    );
+
+    let mut off_vp = make_entity(
+        200,
+        CadEntityKind::Viewport(xcad_dwg_sandbox::CadViewport {
+            id: 2,
+            active: false,
+            status_flags: 0,
+            paper_center: [100.0, 100.0],
+            paper_size: [150.0, 100.0],
+            model_target: [0.0, 0.0, 0.0],
+            view_dir: [0.0, 0.0, 1.0],
+            view_center_dcs: [0.0, 0.0],
+            view_height_dcs: 100.0,
+            view_twist_rad: 0.0,
+            frozen_layers: Vec::new(),
+            clip_polygon: Vec::new(),
+        }),
+    );
+    off_vp.common.in_paper_space = true;
+    off_vp.common.layout_name = "ExplicitOff".to_string();
+
+    doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: model_ents,
+        },
+        CadLayout {
+            name: "ExplicitOff".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: vec![off_vp],
+        },
+        CadLayout {
+            name: "SmallMm".to_string(),
+            block_name: "*Paper_Space0".to_string(),
+            is_paper: true,
+            tab_order: 2,
+            entities: Vec::new(),
+        },
+    ];
+
+    let layouts = vectorize_document(&doc).expect("vectorize guard test");
+
+    // Guard 1: explicit turned-off viewport must remain blank (0 active viewports, 0 lines).
+    let (_, off_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[1].xcf_raw_bytes).expect("decode ExplicitOff");
+    assert_eq!(
+        off_scene.viewports.len(),
+        0,
+        "layout with explicit turned-off viewport (id > 1) must not synthesize a default Model view"
+    );
+    assert!(off_scene.lines.is_empty());
+
+    // Guard 2 & 3: SmallMm stays 40x30 mm (not 1016x762 mm) AND projects D4 from depth-safe cache!
+    let (_, mm_scene, _) =
+        XcfScene::decode_with_analytic(&layouts[2].xcf_raw_bytes).expect("decode SmallMm");
+    assert_eq!(mm_scene.viewports.len(), 1);
+    let mm_ext = mm_scene.head.wcs_extents;
+    assert!(
+        (mm_ext[2] - mm_ext[0] - 40.0).abs() < 0.5 && (mm_ext[3] - mm_ext[1] - 30.0).abs() < 0.5,
+        "paper_size [40, 30] mm must never be multiplied by 25.4, got {mm_ext:?}"
+    );
+    assert!(
+        !mm_scene.lines.is_empty(),
+        "depth-safe block cache must include D4 geometry under top-level D3 insert"
+    );
+    let mm_vcx = mm_scene.viewports[0].view_center_dcs[0];
+    assert!(
+        (mm_vcx - 5_500.0).abs() < 10.0,
+        "depth-safe block cache must center synthesized viewport on D4 [5000..6000], got {mm_vcx}"
+    );
+
+    // Guard 4: LwPolyline with non-zero elevation + extrusion=[1,0,0] centers synthesized viewport
+    // at WCS x = elevation (5000.0) so its lines actually project inside the synthesized viewport.
+    let mut elev_doc = CadDocument::new("dxf");
+    elev_doc.header.tilemode = 1;
+    let mut lw = make_entity(
+        300,
+        CadEntityKind::LwPolyline {
+            closed: true,
+            plinegen: false,
+            elevation: 5_000.0,
+            const_width: 0.0,
+            vertices: vec![
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 100.0,
+                    y: 0.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 100.0,
+                    y: 100.0,
+                    bulge: 0.0,
+                },
+                CadPolylineVertex {
+                    x: 0.0,
+                    y: 100.0,
+                    bulge: 0.0,
+                },
+            ],
+        },
+    );
+    lw.common.extrusion = [1.0, 0.0, 0.0];
+    elev_doc.layouts = vec![
+        CadLayout {
+            name: "Model".to_string(),
+            block_name: "*Model_Space".to_string(),
+            is_paper: false,
+            tab_order: 0,
+            entities: vec![lw],
+        },
+        CadLayout {
+            name: "Layout1".to_string(),
+            block_name: "*Paper_Space".to_string(),
+            is_paper: true,
+            tab_order: 1,
+            entities: Vec::new(),
+        },
+    ];
+    let elev_layouts = vectorize_document(&elev_doc).expect("vectorize elev test");
+    let (_, elev_paper, _) =
+        XcfScene::decode_with_analytic(&elev_layouts[1].xcf_raw_bytes).expect("decode elev paper");
+    assert_eq!(elev_paper.viewports.len(), 1);
+    assert!(
+        !elev_paper.lines.is_empty(),
+        "synthesized viewport must use LwPolyline elevation in OCS->WCS transform so lines project inside viewport"
+    );
+    let vp_tx = elev_paper.viewports[0].view_center_dcs[0];
+    assert!(
+        (vp_tx - 5_000.0).abs() < 10.0,
+        "expected synthesized viewport view_center_dcs.x near elevation 5000.0, got {vp_tx}"
+    );
+}
