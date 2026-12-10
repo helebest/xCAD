@@ -198,6 +198,12 @@ pub struct DecodedLayout {
     pub name: String,
     pub tab_order: i16,
     pub block_header_handle: u64,
+    pub paper_size: Option<[f64; 2]>,
+    pub plot_paper_units: Option<u8>,
+    pub lim_min: Option<[f64; 2]>,
+    pub lim_max: Option<[f64; 2]>,
+    pub ext_min: Option<[f64; 2]>,
+    pub ext_max: Option<[f64; 2]>,
 }
 
 #[derive(Clone, Debug)]
@@ -248,6 +254,8 @@ pub struct DwgObjectStore {
     pub dictionaries: HashMap<u64, Vec<(String, u64)>>,
     pub spatial_filters: HashMap<u64, DecodedSpatialFilter>,
     pub xrecords: HashMap<u64, Vec<XrecordEntry>>,
+    /// Total handle entries whose object frame opened cleanly with a matching handle.
+    pub recognized_object_count: usize,
 }
 
 impl DwgObjectStore {
@@ -1250,14 +1258,28 @@ fn decode_layout(
         .dat
         .read_text(release, frame.str_dat.as_mut(), legacy_enc)?;
     let _plot_flags = frame.dat.read_bs()?;
-    for _ in 0..6 {
-        let _ = frame.dat.read_bd()?; // margins + paper_width/height
-    }
+    let _left_margin = frame.dat.read_bd()?;
+    let _bottom_margin = frame.dat.read_bd()?;
+    let _right_margin = frame.dat.read_bd()?;
+    let _top_margin = frame.dat.read_bd()?;
+    let paper_w = frame.dat.read_bd()?;
+    let paper_h = frame.dat.read_bd()?;
+    let paper_size =
+        if paper_w.is_finite() && paper_h.is_finite() && paper_w > 1.0e-6 && paper_h > 1.0e-6 {
+            Some([paper_w, paper_h])
+        } else {
+            None
+        };
     let _canonical_media = frame
         .dat
         .read_text(release, frame.str_dat.as_mut(), legacy_enc)?;
     let _plot_origin = frame.dat.read_2bd()?;
-    let _plot_paper_unit = frame.dat.read_bs()?;
+    let plot_paper_unit_raw = frame.dat.read_bs()?;
+    let plot_paper_units = if plot_paper_unit_raw <= 2 {
+        Some(plot_paper_unit_raw as u8)
+    } else {
+        None
+    };
     let _plot_rotation_mode = frame.dat.read_bs()?;
     let _plot_type = frame.dat.read_bs()?;
     let _plot_win_ll = frame.dat.read_2bd()?;
@@ -1298,11 +1320,66 @@ fn decode_layout(
         0
     };
 
+    // Optional trailing AcDbLayout geometry fields (limits & extents).
+    let mut lim_min = None;
+    let mut lim_max = None;
+    let mut ext_min = None;
+    let mut ext_max = None;
+    let parse_geom = (|| -> Result<(), SandboxError> {
+        let _layout_flags = frame.dat.read_bs()?;
+        let _ucs_origin = frame.dat.read_3bd()?;
+        let lmin = frame.dat.read_2rd()?;
+        let lmax = frame.dat.read_2rd()?;
+        if lmin[0].is_finite()
+            && lmin[1].is_finite()
+            && lmax[0].is_finite()
+            && lmax[1].is_finite()
+            && lmax[0] > lmin[0] + 1.0e-6
+            && lmax[1] > lmin[1] + 1.0e-6
+            && lmin[0].abs() < 1.0e15
+            && lmax[0].abs() < 1.0e15
+            && lmin[1].abs() < 1.0e15
+            && lmax[1].abs() < 1.0e15
+        {
+            lim_min = Some(lmin);
+            lim_max = Some(lmax);
+        }
+        let _ins_pt = frame.dat.read_3bd()?;
+        let _ucs_x = frame.dat.read_3bd()?;
+        let _ucs_y = frame.dat.read_3bd()?;
+        let _elevation = frame.dat.read_bd()?;
+        let _ucs_ortho_type = frame.dat.read_bs()?;
+        let emin = frame.dat.read_3bd()?;
+        let emax = frame.dat.read_3bd()?;
+        if emin[0].is_finite()
+            && emin[1].is_finite()
+            && emax[0].is_finite()
+            && emax[1].is_finite()
+            && emax[0] > emin[0] + 1.0e-6
+            && emax[1] > emin[1] + 1.0e-6
+            && emin[0].abs() < 1.0e15
+            && emax[0].abs() < 1.0e15
+            && emin[1].abs() < 1.0e15
+            && emax[1].abs() < 1.0e15
+        {
+            ext_min = Some([emin[0], emin[1]]);
+            ext_max = Some([emax[0], emax[1]]);
+        }
+        Ok(())
+    })();
+    let _ = parse_geom;
+
     Ok(DecodedLayout {
         handle: frame.handle,
         name,
         tab_order,
         block_header_handle,
+        paper_size,
+        plot_paper_units,
+        lim_min,
+        lim_max,
+        ext_min,
+        ext_max,
     })
 }
 
@@ -1567,6 +1644,7 @@ pub fn decode_non_graphical_objects(
         if frame.handle != map_handle {
             continue;
         }
+        store.recognized_object_count = store.recognized_object_count.saturating_add(1);
         match frame.kind {
             DwgObjectKind::LayerControl => {
                 if store.layer_control_entries.is_empty()

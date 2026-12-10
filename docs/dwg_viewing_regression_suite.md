@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R13`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R16`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 13 DWG/DXF viewing, layout, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R13`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 16 DWG/DXF container, viewing, layout, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R16`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R13`)
+## Verification Matrix (`R01`–`R16`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -27,6 +27,9 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R11` | Vertical `Arrow` upright rotation, world-unit height guard, `%%%` escape & solid shaft | Regression locked | `r11_vertical_arrow_upright_rotation_world_height_percent_escape_and_solid_shaft` | `r11_vertical_arrow_upright_rotation_world_height_percent_escape_and_solid_shaft` | `R04 + R09 + R10 + R11 + R12` E2E spec |
 | `R12` | Vertical-wall `Opening` 2D block binding & explicit room-side horizontal label | Regression locked | `r12_vertical_wall_opening_block2d_and_explicit_room_side_horizontal_label` | `r12_vertical_wall_opening_block2d_and_explicit_room_side_horizontal_label` | `R04 + R09 + R10 + R11 + R12` E2E spec |
 | `R13` | Wide `LWPOLYLINE` on dashed layer (positive native-CAD baseline) | Native baseline preserved | `r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads` | `r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads` | Covered by Layer 1 & Layer 2 deterministic geometry assertions |
+| `R14` | R2004+ incremental container, `AcDb:Handles` microblocks & completeness breaker | Regression locked | `unpack_r2004_handles_incremental_gaps_stale_hdr_offset_and_large_preview`, `decode_handles_handles_microblock_zero_padding_overwrite_and_strict_framing`, `r14_synthetic_incremental_r2004_dwg_recovers_all_entities_and_trips_circuit_breaker` | `r14_incremental_r2004_dwg_uploads_cleanly_and_missing_model_returns_400` | `R14` E2E spec |
+| `R15` | DWG/DXF `DIMENSION COMMON` OCS affine transform (`*Dnnn`) & `encoder_version = 3` | Regression locked | `r15_decode_dimension_parses_r2000_r2010_and_r2018_common_transform`, `r15_dxf_dimension_preserves_clone_ins_pt_ocs_rotation_and_extrusion`, `r15_nested_block_dimension_transform_closes_coordinates` | `r15_nested_block_dimension_positions_lines_and_search_inside_plan` | `R15 + R16` E2E spec |
+| `R16` | Multi-anonymous `*Paper_Space`, strict `$PEXT`, multi-sheet extents & uninitialized default Paper viewport | Regression locked | `r16_dwg_disambiguates_duplicate_paper_space_blocks_strict_pext_and_layout_meta`, `r16_dxf_parses_tilemode_strict_pext_and_layout_plot_limits_extents`, `r16_multi_sheet_insert_strip_extents_and_uninitialized_paper_viewport_synthesis` | `r16_uninitialized_paper_layout_normalizes_imperial_sheet_and_synthesizes_viewport` | `R15 + R16` E2E spec |
 
 ---
 
@@ -131,6 +134,28 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - A wide `LWPOLYLINE` (`const_width = 16.0`, length `2000.0`) on a `DASH` layer (`pattern_length = 175.0`, `[125.0, -50.0]`).
 - **Mathematical & Rendering Invariants**:
   - Preserves native CAD dashed-ribbon semantics: emits multiple discrete dashed `TRI0` quads separated by hollow negative gaps (total triangulated area matches the `125 / 175` dash duty cycle rather than degrading into a single solid continuous rectangle).
+
+### `R14` — R2004+ Incremental-Save Container, `AcDb:Handles` Split Microblocks & Completeness Circuit Breaker
+- **Input Conditions**:
+  - Synthetic `AC1024` paginated containers carrying negative free-space gaps in `Section Page Map`, `lastSectionId < sectionMapId`, `pageNumber > sectionArraySize`, stale 32-bit data-page header `startOffset` vs authoritative 64-bit `Section Info` `startOffset`, `31,744 B` `AcDb:Preview` (`> 0x7400`), `AcDb:Handles` split microblocks with `0x00` tail padding, cross-block handle offset overwrites, 64-bit `MC` offsets, and ODA CRC-16 (`seed = 0xC0C1`, poly `0xA001`).
+  - Corrupt containers with bad CRC-16, missing `bsz == 2` terminator, non-zero tail bytes, truncated `(UMC, MC)` pairs, missing `*Model_Space`, or `>= 50` handles with `< 5%` recognized objects.
+- **Mathematical & Rendering Invariants**:
+  - Valid incremental containers unpack losslessly (`DEFAULT_MAX_DECOMP_BYTES = 512 MiB`) and recover the exact latest overwritten entity offsets.
+  - Corrupt or incomplete containers fail closed (`SandboxError::MalformedInput` / HTTP `400 Bad Request`) without persisting partial layouts.
+
+### `R15` — DWG/DXF `DIMENSION COMMON` Anonymous Block (`*Dnnn`) OCS Affine Transform
+- **Input Conditions**:
+  - Binary DWG (`R2000`, `R2010`, `R2018`) and DXF `DIMENSION` entities inside nested blocks carrying non-zero `clone_ins_pt` (`12/22/32`), `ins_rotation` (`54` degrees -> radians), `extrusion` (`210/220/230`), and (in DWG) `ins_scale` with `0.0 -> 1.0` component guard, alongside non-zero `horiz_dir` (`51`) and `actual_measurement` (`42`).
+- **Mathematical & Rendering Invariants**:
+  - `*Dnnn` block geometry is transformed via `M_parent * M_ocs * T(clone_ins_pt) * R_z(ins_rotation) * S(ins_scale) * T(-base_pt)` with zero confusion from `horiz_dir` (`51`) or DXF `actual_measurement` (`42`), closing dimension lines and `SRH0` text inside the host plan frame (`CURRENT_XCF_ENCODER_VERSION = 3`).
+
+### `R16` — Multi-Anonymous `*Paper_Space` Disambiguation, Multi-Sheet Robust Extents & Uninitialized Paper Space Default Viewport
+- **Input Conditions**:
+  - DWG files with duplicate anonymous `*Paper_Space` block headers, zero-span `$PEXTMIN/$PEXTMAX = [0, 0, 0]`, `$TILEMODE` (`0` vs `1`), `LAYOUT` plot/limits/extents metadata (including Imperial `12×9 in` `PLIMMAX`), and multi-sheet horizontal `INSERT` strips spanning `~2.01 km` alongside `19.58 km` isolated outliers.
+- **Mathematical & Rendering Invariants**:
+  - Duplicate anonymous `*Paper_Space` blocks disambiguate to `*Paper_Space#<handle:x>` without overwriting `doc.blocks`.
+  - Zero-span `$PEXTMIN/$PEXTMAX` normalizes to `None`; multi-sheet horizontal `INSERT` strips retain all sheets while rejecting distant outliers (`R01` & `R07` zero regression).
+  - Uninitialized `0`-viewport Paper Space layouts normalize Imperial `12×9 in` limits to `304.8×228.6 mm` and synthesize 1 centered default Model viewport (`0.88×` inset or valid `±25%` `ext_min..ext_max`, `1.02×` robust Model fit), while preserving intentionally blank `TILEMODE == 0` `*PAPER_SPACE` sheets.
 
 ---
 

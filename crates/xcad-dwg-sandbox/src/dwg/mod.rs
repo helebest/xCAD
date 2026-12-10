@@ -19,8 +19,8 @@ pub use entities::{
 };
 
 use crate::ir::{
-    CadBlock, CadComplexLinetypeElement, CadDocument, CadLayer, CadLayout, CadLinetype,
-    CadLinetypeElement, CadTextStyle, CadTextStyleMeta, SandboxError,
+    CadBlock, CadComplexLinetypeElement, CadDocument, CadLayer, CadLayout, CadLayoutMeta,
+    CadLinetype, CadLinetypeElement, CadTextStyle, CadTextStyleMeta, SandboxError,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -212,6 +212,30 @@ pub fn parse_dwg_bytes(
         deadline,
         &mut remaining_decode_bytes,
     )?;
+
+    // Completeness circuit breaker: reject partially decoded / orphaned containers rather than
+    // silently emitting an empty or corrupted document.
+    if !container.objects_section.is_empty() {
+        let has_model_space = store
+            .blocks
+            .iter()
+            .any(|bh| bh.name.eq_ignore_ascii_case("*Model_Space"));
+        if !has_model_space {
+            return Err(SandboxError::MalformedInput(
+                "DWG objects section is missing required *Model_Space block header".into(),
+            ));
+        }
+        let total_handles = handles
+            .map
+            .len()
+            .saturating_add(handles.invalid_offset_count);
+        if total_handles >= 50 && store.recognized_object_count.saturating_mul(20) < total_handles {
+            return Err(SandboxError::MalformedInput(format!(
+                "DWG partial decode circuit breaker triggered ({} of {} handles recognized, {} out-of-range offsets)",
+                store.recognized_object_count, total_handles, handles.invalid_offset_count
+            )));
+        }
+    }
 
     let mut doc = CadDocument::new("dwg");
     doc.layers.clear();
@@ -410,18 +434,27 @@ pub fn parse_dwg_bytes(
         .map(|l| (l.block_header_handle, l))
         .collect();
 
+    let mut seen_paper_space_keys: HashSet<String> = HashSet::new();
+
     for (block_idx, bh) in store.blocks.iter().enumerate() {
         decode_budget.check_deadline("DWG block assembly")?;
         if bh.name.is_empty() {
             continue;
         }
-        let blk_key = objects::format_block_key(&bh.name, bh.anonymous, bh.handle);
+        let is_model_block = bh.name.eq_ignore_ascii_case("*Model_Space");
+        let is_paper_block = bh.name.to_ascii_uppercase().starts_with("*PAPER_SPACE");
+        let mut blk_key = objects::format_block_key(&bh.name, bh.anonymous, bh.handle);
+        if is_paper_block {
+            let upper = blk_key.to_ascii_uppercase();
+            if !seen_paper_space_keys.insert(upper) && bh.handle != 0 {
+                blk_key = format!("{}#{:x}", bh.name, bh.handle);
+                seen_paper_space_keys.insert(blk_key.to_ascii_uppercase());
+            }
+        }
         if bh.handle != 0 {
             doc.block_handle_names.insert(bh.handle, blk_key.clone());
         }
 
-        let is_model_block = bh.name.eq_ignore_ascii_case("*Model_Space");
-        let is_paper_block = bh.name.to_ascii_uppercase().starts_with("*PAPER_SPACE");
         let layout_rec = store
             .layouts
             .get(&bh.layout_handle)
@@ -461,6 +494,23 @@ pub fn parse_dwg_bytes(
         )?;
 
         if is_layout {
+            if let Some(lrec) = layout_rec {
+                let meta = CadLayoutMeta {
+                    paper_size: lrec.paper_size,
+                    plot_paper_units: lrec.plot_paper_units,
+                    lim_min: lrec.lim_min,
+                    lim_max: lrec.lim_max,
+                    ext_min: lrec.ext_min,
+                    ext_max: lrec.ext_max,
+                };
+                doc.layout_meta
+                    .insert(blk_key.to_ascii_uppercase(), meta.clone());
+                if !layout_name.is_empty() {
+                    doc.layout_meta
+                        .entry(layout_name.to_ascii_uppercase())
+                        .or_insert(meta);
+                }
+            }
             let layout_clone_bytes: usize = block_entities
                 .iter()
                 .map(entities::estimate_entity_heap_bytes)
@@ -1224,5 +1274,770 @@ mod tests {
             .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
             .count();
         assert_eq!(line_count, 4);
+    }
+
+    #[test]
+    fn r14_synthetic_incremental_r2004_dwg_recovers_all_entities_and_trips_circuit_breaker() {
+        use super::header_classes::oda_crc16;
+
+        struct Bw {
+            buf: Vec<u8>,
+            bits: usize,
+        }
+        impl Bw {
+            fn new() -> Self {
+                Self {
+                    buf: Vec::new(),
+                    bits: 0,
+                }
+            }
+            fn bit(&mut self, b: bool) {
+                if self.bits.is_multiple_of(8) {
+                    self.buf.push(0);
+                }
+                if b {
+                    self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+                }
+                self.bits += 1;
+            }
+            fn u(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.bit(((v >> i) & 1) != 0);
+                }
+            }
+            fn rc(&mut self, v: u8) {
+                self.u(u64::from(v), 8);
+            }
+            fn rs(&mut self, v: u16) {
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+            fn bs(&mut self, v: u16) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v == 256 {
+                    self.u(3, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    self.rs(v);
+                }
+            }
+            fn bl(&mut self, v: u32) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.u(2, 2);
+                } else if v == 1.0 {
+                    self.u(1, 2);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn rd(&mut self, v: f64) {
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+            fn bot(&mut self, v: u16) {
+                self.u(0, 2);
+                self.rc(v as u8);
+            }
+            fn tu(&mut self, s: &str) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                self.bs(units.len() as u16);
+                for u in units {
+                    self.rs(u);
+                }
+            }
+            fn append_bits(&mut self, other: &Bw) {
+                for i in 0..other.bits {
+                    let b = (other.buf[i >> 3] >> (7 - (i & 7))) & 1;
+                    self.bit(b != 0);
+                }
+            }
+        }
+        let pack_obj = |dat: &Bw, str_opt: Option<&Bw>, hdl: &Bw| -> Vec<u8> {
+            let mut body = Bw::new();
+            body.append_bits(dat);
+            if let Some(sb) = str_opt {
+                body.append_bits(sb);
+                body.rs(sb.bits as u16);
+                body.bit(true);
+            } else {
+                body.bit(false);
+            }
+            let bitsize = body.bits;
+            body.append_bits(hdl);
+            let total_bytes = body.bits.div_ceil(8);
+            let hdl_bits = total_bytes * 8 - bitsize;
+            let mut raw = body.buf;
+            raw.resize(total_bytes, 0);
+            let mut out = Vec::new();
+            out.extend_from_slice(&(total_bytes as u16).to_le_bytes());
+            out.push(hdl_bits as u8);
+            out.extend_from_slice(&raw);
+            out
+        };
+        let encode_umc = |mut v: u64| -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                if v < 0x80 {
+                    out.push(v as u8);
+                    break;
+                }
+                out.push(((v & 0x7F) as u8) | 0x80);
+                v >>= 7;
+            }
+            out
+        };
+        let encode_mc = |v: i64| -> Vec<u8> {
+            let neg = v < 0;
+            let mut mag = v.unsigned_abs();
+            let mut out = Vec::new();
+            loop {
+                if mag < 0x40 {
+                    out.push((mag as u8) | if neg { 0x40 } else { 0 });
+                    break;
+                }
+                out.push(((mag & 0x7F) as u8) | 0x80);
+                mag >>= 7;
+            }
+            out
+        };
+        let push_handle_block = |dst: &mut Vec<u8>, body: &[u8]| {
+            let start = dst.len();
+            let bsz = (2 + body.len()) as u16;
+            dst.extend_from_slice(&bsz.to_be_bytes());
+            dst.extend_from_slice(body);
+            let crc = oda_crc16(&dst[start..], 0xC0C1);
+            dst.extend_from_slice(&crc.to_be_bytes());
+        };
+        let make_block_header = |handle: u8, name: &str, owned: &[u8]| -> Vec<u8> {
+            let mut d = Bw::new();
+            d.bot(49);
+            d.rc(0x01);
+            d.rc(handle);
+            d.bs(0);
+            d.bl(0);
+            d.bit(true);
+            d.bs(0);
+            for _ in 0..5 {
+                d.bit(false);
+            }
+            d.bl(owned.len() as u32);
+            d.bd(0.0);
+            d.bd(0.0);
+            d.bd(0.0);
+            d.rc(0);
+            d.bl(0);
+            d.bs(0);
+            d.bit(true);
+            d.rc(0);
+            let mut s = Bw::new();
+            s.tu(name);
+            s.tu("");
+            s.tu("");
+            let mut h = Bw::new();
+            h.rc(0x41);
+            h.rc(0x01);
+            h.rc(0x00);
+            h.rc(0x00);
+            for &oh in owned {
+                h.rc(0x41);
+                h.rc(oh);
+            }
+            h.rc(0x00);
+            h.rc(0x00);
+            pack_obj(&d, Some(&s), &h)
+        };
+        let make_line = |handle: u8, x1: f64, y1: f64, x2: f64, y2: f64| -> Vec<u8> {
+            let mut d = Bw::new();
+            d.bot(19);
+            d.rc(0x01);
+            d.rc(handle);
+            d.bs(0);
+            d.bit(false);
+            d.u(2, 2);
+            d.bl(0);
+            d.bit(true);
+            d.bs(256);
+            d.bd(1.0);
+            d.u(0, 2);
+            d.u(0, 2);
+            d.u(0, 2);
+            d.rc(0);
+            d.bit(false);
+            d.bit(false);
+            d.bit(false);
+            d.bs(0);
+            d.rc(29);
+            d.bit(true);
+            d.rd(x1);
+            d.u(3, 2);
+            d.rd(x2);
+            d.rd(y1);
+            d.u(3, 2);
+            d.rd(y2);
+            d.bit(true);
+            d.bit(true);
+            let mut h = Bw::new();
+            h.rc(0x41);
+            h.rc(0x10);
+            pack_obj(&d, None, &h)
+        };
+
+        let header_sec = b"NO_HEADER_SENTINEL".to_vec();
+
+        // Case A: Non-empty objects_section missing `*Model_Space` (only `*Paper_Space0`) must Fail-Closed!
+        let pspace_only_objs = make_block_header(0x21, "*Paper_Space0", &[]);
+        let mut pspace_only_hdls = Vec::new();
+        push_handle_block(&mut pspace_only_hdls, &[0x21, 0x00]);
+        push_handle_block(&mut pspace_only_hdls, &[]);
+        let missing_model_dwg = container_r2004::tests::build_synthetic_r2004_container(
+            &[
+                ("AcDb:Header", header_sec.clone()),
+                ("AcDb:Handles", pspace_only_hdls),
+                ("AcDb:AcDbObjects", pspace_only_objs),
+            ],
+            false,
+            false,
+        );
+        assert!(
+            matches!(
+                parse_dwg_bytes(&missing_model_dwg, &DwgSandboxConfig::default()),
+                Err(SandboxError::MalformedInput(_))
+            ),
+            "non-empty objects section missing *Model_Space must trip completeness circuit breaker"
+        );
+
+        // Case B: >= 50 handles where < 5% decode cleanly (1 valid *Model_Space + 59 corrupt offsets)
+        // must trip the partial-decode circuit breaker.
+        let mut partial_objs = make_block_header(0x20, "*Model_Space", &[]);
+        partial_objs.extend_from_slice(&[0xFFu8; 64]); // garbage tail
+        let mut partial_body = Vec::new();
+        // Handle 0x20 -> offset 0 (valid)
+        partial_body.extend_from_slice(&encode_umc(0x20));
+        partial_body.extend_from_slice(&encode_mc(0));
+        // 59 handles pointing into garbage byte at offset `partial_objs.len() - 1`
+        let bad_off = (partial_objs.len() - 1) as i64;
+        let mut prev_off = 0i64;
+        for _ in 0..59 {
+            partial_body.extend_from_slice(&encode_umc(1));
+            partial_body.extend_from_slice(&encode_mc(bad_off - prev_off));
+            prev_off = bad_off;
+        }
+        let mut partial_hdls = Vec::new();
+        push_handle_block(&mut partial_hdls, &partial_body);
+        push_handle_block(&mut partial_hdls, &[]);
+        let partial_dwg = container_r2004::tests::build_synthetic_r2004_container(
+            &[
+                ("AcDb:Header", header_sec.clone()),
+                ("AcDb:Handles", partial_hdls),
+                ("AcDb:AcDbObjects", partial_objs),
+            ],
+            false,
+            false,
+        );
+        assert!(
+            matches!(
+                parse_dwg_bytes(&partial_dwg, &DwgSandboxConfig::default()),
+                Err(SandboxError::MalformedInput(_))
+            ),
+            "handles >= 50 with < 5% recognized objects must trip circuit breaker"
+        );
+
+        // Case C: Valid incremental DWG with overwritten handle offset + 0x00 microblock padding
+        // matches compact baseline identically.
+        let ms_rec = make_block_header(0x20, "*Model_Space", &[0x30]);
+        let old_line = make_line(0x30, 0.0, 0.0, 10.0, 0.0);
+        let new_line = make_line(0x30, 5.0, 6.0, 55.0, 66.0);
+        let mut objs = Vec::new();
+        objs.extend_from_slice(&ms_rec);
+        let old_off = objs.len() as i64;
+        objs.extend_from_slice(&old_line);
+        let new_off = objs.len() as i64;
+        objs.extend_from_slice(&new_line);
+
+        let mut inc_hdls = Vec::new();
+        // Microblock 1: 0x20 -> 0, 0x30 -> old_off, plus 2 bytes of 0x00 tail padding.
+        let mut b1 = Vec::new();
+        b1.extend_from_slice(&encode_umc(0x20));
+        b1.extend_from_slice(&encode_mc(0));
+        b1.extend_from_slice(&encode_umc(0x10));
+        b1.extend_from_slice(&encode_mc(old_off));
+        b1.extend_from_slice(&[0x00, 0x00]);
+        push_handle_block(&mut inc_hdls, &b1);
+        // Microblock 2: overwrites 0x30 -> new_off!
+        let mut b2 = Vec::new();
+        b2.extend_from_slice(&encode_umc(0x30));
+        b2.extend_from_slice(&encode_mc(new_off));
+        push_handle_block(&mut inc_hdls, &b2);
+        push_handle_block(&mut inc_hdls, &[]);
+
+        let inc_dwg = container_r2004::tests::build_synthetic_r2004_container(
+            &[
+                ("AcDb:Header", header_sec),
+                ("AcDb:Handles", inc_hdls),
+                ("AcDb:AcDbObjects", objs),
+            ],
+            true,
+            false,
+        );
+        let doc = parse_dwg_bytes(&inc_dwg, &DwgSandboxConfig::default())
+            .expect("incremental overwrite DWG must parse cleanly");
+        let model = doc.layouts.iter().find(|l| !l.is_paper).expect("Model");
+        assert!(
+            model.entities.iter().any(|e| matches!(
+                e.kind,
+                CadEntityKind::Line { start, end }
+                if (start[0] - 5.0).abs() < 1e-9 && (end[0] - 55.0).abs() < 1e-9
+            )),
+            "expected overwritten LINE (5,6)->(55,66), got {:?}",
+            model.entities
+        );
+    }
+
+    #[test]
+    fn r16_dwg_disambiguates_duplicate_paper_space_blocks_strict_pext_and_layout_meta() {
+        use super::header_classes::oda_crc16;
+
+        struct Bw {
+            buf: Vec<u8>,
+            bits: usize,
+        }
+        impl Bw {
+            fn new() -> Self {
+                Self {
+                    buf: Vec::new(),
+                    bits: 0,
+                }
+            }
+            fn bit(&mut self, b: bool) {
+                if self.bits.is_multiple_of(8) {
+                    self.buf.push(0);
+                }
+                if b {
+                    self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+                }
+                self.bits += 1;
+            }
+            fn u(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.bit(((v >> i) & 1) != 0);
+                }
+            }
+            fn rc(&mut self, v: u8) {
+                self.u(u64::from(v), 8);
+            }
+            fn rs(&mut self, v: u16) {
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+            fn bs(&mut self, v: u16) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v == 256 {
+                    self.u(3, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    self.rs(v);
+                }
+            }
+            fn bl(&mut self, v: u32) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.u(2, 2);
+                } else if v == 1.0 {
+                    self.u(1, 2);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bot(&mut self, v: u16) {
+                self.u(0, 2);
+                self.rc(v as u8);
+            }
+            fn tu(&mut self, s: &str) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                self.bs(units.len() as u16);
+                for u in units {
+                    self.rs(u);
+                }
+            }
+            fn append_bits(&mut self, other: &Bw) {
+                for i in 0..other.bits {
+                    let b = (other.buf[i >> 3] >> (7 - (i & 7))) & 1;
+                    self.bit(b != 0);
+                }
+            }
+        }
+        let pack_obj = |dat: &Bw, str_opt: Option<&Bw>, hdl: &Bw| -> Vec<u8> {
+            let mut body = Bw::new();
+            body.append_bits(dat);
+            if let Some(sb) = str_opt {
+                body.append_bits(sb);
+                body.rs(sb.bits as u16);
+                body.bit(true);
+            } else {
+                body.bit(false);
+            }
+            let bitsize = body.bits;
+            body.append_bits(hdl);
+            let total_bytes = body.bits.div_ceil(8);
+            let hdl_bits = total_bytes * 8 - bitsize;
+            let mut raw = body.buf;
+            raw.resize(total_bytes, 0);
+            let mut out = Vec::new();
+            out.extend_from_slice(&(total_bytes as u16).to_le_bytes());
+            out.push(hdl_bits as u8);
+            out.extend_from_slice(&raw);
+            out
+        };
+        let make_bh = |handle: u8, name: &str| -> Vec<u8> {
+            let mut d = Bw::new();
+            d.bot(49);
+            d.rc(0x01);
+            d.rc(handle);
+            d.bs(0);
+            d.bl(0);
+            d.bit(true);
+            d.bs(0);
+            d.bit(true); // anonymous
+            for _ in 0..4 {
+                d.bit(false);
+            }
+            d.bl(0);
+            d.bd(0.0);
+            d.bd(0.0);
+            d.bd(0.0);
+            d.rc(0);
+            d.bl(0);
+            d.bs(0);
+            d.bit(true);
+            d.rc(0);
+            let mut s = Bw::new();
+            s.tu(name);
+            s.tu("");
+            s.tu("");
+            let mut h = Bw::new();
+            h.rc(0x41);
+            h.rc(0x01);
+            h.rc(0x00);
+            h.rc(0x00);
+            h.rc(0x00);
+            h.rc(0x00);
+            pack_obj(&d, Some(&s), &h)
+        };
+
+        let ms = make_bh(0x20, "*Model_Space");
+        let ps1 = make_bh(0x21, "*Paper_Space");
+        let ps2 = make_bh(0x22, "*Paper_Space"); // duplicate anonymous *Paper_Space!
+        let mut objs = Vec::new();
+        objs.extend_from_slice(&ms);
+        let o1 = objs.len();
+        objs.extend_from_slice(&ps1);
+        let o2 = objs.len();
+        objs.extend_from_slice(&ps2);
+
+        let encode_mc = |v: i64| -> Vec<u8> {
+            let neg = v < 0;
+            let mut mag = v.unsigned_abs();
+            let mut out = Vec::new();
+            loop {
+                if mag < 0x40 {
+                    out.push((mag as u8) | if neg { 0x40 } else { 0 });
+                    break;
+                }
+                out.push(((mag & 0x7F) as u8) | 0x80);
+                mag >>= 7;
+            }
+            out
+        };
+        let mut hbody = Vec::new();
+        hbody.push(0x20);
+        hbody.push(0x00);
+        hbody.push(0x01);
+        hbody.extend_from_slice(&encode_mc(o1 as i64));
+        hbody.push(0x01);
+        hbody.extend_from_slice(&encode_mc((o2 - o1) as i64));
+        let mut hsec = Vec::new();
+        let bsz = (2 + hbody.len()) as u16;
+        hsec.extend_from_slice(&bsz.to_be_bytes());
+        hsec.extend_from_slice(&hbody);
+        let crc = oda_crc16(&hsec, 0xC0C1);
+        hsec.extend_from_slice(&crc.to_be_bytes());
+        let term_start = hsec.len();
+        hsec.extend_from_slice(&2u16.to_be_bytes());
+        let tcrc = oda_crc16(&hsec[term_start..], 0xC0C1);
+        hsec.extend_from_slice(&tcrc.to_be_bytes());
+
+        let dwg = container_r2004::tests::build_synthetic_r2004_container(
+            &[
+                ("AcDb:Header", b"NO_HEADER_SENTINEL".to_vec()),
+                ("AcDb:Handles", hsec),
+                ("AcDb:AcDbObjects", objs),
+            ],
+            false,
+            false,
+        );
+        let doc = parse_dwg_bytes(&dwg, &DwgSandboxConfig::default()).expect("parse dup pspace");
+        assert!(
+            doc.blocks.contains_key("*Paper_Space"),
+            "primary *Paper_Space block must keep canonical key"
+        );
+        assert!(
+            doc.blocks.contains_key("*Paper_Space#22"),
+            "secondary duplicate *Paper_Space block must disambiguate to *Paper_Space#22, got keys={:?}",
+            doc.blocks.keys().collect::<Vec<_>>()
+        );
+        let paper_layouts: Vec<&str> = doc
+            .layouts
+            .iter()
+            .filter(|l| l.is_paper)
+            .map(|l| l.block_name.as_str())
+            .collect();
+        assert_eq!(paper_layouts.len(), 2);
+        assert!(paper_layouts.contains(&"*Paper_Space"));
+        assert!(paper_layouts.contains(&"*Paper_Space#22"));
+    }
+
+    #[test]
+    fn r14_circuit_breaker_counts_out_of_range_handle_offsets() {
+        use crate::dwg::header_classes::oda_crc16;
+
+        // Construct a valid *Model_Space block header (handle 0x20 at offset 0) plus 98 handles
+        // whose offsets point past objects_section.len(). Even though only 1 valid handle maps
+        // inside objects_section, 1 / (1 + 98) < 5% must trip the completeness circuit breaker.
+        struct Bw {
+            buf: Vec<u8>,
+            bits: usize,
+        }
+        impl Bw {
+            fn new() -> Self {
+                Self {
+                    buf: Vec::new(),
+                    bits: 0,
+                }
+            }
+            fn bit(&mut self, b: bool) {
+                if self.bits.is_multiple_of(8) {
+                    self.buf.push(0);
+                }
+                if b {
+                    self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+                }
+                self.bits += 1;
+            }
+            fn u(&mut self, v: u64, n: usize) {
+                for i in (0..n).rev() {
+                    self.bit(((v >> i) & 1) != 0);
+                }
+            }
+            fn rc(&mut self, v: u8) {
+                self.u(u64::from(v), 8);
+            }
+            fn rs(&mut self, v: u16) {
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+            fn bs(&mut self, v: u16) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    self.rs(v);
+                }
+            }
+            fn bl(&mut self, v: u32) {
+                if v == 0 {
+                    self.u(2, 2);
+                } else if v < 256 {
+                    self.u(1, 2);
+                    self.rc(v as u8);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bd(&mut self, v: f64) {
+                if v == 0.0 {
+                    self.u(2, 2);
+                } else if v == 1.0 {
+                    self.u(1, 2);
+                } else {
+                    self.u(0, 2);
+                    for b in v.to_le_bytes() {
+                        self.rc(b);
+                    }
+                }
+            }
+            fn bot(&mut self, v: u16) {
+                self.u(0, 2);
+                self.rc(v as u8);
+            }
+            fn tu(&mut self, s: &str) {
+                let units: Vec<u16> = s.encode_utf16().collect();
+                self.bs(units.len() as u16);
+                for u in units {
+                    self.rs(u);
+                }
+            }
+            fn append_bits(&mut self, other: &Bw) {
+                for i in 0..other.bits {
+                    let b = (other.buf[i >> 3] >> (7 - (i & 7))) & 1;
+                    self.bit(b != 0);
+                }
+            }
+        }
+
+        let mut dw = Bw::new();
+        dw.bot(49);
+        dw.rc(0x01);
+        dw.rc(0x20);
+        dw.bs(0);
+        dw.bl(0);
+        dw.bit(true);
+        dw.bs(0);
+        for _ in 0..5 {
+            dw.bit(false);
+        }
+        dw.bl(0);
+        dw.bd(0.0);
+        dw.bd(0.0);
+        dw.bd(0.0);
+        dw.rc(0);
+        dw.bl(0);
+        dw.bs(0);
+        dw.bit(true);
+        dw.rc(0);
+        let mut sw = Bw::new();
+        sw.tu("*Model_Space");
+        sw.tu("");
+        sw.tu("");
+        let mut hw = Bw::new();
+        hw.rc(0x41);
+        hw.rc(0x01);
+        hw.rc(0x00);
+        hw.rc(0x00);
+        hw.rc(0x00);
+        hw.rc(0x00);
+
+        let mut body = Bw::new();
+        body.append_bits(&dw);
+        body.append_bits(&sw);
+        body.rs(sw.bits as u16);
+        body.bit(true);
+        let bitsize = body.bits;
+        body.append_bits(&hw);
+        let total_bytes = body.bits.div_ceil(8);
+        let hdl_bits = total_bytes * 8 - bitsize;
+        while body.buf.len() < total_bytes {
+            body.buf.push(0);
+        }
+        let mut objs = Vec::new();
+        objs.extend_from_slice(&(total_bytes as u16).to_le_bytes());
+        objs.push(hdl_bits as u8);
+        objs.extend_from_slice(&body.buf);
+
+        let encode_mc = |val: i64| -> Vec<u8> {
+            let neg = val < 0;
+            let mut mag = val.unsigned_abs();
+            let mut out = Vec::new();
+            loop {
+                if mag < 64 {
+                    let mut b = (mag as u8) & 0x3F;
+                    if neg {
+                        b |= 0x40;
+                    }
+                    out.push(b);
+                    break;
+                }
+                out.push(((mag & 0x7F) as u8) | 0x80);
+                mag >>= 7;
+            }
+            out
+        };
+
+        let mut hbody = Vec::new();
+        // Handle 0x20 -> offset 0 (valid *Model_Space)
+        hbody.push(0x20);
+        hbody.push(0x00);
+        // Handle 0x21 -> offset objs.len() + 100 (out of range!)
+        hbody.push(0x01);
+        hbody.extend_from_slice(&encode_mc((objs.len() + 100) as i64));
+        // 97 more handles with +1 offset delta (all out of range)
+        for _ in 0..97 {
+            hbody.push(0x01);
+            hbody.push(0x01);
+        }
+        let mut hsec = Vec::new();
+        let bsz = (2 + hbody.len()) as u16;
+        hsec.extend_from_slice(&bsz.to_be_bytes());
+        hsec.extend_from_slice(&hbody);
+        let crc = oda_crc16(&hsec, 0xC0C1);
+        hsec.extend_from_slice(&crc.to_be_bytes());
+        let term_start = hsec.len();
+        hsec.extend_from_slice(&2u16.to_be_bytes());
+        let tcrc = oda_crc16(&hsec[term_start..], 0xC0C1);
+        hsec.extend_from_slice(&tcrc.to_be_bytes());
+
+        let dwg = container_r2004::tests::build_synthetic_r2004_container(
+            &[
+                ("AcDb:Header", b"NO_HEADER_SENTINEL".to_vec()),
+                ("AcDb:Handles", hsec),
+                ("AcDb:AcDbObjects", objs),
+            ],
+            false,
+            false,
+        );
+        let err = parse_dwg_bytes(&dwg, &DwgSandboxConfig::default())
+            .expect_err("98 out-of-range handle offsets must trigger circuit breaker");
+        assert!(
+            matches!(err, SandboxError::MalformedInput(ref msg) if msg.contains("circuit breaker")),
+            "expected circuit breaker MalformedInput, got {err:?}"
+        );
     }
 }

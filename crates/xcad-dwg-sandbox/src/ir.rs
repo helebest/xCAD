@@ -110,6 +110,8 @@ pub struct CadHeader {
     pub xclipframe: u8,
     /// `$ATTMODE` system variable (`0` = hide all, `1` = normal, `2` = show all).
     pub attmode: u8,
+    /// `$TILEMODE` system variable (`1` = Model Space active, `0` = Paper Space active).
+    pub tilemode: u8,
     /// Paper-space minimum extents (`$PEXTMIN`), when finite and valid.
     pub pextmin: Option<[f64; 3]>,
     /// Paper-space maximum extents (`$PEXTMAX`), when finite and valid.
@@ -130,6 +132,7 @@ impl Default for CadHeader {
             mirrtext: 0,
             xclipframe: 0,
             attmode: 1,
+            tilemode: 1,
             pextmin: None,
             pextmax: None,
         }
@@ -661,6 +664,23 @@ impl Default for CadSpatialFilter {
     }
 }
 
+/// Extended layout geometry and plot-settings metadata (`LAYOUT` / `PLOTSETTINGS`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CadLayoutMeta {
+    /// Physical paper sheet width and height (`44`/`45` in DXF, `paper_width`/`paper_height` in DWG).
+    pub paper_size: Option<[f64; 2]>,
+    /// Plot paper units (`0` = inches, `1` = millimeters, `2` = pixels).
+    pub plot_paper_units: Option<u8>,
+    /// Layout limits minimum (`10`/`20` in `AcDbLayout`).
+    pub lim_min: Option<[f64; 2]>,
+    /// Layout limits maximum (`11`/`21` in `AcDbLayout`).
+    pub lim_max: Option<[f64; 2]>,
+    /// Layout extents minimum (`14`/`24` in `AcDbLayout`).
+    pub ext_min: Option<[f64; 2]>,
+    /// Layout extents maximum (`15`/`25` in `AcDbLayout`).
+    pub ext_max: Option<[f64; 2]>,
+}
+
 /// Extended metadata for a `STYLE` table entry (fixed height and TrueType family name).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CadTextStyleMeta {
@@ -724,6 +744,8 @@ pub struct CadDocument {
     pub linetype_complex_elements: BTreeMap<String, Vec<Option<CadComplexLinetypeElement>>>,
     /// `LwPolyline` / 2D `Polyline` entity handle -> per-vertex `[start_width, end_width]` pairs.
     pub polyline_vertex_widths: BTreeMap<u64, Vec<[f64; 2]>>,
+    /// Uppercase layout block name (or layout name) -> plot/limits/extents metadata.
+    pub layout_meta: BTreeMap<String, CadLayoutMeta>,
 }
 
 impl CadDocument {
@@ -747,6 +769,7 @@ impl CadDocument {
             style_meta: BTreeMap::new(),
             linetype_complex_elements: BTreeMap::new(),
             polyline_vertex_widths: BTreeMap::new(),
+            layout_meta: BTreeMap::new(),
         }
     }
 

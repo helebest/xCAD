@@ -1798,3 +1798,688 @@ async fn r13_wide_lwpolyline_on_dashed_layer_preserves_native_dashed_quads() {
         "R13 dashed wide polyline must preserve hollow dash gaps (~22,857 vs solid 32,000), got {total_area}"
     );
 }
+
+fn build_r14_synthetic_ac1024_dwg(include_model_space: bool) -> Vec<u8> {
+    use xcad_dwg_sandbox::dwg::container_r2004::unmask_r2004_header;
+    use xcad_dwg_sandbox::dwg::header_classes::oda_crc16;
+
+    fn encode_lz77_literals(raw: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len() + 8);
+        if raw.len() <= 18 {
+            out.push((raw.len() - 3) as u8);
+        } else {
+            out.push(0x00);
+            let mut rem = raw.len() - 18;
+            while rem > 0xFF {
+                out.push(0x00);
+                rem -= 0xFF;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(raw);
+        out.push(0x11);
+        out
+    }
+
+    struct Bw {
+        buf: Vec<u8>,
+        bits: usize,
+    }
+    impl Bw {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                bits: 0,
+            }
+        }
+        fn bit(&mut self, b: bool) {
+            if self.bits.is_multiple_of(8) {
+                self.buf.push(0);
+            }
+            if b {
+                self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+            }
+            self.bits += 1;
+        }
+        fn u(&mut self, v: u64, n: usize) {
+            for i in (0..n).rev() {
+                self.bit(((v >> i) & 1) != 0);
+            }
+        }
+        fn rc(&mut self, v: u8) {
+            self.u(u64::from(v), 8);
+        }
+        fn rs(&mut self, v: u16) {
+            for b in v.to_le_bytes() {
+                self.rc(b);
+            }
+        }
+        fn bs(&mut self, v: u16) {
+            if v == 0 {
+                self.u(2, 2);
+            } else if v == 256 {
+                self.u(3, 2);
+            } else if v < 256 {
+                self.u(1, 2);
+                self.rc(v as u8);
+            } else {
+                self.u(0, 2);
+                self.rs(v);
+            }
+        }
+        fn bl(&mut self, v: u32) {
+            if v == 0 {
+                self.u(2, 2);
+            } else if v < 256 {
+                self.u(1, 2);
+                self.rc(v as u8);
+            } else {
+                self.u(0, 2);
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+        }
+        fn bd(&mut self, v: f64) {
+            if v == 0.0 {
+                self.u(2, 2);
+            } else if v == 1.0 {
+                self.u(1, 2);
+            } else {
+                self.u(0, 2);
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+        }
+        fn rd(&mut self, v: f64) {
+            for b in v.to_le_bytes() {
+                self.rc(b);
+            }
+        }
+        fn bot(&mut self, v: u16) {
+            self.u(0, 2);
+            self.rc(v as u8);
+        }
+        fn tu(&mut self, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.bs(units.len() as u16);
+            for u in units {
+                self.rs(u);
+            }
+        }
+        fn append_bits(&mut self, other: &Bw) {
+            for i in 0..other.bits {
+                let b = (other.buf[i >> 3] >> (7 - (i & 7))) & 1;
+                self.bit(b != 0);
+            }
+        }
+    }
+    let pack_obj = |dat: &Bw, str_opt: Option<&Bw>, hdl: &Bw| -> Vec<u8> {
+        let mut body = Bw::new();
+        body.append_bits(dat);
+        if let Some(sb) = str_opt {
+            body.append_bits(sb);
+            body.rs(sb.bits as u16);
+            body.bit(true);
+        } else {
+            body.bit(false);
+        }
+        let bitsize = body.bits;
+        body.append_bits(hdl);
+        let total_bytes = body.bits.div_ceil(8);
+        let hdl_bits = total_bytes * 8 - bitsize;
+        let mut raw = body.buf;
+        raw.resize(total_bytes, 0);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(total_bytes as u16).to_le_bytes());
+        out.push(hdl_bits as u8);
+        out.extend_from_slice(&raw);
+        out
+    };
+    let make_bh = |handle: u8, name: &str, owned: &[u8]| -> Vec<u8> {
+        let mut d = Bw::new();
+        d.bot(49);
+        d.rc(0x01);
+        d.rc(handle);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        for _ in 0..5 {
+            d.bit(false);
+        }
+        d.bl(owned.len() as u32);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.rc(0);
+        d.bl(0);
+        d.bs(0);
+        d.bit(true);
+        d.rc(0);
+        let mut s = Bw::new();
+        s.tu(name);
+        s.tu("");
+        s.tu("");
+        let mut h = Bw::new();
+        h.rc(0x41);
+        h.rc(0x01);
+        h.rc(0x00);
+        h.rc(0x00);
+        for &oh in owned {
+            h.rc(0x41);
+            h.rc(oh);
+        }
+        h.rc(0x00);
+        h.rc(0x00);
+        pack_obj(&d, Some(&s), &h)
+    };
+    let make_line = |handle: u8, x1: f64, y1: f64, x2: f64, y2: f64| -> Vec<u8> {
+        let mut d = Bw::new();
+        d.bot(19);
+        d.rc(0x01);
+        d.rc(handle);
+        d.bs(0);
+        d.bit(false);
+        d.u(2, 2);
+        d.bl(0);
+        d.bit(true);
+        d.bs(256);
+        d.bd(1.0);
+        d.u(0, 2);
+        d.u(0, 2);
+        d.u(0, 2);
+        d.rc(0);
+        d.bit(false);
+        d.bit(false);
+        d.bit(false);
+        d.bs(0);
+        d.rc(29);
+        d.bit(true);
+        d.rd(x1);
+        d.u(3, 2);
+        d.rd(x2);
+        d.rd(y1);
+        d.u(3, 2);
+        d.rd(y2);
+        d.bit(true);
+        d.bit(true);
+        let mut h = Bw::new();
+        h.rc(0x41);
+        h.rc(0x10);
+        pack_obj(&d, None, &h)
+    };
+    let encode_mc = |v: i64| -> Vec<u8> {
+        let neg = v < 0;
+        let mut mag = v.unsigned_abs();
+        let mut out = Vec::new();
+        loop {
+            if mag < 0x40 {
+                out.push((mag as u8) | if neg { 0x40 } else { 0 });
+                break;
+            }
+            out.push(((mag & 0x7F) as u8) | 0x80);
+            mag >>= 7;
+        }
+        out
+    };
+    let push_hblk = |dst: &mut Vec<u8>, body: &[u8]| {
+        let start = dst.len();
+        let bsz = (2 + body.len()) as u16;
+        dst.extend_from_slice(&bsz.to_be_bytes());
+        dst.extend_from_slice(body);
+        let crc = oda_crc16(&dst[start..], 0xC0C1);
+        dst.extend_from_slice(&crc.to_be_bytes());
+    };
+
+    let mut objs = Vec::new();
+    let mut hdls = Vec::new();
+    if include_model_space {
+        let ms = make_bh(0x20, "*Model_Space", &[0x30]);
+        let ps = make_bh(0x21, "*Paper_Space", &[]);
+        let old_line = make_line(0x30, 0.0, 0.0, 10.0, 0.0);
+        let new_line = make_line(0x30, 10.0, 20.0, 110.0, 80.0);
+        objs.extend_from_slice(&ms);
+        let ps_off = objs.len() as i64;
+        objs.extend_from_slice(&ps);
+        let old_off = objs.len() as i64;
+        objs.extend_from_slice(&old_line);
+        let new_off = objs.len() as i64;
+        objs.extend_from_slice(&new_line);
+
+        // Microblock 1 with 0x00 tail padding + microblock 2 overwriting 0x30 offset.
+        let mut b1 = Vec::new();
+        b1.push(0x20);
+        b1.push(0x00);
+        b1.push(0x01);
+        b1.extend_from_slice(&encode_mc(ps_off));
+        b1.push(0x0F);
+        b1.extend_from_slice(&encode_mc(old_off - ps_off));
+        b1.extend_from_slice(&[0x00, 0x00]);
+        push_hblk(&mut hdls, &b1);
+
+        let mut b2 = Vec::new();
+        b2.push(0x30);
+        b2.extend_from_slice(&encode_mc(new_off));
+        push_hblk(&mut hdls, &b2);
+        push_hblk(&mut hdls, &[]);
+    } else {
+        let ps = make_bh(0x21, "*Paper_Space0", &[]);
+        objs.extend_from_slice(&ps);
+        push_hblk(&mut hdls, &[0x21, 0x00]);
+        push_hblk(&mut hdls, &[]);
+    }
+
+    let hdr_sec = b"NO_HEADER_SENTINEL".to_vec();
+    let prev_sec = vec![0x5Au8; 31_744];
+    let sections: Vec<(&str, Vec<u8>, u32)> = vec![
+        ("AcDb:Header", hdr_sec.clone(), hdr_sec.len() as u32),
+        ("AcDb:Handles", hdls.clone(), hdls.len() as u32),
+        ("AcDb:AcDbObjects", objs.clone(), objs.len() as u32),
+        ("AcDb:Preview", prev_sec, 31_744),
+    ];
+
+    let mut file = vec![0u8; 0x100];
+    file[0..6].copy_from_slice(b"AC1024");
+    file[0x13..0x15].copy_from_slice(&30u16.to_le_bytes());
+
+    let mut page_map_raw = Vec::new();
+    let mut info_raw = Vec::new();
+    info_raw.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+    info_raw.extend_from_slice(&[0u8; 16]);
+
+    // 10 negative free-space gaps before incremental pages with page numbers > sectionArraySize.
+    for g in 1..=10i32 {
+        let gsz = 0x20u32;
+        file.extend_from_slice(&vec![0xCCu8; gsz as usize]);
+        page_map_raw.extend_from_slice(&(-g).to_le_bytes());
+        page_map_raw.extend_from_slice(&gsz.to_le_bytes());
+        page_map_raw.extend_from_slice(&[0u8; 16]);
+    }
+
+    let mut next_pid = 80i32;
+    for (idx, (name, payload, max_decomp)) in sections.iter().enumerate() {
+        let comp = encode_lz77_literals(payload);
+        let addr = file.len() as u32;
+        let pid = next_pid;
+        next_pid += 1;
+        let sec_mask = 0x4164_536Bu32 ^ addr;
+        let hdr_words: [u32; 8] = [
+            0x4163_043B,
+            (idx + 1) as u32,
+            comp.len() as u32,
+            payload.len() as u32,
+            9999, // deliberately stale 32-bit hdr[4] start_offset!
+            0,
+            0,
+            0,
+        ];
+        for w in hdr_words {
+            file.extend_from_slice(&(w ^ sec_mask).to_le_bytes());
+        }
+        file.extend_from_slice(&comp);
+        page_map_raw.extend_from_slice(&pid.to_le_bytes());
+        page_map_raw.extend_from_slice(&((32 + comp.len()) as u32).to_le_bytes());
+
+        info_raw.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        info_raw.extend_from_slice(&1u32.to_le_bytes());
+        info_raw.extend_from_slice(&max_decomp.to_le_bytes());
+        info_raw.extend_from_slice(&0u32.to_le_bytes());
+        info_raw.extend_from_slice(&2u32.to_le_bytes());
+        info_raw.extend_from_slice(&((idx + 1) as u32).to_le_bytes());
+        info_raw.extend_from_slice(&0u32.to_le_bytes());
+        let mut nb = [0u8; 64];
+        nb[..name.len()].copy_from_slice(name.as_bytes());
+        info_raw.extend_from_slice(&nb);
+        info_raw.extend_from_slice(&pid.to_le_bytes());
+        info_raw.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+        info_raw.extend_from_slice(&0u64.to_le_bytes()); // authoritative 64-bit startOffset = 0
+    }
+
+    let info_pid = next_pid;
+    let map_pid = next_pid + 1;
+    let info_comp = encode_lz77_literals(&info_raw);
+    file.extend_from_slice(&0x4163_003Bu32.to_le_bytes());
+    file.extend_from_slice(&(info_raw.len() as u32).to_le_bytes());
+    file.extend_from_slice(&(info_comp.len() as u32).to_le_bytes());
+    file.extend_from_slice(&2u32.to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(&info_comp);
+    page_map_raw.extend_from_slice(&info_pid.to_le_bytes());
+    page_map_raw.extend_from_slice(&((20 + info_comp.len()) as u32).to_le_bytes());
+
+    let map_addr = file.len() as u64;
+    let map_comp = encode_lz77_literals(&page_map_raw);
+    file.extend_from_slice(&0x4163_0E3Bu32.to_le_bytes());
+    file.extend_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
+    file.extend_from_slice(&(map_comp.len() as u32).to_le_bytes());
+    file.extend_from_slice(&2u32.to_le_bytes());
+    file.extend_from_slice(&0u32.to_le_bytes());
+    file.extend_from_slice(&map_comp);
+
+    let mut plain_hdr = vec![0u8; 0x80];
+    plain_hdr[0..11].copy_from_slice(b"AcFssFcAJMB");
+    plain_hdr[0x28..0x2C].copy_from_slice(&5u32.to_le_bytes()); // lastSectionId < sectionMapId
+    plain_hdr[0x50..0x54].copy_from_slice(&map_pid.to_le_bytes());
+    plain_hdr[0x54..0x5C].copy_from_slice(&(map_addr - 0x100).to_le_bytes());
+    plain_hdr[0x5C..0x60].copy_from_slice(&info_pid.to_le_bytes());
+    plain_hdr[0x60..0x64].copy_from_slice(&4u32.to_le_bytes()); // sectionArraySize < page numbers
+    let masked = unmask_r2004_header(&plain_hdr);
+    file[0x80..0x100].copy_from_slice(&masked);
+    file
+}
+
+#[tokio::test]
+async fn r14_incremental_r2004_dwg_uploads_cleanly_and_missing_model_returns_400() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    // 1. Valid incremental AC1024 DWG returns 201 with complete overwritten Model entity + Paper layout.
+    let valid_dwg = build_r14_synthetic_ac1024_dwg(true);
+    let boundary = "xcad-r14-boundary";
+    let mp = build_multipart_body(boundary, "file", "r14_incremental.dwg", &valid_dwg);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap();
+    let doc_id = json["docId"].as_str().unwrap();
+    let layouts = json["layouts"].as_array().unwrap();
+    assert!(
+        layouts.len() >= 2,
+        "R14 expected Model + Paper layout, got {layouts:?}"
+    );
+    let model_id = layouts[0]["layoutId"].as_str().unwrap();
+    let scene = fetch_layout_xcf(&app, doc_id, model_id).await;
+    assert_eq!(scene.lines.len(), 1);
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+    let x0 = ox + f64::from(scene.lines[0].p0[0]);
+    let y0 = oy + f64::from(scene.lines[0].p0[1]);
+    let x1 = ox + f64::from(scene.lines[0].p1[0]);
+    let y1 = oy + f64::from(scene.lines[0].p1[1]);
+    assert!(
+        (x0 - 10.0).abs() < 1e-2
+            && (y0 - 20.0).abs() < 1e-2
+            && (x1 - 110.0).abs() < 1e-2
+            && (y1 - 80.0).abs() < 1e-2,
+        "R14 expected overwritten LINE (10,20)->(110,80), got ({x0},{y0})->({x1},{y1})"
+    );
+
+    // 2. Corrupt AC1024 container missing *Model_Space must fail closed with 400 Bad Request.
+    let bad_dwg = build_r14_synthetic_ac1024_dwg(false);
+    let mp_bad = build_multipart_body(boundary, "file", "r14_missing_model.dwg", &bad_dwg);
+    let resp_bad = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(mp_bad))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp_bad.status(),
+        StatusCode::BAD_REQUEST,
+        "R14 container missing *Model_Space must return 400 Bad Request"
+    );
+}
+
+fn seed_stale_v2_layout(
+    data_dir: &Path,
+    doc_id: &str,
+    rev_id: &str,
+    layout_id: &str,
+    dxf_bytes: &[u8],
+) {
+    let repo = StorageRepo::open(data_dir.join("xcad_meta.sqlite3")).unwrap();
+    let pack = PackStore::open(data_dir.join("packs")).unwrap();
+    let src_slice = pack.append_raw(VolumeKind::Source, dxf_bytes).unwrap();
+    let empty_xcf = XcfScene::empty_model()
+        .encode(XcfMode::Compact, XcfCompression::Raw)
+        .unwrap();
+    let xcf_slice = pack.append_zstd(VolumeKind::Xcf2d, &empty_xcf, 3).unwrap();
+    let search_slice = pack
+        .append_zstd(
+            VolumeKind::Xcf2d,
+            &XcfScene::empty_model()
+                .encode(XcfMode::SearchIndex, XcfCompression::Raw)
+                .unwrap(),
+            3,
+        )
+        .unwrap();
+
+    let doc = NewDocumentInput {
+        doc_id: doc_id.into(),
+        title: format!("{doc_id}.dxf"),
+        created_at_ms: 1_700_000_000_000,
+    };
+    let rev = NewRevisionInput {
+        rev_id: rev_id.into(),
+        doc_id: doc_id.into(),
+        rev_no: 1,
+        source_sha256: format!("sha-{rev_id}"),
+        source_format: "dxf".into(),
+        source_vol_seq: src_slice.vol_seq,
+        source_offset: src_slice.offset,
+        source_stored_len: src_slice.stored_len,
+        status: "ready".into(),
+        created_at_ms: 1_700_000_000_000,
+    };
+    let layout = NewLayoutV2Input {
+        layout_id: layout_id.into(),
+        rev_id: rev_id.into(),
+        layout_index: 0,
+        name: "Model".into(),
+        is_paper: false,
+        xcf_vol_seq: xcf_slice.vol_seq,
+        xcf_offset: xcf_slice.offset,
+        xcf_stored_len: xcf_slice.stored_len,
+        xcf_raw_len: xcf_slice.raw_len,
+        etag: format!("{:016x}", xcf_slice.checksum_xxh3),
+        prim_count: 0,
+        xcf_mode: XcfMode::Compact as u8,
+        tile_count: 0,
+        conversion_state: "ready".into(),
+        layout_generation: 1,
+        search_vol_seq: search_slice.vol_seq,
+        search_offset: search_slice.offset,
+        search_stored_len: search_slice.stored_len,
+        search_raw_len: search_slice.raw_len,
+        search_etag: format!("{:016x}", search_slice.checksum_xxh3),
+    };
+    repo.insert_document_bundle_v2(&doc, &rev, &[layout], &[], &[], &[], &[])
+        .unwrap();
+    // Explicitly seed stale encoder_version = 2 (pre-PR-1) so requesting /xcf must auto-upgrade to 3.
+    repo.set_layout_encoder_version(layout_id, 2).unwrap();
+}
+
+#[tokio::test]
+async fn r15_nested_block_dimension_positions_lines_and_search_inside_plan() {
+    let dir = TempDir::new().unwrap();
+
+    // Includes both LINE (LIN0) and CJK TEXT (TXT0 + SRH0) inside anonymous *D63 block so
+    // we verify LIN0, TXT0, and SRH0 all close inside plan WCS [216k..222k, 14.5k..16.5k]
+    // with zero stray out-of-frame geometry after stale encoder_version 2 -> 3 auto-upgrade.
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1021\r\n0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n8\r\n0\r\n2\r\n*D63\r\n70\r\n1\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n7550.648538\r\n20\r\n-9702.406035\r\n11\r\n10550.648538\r\n21\r\n-9702.406035\r\n\
+0\r\nTEXT\r\n8\r\n0\r\n10\r\n8800.648538\r\n20\r\n-9602.406035\r\n40\r\n250.0\r\n1\r\n标注3000\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nBLOCK\r\n8\r\n0\r\n2\r\nPLAN_UNIT\r\n70\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nDIMENSION\r\n5\r\n439\r\n8\r\n0\r\n2\r\n*D63\r\n\
+12\r\n-16850.648538\r\n22\r\n12202.406535\r\n32\r\n0.0\r\n\
+42\r\n3000.0\r\n54\r\n0.0\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nINSERT\r\n8\r\n0\r\n2\r\nPLAN_UNIT\r\n10\r\n225924.0\r\n20\r\n12827.0\r\n30\r\n0.0\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+    seed_stale_v2_layout(dir.path(), "doc-r15", "rev-r15", "lay-r15", dxf.as_bytes());
+
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 3);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_version = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r15", "lay-r15").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r15")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.lines.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_version = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        upgraded_version,
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R15 stale encoder_version = 2 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION (3) on request"
+    );
+    let scene = upgraded_scene.expect("R15 upgraded scene must contain vectorized LIN0");
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+
+    // 1. LIN0: every single line segment must close inside plan bounds [216k..222k, 14.5k..16.5k] (0 stray lines outside!).
+    assert!(!scene.lines.is_empty(), "R15 expected non-empty LIN0");
+    let x_range = 216_000.0..=222_000.0;
+    let y_range = 14_500.0..=16_500.0;
+    for l in &scene.lines {
+        let x0 = ox + f64::from(l.p0[0]);
+        let y0 = oy + f64::from(l.p0[1]);
+        let x1 = ox + f64::from(l.p1[0]);
+        let y1 = oy + f64::from(l.p1[1]);
+        assert!(
+            x_range.contains(&x0)
+                && x_range.contains(&x1)
+                && y_range.contains(&y0)
+                && y_range.contains(&y1),
+            "R15 stray out-of-frame LIN0 detected: ({x0},{y0})->({x1},{y1})"
+        );
+    }
+
+    // 2. TXT0: CJK dimension text records must all sit inside plan bounds [216k..222k, 14.5k..16.5k].
+    assert!(
+        !scene.texts.is_empty(),
+        "R15 expected non-empty TXT0 for CJK dimension text"
+    );
+    for t in &scene.texts {
+        let tx = ox + f64::from(t.anchor_rte[0]);
+        let ty = oy + f64::from(t.anchor_rte[1]);
+        assert!(
+            x_range.contains(&tx) && y_range.contains(&ty),
+            "R15 stray out-of-frame TXT0 anchor detected: ({tx},{ty})"
+        );
+    }
+
+    // 3. SRH0: searchable run "标注3000" must sit inside plan bounds.
+    let search = fetch_layout_search(&app, "doc-r15", "lay-r15").await;
+    let run = search
+        .search_runs
+        .iter()
+        .find(|r| run_text(&search, r) == "标注3000")
+        .expect("R15 expected '标注3000' in SRH0");
+    let bb = run_wcs_bbox(&search, run);
+    assert!(
+        bb[0] >= 216_000.0 && bb[2] <= 222_000.0 && bb[1] >= 14_500.0 && bb[3] <= 16_500.0,
+        "R15 '标注3000' must sit inside plan WCS [216k..222k, 14.5k..16.5k], got {bb:?}"
+    );
+}
+
+#[tokio::test]
+async fn r16_uninitialized_paper_layout_normalizes_imperial_sheet_and_synthesizes_viewport() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    let dxf = "\
+0\r\nSECTION\r\n2\r\nHEADER\r\n\
+9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+9\r\n$TILEMODE\r\n70\r\n1\r\n\
+9\r\n$PEXTMIN\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+9\r\n$PEXTMAX\r\n10\r\n0.0\r\n20\r\n0.0\r\n30\r\n0.0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+0\r\nBLOCK\r\n5\r\n70\r\n330\r\n71\r\n8\r\n0\r\n2\r\n*Paper_Space\r\n70\r\n0\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n\
+0\r\nENDBLK\r\n8\r\n0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n10000.0\r\n21\r\n0.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n10000.0\r\n20\r\n0.0\r\n11\r\n10000.0\r\n21\r\n6000.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n10000.0\r\n20\r\n6000.0\r\n11\r\n0.0\r\n21\r\n6000.0\r\n\
+0\r\nLINE\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n6000.0\r\n11\r\n0.0\r\n21\r\n0.0\r\n\
+0\r\nENDSEC\r\n\
+0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+0\r\nLAYOUT\r\n5\r\n80\r\n\
+100\r\nAcDbPlotSettings\r\n72\r\n0\r\n\
+100\r\nAcDbLayout\r\n1\r\nSheetAuto\r\n71\r\n1\r\n\
+10\r\n0.0\r\n20\r\n0.0\r\n11\r\n12.0\r\n21\r\n9.0\r\n\
+330\r\n71\r\n\
+0\r\nENDSEC\r\n0\r\nEOF\r\n";
+
+    let up = upload_dxf(&app, "r16_uninit_paper.dxf", dxf).await;
+    let paper = up
+        .layouts
+        .iter()
+        .find(|(_, name, is_paper)| *is_paper && name == "SheetAuto")
+        .expect("R16 expected Paper layout SheetAuto");
+    let scene = fetch_layout_xcf(&app, &up.doc_id, &paper.0).await;
+    assert_eq!(
+        scene.viewports.len(),
+        1,
+        "R16 must synthesize 1 default viewport"
+    );
+    assert_eq!(
+        scene.lines.len(),
+        4,
+        "R16 synthesized viewport must project all 4 Model lines"
+    );
+    let ext = scene.head.wcs_extents;
+    assert!(
+        (ext[2] - ext[0] - 304.8).abs() < 1.0 && (ext[3] - ext[1] - 228.6).abs() < 1.0,
+        "R16 Imperial 12x9 in paper limits must normalize to 304.8x228.6 mm, got {ext:?}"
+    );
+}

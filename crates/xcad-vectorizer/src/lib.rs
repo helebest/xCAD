@@ -3287,6 +3287,7 @@ fn vectorize_single_layout_bundle_inner(
 ) -> Result<VectorizedLayoutBundle, VectorizeError> {
     let expand_timer = StageTimer::start();
     let mut collector = LayoutCollector::new(max_primitives, max_blocks);
+    let mut synth_vp_holder: Option<CadViewport> = None;
     let mut active_viewports: Vec<(u8, &CadViewport, ViewportProjection)> = Vec::new();
     let mut vp_preps: Vec<PaperViewportPrep> = Vec::new();
     let no_frozen: HashSet<String> = HashSet::new();
@@ -3334,6 +3335,40 @@ fn vectorize_single_layout_bundle_inner(
                 }
                 active_viewports.push((next_vp_id, vp, proj));
                 next_vp_id = next_vp_id.saturating_add(1);
+            }
+        }
+
+        // 2. Synthesize a centered default Model Space viewport on uninitialized 0-viewport
+        //    Paper Space layouts (normalizing Imperial 12x9 in limits to 304.8x228.6 mm),
+        //    while preserving intentionally blank TILEMODE==0 *PAPER_SPACE sheets and explicit $PEXT.
+        if active_viewports.is_empty() {
+            if let Some((sheet_bounds, synth_vp)) =
+                synthesize_default_paper_viewport(doc, layout, model_entities, layer_index)
+            {
+                collector.include_layout_pt([sheet_bounds[0], sheet_bounds[1]]);
+                collector.include_layout_pt([sheet_bounds[2], sheet_bounds[3]]);
+                let vp_ref = synth_vp_holder.insert(synth_vp);
+                let vh = if vp_ref.view_height_dcs.is_finite() && vp_ref.view_height_dcs > 1.0e-9 {
+                    vp_ref.view_height_dcs
+                } else {
+                    vp_ref.paper_size[1].max(1.0)
+                };
+                let scale_f64 = vp_ref.paper_size[1] / vh;
+                let proj = ViewportProjection::new(
+                    vp_ref.model_target,
+                    vp_ref.view_dir,
+                    vp_ref.view_center_dcs,
+                    vp_ref.view_twist_rad,
+                    scale_f64,
+                    vp_ref.paper_center,
+                );
+                let hw = vp_ref.paper_size[0] * 0.5;
+                let hh = vp_ref.paper_size[1] * 0.5;
+                collector
+                    .include_layout_pt([vp_ref.paper_center[0] - hw, vp_ref.paper_center[1] - hh]);
+                collector
+                    .include_layout_pt([vp_ref.paper_center[0] + hw, vp_ref.paper_center[1] + hh]);
+                active_viewports.push((1, vp_ref, proj));
             }
         }
 
@@ -8240,10 +8275,16 @@ fn compute_entity_level_robust_extents(
     }
 
     // Rescue substantial secondary clusters (e.g. multi-sheet layouts or single-INSERT sheets)
-    // via entity count OR primitive weight, while discarding isolated drafting garbage.
+    // via entity count, primitive weight, or moderate-distance sheet-strip geometry, while
+    // discarding isolated drafting garbage and extreme (> 200 * core_span) outliers.
     let min_cluster_ents = 10usize.max((n * 2).div_ceil(100));
     let min_cluster_prims = 10u128.max(total_valid_prim_weight.saturating_mul(2).div_ceil(100));
-    if candidates.len() >= min_cluster_ents || candidates_prim_weight >= min_cluster_prims {
+    let max_sheet_strip_dist = core_span * 30.0;
+    if candidates.len() >= min_cluster_ents
+        || candidates_prim_weight >= min_cluster_prims
+        || candidates.len() >= 8
+        || candidates_prim_weight >= 256
+    {
         let cell_size = core_span * 2.0;
         let mut cell_map: std::collections::BTreeMap<(i64, i64), Vec<usize>> =
             std::collections::BTreeMap::new();
@@ -8297,7 +8338,15 @@ fn compute_entity_level_robust_extents(
                     (cx - med_x).abs() <= max_sparse_prim_cluster_dist
                         && (cy - med_y).abs() <= max_sparse_prim_cluster_dist
                 });
-            if rescue_by_entities || rescue_by_prims {
+            let rescue_by_sheet_strip = (comp_prim_weight >= 256 || comp_items.len() >= 8)
+                && comp_items.iter().all(|&item_idx| {
+                    let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
+                    let cx = 0.5 * (b0 + b2);
+                    let cy = 0.5 * (b1 + b3);
+                    (cx - med_x).abs() <= max_sheet_strip_dist
+                        && (cy - med_y).abs() <= max_sheet_strip_dist
+                });
+            if rescue_by_entities || rescue_by_prims || rescue_by_sheet_strip {
                 for &item_idx in &comp_items {
                     let [b0, b1, b2, b3] = top_level_entities[item_idx].bbox;
                     in_min_x = in_min_x.min(b0);
@@ -8331,6 +8380,547 @@ fn compute_entity_level_robust_extents(
     } else {
         Some(raw_extents)
     }
+}
+
+fn is_valid_2d_bounds(mn: [f64; 2], mx: [f64; 2]) -> bool {
+    mn[0].is_finite()
+        && mn[1].is_finite()
+        && mx[0].is_finite()
+        && mx[1].is_finite()
+        && mx[0] > mn[0] + 1.0e-6
+        && mx[1] > mn[1] + 1.0e-6
+        && mn[0].abs() < 1.0e15
+        && mx[0].abs() < 1.0e15
+        && mn[1].abs() < 1.0e15
+        && mx[1].abs() < 1.0e15
+}
+
+fn coarse_layer_visible(
+    layer_name: &str,
+    depth: usize,
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+) -> bool {
+    if depth > 0 && (layer_name.is_empty() || layer_name == "0") {
+        return true;
+    }
+    match layer_index.get(&layer_name.to_ascii_uppercase()) {
+        Some((_, lyr)) => lyr.visible && !lyr.frozen,
+        None => true,
+    }
+}
+
+type CoarseBlockBoundsCache = HashMap<(String, usize), Option<([f64; 4], usize)>>;
+
+fn collect_entity_coarse_box(
+    doc: &CadDocument,
+    ent: &CadEntity,
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+    block_cache: &mut CoarseBlockBoundsCache,
+    visiting: &mut HashSet<String>,
+    depth: usize,
+) -> Option<([f64; 4], usize)> {
+    if ent.common.invisible || !coarse_layer_visible(&ent.common.layer, depth, layer_index) {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut prim_est = 1usize;
+    let mut include = |x: f64, y: f64| {
+        if x.is_finite()
+            && y.is_finite()
+            && x.abs() <= MAX_SANE_WCS_COORD
+            && y.abs() <= MAX_SANE_WCS_COORD
+        {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    };
+    let extrusion = ent.common.extrusion;
+    let mut include_ocs = |p: [f64; 3]| {
+        let w = ocs_to_wcs(p, extrusion);
+        include(w[0], w[1]);
+    };
+
+    match &ent.kind {
+        CadEntityKind::Line { start, end } => {
+            include(start[0], start[1]);
+            include(end[0], end[1]);
+        }
+        CadEntityKind::Point { pos } => {
+            include(pos[0], pos[1]);
+        }
+        CadEntityKind::Circle { center, radius } => {
+            let r = radius.abs();
+            if r.is_finite() && r < MAX_SANE_WCS_COORD {
+                let c = ocs_to_wcs(*center, extrusion);
+                include(c[0] - r, c[1] - r);
+                include(c[0] + r, c[1] + r);
+            }
+        }
+        CadEntityKind::Arc {
+            center,
+            radius,
+            start_angle_rad,
+            end_angle_rad,
+        } => {
+            let r = radius.abs();
+            if r.is_finite() && r < MAX_SANE_WCS_COORD {
+                let sweep = (*end_angle_rad - *start_angle_rad).rem_euclid(TAU);
+                let sweep = if sweep <= 1.0e-9 { TAU } else { sweep };
+                let bb =
+                    swept_arc_bbox_f64([center[0], center[1]], r, *start_angle_rad, sweep, false);
+                let corners = [
+                    [bb[0], bb[1]],
+                    [bb[2], bb[1]],
+                    [bb[2], bb[3]],
+                    [bb[0], bb[3]],
+                ];
+                for pt in corners {
+                    let w = ocs_to_wcs([pt[0], pt[1], center[2]], extrusion);
+                    include(w[0], w[1]);
+                }
+            }
+        }
+        CadEntityKind::Ellipse {
+            center, major_axis, ..
+        } => {
+            let r = major_axis[0].hypot(major_axis[1]);
+            if r.is_finite() && r < MAX_SANE_WCS_COORD {
+                include(center[0] - r, center[1] - r);
+                include(center[0] + r, center[1] + r);
+            }
+        }
+        CadEntityKind::LwPolyline {
+            vertices,
+            closed,
+            elevation,
+            ..
+        } => {
+            prim_est = vertices.len().max(1);
+            for i in 0..vertices.len() {
+                let v = vertices[i];
+                include_ocs([v.x, v.y, *elevation]);
+                if v.bulge.is_finite() && v.bulge.abs() > 1.0e-6 {
+                    let next_idx = if i + 1 < vertices.len() {
+                        Some(i + 1)
+                    } else if *closed && vertices.len() >= 2 {
+                        Some(0)
+                    } else {
+                        None
+                    };
+                    if let Some(ni) = next_idx {
+                        let b = vertices[ni];
+                        let dx = b.x - v.x;
+                        let dy = b.y - v.y;
+                        let chord = dx.hypot(dy);
+                        if chord > 1.0e-9 {
+                            let sag = 0.5 * chord * v.bulge.abs();
+                            let mx = 0.5 * (v.x + b.x);
+                            let my = 0.5 * (v.y + b.y);
+                            let nx = -dy / chord * v.bulge.signum();
+                            let ny = dx / chord * v.bulge.signum();
+                            include_ocs([mx + nx * sag, my + ny * sag, *elevation]);
+                            include_ocs([mx - nx * sag, my - ny * sag, *elevation]);
+                        }
+                    }
+                }
+            }
+        }
+        CadEntityKind::Spline {
+            control_points,
+            fit_points,
+            ..
+        } => {
+            prim_est = control_points.len().max(fit_points.len()).max(1);
+            for p in control_points {
+                include(p[0], p[1]);
+            }
+            for p in fit_points {
+                include(p[0], p[1]);
+            }
+        }
+        CadEntityKind::Hatch {
+            loops, elevation, ..
+        } => {
+            for lp in loops {
+                prim_est = prim_est.saturating_add(lp.vertices.len());
+                for v in &lp.vertices {
+                    include_ocs([v.x, v.y, *elevation]);
+                }
+            }
+        }
+        CadEntityKind::Solid { corners, elevation } => {
+            for p in corners {
+                include_ocs([p[0], p[1], *elevation]);
+            }
+        }
+        CadEntityKind::Text {
+            ins_pt,
+            align_pt,
+            horiz_align,
+            vert_align,
+            ..
+        } => {
+            include_ocs(*ins_pt);
+            if *horiz_align != 0 || *vert_align != 0 {
+                include_ocs([align_pt[0], align_pt[1], ins_pt[2]]);
+            }
+        }
+        CadEntityKind::MText { ins_pt, .. } => {
+            include(ins_pt[0], ins_pt[1]);
+        }
+        CadEntityKind::Wipeout { boundary, .. } => {
+            for p in boundary {
+                include(p[0], p[1]);
+            }
+        }
+        CadEntityKind::RasterImage(img) => {
+            let w = img.image_size[0].abs();
+            let h = img.image_size[1].abs();
+            include(img.ins_pt[0], img.ins_pt[1]);
+            include(
+                img.ins_pt[0] + img.u_vec[0] * w,
+                img.ins_pt[1] + img.u_vec[1] * w,
+            );
+            include(
+                img.ins_pt[0] + img.v_vec[0] * h,
+                img.ins_pt[1] + img.v_vec[1] * h,
+            );
+            include(
+                img.ins_pt[0] + img.u_vec[0] * w + img.v_vec[0] * h,
+                img.ins_pt[1] + img.u_vec[1] * w + img.v_vec[1] * h,
+            );
+        }
+        CadEntityKind::Insert {
+            block_name,
+            ins_pt,
+            scale,
+            rotation_rad,
+            num_cols,
+            num_rows,
+            col_spacing,
+            row_spacing,
+            ..
+        } => {
+            if depth >= 4 {
+                return None;
+            }
+            let key = block_name.to_ascii_uppercase();
+            let cache_key = (key.clone(), depth);
+            let cached = if let Some(&res) = block_cache.get(&cache_key) {
+                res
+            } else if visiting.insert(key.clone()) {
+                let blk_opt = doc.blocks.get(block_name).or_else(|| {
+                    doc.blocks
+                        .values()
+                        .find(|b| b.name.eq_ignore_ascii_case(block_name))
+                });
+                let res = if let Some(blk) = blk_opt {
+                    let mut bmin_x = f64::INFINITY;
+                    let mut bmin_y = f64::INFINITY;
+                    let mut bmax_x = f64::NEG_INFINITY;
+                    let mut bmax_y = f64::NEG_INFINITY;
+                    let mut bprims = 0usize;
+                    for child in &blk.entities {
+                        if let Some(([c0, c1, c2, c3], cp)) = collect_entity_coarse_box(
+                            doc,
+                            child,
+                            layer_index,
+                            block_cache,
+                            visiting,
+                            depth + 1,
+                        ) {
+                            bmin_x = bmin_x.min(c0 - blk.base_pt[0]);
+                            bmin_y = bmin_y.min(c1 - blk.base_pt[1]);
+                            bmax_x = bmax_x.max(c2 - blk.base_pt[0]);
+                            bmax_y = bmax_y.max(c3 - blk.base_pt[1]);
+                            bprims = bprims.saturating_add(cp);
+                        }
+                    }
+                    if bmin_x.is_finite() && bmax_x.is_finite() {
+                        Some(([bmin_x, bmin_y, bmax_x, bmax_y], bprims.max(1)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                visiting.remove(&key);
+                block_cache.insert(cache_key, res);
+                res
+            } else {
+                None
+            };
+            if let Some(([l0, l1, l2, l3], bprims)) = cached {
+                let sx = if scale[0].is_finite() && scale[0].abs() > 1e-9 {
+                    scale[0]
+                } else {
+                    1.0
+                };
+                let sy = if scale[1].is_finite() && scale[1].abs() > 1e-9 {
+                    scale[1]
+                } else {
+                    1.0
+                };
+                let (sin_r, cos_r) = rotation_rad.sin_cos();
+                let cols = (*num_cols).clamp(1, 1000);
+                let rows = (*num_rows).clamp(1, 1000);
+                prim_est = bprims
+                    .saturating_mul(cols as usize)
+                    .saturating_mul(rows as usize);
+                let col_ext = [0.0, f64::from(cols.saturating_sub(1)) * *col_spacing];
+                let row_ext = [0.0, f64::from(rows.saturating_sub(1)) * *row_spacing];
+                let local_corners = [[l0, l1], [l2, l1], [l2, l3], [l0, l3]];
+                for &gx in &col_ext {
+                    for &gy in &row_ext {
+                        let tx = ins_pt[0] + gx * cos_r - gy * sin_r;
+                        let ty = ins_pt[1] + gx * sin_r + gy * cos_r;
+                        for [lx, ly] in local_corners {
+                            let sx_pt = lx * sx;
+                            let sy_pt = ly * sy;
+                            let rx = tx + sx_pt * cos_r - sy_pt * sin_r;
+                            let ry = ty + sx_pt * sin_r + sy_pt * cos_r;
+                            let w = ocs_to_wcs([rx, ry, ins_pt[2]], extrusion);
+                            include(w[0], w[1]);
+                        }
+                    }
+                }
+            }
+        }
+        CadEntityKind::Viewport(_) | CadEntityKind::CustomProxy(_) => {}
+    }
+
+    if min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite() {
+        Some(([min_x, min_y, max_x, max_y], prim_est))
+    } else {
+        None
+    }
+}
+
+fn collect_model_entity_coarse_extents(
+    doc: &CadDocument,
+    model_entities: &[CadEntity],
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+) -> Option<[f64; 4]> {
+    let mut top_ents: Vec<TopLevelModelEntity> =
+        Vec::with_capacity(model_entities.len().min(65_536));
+    let mut block_cache: CoarseBlockBoundsCache = HashMap::new();
+    let mut visiting: HashSet<String> = HashSet::new();
+    let mut raw_min_x = f64::INFINITY;
+    let mut raw_min_y = f64::INFINITY;
+    let mut raw_max_x = f64::NEG_INFINITY;
+    let mut raw_max_y = f64::NEG_INFINITY;
+
+    for ent in model_entities {
+        if let Some((bbox, prim_count)) =
+            collect_entity_coarse_box(doc, ent, layer_index, &mut block_cache, &mut visiting, 0)
+        {
+            raw_min_x = raw_min_x.min(bbox[0]);
+            raw_min_y = raw_min_y.min(bbox[1]);
+            raw_max_x = raw_max_x.max(bbox[2]);
+            raw_max_y = raw_max_y.max(bbox[3]);
+            top_ents.push(TopLevelModelEntity { bbox, prim_count });
+        }
+    }
+    if !raw_min_x.is_finite() || !raw_max_x.is_finite() {
+        return None;
+    }
+    let raw_extents = [raw_min_x, raw_min_y, raw_max_x, raw_max_y];
+    let robust = compute_entity_level_robust_extents(&top_ents, raw_extents).unwrap_or(raw_extents);
+    Some(robust)
+}
+
+fn synthesize_default_paper_viewport(
+    doc: &CadDocument,
+    layout: &CadLayout,
+    model_entities: &[CadEntity],
+    layer_index: &HashMap<String, (u16, CadLayer)>,
+) -> Option<([f64; 4], CadViewport)> {
+    // 1. Only synthesize on uninitialized Paper Space layouts with no explicit Model viewport
+    //    (viewport_id > 1, even if turned OFF) and no visible paper geometry.
+    let has_explicit_model_viewport = layout.entities.iter().any(|e| {
+        matches!(
+            &e.kind,
+            CadEntityKind::Viewport(vp) if vp.id > 1
+        )
+    });
+    let has_visible_paper_geom = layout
+        .entities
+        .iter()
+        .any(|e| !matches!(e.kind, CadEntityKind::Viewport(_)) && !e.common.invisible);
+    if has_explicit_model_viewport || has_visible_paper_geom || model_entities.is_empty() {
+        return None;
+    }
+    // 2. Preserve intentionally blank primary `*PAPER_SPACE` when saved under `TILEMODE == 0`.
+    if doc.header.tilemode == 0 && layout.block_name.eq_ignore_ascii_case("*PAPER_SPACE") {
+        return None;
+    }
+    // 3. Preserve explicit positive-span `$PEXTMIN/$PEXTMAX` empty-sheet layouts (e.g. R07).
+    let has_valid_pext = matches!(
+        (doc.header.pextmin, doc.header.pextmax),
+        (Some(pmin), Some(pmax))
+            if is_valid_2d_bounds([pmin[0], pmin[1]], [pmax[0], pmax[1]])
+    );
+    if has_valid_pext {
+        return None;
+    }
+
+    let meta = doc
+        .layout_meta
+        .get(&layout.name.to_ascii_uppercase())
+        .or_else(|| doc.layout_meta.get(&layout.block_name.to_ascii_uppercase()));
+
+    // 4. Resolve sheet bounds (`lim_min..lim_max` -> `paper_size` -> ISO A3 [0,0,420,297]).
+    let (mut sx0, mut sy0, mut sx1, mut sy1, from_limits) = if let Some(m) = meta {
+        if let (Some(lmin), Some(lmax)) = (m.lim_min, m.lim_max) {
+            if is_valid_2d_bounds(lmin, lmax) {
+                (lmin[0], lmin[1], lmax[0], lmax[1], true)
+            } else if let Some([pw, ph]) = m.paper_size {
+                if pw.is_finite()
+                    && ph.is_finite()
+                    && pw > 1.0e-6
+                    && ph > 1.0e-6
+                    && pw < 1.0e15
+                    && ph < 1.0e15
+                {
+                    (0.0, 0.0, pw, ph, false)
+                } else {
+                    (0.0, 0.0, 420.0, 297.0, false)
+                }
+            } else {
+                (0.0, 0.0, 420.0, 297.0, false)
+            }
+        } else if let Some([pw, ph]) = m.paper_size {
+            if pw.is_finite()
+                && ph.is_finite()
+                && pw > 1.0e-6
+                && ph > 1.0e-6
+                && pw < 1.0e15
+                && ph < 1.0e15
+            {
+                (0.0, 0.0, pw, ph, false)
+            } else {
+                (0.0, 0.0, 420.0, 297.0, false)
+            }
+        } else {
+            (0.0, 0.0, 420.0, 297.0, false)
+        }
+    } else {
+        (0.0, 0.0, 420.0, 297.0, false)
+    };
+
+    // Normalize uninitialized Imperial inch paper limits (e.g. 12x9 in -> 304.8x228.6 mm).
+    // Only apply to `lim_min..lim_max` (`from_limits`); `paper_size` (DXF 44/45 / DWG plot size)
+    // is always stored in millimeters per specification.
+    let raw_w = sx1 - sx0;
+    let raw_h = sy1 - sy0;
+    let plot_units = meta.and_then(|m| m.plot_paper_units);
+    let mut scaled_imperial = false;
+    if from_limits
+        && raw_w > 0.0
+        && raw_h > 0.0
+        && ((plot_units == Some(0) && raw_w <= 120.0 && raw_h <= 120.0)
+            || (plot_units.is_none() && raw_w <= 48.0 && raw_h <= 48.0))
+    {
+        sx0 *= 25.4;
+        sy0 *= 25.4;
+        sx1 *= 25.4;
+        sy1 *= 25.4;
+        scaled_imperial = true;
+    }
+
+    let sw = (sx1 - sx0).max(1.0);
+    let sh = (sy1 - sy0).max(1.0);
+    let scx = 0.5 * (sx0 + sx1);
+    let scy = 0.5 * (sy0 + sy1);
+
+    // 5. Resolve viewport frame: valid `ext_min..ext_max` within +-25% of sheet, else centered 0.88x inset.
+    let (vp_cx, vp_cy, vp_w, vp_h) = meta
+        .and_then(|m| match (m.ext_min, m.ext_max) {
+            (Some(mut emin), Some(mut emax)) if is_valid_2d_bounds(emin, emax) => {
+                if scaled_imperial && (emax[0] - emin[0]) <= 120.0 && (emax[1] - emin[1]) <= 120.0 {
+                    emin[0] *= 25.4;
+                    emin[1] *= 25.4;
+                    emax[0] *= 25.4;
+                    emax[1] *= 25.4;
+                }
+                let ew = emax[0] - emin[0];
+                let eh = emax[1] - emin[1];
+                if ew > 1.0e-3
+                    && eh > 1.0e-3
+                    && ew <= 1.5 * sw
+                    && eh <= 1.5 * sh
+                    && emin[0] >= sx0 - 0.25 * sw
+                    && emax[0] <= sx1 + 0.25 * sw
+                    && emin[1] >= sy0 - 0.25 * sh
+                    && emax[1] <= sy1 + 0.25 * sh
+                {
+                    Some((0.5 * (emin[0] + emax[0]), 0.5 * (emin[1] + emax[1]), ew, eh))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .unwrap_or((scx, scy, sw * 0.88, sh * 0.88));
+
+    // 6. Resolve Model Space target bounds (Priority 1: outlier-resistant coarse entity extents ->
+    //    Priority 2: Model LAYOUT ext_min..ext_max -> Priority 3: header $EXTMIN..$EXTMAX).
+    let coarse_opt = collect_model_entity_coarse_extents(doc, model_entities, layer_index);
+    let mut model_ext = coarse_opt.filter(|e| (e[2] - e[0]) > 1.0e-6 || (e[3] - e[1]) > 1.0e-6);
+    if model_ext.is_none() {
+        model_ext = doc
+            .layout_meta
+            .get("*MODEL_SPACE")
+            .or_else(|| doc.layout_meta.get("MODEL"))
+            .and_then(|m| match (m.ext_min, m.ext_max) {
+                (Some(mn), Some(mx)) if is_valid_2d_bounds(mn, mx) => {
+                    Some([mn[0], mn[1], mx[0], mx[1]])
+                }
+                _ => None,
+            });
+    }
+    if model_ext.is_none() {
+        let mn = [doc.header.extmin[0], doc.header.extmin[1]];
+        let mx = [doc.header.extmax[0], doc.header.extmax[1]];
+        if is_valid_2d_bounds(mn, mx) {
+            model_ext = Some([mn[0], mn[1], mx[0], mx[1]]);
+        }
+    }
+    let [mx0, my0, mx1, my1] = match model_ext {
+        Some(ext) => ext,
+        None => {
+            let [cx0, cy0, cx1, cy1] = coarse_opt?;
+            [cx0 - 1.0, cy0 - 1.0, cx1 + 1.0, cy1 + 1.0]
+        }
+    };
+
+    let mw = (mx1 - mx0).max(1.0e-3);
+    let mh = (my1 - my0).max(1.0e-3);
+    let view_center_dcs = [0.5 * (mx0 + mx1), 0.5 * (my0 + my1)];
+    let view_height_dcs = mh.max(mw * (vp_h / vp_w)) * 1.02;
+
+    Some((
+        [sx0, sy0, sx1, sy1],
+        CadViewport {
+            id: 2,
+            active: true,
+            status_flags: 0,
+            paper_center: [vp_cx, vp_cy],
+            paper_size: [vp_w, vp_h],
+            model_target: [0.0, 0.0, 0.0],
+            view_dir: [0.0, 0.0, 1.0],
+            view_center_dcs,
+            view_height_dcs,
+            view_twist_rad: 0.0,
+            frozen_layers: Vec::new(),
+            clip_polygon: Vec::new(),
+        },
+    ))
 }
 
 /// Computes an outlier-resistant Model Space `wcs_extents` bounding box when a layout has
