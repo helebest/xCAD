@@ -29,7 +29,7 @@ const emit = defineEmits<{
 <template>
   <section
     v-if="open"
-    class="fixed inset-x-3 top-[58px] bottom-3 z-[24] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window"
+    class="fixed inset-x-3 top-[58px] bottom-3 z-[24] flex flex-col overflow-hidden bg-surface-elevated border border-border rounded-lg shadow-window"
     aria-labelledby="grid-overview-title"
     data-testid="grid-overview-panel"
   >

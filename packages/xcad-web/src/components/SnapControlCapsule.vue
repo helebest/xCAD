@@ -242,7 +242,7 @@ function handleClearAll(): void {
               v-if="hasBasePoint"
               variant="subtle"
               size="sm"
-              class="min-h-5 px-1.5 py-0 text-meta shrink-0"
+              class="min-h-6 px-1.5 py-0 text-meta shrink-0"
               data-testid="btn-osnap-clear-base"
               @click="emit('clear-base-point')"
             >

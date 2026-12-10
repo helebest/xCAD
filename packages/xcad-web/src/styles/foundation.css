@@ -21,13 +21,21 @@
 @theme inline {
   --color-background: var(--color-background);
   --color-surface: var(--color-surface);
+  --color-surface-dim: var(--color-surface-dim);
+  --color-surface-container: var(--color-surface-container);
   --color-surface-elevated: var(--color-surface-elevated);
   --color-surface-hover: var(--color-surface-hover);
   --color-foreground: var(--color-foreground);
   --color-text-secondary: var(--color-text-secondary);
+  --color-text-muted: var(--color-text-muted);
   --color-border: var(--color-border);
+  --color-border-subtle: var(--color-border-subtle);
+  --color-outline: var(--color-outline);
   --color-accent: var(--color-accent);
   --color-accent-foreground: var(--color-accent-foreground);
+  --color-focus-accent: var(--color-focus-accent);
+  --color-focus-accent-surface: var(--color-focus-accent-surface);
+  --color-focus-accent-border: var(--color-focus-accent-border);
   --color-status-success: var(--color-status-success);
   --color-status-warning: var(--color-status-warning);
   --color-status-danger: var(--color-status-danger);
@@ -72,6 +80,12 @@
   --raw-surface-light: rgba(255, 255, 255, 0.92);
   --raw-surface-dark: rgba(24, 27, 34, 0.9);
   --raw-surface-gray: rgba(45, 51, 61, 0.92);
+  --raw-surface-dim-light: #f1f3f6;
+  --raw-surface-dim-dark: #14171d;
+  --raw-surface-dim-gray: #292f38;
+  --raw-surface-container-light: #eceff3;
+  --raw-surface-container-dark: #222732;
+  --raw-surface-container-gray: #3c4452;
   --raw-surface-elevated-light: rgba(255, 255, 255, 0.97);
   --raw-surface-elevated-dark: rgba(30, 34, 43, 0.96);
   --raw-surface-elevated-gray: rgba(52, 59, 71, 0.96);
@@ -84,17 +98,35 @@
   --raw-text-secondary-light: #5c6474;
   --raw-text-secondary-dark: #9aa3b2;
   --raw-text-secondary-gray: #a9b2c1;
+  --raw-text-muted-light: #596375;
+  --raw-text-muted-dark: #8694a8;
+  --raw-text-muted-gray: #adb7c7;
   --raw-border-light: #d8dde6;
   --raw-border-dark: #2d3340;
   --raw-border-gray: #464f5e;
+  --raw-border-subtle-light: #e4e8ef;
+  --raw-border-subtle-dark: #222732;
+  --raw-border-subtle-gray: #3a4250;
+  --raw-outline-light: #94a3b8;
+  --raw-outline-dark: #606774;
+  --raw-outline-gray: #7b8698;
   --raw-accent-light: #14171f;
   --raw-accent-dark: #f2f4f8;
   --raw-accent-gray: #eef1f5;
   --raw-accent-fg-light: #ffffff;
   --raw-accent-fg-dark: #111318;
   --raw-accent-fg-gray: #1f242c;
+  --raw-focus-accent-light: #92400e;
+  --raw-focus-accent-dark: #f59e0b;
+  --raw-focus-accent-gray: #f59e0b;
+  --raw-focus-accent-surface-light: #fef3c7;
+  --raw-focus-accent-surface-dark: rgba(245, 158, 11, 0.14);
+  --raw-focus-accent-surface-gray: rgba(245, 158, 11, 0.16);
+  --raw-focus-accent-border-light: #d97706;
+  --raw-focus-accent-border-dark: #f59e0b;
+  --raw-focus-accent-border-gray: #f59e0b;
   --raw-success-light: #15803d;
-  --raw-success-dark: #4ade80;
+  --raw-success-dark: #34d399;
   --raw-warning-light: #b45309;
   --raw-warning-dark: #fbbf24;
   --raw-danger-light: #b91c1c;
@@ -156,13 +188,21 @@
   /* Semantic Color Tokens (default light fallback before light-dark() / media override) */
   --color-background: var(--raw-bg-light);
   --color-surface: var(--raw-surface-light);
+  --color-surface-dim: var(--raw-surface-dim-light);
+  --color-surface-container: var(--raw-surface-container-light);
   --color-surface-elevated: var(--raw-surface-elevated-light);
   --color-surface-hover: var(--raw-surface-hover-light);
   --color-foreground: var(--raw-fg-light);
   --color-text-secondary: var(--raw-text-secondary-light);
+  --color-text-muted: var(--raw-text-muted-light);
   --color-border: var(--raw-border-light);
+  --color-border-subtle: var(--raw-border-subtle-light);
+  --color-outline: var(--raw-outline-light);
   --color-accent: var(--raw-accent-light);
   --color-accent-foreground: var(--raw-accent-fg-light);
+  --color-focus-accent: var(--raw-focus-accent-light);
+  --color-focus-accent-surface: var(--raw-focus-accent-surface-light);
+  --color-focus-accent-border: var(--raw-focus-accent-border-light);
   --color-status-success: var(--raw-success-light);
   --color-status-warning: var(--raw-warning-light);
   --color-status-danger: var(--raw-danger-light);
@@ -216,13 +256,21 @@
   :root {
     --color-background: var(--raw-bg-dark);
     --color-surface: var(--raw-surface-dark);
+    --color-surface-dim: var(--raw-surface-dim-dark);
+    --color-surface-container: var(--raw-surface-container-dark);
     --color-surface-elevated: var(--raw-surface-elevated-dark);
     --color-surface-hover: var(--raw-surface-hover-dark);
     --color-foreground: var(--raw-fg-dark);
     --color-text-secondary: var(--raw-text-secondary-dark);
+    --color-text-muted: var(--raw-text-muted-dark);
     --color-border: var(--raw-border-dark);
+    --color-border-subtle: var(--raw-border-subtle-dark);
+    --color-outline: var(--raw-outline-dark);
     --color-accent: var(--raw-accent-dark);
     --color-accent-foreground: var(--raw-accent-fg-dark);
+    --color-focus-accent: var(--raw-focus-accent-dark);
+    --color-focus-accent-surface: var(--raw-focus-accent-surface-dark);
+    --color-focus-accent-border: var(--raw-focus-accent-border-dark);
     --color-status-success: var(--raw-success-dark);
     --color-status-warning: var(--raw-warning-dark);
     --color-status-danger: var(--raw-danger-dark);
@@ -250,13 +298,21 @@
   :root {
     --color-background: light-dark(var(--raw-bg-light), var(--raw-bg-dark));
     --color-surface: light-dark(var(--raw-surface-light), var(--raw-surface-dark));
+    --color-surface-dim: light-dark(var(--raw-surface-dim-light), var(--raw-surface-dim-dark));
+    --color-surface-container: light-dark(var(--raw-surface-container-light), var(--raw-surface-container-dark));
     --color-surface-elevated: light-dark(var(--raw-surface-elevated-light), var(--raw-surface-elevated-dark));
     --color-surface-hover: light-dark(var(--raw-surface-hover-light), var(--raw-surface-hover-dark));
     --color-foreground: light-dark(var(--raw-fg-light), var(--raw-fg-dark));
     --color-text-secondary: light-dark(var(--raw-text-secondary-light), var(--raw-text-secondary-dark));
+    --color-text-muted: light-dark(var(--raw-text-muted-light), var(--raw-text-muted-dark));
     --color-border: light-dark(var(--raw-border-light), var(--raw-border-dark));
+    --color-border-subtle: light-dark(var(--raw-border-subtle-light), var(--raw-border-subtle-dark));
+    --color-outline: light-dark(var(--raw-outline-light), var(--raw-outline-dark));
     --color-accent: light-dark(var(--raw-accent-light), var(--raw-accent-dark));
     --color-accent-foreground: light-dark(var(--raw-accent-fg-light), var(--raw-accent-fg-dark));
+    --color-focus-accent: light-dark(var(--raw-focus-accent-light), var(--raw-focus-accent-dark));
+    --color-focus-accent-surface: light-dark(var(--raw-focus-accent-surface-light), var(--raw-focus-accent-surface-dark));
+    --color-focus-accent-border: light-dark(var(--raw-focus-accent-border-light), var(--raw-focus-accent-border-dark));
     --color-status-success: light-dark(var(--raw-success-light), var(--raw-success-dark));
     --color-status-warning: light-dark(var(--raw-warning-light), var(--raw-warning-dark));
     --color-status-danger: light-dark(var(--raw-danger-light), var(--raw-danger-dark));
@@ -284,13 +340,21 @@
   color-scheme: dark;
   --color-background: var(--raw-bg-dark);
   --color-surface: var(--raw-surface-dark);
+  --color-surface-dim: var(--raw-surface-dim-dark);
+  --color-surface-container: var(--raw-surface-container-dark);
   --color-surface-elevated: var(--raw-surface-elevated-dark);
   --color-surface-hover: var(--raw-surface-hover-dark);
   --color-foreground: var(--raw-fg-dark);
   --color-text-secondary: var(--raw-text-secondary-dark);
+  --color-text-muted: var(--raw-text-muted-dark);
   --color-border: var(--raw-border-dark);
+  --color-border-subtle: var(--raw-border-subtle-dark);
+  --color-outline: var(--raw-outline-dark);
   --color-accent: var(--raw-accent-dark);
   --color-accent-foreground: var(--raw-accent-fg-dark);
+  --color-focus-accent: var(--raw-focus-accent-dark);
+  --color-focus-accent-surface: var(--raw-focus-accent-surface-dark);
+  --color-focus-accent-border: var(--raw-focus-accent-border-dark);
   --color-status-success: var(--raw-success-dark);
   --color-status-warning: var(--raw-warning-dark);
   --color-status-danger: var(--raw-danger-dark);
@@ -317,13 +381,21 @@
   color-scheme: dark;
   --color-background: var(--raw-bg-gray);
   --color-surface: var(--raw-surface-gray);
+  --color-surface-dim: var(--raw-surface-dim-gray);
+  --color-surface-container: var(--raw-surface-container-gray);
   --color-surface-elevated: var(--raw-surface-elevated-gray);
   --color-surface-hover: var(--raw-surface-hover-gray);
   --color-foreground: var(--raw-fg-gray);
   --color-text-secondary: var(--raw-text-secondary-gray);
+  --color-text-muted: var(--raw-text-muted-gray);
   --color-border: var(--raw-border-gray);
+  --color-border-subtle: var(--raw-border-subtle-gray);
+  --color-outline: var(--raw-outline-gray);
   --color-accent: var(--raw-accent-gray);
   --color-accent-foreground: var(--raw-accent-fg-gray);
+  --color-focus-accent: var(--raw-focus-accent-gray);
+  --color-focus-accent-surface: var(--raw-focus-accent-surface-gray);
+  --color-focus-accent-border: var(--raw-focus-accent-border-gray);
   --color-status-success: var(--raw-success-dark);
   --color-status-warning: var(--raw-warning-dark);
   --color-status-danger: var(--raw-danger-dark);
@@ -351,13 +423,21 @@
   color-scheme: light;
   --color-background: var(--raw-bg-light);
   --color-surface: var(--raw-surface-light);
+  --color-surface-dim: var(--raw-surface-dim-light);
+  --color-surface-container: var(--raw-surface-container-light);
   --color-surface-elevated: var(--raw-surface-elevated-light);
   --color-surface-hover: var(--raw-surface-hover-light);
   --color-foreground: var(--raw-fg-light);
   --color-text-secondary: var(--raw-text-secondary-light);
+  --color-text-muted: var(--raw-text-muted-light);
   --color-border: var(--raw-border-light);
+  --color-border-subtle: var(--raw-border-subtle-light);
+  --color-outline: var(--raw-outline-light);
   --color-accent: var(--raw-accent-light);
   --color-accent-foreground: var(--raw-accent-fg-light);
+  --color-focus-accent: var(--raw-focus-accent-light);
+  --color-focus-accent-surface: var(--raw-focus-accent-surface-light);
+  --color-focus-accent-border: var(--raw-focus-accent-border-light);
   --color-status-success: var(--raw-success-light);
   --color-status-warning: var(--raw-warning-light);
   --color-status-danger: var(--raw-danger-light);
@@ -489,11 +569,23 @@
   white-space: nowrap !important;
 }
 
+/* Respect reduced-motion without a blanket 1ms kill:
+ * Disable spatial transforms/scaling and keyframe animations while preserving
+ * non-spatial color/opacity state feedback (per modern-web-guidance `motion`). */
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  button:active,
+  [role='button']:active {
+    transform: none !important;
+    scale: none !important;
+  }
+
   *,
   *::before,
   *::after {
-    animation-duration: 1ms !important;
-    transition-duration: 1ms !important;
+    animation: none !important;
   }
 }
