@@ -359,5 +359,46 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       wrapper.unmount();
       client.dispose();
     });
+
+    it('closes osnap-popover on second tool-snap pointerdown+click, hides floating panels in library view, and shields workbench shortcuts in library view', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+
+      // 1. tool-snap toggles osnap-popover open on 1st click and closed on 2nd pointerdown+click
+      const snapBtn = wrapper.get('[data-testid="tool-snap"]');
+      await snapBtn.trigger('pointerdown');
+      await snapBtn.trigger('click');
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      expect(snapBtn.attributes('aria-pressed')).toBe('true');
+
+      await snapBtn.trigger('pointerdown');
+      await snapBtn.trigger('click');
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+      expect(snapBtn.attributes('aria-pressed')).toBe('false');
+
+      // 2. Open LayerPanel in workbench -> switch to 图纸库 -> LayerPanel must be hidden
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      // 3. Workbench shortcuts (Ctrl+P, Ctrl+F, F3) are shielded while in 图纸库 view
+      const ctrlP = new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, cancelable: true });
+      window.dispatchEvent(ctrlP);
+      expect(ctrlP.defaultPrevented).toBe(false);
+      expect(wrapper.find('[data-testid="print-export-dialog"][open]').exists()).toBe(false);
+
+      const f3Ev = new KeyboardEvent('keydown', { key: 'F3', cancelable: true });
+      window.dispatchEvent(f3Ev);
+      expect(f3Ev.defaultPrevented).toBe(false);
+
+      const ctrlF = new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true });
+      window.dispatchEvent(ctrlF);
+      expect(ctrlF.defaultPrevented).toBe(false);
+      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(true);
+
+      wrapper.unmount();
+      client.dispose();
+    });
   });
 });

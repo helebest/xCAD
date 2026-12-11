@@ -371,7 +371,7 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
 
     await uploadBuffer(page, 'plan_v2.dxf', buildCompareVersionDxf('v2'));
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
+    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(9);
 
     // Enter Drawing Compare (Diff Mode: defaults to base=plan_v1, target=plan_v2)
     await page.getByTestId('btn-compare-drawings').click();
@@ -634,10 +634,12 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     await elecVisSwitch.click();
     await page.waitForTimeout(100);
 
-    // Close one participating drawing tab from DrawingTabStrip -> gracefully drops to 3/4 with zero errors
-    const closeBtns = page.locator('[data-testid^="doc-tab-close-"]');
+    // Close one participating drawing via 图纸库 -> gracefully drops to 3/4 with zero errors
+    await page.getByTestId('nav-tab-library').click();
+    const closeBtns = page.locator('[data-testid^="library-close-"]');
     expect(await closeBtns.count()).toBe(4);
     await closeBtns.first().click();
+    await page.getByTestId('nav-tab-workbench').click();
     await expect(page.getByTestId('overlay-sheet-row-3')).toHaveCount(0);
     await expect(page.getByTestId('compare-sub-toolbar')).toContainText('3/4');
 

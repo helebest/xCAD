@@ -33,6 +33,10 @@ const props = defineProps({
     type: String as PropType<string | undefined>,
     default: undefined,
   },
+  ignoreOutsideSelector: {
+    type: String as PropType<string | undefined>,
+    default: undefined,
+  },
 });
 
 const emit = defineEmits<{
@@ -55,6 +59,15 @@ const isOpen = computed(() => (props.open !== undefined ? props.open : internalO
 function handleOpenUpdate(next: boolean): void {
   internalOpen.value = next;
   emit('update:open', next);
+}
+
+function handleOutsideEvent(ev: Event): void {
+  if (!props.ignoreOutsideSelector) return;
+  const orig = (ev as CustomEvent<{ originalEvent?: Event }>).detail?.originalEvent ?? ev;
+  const target = orig.target as Element | null;
+  if (target && typeof target.closest === 'function' && target.closest(props.ignoreOutsideSelector)) {
+    ev.preventDefault();
+  }
 }
 
 function handleWindowKeyDown(ev: KeyboardEvent): void {
@@ -81,6 +94,7 @@ onUnmounted(() => {
     </PopoverTrigger>
     <PopoverPortal :disabled="true" :force-mount="true">
       <PopoverContent
+        data-popover-content="true"
         :side="props.side"
         :align="props.align"
         :side-offset="props.sideOffset"
@@ -93,6 +107,8 @@ onUnmounted(() => {
             props.contentClass,
           )
         "
+        @pointer-down-outside="handleOutsideEvent"
+        @interact-outside="handleOutsideEvent"
       >
         <slot />
       </PopoverContent>

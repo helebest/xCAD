@@ -22,6 +22,7 @@ const props = withDefaults(
     activeTool?: ViewerTool;
     measureActive?: boolean;
     markupActive?: boolean;
+    captureModeActive?: boolean;
     snapActive?: boolean;
     searchPanelOpen?: boolean;
     bookmarkPanelOpen?: boolean;
@@ -31,6 +32,7 @@ const props = withDefaults(
     activeTool: 'pan',
     measureActive: false,
     markupActive: false,
+    captureModeActive: false,
     snapActive: false,
     searchPanelOpen: false,
     bookmarkPanelOpen: false,
@@ -50,7 +52,11 @@ const emit = defineEmits<{
 }>();
 
 const isPanActive = computed<boolean>(
-  () => props.activeTool === 'pan' && !props.measureActive && !props.markupActive,
+  () =>
+    props.activeTool === 'pan' &&
+    !props.measureActive &&
+    !props.markupActive &&
+    !props.captureModeActive,
 );
 </script>
 
@@ -73,7 +79,7 @@ const isPanActive = computed<boolean>(
     >
       <RiFullscreenExitLine v-if="isFullscreen" class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <RiFullscreenLine v-else class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">全屏</span>
+      <span class="rail-label whitespace-nowrap leading-tight">全屏</span>
     </Button>
 
     <Button
@@ -85,7 +91,7 @@ const isPanActive = computed<boolean>(
       @click="emit('fit-extents')"
     >
       <RiAspectRatioLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">全图</span>
+      <span class="rail-label whitespace-nowrap leading-tight">全图</span>
     </Button>
 
     <Button
@@ -98,7 +104,7 @@ const isPanActive = computed<boolean>(
       @click="emit('toggle-zoom-window')"
     >
       <RiZoomInLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">放大</span>
+      <span class="rail-label whitespace-nowrap leading-tight">放大</span>
     </Button>
 
     <ToolbarSeparator orientation="horizontal" />
@@ -114,7 +120,7 @@ const isPanActive = computed<boolean>(
       @click="emit('select-pan')"
     >
       <RiHand class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">平移</span>
+      <span class="rail-label whitespace-nowrap leading-tight">平移</span>
     </Button>
 
     <Button
@@ -127,7 +133,7 @@ const isPanActive = computed<boolean>(
       @click="emit('toggle-measure')"
     >
       <RiRulerLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">测量</span>
+      <span class="rail-label whitespace-nowrap leading-tight">测量</span>
     </Button>
 
     <Button
@@ -140,7 +146,7 @@ const isPanActive = computed<boolean>(
       @click="emit('toggle-markup')"
     >
       <RiChat3Line class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">批注</span>
+      <span class="rail-label whitespace-nowrap leading-tight">批注</span>
     </Button>
 
     <Button
@@ -153,7 +159,7 @@ const isPanActive = computed<boolean>(
       @click="emit('toggle-snap')"
     >
       <RiCrosshair2Line class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">捕捉</span>
+      <span class="rail-label whitespace-nowrap leading-tight">捕捉</span>
     </Button>
 
     <ToolbarSeparator orientation="horizontal" />
@@ -169,7 +175,7 @@ const isPanActive = computed<boolean>(
       @click="emit('toggle-search')"
     >
       <RiSearchLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">查找</span>
+      <span class="rail-label whitespace-nowrap leading-tight">查找</span>
     </Button>
 
     <Button
@@ -182,7 +188,7 @@ const isPanActive = computed<boolean>(
       @click="emit('toggle-bookmarks')"
     >
       <RiBookmarkLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="whitespace-nowrap leading-tight">书签</span>
+      <span class="rail-label whitespace-nowrap leading-tight">书签</span>
     </Button>
   </FloatingToolbar>
 </template>

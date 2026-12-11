@@ -26,6 +26,7 @@ withDefaults(
     totalLayerCount?: number;
     layerPanelOpen?: boolean;
     compareActive?: boolean;
+    comparePanelOpen?: boolean;
     printActive?: boolean;
     settingsOpen?: boolean;
     authMode: 'open' | 'bearer' | string;
@@ -44,6 +45,7 @@ withDefaults(
     totalLayerCount: 0,
     layerPanelOpen: false,
     compareActive: false,
+    comparePanelOpen: false,
     printActive: false,
     settingsOpen: false,
   },
@@ -69,7 +71,7 @@ const emit = defineEmits<{
     <!-- Left: Brand Lockup + Primary View Tabs + Strict Single-Drawing Info -->
     <FloatingToolbar
       label="主导航与图纸信息"
-      class="shrink-0 max-w-[min(560px,calc(100vw-24px))] min-w-0 max-[640px]:max-w-full"
+      class="shrink min-w-0 max-w-[min(560px,calc(100vw-24px))] max-[640px]:max-w-full"
     >
       <div class="inline-flex items-center px-1.5 shrink-0">
         <XCadLogo variant="horizontal" :size="22" />
@@ -167,7 +169,7 @@ const emit = defineEmits<{
           size="md"
           :pressed="compareActive"
           aria-label="版本对比"
-          :aria-expanded="compareActive"
+          :aria-expanded="comparePanelOpen"
           class="min-h-[38px] px-2.5 py-1"
           data-testid="btn-compare-drawings"
           @click="emit('toggleCompare')"

@@ -33,7 +33,12 @@ function getToolbarItems(): HTMLElement[] {
     bar.querySelectorAll<HTMLElement>(
       'button:not([disabled]), a[href], [role="button"]:not([disabled]), [role="radio"]:not([disabled]), [role="tab"]:not([disabled])',
     ),
-  ).filter((el) => !el.hidden && el.closest('[role="toolbar"]') === bar);
+  ).filter(
+    (el) =>
+      !el.hidden &&
+      el.closest('[role="toolbar"]') === bar &&
+      !el.closest('[data-popover-content="true"]'),
+  );
 }
 
 function syncRovingTabIndex(): void {

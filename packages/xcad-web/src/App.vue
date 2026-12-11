@@ -5148,9 +5148,13 @@ function upsertDrawing(detail: DrawingDetailDto): void {
 async function uploadFileBatch(files: File[]): Promise<void> {
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
 
-  // Dropping only raster images while a drawing is active triggers Stage-2 companion binding!
-  if (cadFiles.length === 0 && rasterFiles.length > 0 && activeDocId.value) {
-    await uploadMissingImagesForDoc(activeDocId.value, rasterFiles);
+  // Dropping only raster images while a drawing is active in workbench triggers Stage-2 companion binding!
+  if (cadFiles.length === 0 && rasterFiles.length > 0) {
+    if (activeView.value === 'workbench' && activeDocId.value) {
+      await uploadMissingImagesForDoc(activeDocId.value, rasterFiles);
+    } else {
+      errorMessage.value = '关联光栅图片需在审阅台打开目标图纸后再补传，或请选择 DWG、DXF、DWS、DWT 图纸文件';
+    }
     return;
   }
   if (cadFiles.length === 0) return;
@@ -5273,8 +5277,13 @@ async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<
   }
 }
 
-async function selectDrawing(doc: DrawingDetailDto): Promise<void> {
-  if (doc.docId === activeDocId.value && activeView.value === 'workbench') return;
+async function selectDrawing(
+  doc: DrawingDetailDto,
+  options?: { preserveView?: boolean },
+): Promise<void> {
+  if (doc.docId === activeDocId.value && (options?.preserveView || activeView.value === 'workbench')) {
+    return;
+  }
   const preferredLayoutId = docLastLayoutMap.get(doc.docId);
   const targetLayout =
     doc.layouts.find((l) => l.layoutId === preferredLayoutId) ??
@@ -5286,7 +5295,9 @@ async function selectDrawing(doc: DrawingDetailDto): Promise<void> {
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
-  activeView.value = 'workbench';
+  if (!options?.preserveView) {
+    activeView.value = 'workbench';
+  }
   try {
     await activateDrawingLayout(doc, targetLayout, reqId);
   } catch (err) {
@@ -5464,7 +5475,7 @@ async function closeDrawing(docId: string): Promise<void> {
     return;
   }
 
-  await selectDrawing(nextDoc);
+  await selectDrawing(nextDoc, { preserveView: activeView.value === 'library' });
 }
 
 async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
@@ -5490,6 +5501,9 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
 
 function handleOpenDrawingFromLibrary(doc: DrawingDetailDto): void {
   if (doc.docId === activeDocId.value) {
+    loadRequestSeq += 1;
+    isLoadingDrawing.value = false;
+    errorMessage.value = null;
     activeView.value = 'workbench';
     return;
   }
@@ -5497,6 +5511,12 @@ function handleOpenDrawingFromLibrary(doc: DrawingDetailDto): void {
 }
 
 function handleSelectPanMode(): void {
+  if (printCropActive.value) {
+    cancelPrintCrop(false);
+  }
+  if (registrationWizard.value?.active) {
+    cancelRegistrationWizard();
+  }
   if (measureActive.value) {
     clearMeasureDraft();
     clearTwoPointCalState();
@@ -5771,6 +5791,14 @@ function closeContextMenu(): void {
 }
 
 function handleWindowKeyDown(ev: KeyboardEvent): void {
+  // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view.
+  if (activeView.value !== 'workbench') {
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !hasOpenModalDialog() && errorMessage.value) {
+      errorMessage.value = null;
+    }
+    return;
+  }
+
   // Safe Ctrl/Cmd+Z & Ctrl/Cmd+Shift+Z (or Ctrl+Y) markup undo/redo:
   // NEVER hijack native undo/redo inside editable inputs or open modal dialogs!
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
@@ -7306,6 +7334,7 @@ onUnmounted(() => {
       :total-layer-count="layers.length"
       :layer-panel-open="layerPanelOpen"
       :compare-active="comparePanelOpen || compareMode !== 'none'"
+      :compare-panel-open="comparePanelOpen"
       :print-active="printDialogOpen || printCropActive"
       :settings-open="settingsOpen"
       :auth-mode="authMode"
@@ -7347,7 +7376,7 @@ onUnmounted(() => {
     <!-- PR 1 Drawing Library View (Full DrawingLibraryView lands in PR 2) -->
     <section
       v-if="activeView === 'library'"
-      class="fixed inset-0 z-30 bg-background pt-[68px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
+      class="fixed inset-0 z-30 bg-background pt-[68px] max-[640px]:pt-[108px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
       aria-label="图纸库"
       data-testid="drawing-library-placeholder"
     >
@@ -7426,7 +7455,7 @@ onUnmounted(() => {
                 打开审阅
               </Button>
               <IconButton
-                label="移出列表"
+                :label="`移出列表 ${doc.title}`"
                 :data-testid="`library-close-${doc.docId}`"
                 @click="closeDrawing(doc.docId)"
               >
@@ -7630,6 +7659,7 @@ onUnmounted(() => {
       :active-tool="activeTool"
       :measure-active="measureActive"
       :markup-active="markupActive"
+      :capture-mode-active="printCropActive || Boolean(registrationWizard?.active)"
       :snap-active="snapPopoverOpen"
       :search-panel-open="searchPanelOpen"
       :bookmark-panel-open="bookmarkPanelOpen"
@@ -7688,7 +7718,7 @@ onUnmounted(() => {
 
     <!-- Floating Text Search Inspector (B-12) -->
     <TextSearchPanel
-      :open="searchPanelOpen"
+      :open="activeView === 'workbench' && searchPanelOpen"
       :query="searchQuery"
       :case-sensitive="searchCaseSensitive"
       :loading-index="searchLoadingIndex"
@@ -7707,7 +7737,7 @@ onUnmounted(() => {
 
     <!-- Floating Layer Manager Inspector -->
     <LayerPanel
-      :open="layerPanelOpen"
+      :open="activeView === 'workbench' && layerPanelOpen"
       :layers="layers"
       :theme="resolvedTheme"
       @close="layerPanelOpen = false"
@@ -7718,7 +7748,7 @@ onUnmounted(() => {
 
     <!-- Floating Drawing Compare & Multi-Overlay Inspector (M3d) -->
     <CompareOverlayPanel
-      :open="comparePanelOpen"
+      :open="activeView === 'workbench' && comparePanelOpen"
       :active-tab="compareActiveTab"
       :available-sheets="availableCompareSheets"
       :base-scene-key="diffBaseSceneKey"
@@ -7805,7 +7835,7 @@ onUnmounted(() => {
 
     <!-- Floating Measurement Ledger Inspector (M3c) -->
     <MeasureLedgerPanel
-      :open="measureLedgerOpen"
+      :open="activeView === 'workbench' && measureLedgerOpen"
       :items="activeMeasureItems"
       :selected-id="selectedMeasureId"
       @close="measureLedgerOpen = false"
@@ -7840,7 +7870,7 @@ onUnmounted(() => {
 
     <!-- Floating Collaborative Markup Workflow & Drift Inspector (M4c: A-11 / A-14 / A-15) -->
     <MarkupListPanel
-      :open="markupListOpen"
+      :open="activeView === 'workbench' && markupListOpen"
       :items="activeMarkupItems"
       :selected-id="selectedMarkupId"
       :reviewer-role="reviewerRole"
@@ -7865,7 +7895,7 @@ onUnmounted(() => {
 
     <!-- Floating Viewport Bookmarks Inspector (M4b: A-13) -->
     <BookmarkPanel
-      :open="bookmarkPanelOpen"
+      :open="activeView === 'workbench' && bookmarkPanelOpen"
       :bookmarks="activeBookmarks"
       :active-layout-name="activeLayoutName"
       :can-write="canWriteMarkup"
@@ -7888,7 +7918,7 @@ onUnmounted(() => {
 
     <!-- Canvas Right-Click Context Menu -->
     <CanvasContextMenu
-      :open="contextMenu.open"
+      :open="activeView === 'workbench' && contextMenu.open"
       :x="contextMenu.x"
       :y="contextMenu.y"
       @close="closeContextMenu"

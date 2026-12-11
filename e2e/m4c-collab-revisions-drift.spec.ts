@@ -189,7 +189,7 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
       await pageReviewer.goto('/');
       const { docId } = await uploadDrawing(pageReviewer, 'm4c_collab_dual.dxf', buildRevisionV1Dxf());
       await expect(pageReviewer.getByTestId('loading-indicator')).toHaveCount(0);
-      await expect(pageReviewer.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
+      await expect(pageReviewer.getByTestId('left-tool-rail').locator('button')).toHaveCount(9);
 
       // Set Reviewer identity in Open mode
       await pageReviewer.getByTestId('btn-reviewer-identity').click();
@@ -284,8 +284,10 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
         { timeout: 5000 },
       );
 
-      // 4. Designer opens MarkupListPanel -> views authenticated vol=3 Blob snapshot, replies, and marks resolved
-      await pageDesigner.getByTestId('btn-markup-list').click();
+      // 4. Designer opens MarkupListPanel via left-rail 批注 tool -> views authenticated vol=3 Blob snapshot, replies, and marks resolved
+      if (!(await pageDesigner.getByTestId('markup-list-panel').isVisible())) {
+        await pageDesigner.getByTestId('tool-markup').click();
+      }
       await expect(pageDesigner.getByTestId('markup-list-panel')).toBeVisible();
       await pageDesigner.getByTestId(`markup-row-focus-${createdAnn.annotationId}`).click();
 
@@ -319,7 +321,9 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
       );
 
       // Reviewer opens MarkupListPanel -> sees live reply & resolved status -> closes & reopens
-      await pageReviewer.getByTestId('btn-markup-list').click();
+      if (!(await pageReviewer.getByTestId('markup-list-panel').isVisible())) {
+        await pageReviewer.getByTestId('tool-markup').click();
+      }
       await pageReviewer.getByTestId(`markup-row-focus-${createdAnn.annotationId}`).click();
       await expect(pageReviewer.getByTestId(`markup-replies-${createdAnn.annotationId}`)).toContainText(
         '已按结构图调整梁截面',
@@ -411,7 +415,6 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
     await page.goto('/');
     const { docId, revId: v1RevId } = await uploadDrawing(page, 'm4c_rev_plan.dxf', buildRevisionV1Dxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId(`doc-tab-rev-${docId}`)).toContainText('V1');
     await expect(page.getByTestId('active-revision-badge')).toContainText('V1');
 
     // Create 3 entity-anchored annotations on V1 (matching exact handles 1001 moved, 1002 reshaped, 1003 deleted)
@@ -522,11 +525,12 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
     expect(v2Detail.docId).toBe(docId);
     expect(v2Detail.revNo).toBe(2);
 
-    await expect(page.getByTestId(`doc-tab-rev-${docId}`)).toContainText('V2');
     await expect(page.getByTestId('active-revision-badge')).toContainText('V2');
 
     // Open MarkupListPanel -> verify moved, reshaped, missing_entity & multi-INSERT moved drift states
-    await page.getByTestId('btn-markup-list').click();
+    if (!(await page.getByTestId('markup-list-panel').isVisible())) {
+      await page.getByTestId('tool-markup').click();
+    }
     await expect(page.getByTestId('markup-list-panel')).toBeVisible();
     await expect(page.getByTestId(`markup-drift-badge-${movedAnn.annotationId}`)).toContainText('已平移');
     await expect(page.getByTestId(`markup-drift-badge-${multiInsertAnn.annotationId}`)).toContainText('已平移');

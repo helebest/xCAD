@@ -165,6 +165,7 @@ function handleClearAll(): void {
       align="end"
       :side-offset="8"
       content-class="w-[252px] max-w-[calc(100vw-24px)] p-0 overflow-hidden"
+      ignore-outside-selector='[data-testid="tool-snap"]'
     >
       <template #trigger>
         <IconButton
