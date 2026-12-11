@@ -96,9 +96,9 @@ describe('@xcad/web Workbench App', () => {
     });
     const wrapper = mount(App, { props: { client } });
 
-    // Only implemented controls exist on the left tool rail (8 tools: export-print, fit, zoom-window, fullscreen, measure, markup, search, bookmarks).
+    // v2.0.0 left tool rail exposes exact 9 core workbench tools.
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
-    expect(railButtons.length).toBe(8);
+    expect(railButtons.length).toBe(9);
 
     // Coordinate readout displays placeholder before pointer enters canvas.
     expect(wrapper.get('[data-testid="coord-readout"]').text().trim()).toBe('X -- · Y --');
@@ -248,12 +248,12 @@ describe('@xcad/web Workbench App', () => {
     });
     await wrapper.get('[data-testid="file-input"]').trigger('change');
     await vi.waitFor(() => {
-      expect(wrapper.get('[data-testid="doc-tab-doc-2"]').attributes('aria-selected')).toBe('true');
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('plan-2.dxf');
     });
 
     slowLayout1.resolve(new Response(new Uint8Array(64), { status: 200 }));
     await new Promise((r) => setTimeout(r, 20));
-    expect(wrapper.get('[data-testid="doc-tab-doc-2"]').attributes('aria-selected')).toBe('true');
+    expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('plan-2.dxf');
     expect(wrapper.get('[data-testid="layout-readout"]').text()).toBe('Model');
 
     wrapper.unmount();

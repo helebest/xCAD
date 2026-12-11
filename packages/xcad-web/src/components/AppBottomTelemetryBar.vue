@@ -1,0 +1,135 @@
+<script setup lang="ts">
+import SnapControlCapsule from './SnapControlCapsule.vue';
+import { ToolbarSeparator } from './ui/toolbar';
+
+const props = withDefaults(
+  defineProps<{
+    coordText: string;
+    spaceBadge?: string | null;
+    activeSnapLabel?: string | null;
+    zoomPercent: number;
+    layoutName?: string | null;
+    primitiveCount?: number;
+    tileMounted?: number;
+    tileTotal?: number;
+    isLoading?: boolean;
+    snapEnabled: boolean;
+    snapMask: number;
+    snapAperturePx: number;
+    hasSnapBasePoint?: boolean;
+    snapSettingsOpen?: boolean | null;
+  }>(),
+  {
+    spaceBadge: null,
+    activeSnapLabel: null,
+    layoutName: null,
+    primitiveCount: 0,
+    tileMounted: 0,
+    tileTotal: 0,
+    isLoading: false,
+    hasSnapBasePoint: false,
+    snapSettingsOpen: null,
+  },
+);
+
+const emit = defineEmits<{
+  'toggle-snap': [enabled: boolean];
+  'open-snap-settings': [];
+  'update:snapSettingsOpen': [open: boolean];
+  'update:snapMask': [mask: number];
+  'update:snapAperturePx': [aperturePx: number];
+  'clear-snap-base-point': [];
+}>();
+
+function handleSnapOpenChange(nextOpen: boolean): void {
+  emit('update:snapSettingsOpen', nextOpen);
+  if (nextOpen) {
+    emit('open-snap-settings');
+  }
+}
+</script>
+
+<template>
+  <div
+    class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
+    data-testid="bottom-status-row"
+  >
+    <footer
+      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
+      data-testid="status-capsule"
+    >
+      <span
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+        data-testid="coord-readout"
+      >
+        {{ coordText }}
+      </span>
+      <span
+        v-if="spaceBadge"
+        class="font-mono text-meta text-text-secondary whitespace-nowrap max-[640px]:hidden"
+        data-testid="measure-space-badge"
+      >
+        {{ spaceBadge }}
+      </span>
+      <span
+        v-if="activeSnapLabel"
+        class="font-mono text-meta text-focus-accent whitespace-nowrap"
+        data-testid="snap-kind-badge"
+      >
+        {{ activeSnapLabel }}
+      </span>
+      <ToolbarSeparator />
+      <span
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+        data-testid="zoom-readout"
+      >
+        {{ Math.round(zoomPercent) }}%
+      </span>
+      <template v-if="layoutName">
+        <ToolbarSeparator class="max-[640px]:hidden" />
+        <span
+          class="font-mono text-meta text-foreground whitespace-nowrap max-[640px]:hidden"
+          data-testid="layout-readout"
+        >
+          {{ layoutName }}
+        </span>
+        <ToolbarSeparator class="max-[640px]:hidden" />
+        <span
+          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden"
+          data-testid="prim-readout"
+        >
+          {{ primitiveCount }} 图元
+        </span>
+      </template>
+      <template v-if="(props.tileTotal ?? 0) > 0 || props.layoutName">
+        <ToolbarSeparator class="max-[640px]:hidden" />
+        <span
+          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden"
+          data-testid="tile-progress-readout"
+        >
+          {{ (props.tileTotal ?? 0) > 0 ? `瓦片 ${props.tileMounted ?? 0}/${props.tileTotal ?? 0}` : '瓦片 0' }}
+        </span>
+      </template>
+      <span
+        v-if="isLoading"
+        class="text-meta text-text-secondary whitespace-nowrap"
+        data-testid="loading-indicator"
+      >
+        加载中...
+      </span>
+    </footer>
+
+    <SnapControlCapsule
+      :enabled="props.snapEnabled"
+      :mask="props.snapMask"
+      :aperture-px="props.snapAperturePx"
+      :has-base-point="Boolean(props.hasSnapBasePoint)"
+      :open="props.snapSettingsOpen"
+      @update:enabled="emit('toggle-snap', $event)"
+      @update:open="handleSnapOpenChange"
+      @update:mask="emit('update:snapMask', $event)"
+      @update:aperture-px="emit('update:snapAperturePx', $event)"
+      @clear-base-point="emit('clear-snap-base-point')"
+    />
+  </div>
+</template>

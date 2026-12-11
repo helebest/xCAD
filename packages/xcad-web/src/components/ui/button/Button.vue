@@ -18,8 +18,6 @@ const buttonVariants = cva(
       variant: {
         ghost: [
           'border border-transparent bg-transparent text-foreground hover:bg-surface-hover',
-          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:font-medium',
-          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:font-medium',
         ],
         subtle: [
           'border border-transparent bg-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground',
@@ -43,9 +41,11 @@ const buttonVariants = cva(
         rail: [
           'flex-col gap-1 border border-transparent bg-transparent text-text-secondary text-meta',
           'hover:bg-surface-hover hover:text-foreground',
-          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:font-medium',
-          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:font-medium',
         ],
+      },
+      activeTone: {
+        accent: '',
+        focus: '',
       },
       size: {
         sm: 'min-w-7 min-h-7 px-2 py-1 text-meta',
@@ -55,8 +55,43 @@ const buttonVariants = cva(
         rail: 'w-[60px] min-h-[48px] px-1 py-1.5 max-[640px]:w-[56px] max-[640px]:min-h-[44px]',
       },
     },
+    compoundVariants: [
+      {
+        variant: 'ghost',
+        activeTone: 'accent',
+        class: [
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'ghost',
+        activeTone: 'focus',
+        class: [
+          'aria-[pressed=true]:bg-focus-accent-surface aria-[pressed=true]:border-focus-accent-border aria-[pressed=true]:text-focus-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-focus-accent-surface data-[state=on]:border-focus-accent-border data-[state=on]:text-focus-accent data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'rail',
+        activeTone: 'accent',
+        class: [
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'rail',
+        activeTone: 'focus',
+        class: [
+          'aria-[pressed=true]:bg-focus-accent-surface aria-[pressed=true]:border-focus-accent-border aria-[pressed=true]:text-focus-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-focus-accent-surface data-[state=on]:border-focus-accent-border data-[state=on]:text-focus-accent data-[state=on]:font-medium',
+        ],
+      },
+    ],
     defaultVariants: {
       variant: 'ghost',
+      activeTone: 'accent',
       size: 'md',
     },
   },
@@ -68,6 +103,10 @@ const props = defineProps({
   variant: {
     type: String as PropType<NonNullable<ButtonVariants['variant']>>,
     default: 'ghost',
+  },
+  activeTone: {
+    type: String as PropType<NonNullable<ButtonVariants['activeTone']>>,
+    default: 'accent',
   },
   size: {
     type: String as PropType<NonNullable<ButtonVariants['size']>>,
@@ -124,7 +163,8 @@ function handleClick(ev: MouseEvent): void {
     :aria-disabled="props.ariaDisabled ? 'true' : undefined"
     :aria-pressed="props.pressed !== undefined ? (props.pressed ? 'true' : 'false') : undefined"
     :data-state="props.pressed !== undefined ? (props.pressed ? 'on' : 'off') : undefined"
-    :class="cn(buttonVariants({ variant: props.variant, size: props.size }), props.class, attrs.class as string | undefined)"
+    :data-active-tone="props.activeTone === 'focus' ? 'focus' : undefined"
+    :class="cn(buttonVariants({ variant: props.variant, activeTone: props.activeTone, size: props.size }), props.class, attrs.class as string | undefined)"
     @click="handleClick"
   >
     <slot />

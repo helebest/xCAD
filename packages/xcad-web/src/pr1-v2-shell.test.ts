@@ -1,0 +1,363 @@
+import { mount } from '@vue/test-utils';
+import { SNAP_MASK_ALL, SNAP_MASK_ENDPOINT, SNAP_MASK_MIDPOINT, XCadClient } from '@xcad/sdk';
+import { describe, expect, it } from 'vitest';
+import App from './App.vue';
+import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
+import AppLeftToolRail from './components/AppLeftToolRail.vue';
+import AppTopbar from './components/AppTopbar.vue';
+import XCadLogo from './components/XCadLogo.vue';
+import { Button } from './components/ui/button';
+
+function createStubClient(): XCadClient {
+  return new XCadClient({
+    baseUrl: 'http://127.0.0.1:8090',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/health')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+}
+
+describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
+  describe('XCadLogo.vue', () => {
+    it('renders icon, wordmark, horizontal, and stacked variants using semantic CSS variables with zero hex colors', () => {
+      const iconWrap = mount(XCadLogo, { props: { variant: 'icon', size: 48 } });
+      expect(iconWrap.find('[data-testid="xcad-logo-icon"]').exists()).toBe(true);
+      expect(iconWrap.find('[data-testid="xcad-logo-wordmark"]').exists()).toBe(false);
+      expect(iconWrap.find('[data-testid="xcad-logo-construction-lines"]').exists()).toBe(true);
+      expect(iconWrap.find('[data-testid="xcad-logo-snap-vertex"]').exists()).toBe(true);
+      const iconHtml = iconWrap.html();
+      expect(iconHtml).toContain('var(--color-foreground)');
+      expect(iconHtml).toContain('var(--color-text-secondary)');
+      expect(iconHtml).toContain('var(--color-focus-accent)');
+      expect(iconHtml).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+      iconWrap.unmount();
+
+      const wordmarkWrap = mount(XCadLogo, { props: { variant: 'wordmark', size: 24 } });
+      expect(wordmarkWrap.find('[data-testid="xcad-logo-icon"]').exists()).toBe(false);
+      expect(wordmarkWrap.find('[data-testid="xcad-logo-wordmark"]').exists()).toBe(true);
+      expect(wordmarkWrap.html()).toContain('var(--color-focus-accent)');
+      expect(wordmarkWrap.html()).toContain('var(--color-foreground)');
+      expect(wordmarkWrap.html()).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+      wordmarkWrap.unmount();
+
+      const horizontalWrap = mount(XCadLogo, { props: { variant: 'horizontal', size: 22 } });
+      expect(horizontalWrap.find('[data-testid="xcad-logo-icon"]').exists()).toBe(true);
+      expect(horizontalWrap.find('[data-testid="xcad-logo-wordmark"]').exists()).toBe(true);
+      expect(horizontalWrap.attributes('data-variant')).toBe('horizontal');
+      horizontalWrap.unmount();
+
+      const stackedWrap = mount(XCadLogo, { props: { variant: 'stacked' } });
+      expect(stackedWrap.find('[data-testid="xcad-logo-icon"]').exists()).toBe(true);
+      expect(stackedWrap.find('[data-testid="xcad-logo-wordmark"]').exists()).toBe(true);
+      expect(stackedWrap.find('[data-testid="xcad-logo-construction-lines"]').exists()).toBe(true);
+      expect(stackedWrap.attributes('data-variant')).toBe('stacked');
+      stackedWrap.unmount();
+    });
+
+    it('hides outer drafting construction lines at size <= 24 while keeping the amber center snap vertex', () => {
+      const compact24 = mount(XCadLogo, { props: { variant: 'icon', size: 24 } });
+      expect(compact24.find('[data-testid="xcad-logo-construction-lines"]').exists()).toBe(false);
+      expect(compact24.find('[data-testid="xcad-logo-snap-vertex"]').exists()).toBe(true);
+      expect(compact24.find('[data-testid="xcad-logo-snap-vertex"]').attributes('fill')).toBe(
+        'var(--color-focus-accent)',
+      );
+      compact24.unmount();
+
+      const compact20 = mount(XCadLogo, { props: { variant: 'icon', size: 20 } });
+      expect(compact20.find('[data-testid="xcad-logo-construction-lines"]').exists()).toBe(false);
+      expect(compact20.find('[data-testid="xcad-logo-snap-vertex"]').exists()).toBe(true);
+      compact20.unmount();
+    });
+  });
+
+  describe('Button.vue focus-accent activeTone', () => {
+    it('applies data-active-tone="focus" and focus-accent semantic tokens on rail and ghost buttons', () => {
+      const railBtn = mount(Button, {
+        props: { variant: 'rail', size: 'rail', activeTone: 'focus', pressed: true },
+        slots: { default: '平移' },
+      });
+      expect(railBtn.attributes('data-active-tone')).toBe('focus');
+      const railClasses = railBtn.classes().join(' ');
+      expect(railClasses).toContain('bg-focus-accent-surface');
+      expect(railClasses).toContain('border-focus-accent-border');
+      expect(railClasses).toContain('text-focus-accent');
+      railBtn.unmount();
+
+      const ghostBtn = mount(Button, {
+        props: { variant: 'ghost', size: 'md', activeTone: 'focus', pressed: true },
+        slots: { default: '捕捉' },
+      });
+      expect(ghostBtn.attributes('data-active-tone')).toBe('focus');
+      const ghostClasses = ghostBtn.classes().join(' ');
+      expect(ghostClasses).toContain('bg-focus-accent-surface');
+      expect(ghostClasses).toContain('border-focus-accent-border');
+      expect(ghostClasses).toContain('text-focus-accent');
+      ghostBtn.unmount();
+    });
+  });
+
+  describe('AppTopbar.vue', () => {
+    const baseIdentityProps = {
+      authMode: 'open',
+      userName: '张工',
+      userRole: 'reviewer' as const,
+      userSub: 'user-zhang',
+      peerCount: 0,
+      connectionState: 'connected' as const,
+    };
+
+    const sampleLayouts = [
+      {
+        layoutId: 'lay-model',
+        layoutIndex: 0,
+        name: 'Model',
+        isPaper: false,
+        primCount: 120,
+        xcfRawLen: 512,
+        xcfStoredLen: 256,
+        etag: 'e1',
+        xcfUrl: '/api/v1/drawings/d1/layouts/lay-model/xcf',
+      },
+      {
+        layoutId: 'lay-paper',
+        layoutIndex: 1,
+        name: '首层平面',
+        isPaper: true,
+        primCount: 40,
+        xcfRawLen: 256,
+        xcfStoredLen: 128,
+        etag: 'e2',
+        xcfUrl: '/api/v1/drawings/d1/layouts/lay-paper/xcf',
+      },
+    ];
+
+    it('renders workbench mode with XCadLogo, 图纸库|审阅台 tabs, single drawing filename + V# mono badge, layout switcher, and right actions (no DrawingTabStrip)', async () => {
+      const wrapper = mount(AppTopbar, {
+        props: {
+          ...baseIdentityProps,
+          activeView: 'workbench',
+          activeDrawingTitle: 'floorplan-main.dwg',
+          activeDrawingRevNo: 3,
+          layouts: sampleLayouts,
+          activeLayoutId: 'lay-model',
+          visibleLayerCount: 8,
+          totalLayerCount: 10,
+        },
+      });
+
+      expect(wrapper.find('[data-testid="xcad-logo"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="nav-tab-library"]').text()).toContain('图纸库');
+      expect(wrapper.get('[data-testid="nav-tab-workbench"]').text()).toContain('审阅台');
+      expect(wrapper.get('[data-testid="nav-tab-workbench"]').attributes('aria-pressed')).toBe('true');
+
+      // Strictly single-drawing topbar (no horizontal tab strip)
+      expect(wrapper.find('[data-testid="drawing-tab-strip"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe(
+        'floorplan-main.dwg',
+      );
+      const revBadge = wrapper.get('[data-testid="active-drawing-version"]');
+      expect(revBadge.text()).toBe('V3');
+      expect(revBadge.classes().join(' ')).toContain('font-mono');
+
+      // Center layout switcher
+      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="layout-btn-首层平面"]').trigger('click');
+      expect(wrapper.emitted('selectLayout')?.[0]?.[0]).toEqual(sampleLayouts[1]);
+
+      // Right-side workbench actions
+      expect(wrapper.get('[data-testid="btn-layer-manager"]').text()).toContain('图层');
+      expect(wrapper.get('[data-testid="layer-count-badge"]').text()).toBe('8/10');
+      expect(wrapper.get('[data-testid="btn-compare-drawings"]').text()).toContain('版本对比');
+      expect(wrapper.get('[data-testid="btn-export-print"]').text()).toContain('导出打印');
+      expect(wrapper.get('[data-testid="btn-display-settings"]').text()).toContain('显示设置');
+      expect(wrapper.find('[data-testid="reviewer-identity-capsule"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="btn-add-drawing"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      expect(wrapper.emitted('update:activeView')?.[0]).toEqual(['library']);
+
+      await wrapper.get('[data-testid="btn-export-print"]').trigger('click');
+      expect(wrapper.emitted('openPrint')).toHaveLength(1);
+
+      wrapper.unmount();
+    });
+
+    it('renders library mode with 添加图纸 CTA and ReviewerIdentityCapsule while hiding workbench-only controls', async () => {
+      const wrapper = mount(AppTopbar, {
+        props: {
+          ...baseIdentityProps,
+          activeView: 'library',
+          activeDrawingTitle: 'floorplan-main.dwg',
+          activeDrawingRevNo: 3,
+          layouts: sampleLayouts,
+          activeLayoutId: 'lay-model',
+        },
+      });
+
+      expect(wrapper.get('[data-testid="nav-tab-library"]').attributes('aria-pressed')).toBe('true');
+      expect(wrapper.get('[data-testid="btn-add-drawing"]').text()).toContain('添加图纸');
+      expect(wrapper.find('[data-testid="reviewer-identity-capsule"]').exists()).toBe(true);
+
+      // Workbench-only controls hidden in library view
+      expect(wrapper.find('[data-testid="active-drawing-info"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-compare-drawings"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-export-print"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="btn-add-drawing"]').trigger('click');
+      expect(wrapper.emitted('addDrawing')).toHaveLength(1);
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('AppLeftToolRail.vue', () => {
+    it('renders exact 9 items in Stitch v2.0.0 order with >= 24px targets and focus-accent active styling', async () => {
+      const wrapper = mount(AppLeftToolRail, {
+        props: {
+          isFullscreen: false,
+          activeTool: 'pan',
+          measureActive: false,
+          markupActive: false,
+          snapActive: false,
+          searchPanelOpen: false,
+          bookmarkPanelOpen: false,
+        },
+      });
+
+      const buttons = wrapper.findAll('[data-testid="left-tool-rail"] button');
+      expect(buttons).toHaveLength(9);
+
+      const expectedLabels = ['全屏', '全图', '放大', '平移', '测量', '批注', '捕捉', '查找', '书签'];
+      const expectedTestIds = [
+        'tool-fullscreen',
+        'tool-fit',
+        'tool-zoom-window',
+        'tool-pan',
+        'tool-measure',
+        'tool-markup',
+        'tool-snap',
+        'tool-search',
+        'tool-bookmarks',
+      ];
+
+      expect(buttons.map((b) => b.text().trim())).toEqual(expectedLabels);
+      expect(buttons.map((b) => b.attributes('data-testid'))).toEqual(expectedTestIds);
+
+      for (const btn of buttons) {
+        const cls = btn.classes().join(' ');
+        // Rail size uses 60x48px (>= 24px target size)
+        expect(cls).toContain('min-h-[48px]');
+        expect(cls).toContain('w-[60px]');
+      }
+
+      // Active tool ('平移') applies focus-accent semantic classes
+      const panBtn = wrapper.get('[data-testid="tool-pan"]');
+      expect(panBtn.attributes('aria-pressed')).toBe('true');
+      expect(panBtn.attributes('data-active-tone')).toBe('focus');
+      expect(panBtn.classes().join(' ')).toContain('bg-focus-accent-surface');
+      expect(panBtn.classes().join(' ')).toContain('border-focus-accent-border');
+      expect(panBtn.classes().join(' ')).toContain('text-focus-accent');
+
+      await wrapper.get('[data-testid="tool-snap"]').trigger('click');
+      expect(wrapper.emitted('toggle-snap')).toHaveLength(1);
+
+      await wrapper.get('[data-testid="tool-pan"]').trigger('click');
+      expect(wrapper.emitted('select-pan')).toHaveLength(1);
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('AppBottomTelemetryBar.vue', () => {
+    it('renders font-mono tabular-nums telemetry and OSnap F3 quick toggle + settings emit', async () => {
+      const wrapper = mount(AppBottomTelemetryBar, {
+        props: {
+          coordText: 'X 1234.50 · Y 880.25',
+          zoomPercent: 125.4,
+          layoutName: 'Model',
+          primitiveCount: 14820,
+          tileMounted: 12,
+          tileTotal: 36,
+          isLoading: false,
+          snapEnabled: true,
+          snapMask: SNAP_MASK_ENDPOINT | SNAP_MASK_MIDPOINT,
+          snapAperturePx: 12,
+        },
+        attachTo: document.body,
+      });
+
+      const coord = wrapper.get('[data-testid="coord-readout"]');
+      expect(coord.text().trim()).toBe('X 1234.50 · Y 880.25');
+      expect(coord.classes()).toContain('font-mono');
+      expect(coord.classes()).toContain('tabular-nums');
+
+      const zoom = wrapper.get('[data-testid="zoom-readout"]');
+      expect(zoom.text().trim()).toBe('125%');
+      expect(zoom.classes()).toContain('font-mono');
+      expect(zoom.classes()).toContain('tabular-nums');
+
+      const prims = wrapper.get('[data-testid="prim-readout"]');
+      expect(prims.text()).toContain('14820');
+      expect(prims.classes()).toContain('font-mono');
+      expect(prims.classes()).toContain('tabular-nums');
+
+      const tiles = wrapper.get('[data-testid="tile-progress-readout"]');
+      expect(tiles.text()).toContain('12/36');
+      expect(tiles.classes()).toContain('font-mono');
+      expect(tiles.classes()).toContain('tabular-nums');
+
+      // OSnap status text + F3 toggle + settings open emit
+      expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('2');
+      const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
+      expect(toggleBtn.text()).toContain('F3');
+      await toggleBtn.trigger('click');
+      expect(wrapper.emitted('toggle-snap')).toEqual([[false]]);
+
+      await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      expect(wrapper.emitted('open-snap-settings')).toHaveLength(1);
+
+      await wrapper.setProps({ snapEnabled: false, snapMask: SNAP_MASK_ALL });
+      expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('已关闭');
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('App.vue dual-view integration', () => {
+    it('defaults to workbench view with 9-item rail and switches cleanly to 图纸库 and back', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, { props: { client } });
+
+      // Default view is workbench
+      expect(wrapper.find('[data-testid="app-topbar"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="drawing-tab-strip"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-toggle-grid"]').exists()).toBe(false);
+      expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(9);
+      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(false);
+
+      // Switch to 图纸库
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="btn-add-drawing"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+
+      // Switch back to 审阅台
+      await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+  });
+});

@@ -78,9 +78,11 @@ const props = withDefaults(
     mask: number;
     aperturePx: number;
     hasBasePoint?: boolean;
+    open?: boolean | null;
   }>(),
   {
     hasBasePoint: false,
+    open: null,
   },
 );
 
@@ -88,10 +90,18 @@ const emit = defineEmits<{
   'update:enabled': [value: boolean];
   'update:mask': [value: number];
   'update:aperturePx': [value: number];
+  'update:open': [value: boolean];
   'clear-base-point': [];
 }>();
 
-const popoverOpen = ref(false);
+const internalOpen = ref(false);
+const popoverOpen = computed<boolean>({
+  get: () => (props.open !== null ? props.open : internalOpen.value),
+  set: (val: boolean) => {
+    internalOpen.value = val;
+    emit('update:open', val);
+  },
+});
 
 const activeModeCount = computed(() =>
   SNAP_MODES.reduce((acc, mode) => acc + ((props.mask & mode.bit) !== 0 ? 1 : 0), 0),
@@ -122,6 +132,7 @@ function handleClearAll(): void {
   >
     <Button
       variant="ghost"
+      active-tone="focus"
       size="md"
       :pressed="enabled"
       aria-label="对象捕捉 (F3)"
@@ -132,8 +143,15 @@ function handleClearAll(): void {
       <RiCrosshair2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
       <span class="max-[640px]:hidden">捕捉</span>
       <span
+        class="font-mono text-meta tabular-nums max-[1024px]:hidden"
+        :class="enabled ? 'text-focus-accent' : 'text-text-secondary'"
+        data-testid="osnap-status-text"
+      >
+        {{ enabled ? `已开启 ${activeModeCount} 项` : '已关闭' }}
+      </span>
+      <span
         class="font-mono text-meta tabular-nums"
-        :class="enabled ? 'text-accent-foreground' : 'text-text-secondary'"
+        :class="enabled ? 'text-focus-accent' : 'text-text-secondary'"
       >
         F3
       </span>

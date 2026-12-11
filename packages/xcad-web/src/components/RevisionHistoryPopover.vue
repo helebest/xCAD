@@ -18,6 +18,7 @@ const props = defineProps<{
   activeRevNo: number | null;
   canWrite: boolean;
   loading?: boolean;
+  compact?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -65,14 +66,18 @@ function formatRevTime(ms: number): string {
   >
     <template #trigger>
       <Button
-        variant="capsule"
-        size="md"
+        :variant="compact ? 'ghost' : 'capsule'"
+        :size="compact ? 'sm' : 'md'"
         :aria-expanded="open"
         aria-label="图纸历史版本"
-        class="min-h-[38px] px-2.5 py-1 gap-1.5"
+        :class="compact ? 'min-h-6 px-1 py-0 gap-1' : 'min-h-[38px] px-2.5 py-1 gap-1.5'"
         data-testid="btn-revision-history"
       >
-        <RiHistoryLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <RiHistoryLine
+          v-if="!compact"
+          class="w-[15px] h-[15px] shrink-0"
+          aria-hidden="true"
+        />
         <Badge mono data-testid="active-revision-badge">V{{ activeRevNo ?? 1 }}</Badge>
       </Button>
     </template>
