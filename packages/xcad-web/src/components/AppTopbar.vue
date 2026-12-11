@@ -71,7 +71,7 @@ const emit = defineEmits<{
     <!-- Left: Brand Lockup + Primary View Tabs + Strict Single-Drawing Info -->
     <FloatingToolbar
       label="主导航与图纸信息"
-      class="shrink min-w-0 overflow-hidden max-w-[min(560px,calc(100vw-24px))] max-[640px]:max-w-full"
+      class="shrink min-w-0 max-w-[min(560px,calc(100vw-24px))] max-[640px]:max-w-full"
     >
       <div class="inline-flex items-center px-1.5 shrink-0">
         <XCadLogo variant="horizontal" :size="22" />

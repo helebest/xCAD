@@ -5097,20 +5097,19 @@ async function activateDrawingLayout(
         : {}),
       ...(loadDoc.rasterBindings ? { rasterBindings: loadDoc.rasterBindings } : {}),
       client,
+      activate: false,
     });
     if (!isDocStillOpen()) {
       viewer.closeScene(sceneKey);
       return false;
     }
-    if (reqId !== loadRequestSeq) {
-      if (activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
-        viewer.switchScene(activeSceneKey.value);
-      }
-      return false;
-    }
     loadedSceneKeys.add(sceneKey);
     const normalizedExtents = normalizeExtentsFromSummary(summary);
     sceneExtentsByKey.set(sceneKey, normalizedExtents);
+    if (reqId !== loadRequestSeq) {
+      return false;
+    }
+    viewer.switchScene(sceneKey);
     completedThumbnailScenes.delete(sceneKey);
     searchIndexLoadedKeys.delete(sceneKey);
     const committedDoc = resolveLatestRevisionSnapshot(doc);
@@ -5191,7 +5190,6 @@ async function uploadFileBatch(files: File[]): Promise<void> {
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
-  activeView.value = 'workbench';
 
   const errors: string[] = [];
   let lastDetail: DrawingDetailDto | null = null;
@@ -5220,6 +5218,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
     }
 
     if (lastDetail && reqId === loadRequestSeq && !closedDocIds.has(lastDetail.docId)) {
+      activeView.value = 'workbench';
       const initialLayout =
         lastDetail.layouts.find((l) => !l.isPaper) ?? lastDetail.layouts[0] ?? null;
       if (initialLayout) {
@@ -5530,16 +5529,29 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
   }
 }
 
+function getLibraryDocThumbnail(doc: DrawingDetailDto): string | null {
+  const preferredLayoutId = docLastLayoutMap.get(doc.docId);
+  if (preferredLayoutId) {
+    const preferredThumb = thumbnailsBySceneKey.value[makeSceneKey(doc.docId, preferredLayoutId)];
+    if (preferredThumb) return preferredThumb;
+  }
+  for (const lay of doc.layouts) {
+    const thumb = thumbnailsBySceneKey.value[makeSceneKey(doc.docId, lay.layoutId)];
+    if (thumb) return thumb;
+  }
+  return null;
+}
+
 function handleSetActiveView(next: ActiveAppView): void {
   if (next === 'library') {
-    if (inlineMarkupEditor.value) {
-      cancelInlineMarkupEditor();
-    }
     if (contextMenu.value.open) {
       closeContextMenu();
     }
     snapPopoverOpen.value = false;
     snapOpenedFromRail = false;
+    if (activeSceneKey.value) {
+      void refreshSceneThumbnail(activeSceneKey.value);
+    }
   }
   activeView.value = next;
 }
@@ -7496,11 +7508,21 @@ onUnmounted(() => {
             v-for="doc in drawings"
             :key="doc.docId"
             role="listitem"
-            class="flex items-center justify-between gap-3 px-4 py-3 hover:bg-surface-hover transition-colors duration-150 ease-out"
+            class="flex items-center justify-between gap-3 px-4 py-3 hover:bg-surface-hover transition-colors duration-150 ease-out max-[480px]:flex-wrap"
             :data-testid="`library-row-${doc.docId}`"
           >
-            <div class="flex items-center gap-2.5 min-w-0 flex-1">
-              <RiFileList2Line class="w-[16px] h-[16px] text-text-secondary shrink-0" aria-hidden="true" />
+            <div class="flex items-center gap-2.5 min-w-[140px] flex-1">
+              <img
+                v-if="getLibraryDocThumbnail(doc)"
+                :src="getLibraryDocThumbnail(doc)!"
+                alt=""
+                class="w-10 h-[30px] rounded-sm border border-border object-cover shrink-0 bg-background"
+              />
+              <RiFileList2Line
+                v-else
+                class="w-[16px] h-[16px] text-text-secondary shrink-0"
+                aria-hidden="true"
+              />
               <span class="text-body font-medium text-foreground truncate" :title="doc.title">
                 {{ doc.title }}
               </span>
@@ -7546,7 +7568,7 @@ onUnmounted(() => {
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->
     <div
       v-if="activeView === 'workbench' && activeDrawing && activeMissingImages.length > 0"
-      class="fixed top-[58px] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
+      class="fixed top-[58px] max-[860px]:top-[102px] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
       role="status"
       data-testid="missing-images-banner"
     >
@@ -7713,7 +7735,7 @@ onUnmounted(() => {
     <!-- Non-blocking Error Notification Toast -->
     <div
       v-if="errorMessage"
-      class="fixed top-[60px] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
+      class="fixed top-[60px] max-[860px]:top-[104px] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
       role="alert"
       aria-live="assertive"
       data-testid="error-banner"

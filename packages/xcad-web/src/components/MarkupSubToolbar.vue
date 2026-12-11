@@ -135,7 +135,7 @@ function handleSelectTool(kind: MarkupKind): void {
 
 <template>
   <div
-    class="fixed top-[58px] left-1/2 -translate-x-1/2 z-[24] flex flex-col items-center gap-1.5 w-max max-w-[calc(100vw-24px)] pointer-events-none transition-[left] duration-150 ease-out"
+    class="fixed top-[58px] max-[860px]:top-[102px] left-1/2 -translate-x-1/2 z-[24] flex flex-col items-center gap-1.5 w-max max-w-[calc(100vw-24px)] pointer-events-none transition-[left] duration-150 ease-out"
     :class="rightPanelOpen ? 'lg:left-[calc(50%-156px)] lg:max-w-[calc(100vw-340px)]' : ''"
     data-testid="markup-sub-toolbar-wrapper"
   >

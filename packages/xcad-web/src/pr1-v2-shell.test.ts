@@ -1,6 +1,6 @@
 import { mount } from '@vue/test-utils';
 import { SNAP_MASK_ALL, SNAP_MASK_ENDPOINT, SNAP_MASK_MIDPOINT, XCadClient } from '@xcad/sdk';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
@@ -368,12 +368,16 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       const snapBtn = wrapper.get('[data-testid="tool-snap"]');
       await snapBtn.trigger('pointerdown');
       await snapBtn.trigger('click');
-      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      });
       expect(snapBtn.attributes('aria-pressed')).toBe('true');
 
       await snapBtn.trigger('pointerdown');
       await snapBtn.trigger('click');
-      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+      });
       expect(snapBtn.attributes('aria-pressed')).toBe('false');
 
       // 2. Open LayerPanel in workbench -> switch to 图纸库 -> LayerPanel must be hidden

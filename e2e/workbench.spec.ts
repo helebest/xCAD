@@ -436,15 +436,18 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     const libraryRows = page.locator('[data-testid^="library-row-"]');
     await expect(libraryRows).toHaveCount(2);
 
-    // Assert strictly 1 WebGL2 canvas across the entire document (zero extra contexts in library view).
+    // Assert strictly 1 WebGL2 canvas across the entire document and 2D thumbnail snapshot rendered in 图纸库.
+    await expect(page.locator('[data-testid="drawing-library-placeholder"] img')).toHaveCount(1);
     const canvasCount = await page.evaluate(() => {
       const lib = document.querySelector('[data-testid="drawing-library-placeholder"]');
       return {
         libCanvases: lib ? lib.querySelectorAll('canvas').length : -1,
+        libImages: lib ? lib.querySelectorAll('img').length : 0,
         totalCanvases: document.querySelectorAll('[data-testid="cad-canvas"]').length,
       };
     });
     expect(canvasCount.libCanvases).toBe(0);
+    expect(canvasCount.libImages).toBeGreaterThanOrEqual(1);
     expect(canvasCount.totalCanvases).toBe(1);
 
     // Open batch_draw_order.dxf from 图纸库 -> switches to 审阅台 reusing the exact same WebGL2 <canvas> instance.
