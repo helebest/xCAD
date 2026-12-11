@@ -424,6 +424,12 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     const multiLayerSample = await sampleCanvasRegion(page, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
     expect(multiLayerSample.greenCount).toBeGreaterThan(500);
 
+    // Record live WebGL2 <canvas> DOM reference before switching views to prove instance reuse.
+    await page.evaluate(() => {
+      (window as unknown as { __xcadCanvasRef?: Element | null }).__xcadCanvasRef =
+        document.querySelector('[data-testid="cad-canvas"]');
+    });
+
     // Switch to 图纸库 (v2.0.0 dual-view architecture) -> both drawings listed with ZERO extra WebGL2 canvases!
     await page.getByTestId('nav-tab-library').click();
     await expect(page.getByTestId('drawing-library-placeholder')).toBeVisible();
@@ -441,10 +447,15 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     expect(canvasCount.libCanvases).toBe(0);
     expect(canvasCount.totalCanvases).toBe(1);
 
-    // Open batch_draw_order.dxf from 图纸库 -> switches to 审阅台 with blue center, zero green.
+    // Open batch_draw_order.dxf from 图纸库 -> switches to 审阅台 reusing the exact same WebGL2 <canvas> instance.
     await libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).locator('[data-testid^="library-open-"]').click();
     await expect(page.getByTestId('drawing-library-placeholder')).toHaveCount(0);
     await waitForDrawingSettled(page, 'batch_draw_order.dxf');
+    const sameCanvasReused = await page.evaluate(() => {
+      const ref = (window as unknown as { __xcadCanvasRef?: Element | null }).__xcadCanvasRef;
+      return Boolean(ref) && document.querySelector('[data-testid="cad-canvas"]') === ref;
+    });
+    expect(sameCanvasReused).toBe(true);
     const drawOrderSample = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
     expect(drawOrderSample.blueCount).toBeGreaterThan(drawOrderSample.total * 0.8);
 

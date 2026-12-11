@@ -36,6 +36,7 @@ const emit = defineEmits<{
   'toggle-snap': [enabled: boolean];
   'open-snap-settings': [];
   'update:snapSettingsOpen': [open: boolean];
+  'snap-escape-close': [];
   'update:snapMask': [mask: number];
   'update:snapAperturePx': [aperturePx: number];
   'clear-snap-base-point': [];
@@ -102,9 +103,20 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         </span>
       </template>
       <template v-if="(props.tileTotal ?? 0) > 0 || props.layoutName">
-        <ToolbarSeparator class="max-[640px]:hidden" />
+        <ToolbarSeparator
+          :class="
+            (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
+              ? 'max-[640px]:hidden'
+              : ''
+          "
+        />
         <span
-          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden"
+          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+          :class="
+            (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
+              ? 'max-[640px]:hidden'
+              : ''
+          "
           data-testid="tile-progress-readout"
         >
           {{ (props.tileTotal ?? 0) > 0 ? `瓦片 ${props.tileMounted ?? 0}/${props.tileTotal ?? 0}` : '瓦片 0' }}
@@ -127,6 +139,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :open="props.snapSettingsOpen"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
+      @escape-close="emit('snap-escape-close')"
       @update:mask="emit('update:snapMask', $event)"
       @update:aperture-px="emit('update:snapAperturePx', $event)"
       @clear-base-point="emit('clear-snap-base-point')"

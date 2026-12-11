@@ -65,13 +65,13 @@ const emit = defineEmits<{
 
 <template>
   <header
-    class="fixed top-3 left-3 right-3 z-40 flex items-center justify-between gap-2 pointer-events-none max-[640px]:top-2 max-[640px]:left-2 max-[640px]:right-2 max-[640px]:flex-wrap max-[640px]:gap-1.5"
+    class="fixed top-3 left-3 right-3 z-40 flex items-center justify-between gap-2 pointer-events-none max-[860px]:flex-wrap max-[640px]:top-2 max-[640px]:left-2 max-[640px]:right-2 max-[640px]:gap-1.5"
     data-testid="app-topbar"
   >
     <!-- Left: Brand Lockup + Primary View Tabs + Strict Single-Drawing Info -->
     <FloatingToolbar
       label="主导航与图纸信息"
-      class="shrink min-w-0 max-w-[min(560px,calc(100vw-24px))] max-[640px]:max-w-full"
+      class="shrink min-w-0 overflow-hidden max-w-[min(560px,calc(100vw-24px))] max-[640px]:max-w-full"
     >
       <div class="inline-flex items-center px-1.5 shrink-0">
         <XCadLogo variant="horizontal" :size="22" />
@@ -83,6 +83,7 @@ const emit = defineEmits<{
         variant="ghost"
         size="md"
         :pressed="activeView === 'library'"
+        class="shrink-0"
         data-testid="nav-tab-library"
         @click="emit('update:activeView', 'library')"
       >
@@ -92,6 +93,7 @@ const emit = defineEmits<{
         variant="ghost"
         size="md"
         :pressed="activeView === 'workbench'"
+        class="shrink-0"
         data-testid="nav-tab-workbench"
         @click="emit('update:activeView', 'workbench')"
       >
@@ -101,7 +103,7 @@ const emit = defineEmits<{
       <template v-if="activeView === 'workbench' && activeDrawingTitle">
         <ToolbarSeparator />
         <div
-          class="inline-flex items-center gap-1.5 px-1.5 min-w-0 max-w-[220px] max-[1024px]:max-w-[140px]"
+          class="inline-flex items-center gap-1.5 px-1.5 shrink min-w-0 max-w-[220px] max-[1024px]:max-w-[140px]"
           data-testid="active-drawing-info"
         >
           <span
@@ -122,7 +124,7 @@ const emit = defineEmits<{
     <FloatingToolbar
       v-if="activeView === 'workbench' && (layouts?.length ?? 0) > 0"
       label="布局切换"
-      class="layout-capsule min-w-0 shrink overflow-x-auto max-w-[min(320px,calc(100vw-160px))] max-[640px]:max-w-[calc(100vw-120px)]"
+      class="layout-capsule min-w-0 shrink overflow-x-auto max-w-[min(320px,calc(100vw-160px))] max-[860px]:order-3 max-[860px]:max-w-[calc(100vw-24px)]"
       data-testid="layout-switcher"
     >
       <Button

@@ -91,6 +91,7 @@ const emit = defineEmits<{
   'update:mask': [value: number];
   'update:aperturePx': [value: number];
   'update:open': [value: boolean];
+  'escape-close': [];
   'clear-base-point': [];
 }>();
 
@@ -166,6 +167,7 @@ function handleClearAll(): void {
       :side-offset="8"
       content-class="w-[252px] max-w-[calc(100vw-24px)] p-0 overflow-hidden"
       ignore-outside-selector='[data-testid="tool-snap"]'
+      @escape-close="emit('escape-close')"
     >
       <template #trigger>
         <IconButton

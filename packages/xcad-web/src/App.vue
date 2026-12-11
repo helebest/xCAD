@@ -247,6 +247,7 @@ const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
 const searchPanelOpen = ref<boolean>(false);
 const snapPopoverOpen = ref<boolean>(false);
+let snapOpenedFromRail = false;
 const activeTool = ref<ViewerTool>('pan');
 const isFullscreen = ref<boolean>(false);
 const showLineweight = ref<boolean>(true);
@@ -1012,6 +1013,17 @@ function handleToggleLayerPanel(): void {
   }
 }
 
+function handleToggleMarkupList(): void {
+  const next = !markupListOpen.value;
+  markupListOpen.value = next;
+  if (next) {
+    layerPanelOpen.value = false;
+    measureLedgerOpen.value = false;
+    comparePanelOpen.value = false;
+    bookmarkPanelOpen.value = false;
+  }
+}
+
 const activeLayoutName = computed<string>(() => activeLayout.value?.name || 'Model');
 const activeRevId = computed<string>(() => activeDrawing.value?.revId ?? '');
 const canWriteMarkup = computed<boolean>(() => reviewerRole.value !== 'viewer');
@@ -1198,11 +1210,13 @@ function handleToggleMarkupMode(): void {
   }
   activeView.value = 'workbench';
   markupActive.value = true;
-  layerPanelOpen.value = false;
-  measureLedgerOpen.value = false;
-  comparePanelOpen.value = false;
-  bookmarkPanelOpen.value = false;
-  markupListOpen.value = true;
+  if (typeof window === 'undefined' || window.innerWidth >= 1024) {
+    layerPanelOpen.value = false;
+    measureLedgerOpen.value = false;
+    comparePanelOpen.value = false;
+    bookmarkPanelOpen.value = false;
+    markupListOpen.value = true;
+  }
 }
 
 function handleSetMarkupKind(kind: MarkupKind): void {
@@ -5088,7 +5102,12 @@ async function activateDrawingLayout(
       viewer.closeScene(sceneKey);
       return false;
     }
-    if (reqId !== loadRequestSeq) return false;
+    if (reqId !== loadRequestSeq) {
+      if (activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
+        viewer.switchScene(activeSceneKey.value);
+      }
+      return false;
+    }
     loadedSceneKeys.add(sceneKey);
     const normalizedExtents = normalizeExtentsFromSummary(summary);
     sceneExtentsByKey.set(sceneKey, normalizedExtents);
@@ -5146,12 +5165,19 @@ function upsertDrawing(detail: DrawingDetailDto): void {
 }
 
 async function uploadFileBatch(files: File[]): Promise<void> {
+  const originView = activeView.value;
+  const originDocId = activeDocId.value;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
 
   // Dropping only raster images while a drawing is active in workbench triggers Stage-2 companion binding!
   if (cadFiles.length === 0 && rasterFiles.length > 0) {
-    if (activeView.value === 'workbench' && activeDocId.value) {
-      await uploadMissingImagesForDoc(activeDocId.value, rasterFiles);
+    if (
+      originView === 'workbench' &&
+      activeView.value === 'workbench' &&
+      originDocId &&
+      activeDocId.value === originDocId
+    ) {
+      await uploadMissingImagesForDoc(originDocId, rasterFiles);
     } else {
       errorMessage.value = '关联光栅图片需在审阅台打开目标图纸后再补传，或请选择 DWG、DXF、DWS、DWT 图纸文件';
     }
@@ -5282,6 +5308,11 @@ async function selectDrawing(
   options?: { preserveView?: boolean },
 ): Promise<void> {
   if (doc.docId === activeDocId.value && (options?.preserveView || activeView.value === 'workbench')) {
+    loadRequestSeq += 1;
+    isLoadingDrawing.value = false;
+    if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
+      viewer.switchScene(activeSceneKey.value);
+    }
     return;
   }
   const preferredLayoutId = docLastLayoutMap.get(doc.docId);
@@ -5499,11 +5530,28 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
   }
 }
 
+function handleSetActiveView(next: ActiveAppView): void {
+  if (next === 'library') {
+    if (inlineMarkupEditor.value) {
+      cancelInlineMarkupEditor();
+    }
+    if (contextMenu.value.open) {
+      closeContextMenu();
+    }
+    snapPopoverOpen.value = false;
+    snapOpenedFromRail = false;
+  }
+  activeView.value = next;
+}
+
 function handleOpenDrawingFromLibrary(doc: DrawingDetailDto): void {
   if (doc.docId === activeDocId.value) {
     loadRequestSeq += 1;
     isLoadingDrawing.value = false;
     errorMessage.value = null;
+    if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
+      viewer.switchScene(activeSceneKey.value);
+    }
     activeView.value = 'workbench';
     return;
   }
@@ -5534,7 +5582,24 @@ function handleSelectPanMode(): void {
 }
 
 function handleToggleSnapPopover(): void {
-  snapPopoverOpen.value = !snapPopoverOpen.value;
+  const next = !snapPopoverOpen.value;
+  snapOpenedFromRail = next;
+  snapPopoverOpen.value = next;
+}
+
+function handleSnapSettingsOpenUpdate(next: boolean): void {
+  snapPopoverOpen.value = next;
+  if (next) {
+    snapOpenedFromRail = false;
+  }
+}
+
+function handleSnapEscapeClose(): void {
+  if (!snapOpenedFromRail) return;
+  snapOpenedFromRail = false;
+  void nextTick(() => {
+    (document.querySelector('[data-testid="tool-snap"]') as HTMLElement | null)?.focus();
+  });
 }
 
 function handleMinimapNavigate(worldX: number, worldY: number): void {
@@ -7137,7 +7202,7 @@ onUnmounted(() => {
     />
 
     <!-- Full-bleed WebGL2 CAD Canvas -->
-    <main class="relative w-full h-full">
+    <main class="relative w-full h-full" :inert="activeView !== 'workbench' || undefined">
       <canvas
         ref="canvasRef"
         class="cad-canvas block w-full h-full touch-none"
@@ -7343,7 +7408,7 @@ onUnmounted(() => {
       :user-sub="reviewerSub"
       :peer-count="collabPeers.length"
       :connection-state="collabConnectionState"
-      @update:active-view="activeView = $event"
+      @update:active-view="handleSetActiveView"
       @select-layout="loadLayout"
       @toggle-layers="handleToggleLayerPanel"
       @toggle-compare="handleToggleComparePanel"
@@ -7376,7 +7441,7 @@ onUnmounted(() => {
     <!-- PR 1 Drawing Library View (Full DrawingLibraryView lands in PR 2) -->
     <section
       v-if="activeView === 'library'"
-      class="fixed inset-0 z-30 bg-background pt-[68px] max-[640px]:pt-[108px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
+      class="fixed inset-0 z-30 bg-background pt-[68px] max-[860px]:pt-[108px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
       aria-label="图纸库"
       data-testid="drawing-library-placeholder"
     >
@@ -7446,6 +7511,17 @@ onUnmounted(() => {
               </span>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
+              <Button
+                v-if="(doc.missingImages?.length ?? 0) > 0"
+                variant="outline"
+                size="sm"
+                class="border-status-warning text-status-warning"
+                :data-testid="`library-missing-images-${doc.docId}`"
+                @click="triggerCompanionUpload(doc.docId)"
+              >
+                <RiImageAddLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
+                <span>补传配图 ({{ doc.missingImages?.length }})</span>
+              </Button>
               <Button
                 variant="outline"
                 size="sm"
@@ -7527,6 +7603,7 @@ onUnmounted(() => {
       :can-redo="markupCanRedo"
       :markup-count="activeMarkupItems.length"
       :reviewer-role="reviewerRole"
+      :list-open="markupListOpen"
       :right-panel-open="bookmarkPanelOpen || markupListOpen || layerPanelOpen || measureLedgerOpen || comparePanelOpen"
       :hint-text="markupHintText"
       @update:active-kind="handleSetMarkupKind"
@@ -7538,6 +7615,7 @@ onUnmounted(() => {
       @update:stamp-custom-author="stampCustomAuthor = $event"
       @update:stamp-custom-date="stampCustomDate = $event"
       @toggle-visible="handleToggleMarkupsVisible"
+      @toggle-list="handleToggleMarkupList"
       @undo="handleMarkupUndo"
       @redo="handleMarkupRedo"
       @delete-selected="handleDeleteSelectedMarkup"
@@ -7710,7 +7788,8 @@ onUnmounted(() => {
       :has-snap-base-point="Boolean(snapBasePoint)"
       :snap-settings-open="snapPopoverOpen"
       @toggle-snap="setSnapEnabled"
-      @update:snap-settings-open="snapPopoverOpen = $event"
+      @update:snap-settings-open="handleSnapSettingsOpenUpdate"
+      @snap-escape-close="handleSnapEscapeClose"
       @update:snap-mask="setSnapMask"
       @update:snap-aperture-px="setSnapAperturePx"
       @clear-snap-base-point="clearSnapBasePoint"

@@ -41,6 +41,7 @@ const props = defineProps({
 
 const emit = defineEmits<{
   'update:open': [value: boolean];
+  escapeClose: [];
 }>();
 
 const internalOpen = ref(false);
@@ -75,6 +76,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     ev.preventDefault();
     ev.stopImmediatePropagation();
     handleOpenUpdate(false);
+    emit('escapeClose');
   }
 }
 
