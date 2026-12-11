@@ -377,7 +377,7 @@ async function waitForDrawingSettled(
   await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
   await expect(page.getByTestId('layout-switcher')).toBeVisible();
   if (expectedTitle) {
-    await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText(expectedTitle);
+    await expect(page.getByTestId('active-drawing-title')).toContainText(expectedTitle);
   }
   if (expectedLayoutName) {
     await expect(page.getByTestId('layout-readout')).toHaveText(expectedLayoutName);
@@ -3171,7 +3171,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await expect(ucsOverlay).toHaveAttribute('data-rotation-deg', '0');
 
     // 5. Print/Export preview excludes the DOM UCS HUD (bottom-left of captured PNG has 0 blue HUD pixels).
-    await page.getByTestId('tool-export-print').click();
+    await page.getByTestId('btn-export-print').click();
     await expect(page.getByTestId('print-export-dialog')).toBeVisible();
     const previewImg = page.getByTestId('print-preview-image');
     await expect(previewImg).toBeVisible();

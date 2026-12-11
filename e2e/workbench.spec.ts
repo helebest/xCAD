@@ -46,7 +46,7 @@ async function waitForDrawingSettled(
   await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
   await expect(page.getByTestId('layout-switcher')).toBeVisible();
   if (expectedTitle) {
-    await expect(page.locator('[role="tab"][aria-selected="true"]')).toContainText(expectedTitle);
+    await expect(page.getByTestId('active-drawing-title')).toContainText(expectedTitle);
   }
   if (expectedLayoutName) {
     await expect(page.getByTestId('layout-readout')).toHaveText(expectedLayoutName);
@@ -418,47 +418,61 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     ]);
 
     await waitForDrawingSettled(page, 'batch_multi_layer.dxf');
-    await expect(page.getByTestId('drawing-tab-strip')).toBeVisible();
-    const tabs = page.locator('[data-testid="drawing-tab-strip"] [role="tab"]');
-    await expect(tabs).toHaveCount(2);
+    await expect(page.getByTestId('drawing-tab-strip')).toHaveCount(0);
 
-    // Active tab is batch_multi_layer.dxf -> has green solid on right.
+    // Active drawing is batch_multi_layer.dxf -> has green solid on right.
     const multiLayerSample = await sampleCanvasRegion(page, { x: 0.15, y: 0.15, w: 0.7, h: 0.7 });
     expect(multiLayerSample.greenCount).toBeGreaterThan(500);
 
-    // Switch to first tab (batch_draw_order.dxf) -> blue center, zero green.
-    await tabs.filter({ hasText: 'batch_draw_order.dxf' }).click();
+    // Record live WebGL2 <canvas> DOM reference before switching views to prove instance reuse.
+    await page.evaluate(() => {
+      (window as unknown as { __xcadCanvasRef?: Element | null }).__xcadCanvasRef =
+        document.querySelector('[data-testid="cad-canvas"]');
+    });
+
+    // Switch to 图纸库 (v2.0.0 dual-view architecture) -> both drawings listed with ZERO extra WebGL2 canvases!
+    await page.getByTestId('nav-tab-library').click();
+    await expect(page.getByTestId('drawing-library-placeholder')).toBeVisible();
+    const libraryRows = page.locator('[data-testid^="library-row-"]');
+    await expect(libraryRows).toHaveCount(2);
+
+    // Assert strictly 1 WebGL2 canvas across the entire document and 2D thumbnail snapshot rendered in 图纸库.
+    await expect(page.locator('[data-testid="drawing-library-placeholder"] img')).toHaveCount(1);
+    const canvasCount = await page.evaluate(() => {
+      const lib = document.querySelector('[data-testid="drawing-library-placeholder"]');
+      return {
+        libCanvases: lib ? lib.querySelectorAll('canvas').length : -1,
+        libImages: lib ? lib.querySelectorAll('img').length : 0,
+        totalCanvases: document.querySelectorAll('[data-testid="cad-canvas"]').length,
+      };
+    });
+    expect(canvasCount.libCanvases).toBe(0);
+    expect(canvasCount.libImages).toBeGreaterThanOrEqual(1);
+    expect(canvasCount.totalCanvases).toBe(1);
+
+    // Open batch_draw_order.dxf from 图纸库 -> switches to 审阅台 reusing the exact same WebGL2 <canvas> instance.
+    await libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).locator('[data-testid^="library-open-"]').click();
+    await expect(page.getByTestId('drawing-library-placeholder')).toHaveCount(0);
     await waitForDrawingSettled(page, 'batch_draw_order.dxf');
+    const sameCanvasReused = await page.evaluate(() => {
+      const ref = (window as unknown as { __xcadCanvasRef?: Element | null }).__xcadCanvasRef;
+      return Boolean(ref) && document.querySelector('[data-testid="cad-canvas"]') === ref;
+    });
+    expect(sameCanvasReused).toBe(true);
     const drawOrderSample = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
     expect(drawOrderSample.blueCount).toBeGreaterThan(drawOrderSample.total * 0.8);
 
-    // Toggle Grid Overview (B-02) -> static 2D snapshots with ZERO extra WebGL2 contexts!
-    await page.getByTestId('btn-toggle-grid').click();
-    await expect(page.getByTestId('grid-overview-panel')).toBeVisible();
-    const gridCards = page.locator('[data-testid^="grid-card-"]');
-    await expect(gridCards).toHaveCount(2);
-
-    // Assert strictly 1 WebGL2 canvas across the entire document (zero extra contexts in grid cards).
-    const canvasCount = await page.evaluate(() => {
-      const grid = document.querySelector('[data-testid="grid-overview-panel"]');
-      return {
-        gridCanvases: grid ? grid.querySelectorAll('canvas').length : -1,
-        gridImages: grid ? grid.querySelectorAll('img').length : 0,
-      };
-    });
-    expect(canvasCount.gridCanvases).toBe(0);
-    expect(canvasCount.gridImages).toBeGreaterThanOrEqual(1);
-
-    // Click the second drawing card to return to single-canvas precision view on batch_multi_layer.dxf.
-    await gridCards.filter({ hasText: 'batch_multi_layer.dxf' }).click();
-    await expect(page.getByTestId('grid-overview-panel')).toHaveCount(0);
+    // Return to 图纸库 and switch back to batch_multi_layer.dxf.
+    await page.getByTestId('nav-tab-library').click();
+    await libraryRows.filter({ hasText: 'batch_multi_layer.dxf' }).locator('[data-testid^="library-open-"]').click();
+    await expect(page.getByTestId('drawing-library-placeholder')).toHaveCount(0);
     await waitForDrawingSettled(page, 'batch_multi_layer.dxf');
 
-    // Close the inactive tab -> 1 tab remains.
-    const closeButtons = page.locator('[data-testid^="doc-tab-close-"]');
-    await expect(closeButtons).toHaveCount(2);
-    await closeButtons.nth(1).click();
-    await expect(tabs).toHaveCount(1);
+    // Remove the inactive drawing in 图纸库 -> 1 drawing remains and stays in 图纸库 view.
+    await page.getByTestId('nav-tab-library').click();
+    await libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).locator('[data-testid^="library-close-"]').click();
+    await expect(libraryRows).toHaveCount(1);
+    await expect(page.getByTestId('drawing-library-placeholder')).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });

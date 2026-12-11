@@ -5,6 +5,7 @@ import {
   RiArrowRightLine,
   RiArrowRightUpLine,
   RiAwardLine,
+  RiChat3Line,
   RiChatQuoteLine,
   RiCheckboxBlankCircleLine,
   RiCloseLine,
@@ -97,6 +98,7 @@ const props = defineProps<{
   canRedo: boolean;
   markupCount: number;
   reviewerRole: ReviewerRole;
+  listOpen?: boolean;
   rightPanelOpen?: boolean;
   hintText?: string | null;
 }>();
@@ -111,6 +113,7 @@ const emit = defineEmits<{
   'update:stampCustomAuthor': [value: string];
   'update:stampCustomDate': [value: string];
   toggleVisible: [];
+  toggleList: [];
   undo: [];
   redo: [];
   deleteSelected: [];
@@ -132,7 +135,7 @@ function handleSelectTool(kind: MarkupKind): void {
 
 <template>
   <div
-    class="fixed top-[58px] left-1/2 -translate-x-1/2 z-[24] flex flex-col items-center gap-1.5 w-max max-w-[calc(100vw-24px)] pointer-events-none transition-[left] duration-150 ease-out"
+    class="fixed top-[58px] max-[860px]:top-[102px] left-1/2 -translate-x-1/2 z-[24] flex flex-col items-center gap-1.5 w-max max-w-[calc(100vw-24px)] pointer-events-none transition-[left] duration-150 ease-out"
     :class="rightPanelOpen ? 'lg:left-[calc(50%-156px)] lg:max-w-[calc(100vw-340px)]' : ''"
     data-testid="markup-sub-toolbar-wrapper"
   >
@@ -228,6 +231,20 @@ function handleSelectTool(kind: MarkupKind): void {
       >
         <RiEyeLine v-if="markupsVisible" class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
         <RiEyeOffLine v-else class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
+      </Button>
+
+      <Button
+        variant="ghost"
+        size="sm"
+        :pressed="Boolean(listOpen)"
+        :aria-expanded="Boolean(listOpen)"
+        aria-label="批注列表"
+        class="min-h-7 px-1.5 py-0.5 gap-1 whitespace-nowrap shrink-0"
+        data-testid="btn-markup-list"
+        @click="emit('toggleList')"
+      >
+        <RiChat3Line class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
+        <span class="max-[640px]:hidden">批注列表</span>
         <Badge mono>{{ markupCount }}</Badge>
       </Button>
 

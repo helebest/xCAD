@@ -468,8 +468,7 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
     await wrapper.get('[data-testid="file-input"]').trigger('change');
 
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="doc-tab-batch-doc-1"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="doc-tab-batch-doc-2"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('sheet-2.dxf');
     });
     expect(uploadedImageCounts).toEqual([1, 1]);
 
@@ -489,15 +488,14 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
       expect(wrapper.find('[data-testid="missing-images-banner"]').exists()).toBe(false);
     });
 
-    // Grid overview toggle opens panel with 2 cards and selecting a card returns to single view
-    await wrapper.get('[data-testid="btn-toggle-grid"]').trigger('click');
-    expect(wrapper.find('[data-testid="grid-overview-panel"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="grid-card-batch-doc-1:batch-doc-1-model"]').trigger('click');
+    // Switching to 图纸库 lists both uploaded drawings and selecting batch-doc-1 returns to 审阅台
+    await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+    expect(wrapper.find('[data-testid="library-row-batch-doc-1"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="library-row-batch-doc-2"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="library-open-batch-doc-1"]').trigger('click');
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="grid-overview-panel"]').exists()).toBe(false);
-      expect(wrapper.get('[data-testid="doc-tab-batch-doc-1"]').attributes('aria-selected')).toBe(
-        'true',
-      );
+      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('sheet-1.dxf');
     });
 
     // Gray theme sets data-theme="gray" and NEVER writes "gray" into <meta name="color-scheme">
@@ -514,9 +512,11 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
       expect(searchFetchCalls).toBeGreaterThanOrEqual(1);
     });
 
-    // Closing a tab removes it from the strip
-    await wrapper.get('[data-testid="doc-tab-close-batch-doc-2"]').trigger('click');
-    expect(wrapper.find('[data-testid="doc-tab-batch-doc-2"]').exists()).toBe(false);
+    // Removing a drawing in 图纸库 removes it from the list
+    await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+    await wrapper.get('[data-testid="library-close-batch-doc-2"]').trigger('click');
+    expect(wrapper.find('[data-testid="library-row-batch-doc-2"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
 
     // Restore default dark theme cleanly
     await wrapper.get('[data-testid="theme-option-dark"]').trigger('click');
@@ -569,20 +569,23 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
     await wrapper.get('[data-testid="file-input"]').trigger('change');
 
     await vi.waitFor(() => {
-      expect(wrapper.get('[data-testid="doc-tab-tab-a"]').attributes('aria-selected')).toBe('true');
-      expect(wrapper.find('[data-testid="doc-tab-tab-b"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('tab-a.dxf');
     });
 
-    // Click cold `tab-b` (starts slow fetch), then close `tab-b` BEFORE its fetch completes!
-    await wrapper.get('[data-testid="doc-tab-tab-b"]').trigger('click');
-    await wrapper.get('[data-testid="doc-tab-close-tab-b"]').trigger('click');
-    expect(wrapper.find('[data-testid="doc-tab-tab-b"]').exists()).toBe(false);
+    // Open 图纸库, trigger cold `tab-b` (starts slow fetch), then immediately remove `tab-b` BEFORE its fetch completes!
+    await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+    expect(wrapper.find('[data-testid="library-row-tab-b"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="library-open-tab-b"]').trigger('click');
+    await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+    await wrapper.get('[data-testid="library-close-tab-b"]').trigger('click');
+    expect(wrapper.find('[data-testid="library-row-tab-b"]').exists()).toBe(false);
 
     // Resolve `tab-b`'s late fetch -> `tab-a` MUST stay active and `tab-b` MUST NOT commit!
     resolveTabBFetch(new Response(new Uint8Array(64), { status: 200 }));
     await new Promise((r) => setTimeout(r, 25));
-    expect(wrapper.find('[data-testid="doc-tab-tab-b"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="doc-tab-tab-a"]').attributes('aria-selected')).toBe('true');
+    expect(wrapper.find('[data-testid="library-row-tab-b"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+    expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('tab-a.dxf');
 
     wrapper.unmount();
     client.dispose();

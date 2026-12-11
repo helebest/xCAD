@@ -90,7 +90,7 @@ function handleAngleModeChange(val: string): void {
 
 <template>
   <div
-    class="fixed top-[58px] left-1/2 -translate-x-1/2 z-[24] flex flex-col items-center gap-1.5 w-max max-w-[calc(100vw-24px)] pointer-events-none"
+    class="fixed top-[58px] max-[860px]:top-[102px] left-1/2 -translate-x-1/2 z-[24] flex flex-col items-center gap-1.5 w-max max-w-[calc(100vw-24px)] pointer-events-none"
     data-testid="measure-sub-toolbar-wrapper"
   >
     <FloatingToolbar

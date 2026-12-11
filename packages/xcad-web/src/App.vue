@@ -1,24 +1,11 @@
 <script setup lang="ts">
 import {
-  RiAspectRatioLine,
-  RiBookmarkLine,
-  RiChat3Line,
+  RiAddLine,
   RiCloseLine,
-  RiContrast2Line,
-  RiEdit2Line,
-  RiEqualizer2Line,
   RiErrorWarningLine,
+  RiFileList2Line,
   RiFolderOpenLine,
-  RiFullscreenExitLine,
-  RiFullscreenLine,
   RiImageAddLine,
-  RiLayoutGridLine,
-  RiPrinterLine,
-  RiRulerLine,
-  RiSearchLine,
-  RiStackLine,
-  RiUpload2Line,
-  RiZoomInLine,
 } from '@remixicon/vue';
 import {
   AnnotationConflictError,
@@ -96,6 +83,9 @@ import {
   type WorldCoords,
 } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
+import AppLeftToolRail from './components/AppLeftToolRail.vue';
+import AppTopbar, { type ActiveAppView } from './components/AppTopbar.vue';
 import BookmarkPanel from './components/BookmarkPanel.vue';
 import CanvasContextMenu from './components/CanvasContextMenu.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
@@ -105,8 +95,6 @@ import CompareOverlayPanel, {
 } from './components/CompareOverlayPanel.vue';
 import CompareSubToolbar from './components/CompareSubToolbar.vue';
 import DisplaySettingsDialog, { type ThemePreference } from './components/DisplaySettingsDialog.vue';
-import DrawingTabStrip from './components/DrawingTabStrip.vue';
-import GridOverviewPanel, { type GridOverviewItem } from './components/GridOverviewPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
@@ -122,14 +110,12 @@ import PrintExportDialog, {
   type PrintExportPreviewResult,
   type PrintExportRequest,
 } from './components/PrintExportDialog.vue';
-import ReviewerIdentityCapsule from './components/ReviewerIdentityCapsule.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
-import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
+import XCadLogo from './components/XCadLogo.vue';
 import { Badge } from './components/ui/badge';
 import { Button, IconButton } from './components/ui/button';
-import { FloatingToolbar, ToolbarSeparator } from './components/ui/toolbar';
 import {
   drawRegistrationAnchors,
   resolveSheetTintRgba,
@@ -256,10 +242,12 @@ const closedDocIds = new Set<string>();
 const thumbnailsBySceneKey = ref<Record<string, string>>({});
 
 // UI overlays & display parameters
+const activeView = ref<ActiveAppView>('workbench');
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
-const gridOverviewOpen = ref<boolean>(false);
 const searchPanelOpen = ref<boolean>(false);
+const snapPopoverOpen = ref<boolean>(false);
+let snapOpenedFromRail = false;
 const activeTool = ref<ViewerTool>('pan');
 const isFullscreen = ref<boolean>(false);
 const showLineweight = ref<boolean>(true);
@@ -612,26 +600,6 @@ const totalPrimitiveCount = computed(() => {
   return Math.max(activeLayout.value?.primCount ?? 0, baseCount + tilePrims);
 });
 
-const gridOverviewItems = computed<GridOverviewItem[]>(() => {
-  const items: GridOverviewItem[] = [];
-  for (const doc of drawings.value) {
-    for (const lay of doc.layouts) {
-      const sceneKey = makeSceneKey(doc.docId, lay.layoutId);
-      items.push({
-        sceneKey,
-        docId: doc.docId,
-        layoutId: lay.layoutId,
-        title: doc.title,
-        layoutName: lay.name,
-        primCount: lay.primCount,
-        isActive: doc.docId === activeDocId.value && lay.layoutId === activeLayoutId.value,
-        thumbnailUrl: thumbnailsBySceneKey.value[sceneKey] ?? null,
-      });
-    }
-  }
-  return items;
-});
-
 const activeMeasureUnitMeta = computed<MeasureSceneUnitMeta>(() => ({
   insUnits: sceneSummary.value?.head.insUnits ?? 4,
   measurement: sceneSummary.value?.head.measurement ?? 1,
@@ -653,10 +621,10 @@ const activeLayoutUcsIconOff = computed<boolean>(() => {
 
 const ucsIconVisible = computed<boolean>(
   () =>
+    activeView.value === 'workbench' &&
     showUcsIcon.value &&
     !activeLayoutUcsIconOff.value &&
-    Boolean(activeDrawing.value) &&
-    !gridOverviewOpen.value,
+    Boolean(activeDrawing.value),
 );
 
 const defaultLayoutMeasureSpace = computed<MeasureSpaceDescriptor>(() =>
@@ -996,7 +964,7 @@ function handleToggleMeasureMode(): void {
     windowZoomRect.value = null;
     viewer?.setTool('pan');
   }
-  gridOverviewOpen.value = false;
+  activeView.value = 'workbench';
   measureActive.value = true;
 }
 
@@ -1219,6 +1187,7 @@ function exitMarkupMode(): void {
 function handleToggleMarkupMode(): void {
   if (markupActive.value) {
     exitMarkupMode();
+    markupListOpen.value = false;
     return;
   }
   if (measureActive.value) {
@@ -1239,8 +1208,15 @@ function handleToggleMarkupMode(): void {
     windowZoomRect.value = null;
     viewer?.setTool('pan');
   }
-  gridOverviewOpen.value = false;
+  activeView.value = 'workbench';
   markupActive.value = true;
+  if (typeof window === 'undefined' || window.innerWidth >= 1024) {
+    layerPanelOpen.value = false;
+    measureLedgerOpen.value = false;
+    comparePanelOpen.value = false;
+    bookmarkPanelOpen.value = false;
+    markupListOpen.value = true;
+  }
 }
 
 function handleSetMarkupKind(kind: MarkupKind): void {
@@ -3041,7 +3017,7 @@ function handleToggleComparePanel(): void {
   measureLedgerOpen.value = false;
   bookmarkPanelOpen.value = false;
   markupListOpen.value = false;
-  gridOverviewOpen.value = false;
+  activeView.value = 'workbench';
   ensureDefaultCompareSelections();
 
   if (compareMode.value === 'none') {
@@ -4738,7 +4714,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
-  gridOverviewOpen.value = false;
+  activeView.value = 'workbench';
   try {
     // Preserve current revision in revisionsByDocId before advancing active tab
     cacheRevisionDetail(targetDoc);
@@ -4848,7 +4824,7 @@ async function handleCompareWithPreviousRevision(prevRev: RevisionSummaryDto): P
     measureLedgerOpen.value = false;
     bookmarkPanelOpen.value = false;
     markupListOpen.value = false;
-    gridOverviewOpen.value = false;
+    activeView.value = 'workbench';
     compareActiveTab.value = 'diff';
     comparePanelOpen.value = true;
     await applyDiffComparePair(prevSceneKey, curSceneKey, { fitUnion: true });
@@ -5121,15 +5097,19 @@ async function activateDrawingLayout(
         : {}),
       ...(loadDoc.rasterBindings ? { rasterBindings: loadDoc.rasterBindings } : {}),
       client,
+      activate: false,
     });
     if (!isDocStillOpen()) {
       viewer.closeScene(sceneKey);
       return false;
     }
-    if (reqId !== loadRequestSeq) return false;
     loadedSceneKeys.add(sceneKey);
     const normalizedExtents = normalizeExtentsFromSummary(summary);
     sceneExtentsByKey.set(sceneKey, normalizedExtents);
+    if (reqId !== loadRequestSeq) {
+      return false;
+    }
+    viewer.switchScene(sceneKey);
     completedThumbnailScenes.delete(sceneKey);
     searchIndexLoadedKeys.delete(sceneKey);
     const committedDoc = resolveLatestRevisionSnapshot(doc);
@@ -5184,11 +5164,22 @@ function upsertDrawing(detail: DrawingDetailDto): void {
 }
 
 async function uploadFileBatch(files: File[]): Promise<void> {
+  const originView = activeView.value;
+  const originDocId = activeDocId.value;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
 
-  // Dropping only raster images while a drawing is active triggers Stage-2 companion binding!
-  if (cadFiles.length === 0 && rasterFiles.length > 0 && activeDocId.value) {
-    await uploadMissingImagesForDoc(activeDocId.value, rasterFiles);
+  // Dropping only raster images while a drawing is active in workbench triggers Stage-2 companion binding!
+  if (cadFiles.length === 0 && rasterFiles.length > 0) {
+    if (
+      originView === 'workbench' &&
+      activeView.value === 'workbench' &&
+      originDocId &&
+      activeDocId.value === originDocId
+    ) {
+      await uploadMissingImagesForDoc(originDocId, rasterFiles);
+    } else {
+      errorMessage.value = '关联光栅图片需在审阅台打开目标图纸后再补传，或请选择 DWG、DXF、DWS、DWT 图纸文件';
+    }
     return;
   }
   if (cadFiles.length === 0) return;
@@ -5199,7 +5190,6 @@ async function uploadFileBatch(files: File[]): Promise<void> {
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
-  gridOverviewOpen.value = false;
 
   const errors: string[] = [];
   let lastDetail: DrawingDetailDto | null = null;
@@ -5228,6 +5218,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
     }
 
     if (lastDetail && reqId === loadRequestSeq && !closedDocIds.has(lastDetail.docId)) {
+      activeView.value = 'workbench';
       const initialLayout =
         lastDetail.layouts.find((l) => !l.isPaper) ?? lastDetail.layouts[0] ?? null;
       if (initialLayout) {
@@ -5311,8 +5302,18 @@ async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<
   }
 }
 
-async function selectDrawing(doc: DrawingDetailDto): Promise<void> {
-  if (doc.docId === activeDocId.value && !gridOverviewOpen.value) return;
+async function selectDrawing(
+  doc: DrawingDetailDto,
+  options?: { preserveView?: boolean },
+): Promise<void> {
+  if (doc.docId === activeDocId.value && (options?.preserveView || activeView.value === 'workbench')) {
+    loadRequestSeq += 1;
+    isLoadingDrawing.value = false;
+    if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
+      viewer.switchScene(activeSceneKey.value);
+    }
+    return;
+  }
   const preferredLayoutId = docLastLayoutMap.get(doc.docId);
   const targetLayout =
     doc.layouts.find((l) => l.layoutId === preferredLayoutId) ??
@@ -5324,7 +5325,9 @@ async function selectDrawing(doc: DrawingDetailDto): Promise<void> {
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
-  gridOverviewOpen.value = false;
+  if (!options?.preserveView) {
+    activeView.value = 'workbench';
+  }
   try {
     await activateDrawingLayout(doc, targetLayout, reqId);
   } catch (err) {
@@ -5502,7 +5505,7 @@ async function closeDrawing(docId: string): Promise<void> {
     return;
   }
 
-  await selectDrawing(nextDoc);
+  await selectDrawing(nextDoc, { preserveView: activeView.value === 'library' });
 }
 
 async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
@@ -5526,79 +5529,89 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
   }
 }
 
-async function populateGridOverviewThumbnails(): Promise<void> {
-  if (!viewer || viewer.isDisposed()) return;
-  for (const doc of drawings.value) {
-    for (const lay of doc.layouts) {
-      if (!gridOverviewOpen.value || !viewer || viewer.isDisposed()) return;
-      if (closedDocIds.has(doc.docId)) continue;
-      const key = makeSceneKey(doc.docId, lay.layoutId);
-      if (thumbnailsBySceneKey.value[key]) continue;
-      try {
-        if (!loadedSceneKeys.has(key)) {
-          const xcfBuffer = await client.fetchLayoutXcf(lay.xcfUrl);
-          if (!gridOverviewOpen.value || !viewer || viewer.isDisposed() || closedDocIds.has(doc.docId)) {
-            return;
-          }
-          const summary = await viewer.loadSceneBuffer(key, xcfBuffer, {
-            docId: doc.docId,
-            ...(doc.revId ? { revId: doc.revId } : {}),
-            layoutId: lay.layoutId,
-            ...(lay.encoderVersion !== undefined ? { encoderVersion: lay.encoderVersion } : {}),
-            ...(lay.etag ? { etag: lay.etag } : {}),
-            ...(lay.layoutGeneration !== undefined
-              ? { layoutGeneration: lay.layoutGeneration }
-              : {}),
-            ...(doc.rasterBindings ? { rasterBindings: doc.rasterBindings } : {}),
-            client,
-            activate: false,
-          });
-          loadedSceneKeys.add(key);
-          sceneExtentsByKey.set(key, normalizeExtentsFromSummary(summary));
-          syncLayoutPrimCount(doc.docId, lay.layoutId, summary);
-        }
-        await refreshSceneThumbnail(key);
-      } catch {
-        // Keep card placeholder if a background layout is still building or unavailable.
-      }
-    }
+function getLibraryDocThumbnail(doc: DrawingDetailDto): string | null {
+  const preferredLayoutId = docLastLayoutMap.get(doc.docId);
+  if (preferredLayoutId) {
+    const preferredThumb = thumbnailsBySceneKey.value[makeSceneKey(doc.docId, preferredLayoutId)];
+    if (preferredThumb) return preferredThumb;
   }
+  for (const lay of doc.layouts) {
+    const thumb = thumbnailsBySceneKey.value[makeSceneKey(doc.docId, lay.layoutId)];
+    if (thumb) return thumb;
+  }
+  return null;
 }
 
-async function handleToggleGridOverview(): Promise<void> {
-  const nextOpen = !gridOverviewOpen.value;
-  gridOverviewOpen.value = nextOpen;
-  if (nextOpen) {
+function handleSetActiveView(next: ActiveAppView): void {
+  if (next === 'library') {
+    if (contextMenu.value.open) {
+      closeContextMenu();
+    }
+    snapPopoverOpen.value = false;
+    snapOpenedFromRail = false;
     if (activeSceneKey.value) {
-      await refreshSceneThumbnail(activeSceneKey.value);
+      void refreshSceneThumbnail(activeSceneKey.value);
     }
-    void populateGridOverviewThumbnails();
   }
+  activeView.value = next;
 }
 
-async function handleSelectGridItem(item: GridOverviewItem): Promise<void> {
-  const doc = drawings.value.find((d) => d.docId === item.docId);
-  const lay = doc?.layouts.find((l) => l.layoutId === item.layoutId);
-  gridOverviewOpen.value = false;
-  if (!doc || !lay) return;
-  if (doc.docId === activeDocId.value && lay.layoutId === activeLayoutId.value) {
+function handleOpenDrawingFromLibrary(doc: DrawingDetailDto): void {
+  if (doc.docId === activeDocId.value) {
+    loadRequestSeq += 1;
+    isLoadingDrawing.value = false;
+    errorMessage.value = null;
+    if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
+      viewer.switchScene(activeSceneKey.value);
+    }
+    activeView.value = 'workbench';
     return;
   }
+  void selectDrawing(doc);
+}
 
-  const reqId = ++loadRequestSeq;
-  errorMessage.value = null;
-  isLoadingDrawing.value = true;
-  try {
-    await activateDrawingLayout(doc, lay, reqId);
-  } catch (err) {
-    if (reqId === loadRequestSeq) {
-      errorMessage.value = err instanceof Error ? err.message : String(err);
-    }
-  } finally {
-    if (reqId === loadRequestSeq) {
-      isLoadingDrawing.value = false;
-    }
+function handleSelectPanMode(): void {
+  if (printCropActive.value) {
+    cancelPrintCrop(false);
   }
+  if (registrationWizard.value?.active) {
+    cancelRegistrationWizard();
+  }
+  if (measureActive.value) {
+    clearMeasureDraft();
+    clearTwoPointCalState();
+    clearMeasureNotice();
+    measureActive.value = false;
+  }
+  if (markupActive.value) {
+    exitMarkupMode();
+  }
+  activeTool.value = 'pan';
+  windowZoomRect.value = null;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setTool('pan');
+  }
+}
+
+function handleToggleSnapPopover(): void {
+  const next = !snapPopoverOpen.value;
+  snapOpenedFromRail = next;
+  snapPopoverOpen.value = next;
+}
+
+function handleSnapSettingsOpenUpdate(next: boolean): void {
+  snapPopoverOpen.value = next;
+  if (next) {
+    snapOpenedFromRail = false;
+  }
+}
+
+function handleSnapEscapeClose(): void {
+  if (!snapOpenedFromRail) return;
+  snapOpenedFromRail = false;
+  void nextTick(() => {
+    (document.querySelector('[data-testid="tool-snap"]') as HTMLElement | null)?.focus();
+  });
 }
 
 function handleMinimapNavigate(worldX: number, worldY: number): void {
@@ -5732,7 +5745,7 @@ async function focusSearchMatch(index: number, match: TextSearchMatch): Promise<
 function handleToggleSearchPanel(): void {
   searchPanelOpen.value = !searchPanelOpen.value;
   if (searchPanelOpen.value) {
-    gridOverviewOpen.value = false;
+    activeView.value = 'workbench';
     void ensureSearchIndexAndRun();
   } else {
     redrawSearchOverlay();
@@ -5855,6 +5868,14 @@ function closeContextMenu(): void {
 }
 
 function handleWindowKeyDown(ev: KeyboardEvent): void {
+  // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view.
+  if (activeView.value !== 'workbench') {
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !hasOpenModalDialog() && errorMessage.value) {
+      errorMessage.value = null;
+    }
+    return;
+  }
+
   // Safe Ctrl/Cmd+Z & Ctrl/Cmd+Shift+Z (or Ctrl+Y) markup undo/redo:
   // NEVER hijack native undo/redo inside editable inputs or open modal dialogs!
   if ((ev.ctrlKey || ev.metaKey) && !ev.altKey) {
@@ -5892,7 +5913,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'f') {
     ev.preventDefault();
     searchPanelOpen.value = true;
-    gridOverviewOpen.value = false;
+    activeView.value = 'workbench';
     void ensureSearchIndexAndRun();
     return;
   }
@@ -5981,8 +6002,8 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       redrawSearchOverlay();
       return;
     }
-    if (gridOverviewOpen.value) {
-      gridOverviewOpen.value = false;
+    if (snapPopoverOpen.value) {
+      snapPopoverOpen.value = false;
       return;
     }
     if (measureActive.value) {
@@ -6037,11 +6058,12 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  // Strictly shield single-key CAD shortcuts inside editable fields, open modal dialogs, or modifier chords.
+  // Strictly shield single-key CAD shortcuts inside editable fields, open modal dialogs, non-workbench view, or modifier chords.
   if (
     ev.ctrlKey ||
     ev.metaKey ||
     ev.altKey ||
+    activeView.value !== 'workbench' ||
     settingsOpen.value ||
     measureCalibrationOpen.value ||
     clearMarkupsDialogOpen.value ||
@@ -7192,7 +7214,7 @@ onUnmounted(() => {
     />
 
     <!-- Full-bleed WebGL2 CAD Canvas -->
-    <main class="relative w-full h-full">
+    <main class="relative w-full h-full" :inert="activeView !== 'workbench' || undefined">
       <canvas
         ref="canvasRef"
         class="cad-canvas block w-full h-full touch-none"
@@ -7308,7 +7330,7 @@ onUnmounted(() => {
 
       <!-- Split Curtain Drag Handle (M3d Diff Mode) -->
       <CompareCurtainHandle
-        v-if="compareMode === 'diff' && diffCurtainEnabled && !gridOverviewOpen"
+        v-if="activeView === 'workbench' && compareMode === 'diff' && diffCurtainEnabled"
         :curtain-x="diffCurtainX"
         @update:curtain-x="handleUpdateDiffCurtainX"
       />
@@ -7328,26 +7350,40 @@ onUnmounted(() => {
 
       <!-- Subtle empty-state onboarding capsule when no drawing is open -->
       <div
-        v-if="!activeDrawing && !isLoadingDrawing && !gridOverviewOpen"
-        class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-2 px-6 py-5 max-w-[calc(100vw-32px)] text-center bg-surface backdrop-blur-md border border-border rounded-lg shadow-window"
+        v-if="activeView === 'workbench' && !activeDrawing && !isLoadingDrawing"
+        class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-3 px-6 py-5 max-w-[calc(100vw-32px)] text-center bg-surface backdrop-blur-md border border-border rounded-lg shadow-window"
         data-testid="empty-prompt"
       >
-        <p class="m-0 text-section font-medium text-foreground">打开 DWG、DXF、DWS 或 DWT 图纸开始浏览</p>
-        <p class="m-0 mb-1.5 text-body text-text-secondary">
-          支持多图批量拖入、关联光栅配图、渐进瓦片加载与全文文字检索
-        </p>
-        <p v-if="webglError" class="m-0 mb-1 text-meta text-status-warning" data-testid="webgl-warning">
-          WebGL2 不可用：{{ webglError }}
-        </p>
-        <Button
-          variant="primary"
-          size="lg"
-          data-testid="empty-open-btn"
-          @click="triggerFileDialog"
-        >
-          <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span>打开图纸</span>
-        </Button>
+        <XCadLogo variant="stacked" :size="52" />
+        <div class="flex flex-col items-center gap-1">
+          <p class="m-0 text-section font-medium text-foreground">打开 DWG、DXF、DWS 或 DWT 图纸开始浏览</p>
+          <p class="m-0 text-body text-text-secondary">
+            支持多图批量拖入、关联光栅配图、渐进瓦片加载与全文文字检索
+          </p>
+          <p v-if="webglError" class="m-0 text-meta text-status-warning" data-testid="webgl-warning">
+            WebGL2 不可用：{{ webglError }}
+          </p>
+        </div>
+        <div class="flex items-center gap-2">
+          <Button
+            variant="primary"
+            size="lg"
+            data-testid="empty-open-btn"
+            @click="triggerFileDialog"
+          >
+            <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span>打开图纸</span>
+          </Button>
+          <Button
+            variant="outline"
+            size="lg"
+            data-testid="empty-library-btn"
+            @click="activeView = 'library'"
+          >
+            <RiFileList2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span>前往图纸库</span>
+          </Button>
+        </div>
       </div>
 
       <!-- Drag-and-drop overlay -->
@@ -7364,75 +7400,39 @@ onUnmounted(() => {
       </div>
     </main>
 
-    <!-- Top Floating Capsule Row -->
-    <header class="fixed top-3 left-3 right-3 z-40 flex items-center justify-between gap-2 pointer-events-none max-[640px]:top-2 max-[640px]:left-2 max-[640px]:right-2 max-[640px]:flex-wrap max-[640px]:gap-1.5">
-      <FloatingToolbar
-        label="图纸文件与视图"
-        class="shrink-0 max-[640px]:max-w-full"
-      >
-        <div class="inline-flex items-baseline gap-1.5 px-1.5 shrink-0">
-          <span class="font-medium text-foreground">xCAD</span>
-          <Badge mono>v{{ SDK_VERSION.slice(0, 3) }}</Badge>
-        </div>
-        <ToolbarSeparator />
-        <Button
-          variant="ghost"
-          size="md"
-          data-testid="btn-open-drawing"
-          @click="triggerFileDialog"
-        >
-          <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span>打开图纸</span>
-        </Button>
-        <Button
-          v-if="activeDrawing && canWriteMarkup"
-          variant="ghost"
-          size="md"
-          aria-label="上传新版本 (V2+)"
-          data-testid="btn-upload-revision"
-          @click="triggerRevisionUpload"
-        >
-          <RiUpload2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[1024px]:hidden">上传新版本</span>
-        </Button>
-        <Button
-          variant="ghost"
-          size="md"
-          :pressed="gridOverviewOpen"
-          aria-label="切换视图"
-          data-testid="btn-toggle-grid"
-          @click="handleToggleGridOverview"
-        >
-          <RiLayoutGridLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[640px]:hidden">切换视图</span>
-        </Button>
-        <Button
-          variant="ghost"
-          size="md"
-          :pressed="comparePanelOpen || compareMode !== 'none'"
-          aria-label="图纸对比"
-          :aria-expanded="comparePanelOpen"
-          data-testid="btn-compare-drawings"
-          @click="handleToggleComparePanel"
-        >
-          <RiContrast2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[640px]:hidden">图纸对比</span>
-        </Button>
-      </FloatingToolbar>
-
-      <!-- Center Detached Multi-Drawing Tab Strip (B-01) -->
-      <DrawingTabStrip
-        :drawings="drawings"
-        :active-doc-id="activeDocId"
-        :tile-progress="tileProgress"
-        @select="selectDrawing"
-        @close="closeDrawing"
-        @upload-missing-images="triggerCompanionUpload"
-      />
-
-      <div class="pointer-events-auto flex items-center gap-1.5 shrink min-w-0 max-[640px]:max-w-full max-[640px]:flex-wrap">
+    <!-- v2.0.0 Single-Row Dual-View Floating Topbar -->
+    <AppTopbar
+      :active-view="activeView"
+      :active-drawing-title="activeDrawing?.title ?? null"
+      :active-drawing-rev-no="activeDrawing?.revNo ?? null"
+      :layouts="activeDrawing?.layouts ?? []"
+      :active-layout-id="activeLayoutId"
+      :visible-layer-count="visibleLayerCount"
+      :total-layer-count="layers.length"
+      :layer-panel-open="layerPanelOpen"
+      :compare-active="comparePanelOpen || compareMode !== 'none'"
+      :compare-panel-open="comparePanelOpen"
+      :print-active="printDialogOpen || printCropActive"
+      :settings-open="settingsOpen"
+      :auth-mode="authMode"
+      :user-name="reviewerName"
+      :user-role="reviewerRole"
+      :user-sub="reviewerSub"
+      :peer-count="collabPeers.length"
+      :connection-state="collabConnectionState"
+      @update:active-view="handleSetActiveView"
+      @select-layout="loadLayout"
+      @toggle-layers="handleToggleLayerPanel"
+      @toggle-compare="handleToggleComparePanel"
+      @open-print="handleOpenPrintDialog"
+      @open-settings="openDisplaySettings"
+      @add-drawing="triggerFileDialog"
+      @update-identity="handleUpdateReviewerIdentity"
+    >
+      <template #revision-badge>
         <RevisionHistoryPopover
           v-if="activeDrawing"
+          compact
           :open="revisionHistoryOpen"
           :revisions="activeDocRevisions"
           :active-rev-id="activeDrawing.revId"
@@ -7447,95 +7447,128 @@ onUnmounted(() => {
           @upload-revision="triggerRevisionUpload"
           @compare-with-previous="handleCompareWithPreviousRevision"
         />
+      </template>
+    </AppTopbar>
 
-        <FloatingToolbar
-          v-if="activeDrawing && activeDrawing.layouts.length > 0"
-          label="布局切换"
-          class="layout-capsule min-w-0 shrink overflow-x-auto max-w-[min(320px,calc(100vw-160px))] max-[640px]:max-w-[calc(100vw-120px)]"
-          data-testid="layout-switcher"
-        >
+    <!-- PR 1 Drawing Library View (Full DrawingLibraryView lands in PR 2) -->
+    <section
+      v-if="activeView === 'library'"
+      class="fixed inset-0 z-30 bg-background pt-[68px] max-[860px]:pt-[108px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
+      aria-label="图纸库"
+      data-testid="drawing-library-placeholder"
+    >
+      <div class="mx-auto max-w-[1040px] flex flex-col gap-4">
+        <div class="flex items-center justify-between gap-3 pb-3 border-b border-border">
+          <div class="flex items-center gap-2 min-w-0">
+            <h1 class="m-0 text-title font-medium text-foreground">图纸库</h1>
+            <Badge mono data-testid="library-drawing-count">{{ drawings.length }} 份图纸</Badge>
+          </div>
           <Button
-            v-for="lay in activeDrawing.layouts"
-            :key="lay.layoutId"
-            variant="ghost"
+            variant="outline"
             size="md"
-            :pressed="lay.layoutId === activeLayoutId"
-            :data-testid="`layout-btn-${lay.name}`"
-            @click="loadLayout(lay)"
+            data-testid="library-open-file-btn"
+            @click="triggerFileDialog"
           >
-            {{ lay.name }}
+            <RiAddLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span>导入本地图纸</span>
           </Button>
-        </FloatingToolbar>
+        </div>
 
-        <Button
-          variant="capsule"
-          size="md"
-          :pressed="layerPanelOpen"
-          aria-label="图层管理"
-          :aria-expanded="layerPanelOpen"
-          class="min-h-[38px] px-2.5 py-1"
-          data-testid="btn-layer-manager"
-          @click="handleToggleLayerPanel"
+        <div
+          v-if="drawings.length === 0"
+          class="flex flex-col items-center justify-center gap-3 py-16 px-6 border border-border rounded-lg bg-surface text-center"
+          data-testid="library-empty-state"
         >
-          <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[1024px]:hidden">图层管理</span>
-          <span
-            class="font-mono text-meta tabular-nums"
-            :class="layerPanelOpen ? 'text-accent-foreground' : 'text-text-secondary'"
+          <XCadLogo variant="stacked" :size="56" />
+          <div class="flex flex-col items-center gap-1">
+            <p class="m-0 text-section font-medium text-foreground">当前会话尚无已打开图纸</p>
+            <p class="m-0 text-body text-text-secondary">
+              导入 DWG、DXF、DWS 或 DWT 工程图纸后，将在此集中管理并一键切入审阅台
+            </p>
+          </div>
+          <Button
+            variant="primary"
+            size="lg"
+            data-testid="library-empty-open-btn"
+            @click="triggerFileDialog"
           >
-            {{ visibleLayerCount }}/{{ layers.length }}
-          </span>
-        </Button>
+            <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span>打开图纸</span>
+          </Button>
+        </div>
 
-        <Button
-          variant="capsule"
-          size="md"
-          :pressed="markupListOpen"
-          aria-label="批注列表"
-          :aria-expanded="markupListOpen"
-          class="min-h-[38px] px-2.5 py-1"
-          data-testid="btn-markup-list"
-          @click="handleToggleMarkupList"
+        <div
+          v-else
+          class="border border-border rounded-lg bg-surface overflow-hidden divide-y divide-border"
+          role="list"
+          aria-label="已打开图纸列表"
+          data-testid="library-drawing-list"
         >
-          <RiChat3Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[1024px]:hidden">批注列表</span>
-          <span
-            class="font-mono text-meta tabular-nums"
-            :class="markupListOpen ? 'text-accent-foreground' : 'text-text-secondary'"
+          <div
+            v-for="doc in drawings"
+            :key="doc.docId"
+            role="listitem"
+            class="flex items-center justify-between gap-3 px-4 py-3 hover:bg-surface-hover transition-colors duration-150 ease-out max-[480px]:flex-wrap"
+            :data-testid="`library-row-${doc.docId}`"
           >
-            {{ activeMarkupItems.length }}
-          </span>
-        </Button>
-
-        <Button
-          variant="capsule"
-          size="md"
-          aria-label="显示设置"
-          :aria-expanded="settingsOpen"
-          class="min-h-[38px] px-2.5 py-1"
-          data-testid="btn-display-settings"
-          @click="openDisplaySettings"
-        >
-          <RiEqualizer2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[1024px]:hidden">显示设置</span>
-        </Button>
-
-        <ReviewerIdentityCapsule
-          :auth-mode="authMode"
-          :user-name="reviewerName"
-          :user-role="reviewerRole"
-          :user-sub="reviewerSub"
-          :peer-count="collabPeers.length"
-          :connection-state="collabConnectionState"
-          @update-identity="handleUpdateReviewerIdentity"
-        />
+            <div class="flex items-center gap-2.5 min-w-[140px] flex-1">
+              <img
+                v-if="getLibraryDocThumbnail(doc)"
+                :src="getLibraryDocThumbnail(doc)!"
+                alt=""
+                class="w-10 h-[30px] rounded-sm border border-border object-cover shrink-0 bg-background"
+              />
+              <RiFileList2Line
+                v-else
+                class="w-[16px] h-[16px] text-text-secondary shrink-0"
+                aria-hidden="true"
+              />
+              <span class="text-body font-medium text-foreground truncate" :title="doc.title">
+                {{ doc.title }}
+              </span>
+              <Badge mono>V{{ doc.revNo ?? 1 }}</Badge>
+              <Badge v-if="doc.docId === activeDocId" variant="accent">当前审阅</Badge>
+              <span class="text-meta font-mono text-text-secondary tabular-nums shrink-0 max-[640px]:hidden">
+                {{ doc.layouts.length }} 布局
+              </span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <Button
+                v-if="(doc.missingImages?.length ?? 0) > 0"
+                variant="outline"
+                size="sm"
+                class="border-status-warning text-status-warning"
+                :data-testid="`library-missing-images-${doc.docId}`"
+                @click="triggerCompanionUpload(doc.docId)"
+              >
+                <RiImageAddLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
+                <span>补传配图 ({{ doc.missingImages?.length }})</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                :data-testid="`library-open-${doc.docId}`"
+                @click="handleOpenDrawingFromLibrary(doc)"
+              >
+                打开审阅
+              </Button>
+              <IconButton
+                :label="`移出列表 ${doc.title}`"
+                :data-testid="`library-close-${doc.docId}`"
+                @click="closeDrawing(doc.docId)"
+              >
+                <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+              </IconButton>
+            </div>
+          </div>
+        </div>
       </div>
-    </header>
+    </section>
 
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->
     <div
-      v-if="activeDrawing && activeMissingImages.length > 0 && !gridOverviewOpen"
-      class="fixed top-[58px] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
+      v-if="activeView === 'workbench' && activeDrawing && activeMissingImages.length > 0"
+      class="fixed top-[58px] max-[860px]:top-[102px] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
       role="status"
       data-testid="missing-images-banner"
     >
@@ -7556,7 +7589,7 @@ onUnmounted(() => {
 
     <!-- Contextual Precision Measurement Sub-Toolbar (M3c) -->
     <MeasureSubToolbar
-      v-if="measureActive && !gridOverviewOpen && !registrationWizard?.active"
+      v-if="activeView === 'workbench' && measureActive && !registrationWizard?.active"
       :active-mode="measureMode"
       :area-mode="measureAreaMode"
       :angle-mode="measureAngleMode"
@@ -7576,7 +7609,7 @@ onUnmounted(() => {
 
     <!-- Contextual Parametric Review Markup Sub-Toolbar (M4b) -->
     <MarkupSubToolbar
-      v-if="markupActive && !gridOverviewOpen && !registrationWizard?.active"
+      v-if="activeView === 'workbench' && markupActive && !registrationWizard?.active"
       :active-kind="markupKind"
       :active-color="markupColor"
       :text-bordered="markupTextBordered"
@@ -7592,6 +7625,7 @@ onUnmounted(() => {
       :can-redo="markupCanRedo"
       :markup-count="activeMarkupItems.length"
       :reviewer-role="reviewerRole"
+      :list-open="markupListOpen"
       :right-panel-open="bookmarkPanelOpen || markupListOpen || layerPanelOpen || measureLedgerOpen || comparePanelOpen"
       :hint-text="markupHintText"
       @update:active-kind="handleSetMarkupKind"
@@ -7603,6 +7637,7 @@ onUnmounted(() => {
       @update:stamp-custom-author="stampCustomAuthor = $event"
       @update:stamp-custom-date="stampCustomDate = $event"
       @toggle-visible="handleToggleMarkupsVisible"
+      @toggle-list="handleToggleMarkupList"
       @undo="handleMarkupUndo"
       @redo="handleMarkupRedo"
       @delete-selected="handleDeleteSelectedMarkup"
@@ -7612,7 +7647,7 @@ onUnmounted(() => {
 
     <!-- Contextual Drawing Compare & Multi-Overlay Sub-Toolbar (M3d) -->
     <CompareSubToolbar
-      v-if="(compareMode !== 'none' || registrationWizard?.active) && !gridOverviewOpen && !measureActive && !markupActive"
+      v-if="activeView === 'workbench' && (compareMode !== 'none' || registrationWizard?.active) && !measureActive && !markupActive"
       :mode="compareMode"
       :visibility="diffVisibility"
       :curtain-enabled="diffCurtainEnabled"
@@ -7634,7 +7669,7 @@ onUnmounted(() => {
 
     <!-- Non-blocking Measurement Notice Toast -->
     <div
-      v-if="measureNotice && !errorMessage"
+      v-if="activeView === 'workbench' && measureNotice && !errorMessage"
       class="fixed top-[106px] left-1/2 -translate-x-1/2 z-[32] flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-3 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
       role="status"
       aria-live="polite"
@@ -7700,7 +7735,7 @@ onUnmounted(() => {
     <!-- Non-blocking Error Notification Toast -->
     <div
       v-if="errorMessage"
-      class="fixed top-[60px] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
+      class="fixed top-[60px] max-[860px]:top-[104px] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
       role="alert"
       aria-live="assertive"
       data-testid="error-banner"
@@ -7717,96 +7752,27 @@ onUnmounted(() => {
       </IconButton>
     </div>
 
-    <!-- Left Floating Vertical Tool Rail (M4d: all 8 core entries ordered per ui_design_rules.md) -->
-    <FloatingToolbar
-      orientation="vertical"
-      label="画布工具栏"
-      class="fixed left-3 top-1/2 -translate-y-1/2 z-20 max-h-[calc(100dvh-136px)] overflow-y-auto xcad-rail-scroller max-[640px]:left-2 max-[640px]:p-0.5"
-      data-testid="left-tool-rail"
-    >
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="printDialogOpen || printCropActive"
-        data-testid="tool-export-print"
-        @click="handleOpenPrintDialog"
-      >
-        <RiPrinterLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">导出打印</span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        data-testid="tool-fit"
-        @click="handleFitExtents"
-      >
-        <RiAspectRatioLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">全图显示</span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="activeTool === 'zoom-window'"
-        data-testid="tool-zoom-window"
-        @click="handleToggleZoomWindow"
-      >
-        <RiZoomInLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">窗口放大</span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="isFullscreen"
-        data-testid="tool-fullscreen"
-        @click="handleToggleFullscreen"
-      >
-        <RiFullscreenExitLine v-if="isFullscreen" class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <RiFullscreenLine v-else class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">
-          {{ isFullscreen ? '退出全屏' : '全屏显示' }}
-        </span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="measureActive"
-        data-testid="tool-measure"
-        @click="handleToggleMeasureMode"
-      >
-        <RiRulerLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">测量</span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="markupActive"
-        data-testid="tool-markup"
-        @click="handleToggleMarkupMode"
-      >
-        <RiEdit2Line class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">批注</span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="searchPanelOpen"
-        data-testid="tool-search"
-        @click="handleToggleSearchPanel"
-      >
-        <RiSearchLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">搜索查找</span>
-      </Button>
-      <Button
-        variant="rail"
-        size="rail"
-        :pressed="bookmarkPanelOpen"
-        data-testid="tool-bookmarks"
-        @click="handleToggleBookmarkPanel"
-      >
-        <RiBookmarkLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-        <span class="rail-label whitespace-nowrap leading-tight">书签管理</span>
-      </Button>
-    </FloatingToolbar>
+    <!-- v2.0.0 Left Floating Vertical Tool Rail (9 core entries) -->
+    <AppLeftToolRail
+      v-if="activeView === 'workbench'"
+      :is-fullscreen="isFullscreen"
+      :active-tool="activeTool"
+      :measure-active="measureActive"
+      :markup-active="markupActive"
+      :capture-mode-active="printCropActive || Boolean(registrationWizard?.active)"
+      :snap-active="snapPopoverOpen"
+      :search-panel-open="searchPanelOpen"
+      :bookmark-panel-open="bookmarkPanelOpen"
+      @toggle-fullscreen="handleToggleFullscreen"
+      @fit-extents="handleFitExtents"
+      @toggle-zoom-window="handleToggleZoomWindow"
+      @select-pan="handleSelectPanMode"
+      @toggle-measure="handleToggleMeasureMode"
+      @toggle-markup="handleToggleMarkupMode"
+      @toggle-snap="handleToggleSnapPopover"
+      @toggle-search="handleToggleSearchPanel"
+      @toggle-bookmarks="handleToggleBookmarkPanel"
+    />
 
     <!-- Bottom-Left Fixed 2D $UCSICON HUD (Model X/Y Axes & Paper Set-Square) -->
     <UcsIconOverlay
@@ -7818,7 +7784,7 @@ onUnmounted(() => {
 
     <!-- Bottom-Right Detached 4:3 Interactive Minimap (B-11) -->
     <MinimapOverlay
-      :visible="showMinimap && Boolean(activeDrawing) && !gridOverviewOpen"
+      :visible="activeView === 'workbench' && showMinimap && Boolean(activeDrawing)"
       :thumbnail-url="activeThumbnailUrl"
       :scene-extents="sceneExtents"
       :camera-view-bounds="cameraViewBounds"
@@ -7826,80 +7792,34 @@ onUnmounted(() => {
       @navigate="handleMinimapNavigate"
     />
 
-    <!-- Bottom Floating Telemetry + OSnap Capsule Row -->
-    <div
-      class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
-      data-testid="bottom-status-row"
-    >
-      <footer
-        class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
-        data-testid="status-capsule"
-      >
-        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="coord-readout">
-          {{ statusCoordText }}
-        </span>
-        <span
-          v-if="statusSpaceBadge"
-          class="font-mono text-meta text-text-secondary whitespace-nowrap max-[640px]:hidden"
-          data-testid="measure-space-badge"
-        >
-          {{ statusSpaceBadge }}
-        </span>
-        <span
-          v-if="activeSnapLabel"
-          class="font-mono text-meta text-status-warning whitespace-nowrap"
-          data-testid="snap-kind-badge"
-        >
-          {{ activeSnapLabel }}
-        </span>
-        <ToolbarSeparator />
-        <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums" data-testid="zoom-readout">
-          {{ Math.round(zoomPercent) }}%
-        </span>
-        <template v-if="activeLayout">
-          <ToolbarSeparator class="max-[640px]:hidden" />
-          <span class="font-mono text-meta text-foreground whitespace-nowrap max-[640px]:hidden" data-testid="layout-readout">
-            {{ activeLayout.name }}
-          </span>
-          <ToolbarSeparator class="max-[640px]:hidden" />
-          <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="prim-readout">
-            {{ totalPrimitiveCount }} 图元
-          </span>
-        </template>
-        <template v-if="tileProgress && tileProgress.totalTiles > 0">
-          <ToolbarSeparator class="max-[640px]:hidden" />
-          <span class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden" data-testid="tile-progress-readout">
-            瓦片 {{ tileProgress.mountedTiles }}/{{ tileProgress.totalTiles }}
-          </span>
-        </template>
-        <span v-if="isLoadingDrawing" class="text-meta text-text-secondary whitespace-nowrap" data-testid="loading-indicator">
-          加载中...
-        </span>
-      </footer>
-
-      <SnapControlCapsule
-        :enabled="snapEnabled"
-        :mask="snapMask"
-        :aperture-px="snapAperturePx"
-        :has-base-point="Boolean(snapBasePoint)"
-        @update:enabled="setSnapEnabled"
-        @update:mask="setSnapMask"
-        @update:aperture-px="setSnapAperturePx"
-        @clear-base-point="clearSnapBasePoint"
-      />
-    </div>
-
-    <!-- Adaptive Multi-Drawing/Layout Thumbnail Grid Overview (B-02) -->
-    <GridOverviewPanel
-      :open="gridOverviewOpen"
-      :items="gridOverviewItems"
-      @select="handleSelectGridItem"
-      @close="gridOverviewOpen = false"
+    <!-- v2.0.0 Bottom Floating Telemetry + OSnap Capsule Row -->
+    <AppBottomTelemetryBar
+      v-if="activeView === 'workbench'"
+      :coord-text="statusCoordText"
+      :space-badge="statusSpaceBadge"
+      :active-snap-label="activeSnapLabel"
+      :zoom-percent="zoomPercent"
+      :layout-name="activeLayout?.name ?? null"
+      :primitive-count="totalPrimitiveCount"
+      :tile-mounted="tileProgress?.mountedTiles ?? 0"
+      :tile-total="tileProgress?.totalTiles ?? 0"
+      :is-loading="isLoadingDrawing"
+      :snap-enabled="snapEnabled"
+      :snap-mask="snapMask"
+      :snap-aperture-px="snapAperturePx"
+      :has-snap-base-point="Boolean(snapBasePoint)"
+      :snap-settings-open="snapPopoverOpen"
+      @toggle-snap="setSnapEnabled"
+      @update:snap-settings-open="handleSnapSettingsOpenUpdate"
+      @snap-escape-close="handleSnapEscapeClose"
+      @update:snap-mask="setSnapMask"
+      @update:snap-aperture-px="setSnapAperturePx"
+      @clear-snap-base-point="clearSnapBasePoint"
     />
 
     <!-- Floating Text Search Inspector (B-12) -->
     <TextSearchPanel
-      :open="searchPanelOpen"
+      :open="activeView === 'workbench' && searchPanelOpen"
       :query="searchQuery"
       :case-sensitive="searchCaseSensitive"
       :loading-index="searchLoadingIndex"
@@ -7918,7 +7838,7 @@ onUnmounted(() => {
 
     <!-- Floating Layer Manager Inspector -->
     <LayerPanel
-      :open="layerPanelOpen"
+      :open="activeView === 'workbench' && layerPanelOpen"
       :layers="layers"
       :theme="resolvedTheme"
       @close="layerPanelOpen = false"
@@ -7929,7 +7849,7 @@ onUnmounted(() => {
 
     <!-- Floating Drawing Compare & Multi-Overlay Inspector (M3d) -->
     <CompareOverlayPanel
-      :open="comparePanelOpen"
+      :open="activeView === 'workbench' && comparePanelOpen"
       :active-tab="compareActiveTab"
       :available-sheets="availableCompareSheets"
       :base-scene-key="diffBaseSceneKey"
@@ -8016,7 +7936,7 @@ onUnmounted(() => {
 
     <!-- Floating Measurement Ledger Inspector (M3c) -->
     <MeasureLedgerPanel
-      :open="measureLedgerOpen"
+      :open="activeView === 'workbench' && measureLedgerOpen"
       :items="activeMeasureItems"
       :selected-id="selectedMeasureId"
       @close="measureLedgerOpen = false"
@@ -8051,7 +7971,7 @@ onUnmounted(() => {
 
     <!-- Floating Collaborative Markup Workflow & Drift Inspector (M4c: A-11 / A-14 / A-15) -->
     <MarkupListPanel
-      :open="markupListOpen"
+      :open="activeView === 'workbench' && markupListOpen"
       :items="activeMarkupItems"
       :selected-id="selectedMarkupId"
       :reviewer-role="reviewerRole"
@@ -8076,7 +7996,7 @@ onUnmounted(() => {
 
     <!-- Floating Viewport Bookmarks Inspector (M4b: A-13) -->
     <BookmarkPanel
-      :open="bookmarkPanelOpen"
+      :open="activeView === 'workbench' && bookmarkPanelOpen"
       :bookmarks="activeBookmarks"
       :active-layout-name="activeLayoutName"
       :can-write="canWriteMarkup"
@@ -8099,7 +8019,7 @@ onUnmounted(() => {
 
     <!-- Canvas Right-Click Context Menu -->
     <CanvasContextMenu
-      :open="contextMenu.open"
+      :open="activeView === 'workbench' && contextMenu.open"
       :x="contextMenu.x"
       :y="contextMenu.y"
       @close="closeContextMenu"
@@ -8110,17 +8030,3 @@ onUnmounted(() => {
     />
   </div>
 </template>
-
-<style scoped>
-.layout-capsule {
-  scrollbar-width: none;
-}
-
-.layout-capsule::-webkit-scrollbar {
-  display: none;
-}
-
-.rail-label {
-  white-space: nowrap;
-}
-</style>

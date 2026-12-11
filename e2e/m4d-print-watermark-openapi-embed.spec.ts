@@ -255,10 +255,11 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto('/');
 
-    // 1. Left tool rail exposes all 8 buttons with tool-export-print first.
+    // 1. Left tool rail exposes all 9 buttons (tool-fullscreen first) and 导出打印 is in the topbar.
     const railButtons = page.getByTestId('left-tool-rail').locator('button');
-    await expect(railButtons).toHaveCount(8);
-    await expect(railButtons.first()).toHaveAttribute('data-testid', 'tool-export-print');
+    await expect(railButtons).toHaveCount(9);
+    await expect(railButtons.first()).toHaveAttribute('data-testid', 'tool-fullscreen');
+    await expect(page.getByTestId('btn-export-print')).toBeVisible();
 
     // 2. Upload plot-style DXF + colorful companion PNG (RGB 220, 80, 40 -> luminance ~107).
     await page.getByTestId('file-input').setInputFiles([
@@ -435,9 +436,11 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
     ]);
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.getByTestId('layout-switcher')).toBeVisible();
-    const tablist = page.getByRole('tablist', { name: '已打开图纸' });
-    await expect(tablist).toContainText('corp-standard.dws');
-    await expect(tablist).toContainText('arch-template.dwt');
+    await expect(page.getByTestId('active-drawing-title')).toContainText('arch-template.dwt');
+    await page.getByTestId('nav-tab-library').click();
+    const libraryList = page.getByTestId('library-drawing-list');
+    await expect(libraryList).toContainText('corp-standard.dws');
+    await expect(libraryList).toContainText('arch-template.dwt');
 
     expect(pageErrors).toEqual([]);
   });

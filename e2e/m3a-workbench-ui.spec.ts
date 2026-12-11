@@ -23,15 +23,15 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(rail).toHaveAttribute('aria-orientation', 'vertical');
 
     const railButtons = rail.locator('button');
-    await expect(railButtons).toHaveCount(8);
+    await expect(railButtons).toHaveCount(9);
 
     // Focus first button and traverse via ArrowDown / End / Home
-    const exportPrintBtn = page.getByTestId('tool-export-print');
+    const fullscreenBtn = page.getByTestId('tool-fullscreen');
     const fitBtn = page.getByTestId('tool-fit');
     const bookmarksBtn = page.getByTestId('tool-bookmarks');
 
-    await exportPrintBtn.focus();
-    await expect(exportPrintBtn).toBeFocused();
+    await fullscreenBtn.focus();
+    await expect(fullscreenBtn).toBeFocused();
 
     await page.keyboard.press('ArrowDown');
     await expect(fitBtn).toBeFocused();
@@ -40,21 +40,22 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(bookmarksBtn).toBeFocused();
 
     await page.keyboard.press('Home');
-    await expect(exportPrintBtn).toBeFocused();
+    await expect(fullscreenBtn).toBeFocused();
 
-    // Horizontal top-left toolbar traversal
-    const openBtn = page.getByTestId('btn-open-drawing');
-    const gridBtn = page.getByTestId('btn-toggle-grid');
-    await openBtn.focus();
+    // Horizontal top-left toolbar traversal (图纸库 <-> 审阅台)
+    const libraryTab = page.getByTestId('nav-tab-library');
+    const workbenchTab = page.getByTestId('nav-tab-workbench');
+    await libraryTab.focus();
     await page.keyboard.press('ArrowRight');
-    await expect(gridBtn).toBeFocused();
+    await expect(workbenchTab).toBeFocused();
     await page.keyboard.press('ArrowLeft');
-    await expect(openBtn).toBeFocused();
+    await expect(libraryTab).toBeFocused();
 
     // Non-toggle action buttons MUST omit aria-pressed and maintain >= 28px hit targets.
-    await expect(openBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    const emptyOpenBtn = page.getByTestId('empty-open-btn');
+    await expect(emptyOpenBtn).not.toHaveAttribute('aria-pressed', /.*/);
     await expect(fitBtn).not.toHaveAttribute('aria-pressed', /.*/);
-    const openBox = await openBtn.boundingBox();
+    const openBox = await emptyOpenBtn.boundingBox();
     const fitBox = await fitBtn.boundingBox();
     expect(openBox).not.toBeNull();
     expect(fitBox).not.toBeNull();

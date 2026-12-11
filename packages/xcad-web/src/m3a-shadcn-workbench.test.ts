@@ -507,12 +507,12 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     expect(rail.attributes('role')).toBe('toolbar');
     expect(rail.attributes('aria-orientation')).toBe('vertical');
 
-    const exportPrintBtn = wrapper.get('[data-testid="tool-export-print"]').element as HTMLButtonElement;
+    const fullscreenBtn = wrapper.get('[data-testid="tool-fullscreen"]').element as HTMLButtonElement;
     const fitBtn = wrapper.get('[data-testid="tool-fit"]').element as HTMLButtonElement;
-    expect(exportPrintBtn.tabIndex).toBe(0);
+    expect(fullscreenBtn.tabIndex).toBe(0);
     expect(fitBtn.tabIndex).toBe(-1);
 
-    exportPrintBtn.focus();
+    fullscreenBtn.focus();
     await rail.trigger('keydown', { key: 'ArrowDown' });
     expect(document.activeElement).toBe(fitBtn);
 
@@ -692,7 +692,7 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     const appWrap = mount(App, { props: { client }, attachTo: document.body });
 
     // Non-toggle button on App omits aria-pressed.
-    expect(appWrap.get('[data-testid="btn-open-drawing"]').attributes('aria-pressed')).toBeUndefined();
+    expect(appWrap.get('[data-testid="empty-open-btn"]').attributes('aria-pressed')).toBeUndefined();
     expect(appWrap.get('[data-testid="tool-fit"]').attributes('aria-pressed')).toBeUndefined();
 
     // Open LayerPanel via 'l', confirm repeated 'l' does not flicker it closed.

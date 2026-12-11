@@ -542,11 +542,11 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     });
     await flushPromises();
 
-    // Left tool rail holds the complete 8 entries in M4d (export-print added as 1st entry)
-    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(8);
+    // Left tool rail holds the complete 9 entries in v2.0.0
+    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(9);
 
-    // Open MarkupListPanel & select the annotation
-    await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+    // Open MarkupListPanel via left rail 批注 tool & select the annotation
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     await flushPromises();
     await wrapper.get('[data-testid="markup-row-focus-ann-conflict"]').trigger('click');
     await flushPromises();
@@ -670,7 +670,7 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     const wrapper = mount(App, { props: { client: stubClient } });
     await flushPromises();
 
-    await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     await flushPromises();
     await wrapper.get('[data-testid="markup-row-focus-ann-reply-409"]').trigger('click');
     await flushPromises();
@@ -881,8 +881,8 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     const initialListCalls = listAnnotations.mock.calls.length;
     expect(initialListCalls).toBeGreaterThanOrEqual(1);
 
-    // Open MarkupListPanel -> confirm annotation is loaded
-    await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+    // Open MarkupListPanel via left rail 批注 tool -> confirm annotation is loaded
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="markup-list-row-ann-keep-on-refresh"]').exists()).toBe(true);
 
@@ -999,13 +999,11 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
       window.history.replaceState({}, '', '/?docId=doc-clear-echo');
       const wrapper = mount(App, { props: { client: stubClient } });
       await flushPromises();
-      await wrapper.get('[data-testid="btn-markup-list"]').trigger('click');
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
       await flushPromises();
       expect(wrapper.find('[data-testid="markup-list-row-ann-pre-clear"]').exists()).toBe(true);
 
-      // Enter markup mode & confirm Clear All -> HTTP DELETE resolves BEFORE WS echo arrives
-      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
-      await flushPromises();
+      // Confirm Clear All inside markup mode -> HTTP DELETE resolves BEFORE WS echo arrives
       await wrapper.get('[data-testid="btn-markup-clear-all"]').trigger('click');
       await flushPromises();
       const clearDialogEl = wrapper.get('[data-testid="clear-markups-dialog"]').element as HTMLDialogElement;

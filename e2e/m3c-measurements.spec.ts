@@ -233,7 +233,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await uploadBuffer(page, 'm3c_model_fixture.dxf', buildM3cModelDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.getByTestId('layout-switcher')).toBeVisible();
-    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
+    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(9);
 
     const toScreen = await calibrateWorldToScreen(page);
 
