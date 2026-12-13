@@ -28,7 +28,7 @@ interface UploadQueueEntry {
   file: File;
   kind: 'cad' | 'raster';
   status: UploadQueueStatus;
-  invalidReason: 'size' | 'format' | null;
+  invalidReason: 'size' | 'format' | 'duplicate' | null;
   errorText: string | null;
   detail: DrawingDetailDto | null;
 }
@@ -106,6 +106,27 @@ function normalizeRasterBasename(name: string): string {
   return name.replace(/^.*[/\\]/, '').normalize('NFC').trim().toLowerCase();
 }
 
+function reconcileRasterDuplicateConflicts(list: UploadQueueEntry[]): void {
+  const seenQueuedBasenames = new Set<string>();
+  for (const entry of list) {
+    if (entry.kind !== 'raster') continue;
+    if (entry.status !== 'queued' && !(entry.status === 'invalid' && entry.invalidReason === 'duplicate')) {
+      continue;
+    }
+    const normName = normalizeRasterBasename(entry.file.name);
+    if (seenQueuedBasenames.has(normName)) {
+      entry.status = 'invalid';
+      entry.invalidReason = 'duplicate';
+      entry.errorText = '存在同名配图冲突，请仅保留一份';
+    } else {
+      seenQueuedBasenames.add(normName);
+      entry.status = 'queued';
+      entry.invalidReason = null;
+      entry.errorText = null;
+    }
+  }
+}
+
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -159,51 +180,22 @@ async function appendFiles(files: File[]): Promise<void> {
         detail: null,
       });
     }
-    const existingQueuedRasterNames = new Set(
-      queue.value
-        .filter((item) => item.kind === 'raster' && item.status === 'queued')
-        .map((item) => normalizeRasterBasename(item.file.name)),
-    );
     for (const file of rasterFiles) {
       const oversized = file.size > MAX_COMPANION_RASTER_BYTES;
-      if (oversized) {
-        nextEntries.push({
-          id: `upload-${++entrySeq}`,
-          file,
-          kind: 'raster',
-          status: 'invalid',
-          invalidReason: 'size',
-          errorText: '超过 32 MB 配图大小限制',
-          detail: null,
-        });
-        continue;
-      }
-      const normName = normalizeRasterBasename(file.name);
-      if (existingQueuedRasterNames.has(normName)) {
-        nextEntries.push({
-          id: `upload-${++entrySeq}`,
-          file,
-          kind: 'raster',
-          status: 'invalid',
-          invalidReason: 'format',
-          errorText: '存在同名配图冲突，请仅保留一份',
-          detail: null,
-        });
-        continue;
-      }
-      existingQueuedRasterNames.add(normName);
       nextEntries.push({
         id: `upload-${++entrySeq}`,
         file,
         kind: 'raster',
-        status: 'queued',
-        invalidReason: null,
-        errorText: null,
+        status: oversized ? 'invalid' : 'queued',
+        invalidReason: oversized ? 'size' : null,
+        errorText: oversized ? '超过 32 MB 配图大小限制' : null,
         detail: null,
       });
     }
 
-    queue.value = [...queue.value, ...nextEntries];
+    const merged = [...queue.value, ...nextEntries];
+    reconcileRasterDuplicateConflicts(merged);
+    queue.value = merged;
   } finally {
     if (gen === dialogSessionGen) {
       pendingInspectCount.value = Math.max(0, pendingInspectCount.value - 1);
@@ -251,7 +243,9 @@ function handleDropzoneDrop(event: DragEvent): void {
 
 function removeEntry(id: string): void {
   if (isUploading.value) return;
-  queue.value = queue.value.filter((item) => item.id !== id);
+  const remaining = queue.value.filter((item) => item.id !== id);
+  reconcileRasterDuplicateConflicts(remaining);
+  queue.value = remaining;
 }
 
 function handleCancelActiveUpload(): void {
@@ -298,12 +292,18 @@ async function handleStartUpload(): Promise<void> {
       entry.errorText = null;
       try {
         const rawResult = await props.uploadFile(entry.file, companions);
-        if (gen !== dialogSessionGen || runSeq !== activeUploadRunSeq) break;
+        if (gen !== dialogSessionGen) break;
         const outcome: UploadFileOutcome =
           'detail' in rawResult ? rawResult : { detail: rawResult };
         entry.status = 'done';
         entry.detail = outcome.detail;
         entry.errorText = outcome.companionWarning ?? null;
+        if (runSeq !== activeUploadRunSeq) {
+          // Reconcile an already-committed server drawing even after mid-flight cancellation,
+          // without starting any remaining queued entries.
+          emit('uploaded', [outcome.detail]);
+          break;
+        }
         completed.push(outcome.detail);
         if (outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
           const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
@@ -510,9 +510,11 @@ function handleOpenFirstUploaded(): void {
               <span>
                 {{
                   entry.status === 'invalid'
-                    ? entry.invalidReason === 'format'
-                      ? '不支持'
-                      : '超限'
+                    ? entry.invalidReason === 'duplicate'
+                      ? '冲突'
+                      : entry.invalidReason === 'format'
+                        ? '不支持'
+                        : '超限'
                     : '失败'
                 }}
               </span>

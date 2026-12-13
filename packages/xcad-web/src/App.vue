@@ -4726,10 +4726,17 @@ async function handleRevisionFileChange(ev: Event): Promise<void> {
   await uploadRevisionForActiveDoc(targetDoc, files);
 }
 
+async function isUploadSessionAlive(expectedEpoch: number): Promise<boolean> {
+  if (embedAuthTransitionPromise) {
+    await embedAuthTransitionPromise;
+  }
+  return expectedEpoch === embedSessionEpoch && !componentUnmounted && !client.isDisposed();
+}
+
 async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: File[]): Promise<void> {
   const sessionEpoch = embedSessionEpoch;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
-  if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) return;
+  if (!(await isUploadSessionAlive(sessionEpoch))) return;
   if (cadFiles.length > 1) {
     errorMessage.value = '升版上传一次仅支持单个 DWG / DXF / DWS / DWT 图纸文件（可附带光栅配图）';
     return;
@@ -4753,6 +4760,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
   try {
     // Preserve current revision in revisionsByDocId before advancing active tab
     cacheRevisionDetail(targetDoc);
+    if (!(await isUploadSessionAlive(sessionEpoch))) return;
     let nextDetail = await client.uploadRevision(
       targetDoc.docId,
       cadFile,
@@ -4772,12 +4780,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
     void refreshRevisionsForDoc(targetDoc.docId);
 
     for (const chunk of extraImageChunks) {
-      if (
-        sessionEpoch !== embedSessionEpoch ||
-        componentUnmounted ||
-        client.isDisposed() ||
-        closedDocIds.has(targetDoc.docId)
-      ) {
+      if (!(await isUploadSessionAlive(sessionEpoch)) || closedDocIds.has(targetDoc.docId)) {
         break;
       }
       try {
@@ -5265,7 +5268,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
 
   try {
     for (const cadFile of cadFiles) {
-      if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) break;
+      if (!(await isUploadSessionAlive(sessionEpoch))) break;
       const imageChunks = chunkCompanionImageUploads(rasterFiles, undefined, {
         maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
         firstBatchReservedBytes: cadFile.size,
@@ -5287,12 +5290,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
         }
         // Upload any companion rasters beyond count or 240 MiB body budget in follow-up chunks.
         for (const chunk of extraImageChunks) {
-          if (
-            sessionEpoch !== embedSessionEpoch ||
-            componentUnmounted ||
-            client.isDisposed() ||
-            closedDocIds.has(detail.docId)
-          ) {
+          if (!(await isUploadSessionAlive(sessionEpoch)) || closedDocIds.has(detail.docId)) {
             break;
           }
           detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
@@ -5377,9 +5375,7 @@ async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<
   try {
     for (const chunk of chunks) {
       if (
-        sessionEpoch !== embedSessionEpoch ||
-        componentUnmounted ||
-        client.isDisposed() ||
+        !(await isUploadSessionAlive(sessionEpoch)) ||
         closedDocIds.has(docId) ||
         !drawings.value.some((d) => d.docId === docId)
       ) {
@@ -5714,13 +5710,14 @@ async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
   } catch {
     // Keep prior cached document-wide count (or null) on fetch error — never fabricate 0.
   } finally {
-    if (annotationCountActiveSeqByDocId.get(docId) === reqSeq) {
+    const wasActiveOwner = annotationCountActiveSeqByDocId.get(docId) === reqSeq;
+    if (wasActiveOwner) {
       annotationCountActiveSeqByDocId.delete(docId);
     }
     if (
+      wasActiveOwner &&
       !componentUnmounted &&
       sessionEpoch === embedSessionEpoch &&
-      annotationCountLatestSeqByDocId.get(docId) === reqSeq &&
       annotationCountPendingByDocId.delete(docId) &&
       !closedDocIds.has(docId) &&
       drawings.value.some((d) => d.docId === docId) &&
@@ -5843,15 +5840,7 @@ async function handleUploadSingleFromDialog(
 ): Promise<UploadFileOutcome> {
   const sessionEpoch = uploadDialogSessionEpoch;
   const cancelSeq = uploadDialogCancelSeq;
-  if (embedAuthTransitionPromise) {
-    await embedAuthTransitionPromise;
-  }
-  if (
-    sessionEpoch !== embedSessionEpoch ||
-    cancelSeq !== uploadDialogCancelSeq ||
-    componentUnmounted ||
-    client.isDisposed()
-  ) {
+  if (!(await isUploadSessionAlive(sessionEpoch)) || cancelSeq !== uploadDialogCancelSeq) {
     throw new Error('会话已切换或已取消上传');
   }
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
@@ -5865,45 +5854,54 @@ async function handleUploadSingleFromDialog(
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
   );
-  if (
-    sessionEpoch !== embedSessionEpoch ||
-    cancelSeq !== uploadDialogCancelSeq ||
-    componentUnmounted ||
-    client.isDisposed()
-  ) {
-    throw new Error('会话已切换或已取消上传');
+  if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+    throw new Error('会话已切换，上传结果已取消');
   }
   const createdRevId = detail.revId ?? undefined;
-  // Immediately preserve the newly created server drawing before follow-up companion chunks so
-  // any partial companion failure never loses or encourages duplicate re-upload of the CAD file.
+  // Always reconcile a drawing that already committed on the server (even if user clicked 取消上传
+  // mid-flight) so session & library stay truthful without sending any remaining companion chunks.
   closedDocIds.delete(detail.docId);
   upsertDrawing(detail);
+  if (cancelSeq !== uploadDialogCancelSeq) {
+    void refreshLibraryDrawings();
+    const cancelledCompanionFiles: File[] = [];
+    for (const chunk of extraImageChunks) {
+      for (const item of chunk) {
+        if (item.file instanceof File) cancelledCompanionFiles.push(item.file);
+      }
+    }
+    return {
+      detail,
+      ...(cancelledCompanionFiles.length > 0 ? { failedCompanionFiles: cancelledCompanionFiles } : {}),
+      ...(extraImageChunks.length > 0
+        ? { companionWarning: '剩余关联配图上传已取消，可通过「补传配图」重试' }
+        : {}),
+    };
+  }
 
   const failedCompanionFiles: File[] = [];
   let companionWarning: string | undefined;
 
   for (let i = 0; i < extraImageChunks.length; i += 1) {
-    if (embedAuthTransitionPromise) {
-      await embedAuthTransitionPromise;
-    }
     if (
-      sessionEpoch !== embedSessionEpoch ||
+      !(await isUploadSessionAlive(sessionEpoch)) ||
       cancelSeq !== uploadDialogCancelSeq ||
-      componentUnmounted ||
-      client.isDisposed() ||
       closedDocIds.has(detail.docId)
     ) {
+      if (cancelSeq !== uploadDialogCancelSeq && sessionEpoch === embedSessionEpoch) {
+        companionWarning = '剩余关联配图上传已取消，可通过「补传配图」重试';
+        for (let j = i; j < extraImageChunks.length; j += 1) {
+          for (const item of extraImageChunks[j]!) {
+            if (item.file instanceof File) failedCompanionFiles.push(item.file);
+          }
+        }
+      }
       break;
     }
     const chunk = extraImageChunks[i]!;
     try {
       detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
-      if (
-        sessionEpoch !== embedSessionEpoch ||
-        cancelSeq !== uploadDialogCancelSeq ||
-        componentUnmounted ||
-        client.isDisposed()
-      ) {
+      if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
         break;
       }
       await syncUpdatedCompanionDetail(detail);
