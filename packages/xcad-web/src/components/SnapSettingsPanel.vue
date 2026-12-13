@@ -16,6 +16,7 @@ const props = withDefaults(
   defineProps<{
     open: boolean;
     embedded?: boolean;
+    standby?: boolean;
     enabled: boolean;
     mask: number;
     aperturePx: number;
@@ -24,6 +25,7 @@ const props = withDefaults(
   }>(),
   {
     embedded: false,
+    standby: false,
     showTooltip: true,
     hasBasePoint: false,
   },
@@ -66,7 +68,10 @@ function handleClearAll(): void {
     v-bind="
       embedded
         ? {
-            class: 'flex flex-col max-h-[min(480px,calc(100dvh-112px))] overflow-hidden',
+            class: standby
+              ? 'flex flex-col max-h-[min(220px,calc(40dvh-56px))] overflow-hidden'
+              : 'flex flex-col max-h-[min(480px,calc(100dvh-112px))] overflow-hidden',
+            'data-standby': standby ? 'true' : undefined,
             'data-testid': 'snap-settings-panel',
           }
         : {

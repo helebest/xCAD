@@ -6525,15 +6525,24 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   if (ev.key === 'F3') {
     ev.preventDefault();
     if (ev.repeat || measureCalibrationOpen.value || hasOpenModalDialog()) return;
+    const targetEl = ev.target instanceof Element ? ev.target : null;
+    const inSearchPanel = Boolean(targetEl?.closest('[data-testid="text-search-panel"]'));
+    const inOsnapPopover = Boolean(targetEl?.closest('[data-testid="osnap-popover"]'));
+    const isNonTextInput =
+      targetEl instanceof HTMLInputElement &&
+      ['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
+        targetEl.type.toLowerCase(),
+      );
+    const isTextEditable = !isNonTextInput && isEditableEventTarget(ev.target);
     if (
       searchPanelOpen.value &&
       searchResults.value.length > 0 &&
-      (ev.shiftKey || isEditableEventTarget(ev.target))
+      (inSearchPanel || (ev.shiftKey && !inOsnapPopover))
     ) {
       handleStepSearchResult(ev.shiftKey ? -1 : 1);
       return;
     }
-    if (isEditableEventTarget(ev.target)) return;
+    if (isTextEditable) return;
     setSnapEnabled(!snapEnabled.value);
     return;
   }

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue';
 import SnapControlCapsule from './SnapControlCapsule.vue';
 import { ToolbarSeparator } from './ui/toolbar';
 
@@ -47,7 +48,13 @@ const emit = defineEmits<{
   'clear-snap-base-point': [];
 }>();
 
+const internalSnapOpen = ref<boolean>(false);
+const isSnapPopoverOpen = computed<boolean>(() =>
+  props.snapSettingsOpen !== null ? props.snapSettingsOpen : internalSnapOpen.value,
+);
+
 function handleSnapOpenChange(nextOpen: boolean): void {
+  internalSnapOpen.value = nextOpen;
   emit('update:snapSettingsOpen', nextOpen);
   if (nextOpen) {
     emit('open-snap-settings');
@@ -57,7 +64,8 @@ function handleSnapOpenChange(nextOpen: boolean): void {
 
 <template>
   <div
-    class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
+    class="fixed bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
+    :class="isSnapPopoverOpen ? 'z-[35]' : 'z-20'"
     data-testid="bottom-status-row"
   >
     <footer

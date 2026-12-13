@@ -3,6 +3,7 @@ import { mount } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
+import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import * as SnapOverlay from './snap-overlay';
@@ -156,29 +157,108 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
       },
     });
 
-    // Active drawing: compact status shows 7/7; full status shows 已开启 7 项
+    // Active drawing: compact status uses <=1024px breakpoint (max-[1025px]:) and shows 7/7; full shows 已开启 7 项
     const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
     expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
-    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toBe('已开启 7 项');
-    expect(wrapper.get('[data-testid="osnap-status-compact"]').text()).toBe('7/7');
+    const fullStatus = wrapper.get('[data-testid="osnap-status-text"]');
+    const compactStatus = wrapper.get('[data-testid="osnap-status-compact"]');
+    expect(fullStatus.text()).toBe('已开启 7 项');
+    expect(fullStatus.classes()).toContain('max-[1025px]:hidden');
+    expect(compactStatus.text()).toBe('7/7');
+    expect(compactStatus.classes()).toContain('max-[1025px]:inline');
 
     // Disabled with active drawing: compact shows 关
     await wrapper.setProps({ enabled: false });
-    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toBe('已关闭');
-    expect(wrapper.get('[data-testid="osnap-status-compact"]').text()).toBe('关');
+    expect(fullStatus.text()).toBe('已关闭');
+    expect(compactStatus.text()).toBe('关');
 
     // Empty canvas (!hasActiveDrawing): quiet standby with zero amber focus-accent tone, still pre-toggleable
     await wrapper.setProps({ enabled: true, hasActiveDrawing: false });
     expect(toggleBtn.attributes('data-standby')).toBe('true');
     expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
     expect(toggleBtn.attributes('aria-pressed')).toBe('true');
-    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toBe('待机');
-    expect(wrapper.get('[data-testid="osnap-status-compact"]').text()).toBe('待机');
+    expect(fullStatus.text()).toBe('待机');
+    expect(compactStatus.text()).toBe('待机');
+
+    // Opening popover in empty-canvas standby applies compact scrollable max-height to stay clear of onboarding card
+    await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
+    });
+    const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
+    expect(standbyPanel.attributes('data-standby')).toBe('true');
+    expect(standbyPanel.classes().join(' ')).toContain('max-h-[min(220px,calc(40dvh-56px))]');
 
     await toggleBtn.trigger('click');
     expect(wrapper.emitted('update:enabled')?.[0]).toEqual([false]);
 
     wrapper.unmount();
+  });
+
+  it('R2 fixes: elevates AppBottomTelemetryBar above z-30 panels while open and lets F3 toggle OSnap when snap-master-switch is focused (even with TextSearchPanel open)', async () => {
+    // 1. Standalone AppBottomTelemetryBar elevates z-20 -> z-[35] for both uncontrolled and controlled open state
+    const bar = mount(AppBottomTelemetryBar, {
+      props: {
+        coordText: 'X 0.00 · Y 0.00',
+        zoomPercent: 100,
+        snapEnabled: true,
+        snapMask: SNAP_MASK_ALL,
+        snapAperturePx: 12,
+      },
+      attachTo: document.body,
+    });
+    const barRoot = bar.get('[data-testid="bottom-status-row"]');
+    expect(barRoot.classes()).toContain('z-20');
+    await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(barRoot.classes()).toContain('z-[35]');
+    });
+    await bar.setProps({ snapSettingsOpen: false });
+    expect(barRoot.classes()).toContain('z-20');
+    await bar.setProps({ snapSettingsOpen: true });
+    expect(barRoot.classes()).toContain('z-[35]');
+    bar.unmount();
+
+    // 2. App.vue integration: z-[35] elevation + F3 toggles OSnap when snap-master-switch is focused
+    const client = createStubClient();
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const statusRow = wrapper.get('[data-testid="bottom-status-row"]');
+    const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
+    expect(statusRow.classes()).toContain('z-20');
+    expect(toggleBtn.attributes('aria-pressed')).toBe('true');
+
+    // Open TextSearchPanel alongside osnap-popover to prove F3 inside popover toggles OSnap instead of stepping search
+    await wrapper.get('[data-testid="tool-search"]').trigger('click');
+    expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+
+    await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+    expect(statusRow.classes()).toContain('z-[35]');
+
+    const masterSwitch = wrapper.get('[data-testid="snap-master-switch"]').element as HTMLInputElement;
+    masterSwitch.focus();
+    const f3OnSwitch = new KeyboardEvent('keydown', { key: 'F3', bubbles: true, cancelable: true });
+    masterSwitch.dispatchEvent(f3OnSwitch);
+    await nextTick();
+    expect(f3OnSwitch.defaultPrevented).toBe(true);
+    expect(toggleBtn.attributes('aria-pressed')).toBe('false');
+
+    // F3 again re-enables OSnap while still focused on snap-master-switch
+    masterSwitch.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', bubbles: true, cancelable: true }));
+    await nextTick();
+    expect(toggleBtn.attributes('aria-pressed')).toBe('true');
+
+    // Closing popover drops bottom-status-row back to z-20
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+    });
+    expect(statusRow.classes()).toContain('z-20');
+
+    wrapper.unmount();
+    client.dispose();
   });
 
   it('F1, F2, F19: App.vue keeps Measure/Markup/Layer panels open when opening bottom OSnap popover, unwinds Escape cleanly, and closes popover in 图纸库', async () => {

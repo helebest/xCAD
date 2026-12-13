@@ -117,14 +117,14 @@ watch(popoverOpen, (isOpen) => {
       <RiCrosshair2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
       <span class="max-[640px]:hidden">捕捉</span>
       <span
-        class="font-mono text-meta tabular-nums max-[1024px]:hidden"
+        class="font-mono text-meta tabular-nums max-[1025px]:hidden"
         :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
         data-testid="osnap-status-text"
       >
         {{ fullStatusText }}
       </span>
       <span
-        class="hidden max-[1024px]:inline font-mono text-meta tabular-nums"
+        class="hidden max-[1025px]:inline font-mono text-meta tabular-nums"
         :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
         data-testid="osnap-status-compact"
       >
@@ -168,6 +168,7 @@ watch(popoverOpen, (isOpen) => {
       <div id="osnap-popover" ref="popoverRootRef" class="flex flex-col" data-testid="osnap-popover">
         <SnapSettingsPanel
           embedded
+          :standby="isStandby"
           :open="popoverOpen"
           :enabled="enabled"
           :mask="mask"
