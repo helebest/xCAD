@@ -16,6 +16,7 @@ const props = withDefaults(
     showTooltip?: boolean;
     hasBasePoint?: boolean;
     basePoint?: WorldCoords | null;
+    basePointText?: string | null;
     hasActiveDrawing?: boolean;
     pickingActive?: boolean;
     hasRightPanelOpen?: boolean;
@@ -26,6 +27,7 @@ const props = withDefaults(
     showTooltip: true,
     hasBasePoint: false,
     basePoint: null,
+    basePointText: null,
     hasActiveDrawing: true,
     pickingActive: true,
     hasRightPanelOpen: false,
@@ -329,6 +331,7 @@ watch(
             :show-tooltip="Boolean(showTooltip)"
             :has-base-point="Boolean(hasBasePoint)"
             :base-point="basePoint ?? null"
+            :base-point-text="basePointText ?? null"
             :pre-solo-mask="effectivePreSoloMask"
             :pre-clear-mask="preClearMask"
             :pre-clear-solo-mask="preClearSoloMask"

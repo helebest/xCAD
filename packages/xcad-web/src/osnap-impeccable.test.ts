@@ -496,7 +496,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       expect(tiles.length).toBeLessThanOrEqual(4);
       const grid = group.get('[data-testid="osnap-mode-grid"]');
       expect(grid.classes()).toContain('grid-cols-2');
-      expect(grid.classes()).toContain('max-[359px]:grid-cols-1');
+      expect(grid.classes()).toContain('max-[360px]:grid-cols-1');
       for (const tile of tiles) {
         expect(tile.find('svg[data-snap-reticle-icon]').exists()).toBe(true);
         expect(tile.classes().join(' ')).not.toContain('shadow-');
@@ -1418,9 +1418,33 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     );
     expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[640px]:min-w-[14ch]');
     expect(bar.get('[data-testid="layout-readout"]').classes()).toContain('max-[1024px]:hidden');
+    // Reserved fixed-width compact snap icon slot on 480-900px (0px jitter when snap hits)
+    const mobileSlot = bar.get('[data-testid="snap-kind-mobile-slot"]');
+    expect(mobileSlot.classes()).toContain('min-[480px]:max-[900px]:inline-flex');
+    expect(mobileSlot.classes()).toContain('w-3.5');
+    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(false);
+    await bar.setProps({ activeSnapKind: 'endpoint', activeSnapLabel: '端点' });
+    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(true);
     bar.unmount();
 
-    // 3. Verify App.vue guards: suppressNextCanvasClick survives lostpointercapture (only reset on pointercancel), Alt+dblclick guard, & lastCompletedSearchKey reset
+    // 2b. SnapSettingsPanel single-column grid matches window.innerWidth < 360 (max-[360px]) and renders formatted basePointText
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: true,
+        mask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        aperturePx: 12,
+        hasBasePoint: true,
+        basePoint: { x: 1, y: 2 },
+        basePointText: '(120.00, 45.50) mm',
+      },
+    });
+    expect(panel.get('[data-testid="osnap-mode-grid"]').classes()).toContain('max-[360px]:grid-cols-1');
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('(120.00, 45.50) mm');
+    panel.unmount();
+
+    // 3. Verify App.vue guards: suppressNextCanvasClick survives lostpointercapture (only reset on pointercancel), Alt+dblclick guard, lastCompletedSearchKey reset, mode-exit displaced cleanup, & modal-retained displaced panel restore
     const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'App.vue'), 'utf8');
     expect(appSrc).toContain('let suppressNextCanvasClick = false;');
     expect(appSrc).toMatch(/function handleCanvasClick[\s\S]*?if \(suppressNextCanvasClick\) \{\s*suppressNextCanvasClick = false;\s*return;\s*\}/);
@@ -1428,5 +1452,9 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(appSrc).toMatch(/function handleCanvasDoubleClick[\s\S]*?if \(ev\.altKey && snapEnabled\.value && !twoPointCalActive\.value\) \{\s*ev\.preventDefault\(\);\s*return;\s*\}/);
     expect(appSrc).toMatch(/hit\.hitType === 'grip'[\s\S]*?suppressNextCanvasClick = true;/);
     expect(appSrc).toMatch(/function resetSearchForSceneChange\(\): void \{[\s\S]*?lastCompletedSearchKey = '';/);
+    expect(appSrc).toMatch(/function handleExitCompareOverlay\(\): void \{[\s\S]*?clearMobileDisplacedIf\('compare'\);/);
+    expect(appSrc).toMatch(/function exitMeasureMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('measure'\);/);
+    expect(appSrc).toMatch(/function exitMarkupMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('markup'\);/);
+    expect(appSrc).toMatch(/watch\(\s*\[printDialogOpen, uploadDialogOpen, measureCalibrationOpen, clearMarkupsDialogOpen, printCropActive\]/);
   });
 });

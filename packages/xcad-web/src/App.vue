@@ -1140,6 +1140,35 @@ const statusCoordText = computed<string>(() => {
   return `X ${pt.x.toFixed(2)} · Y ${pt.y.toFixed(2)}`;
 });
 
+const snapBasePointText = computed<string | null>(() => {
+  void measureVersion.value;
+  const bp = snapBasePoint.value;
+  if (!bp) return null;
+  if (viewer && !viewer.isDisposed() && wasmReady.value && activeSceneKey.value) {
+    try {
+      const baseSpace =
+        draftSpace.value ?? viewer.resolveMeasureSpaceAtWorld(bp.x, bp.y, lockedViewportId.value);
+      const coordRec = viewer.measureCoordinateAtWorld(bp.x, bp.y, baseSpace ?? undefined);
+      const ev = measureStore.evaluateItem(
+        {
+          ...coordRec,
+          id: '__snap_base__',
+          sessionKey: activeSceneKey.value,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 0,
+        },
+        activeMeasureUnitMeta.value,
+      );
+      const x = ev.values.x ?? bp.x;
+      const y = ev.values.y ?? bp.y;
+      return `(${x.toFixed(ev.precision)}, ${y.toFixed(ev.precision)})${ev.unit ? ` ${ev.unit}` : ''}`;
+    } catch {
+      // Fallback to raw world coordinates below.
+    }
+  }
+  return `(${bp.x.toFixed(2)}, ${bp.y.toFixed(2)})`;
+});
+
 const statusSpaceBadge = computed<string | null>(() => {
   if (!activeDrawing.value) return null;
   if (!measureActive.value && hoverMeasureSpace.value?.kind !== 'viewport') return null;
@@ -1213,6 +1242,7 @@ function exitMeasureMode(): void {
   clearMeasureDraft();
   clearTwoPointCalState();
   clearMeasureNotice();
+  clearMobileDisplacedIf('measure');
   measureActive.value = false;
   measureLedgerOpen.value = false;
 }
@@ -1431,6 +1461,7 @@ function exitMarkupMode(): void {
     markupVersion.value += 1;
   }
   markupGripPointerId = null;
+  clearMobileDisplacedIf('markup');
   markupActive.value = false;
   markupListOpen.value = false;
 }
@@ -3481,6 +3512,7 @@ function handleExitCompareOverlay(): void {
   manualDiffPairKey = null;
   cancelRegistrationWizard();
   registrationError.value = null;
+  clearMobileDisplacedIf('compare');
   comparePanelOpen.value = false;
   diffCurtainEnabled.value = false;
   compareMode.value = 'none';
@@ -6427,14 +6459,34 @@ function queueDeferredDisplacedFlush(): void {
   }, 0);
 }
 
+function clearMobileDisplacedIf(panel: Exclude<ActiveWorkbenchPanel, null>): void {
+  if (mobileDisplacedPanel.value === panel) {
+    mobileDisplacedPanel.value = null;
+  }
+  if (pendingDeferredRestorePanel === panel) {
+    cancelDeferredDisplacedRestore();
+  }
+}
+
 function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null>): void {
   if (
     componentUnmounted ||
     activeView.value !== 'workbench' ||
     activeWorkbenchPanel.value !== null ||
-    snapPopoverOpen.value ||
-    hasOpenModalDialog()
+    snapPopoverOpen.value
   ) {
+    return;
+  }
+  if (
+    hasOpenModalDialog() ||
+    printDialogOpen.value ||
+    uploadDialogOpen.value ||
+    measureCalibrationOpen.value ||
+    clearMarkupsDialogOpen.value ||
+    printCropActive.value
+  ) {
+    // Retain displaced panel across temporary modal dialogs / print crop so it restores when the modal closes.
+    mobileDisplacedPanel.value = restore;
     return;
   }
   if (restore === 'measure') {
@@ -6526,6 +6578,30 @@ watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
     snapPopoverOpen.value = false;
   }
 });
+
+watch(
+  [printDialogOpen, uploadDialogOpen, measureCalibrationOpen, clearMarkupsDialogOpen, printCropActive],
+  ([printOpen, uploadOpen, calOpen, clearOpen, cropActive]) => {
+    if (printOpen || uploadOpen || calOpen || clearOpen || cropActive) return;
+    if (mobileDisplacedPanel.value === null || snapPopoverOpen.value) return;
+    void nextTick(() => {
+      if (
+        mobileDisplacedPanel.value !== null &&
+        !snapPopoverOpen.value &&
+        !printDialogOpen.value &&
+        !uploadDialogOpen.value &&
+        !measureCalibrationOpen.value &&
+        !clearMarkupsDialogOpen.value &&
+        !printCropActive.value &&
+        !hasOpenModalDialog()
+      ) {
+        const toRestore = mobileDisplacedPanel.value;
+        mobileDisplacedPanel.value = null;
+        restoreMobileDisplacedPanel(toRestore);
+      }
+    });
+  },
+);
 
 function handleSnapEscapeClose(): void {
   void nextTick(() => {
@@ -8734,6 +8810,7 @@ onUnmounted(() => {
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
       :snap-base-point="snapBasePoint"
+      :snap-base-point-text="snapBasePointText"
       :has-active-drawing="Boolean(activeDrawing)"
       :minimap-visible="showMinimap && Boolean(activeDrawing)"
       :snap-picking-active="isSnapPickingContextActive"

@@ -24,6 +24,7 @@ const props = withDefaults(
     snapShowTooltip?: boolean;
     hasSnapBasePoint?: boolean;
     snapBasePoint?: WorldCoords | null;
+    snapBasePointText?: string | null;
     hasActiveDrawing?: boolean;
     minimapVisible?: boolean;
     snapPickingActive?: boolean;
@@ -43,6 +44,7 @@ const props = withDefaults(
     snapShowTooltip: true,
     hasSnapBasePoint: false,
     snapBasePoint: null,
+    snapBasePointText: null,
     hasActiveDrawing: true,
     minimapVisible: false,
     snapPickingActive: true,
@@ -130,12 +132,17 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       >
         {{ spaceBadge }}
       </span>
-      <SnapReticleIcon
-        v-if="activeSnapKind"
-        :kind="activeSnapKind"
-        class="hidden max-[900px]:inline-block w-3.5 h-3.5 text-focus-accent shrink-0"
-        data-testid="snap-kind-mobile-icon"
-      />
+      <span
+        class="hidden min-[480px]:max-[900px]:inline-flex items-center justify-center w-3.5 h-3.5 shrink-0"
+        data-testid="snap-kind-mobile-slot"
+      >
+        <SnapReticleIcon
+          v-if="activeSnapKind"
+          :kind="activeSnapKind"
+          class="w-3.5 h-3.5 text-focus-accent shrink-0"
+          data-testid="snap-kind-mobile-icon"
+        />
+      </span>
       <span
         class="inline-flex items-center justify-center gap-1 min-w-[6.5ch] shrink-0 max-[900px]:hidden"
         data-testid="snap-kind-slot"
@@ -217,6 +224,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :show-tooltip="Boolean(props.snapShowTooltip)"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
       :base-point="props.snapBasePoint ?? null"
+      :base-point-text="props.snapBasePointText ?? null"
       :has-active-drawing="Boolean(props.hasActiveDrawing)"
       :picking-active="Boolean(props.snapPickingActive)"
       :has-right-panel-open="Boolean(props.hasRightPanelOpen)"

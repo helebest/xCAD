@@ -51,6 +51,7 @@ const props = withDefaults(
     showTooltip?: boolean;
     hasBasePoint?: boolean;
     basePoint?: WorldCoords | null;
+    basePointText?: string | null;
     preSoloMask?: number | null | undefined;
     preClearMask?: number | null | undefined;
     preClearSoloMask?: number | null | undefined;
@@ -62,6 +63,7 @@ const props = withDefaults(
     showTooltip: true,
     hasBasePoint: false,
     basePoint: null,
+    basePointText: null,
     preSoloMask: undefined,
     preClearMask: undefined,
     preClearSoloMask: undefined,
@@ -129,6 +131,12 @@ const isSubordinated = computed(
 );
 
 const isPerpEnabled = computed(() => (props.mask & SNAP_MASK_PERPENDICULAR) !== 0);
+
+const formattedBasePointText = computed<string | null>(() => {
+  if (props.basePointText) return props.basePointText;
+  if (props.basePoint) return `(${props.basePoint.x.toFixed(1)}, ${props.basePoint.y.toFixed(1)})`;
+  return null;
+});
 
 const statusBadgeText = computed(() => {
   if (!props.enabled) return '已关闭';
@@ -621,7 +629,7 @@ function tileSoloClasses(bit: number): string {
                 {{ group.label }}
               </span>
               <div
-                class="grid grid-cols-2 max-[359px]:grid-cols-1 gap-1"
+                class="grid grid-cols-2 max-[360px]:grid-cols-1 gap-1"
                 data-testid="osnap-mode-grid"
               >
                 <div
@@ -792,12 +800,12 @@ function tileSoloClasses(bit: number): string {
                 已设垂足基准，但「垂足」未开启
               </span>
               <span
-                v-else-if="hasBasePoint && basePoint"
+                v-else-if="hasBasePoint && formattedBasePointText"
                 class="font-mono text-meta text-text-secondary tabular-nums truncate"
-                :title="`已锁定垂足基准 (${basePoint.x.toFixed(1)}, ${basePoint.y.toFixed(1)})`"
+                :title="`已锁定垂足基准 ${formattedBasePointText}`"
                 data-testid="osnap-perp-hint"
               >
-                已锁定垂足基准 ({{ basePoint.x.toFixed(1) }}, {{ basePoint.y.toFixed(1) }})
+                已锁定垂足基准 {{ formattedBasePointText }}
               </span>
               <span
                 v-else-if="hasBasePoint"
