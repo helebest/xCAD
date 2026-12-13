@@ -24,6 +24,7 @@ const props = withDefaults(
     activeResultIndex: number;
     hasActiveDrawing: boolean;
     activeLayoutName?: string | null;
+    isPaperLayout?: boolean | undefined;
     layerNamesById?: Readonly<Record<number, string>>;
   }>(),
   {
@@ -33,14 +34,23 @@ const props = withDefaults(
 );
 
 function formatSpaceLabel(match: TextSearchMatch): string {
-  if (match.viewportId < 0) {
+  if (match.viewportId <= 0) {
+    if (props.isPaperLayout === true) {
+      return props.activeLayoutName || '图纸空间';
+    }
+    if (props.isPaperLayout === false) {
+      return '模型空间';
+    }
+    if (match.viewportId === 0) {
+      if (props.activeLayoutName && props.activeLayoutName.toLowerCase() !== 'model') {
+        return props.activeLayoutName;
+      }
+      return '模型空间';
+    }
     if (props.activeLayoutName && props.activeLayoutName.toLowerCase() !== 'model') {
       return props.activeLayoutName;
     }
     return '模型空间';
-  }
-  if (match.viewportId === 0) {
-    return props.activeLayoutName || '图纸空间';
   }
   return `视口 #${match.viewportId}`;
 }

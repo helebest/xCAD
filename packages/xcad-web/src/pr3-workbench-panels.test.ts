@@ -223,6 +223,12 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       });
 
       expect(wrapper.get('[data-testid="snap-settings-panel"]').element.tagName).toBe('ASIDE');
+      expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:left-[76px]',
+      );
+      expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
       expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
 
       // Toggle real endpoint & nearest modes
@@ -398,9 +404,20 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           text: '电梯机房平面',
           matchStartChar: 0,
           matchCharCount: 2,
-          viewportId: -1,
+          viewportId: 0,
           layerId: 0,
           entityRef: 10,
+          runBboxRte: [0, 0, 10, 10],
+          charBoxes: [],
+        },
+        {
+          runIndex: 1,
+          text: '电梯详图',
+          matchStartChar: 0,
+          matchCharCount: 2,
+          viewportId: 2,
+          layerId: 0,
+          entityRef: 11,
           runBboxRte: [0, 0, 10, 10],
           charBoxes: [],
         },
@@ -417,13 +434,21 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           activeResultIndex: 0,
           hasActiveDrawing: true,
           activeLayoutName: 'Model',
+          isPaperLayout: false,
           layerNamesById: { 0: 'A-TEXT' },
         },
       });
+      expect(searchWrap.get('[data-testid="text-search-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:left-[76px]',
+      );
       const row = searchWrap.get('[data-testid="search-result-0"]');
       expect(row.text()).toContain('模型空间');
       expect(row.text()).toContain('A-TEXT');
       expect(row.text()).toContain('定位');
+      expect(searchWrap.get('[data-testid="search-result-1"]').text()).toContain('视口 #2');
+
+      await searchWrap.setProps({ activeLayoutName: 'Layout1', isPaperLayout: true });
+      expect(searchWrap.get('[data-testid="search-result-0"]').text()).toContain('Layout1');
       searchWrap.unmount();
     });
   });
@@ -591,10 +616,16 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       ]);
       expect(precisionSelect.value).toBe('5');
 
-      // Narrow-screen rail clearance + collapsible header without closing measure mode
+      // Narrow-screen rail clearance, responsive 2x2 unit/scale/precision row, & collapsible header
       expect(wrapper.get('[data-testid="measure-mode-panel"]').classes().join(' ')).toContain(
         'max-[640px]:max-w-[calc(100vw-88px)]',
       );
+      expect(wrapper.get('[data-testid="measure-unit-select"]').classes().join(' ')).toContain(
+        'min-w-0',
+      );
+      expect(
+        wrapper.get('[data-testid="measure-unit-select"]').element.parentElement?.className ?? '',
+      ).toContain('max-[420px]:grid-cols-2');
       const measureCollapseBtn = wrapper.get('[data-testid="btn-measure-collapse"]');
       expect(measureCollapseBtn.attributes('aria-expanded')).toBe('true');
       await measureCollapseBtn.trigger('click');

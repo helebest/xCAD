@@ -3128,6 +3128,7 @@ function handleToggleComparePanel(): void {
   comparePanelOpen.value = next;
   if (!next) {
     pendingCompareFileOpen = false;
+    compareRequestSeq += 1;
     return;
   }
 
@@ -5131,11 +5132,13 @@ function triggerCompanionUpload(docId: string): void {
 }
 
 async function handleFileInputChange(ev: Event): Promise<void> {
+  const forCompare = pendingCompareFileOpen;
+  pendingCompareFileOpen = false;
   const input = ev.target as HTMLInputElement;
   const files = input.files ? Array.from(input.files) : [];
   input.value = '';
   if (files.length === 0) return;
-  await uploadFileBatch(files);
+  await uploadFileBatch(files, { forCompare });
 }
 
 async function handleCompanionFileChange(ev: Event): Promise<void> {
@@ -5166,9 +5169,10 @@ async function handleFileDrop(ev: DragEvent): Promise<void> {
   if (uploadDialogOpen.value) return;
   dragEnterDepth = 0;
   isDragOver.value = false;
+  pendingCompareFileOpen = false;
   const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
   if (files.length === 0) return;
-  await uploadFileBatch(files);
+  await uploadFileBatch(files, { forCompare: false });
 }
 
 function resetSearchForSceneChange(): void {
@@ -5340,8 +5344,13 @@ function upsertDrawing(detail: DrawingDetailDto): void {
   }
 }
 
-async function uploadFileBatch(files: File[]): Promise<void> {
+async function uploadFileBatch(
+  files: File[],
+  options?: { forCompare?: boolean },
+): Promise<void> {
   const sessionEpoch = embedSessionEpoch;
+  const forCompare = options?.forCompare === true;
+  const compareSeqAtStart = compareRequestSeq;
   const originView = activeView.value;
   const originDocId = activeDocId.value;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
@@ -5428,8 +5437,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
       if (initialLayout) {
         try {
           await activateDrawingLayout(lastDetail, initialLayout, reqId, true);
-          if (pendingCompareFileOpen) {
-            pendingCompareFileOpen = false;
+          if (forCompare && compareSeqAtStart === compareRequestSeq) {
             comparePanelOpen.value = true;
             const newSceneKey = makeSceneKey(lastDetail.docId, initialLayout.layoutId);
             if (compareActiveTab.value === 'diff') {
@@ -6581,11 +6589,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       layerPanelOpen.value = false;
       return;
     }
-    if (comparePanelOpen.value) {
-      pendingCompareFileOpen = false;
-      comparePanelOpen.value = false;
-      return;
-    }
     if (registrationWizard.value?.active) {
       cancelRegistrationWizard();
       return;
@@ -6593,6 +6596,12 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (twoPointCalActive.value) {
       clearTwoPointCalState();
       measureCalibrationOpen.value = true;
+      return;
+    }
+    if (comparePanelOpen.value) {
+      pendingCompareFileOpen = false;
+      compareRequestSeq += 1;
+      comparePanelOpen.value = false;
       return;
     }
     if (hasMeasureDraft.value) {
@@ -7860,6 +7869,7 @@ onUnmounted(() => {
       aria-label="选择 DWG、DXF、DWS、DWT 图纸或关联光栅图片"
       data-testid="file-input"
       @change="handleFileInputChange"
+      @cancel="pendingCompareFileOpen = false"
     />
     <input
       ref="revisionFileInputRef"
@@ -8353,6 +8363,7 @@ onUnmounted(() => {
       :active-result-index="activeSearchIndex"
       :has-active-drawing="Boolean(activeDrawing)"
       :active-layout-name="activeLayoutName"
+      :is-paper-layout="isActivePaperLayout"
       :layer-names-by-id="layerNamesById"
       @close="searchPanelOpen = false"
       @update:query="handleSearchQueryUpdate"
@@ -8411,6 +8422,7 @@ onUnmounted(() => {
       :vram-warning="compareVramWarning"
       @close="
         pendingCompareFileOpen = false;
+        compareRequestSeq += 1;
         comparePanelOpen = false;
       "
       @update:active-tab="handleSwitchCompareTab"

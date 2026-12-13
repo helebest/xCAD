@@ -277,11 +277,11 @@ onUnmounted(() => {
       </div>
 
       <!-- Unit / Scale / Precision controls -->
-      <div class="grid grid-cols-[1fr_1fr_1fr_auto] gap-1 items-center">
+      <div class="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_minmax(0,1fr)_auto] max-[420px]:grid-cols-2 gap-1 items-center">
         <select
           :value="displayUnit"
           aria-label="测量显示单位"
-          class="h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
+          class="min-w-0 w-full h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
           data-testid="measure-unit-select"
           @change="handleUnitChange"
         >
@@ -291,7 +291,7 @@ onUnmounted(() => {
         <select
           :value="selectedScaleValue"
           aria-label="图纸测量比例"
-          class="h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
+          class="min-w-0 w-full h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
           data-testid="measure-scale-preset-select"
           @change="handleScalePresetChange"
         >
@@ -306,7 +306,7 @@ onUnmounted(() => {
         <select
           :value="precision"
           aria-label="测量小数精度"
-          class="h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
+          class="min-w-0 w-full h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
           data-testid="measure-precision-select"
           @change="handlePrecisionChange"
         >
