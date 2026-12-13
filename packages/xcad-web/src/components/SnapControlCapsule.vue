@@ -15,6 +15,7 @@ const props = withDefaults(
     showTooltip?: boolean;
     hasBasePoint?: boolean;
     hasActiveDrawing?: boolean;
+    pickingActive?: boolean;
     hasRightPanelOpen?: boolean;
     preSoloMask?: number | null | undefined;
     open?: boolean | null;
@@ -23,6 +24,7 @@ const props = withDefaults(
     showTooltip: true,
     hasBasePoint: false,
     hasActiveDrawing: true,
+    pickingActive: true,
     hasRightPanelOpen: false,
     preSoloMask: undefined,
     open: null,
@@ -94,8 +96,11 @@ const activeModeCount = computed(() =>
 const isStandby = computed(() => !props.hasActiveDrawing);
 const hasSelectedModes = computed(() => activeModeCount.value > 0);
 const isEmptyMask = computed(() => props.enabled && !hasSelectedModes.value);
+const isArmedCalm = computed(
+  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value && !props.pickingActive,
+);
 const showAmberActive = computed(
-  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value,
+  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value && props.pickingActive,
 );
 
 const soloModeLabel = computed<string | null>(() => {
@@ -107,6 +112,11 @@ const fullStatusText = computed(() => {
   if (!props.enabled) return '已关闭';
   if (!hasSelectedModes.value) return '未选模式';
   if (isStandby.value) return soloModeLabel.value ? `待机 · 仅·${soloModeLabel.value}` : '待机';
+  if (isArmedCalm.value) {
+    return soloModeLabel.value
+      ? `就绪 · 仅·${soloModeLabel.value}`
+      : `已就绪 ${activeModeCount.value} 项`;
+  }
   if (soloModeLabel.value) return `仅·${soloModeLabel.value}`;
   return `已开启 ${activeModeCount.value} 项`;
 });
@@ -121,7 +131,16 @@ const compactStatusText = computed(() => {
 
 const popoverCollisionPadding = computed(() => {
   if (isStandby.value && viewportWidth.value >= 1200) {
-    // Place standby popover cleanly to the right of the centered onboarding card (max-w ~440px)
+    if (props.hasRightPanelOpen) {
+      // Dock left of centered onboarding card so it clears both empty-prompt and open right inspector
+      return {
+        top: 68,
+        bottom: 12,
+        left: 88,
+        right: Math.ceil(viewportWidth.value / 2 + 236),
+      };
+    }
+    // Dock right of centered onboarding card (max-w ~440px)
     return {
       top: 68,
       bottom: 12,
@@ -129,8 +148,8 @@ const popoverCollisionPadding = computed(() => {
       right: 12,
     };
   }
-  if (props.hasRightPanelOpen && viewportWidth.value >= 900) {
-    return { top: 68, bottom: 12, left: 80, right: 368 };
+  if (props.hasRightPanelOpen && viewportWidth.value >= 760) {
+    return { top: 68, bottom: 12, left: 76, right: 352 };
   }
   return { top: 68, bottom: 12, left: 76, right: 12 };
 });
@@ -178,13 +197,19 @@ watch(
       data-testid="snap-control-capsule"
     >
       <Button
-        :variant="isStandby || isEmptyMask ? 'subtle' : 'ghost'"
+        :variant="isStandby || isEmptyMask || isArmedCalm ? 'subtle' : 'ghost'"
         :active-tone="showAmberActive ? 'focus' : 'accent'"
         size="md"
         :pressed="enabled"
         :data-standby="isStandby ? 'true' : undefined"
+        :data-armed-calm="isArmedCalm ? 'true' : undefined"
         :data-empty-mask="isEmptyMask ? 'true' : undefined"
         :aria-label="`对象捕捉 (F3)：${fullStatusText}`"
+        :title="
+          isArmedCalm
+            ? '对象捕捉已就绪（进入测量/批注或按住 Alt 时自动吸附，F3 切换）'
+            : undefined
+        "
         class="min-h-7 px-2 py-0.5 gap-1.5"
         data-testid="btn-osnap-toggle"
         @click="emit('update:enabled', !enabled)"
@@ -195,6 +220,12 @@ watch(
           class="w-1.5 h-1.5 rounded-sm bg-status-warning shrink-0"
           aria-hidden="true"
           data-testid="osnap-empty-warning-dot"
+        />
+        <span
+          v-else-if="isArmedCalm"
+          class="w-1.5 h-1.5 rounded-sm bg-focus-accent shrink-0"
+          aria-hidden="true"
+          data-testid="osnap-armed-dot"
         />
         <span class="max-[640px]:hidden">捕捉</span>
         <span
@@ -224,14 +255,15 @@ watch(
         <Button
           variant="subtle"
           size="sm"
-          class="min-h-7 px-1.5 py-0.5 gap-1 font-mono text-meta"
+          class="min-h-7 px-1.5 py-0.5 gap-1 font-mono text-meta max-[640px]:px-1 max-[640px]:gap-0.5"
           :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
           aria-label="清除垂足参考基准点"
           title="点击清除已设定的垂足参考基准点"
           data-testid="btn-osnap-clear-base-pill"
           @click="emit('clear-base-point')"
         >
-          <span>基准</span>
+          <span class="max-[640px]:hidden">基准</span>
+          <span class="hidden max-[640px]:inline">基</span>
           <RiCloseLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
         </Button>
       </template>
@@ -251,7 +283,7 @@ watch(
         :portal-to="capsuleHostRef"
         aria-labelledby="snap-settings-title"
         :prevent-open-auto-focus="true"
-        content-class="w-[300px] max-w-[calc(100vw-88px)] p-0 rounded-lg overflow-hidden"
+        content-class="w-[300px] max-w-[calc(100vw-88px)] p-0 rounded-md overflow-hidden"
         @escape-close="handleEscapeClose"
       >
         <template #trigger>

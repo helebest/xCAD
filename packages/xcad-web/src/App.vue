@@ -318,7 +318,7 @@ const settingsOpen = makePanelFlag('display');
 const searchPanelOpen = makePanelFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
-  typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
+  typeof window !== 'undefined' ? window.innerWidth < 760 : false,
 );
 const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
@@ -693,14 +693,32 @@ const isSnapPickingContextActive = computed<boolean>(
       snapAltHeld.value),
 );
 
+function syncHoverMeasureSpaceAtPointer(): void {
+  if (!viewer || viewer.isDisposed() || !activeSceneKey.value || !pointerWorld.value) return;
+  const coords = pointerWorld.value;
+  try {
+    const effPt: WorldCoords =
+      snapEnabled.value && activeSnapResult.value
+        ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
+        : coords;
+    const snapVp =
+      snapEnabled.value && activeSnapResult.value ? activeSnapResult.value.viewportId : null;
+    hoverMeasureSpace.value = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
+  } catch {
+    hoverMeasureSpace.value = null;
+  }
+}
+
 watch(isSnapPickingContextActive, (active) => {
   if (!active) {
     if (activeSnapResult.value !== null) {
       activeSnapResult.value = null;
       redrawSnapOverlay();
     }
+    syncHoverMeasureSpaceAtPointer();
   } else {
     refreshActiveSnap();
+    syncHoverMeasureSpaceAtPointer();
   }
 });
 
@@ -4819,14 +4837,17 @@ function handleCanvasClick(ev: MouseEvent): void {
     ) {
       return;
     }
-    if (activeSnapResult.value) {
-      snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
-    } else {
-      const rect = canvas.getBoundingClientRect();
-      snapBasePoint.value = viewer
-        .getCamera()
-        .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-    }
+    const rect = canvas.getBoundingClientRect();
+    const rawWorld = viewer
+      .getCamera()
+      .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+    // Run a fresh synchronous snap query at click time so keyboard zoom/fit never leaves stale base coordinates.
+    const freshHit = viewer.querySnapAtWorld(
+      rawWorld.x,
+      rawWorld.y,
+      lockedViewportId.value !== null ? { lockedViewportId: lockedViewportId.value } : undefined,
+    );
+    snapBasePoint.value = freshHit ? { x: freshHit.x, y: freshHit.y } : rawWorld;
     refreshActiveSnap();
     redrawSnapOverlay();
     return;
@@ -6311,32 +6332,29 @@ function handleSelectPanMode(): void {
   }
 }
 
-const mobileDisplacedModePanel = ref<'measure' | 'markup' | null>(null);
+const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
-  if (next && typeof window !== 'undefined' && window.innerWidth <= 640) {
+  if (next && typeof window !== 'undefined' && window.innerWidth < 760) {
     if (comparePanelOpen.value) {
       pendingCompareFileOpen = false;
       compareUploadIntentSeq += 1;
     }
-    if (activeWorkbenchPanel.value === 'measure' || measureActive.value) {
-      mobileDisplacedModePanel.value = 'measure';
-    } else if (activeWorkbenchPanel.value === 'markup' || markupActive.value) {
-      mobileDisplacedModePanel.value = 'markup';
-    } else {
-      mobileDisplacedModePanel.value = null;
-    }
+    // Capture ONLY the panel actually open at the moment OSnap opens; never force-reopen a dismissed panel.
+    mobileDisplacedPanel.value = activeWorkbenchPanel.value;
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
     }
-  } else if (!next && mobileDisplacedModePanel.value !== null) {
-    const restore = mobileDisplacedModePanel.value;
-    mobileDisplacedModePanel.value = null;
+  } else if (!next && mobileDisplacedPanel.value !== null) {
+    const restore = mobileDisplacedPanel.value;
+    mobileDisplacedPanel.value = null;
     if (activeWorkbenchPanel.value === null) {
-      if (restore === 'measure' && measureActive.value) {
-        activeWorkbenchPanel.value = 'measure';
-      } else if (restore === 'markup' && markupActive.value) {
-        activeWorkbenchPanel.value = 'markup';
+      if (restore === 'measure') {
+        if (measureActive.value) activeWorkbenchPanel.value = 'measure';
+      } else if (restore === 'markup') {
+        if (markupActive.value) activeWorkbenchPanel.value = 'markup';
+      } else {
+        activeWorkbenchPanel.value = restore;
       }
     }
   }
@@ -6345,7 +6363,7 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
 
 watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
   if (panel !== null && narrow && snapPopoverOpen.value) {
-    mobileDisplacedModePanel.value = null;
+    mobileDisplacedPanel.value = null;
     snapPopoverOpen.value = false;
   }
 });
@@ -6957,7 +6975,7 @@ function handleFullscreenChange(): void {
 
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
-    isNarrowMobile.value = window.innerWidth <= 640;
+    isNarrowMobile.value = window.innerWidth < 760;
   }
   syncCameraSnapshot();
   syncWatermarkOverlay();
@@ -7835,6 +7853,7 @@ onMounted(() => {
           }
           activeSnapResult.value = hit;
           redrawSnapOverlay();
+          syncHoverMeasureSpaceAtPointer();
         },
         onCompareOverlayStateChange: (state) => {
           syncCompareOverlayState(state);
@@ -8556,6 +8575,7 @@ onUnmounted(() => {
       :coord-text="statusCoordText"
       :space-badge="statusSpaceBadge"
       :active-snap-label="activeSnapLabel"
+      :active-snap-kind="activeSnapResult?.kind ?? null"
       :zoom-percent="zoomPercent"
       :layout-name="activeLayout?.name ?? null"
       :primitive-count="totalPrimitiveCount"
@@ -8568,6 +8588,7 @@ onUnmounted(() => {
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
       :has-active-drawing="Boolean(activeDrawing)"
+      :snap-picking-active="isSnapPickingContextActive"
       :has-right-panel-open="Boolean(activeWorkbenchPanel && activeWorkbenchPanel !== 'search')"
       :snap-pre-solo-mask="snapPreSoloMask"
       :snap-settings-open="snapPopoverOpen"

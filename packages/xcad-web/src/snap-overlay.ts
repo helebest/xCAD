@@ -282,38 +282,39 @@ export function drawSnapReticle(
     const [rawBx, rawBy] = camera.worldToScreen(basePointWorld.x, basePointWorld.y);
     const bx = Math.round(rawBx) + 0.5;
     const by = Math.round(rawBy) + 0.5;
+    const isBaseVisible = bx >= -8 && bx <= cssW + 8 && by >= -8 && by <= cssH + 8;
     ctx.save();
 
-    // 1. Contrast halo so the base-point reticle never vanishes over dense geometry
-    ctx.strokeStyle = haloColor;
-    ctx.lineWidth = 3.5;
-    ctx.globalAlpha = 0.92;
-    ctx.beginPath();
-    ctx.moveTo(bx - 6, by);
-    ctx.lineTo(bx + 6, by);
-    ctx.moveTo(bx, by - 6);
-    ctx.lineTo(bx, by + 6);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(bx, by, 3, 0, Math.PI * 2);
-    ctx.stroke();
+    if (isBaseVisible) {
+      // 1. Contrast halo so the base-point reticle never vanishes over dense geometry
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = 3.5;
+      ctx.globalAlpha = 0.92;
+      ctx.beginPath();
+      ctx.moveTo(bx - 6, by);
+      ctx.lineTo(bx + 6, by);
+      ctx.moveTo(bx, by - 6);
+      ctx.lineTo(bx, by + 6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(bx, by, 3, 0, Math.PI * 2);
+      ctx.stroke();
 
-    // 2. Crisp foreground amber crosshair + center ring
-    ctx.strokeStyle = markerColor;
-    ctx.lineWidth = 1.75;
-    ctx.globalAlpha = 1;
-    ctx.beginPath();
-    ctx.moveTo(bx - 6, by);
-    ctx.lineTo(bx + 6, by);
-    ctx.moveTo(bx, by - 6);
-    ctx.lineTo(bx, by + 6);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(bx, by, 3, 0, Math.PI * 2);
-    ctx.stroke();
+      // 2. Crisp foreground amber crosshair + center ring
+      ctx.strokeStyle = markerColor;
+      ctx.lineWidth = 1.75;
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.moveTo(bx - 6, by);
+      ctx.lineTo(bx + 6, by);
+      ctx.moveTo(bx, by - 6);
+      ctx.lineTo(bx, by + 6);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(bx, by, 3, 0, Math.PI * 2);
+      ctx.stroke();
 
-    // 3. Compact '基准' pill badge clamped inside viewport
-    if (showTooltip) {
+      // 3. Compact '基准' anchor pill badge (always visible while on-screen, even when hover showTooltip is false)
       const baseLabel = '基准';
       ctx.font = fontFamily ? `500 11px ${fontFamily}` : '500 11px';
       const baseTextW = ctx.measureText(baseLabel).width;

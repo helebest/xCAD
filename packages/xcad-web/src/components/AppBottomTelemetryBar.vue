@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import type { SnapKindName } from '@xcad/sdk';
 import { computed, ref, watch } from 'vue';
 import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import SnapControlCapsule from './SnapControlCapsule.vue';
+import SnapReticleIcon from './SnapReticleIcon.vue';
 import { ToolbarSeparator } from './ui/toolbar';
 
 const props = withDefaults(
@@ -9,6 +11,7 @@ const props = withDefaults(
     coordText: string;
     spaceBadge?: string | null;
     activeSnapLabel?: string | null;
+    activeSnapKind?: SnapKindName | null;
     zoomPercent: number;
     layoutName?: string | null;
     primitiveCount?: number;
@@ -21,6 +24,7 @@ const props = withDefaults(
     snapShowTooltip?: boolean;
     hasSnapBasePoint?: boolean;
     hasActiveDrawing?: boolean;
+    snapPickingActive?: boolean;
     hasRightPanelOpen?: boolean;
     snapPreSoloMask?: number | null | undefined;
     snapSettingsOpen?: boolean | null;
@@ -28,6 +32,7 @@ const props = withDefaults(
   {
     spaceBadge: null,
     activeSnapLabel: null,
+    activeSnapKind: null,
     layoutName: null,
     primitiveCount: 0,
     tileMounted: 0,
@@ -36,6 +41,7 @@ const props = withDefaults(
     snapShowTooltip: true,
     hasSnapBasePoint: false,
     hasActiveDrawing: true,
+    snapPickingActive: true,
     hasRightPanelOpen: false,
     snapPreSoloMask: undefined,
     snapSettingsOpen: null,
@@ -77,6 +83,14 @@ watch(
   },
 );
 
+watch(
+  () => props.hasSnapBasePoint,
+  (hasBase, prev) => {
+    if (hasBase === prev) return;
+    snapLiveAnnouncement.value = hasBase ? '已设定垂足参考基准点' : '已清除垂足参考基准点';
+  },
+);
+
 function handleSnapOpenChange(nextOpen: boolean): void {
   internalSnapOpen.value = nextOpen;
   emit('update:snapSettingsOpen', nextOpen);
@@ -97,7 +111,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       data-testid="status-capsule"
     >
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[641px]:min-w-[20ch]"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[960px]:min-w-[20ch]"
         data-testid="coord-readout"
       >
         {{ coordText }}
@@ -110,23 +124,22 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         {{ spaceBadge }}
       </span>
       <span
-        class="inline-flex items-center justify-center min-w-[4.5ch] shrink-0 max-[640px]:hidden"
+        class="inline-flex items-center justify-center gap-1 min-w-[6.5ch] shrink-0 max-[640px]:hidden"
         data-testid="snap-kind-slot"
       >
-        <span
-          v-if="activeSnapLabel"
-          class="font-mono text-meta text-focus-accent whitespace-nowrap"
-          data-testid="snap-kind-badge"
-        >
-          {{ activeSnapLabel }}
-        </span>
-        <span
-          v-else
-          class="font-mono text-meta text-text-muted whitespace-nowrap"
-          aria-hidden="true"
-        >
-          ·
-        </span>
+        <template v-if="activeSnapLabel">
+          <SnapReticleIcon
+            v-if="activeSnapKind"
+            :kind="activeSnapKind"
+            class="w-3 h-3 text-focus-accent shrink-0"
+          />
+          <span
+            class="font-mono text-meta text-focus-accent whitespace-nowrap"
+            data-testid="snap-kind-badge"
+          >
+            {{ activeSnapLabel }}
+          </span>
+        </template>
       </span>
       <ToolbarSeparator class="shrink-0" />
       <span
@@ -143,9 +156,9 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         >
           {{ layoutName }}
         </span>
-        <ToolbarSeparator class="max-[640px]:hidden" />
+        <ToolbarSeparator class="max-[899px]:hidden" />
         <span
-          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[640px]:hidden"
+          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[899px]:hidden"
           data-testid="prim-readout"
         >
           {{ primitiveCount }} 图元
@@ -155,7 +168,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         <ToolbarSeparator
           :class="
             (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
-              ? 'max-[640px]:hidden'
+              ? 'max-[899px]:hidden'
               : ''
           "
         />
@@ -163,7 +176,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
           class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
           :class="
             (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
-              ? 'max-[640px]:hidden'
+              ? 'max-[899px]:hidden'
               : ''
           "
           data-testid="tile-progress-readout"
@@ -187,6 +200,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :show-tooltip="Boolean(props.snapShowTooltip)"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
       :has-active-drawing="Boolean(props.hasActiveDrawing)"
+      :picking-active="Boolean(props.snapPickingActive)"
       :has-right-panel-open="Boolean(props.hasRightPanelOpen)"
       :pre-solo-mask="props.snapPreSoloMask"
       :open="props.snapSettingsOpen"
