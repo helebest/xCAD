@@ -4521,6 +4521,7 @@ function releaseCanvasPointerCaptureSafe(pointerId: number): void {
 }
 
 function handleCanvasPointerDownCapture(ev: PointerEvent): void {
+  canvasPointerDownPos = { x: ev.clientX, y: ev.clientY, button: ev.button };
   if (ev.button !== 0 || !viewer || viewer.isDisposed() || !canvasRef.value) return;
   if (printCropActive.value) {
     ev.stopImmediatePropagation();
@@ -4570,8 +4571,9 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     }
   }
 
-  // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan
+  // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan (yield to Alt+Click base-point anchor)
   if (
+    !(ev.altKey && snapEnabled.value) &&
     canWriteMarkup.value &&
     (markupKind.value === 'freehand' || markupKind.value === 'highlighter')
   ) {
@@ -4873,7 +4875,20 @@ function handleCanvasClick(ev: MouseEvent): void {
           }
         : undefined,
     );
-    snapBasePoint.value = freshHit ? { x: freshHit.x, y: freshHit.y } : rawWorld;
+    const candidateBase: WorldCoords = freshHit ? { x: freshHit.x, y: freshHit.y } : rawWorld;
+    if (
+      lockedViewportId.value !== null &&
+      !viewer.isPointInLockedViewportAtWorld(
+        candidateBase.x,
+        candidateBase.y,
+        lockedViewportId.value,
+      )
+    ) {
+      showMeasureNotice('已锁定当前视口，请在视口边界内继续拾取（Esc 取消）');
+      return;
+    }
+    snapBasePoint.value = candidateBase;
+    pointerWorld.value = rawWorld;
     refreshActiveSnap();
     redrawSnapOverlay();
     return;
@@ -6381,7 +6396,7 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
         if (markupActive.value) activeWorkbenchPanel.value = 'markup';
       } else {
         activeWorkbenchPanel.value = restore;
-        if (restore === 'search' && searchQuery.value.trim()) {
+        if (restore === 'search' && searchQuery.value.trim() && searchResults.value.length === 0) {
           void ensureSearchIndexAndRun();
         }
       }
@@ -8609,7 +8624,9 @@ onUnmounted(() => {
       :snap-aperture-px="snapAperturePx"
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
+      :snap-base-point="snapBasePoint"
       :has-active-drawing="Boolean(activeDrawing)"
+      :minimap-visible="showMinimap && Boolean(activeDrawing)"
       :snap-picking-active="isSnapPickingContextActive"
       :has-right-panel-open="Boolean(activeWorkbenchPanel && activeWorkbenchPanel !== 'search')"
       :snap-pre-solo-mask="snapPreSoloMask"

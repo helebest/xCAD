@@ -139,7 +139,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
 
     const embeddedPanel = popover.get('[data-testid="snap-settings-panel"]');
     expect(embeddedPanel.classes().join(' ')).toContain(
-      'max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(640px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
     expect(popover.find('[data-testid="snap-tooltip-switch"]').exists()).toBe(true);
     expect(popover.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
@@ -227,7 +227,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
     expect(standbyPanel.attributes('data-standby')).toBe('true');
     expect(standbyPanel.classes().join(' ')).toContain(
-      'max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(640px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
     expect(standbyPanel.classes().join(' ')).not.toContain('max-[1199px]:max-h-');
     expect(standbyPanel.find('[data-testid="osnap-standby-hint"]').exists()).toBe(true);
@@ -514,13 +514,13 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(activeEndpointCheck.classes()).toContain('text-focus-accent');
     expect(activeEndpointCheck.classes()).not.toContain('hidden');
 
-    // Touch-safe & keyboard-reachable solo button: gates pointer-events when hidden, >=28px target, tabindex=0 in standard Tab order
+    // Touch-safe solo button inside composite toolbar: gates pointer-events when hidden, >=28px target, tabindex=-1 when non-soloed
     const soloCenter = panel.get('[data-testid="btn-osnap-solo-center"]');
     expect(soloCenter.classes()).toContain('min-h-[30px]');
     expect(soloCenter.classes()).toContain('pointer-events-none');
     expect(soloCenter.classes()).toContain('[@media(hover:none)]:opacity-100');
     expect(soloCenter.classes()).toContain('[@media(hover:none)]:pointer-events-auto');
-    expect(soloCenter.attributes('tabindex')).toBe('0');
+    expect(soloCenter.attributes('tabindex')).toBe('-1');
 
     // Section-header presets >=28px and disabled when already satisfied
     const recBtn = panel.get('[data-testid="btn-osnap-recommended"]');
@@ -534,7 +534,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
 
     // Inline mode description updates on tile focus/hover
     const descBar = panel.get('[data-testid="osnap-mode-description"]');
-    expect(descBar.text()).toContain('推荐');
+    expect(descBar.text()).toContain('仅');
     await panel.get('[data-testid="osnap-mode-perpendicular"]').trigger('focus');
     expect(descBar.text()).toContain('垂足');
 
@@ -638,10 +638,10 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     const unselectedTile = panel.get('[data-testid="osnap-tile-nearest"]');
     expect(armedTile.classes()).toContain('bg-surface-container');
     expect(armedTile.classes()).toContain('border-outline');
-    expect(armedTile.classes()).toContain('border-dashed');
+    expect(armedTile.classes()).not.toContain('border-dashed');
     expect(armedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(true);
     expect(unselectedTile.classes()).toContain('bg-transparent');
-    expect(unselectedTile.classes()).toContain('border-border');
+    expect(unselectedTile.classes()).toContain('border-outline');
     expect(unselectedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(false);
 
     // Individual tile checkbox toggle while OFF edits mask orthogonally (stays paused without silently forcing F3 ON)
@@ -1147,20 +1147,41 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     ]);
     expect(panel.emitted('update:enabled')).toBeUndefined();
 
-    // Standard checkbox Tab order (all tabindex=0) + 2D Arrow keys (including quadrant -> nearest) + repeat S guard
+    // Composite toolbar roving tabindex (1 Tab stop) + 2D Arrow keys (including quadrant -> nearest) + repeat S guard + dblclick 12px reset
+    expect(panel.find('[role="toolbar"][aria-label="对象捕捉模式"]').exists()).toBe(true);
     const ep = panel.get('[data-testid="osnap-mode-endpoint"]');
     const inter = panel.get('[data-testid="osnap-mode-intersection"]');
     const quad = panel.get('[data-testid="osnap-mode-quadrant"]');
     const near = panel.get('[data-testid="osnap-mode-nearest"]');
     expect(ep.attributes('tabindex')).toBe('0');
     expect(ep.attributes('aria-keyshortcuts')).toBe('S');
-    expect(quad.attributes('tabindex')).toBe('0');
+    expect(quad.attributes('tabindex')).toBe('-1');
     (ep.element as HTMLElement).focus();
     await ep.trigger('keydown', { key: 'ArrowDown' });
     expect(document.activeElement).toBe(inter.element);
+    expect(inter.attributes('tabindex')).toBe('0');
+    expect(ep.attributes('tabindex')).toBe('-1');
     (quad.element as HTMLElement).focus();
     await quad.trigger('keydown', { key: 'ArrowDown' });
     expect(document.activeElement).toBe(near.element);
+
+    // Double-clicking aperture readout resets aperture to default 12 px
+    await panel.get('[data-testid="osnap-aperture-readout"]').trigger('dblclick');
+    expect(panel.emitted('update:aperturePx')?.[0]).toEqual([12]);
+
+    // Calm armed header badge ("已就绪 · 5/7") + active base-point coords + unchecked 垂足 warning with inline 启用 button
+    await panel.setProps({ enabled: true, pickingActive: false, hasBasePoint: true, basePoint: { x: 60, y: 35 } });
+    expect(panel.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('(60.0, 35.0)');
+    await panel.setProps({ mask: SNAP_MASK_ENDPOINT });
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('垂足');
+    expect(panel.find('[data-testid="btn-osnap-enable-perp"]').exists()).toBe(true);
+    await panel.get('[data-testid="btn-osnap-enable-perp"]').trigger('click');
+    const enablePerpEmits = panel.emitted('update:mask') ?? [];
+    expect(enablePerpEmits[enablePerpEmits.length - 1]).toEqual([
+      SNAP_MASK_ENDPOINT | SNAP_MASK_PERPENDICULAR,
+    ]);
+    await panel.setProps({ enabled: false, pickingActive: true, hasBasePoint: false, basePoint: null, mask: SnapOverlay.SNAP_MASK_RECOMMENDED });
 
     // Repeat 'S' keydown is ignored
     const emitsBeforeRepeat = panel.emitted('update:mask')?.length ?? 0;

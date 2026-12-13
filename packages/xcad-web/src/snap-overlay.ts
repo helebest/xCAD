@@ -91,7 +91,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.perpendicular,
     symbol: SNAP_KIND_SYMBOLS.perpendicular,
     group: 'geometry',
-    description: '向目标线引垂足（测量首点自动作为基准，或 Alt+点击画布手动指定）',
+    description: '向目标线引垂足（测量首点自动带入或 Alt+点击）',
   },
   {
     id: 'center',
@@ -274,8 +274,29 @@ export function drawSnapReticle(
   const boxRadius = readSemanticTokenPx('--radius-sm', 6);
 
   ctx.scale(dpr, dpr);
-  ctx.lineJoin = 'round';
-  ctx.lineCap = 'round';
+  ctx.lineJoin = 'miter';
+  ctx.miterLimit = 4;
+  ctx.lineCap = 'square';
+
+  // Pre-compute hover snap badge bounds (if any) so '基准' badge never overlaps a coinciding snap tooltip
+  let snapBadgeRect: { x: number; y: number; w: number; h: number } | null = null;
+  if (hit && showTooltip) {
+    const [rawHitX, rawHitY] = camera.worldToScreen(hit.x, hit.y);
+    const hitSx = Math.round(rawHitX) + 0.5;
+    const hitSy = Math.round(rawHitY) + 0.5;
+    const hitLabel = SNAP_KIND_LABELS[hit.kind];
+    ctx.font = fontFamily ? `500 11px ${fontFamily}` : '500 11px';
+    const hitTextW = ctx.measureText(hitLabel).width;
+    const hitBoxW = Math.ceil(hitTextW + 12);
+    const hitBoxH = 20;
+    let hitBoxX = hitSx + 12;
+    let hitBoxY = hitSy - hitBoxH - 10;
+    if (hitBoxX + hitBoxW > cssW - 12) hitBoxX = hitSx - 12 - hitBoxW;
+    if (hitBoxX < 12) hitBoxX = 12;
+    if (hitBoxY < 12) hitBoxY = hitSy + 12;
+    if (hitBoxY + hitBoxH > cssH - 12) hitBoxY = cssH - 12 - hitBoxH;
+    snapBadgeRect = { x: hitBoxX, y: hitBoxY, w: hitBoxW, h: hitBoxH };
+  }
 
   // Draw optional high-contrast reference base point anchor (used for perpendicular snap)
   if (basePointWorld) {
@@ -314,7 +335,7 @@ export function drawSnapReticle(
       ctx.arc(bx, by, 3, 0, Math.PI * 2);
       ctx.stroke();
 
-      // 3. Compact '基准' anchor pill badge (always visible while on-screen, even when hover showTooltip is false)
+      // 3. Compact '基准' anchor pill badge (always visible while on-screen, avoids overlapping snap badge)
       const baseLabel = '基准';
       ctx.font = fontFamily ? `500 11px ${fontFamily}` : '500 11px';
       const baseTextW = ctx.measureText(baseLabel).width;
@@ -327,6 +348,23 @@ export function drawSnapReticle(
       if (baseBoxX < 12) baseBoxX = 12;
       if (baseBoxY + baseBoxH > cssH - 12) baseBoxY = by - 8 - baseBoxH;
       if (baseBoxY < 12) baseBoxY = 12;
+
+      if (snapBadgeRect) {
+        const overlaps =
+          baseBoxX < snapBadgeRect.x + snapBadgeRect.w + 4 &&
+          baseBoxX + baseBoxW + 4 > snapBadgeRect.x &&
+          baseBoxY < snapBadgeRect.y + snapBadgeRect.h + 4 &&
+          baseBoxY + baseBoxH + 4 > snapBadgeRect.y;
+        if (overlaps) {
+          const aboveY = snapBadgeRect.y - baseBoxH - 4;
+          const belowY = snapBadgeRect.y + snapBadgeRect.h + 4;
+          if (aboveY >= 12) {
+            baseBoxY = aboveY;
+          } else if (belowY + baseBoxH <= cssH - 12) {
+            baseBoxY = belowY;
+          }
+        }
+      }
 
       ctx.globalAlpha = 0.96;
       ctx.fillStyle = surfaceColor;
