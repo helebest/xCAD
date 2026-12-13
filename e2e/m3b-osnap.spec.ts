@@ -172,7 +172,7 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await uploadBuffer(page, 'm3b_osnap_fixture.dxf', buildM3bOsnapDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.getByTestId('layout-switcher')).toBeVisible();
-    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(9);
+    await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
     const toScreen = await calibrateWorldToScreen(page);
     const snapCanvas = page.getByTestId('snap-reticle-canvas');
@@ -245,8 +245,8 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     if (screenshotPath) {
       await page.getByTestId('btn-osnap-settings').click();
       await expect(page.getByTestId('snap-settings-panel')).toBeVisible();
-      // Hover an unobstructed right-half snap target so the amber center reticle + badge remain fully clear of SnapSettingsPanel
-      await hoverAndExpectSnap(150.2, 60.2, 'center', 150, 60);
+      // Hover an unobstructed left-half snap target on the AXIS crossing so the amber reticle + badge remain fully clear of the bottom-anchored osnap-popover
+      await hoverAndExpectSnap(34.2, 60.2, 'intersection', 34, 60);
       await page.screenshot({ path: screenshotPath, fullPage: false });
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
@@ -304,9 +304,18 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await page.mouse.move(originPt.sx, originPt.sy);
     await expect(snapCanvas).toHaveAttribute('data-snap-kind', 'endpoint');
 
-    // Snap settings floating panel mode mask & aperture control
+    // Snap settings upward popover anchored above SnapControlCapsule (coexists with LayerPanel)
+    await page.getByTestId('btn-layer-manager').click();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
     await page.getByTestId('btn-osnap-settings').click();
+    await expect(page.getByTestId('osnap-popover')).toBeVisible();
     await expect(page.getByTestId('snap-settings-panel')).toBeVisible();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    const capsuleBox = await page.getByTestId('snap-control-capsule').boundingBox();
+    const popoverBox = await page.getByTestId('osnap-popover').boundingBox();
+    expect(capsuleBox).not.toBeNull();
+    expect(popoverBox).not.toBeNull();
+    expect(popoverBox!.y + popoverBox!.height).toBeLessThanOrEqual(capsuleBox!.y + 2);
     await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
 
     // Disable endpoint -> hovering (0,0) falls back to nearest
@@ -319,11 +328,14 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await page.getByTestId('osnap-aperture-slider').fill('18');
     await expect(page.getByTestId('osnap-aperture-readout')).toHaveText('18 px');
 
-    // Restore all modes & close via Escape
+    // Restore all modes & close via Escape -> restores focus to trigger while LayerPanel remains open
     await page.getByTestId('btn-osnap-select-all').click();
     await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
+    await expect(page.getByTestId('btn-osnap-settings')).toBeFocused();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    await page.getByTestId('layers-close').click();
 
     // 390x844 mobile viewport zero horizontal overflow with bottom status + OSnap capsule
     await page.setViewportSize({ width: 390, height: 844 });

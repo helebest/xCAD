@@ -255,9 +255,9 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto('/');
 
-    // 1. Left tool rail exposes all 9 buttons (tool-fullscreen first) and 导出打印 is in the topbar.
+    // 1. Left tool rail exposes all 8 buttons (tool-fullscreen first) and 导出打印 is in the topbar.
     const railButtons = page.getByTestId('left-tool-rail').locator('button');
-    await expect(railButtons).toHaveCount(9);
+    await expect(railButtons).toHaveCount(8);
     await expect(railButtons.first()).toHaveAttribute('data-testid', 'tool-fullscreen');
     await expect(page.getByTestId('btn-export-print')).toBeVisible();
 

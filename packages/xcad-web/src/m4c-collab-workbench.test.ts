@@ -542,8 +542,8 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     });
     await flushPromises();
 
-    // Left tool rail holds the complete 9 entries in v2.0.0
-    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(9);
+    // Left tool rail holds the complete 8 entries (OSnap lives exclusively in bottom capsule)
+    expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(8);
 
     // Open MarkupListPanel via left rail 批注 tool & select the annotation
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');

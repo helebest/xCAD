@@ -38,6 +38,7 @@ function handleChange(ev: Event): void {
     role="switch"
     switch
     :checked="modelValue"
+    :aria-checked="modelValue ? 'true' : 'false'"
     :disabled="disabled"
     :class="
       cn(

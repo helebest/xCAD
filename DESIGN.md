@@ -353,12 +353,12 @@ Dedicated multi-drawing workspace for managing, searching, filtering, and import
    - Single active contextual sub-toolbar (`MeasureSubToolbar`, `MarkupSubToolbar`, or `CompareSubToolbar`) with optional floating hint pill directly beneath. Automatically shifts left (`lg:left-[calc(50%-156px)]`) when a right-hand floating inspector panel is open.
    - Non-blocking top-center banners: missing companion images (`z-[25]`), measurement notice (`top-[106px] z-[32]`), error alert (`top-[60px] z-[35]`), and 409 conflict resolution (`top-[60px] z-[36]`).
 4. **Left Floating Vertical Tool Rail (`fixed left-3 top-1/2 -translate-y-1/2 z-20`):**
-   - Detached vertical capsule (`rounded-lg`, `max-h-[calc(100dvh-136px)]`, hidden-scrollbar scroll) hosting the 9 core workbench entries: `全屏`, `全图`, `放大`, `平移`, `测量`, `批注`, `捕捉`, `查找`, `书签`.
+   - Detached vertical capsule (`rounded-lg`, `max-h-[calc(100dvh-136px)]`, hidden-scrollbar scroll) hosting the 8 core workbench entries in 3 semantic groups: 视图控制 (`全屏`, `全图`, `放大`), 互斥主交互模式 (`平移`, `测量`, `批注`), and 定位与标记 (`查找`, `书签`).
 5. **Floating Inspector Panels (`FloatingPanel`, `fixed top-[60px] z-30`):**
    - **批注模式 & 批注列表:** 6 markup types (`文字`, `引线`, `云线`, `画线`, `图形 [矩形/圆/椭圆]`, `手绘`), stroke color swatches, hide/clear controls, and review workflow list (`全部` / `待处理` / `已解决` + threaded replies).
    - **测量模式:** 6 measure types (`长度`, `连续`, `面积`, `角度`, `坐标`, `弧长`), settings (`单位 mm/cm/m/inch`, `比例 1:1~1:200`, `精度 0~0.000`), and live multi-unit equivalent conversion readout.
    - **图层管理:** Visible/total counter (`10/10`), `全显 / 全隐` batch actions, and per-layer visibility toggles (plus Xref tab).
-   - **捕捉设置:** `启用自动对象捕捉 (F3)`, 8 snap modes (`端点`, `中点`, `交点`, `垂足`, `圆心`, `象限点`, `切点`, `最近点` + `全选 / 清空`), polar tracking (`15° / 30° / 45° / 90°`), aperture size (`12 px`), and snap tooltip toggle.
+   - **捕捉设置 (Bottom-Anchored Upward `<Popover>`):** Hosted solely by the bottom-center `SnapControlCapsule` (`F3` quick toggle + upward `<Popover side="top" align="end">` decoupled from right/left floating inspector mutual exclusion so it coexists cleanly with `测量模式`, `批注模式`, `图层管理`, `显示设置`, and `查找定位`). Contains `启用自动对象捕捉 (F3)`, snap modes (`端点`, `中点`, `交点`, `垂足`, `圆心`, `象限点`, `最近点` + upcoming `切点` & polar tracking), aperture size (`6–24 px`), and snap tooltip toggle.
    - **查找定位:** Keyword search with matched entity list (entity type, space, and grid-axis context) and one-click `定位`.
    - **显示设置 / 书签 / 版本对比:** Dedicated floating panels or native `<dialog>` overlays (`w-[min(300px,calc(100vw-24px))]` for inspector panels, `440px`–`780px` for modal dialogs).
 6. **Bottom Floating Elements (`z-20`):**

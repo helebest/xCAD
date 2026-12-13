@@ -3,7 +3,6 @@ import {
   RiAspectRatioLine,
   RiBookmarkLine,
   RiChat3Line,
-  RiCrosshair2Line,
   RiFullscreenExitLine,
   RiFullscreenLine,
   RiHand,
@@ -23,7 +22,6 @@ const props = withDefaults(
     measureActive?: boolean;
     markupActive?: boolean;
     captureModeActive?: boolean;
-    snapActive?: boolean;
     searchPanelOpen?: boolean;
     bookmarkPanelOpen?: boolean;
   }>(),
@@ -33,7 +31,6 @@ const props = withDefaults(
     measureActive: false,
     markupActive: false,
     captureModeActive: false,
-    snapActive: false,
     searchPanelOpen: false,
     bookmarkPanelOpen: false,
   },
@@ -46,7 +43,6 @@ const emit = defineEmits<{
   'select-pan': [];
   'toggle-measure': [];
   'toggle-markup': [];
-  'toggle-snap': [];
   'toggle-search': [];
   'toggle-bookmarks': [];
 }>();
@@ -147,19 +143,6 @@ const isPanActive = computed<boolean>(
     >
       <RiChat3Line class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">批注</span>
-    </Button>
-
-    <Button
-      variant="rail"
-      size="rail"
-      active-tone="focus"
-      :pressed="snapActive"
-      aria-label="捕捉"
-      data-testid="tool-snap"
-      @click="emit('toggle-snap')"
-    >
-      <RiCrosshair2Line class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-      <span class="rail-label whitespace-nowrap leading-tight">捕捉</span>
     </Button>
 
     <ToolbarSeparator orientation="horizontal" />

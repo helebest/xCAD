@@ -96,9 +96,9 @@ describe('@xcad/web Workbench App', () => {
     });
     const wrapper = mount(App, { props: { client } });
 
-    // v2.0.0 left tool rail exposes exact 9 core workbench tools.
+    // v2.0.0 left tool rail exposes exact 8 core workbench tools (OSnap lives exclusively in bottom capsule).
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
-    expect(railButtons.length).toBe(9);
+    expect(railButtons.length).toBe(8);
 
     // Coordinate readout displays placeholder before pointer enters canvas.
     expect(wrapper.get('[data-testid="coord-readout"]').text().trim()).toBe('X -- · Y --');

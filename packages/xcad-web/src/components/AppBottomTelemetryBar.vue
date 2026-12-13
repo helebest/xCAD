@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { computed, ref } from 'vue';
 import SnapControlCapsule from './SnapControlCapsule.vue';
 import { ToolbarSeparator } from './ui/toolbar';
 
@@ -16,9 +17,11 @@ const props = withDefaults(
     snapEnabled: boolean;
     snapMask: number;
     snapAperturePx: number;
+    snapShowTooltip?: boolean;
     hasSnapBasePoint?: boolean;
+    hasActiveDrawing?: boolean;
+    hasRightPanelOpen?: boolean;
     snapSettingsOpen?: boolean | null;
-    useExternalSnapPanel?: boolean;
   }>(),
   {
     spaceBadge: null,
@@ -28,9 +31,11 @@ const props = withDefaults(
     tileMounted: 0,
     tileTotal: 0,
     isLoading: false,
+    snapShowTooltip: true,
     hasSnapBasePoint: false,
+    hasActiveDrawing: true,
+    hasRightPanelOpen: false,
     snapSettingsOpen: null,
-    useExternalSnapPanel: false,
   },
 );
 
@@ -41,10 +46,17 @@ const emit = defineEmits<{
   'snap-escape-close': [];
   'update:snapMask': [mask: number];
   'update:snapAperturePx': [aperturePx: number];
+  'update:snapShowTooltip': [showTooltip: boolean];
   'clear-snap-base-point': [];
 }>();
 
+const internalSnapOpen = ref<boolean>(false);
+const isSnapPopoverOpen = computed<boolean>(() =>
+  props.snapSettingsOpen !== null ? props.snapSettingsOpen : internalSnapOpen.value,
+);
+
 function handleSnapOpenChange(nextOpen: boolean): void {
+  internalSnapOpen.value = nextOpen;
   emit('update:snapSettingsOpen', nextOpen);
   if (nextOpen) {
     emit('open-snap-settings');
@@ -54,36 +66,37 @@ function handleSnapOpenChange(nextOpen: boolean): void {
 
 <template>
   <div
-    class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
+    class="fixed bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
+    :class="isSnapPopoverOpen ? 'z-[35]' : 'z-20'"
     data-testid="bottom-status-row"
   >
     <footer
-      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
+      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 min-h-[38px] overflow-hidden px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:min-h-[34px] max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
       data-testid="status-capsule"
     >
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate"
         data-testid="coord-readout"
       >
         {{ coordText }}
       </span>
       <span
         v-if="spaceBadge"
-        class="font-mono text-meta text-text-secondary whitespace-nowrap max-[640px]:hidden"
+        class="font-mono text-meta text-text-secondary whitespace-nowrap shrink-0 max-[640px]:hidden"
         data-testid="measure-space-badge"
       >
         {{ spaceBadge }}
       </span>
       <span
         v-if="activeSnapLabel"
-        class="font-mono text-meta text-focus-accent whitespace-nowrap"
+        class="font-mono text-meta text-focus-accent whitespace-nowrap shrink-0 max-[480px]:hidden"
         data-testid="snap-kind-badge"
       >
         {{ activeSnapLabel }}
       </span>
-      <ToolbarSeparator />
+      <ToolbarSeparator class="shrink-0" />
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums shrink-0"
         data-testid="zoom-readout"
       >
         {{ Math.round(zoomPercent) }}%
@@ -137,14 +150,17 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :enabled="props.snapEnabled"
       :mask="props.snapMask"
       :aperture-px="props.snapAperturePx"
+      :show-tooltip="Boolean(props.snapShowTooltip)"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
+      :has-active-drawing="Boolean(props.hasActiveDrawing)"
+      :has-right-panel-open="Boolean(props.hasRightPanelOpen)"
       :open="props.snapSettingsOpen"
-      :use-external-panel="Boolean(props.useExternalSnapPanel)"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
       @escape-close="emit('snap-escape-close')"
       @update:mask="emit('update:snapMask', $event)"
       @update:aperture-px="emit('update:snapAperturePx', $event)"
+      @update:show-tooltip="emit('update:snapShowTooltip', $event)"
       @clear-base-point="emit('clear-snap-base-point')"
     />
   </div>

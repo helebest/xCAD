@@ -228,16 +228,15 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
           activeTool: 'pan',
           measureActive: false,
           markupActive: false,
-          snapActive: false,
           searchPanelOpen: false,
           bookmarkPanelOpen: false,
         },
       });
 
       const buttons = wrapper.findAll('[data-testid="left-tool-rail"] button');
-      expect(buttons).toHaveLength(9);
+      expect(buttons).toHaveLength(8);
 
-      const expectedLabels = ['全屏', '全图', '放大', '平移', '测量', '批注', '捕捉', '查找', '书签'];
+      const expectedLabels = ['全屏', '全图', '放大', '平移', '测量', '批注', '查找', '书签'];
       const expectedTestIds = [
         'tool-fullscreen',
         'tool-fit',
@@ -245,7 +244,6 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
         'tool-pan',
         'tool-measure',
         'tool-markup',
-        'tool-snap',
         'tool-search',
         'tool-bookmarks',
       ];
@@ -268,8 +266,8 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(panBtn.classes().join(' ')).toContain('border-focus-accent-border');
       expect(panBtn.classes().join(' ')).toContain('text-focus-accent');
 
-      await wrapper.get('[data-testid="tool-snap"]').trigger('click');
-      expect(wrapper.emitted('toggle-snap')).toHaveLength(1);
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.emitted('toggle-search')).toHaveLength(1);
 
       await wrapper.get('[data-testid="tool-pan"]').trigger('click');
       expect(wrapper.emitted('select-pan')).toHaveLength(1);
@@ -334,7 +332,7 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
   });
 
   describe('App.vue dual-view integration', () => {
-    it('defaults to workbench view with 9-item rail and switches cleanly to 图纸库 and back', async () => {
+    it('defaults to workbench view with 8-item rail and switches cleanly to 图纸库 and back', async () => {
       const client = createStubClient();
       const wrapper = mount(App, { props: { client } });
 
@@ -342,7 +340,7 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.find('[data-testid="app-topbar"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="drawing-tab-strip"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-toggle-grid"]').exists()).toBe(false);
-      expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(9);
+      expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
       expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
 
       // Switch to 图纸库
@@ -360,25 +358,23 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       client.dispose();
     });
 
-    it('closes osnap-popover on second tool-snap pointerdown+click, hides floating panels in library view, and shields workbench shortcuts in library view', async () => {
+    it('closes osnap-popover on second btn-osnap-settings click, hides floating panels in library view, and shields workbench shortcuts in library view', async () => {
       const client = createStubClient();
       const wrapper = mount(App, { props: { client }, attachTo: document.body });
 
-      // 1. tool-snap toggles snap-settings-panel open on 1st click and closed on 2nd pointerdown+click
-      const snapBtn = wrapper.get('[data-testid="tool-snap"]');
-      await snapBtn.trigger('pointerdown');
+      // 1. btn-osnap-settings toggles osnap-popover/snap-settings-panel open on 1st click and closed on 2nd click
+      const snapBtn = wrapper.get('[data-testid="btn-osnap-settings"]');
       await snapBtn.trigger('click');
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
       });
-      expect(snapBtn.attributes('aria-pressed')).toBe('true');
+      expect(snapBtn.attributes('aria-expanded')).toBe('true');
 
-      await snapBtn.trigger('pointerdown');
       await snapBtn.trigger('click');
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
       });
-      expect(snapBtn.attributes('aria-pressed')).toBe('false');
+      expect(snapBtn.attributes('aria-expanded')).toBe('false');
 
       // 2. Open LayerPanel in workbench -> switch to 图纸库 -> LayerPanel must be hidden
       await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');

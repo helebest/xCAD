@@ -192,9 +192,9 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     const wrapper = mount(App, { props: { client }, attachTo: document.body });
     await flushPromises();
 
-    // 1. Left rail has 9 tools and 导出打印 is in the topbar right; watermark canvas is mounted.
+    // 1. Left rail has 8 tools and 导出打印 is in the topbar right; watermark canvas is mounted.
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
-    expect(railButtons).toHaveLength(9);
+    expect(railButtons).toHaveLength(8);
     expect(wrapper.find('[data-testid="btn-export-print"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="watermark-overlay-canvas"]').exists()).toBe(true);
 

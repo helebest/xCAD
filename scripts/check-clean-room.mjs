@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..');
 const SCAN_ROOTS = ['crates', 'packages', 'assets', 'e2e'];
-const SKIP_DIRS = new Set(['target', 'node_modules', 'dist', '.git', '.verify', 'coverage', '.vite']);
+const SKIP_DIRS = new Set(['target', 'node_modules', 'dist', '.git', '.verify', 'coverage', '.vite', '.impeccable']);
 const BINARY_EXTS = new Set([
   '.wasm',
   '.cwasm',

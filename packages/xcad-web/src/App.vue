@@ -111,7 +111,6 @@ import PrintExportDialog, {
   type PrintExportRequest,
 } from './components/PrintExportDialog.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
-import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
 import UploadDrawingDialog, {
@@ -279,7 +278,6 @@ type ActiveWorkbenchPanel =
   | 'measure'
   | 'display'
   | 'layers'
-  | 'snap'
   | 'search'
   | 'bookmarks'
   | 'compare'
@@ -290,7 +288,6 @@ const activeWorkbenchPanel = ref<ActiveWorkbenchPanel>(null);
 const NON_MODE_WORKBENCH_PANELS = new Set<Exclude<ActiveWorkbenchPanel, null>>([
   'layers',
   'display',
-  'snap',
   'search',
   'bookmarks',
 ]);
@@ -319,12 +316,11 @@ function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
 const layerPanelOpen = makePanelFlag('layers');
 const settingsOpen = makePanelFlag('display');
 const searchPanelOpen = makePanelFlag('search');
-const snapPopoverOpen = makePanelFlag('snap');
+const snapPopoverOpen = ref<boolean>(false);
 const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
 const measureLedgerOpen = makePanelFlag('measure');
 const comparePanelOpen = makePanelFlag('compare');
-let snapOpenTrigger: 'rail' | 'capsule' | null = null;
 const activeTool = ref<ViewerTool>('pan');
 const isFullscreen = ref<boolean>(false);
 const showLineweight = ref<boolean>(true);
@@ -6127,7 +6123,6 @@ function handleSetActiveView(next: ActiveAppView): void {
       closeContextMenu();
     }
     snapPopoverOpen.value = false;
-    snapOpenTrigger = null;
     if (activeSceneKey.value) {
       void refreshSceneThumbnail(activeSceneKey.value);
     }
@@ -6213,27 +6208,13 @@ function handleSelectPanMode(): void {
   }
 }
 
-function handleToggleSnapPopover(): void {
-  const next = !snapPopoverOpen.value;
-  snapOpenTrigger = next ? 'rail' : null;
-  snapPopoverOpen.value = next;
-}
-
 function handleSnapSettingsOpenUpdate(next: boolean): void {
   snapPopoverOpen.value = next;
-  snapOpenTrigger = next ? 'capsule' : null;
 }
 
 function handleSnapEscapeClose(): void {
-  const trigger = snapOpenTrigger;
-  snapOpenTrigger = null;
-  if (!trigger) return;
-  const selector =
-    trigger === 'rail'
-      ? '[data-testid="tool-snap"]'
-      : '[data-testid="btn-osnap-settings"]';
   void nextTick(() => {
-    (document.querySelector(selector) as HTMLElement | null)?.focus();
+    (document.querySelector('[data-testid="btn-osnap-settings"]') as HTMLElement | null)?.focus();
   });
 }
 
@@ -6544,15 +6525,24 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   if (ev.key === 'F3') {
     ev.preventDefault();
     if (ev.repeat || measureCalibrationOpen.value || hasOpenModalDialog()) return;
+    const targetEl = ev.target instanceof Element ? ev.target : null;
+    const inSearchPanel = Boolean(targetEl?.closest('[data-testid="text-search-panel"]'));
+    const inOsnapPopover = Boolean(targetEl?.closest('[data-testid="osnap-popover"]'));
+    const isNonTextInput =
+      targetEl instanceof HTMLInputElement &&
+      ['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
+        targetEl.type.toLowerCase(),
+      );
+    const isTextEditable = !isNonTextInput && isEditableEventTarget(ev.target);
     if (
       searchPanelOpen.value &&
       searchResults.value.length > 0 &&
-      (ev.shiftKey || isEditableEventTarget(ev.target))
+      (inSearchPanel || (ev.shiftKey && !inOsnapPopover))
     ) {
       handleStepSearchResult(ev.shiftKey ? -1 : 1);
       return;
     }
-    if (isEditableEventTarget(ev.target)) return;
+    if (isTextEditable) return;
     setSnapEnabled(!snapEnabled.value);
     return;
   }
@@ -8335,7 +8325,7 @@ onUnmounted(() => {
       </IconButton>
     </div>
 
-    <!-- v2.0.0 Left Floating Vertical Tool Rail (9 core entries) -->
+    <!-- v2.0.0 Left Floating Vertical Tool Rail (8 core entries) -->
     <AppLeftToolRail
       v-if="activeView === 'workbench'"
       :is-fullscreen="isFullscreen"
@@ -8343,7 +8333,6 @@ onUnmounted(() => {
       :measure-active="measureActive"
       :markup-active="markupActive"
       :capture-mode-active="printCropActive || Boolean(registrationWizard?.active)"
-      :snap-active="snapPopoverOpen"
       :search-panel-open="searchPanelOpen"
       :bookmark-panel-open="bookmarkPanelOpen"
       @toggle-fullscreen="handleToggleFullscreen"
@@ -8352,7 +8341,6 @@ onUnmounted(() => {
       @select-pan="handleSelectPanMode"
       @toggle-measure="handleToggleMeasureMode"
       @toggle-markup="handleToggleMarkupMode"
-      @toggle-snap="handleToggleSnapPopover"
       @toggle-search="handleToggleSearchPanel"
       @toggle-bookmarks="handleToggleBookmarkPanel"
     />
@@ -8390,14 +8378,17 @@ onUnmounted(() => {
       :snap-enabled="snapEnabled"
       :snap-mask="snapMask"
       :snap-aperture-px="snapAperturePx"
+      :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
+      :has-active-drawing="Boolean(activeDrawing)"
+      :has-right-panel-open="Boolean(activeWorkbenchPanel || measureActive || markupActive)"
       :snap-settings-open="snapPopoverOpen"
-      :use-external-snap-panel="true"
       @toggle-snap="setSnapEnabled"
       @update:snap-settings-open="handleSnapSettingsOpenUpdate"
       @snap-escape-close="handleSnapEscapeClose"
       @update:snap-mask="setSnapMask"
       @update:snap-aperture-px="setSnapAperturePx"
+      @update:snap-show-tooltip="setSnapShowTooltip"
       @clear-snap-base-point="clearSnapBasePoint"
     />
 
@@ -8421,25 +8412,6 @@ onUnmounted(() => {
       @select-result="handleSelectSearchResult"
       @prev-result="handleStepSearchResult(-1)"
       @next-result="handleStepSearchResult(1)"
-    />
-
-    <!-- Floating OSnap Settings Inspector (M3b / v2.0.0) -->
-    <SnapSettingsPanel
-      :open="activeView === 'workbench' && snapPopoverOpen"
-      :enabled="snapEnabled"
-      :mask="snapMask"
-      :aperture-px="snapAperturePx"
-      :show-tooltip="snapShowTooltip"
-      :has-base-point="Boolean(snapBasePoint)"
-      @close="
-        snapPopoverOpen = false;
-        handleSnapEscapeClose();
-      "
-      @update:enabled="setSnapEnabled"
-      @update:mask="setSnapMask"
-      @update:aperture-px="setSnapAperturePx"
-      @update:show-tooltip="setSnapShowTooltip"
-      @clear-base-point="clearSnapBasePoint"
     />
 
     <!-- Floating Layer Manager Inspector -->
