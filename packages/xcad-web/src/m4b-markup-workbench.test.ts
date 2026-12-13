@@ -180,7 +180,6 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
       'tool-pan',
       'tool-measure',
       'tool-markup',
-      'tool-snap',
       'tool-search',
       'tool-bookmarks',
     ]);

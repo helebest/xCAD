@@ -8,7 +8,7 @@ import {
   type TextSearchMatch,
   type ViewerLayerState,
 } from '@xcad/sdk';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
@@ -479,15 +479,24 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
 
-      // 3. Open SnapSettingsPanel -> closes LayerPanel
-      await wrapper.get('[data-testid="tool-snap"]').trigger('click');
-      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      // 3. Open bottom-anchored OSnap popover -> decoupled from right floating panel (LayerPanel stays open!)
+      await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
+      });
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
 
-      // 4. Open TextSearchPanel -> closes SnapSettingsPanel
+      // Close OSnap popover via trigger before continuing right floating panel exclusion check
+      await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
+      });
+
+      // 4. Open TextSearchPanel -> closes LayerPanel
       await wrapper.get('[data-testid="tool-search"]').trigger('click');
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
 
       // 5. Open MeasureModePanel -> closes TextSearchPanel
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');

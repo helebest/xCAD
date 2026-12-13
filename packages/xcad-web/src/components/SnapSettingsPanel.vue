@@ -1,82 +1,21 @@
 <script setup lang="ts">
-import { RiCrosshair2Line } from '@remixicon/vue';
-import {
-  SNAP_MASK_ALL,
-  SNAP_MASK_CENTER,
-  SNAP_MASK_ENDPOINT,
-  SNAP_MASK_INTERSECTION,
-  SNAP_MASK_MIDPOINT,
-  SNAP_MASK_NEAREST,
-  SNAP_MASK_PERPENDICULAR,
-  SNAP_MASK_QUADRANT,
-  type SnapKindName,
-} from '@xcad/sdk';
+import { RiCloseLine, RiCrosshair2Line } from '@remixicon/vue';
+import { SNAP_MASK_ALL } from '@xcad/sdk';
 import { computed } from 'vue';
-import { SNAP_KIND_LABELS, SNAP_KIND_SYMBOLS } from '../snap-overlay';
+import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import { Badge } from './ui/badge';
-import { Button } from './ui/button';
+import { Button, IconButton } from './ui/button';
 import { FloatingPanel } from './ui/floating-panel';
 import { ScrollArea } from './ui/scroll-area';
 import { Slider } from './ui/slider';
 import { Switch } from './ui/switch';
-
-interface SnapModeDescriptor {
-  id: SnapKindName;
-  bit: number;
-  label: string;
-  symbol: string;
-}
-
-const SNAP_MODES: readonly SnapModeDescriptor[] = [
-  {
-    id: 'endpoint',
-    bit: SNAP_MASK_ENDPOINT,
-    label: SNAP_KIND_LABELS.endpoint,
-    symbol: SNAP_KIND_SYMBOLS.endpoint,
-  },
-  {
-    id: 'midpoint',
-    bit: SNAP_MASK_MIDPOINT,
-    label: SNAP_KIND_LABELS.midpoint,
-    symbol: SNAP_KIND_SYMBOLS.midpoint,
-  },
-  {
-    id: 'intersection',
-    bit: SNAP_MASK_INTERSECTION,
-    label: SNAP_KIND_LABELS.intersection,
-    symbol: SNAP_KIND_SYMBOLS.intersection,
-  },
-  {
-    id: 'perpendicular',
-    bit: SNAP_MASK_PERPENDICULAR,
-    label: SNAP_KIND_LABELS.perpendicular,
-    symbol: SNAP_KIND_SYMBOLS.perpendicular,
-  },
-  {
-    id: 'center',
-    bit: SNAP_MASK_CENTER,
-    label: SNAP_KIND_LABELS.center,
-    symbol: SNAP_KIND_SYMBOLS.center,
-  },
-  {
-    id: 'quadrant',
-    bit: SNAP_MASK_QUADRANT,
-    label: SNAP_KIND_LABELS.quadrant,
-    symbol: SNAP_KIND_SYMBOLS.quadrant,
-  },
-  {
-    id: 'nearest',
-    bit: SNAP_MASK_NEAREST,
-    label: SNAP_KIND_LABELS.nearest,
-    symbol: SNAP_KIND_SYMBOLS.nearest,
-  },
-];
 
 const POLAR_ANGLE_PRESETS = [15, 30, 45, 90] as const;
 
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    embedded?: boolean;
     enabled: boolean;
     mask: number;
     aperturePx: number;
@@ -84,6 +23,7 @@ const props = withDefaults(
     hasBasePoint?: boolean;
   }>(),
   {
+    embedded: false,
     showTooltip: true,
     hasBasePoint: false,
   },
@@ -99,7 +39,7 @@ const emit = defineEmits<{
 }>();
 
 const activeModeCount = computed(() =>
-  SNAP_MODES.reduce((acc, mode) => acc + ((props.mask & mode.bit) !== 0 ? 1 : 0), 0),
+  SNAP_MODE_DESCRIPTORS.reduce((acc, mode) => acc + ((props.mask & mode.bit) !== 0 ? 1 : 0), 0),
 );
 
 function isModeEnabled(bit: number): boolean {
@@ -121,26 +61,37 @@ function handleClearAll(): void {
 </script>
 
 <template>
-  <FloatingPanel
-    :open="open"
-    title="捕捉设置"
-    title-id="snap-settings-title"
-    close-label="关闭捕捉设置"
-    close-test-id="snap-settings-close"
-    placement="top-left"
-    class="max-w-[300px] w-[min(300px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))] max-h-[min(600px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]"
-    data-testid="snap-settings-panel"
+  <component
+    :is="embedded ? 'div' : FloatingPanel"
+    v-bind="
+      embedded
+        ? {
+            class: 'flex flex-col max-h-[min(480px,calc(100dvh-112px))] overflow-hidden',
+            'data-testid': 'snap-settings-panel',
+          }
+        : {
+            open,
+            title: '捕捉设置',
+            titleId: 'snap-settings-title',
+            closeLabel: '关闭捕捉设置',
+            closeTestId: 'snap-settings-close',
+            placement: 'top-left',
+            class:
+              'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))] max-h-[min(600px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]',
+            'data-testid': 'snap-settings-panel',
+          }
+    "
     @close="emit('close')"
   >
-    <template #icon>
+    <template v-if="!embedded" #icon>
       <RiCrosshair2Line class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
     </template>
 
-    <template #title-meta>
+    <template v-if="!embedded" #title-meta>
       <Badge mono data-testid="osnap-active-count">{{ activeModeCount }}/7</Badge>
     </template>
 
-    <template #actions>
+    <template v-if="!embedded" #actions>
       <Button
         variant="subtle"
         size="sm"
@@ -160,6 +111,46 @@ function handleClearAll(): void {
         清空
       </Button>
     </template>
+
+    <div
+      v-if="embedded"
+      class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border shrink-0"
+    >
+      <div class="flex items-center gap-1.5 min-w-0">
+        <RiCrosshair2Line class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
+        <h2 id="snap-settings-title" class="m-0 text-section font-medium text-foreground truncate">
+          捕捉设置
+        </h2>
+        <Badge mono data-testid="osnap-active-count">{{ activeModeCount }}/7</Badge>
+      </div>
+      <div class="flex items-center gap-1 shrink-0">
+        <Button
+          variant="subtle"
+          size="sm"
+          class="px-1.5 min-w-0 min-h-6 text-meta"
+          data-testid="btn-osnap-select-all"
+          @click="handleSelectAll"
+        >
+          全选
+        </Button>
+        <Button
+          variant="subtle"
+          size="sm"
+          class="px-1.5 min-w-0 min-h-6 text-meta"
+          data-testid="btn-osnap-clear-all"
+          @click="handleClearAll"
+        >
+          清空
+        </Button>
+        <IconButton
+          label="关闭捕捉设置"
+          data-testid="snap-settings-close"
+          @click="emit('close')"
+        >
+          <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        </IconButton>
+      </div>
+    </div>
 
     <ScrollArea class="flex-1">
       <div class="flex flex-col divide-y divide-border-subtle">
@@ -182,7 +173,7 @@ function handleClearAll(): void {
         <!-- 8 Snap Modes (7 real WASM + 8th 切点 honestly disabled 待实现) -->
         <div class="flex flex-col gap-1 px-2.5 py-2" role="group" aria-label="对象捕捉模式">
           <label
-            v-for="mode in SNAP_MODES"
+            v-for="mode in SNAP_MODE_DESCRIPTORS"
             :key="mode.id"
             class="flex items-center justify-between gap-2 px-1.5 py-1 rounded-sm cursor-pointer hover:bg-surface-hover transition-colors duration-150 ease-out"
           >
@@ -316,5 +307,5 @@ function handleClearAll(): void {
         </div>
       </div>
     </ScrollArea>
-  </FloatingPanel>
+  </component>
 </template>

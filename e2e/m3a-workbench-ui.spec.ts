@@ -23,7 +23,7 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await expect(rail).toHaveAttribute('aria-orientation', 'vertical');
 
     const railButtons = rail.locator('button');
-    await expect(railButtons).toHaveCount(9);
+    await expect(railButtons).toHaveCount(8);
 
     // Focus first button and traverse via ArrowDown / End / Home
     const fullscreenBtn = page.getByTestId('tool-fullscreen');

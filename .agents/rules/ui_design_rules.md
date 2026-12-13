@@ -100,13 +100,13 @@ The `@xcad/web` application uses a **Dual-View Architecture (`图纸库` | `审�
    - **Left**: Compact `xCAD` lockup, `图纸库 | 审阅台` view switcher, active drawing filename & version (`V#`) (with multi-drawing switcher/tab strip).
    - **Center**: Layout switcher (`模型 | 首层平面 | 核心筒详图 ...`).
    - **Right**: `图层`, `版本对比`, `导出打印`, `显示设置` (Dark / Light / Eye-Care Gray theme switch, lineweight + scale, drawing text, minimap toggle, dynamic watermark opacity/angle), and reviewer identity (`审图人员`).
-3. **Left Vertical Floating Tool Rail (9 Core Entries, Remix Icon + Short Label)**:
-   - `全屏`, `全图`, `放大`, `平移`, `测量`, `批注`, `捕捉`, `查找`, `书签`.
+3. **Left Vertical Floating Tool Rail (8 Core Entries in 3 Groups, Remix Icon + Short Label)**:
+   - 视图控制 (`全屏`, `全图`, `放大`) | 互斥主交互模式 (`平移`, `测量`, `批注`) | 定位与标记 (`查找`, `书签`).
 4. **Contextual Mode & Inspector Floating Panels**:
    - **批注模式 & 批注列表**: 6 markup types (`文字`, `引线`, `云线`, `画线`, `图形 [矩形/圆/椭圆]`, `手绘`), stroke color, hide/clear, and review workflow list (`全部` / `待处理` / `已解决` + replies).
    - **测量模式**: 6 measure types (`长度`, `连续`, `面积`, `角度`, `坐标`, `弧长`), unit/scale/precision settings, and live multi-unit equivalent conversion.
    - **图层管理**: Visible/total counter, `全显 / 全隐`, per-layer visibility, and Xref tab.
-   - **捕捉设置**: `启用自动对象捕捉 (F3)`, 8 snap modes (`端点`, `中点`, `交点`, `垂足`, `圆心`, `象限点`, `切点`, `最近点`), polar tracking (`15° / 30° / 45° / 90°`), aperture size, and tooltip toggle.
+   - **捕捉设置 (Bottom-Anchored Upward `<Popover>`, Decoupled from Panel Mutual Exclusion)**: Solely anchored on the bottom-center `SnapControlCapsule` (`F3` quick toggle + upward settings popover coexisting with `测量模式` / `批注模式` / `图层管理` / `显示设置` / `查找定位`); hosts `启用自动对象捕捉 (F3)`, snap modes, aperture size, and tooltip toggle.
    - **查找定位**: Matched entity list with space/grid-axis context and one-click `定位`.
 5. **Bottom Floating Elements**:
    - **Bottom-center**: Detached telemetry capsule (`坐标 X/Y`, `缩放比例`, `图元数量`, `瓦片数量`, `捕捉状态`) paired with quick OSnap (`F3`) toggle.

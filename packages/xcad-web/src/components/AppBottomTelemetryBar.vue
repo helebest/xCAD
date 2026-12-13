@@ -16,9 +16,10 @@ const props = withDefaults(
     snapEnabled: boolean;
     snapMask: number;
     snapAperturePx: number;
+    snapShowTooltip?: boolean;
     hasSnapBasePoint?: boolean;
+    hasActiveDrawing?: boolean;
     snapSettingsOpen?: boolean | null;
-    useExternalSnapPanel?: boolean;
   }>(),
   {
     spaceBadge: null,
@@ -28,9 +29,10 @@ const props = withDefaults(
     tileMounted: 0,
     tileTotal: 0,
     isLoading: false,
+    snapShowTooltip: true,
     hasSnapBasePoint: false,
+    hasActiveDrawing: true,
     snapSettingsOpen: null,
-    useExternalSnapPanel: false,
   },
 );
 
@@ -41,6 +43,7 @@ const emit = defineEmits<{
   'snap-escape-close': [];
   'update:snapMask': [mask: number];
   'update:snapAperturePx': [aperturePx: number];
+  'update:snapShowTooltip': [showTooltip: boolean];
   'clear-snap-base-point': [];
 }>();
 
@@ -137,14 +140,16 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :enabled="props.snapEnabled"
       :mask="props.snapMask"
       :aperture-px="props.snapAperturePx"
+      :show-tooltip="Boolean(props.snapShowTooltip)"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
+      :has-active-drawing="Boolean(props.hasActiveDrawing)"
       :open="props.snapSettingsOpen"
-      :use-external-panel="Boolean(props.useExternalSnapPanel)"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
       @escape-close="emit('snap-escape-close')"
       @update:mask="emit('update:snapMask', $event)"
       @update:aperture-px="emit('update:snapAperturePx', $event)"
+      @update:show-tooltip="emit('update:snapShowTooltip', $event)"
       @clear-base-point="emit('clear-snap-base-point')"
     />
   </div>

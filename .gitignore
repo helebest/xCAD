@@ -29,6 +29,7 @@ packages/xcad-sdk/wasm/
 /.verify/gate.log
 /.verify/.tries*
 /.verify/NEEDS-HUMAN.md
+.impeccable/
 
 # OS, Office Lock Files & Editor
 .DS_Store

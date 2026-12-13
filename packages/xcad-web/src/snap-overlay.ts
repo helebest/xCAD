@@ -1,4 +1,16 @@
-import type { CadCamera, SnapKindName, SnapQueryResult, WorldCoords } from '@xcad/sdk';
+import {
+  SNAP_MASK_CENTER,
+  SNAP_MASK_ENDPOINT,
+  SNAP_MASK_INTERSECTION,
+  SNAP_MASK_MIDPOINT,
+  SNAP_MASK_NEAREST,
+  SNAP_MASK_PERPENDICULAR,
+  SNAP_MASK_QUADRANT,
+  type CadCamera,
+  type SnapKindName,
+  type SnapQueryResult,
+  type WorldCoords,
+} from '@xcad/sdk';
 import { readSemanticTokenColor } from './search-highlight';
 
 export const SNAP_KIND_LABELS: Record<SnapKindName, string> = {
@@ -20,6 +32,62 @@ export const SNAP_KIND_SYMBOLS: Record<SnapKindName, string> = {
   perpendicular: '⊥',
   nearest: '⋈',
 };
+
+export interface SnapModeDescriptor {
+  id: SnapKindName;
+  bit: number;
+  label: string;
+  symbol: string;
+}
+
+/**
+ * Single authoritative OSnap mode metadata table shared across canvas overlays
+ * and settings UI so mode ordering, labels, and bitmasks never drift.
+ */
+export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
+  {
+    id: 'endpoint',
+    bit: SNAP_MASK_ENDPOINT,
+    label: SNAP_KIND_LABELS.endpoint,
+    symbol: SNAP_KIND_SYMBOLS.endpoint,
+  },
+  {
+    id: 'midpoint',
+    bit: SNAP_MASK_MIDPOINT,
+    label: SNAP_KIND_LABELS.midpoint,
+    symbol: SNAP_KIND_SYMBOLS.midpoint,
+  },
+  {
+    id: 'intersection',
+    bit: SNAP_MASK_INTERSECTION,
+    label: SNAP_KIND_LABELS.intersection,
+    symbol: SNAP_KIND_SYMBOLS.intersection,
+  },
+  {
+    id: 'perpendicular',
+    bit: SNAP_MASK_PERPENDICULAR,
+    label: SNAP_KIND_LABELS.perpendicular,
+    symbol: SNAP_KIND_SYMBOLS.perpendicular,
+  },
+  {
+    id: 'center',
+    bit: SNAP_MASK_CENTER,
+    label: SNAP_KIND_LABELS.center,
+    symbol: SNAP_KIND_SYMBOLS.center,
+  },
+  {
+    id: 'quadrant',
+    bit: SNAP_MASK_QUADRANT,
+    label: SNAP_KIND_LABELS.quadrant,
+    symbol: SNAP_KIND_SYMBOLS.quadrant,
+  },
+  {
+    id: 'nearest',
+    bit: SNAP_MASK_NEAREST,
+    label: SNAP_KIND_LABELS.nearest,
+    symbol: SNAP_KIND_SYMBOLS.nearest,
+  },
+];
 
 function readSemanticTokenFont(tokenName = '--font-sans'): string {
   if (typeof window === 'undefined' || typeof document === 'undefined') {
