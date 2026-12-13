@@ -13,7 +13,14 @@ use crate::ir::{
     CadBlock, CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine,
     CadHatchLoop, CadPolylineVertex,
 };
+use crate::shx::{build_xcad_simplex_shx, ShxFont};
+use crate::text_codes::{
+    decode_single_line_text_for_font, is_cjk_char, is_engineering_rebar_font,
+    is_truetype_font_style, REBAR_ALT_PUA_BASE, REBAR_PUA_BASE, STEEL_SECTION_ALT_PUA_BASE,
+    STEEL_SECTION_PUA_BASE,
+};
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 const MAX_SHEET_COLS: usize = 256;
 const MAX_SHEET_ROWS: usize = 2_048;
@@ -859,6 +866,446 @@ fn emit_cell_contents(
 }
 
 const SHEET_MIN_EXTENT_EPS: f64 = 1.0e-6;
+const SHEET_BIGFONT_SPACE_NORM: f64 = 64.0 / 127.0;
+const SHEET_BIGFONT_PUNCT_NORM: f64 = 80.0 / 127.0;
+const SHEET_GB_NARROW_CJK_RATIO: f64 = 99.0 / 136.0;
+const SHEET_MAX_OBLIQUE_DEG: f64 = 85.0;
+
+/// Internal disjoint handle range used solely to tag handleless (`handle == 0`) `Sheet`
+/// `emit_cell_text` labels for `FontHeightMode::EmHeight` without perturbing `AecText`
+/// synthetic handles (`0x7FFF_...`) or exporting nonzero `ENT0.handle` values.
+pub const EPHEMERAL_SHEET_EM_HANDLE_START: u64 = 0x7FFE_0000_0000_0001;
+pub const EPHEMERAL_SHEET_EM_HANDLE_END: u64 = 0x7FFE_FFFF_FFFF_FFFF;
+
+/// Returns `true` if `handle` is an internal ephemeral `Sheet` `EmHeight` marker handle
+/// that the vectorizer must normalize back to `0` when emitting `ENT0`.
+#[must_use]
+pub const fn is_ephemeral_sheet_em_handle(handle: u64) -> bool {
+    handle >= EPHEMERAL_SHEET_EM_HANDLE_START && handle <= EPHEMERAL_SHEET_EM_HANDLE_END
+}
+
+/// Compact Noto Sans SC Regular (400) per-mille horizontal advances for printable ASCII (`0x20..=0x7E`),
+/// mirroring `xcad-vectorizer`'s `cjk_metrics_table::ASCII_ADVANCE_PER_MILLE` for 1:1 cell-width parity.
+const SHEET_ASCII_ADVANCE_PER_MILLE: [u16; 95] = [
+    220, 275, 374, 521, 521, 880, 621, 231, 299, 299, 427, 521, 231, 324, 231, 396, 521, 521, 521,
+    521, 521, 521, 521, 521, 521, 521, 231, 231, 521, 521, 521, 435, 885, 574, 632, 619, 661, 562,
+    518, 661, 698, 257, 503, 607, 508, 770, 696, 714, 598, 714, 589, 569, 573, 694, 532, 842, 519,
+    482, 592, 299, 396, 299, 521, 550, 586, 536, 593, 492, 595, 527, 279, 530, 575, 245, 245, 499,
+    254, 889, 580, 586, 595, 595, 339, 441, 334, 577, 466, 742, 434, 468, 438, 299, 243, 299, 521,
+];
+
+/// Sorted `(start_cp, end_cp, advance_per_mille)` runs mirroring `cjk_metrics_table::NON_FULLWIDTH_RUNS`.
+#[rustfmt::skip]
+const SHEET_NON_FULLWIDTH_RUNS: &[(u16, u16, u16)] = &[
+    (0xA0, 0xA0, 220), (0xA1, 0xA1, 275), (0xA2, 0xA5, 521), (0xA6, 0xA6, 243),
+    (0xA7, 0xA7, 1000), (0xA8, 0xA8, 586), (0xA9, 0xA9, 815), (0xAA, 0xAA, 368),
+    (0xAB, 0xAB, 429), (0xAC, 0xAC, 521), (0xAD, 0xAD, 324), (0xAE, 0xAE, 433),
+    (0xAF, 0xAF, 586), (0xB0, 0xB0, 336), (0xB1, 0xB1, 1000), (0xB2, 0xB3, 397),
+    (0xB4, 0xB4, 586), (0xB5, 0xB5, 592), (0xB6, 0xB7, 1000), (0xB8, 0xB8, 586),
+    (0xB9, 0xB9, 397), (0xBA, 0xBA, 395), (0xBB, 0xBB, 429), (0xBC, 0xBC, 836),
+    (0xBD, 0xBD, 858), (0xBE, 0xBE, 857), (0xBF, 0xBF, 435), (0xC0, 0xC5, 574),
+    (0xC6, 0xC6, 885), (0xC7, 0xC7, 619), (0xC8, 0xCB, 562), (0xCC, 0xCF, 257),
+    (0xD0, 0xD0, 683), (0xD1, 0xD1, 696), (0xD2, 0xD6, 714), (0xD7, 0xD7, 1000),
+    (0xD8, 0xD8, 714), (0xD9, 0xDC, 694), (0xDD, 0xDD, 482), (0xDE, 0xDE, 614),
+    (0xDF, 0xDF, 586), (0xE0, 0xE5, 536), (0xE6, 0xE6, 863), (0xE7, 0xE7, 492),
+    (0xE8, 0xEB, 527), (0xEC, 0xEF, 245), (0xF0, 0xF0, 586), (0xF1, 0xF1, 580),
+    (0xF2, 0xF6, 586), (0xF7, 0xF7, 1000), (0xF8, 0xF8, 586), (0xF9, 0xFC, 577),
+    (0xFD, 0xFD, 468), (0xFE, 0xFE, 595), (0xFF, 0xFF, 468), (0x391, 0x391, 574),
+    (0x392, 0x392, 632), (0x393, 0x393, 529), (0x394, 0x394, 603), (0x395, 0x395, 562),
+    (0x396, 0x396, 592), (0x397, 0x397, 698), (0x398, 0x398, 714), (0x399, 0x399, 257),
+    (0x39A, 0x39A, 607), (0x39B, 0x39B, 532), (0x39C, 0x39C, 770), (0x39D, 0x39D, 696),
+    (0x39E, 0x39E, 554), (0x39F, 0x39F, 714), (0x3A0, 0x3A0, 694), (0x3A1, 0x3A1, 598),
+    (0x3A3, 0x3A3, 582), (0x3A4, 0x3A4, 573), (0x3A5, 0x3A5, 482), (0x3A6, 0x3A6, 757),
+    (0x3A7, 0x3A7, 519), (0x3A8, 0x3A8, 724), (0x3A9, 0x3A9, 719), (0x3B1, 0x3B1, 587),
+    (0x3B2, 0x3B2, 592), (0x3B3, 0x3B3, 490), (0x3B4, 0x3B4, 571), (0x3B5, 0x3B5, 474),
+    (0x3B6, 0x3B6, 431), (0x3B7, 0x3B7, 577), (0x3B8, 0x3B8, 551), (0x3B9, 0x3B9, 255),
+    (0x3BA, 0x3BA, 499), (0x3BB, 0x3BB, 496), (0x3BC, 0x3BC, 592), (0x3BD, 0x3BD, 479),
+    (0x3BE, 0x3BE, 442), (0x3BF, 0x3BF, 573), (0x3C0, 0x3C0, 603), (0x3C1, 0x3C1, 588),
+    (0x3C2, 0x3C2, 463), (0x3C3, 0x3C3, 577), (0x3C4, 0x3C4, 479), (0x3C5, 0x3C5, 542),
+    (0x3C6, 0x3C6, 700), (0x3C7, 0x3C7, 490), (0x3C8, 0x3C8, 705), (0x3C9, 0x3C9, 732),
+    (0x401, 0x401, 562), (0x410, 0x410, 574), (0x411, 0x411, 621), (0x412, 0x412, 632),
+    (0x413, 0x413, 529), (0x414, 0x414, 675), (0x415, 0x415, 562), (0x416, 0x416, 832),
+    (0x417, 0x417, 602), (0x418, 0x419, 705), (0x41A, 0x41A, 603), (0x41B, 0x41B, 670),
+    (0x41C, 0x41C, 770), (0x41D, 0x41D, 698), (0x41E, 0x41E, 714), (0x41F, 0x41F, 694),
+    (0x420, 0x420, 598), (0x421, 0x421, 619), (0x422, 0x422, 573), (0x423, 0x423, 532),
+    (0x424, 0x424, 779), (0x425, 0x425, 519), (0x426, 0x426, 684), (0x427, 0x427, 631),
+    (0x428, 0x428, 913), (0x429, 0x429, 918), (0x42A, 0x42A, 784), (0x42B, 0x42B, 832),
+    (0x42C, 0x42C, 621), (0x42D, 0x42D, 619), (0x42E, 0x42E, 963), (0x42F, 0x42F, 611),
+    (0x430, 0x430, 536), (0x431, 0x431, 584), (0x432, 0x432, 542), (0x433, 0x433, 434),
+    (0x434, 0x434, 541), (0x435, 0x435, 527), (0x436, 0x436, 681), (0x437, 0x437, 485),
+    (0x438, 0x439, 606), (0x43A, 0x43A, 508), (0x43B, 0x43B, 548), (0x43C, 0x43C, 674),
+    (0x43D, 0x43D, 602), (0x43E, 0x43E, 586), (0x43F, 0x43F, 591), (0x440, 0x440, 595),
+    (0x441, 0x441, 492), (0x442, 0x442, 479), (0x443, 0x443, 468), (0x444, 0x444, 770),
+    (0x445, 0x445, 434), (0x446, 0x446, 576), (0x447, 0x447, 532), (0x448, 0x448, 780),
+    (0x449, 0x449, 773), (0x44A, 0x44A, 632), (0x44B, 0x44B, 687), (0x44C, 0x44C, 518),
+    (0x44D, 0x44D, 492), (0x44E, 0x44E, 781), (0x44F, 0x44F, 540), (0x451, 0x451, 527),
+    (0x2002, 0x2002, 500), (0x2003, 0x2003, 1000), (0x2010, 0x2010, 1000), (0x2011, 0x2011, 324),
+    (0x2012, 0x2013, 528), (0x2014, 0x2014, 881), (0x2015, 0x2016, 1000), (0x2018, 0x2019, 1000),
+    (0x201A, 0x201A, 231), (0x201C, 0x201D, 1000), (0x201E, 0x201E, 374), (0x2020, 0x2022, 1000),
+    (0x2025, 0x2027, 1000), (0x2030, 0x2030, 1000), (0x2032, 0x2032, 231), (0x2033, 0x2033, 374),
+    (0x2035, 0x2035, 1000), (0x2039, 0x203A, 280), (0x203B, 0x203B, 1000), (0x203C, 0x203C, 549),
+    (0x2042, 0x2042, 1000), (0x2047, 0x2047, 848), (0x2048, 0x2049, 687), (0x2051, 0x2051, 1000),
+    (0x2200, 0x2200, 1000), (0x2202, 0x2203, 1000), (0x2205, 0x220B, 1000), (0x220F, 0x220F, 1000),
+    (0x2211, 0x2211, 1000), (0x2212, 0x2212, 521), (0x2213, 0x2213, 1000), (0x2215, 0x2215, 1000),
+    (0x221A, 0x221A, 1000), (0x221D, 0x2220, 1000), (0x2223, 0x2223, 1000), (0x2225, 0x222E, 1000),
+    (0x2234, 0x2237, 1000), (0x223D, 0x223D, 1000), (0x2243, 0x2243, 1000), (0x2245, 0x2245, 1000),
+    (0x2248, 0x2248, 1000), (0x224C, 0x224C, 1000), (0x2260, 0x2262, 1000), (0x2264, 0x2267, 1000),
+    (0x226A, 0x226B, 1000), (0x226E, 0x226F, 1000), (0x2272, 0x2273, 1000), (0x2276, 0x2277, 1000),
+    (0x2282, 0x2287, 1000), (0x228A, 0x228B, 1000), (0x2295, 0x2299, 1000), (0x22A0, 0x22A0, 1000),
+    (0x22A5, 0x22A5, 1000), (0x22BF, 0x22BF, 1000), (0x22DA, 0x22DB, 1000), (0x22EF, 0x22EF, 1000),
+    (0x2460, 0x24FF, 1000), (0x25A0, 0x25AB, 1000), (0x25B1, 0x25B3, 1000), (0x25B6, 0x25B7, 1000),
+    (0x25BC, 0x25BD, 1000), (0x25C0, 0x25C1, 1000), (0x25C6, 0x25C7, 1000), (0x25C9, 0x25CC, 1000),
+    (0x25CE, 0x25D3, 1000), (0x25E2, 0x25E6, 1000), (0x25EF, 0x25EF, 1000), (0xFF61, 0xFF9F, 500),
+    (0xFFA1, 0xFFBE, 920), (0xFFC2, 0xFFC7, 920), (0xFFCA, 0xFFCF, 920), (0xFFD2, 0xFFD7, 920),
+    (0xFFDA, 0xFFDC, 920), (0xFFE8, 0xFFEE, 500),
+];
+
+/// Returns the exact normalized horizontal advance (`advance / upem`) for Noto Sans SC 400,
+/// mirroring `xcad-vectorizer`'s `cjk_metrics_table::lookup_cjk_advance_norm`, or `None` when
+/// the caller should apply its default fallback (`1.0` for CJK, `0.62` else).
+#[must_use]
+pub fn lookup_cjk_advance_norm(ch: char) -> Option<f64> {
+    let cp = ch as u32;
+    if (0x20..=0x7E).contains(&cp) {
+        return Some(f64::from(SHEET_ASCII_ADVANCE_PER_MILLE[(cp - 0x20) as usize]) / 1000.0);
+    }
+    if cp <= u32::from(u16::MAX) {
+        let cp16 = cp as u16;
+        let idx = SHEET_NON_FULLWIDTH_RUNS.partition_point(|&(_, end, _)| end < cp16);
+        if let Some(&(start, end, pm)) = SHEET_NON_FULLWIDTH_RUNS.get(idx) {
+            if cp16 >= start && cp16 <= end {
+                return Some(f64::from(pm) / 1000.0);
+            }
+        }
+    }
+    None
+}
+
+fn sheet_ttf_char_advance(is_fixed_hw_cjk: bool, is_courier: bool, ch: char) -> f64 {
+    let cp = ch as u32;
+    if (0xFF61..=0xFFDC).contains(&cp) || (0xFFE8..=0xFFEE).contains(&cp) {
+        return lookup_cjk_advance_norm(ch).unwrap_or(if is_cjk_char(ch) { 1.0 } else { 0.62 });
+    }
+    if is_cjk_char(ch) {
+        return 1.0;
+    }
+    if (0x20..=0x7E).contains(&cp) {
+        if is_fixed_hw_cjk {
+            return 0.5;
+        }
+        if is_courier {
+            return 0.60;
+        }
+    } else if cp > 0x7E && is_fixed_hw_cjk {
+        return 1.0;
+    }
+    lookup_cjk_advance_norm(ch).unwrap_or(if is_cjk_char(ch) { 1.0 } else { 0.62 })
+}
+
+struct SheetSimplexMetrics {
+    ascii_adv: [Option<f64>; 128],
+    extra_adv: BTreeMap<u32, f64>,
+    digit_avg: f64,
+}
+
+impl SheetSimplexMetrics {
+    fn glyph_advance(&self, cp: u32) -> Option<f64> {
+        if cp < 128 {
+            self.ascii_adv[cp as usize]
+        } else {
+            self.extra_adv.get(&cp).copied()
+        }
+    }
+}
+
+static SHEET_SIMPLEX_METRICS: OnceLock<SheetSimplexMetrics> = OnceLock::new();
+
+fn sheet_simplex_metrics() -> &'static SheetSimplexMetrics {
+    SHEET_SIMPLEX_METRICS.get_or_init(|| {
+        let font = ShxFont::parse(&build_xcad_simplex_shx()).expect("built-in simplex SHX valid");
+        let mut ascii_adv = [None; 128];
+        let mut extra_adv = BTreeMap::new();
+        for code in font.glyph_codes() {
+            if let Some(g) = font.eval_glyph(code) {
+                if code < 128 {
+                    ascii_adv[code as usize] = Some(g.advance);
+                } else {
+                    extra_adv.insert(code, g.advance);
+                }
+            }
+        }
+        let mut sum = 0.0f64;
+        let mut count = 0usize;
+        for d in b'0'..=b'9' {
+            if let Some(adv) = ascii_adv[usize::from(d)] {
+                if adv.is_finite() && adv > 0.05 {
+                    sum += adv;
+                    count += 1;
+                }
+            }
+        }
+        let digit_avg = if count > 0 {
+            sum / (count as f64)
+        } else {
+            0.79
+        };
+        SheetSimplexMetrics {
+            ascii_adv,
+            extra_adv,
+            digit_avg,
+        }
+    })
+}
+
+fn sheet_normalize_font_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = base.rsplit_once('.').map(|(s, _)| s).unwrap_or(base);
+    stem.trim().to_ascii_lowercase()
+}
+
+fn sheet_is_truetype_style(font_file: &str, ttf_family: &str, bigfont_file: &str) -> bool {
+    bigfont_file.trim().is_empty() && is_truetype_font_style(font_file, ttf_family)
+}
+
+fn sheet_is_fixed_halfwidth_cjk_ttf(raw_family: &str) -> bool {
+    let stem = sheet_normalize_font_stem(raw_family);
+    matches!(
+        stem.as_str(),
+        "simsun"
+            | "nsimsun"
+            | "stsong"
+            | "宋体"
+            | "新宋体"
+            | "simhei"
+            | "stheiti"
+            | "黑体"
+            | "fangsong"
+            | "simfang"
+            | "fangsong_gb2312"
+            | "stfangso"
+            | "stfangsong"
+            | "仿宋"
+            | "仿宋_gb2312"
+            | "kaiti"
+            | "simkai"
+            | "kaiti_gb2312"
+            | "stkaiti"
+            | "楷体"
+            | "楷体_gb2312"
+    )
+}
+
+fn sheet_is_courier_ttf(raw_family: &str) -> bool {
+    let stem = sheet_normalize_font_stem(raw_family);
+    matches!(
+        stem.as_str(),
+        "cour" | "courbd" | "couri" | "courbi" | "courier new" | "courier"
+    )
+}
+
+fn sheet_is_gb_narrow_bigfont(stem: &str) -> bool {
+    matches!(stem, "gbcbig" | "gbhzfs" | "chineset")
+}
+
+fn sheet_is_hei_bigfont(stem: &str) -> bool {
+    stem.starts_with("hztxt") || stem.starts_with("tssdchn") || stem.starts_with("khz")
+}
+
+fn sheet_is_standard_cn_bigfont(stem: &str) -> bool {
+    !sheet_is_gb_narrow_bigfont(stem)
+        && (sheet_is_hei_bigfont(stem)
+            || stem.starts_with("hzfs")
+            || stem.starts_with("hzdx")
+            || stem.starts_with("gbhz")
+            || matches!(stem, "china" | "chinese"))
+}
+
+fn sheet_is_bigfont_compact_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '、' | '。'
+            | '，'
+            | '．'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
+}
+
+fn sheet_narrow_latin_digit_avg(stem: &str) -> Option<f64> {
+    match stem {
+        "gbenor" | "gbeitc" => Some(0.5628),
+        "isocp" | "isocp2" | "isocp3" | "isocpeur" | "isoct" | "isoct2" | "isoct3" | "isocteur" => {
+            Some(0.67536)
+        }
+        "txt" => Some(0.65),
+        _ => None,
+    }
+}
+
+fn sheet_is_engineering_pua_char(ch: char) -> bool {
+    let cp = ch as u32;
+    (REBAR_PUA_BASE..=REBAR_PUA_BASE + 9).contains(&cp)
+        || (REBAR_ALT_PUA_BASE..=REBAR_ALT_PUA_BASE + 9).contains(&cp)
+        || (STEEL_SECTION_PUA_BASE..=STEEL_SECTION_PUA_BASE + 8).contains(&cp)
+        || (STEEL_SECTION_ALT_PUA_BASE..=STEEL_SECTION_ALT_PUA_BASE + 8).contains(&cp)
+}
+
+struct CellSpanMetric {
+    norm_start: f64,
+    norm_end: f64,
+    height_factor: f64,
+    has_decor: bool,
+}
+
+struct CellLineMetrics {
+    total_norm_adv: f64,
+    has_cjk: bool,
+    spans: Vec<CellSpanMetric>,
+}
+
+/// Estimates per-span pre-`width_factor` normalized horizontal advances (`width / (height * wf)`),
+/// per-span height factors (`%%144`/`%%145`), decoration flags (`%%u`/`%%o`/`%%k`), and CJK
+/// presence of a single schedule cell line after `%%` / `\U+XXXX` decoding, matching
+/// `xcad-vectorizer`'s `EmHeight` text metrics.
+fn estimate_cell_line_metrics(
+    doc: &CadDocument,
+    font_file: &str,
+    bigfont_file: &str,
+    ttf_family: &str,
+    line: &str,
+) -> CellLineMetrics {
+    let simplex = sheet_simplex_metrics();
+    let codepage_enc = crate::encoding_from_dwgcodepage(&doc.header.codepage);
+    let style_font = if !bigfont_file.trim().is_empty() && is_engineering_rebar_font(bigfont_file) {
+        bigfont_file
+    } else {
+        font_file
+    };
+    let block = decode_single_line_text_for_font(line, style_font, codepage_enc);
+    let Some(para) = block.paragraphs.first() else {
+        return CellLineMetrics {
+            total_norm_adv: 0.0,
+            has_cjk: false,
+            spans: Vec::new(),
+        };
+    };
+
+    let is_tt = sheet_is_truetype_style(font_file, ttf_family, bigfont_file);
+    let raw_tt_fam = if !ttf_family.trim().is_empty() {
+        ttf_family
+    } else {
+        font_file
+    };
+    let is_fixed_hw_tt = sheet_is_fixed_halfwidth_cjk_ttf(raw_tt_fam);
+    let is_courier_tt = sheet_is_courier_ttf(raw_tt_fam);
+
+    let p_stem = sheet_normalize_font_stem(font_file);
+    let b_stem = sheet_normalize_font_stem(bigfont_file);
+    let latin_x_scale = sheet_narrow_latin_digit_avg(&p_stem)
+        .map(|target| target / simplex.digit_avg.max(0.1))
+        .unwrap_or(1.0);
+    let is_gb_narrow = sheet_is_gb_narrow_bigfont(&b_stem) || sheet_is_gb_narrow_bigfont(&p_stem);
+    let cjk_x_scale = if is_gb_narrow {
+        SHEET_GB_NARROW_CJK_RATIO
+    } else {
+        1.0
+    };
+    let use_bigfont_space =
+        !b_stem.is_empty() && !is_gb_narrow && sheet_narrow_latin_digit_avg(&p_stem).is_none();
+    let use_bigfont_punct = !is_gb_narrow
+        && (sheet_is_standard_cn_bigfont(&b_stem)
+            || (b_stem.is_empty() && sheet_is_standard_cn_bigfont(&p_stem)));
+    let is_shx_fixed_hw_cjk =
+        is_gb_narrow || sheet_is_hei_bigfont(&b_stem) || sheet_is_hei_bigfont(&p_stem);
+
+    let mut total = 0.0f64;
+    let mut has_cjk = false;
+    let mut spans = Vec::with_capacity(para.len());
+
+    for span in para {
+        let norm_start = total;
+        let height_factor = span.style.height_factor.clamp(0.05, 50.0);
+        let wf_scale = (span.style.width_factor * span.style.tracking).clamp(0.05, 20.0);
+        let span_scale = height_factor * wf_scale;
+        let has_decor = span.style.underline || span.style.overline || span.style.strikethrough;
+        if span.style.circled_chars > 0 && !span.text.is_empty() {
+            total += 1.4 * span_scale;
+            spans.push(CellSpanMetric {
+                norm_start,
+                norm_end: total,
+                height_factor,
+                has_decor,
+            });
+            continue;
+        }
+        for ch in span.text.chars() {
+            if ch.is_control() {
+                continue;
+            }
+            if is_cjk_char(ch) {
+                has_cjk = true;
+            }
+            let cp = ch as u32;
+            let shx_adv = simplex.glyph_advance(cp);
+            let routes_shx = if sheet_is_engineering_pua_char(ch) {
+                shx_adv.is_some()
+            } else if is_tt || is_cjk_char(ch) {
+                false
+            } else {
+                shx_adv.is_some()
+            };
+
+            let adv = if routes_shx {
+                if ch == ' ' && use_bigfont_space {
+                    SHEET_BIGFONT_SPACE_NORM
+                } else {
+                    shx_adv.unwrap_or(0.6) * latin_x_scale
+                }
+            } else if is_tt {
+                sheet_ttf_char_advance(is_fixed_hw_tt, is_courier_tt, ch)
+            } else {
+                let base_adv = sheet_ttf_char_advance(is_shx_fixed_hw_cjk, false, ch);
+                let punct_scale = if use_bigfont_punct && sheet_is_bigfont_compact_punct(ch) {
+                    SHEET_BIGFONT_PUNCT_NORM
+                } else {
+                    1.0
+                };
+                base_adv * cjk_x_scale * punct_scale
+            };
+            total += adv * span_scale;
+        }
+        if total > norm_start + 1.0e-9 {
+            spans.push(CellSpanMetric {
+                norm_start,
+                norm_end: total,
+                height_factor,
+                has_decor,
+            });
+        }
+    }
+
+    CellLineMetrics {
+        total_norm_adv: total,
+        has_cjk,
+        spans,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn emit_cell_text(
@@ -887,29 +1334,38 @@ fn emit_cell_text(
     };
     let text_h = text_h.max(SHEET_MIN_EXTENT_EPS);
 
-    let (style_name, style_wf, oblique_rad) = if resolved.style_id != 0 {
-        if let Some(name) = doc.style_handle_names.get(&resolved.style_id) {
-            let rec = doc
-                .styles
-                .iter()
-                .find(|st| st.name.eq_ignore_ascii_case(name));
-            let wf = rec
-                .map(|st| st.width_factor)
-                .filter(|wf| wf.is_finite() && *wf > 1.0e-4)
-                .unwrap_or(0.7);
-            let ob = rec
-                .map(|st| st.oblique_rad)
-                .filter(|ob| ob.is_finite())
-                .unwrap_or(0.0);
-            (name.clone(), wf, ob)
-        } else {
-            ("Standard".to_string(), 0.7, 0.0)
-        }
+    let style_name = if resolved.style_id != 0 {
+        doc.style_handle_names
+            .get(&resolved.style_id)
+            .cloned()
+            .unwrap_or_else(|| "Standard".to_string())
     } else {
-        ("Standard".to_string(), 0.7, 0.0)
+        "Standard".to_string()
     };
+    let style_rec = doc
+        .styles
+        .iter()
+        .find(|st| st.name.eq_ignore_ascii_case(&style_name));
+    let style_wf = style_rec
+        .map(|st| st.width_factor)
+        .filter(|wf| wf.is_finite() && *wf > 1.0e-4)
+        .unwrap_or(0.7);
+    let oblique_rad = style_rec
+        .map(|st| st.oblique_rad)
+        .filter(|ob| ob.is_finite())
+        .unwrap_or(0.0);
+    let font_file = style_rec.map(|st| st.font_file.as_str()).unwrap_or("");
+    let bigfont_file = style_rec.map(|st| st.bigfont_file.as_str()).unwrap_or("");
+    let ttf_family = doc
+        .style_meta
+        .get(&style_name.to_ascii_uppercase())
+        .map(|m| m.ttf_family.as_str())
+        .unwrap_or("");
 
     let mut text_common = base_common.clone();
+    if text_common.handle == 0 {
+        text_common.handle = EPHEMERAL_SHEET_EM_HANDLE_START;
+    }
     if let Some(aci) = resolved.text_color {
         if (1..=255).contains(&aci) {
             text_common.color = CadColor::Aci(aci as u8);
@@ -930,23 +1386,14 @@ fn emit_cell_text(
     let pad = (resolved.margin_ratio.clamp(0.0, 0.35) * text_h).min(box_w * 0.25);
     let avail_w = (box_w - 2.0 * pad).max(SHEET_MIN_EXTENT_EPS);
     let base_wf = style_wf.clamp(0.35, 1.0);
-    let max_chars = lines
-        .iter()
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(1) as f64;
-    let est_w = max_chars * 0.8 * text_h * base_wf;
-    let wf = if est_w > avail_w && est_w > 1.0e-6 {
-        (base_wf * (avail_w / est_w)).clamp(0.35, 1.0)
-    } else {
-        base_wf
-    };
 
-    let (horiz_align, anchor_x) = match resolved.align_code {
-        1 | 4 | 7 => (0u16, x0 + pad),
-        3 | 6 | 9 => (2u16, x1 - pad),
-        _ => (1u16, 0.5 * (x0 + x1)),
+    let oblique_limit = SHEET_MAX_OBLIQUE_DEG.to_radians();
+    let shear = oblique_rad.clamp(-oblique_limit, oblique_limit).tan();
+
+    let horiz_align = match resolved.align_code {
+        1 | 4 | 7 => 0u16,
+        3 | 6 | 9 => 2u16,
+        _ => 1u16,
     };
     let (vert_align, anchor_y_base) = match resolved.align_code {
         1..=3 => (3u16, y1 - pad),
@@ -962,12 +1409,61 @@ fn emit_cell_text(
             total_text_bytes,
             line.len().saturating_add(style_name.len()),
         )?;
+        let metrics = estimate_cell_line_metrics(doc, font_file, bigfont_file, ttf_family, line);
+        let span_bounds = |wf: f64| -> (f64, f64) {
+            if metrics.spans.is_empty() {
+                return (0.0, 0.0);
+            }
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            for sp in &metrics.spans {
+                let span_h = text_h * sp.height_factor;
+                let left_pad =
+                    (-shear).max(0.0).max(if sp.has_decor { 0.15 } else { 0.0 }) * span_h;
+                let right_pad = shear.max(0.0) * span_h;
+                let x_lo = sp.norm_start * text_h * wf - left_pad;
+                let x_hi = sp.norm_end * text_h * wf + right_pad;
+                min_x = min_x.min(x_lo);
+                max_x = max_x.max(x_hi);
+            }
+            (min_x, max_x)
+        };
+        let min_wf = if metrics.has_cjk { 0.20 } else { 0.35 };
+        let (base_lo, base_hi) = span_bounds(base_wf);
+        let line_wf = if (base_hi - base_lo) > avail_w && metrics.total_norm_adv > 1.0e-6 {
+            let (min_lo, min_hi) = span_bounds(min_wf);
+            if (min_hi - min_lo) >= avail_w {
+                min_wf
+            } else {
+                let mut lo = min_wf;
+                let mut hi = base_wf;
+                for _ in 0..32 {
+                    let mid = 0.5 * (lo + hi);
+                    let (mlo, mhi) = span_bounds(mid);
+                    if (mhi - mlo) <= avail_w {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            }
+        } else {
+            base_wf
+        };
+        let (min_rel, max_rel) = span_bounds(line_wf);
+        let w_adv = metrics.total_norm_adv * text_h * line_wf;
+        let line_anchor_x = match horiz_align {
+            0 => (x0 + pad) - min_rel,
+            2 => (x1 - pad) + w_adv - max_rel,
+            _ => 0.5 * (x0 + x1) + 0.5 * w_adv - 0.5 * (min_rel + max_rel),
+        };
         let ly = match vert_align {
             3 => anchor_y_base - (idx as f64) * line_step,
             1 => anchor_y_base + ((lines.len() - 1 - idx) as f64) * line_step,
             _ => anchor_y_base + 0.5 * total_block_h - (idx as f64) * line_step,
         };
-        let wp = xform.to_world(anchor_x, ly);
+        let wp = xform.to_world(line_anchor_x, ly);
         push_bounded(
             out,
             CadEntity {
@@ -977,7 +1473,7 @@ fn emit_cell_text(
                     align_pt: wp,
                     height: text_h,
                     rotation_rad: xform.rot_rad,
-                    width_factor: wf,
+                    width_factor: line_wf,
                     oblique_rad,
                     horiz_align,
                     vert_align,

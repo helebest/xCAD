@@ -6249,3 +6249,564 @@ fn wave3_codex_round3_meter_opening_proxy_block_fallback_and_legacy_gap_6() {
         .collect();
     assert_eq!(uni_texts, vec!["\\U+00B3", "m\u{00B3}/h"]);
 }
+
+#[test]
+fn r24_sheet_cell_text_style_aware_width_fitting_and_em_height_handles() {
+    let mut doc = CadDocument::new("dwg");
+    doc.header.codepage = "ANSI_936".to_string();
+    doc.styles.push(xcad_dwg_sandbox::CadTextStyle {
+        name: "_TEL_DIM".to_string(),
+        font_file: "SIMPLEX".to_string(),
+        bigfont_file: "HZTXT".to_string(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x204E, "_TEL_DIM".to_string());
+    doc.styles.push(xcad_dwg_sandbox::CadTextStyle {
+        name: "TT_SIMHEI".to_string(),
+        font_file: String::new(),
+        bigfont_file: String::new(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x204F, "TT_SIMHEI".to_string());
+    doc.style_meta.insert(
+        "TT_SIMHEI".to_string(),
+        xcad_dwg_sandbox::ir::CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimHei".to_string(),
+        },
+    );
+
+    let stamp = String::new();
+    let mut w = BitWriter::new(23, "ANSI_936");
+    // (1) AEC entity header: ver=10, sub_ver=17, empty stamp, unit_scale = 150.0
+    w.write_rc(10);
+    w.write_rc(17);
+    w.write_string(&stamp);
+    w.write_string(&encode_cipher_scalar("150.0", 17, &stamp)); // unit_scale
+    w.write_string(&encode_cipher_scalar("0.0", 17, &stamp)); // base_elev
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp)); // assoc_mask
+    w.write_bl(0); // prop_table
+    w.write_string("TDBXDATAMAP_BLOCK_BEGIN_");
+    w.write_string("TDBXDATAMAP_BLOCK_END_");
+    w.write_string("SHEET");
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp)); // ext_flags
+
+    // (2) sheet_ver = 5
+    w.write_rc(5);
+    // (3) default_cell_attr: style_id = 0x204E (_TEL_DIM), align = 5 (MC), margin_ratio = 0.20, text_h = 5.0
+    write_sheet_cell_attr_v3_sub17(
+        &mut w,
+        Some(0x204E),
+        Some(7),
+        Some(5),
+        Some(0.20),
+        Some(5.0),
+    );
+    // (4)-(6) border styles
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    // (7) TitleHeader: show_title = 0
+    write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    write_sheet_cell_v3_sub17(&mut w, false, 0, "", 0, None);
+    w.write_rc(2);
+    w.write_rc(17);
+    w.write_string(&encode_cipher_scalar("0", 17, ""));
+
+    // (8) top_cur: sub_ver=17
+    w.write_rc(17);
+    // (9) n_cols = 1, col_w = 43.0 (6450.0 world units; pad = 150.0; avail_w = 6150.0)
+    w.write_string(&encode_cipher_scalar("1", 17, &stamp));
+    write_sheet_col_v2_sub17(&mut w, 43.0, None);
+    // (11) n_rows = 6, each row_h = 7.0 (1050.0 world units)
+    w.write_string(&encode_cipher_scalar("6", 17, &stamp));
+    for _ in 0..6 {
+        write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    }
+    // (13) n_merged = 0
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    // Helper for a cell with optional style override
+    let write_cell = |w: &mut BitWriter, text: &str, style_override: Option<u64>| {
+        w.write_rc(3);
+        w.write_rc(17);
+        w.write_string(&encode_cipher_scalar("0", 17, ""));
+        write_sheet_cell_attr_v3_sub17(w, style_override, None, None, None, None);
+        w.write_string(text);
+        w.push_handle(0);
+    };
+
+    // Row 0: 19-char mixed CJK + ASCII parens exceeding avail_w = 6150 at base_wf = 0.80
+    write_cell(&mut w, "穿低压流体输送用焊接钢管(钢导管)敷设", None);
+    // Row 1: 12-char digits + ℃ + Hanzi where 1.0 em CJK advance exceeds avail_w = 6150
+    write_cell(&mut w, "280℃动作的常闭防烟阀", None);
+    // Row 2: short 2-char label (must stay at base_wf = 0.80, never stretched)
+    write_cell(&mut w, "弯通", None);
+    // Row 3: multi-line cell (short line 1 keeps 0.80 while long line 2 compresses independently)
+    write_cell(&mut w, "短标\\P穿低压流体输送用焊接钢管(钢导管)敷设", None);
+    // Row 4: ultra-long 28-char CJK cell (requires CJK min_wf floor 0.20 < 0.35)
+    write_cell(
+        &mut w,
+        "消防排烟风管耐火极限一小时镀锌钢板防烟防火阀联动控制装置",
+        None,
+    );
+    // Row 5: TrueType SimHei cell with 16 ASCII chars (style_meta propagates SimHei -> 0.5 em ASCII -> keeps 0.80!)
+    write_cell(&mut w, "C-01-10-2, 200X1", Some(0x204F));
+
+    // (16) default_row_h = 7.0
+    w.write_string(&encode_cipher_scalar("7.0", 17, &stamp));
+    // (17) corner_mode = 1 (TopLeft)
+    w.write_string(&encode_cipher_scalar("1", 17, &stamp));
+    // (18) ins_pt = [0, 6300, 0] -> wire permuted (y, z, x)
+    w.write_3bd([6300.0, 0.0, 0.0]);
+    // (19) rot_rad = 0.0
+    w.write_string(&encode_cipher_scalar("0.0", 17, &stamp));
+    // (20) table_auto_mode = 0
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    let mut sheet_ent = wrap_custom(w.finish(AecClassKind::Sheet));
+    sheet_ent.common.handle = 0x2401;
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![sheet_ent],
+    });
+
+    expand_document_custom_entities(&mut doc);
+
+    // Sheet text handle must be recorded in em_height_text_handles so TrueType cells use 1.0 em!
+    assert!(
+        doc.em_height_text_handles.contains(&0x2401),
+        "AecClassKind::Sheet text handles must be registered in em_height_text_handles"
+    );
+
+    let find_wf = |needle: &str| -> f64 {
+        doc.layouts[0]
+            .entities
+            .iter()
+            .find_map(|e| match &e.kind {
+                CadEntityKind::Text {
+                    raw_text,
+                    width_factor,
+                    ..
+                } if raw_text == needle => Some(*width_factor),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected cell text {needle:?}"))
+    };
+
+    // Row 0 (19-char mixed CJK + parens): must compress strictly below 0.46 (not 0.539!)
+    let wf_row0 = find_wf("穿低压流体输送用焊接钢管(钢导管)敷设");
+    assert!(
+        (0.43..=0.465).contains(&wf_row0),
+        "19-char CJK+parens cell must compress to ~0.45 to fit avail_w=6150, got {wf_row0:.4}"
+    );
+
+    // Row 1 (12-char 280℃ + 8 Hanzi): must compress strictly below 0.76 (previously stayed at 0.80!)
+    let wf_row1 = find_wf("280℃动作的常闭防烟阀");
+    assert!(
+        (0.68..=0.75).contains(&wf_row1),
+        "12-char 280℃+Hanzi cell must compress to ~0.72 to fit avail_w=6150, got {wf_row1:.4}"
+    );
+
+    // Row 2 (2-char short label): never stretched above base_wf = 0.80
+    let wf_short = find_wf("弯通");
+    assert!(
+        (wf_short - 0.80).abs() < 1e-6,
+        "short cell must retain base_wf = 0.80, got {wf_short:.4}"
+    );
+
+    // Row 3 (multi-line): short line 1 keeps 0.80 independently of long line 2
+    let wf_ml_short = find_wf("短标");
+    assert!(
+        (wf_ml_short - 0.80).abs() < 1e-6,
+        "short line in multi-line cell must keep base_wf = 0.80 independently, got {wf_ml_short:.4}"
+    );
+
+    // Row 4 (28-char CJK): compresses below 0.35 down to ~0.293 using 0.20 CJK floor
+    let wf_ultra = find_wf("消防排烟风管耐火极限一小时镀锌钢板防烟防火阀联动控制装置");
+    assert!(
+        (0.20..=0.31).contains(&wf_ultra),
+        "28-char CJK cell must use 0.20 CJK min_wf floor (~0.293), got {wf_ultra:.4}"
+    );
+
+    // Row 5 (TrueType SimHei 16 ASCII chars): half-width 0.5 em * 16 * 750 * 0.8 = 4800 <= 6150 -> keeps 0.80!
+    let wf_tt_ascii = find_wf("C-01-10-2, 200X1");
+    assert!(
+        (wf_tt_ascii - 0.80).abs() < 1e-6,
+        "TrueType SimHei 16-char ASCII cell (4800 <= 6150) must stay at base_wf = 0.80 via snapshot_doc.style_meta, got {wf_tt_ascii:.4}"
+    );
+}
+
+#[test]
+fn r24_codex_arial_wide_chars_oblique_overhang_and_block_text_em_height_isolation() {
+    let mut doc = CadDocument::new("dwg");
+    doc.header.codepage = "ANSI_936".to_string();
+    doc.blocks.insert(
+        "SymBlk".to_string(),
+        xcad_dwg_sandbox::CadBlock {
+            name: "SymBlk".to_string(),
+            base_pt: [0.0, 0.0, 0.0],
+            entities: vec![
+                CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [100.0, 0.0, 0.0],
+                    },
+                },
+                CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Text {
+                        ins_pt: [50.0, 25.0, 0.0],
+                        align_pt: [50.0, 25.0],
+                        height: 10.0,
+                        rotation_rad: 0.0,
+                        width_factor: 0.8,
+                        oblique_rad: 0.0,
+                        horiz_align: 1,
+                        vert_align: 2,
+                        style: "ARIAL_TT".to_string(),
+                        raw_text: "$TEXT$".to_string(),
+                    },
+                },
+            ],
+        },
+    );
+    doc.block_handle_names.insert(0x881, "SymBlk".to_string());
+
+    // Style 0x2050: Arial TrueType (proportional ASCII: 'W'=0.842, 'M'=0.770, '%'=0.880)
+    doc.styles.push(xcad_dwg_sandbox::CadTextStyle {
+        name: "ARIAL_TT".to_string(),
+        font_file: "arial.ttf".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x2050, "ARIAL_TT".to_string());
+    // Style 0x2051: Oblique +20 deg SIMPLEX+HZTXT
+    doc.styles.push(xcad_dwg_sandbox::CadTextStyle {
+        name: "OBLIQUE_HZ".to_string(),
+        font_file: "SIMPLEX".to_string(),
+        bigfont_file: "HZTXT".to_string(),
+        width_factor: 0.80,
+        oblique_rad: 20.0_f64.to_radians(),
+    });
+    doc.style_handle_names
+        .insert(0x2051, "OBLIQUE_HZ".to_string());
+
+    let stamp = String::new();
+    let mut w = BitWriter::new(23, "ANSI_936");
+    w.write_rc(10);
+    w.write_rc(17);
+    w.write_string(&stamp);
+    w.write_string(&encode_cipher_scalar("150.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("0.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+    w.write_bl(0);
+    w.write_string("TDBXDATAMAP_BLOCK_BEGIN_");
+    w.write_string("TDBXDATAMAP_BLOCK_END_");
+    w.write_string("SHEET");
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    w.write_rc(5);
+    write_sheet_cell_attr_v3_sub17(
+        &mut w,
+        Some(0x2050),
+        Some(7),
+        Some(5),
+        Some(0.20),
+        Some(5.0),
+    );
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    write_sheet_cell_v3_sub17(&mut w, false, 0, "", 0, None);
+    w.write_rc(2);
+    w.write_rc(17);
+    w.write_string(&encode_cipher_scalar("0", 17, ""));
+
+    w.write_rc(17);
+    // 1 col: w = 43 * 150 = 6450 (pad = 150, avail_w = 6150, center_x = 3225)
+    w.write_string(&encode_cipher_scalar("1", 17, &stamp));
+    write_sheet_col_v2_sub17(&mut w, 43.0, None);
+    w.write_string(&encode_cipher_scalar("3", 17, &stamp));
+    for _ in 0..3 {
+        write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    }
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    let write_cell = |w: &mut BitWriter, text: &str, style_ov: Option<u64>, blk_h: u64| {
+        w.write_rc(3);
+        w.write_rc(17);
+        w.write_string(&encode_cipher_scalar("0", 17, ""));
+        write_sheet_cell_attr_v3_sub17(w, style_ov, None, None, None, None);
+        w.write_string(text);
+        w.push_handle(blk_h);
+    };
+
+    // Row 0: 16-char Arial wide uppercase ("WWWWWW-100%-MMMM" -> true norm_adv = 11.223 -> est_w = 6733.8 > 6150;
+    //        flat 0.62 would wrongly give 5952.0 <= 6150 and skip compression!)
+    write_cell(&mut w, "WWWWWW-100%-MMMM", Some(0x2050), 0);
+    // Row 1: Oblique +20 deg centered cell (shear = tan(20 deg) = 0.36397, overhang = 272.98 -> anchor_x shifts left by ~136.49!)
+    write_cell(
+        &mut w,
+        "穿低压流体输送用焊接钢管(钢导管)敷设",
+        Some(0x2051),
+        0,
+    );
+    // Row 2: Embedded symbol block cell whose copied Text must NOT be added to em_height_text_handles!
+    write_cell(&mut w, "^B{BLOCK=SymBlk;FLAG=0}{$TEXT$=SYM99}", None, 0x881);
+
+    w.write_string(&encode_cipher_scalar("7.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("1", 17, &stamp));
+    w.write_3bd([3150.0, 0.0, 0.0]);
+    w.write_string(&encode_cipher_scalar("0.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    let mut sheet_ent = wrap_custom(w.finish(AecClassKind::Sheet));
+    sheet_ent.common.handle = 0x2402;
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![sheet_ent],
+    });
+
+    expand_document_custom_entities(&mut doc);
+
+    // 1. Arial wide uppercase cell must compress to ~0.731 (flat 0.62 would wrongly keep 0.80!).
+    let arial_wf = doc.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text,
+                width_factor,
+                ..
+            } if raw_text == "WWWWWW-100%-MMMM" => Some(*width_factor),
+            _ => None,
+        })
+        .expect("Arial wide cell");
+    assert!(
+        (0.71..=0.75).contains(&arial_wf),
+        "Arial 'WWWWWW-100%-MMMM' must use exact per-mille advances and compress to ~0.731, got {arial_wf:.4}"
+    );
+
+    // 2. Oblique +20 deg centered cell must shift anchor_x left by 0.5 * tan(20 deg) * 750 (~136.49).
+    let (ob_x, ob_wf) = doc.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text,
+                align_pt,
+                width_factor,
+                ..
+            } if raw_text == "穿低压流体输送用焊接钢管(钢导管)敷设" => {
+                Some((align_pt[0], *width_factor))
+            }
+            _ => None,
+        })
+        .expect("oblique cell");
+    let expected_shift = 0.5 * 20.0_f64.to_radians().tan() * 750.0;
+    assert!(
+        ((3225.0 - expected_shift) - ob_x).abs() < 1.0,
+        "oblique +20 deg centered cell must shift anchor_x to {:.2}, got {ob_x:.2}",
+        3225.0 - expected_shift
+    );
+    assert!(
+        ob_wf < 0.44,
+        "oblique +20 deg cell must shrink wf for shear overhang, got {ob_wf:.4}"
+    );
+
+    // 3. Direct emit_cell_text handle (0x2402) is in em_height_text_handles, while copied ^B{BLOCK=...}
+    //    symbol Text ("SYM99") stays at handle == 0 and is NOT in em_height_text_handles!
+    assert!(doc.em_height_text_handles.contains(&0x2402));
+    let sym_handle = doc.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text { raw_text, .. } if raw_text == "SYM99" => Some(e.common.handle),
+            _ => None,
+        })
+        .expect("copied symbol block Text SYM99");
+    assert_eq!(
+        sym_handle, 0,
+        "copied symbol block Text must stay handle == 0"
+    );
+    assert!(
+        !doc.em_height_text_handles.contains(&sym_handle),
+        "copied symbol block Text must NOT be registered in em_height_text_handles"
+    );
+}
+
+#[test]
+fn r24_codex_round2_handleless_sheet_aectext_stability_and_scale_decor_bounds() {
+    // 1. Handleless Sheet (handle == 0) followed by handleless AecText (handle == 0):
+    //    - Sheet grid lines stay at handle == 0 (never bumped to 0x7FFF_...!).
+    //    - Sheet emit_cell_text gets ephemeral 0x7FFE_... handle in em_height_text_handles.
+    //    - Following handleless AecText STILL receives the exact first 0x7FFF_0000_0000_0001 handle!
+    let mut doc = CadDocument::new("dwg");
+    doc.header.codepage = "ANSI_936".to_string();
+    doc.styles.push(xcad_dwg_sandbox::CadTextStyle {
+        name: "ENG_OBL".to_string(),
+        font_file: "tssdeng.shx".to_string(),
+        bigfont_file: "hztxt.shx".to_string(),
+        width_factor: 0.80,
+        oblique_rad: 20.0_f64.to_radians(),
+    });
+    doc.style_handle_names.insert(0x2060, "ENG_OBL".to_string());
+
+    let stamp = String::new();
+    let mut w = BitWriter::new(23, "ANSI_936");
+    w.write_rc(10);
+    w.write_rc(17);
+    w.write_string(&stamp);
+    w.write_string(&encode_cipher_scalar("150.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("0.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+    w.write_bl(0);
+    w.write_string("TDBXDATAMAP_BLOCK_BEGIN_");
+    w.write_string("TDBXDATAMAP_BLOCK_END_");
+    w.write_string("SHEET");
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    w.write_rc(5);
+    write_sheet_cell_attr_v3_sub17(
+        &mut w,
+        Some(0x2060),
+        Some(7),
+        Some(5),
+        Some(0.20),
+        Some(5.0),
+    );
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_line_style_v2_sub17(&mut w, 1);
+    write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    write_sheet_cell_v3_sub17(&mut w, false, 0, "", 0, None);
+    w.write_rc(2);
+    w.write_rc(17);
+    w.write_string(&encode_cipher_scalar("0", 17, ""));
+
+    w.write_rc(17);
+    w.write_string(&encode_cipher_scalar("1", 17, &stamp));
+    write_sheet_col_v2_sub17(&mut w, 43.0, None);
+    w.write_string(&encode_cipher_scalar("2", 17, &stamp));
+    write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    write_sheet_row_v2_sub17(&mut w, 0, 7.0);
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    // Row 0: right-aligned (align=6) %%144 (1.25x height) oblique +20 deg text
+    w.write_rc(3);
+    w.write_rc(17);
+    w.write_string(&encode_cipher_scalar("0", 17, ""));
+    write_sheet_cell_attr_v3_sub17(&mut w, Some(0x2060), None, Some(6), None, None);
+    w.write_string("%%144防烟防火阀%%145");
+    w.push_handle(0);
+
+    // Row 1: left-aligned (align=4) %%u underlined text (left overhang -0.15 * H = -112.5)
+    w.write_rc(3);
+    w.write_rc(17);
+    w.write_string(&encode_cipher_scalar("0", 17, ""));
+    write_sheet_cell_attr_v3_sub17(&mut w, Some(0x2060), None, Some(4), None, None);
+    w.write_string("%%u下划线说明");
+    w.push_handle(0);
+
+    w.write_string(&encode_cipher_scalar("7.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("1", 17, &stamp));
+    w.write_3bd([2100.0, 0.0, 0.0]);
+    w.write_string(&encode_cipher_scalar("0.0", 17, &stamp));
+    w.write_string(&encode_cipher_scalar("0", 17, &stamp));
+
+    let mut sheet_ent = wrap_custom(w.finish(AecClassKind::Sheet));
+    sheet_ent.common.handle = 0; // Handleless Sheet!
+
+    // Handleless AecText placed right after handleless Sheet
+    let mut aec_txt_ent = build_aec_text(100.0, 0, "AECTEXT_HANDLE_CHECK", 3.5, 0, false);
+    aec_txt_ent.common.handle = 0;
+
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![sheet_ent, aec_txt_ent],
+    });
+
+    expand_document_custom_entities(&mut doc);
+
+    // Grid lines of handleless Sheet must stay handle == 0!
+    let grid_line_handles: Vec<u64> = doc.layouts[0]
+        .entities
+        .iter()
+        .filter_map(|e| match e.kind {
+            CadEntityKind::Line { .. } => Some(e.common.handle),
+            _ => None,
+        })
+        .collect();
+    assert!(!grid_line_handles.is_empty());
+    assert!(
+        grid_line_handles.iter().all(|&h| h == 0),
+        "handleless Sheet grid lines must keep handle == 0, got {grid_line_handles:?}"
+    );
+
+    // Following handleless AecText MUST still get exact first 0x7FFF_0000_0000_0001 handle!
+    let aec_txt_handle = doc.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text { raw_text, .. } if raw_text == "AECTEXT_HANDLE_CHECK" => {
+                Some(e.common.handle)
+            }
+            _ => None,
+        })
+        .expect("AecText entity");
+    assert_eq!(
+        aec_txt_handle, 0x7FFF_0000_0000_0001,
+        "handleless Sheet must NOT shift next_em_synth_handle for subsequent AecText"
+    );
+
+    // Row 0 right-aligned %%144 (1.25x) oblique +20 deg text must shift anchor_x left by tan(20 deg) * 750 * 1.25 (~341.22)!
+    let r0_x = doc.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text, align_pt, ..
+            } if raw_text == "%%144防烟防火阀%%145" => Some(align_pt[0]),
+            _ => None,
+        })
+        .expect("Row 0 scaled oblique text");
+    let expected_r0_x = 6300.0 - 20.0_f64.to_radians().tan() * 750.0 * 1.25;
+    assert!(
+        (r0_x - expected_r0_x).abs() < 1.0,
+        "right-aligned %%144 oblique +20 deg text must pull anchor_x left to {expected_r0_x:.2}, got {r0_x:.2}"
+    );
+
+    // Row 1 left-aligned %%u underlined text must shift anchor_x right by 0.15 * 750 = 112.5 -> 262.5!
+    let r1_x = doc.layouts[0]
+        .entities
+        .iter()
+        .find_map(|e| match &e.kind {
+            CadEntityKind::Text {
+                raw_text, align_pt, ..
+            } if raw_text == "%%u下划线说明" => Some(align_pt[0]),
+            _ => None,
+        })
+        .expect("Row 1 underlined text");
+    assert!(
+        (r1_x - (150.0 + 0.15 * 750.0)).abs() < 1.0,
+        "left-aligned %%u text must offset anchor_x right by 0.15 * H (262.5), got {r1_x:.2}"
+    );
+}

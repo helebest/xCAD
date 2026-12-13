@@ -30,6 +30,10 @@ pub use mep::{
     materialize_mep_standalone, parse_mep_entity, MepParsedItem, MepSegmentDescriptor,
     MepSystemKind,
 };
+pub use sheet::{
+    is_ephemeral_sheet_em_handle, lookup_cjk_advance_norm, parse_sheet,
+    EPHEMERAL_SHEET_EM_HANDLE_END, EPHEMERAL_SHEET_EM_HANDLE_START,
+};
 pub use topology::{
     solve_arch_topology, solve_arch_topology_indexed, solve_mep_topology,
     solve_mep_topology_indexed, IndexedArchTopologyOutput, IndexedMepTopologyOutput,
@@ -253,7 +257,7 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         layer_handle_names: doc.layer_handle_names.clone(),
         image_defs: std::collections::BTreeMap::new(),
         insert_spatial_filters: std::collections::BTreeMap::new(),
-        style_meta: std::collections::BTreeMap::new(),
+        style_meta: doc.style_meta.clone(),
         linetype_complex_elements: std::collections::BTreeMap::new(),
         polyline_vertex_widths: std::collections::BTreeMap::new(),
         layout_meta: std::collections::BTreeMap::new(),
@@ -461,6 +465,22 @@ fn expand_entity_container(
                                                 *next_em_synth_handle =
                                                     next_em_synth_handle.saturating_add(1);
                                             }
+                                            em_height_handles.insert(item.common.handle);
+                                        }
+                                    }
+                                } else if kind == AecClassKind::Sheet {
+                                    // Register only direct `emit_cell_text` labels (carrying the
+                                    // Sheet's handle or the disjoint ephemeral 0x7FFE_... marker
+                                    // for handleless Sheets), leaving grid lines and copied
+                                    // `^B{BLOCK=...}` symbol-block `Text` at handle == 0 untouched.
+                                    for item in &ents {
+                                        if matches!(item.kind, CadEntityKind::Text { .. })
+                                            && ((ent.common.handle != 0
+                                                && item.common.handle == ent.common.handle)
+                                                || sheet::is_ephemeral_sheet_em_handle(
+                                                    item.common.handle,
+                                                ))
+                                        {
                                             em_height_handles.insert(item.common.handle);
                                         }
                                     }

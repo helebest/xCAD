@@ -921,6 +921,90 @@ fn parse_stacked_arg(arg: &str) -> (String, String, StackStyle) {
     }
 }
 
+/// Returns `true` when a `STYLE` (by primary `font_file` or `ttf_family`) resolves to a
+/// TrueType / OpenType font rather than an SHX vector font.
+#[must_use]
+pub fn is_truetype_font_style(font_file: &str, ttf_family: &str) -> bool {
+    if !ttf_family.trim().is_empty() {
+        return true;
+    }
+    let lower = font_file.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf") {
+        return true;
+    }
+    if lower.ends_with(".shx") {
+        return false;
+    }
+    let trimmed = font_file.trim();
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = base
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(base)
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        stem.as_str(),
+        "simhei"
+            | "simsun"
+            | "nsimsun"
+            | "msyh"
+            | "msyhbd"
+            | "kaiti"
+            | "simkai"
+            | "kaiti_gb2312"
+            | "fangsong"
+            | "simfang"
+            | "fangsong_gb2312"
+            | "stsong"
+            | "stheiti"
+            | "stkaiti"
+            | "stfangso"
+            | "stfangsong"
+            | "deng"
+            | "dengb"
+            | "dengl"
+            | "dengxian"
+            | "arial"
+            | "arialbd"
+            | "ariali"
+            | "arialbi"
+            | "times"
+            | "timesbd"
+            | "timesi"
+            | "timesbi"
+            | "times new roman"
+            | "tahoma"
+            | "tahomabd"
+            | "verdana"
+            | "verdanab"
+            | "verdanai"
+            | "verdanaz"
+            | "courier new"
+            | "cour"
+            | "courbd"
+            | "couri"
+            | "courbi"
+            | "courier"
+            | "noto sans sc"
+            | "notosanssc-xcad"
+            | "source han sans sc"
+            | "microsoft yahei"
+            | "黑体"
+            | "宋体"
+            | "新宋体"
+            | "微软雅黑"
+            | "楷体"
+            | "楷体_gb2312"
+            | "仿宋"
+            | "仿宋_gb2312"
+            | "等线"
+    )
+}
+
 /// Returns true if a Unicode scalar value is a CJK ideograph or fullwidth character
 /// eligible for per-character line wrapping and fullwidth CJK routing in `TEXT`/`MTEXT`.
 #[must_use]

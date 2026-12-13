@@ -4006,4 +4006,270 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R24: Sheet schedule-table cell text fits strictly inside column borders with zero neighbor-column bleed', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // 3-col x 4-row Sheet (ver=4, scale=150, row_h=7 -> 1050, text_h=5 -> 750, margin_ratio=0.20 -> pad=150):
+    // - Col 0 (left neighbor, empty): w=14 -> 2100
+    // - Col 1 (active cells): w=43 -> 6450 (padded avail_w = 6150)
+    // - Col 2 (right neighbor, empty): w=14 -> 2100
+    // Borders are ACI 5 (blue); cell text is ACI 3 (green).
+    const w = new DwgBitWriter();
+    w.writeBasicHeader(150.0);
+    w.writeRc(4); // sheet_ver = 4
+    // default CellAttr ver=1: style(0x04)|color(0x08)|align(0x10)|margin(0x20)|text_h(0x40) = 0x7C
+    w.writeRc(1);
+    w.writeRc(0x7c);
+    w.pushHandle(0x204e); // _TEL_DIM
+    w.writeBs(3); // ACI 3 green
+    w.writeRc(5); // MC
+    w.writeBd(0.2); // margin_ratio
+    w.writeBd(5.0); // text_h_paper -> 750 world
+    // 3 visible blue (ACI 5) grid styles: outer, inner_h, inner_v
+    for (let i = 0; i < 3; i += 1) {
+      w.writeRc(1);
+      w.writeRc(1);
+      w.writeBs(5);
+      w.pushHandle(0);
+      w.writeBd(0.0);
+    }
+    // TitleHeader (show = 0)
+    w.writeRc(1);
+    w.writeRc(1);
+    w.writeRc(2);
+    w.writeRc(0);
+    w.writeBd(7.0);
+    w.writeRc(0);
+    w.writeRc(1);
+    w.writeBs(0);
+    w.writeRc(1);
+    w.writeRc(0);
+    w.writeString('');
+    w.writeRc(1);
+    w.writeRc(0);
+
+    // 3 cols: [14, 43, 14]
+    w.writeBs(3);
+    for (const colW of [14.0, 43.0, 14.0]) {
+      w.writeRc(1);
+      w.writeRc(1);
+      w.writeRc(0);
+      w.writeRc(1);
+      w.writeRc(2);
+      w.writeRc(0);
+      w.writeBd(colW);
+    }
+    // 4 rows: each h=7.0
+    w.writeBs(4);
+    for (let r = 0; r < 4; r += 1) {
+      w.writeRc(1);
+      w.writeRc(1);
+      w.writeRc(2);
+      w.writeRc(0);
+      w.writeBd(7.0);
+      w.writeRc(0);
+    }
+    w.writeBs(0); // n_merged = 0
+
+    const rowTexts: Array<[string, number | null]> = [
+      ['穿低压流体输送用焊接钢管(钢导管)敷设', null],
+      ['280℃动作的常闭防烟阀', null],
+      ['C-02A, 100X100 - 100X100', null],
+      ['空调风管防烟防火阀联动控制', 0x204f],
+    ];
+    for (const [midTxt, styleOv] of rowTexts) {
+      for (let c = 0; c < 3; c += 1) {
+        w.writeRc(1); // Cell ver=1
+        w.writeBs(0); // merge_idx
+        w.writeRc(1); // CellAttr ver=1
+        if (c === 1 && styleOv !== null) {
+          w.writeRc(0x04);
+          w.pushHandle(styleOv);
+        } else {
+          w.writeRc(0);
+        }
+        w.writeString(c === 1 ? midTxt : '');
+      }
+    }
+    w.writeBd(7.0);
+    w.writeRc(7); // BottomLeft at [0, 0, 0]
+    w.write3Bd(0.0, 0.0, 0.0);
+    w.writeBd(0.0);
+    w.writeRc(0);
+
+    const r24Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$DWGCODEPAGE', '3', 'ANSI_936',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      classesSection(['Sheet']),
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'STYLE', '70', '2',
+      '0', 'STYLE', '5', '204E', '2', '_TEL_DIM', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', 'SIMPLEX', '4', 'HZTXT',
+      '0', 'STYLE', '5', '204F', '2', 'TT_SIMHEI', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', '', '4', '',
+      '1001', 'ACAD', '1000', 'SimHei', '1071', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      w.toDxfProxy('2401', '0', 500),
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r24_sheet_cell_fit.dxf', Buffer.from(r24Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r24_sheet_cell_fit.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      // Locate vertical and horizontal blue grid lines by column/row pixel counts.
+      const colBlue = new Int32Array(w);
+      const rowBlue = new Int32Array(h);
+      let tblMinX = w;
+      let tblMaxX = -1;
+      let tblMinY = h;
+      let tblMaxY = -1;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (b > 75 && b > r + 45 && b > g + 45) {
+            colBlue[x] = (colBlue[x] ?? 0) + 1;
+            rowBlue[y] = (rowBlue[y] ?? 0) + 1;
+            if (x < tblMinX) tblMinX = x;
+            if (x > tblMaxX) tblMaxX = x;
+            if (y < tblMinY) tblMinY = y;
+            if (y > tblMaxY) tblMaxY = y;
+          }
+        }
+      }
+      const tblW = Math.max(1, tblMaxX - tblMinX + 1);
+      const tblH = Math.max(1, tblMaxY - tblMinY + 1);
+      const vLines: number[] = [];
+      let x = tblMinX;
+      while (x <= tblMaxX) {
+        if ((colBlue[x] ?? 0) > tblH * 0.5) {
+          let xEnd = x;
+          while (xEnd + 1 <= tblMaxX && (colBlue[xEnd + 1] ?? 0) > tblH * 0.5) {
+            xEnd += 1;
+          }
+          vLines.push(Math.round((x + xEnd) / 2));
+          x = xEnd + 1;
+        } else {
+          x += 1;
+        }
+      }
+      const hLines: number[] = [];
+      let y = tblMinY;
+      while (y <= tblMaxY) {
+        if ((rowBlue[y] ?? 0) > tblW * 0.5) {
+          let yEnd = y;
+          while (yEnd + 1 <= tblMaxY && (rowBlue[yEnd + 1] ?? 0) > tblW * 0.5) {
+            yEnd += 1;
+          }
+          hLines.push(Math.round((y + yEnd) / 2));
+          y = yEnd + 1;
+        } else {
+          y += 1;
+        }
+      }
+
+      const [v0 = 0, v1 = 0, v2 = 0, v3 = 0] = vLines;
+      let greenLeft = 0;
+      let greenMiddle = 0;
+      let greenRight = 0;
+      const rowGreenCounts: number[] = [0, 0, 0, 0];
+      if (vLines.length === 4 && hLines.length === 5) {
+        for (let rIdx = 0; rIdx < 4; rIdx += 1) {
+          const ry0 = (hLines[rIdx] ?? 0) + 2;
+          const ry1 = (hLines[rIdx + 1] ?? 0) - 2;
+          for (let py = ry0; py <= ry1; py += 1) {
+            for (let px = v0; px <= v3; px += 1) {
+              const i = (py * w + px) * 4;
+              const r = data[i] ?? 0;
+              const g = data[i + 1] ?? 0;
+              const b = data[i + 2] ?? 0;
+              if (g > 130 && r < 90 && b < 90) {
+                if (px >= v0 + 2 && px <= v1 - 2) {
+                  greenLeft += 1;
+                } else if (px >= v1 + 2 && px <= v2 - 2) {
+                  greenMiddle += 1;
+                  rowGreenCounts[rIdx] = (rowGreenCounts[rIdx] ?? 0) + 1;
+                } else if (px >= v2 + 2 && px <= v3 - 2) {
+                  greenRight += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        vLines,
+        hLines,
+        rowGreenCounts,
+        greenLeft,
+        greenMiddle,
+        greenRight,
+      };
+    });
+
+    expect(stats.vLines.length).toBe(4);
+    expect(stats.hLines.length).toBe(5);
+    expect(stats.greenMiddle).toBeGreaterThan(400);
+    for (const rowCount of stats.rowGreenCounts) {
+      expect(rowCount).toBeGreaterThan(60);
+    }
+    expect(stats.greenLeft).toBe(0);
+    expect(stats.greenRight).toBe(0);
+
+    // Verify Ctrl+F search indexes all 4 schedule rows cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '穿低压流体输送用焊接钢管');
+    await assertSearchHit(page, '280℃动作的常闭防烟阀');
+    await assertSearchHit(page, 'C-02A, 100X100 - 100X100');
+    await assertSearchHit(page, '空调风管防烟防火阀联动控制');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

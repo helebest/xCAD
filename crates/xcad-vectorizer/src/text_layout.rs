@@ -856,69 +856,11 @@ impl<'a> ResolvedSpanFont<'a> {
 }
 
 /// Returns `true` when a `STYLE` resolves to a TrueType / OpenType font (non-empty `ttf_family`
-/// or `.ttf`/`.ttc`/`.otf` / common CJK TrueType font stem), indicating printable ASCII should
-/// use proportional half-width TrueType metrics instead of SHX stroke widths.
+/// or `.ttf`/`.ttc`/`.otf` / common CJK or Latin TrueType font stem), indicating printable ASCII
+/// should use proportional half-width TrueType metrics instead of SHX stroke widths.
 #[must_use]
 pub fn is_truetype_cjk_style(font_file: &str, ttf_family: &str) -> bool {
-    if !ttf_family.trim().is_empty() {
-        return true;
-    }
-    let lower = font_file.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    if lower.ends_with(".ttf") || lower.ends_with(".ttc") || lower.ends_with(".otf") {
-        return true;
-    }
-    if lower.ends_with(".shx") {
-        return false;
-    }
-    let stem = normalize_font_stem(font_file);
-    matches!(
-        stem.as_str(),
-        "simhei"
-            | "simsun"
-            | "nsimsun"
-            | "msyh"
-            | "msyhbd"
-            | "kaiti"
-            | "simkai"
-            | "kaiti_gb2312"
-            | "fangsong"
-            | "simfang"
-            | "fangsong_gb2312"
-            | "stsong"
-            | "stheiti"
-            | "stkaiti"
-            | "stfangso"
-            | "stfangsong"
-            | "deng"
-            | "dengb"
-            | "dengl"
-            | "dengxian"
-            | "arial"
-            | "arialbd"
-            | "ariali"
-            | "arialbi"
-            | "times"
-            | "times new roman"
-            | "tahoma"
-            | "verdana"
-            | "courier new"
-            | "cour"
-            | "noto sans sc"
-            | "source han sans sc"
-            | "microsoft yahei"
-            | "黑体"
-            | "宋体"
-            | "新宋体"
-            | "微软雅黑"
-            | "楷体"
-            | "楷体_gb2312"
-            | "仿宋"
-            | "仿宋_gb2312"
-            | "等线"
-    )
+    xcad_dwg_sandbox::is_truetype_font_style(font_file, ttf_family)
 }
 
 fn locate_open_asset(filename: &str) -> Option<std::path::PathBuf> {
@@ -3300,5 +3242,19 @@ mod tests {
             (mounted_hz_w - 200.0).abs() < 1e-3,
             "mounted primary hztxt.shx in shx_pool must bypass Tier-2 80/127 punct scaling (200.0), got {mounted_hz_w:.3}"
         );
+    }
+
+    #[test]
+    fn sheet_cjk_advance_table_matches_vectorizer_cjk_metrics_table_across_bmp() {
+        for cp in 0x0000u32..=0xFFFFu32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            assert_eq!(
+                xcad_dwg_sandbox::lookup_cjk_advance_norm(ch),
+                crate::cjk_metrics_table::lookup_cjk_advance_norm(ch),
+                "CJK advance table drift at U+{cp:04X} ({ch:?})"
+            );
+        }
     }
 }

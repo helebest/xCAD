@@ -7630,3 +7630,447 @@ fn r23_mtext_inline_shx_pair_override_and_bigfont_punct_clears_following_section
         "MTEXT SRH0/CHR0 char boxes must have 0 overlap into [0.0 .. 5400.0], got {mtext_srh_overlaps}"
     );
 }
+
+#[test]
+fn r24_sheet_cell_text_fits_column_borders_and_em_height_in_xcf_and_srh0() {
+    use xcad_dwg_sandbox::{expand_document_custom_entities, AecClassKind};
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = CadDocument::new("dwg");
+    doc.header.ins_units = 4;
+    doc.header.codepage = "ANSI_936".to_string();
+    doc.styles.push(CadTextStyle {
+        name: "_TEL_DIM".to_string(),
+        font_file: "SIMPLEX".to_string(),
+        bigfont_file: "HZTXT".to_string(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x204E, "_TEL_DIM".to_string());
+    doc.styles.push(CadTextStyle {
+        name: "TT_SIMHEI".to_string(),
+        font_file: String::new(),
+        bigfont_file: String::new(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x204F, "TT_SIMHEI".to_string());
+    doc.style_meta.insert(
+        "TT_SIMHEI".to_string(),
+        CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimHei".to_string(),
+        },
+    );
+    doc.styles.push(CadTextStyle {
+        name: "TT_ARIAL".to_string(),
+        font_file: "arial.ttf".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x2050, "TT_ARIAL".to_string());
+    doc.styles.push(CadTextStyle {
+        name: "TT_COURBD".to_string(),
+        font_file: "courbd".to_string(),
+        bigfont_file: String::new(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc.style_handle_names
+        .insert(0x2051, "TT_COURBD".to_string());
+    doc.styles.push(CadTextStyle {
+        name: "OBLIQUE_HZ".to_string(),
+        font_file: "SIMPLEX".to_string(),
+        bigfont_file: "HZTXT".to_string(),
+        width_factor: 0.80,
+        oblique_rad: 20.0_f64.to_radians(),
+    });
+    doc.style_handle_names
+        .insert(0x2052, "OBLIQUE_HZ".to_string());
+
+    // 1-column x 5-row synthetic Sheet (ver=4, scale=150.0, col_w=43 -> 6450.0, row_h=7 -> 1050.0,
+    // margin_ratio=0.20 -> pad=150.0, avail_w=6150.0, text_h=5.0 -> 750.0).
+    // Corner mode 7 (BottomLeft) at [0.0, 0.0, 0.0] -> column X = [0.0 .. 6450.0], padded = [150.0 .. 6300.0].
+    let mut w = Wave3BitWriter::new_r2007();
+    w.write_basic_header(150.0);
+    w.write_rc(4); // sheet_ver = 4
+                   // default CellAttr ver=1: style_id (0x04) | align (0x10) | margin_ratio (0x20) | text_h (0x40) = 0x74
+    w.write_rc(1);
+    w.write_rc(0x74);
+    w.push_handle(0x204E); // _TEL_DIM
+    w.write_rc(5); // MC
+    w.write_bd(0.20); // margin_ratio
+    w.write_bd(5.0); // text_h_paper -> 750.0 world
+                     // 3 visible line styles (outer, inner_h, inner_v)
+    for _ in 0..3 {
+        w.write_rc(1);
+        w.write_rc(1);
+        w.write_bs(7);
+        w.push_handle(0);
+        w.write_bd(0.0);
+    }
+    // TitleHeader (show=0)
+    w.write_rc(1);
+    w.write_rc(1);
+    w.write_rc(2);
+    w.write_rc(0);
+    w.write_bd(7.0);
+    w.write_rc(0);
+    w.write_rc(1);
+    w.write_bs(0);
+    w.write_rc(1);
+    w.write_rc(0);
+    w.write_string("");
+    w.write_rc(1);
+    w.write_rc(0);
+
+    // 1 col (w = 43.0 * 150 = 6450.0)
+    w.write_bs(1);
+    w.write_rc(1);
+    w.write_rc(1);
+    w.write_rc(0);
+    w.write_rc(1);
+    w.write_rc(2);
+    w.write_rc(0);
+    w.write_bd(43.0);
+
+    // 8 rows (h = 7.0 * 150 = 1050.0)
+    w.write_bs(8);
+    for _ in 0..8 {
+        w.write_rc(1);
+        w.write_rc(1);
+        w.write_rc(2);
+        w.write_rc(0);
+        w.write_bd(7.0);
+        w.write_rc(0);
+    }
+    w.write_bs(0); // n_merged = 0
+
+    let cells: [(&str, Option<u64>); 8] = [
+        ("穿低压流体输送用焊接钢管(钢导管)敷设", None),
+        ("280℃动作的常闭防烟阀", None),
+        ("C-02A, 100X100 - 100X100", None),
+        ("弯通", None),
+        ("空调风管防烟防火阀联动控制", Some(0x204F)), // TrueType SimHei row
+        ("WWWWWW-100%-MMMM", Some(0x2050)),           // Proportional Arial wide chars
+        ("COURIER-BOLD-1234567890", Some(0x2051)),    // Unified TrueType stem alias `courbd`
+        ("穿低压流体输送用焊接钢管(钢导管)敷设", Some(0x2052)), // Oblique +20 deg shear overhang
+    ];
+    for (txt, style_ov) in cells {
+        w.write_rc(1); // Cell ver=1
+        w.write_bs(0); // merge_idx
+        w.write_rc(1); // CellAttr ver=1
+        if let Some(sid) = style_ov {
+            w.write_rc(0x04);
+            w.push_handle(sid);
+        } else {
+            w.write_rc(0);
+        }
+        w.write_string(txt);
+    }
+    w.write_bd(7.0); // default_row_h
+    w.write_rc(7); // corner_mode = BottomLeft
+    w.write_3bd([0.0, 0.0, 0.0]);
+    w.write_bd(0.0); // rot_rad
+    w.write_rc(0); // table_auto_mode
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            0x2401,
+            CadEntityKind::CustomProxy(w.finish(AecClassKind::Sheet)),
+        )],
+    }];
+
+    expand_document_custom_entities(&mut doc);
+    assert!(doc.em_height_text_handles.contains(&0x2401));
+
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("vectorize R24");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode R24 XCF");
+    let (_, srh) =
+        XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode R24 search.xcf");
+
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+    let min_allowed_x = 150.0 - 5.0;
+    let max_allowed_x = 6300.0 + 5.0;
+
+    // 1. Every TXT0 run (including sheared oblique top corners) must stay strictly inside [x_left + pad, x_right - pad]
+    //    and keep vertical height basis_v.y == 750.0 (EmHeight, never CapHeight ~1078).
+    let fonts = xcad_vectorizer::text_layout::TextFontResources::load_open_assets();
+    assert!(!scene.texts.is_empty(), "R24 must emit TXT0 runs");
+    for run in &scene.texts {
+        let bv_y = f64::from(run.basis_v[1]).abs();
+        assert!(
+            (bv_y - 750.0).abs() < 0.5,
+            "R24 Sheet TXT0 |basis_v.y| must stay 750.0 (EmHeight, never CapHeight ~1078), got {bv_y:.2}"
+        );
+        let run_text = std::str::from_utf8(
+            &scene.strings[run.text_off as usize..(run.text_off + run.text_len) as usize],
+        )
+        .unwrap();
+        let font_name = std::str::from_utf8(
+            &scene.strings[run.font_off as usize..(run.font_off + run.font_len) as usize],
+        )
+        .unwrap();
+        let adv_units: f64 = run_text
+            .chars()
+            .map(|c| fonts.ttf_char_advance_for_family(font_name, c))
+            .sum();
+        let x0 = ox + f64::from(run.anchor_rte[0]);
+        let x1 = x0 + f64::from(run.basis_u[0]) * adv_units;
+        let top_x0 = x0 + f64::from(run.basis_v[0]);
+        let top_x1 = x1 + f64::from(run.basis_v[0]);
+        let lo = x0.min(x1).min(top_x0).min(top_x1);
+        let hi = x0.max(x1).max(top_x0).max(top_x1);
+        assert!(
+            lo >= min_allowed_x && hi <= max_allowed_x,
+            "R24 TXT0 span [{lo:.2}..{hi:.2}] for {run_text:?} ({font_name}) overflowed padded cell [{min_allowed_x:.2}..{max_allowed_x:.2}]"
+        );
+    }
+
+    // 2. Every SHX glyph stroke (LIN0 LINE_FLAG_GLYPH_STROKE) must stay strictly inside padded cell bounds.
+    let mut glyph_stroke_count = 0usize;
+    for l in &scene.lines {
+        if (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) == 0 {
+            continue;
+        }
+        glyph_stroke_count += 1;
+        let lx0 = ox + f64::from(l.p0[0]);
+        let lx1 = ox + f64::from(l.p1[0]);
+        assert!(
+            lx0 >= min_allowed_x && lx0 <= max_allowed_x && lx1 >= min_allowed_x && lx1 <= max_allowed_x,
+            "R24 SHX glyph stroke X [{lx0:.2}, {lx1:.2}] overflowed padded cell [{min_allowed_x:.2}..{max_allowed_x:.2}]"
+        );
+    }
+    assert!(glyph_stroke_count > 20, "R24 must emit SHX glyph strokes");
+
+    // 3. Every SRH0/CHR0 char box (all 4 corners) across all 8 cells must stay strictly inside
+    //    [x_left + pad, x_right - pad] and TrueType SimHei row (r=4, Y=[4200..5250]) stays vertically inside its row.
+    let srh_ox = srh.head.origin_f64[0];
+    let srh_oy = srh.head.origin_f64[1];
+    assert_eq!(
+        srh.search_runs.len(),
+        8,
+        "R24 must index all 8 schedule cells"
+    );
+    for sr in &srh.search_runs {
+        let start = sr.chr_start as usize;
+        let end = start + sr.chr_count as usize;
+        let text = std::str::from_utf8(
+            &srh.strings[sr.text_off as usize..(sr.text_off + sr.text_len) as usize],
+        )
+        .unwrap();
+        let mut run_min_x = f64::INFINITY;
+        let mut run_max_x = f64::NEG_INFINITY;
+        let mut run_min_y = f64::INFINITY;
+        let mut run_max_y = f64::NEG_INFINITY;
+        for cb in &srh.char_boxes[start..end] {
+            let x0 = srh_ox + f64::from(cb.origin_rte[0]);
+            let x1 = x0 + f64::from(cb.adv_u[0]);
+            let x2 = x0 + f64::from(cb.height_v[0]);
+            let x3 = x1 + f64::from(cb.height_v[0]);
+            let y0 = srh_oy + f64::from(cb.origin_rte[1]);
+            let y1 = y0 + f64::from(cb.height_v[1]);
+            run_min_x = run_min_x.min(x0.min(x1).min(x2).min(x3));
+            run_max_x = run_max_x.max(x0.max(x1).max(x2).max(x3));
+            run_min_y = run_min_y.min(y0.min(y1));
+            run_max_y = run_max_y.max(y0.max(y1));
+        }
+        assert!(
+            run_min_x >= min_allowed_x && run_max_x <= max_allowed_x,
+            "R24 SRH0 cell {text:?} X-span [{run_min_x:.2}..{run_max_x:.2}] overflowed padded cell [{min_allowed_x:.2}..{max_allowed_x:.2}]"
+        );
+        if text == "弯通" {
+            let expected_short_w = 2.0 * 750.0 * 0.80;
+            assert!(
+                ((run_max_x - run_min_x) - expected_short_w).abs() < 2.0,
+                "short cell '弯通' must stay uncompressed at {expected_short_w:.1}, got {:.1}",
+                run_max_x - run_min_x
+            );
+        }
+        if text == "空调风管防烟防火阀联动控制" {
+            assert!(
+                run_min_y >= 4200.0 && run_max_y <= 5250.0,
+                "TrueType SimHei cell must stay vertically inside row [4200..5250], got [{run_min_y:.2}..{run_max_y:.2}] (oy={oy:.2})"
+            );
+        }
+    }
+
+    // 4. Handleless Sheet (handle == 0) emits ENT0.handle == 0 for both grid lines and cell texts,
+    //    while STILL applying EmHeight (|basis_v.y| == 750.0) and fitting %%144 oblique + %%u decor strokes inside padded bounds!
+    let mut doc0 = CadDocument::new("dwg");
+    doc0.header.ins_units = 4;
+    doc0.header.codepage = "ANSI_936".to_string();
+    doc0.styles.push(CadTextStyle {
+        name: "TT_SIMHEI".to_string(),
+        font_file: String::new(),
+        bigfont_file: String::new(),
+        width_factor: 0.80,
+        oblique_rad: 0.0,
+    });
+    doc0.style_handle_names
+        .insert(0x204F, "TT_SIMHEI".to_string());
+    doc0.style_meta.insert(
+        "TT_SIMHEI".to_string(),
+        CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimHei".to_string(),
+        },
+    );
+    doc0.styles.push(CadTextStyle {
+        name: "ENG_OBL".to_string(),
+        font_file: "tssdeng.shx".to_string(),
+        bigfont_file: "hztxt.shx".to_string(),
+        width_factor: 0.80,
+        oblique_rad: 20.0_f64.to_radians(),
+    });
+    doc0.style_handle_names
+        .insert(0x2052, "ENG_OBL".to_string());
+
+    let mut w0 = Wave3BitWriter::new_r2007();
+    w0.write_basic_header(150.0);
+    w0.write_rc(4);
+    w0.write_rc(1);
+    w0.write_rc(0x74);
+    w0.push_handle(0x204F);
+    w0.write_rc(5);
+    w0.write_bd(0.20);
+    w0.write_bd(5.0);
+    for _ in 0..3 {
+        w0.write_rc(1);
+        w0.write_rc(1);
+        w0.write_bs(7);
+        w0.push_handle(0);
+        w0.write_bd(0.0);
+    }
+    w0.write_rc(1);
+    w0.write_rc(1);
+    w0.write_rc(2);
+    w0.write_rc(0);
+    w0.write_bd(7.0);
+    w0.write_rc(0);
+    w0.write_rc(1);
+    w0.write_bs(0);
+    w0.write_rc(1);
+    w0.write_rc(0);
+    w0.write_string("");
+    w0.write_rc(1);
+    w0.write_rc(0);
+    w0.write_bs(1);
+    w0.write_rc(1);
+    w0.write_rc(1);
+    w0.write_rc(0);
+    w0.write_rc(1);
+    w0.write_rc(2);
+    w0.write_rc(0);
+    w0.write_bd(43.0);
+    w0.write_bs(3);
+    for _ in 0..3 {
+        w0.write_rc(1);
+        w0.write_rc(1);
+        w0.write_rc(2);
+        w0.write_rc(0);
+        w0.write_bd(7.0);
+        w0.write_rc(0);
+    }
+    w0.write_bs(0);
+    // Row 0: TrueType SimHei cell on handleless Sheet
+    w0.write_rc(1);
+    w0.write_bs(0);
+    w0.write_rc(1);
+    w0.write_rc(0);
+    w0.write_string("无句柄表格宋体测试");
+    // Row 1: right-aligned (6) %%144 oblique +20 deg cell
+    w0.write_rc(1);
+    w0.write_bs(0);
+    w0.write_rc(1);
+    w0.write_rc(0x14); // style + align
+    w0.push_handle(0x2052);
+    w0.write_rc(6);
+    w0.write_string("%%144防烟防火阀联动控制装置%%145");
+    // Row 2: left-aligned (4) %%u underlined cell
+    w0.write_rc(1);
+    w0.write_bs(0);
+    w0.write_rc(1);
+    w0.write_rc(0x14);
+    w0.push_handle(0x2052);
+    w0.write_rc(4);
+    w0.write_string("%%u下划线说明超长暖通空调防烟阀联动");
+    w0.write_bd(7.0);
+    w0.write_rc(7);
+    w0.write_3bd([0.0, 0.0, 0.0]);
+    w0.write_bd(0.0);
+    w0.write_rc(0);
+
+    doc0.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![make_entity(
+            0,
+            CadEntityKind::CustomProxy(w0.finish(AecClassKind::Sheet)),
+        )],
+    }];
+    expand_document_custom_entities(&mut doc0);
+    let b0 = vectorize_document_bundles(&doc0, &VectorizeOptions::default()).expect("vectorize 0");
+    let (_, scene0, _) = XcfScene::decode_with_analytic(&b0[0].primary_xcf_raw_bytes).unwrap();
+    let ox0 = scene0.head.origin_f64[0];
+    assert!(
+        scene0.entities.iter().all(|e| e.handle == 0),
+        "handleless Sheet must export ENT0.handle == 0 for every entity, got {:?}",
+        scene0.entities.iter().map(|e| e.handle).collect::<Vec<_>>()
+    );
+    for run in &scene0.texts {
+        let run_text = std::str::from_utf8(
+            &scene0.strings[run.text_off as usize..(run.text_off + run.text_len) as usize],
+        )
+        .unwrap();
+        let font_name = std::str::from_utf8(
+            &scene0.strings[run.font_off as usize..(run.font_off + run.font_len) as usize],
+        )
+        .unwrap();
+        if run_text == "无句柄表格宋体测试" {
+            assert!(
+                (f64::from(run.basis_v[1]).abs() - 750.0).abs() < 0.5,
+                "handleless Sheet TrueType text must keep EmHeight 750.0, got {}",
+                run.basis_v[1]
+            );
+        }
+        let adv_units: f64 = run_text
+            .chars()
+            .map(|c| fonts.ttf_char_advance_for_family(font_name, c))
+            .sum();
+        let x0 = ox0 + f64::from(run.anchor_rte[0]);
+        let x1 = x0 + f64::from(run.basis_u[0]) * adv_units;
+        let tx0 = x0 + f64::from(run.basis_v[0]);
+        let tx1 = x1 + f64::from(run.basis_v[0]);
+        let lo = x0.min(x1).min(tx0).min(tx1);
+        let hi = x0.max(x1).max(tx0).max(tx1);
+        assert!(
+            lo >= min_allowed_x && hi <= max_allowed_x,
+            "handleless/scaled/decorated TXT0 {run_text:?} [{lo:.2}..{hi:.2}] overflowed [{min_allowed_x:.2}..{max_allowed_x:.2}]"
+        );
+    }
+    for l in &scene0.lines {
+        if (unpack_order_flags(l.order_and_flags) & LINE_FLAG_GLYPH_STROKE) == 0 {
+            continue;
+        }
+        let lx0 = ox0 + f64::from(l.p0[0]);
+        let lx1 = ox0 + f64::from(l.p1[0]);
+        assert!(
+            lx0 >= min_allowed_x && lx0 <= max_allowed_x && lx1 >= min_allowed_x && lx1 <= max_allowed_x,
+            "decorated/oblique glyph or underline stroke [{lx0:.2}, {lx1:.2}] overflowed [{min_allowed_x:.2}..{max_allowed_x:.2}]"
+        );
+    }
+}

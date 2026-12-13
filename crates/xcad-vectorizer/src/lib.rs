@@ -6666,8 +6666,12 @@ fn emit_entity(
             if raw_text.is_empty() {
                 return Ok(());
             }
-            let entity_idx =
-                out.begin_entity(ent.common.handle, style.layer_id, 10, ctx.viewport_id);
+            let ent_handle = if xcad_dwg_sandbox::is_ephemeral_sheet_em_handle(ent.common.handle) {
+                0
+            } else {
+                ent.common.handle
+            };
+            let entity_idx = out.begin_entity(ent_handle, style.layer_id, 10, ctx.viewport_id);
             if let Some(meta) = out.entities.get_mut(entity_idx as usize) {
                 let eff_h = if height.is_finite() && *height > 0.0 {
                     *height * total_scale

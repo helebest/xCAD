@@ -11,8 +11,9 @@ pub mod sniff;
 pub mod text_codes;
 
 pub use aec::{
-    expand_custom_entity, expand_document_custom_entities, AecBitStreamReader, AecCipherCursor,
-    AecClassKind, AecEntityHeader, AecExpandOutput,
+    expand_custom_entity, expand_document_custom_entities, is_ephemeral_sheet_em_handle,
+    lookup_cjk_advance_norm, AecBitStreamReader, AecCipherCursor, AecClassKind, AecEntityHeader,
+    AecExpandOutput,
 };
 pub use dwg::{
     collect_bounded_spatial_filters, count_common_entity_handles, effective_sandbox_budget,
@@ -41,7 +42,7 @@ pub use shx::{
 pub use sniff::{sniff_container, ContainerFormat, TextEncoding, BINARY_DXF_MAGIC};
 pub use text_codes::{
     decode_mtext, decode_single_line_text, decode_single_line_text_for_font,
-    decode_unicode_and_mif_escapes, is_cjk_char, is_engineering_rebar_font,
+    decode_unicode_and_mif_escapes, is_cjk_char, is_engineering_rebar_font, is_truetype_font_style,
     map_percent_numeric_code, wrap_mtext_block, wrap_mtext_block_with_measure, DecodedTextBlock,
     DecodedTextSpan, InlineStyle, StackStyle, REBAR_ALT_PUA_BASE, REBAR_GRADE1_CHAR,
     REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR, REBAR_PUA_BASE,
