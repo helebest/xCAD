@@ -375,7 +375,9 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(layerWrap.find('[data-testid="layer-row-A-WALL"]').exists()).toBe(true);
       expect(layerWrap.find('[data-testid="layer-row-A-DOOR"]').exists()).toBe(false);
       await layerWrap.get('[data-testid="layer-tab-xrefs"]').trigger('click');
-      expect(layerWrap.find('[data-testid="layer-xref-empty"]').exists()).toBe(true);
+      const xrefEmpty = layerWrap.get('[data-testid="layer-xref-empty"]');
+      expect(xrefEmpty.text()).toContain('待实现');
+      expect(xrefEmpty.text()).not.toContain('当前图纸无外部参照');
       layerWrap.unmount();
 
       const matches: TextSearchMatch[] = [
@@ -458,6 +460,285 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
       await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('renders coordinate/angle semantic labels, tilted 3D & self-intersecting warnings, and 0..6 precision options in MeasureModePanel', () => {
+      const coordItem: EvaluatedMeasurement = {
+        record: {
+          id: 'm-coord',
+          sessionKey: 'doc-1::model',
+          spaceKey: 'model',
+          kind: 'coordinate',
+          space: {
+            kind: 'viewport',
+            spaceCode: 2,
+            viewportId: 2,
+            viewportScale: 1,
+            linearScale: 1,
+            isTilted3dProjection: true,
+          },
+          rawX: 120,
+          rawY: 60,
+          wcs3d: [120, 60, 0],
+          pointRte: [120, 60],
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 1_700_000_000_000,
+        },
+        unit: 'mm',
+        areaUnit: 'mm²',
+        precision: 5,
+        calibrationFactor: 1,
+        sourceMmPerUnit: 1,
+        primaryValue: 120,
+        primaryFormatted: 'X 120.00000, Y 60.00000 mm',
+        secondaryFormatted: '',
+        spaceBadge: '模型空间',
+        isTilted3dProjection: true,
+        values: { x: 120, y: 60 },
+      };
+
+      const selfIntersectingArea: EvaluatedMeasurement = {
+        record: {
+          id: 'm-area-self',
+          sessionKey: 'doc-1::model',
+          spaceKey: 'model',
+          kind: 'area',
+          mode: 'polygon',
+          space: {
+            kind: 'model',
+            spaceCode: -1,
+            viewportId: null,
+            viewportScale: 1,
+            linearScale: 1,
+            isTilted3dProjection: false,
+          },
+          pointsRte: [
+            [0, 0],
+            [100, 100],
+            [100, 0],
+            [0, 100],
+          ],
+          ringLoopsRte: [],
+          bboxRte: [0, 0, 100, 100],
+          centroidRte: [50, 50],
+          rawArea: 5000,
+          rawPerimeter: 482.84,
+          isSelfIntersecting: true,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 1_700_000_000_001,
+        },
+        unit: 'mm',
+        areaUnit: 'mm²',
+        precision: 2,
+        calibrationFactor: 1,
+        sourceMmPerUnit: 1,
+        primaryValue: 5000,
+        primaryFormatted: '5000.00 mm²',
+        secondaryFormatted: '周长 482.84 mm',
+        spaceBadge: '模型空间',
+        isTilted3dProjection: false,
+        values: { area: 5000, perimeter: 482.84 },
+      };
+
+      const wrapper = mount(MeasureModePanel, {
+        props: {
+          open: true,
+          activeMode: 'coordinate',
+          areaMode: 'ring',
+          angleMode: 'two-line',
+          displayUnit: 'mm',
+          calibrationFactor: 1,
+          precision: 5,
+          items: [coordItem, selfIntersectingArea],
+          selectedId: 'm-coord',
+        },
+      });
+
+      const eqCard = wrapper.get('[data-testid="measure-unit-equivalents"]').text();
+      expect(eqCard).toContain('X 坐标 (mm)');
+      expect(eqCard).toContain('Y 坐标 (mm)');
+      expect(wrapper.find('[data-testid="measure-warning-tilted-3d"]').text()).toContain(
+        '三维斜视口（投影尺寸）',
+      );
+      expect(wrapper.find('[data-testid="measure-warning-self-intersecting"]').text()).toContain(
+        '自交净面积',
+      );
+      const precisionSelect = wrapper.get('[data-testid="measure-precision-select"]')
+        .element as HTMLSelectElement;
+      expect(Array.from(precisionSelect.options).map((o) => o.value)).toEqual([
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+      ]);
+      expect(precisionSelect.value).toBe('5');
+      wrapper.unmount();
+    });
+
+    it('gates clear-all for viewer, collapses extra-tools tray even with active extra tool, syncs stacked status filters, and preserves hoisted replyDrafts', async () => {
+      const client = createStubClient();
+      const cache = new SnapshotBlobLruCache();
+      const openItem = {
+        annotationId: 'ann-open-1',
+        docId: 'doc-1',
+        revId: 'rev-1',
+        createdRevId: 'rev-1',
+        anchoredRevId: 'rev-1',
+        layoutId: 'lay-1',
+        layoutName: 'Model',
+        kind: 'rev-cloud-rect' as const,
+        geometry: { params: [0, 0, 10, 10] },
+        anchor: {
+          mode: 'manual_wcs' as const,
+          anchorWcs: [0, 0] as [number, number],
+          entityHandleHex: '0000000000000000',
+          viewportId: -1,
+          entityGeomHash32: 0,
+          entityBboxWcs: [0, 0, 10, 10] as [number, number, number, number],
+        },
+        style: {
+          color: 'red' as const,
+          lineWidthPx: 2,
+          opacity: 1,
+          fontSizePx: 14,
+          bordered: false,
+          stampPreset: 'approved' as const,
+          stampTitle: '审核通过',
+          stampAuthor: '审图员',
+          stampDate: '2026-12-13',
+        },
+        contentText: '未处理问题',
+        status: 'open' as const,
+        severity: 'major' as const,
+        assignee: '设计师',
+        authorSub: 'rev-1',
+        authorName: '审图员',
+        authorRole: 'reviewer' as const,
+        snapshotHashHex: null,
+        replies: [],
+        createdAtMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_000_000,
+        itemRev: 1,
+      };
+      const closedItem = {
+        ...openItem,
+        annotationId: 'ann-closed-1',
+        contentText: '已关闭问题',
+        status: 'closed' as const,
+      };
+
+      const wrapper = mount(MarkupModePanel, {
+        props: {
+          open: true,
+          activeKind: 'circle',
+          activeColor: 'red',
+          textBordered: false,
+          stampPickerOpen: false,
+          stampPreset: 'approved',
+          stampCustomTitle: '审图复核',
+          stampCustomAuthor: '审图员',
+          stampCustomDate: '2026-12-13',
+          markupsVisible: true,
+          hasSelection: false,
+          canUndo: false,
+          canRedo: false,
+          items: [openItem, closedItem],
+          selectedId: 'ann-open-1',
+          reviewerRole: 'viewer',
+          replyDrafts: { 'ann-open-1': '草稿已保留' },
+          client,
+          snapshotCache: cache,
+          activeDocId: 'doc-1',
+          activeRevNo: 1,
+        },
+      });
+
+      // Clear-all disabled for viewer even when items.length > 0
+      expect(
+        (wrapper.get('[data-testid="btn-markup-clear-all"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+
+      // Extra-tools tray starts open for activeKind='circle' and CAN be manually collapsed
+      expect(wrapper.get('[data-testid="btn-markup-more-tools"]').attributes('aria-pressed')).toBe(
+        'true',
+      );
+      await wrapper.get('[data-testid="btn-markup-more-tools"]').trigger('click');
+      expect(wrapper.get('[data-testid="btn-markup-more-tools"]').attributes('aria-pressed')).toBe(
+        'false',
+      );
+
+      // Sync stacked status filters: select 'closed' -> quick filter syncs to 'resolved'; click '待处理' -> resets conflicting 'closed'
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
+      await wrapper.vm.$nextTick();
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-resolved"]').attributes('aria-pressed'),
+      ).toBe('true');
+      expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
+      await wrapper.vm.$nextTick();
+      expect(
+        (wrapper.get('[data-testid="markup-filter-status"]').element as HTMLSelectElement).value,
+      ).toBe('all');
+      expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(false);
+
+      // Hoisted replyDrafts value is rendered and edits emit update:replyDraft
+      await wrapper.setProps({ reviewerRole: 'reviewer' });
+      const replyInput = wrapper.get('[data-testid="markup-reply-input-ann-open-1"]');
+      expect((replyInput.element as HTMLInputElement).value).toBe('草稿已保留');
+      await replyInput.setValue('更新后的草稿');
+      expect(wrapper.emitted('update:replyDraft')?.[0]).toEqual([
+        { annotationId: 'ann-open-1', value: '更新后的草稿' },
+      ]);
+
+      wrapper.unmount();
+      cache.dispose();
+      client.dispose();
+    });
+
+    it('unwinds temporary inspector before active drawing mode on Escape, restores mode panel on close, and exits MeasureModePanel on zoom-window', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+
+      // Enter Measure mode -> open LayerPanel on top
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      // 1st Escape closes LayerPanel AND restores MeasureModePanel (still in measure mode)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
+
+      // Pressing 'z' (zoom-window) cleanly exits MeasureModePanel
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe(
+        'true',
+      );
+
+      // Enter Markup mode -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupModePanel restores
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
 
       wrapper.unmount();
       client.dispose();

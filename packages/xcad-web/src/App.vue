@@ -285,6 +285,14 @@ type ActiveWorkbenchPanel =
 
 const activeWorkbenchPanel = ref<ActiveWorkbenchPanel>(null);
 
+const NON_MODE_WORKBENCH_PANELS = new Set<Exclude<ActiveWorkbenchPanel, null>>([
+  'layers',
+  'display',
+  'snap',
+  'search',
+  'bookmarks',
+]);
+
 function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
   return computed<boolean>({
     get: () => activeWorkbenchPanel.value === panel,
@@ -292,7 +300,15 @@ function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
       if (open) {
         activeWorkbenchPanel.value = panel;
       } else if (activeWorkbenchPanel.value === panel) {
-        activeWorkbenchPanel.value = null;
+        if (NON_MODE_WORKBENCH_PANELS.has(panel)) {
+          activeWorkbenchPanel.value = measureActive.value
+            ? 'measure'
+            : markupActive.value
+              ? 'markup'
+              : null;
+        } else {
+          activeWorkbenchPanel.value = null;
+        }
       }
     },
   });
@@ -474,6 +490,26 @@ const clearEpochByLayout = new Map<string, number>();
 const clearBarrierByLayout = new Map<string, Promise<void>>();
 const pendingLocalClearEchoCountByLayout = new Map<string, number>();
 const submittingReplyIds = ref<string[]>([]);
+const markupReplyDrafts = ref<Record<string, string>>({});
+const markupReplyDraftDocById = new Map<string, string>();
+
+function handleUpdateMarkupReplyDraft(payload: { annotationId: string; value: string }): void {
+  if (!payload.value) {
+    markupReplyDraftDocById.delete(payload.annotationId);
+    if (!(payload.annotationId in markupReplyDrafts.value)) return;
+    const next = { ...markupReplyDrafts.value };
+    delete next[payload.annotationId];
+    markupReplyDrafts.value = next;
+  } else {
+    if (activeDocId.value) {
+      markupReplyDraftDocById.set(payload.annotationId, activeDocId.value);
+    }
+    markupReplyDrafts.value = {
+      ...markupReplyDrafts.value,
+      [payload.annotationId]: payload.value,
+    };
+  }
+}
 
 function addSubmittingReplyId(id: string): void {
   if (!submittingReplyIds.value.includes(id)) {
@@ -708,9 +744,17 @@ const availableMeasureSpaces = computed<MeasureSpaceDescriptor[]>(() => {
 });
 
 const activeMeasureSpace = computed<MeasureSpaceDescriptor>(() => {
-  if (calibrationTargetSpace.value) return calibrationTargetSpace.value;
+  void measureVersion.value;
+  if ((measureCalibrationOpen.value || twoPointCalActive.value) && calibrationTargetSpace.value) {
+    return calibrationTargetSpace.value;
+  }
   if (draftSpace.value) return draftSpace.value;
+  if (activeSceneKey.value && selectedMeasureId.value) {
+    const selectedRec = measureStore.getItem(activeSceneKey.value, selectedMeasureId.value);
+    if (selectedRec) return selectedRec.space;
+  }
   if (hoverMeasureSpace.value) return hoverMeasureSpace.value;
+  if (calibrationTargetSpace.value) return calibrationTargetSpace.value;
   return defaultLayoutMeasureSpace.value;
 });
 
@@ -3279,11 +3323,8 @@ function handleExitCompareOverlay(): void {
 function handleStartRegistration(targetSceneKey: string): void {
   if (!targetSceneKey) return;
   exitMarkupMode();
-  if (measureActive.value) {
-    clearMeasureDraft();
-    clearTwoPointCalState();
-    clearMeasureNotice();
-    measureActive.value = false;
+  if (measureActive.value || measureLedgerOpen.value) {
+    exitMeasureMode();
   }
   if (activeTool.value === 'zoom-window') {
     activeTool.value = 'pan';
@@ -5497,6 +5538,34 @@ async function closeDrawing(docId: string): Promise<void> {
     annotationCountByDocId.value = nextCounts;
   }
   snapshotBlobCache.revokeDoc(docId);
+  if (Object.keys(markupReplyDrafts.value).length > 0) {
+    if (drawings.value.length === 0) {
+      markupReplyDrafts.value = {};
+      markupReplyDraftDocById.clear();
+    } else {
+      const nextDrafts = { ...markupReplyDrafts.value };
+      let changed = false;
+      for (const [annId, ownerDocId] of Array.from(markupReplyDraftDocById.entries())) {
+        if (ownerDocId === docId) {
+          markupReplyDraftDocById.delete(annId);
+          if (annId in nextDrafts) {
+            delete nextDrafts[annId];
+            changed = true;
+          }
+        }
+      }
+      for (const item of markupManager.list()) {
+        if (item.docId === docId && item.annotationId in nextDrafts) {
+          delete nextDrafts[item.annotationId];
+          markupReplyDraftDocById.delete(item.annotationId);
+          changed = true;
+        }
+      }
+      if (changed) {
+        markupReplyDrafts.value = nextDrafts;
+      }
+    }
+  }
 
   for (const revDoc of allDocRevisions) {
     for (const lay of revDoc.layouts) {
@@ -6283,10 +6352,8 @@ function handleToggleZoomWindow(): void {
   const next: ViewerTool = activeTool.value === 'zoom-window' ? 'pan' : 'zoom-window';
   if (next === 'zoom-window') {
     exitMarkupMode();
-    if (measureActive.value) {
-      clearMeasureDraft();
-      clearTwoPointCalState();
-      measureActive.value = false;
+    if (measureActive.value || measureLedgerOpen.value) {
+      exitMeasureMode();
     }
   }
   activeTool.value = next;
@@ -6479,6 +6546,18 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       settingsOpen.value = false;
       return;
     }
+    if (bookmarkPanelOpen.value) {
+      bookmarkPanelOpen.value = false;
+      return;
+    }
+    if (layerPanelOpen.value) {
+      layerPanelOpen.value = false;
+      return;
+    }
+    if (comparePanelOpen.value) {
+      comparePanelOpen.value = false;
+      return;
+    }
     if (measureActive.value) {
       exitMeasureMode();
       return;
@@ -6497,20 +6576,8 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       markupListOpen.value = false;
       return;
     }
-    if (bookmarkPanelOpen.value) {
-      bookmarkPanelOpen.value = false;
-      return;
-    }
     if (measureLedgerOpen.value) {
       measureLedgerOpen.value = false;
-      return;
-    }
-    if (layerPanelOpen.value) {
-      layerPanelOpen.value = false;
-      return;
-    }
-    if (comparePanelOpen.value) {
-      comparePanelOpen.value = false;
       return;
     }
     if (conflictBanner.value) {
@@ -6699,8 +6766,8 @@ function handleOpenPrintDialog(): void {
 
 function handleRequestPrintWindowCrop(): void {
   printDialogOpen.value = false;
-  if (measureActive.value) handleToggleMeasureMode();
-  if (markupActive.value) handleToggleMarkupMode();
+  if (measureActive.value || measureLedgerOpen.value) exitMeasureMode();
+  if (markupActive.value || markupListOpen.value) exitMarkupMode();
   if (activeTool.value === 'zoom-window') {
     activeTool.value = 'pan';
     windowZoomRect.value = null;
@@ -6882,6 +6949,8 @@ async function handleSerializedEmbedInit(
           libraryOpeningReqId = null;
           libraryOpeningDocId.value = null;
           uploadDialogOpen.value = false;
+          markupReplyDrafts.value = {};
+          markupReplyDraftDocById.clear();
           annotationCountByDocId.value = {};
           for (const id of annotationCountLatestSeqByDocId.keys()) {
             annotationCountLatestSeqByDocId.set(id, ++annotationCountGlobalSeq);
@@ -8428,12 +8497,14 @@ onUnmounted(() => {
       :reviewer-role="reviewerRole"
       :reviewer-sub="reviewerSub"
       :submitting-reply-ids="submittingReplyIds"
+      :reply-drafts="markupReplyDrafts"
       :client="client"
       :snapshot-cache="snapshotBlobCache"
       :active-doc-id="activeDocId"
       :active-rev-no="activeDrawing?.revNo ?? null"
       :hint-text="markupHintText"
       @close="exitMarkupMode"
+      @update:reply-draft="handleUpdateMarkupReplyDraft"
       @update:active-kind="handleSetMarkupKind"
       @update:active-color="markupColor = $event"
       @update:text-bordered="markupTextBordered = $event"

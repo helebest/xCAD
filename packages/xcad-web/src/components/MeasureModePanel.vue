@@ -49,6 +49,9 @@ const PRECISION_OPTIONS = [
   { value: 1, label: '0.0' },
   { value: 2, label: '0.00' },
   { value: 3, label: '0.000' },
+  { value: 4, label: '0.0000' },
+  { value: 5, label: '0.00000' },
+  { value: 6, label: '0.000000' },
 ] as const;
 
 const props = withDefaults(
@@ -184,7 +187,7 @@ onUnmounted(() => {
     close-label="退出测量模式"
     close-test-id="btn-measure-exit"
     placement="top-right"
-    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))]"
+    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
     data-testid="measure-mode-panel"
     @close="emit('close')"
   >
@@ -196,6 +199,7 @@ onUnmounted(() => {
       <Badge mono data-testid="measure-ledger-count">{{ items.length }}</Badge>
     </template>
 
+    <ScrollArea class="flex-1 flex flex-col">
     <!-- Tool selector grid (6 measurement modes) -->
     <div class="flex flex-col gap-2 px-3 py-2.5 border-b border-border shrink-0" data-testid="measure-sub-toolbar">
       <div class="grid grid-cols-3 gap-1" role="group" aria-label="测量工具选择">
@@ -332,7 +336,15 @@ onUnmounted(() => {
               : 'bg-surface border-border-subtle text-foreground'
           "
         >
-          <span class="text-text-secondary shrink-0">{{ eq.unit }}</span>
+          <span class="text-text-secondary shrink-0">
+            {{
+              activeMeasurement &&
+              (activeMeasurement.record.kind === 'coordinate' ||
+                activeMeasurement.record.kind === 'angle')
+                ? `${eq.label} (${eq.unit})`
+                : eq.unit
+            }}
+          </span>
           <span class="font-mono font-medium tabular-nums truncate">{{ eq.formatted }}</span>
         </div>
       </div>
@@ -342,7 +354,7 @@ onUnmounted(() => {
     </div>
 
     <!-- Integrated Measurement Ledger -->
-    <div class="flex flex-col flex-1 min-h-0" data-testid="measure-ledger-panel">
+    <div class="flex flex-col flex-1 min-h-[140px]" data-testid="measure-ledger-panel">
       <div class="flex items-center justify-between gap-2 px-3 py-1.5 border-b border-border-subtle shrink-0">
         <span class="text-meta font-medium text-text-secondary">测量记录清单</span>
         <div class="flex items-center gap-1">
@@ -379,7 +391,7 @@ onUnmounted(() => {
         暂无测量记录，请在画布拾取特征点或闭合区域
       </div>
 
-      <ScrollArea v-else class="flex-1">
+      <div v-else class="flex-1">
         <ul class="m-0 p-0 list-none divide-y divide-border-subtle" role="list">
           <li
             v-for="(item, index) in items"
@@ -441,9 +453,33 @@ onUnmounted(() => {
             >
               {{ formatEvaluatedSecondary(item) }}
             </div>
+
+            <div
+              v-if="
+                item.isTilted3dProjection ||
+                (item.record.kind === 'area' && item.record.isSelfIntersecting)
+              "
+              class="flex flex-wrap items-center gap-1 pt-0.5"
+            >
+              <span
+                v-if="item.isTilted3dProjection"
+                class="px-1 py-0 rounded-sm bg-background border border-border text-meta text-status-warning"
+                data-testid="measure-warning-tilted-3d"
+              >
+                三维斜视口（投影尺寸）
+              </span>
+              <span
+                v-if="item.record.kind === 'area' && item.record.isSelfIntersecting"
+                class="px-1 py-0 rounded-sm bg-background border border-border text-meta text-status-warning"
+                data-testid="measure-warning-self-intersecting"
+              >
+                自交净面积
+              </span>
+            </div>
           </li>
         </ul>
-      </ScrollArea>
+      </div>
     </div>
+    </ScrollArea>
   </FloatingPanel>
 </template>

@@ -35,7 +35,7 @@ import {
   type StampPresetId,
   type XCadClient,
 } from '@xcad/sdk';
-import { computed, ref, type Component } from 'vue';
+import { computed, ref, watch, type Component } from 'vue';
 import { MARKUP_COLOR_LABELS, MARKUP_KIND_LABELS } from '../markup-overlay';
 import type { SnapshotBlobLruCache } from '../snapshot-blob-cache';
 import MarkupListPanel from './MarkupListPanel.vue';
@@ -43,6 +43,7 @@ import StampPickerPopover from './StampPickerPopover.vue';
 import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
 import { FloatingPanel } from './ui/floating-panel';
+import { ScrollArea } from './ui/scroll-area';
 
 interface ToolDef {
   id: MarkupKind;
@@ -102,6 +103,7 @@ const props = withDefaults(
     reviewerRole: ReviewerRole;
     reviewerSub?: string;
     submittingReplyIds?: readonly string[];
+    replyDrafts?: Record<string, string> | undefined;
     client: XCadClient;
     snapshotCache: SnapshotBlobLruCache;
     activeDocId: string | null;
@@ -132,6 +134,7 @@ const emit = defineEmits<{
   requestClearAll: [];
   focus: [item: AnnotationItem];
   select: [annotationId: string];
+  'update:replyDraft': [payload: { annotationId: string; value: string }];
   addReply: [
     payload: {
       annotationId: string;
@@ -147,11 +150,16 @@ const emit = defineEmits<{
 }>();
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
-const showMoreShapes = ref(false);
+const showMoreShapes = ref(EXTRA_TOOLS.some((tool) => tool.id === props.activeKind));
 const quickFilter = ref<'all' | 'open' | 'resolved'>('all');
 
-const isExtraKindActive = computed(() =>
-  EXTRA_TOOLS.some((tool) => tool.id === props.activeKind),
+watch(
+  () => props.activeKind,
+  (nextKind) => {
+    if (EXTRA_TOOLS.some((tool) => tool.id === nextKind)) {
+      showMoreShapes.value = true;
+    }
+  },
 );
 
 function handleSelectTool(kind: MarkupKind): void {
@@ -172,7 +180,7 @@ function handleSelectTool(kind: MarkupKind): void {
     close-label="退出批注模式"
     close-test-id="btn-markup-exit"
     placement="top-right"
-    class="max-w-[348px] w-[min(348px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))]"
+    class="max-w-[348px] w-[min(348px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
     data-testid="markup-mode-panel"
     @close="emit('close')"
   >
@@ -184,6 +192,7 @@ function handleSelectTool(kind: MarkupKind): void {
       <Badge mono>{{ items.length }}</Badge>
     </template>
 
+    <ScrollArea class="flex-1 flex flex-col">
     <!-- Upper Section: Drawing Tools, 6 Semantic Swatches & Utility Actions -->
     <div
       class="flex flex-col gap-2 px-3 py-2.5 border-b border-border shrink-0"
@@ -216,11 +225,11 @@ function handleSelectTool(kind: MarkupKind): void {
             variant="subtle"
             size="sm"
             class="min-h-6 px-1.5 text-meta"
-            :pressed="showMoreShapes || isExtraKindActive"
+            :pressed="showMoreShapes"
             data-testid="btn-markup-more-tools"
             @click="showMoreShapes = !showMoreShapes"
           >
-            {{ showMoreShapes || isExtraKindActive ? '收起扩展图形与图章' : '更多图形 / 云线 / 图章' }}
+            {{ showMoreShapes ? '收起扩展图形与图章' : '更多图形 / 云线 / 图章' }}
           </Button>
 
           <Button
@@ -238,7 +247,7 @@ function handleSelectTool(kind: MarkupKind): void {
         </div>
 
         <div
-          v-show="showMoreShapes || isExtraKindActive"
+          v-show="showMoreShapes"
           class="grid grid-cols-5 gap-1"
           role="group"
           aria-label="扩展批注工具"
@@ -341,7 +350,7 @@ function handleSelectTool(kind: MarkupKind): void {
           </IconButton>
           <IconButton
             label="清空当前布局全部批注"
-            :disabled="items.length === 0"
+            :disabled="items.length === 0 || !canWrite"
             class="min-w-7 min-h-7 text-status-danger"
             data-testid="btn-markup-clear-all"
             @click="emit('requestClearAll')"
@@ -415,6 +424,7 @@ function handleSelectTool(kind: MarkupKind): void {
       embedded
       :open="open"
       :quick-status-group="quickFilter"
+      :reply-drafts="replyDrafts"
       :items="items"
       :selected-id="selectedId"
       :reviewer-role="reviewerRole"
@@ -425,6 +435,8 @@ function handleSelectTool(kind: MarkupKind): void {
       :active-doc-id="activeDocId"
       :active-rev-no="activeRevNo"
       @close="emit('close')"
+      @update:quick-status-group="quickFilter = $event"
+      @update:reply-draft="emit('update:replyDraft', $event)"
       @focus="emit('focus', $event)"
       @select="emit('select', $event)"
       @add-reply="emit('addReply', $event)"
@@ -432,5 +444,6 @@ function handleSelectTool(kind: MarkupKind): void {
       @reanchor-single="emit('reanchorSingle', $event)"
       @reanchor-batch-moved="emit('reanchorBatchMoved')"
     />
+    </ScrollArea>
   </FloatingPanel>
 </template>

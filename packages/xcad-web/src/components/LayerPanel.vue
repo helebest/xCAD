@@ -193,8 +193,8 @@ function swatchColor(layer: ViewerLayerState): string {
       class="px-4 py-8 text-center flex flex-col items-center gap-1.5"
       data-testid="layer-xref-empty"
     >
-      <p class="m-0 text-control font-medium text-foreground">当前图纸无外部参照</p>
-      <p class="m-0 text-meta text-text-secondary">独立 Xref 绑定与卸载管理待实现</p>
+      <p class="m-0 text-control font-medium text-foreground">外部参照解析与管理待实现</p>
+      <p class="m-0 text-meta text-text-secondary">需后端 Xref 依赖图与挂载协议支持，当前仅展示主图图层</p>
     </div>
   </FloatingPanel>
 </template>

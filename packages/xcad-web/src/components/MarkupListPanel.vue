@@ -54,6 +54,7 @@ const props = withDefaults(
     open: boolean;
     embedded?: boolean;
     quickStatusGroup?: 'all' | 'open' | 'resolved';
+    replyDrafts?: Record<string, string> | undefined;
     items: readonly AnnotationItem[];
     selectedId: string | null;
     reviewerRole: ReviewerRole;
@@ -76,6 +77,8 @@ const emit = defineEmits<{
   close: [];
   focus: [item: AnnotationItem];
   select: [annotationId: string];
+  'update:quickStatusGroup': [group: 'all' | 'open' | 'resolved'];
+  'update:replyDraft': [payload: { annotationId: string; value: string }];
   addReply: [
     payload: {
       annotationId: string;
@@ -94,10 +97,37 @@ const statusFilter = ref<'all' | MarkupStatus>('all');
 const severityFilter = ref<'all' | MarkupSeverity>('all');
 const driftFilter = ref<'all' | DriftState>('all');
 const assigneeFilter = ref('');
-const replyDrafts = ref<Record<string, string>>({});
+const localReplyDrafts = ref<Record<string, string>>({});
 const submittingReplyIds = ref<Set<string>>(new Set());
 const snapshotTick = ref(0);
 const inspectingSnapshotId = ref<string | null>(null);
+
+const OPEN_GROUP_STATUSES = new Set<MarkupStatus>(['open', 'replied', 'reopened']);
+const RESOLVED_GROUP_STATUSES = new Set<MarkupStatus>(['resolved', 'closed']);
+
+watch(
+  () => props.quickStatusGroup,
+  (group) => {
+    if (statusFilter.value === 'all') return;
+    if (group === 'open' && !OPEN_GROUP_STATUSES.has(statusFilter.value)) {
+      statusFilter.value = 'all';
+    } else if (group === 'resolved' && !RESOLVED_GROUP_STATUSES.has(statusFilter.value)) {
+      statusFilter.value = 'all';
+    }
+  },
+);
+
+watch(statusFilter, (nextStatus) => {
+  if (!props.embedded) return;
+  if (nextStatus === 'all') {
+    return;
+  }
+  if (OPEN_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'open') {
+    emit('update:quickStatusGroup', 'open');
+  } else if (RESOLVED_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'resolved') {
+    emit('update:quickStatusGroup', 'resolved');
+  }
+});
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
 const canCloseOrReopen = computed(
@@ -231,16 +261,21 @@ function handleRowClick(item: AnnotationItem): void {
 }
 
 function getReplyDraft(annotationId: string): string {
-  return replyDrafts.value[annotationId] ?? '';
+  const source = props.replyDrafts ?? localReplyDrafts.value;
+  return source[annotationId] ?? '';
 }
 
 function setReplyDraft(annotationId: string, value: string): void {
+  if (props.replyDrafts !== undefined) {
+    emit('update:replyDraft', { annotationId, value });
+    return;
+  }
   if (!value) {
-    const next = { ...replyDrafts.value };
+    const next = { ...localReplyDrafts.value };
     delete next[annotationId];
-    replyDrafts.value = next;
+    localReplyDrafts.value = next;
   } else {
-    replyDrafts.value = { ...replyDrafts.value, [annotationId]: value };
+    localReplyDrafts.value = { ...localReplyDrafts.value, [annotationId]: value };
   }
 }
 
@@ -287,7 +322,7 @@ function handleSubmitReply(item: AnnotationItem): void {
     v-bind="
       embedded
         ? {
-            class: 'flex flex-col flex-1 min-h-0 overflow-hidden',
+            class: 'flex flex-col flex-1 min-h-[140px]',
             'data-testid': 'markup-list-panel',
           }
         : {
@@ -393,7 +428,7 @@ function handleSubmitReply(item: AnnotationItem): void {
       </Button>
     </div>
 
-    <ScrollArea class="flex-1 min-h-0">
+    <component :is="embedded ? 'div' : ScrollArea" :class="embedded ? 'flex-1' : 'flex-1 min-h-0'">
       <div
         v-if="filteredItems.length === 0"
         class="px-3 py-6 text-center text-control text-text-secondary"
@@ -598,6 +633,6 @@ function handleSubmitReply(item: AnnotationItem): void {
           </div>
         </li>
       </ul>
-    </ScrollArea>
+    </component>
   </component>
 </template>
