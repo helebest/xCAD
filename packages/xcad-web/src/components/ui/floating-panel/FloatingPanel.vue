@@ -41,7 +41,7 @@ const forwardedAttrs = computed(() => {
     :aria-labelledby="titleId"
     :class="
       cn(
-        'fixed top-[60px] max-[860px]:top-[104px] z-30 flex flex-col overflow-hidden',
+        'fixed top-[var(--xcad-topbar-offset,60px)] max-[860px]:top-[var(--xcad-topbar-offset,104px)] max-[640px]:top-[var(--xcad-topbar-offset,148px)] z-30 flex flex-col overflow-hidden',
         'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-132px))]',
         'bg-surface-elevated backdrop-blur-md border border-border rounded-lg shadow-window',
         placement === 'top-right'

@@ -7,6 +7,7 @@ import {
   RiStackLine,
 } from '@remixicon/vue';
 import type { CollabConnectionState, LayoutDto, ReviewerRole } from '@xcad/sdk';
+import { onMounted, onUnmounted, ref } from 'vue';
 import ReviewerIdentityCapsule from './ReviewerIdentityCapsule.vue';
 import XCadLogo from './XCadLogo.vue';
 import { Badge } from './ui/badge';
@@ -61,10 +62,49 @@ const emit = defineEmits<{
   addDrawing: [];
   updateIdentity: [payload: { userName: string; userRole: ReviewerRole }];
 }>();
+
+const topbarRef = ref<HTMLElement | null>(null);
+let topbarResizeObserver: ResizeObserver | null = null;
+
+function syncTopbarOffset(): void {
+  if (typeof document === 'undefined' || !topbarRef.value) return;
+  const rect = topbarRef.value.getBoundingClientRect();
+  if (rect.bottom > 0) {
+    document.documentElement.style.setProperty(
+      '--xcad-topbar-offset',
+      `${Math.ceil(rect.bottom + 8)}px`,
+    );
+  }
+}
+
+onMounted(() => {
+  syncTopbarOffset();
+  if (typeof ResizeObserver !== 'undefined' && topbarRef.value) {
+    topbarResizeObserver = new ResizeObserver(() => {
+      syncTopbarOffset();
+    });
+    topbarResizeObserver.observe(topbarRef.value);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', syncTopbarOffset);
+  }
+});
+
+onUnmounted(() => {
+  topbarResizeObserver?.disconnect();
+  topbarResizeObserver = null;
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', syncTopbarOffset);
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.removeProperty('--xcad-topbar-offset');
+  }
+});
 </script>
 
 <template>
   <header
+    ref="topbarRef"
     class="fixed top-3 left-3 right-3 z-40 flex items-center justify-between gap-2 pointer-events-none max-[860px]:flex-wrap max-[640px]:top-2 max-[640px]:left-2 max-[640px]:right-2 max-[640px]:gap-1.5"
     data-testid="app-topbar"
   >

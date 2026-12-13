@@ -211,6 +211,7 @@ let loadRequestSeq = 0;
 let searchRequestSeq = 0;
 let compareRequestSeq = 0;
 let pendingCompareFileOpen = false;
+let compareUploadIntentSeq = 0;
 let thumbCanvas: HTMLCanvasElement | null = null;
 let dragEnterDepth = 0;
 let isPointerInCanvas = false;
@@ -323,7 +324,7 @@ const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
 const measureLedgerOpen = makePanelFlag('measure');
 const comparePanelOpen = makePanelFlag('compare');
-let snapOpenedFromRail = false;
+let snapOpenTrigger: 'rail' | 'capsule' | null = null;
 const activeTool = ref<ViewerTool>('pan');
 const isFullscreen = ref<boolean>(false);
 const showLineweight = ref<boolean>(true);
@@ -3128,7 +3129,7 @@ function handleToggleComparePanel(): void {
   comparePanelOpen.value = next;
   if (!next) {
     pendingCompareFileOpen = false;
-    compareRequestSeq += 1;
+    compareUploadIntentSeq += 1;
     return;
   }
 
@@ -3346,6 +3347,7 @@ function handleToggleOverlayTint(index: number): void {
 
 function handleExitCompareOverlay(): void {
   compareRequestSeq += 1;
+  compareUploadIntentSeq += 1;
   pendingCompareFileOpen = false;
   manualDiffPairKey = null;
   cancelRegistrationWizard();
@@ -5350,7 +5352,7 @@ async function uploadFileBatch(
 ): Promise<void> {
   const sessionEpoch = embedSessionEpoch;
   const forCompare = options?.forCompare === true;
-  const compareSeqAtStart = compareRequestSeq;
+  const compareIntentAtStart = compareUploadIntentSeq;
   const originView = activeView.value;
   const originDocId = activeDocId.value;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
@@ -5436,8 +5438,14 @@ async function uploadFileBatch(
         lastDetail.layouts.find((l) => !l.isPaper) ?? lastDetail.layouts[0] ?? null;
       if (initialLayout) {
         try {
-          await activateDrawingLayout(lastDetail, initialLayout, reqId, true);
-          if (forCompare && compareSeqAtStart === compareRequestSeq) {
+          const activated = await activateDrawingLayout(lastDetail, initialLayout, reqId, true);
+          if (
+            activated &&
+            forCompare &&
+            compareIntentAtStart === compareUploadIntentSeq &&
+            reqId === loadRequestSeq &&
+            sessionEpoch === embedSessionEpoch
+          ) {
             comparePanelOpen.value = true;
             const newSceneKey = makeSceneKey(lastDetail.docId, initialLayout.layoutId);
             if (compareActiveTab.value === 'diff') {
@@ -6103,7 +6111,7 @@ function handleSetActiveView(next: ActiveAppView): void {
       closeContextMenu();
     }
     snapPopoverOpen.value = false;
-    snapOpenedFromRail = false;
+    snapOpenTrigger = null;
     if (activeSceneKey.value) {
       void refreshSceneThumbnail(activeSceneKey.value);
     }
@@ -6191,22 +6199,25 @@ function handleSelectPanMode(): void {
 
 function handleToggleSnapPopover(): void {
   const next = !snapPopoverOpen.value;
-  snapOpenedFromRail = next;
+  snapOpenTrigger = next ? 'rail' : null;
   snapPopoverOpen.value = next;
 }
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
   snapPopoverOpen.value = next;
-  if (next) {
-    snapOpenedFromRail = false;
-  }
+  snapOpenTrigger = next ? 'capsule' : null;
 }
 
 function handleSnapEscapeClose(): void {
-  if (!snapOpenedFromRail) return;
-  snapOpenedFromRail = false;
+  const trigger = snapOpenTrigger;
+  snapOpenTrigger = null;
+  if (!trigger) return;
+  const selector =
+    trigger === 'rail'
+      ? '[data-testid="tool-snap"]'
+      : '[data-testid="btn-osnap-settings"]';
   void nextTick(() => {
-    (document.querySelector('[data-testid="tool-snap"]') as HTMLElement | null)?.focus();
+    (document.querySelector(selector) as HTMLElement | null)?.focus();
   });
 }
 
@@ -6600,7 +6611,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (comparePanelOpen.value) {
       pendingCompareFileOpen = false;
-      compareRequestSeq += 1;
+      compareUploadIntentSeq += 1;
       comparePanelOpen.value = false;
       return;
     }
@@ -7010,6 +7021,7 @@ async function handleSerializedEmbedInit(
           libraryOpeningDocId.value = null;
           uploadDialogOpen.value = false;
           pendingCompareFileOpen = false;
+          compareUploadIntentSeq += 1;
           resetMarkupFilters();
           markupReplyDrafts.value = {};
           markupReplyDraftDocById.clear();
@@ -8422,7 +8434,7 @@ onUnmounted(() => {
       :vram-warning="compareVramWarning"
       @close="
         pendingCompareFileOpen = false;
-        compareRequestSeq += 1;
+        compareUploadIntentSeq += 1;
         comparePanelOpen = false;
       "
       @update:active-tab="handleSwitchCompareTab"
