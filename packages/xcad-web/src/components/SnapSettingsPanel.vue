@@ -27,12 +27,14 @@ const props = withDefaults(
     aperturePx: number;
     showTooltip?: boolean;
     hasBasePoint?: boolean;
+    preSoloMask?: number | null | undefined;
   }>(),
   {
     embedded: false,
     standby: false,
     showTooltip: true,
     hasBasePoint: false,
+    preSoloMask: undefined,
   },
 );
 
@@ -42,10 +44,18 @@ const emit = defineEmits<{
   'update:mask': [value: number];
   'update:aperturePx': [value: number];
   'update:showTooltip': [value: boolean];
+  'update:preSoloMask': [value: number | null];
   'clear-base-point': [];
 }>();
 
-const preSoloMask = ref<number | null>(null);
+const internalPreSoloMask = ref<number | null>(null);
+const effectivePreSoloMask = computed<number | null>({
+  get: () => (props.preSoloMask !== undefined ? props.preSoloMask : internalPreSoloMask.value),
+  set: (val: number | null) => {
+    internalPreSoloMask.value = val;
+    emit('update:preSoloMask', val);
+  },
+});
 
 const activeModeCount = computed(() =>
   SNAP_MODE_DESCRIPTORS.reduce((acc, mode) => acc + ((props.mask & mode.bit) !== 0 ? 1 : 0), 0),
@@ -73,11 +83,11 @@ function isModeEnabled(bit: number): boolean {
 }
 
 function isSoloActive(bit: number): boolean {
-  return props.mask === bit && preSoloMask.value !== null;
+  return props.mask === bit && effectivePreSoloMask.value !== null;
 }
 
 function toggleMode(bit: number, checked: boolean): void {
-  preSoloMask.value = null;
+  effectivePreSoloMask.value = null;
   const next = checked ? (props.mask | bit) & SNAP_MASK_ALL : props.mask & ~bit;
   emit('update:mask', next);
   if (!props.enabled && (checked || next !== 0)) {
@@ -86,17 +96,17 @@ function toggleMode(bit: number, checked: boolean): void {
 }
 
 function handleSolo(bit: number): void {
-  if (props.mask === bit && preSoloMask.value !== null) {
-    const restored = preSoloMask.value;
-    preSoloMask.value = null;
+  if (props.mask === bit && effectivePreSoloMask.value !== null) {
+    const restored = effectivePreSoloMask.value;
+    effectivePreSoloMask.value = null;
     emit('update:mask', restored);
     if (!props.enabled) {
       emit('update:enabled', true);
     }
     return;
   }
-  if (props.mask !== bit && props.mask !== 0) {
-    preSoloMask.value = props.mask;
+  if (effectivePreSoloMask.value === null && props.mask !== bit && props.mask !== 0) {
+    effectivePreSoloMask.value = props.mask;
   }
   emit('update:mask', bit & SNAP_MASK_ALL);
   if (!props.enabled) {
@@ -105,7 +115,7 @@ function handleSolo(bit: number): void {
 }
 
 function handleRecommended(): void {
-  preSoloMask.value = null;
+  effectivePreSoloMask.value = null;
   emit('update:mask', SNAP_MASK_RECOMMENDED);
   if (!props.enabled) {
     emit('update:enabled', true);
@@ -113,7 +123,7 @@ function handleRecommended(): void {
 }
 
 function handleSelectAll(): void {
-  preSoloMask.value = null;
+  effectivePreSoloMask.value = null;
   emit('update:mask', SNAP_MASK_ALL);
   if (!props.enabled) {
     emit('update:enabled', true);
@@ -121,7 +131,7 @@ function handleSelectAll(): void {
 }
 
 function handleClearAll(): void {
-  preSoloMask.value = null;
+  effectivePreSoloMask.value = null;
   emit('update:mask', 0);
 }
 

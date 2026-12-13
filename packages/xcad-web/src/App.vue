@@ -6213,12 +6213,22 @@ function handleSelectPanMode(): void {
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
   if (next && typeof window !== 'undefined' && window.innerWidth <= 640) {
+    if (comparePanelOpen.value) {
+      pendingCompareFileOpen = false;
+      compareUploadIntentSeq += 1;
+    }
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
     }
   }
   snapPopoverOpen.value = next;
 }
+
+watch(activeWorkbenchPanel, (panel) => {
+  if (panel !== null && isNarrowMobile.value && snapPopoverOpen.value) {
+    snapPopoverOpen.value = false;
+  }
+});
 
 function handleSnapEscapeClose(): void {
   void nextTick(() => {

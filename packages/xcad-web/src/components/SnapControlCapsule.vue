@@ -40,7 +40,18 @@ const emit = defineEmits<{
 const capsuleHostRef = ref<HTMLElement | null>(null);
 const popoverRootRef = ref<HTMLElement | null>(null);
 const internalOpen = ref(false);
+const preSoloMask = ref<number | null>(null);
 const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
+
+watch(
+  () => props.mask,
+  (nextMask) => {
+    // Clear persisted solo state if mask changes externally to 0 or multi-bit mask
+    if (preSoloMask.value !== null && (nextMask === 0 || (nextMask & (nextMask - 1)) !== 0)) {
+      preSoloMask.value = null;
+    }
+  },
+);
 
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
@@ -217,11 +228,13 @@ watch(
             :aperture-px="aperturePx"
             :show-tooltip="Boolean(showTooltip)"
             :has-base-point="Boolean(hasBasePoint)"
+            :pre-solo-mask="preSoloMask"
             @close="handleCloseFromPanel"
             @update:enabled="emit('update:enabled', $event)"
             @update:mask="emit('update:mask', $event)"
             @update:aperture-px="emit('update:aperturePx', $event)"
             @update:show-tooltip="emit('update:showTooltip', $event)"
+            @update:pre-solo-mask="preSoloMask = $event"
             @clear-base-point="emit('clear-base-point')"
           />
         </div>

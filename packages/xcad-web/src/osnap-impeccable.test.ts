@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   SNAP_MASK_ALL,
   SNAP_MASK_CENTER,
@@ -674,7 +676,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     await appWrap.get('[data-testid="btn-layer-manager"]').trigger('click');
     expect(barComp.props('hasRightPanelOpen')).toBe(true);
 
-    // Gate 5 Fix 3: On <=640px mobile, opening osnap-popover closes overlapping right floating panel
+    // Gate 5 Fix 3 + R3 Fix 2: On <=640px mobile, mutual exclusion works in both directions
     const origWidth = window.innerWidth;
     try {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
@@ -686,6 +688,13 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
         expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
       });
       expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      // Opening LayerPanel while osnap-popover is open on <=640px auto-closes osnap-popover
+      await appWrap.get('[data-testid="btn-layer-manager"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+      });
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
       window.dispatchEvent(new Event('resize'));
@@ -693,5 +702,105 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
 
     appWrap.unmount();
     client.dispose();
+  });
+
+  it('R3 fixes: persists preSoloMask across popover close/reopen & solo-to-solo switches, splits forced-colors slider rules, and meets WCAG 1.4.11 >=3:1 outline contrast across all 3 themes', async () => {
+    const recommended =
+      SNAP_MASK_ENDPOINT |
+      SNAP_MASK_MIDPOINT |
+      SNAP_MASK_INTERSECTION |
+      SNAP_MASK_PERPENDICULAR |
+      SNAP_MASK_CENTER;
+
+    // 1. Solo persistence across popover close/reopen AND consecutive solo-to-solo transitions
+    const capsule = mount(SnapControlCapsule, {
+      props: {
+        enabled: true,
+        mask: recommended,
+        aperturePx: 12,
+        hasActiveDrawing: true,
+      },
+      attachTo: document.body,
+    });
+
+    const settingsBtn = capsule.get('[data-testid="btn-osnap-settings"]');
+    await settingsBtn.trigger('click');
+    await vi.waitFor(() => {
+      expect(capsule.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+
+    // Solo Perpendicular (5/7 -> 1/7), then close popover (unmounts SnapSettingsPanel)
+    await capsule.get('[data-testid="btn-osnap-solo-perpendicular"]').trigger('click');
+    expect(capsule.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_PERPENDICULAR]);
+    await capsule.setProps({ mask: SNAP_MASK_PERPENDICULAR });
+
+    await settingsBtn.trigger('click');
+    await vi.waitFor(() => {
+      expect(capsule.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+    });
+
+    // Reopen popover -> Perpendicular still shows "恢复" (preSoloMask preserved!)
+    await settingsBtn.trigger('click');
+    await vi.waitFor(() => {
+      expect(capsule.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+    expect(capsule.get('[data-testid="btn-osnap-solo-perpendicular"]').text().trim()).toBe('恢复');
+
+    // Consecutive solo to Center (1/7 -> 1/7) MUST preserve original 5/7 preSoloMask
+    await capsule.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
+    expect(capsule.emitted('update:mask')?.[1]).toEqual([SNAP_MASK_CENTER]);
+    await capsule.setProps({ mask: SNAP_MASK_CENTER });
+    const centerSoloBtn = capsule.get('[data-testid="btn-osnap-solo-center"]');
+    expect(centerSoloBtn.text().trim()).toBe('恢复');
+    await centerSoloBtn.trigger('click');
+    expect(capsule.emitted('update:mask')?.[2]).toEqual([recommended]);
+    capsule.unmount();
+
+    // 2. foundation.css: split -webkit- and -moz- forced-colors rules + WCAG 1.4.11 >=3:1 --raw-outline-* contrast
+    const css = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'styles', 'foundation.css'),
+      'utf8',
+    );
+    expect(css).not.toMatch(/::-webkit-slider-[a-z-]+,\s*\n?\s*\.xcad-slider::-moz-range-/);
+
+    const readHex = (name: string): [number, number, number] => {
+      const m = css.match(new RegExp(`${name}:\\s*#([0-9a-fA-F]{6})`));
+      expect(m, `missing token ${name}`).not.toBeNull();
+      const hex = m![1]!;
+      return [
+        Number.parseInt(hex.slice(0, 2), 16),
+        Number.parseInt(hex.slice(2, 4), 16),
+        Number.parseInt(hex.slice(4, 6), 16),
+      ];
+    };
+    const readRgbaRgb = (name: string): [number, number, number] => {
+      const m = css.match(new RegExp(`${name}:\\s*rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)`));
+      expect(m, `missing token ${name}`).not.toBeNull();
+      return [Number(m![1]), Number(m![2]), Number(m![3])];
+    };
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const lin = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    };
+    const contrast = (a: [number, number, number], b: [number, number, number]): number => {
+      const la = relLum(a);
+      const lb = relLum(b);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+
+    for (const theme of ['light', 'dark', 'gray'] as const) {
+      const outline = readHex(`--raw-outline-${theme}`);
+      const container = readHex(`--raw-surface-container-${theme}`);
+      const elevated = readRgbaRgb(`--raw-surface-elevated-${theme}`);
+      expect(contrast(outline, container), `${theme} outline vs surface-container`).toBeGreaterThanOrEqual(
+        3.0,
+      );
+      expect(contrast(outline, elevated), `${theme} outline vs surface-elevated`).toBeGreaterThanOrEqual(
+        3.0,
+      );
+    }
   });
 });

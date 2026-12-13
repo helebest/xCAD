@@ -107,9 +107,9 @@
   --raw-border-subtle-light: #e4e8ef;
   --raw-border-subtle-dark: #222732;
   --raw-border-subtle-gray: #3a4250;
-  --raw-outline-light: #94a3b8;
-  --raw-outline-dark: #606774;
-  --raw-outline-gray: #7b8698;
+  --raw-outline-light: #697386;
+  --raw-outline-dark: #788296;
+  --raw-outline-gray: #94a0b4;
   --raw-accent-light: #14171f;
   --raw-accent-dark: #f2f4f8;
   --raw-accent-gray: #eef1f5;
@@ -596,14 +596,26 @@
 }
 
 @media (forced-colors: active) {
-  .xcad-slider::-webkit-slider-runnable-track,
+  .xcad-slider::-webkit-slider-runnable-track {
+    background: Canvas;
+    border-color: ButtonText;
+  }
+
   .xcad-slider::-moz-range-track {
     background: Canvas;
     border-color: ButtonText;
   }
 
   .xcad-slider::-webkit-slider-thumb,
-  .xcad-slider::-moz-range-thumb {
+  .xcad-slider[data-tone='focus']::-webkit-slider-thumb,
+  .xcad-slider[data-subordinated='true']::-webkit-slider-thumb {
+    background: Highlight;
+    border-color: Highlight;
+  }
+
+  .xcad-slider::-moz-range-thumb,
+  .xcad-slider[data-tone='focus']::-moz-range-thumb,
+  .xcad-slider[data-subordinated='true']::-moz-range-thumb {
     background: Highlight;
     border-color: Highlight;
   }
