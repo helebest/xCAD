@@ -198,12 +198,35 @@ pub fn sanitize_f64(v: f64) -> f64 {
     }
 }
 
-/// Bounds-checked MSB-first bit reader over a byte slice.
+/// Computes a checked 64-bit relative bit cursor step without 32-bit signed/unsigned wrap.
+pub fn advance_bit_cursor_u64(bit_pos: u64, bit_end: u64, delta: i64) -> Result<u64, SandboxError> {
+    if delta < 0 {
+        let back = delta.unsigned_abs();
+        if back > bit_pos {
+            return Err(SandboxError::MalformedInput(
+                "DWG bit cursor underflow".into(),
+            ));
+        }
+        Ok(bit_pos - back)
+    } else {
+        let next = bit_pos
+            .checked_add(delta as u64)
+            .ok_or_else(|| SandboxError::MalformedInput("DWG bit offset overflow".into()))?;
+        if next > bit_end {
+            return Err(SandboxError::MalformedInput(
+                "DWG bit position out of bounds".into(),
+            ));
+        }
+        Ok(next)
+    }
+}
+
+/// Bounds-checked MSB-first 64-bit-addressed bit reader over a byte slice.
 #[derive(Clone, Debug)]
 pub struct DwgBitReader<'a> {
     data: &'a [u8],
-    bit_pos: usize,
-    bit_end: usize,
+    bit_pos: u64,
+    bit_end: u64,
 }
 
 impl<'a> DwgBitReader<'a> {
@@ -212,13 +235,18 @@ impl<'a> DwgBitReader<'a> {
         Self {
             data,
             bit_pos: 0,
-            bit_end: data.len().saturating_mul(8),
+            bit_end: (data.len() as u64).saturating_mul(8),
         }
     }
 
     #[must_use]
     pub fn with_bit_range(data: &'a [u8], start_bit: usize, end_bit: usize) -> Self {
-        let max_bits = data.len().saturating_mul(8);
+        Self::with_bit_range_u64(data, start_bit as u64, end_bit as u64)
+    }
+
+    #[must_use]
+    pub fn with_bit_range_u64(data: &'a [u8], start_bit: u64, end_bit: u64) -> Self {
+        let max_bits = (data.len() as u64).saturating_mul(8);
         let end = end_bit.min(max_bits);
         let start = start_bit.min(end);
         Self {
@@ -235,20 +263,39 @@ impl<'a> DwgBitReader<'a> {
 
     #[must_use]
     pub const fn bit_pos(&self) -> usize {
+        self.bit_pos as usize
+    }
+
+    #[must_use]
+    pub const fn bit_pos_u64(&self) -> u64 {
         self.bit_pos
     }
 
     #[must_use]
     pub const fn bit_end(&self) -> usize {
+        self.bit_end as usize
+    }
+
+    #[must_use]
+    pub const fn bit_end_u64(&self) -> u64 {
         self.bit_end
     }
 
     #[must_use]
     pub const fn remaining_bits(&self) -> usize {
+        self.remaining_bits_u64() as usize
+    }
+
+    #[must_use]
+    pub const fn remaining_bits_u64(&self) -> u64 {
         self.bit_end.saturating_sub(self.bit_pos)
     }
 
     pub fn set_bit_pos(&mut self, pos: usize) -> Result<(), SandboxError> {
+        self.set_bit_pos_u64(pos as u64)
+    }
+
+    pub fn set_bit_pos_u64(&mut self, pos: u64) -> Result<(), SandboxError> {
         if pos > self.bit_end {
             return Err(SandboxError::MalformedInput(
                 "DWG bit position out of bounds".into(),
@@ -258,12 +305,17 @@ impl<'a> DwgBitReader<'a> {
         Ok(())
     }
 
+    pub fn advance_bits_i64(&mut self, delta: i64) -> Result<(), SandboxError> {
+        self.bit_pos = advance_bit_cursor_u64(self.bit_pos, self.bit_end, delta)?;
+        Ok(())
+    }
+
     pub fn skip_bits(&mut self, count: usize) -> Result<(), SandboxError> {
         let next = self
             .bit_pos
-            .checked_add(count)
+            .checked_add(count as u64)
             .ok_or_else(|| SandboxError::MalformedInput("DWG bit offset overflow".into()))?;
-        self.set_bit_pos(next)
+        self.set_bit_pos_u64(next)
     }
 
     #[inline]
@@ -273,8 +325,9 @@ impl<'a> DwgBitReader<'a> {
                 "unexpected end of DWG bitstream".into(),
             ));
         }
-        let byte_idx = self.bit_pos >> 3;
-        let bit_off = self.bit_pos & 7;
+        let byte_idx = usize::try_from(self.bit_pos >> 3)
+            .map_err(|_| SandboxError::MalformedInput("DWG bitstream out of bounds".into()))?;
+        let bit_off = (self.bit_pos & 7) as u8;
         let byte = *self
             .data
             .get(byte_idx)
@@ -285,7 +338,7 @@ impl<'a> DwgBitReader<'a> {
 
     /// Reads `count` bits (`0..=64`) in MSB-first order.
     pub fn read_bits_u64(&mut self, count: usize) -> Result<u64, SandboxError> {
-        if count > 64 || count > self.remaining_bits() {
+        if count > 64 || (count as u64) > self.remaining_bits_u64() {
             return Err(SandboxError::MalformedInput(
                 "DWG bitstream underflow".into(),
             ));
@@ -304,7 +357,7 @@ impl<'a> DwgBitReader<'a> {
 
     #[inline]
     pub fn read_bb(&mut self) -> Result<u8, SandboxError> {
-        if self.remaining_bits() < 2 {
+        if self.remaining_bits_u64() < 2 {
             return Err(SandboxError::MalformedInput(
                 "DWG bitstream underflow reading BB".into(),
             ));
@@ -325,13 +378,14 @@ impl<'a> DwgBitReader<'a> {
     /// Reads one unaligned byte (`RC`).
     #[inline]
     pub fn read_rc(&mut self) -> Result<u8, SandboxError> {
-        if self.remaining_bits() < 8 {
+        if self.remaining_bits_u64() < 8 {
             return Err(SandboxError::MalformedInput(
                 "DWG bitstream underflow reading RC".into(),
             ));
         }
-        let byte_idx = self.bit_pos >> 3;
-        let shift = self.bit_pos & 7;
+        let byte_idx = usize::try_from(self.bit_pos >> 3)
+            .map_err(|_| SandboxError::MalformedInput("DWG RC out of bounds".into()))?;
+        let shift = (self.bit_pos & 7) as u8;
         self.bit_pos += 8;
         if shift == 0 {
             self.data
@@ -650,16 +704,18 @@ impl<'a> DwgBitReader<'a> {
                 "DWG byte field length {n} exceeds cap {MAX_FIELD_BYTES}"
             )));
         }
-        let need_bits = n
+        let need_bits = (n as u64)
             .checked_mul(8)
             .ok_or_else(|| SandboxError::MalformedInput("DWG byte count overflow".into()))?;
-        if need_bits > self.remaining_bits() {
+        if need_bits > self.remaining_bits_u64() {
             return Err(SandboxError::MalformedInput(
                 "DWG bitstream underflow reading fixed bytes".into(),
             ));
         }
         if (self.bit_pos & 7) == 0 {
-            let start = self.bit_pos >> 3;
+            let start = usize::try_from(self.bit_pos >> 3).map_err(|_| {
+                SandboxError::MalformedInput("DWG byte slice start overflow".into())
+            })?;
             let end = start + n;
             self.bit_pos += need_bits;
             return Ok(self.data[start..end].to_vec());
@@ -817,44 +873,47 @@ impl<'a> DwgBitReader<'a> {
 }
 
 /// Locates the R2007+ string sub-stream `(has_string_stream, str_start_bit, str_end_bit)`
-/// inside an MSB-first DWG bitstream ending at `num_bits`.
+/// inside an MSB-first DWG bitstream ending at `num_bits` using pure 64-bit bit offsets.
 #[must_use]
-pub fn locate_r2007_string_stream(
+pub fn locate_r2007_string_stream_u64(
     bits: &[u8],
-    num_bits: u32,
+    num_bits: u64,
     allow_proxy_trailer: bool,
-) -> (bool, u32, u32) {
-    fn get_bit(buf: &[u8], pos: u32) -> u8 {
-        let byte_idx = (pos >> 3) as usize;
-        buf.get(byte_idx).map_or(0, |&b| (b >> (7 - (pos & 7))) & 1)
+) -> (bool, u64, u64) {
+    fn get_bit(buf: &[u8], pos: u64) -> u8 {
+        let Ok(byte_idx) = usize::try_from(pos >> 3) else {
+            return 0;
+        };
+        let bit_off = (pos & 7) as u8;
+        buf.get(byte_idx).map_or(0, |&b| (b >> (7 - bit_off)) & 1)
     }
 
-    fn get_u16_le(buf: &[u8], bit_pos: u32) -> u16 {
+    fn get_u16_le(buf: &[u8], bit_pos: u64) -> u16 {
         let mut lo = 0u8;
         let mut hi = 0u8;
-        for i in 0..8u32 {
+        for i in 0..8u64 {
             lo = (lo << 1) | get_bit(buf, bit_pos + i);
         }
-        for i in 0..8u32 {
+        for i in 0..8u64 {
             hi = (hi << 1) | get_bit(buf, bit_pos + 8 + i);
         }
         u16::from(lo) | (u16::from(hi) << 8)
     }
 
-    fn try_probe(buf: &[u8], flag_pos: u32) -> Option<(u32, u32)> {
+    fn try_probe(buf: &[u8], flag_pos: u64) -> Option<(u64, u64)> {
         if flag_pos < 16 || get_bit(buf, flag_pos) == 0 {
             return None;
         }
         let mut size_start = flag_pos - 16;
         let lo = get_u16_le(buf, size_start);
-        let mut total_bits = u32::from(lo & 0x7FFF);
+        let mut total_bits = u64::from(lo & 0x7FFF);
         if (lo & 0x8000) != 0 {
             if size_start < 16 {
                 return None;
             }
             size_start -= 16;
             let hi = get_u16_le(buf, size_start);
-            total_bits |= u32::from(hi & 0x7FFF) << 15;
+            total_bits |= u64::from(hi & 0x7FFF) << 15;
         }
         if total_bits == 0 || total_bits > size_start {
             return None;
@@ -862,7 +921,8 @@ pub fn locate_r2007_string_stream(
         Some((size_start - total_bits, size_start))
     }
 
-    if bits.is_empty() || num_bits == 0 || (num_bits as usize) > bits.len().saturating_mul(8) {
+    let max_bits = (bits.len() as u64).saturating_mul(8);
+    if bits.is_empty() || num_bits == 0 || num_bits > max_bits {
         return (false, 0, 0);
     }
     if let Some((start, end)) = try_probe(bits, num_bits - 1) {
@@ -874,6 +934,18 @@ pub fn locate_r2007_string_stream(
         }
     }
     (false, 0, 0)
+}
+
+/// Locates the R2007+ string sub-stream `(has_string_stream, str_start_bit, str_end_bit)`
+/// inside an MSB-first DWG bitstream ending at `num_bits`.
+#[must_use]
+pub fn locate_r2007_string_stream(
+    bits: &[u8],
+    num_bits: u32,
+    allow_proxy_trailer: bool,
+) -> (bool, u32, u32) {
+    let (ok, s, e) = locate_r2007_string_stream_u64(bits, u64::from(num_bits), allow_proxy_trailer);
+    (ok, s as u32, e as u32)
 }
 
 #[cfg(test)]
@@ -1204,5 +1276,70 @@ mod tests {
             r_bad.read_mc_i64(),
             Err(SandboxError::MalformedInput(_))
         ));
+    }
+
+    #[test]
+    fn r22_bit_reader_u64_cursor_and_r2007_string_stream_exceed_256mib_and_512mib_bits() {
+        // 1. Pure 64-bit cursor arithmetic past 2^31 bits (256 MiB) and 2^32 bits (512 MiB).
+        let over_2_31: u64 = (1u64 << 31) + 64;
+        let over_2_32: u64 = (1u64 << 32) + 128;
+        let cap_2_33: u64 = 1u64 << 33;
+        assert_eq!(
+            advance_bit_cursor_u64(over_2_31, cap_2_33, -1).unwrap(),
+            over_2_31 - 1
+        );
+        assert_eq!(
+            advance_bit_cursor_u64(over_2_31, cap_2_33, -16).unwrap(),
+            over_2_31 - 16
+        );
+        assert_eq!(
+            advance_bit_cursor_u64(over_2_32, cap_2_33, -32).unwrap(),
+            over_2_32 - 32
+        );
+        assert_eq!(
+            advance_bit_cursor_u64(over_2_32, cap_2_33, 64).unwrap(),
+            over_2_32 + 64
+        );
+        assert!(matches!(
+            advance_bit_cursor_u64(0, cap_2_33, -1),
+            Err(SandboxError::MalformedInput(_))
+        ));
+        assert!(matches!(
+            advance_bit_cursor_u64(10, cap_2_33, i64::MIN),
+            Err(SandboxError::MalformedInput(_))
+        ));
+        assert!(matches!(
+            advance_bit_cursor_u64(cap_2_33, cap_2_33, 1),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 2. Real > 256 MiB (> 2^31 bits) buffer: read + negative advance + locate_r2007_string_stream_u64.
+        let base_byte: usize = 257 * 1024 * 1024;
+        let mut big = vec![0u8; base_byte + 64];
+        // Embed a valid R2007 string stream right at `base_byte`:
+        // 16 bits of string payload (`0xA5, 0x5A`), 16-bit LE size (`16`), and 1-bit `has_strings = 1`.
+        let mut tw = TestBitWriter::new();
+        tw.push_bytes(&[0xA5, 0x5A]); // 16 bits of string stream
+        tw.push_bytes(&16u16.to_le_bytes()); // 16-bit LE string bit-length
+        tw.push_bit(1); // has_strings flag
+        big[base_byte..base_byte + tw.buf.len()].copy_from_slice(&tw.buf);
+
+        let start_bit = (base_byte as u64) * 8;
+        assert!(start_bit > i32::MAX as u64, "must exceed 2^31 bits");
+        let end_bit = start_bit + (tw.bit_len as u64);
+
+        let mut reader = DwgBitReader::with_bit_range_u64(&big, start_bit, end_bit);
+        assert_eq!(reader.bit_pos_u64(), start_bit);
+        assert_eq!(reader.bit_end_u64(), end_bit);
+        assert_eq!(reader.read_rc().unwrap(), 0xA5);
+        assert_eq!(reader.read_rc().unwrap(), 0x5A);
+        reader.advance_bits_i64(-16).unwrap();
+        assert_eq!(reader.bit_pos_u64(), start_bit);
+        assert_eq!(reader.read_rc().unwrap(), 0xA5);
+
+        let (has_str, s_start, s_end) = locate_r2007_string_stream_u64(&big, end_bit, false);
+        assert!(has_str, "must locate R2007 string stream above 2^31 bits");
+        assert_eq!(s_start, start_bit);
+        assert_eq!(s_end, start_bit + 16);
     }
 }

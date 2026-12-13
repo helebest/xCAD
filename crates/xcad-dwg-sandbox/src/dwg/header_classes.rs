@@ -1,6 +1,6 @@
 //! Decoders for `AcDb:Header`, `AcDb:Classes`, `AcDb:Handles`, and `AcDb:Template`.
 
-use super::bits::{locate_r2007_string_stream, DwgBitReader, DwgRelease};
+use super::bits::{locate_r2007_string_stream_u64, DwgBitReader, DwgRelease};
 use super::{check_deadline, DwgContainer};
 use crate::dxf::encoding_from_dwg_codepage_num;
 use crate::ir::{CadHeader, SandboxError};
@@ -22,20 +22,33 @@ const MAX_HANDLES_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const ODA_CRC16_SEED: u16 = 0xC0C1;
 const ODA_CRC16_POLY: u16 = 0xA001;
 
-/// Computes the standard DWG CRC-16 (reflected polynomial `0xA001`) with the given initial seed
-/// (typically `0xC0C1` for `AcDb:Handles` blocks).
-#[must_use]
-pub fn oda_crc16(data: &[u8], seed: u16) -> u16 {
-    let mut crc = seed;
-    for &b in data {
-        crc ^= u16::from(b);
-        for _ in 0..8 {
+const ODA_CRC16_TABLE: [u16; 256] = {
+    let mut table = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u16;
+        let mut bit = 0;
+        while bit < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ ODA_CRC16_POLY;
             } else {
                 crc >>= 1;
             }
+            bit += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Computes the standard DWG CRC-16 (reflected polynomial `0xA001`) with the given initial seed
+/// (typically `0xC0C1` for `AcDb:Handles` blocks and object records).
+#[must_use]
+pub fn oda_crc16(data: &[u8], seed: u16) -> u16 {
+    let mut crc = seed;
+    for &b in data {
+        crc = (crc >> 8) ^ ODA_CRC16_TABLE[((crc as u8) ^ b) as usize];
     }
     crc
 }
@@ -166,17 +179,13 @@ pub fn decode_classes(
 
     let mut str_reader: Option<DwgBitReader<'_>> = None;
     if container.release.is_r2007_plus() {
-        let bitsize = r.read_rl()? as usize;
-        let header_bits = sentinel_start * 8 + if has_hsize { 192 } else { 160 };
+        let bitsize = u64::from(r.read_rl()?);
+        let header_bits = (sentinel_start as u64) * 8 + if has_hsize { 192 } else { 160 };
         let end_bit = header_bits.saturating_add(bitsize);
-        if end_bit <= sec.len().saturating_mul(8) {
-            let (has_str, s_start, s_end) = locate_r2007_string_stream(sec, end_bit as u32, false);
+        if end_bit <= (sec.len() as u64).saturating_mul(8) {
+            let (has_str, s_start, s_end) = locate_r2007_string_stream_u64(sec, end_bit, false);
             if has_str {
-                str_reader = Some(DwgBitReader::with_bit_range(
-                    sec,
-                    s_start as usize,
-                    s_end as usize,
-                ));
+                str_reader = Some(DwgBitReader::with_bit_range_u64(sec, s_start, s_end));
             }
         }
     }
@@ -490,20 +499,20 @@ pub fn decode_header(container: &DwgContainer) -> Result<ParsedHeader, SandboxEr
         if has_hi {
             let _bitsize_hi = dat.read_rl()?;
         }
-        let bitsize = dat.read_rl()? as usize;
-        let base_bit = sentinel_start * 8 + if has_hi { 192 } else { 160 };
+        let bitsize = u64::from(dat.read_rl()?);
+        let base_bit = (sentinel_start as u64) * 8 + if has_hi { 192 } else { 160 };
         let hdl_start_bit = base_bit.saturating_add(bitsize);
-        let max_bits = sec.len().saturating_mul(8);
+        let max_bits = (sec.len() as u64).saturating_mul(8);
         if hdl_start_bit <= max_bits {
-            hdl = Some(DwgBitReader::with_bit_range(sec, hdl_start_bit, max_bits));
+            hdl = Some(DwgBitReader::with_bit_range_u64(
+                sec,
+                hdl_start_bit,
+                max_bits,
+            ));
             let (has_str, s_start, s_end) =
-                locate_r2007_string_stream(sec, hdl_start_bit as u32, false);
+                locate_r2007_string_stream_u64(sec, hdl_start_bit, false);
             if has_str {
-                str_reader = Some(DwgBitReader::with_bit_range(
-                    sec,
-                    s_start as usize,
-                    s_end as usize,
-                ));
+                str_reader = Some(DwgBitReader::with_bit_range_u64(sec, s_start, s_end));
             }
         }
     }

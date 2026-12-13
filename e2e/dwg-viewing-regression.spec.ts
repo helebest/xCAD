@@ -3306,4 +3306,508 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R22: >256 MiB relocated incremental AC1024 DWG renders via WebGL2, recovers via secondHeaderAddr mirror, and rejects 1-bit dataChecksum corruption', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const buildR22Over256MiBDwg = (): { buf: Buffer; firstObjPageAddr: number } => {
+      const odaCrc16 = (bytes: Uint8Array): number => {
+        let crc = 0xc0c1;
+        for (let idx = 0; idx < bytes.length; idx += 1) {
+          crc ^= bytes[idx]!;
+          for (let i = 0; i < 8; i += 1) {
+            crc = (crc & 1) !== 0 ? ((crc >>> 1) ^ 0xa001) & 0xffff : (crc >>> 1) & 0xffff;
+          }
+        }
+        return crc & 0xffff;
+      };
+      const ieeeCrc32 = (bytes: Uint8Array): number => {
+        let crc = 0xffffffff >>> 0;
+        for (let idx = 0; idx < bytes.length; idx += 1) {
+          crc ^= bytes[idx]!;
+          for (let i = 0; i < 8; i += 1) {
+            crc = (crc & 1) !== 0 ? ((crc >>> 1) ^ 0xedb88320) >>> 0 : crc >>> 1;
+          }
+        }
+        return (~crc) >>> 0;
+      };
+      const odaAdler32 = (seed: number, bytes: Uint8Array): number => {
+        let s1 = seed & 0xffff;
+        let s2 = (seed >>> 16) & 0xffff;
+        for (let off = 0; off < bytes.length; off += 0x15b0) {
+          const end = Math.min(bytes.length, off + 0x15b0);
+          for (let i = off; i < end; i += 1) {
+            s1 += bytes[i]!;
+            s2 += s1;
+          }
+          s1 %= 0xfff1;
+          s2 %= 0xfff1;
+        }
+        return (((s2 << 16) | s1) >>> 0);
+      };
+      const unmaskR2004Header = (plain: Uint8Array): Uint8Array => {
+        const out = new Uint8Array(plain.length);
+        let seed = 1 >>> 0;
+        for (let i = 0; i < plain.length; i += 1) {
+          seed = (Math.imul(seed, 0x000343fd) + 0x00269ec3) >>> 0;
+          out[i] = plain[i]! ^ ((seed >>> 16) & 0xff);
+        }
+        return out;
+      };
+      const encodeLz77Literals = (raw: Uint8Array): Uint8Array => {
+        const hdr: number[] = [];
+        if (raw.length <= 18) {
+          hdr.push(raw.length - 3);
+        } else {
+          hdr.push(0x00);
+          let rem = raw.length - 18;
+          while (rem > 0xff) {
+            hdr.push(0x00);
+            rem -= 0xff;
+          }
+          hdr.push(rem);
+        }
+        const out = new Uint8Array(hdr.length + raw.length + 1);
+        out.set(hdr, 0);
+        out.set(raw, hdr.length);
+        out[hdr.length + raw.length] = 0x11;
+        return out;
+      };
+      const encodeLz77ZeroPage = (len: number): Uint8Array => {
+        const out: number[] = [0x01, 0, 0, 0, 0, 0x20];
+        let extra = len - 4 - 33;
+        while (extra > 0xff) {
+          out.push(0x00);
+          extra -= 0xff;
+        }
+        out.push(extra, 0x00, 0x00, 0x11);
+        return Uint8Array.from(out);
+      };
+      const encodeMc = (v: number): number[] => {
+        const neg = v < 0;
+        let mag = Math.abs(v);
+        const out: number[] = [];
+        for (;;) {
+          if (mag < 0x40) {
+            out.push((mag & 0x3f) | (neg ? 0x40 : 0));
+            break;
+          }
+          out.push((mag & 0x7f) | 0x80);
+          mag = Math.floor(mag / 128);
+        }
+        return out;
+      };
+      const encodeUmc = (val: number): number[] => {
+        const out: number[] = [];
+        let v = val >>> 0;
+        do {
+          let b = v & 0x7f;
+          v >>>= 7;
+          if (v !== 0) b |= 0x80;
+          out.push(b);
+        } while (v !== 0);
+        return out;
+      };
+
+      class Bw {
+        buf: number[] = [];
+        bits = 0;
+        bit(b: boolean) {
+          if (this.bits % 8 === 0) this.buf.push(0);
+          if (b) this.buf[this.bits >> 3] = (this.buf[this.bits >> 3] ?? 0) | (1 << (7 - (this.bits & 7)));
+          this.bits += 1;
+        }
+        u(v: number, n: number) {
+          for (let i = n - 1; i >= 0; i -= 1) this.bit(((v >>> i) & 1) !== 0);
+        }
+        rc(v: number) { this.u(v & 0xff, 8); }
+        rs(v: number) { this.rc(v & 0xff); this.rc((v >>> 8) & 0xff); }
+        bs(v: number) {
+          if (v === 0) this.u(2, 2);
+          else if (v === 256) this.u(3, 2);
+          else if (v < 256) { this.u(1, 2); this.rc(v); }
+          else { this.u(0, 2); this.rs(v); }
+        }
+        bl(v: number) {
+          if (v === 0) this.u(2, 2);
+          else if (v < 256) { this.u(1, 2); this.rc(v); }
+          else { this.u(0, 2); this.rc(v); this.rc(v >>> 8); this.rc(v >>> 16); this.rc(v >>> 24); }
+        }
+        bd(v: number) {
+          if (v === 0) this.u(2, 2);
+          else if (v === 1) this.u(1, 2);
+          else { this.u(0, 2); this.rd(v); }
+        }
+        rd(v: number) {
+          const ab = new ArrayBuffer(8);
+          new DataView(ab).setFloat64(0, v, true);
+          for (const b of new Uint8Array(ab)) this.rc(b);
+        }
+        bot(v: number) { this.u(0, 2); this.rc(v); }
+        tu(s: string) {
+          this.bs(s.length);
+          for (let i = 0; i < s.length; i += 1) this.rs(s.charCodeAt(i));
+        }
+        appendBits(other: Bw) {
+          for (let i = 0; i < other.bits; i += 1) {
+            this.bit((((other.buf[i >> 3] ?? 0) >>> (7 - (i & 7))) & 1) !== 0);
+          }
+        }
+      }
+
+      const packObj = (dat: Bw, strOpt: Bw | null, hdl: Bw): Uint8Array => {
+        const body = new Bw();
+        body.appendBits(dat);
+        if (strOpt) {
+          body.appendBits(strOpt);
+          body.rs(strOpt.bits);
+          body.bit(true);
+        } else {
+          body.bit(false);
+        }
+        const bitsize = body.bits;
+        body.appendBits(hdl);
+        const totalBytes = Math.ceil(body.bits / 8);
+        const hdlBits = totalBytes * 8 - bitsize;
+        while (body.buf.length < totalBytes) body.buf.push(0);
+        const umc = encodeUmc(hdlBits);
+        const out = new Uint8Array(2 + umc.length + totalBytes + 2);
+        out[0] = totalBytes & 0xff;
+        out[1] = (totalBytes >>> 8) & 0xff;
+        out.set(umc, 2);
+        out.set(body.buf, 2 + umc.length);
+        const crc = odaCrc16(out.subarray(0, out.length - 2));
+        out[out.length - 2] = crc & 0xff;
+        out[out.length - 1] = (crc >>> 8) & 0xff;
+        return out;
+      };
+
+      const makeBlockHeader = (handle: number, name: string, owned: number[]): Uint8Array => {
+        const d = new Bw();
+        d.bot(49); d.rc(0x01); d.rc(handle); d.bs(0); d.bl(0); d.bit(true); d.bs(0);
+        for (let i = 0; i < 5; i += 1) d.bit(false);
+        d.bl(owned.length); d.bd(0); d.bd(0); d.bd(0); d.rc(0); d.bl(0); d.bs(0); d.bit(true); d.rc(0);
+        const s = new Bw();
+        s.tu(name); s.tu(''); s.tu('');
+        const h = new Bw();
+        h.rc(0x41); h.rc(0x01); h.rc(0x00); h.rc(0x00);
+        for (const oh of owned) { h.rc(0x41); h.rc(oh); }
+        h.rc(0x00); h.rc(0x00);
+        return packObj(d, s, h);
+      };
+      const makeLine = (handle: number, aci: number, x1: number, y1: number, x2: number, y2: number): Uint8Array => {
+        const d = new Bw();
+        d.bot(19); d.rc(0x01); d.rc(handle); d.bs(0); d.bit(false); d.u(2, 2); d.bl(0); d.bit(true);
+        d.bs(aci); d.bd(1.0); d.u(0, 2); d.u(0, 2); d.u(0, 2); d.rc(0);
+        d.bit(false); d.bit(false); d.bit(false); d.bs(0); d.rc(29);
+        d.bit(true); d.rd(x1); d.u(3, 2); d.rd(x2); d.rd(y1); d.u(3, 2); d.rd(y2);
+        d.bit(true); d.bit(true);
+        const h = new Bw();
+        h.rc(0x41); h.rc(0x10);
+        return packObj(d, null, h);
+      };
+
+      const objBc = (() => {
+        const d = new Bw();
+        d.bot(48); d.rc(0x01); d.rc(0x01); d.bs(0); d.bl(0); d.bit(true); d.bl(0);
+        const h = new Bw();
+        h.rc(0x00); h.rc(0x41); h.rc(0x1f); h.rc(0x41); h.rc(0x30);
+        return packObj(d, null, h);
+      })();
+      const objLc = (() => {
+        const d = new Bw();
+        d.bot(50); d.rc(0x01); d.rc(0x02); d.bs(0); d.bl(0); d.bit(true); d.bl(1);
+        const h = new Bw();
+        h.rc(0x00); h.rc(0x41); h.rc(0x10);
+        return packObj(d, null, h);
+      })();
+      const objL0 = (() => {
+        const d = new Bw();
+        d.bot(51); d.rc(0x01); d.rc(0x10); d.bs(0); d.bl(0); d.bit(true); d.bs(0); d.bs(0x0010);
+        d.bs(7); d.bl(0); d.rc(0);
+        const s = new Bw(); s.tu('0');
+        const h = new Bw(); h.rc(0x41); h.rc(0x02); h.rc(0x00); h.rc(0x00); h.rc(0x00);
+        return packObj(d, s, h);
+      })();
+      const objMs = makeBlockHeader(0x1f, '*Model_Space', [0x40, 0x41, 0x42, 0x43, 0x44]);
+      const objPs = makeBlockHeader(0x30, '*Paper_Space', []);
+      // Red box + diagonal so WebGL2 canvas pixel verification is crisp and unambiguous.
+      const l1 = makeLine(0x40, 1, 0, 0, 200, 0);
+      const l2 = makeLine(0x41, 1, 200, 0, 200, 200);
+      const l3 = makeLine(0x42, 1, 200, 200, 0, 200);
+      const l4 = makeLine(0x43, 1, 0, 200, 0, 0);
+      const l5 = makeLine(0x44, 1, 0, 0, 200, 200);
+
+      const PAGE_SIZE = 0x7400; // 29,696 B
+      const NUM_OBJ_PAGES = 9940; // 295,178,240 B = 295.18 MB (> 256 MiB)
+      const page0 = new Uint8Array(PAGE_SIZE);
+      let p0Cur = 0;
+      const putP0 = (b: Uint8Array): number => {
+        const off = p0Cur;
+        page0.set(b, p0Cur);
+        p0Cur += b.length;
+        return off;
+      };
+      const offLc = putP0(objLc);
+      const offL0 = putP0(objL0);
+      const offPs = putP0(objPs);
+      const offL1 = putP0(l1);
+      const offL2 = putP0(l2);
+      const offL3 = putP0(l3);
+      const offL4 = putP0(l4);
+      const offL5 = putP0(l5);
+
+      const tailBase = (NUM_OBJ_PAGES - 1) * PAGE_SIZE; // 295,148,544
+      const tailPage = new Uint8Array(PAGE_SIZE);
+      let tCur = 4; // off = 295,148,548
+      const putTail = (b: Uint8Array): number => {
+        const off = tailBase + tCur;
+        tailPage.set(b, tCur);
+        tCur += b.length;
+        return off;
+      };
+      const offBc = putTail(objBc);
+      const offMs = putTail(objMs);
+
+      // Build AcDb:Handles with 5-byte signed MC jumps (> 268 MB) + 0x00 microblock tail pad.
+      const pairs: Array<[number, number]> = [
+        [0x01, offBc],
+        [0x02, offLc],
+        [0x10, offL0],
+        [0x1f, offMs],
+        [0x30, offPs],
+        [0x40, offL1],
+        [0x41, offL2],
+        [0x42, offL3],
+        [0x43, offL4],
+        [0x44, offL5],
+      ];
+      const hbody: number[] = [];
+      let prevH = 0;
+      let prevO = 0;
+      for (const [h, o] of pairs) {
+        hbody.push(...encodeUmc(h - prevH), ...encodeMc(o - prevO));
+        prevH = h;
+        prevO = o;
+      }
+      hbody.push(0x00, 0x00);
+      const bsz = 2 + hbody.length;
+      const hsec = new Uint8Array(bsz + 2 + 4);
+      hsec[0] = (bsz >>> 8) & 0xff;
+      hsec[1] = bsz & 0xff;
+      hsec.set(hbody, 2);
+      const hcrc = odaCrc16(hsec.subarray(0, bsz));
+      hsec[bsz] = (hcrc >>> 8) & 0xff;
+      hsec[bsz + 1] = hcrc & 0xff;
+      hsec[bsz + 2] = 0x00;
+      hsec[bsz + 3] = 0x02;
+      const tcrc = odaCrc16(hsec.subarray(bsz + 2, bsz + 4));
+      hsec[bsz + 4] = (tcrc >>> 8) & 0xff;
+      hsec[bsz + 5] = tcrc & 0xff;
+
+      const hdrRaw = Buffer.from('NO_HEADER_SENTINEL_R22', 'ascii');
+      const hdrComp = encodeLz77Literals(hdrRaw);
+      const hdlComp = encodeLz77Literals(hsec);
+      const p0Comp = encodeLz77Literals(page0);
+      const zeroComp = encodeLz77ZeroPage(PAGE_SIZE);
+      const zeroCrc = odaAdler32(0, zeroComp);
+      const tailComp = encodeLz77Literals(tailPage);
+      const prevComp = encodeLz77ZeroPage(31744);
+
+      const chunks: Uint8Array[] = [];
+      let fileLen = 0x100;
+      const fileHeader = new Uint8Array(0x100);
+      Buffer.from('AC1024', 'ascii').copy(fileHeader, 0);
+      fileHeader[0x13] = 30;
+      chunks.push(fileHeader);
+
+      const pageMapBuf = new Uint8Array((NUM_OBJ_PAGES + 16) * 16);
+      const pmView = new DataView(pageMapBuf.buffer);
+      let pmOff = 0;
+
+      const infoBuf = new Uint8Array(20 + 4 * 96 + (NUM_OBJ_PAGES + 16) * 16);
+      const infoView = new DataView(infoBuf.buffer);
+      infoView.setUint32(0, 4, true);
+      let infoOff = 20;
+
+      const writeDataPage = (pid: number, secId: number, comp: Uint8Array, dataCrc: number, soff: number): number => {
+        const addr = fileLen;
+        const plain = new Uint8Array(32);
+        const dv = new DataView(plain.buffer);
+        dv.setUint32(0, 0x4163043b, true);
+        dv.setUint32(4, secId, true);
+        dv.setUint32(8, comp.length, true);
+        dv.setUint32(12, 32 + comp.length, true);
+        dv.setUint32(16, soff >>> 0, true);
+        dv.setUint32(20, Math.floor(soff / 0x100000000) >>> 0, true);
+        dv.setUint32(24, 0, true);
+        dv.setUint32(28, dataCrc, true);
+        const hdrCrc = odaAdler32(dataCrc, plain);
+        dv.setUint32(24, hdrCrc, true);
+        const mask = (0x4164536b ^ (addr >>> 0)) >>> 0;
+        const page = new Uint8Array(32 + comp.length);
+        const pdv = new DataView(page.buffer);
+        for (let k = 0; k < 8; k += 1) {
+          pdv.setUint32(k * 4, (dv.getUint32(k * 4, true) ^ mask) >>> 0, true);
+        }
+        page.set(comp, 32);
+        chunks.push(page);
+        fileLen += page.length;
+        pmView.setInt32(pmOff, pid, true);
+        pmView.setUint32(pmOff + 4, page.length, true);
+        pmOff += 8;
+        return addr;
+      };
+      const pushDescHeader = (name: string, secSize: number, numPages: number, maxDecomp: number, secId: number) => {
+        infoView.setUint32(infoOff, secSize >>> 0, true);
+        infoView.setUint32(infoOff + 4, Math.floor(secSize / 0x100000000) >>> 0, true);
+        infoView.setUint32(infoOff + 8, numPages, true);
+        infoView.setUint32(infoOff + 12, maxDecomp, true);
+        infoView.setUint32(infoOff + 16, 0, true);
+        infoView.setUint32(infoOff + 20, 2, true);
+        infoView.setUint32(infoOff + 24, secId, true);
+        infoView.setUint32(infoOff + 28, 0, true);
+        Buffer.from(name, 'ascii').copy(infoBuf, infoOff + 32);
+        infoOff += 96;
+      };
+      const pushPageRef = (pid: number, csz: number, soff: number) => {
+        infoView.setInt32(infoOff, pid, true);
+        infoView.setUint32(infoOff + 4, csz, true);
+        infoView.setUint32(infoOff + 8, soff >>> 0, true);
+        infoView.setUint32(infoOff + 12, Math.floor(soff / 0x100000000) >>> 0, true);
+        infoOff += 16;
+      };
+
+      let nextPid = 1;
+      const hdrPid = nextPid++;
+      writeDataPage(hdrPid, 1, hdrComp, odaAdler32(0, hdrComp), 0);
+      pushDescHeader('AcDb:Header', hdrRaw.length, 1, hdrRaw.length, 1);
+      pushPageRef(hdrPid, hdrComp.length, 0);
+
+      // Negative gap record
+      chunks.push(new Uint8Array(0x20).fill(0xdd));
+      fileLen += 0x20;
+      pmView.setInt32(pmOff, -1, true);
+      pmView.setUint32(pmOff + 4, 0x20, true);
+      pmOff += 24;
+
+      const hdlPid = nextPid++;
+      writeDataPage(hdlPid, 2, hdlComp, odaAdler32(0, hdlComp), 0);
+      pushDescHeader('AcDb:Handles', hsec.length, 1, hsec.length, 2);
+      pushPageRef(hdlPid, hdlComp.length, 0);
+
+      pushDescHeader('AcDb:AcDbObjects', NUM_OBJ_PAGES * PAGE_SIZE, NUM_OBJ_PAGES, PAGE_SIZE, 3);
+      const p0Pid = nextPid++;
+      const firstObjPageAddr = writeDataPage(p0Pid, 3, p0Comp, odaAdler32(0, p0Comp), 0);
+      pushPageRef(p0Pid, p0Comp.length, 0);
+      for (let i = 1; i < NUM_OBJ_PAGES - 1; i += 1) {
+        const pid = nextPid++;
+        const soff = i * PAGE_SIZE;
+        writeDataPage(pid, 3, zeroComp, zeroCrc, soff);
+        pushPageRef(pid, zeroComp.length, soff);
+      }
+      const tailPid = nextPid++;
+      writeDataPage(tailPid, 3, tailComp, odaAdler32(0, tailComp), tailBase);
+      pushPageRef(tailPid, tailComp.length, tailBase);
+
+      const prevPid = nextPid++;
+      writeDataPage(prevPid, 16, prevComp, odaAdler32(0, prevComp), 0);
+      pushDescHeader('AcDb:Preview', 31744, 1, 31744, 16);
+      pushPageRef(prevPid, prevComp.length, 0);
+
+      const infoRaw = infoBuf.subarray(0, infoOff);
+      const infoPid = nextPid++;
+      const infoComp = encodeLz77Literals(infoRaw);
+      const infoHdr = new Uint8Array(20);
+      const ihDv = new DataView(infoHdr.buffer);
+      ihDv.setUint32(0, 0x4163003b, true);
+      ihDv.setUint32(4, infoRaw.length, true);
+      ihDv.setUint32(8, infoComp.length, true);
+      ihDv.setUint32(12, 2, true);
+      ihDv.setUint32(16, odaAdler32(odaAdler32(0, infoHdr), infoComp), true);
+      chunks.push(infoHdr, infoComp);
+      fileLen += 20 + infoComp.length;
+      pmView.setInt32(pmOff, infoPid, true);
+      pmView.setUint32(pmOff + 4, 20 + infoComp.length, true);
+      pmOff += 8;
+
+      const mapRaw = pageMapBuf.subarray(0, pmOff);
+      const mapPid = nextPid++;
+      const mapAddr = fileLen;
+      const mapComp = encodeLz77Literals(mapRaw);
+      const mapHdr = new Uint8Array(20);
+      const mhDv = new DataView(mapHdr.buffer);
+      mhDv.setUint32(0, 0x41630e3b, true);
+      mhDv.setUint32(4, mapRaw.length, true);
+      mhDv.setUint32(8, mapComp.length, true);
+      mhDv.setUint32(12, 2, true);
+      mhDv.setUint32(16, odaAdler32(odaAdler32(0, mapHdr), mapComp), true);
+      chunks.push(mapHdr, mapComp);
+      fileLen += 20 + mapComp.length;
+
+      const mirrorAddr = fileLen;
+      const plainHdr = new Uint8Array(0x6c);
+      Buffer.from('AcFssFcAJMB\0', 'ascii').copy(plainHdr, 0);
+      const hDv = new DataView(plainHdr.buffer);
+      hDv.setUint32(0x28, 10, true);
+      hDv.setUint32(0x34, mirrorAddr >>> 0, true);
+      hDv.setUint32(0x38, Math.floor(mirrorAddr / 0x100000000) >>> 0, true);
+      hDv.setInt32(0x50, mapPid, true);
+      hDv.setUint32(0x54, (mapAddr - 0x100) >>> 0, true);
+      hDv.setInt32(0x5c, infoPid, true);
+      hDv.setUint32(0x60, 4, true);
+      hDv.setUint32(0x68, ieeeCrc32(plainHdr), true);
+      const masked108 = unmaskR2004Header(plainHdr);
+      fileHeader.set(masked108, 0x80);
+      chunks.push(masked108);
+
+      return { buf: Buffer.concat(chunks), firstObjPageAddr };
+    };
+
+    const { buf: dwg295, firstObjPageAddr } = buildR22Over256MiBDwg();
+    await page.goto('/');
+
+    // 1. Upload >256 MiB relocated incremental AC1024 DWG and verify WebGL2 rendering + tabs.
+    await uploadBuffer(page, 'r22_relocated_295mb.dwg', dwg295);
+    await waitForDrawingSettled(page, 'r22_relocated_295mb.dwg');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+    await expect(page.locator('[data-testid="layout-switcher"] button')).toHaveCount(2);
+    const modelRegion = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+    expect(modelRegion.redCount).toBeGreaterThan(80);
+
+    // 2. Wipe primary header -> automatic secondHeaderAddr mirror recovery renders cleanly!
+    const mirrorDwg = Buffer.from(dwg295);
+    mirrorDwg.fill(0x55, 0x80, 0xec);
+    await uploadBuffer(page, 'r22_mirror_recovery.dwg', mirrorDwg);
+    await waitForDrawingSettled(page, 'r22_mirror_recovery.dwg');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+    const mirrorRegion = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
+    expect(mirrorRegion.redCount).toBeGreaterThan(80);
+
+    // 3. 1-bit literal payload flip -> Fail-Closed 400 Bad Request via dataChecksum!
+    const lz77HdrLen = 1 + Math.ceil((0x7400 - 18) / 255);
+    const corruptDwg = Buffer.from(dwg295);
+    const flipIdx = firstObjPageAddr + 32 + lz77HdrLen + 8;
+    corruptDwg[flipIdx] = (corruptDwg[flipIdx] ?? 0) ^ 0x01;
+    const rejectResp = await page.request.post('/api/v1/drawings', {
+      multipart: {
+        file: {
+          name: 'r22_corrupt_data_crc.dwg',
+          mimeType: 'application/octet-stream',
+          buffer: corruptDwg,
+        },
+      },
+    });
+    expect(rejectResp.status()).toBe(400);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

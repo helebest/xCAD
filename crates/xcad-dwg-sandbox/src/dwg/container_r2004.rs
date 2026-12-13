@@ -21,6 +21,56 @@ const PAGE_HEADER_XOR_BASE: u32 = 0x4164_536B;
 const MAX_SECTION_DESCRIPTORS: usize = 1024;
 const MAX_PAGES_PER_SECTION: usize = 65_536;
 
+/// Standard reflected IEEE 802.3 CRC-32 lookup table (`0xEDB88320`).
+const IEEE_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+/// Computes the standard IEEE 802.3 CRC-32 (`0xEDB88320`, init `0xFFFFFFFF`, final XOR `0xFFFFFFFF`).
+#[must_use]
+pub fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = (crc >> 8) ^ IEEE_CRC32_TABLE[((crc as u8) ^ b) as usize];
+    }
+    !crc
+}
+
+/// Computes the ODA R2004+ Adler-32 variant checksum (`mod 0xFFF1`, `0x15B0` block stride)
+/// used on system pages (`0x41630E3B`, `0x4163003B`) and data pages (`0x4163043B`).
+#[must_use]
+pub fn oda_adler32(seed: u32, data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 0xFFF1;
+    const NMAX: usize = 0x15B0;
+    let mut s1 = seed & 0xFFFF;
+    let mut s2 = (seed >> 16) & 0xFFFF;
+    for chunk in data.chunks(NMAX) {
+        for &b in chunk {
+            s1 += u32::from(b);
+            s2 += s1;
+        }
+        s1 %= MOD_ADLER;
+        s2 %= MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
 /// Unmasks the 128-byte R2004+ file header block at offset `0x80..0x100` using the standard LCG stream.
 #[must_use]
 pub fn unmask_r2004_header(encrypted: &[u8]) -> Vec<u8> {
@@ -235,12 +285,21 @@ pub(crate) fn decompress_r2004_lz77_with_deadline(
             )));
         }
 
-        // Byte-by-byte copy preserves overlapping run-length repetition (`comp_offset < comp_bytes`).
-        for i in dst_pos..end {
-            if (i & 0xFFFF) == 0 {
+        // Preserve overlapping run-length repetition (`comp_offset < comp_bytes`), fast-pathing
+        // `comp_offset == 1` byte fills (`memset`) for large zero/constant runs.
+        if comp_offset == 1 {
+            if comp_bytes >= 0x10000 {
                 check_deadline(deadline, "R2004+ LZ77 back-reference copy")?;
             }
-            dst[i] = dst[i - comp_offset];
+            let fill_byte = dst[dst_pos - 1];
+            dst[dst_pos..end].fill(fill_byte);
+        } else {
+            for i in dst_pos..end {
+                if (i & 0xFFFF) == 0 {
+                    check_deadline(deadline, "R2004+ LZ77 back-reference copy")?;
+                }
+                dst[i] = dst[i - comp_offset];
+            }
         }
         dst_pos = end;
 
@@ -289,6 +348,102 @@ struct SectionDescriptor {
     pages: Vec<SectionPageRef>,
 }
 
+#[derive(Default, Clone, Copy, Debug)]
+struct ChecksumPolicyState {
+    authenticated: bool,
+    saw_zero_data_page: bool,
+    saw_nonzero_data_page: bool,
+}
+
+fn validate_r2004_header_108(encrypted_108: &[u8]) -> Option<(Vec<u8>, bool)> {
+    if encrypted_108.len() < 0x6C {
+        return None;
+    }
+    let plain = unmask_r2004_header(&encrypted_108[..0x6C]);
+    if &plain[0..12] != b"AcFssFcAJMB\0" {
+        return None;
+    }
+    let stored_crc = read_u32_le(&plain, 0x68).ok()?;
+    if stored_crc != 0 {
+        let mut zeroed = plain.clone();
+        zeroed[0x68..0x6C].fill(0);
+        if ieee_crc32(&zeroed) != stored_crc {
+            return None;
+        }
+        Some((plain, true))
+    } else {
+        Some((plain, false))
+    }
+}
+
+fn resolve_r2004_header(bytes: &[u8]) -> Result<(Vec<u8>, bool), SandboxError> {
+    if let Some(valid) = validate_r2004_header_108(&bytes[0x80..0xEC]) {
+        return Ok(valid);
+    }
+
+    // Primary header failed magic or IEEE CRC-32; probe trailing mirror via `secondHeaderAddr`
+    // and standard `EOF - 0x6C` / `EOF - 0x80` fallback offsets.
+    let primary_plain = unmask_r2004_header(&bytes[0x80..0xEC]);
+    let primary_had_crc = read_u32_le(&primary_plain, 0x68).unwrap_or(0) != 0;
+    let second_hdr_addr = read_u64_le(&primary_plain, 0x34)
+        .ok()
+        .and_then(|v| usize::try_from(v).ok());
+
+    let mut candidates = [None; 3];
+    let mut n = 0usize;
+    let mut push_cand = |off_opt: Option<usize>| {
+        if let Some(off) = off_opt {
+            if off >= 0x100
+                && off.checked_add(0x6C).is_some_and(|end| end <= bytes.len())
+                && !candidates[..n].contains(&Some(off))
+            {
+                candidates[n] = Some(off);
+                n += 1;
+            }
+        }
+    };
+    push_cand(second_hdr_addr);
+    push_cand(bytes.len().checked_sub(0x6C));
+    push_cand(bytes.len().checked_sub(0x80));
+
+    for off in candidates[..n].iter().flatten() {
+        if let Some((mirror_plain, mirror_has_crc)) =
+            validate_r2004_header_108(&bytes[*off..*off + 0x6C])
+        {
+            if !primary_had_crc || mirror_has_crc {
+                return Ok((mirror_plain, mirror_has_crc));
+            }
+        }
+    }
+
+    Err(SandboxError::MalformedInput(
+        "R2004+ file header validation failed (invalid AcFssFcAJMB magic or IEEE CRC-32 in primary and mirror headers)"
+            .into(),
+    ))
+}
+
+fn verify_system_page_checksum(
+    bytes: &[u8],
+    page_addr: usize,
+    comp_end: usize,
+    require_auth: bool,
+    page_name: &str,
+) -> Result<bool, SandboxError> {
+    let stored = read_u32_le(bytes, page_addr + 16)?;
+    if stored != 0 || require_auth {
+        let mut hdr0 = [0u8; 20];
+        hdr0.copy_from_slice(&bytes[page_addr..page_addr + 20]);
+        hdr0[16..20].fill(0);
+        let expected = oda_adler32(oda_adler32(0, &hdr0), &bytes[page_addr + 20..comp_end]);
+        if stored != expected {
+            return Err(SandboxError::MalformedInput(format!(
+                "R2004+ {page_name} system page checksum mismatch (stored=0x{stored:08x}, computed=0x{expected:08x})"
+            )));
+        }
+    }
+    Ok(stored != 0)
+}
+
 /// Unpacks an `AC1018`–`AC1032` paginated DWG container into normalized logical sections.
 pub fn unpack_r2004(
     bytes: &[u8],
@@ -296,6 +451,17 @@ pub fn unpack_r2004(
     max_decomp_bytes: usize,
     deadline: Option<Instant>,
 ) -> Result<DwgContainer, SandboxError> {
+    unpack_r2004_verified(bytes, release, max_decomp_bytes, deadline).map(|(c, _)| c)
+}
+
+/// Unpacks an `AC1018`–`AC1032` paginated DWG container and returns `(container, authenticated_checksums)`
+/// indicating whether the container carried authenticated non-zero R2004 checksums.
+pub(crate) fn unpack_r2004_verified(
+    bytes: &[u8],
+    release: DwgRelease,
+    max_decomp_bytes: usize,
+    deadline: Option<Instant>,
+) -> Result<(DwgContainer, bool), SandboxError> {
     check_deadline(deadline, "R2004+ container header")?;
     if bytes.len() < 0x100 {
         return Err(SandboxError::MalformedInput(
@@ -312,12 +478,7 @@ pub fn unpack_r2004(
         ));
     }
 
-    let decrypted = unmask_r2004_header(&bytes[0x80..0x100]);
-    if decrypted.len() < 0x6C || &decrypted[0..8] != b"AcFssFcA" {
-        return Err(SandboxError::MalformedInput(
-            "R2004+ file header decryption failed (missing AcFssFcA signature)".into(),
-        ));
-    }
+    let (decrypted, header_has_crc) = resolve_r2004_header(bytes)?;
 
     let section_map_id = read_i32_le(&decrypted, 0x50)?;
     let section_map_rel = read_u64_le(&decrypted, 0x54)?;
@@ -364,6 +525,13 @@ pub fn unpack_r2004(
             "R2004+ Section Page Map compressed payload extends past EOF".into(),
         ));
     }
+    let map_has_crc = verify_system_page_checksum(
+        bytes,
+        map_addr,
+        map_data_end,
+        header_has_crc,
+        "Section Page Map",
+    )?;
     if map_decomp_size == 0 || map_decomp_size > max_decomp_bytes.min(64 * 1024 * 1024) {
         return Err(SandboxError::MemoryLimitExceeded(format!(
             "R2004+ Section Page Map decompressed size {map_decomp_size} exceeds budget"
@@ -470,6 +638,13 @@ pub fn unpack_r2004(
             "R2004+ Section Info payload extends past EOF".into(),
         ));
     }
+    let info_has_crc = verify_system_page_checksum(
+        bytes,
+        info_addr,
+        info_data_end,
+        header_has_crc || map_has_crc,
+        "Section Info",
+    )?;
     let scratch_overhead = page_map
         .len()
         .saturating_mul(std::mem::size_of::<(i32, PageMapEntry)>());
@@ -583,6 +758,11 @@ pub fn unpack_r2004(
     let mut handles_section = Vec::new();
     let mut objects_section = Vec::new();
     let mut template_section = Vec::new();
+    let mut checksum_policy = ChecksumPolicyState {
+        authenticated: header_has_crc || map_has_crc || info_has_crc,
+        saw_zero_data_page: false,
+        saw_nonzero_data_page: false,
+    };
 
     for desc in &descriptors {
         check_deadline(deadline, "R2004+ section reassembly")?;
@@ -604,12 +784,13 @@ pub fn unpack_r2004(
             continue;
         };
 
-        let section_bytes = reassemble_section(
+        let section_bytes = reassemble_section_checked(
             bytes,
             desc,
             &page_map,
             max_decomp_bytes.saturating_sub(total_budget_used),
             deadline,
+            &mut checksum_policy,
         )?;
         total_budget_used = total_budget_used.saturating_add(section_bytes.capacity());
         *slot = section_bytes;
@@ -622,24 +803,49 @@ pub fn unpack_r2004(
         ));
     }
 
-    Ok(DwgContainer {
-        release,
-        maint_version,
-        codepage,
-        header_section,
-        classes_section,
-        handles_section,
-        objects_section,
-        template_section,
-    })
+    let authenticated_checksums =
+        checksum_policy.authenticated || checksum_policy.saw_nonzero_data_page;
+    Ok((
+        DwgContainer {
+            release,
+            maint_version,
+            codepage,
+            header_section,
+            classes_section,
+            handles_section,
+            objects_section,
+            template_section,
+        },
+        authenticated_checksums,
+    ))
 }
 
+#[cfg(test)]
 fn reassemble_section(
     file_bytes: &[u8],
     desc: &SectionDescriptor,
     page_map: &HashMap<i32, PageMapEntry>,
     remaining_budget: usize,
     deadline: Option<Instant>,
+) -> Result<Vec<u8>, SandboxError> {
+    let mut policy = ChecksumPolicyState::default();
+    reassemble_section_checked(
+        file_bytes,
+        desc,
+        page_map,
+        remaining_budget,
+        deadline,
+        &mut policy,
+    )
+}
+
+fn reassemble_section_checked(
+    file_bytes: &[u8],
+    desc: &SectionDescriptor,
+    page_map: &HashMap<i32, PageMapEntry>,
+    remaining_budget: usize,
+    deadline: Option<Instant>,
+    checksum_policy: &mut ChecksumPolicyState,
 ) -> Result<Vec<u8>, SandboxError> {
     if desc.pages.is_empty() || desc.size == 0 {
         return Ok(Vec::new());
@@ -736,18 +942,62 @@ fn reassemble_section(
         }
 
         let payload_start = addr + 32;
-        if desc.compressed == 2 {
-            let payload_end = payload_start.checked_add(data_size).ok_or_else(|| {
-                SandboxError::MalformedInput("compressed page size overflow".into())
-            })?;
-            if payload_end > file_bytes.len() {
+        let payload_crc_end = payload_start
+            .checked_add(data_size)
+            .ok_or_else(|| SandboxError::MalformedInput("data page size overflow".into()))?;
+        if payload_crc_end > file_bytes.len() {
+            return Err(SandboxError::MalformedInput(format!(
+                "section {} page {pnum} payload (0x{payload_start:x}..0x{payload_crc_end:x}) exceeds EOF",
+                desc.name
+            )));
+        }
+
+        // Verify two-level ODA Adler-32 data & header checksums (`hdr[7]` & `hdr[6]`).
+        // All-zero `(0, 0)` checksums are accepted only in unauthenticated synthetic fixtures;
+        // mixed zero/non-zero streams or any 1-bit mismatch fail closed.
+        let stored_hdr_crc = hdr[6];
+        let stored_data_crc = hdr[7];
+        if stored_hdr_crc == 0 && stored_data_crc == 0 {
+            if checksum_policy.authenticated || checksum_policy.saw_nonzero_data_page {
                 return Err(SandboxError::MalformedInput(format!(
-                    "section {} page {pnum} compressed payload (0x{payload_start:x}..0x{payload_end:x}) exceeds EOF",
+                    "section {} page {pnum} missing required R2004+ data/header checksum in authenticated container",
                     desc.name
                 )));
             }
+            checksum_policy.saw_zero_data_page = true;
+        } else {
+            if checksum_policy.saw_zero_data_page {
+                return Err(SandboxError::MalformedInput(format!(
+                    "section {} page {pnum} mixed zero and non-zero R2004+ data page checksums",
+                    desc.name
+                )));
+            }
+            checksum_policy.saw_nonzero_data_page = true;
+            checksum_policy.authenticated = true;
+            let calc_data_crc = oda_adler32(0, &file_bytes[payload_start..payload_crc_end]);
+            if stored_data_crc != calc_data_crc {
+                return Err(SandboxError::MalformedInput(format!(
+                    "section {} page {pnum} dataChecksum mismatch (stored=0x{stored_data_crc:08x}, computed=0x{calc_data_crc:08x})",
+                    desc.name
+                )));
+            }
+            let mut plain_hdr = [0u8; 32];
+            for (k, &w) in hdr.iter().enumerate() {
+                let word = if k == 6 { 0 } else { w };
+                plain_hdr[k * 4..(k + 1) * 4].copy_from_slice(&word.to_le_bytes());
+            }
+            let calc_hdr_crc = oda_adler32(calc_data_crc, &plain_hdr);
+            if stored_hdr_crc != calc_hdr_crc {
+                return Err(SandboxError::MalformedInput(format!(
+                    "section {} page {pnum} headerChecksum mismatch (stored=0x{stored_hdr_crc:08x}, computed=0x{calc_hdr_crc:08x})",
+                    desc.name
+                )));
+            }
+        }
+
+        if desc.compressed == 2 {
             let written = decompress_r2004_lz77_with_deadline(
-                &file_bytes[payload_start..payload_end],
+                &file_bytes[payload_start..payload_crc_end],
                 &mut page_buf,
                 0,
                 deadline,
@@ -782,24 +1032,29 @@ fn reassemble_section(
         intervals.push((start_offset, dst_end));
     }
 
-    if is_handles {
-        intervals.sort_unstable_by_key(|&(start, _)| start);
-        let mut covered_end = 0usize;
-        for (start, end) in intervals {
+    intervals.sort_unstable_by_key(|&(start, _)| start);
+    let mut covered_end = 0usize;
+    for (start, end) in intervals {
+        if is_handles {
             if start != covered_end {
                 return Err(SandboxError::MalformedInput(format!(
                     "section {} page coverage gap or overlap (expected 0x{covered_end:x}, got 0x{start:x})",
                     desc.name
                 )));
             }
-            covered_end = end;
-        }
-        if covered_end != desc.size {
+        } else if start < covered_end {
             return Err(SandboxError::MalformedInput(format!(
-                "section {} incomplete page coverage ({covered_end} != {})",
-                desc.name, desc.size
+                "section {} page overlap (prev_end=0x{covered_end:x}, next_start=0x{start:x})",
+                desc.name
             )));
         }
+        covered_end = covered_end.max(end);
+    }
+    if is_handles && covered_end != desc.size {
+        return Err(SandboxError::MalformedInput(format!(
+            "section {} incomplete page coverage ({covered_end} != {})",
+            desc.name, desc.size
+        )));
     }
 
     Ok(out)
@@ -1339,5 +1594,343 @@ pub(crate) mod tests {
         let err_map = reassemble_section(&file, &uncomp_desc, &page_map, 4096, None)
             .expect_err("uncompressed page shorter in page-map slot must fail");
         assert!(matches!(err_map, SandboxError::MalformedInput(_)));
+    }
+
+    pub(crate) fn encode_r2004_lz77_zero_page(len: usize) -> Vec<u8> {
+        assert!(len >= 4, "zero page requires >= 4 bytes");
+        // 4 literal zero bytes (`0x01, 0, 0, 0, 0`), then medium back-references (dist = 1, max
+        // match length per token = 2 + 31 + 255*k) to reach `len`, ending with `0x11`.
+        let mut out = vec![0x01, 0x00, 0x00, 0x00, 0x00];
+        let mut rem = len - 4;
+        while rem > 0 {
+            if rem <= 33 {
+                if rem >= 3 {
+                    // Medium match opcode 0x20 | (rem - 2), 2-byte offset (0, 0) => dist = 1, trail lit = 0
+                    out.push(0x20 | ((rem - 2) as u8));
+                    out.push(0x00);
+                    out.push(0x00);
+                    rem = 0;
+                } else {
+                    // Short literal run for 1..=2 trailing zeros via 1-byte dist=1 match isn't
+                    // possible (< 3); instead, backtrack is handled below by keeping `rem >= 3`.
+                    unreachable!();
+                }
+            } else {
+                // Keep at least 3 bytes if splitting, or emit whole `rem` in one extended medium match!
+                out.push(0x20); // extended match length: base = 2 + 0x1F = 33
+                let mut extra = rem - 33;
+                while extra > 0xFF {
+                    out.push(0x00);
+                    extra -= 0xFF;
+                }
+                out.push(extra as u8);
+                out.push(0x00); // offset low (dist = 1, lit_len = 0)
+                out.push(0x00); // offset high
+                rem = 0;
+            }
+        }
+        out.push(0x11);
+        out
+    }
+
+    pub(crate) fn build_authenticated_r2004_container(
+        sections: &[(&str, Vec<u8>)],
+        append_mirror: bool,
+    ) -> (Vec<u8>, usize, usize, usize) {
+        let mut file = vec![0u8; 0x100];
+        file[0..6].copy_from_slice(b"AC1024");
+        file[0x12] = 0;
+        file[0x13..0x15].copy_from_slice(&30u16.to_le_bytes());
+
+        let mut page_map_raw = Vec::new();
+        let mut info_raw = Vec::new();
+        info_raw.extend_from_slice(&(sections.len() as u32).to_le_bytes());
+        info_raw.extend_from_slice(&[0u8; 16]);
+
+        let mut first_data_page_addr = 0usize;
+        let mut next_page_id: i32 = 1;
+        for (idx, (name, payload)) in sections.iter().enumerate() {
+            let comp = encode_r2004_lz77_literals(payload);
+            let addr = file.len();
+            if idx == 0 {
+                first_data_page_addr = addr;
+            }
+            let page_id = next_page_id;
+            next_page_id += 1;
+
+            let data_crc = oda_adler32(0, &comp);
+            let mut hdr_words: [u32; 8] = [
+                DATA_PAGE_MAGIC,
+                (idx + 1) as u32,
+                comp.len() as u32,
+                (32 + comp.len()) as u32,
+                0,
+                0,
+                0, // headerChecksum zeroed for computation
+                data_crc,
+            ];
+            let mut plain_hdr = [0u8; 32];
+            for (k, w) in hdr_words.iter().enumerate() {
+                plain_hdr[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
+            }
+            hdr_words[6] = oda_adler32(data_crc, &plain_hdr);
+
+            let sec_mask = PAGE_HEADER_XOR_BASE ^ (addr as u32);
+            for w in hdr_words {
+                file.extend_from_slice(&(w ^ sec_mask).to_le_bytes());
+            }
+            file.extend_from_slice(&comp);
+            let total_page_bytes = (32 + comp.len()) as u32;
+            page_map_raw.extend_from_slice(&page_id.to_le_bytes());
+            page_map_raw.extend_from_slice(&total_page_bytes.to_le_bytes());
+
+            info_raw.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            info_raw.extend_from_slice(&1u32.to_le_bytes());
+            info_raw.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            info_raw.extend_from_slice(&0u32.to_le_bytes());
+            info_raw.extend_from_slice(&2u32.to_le_bytes());
+            info_raw.extend_from_slice(&((idx + 1) as u32).to_le_bytes());
+            info_raw.extend_from_slice(&0u32.to_le_bytes());
+            let mut name_buf = [0u8; 64];
+            name_buf[..name.len()].copy_from_slice(name.as_bytes());
+            info_raw.extend_from_slice(&name_buf);
+            info_raw.extend_from_slice(&page_id.to_le_bytes());
+            info_raw.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            info_raw.extend_from_slice(&0u64.to_le_bytes());
+        }
+
+        // Write Section Info with authentic oda_adler32 checksum.
+        let info_page_id = next_page_id;
+        next_page_id += 1;
+        let info_addr = file.len();
+        let info_comp = encode_r2004_lz77_literals(&info_raw);
+        let mut info_hdr = [0u8; 20];
+        info_hdr[0..4].copy_from_slice(&SECTION_INFO_MAGIC.to_le_bytes());
+        info_hdr[4..8].copy_from_slice(&(info_raw.len() as u32).to_le_bytes());
+        info_hdr[8..12].copy_from_slice(&(info_comp.len() as u32).to_le_bytes());
+        info_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let info_crc = oda_adler32(oda_adler32(0, &info_hdr), &info_comp);
+        info_hdr[16..20].copy_from_slice(&info_crc.to_le_bytes());
+        file.extend_from_slice(&info_hdr);
+        file.extend_from_slice(&info_comp);
+        let info_total = (20 + info_comp.len()) as u32;
+        page_map_raw.extend_from_slice(&info_page_id.to_le_bytes());
+        page_map_raw.extend_from_slice(&info_total.to_le_bytes());
+
+        // Write Section Page Map with authentic oda_adler32 checksum.
+        let map_page_id = next_page_id;
+        let map_addr = file.len();
+        let map_comp = encode_r2004_lz77_literals(&page_map_raw);
+        let mut map_hdr = [0u8; 20];
+        map_hdr[0..4].copy_from_slice(&SYSTEM_PAGE_MAP_MAGIC.to_le_bytes());
+        map_hdr[4..8].copy_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
+        map_hdr[8..12].copy_from_slice(&(map_comp.len() as u32).to_le_bytes());
+        map_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let map_crc = oda_adler32(oda_adler32(0, &map_hdr), &map_comp);
+        map_hdr[16..20].copy_from_slice(&map_crc.to_le_bytes());
+        file.extend_from_slice(&map_hdr);
+        file.extend_from_slice(&map_comp);
+
+        let second_hdr_addr = if append_mirror {
+            file.len() as u64
+        } else {
+            0u64
+        };
+        let mut plain_hdr = vec![0u8; 0x6C];
+        plain_hdr[0..12].copy_from_slice(b"AcFssFcAJMB\0");
+        plain_hdr[0x34..0x3C].copy_from_slice(&second_hdr_addr.to_le_bytes());
+        plain_hdr[0x50..0x54].copy_from_slice(&map_page_id.to_le_bytes());
+        plain_hdr[0x54..0x5C].copy_from_slice(&((map_addr as u64) - 0x100).to_le_bytes());
+        plain_hdr[0x5C..0x60].copy_from_slice(&info_page_id.to_le_bytes());
+        plain_hdr[0x60..0x64].copy_from_slice(&(map_page_id + 10).to_le_bytes());
+        let hdr_crc = ieee_crc32(&plain_hdr);
+        plain_hdr[0x68..0x6C].copy_from_slice(&hdr_crc.to_le_bytes());
+        let masked_108 = unmask_r2004_header(&plain_hdr);
+        file[0x80..0xEC].copy_from_slice(&masked_108);
+        if append_mirror {
+            file.extend_from_slice(&masked_108);
+        }
+        (file, first_data_page_addr, info_addr, map_addr)
+    }
+
+    #[test]
+    fn r22_oda_adler32_and_ieee_crc32_match_known_vectors() {
+        assert_eq!(ieee_crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(oda_adler32(0, b""), 0);
+        // Verify multi-block (> 0x15B0) stride avoids u32 overflow and matches byte-by-byte mod.
+        let big = vec![0xFFu8; 12_000];
+        let mut s1 = 0u32;
+        let mut s2 = 0u32;
+        for &b in &big {
+            s1 = (s1 + u32::from(b)) % 0xFFF1;
+            s2 = (s2 + s1) % 0xFFF1;
+        }
+        assert_eq!(oda_adler32(0, &big), (s2 << 16) | s1);
+
+        // Zero-run LZ77 encoder roundtrip for 29,696-byte page.
+        let comp = encode_r2004_lz77_zero_page(0x7400);
+        assert!(comp.len() < 160, "zero-run page must be ultra-compact");
+        let mut out = vec![0xAAu8; 0x7400];
+        let written = decompress_r2004_lz77(&comp, &mut out, 0).expect("decompress zero page");
+        assert_eq!(written, 0x7400);
+        assert!(out.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn r22_r2004_checksums_fail_closed_and_second_header_mirror_recovers() {
+        let sections = [
+            ("AcDb:Header", b"AUTH_HEADER_PAYLOAD_0001".to_vec()),
+            ("AcDb:Handles", b"AUTH_HANDLES_PAYLOAD_002".to_vec()),
+            ("AcDb:AcDbObjects", b"AUTH_OBJECTS_PAYLOAD_003".to_vec()),
+        ];
+        let (clean, data_addr, info_addr, map_addr) =
+            build_authenticated_r2004_container(&sections, true);
+
+        // 1. Clean authenticated container unpacks cleanly with `authenticated_checksums = true`.
+        let (unpacked, authenticated) =
+            unpack_r2004_verified(&clean, DwgRelease::R2010, DEFAULT_MAX_DECOMP_BYTES, None)
+                .expect("authenticated container must unpack");
+        assert!(authenticated);
+        assert_eq!(unpacked.objects_section, sections[2].1);
+
+        // 2. Corrupt primary 0x80..0xEC header magic -> recovers from secondHeaderAddr mirror!
+        let mut bad_pri_magic = clean.clone();
+        bad_pri_magic[0x80] ^= 0xFF;
+        let (rec1, auth1) = unpack_r2004_verified(
+            &bad_pri_magic,
+            DwgRelease::R2010,
+            DEFAULT_MAX_DECOMP_BYTES,
+            None,
+        )
+        .expect("primary magic corruption must recover via secondHeaderAddr mirror");
+        assert!(auth1);
+        assert_eq!(rec1.objects_section, sections[2].1);
+
+        // 3. Wipe ENTIRE primary 0x80..0xEC header (including secondHeaderAddr) -> recovers via EOF - 0x6C fallback!
+        let mut wiped_pri = clean.clone();
+        wiped_pri[0x80..0xEC].fill(0xAA);
+        let (rec2, auth2) = unpack_r2004_verified(
+            &wiped_pri,
+            DwgRelease::R2010,
+            DEFAULT_MAX_DECOMP_BYTES,
+            None,
+        )
+        .expect("wiped primary header must recover via EOF-0x6C mirror fallback");
+        assert!(auth2);
+        assert_eq!(rec2.header_section, sections[0].1);
+
+        // 4. Corrupt BOTH primary and mirror -> Fail-Closed MalformedInput.
+        let mut both_bad = wiped_pri.clone();
+        let last = both_bad.len() - 1;
+        both_bad[last] ^= 0x01;
+        assert!(matches!(
+            unpack_r2004_verified(&both_bad, DwgRelease::R2010, DEFAULT_MAX_DECOMP_BYTES, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 5. Corrupt 1 bit of a literal byte inside data page payload (LZ77 written == expected_len!)
+        //    -> Fail-Closed MalformedInput via dataChecksum!
+        let mut bad_lit = clean.clone();
+        bad_lit[data_addr + 32 + 4] ^= 0x01;
+        assert!(matches!(
+            unpack_r2004_verified(&bad_lit, DwgRelease::R2010, DEFAULT_MAX_DECOMP_BYTES, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 6. Corrupt 1 bit in data page headerChecksum (hdr[6]) -> Fail-Closed!
+        let mut bad_dhdr = clean.clone();
+        bad_dhdr[data_addr + 24] ^= 0x01;
+        assert!(matches!(
+            unpack_r2004_verified(&bad_dhdr, DwgRelease::R2010, DEFAULT_MAX_DECOMP_BYTES, None),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 7. Zero out hdr[6] & hdr[7] on one data page inside authenticated container -> Fail-Closed!
+        let mut zeroed_page_crc = clean.clone();
+        let mask = PAGE_HEADER_XOR_BASE ^ (data_addr as u32);
+        zeroed_page_crc[data_addr + 24..data_addr + 28].copy_from_slice(&mask.to_le_bytes());
+        zeroed_page_crc[data_addr + 28..data_addr + 32].copy_from_slice(&mask.to_le_bytes());
+        assert!(matches!(
+            unpack_r2004_verified(
+                &zeroed_page_crc,
+                DwgRelease::R2010,
+                DEFAULT_MAX_DECOMP_BYTES,
+                None
+            ),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 8. Corrupt 1 bit in Section Info system page checksum -> Fail-Closed!
+        let mut bad_info_crc = clean.clone();
+        bad_info_crc[info_addr + 16] ^= 0x01;
+        assert!(matches!(
+            unpack_r2004_verified(
+                &bad_info_crc,
+                DwgRelease::R2010,
+                DEFAULT_MAX_DECOMP_BYTES,
+                None
+            ),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 9. Corrupt 1 bit in Section Page Map system page checksum -> Fail-Closed!
+        let mut bad_map_crc = clean.clone();
+        bad_map_crc[map_addr + 16] ^= 0x01;
+        assert!(matches!(
+            unpack_r2004_verified(
+                &bad_map_crc,
+                DwgRelease::R2010,
+                DEFAULT_MAX_DECOMP_BYTES,
+                None
+            ),
+            Err(SandboxError::MalformedInput(_))
+        ));
+    }
+
+    #[test]
+    fn r22_reassemble_section_rejects_overlapping_pages_on_core_sections() {
+        let mut file = vec![0u8; 0x100];
+        let mut page_map = HashMap::new();
+        for pid in 1..=2i32 {
+            let addr = file.len();
+            let comp = encode_r2004_lz77_literals(&[pid as u8; 32]);
+            let sec_mask = PAGE_HEADER_XOR_BASE ^ (addr as u32);
+            let hdr_words: [u32; 8] = [DATA_PAGE_MAGIC, 1, comp.len() as u32, 32, 0, 0, 0, 0];
+            for w in hdr_words {
+                file.extend_from_slice(&(w ^ sec_mask).to_le_bytes());
+            }
+            file.extend_from_slice(&comp);
+            page_map.insert(
+                pid,
+                PageMapEntry {
+                    address: addr as u64,
+                    size: (32 + comp.len()) as u32,
+                },
+            );
+        }
+        // Page 1 covers [0..32), Page 2 covers [16..48) -> overlaps by 16 bytes!
+        let overlap_desc = SectionDescriptor {
+            name: "AcDb:AcDbObjects".to_string(),
+            size: 64,
+            max_decomp_size: 32,
+            compressed: 2,
+            pages: vec![
+                SectionPageRef {
+                    page_number: 1,
+                    _comp_size: 32,
+                    start_offset: 0,
+                },
+                SectionPageRef {
+                    page_number: 2,
+                    _comp_size: 32,
+                    start_offset: 16,
+                },
+            ],
+        };
+        let mut state = ChecksumPolicyState::default();
+        assert!(matches!(
+            reassemble_section_checked(&file, &overlap_desc, &page_map, 4096, None, &mut state),
+            Err(SandboxError::MalformedInput(_))
+        ));
     }
 }
