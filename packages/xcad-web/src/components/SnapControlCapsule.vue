@@ -148,8 +148,8 @@ const popoverCollisionPadding = computed(() => {
       right: 12,
     };
   }
-  if (props.hasRightPanelOpen && viewportWidth.value >= 760) {
-    return { top: 68, bottom: 12, left: 76, right: 352 };
+  if (props.hasRightPanelOpen && viewportWidth.value >= 776) {
+    return { top: 68, bottom: 12, left: 76, right: 368 };
   }
   return { top: 68, bottom: 12, left: 76, right: 12 };
 });

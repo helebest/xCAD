@@ -1009,11 +1009,14 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(bar.get('[data-testid="snap-kind-badge"]').text()).toBe('象限点');
     expect(slot.find('svg').exists()).toBe(true);
 
-    // Base point set/clear announces via polite live region
+    // Base point set/clear announces via polite live region, while F3 OFF takes priority when clearing base simultaneously
     await bar.setProps({ hasSnapBasePoint: true });
     expect(bar.get('[data-testid="osnap-live-announcer"]').text()).toContain('已设定垂足参考基准点');
     await bar.setProps({ hasSnapBasePoint: false });
     expect(bar.get('[data-testid="osnap-live-announcer"]').text()).toContain('已清除垂足参考基准点');
+    await bar.setProps({ hasSnapBasePoint: true });
+    await bar.setProps({ snapEnabled: false, hasSnapBasePoint: false });
+    expect(bar.get('[data-testid="osnap-live-announcer"]').text()).toBe('对象捕捉已关闭');
 
     bar.unmount();
   });

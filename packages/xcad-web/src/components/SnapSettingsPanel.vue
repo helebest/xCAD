@@ -17,7 +17,7 @@ import { Slider } from './ui/slider';
 import { Switch } from './ui/switch';
 
 const POLAR_ANGLE_PRESETS = [15, 30, 45, 90] as const;
-const DEFAULT_MODE_HINT = '方向键/Tab 切换，S 键独享；「推荐」开启 5 项精准特征点';
+const DEFAULT_MODE_HINT = '方向键/Tab 切换，S 独享；「推荐」启用 5 项特征点';
 
 const TWO_COL_DOWN_MAP: Record<SnapKindName, SnapKindName> = {
   endpoint: 'intersection',

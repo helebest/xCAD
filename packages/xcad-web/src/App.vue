@@ -214,6 +214,8 @@ let compareUploadIntentSeq = 0;
 let thumbCanvas: HTMLCanvasElement | null = null;
 let dragEnterDepth = 0;
 let isPointerInCanvas = false;
+let lastPointerScreen: { x: number; y: number } | null = null;
+let inViewerPointerMove = false;
 
 // Diagnostics & runtime status
 const wasmHandshake = ref<string>('检测中');
@@ -318,7 +320,7 @@ const settingsOpen = makePanelFlag('display');
 const searchPanelOpen = makePanelFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
-  typeof window !== 'undefined' ? window.innerWidth < 760 : false,
+  typeof window !== 'undefined' ? window.innerWidth < 776 : false,
 );
 const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
@@ -694,7 +696,15 @@ const isSnapPickingContextActive = computed<boolean>(
 );
 
 function syncHoverMeasureSpaceAtPointer(): void {
-  if (!viewer || viewer.isDisposed() || !activeSceneKey.value || !pointerWorld.value) return;
+  if (
+    !isPointerInCanvas ||
+    !viewer ||
+    viewer.isDisposed() ||
+    !activeSceneKey.value ||
+    !pointerWorld.value
+  ) {
+    return;
+  }
   const coords = pointerWorld.value;
   try {
     const effPt: WorldCoords =
@@ -717,6 +727,11 @@ watch(isSnapPickingContextActive, (active) => {
     }
     syncHoverMeasureSpaceAtPointer();
   } else {
+    if (isPointerInCanvas && lastPointerScreen && viewer && !viewer.isDisposed()) {
+      pointerWorld.value = viewer
+        .getCamera()
+        .screenToWorld(lastPointerScreen.x, lastPointerScreen.y);
+    }
     refreshActiveSnap();
     syncHoverMeasureSpaceAtPointer();
   }
@@ -4577,8 +4592,10 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
 
 function handleCanvasPointerMove(ev: PointerEvent): void {
   if (!viewer || viewer.isDisposed() || !canvasRef.value) return;
+  const moveRect = canvasRef.value.getBoundingClientRect();
+  lastPointerScreen = { x: ev.clientX - moveRect.left, y: ev.clientY - moveRect.top };
   if (printCropActive.value && printCropPointerId === ev.pointerId) {
-    const rect = canvasRef.value.getBoundingClientRect();
+    const rect = moveRect;
     const curX = ev.clientX - rect.left;
     const curY = ev.clientY - rect.top;
     printCropRect.value = {
@@ -4803,6 +4820,7 @@ function handleCanvasPointerDown(ev: PointerEvent): void {
 
 function handleCanvasPointerLeave(): void {
   isPointerInCanvas = false;
+  lastPointerScreen = null;
   hoverMeasureSpace.value = null;
   if (activeSnapResult.value !== null) {
     activeSnapResult.value = null;
@@ -4841,11 +4859,19 @@ function handleCanvasClick(ev: MouseEvent): void {
     const rawWorld = viewer
       .getCamera()
       .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-    // Run a fresh synchronous snap query at click time so keyboard zoom/fit never leaves stale base coordinates.
+    // Run a fresh synchronous snap query at click time (including current basePointWorld & lockedViewportId)
+    // so keyboard zoom/fit or re-anchoring onto a perpendicular foot never stores stale/raw coordinates.
     const freshHit = viewer.querySnapAtWorld(
       rawWorld.x,
       rawWorld.y,
-      lockedViewportId.value !== null ? { lockedViewportId: lockedViewportId.value } : undefined,
+      snapBasePoint.value || lockedViewportId.value !== null
+        ? {
+            ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+            ...(lockedViewportId.value !== null
+              ? { lockedViewportId: lockedViewportId.value }
+              : {}),
+          }
+        : undefined,
     );
     snapBasePoint.value = freshHit ? { x: freshHit.x, y: freshHit.y } : rawWorld;
     refreshActiveSnap();
@@ -6335,7 +6361,7 @@ function handleSelectPanMode(): void {
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
-  if (next && typeof window !== 'undefined' && window.innerWidth < 760) {
+  if (next && typeof window !== 'undefined' && window.innerWidth < 776) {
     if (comparePanelOpen.value) {
       pendingCompareFileOpen = false;
       compareUploadIntentSeq += 1;
@@ -6355,6 +6381,9 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
         if (markupActive.value) activeWorkbenchPanel.value = 'markup';
       } else {
         activeWorkbenchPanel.value = restore;
+        if (restore === 'search' && searchQuery.value.trim()) {
+          void ensureSearchIndexAndRun();
+        }
       }
     }
   }
@@ -6975,7 +7004,7 @@ function handleFullscreenChange(): void {
 
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
-    isNarrowMobile.value = window.innerWidth < 760;
+    isNarrowMobile.value = window.innerWidth < 776;
   }
   syncCameraSnapshot();
   syncWatermarkOverlay();
@@ -7774,69 +7803,60 @@ onMounted(() => {
             );
           }
           if (viewer && !viewer.isDisposed()) {
-            const reg = registrationWizard.value;
-            if (snapEnabled.value && isSnapPickingContextActive.value) {
-              if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
-                const cross = viewer.queryCrossSheetSnapAtWorld(
-                  coords.x,
-                  coords.y,
-                  reg.targetSceneKey,
-                  getActiveRegistrationTargetAlignment(),
-                );
-                activeSnapResult.value = cross
-                  ? {
-                      ...cross.targetHit,
-                      x: cross.alignedWorldA[0],
-                      y: cross.alignedWorldA[1],
-                    }
-                  : null;
-                redrawSnapOverlay();
-              } else if (reg?.active && (reg.step === 'A1' || reg.step === 'A2')) {
-                const baseKey = getActiveRegistrationBaseSceneKey();
-                viewer.querySnapAtWorld(
-                  coords.x,
-                  coords.y,
-                  baseKey
+            inViewerPointerMove = true;
+            try {
+              const reg = registrationWizard.value;
+              if (snapEnabled.value && isSnapPickingContextActive.value) {
+                if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
+                  const cross = viewer.queryCrossSheetSnapAtWorld(
+                    coords.x,
+                    coords.y,
+                    reg.targetSceneKey,
+                    getActiveRegistrationTargetAlignment(),
+                  );
+                  activeSnapResult.value = cross
                     ? {
-                        sceneKey: baseKey,
-                        radiusWorld:
-                          snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
+                        ...cross.targetHit,
+                        x: cross.alignedWorldA[0],
+                        y: cross.alignedWorldA[1],
                       }
-                    : undefined,
-                );
-              } else {
-                viewer.querySnapAtWorld(
-                  coords.x,
-                  coords.y,
-                  snapBasePoint.value || lockedViewportId.value !== null
-                    ? {
-                        ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
-                        ...(lockedViewportId.value !== null
-                          ? { lockedViewportId: lockedViewportId.value }
-                          : {}),
-                      }
-                    : undefined,
-                );
-              }
-            } else if (activeSnapResult.value !== null) {
-              activeSnapResult.value = null;
-              redrawSnapOverlay();
-            }
-            if (activeSceneKey.value) {
-              try {
-                const effPt: WorldCoords =
-                  snapEnabled.value && activeSnapResult.value
-                    ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
-                    : coords;
-                const snapVp =
-                  snapEnabled.value && activeSnapResult.value
-                    ? activeSnapResult.value.viewportId
                     : null;
-                hoverMeasureSpace.value = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
-              } catch {
-                hoverMeasureSpace.value = null;
+                  redrawSnapOverlay();
+                } else if (reg?.active && (reg.step === 'A1' || reg.step === 'A2')) {
+                  const baseKey = getActiveRegistrationBaseSceneKey();
+                  viewer.querySnapAtWorld(
+                    coords.x,
+                    coords.y,
+                    baseKey
+                      ? {
+                          sceneKey: baseKey,
+                          radiusWorld:
+                            snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
+                        }
+                      : undefined,
+                  );
+                } else {
+                  viewer.querySnapAtWorld(
+                    coords.x,
+                    coords.y,
+                    snapBasePoint.value || lockedViewportId.value !== null
+                      ? {
+                          ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+                          ...(lockedViewportId.value !== null
+                            ? { lockedViewportId: lockedViewportId.value }
+                            : {}),
+                        }
+                      : undefined,
+                  );
+                }
+              } else if (activeSnapResult.value !== null) {
+                activeSnapResult.value = null;
+                redrawSnapOverlay();
               }
+            } finally {
+              inViewerPointerMove = false;
             }
+            syncHoverMeasureSpaceAtPointer();
           }
         },
         onSnapResult: (hit) => {
@@ -7853,7 +7873,9 @@ onMounted(() => {
           }
           activeSnapResult.value = hit;
           redrawSnapOverlay();
-          syncHoverMeasureSpaceAtPointer();
+          if (!inViewerPointerMove) {
+            syncHoverMeasureSpaceAtPointer();
+          }
         },
         onCompareOverlayStateChange: (state) => {
           syncCompareOverlayState(state);

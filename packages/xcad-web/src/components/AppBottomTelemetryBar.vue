@@ -67,27 +67,25 @@ const isSnapPopoverOpen = computed<boolean>(() =>
 
 const snapLiveAnnouncement = ref<string>('');
 watch(
-  [() => props.snapEnabled, () => props.snapMask],
-  ([enabled, mask]) => {
-    const count = SNAP_MODE_DESCRIPTORS.reduce(
-      (acc, m) => acc + ((mask & m.bit) !== 0 ? 1 : 0),
-      0,
-    );
-    if (!enabled) {
-      snapLiveAnnouncement.value = '对象捕捉已关闭';
-    } else if (count === 0) {
-      snapLiveAnnouncement.value = '对象捕捉已开启，当前未选择捕捉模式';
-    } else {
-      snapLiveAnnouncement.value = `对象捕捉已开启，已选 ${count} 项模式`;
+  [() => props.snapEnabled, () => props.snapMask, () => props.hasSnapBasePoint],
+  ([enabled, mask, hasBase], [prevEnabled, prevMask, prevHasBase]) => {
+    if (enabled !== prevEnabled || mask !== prevMask) {
+      const count = SNAP_MODE_DESCRIPTORS.reduce(
+        (acc, m) => acc + ((mask & m.bit) !== 0 ? 1 : 0),
+        0,
+      );
+      if (!enabled) {
+        snapLiveAnnouncement.value = '对象捕捉已关闭';
+      } else if (count === 0) {
+        snapLiveAnnouncement.value = '对象捕捉已开启，当前未选择捕捉模式';
+      } else {
+        snapLiveAnnouncement.value = `对象捕捉已开启，已选 ${count} 项模式`;
+      }
+      return;
     }
-  },
-);
-
-watch(
-  () => props.hasSnapBasePoint,
-  (hasBase, prev) => {
-    if (hasBase === prev) return;
-    snapLiveAnnouncement.value = hasBase ? '已设定垂足参考基准点' : '已清除垂足参考基准点';
+    if (hasBase !== prevHasBase) {
+      snapLiveAnnouncement.value = hasBase ? '已设定垂足参考基准点' : '已清除垂足参考基准点';
+    }
   },
 );
 
