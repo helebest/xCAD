@@ -128,7 +128,7 @@ function handleClearAll(): void {
     close-label="关闭捕捉设置"
     close-test-id="snap-settings-close"
     placement="top-left"
-    class="max-w-[300px] w-[min(300px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))] max-h-[min(600px,calc(100vh-132px))] max-[860px]:max-h-[calc(100vh-160px)]"
+    class="max-w-[300px] w-[min(300px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))] max-h-[min(600px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]"
     data-testid="snap-settings-panel"
     @close="emit('close')"
   >

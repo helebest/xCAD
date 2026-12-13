@@ -215,7 +215,7 @@ function handleSelectTool(kind: MarkupKind): void {
     close-label="退出批注模式"
     close-test-id="btn-markup-exit"
     placement="top-right"
-    class="max-w-[348px] w-[min(348px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(348px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
+    class="max-w-[348px] w-[min(348px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(348px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
     data-testid="markup-mode-panel"
     @close="emit('close')"
   >

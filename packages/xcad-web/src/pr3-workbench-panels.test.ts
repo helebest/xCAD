@@ -99,6 +99,18 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(linearEq.find((e) => e.unit === 'm')?.formatted).toBe('2.54');
       expect(linearEq.find((e) => e.unit === 'in')?.formatted).toBe('100.00');
 
+      // Exact raw-scaled conversion avoids IEEE-754 round-trip drift (2.5 mm viewed in inches at precision=0 -> 3 mm)
+      const mmViaInchItem: EvaluatedMeasurement = {
+        ...makeLengthMeasurement(2.5),
+        unit: 'in',
+        precision: 0,
+        primaryValue: 2.5 / 25.4,
+        primaryFormatted: '0 in',
+      };
+      const mmViaInchEq = computeMeasureUnitEquivalents(mmViaInchItem);
+      expect(mmViaInchEq.find((e) => e.unit === 'mm')?.value).toBe(2.5);
+      expect(mmViaInchEq.find((e) => e.unit === 'mm')?.formatted).toBe('3');
+
       // Exact primaryValue preservation for current unit (zero IEEE-754 round-trip drift)
       const inchItem: EvaluatedMeasurement = {
         ...makeLengthMeasurement(38.1),

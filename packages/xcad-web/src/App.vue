@@ -1104,6 +1104,8 @@ function handleToggleMeasureMode(): void {
   }
   exitMarkupMode();
   compareRequestSeq += 1;
+  compareUploadIntentSeq += 1;
+  pendingCompareFileOpen = false;
   if (compareMode.value !== 'none' || comparePanelOpen.value) {
     handleExitCompareOverlay();
   }
@@ -1322,6 +1324,8 @@ function handleToggleMarkupMode(): void {
     exitMeasureMode();
   }
   compareRequestSeq += 1;
+  compareUploadIntentSeq += 1;
+  pendingCompareFileOpen = false;
   if (compareMode.value !== 'none' || comparePanelOpen.value) {
     handleExitCompareOverlay();
   }
@@ -6420,6 +6424,8 @@ function handleFitExtents(): void {
 function handleToggleZoomWindow(): void {
   const next: ViewerTool = activeTool.value === 'zoom-window' ? 'pan' : 'zoom-window';
   if (next === 'zoom-window') {
+    compareUploadIntentSeq += 1;
+    pendingCompareFileOpen = false;
     exitMarkupMode();
     if (measureActive.value || measureLedgerOpen.value) {
       exitMeasureMode();
@@ -6561,10 +6567,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       stampPickerOpen.value = false;
       return;
     }
-    if (inlineMarkupEditor.value) {
-      cancelInlineMarkupEditor();
-      return;
-    }
     const activeDragEsc = markupManager.getActiveGripDrag();
     if (markupManager.cancelGripDrag()) {
       markupGripPointerId = null;
@@ -6598,6 +6600,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (layerPanelOpen.value) {
       layerPanelOpen.value = false;
+      return;
+    }
+    if (inlineMarkupEditor.value) {
+      cancelInlineMarkupEditor();
       return;
     }
     if (registrationWizard.value?.active) {
@@ -6837,6 +6843,8 @@ function handleOpenPrintDialog(): void {
 
 function handleRequestPrintWindowCrop(): void {
   printDialogOpen.value = false;
+  compareUploadIntentSeq += 1;
+  pendingCompareFileOpen = false;
   if (measureActive.value || measureLedgerOpen.value) exitMeasureMode();
   if (markupActive.value || markupListOpen.value) exitMarkupMode();
   if (activeTool.value === 'zoom-window') {
@@ -8406,6 +8414,7 @@ onUnmounted(() => {
 
     <!-- Floating Layer Manager Inspector -->
     <LayerPanel
+      :key="embedSessionKey"
       :open="activeView === 'workbench' && layerPanelOpen"
       :layers="layers"
       :theme="resolvedTheme"

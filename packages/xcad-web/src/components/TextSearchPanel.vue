@@ -117,7 +117,7 @@ watch(
     close-label="关闭搜索面板"
     close-test-id="search-close"
     placement="top-left"
-    class="max-h-[min(420px,calc(100vh-132px))]"
+    class="max-h-[min(420px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]"
     data-testid="text-search-panel"
     @close="emit('close')"
   >

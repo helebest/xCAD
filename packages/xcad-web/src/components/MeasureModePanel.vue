@@ -199,7 +199,7 @@ onUnmounted(() => {
     close-label="退出测量模式"
     close-test-id="btn-measure-exit"
     placement="top-right"
-    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
+    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
     data-testid="measure-mode-panel"
     @close="emit('close')"
   >

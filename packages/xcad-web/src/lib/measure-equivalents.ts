@@ -34,9 +34,24 @@ export function computeMeasureUnitEquivalents(
     item.record.kind === 'polyline' ||
     item.record.kind === 'arc'
   ) {
+    const raw =
+      item.record.kind === 'length'
+        ? item.record.rawLength
+        : item.record.kind === 'polyline'
+          ? item.record.rawTotalLength
+          : item.record.rawArcLength;
     const totalMm = item.primaryValue * unitMm;
+    const hasExactRaw =
+      Number.isFinite(raw) &&
+      Number.isFinite(item.calibrationFactor) &&
+      Number.isFinite(item.sourceMmPerUnit);
     return LINEAR_EQUIVALENT_UNITS.map(({ unit, label }) => {
-      const converted = item.unit === unit ? item.primaryValue : totalMm / DISPLAY_UNIT_MM[unit];
+      const converted =
+        item.unit === unit
+          ? item.primaryValue
+          : hasExactRaw
+            ? raw * ((item.calibrationFactor * item.sourceMmPerUnit) / DISPLAY_UNIT_MM[unit])
+            : totalMm / DISPLAY_UNIT_MM[unit];
       return {
         unit,
         label,
@@ -48,10 +63,21 @@ export function computeMeasureUnitEquivalents(
   }
 
   if (item.record.kind === 'area') {
+    const rawArea = item.record.rawArea;
     const totalMm2 = item.primaryValue * unitMm * unitMm;
+    const hasExactRaw =
+      Number.isFinite(rawArea) &&
+      Number.isFinite(item.calibrationFactor) &&
+      Number.isFinite(item.sourceMmPerUnit);
     return LINEAR_EQUIVALENT_UNITS.map(({ unit, label }) => {
+      const linScale = (item.calibrationFactor * item.sourceMmPerUnit) / DISPLAY_UNIT_MM[unit];
       const divisor = DISPLAY_UNIT_MM[unit] * DISPLAY_UNIT_MM[unit];
-      const converted = item.unit === unit ? item.primaryValue : totalMm2 / divisor;
+      const converted =
+        item.unit === unit
+          ? item.primaryValue
+          : hasExactRaw
+            ? rawArea * linScale * linScale
+            : totalMm2 / divisor;
       return {
         unit: `${unit}²`,
         label: `平方${label}`,
