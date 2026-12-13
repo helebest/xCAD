@@ -69,11 +69,13 @@ const props = withDefaults(
     items: readonly EvaluatedMeasurement[];
     selectedId: string | null;
     hintText?: string | null;
+    preserveCollapsedOnOpen?: boolean;
   }>(),
   {
     calibrationPresetLabel: '1:1',
     precision: 2,
     hintText: null,
+    preserveCollapsedOnOpen: false,
   },
 );
 
@@ -100,7 +102,7 @@ let copiedTimer: ReturnType<typeof setTimeout> | null = null;
 watch(
   () => props.open,
   (isOpen) => {
-    if (isOpen) {
+    if (isOpen && !props.preserveCollapsedOnOpen) {
       collapsed.value = false;
     }
   },
@@ -199,7 +201,7 @@ onUnmounted(() => {
     close-label="退出测量模式"
     close-test-id="btn-measure-exit"
     placement="top-right"
-    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
+    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)] max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
     data-testid="measure-mode-panel"
     @close="emit('close')"
   >

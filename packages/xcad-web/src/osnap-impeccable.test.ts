@@ -1469,5 +1469,75 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(appSrc).toMatch(/snapBaseSpace\.value \?\?\s*draftSpace\.value \?\?/);
     expect(appSrc).toMatch(/!\(ev\.altKey && snapEnabled\.value && !twoPointCalActive\.value\) &&\s*selectedMarkupId\.value/);
     expect(appSrc).toMatch(/if \(pts\.length >= 2 && markupDraftAnchor\.value\) \{[\s\S]*?\} else \{[\s\S]*?suppressNextCanvasClick = false;/);
+
+    // 4. Verify Round 13 fixes: perpendicular dashed guide drawn BEFORE '基准' badge, right-panel minimap height reservation, TextSearchPanel suppressOpenFocus, and Measure/Markup preserveCollapsedOnOpen
+    const drawOrder: string[] = [];
+    const orderCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      scale: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      rect: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      setLineDash: (segs: number[]) => {
+        if (segs.length > 0) drawOrder.push('perp-dash');
+      },
+      measureText: (txt: string) => ({ width: txt.length * 8 }),
+      fillText: (txt: string) => {
+        drawOrder.push(`text:${txt}`);
+      },
+      roundRect: vi.fn(),
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      lineJoin: 'miter',
+      miterLimit: 4,
+      lineCap: 'square',
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'middle',
+    };
+    const orderCanvas = document.createElement('canvas');
+    vi.spyOn(orderCanvas, 'getContext').mockReturnValue(
+      orderCtx as unknown as CanvasRenderingContext2D,
+    );
+    const orderCam = {
+      viewportWidth: 800,
+      viewportHeight: 600,
+      scale: 1,
+      worldToScreen: (wx: number, wy: number): [number, number] => [wx + 100, wy + 100],
+    } as unknown as Parameters<typeof SnapOverlay.drawSnapReticle>[1];
+    SnapOverlay.drawSnapReticle(
+      orderCanvas,
+      orderCam,
+      { kind: 'perpendicular', x: 60, y: 0, viewportId: null, distPx: 1, entityId: 1 } as never,
+      { x: 20, y: 30 },
+      true,
+    );
+    expect(drawOrder.indexOf('perp-dash')).toBeGreaterThanOrEqual(0);
+    expect(drawOrder.indexOf('text:基准')).toBeGreaterThan(drawOrder.indexOf('perp-dash'));
+
+    expect(appSrc).toContain(':suppress-open-focus="restoringDisplacedSearchFocusSuppress"');
+    expect(appSrc).toContain(':preserve-collapsed-on-open="restoringDisplacedModePanel"');
+    const measurePanelSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'components', 'MeasureModePanel.vue'),
+      'utf8',
+    );
+    expect(measurePanelSrc).toContain(
+      'min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))]',
+    );
+    const searchPanelSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'components', 'TextSearchPanel.vue'),
+      'utf8',
+    );
+    expect(searchPanelSrc).toContain('if (!isOpen || props.suppressOpenFocus) return;');
   });
 });

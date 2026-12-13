@@ -26,10 +26,12 @@ const props = withDefaults(
     activeLayoutName?: string | null;
     isPaperLayout?: boolean | undefined;
     layerNamesById?: Readonly<Record<number, string>>;
+    suppressOpenFocus?: boolean;
   }>(),
   {
     activeLayoutName: null,
     layerNamesById: () => ({}),
+    suppressOpenFocus: false,
   },
 );
 
@@ -100,11 +102,22 @@ function handleKeyDown(ev: KeyboardEvent): void {
 watch(
   () => props.open,
   async (isOpen) => {
-    if (isOpen) {
-      await nextTick();
-      inputCompRef.value?.focus();
-      inputCompRef.value?.select();
+    if (!isOpen || props.suppressOpenFocus) return;
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('[data-popover-content="true"][data-state="open"]')
+    ) {
+      return;
     }
+    await nextTick();
+    if (
+      typeof document !== 'undefined' &&
+      document.querySelector('[data-popover-content="true"][data-state="open"]')
+    ) {
+      return;
+    }
+    inputCompRef.value?.focus();
+    inputCompRef.value?.select();
   },
 );
 </script>

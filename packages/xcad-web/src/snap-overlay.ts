@@ -306,6 +306,20 @@ export function drawSnapReticle(
     const isBaseVisible = bx >= -8 && bx <= cssW + 8 && by >= -8 && by <= cssH + 8;
     ctx.save();
 
+    // 0. Draw dashed perpendicular guide line BENEATH the haloed base-point crosshair & opaque '基准' pill badge
+    if (hit && hit.kind === 'perpendicular') {
+      const [sx, sy] = camera.worldToScreen(hit.x, hit.y);
+      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = markerColor;
+      ctx.lineWidth = 1.25;
+      ctx.globalAlpha = 0.82;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(sx, sy);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
     if (isBaseVisible) {
       // 1. Contrast halo so the base-point reticle never vanishes over dense geometry
       ctx.strokeStyle = haloColor;
@@ -377,19 +391,6 @@ export function drawSnapReticle(
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
       ctx.fillText(baseLabel, baseBoxX + basePadX, baseBoxY + baseBoxH * 0.5 + 0.5);
-    }
-
-    if (hit && hit.kind === 'perpendicular') {
-      const [sx, sy] = camera.worldToScreen(hit.x, hit.y);
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = markerColor;
-      ctx.lineWidth = 1.25;
-      ctx.globalAlpha = 0.82;
-      ctx.beginPath();
-      ctx.moveTo(bx, by);
-      ctx.lineTo(sx, sy);
-      ctx.stroke();
-      ctx.setLineDash([]);
     }
     ctx.restore();
   }

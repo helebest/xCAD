@@ -6460,6 +6460,8 @@ function handleSelectPanMode(): void {
 }
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
+const restoringDisplacedSearchFocusSuppress = ref<boolean>(false);
+const restoringDisplacedModePanel = ref<boolean>(false);
 let isOutsidePointerDown = false;
 let recentOutsidePointerGesture = false;
 let pendingDeferredRestorePanel: ActiveWorkbenchPanel = null;
@@ -6526,12 +6528,28 @@ function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null
     return;
   }
   if (restore === 'measure') {
-    if (measureActive.value) activeWorkbenchPanel.value = 'measure';
+    if (measureActive.value) {
+      restoringDisplacedModePanel.value = true;
+      activeWorkbenchPanel.value = 'measure';
+      void nextTick(() => {
+        restoringDisplacedModePanel.value = false;
+      });
+    }
   } else if (restore === 'markup') {
-    if (markupActive.value) activeWorkbenchPanel.value = 'markup';
+    if (markupActive.value) {
+      restoringDisplacedModePanel.value = true;
+      activeWorkbenchPanel.value = 'markup';
+      void nextTick(() => {
+        restoringDisplacedModePanel.value = false;
+      });
+    }
   } else {
-    activeWorkbenchPanel.value = restore;
     if (restore === 'search') {
+      restoringDisplacedSearchFocusSuppress.value = true;
+      activeWorkbenchPanel.value = 'search';
+      void nextTick(() => {
+        restoringDisplacedSearchFocusSuppress.value = false;
+      });
       const q = searchQuery.value.trim();
       const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
       if (
@@ -6541,6 +6559,8 @@ function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null
       ) {
         void ensureSearchIndexAndRun();
       }
+    } else {
+      activeWorkbenchPanel.value = restore;
     }
   }
 }
@@ -8889,6 +8909,7 @@ onUnmounted(() => {
       :active-layout-name="activeLayoutName"
       :is-paper-layout="isActivePaperLayout"
       :layer-names-by-id="layerNamesById"
+      :suppress-open-focus="restoringDisplacedSearchFocusSuppress"
       @close="searchPanelOpen = false"
       @update:query="handleSearchQueryUpdate"
       @update:case-sensitive="handleSearchCaseUpdate"
@@ -9013,6 +9034,7 @@ onUnmounted(() => {
       :items="activeMeasureItems"
       :selected-id="selectedMeasureId"
       :hint-text="measureHintText"
+      :preserve-collapsed-on-open="restoringDisplacedModePanel"
       @close="exitMeasureMode"
       @update:active-mode="handleSetMeasureMode"
       @update:area-mode="handleSetMeasureAreaMode"
@@ -9053,6 +9075,7 @@ onUnmounted(() => {
     <!-- Floating Unified Collaborative Markup Mode & Workflow Inspector (M4b / M4c / v2.0.0) -->
     <MarkupModePanel
       :open="activeView === 'workbench' && markupListOpen && !registrationWizard?.active"
+      :preserve-collapsed-on-open="restoringDisplacedModePanel"
       :active-kind="markupKind"
       :active-color="markupColor"
       :text-bordered="markupTextBordered"
