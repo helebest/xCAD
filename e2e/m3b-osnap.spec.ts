@@ -177,6 +177,27 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     const toScreen = await calibrateWorldToScreen(page);
     const snapCanvas = page.getByTestId('snap-reticle-canvas');
 
+    // F9 Passive Pan Calm: hovering endpoints in Pan mode keeps canvas calm (zero amber reticle spam)
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
+    const calmOrigin = toScreen(0.4, 0.3);
+    await page.mouse.move(calmOrigin.sx, calmOrigin.sy);
+    await expect(snapCanvas).toHaveAttribute('data-snap-kind', '');
+    expect(await countNonZeroCanvasPixels(page, 'snap-reticle-canvas')).toBe(0);
+
+    // Holding Alt temporarily wakes OSnap preview in Pan mode; releasing Alt returns to passive calm
+    await page.keyboard.down('Alt');
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
+    await page.mouse.move(calmOrigin.sx + 0.2, calmOrigin.sy + 0.2);
+    await expect(snapCanvas).toHaveAttribute('data-snap-kind', 'endpoint');
+    await page.keyboard.up('Alt');
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
+    await expect(snapCanvas).toHaveAttribute('data-snap-kind', '');
+
+    // Enter Measure mode (`M`) to activate precision OSnap picking for all 7 modes
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-mode-panel')).toBeVisible();
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
+
     const hoverAndExpectSnap = async (
       wx: number,
       wy: number,
@@ -237,16 +258,19 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await hoverAndExpectSnap(25, 0.3, 'nearest', 25, 0, 0.6);
     await expect(page.getByTestId('snap-kind-badge')).toHaveText('最近点');
 
-    // 8. Perpendicular foot via Alt+Click reference point at (60, 35) -> foot on baseline (60, 0)
+    // 8. Perpendicular foot via Alt+Click inside Measure mode: sets reference base point at (60, 35) WITHOUT dropping a measurement vertex
     const refPt = toScreen(60, 35);
     await page.mouse.move(refPt.sx, refPt.sy);
     await page.keyboard.down('Alt');
     await page.mouse.click(refPt.sx, refPt.sy);
     await page.keyboard.up('Alt');
     await expect(snapCanvas).toHaveAttribute('data-snap-base', /,/);
+    await expect(page.getByTestId('btn-osnap-clear-base-pill')).toBeVisible();
 
     await hoverAndExpectSnap(60.2, 0.2, 'perpendicular', 60, 0, 0.6);
     await expect(page.getByTestId('snap-kind-badge')).toHaveText('垂足');
+    await expect(page.getByTestId('measure-draft-readout')).toHaveCount(0);
+    await expect(page.getByTestId('measure-callout-primary')).toHaveCount(0);
 
     // Capture full-window screenshot when requested for visual verification (reticle + popover visible)
     const screenshotPath = process.env.XCAD_M3B_SCREENSHOT_PATH?.trim();
@@ -259,6 +283,11 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
     }
+
+    // Persistent closed-capsule `基准 ×` pill clears the perpendicular base point in 1 click
+    await page.getByTestId('btn-osnap-clear-base-pill').click();
+    await expect(snapCanvas).toHaveAttribute('data-snap-base', '');
+    await expect(page.getByTestId('btn-osnap-clear-base-pill')).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });
@@ -275,6 +304,11 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     const toScreen = await calibrateWorldToScreen(page);
     const snapCanvas = page.getByTestId('snap-reticle-canvas');
+
+    // Activate Measure mode (`M`) so precision snapping is awake during interactive verification
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-mode-panel')).toBeVisible();
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
 
     // Confirm HIDDEN_SNAP endpoint (110, 105) snaps while visible
     const hiddenPt = toScreen(110, 105);

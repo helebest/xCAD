@@ -135,11 +135,11 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(popover.attributes('id')).toBe('osnap-popover');
     const popoverContent = wrapper.get('[data-popover-content="true"]');
     expect(popoverContent.attributes('aria-labelledby')).toBe('snap-settings-title');
-    expect(popoverContent.classes()).toContain('rounded-lg');
+    expect(popoverContent.classes()).toContain('rounded-md');
 
     const embeddedPanel = popover.get('[data-testid="snap-settings-panel"]');
     expect(embeddedPanel.classes().join(' ')).toContain(
-      'max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(640px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
     expect(popover.find('[data-testid="snap-tooltip-switch"]').exists()).toBe(true);
     expect(popover.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
@@ -219,7 +219,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(fullStatus.text()).toBe('待机');
     expect(compactStatus.text()).toBe('待机');
 
-    // Opening popover in empty-canvas standby applies compact scrollable max-height to stay clear of onboarding card
+    // Opening popover in empty-canvas standby uses full usable viewport height (zero <1200px 236px mail-slot clamp)
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
@@ -227,8 +227,9 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
     expect(standbyPanel.attributes('data-standby')).toBe('true');
     expect(standbyPanel.classes().join(' ')).toContain(
-      'max-[899px]:max-h-[min(256px,max(180px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(640px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
+    expect(standbyPanel.classes().join(' ')).not.toContain('max-[1199px]:max-h-');
     expect(standbyPanel.find('[data-testid="osnap-standby-hint"]').exists()).toBe(true);
 
     // Pre-toggling off in standby confirms 已关闭 / 关 visibly while remaining non-amber
@@ -263,7 +264,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(statusCapsule.classes()).toContain('max-[640px]:min-h-[34px]');
     expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('truncate');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
-    expect(bar.get('[data-testid="snap-kind-badge"]').classes()).toContain('max-[480px]:hidden');
+    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[900px]:hidden');
     const barRoot = bar.get('[data-testid="bottom-status-row"]');
     expect(barRoot.classes()).toContain('z-20');
     await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -366,7 +367,6 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     client.dispose();
   });
 });
-
 describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, F16, F21)', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -420,7 +420,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(track.classes()).toContain('w-[34px]');
     expect(track.classes()).toContain('h-5');
     expect(track.classes()).toContain('rounded-sm');
-    expect(track.classes()).toContain('bg-focus-accent');
+    expect(track.classes()).toContain('bg-focus-accent-border');
     expect(track.classes()).toContain('peer-focus-visible:outline-accent');
     expect(track.classes()).toContain('forced-colors:bg-[Highlight]');
     const thumb = sw.get('[data-switch-thumb="true"]');
@@ -496,7 +496,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       expect(tiles.length).toBeLessThanOrEqual(4);
       const grid = group.get('[data-testid="osnap-mode-grid"]');
       expect(grid.classes()).toContain('grid-cols-2');
-      expect(grid.classes()).toContain('max-[359px]:grid-cols-1');
+      expect(grid.classes()).toContain('max-[360px]:grid-cols-1');
       for (const tile of tiles) {
         expect(tile.find('svg[data-snap-reticle-icon]').exists()).toBe(true);
         expect(tile.classes().join(' ')).not.toContain('shadow-');
@@ -514,9 +514,9 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(activeEndpointCheck.classes()).toContain('text-focus-accent');
     expect(activeEndpointCheck.classes()).not.toContain('hidden');
 
-    // Touch-safe solo button: gates pointer-events when hidden, >=28px target, tabindex=-1 when non-soloed
+    // Touch-safe solo button inside composite toolbar: gates pointer-events when hidden, >=28px target, tabindex=-1 when non-soloed
     const soloCenter = panel.get('[data-testid="btn-osnap-solo-center"]');
-    expect(soloCenter.classes()).toContain('min-h-7');
+    expect(soloCenter.classes()).toContain('min-h-[30px]');
     expect(soloCenter.classes()).toContain('pointer-events-none');
     expect(soloCenter.classes()).toContain('[@media(hover:none)]:opacity-100');
     expect(soloCenter.classes()).toContain('[@media(hover:none)]:pointer-events-auto');
@@ -534,34 +534,34 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
 
     // Inline mode description updates on tile focus/hover
     const descBar = panel.get('[data-testid="osnap-mode-description"]');
-    expect(descBar.text()).toContain('推荐');
+    expect(descBar.text()).toContain('仅');
     await panel.get('[data-testid="osnap-mode-perpendicular"]').trigger('focus');
     expect(descBar.text()).toContain('垂足');
 
-    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true, tabindex=0) + restore banner
+    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true, tabindex=-1 keeping toolbar 1 Tab stop) + restore banner
     await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
     expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_CENTER]);
     await panel.setProps({ mask: SNAP_MASK_CENTER });
     expect(soloCenter.text().trim()).toBe('恢复');
     expect(soloCenter.attributes('aria-pressed')).toBe('true');
-    expect(soloCenter.attributes('tabindex')).toBe('0');
+    expect(soloCenter.attributes('tabindex')).toBe('-1');
     expect(panel.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
     await soloCenter.trigger('click');
     expect(panel.emitted('update:mask')?.[1]).toEqual([recommended]);
 
-    // Live aperture preview frame is 32x32 (w-8 h-8), has no ambiguous 1:2 label, uses border-focus-accent
+    // Live aperture preview frame is 56x56 (w-14 h-14) displaying true 2R x 2R radial aperture box
     const previewWrap = panel.get('[data-testid="osnap-aperture-preview"]');
-    expect(previewWrap.classes()).toContain('w-8');
-    expect(previewWrap.classes()).toContain('h-8');
+    expect(previewWrap.classes()).toContain('w-14');
+    expect(previewWrap.classes()).toContain('h-14');
     expect(panel.text()).not.toContain('1:2');
     const previewBox = panel.get('[data-testid="osnap-aperture-preview-box"]');
     expect(previewBox.classes()).toContain('border-focus-accent');
     expect(previewBox.find('[data-testid="osnap-aperture-preview-center"]').exists()).toBe(true);
-    expect(previewBox.attributes('style')).toContain('width: 16px');
-    expect(previewBox.attributes('style')).toContain('height: 16px');
+    expect(previewBox.attributes('style')).toContain('width: 32px');
+    expect(previewBox.attributes('style')).toContain('height: 32px');
     await panel.setProps({ aperturePx: 24 });
-    expect(previewBox.attributes('style')).toContain('width: 24px');
-    expect(previewBox.attributes('style')).toContain('height: 24px');
+    expect(previewBox.attributes('style')).toContain('width: 48px');
+    expect(previewBox.attributes('style')).toContain('height: 48px');
 
     panel.unmount();
   });
@@ -585,7 +585,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(capsule.get('[data-testid="osnap-status-compact"]').text()).toBe('0/7');
     capsule.unmount();
 
-    // 1b. Enabled with 0 modes inside SnapSettingsPanel -> shows inline diagnostic & drops master switch amber tone
+    // 1b. Enabled with 0 modes inside SnapSettingsPanel -> shows warning diagnostic + inline 推荐 action + subordinates slider/tooltip
     const emptyPanel = mount(SnapSettingsPanel, {
       props: {
         open: true,
@@ -596,7 +596,17 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
         showTooltip: true,
       },
     });
-    expect(emptyPanel.get('[data-testid="osnap-empty-mask-hint"]').text()).toContain('推荐');
+    const emptyHint = emptyPanel.get('[data-testid="osnap-empty-mask-hint"]');
+    expect(emptyHint.classes()).toContain('text-status-warning');
+    expect(emptyPanel.find('[data-testid="btn-osnap-empty-recommended"]').exists()).toBe(true);
+    expect(emptyPanel.get('[data-testid="osnap-aperture-slider"]').attributes('data-subordinated')).toBe(
+      'true',
+    );
+    expect(
+      emptyPanel
+        .get('[data-testid="snap-tooltip-row"] [data-switch-track="true"]')
+        .attributes('data-subordinated'),
+    ).toBe('true');
     const emptyMasterTrack = emptyPanel.get('[data-testid="snap-master-row"] [data-switch-track="true"]');
     expect(emptyMasterTrack.attributes('data-tone')).toBe('accent');
     emptyPanel.unmount();
@@ -626,29 +636,31 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     ).toBe('true');
     const armedTile = panel.get('[data-testid="osnap-tile-endpoint"]');
     const unselectedTile = panel.get('[data-testid="osnap-tile-nearest"]');
+    expect(armedTile.classes()).toContain('bg-surface-container');
     expect(armedTile.classes()).toContain('border-outline');
-    expect(armedTile.classes()).toContain('border-dashed');
+    expect(armedTile.classes()).not.toContain('border-dashed');
     expect(armedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(true);
+    expect(unselectedTile.classes()).toContain('bg-transparent');
     expect(unselectedTile.classes()).toContain('border-outline');
     expect(unselectedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(false);
 
-    // Clicking an unchecked mode while OFF wakes snapping
+    // Individual tile checkbox toggle while OFF edits mask orthogonally (stays paused without silently forcing F3 ON)
     await panel.get('[data-testid="osnap-mode-midpoint"]').setValue(true);
     expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_ENDPOINT | SNAP_MASK_MIDPOINT]);
-    expect(panel.emitted('update:enabled')?.[0]).toEqual([true]);
+    expect(panel.emitted('update:enabled')).toBeUndefined();
 
     // Clicking "仅" solo while OFF wakes snapping
     await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
     expect(panel.emitted('update:mask')?.[1]).toEqual([SNAP_MASK_CENTER]);
-    expect(panel.emitted('update:enabled')?.[1]).toEqual([true]);
+    expect(panel.emitted('update:enabled')?.[0]).toEqual([true]);
 
     // Clicking "推荐" while OFF wakes snapping
     await panel.get('[data-testid="btn-osnap-recommended"]').trigger('click');
-    expect(panel.emitted('update:enabled')?.[2]).toEqual([true]);
+    expect(panel.emitted('update:enabled')?.[1]).toEqual([true]);
 
     // Clicking "全选" while OFF wakes snapping
     await panel.get('[data-testid="btn-osnap-select-all"]').trigger('click');
-    expect(panel.emitted('update:enabled')?.[3]).toEqual([true]);
+    expect(panel.emitted('update:enabled')?.[2]).toEqual([true]);
 
     panel.unmount();
   });
@@ -927,5 +939,605 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
 
     wrapper.unmount();
     client.dispose();
+  });
+});
+
+describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 polish)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('F9: keeps canvas snap picking calm in passive Pan mode and wakes only on Measure, Markup, or held Alt (clearing on keyup/blur)', async () => {
+    const client = createStubClient();
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+
+    const reticle = wrapper.get('[data-testid="snap-reticle-canvas"]');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+
+    // Holding Alt wakes temporary snap preview; keyup returns to passive calm
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', cancelable: true }));
+    await nextTick();
+    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+
+    window.dispatchEvent(new KeyboardEvent('keyup', { key: 'Alt', cancelable: true }));
+    await nextTick();
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+
+    // Window blur clears held Alt cleanly
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Alt', cancelable: true }));
+    await nextTick();
+    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+    window.dispatchEvent(new Event('blur'));
+    await nextTick();
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+
+    // Measure mode activates picking context; Escape unwinds back to calm Pan
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+    await wrapper.get('[data-testid="tool-pan"]').trigger('click');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('false');
+
+    // Markup mode activates picking context
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    expect(reticle.attributes('data-snap-picking-active')).toBe('true');
+
+    wrapper.unmount();
+    client.dispose();
+  });
+
+  it('F10: reserves stable tabular widths on AppBottomTelemetryBar, leaves snap-kind-slot empty when idle, and pairs SVG reticle icon on snap hit', async () => {
+    const bar = mount(AppBottomTelemetryBar, {
+      props: {
+        coordText: 'X 12.34 · Y 56.78',
+        activeSnapLabel: null,
+        activeSnapKind: null,
+        zoomPercent: 100,
+        snapEnabled: true,
+        snapMask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        snapAperturePx: 12,
+      },
+    });
+
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[960px]:min-w-[23ch]');
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[1180px]:min-w-[25ch]');
+    expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('min-w-[4.5ch]');
+    const slot = bar.get('[data-testid="snap-kind-slot"]');
+    expect(slot.classes()).toContain('min-w-[54px]');
+    expect(slot.text().trim()).toBe('');
+    expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
+
+    await bar.setProps({ activeSnapLabel: '象限点', activeSnapKind: 'quadrant' });
+    expect(bar.get('[data-testid="snap-kind-badge"]').text()).toBe('象限点');
+    expect(slot.find('svg').exists()).toBe(true);
+
+    // Base point set/clear announces via polite live region, while F3 OFF takes priority when clearing base simultaneously
+    await bar.setProps({ hasSnapBasePoint: true });
+    expect(bar.get('[data-testid="osnap-live-announcer"]').text()).toContain('已设定垂足参考基准点');
+    await bar.setProps({ hasSnapBasePoint: false });
+    expect(bar.get('[data-testid="osnap-live-announcer"]').text()).toContain('已清除垂足参考基准点');
+    await bar.setProps({ hasSnapBasePoint: true });
+    await bar.setProps({ snapEnabled: false, hasSnapBasePoint: false });
+    expect(bar.get('[data-testid="osnap-live-announcer"]').text()).toBe('对象捕捉已关闭');
+
+    bar.unmount();
+  });
+
+  it('F11 & F17: draws on-screen haloed 基准 badge even with showTooltip=false, suppresses off-screen detached badge, renders calm armed capsule in Pan mode, and exposes closed-capsule 基准 × pill', async () => {
+    // 1. Canvas drawSnapReticle renders haloed 基准 label even when showTooltip=false and suppresses off-screen base points
+    const fillTexts: string[] = [];
+    const roundRadii: number[] = [];
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      scale: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      rect: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      setLineDash: vi.fn(),
+      measureText: (txt: string) => ({ width: txt.length * 8 }),
+      fillText: (txt: string) => {
+        fillTexts.push(txt);
+      },
+      roundRect: (_x: number, _y: number, _w: number, _h: number, r: number) => {
+        roundRadii.push(r);
+      },
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      lineJoin: 'round',
+      lineCap: 'round',
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'middle',
+    };
+    const canvas = document.createElement('canvas');
+    vi.spyOn(canvas, 'getContext').mockReturnValue(mockCtx as unknown as CanvasRenderingContext2D);
+    const mockCamera = {
+      viewportWidth: 800,
+      viewportHeight: 600,
+      scale: 1,
+      worldToScreen: (wx: number, wy: number): [number, number] => [wx + 100, wy + 100],
+    } as unknown as Parameters<typeof SnapOverlay.drawSnapReticle>[1];
+
+    // On-screen basePointWorld draws '基准' with --radius-sm (6) even when hover showTooltip=false
+    const drewHit = SnapOverlay.drawSnapReticle(canvas, mockCamera, null, { x: 20, y: 30 }, false);
+    expect(drewHit).toBe(false);
+    expect(fillTexts).toContain('基准');
+    expect(roundRadii.every((r) => r === 6)).toBe(true);
+
+    // Off-screen basePointWorld MUST NOT pin a detached '基准' pill at (12, 12)
+    fillTexts.length = 0;
+    SnapOverlay.drawSnapReticle(canvas, mockCamera, null, { x: -500, y: -500 }, true);
+    expect(fillTexts).not.toContain('基准');
+
+    // 2. Closed SnapControlCapsule: calm armed state in Pan mode (pickingActive=false) -> full Amber in pickingActive=true + 基准 × pill
+    const capsule = mount(SnapControlCapsule, {
+      props: {
+        enabled: true,
+        mask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        aperturePx: 12,
+        hasActiveDrawing: true,
+        pickingActive: false,
+        hasBasePoint: true,
+      },
+    });
+    const toggleBtn = capsule.get('[data-testid="btn-osnap-toggle"]');
+    expect(toggleBtn.attributes('data-armed-calm')).toBe('true');
+    expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
+    expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(true);
+    expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('已就绪 5 项');
+
+    await capsule.setProps({ pickingActive: true });
+    expect(toggleBtn.attributes('data-armed-calm')).toBeUndefined();
+    expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
+    expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(false);
+    expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('已开启 5 项');
+
+    const basePill = capsule.get('[data-testid="btn-osnap-clear-base-pill"]');
+    expect(basePill.classes()).toContain('min-h-7');
+    expect(basePill.text()).toContain('基准');
+    await basePill.trigger('click');
+    expect(capsule.emitted('clear-base-point')).toHaveLength(1);
+    expect(capsule.get('[data-testid="btn-osnap-settings"]').attributes('aria-keyshortcuts')).toBe(
+      'Shift+F3',
+    );
+    capsule.unmount();
+  });
+
+  it('F20 & #162/#172 polish: renders scope subtitle, Shift+F3 header cue, 56x56 2R aperture preview + filled slider, standard Tab + quadrant->nearest wrap, preset focus preservation, preSoloMask persistence, and exact mobile panel restoration', async () => {
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: false,
+        mask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        aperturePx: 16,
+        showTooltip: true,
+      },
+      attachTo: document.body,
+    });
+
+    // F20 contextual guidance copy + Shift+F3 header cue
+    expect(panel.get('[data-testid="osnap-scope-subtitle"]').text()).toContain('测量、批注与配准');
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('测量首点自动作为垂足基准');
+    expect(panel.get('[data-testid="osnap-header-shortcut"]').text()).toBe('Shift+F3');
+
+    // Honest 2R x 2R radial aperture preview inside 56x56 (w-14 h-14) well + --slider-pct progress
+    const preview = panel.get('[data-testid="osnap-aperture-preview"]');
+    expect(preview.classes()).toContain('w-14');
+    expect(preview.classes()).toContain('h-14');
+    const previewBox = panel.get('[data-testid="osnap-aperture-preview-box"]');
+    expect(previewBox.attributes('style')).toContain('width: 32px');
+    expect(previewBox.attributes('style')).toContain('height: 32px');
+    expect(panel.get('[data-testid="osnap-aperture-slider"]').attributes('style')).toContain(
+      '--slider-pct',
+    );
+
+    // Unchecking a tile while F3 is OFF does NOT unexpectedly auto-enable OSnap
+    await panel.get('[data-testid="osnap-mode-endpoint"]').setValue(false);
+    expect(panel.emitted('update:mask')?.[0]).toEqual([
+      SnapOverlay.SNAP_MASK_RECOMMENDED & ~SNAP_MASK_ENDPOINT,
+    ]);
+    expect(panel.emitted('update:enabled')).toBeUndefined();
+
+    // Composite toolbar roving tabindex (1 Tab stop) + 2D Arrow keys (including quadrant -> nearest) + repeat S guard + dblclick 12px reset
+    expect(panel.find('[role="toolbar"][aria-label="对象捕捉模式"]').exists()).toBe(true);
+    const ep = panel.get('[data-testid="osnap-mode-endpoint"]');
+    const inter = panel.get('[data-testid="osnap-mode-intersection"]');
+    const quad = panel.get('[data-testid="osnap-mode-quadrant"]');
+    const near = panel.get('[data-testid="osnap-mode-nearest"]');
+    expect(ep.attributes('tabindex')).toBe('0');
+    expect(ep.attributes('aria-keyshortcuts')).toBe('S');
+    expect(quad.attributes('tabindex')).toBe('-1');
+    (ep.element as HTMLElement).focus();
+    await ep.trigger('keydown', { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(inter.element);
+    expect(inter.attributes('tabindex')).toBe('0');
+    expect(ep.attributes('tabindex')).toBe('-1');
+    (quad.element as HTMLElement).focus();
+    await quad.trigger('keydown', { key: 'ArrowDown' });
+    expect(document.activeElement).toBe(near.element);
+
+    // Double-clicking aperture readout resets aperture to default 12 px
+    await panel.get('[data-testid="osnap-aperture-readout"]').trigger('dblclick');
+    expect(panel.emitted('update:aperturePx')?.[0]).toEqual([12]);
+
+    // Calm armed header badge ("已就绪 · 5/7") + active base-point coords + unchecked 垂足 warning with inline 启用 button
+    await panel.setProps({ enabled: true, pickingActive: false, hasBasePoint: true, basePoint: { x: 60, y: 35 } });
+    expect(panel.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('(60.0, 35.0)');
+    await panel.setProps({ mask: SNAP_MASK_ENDPOINT });
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('垂足');
+    expect(panel.find('[data-testid="btn-osnap-enable-perp"]').exists()).toBe(true);
+    await panel.get('[data-testid="btn-osnap-enable-perp"]').trigger('click');
+    const enablePerpEmits = panel.emitted('update:mask') ?? [];
+    expect(enablePerpEmits[enablePerpEmits.length - 1]).toEqual([
+      SNAP_MASK_ENDPOINT | SNAP_MASK_PERPENDICULAR,
+    ]);
+    await panel.setProps({ enabled: false, pickingActive: true, hasBasePoint: false, basePoint: null, mask: SnapOverlay.SNAP_MASK_RECOMMENDED });
+
+    // Repeat 'S' keydown is ignored
+    const emitsBeforeRepeat = panel.emitted('update:mask')?.length ?? 0;
+    await inter.trigger('keydown', { key: 's', repeat: true });
+    expect(panel.emitted('update:mask')?.length ?? 0).toBe(emitsBeforeRepeat);
+
+    // Preset click that becomes satisfied must NOT drop focus to document.body
+    await panel.setProps({ enabled: true, mask: SNAP_MASK_ENDPOINT });
+    const recBtn = panel.get('[data-testid="btn-osnap-recommended"]');
+    (recBtn.element as HTMLElement).focus();
+    await recBtn.trigger('click');
+    await panel.setProps({ mask: SnapOverlay.SNAP_MASK_RECOMMENDED });
+    await nextTick();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(panel.element.contains(document.activeElement)).toBe(true);
+
+    // Clearing while soloed -> 撤销清空 restores BOTH mask and preSoloMask
+    await panel.setProps({ mask: SNAP_MASK_CENTER, preSoloMask: SnapOverlay.SNAP_MASK_RECOMMENDED });
+    await panel.get('[data-testid="btn-osnap-clear-all"]').trigger('click');
+    await panel.setProps({ mask: 0, preSoloMask: null });
+    await panel.get('[data-testid="btn-osnap-restore-clear"]').trigger('click');
+    const preSoloEmits = panel.emitted('update:preSoloMask') ?? [];
+    expect(preSoloEmits[preSoloEmits.length - 1]).toEqual([SnapOverlay.SNAP_MASK_RECOMMENDED]);
+
+    panel.unmount();
+
+    // App.vue: shield M/A/L/B/Z inside osnap-popover, persist preSoloMask in localStorage, and restore ONLY actually-open mobile panel
+    localStorage.setItem(
+      'xcad-osnap-settings-v1',
+      JSON.stringify({
+        enabled: true,
+        mask: SNAP_MASK_CENTER,
+        preSoloMask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        aperturePx: 12,
+        showTooltip: true,
+      }),
+    );
+    const client = createStubClient();
+    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    expect(appWrap.get('[data-testid="osnap-status-text"]').text()).toContain('仅·圆心');
+
+    await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+    const epInPopover = appWrap.get('[data-testid="osnap-mode-endpoint"]').element as HTMLElement;
+    epInPopover.focus();
+    epInPopover.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', bubbles: true, cancelable: true }));
+    await nextTick();
+    expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+    // Close popover, then verify <760px mobile restoration captures ONLY the actually-open panel
+    await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+    });
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+      // Case A: LayerPanel open -> OSnap opens -> LayerPanel closes -> OSnap closes -> LayerPanel restores!
+      await appWrap.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      });
+      await appWrap.get('[data-testid="layers-close"]').trigger('click');
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      // Case B: Measure active with MeasureModePanel open -> OSnap displaces -> close restores MeasureModePanel
+      await appWrap.get('[data-testid="tool-measure"]').trigger('click');
+      expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      });
+      await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+        expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      });
+
+      // Case C: No workbench panel open (user exited/dismissed MeasureModePanel) -> OSnap opens/closes -> stays null!
+      await appWrap.get('[data-testid="btn-measure-exit"]').trigger('click');
+      expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      });
+      await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+      });
+      expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      // Case D: 680px narrow tablet (<760px) closes the 641-899px collision gap by displacing LayerPanel cleanly
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 680 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+      await appWrap.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
+
+    appWrap.unmount();
+    client.dispose();
+  });
+
+  it('R6 regression fixes: defers <776px outside-pointer panel restore cleanly, suppresses post-capture canvas clicks, elevates 641-899px overlays, and resets lastCompletedSearchKey on scene change', async () => {
+    // 1. <776px: Layers -> OSnap -> outside pointerdown/pointerup/click on btn-layer-manager keeps LayerPanel open (no double-toggle close!)
+    const client = createStubClient();
+    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 680 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+
+      const layerBtn = appWrap.get('[data-testid="btn-layer-manager"]');
+      await layerBtn.trigger('click');
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+
+      // Simulate real outside pointerdown -> Reka dismiss -> pointerup -> click on btn-layer-manager
+      const layerEl = layerBtn.element as HTMLElement;
+      layerEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      const barComp = appWrap.findComponent(AppBottomTelemetryBar);
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await nextTick();
+      // Must NOT synchronously reopen LayerPanel before click runs
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      layerEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      await layerBtn.trigger('click');
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // Conversely, outside pointerdown + pointerup on empty canvas (no panel click) restores LayerPanel after macrotask
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      const canvasEl = appWrap.get('[data-testid="cad-canvas"]').element as HTMLElement;
+      canvasEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await nextTick();
+      canvasEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      // Touch ordering on <776px: pointerdown -> pointerup -> dismiss during click (empty canvas tap restores LayerPanel!)
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      canvasEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      canvasEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      // Reka UI touch dismissal fires during click AFTER pointerup has already fired
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await nextTick();
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // Touch ordering on <776px tapping btn-layer-manager: pointerdown -> pointerup -> dismiss + click keeps LayerPanel open!
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      layerEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      layerEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await layerBtn.trigger('click');
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // Alt + dblclick on cad-canvas is intercepted cleanly (ev.preventDefault()) so rapid Alt+Click base edits never commit drafts
+      const altDbl = new MouseEvent('dblclick', { altKey: true, bubbles: true, cancelable: true });
+      canvasEl.dispatchEvent(altDbl);
+      expect(altDbl.defaultPrevented).toBe(true);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
+    appWrap.unmount();
+    client.dispose();
+
+    // 2. Narrow-tablet 640-900px contiguous Tailwind v4 clearance: AppBottomTelemetryBar scopes minimap shift to min-[900px] and uses max-[1024px]:hidden
+    const bar = mount(AppBottomTelemetryBar, {
+      props: {
+        coordText: 'X 100.00 · Y 200.00',
+        spaceBadge: '模型 WCS',
+        layoutName: 'Model',
+        zoomPercent: 100,
+        snapEnabled: true,
+        snapMask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        snapAperturePx: 12,
+        minimapVisible: true,
+      },
+    });
+    expect(bar.get('[data-testid="bottom-status-row"]').classes()).toContain(
+      'min-[1280px]:max-w-[calc(100vw-432px)]',
+    );
+    expect(bar.get('[data-testid="prim-readout"]').classes()).toContain('max-[1400px]:hidden');
+    expect(bar.get('[data-testid="tile-progress-readout"]').classes()).toContain(
+      'max-[1400px]:hidden',
+    );
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[640px]:min-w-[14ch]');
+    expect(bar.get('[data-testid="layout-readout"]').classes()).toContain('max-[1024px]:hidden');
+    // Reserved fixed-width compact snap icon slot on 480-900px (0px jitter when snap hits)
+    const mobileSlot = bar.get('[data-testid="snap-kind-mobile-slot"]');
+    expect(mobileSlot.classes()).toContain('min-[480px]:max-[900px]:inline-flex');
+    expect(mobileSlot.classes()).toContain('w-3.5');
+    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(false);
+    await bar.setProps({ activeSnapKind: 'endpoint', activeSnapLabel: '端点' });
+    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(true);
+    bar.unmount();
+
+    // 2b. SnapSettingsPanel single-column grid matches window.innerWidth < 360 (max-[360px]) and renders formatted basePointText
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: true,
+        mask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        aperturePx: 12,
+        hasBasePoint: true,
+        basePoint: { x: 1, y: 2 },
+        basePointText: '(120.00, 45.50) mm',
+      },
+    });
+    expect(panel.get('[data-testid="osnap-mode-grid"]').classes()).toContain('max-[360px]:grid-cols-1');
+    expect(panel.get('[data-testid="osnap-perp-hint"]').text()).toContain('(120.00, 45.50) mm');
+    panel.unmount();
+
+    // 3. Verify App.vue guards: suppressNextCanvasClick survives lostpointercapture (only reset on pointercancel), Alt+dblclick guard, lastCompletedSearchKey reset, mode-exit displaced cleanup, & modal-retained displaced panel restore
+    const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'App.vue'), 'utf8');
+    expect(appSrc).toContain('let suppressNextCanvasClick = false;');
+    expect(appSrc).toMatch(/function handleCanvasClick[\s\S]*?if \(suppressNextCanvasClick\) \{\s*suppressNextCanvasClick = false;\s*return;\s*\}/);
+    expect(appSrc).toMatch(/function handleCanvasPointerCancel[\s\S]*?if \(ev\.type === 'pointercancel'\) \{\s*suppressNextCanvasClick = false;\s*\}/);
+    expect(appSrc).toMatch(/function handleCanvasDoubleClick[\s\S]*?if \(ev\.altKey && snapEnabled\.value && !twoPointCalActive\.value\) \{\s*ev\.preventDefault\(\);\s*return;\s*\}/);
+    expect(appSrc).toMatch(/hit\.hitType === 'grip'[\s\S]*?suppressNextCanvasClick = true;/);
+    expect(appSrc).toMatch(/function resetSearchForSceneChange\(\): void \{[\s\S]*?lastCompletedSearchKey = '';/);
+    expect(appSrc).toMatch(/function handleExitCompareOverlay\(\): void \{[\s\S]*?clearMobileDisplacedIf\('compare'\);/);
+    expect(appSrc).toMatch(/function exitMeasureMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('measure'\);/);
+    expect(appSrc).toMatch(/function exitMarkupMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('markup'\);/);
+    expect(appSrc).toMatch(/watch\(\s*\[\s*printDialogOpen,\s*uploadDialogOpen,\s*measureCalibrationOpen,\s*clearMarkupsDialogOpen,\s*printCropActive,\s*inlineMarkupEditor,?\s*\]/);
+    expect(appSrc).toContain('function setSnapBase(pt: WorldCoords | null, space: MeasureSpaceDescriptor | null = null): void {');
+    expect(appSrc).toContain('function evictSearchIndexKey(key: string): void {');
+    expect(appSrc).toContain('function dismissNarrowSnapPopoverOnCapture(): void {');
+    expect(appSrc).toContain('!searchIndexLoadedKeys.has(activeSceneKey.value ?? \'\')');
+    expect(appSrc).toContain('const snapBaseSpace = ref<MeasureSpaceDescriptor | null>(null);');
+    expect(appSrc).toMatch(/snapBaseSpace\.value \?\?\s*draftSpace\.value \?\?/);
+    expect(appSrc).toMatch(/!\(ev\.altKey && snapEnabled\.value && !twoPointCalActive\.value\) &&\s*selectedMarkupId\.value/);
+    expect(appSrc).toMatch(/if \(pts\.length >= 2 && markupDraftAnchor\.value\) \{[\s\S]*?\} else \{[\s\S]*?suppressNextCanvasClick = false;/);
+
+    // 4. Verify Round 13 fixes: perpendicular dashed guide drawn BEFORE '基准' badge, right-panel minimap height reservation, TextSearchPanel suppressOpenFocus, and Measure/Markup preserveCollapsedOnOpen
+    const drawOrder: string[] = [];
+    const orderCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      setTransform: vi.fn(),
+      clearRect: vi.fn(),
+      scale: vi.fn(),
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      arc: vi.fn(),
+      rect: vi.fn(),
+      closePath: vi.fn(),
+      stroke: vi.fn(),
+      fill: vi.fn(),
+      setLineDash: (segs: number[]) => {
+        if (segs.length > 0) drawOrder.push('perp-dash');
+      },
+      measureText: (txt: string) => ({ width: txt.length * 8 }),
+      fillText: (txt: string) => {
+        drawOrder.push(`text:${txt}`);
+      },
+      roundRect: vi.fn(),
+      strokeStyle: '',
+      fillStyle: '',
+      lineWidth: 1,
+      globalAlpha: 1,
+      lineJoin: 'miter',
+      miterLimit: 4,
+      lineCap: 'square',
+      font: '',
+      textAlign: 'left',
+      textBaseline: 'middle',
+    };
+    const orderCanvas = document.createElement('canvas');
+    vi.spyOn(orderCanvas, 'getContext').mockReturnValue(
+      orderCtx as unknown as CanvasRenderingContext2D,
+    );
+    const orderCam = {
+      viewportWidth: 800,
+      viewportHeight: 600,
+      scale: 1,
+      worldToScreen: (wx: number, wy: number): [number, number] => [wx + 100, wy + 100],
+    } as unknown as Parameters<typeof SnapOverlay.drawSnapReticle>[1];
+    SnapOverlay.drawSnapReticle(
+      orderCanvas,
+      orderCam,
+      { kind: 'perpendicular', x: 60, y: 0, viewportId: null, distPx: 1, entityId: 1 } as never,
+      { x: 20, y: 30 },
+      true,
+    );
+    expect(drawOrder.indexOf('perp-dash')).toBeGreaterThanOrEqual(0);
+    expect(drawOrder.indexOf('text:基准')).toBeGreaterThan(drawOrder.indexOf('perp-dash'));
+
+    expect(appSrc).toContain(':suppress-open-focus="restoringDisplacedSearchFocusSuppress"');
+    expect(appSrc).toContain(':preserve-collapsed-on-open="restoringDisplacedModePanel"');
+    const measurePanelSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'components', 'MeasureModePanel.vue'),
+      'utf8',
+    );
+    expect(measurePanelSrc).toContain(
+      'min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))]',
+    );
+    const searchPanelSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'components', 'TextSearchPanel.vue'),
+      'utf8',
+    );
+    expect(searchPanelSrc).toContain('if (!isOpen || props.suppressOpenFocus) return;');
   });
 });

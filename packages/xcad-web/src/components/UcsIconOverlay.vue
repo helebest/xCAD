@@ -140,7 +140,7 @@ watch(
 <template>
   <div
     v-if="visible && geometry"
-    class="fixed bottom-3 left-[84px] z-10 pointer-events-none select-none max-[640px]:left-[68px] max-[640px]:bottom-14"
+    class="fixed bottom-3 left-[84px] z-10 pointer-events-none select-none min-[640px]:max-[1280px]:bottom-[58px] min-[640px]:max-[1280px]:[@media(pointer:coarse)]:bottom-[66px] max-[640px]:left-[68px] max-[640px]:bottom-14 max-[640px]:[@media(pointer:coarse)]:bottom-[58px]"
     :style="{ width: `${HUD_CSS_WIDTH}px`, height: `${HUD_CSS_HEIGHT}px` }"
     aria-hidden="true"
     data-testid="ucs-icon-overlay"

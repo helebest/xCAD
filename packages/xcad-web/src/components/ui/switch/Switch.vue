@@ -65,7 +65,7 @@ function handleChange(ev: Event): void {
             ? subordinated
               ? 'bg-surface-container border-outline forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
               : tone === 'focus'
-                ? 'bg-focus-accent border-focus-accent-border forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
+                ? 'bg-focus-accent-border border-focus-accent-border forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
                 : 'bg-accent border-accent forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
             : 'bg-surface-container border-outline forced-colors:bg-[Canvas] forced-colors:border-[ButtonText]',
           props.class,

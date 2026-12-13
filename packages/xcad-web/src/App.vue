@@ -214,6 +214,8 @@ let compareUploadIntentSeq = 0;
 let thumbCanvas: HTMLCanvasElement | null = null;
 let dragEnterDepth = 0;
 let isPointerInCanvas = false;
+let lastPointerScreen: { x: number; y: number } | null = null;
+let lastCompletedSearchKey = '';
 
 // Diagnostics & runtime status
 const wasmHandshake = ref<string>('检测中');
@@ -318,7 +320,7 @@ const settingsOpen = makePanelFlag('display');
 const searchPanelOpen = makePanelFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
-  typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
+  typeof window !== 'undefined' ? window.innerWidth < 776 : false,
 );
 const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
@@ -357,14 +359,20 @@ const OSNAP_SETTINGS_STORAGE_KEY = 'xcad-osnap-settings-v1';
 interface PersistedOsnapSettings {
   enabled: boolean;
   mask: number;
+  preSoloMask: number | null;
   aperturePx: number;
   showTooltip: boolean;
+}
+
+function isSingleSnapBit(mask: number): boolean {
+  return mask > 0 && (mask & (mask - 1)) === 0;
 }
 
 function loadPersistedOsnapSettings(): PersistedOsnapSettings {
   const defaults: PersistedOsnapSettings = {
     enabled: true,
     mask: SNAP_MASK_RECOMMENDED,
+    preSoloMask: null,
     aperturePx: 12,
     showTooltip: true,
   };
@@ -379,13 +387,19 @@ function loadPersistedOsnapSettings(): PersistedOsnapSettings {
       typeof parsed.mask === 'number' && Number.isInteger(parsed.mask)
         ? parsed.mask & SNAP_MASK_ALL
         : defaults.mask;
+    const rawPreSolo =
+      typeof parsed.preSoloMask === 'number' && Number.isInteger(parsed.preSoloMask)
+        ? parsed.preSoloMask & SNAP_MASK_ALL
+        : null;
+    const preSoloMask =
+      isSingleSnapBit(mask) && rawPreSolo !== null && rawPreSolo !== 0 ? rawPreSolo : null;
     const aperturePx =
       typeof parsed.aperturePx === 'number' && Number.isFinite(parsed.aperturePx)
         ? Math.max(6, Math.min(24, Math.round(parsed.aperturePx)))
         : defaults.aperturePx;
     const showTooltip =
       typeof parsed.showTooltip === 'boolean' ? parsed.showTooltip : defaults.showTooltip;
-    return { enabled, mask, aperturePx, showTooltip };
+    return { enabled, mask, preSoloMask, aperturePx, showTooltip };
   } catch {
     return defaults;
   }
@@ -394,24 +408,33 @@ function loadPersistedOsnapSettings(): PersistedOsnapSettings {
 const initialOsnapSettings = loadPersistedOsnapSettings();
 const snapEnabled = ref<boolean>(initialOsnapSettings.enabled);
 const snapMask = ref<number>(initialOsnapSettings.mask);
-const snapPreSoloMask = ref<number | null>(null);
+const snapPreSoloMask = ref<number | null>(initialOsnapSettings.preSoloMask);
 const snapAperturePx = ref<number>(initialOsnapSettings.aperturePx);
 const snapShowTooltip = ref<boolean>(initialOsnapSettings.showTooltip);
 
-watch([snapEnabled, snapMask, snapAperturePx, snapShowTooltip], ([enabled, mask, aperturePx, showTooltip]) => {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(
-        OSNAP_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ enabled, mask, aperturePx, showTooltip }),
-      );
+watch(
+  [snapEnabled, snapMask, snapPreSoloMask, snapAperturePx, snapShowTooltip],
+  ([enabled, mask, preSoloMask, aperturePx, showTooltip]) => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(
+          OSNAP_SETTINGS_STORAGE_KEY,
+          JSON.stringify({ enabled, mask, preSoloMask, aperturePx, showTooltip }),
+        );
+      }
+    } catch {
+      // Ignore storage quota / private-browsing errors cleanly
     }
-  } catch {
-    // Ignore storage quota / private-browsing errors cleanly
-  }
-});
+  },
+);
 const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
+const snapBaseSpace = ref<MeasureSpaceDescriptor | null>(null);
+
+function setSnapBase(pt: WorldCoords | null, space: MeasureSpaceDescriptor | null = null): void {
+  snapBasePoint.value = pt;
+  snapBaseSpace.value = pt ? space : null;
+}
 
 // Precision measurement state (M3c: M-01..M-08)
 const DEFAULT_MODEL_SPACE: MeasureSpaceDescriptor = {
@@ -641,6 +664,7 @@ const twoPointPending = ref<{
 } | null>(null);
 const calibrationTargetSpace = ref<MeasureSpaceDescriptor | null>(null);
 let canvasPointerDownPos: { x: number; y: number; button: number } | null = null;
+let suppressNextCanvasClick = false;
 let measureNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Drawing Compare & Multi-Sheet Overlay state (M3d: B-16)
@@ -665,6 +689,60 @@ const overlaySheets = ref<OverlaySheetUiEntry[]>([]);
 const registrationWizard = ref<RegistrationWizardState | null>(null);
 const registrationError = ref<string | null>(null);
 let manualDiffPairKey: string | null = null;
+
+// F9 On-Demand Canvas Reticle Wakeup: live WASM snap hover queries & reticles wake ONLY during picking modes or Alt hold.
+const snapAltHeld = ref<boolean>(false);
+const isSnapPickingContextActive = computed<boolean>(
+  () =>
+    activeView.value === 'workbench' &&
+    (measureActive.value ||
+      markupActive.value ||
+      twoPointCalActive.value ||
+      Boolean(registrationWizard.value?.active) ||
+      snapAltHeld.value),
+);
+
+function syncHoverMeasureSpaceAtPointer(): void {
+  if (
+    !isPointerInCanvas ||
+    !viewer ||
+    viewer.isDisposed() ||
+    !activeSceneKey.value ||
+    !pointerWorld.value
+  ) {
+    return;
+  }
+  const coords = pointerWorld.value;
+  try {
+    const effPt: WorldCoords =
+      snapEnabled.value && activeSnapResult.value
+        ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
+        : coords;
+    const snapVp =
+      snapEnabled.value && activeSnapResult.value ? activeSnapResult.value.viewportId : null;
+    hoverMeasureSpace.value = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
+  } catch {
+    hoverMeasureSpace.value = null;
+  }
+}
+
+watch(isSnapPickingContextActive, (active) => {
+  if (!active) {
+    if (activeSnapResult.value !== null) {
+      activeSnapResult.value = null;
+      redrawSnapOverlay();
+    }
+    syncHoverMeasureSpaceAtPointer();
+  } else {
+    if (isPointerInCanvas && lastPointerScreen && viewer && !viewer.isDisposed()) {
+      pointerWorld.value = viewer
+        .getCamera()
+        .screenToWorld(lastPointerScreen.x, lastPointerScreen.y);
+    }
+    refreshActiveSnap();
+    syncHoverMeasureSpaceAtPointer();
+  }
+});
 
 const availableCompareSheets = computed<CompareSheetOption[]>(() => {
   void revisionsCacheVersion.value;
@@ -1068,6 +1146,37 @@ const statusCoordText = computed<string>(() => {
   return `X ${pt.x.toFixed(2)} · Y ${pt.y.toFixed(2)}`;
 });
 
+const snapBasePointText = computed<string | null>(() => {
+  void measureVersion.value;
+  const bp = snapBasePoint.value;
+  if (!bp) return null;
+  if (viewer && !viewer.isDisposed() && wasmReady.value && activeSceneKey.value) {
+    try {
+      const baseSpace =
+        snapBaseSpace.value ??
+        draftSpace.value ??
+        viewer.resolveMeasureSpaceAtWorld(bp.x, bp.y, lockedViewportId.value);
+      const coordRec = viewer.measureCoordinateAtWorld(bp.x, bp.y, baseSpace ?? undefined);
+      const ev = measureStore.evaluateItem(
+        {
+          ...coordRec,
+          id: '__snap_base__',
+          sessionKey: activeSceneKey.value,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 0,
+        },
+        activeMeasureUnitMeta.value,
+      );
+      const x = ev.values.x ?? bp.x;
+      const y = ev.values.y ?? bp.y;
+      return `(${x.toFixed(ev.precision)}, ${y.toFixed(ev.precision)})${ev.unit ? ` ${ev.unit}` : ''}`;
+    } catch {
+      // Fallback to raw world coordinates below.
+    }
+  }
+  return `(${bp.x.toFixed(2)}, ${bp.y.toFixed(2)})`;
+});
+
 const statusSpaceBadge = computed<string | null>(() => {
   if (!activeDrawing.value) return null;
   if (!measureActive.value && hoverMeasureSpace.value?.kind !== 'viewport') return null;
@@ -1099,7 +1208,7 @@ function clearMeasureDraft(): void {
   draftSpace.value = null;
   lockedViewportId.value = null;
   if (measureActive.value) {
-    snapBasePoint.value = null;
+    setSnapBase(null);
     redrawSnapOverlay();
   }
 }
@@ -1109,7 +1218,7 @@ function clearTwoPointCalState(): void {
   twoPointCalPointsWorld.value = [];
   twoPointCalSpace.value = null;
   lockedViewportId.value = null;
-  snapBasePoint.value = null;
+  setSnapBase(null);
   redrawSnapOverlay();
 }
 
@@ -1141,6 +1250,7 @@ function exitMeasureMode(): void {
   clearMeasureDraft();
   clearTwoPointCalState();
   clearMeasureNotice();
+  clearMobileDisplacedIf('measure');
   measureActive.value = false;
   measureLedgerOpen.value = false;
 }
@@ -1359,6 +1469,7 @@ function exitMarkupMode(): void {
     markupVersion.value += 1;
   }
   markupGripPointerId = null;
+  clearMobileDisplacedIf('markup');
   markupActive.value = false;
   markupListOpen.value = false;
 }
@@ -3409,6 +3520,7 @@ function handleExitCompareOverlay(): void {
   manualDiffPairKey = null;
   cancelRegistrationWizard();
   registrationError.value = null;
+  clearMobileDisplacedIf('compare');
   comparePanelOpen.value = false;
   diffCurtainEnabled.value = false;
   compareMode.value = 'none';
@@ -3790,7 +3902,7 @@ function undoMeasureDraftVertex(): boolean {
     if (twoPointCalPointsWorld.value.length === 0) {
       twoPointCalSpace.value = null;
       lockedViewportId.value = null;
-      snapBasePoint.value = null;
+      setSnapBase(null);
     }
     redrawSnapOverlay();
     return true;
@@ -3800,9 +3912,12 @@ function undoMeasureDraftVertex(): boolean {
     if (draftPointsWorld.value.length === 0) {
       draftSpace.value = null;
       lockedViewportId.value = null;
-      snapBasePoint.value = null;
+      setSnapBase(null);
     } else {
-      snapBasePoint.value = draftPointsWorld.value[draftPointsWorld.value.length - 1] ?? null;
+      setSnapBase(
+        draftPointsWorld.value[draftPointsWorld.value.length - 1] ?? null,
+        draftSpace.value,
+      );
     }
     refreshActiveSnap();
     redrawSnapOverlay();
@@ -3925,7 +4040,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
       }
       twoPointCalPointsWorld.value = [snappedWorld];
-      snapBasePoint.value = snappedWorld;
+      setSnapBase(snappedWorld, twoPointCalSpace.value);
       refreshActiveSnap();
       return;
     }
@@ -3956,7 +4071,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -3975,7 +4090,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -3983,7 +4098,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       const prev = draftPointsWorld.value[draftPointsWorld.value.length - 1]!;
       if (Math.hypot(snappedWorld.x - prev.x, snappedWorld.y - prev.y) < 1e-6) return;
       draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
-      snapBasePoint.value = snappedWorld;
+      setSnapBase(snappedWorld, draftSpace.value);
       refreshActiveSnap();
       return;
     }
@@ -4009,7 +4124,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -4031,7 +4146,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         return;
       }
       draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
-      snapBasePoint.value = snappedWorld;
+      setSnapBase(snappedWorld, draftSpace.value);
       refreshActiveSnap();
       return;
     }
@@ -4086,7 +4201,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -4356,6 +4471,7 @@ function refreshActiveSnap(): void {
     !viewer ||
     viewer.isDisposed() ||
     !snapEnabled.value ||
+    !isSnapPickingContextActive.value ||
     !isPointerInCanvas ||
     !pointerWorld.value
   ) {
@@ -4381,7 +4497,7 @@ function setSnapEnabled(next: boolean): void {
     viewer.setSnapEnabled(next);
   }
   if (!next) {
-    snapBasePoint.value = null;
+    setSnapBase(null);
     activeSnapResult.value = null;
     redrawSnapOverlay();
   } else {
@@ -4409,7 +4525,7 @@ function setSnapAperturePx(next: number): void {
 }
 
 function clearSnapBasePoint(): void {
-  snapBasePoint.value = null;
+  setSnapBase(null);
   refreshActiveSnap();
   redrawSnapOverlay();
 }
@@ -4448,9 +4564,26 @@ function releaseCanvasPointerCaptureSafe(pointerId: number): void {
   }
 }
 
+function evictSearchIndexKey(key: string): void {
+  searchIndexLoadedKeys.delete(key);
+  if (lastCompletedSearchKey.startsWith(`${key}\0`)) {
+    lastCompletedSearchKey = '';
+  }
+}
+
+function dismissNarrowSnapPopoverOnCapture(): void {
+  if (snapPopoverOpen.value && typeof window !== 'undefined' && window.innerWidth < 776) {
+    handleSnapSettingsOpenUpdate(false);
+  }
+}
+
 function handleCanvasPointerDownCapture(ev: PointerEvent): void {
+  suppressNextCanvasClick = false;
+  canvasPointerDownPos = { x: ev.clientX, y: ev.clientY, button: ev.button };
   if (ev.button !== 0 || !viewer || viewer.isDisposed() || !canvasRef.value) return;
   if (printCropActive.value) {
+    suppressNextCanvasClick = true;
+    dismissNarrowSnapPopoverOnCapture();
     ev.stopImmediatePropagation();
     ev.stopPropagation();
     ev.preventDefault();
@@ -4472,8 +4605,9 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const tolWorld = Math.max(1e-4, 10 / Math.max(1e-6, cam.scale));
 
-  // 1. Blue Control Grip drag ONLY on the currently selected & editable markup!
+  // 1. Blue Control Grip drag ONLY on the currently selected & editable markup (yield to Alt+Click base-point anchor)
   if (
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
     selectedMarkupId.value &&
     markupsVisible.value &&
     markupDraftPointsWcs.value.length === 0
@@ -4484,6 +4618,8 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
         isPointInViewport: isPointInViewportWcs,
       });
       if (hit && hit.hitType === 'grip' && hit.annotationId === selectedMarkupId.value) {
+        suppressNextCanvasClick = true;
+        dismissNarrowSnapPopoverOnCapture();
         ev.stopPropagation();
         try {
           canvasRef.value.setPointerCapture?.(ev.pointerId);
@@ -4498,11 +4634,14 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     }
   }
 
-  // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan
+  // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan (yield to Alt+Click base-point anchor)
   if (
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
     canWriteMarkup.value &&
     (markupKind.value === 'freehand' || markupKind.value === 'highlighter')
   ) {
+    suppressNextCanvasClick = true;
+    dismissNarrowSnapPopoverOnCapture();
     ev.stopPropagation();
     try {
       canvasRef.value.setPointerCapture?.(ev.pointerId);
@@ -4520,8 +4659,10 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
 
 function handleCanvasPointerMove(ev: PointerEvent): void {
   if (!viewer || viewer.isDisposed() || !canvasRef.value) return;
+  const moveRect = canvasRef.value.getBoundingClientRect();
+  lastPointerScreen = { x: ev.clientX - moveRect.left, y: ev.clientY - moveRect.top };
   if (printCropActive.value && printCropPointerId === ev.pointerId) {
-    const rect = canvasRef.value.getBoundingClientRect();
+    const rect = moveRect;
     const curX = ev.clientX - rect.left;
     const curY = ev.clientY - rect.top;
     printCropRect.value = {
@@ -4622,12 +4763,20 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
     const pts = markupDraftPointsWcs.value;
     if (pts.length >= 2 && markupDraftAnchor.value) {
       finalizeNewMarkup(markupKind.value, pts, markupDraftAnchor.value);
+    } else {
+      // Stationary tap without a stroke: allow the subsequent click to select existing annotations.
+      suppressNextCanvasClick = false;
     }
     clearMarkupDraft();
   }
 }
 
 function handleCanvasPointerCancel(ev: PointerEvent): void {
+  // Only reset suppressNextCanvasClick on a true pointercancel (which emits no click);
+  // lostpointercapture fires after pointerup releases capture and BEFORE the synthesized click.
+  if (ev.type === 'pointercancel') {
+    suppressNextCanvasClick = false;
+  }
   if (markupGripPointerId === ev.pointerId) {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     markupGripPointerId = null;
@@ -4746,6 +4895,7 @@ function handleCanvasPointerDown(ev: PointerEvent): void {
 
 function handleCanvasPointerLeave(): void {
   isPointerInCanvas = false;
+  lastPointerScreen = null;
   hoverMeasureSpace.value = null;
   if (activeSnapResult.value !== null) {
     activeSnapResult.value = null;
@@ -4754,6 +4904,10 @@ function handleCanvasPointerLeave(): void {
 }
 
 function handleCanvasClick(ev: MouseEvent): void {
+  if (suppressNextCanvasClick) {
+    suppressNextCanvasClick = false;
+    return;
+  }
   if (!viewer || viewer.isDisposed()) return;
   const canvas = canvasRef.value;
   if (!canvas) return;
@@ -4772,15 +4926,50 @@ function handleCanvasClick(ev: MouseEvent): void {
     return;
   }
 
-  if (ev.altKey && snapEnabled.value && !measureActive.value && !twoPointCalActive.value) {
-    if (activeSnapResult.value) {
-      snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
-    } else {
-      const rect = canvas.getBoundingClientRect();
-      snapBasePoint.value = viewer
-        .getCamera()
-        .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+  if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
+    if (
+      canvasPointerDownPos &&
+      (canvasPointerDownPos.button !== 0 ||
+        Math.hypot(ev.clientX - canvasPointerDownPos.x, ev.clientY - canvasPointerDownPos.y) > 5)
+    ) {
+      return;
     }
+    const rect = canvas.getBoundingClientRect();
+    const rawWorld = viewer
+      .getCamera()
+      .screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+    // Run a fresh synchronous snap query at click time (including current basePointWorld & lockedViewportId)
+    // so keyboard zoom/fit or re-anchoring onto a perpendicular foot never stores stale/raw coordinates.
+    const freshHit = viewer.querySnapAtWorld(
+      rawWorld.x,
+      rawWorld.y,
+      snapBasePoint.value || lockedViewportId.value !== null
+        ? {
+            ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+            ...(lockedViewportId.value !== null
+              ? { lockedViewportId: lockedViewportId.value }
+              : {}),
+          }
+        : undefined,
+    );
+    const candidateBase: WorldCoords = freshHit ? { x: freshHit.x, y: freshHit.y } : rawWorld;
+    if (
+      lockedViewportId.value !== null &&
+      !viewer.isPointInLockedViewportAtWorld(
+        candidateBase.x,
+        candidateBase.y,
+        lockedViewportId.value,
+      )
+    ) {
+      showMeasureNotice('已锁定当前视口，请在视口边界内继续拾取（Esc 取消）');
+      return;
+    }
+    setSnapBase(
+      candidateBase,
+      draftSpace.value ??
+        resolveUnlockedSpaceAtWorld(rawWorld, candidateBase, freshHit?.viewportId ?? null),
+    );
+    pointerWorld.value = rawWorld;
     refreshActiveSnap();
     redrawSnapOverlay();
     return;
@@ -4811,6 +5000,10 @@ function handleCanvasClick(ev: MouseEvent): void {
 }
 
 function handleCanvasDoubleClick(ev: MouseEvent): void {
+  if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
+    ev.preventDefault();
+    return;
+  }
   if (markupActive.value && hasMarkupDraft.value) {
     ev.preventDefault();
     if (
@@ -5088,7 +5281,7 @@ function handleLayoutMetadataRefreshed(detail: DrawingDetailDto, layout: LayoutD
     upsertDrawing(detail);
   }
   const sceneKey = makeSceneKey(detail.docId, layout.layoutId);
-  searchIndexLoadedKeys.delete(sceneKey);
+  evictSearchIndexKey(sceneKey);
   inFlightSearchLoads.delete(sceneKey);
   if (
     activeDocId.value === detail.docId &&
@@ -5248,11 +5441,12 @@ async function handleFileDrop(ev: DragEvent): Promise<void> {
 
 function resetSearchForSceneChange(): void {
   searchRequestSeq += 1;
+  lastCompletedSearchKey = '';
   searchResults.value = [];
   activeSearchIndex.value = -1;
   searchIndexError.value = null;
   activeSnapResult.value = null;
-  snapBasePoint.value = null;
+  setSnapBase(null);
   clearMeasureDraft();
   clearTwoPointCalState();
   twoPointPending.value = null;
@@ -5363,7 +5557,7 @@ async function activateDrawingLayout(
     }
     viewer.switchScene(sceneKey);
     completedThumbnailScenes.delete(sceneKey);
-    searchIndexLoadedKeys.delete(sceneKey);
+    evictSearchIndexKey(sceneKey);
     const committedDoc = resolveLatestRevisionSnapshot(doc);
     upsertDrawing(committedDoc);
     activeDocId.value = committedDoc.docId;
@@ -5712,7 +5906,7 @@ async function closeDrawing(docId: string): Promise<void> {
       }
       sceneExtentsByKey.delete(key);
       fallbackSearchBridge?.evictScene(key);
-      searchIndexLoadedKeys.delete(key);
+      evictSearchIndexKey(key);
       inFlightSearchLoads.delete(key);
       completedThumbnailScenes.delete(key);
       measureStore.disposeSession(key);
@@ -6265,42 +6459,217 @@ function handleSelectPanMode(): void {
   }
 }
 
-const mobileDisplacedModePanel = ref<'measure' | 'markup' | null>(null);
+const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
+const restoringDisplacedSearchFocusSuppress = ref<boolean>(false);
+const restoringDisplacedModePanel = ref<boolean>(false);
+let isOutsidePointerDown = false;
+let recentOutsidePointerGesture = false;
+let pendingDeferredRestorePanel: ActiveWorkbenchPanel = null;
+let deferredDisplacedRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+let deferredDisplacedPointerEndHandler: (() => void) | null = null;
+
+function cancelDeferredDisplacedRestore(): void {
+  isOutsidePointerDown = false;
+  recentOutsidePointerGesture = false;
+  pendingDeferredRestorePanel = null;
+  if (deferredDisplacedRestoreTimer !== null) {
+    clearTimeout(deferredDisplacedRestoreTimer);
+    deferredDisplacedRestoreTimer = null;
+  }
+  if (deferredDisplacedPointerEndHandler && typeof window !== 'undefined') {
+    window.removeEventListener('pointerup', deferredDisplacedPointerEndHandler, true);
+    window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
+    deferredDisplacedPointerEndHandler = null;
+  }
+}
+
+function queueDeferredDisplacedFlush(): void {
+  if (deferredDisplacedRestoreTimer !== null) {
+    clearTimeout(deferredDisplacedRestoreTimer);
+  }
+  deferredDisplacedRestoreTimer = setTimeout(() => {
+    const toRestore = pendingDeferredRestorePanel;
+    cancelDeferredDisplacedRestore();
+    if (toRestore !== null) {
+      restoreMobileDisplacedPanel(toRestore);
+    }
+  }, 0);
+}
+
+function clearMobileDisplacedIf(panel: Exclude<ActiveWorkbenchPanel, null>): void {
+  if (mobileDisplacedPanel.value === panel) {
+    mobileDisplacedPanel.value = null;
+  }
+  if (pendingDeferredRestorePanel === panel) {
+    cancelDeferredDisplacedRestore();
+  }
+}
+
+function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null>): void {
+  if (
+    componentUnmounted ||
+    activeView.value !== 'workbench' ||
+    activeWorkbenchPanel.value !== null ||
+    snapPopoverOpen.value
+  ) {
+    return;
+  }
+  if (
+    hasOpenModalDialog() ||
+    printDialogOpen.value ||
+    uploadDialogOpen.value ||
+    measureCalibrationOpen.value ||
+    clearMarkupsDialogOpen.value ||
+    printCropActive.value ||
+    Boolean(inlineMarkupEditor.value)
+  ) {
+    // Retain displaced panel across temporary modal dialogs / print crop / inline markup text editor.
+    mobileDisplacedPanel.value = restore;
+    return;
+  }
+  if (restore === 'measure') {
+    if (measureActive.value) {
+      restoringDisplacedModePanel.value = true;
+      activeWorkbenchPanel.value = 'measure';
+      void nextTick(() => {
+        restoringDisplacedModePanel.value = false;
+      });
+    }
+  } else if (restore === 'markup') {
+    if (markupActive.value) {
+      restoringDisplacedModePanel.value = true;
+      activeWorkbenchPanel.value = 'markup';
+      void nextTick(() => {
+        restoringDisplacedModePanel.value = false;
+      });
+    }
+  } else {
+    if (restore === 'search') {
+      restoringDisplacedSearchFocusSuppress.value = true;
+      activeWorkbenchPanel.value = 'search';
+      void nextTick(() => {
+        restoringDisplacedSearchFocusSuppress.value = false;
+      });
+      const q = searchQuery.value.trim();
+      const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
+      if (
+        q &&
+        (lastCompletedSearchKey !== currentSearchKey ||
+          !searchIndexLoadedKeys.has(activeSceneKey.value ?? ''))
+      ) {
+        void ensureSearchIndexAndRun();
+      }
+    } else {
+      activeWorkbenchPanel.value = restore;
+    }
+  }
+}
+
+function handleWindowPointerDownCapture(ev: PointerEvent): void {
+  if (!snapPopoverOpen.value || mobileDisplacedPanel.value === null) return;
+  const target = ev.target instanceof Element ? ev.target : null;
+  const insideSnap = Boolean(
+    target?.closest('[data-testid="osnap-popover"], [data-testid="btn-osnap-settings"]'),
+  );
+  if (!insideSnap) {
+    cancelDeferredDisplacedRestore();
+    isOutsidePointerDown = true;
+    recentOutsidePointerGesture = true;
+    const onPointerEnd = () => {
+      if (deferredDisplacedPointerEndHandler) {
+        window.removeEventListener('pointerup', deferredDisplacedPointerEndHandler, true);
+        window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
+        deferredDisplacedPointerEndHandler = null;
+      }
+      isOutsidePointerDown = false;
+      queueDeferredDisplacedFlush();
+    };
+    deferredDisplacedPointerEndHandler = onPointerEnd;
+    window.addEventListener('pointerup', onPointerEnd, true);
+    window.addEventListener('pointercancel', onPointerEnd, true);
+  }
+}
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
-  if (next && typeof window !== 'undefined' && window.innerWidth <= 640) {
+  if (next) {
+    cancelDeferredDisplacedRestore();
+  }
+  if (next && typeof window !== 'undefined' && window.innerWidth < 776) {
     if (comparePanelOpen.value) {
       pendingCompareFileOpen = false;
       compareUploadIntentSeq += 1;
     }
-    if (activeWorkbenchPanel.value === 'measure' || activeWorkbenchPanel.value === 'markup') {
-      mobileDisplacedModePanel.value = activeWorkbenchPanel.value;
-    } else {
-      mobileDisplacedModePanel.value = null;
-    }
+    // Capture ONLY the panel actually open at the moment OSnap opens; never force-reopen a dismissed panel.
+    mobileDisplacedPanel.value = activeWorkbenchPanel.value;
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
     }
-  } else if (!next && mobileDisplacedModePanel.value !== null) {
-    const restore = mobileDisplacedModePanel.value;
-    mobileDisplacedModePanel.value = null;
-    if (activeWorkbenchPanel.value === null) {
-      if (restore === 'measure' && measureActive.value) {
-        activeWorkbenchPanel.value = 'measure';
-      } else if (restore === 'markup' && markupActive.value) {
-        activeWorkbenchPanel.value = 'markup';
-      }
-    }
+    snapPopoverOpen.value = true;
+    return;
   }
   snapPopoverOpen.value = next;
+  if (!next && mobileDisplacedPanel.value !== null) {
+    const restore = mobileDisplacedPanel.value;
+    mobileDisplacedPanel.value = null;
+    if ((isOutsidePointerDown || recentOutsidePointerGesture) && typeof window !== 'undefined') {
+      // Defer outside-pointer restoration until after pointerup + click (works for both mouse
+      // pointerdown-dismiss and touch click-deferred dismiss so clicking a topbar toggle never double-toggles).
+      pendingDeferredRestorePanel = restore;
+      if (!isOutsidePointerDown) {
+        queueDeferredDisplacedFlush();
+      }
+    } else {
+      restoreMobileDisplacedPanel(restore);
+    }
+  }
 }
+
+watch([activeWorkbenchPanel, activeView], ([panel, view]) => {
+  if (panel !== null || view !== 'workbench') {
+    cancelDeferredDisplacedRestore();
+    mobileDisplacedPanel.value = null;
+  }
+});
 
 watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
   if (panel !== null && narrow && snapPopoverOpen.value) {
-    mobileDisplacedModePanel.value = null;
+    cancelDeferredDisplacedRestore();
+    mobileDisplacedPanel.value = null;
     snapPopoverOpen.value = false;
   }
 });
+
+watch(
+  [
+    printDialogOpen,
+    uploadDialogOpen,
+    measureCalibrationOpen,
+    clearMarkupsDialogOpen,
+    printCropActive,
+    inlineMarkupEditor,
+  ],
+  ([printOpen, uploadOpen, calOpen, clearOpen, cropActive, inlineEditor]) => {
+    if (printOpen || uploadOpen || calOpen || clearOpen || cropActive || inlineEditor) return;
+    if (mobileDisplacedPanel.value === null || snapPopoverOpen.value) return;
+    void nextTick(() => {
+      if (
+        mobileDisplacedPanel.value !== null &&
+        !snapPopoverOpen.value &&
+        !printDialogOpen.value &&
+        !uploadDialogOpen.value &&
+        !measureCalibrationOpen.value &&
+        !clearMarkupsDialogOpen.value &&
+        !printCropActive.value &&
+        !inlineMarkupEditor.value &&
+        !hasOpenModalDialog()
+      ) {
+        const toRestore = mobileDisplacedPanel.value;
+        mobileDisplacedPanel.value = null;
+        restoreMobileDisplacedPanel(toRestore);
+      }
+    });
+  },
+);
 
 function handleSnapEscapeClose(): void {
   void nextTick(() => {
@@ -6371,6 +6740,7 @@ async function runActiveSearch(): Promise<void> {
   const query = searchQuery.value.trim();
   const key = activeSceneKey.value;
   if (!key || query.length === 0) {
+    lastCompletedSearchKey = '';
     searchResults.value = [];
     activeSearchIndex.value = -1;
     redrawSearchOverlay();
@@ -6382,24 +6752,22 @@ async function runActiveSearch(): Promise<void> {
     return;
   }
 
+  const caseSensitive = searchCaseSensitive.value;
   searchRunning.value = true;
   try {
     const hits =
       viewer && !viewer.isDisposed()
-        ? await viewer.searchText(
-            query,
-            { caseSensitive: searchCaseSensitive.value, maxResults: 200 },
-            key,
-          )
+        ? await viewer.searchText(query, { caseSensitive, maxResults: 200 }, key)
         : fallbackSearchBridge
           ? await fallbackSearchBridge.searchText(key, query, {
-              caseSensitive: searchCaseSensitive.value,
+              caseSensitive,
               maxResults: 200,
             })
           : [];
     if (reqId !== searchRequestSeq || activeSceneKey.value !== key || !searchPanelOpen.value) {
       return;
     }
+    lastCompletedSearchKey = `${key}\0${query}\0${caseSensitive ? '1' : '0'}`;
     searchResults.value = hits;
     activeSearchIndex.value = hits.length > 0 ? 0 : -1;
     if (hits.length > 0) {
@@ -6561,6 +6929,18 @@ function closeContextMenu(): void {
   }
 }
 
+function handleWindowKeyUp(ev: KeyboardEvent): void {
+  if (ev.key === 'Alt' && snapAltHeld.value) {
+    snapAltHeld.value = false;
+  }
+}
+
+function handleWindowBlur(): void {
+  if (snapAltHeld.value) {
+    snapAltHeld.value = false;
+  }
+}
+
 function handleWindowKeyDown(ev: KeyboardEvent): void {
   // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view.
   if (activeView.value !== 'workbench') {
@@ -6568,6 +6948,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       errorMessage.value = null;
     }
     return;
+  }
+
+  if (ev.key === 'Alt' && !snapAltHeld.value && !hasOpenModalDialog()) {
+    snapAltHeld.value = true;
   }
 
   // Safe Ctrl/Cmd+Z & Ctrl/Cmd+Shift+Z (or Ctrl+Y) markup undo/redo:
@@ -6617,23 +7001,18 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (ev.repeat || measureCalibrationOpen.value || hasOpenModalDialog()) return;
     const targetEl = ev.target instanceof Element ? ev.target : null;
     const inSearchPanel = Boolean(targetEl?.closest('[data-testid="text-search-panel"]'));
-    const inOsnapPopover = Boolean(targetEl?.closest('[data-testid="osnap-popover"]'));
     const isNonTextInput =
       targetEl instanceof HTMLInputElement &&
       ['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
         targetEl.type.toLowerCase(),
       );
     const isTextEditable = !isNonTextInput && isEditableEventTarget(ev.target);
-    if (
-      searchPanelOpen.value &&
-      searchResults.value.length > 0 &&
-      (inSearchPanel || (ev.shiftKey && !inOsnapPopover))
-    ) {
+    if (searchPanelOpen.value && searchResults.value.length > 0 && inSearchPanel) {
       handleStepSearchResult(ev.shiftKey ? -1 : 1);
       return;
     }
     if (isTextEditable) return;
-    if (ev.shiftKey && !searchPanelOpen.value) {
+    if (ev.shiftKey && !inSearchPanel) {
       handleSnapSettingsOpenUpdate(!snapPopoverOpen.value);
       return;
     }
@@ -6771,7 +7150,16 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  // Strictly shield single-key CAD shortcuts inside editable fields, open modal dialogs, non-workbench view, or modifier chords.
+  // Strictly shield single-key CAD shortcuts inside editable fields, open popovers, open modal dialogs, non-workbench view, or modifier chords.
+  const targetInPopover =
+    ev.target instanceof Element &&
+    Boolean(ev.target.closest('[data-popover-content="true"], [data-testid="osnap-popover"]'));
+  const activeInPopover =
+    typeof document !== 'undefined' &&
+    document.activeElement instanceof Element &&
+    Boolean(
+      document.activeElement.closest('[data-popover-content="true"], [data-testid="osnap-popover"]'),
+    );
   if (
     ev.ctrlKey ||
     ev.metaKey ||
@@ -6780,6 +7168,8 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     measureCalibrationOpen.value ||
     clearMarkupsDialogOpen.value ||
     hasOpenModalDialog() ||
+    targetInPopover ||
+    activeInPopover ||
     isEditableEventTarget(ev.target)
   ) {
     return;
@@ -6887,7 +7277,7 @@ function handleFullscreenChange(): void {
 
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
-    isNarrowMobile.value = window.innerWidth <= 640;
+    isNarrowMobile.value = window.innerWidth < 776;
   }
   syncCameraSnapshot();
   syncWatermarkOverlay();
@@ -7687,7 +8077,7 @@ onMounted(() => {
           }
           if (viewer && !viewer.isDisposed()) {
             const reg = registrationWizard.value;
-            if (snapEnabled.value) {
+            if (snapEnabled.value && isSnapPickingContextActive.value) {
               if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
                 const cross = viewer.queryCrossSheetSnapAtWorld(
                   coords.x,
@@ -7730,27 +8120,23 @@ onMounted(() => {
                     : undefined,
                 );
               }
+            } else if (activeSnapResult.value !== null) {
+              activeSnapResult.value = null;
+              redrawSnapOverlay();
             }
-            if (activeSceneKey.value) {
-              try {
-                const effPt: WorldCoords =
-                  snapEnabled.value && activeSnapResult.value
-                    ? { x: activeSnapResult.value.x, y: activeSnapResult.value.y }
-                    : coords;
-                const snapVp =
-                  snapEnabled.value && activeSnapResult.value
-                    ? activeSnapResult.value.viewportId
-                    : null;
-                hoverMeasureSpace.value = resolveUnlockedSpaceAtWorld(coords, effPt, snapVp);
-              } catch {
-                hoverMeasureSpace.value = null;
-              }
-            }
+            syncHoverMeasureSpaceAtPointer();
           }
         },
         onSnapResult: (hit) => {
           const reg = registrationWizard.value;
           if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
+            return;
+          }
+          if (!isSnapPickingContextActive.value) {
+            if (activeSnapResult.value !== null) {
+              activeSnapResult.value = null;
+              redrawSnapOverlay();
+            }
             return;
           }
           activeSnapResult.value = hit;
@@ -7794,6 +8180,9 @@ onMounted(() => {
   }
 
   window.addEventListener('keydown', handleWindowKeyDown);
+  window.addEventListener('keyup', handleWindowKeyUp);
+  window.addEventListener('blur', handleWindowBlur);
+  window.addEventListener('pointerdown', handleWindowPointerDownCapture, true);
   window.addEventListener('pointerdown', handleWindowPointerDown);
   window.addEventListener('storage', handleStorageSync);
   window.addEventListener('resize', handleWindowResize);
@@ -7963,6 +8352,7 @@ onUnmounted(() => {
   annotationCountPendingByDocId.clear();
   annotationCountActiveSeqByDocId.clear();
   clearMeasureNotice();
+  cancelDeferredDisplacedRestore();
   cancelDriftPendingPoll();
   embedBridge?.dispose();
   embedBridge = null;
@@ -7971,6 +8361,9 @@ onUnmounted(() => {
   snapshotBlobCache.dispose();
   markupManager.dispose();
   window.removeEventListener('keydown', handleWindowKeyDown);
+  window.removeEventListener('keyup', handleWindowKeyUp);
+  window.removeEventListener('blur', handleWindowBlur);
+  window.removeEventListener('pointerdown', handleWindowPointerDownCapture, true);
   window.removeEventListener('pointerdown', handleWindowPointerDown);
   window.removeEventListener('storage', handleStorageSync);
   window.removeEventListener('resize', handleWindowResize);
@@ -8104,6 +8497,7 @@ onUnmounted(() => {
       <canvas
         ref="snapOverlayCanvasRef"
         class="absolute inset-0 w-full h-full pointer-events-none z-[13]"
+        :data-snap-picking-active="isSnapPickingContextActive ? 'true' : 'false'"
         :data-snap-kind="activeSnapResult?.kind ?? ''"
         :data-snap-x="activeSnapResult ? activeSnapResult.x.toFixed(4) : ''"
         :data-snap-y="activeSnapResult ? activeSnapResult.y.toFixed(4) : ''"
@@ -8471,6 +8865,7 @@ onUnmounted(() => {
       :coord-text="statusCoordText"
       :space-badge="statusSpaceBadge"
       :active-snap-label="activeSnapLabel"
+      :active-snap-kind="activeSnapResult?.kind ?? null"
       :zoom-percent="zoomPercent"
       :layout-name="activeLayout?.name ?? null"
       :primitive-count="totalPrimitiveCount"
@@ -8482,7 +8877,11 @@ onUnmounted(() => {
       :snap-aperture-px="snapAperturePx"
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
+      :snap-base-point="snapBasePoint"
+      :snap-base-point-text="snapBasePointText"
       :has-active-drawing="Boolean(activeDrawing)"
+      :minimap-visible="showMinimap && Boolean(activeDrawing)"
+      :snap-picking-active="isSnapPickingContextActive"
       :has-right-panel-open="Boolean(activeWorkbenchPanel && activeWorkbenchPanel !== 'search')"
       :snap-pre-solo-mask="snapPreSoloMask"
       :snap-settings-open="snapPopoverOpen"
@@ -8510,6 +8909,7 @@ onUnmounted(() => {
       :active-layout-name="activeLayoutName"
       :is-paper-layout="isActivePaperLayout"
       :layer-names-by-id="layerNamesById"
+      :suppress-open-focus="restoringDisplacedSearchFocusSuppress"
       @close="searchPanelOpen = false"
       @update:query="handleSearchQueryUpdate"
       @update:case-sensitive="handleSearchCaseUpdate"
@@ -8634,6 +9034,7 @@ onUnmounted(() => {
       :items="activeMeasureItems"
       :selected-id="selectedMeasureId"
       :hint-text="measureHintText"
+      :preserve-collapsed-on-open="restoringDisplacedModePanel"
       @close="exitMeasureMode"
       @update:active-mode="handleSetMeasureMode"
       @update:area-mode="handleSetMeasureAreaMode"
@@ -8674,6 +9075,7 @@ onUnmounted(() => {
     <!-- Floating Unified Collaborative Markup Mode & Workflow Inspector (M4b / M4c / v2.0.0) -->
     <MarkupModePanel
       :open="activeView === 'workbench' && markupListOpen && !registrationWizard?.active"
+      :preserve-collapsed-on-open="restoringDisplacedModePanel"
       :active-kind="markupKind"
       :active-color="markupColor"
       :text-bordered="markupTextBordered"
