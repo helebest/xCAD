@@ -36,7 +36,7 @@ export function computeMeasureUnitEquivalents(
   ) {
     const totalMm = item.primaryValue * unitMm;
     return LINEAR_EQUIVALENT_UNITS.map(({ unit, label }) => {
-      const converted = totalMm / DISPLAY_UNIT_MM[unit];
+      const converted = item.unit === unit ? item.primaryValue : totalMm / DISPLAY_UNIT_MM[unit];
       return {
         unit,
         label,
@@ -51,7 +51,7 @@ export function computeMeasureUnitEquivalents(
     const totalMm2 = item.primaryValue * unitMm * unitMm;
     return LINEAR_EQUIVALENT_UNITS.map(({ unit, label }) => {
       const divisor = DISPLAY_UNIT_MM[unit] * DISPLAY_UNIT_MM[unit];
-      const converted = totalMm2 / divisor;
+      const converted = item.unit === unit ? item.primaryValue : totalMm2 / divisor;
       return {
         unit: `${unit}²`,
         label: `平方${label}`,

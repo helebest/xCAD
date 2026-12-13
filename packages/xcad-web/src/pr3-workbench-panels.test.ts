@@ -99,6 +99,18 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(linearEq.find((e) => e.unit === 'm')?.formatted).toBe('2.54');
       expect(linearEq.find((e) => e.unit === 'in')?.formatted).toBe('100.00');
 
+      // Exact primaryValue preservation for current unit (zero IEEE-754 round-trip drift)
+      const inchItem: EvaluatedMeasurement = {
+        ...makeLengthMeasurement(38.1),
+        unit: 'in',
+        precision: 0,
+        primaryValue: 1.5,
+        primaryFormatted: '2 in',
+      };
+      const inchEq = computeMeasureUnitEquivalents(inchItem);
+      expect(inchEq.find((e) => e.unit === 'in')?.value).toBe(1.5);
+      expect(inchEq.find((e) => e.unit === 'in')?.formatted).toBe('2');
+
       const areaItem: EvaluatedMeasurement = {
         record: {
           id: 'm-area',
@@ -722,17 +734,27 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(false);
 
-      // Collapse button hides body without emitting close and clamps width on <=640px screens
+      // Collapse button hides body without emitting close, closes stampPickerOpen, and clamps width on <=640px screens
       expect(wrapper.get('[data-testid="markup-mode-panel"]').classes().join(' ')).toContain(
         'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
+      await wrapper.setProps({ stampPickerOpen: true });
+      expect(wrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
+        'max-w-full',
       );
       const collapseBtn = wrapper.get('[data-testid="btn-markup-collapse"]');
       expect(collapseBtn.attributes('aria-expanded')).toBe('true');
       await collapseBtn.trigger('click');
       expect(collapseBtn.attributes('aria-expanded')).toBe('false');
       expect(wrapper.emitted('close')).toBeUndefined();
+      expect(wrapper.emitted('update:stampPickerOpen')?.[0]).toEqual([false]);
       await collapseBtn.trigger('click');
       expect(collapseBtn.attributes('aria-expanded')).toBe('true');
+
+      // Hiding MarkupModePanel also closes stampPickerOpen
+      await wrapper.setProps({ open: false, stampPickerOpen: true });
+      expect(wrapper.emitted('update:stampPickerOpen')?.at(-1)).toEqual([false]);
+      await wrapper.setProps({ open: true, stampPickerOpen: false });
 
       // Hoisted replyDrafts value is rendered and edits emit update:replyDraft
       await wrapper.setProps({ reviewerRole: 'reviewer' });
@@ -775,15 +797,27 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         'true',
       );
 
-      // Enter Markup mode -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupModePanel restores
+      // Enter Markup mode -> set detailed filters -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupModePanel restores with filters intact
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
       expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="markup-filter-severity"]').setValue('critical');
+      await wrapper.get('[data-testid="markup-filter-assignee"]').setValue('张工');
+      await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
       await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
       await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(
+        (wrapper.get('[data-testid="markup-filter-severity"]').element as HTMLSelectElement).value,
+      ).toBe('critical');
+      expect(
+        (wrapper.get('[data-testid="markup-filter-assignee"]').element as HTMLInputElement).value,
+      ).toBe('张工');
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-open"]').attributes('aria-pressed'),
+      ).toBe('true');
 
       wrapper.unmount();
       client.dispose();

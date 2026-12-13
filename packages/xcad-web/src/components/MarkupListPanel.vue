@@ -49,11 +49,19 @@ const DRIFT_LABELS: Readonly<Record<DriftState, string>> = {
   manual_wcs: '空间锚点',
 };
 
+export interface MarkupListFilterState {
+  status: 'all' | MarkupStatus;
+  severity: 'all' | MarkupSeverity;
+  drift: 'all' | DriftState;
+  assignee: string;
+}
+
 const props = withDefaults(
   defineProps<{
     open: boolean;
     embedded?: boolean;
     quickStatusGroup?: 'all' | 'open' | 'resolved';
+    filters?: MarkupListFilterState | undefined;
     replyDrafts?: Record<string, string> | undefined;
     items: readonly AnnotationItem[];
     selectedId: string | null;
@@ -78,6 +86,7 @@ const emit = defineEmits<{
   focus: [item: AnnotationItem];
   select: [annotationId: string];
   'update:quickStatusGroup': [group: 'all' | 'open' | 'resolved'];
+  'update:filters': [next: MarkupListFilterState];
   'update:replyDraft': [payload: { annotationId: string; value: string }];
   addReply: [
     payload: {
@@ -93,10 +102,41 @@ const emit = defineEmits<{
   reanchorBatchMoved: [];
 }>();
 
-const statusFilter = ref<'all' | MarkupStatus>('all');
-const severityFilter = ref<'all' | MarkupSeverity>('all');
-const driftFilter = ref<'all' | DriftState>('all');
-const assigneeFilter = ref('');
+const localStatusFilter = ref<'all' | MarkupStatus>('all');
+const localSeverityFilter = ref<'all' | MarkupSeverity>('all');
+const localDriftFilter = ref<'all' | DriftState>('all');
+const localAssigneeFilter = ref('');
+
+function updateFilterField<K extends keyof MarkupListFilterState>(
+  key: K,
+  value: MarkupListFilterState[K],
+): void {
+  if (props.filters !== undefined) {
+    emit('update:filters', { ...props.filters, [key]: value });
+    return;
+  }
+  if (key === 'status') localStatusFilter.value = value as MarkupListFilterState['status'];
+  else if (key === 'severity') localSeverityFilter.value = value as MarkupListFilterState['severity'];
+  else if (key === 'drift') localDriftFilter.value = value as MarkupListFilterState['drift'];
+  else if (key === 'assignee') localAssigneeFilter.value = value as string;
+}
+
+const statusFilter = computed<'all' | MarkupStatus>({
+  get: () => props.filters?.status ?? localStatusFilter.value,
+  set: (value) => updateFilterField('status', value),
+});
+const severityFilter = computed<'all' | MarkupSeverity>({
+  get: () => props.filters?.severity ?? localSeverityFilter.value,
+  set: (value) => updateFilterField('severity', value),
+});
+const driftFilter = computed<'all' | DriftState>({
+  get: () => props.filters?.drift ?? localDriftFilter.value,
+  set: (value) => updateFilterField('drift', value),
+});
+const assigneeFilter = computed<string>({
+  get: () => props.filters?.assignee ?? localAssigneeFilter.value,
+  set: (value) => updateFilterField('assignee', value),
+});
 const localReplyDrafts = ref<Record<string, string>>({});
 const submittingReplyIds = ref<Set<string>>(new Set());
 const snapshotTick = ref(0);

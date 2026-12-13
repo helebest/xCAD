@@ -100,6 +100,7 @@ import LayerPanel from './components/LayerPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
 } from './components/MarkupCanvasOverlay.vue';
+import type { MarkupListFilterState } from './components/MarkupListPanel.vue';
 import MarkupModePanel from './components/MarkupModePanel.vue';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
@@ -490,6 +491,20 @@ const clearEpochByLayout = new Map<string, number>();
 const clearBarrierByLayout = new Map<string, Promise<void>>();
 const pendingLocalClearEchoCountByLayout = new Map<string, number>();
 const submittingReplyIds = ref<string[]>([]);
+const markupQuickFilter = ref<'all' | 'open' | 'resolved'>('all');
+const DEFAULT_MARKUP_LIST_FILTERS: MarkupListFilterState = {
+  status: 'all',
+  severity: 'all',
+  drift: 'all',
+  assignee: '',
+};
+const markupListFilters = ref<MarkupListFilterState>({ ...DEFAULT_MARKUP_LIST_FILTERS });
+
+function resetMarkupFilters(): void {
+  markupQuickFilter.value = 'all';
+  markupListFilters.value = { ...DEFAULT_MARKUP_LIST_FILTERS };
+}
+
 const markupReplyDrafts = ref<Record<string, string>>({});
 const markupReplyDraftDocById = new Map<string, string>();
 
@@ -3111,7 +3126,10 @@ function rebaseOverlayEntriesOnBaseRemoved(
 function handleToggleComparePanel(): void {
   const next = !comparePanelOpen.value;
   comparePanelOpen.value = next;
-  if (!next) return;
+  if (!next) {
+    pendingCompareFileOpen = false;
+    return;
+  }
 
   exitMeasureModeForCompare();
   layerPanelOpen.value = false;
@@ -3194,8 +3212,7 @@ function handleSelectDiffTarget(sceneKey: string): void {
 }
 
 function handleOpenCompareFile(): void {
-  pendingCompareFileOpen = true;
-  triggerFileDialog();
+  triggerFileDialog(true);
 }
 
 function handleUpdateDiffVisibility(next: DiffVisibilityToggles): void {
@@ -3328,6 +3345,7 @@ function handleToggleOverlayTint(index: number): void {
 
 function handleExitCompareOverlay(): void {
   compareRequestSeq += 1;
+  pendingCompareFileOpen = false;
   manualDiffPairKey = null;
   cancelRegistrationWizard();
   registrationError.value = null;
@@ -5102,7 +5120,8 @@ function openDisplaySettings(): void {
   }
 }
 
-function triggerFileDialog(): void {
+function triggerFileDialog(forCompare: unknown = false): void {
+  pendingCompareFileOpen = forCompare === true;
   fileInputRef.value?.click();
 }
 
@@ -5409,8 +5428,9 @@ async function uploadFileBatch(files: File[]): Promise<void> {
       if (initialLayout) {
         try {
           await activateDrawingLayout(lastDetail, initialLayout, reqId, true);
-          if (pendingCompareFileOpen && comparePanelOpen.value) {
+          if (pendingCompareFileOpen) {
             pendingCompareFileOpen = false;
+            comparePanelOpen.value = true;
             const newSceneKey = makeSceneKey(lastDetail.docId, initialLayout.layoutId);
             if (compareActiveTab.value === 'diff') {
               if (diffBaseSceneKey.value && diffBaseSceneKey.value !== newSceneKey) {
@@ -5564,6 +5584,9 @@ async function closeDrawing(docId: string): Promise<void> {
     annotationCountByDocId.value = nextCounts;
   }
   snapshotBlobCache.revokeDoc(docId);
+  if (drawings.value.length === 0) {
+    resetMarkupFilters();
+  }
   if (Object.keys(markupReplyDrafts.value).length > 0) {
     if (drawings.value.length === 0) {
       markupReplyDrafts.value = {};
@@ -6054,6 +6077,7 @@ function cancelPendingLibraryColdOpen(): void {
 }
 
 function handleOpenUploadDialog(): void {
+  pendingCompareFileOpen = false;
   cancelPendingLibraryColdOpen();
   uploadDialogSessionEpoch = embedSessionEpoch;
   uploadDialogOpen.value = true;
@@ -6514,21 +6538,12 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       closeContextMenu();
       return;
     }
-    if (stampPickerOpen.value) {
+    if (stampPickerOpen.value && markupListOpen.value) {
       stampPickerOpen.value = false;
       return;
     }
     if (inlineMarkupEditor.value) {
       cancelInlineMarkupEditor();
-      return;
-    }
-    if (registrationWizard.value?.active) {
-      cancelRegistrationWizard();
-      return;
-    }
-    if (twoPointCalActive.value) {
-      clearTwoPointCalState();
-      measureCalibrationOpen.value = true;
       return;
     }
     const activeDragEsc = markupManager.getActiveGripDrag();
@@ -6567,7 +6582,17 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (comparePanelOpen.value) {
+      pendingCompareFileOpen = false;
       comparePanelOpen.value = false;
+      return;
+    }
+    if (registrationWizard.value?.active) {
+      cancelRegistrationWizard();
+      return;
+    }
+    if (twoPointCalActive.value) {
+      clearTwoPointCalState();
+      measureCalibrationOpen.value = true;
       return;
     }
     if (hasMeasureDraft.value) {
@@ -6975,6 +7000,8 @@ async function handleSerializedEmbedInit(
           libraryOpeningReqId = null;
           libraryOpeningDocId.value = null;
           uploadDialogOpen.value = false;
+          pendingCompareFileOpen = false;
+          resetMarkupFilters();
           markupReplyDrafts.value = {};
           markupReplyDraftDocById.clear();
           annotationCountByDocId.value = {};
@@ -8012,7 +8039,7 @@ onUnmounted(() => {
             variant="primary"
             size="lg"
             data-testid="empty-open-btn"
-            @click="triggerFileDialog"
+            @click="triggerFileDialog(false)"
           >
             <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
             <span>打开图纸</span>
@@ -8382,7 +8409,10 @@ onUnmounted(() => {
       :tiles-syncing="compareTilesSyncing"
       :overlay-sheets="overlaySheets"
       :vram-warning="compareVramWarning"
-      @close="comparePanelOpen = false"
+      @close="
+        pendingCompareFileOpen = false;
+        comparePanelOpen = false;
+      "
       @update:active-tab="handleSwitchCompareTab"
       @update:base-scene-key="handleSelectDiffBase"
       @update:target-scene-key="handleSelectDiffTarget"
@@ -8523,6 +8553,8 @@ onUnmounted(() => {
       :reviewer-role="reviewerRole"
       :reviewer-sub="reviewerSub"
       :submitting-reply-ids="submittingReplyIds"
+      :quick-filter="markupQuickFilter"
+      :list-filters="markupListFilters"
       :reply-drafts="markupReplyDrafts"
       :client="client"
       :snapshot-cache="snapshotBlobCache"
@@ -8530,6 +8562,8 @@ onUnmounted(() => {
       :active-rev-no="activeDrawing?.revNo ?? null"
       :hint-text="markupHintText"
       @close="exitMarkupMode"
+      @update:quick-filter="markupQuickFilter = $event"
+      @update:list-filters="markupListFilters = $event"
       @update:reply-draft="handleUpdateMarkupReplyDraft"
       @update:active-kind="handleSetMarkupKind"
       @update:active-color="markupColor = $event"

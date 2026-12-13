@@ -40,7 +40,7 @@ import {
 import { computed, ref, watch, type Component } from 'vue';
 import { MARKUP_COLOR_LABELS, MARKUP_KIND_LABELS } from '../markup-overlay';
 import type { SnapshotBlobLruCache } from '../snapshot-blob-cache';
-import MarkupListPanel from './MarkupListPanel.vue';
+import MarkupListPanel, { type MarkupListFilterState } from './MarkupListPanel.vue';
 import StampPickerPopover from './StampPickerPopover.vue';
 import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
@@ -105,6 +105,8 @@ const props = withDefaults(
     reviewerRole: ReviewerRole;
     reviewerSub?: string;
     submittingReplyIds?: readonly string[];
+    quickFilter?: 'all' | 'open' | 'resolved' | undefined;
+    listFilters?: MarkupListFilterState | undefined;
     replyDrafts?: Record<string, string> | undefined;
     client: XCadClient;
     snapshotCache: SnapshotBlobLruCache;
@@ -136,6 +138,8 @@ const emit = defineEmits<{
   requestClearAll: [];
   focus: [item: AnnotationItem];
   select: [annotationId: string];
+  'update:quickFilter': [group: 'all' | 'open' | 'resolved'];
+  'update:listFilters': [next: MarkupListFilterState];
   'update:replyDraft': [payload: { annotationId: string; value: string }];
   addReply: [
     payload: {
@@ -154,16 +158,35 @@ const emit = defineEmits<{
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
 const collapsed = ref(false);
 const showMoreShapes = ref(EXTRA_TOOLS.some((tool) => tool.id === props.activeKind));
-const quickFilter = ref<'all' | 'open' | 'resolved'>('all');
+const localQuickFilter = ref<'all' | 'open' | 'resolved'>('all');
+
+const quickFilter = computed<'all' | 'open' | 'resolved'>({
+  get: () => props.quickFilter ?? localQuickFilter.value,
+  set: (group) => {
+    if (props.quickFilter !== undefined) {
+      emit('update:quickFilter', group);
+    } else {
+      localQuickFilter.value = group;
+    }
+  },
+});
 
 watch(
   () => props.open,
   (isOpen) => {
     if (isOpen) {
       collapsed.value = false;
+    } else if (props.stampPickerOpen) {
+      emit('update:stampPickerOpen', false);
     }
   },
 );
+
+watch(collapsed, (isCollapsed) => {
+  if (isCollapsed && props.stampPickerOpen) {
+    emit('update:stampPickerOpen', false);
+  }
+});
 
 watch(
   () => props.activeKind,
@@ -448,6 +471,7 @@ function handleSelectTool(kind: MarkupKind): void {
       embedded
       :open="open"
       :quick-status-group="quickFilter"
+      :filters="listFilters"
       :reply-drafts="replyDrafts"
       :items="items"
       :selected-id="selectedId"
@@ -460,6 +484,7 @@ function handleSelectTool(kind: MarkupKind): void {
       :active-rev-no="activeRevNo"
       @close="emit('close')"
       @update:quick-status-group="quickFilter = $event"
+      @update:filters="emit('update:listFilters', $event)"
       @update:reply-draft="emit('update:replyDraft', $event)"
       @focus="emit('focus', $event)"
       @select="emit('select', $event)"
