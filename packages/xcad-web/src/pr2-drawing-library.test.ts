@@ -378,6 +378,63 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       expect(spillChunks[0]).toHaveLength(0);
       expect(spillChunks[1]).toHaveLength(1);
     });
+
+    it('excludes already-done rasters from follow-up batches (R2 #1) and surfaces partial companion failures inside modal queue (R2 #2)', async () => {
+      const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+      const raster1 = new File([pngHeader], 'batch1-ref.png', { type: 'image/png' });
+      const raster2 = new File([pngHeader], 'batch2-fail.png', { type: 'image/png' });
+      const cad1 = new File(['0\nEOF\n'], 'first-sheet.dxf', { type: 'application/dxf' });
+      const cad2 = new File(['0\nEOF\n'], 'second-sheet.dxf', { type: 'application/dxf' });
+
+      const uploadFile = vi
+        .fn()
+        .mockImplementationOnce(async (file: File) => makeDetail(201, file.name))
+        .mockImplementationOnce(async (file: File, companions: File[]) => ({
+          detail: makeDetail(202, file.name),
+          failedCompanionFiles: companions,
+          companionWarning: '分块上传超时',
+        }));
+
+      const wrapper = mount(UploadDrawingDialog, {
+        props: { open: true, uploadFile },
+      });
+
+      const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      const inputEl = fileInput.element as HTMLInputElement;
+
+      // Batch 1: cad1 + raster1 -> both become done
+      Object.defineProperty(inputEl, 'files', { value: [cad1, raster1], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(1);
+      });
+      expect(uploadFile.mock.calls[0]?.[1]).toEqual([raster1]);
+
+      // Batch 2 in the same dialog session: cad2 + raster2 -> ONLY raster2 passed (never raster1!)
+      Object.defineProperty(inputEl, 'files', { value: [cad2, raster2], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="btn-confirm-upload"]').exists()).toBe(true);
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(2);
+      });
+      expect(uploadFile.mock.calls[1]?.[1]).toEqual([raster2]);
+
+      // Partial companion failure surfaces inline warning on CAD + marks failed raster as 失败 inside modal queue
+      const queueText = wrapper.get('[data-testid="upload-file-queue"]').text();
+      expect(queueText).toContain('分块上传超时');
+      expect(queueText).toContain('失败');
+
+      wrapper.unmount();
+    });
   });
 
   describe('App.vue PR 2 Drawing Library & UploadDialog integration', () => {
@@ -549,6 +606,126 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       await vi.waitFor(() => {
         expect(wrapper.get('[data-testid="library-row-doc-20"]').text()).toContain('3 批注');
       });
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('clears isLoadingDrawing on failed cold-open (R2 #4) and refreshes document-wide annotation counts lazily for all in-session drawings when entering/refreshing 图纸库 (R2 #5)', async () => {
+      const docWideAnnCalls: string[] = [];
+      let doc21Count = 2;
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/health')) {
+            return new Response(
+              JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings')) {
+            return new Response(
+              JSON.stringify([
+                makeSummary(21, 'session-a.dwg'),
+                makeSummary(22, 'session-b.dwg'),
+                makeSummary(23, 'broken-server.dwg'),
+              ]),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings/doc-21')) {
+            return new Response(JSON.stringify(makeDetail(21, 'session-a.dwg')), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-22')) {
+            return new Response(JSON.stringify(makeDetail(22, 'session-b.dwg')), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-23')) {
+            return new Response(JSON.stringify({ error: 'corrupted drawing' }), {
+              status: 500,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-21/annotations')) {
+            docWideAnnCalls.push('doc-21');
+            return new Response(
+              JSON.stringify(Array.from({ length: doc21Count }, (_, i) => ({ annotationId: `a-${i}` }))),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings/doc-22/annotations')) {
+            docWideAnnCalls.push('doc-22');
+            return new Response(JSON.stringify([{ annotationId: 'b-0' }]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/annotations?')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/bookmarks')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      const wrapper = mount(App, { props: { client } });
+
+      // Open doc-21, then doc-22 -> both are now in-session, doc-22 is active.
+      // Notice: opening in workbench MUST NOT eagerly call doc-wide /annotations (only layout-filtered).
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-21"]').exists()).toBe(true);
+      });
+      await wrapper.get('[data-testid="library-open-doc-21"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('session-a.dwg');
+      });
+      expect(docWideAnnCalls).toEqual([]);
+
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="library-row-doc-21"]').text()).toContain('2 批注');
+      });
+
+      // Open doc-22 so doc-21 becomes inactive in-session
+      await wrapper.get('[data-testid="library-open-doc-22"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('session-b.dwg');
+      });
+
+      // Simulate collaborator adding annotations to inactive doc-21 -> re-entering 图纸库 refreshes BOTH doc-21 & doc-22!
+      doc21Count = 5;
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="library-row-doc-21"]').text()).toContain('5 批注');
+        expect(wrapper.get('[data-testid="library-row-doc-22"]').text()).toContain('1 批注');
+      });
+
+      // Failed cold-open on broken doc-23 surfaces error and does NOT wedge isLoadingDrawing
+      await wrapper.get('[data-testid="library-open-doc-23"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="error-banner"]').exists()).toBe(true);
+      });
+      await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('session-b.dwg');
 
       wrapper.unmount();
       client.dispose();

@@ -29,9 +29,17 @@ interface UploadQueueEntry {
   detail: DrawingDetailDto | null;
 }
 
+export interface UploadFileOutcome {
+  detail: DrawingDetailDto;
+  failedCompanionFiles?: readonly File[];
+  companionWarning?: string;
+}
+
+export type UploadFileHandlerResult = DrawingDetailDto | UploadFileOutcome;
+
 const props = defineProps<{
   open: boolean;
-  uploadFile: (file: File, companionRasters: File[]) => Promise<DrawingDetailDto>;
+  uploadFile: (file: File, companionRasters: File[]) => Promise<UploadFileHandlerResult>;
 }>();
 
 const emit = defineEmits<{
@@ -180,12 +188,14 @@ async function handleStartUpload(): Promise<void> {
   const submittedCadEntries = queue.value.filter(
     (item) => item.kind === 'cad' && item.status === 'queued',
   );
+  // Only newly queued rasters belong to this submission; completed rasters from prior batches are never resubmitted.
   const submittedRasterEntries = queue.value.filter(
-    (item) => item.kind === 'raster' && item.status !== 'invalid',
+    (item) => item.kind === 'raster' && item.status === 'queued',
   );
   const submittedRasterIds = new Set(submittedRasterEntries.map((item) => item.id));
   const companions = submittedRasterEntries.map((item) => item.file);
   const completed: DrawingDetailDto[] = [];
+  const failedRasterReasons = new Map<File, string>();
 
   try {
     for (const entry of submittedCadEntries) {
@@ -193,11 +203,20 @@ async function handleStartUpload(): Promise<void> {
       entry.status = 'uploading';
       entry.errorText = null;
       try {
-        const detail = await props.uploadFile(entry.file, companions);
+        const rawResult = await props.uploadFile(entry.file, companions);
         if (gen !== dialogSessionGen) break;
+        const outcome: UploadFileOutcome =
+          'detail' in rawResult ? rawResult : { detail: rawResult };
         entry.status = 'done';
-        entry.detail = detail;
-        completed.push(detail);
+        entry.detail = outcome.detail;
+        entry.errorText = outcome.companionWarning ?? null;
+        completed.push(outcome.detail);
+        if (outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
+          const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
+          for (const failedFile of outcome.failedCompanionFiles) {
+            failedRasterReasons.set(failedFile, reason);
+          }
+        }
       } catch (err) {
         if (gen !== dialogSessionGen) break;
         entry.status = 'error';
@@ -207,8 +226,14 @@ async function handleStartUpload(): Promise<void> {
 
     if (gen === dialogSessionGen && completed.length > 0) {
       for (const entry of queue.value) {
-        if (submittedRasterIds.has(entry.id) && entry.status === 'queued') {
+        if (!submittedRasterIds.has(entry.id) || entry.status !== 'queued') continue;
+        const failReason = failedRasterReasons.get(entry.file);
+        if (failReason) {
+          entry.status = 'error';
+          entry.errorText = failReason;
+        } else {
           entry.status = 'done';
+          entry.errorText = null;
         }
       }
       emit('uploaded', completed);
@@ -342,7 +367,12 @@ function handleOpenFirstUploaded(): void {
                 {{ formatFileSize(entry.file.size) }}
                 <template v-if="entry.kind === 'raster'"> · 关联配图</template>
                 <template v-if="entry.errorText">
-                  · <span class="text-status-danger">{{ entry.errorText }}</span>
+                  ·
+                  <span
+                    :class="entry.status === 'done' ? 'text-status-warning' : 'text-status-danger'"
+                  >
+                    {{ entry.errorText }}
+                  </span>
                 </template>
               </span>
             </div>

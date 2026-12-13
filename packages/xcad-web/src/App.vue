@@ -114,7 +114,9 @@ import PrintExportDialog, {
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
-import UploadDrawingDialog from './components/UploadDrawingDialog.vue';
+import UploadDrawingDialog, {
+  type UploadFileOutcome,
+} from './components/UploadDrawingDialog.vue';
 import XCadLogo from './components/XCadLogo.vue';
 import { Button, IconButton } from './components/ui/button';
 import {
@@ -256,6 +258,7 @@ const libraryOpeningDocId = ref<string | null>(null);
 const uploadDialogOpen = ref<boolean>(false);
 const annotationCountByDocId = ref<Record<string, number>>({});
 const annotationCountSeqByDocId = new Map<string, number>();
+const annotationCountInFlightByDocId = new Set<string>();
 let libraryFetchSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
@@ -1447,7 +1450,6 @@ function persistCreatedAnnotation(
           if (didRebind) {
             void scheduleProblemSnapshotUpload(docId, saved);
           }
-          void refreshDocumentAnnotationCount(docId);
         }
       }
     } catch (err) {
@@ -1823,7 +1825,6 @@ function persistDeletedAnnotation(annotationId: string): void {
     if (serverId.startsWith('local-ann-')) return;
     try {
       await client.deleteAnnotation(docId, serverId);
-      void refreshDocumentAnnotationCount(docId);
     } catch (err) {
       surfaceMarkupApiError(err, docId, layoutName);
     }
@@ -1985,7 +1986,6 @@ function handleConfirmClearAllMarkups(): void {
       }
       try {
         await client.clearAnnotations(docId, layoutName);
-        void refreshDocumentAnnotationCount(docId);
       } catch (err) {
         decrementLocalClearEcho();
         surfaceMarkupApiError(err, docId, layoutName);
@@ -2503,7 +2503,6 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
       return;
     }
     inFlightSyncWsBuffer = syncWsBuffer;
-    void refreshDocumentAnnotationCount(docId);
     const [anns, bms] = await Promise.all([
       client.listAnnotations(docId, {
         layoutName,
@@ -5226,6 +5225,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
           cadFile.name,
           firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
         );
+        const createdRevId = detail.revId ?? undefined;
         closedDocIds.delete(detail.docId);
         if (!closedDocIds.has(detail.docId)) {
           upsertDrawing(detail);
@@ -5234,10 +5234,13 @@ async function uploadFileBatch(files: File[]): Promise<void> {
         // Upload any companion rasters beyond count or 240 MiB body budget in follow-up chunks.
         for (const chunk of extraImageChunks) {
           if (closedDocIds.has(detail.docId)) break;
-          detail = await client.uploadCompanionImages(detail.docId, chunk);
+          detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
           if (!closedDocIds.has(detail.docId)) {
-            upsertDrawing(detail);
-            lastDetail = detail;
+            await syncUpdatedCompanionDetail(detail);
+            const currentTab = drawings.value.find((d) => d.docId === detail.docId);
+            if (!currentTab?.revId || !detail.revId || currentTab.revId === detail.revId) {
+              lastDetail = detail;
+            }
           }
         }
       } catch (err) {
@@ -5400,6 +5403,7 @@ async function closeDrawing(docId: string): Promise<void> {
     revisionSummariesByDocId.value = nextRevSummaries;
   }
   annotationCountSeqByDocId.delete(docId);
+  annotationCountInFlightByDocId.delete(docId);
   if (docId in annotationCountByDocId.value) {
     const nextCounts = { ...annotationCountByDocId.value };
     delete nextCounts[docId];
@@ -5581,10 +5585,32 @@ function getLibraryDocThumbnail(doc: DrawingDetailDto): string | null {
   return null;
 }
 
+async function syncUpdatedCompanionDetail(updated: DrawingDetailDto): Promise<void> {
+  if (closedDocIds.has(updated.docId)) return;
+  cacheRevisionDetail(updated);
+  const currentTab = drawings.value.find((d) => d.docId === updated.docId);
+  if (!currentTab || !currentTab.revId || !updated.revId || currentTab.revId === updated.revId) {
+    upsertDrawing(updated);
+  }
+  if (viewer && !viewer.isDisposed() && updated.rasterBindings) {
+    for (const lay of updated.layouts) {
+      const key = makeSceneKey(updated.docId, lay.layoutId);
+      if (loadedSceneKeys.has(key)) {
+        await viewer.updateRasterBindings(updated.rasterBindings, key, client);
+      }
+    }
+    if (activeSceneKey.value) {
+      void refreshSceneThumbnail(activeSceneKey.value);
+    }
+  }
+}
+
 async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
   if (!docId || client.isDisposed() || closedDocIds.has(docId)) return;
+  if (annotationCountInFlightByDocId.has(docId)) return;
   const seq = (annotationCountSeqByDocId.get(docId) ?? 0) + 1;
   annotationCountSeqByDocId.set(docId, seq);
+  annotationCountInFlightByDocId.add(docId);
   try {
     const allAnnotations = await client.listAnnotations(docId);
     if (
@@ -5603,6 +5629,8 @@ async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
     }
   } catch {
     // Keep prior cached document-wide count (or null) on fetch error — never fabricate 0.
+  } finally {
+    annotationCountInFlightByDocId.delete(docId);
   }
 }
 
@@ -5620,6 +5648,9 @@ async function refreshLibraryDrawings(): Promise<void> {
   const seq = ++libraryFetchSeq;
   libraryLoading.value = true;
   libraryLoadError.value = null;
+  for (const sessionDoc of drawings.value) {
+    void refreshDocumentAnnotationCount(sessionDoc.docId);
+  }
   try {
     const list = await client.listDrawings();
     if (seq !== libraryFetchSeq) return;
@@ -5637,7 +5668,7 @@ async function refreshLibraryDrawings(): Promise<void> {
 async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
-): Promise<DrawingDetailDto> {
+): Promise<UploadFileOutcome> {
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
     maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
     firstBatchReservedBytes: file.size,
@@ -5649,26 +5680,39 @@ async function handleUploadSingleFromDialog(
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
   );
+  const createdRevId = detail.revId ?? undefined;
   // Immediately preserve the newly created server drawing before follow-up companion chunks so
   // any partial companion failure never loses or encourages duplicate re-upload of the CAD file.
   closedDocIds.delete(detail.docId);
   upsertDrawing(detail);
-  void refreshLibraryDrawings();
 
-  for (const chunk of extraImageChunks) {
+  const failedCompanionFiles: File[] = [];
+  let companionWarning: string | undefined;
+
+  for (let i = 0; i < extraImageChunks.length; i += 1) {
     if (closedDocIds.has(detail.docId)) break;
+    const chunk = extraImageChunks[i]!;
     try {
-      detail = await client.uploadCompanionImages(detail.docId, chunk);
-      if (!closedDocIds.has(detail.docId)) {
-        upsertDrawing(detail);
-      }
+      detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
+      await syncUpdatedCompanionDetail(detail);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      errorMessage.value = `图纸「${detail.title}」已创建，但部分关联配图上传失败（${reason}），请通过「补传配图」重试`;
+      companionWarning = `部分关联配图上传失败（${reason}），可通过「补传配图」重试`;
+      for (let j = i; j < extraImageChunks.length; j += 1) {
+        for (const item of extraImageChunks[j]!) {
+          if (item.file instanceof File) {
+            failedCompanionFiles.push(item.file);
+          }
+        }
+      }
       break;
     }
   }
-  return detail;
+  return {
+    detail,
+    ...(failedCompanionFiles.length > 0 ? { failedCompanionFiles } : {}),
+    ...(companionWarning ? { companionWarning } : {}),
+  };
 }
 
 function handleDialogUploaded(_details: DrawingDetailDto[]): void {
@@ -5688,9 +5732,6 @@ function handleSetActiveView(next: ActiveAppView): void {
     snapOpenedFromRail = false;
     if (activeSceneKey.value) {
       void refreshSceneThumbnail(activeSceneKey.value);
-    }
-    if (activeDocId.value) {
-      void refreshDocumentAnnotationCount(activeDocId.value);
     }
     void refreshLibraryDrawings();
   }
@@ -5723,8 +5764,12 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
     closedDocIds.delete(detail.docId);
     upsertDrawing(detail);
     await selectDrawing(detail, { requestSeq: reqId });
+    if (reqId === loadRequestSeq && detail.layouts.length === 0) {
+      isLoadingDrawing.value = false;
+    }
   } catch (err) {
     if (reqId === loadRequestSeq) {
+      isLoadingDrawing.value = false;
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
   } finally {
@@ -6847,7 +6892,7 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
 
   if (ev.type === 'annotation.created' || ev.type === 'annotation.updated' || ev.type === 'annotation.replied') {
     const ann = ev.annotation;
-    if (ev.type === 'annotation.created' && ann.docId === curDocId) {
+    if (ev.type === 'annotation.created' && ann.docId === curDocId && activeView.value === 'library') {
       void refreshDocumentAnnotationCount(curDocId);
     }
     if (ann.docId !== curDocId || ann.layoutName.normalize('NFC').trim() !== curLayout) return;
@@ -6902,7 +6947,9 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     }
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.deleted') {
-    void refreshDocumentAnnotationCount(curDocId);
+    if (activeView.value === 'library') {
+      void refreshDocumentAnnotationCount(curDocId);
+    }
     if (ev.layoutName && ev.layoutName.normalize('NFC').trim() !== curLayout) return;
     if (inFlightSyncWsBuffer && inFlightSyncWsBuffer.length <= 256) {
       inFlightSyncWsBuffer.push(ev);
@@ -6920,7 +6967,7 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     }
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.cleared') {
-    if (ev.docId === curDocId) {
+    if (ev.docId === curDocId && activeView.value === 'library') {
       void refreshDocumentAnnotationCount(curDocId);
     }
     if (ev.docId !== curDocId || ev.layoutName.normalize('NFC').trim() !== curLayout) return;
