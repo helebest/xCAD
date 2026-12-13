@@ -553,9 +553,9 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     await nextTick();
     expect(f3Ev.defaultPrevented).toBe(true);
 
-    // When modal DisplaySettingsDialog is open, single-key shortcuts ('z', 'l') are blocked.
+    // When a modal dialog (PrintExportDialog) is open, single-key shortcuts ('z', 'l') are blocked.
     await wrapper.get('[data-testid="search-close"]').trigger('click');
-    await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    await wrapper.get('[data-testid="btn-export-print"]').trigger('click');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z' }));
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'l' }));
     await nextTick();

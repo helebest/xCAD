@@ -41,12 +41,12 @@ const forwardedAttrs = computed(() => {
     :aria-labelledby="titleId"
     :class="
       cn(
-        'fixed top-[60px] z-30 flex flex-col overflow-hidden',
-        'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-132px))]',
-        'bg-surface-elevated border border-border rounded-lg shadow-window',
+        'fixed top-[var(--xcad-topbar-offset,60px)] max-[860px]:top-[var(--xcad-topbar-offset,104px)] max-[640px]:top-[var(--xcad-topbar-offset,148px)] z-30 flex flex-col overflow-hidden',
+        'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]',
+        'bg-surface-elevated backdrop-blur-md border border-border rounded-lg shadow-window',
         placement === 'top-right'
-          ? 'right-3'
-          : 'left-[84px] max-[640px]:left-3',
+          ? 'right-3 max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))]'
+          : 'left-[84px] max-[640px]:left-[76px] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))]',
         props.class,
         attrs.class as string | undefined,
       )

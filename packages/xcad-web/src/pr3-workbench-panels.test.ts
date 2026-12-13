@@ -1,0 +1,869 @@
+import { mount } from '@vue/test-utils';
+import {
+  SNAP_MASK_ALL,
+  SNAP_MASK_ENDPOINT,
+  SNAP_MASK_NEAREST,
+  XCadClient,
+  type EvaluatedMeasurement,
+  type TextSearchMatch,
+  type ViewerLayerState,
+} from '@xcad/sdk';
+import { beforeEach, describe, expect, it } from 'vitest';
+import App from './App.vue';
+import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
+import LayerPanel from './components/LayerPanel.vue';
+import MarkupModePanel from './components/MarkupModePanel.vue';
+import MeasureModePanel from './components/MeasureModePanel.vue';
+import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
+import TextSearchPanel from './components/TextSearchPanel.vue';
+import { computeMeasureUnitEquivalents } from './lib/measure-equivalents';
+import { SnapshotBlobLruCache } from './snapshot-blob-cache';
+
+function createStubClient(): XCadClient {
+  return new XCadClient({
+    baseUrl: 'http://127.0.0.1:8090',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/health')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/drawings')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+}
+
+function makeLengthMeasurement(mmLength: number): EvaluatedMeasurement {
+  return {
+    record: {
+      id: 'm-1',
+      sessionKey: 'doc-1::model',
+      spaceKey: 'model',
+      kind: 'length',
+      space: {
+        kind: 'model',
+        spaceCode: -1,
+        viewportId: null,
+        viewportScale: 1,
+        linearScale: 1,
+        isTilted3dProjection: false,
+      },
+      p0Rte: [0, 0],
+      p1Rte: [mmLength, 0],
+      p0True: [0, 0],
+      p1True: [mmLength, 0],
+      rawLength: mmLength,
+      rawDx: mmLength,
+      rawDy: 0,
+      angleDeg: 0,
+      calloutOffsetPx: [0, 0],
+      createdAtMs: 1_700_000_000_000,
+    },
+    unit: 'mm',
+    areaUnit: 'mm²',
+    precision: 2,
+    calibrationFactor: 1,
+    sourceMmPerUnit: 1,
+    primaryValue: mmLength,
+    primaryFormatted: `${mmLength.toFixed(2)} mm`,
+    secondaryFormatted: `ΔX ${mmLength.toFixed(2)} · ΔY 0.00`,
+    spaceBadge: '模型空间',
+    isTilted3dProjection: false,
+    values: {
+      length: mmLength,
+      dx: mmLength,
+      dy: 0,
+    },
+  };
+}
+
+describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestration', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  describe('lib/measure-equivalents.ts', () => {
+    it('computes exact mm/cm/m/inch live equivalents for linear and area measurements', () => {
+      const linearEq = computeMeasureUnitEquivalents(makeLengthMeasurement(2540));
+      expect(linearEq.map((e) => e.unit)).toEqual(['mm', 'cm', 'm', 'in']);
+      expect(linearEq.find((e) => e.unit === 'mm')?.formatted).toBe('2540.00');
+      expect(linearEq.find((e) => e.unit === 'cm')?.formatted).toBe('254.00');
+      expect(linearEq.find((e) => e.unit === 'm')?.formatted).toBe('2.54');
+      expect(linearEq.find((e) => e.unit === 'in')?.formatted).toBe('100.00');
+
+      // Exact raw-scaled conversion avoids IEEE-754 round-trip drift (2.5 mm viewed in inches at precision=0 -> 3 mm)
+      const mmViaInchItem: EvaluatedMeasurement = {
+        ...makeLengthMeasurement(2.5),
+        unit: 'in',
+        precision: 0,
+        primaryValue: 2.5 / 25.4,
+        primaryFormatted: '0 in',
+      };
+      const mmViaInchEq = computeMeasureUnitEquivalents(mmViaInchItem);
+      expect(mmViaInchEq.find((e) => e.unit === 'mm')?.value).toBe(2.5);
+      expect(mmViaInchEq.find((e) => e.unit === 'mm')?.formatted).toBe('3');
+
+      // Exact primaryValue preservation for current unit (zero IEEE-754 round-trip drift)
+      const inchItem: EvaluatedMeasurement = {
+        ...makeLengthMeasurement(38.1),
+        unit: 'in',
+        precision: 0,
+        primaryValue: 1.5,
+        primaryFormatted: '2 in',
+      };
+      const inchEq = computeMeasureUnitEquivalents(inchItem);
+      expect(inchEq.find((e) => e.unit === 'in')?.value).toBe(1.5);
+      expect(inchEq.find((e) => e.unit === 'in')?.formatted).toBe('2');
+
+      const areaItem: EvaluatedMeasurement = {
+        record: {
+          id: 'm-area',
+          sessionKey: 'doc-1::model',
+          spaceKey: 'model',
+          kind: 'area',
+          mode: 'polygon',
+          space: {
+            kind: 'model',
+            spaceCode: -1,
+            viewportId: null,
+            viewportScale: 1,
+            linearScale: 1,
+            isTilted3dProjection: false,
+          },
+          pointsRte: [
+            [0, 0],
+            [1000, 0],
+            [1000, 1000],
+            [0, 1000],
+          ],
+          ringLoopsRte: [],
+          bboxRte: [0, 0, 1000, 1000],
+          centroidRte: [500, 500],
+          rawArea: 1_000_000,
+          rawPerimeter: 4000,
+          isSelfIntersecting: false,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 1_700_000_000_000,
+        },
+        unit: 'mm',
+        areaUnit: 'mm²',
+        precision: 2,
+        calibrationFactor: 1,
+        sourceMmPerUnit: 1,
+        primaryValue: 1_000_000,
+        primaryFormatted: '1000000.00 mm²',
+        secondaryFormatted: '周长 4000.00 mm',
+        spaceBadge: '模型空间',
+        isTilted3dProjection: false,
+        values: { area: 1_000_000, perimeter: 4000 },
+      };
+      const areaEq = computeMeasureUnitEquivalents(areaItem);
+      expect(areaEq.find((e) => e.unit === 'm²')?.formatted).toBe('1.00');
+      expect(areaEq.find((e) => e.unit === 'cm²')?.formatted).toBe('10000.00');
+    });
+  });
+
+  describe('DisplaySettingsPanel.vue', () => {
+    it('renders as non-blocking FloatingPanel preserving 3 themes, UCS icon, 2D rotation, enforced watermark lock, and collapsible diagnostics', async () => {
+      const wrapper = mount(DisplaySettingsPanel, {
+        props: {
+          open: true,
+          themePreference: 'dark',
+          resolvedTheme: 'dark',
+          showLineweight: true,
+          lineweightScale: 1.0,
+          showText: true,
+          showMinimap: true,
+          showUcsIcon: true,
+          viewRotationDeg: 0,
+          watermarkEnabled: false,
+          watermarkEnforced: true,
+          watermarkOpacity: 0.16,
+          watermarkAngleDeg: -28,
+          wasmHandshake: 'ok',
+          wasmError: null,
+          serverHealth: { status: 'ok', engine: 'xcad', xcfVersion: 1 },
+          serverError: null,
+          webglError: null,
+          sdkVersion: '0.1.0',
+        },
+      });
+
+      const panel = wrapper.get('[data-testid="display-settings-panel"]');
+      expect(panel.element.tagName).toBe('ASIDE');
+
+      // UCS & 2D rotation preserved
+      await wrapper.get('[data-testid="toggle-show-ucs-icon"]').setValue(false);
+      expect(wrapper.emitted('update:showUcsIcon')?.[0]).toEqual([false]);
+      await wrapper.get('[data-testid="view-rotation-90"]').trigger('click');
+      expect(wrapper.emitted('update:viewRotationDeg')?.[0]).toEqual([90]);
+
+      // Enforced watermark lock preserved
+      expect(wrapper.find('[data-testid="watermark-enforced-badge"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="toggle-watermark"]').trigger('click');
+      expect(wrapper.emitted('update:watermarkEnabled')).toBeUndefined();
+
+      // Diagnostics disclosure collapsed by default, opens on click
+      const details = wrapper.get('[data-testid="diagnostics-disclosure"]').element as HTMLDetailsElement;
+      expect(details.open).toBe(false);
+      details.open = true;
+      expect(wrapper.get('[data-testid="diag-sdk"]').text()).toContain('0.1.0');
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('SnapSettingsPanel.vue', () => {
+    it('renders 7 real WASM snap modes + disabled 待实现 切点 & polar tracking, aperture slider, and snap tooltip switch', async () => {
+      const wrapper = mount(SnapSettingsPanel, {
+        props: {
+          open: true,
+          enabled: true,
+          mask: SNAP_MASK_ALL,
+          aperturePx: 12,
+          showTooltip: true,
+          hasBasePoint: true,
+        },
+      });
+
+      expect(wrapper.get('[data-testid="snap-settings-panel"]').element.tagName).toBe('ASIDE');
+      expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:left-[76px]',
+      );
+      expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
+      expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
+
+      // Toggle real endpoint & nearest modes
+      await wrapper.get('[data-testid="osnap-mode-endpoint"]').setValue(false);
+      expect(wrapper.emitted('update:mask')?.[0]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_ENDPOINT);
+
+      await wrapper.get('[data-testid="osnap-mode-nearest"]').setValue(false);
+      expect(wrapper.emitted('update:mask')?.[1]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_NEAREST);
+
+      // 8th snap mode (切点) is disabled with 待实现 tooltip
+      const tangentBtn = wrapper.get('[data-testid="osnap-mode-tangent-disabled"]');
+      expect((tangentBtn.element as HTMLButtonElement).disabled).toBe(true);
+      expect(tangentBtn.attributes('title')).toContain('待实现');
+
+      // Polar tracking & 15/30/45/90 angle buttons are disabled with 待实现 tooltip
+      const polarToggle = wrapper.get('[data-testid="snap-polar-tracking-disabled"]');
+      expect((polarToggle.element as HTMLButtonElement).disabled).toBe(true);
+      expect(polarToggle.attributes('title')).toContain('待实现');
+      for (const deg of [15, 30, 45, 90]) {
+        const angleBtn = wrapper.get(`[data-testid="snap-polar-angle-${deg}"]`);
+        expect((angleBtn.element as HTMLButtonElement).disabled).toBe(true);
+        expect(angleBtn.attributes('title')).toContain('待实现');
+      }
+
+      // Snap tooltip switch emits update:showTooltip
+      await wrapper.get('[data-testid="snap-tooltip-switch"]').setValue(false);
+      expect(wrapper.emitted('update:showTooltip')?.[0]).toEqual([false]);
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('MeasureModePanel.vue', () => {
+    it('integrates 6 measure tools, settings, real-time multi-unit equivalent readout, and measurement ledger', async () => {
+      const item = makeLengthMeasurement(1500);
+      const wrapper = mount(MeasureModePanel, {
+        props: {
+          open: true,
+          activeMode: 'length',
+          areaMode: 'ring',
+          angleMode: 'two-line',
+          displayUnit: 'mm',
+          calibrationFactor: 1,
+          precision: 2,
+          items: [item],
+          selectedId: 'm-1',
+          hintText: '点击起点开始测量',
+        },
+      });
+
+      expect(wrapper.get('[data-testid="measure-mode-panel"]').element.tagName).toBe('ASIDE');
+      for (const mode of ['length', 'polyline', 'area', 'angle', 'coordinate', 'arc']) {
+        expect(wrapper.find(`[data-testid="measure-mode-${mode}"]`).exists()).toBe(true);
+      }
+
+      // Live multi-unit equivalents show 1500.00 mm / 150.00 cm / 1.50 m
+      const eqBox = wrapper.get('[data-testid="measure-unit-equivalents"]');
+      expect(eqBox.text()).toContain('1500.00');
+      expect(eqBox.text()).toContain('150.00');
+      expect(eqBox.text()).toContain('1.50');
+
+      // Ledger item is integrated
+      expect(wrapper.find('[data-testid="measure-ledger-item-m-1"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
+      expect(wrapper.emitted('openCalibration')).toHaveLength(1);
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('MarkupModePanel.vue', () => {
+    it('integrates markup tools, 6 >=24px semantic color swatches, hide/clear, and workflow list with 全部/待处理/已解决 filter', async () => {
+      const client = createStubClient();
+      const cache = new SnapshotBlobLruCache(4);
+      const wrapper = mount(MarkupModePanel, {
+        props: {
+          open: true,
+          activeKind: 'rect',
+          activeColor: 'red',
+          textBordered: false,
+          stampPickerOpen: false,
+          stampPreset: 'approved',
+          stampCustomTitle: '',
+          stampCustomAuthor: '',
+          stampCustomDate: '',
+          markupsVisible: true,
+          hasSelection: false,
+          canDeleteSelected: false,
+          canUndo: false,
+          canRedo: false,
+          items: [],
+          selectedId: null,
+          reviewerRole: 'reviewer',
+          reviewerSub: 'u-1',
+          client,
+          snapshotCache: cache,
+          activeDocId: 'doc-1',
+          activeRevNo: 1,
+        },
+      });
+
+      expect(wrapper.get('[data-testid="markup-mode-panel"]').element.tagName).toBe('ASIDE');
+      for (const c of ['red', 'amber', 'emerald', 'cyan', 'blue', 'violet']) {
+        const swatch = wrapper.get(`[data-testid="markup-color-${c}"]`);
+        expect(swatch.classes().join(' ')).toContain('min-w-6');
+        expect(swatch.classes().join(' ')).toContain('min-h-6');
+      }
+
+      expect(wrapper.find('[data-testid="markup-quick-filter-all"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-quick-filter-open"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-quick-filter-resolved"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="btn-markup-toggle-visible"]').trigger('click');
+      expect(wrapper.emitted('toggleVisible')).toHaveLength(1);
+
+      wrapper.unmount();
+      cache.dispose();
+      client.dispose();
+    });
+  });
+
+  describe('LayerPanel.vue & TextSearchPanel.vue refinements', () => {
+    it('LayerPanel shows visible/total ratio, filter input, and Xref tab; TextSearchPanel shows space context and 定位 action', async () => {
+      const layers: ViewerLayerState[] = [
+        {
+          layerId: 0,
+          name: 'A-WALL',
+          rgba: [255, 255, 255, 255],
+          flags: 0,
+          visible: true,
+          frozen: false,
+          locked: false,
+          plottable: true,
+          isAci7: true,
+          defaultLwt01mm: 25,
+          aciIndex: 7,
+          runtimeVisible: true,
+          primCount: 42,
+        },
+        {
+          layerId: 1,
+          name: 'A-DOOR',
+          rgba: [255, 0, 0, 255],
+          flags: 0,
+          visible: false,
+          frozen: false,
+          locked: false,
+          plottable: true,
+          isAci7: false,
+          defaultLwt01mm: 25,
+          aciIndex: 1,
+          runtimeVisible: false,
+          primCount: 12,
+        },
+      ];
+      const layerWrap = mount(LayerPanel, {
+        props: { open: true, layers, theme: 'dark' },
+      });
+      expect(layerWrap.get('[data-testid="layer-visible-ratio"]').text()).toBe('1/2');
+      await layerWrap.get('[data-testid="layer-filter-input"]').setValue('WALL');
+      expect(layerWrap.find('[data-testid="layer-row-A-WALL"]').exists()).toBe(true);
+      expect(layerWrap.find('[data-testid="layer-row-A-DOOR"]').exists()).toBe(false);
+      await layerWrap.get('[data-testid="layer-tab-xrefs"]').trigger('click');
+      const xrefEmpty = layerWrap.get('[data-testid="layer-xref-empty"]');
+      expect(xrefEmpty.text()).toContain('待实现');
+      expect(xrefEmpty.text()).not.toContain('当前图纸无外部参照');
+      layerWrap.unmount();
+
+      const matches: TextSearchMatch[] = [
+        {
+          runIndex: 0,
+          text: '电梯机房平面',
+          matchStartChar: 0,
+          matchCharCount: 2,
+          viewportId: 0,
+          layerId: 0,
+          entityRef: 10,
+          runBboxRte: [0, 0, 10, 10],
+          charBoxes: [],
+        },
+        {
+          runIndex: 1,
+          text: '电梯详图',
+          matchStartChar: 0,
+          matchCharCount: 2,
+          viewportId: 2,
+          layerId: 0,
+          entityRef: 11,
+          runBboxRte: [0, 0, 10, 10],
+          charBoxes: [],
+        },
+      ];
+      const searchWrap = mount(TextSearchPanel, {
+        props: {
+          open: true,
+          query: '电梯',
+          caseSensitive: false,
+          loadingIndex: false,
+          searching: false,
+          indexError: null,
+          results: matches,
+          activeResultIndex: 0,
+          hasActiveDrawing: true,
+          activeLayoutName: 'Model',
+          isPaperLayout: false,
+          layerNamesById: { 0: 'A-TEXT' },
+        },
+      });
+      expect(searchWrap.get('[data-testid="text-search-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:left-[76px]',
+      );
+      const row = searchWrap.get('[data-testid="search-result-0"]');
+      expect(row.text()).toContain('模型空间');
+      expect(row.text()).toContain('A-TEXT');
+      expect(row.text()).toContain('定位');
+      expect(searchWrap.get('[data-testid="search-result-1"]').text()).toContain('视口 #2');
+
+      await searchWrap.setProps({ activeLayoutName: 'Layout1', isPaperLayout: true });
+      expect(searchWrap.get('[data-testid="search-result-0"]').text()).toContain('Layout1');
+      searchWrap.unmount();
+    });
+  });
+
+  describe('App.vue PR 3 mutually exclusive 6-panel orchestration', () => {
+    it('opens each of the 6 workbench panels exclusively, closes on Escape, and hides all panels in 图纸库', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+
+      // 1. Open DisplaySettingsPanel -> non-blocking aside
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+
+      // 2. Open LayerPanel -> closes DisplaySettingsPanel
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+      // 3. Open SnapSettingsPanel -> closes LayerPanel
+      await wrapper.get('[data-testid="tool-snap"]').trigger('click');
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      // 4. Open TextSearchPanel -> closes SnapSettingsPanel
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
+
+      // 5. Open MeasureModePanel -> closes TextSearchPanel
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+
+      // 6. Open MarkupModePanel -> closes MeasureModePanel
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      // Escape closes active panel cleanly
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
+
+      // Switching to 图纸库 hides active panel
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('renders coordinate/angle semantic labels, tilted 3D & self-intersecting warnings, and 0..6 precision options in MeasureModePanel', async () => {
+      const coordItem: EvaluatedMeasurement = {
+        record: {
+          id: 'm-coord',
+          sessionKey: 'doc-1::model',
+          spaceKey: 'model',
+          kind: 'coordinate',
+          space: {
+            kind: 'viewport',
+            spaceCode: 2,
+            viewportId: 2,
+            viewportScale: 1,
+            linearScale: 1,
+            isTilted3dProjection: true,
+          },
+          rawX: 120,
+          rawY: 60,
+          wcs3d: [120, 60, 0],
+          pointRte: [120, 60],
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 1_700_000_000_000,
+        },
+        unit: 'mm',
+        areaUnit: 'mm²',
+        precision: 5,
+        calibrationFactor: 1,
+        sourceMmPerUnit: 1,
+        primaryValue: 120,
+        primaryFormatted: 'X 120.00000, Y 60.00000 mm',
+        secondaryFormatted: '',
+        spaceBadge: '模型空间',
+        isTilted3dProjection: true,
+        values: { x: 120, y: 60 },
+      };
+
+      const selfIntersectingArea: EvaluatedMeasurement = {
+        record: {
+          id: 'm-area-self',
+          sessionKey: 'doc-1::model',
+          spaceKey: 'model',
+          kind: 'area',
+          mode: 'polygon',
+          space: {
+            kind: 'model',
+            spaceCode: -1,
+            viewportId: null,
+            viewportScale: 1,
+            linearScale: 1,
+            isTilted3dProjection: false,
+          },
+          pointsRte: [
+            [0, 0],
+            [100, 100],
+            [100, 0],
+            [0, 100],
+          ],
+          ringLoopsRte: [],
+          bboxRte: [0, 0, 100, 100],
+          centroidRte: [50, 50],
+          rawArea: 5000,
+          rawPerimeter: 482.84,
+          isSelfIntersecting: true,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 1_700_000_000_001,
+        },
+        unit: 'mm',
+        areaUnit: 'mm²',
+        precision: 2,
+        calibrationFactor: 1,
+        sourceMmPerUnit: 1,
+        primaryValue: 5000,
+        primaryFormatted: '5000.00 mm²',
+        secondaryFormatted: '周长 482.84 mm',
+        spaceBadge: '模型空间',
+        isTilted3dProjection: false,
+        values: { area: 5000, perimeter: 482.84 },
+      };
+
+      const wrapper = mount(MeasureModePanel, {
+        props: {
+          open: true,
+          activeMode: 'coordinate',
+          areaMode: 'ring',
+          angleMode: 'two-line',
+          displayUnit: 'mm',
+          calibrationFactor: 1,
+          precision: 5,
+          items: [coordItem, selfIntersectingArea],
+          selectedId: 'm-coord',
+        },
+      });
+
+      const eqCard = wrapper.get('[data-testid="measure-unit-equivalents"]').text();
+      expect(eqCard).toContain('X 坐标 (mm)');
+      expect(eqCard).toContain('Y 坐标 (mm)');
+      expect(wrapper.find('[data-testid="measure-warning-tilted-3d"]').text()).toContain(
+        '三维斜视口（投影尺寸）',
+      );
+      expect(wrapper.find('[data-testid="measure-warning-self-intersecting"]').text()).toContain(
+        '自交净面积',
+      );
+      const precisionSelect = wrapper.get('[data-testid="measure-precision-select"]')
+        .element as HTMLSelectElement;
+      expect(Array.from(precisionSelect.options).map((o) => o.value)).toEqual([
+        '0',
+        '1',
+        '2',
+        '3',
+        '4',
+        '5',
+        '6',
+      ]);
+      expect(precisionSelect.value).toBe('5');
+
+      // Narrow-screen rail clearance, responsive 2x2 unit/scale/precision row, & collapsible header
+      expect(wrapper.get('[data-testid="measure-mode-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
+      expect(wrapper.get('[data-testid="measure-unit-select"]').classes().join(' ')).toContain(
+        'min-w-0',
+      );
+      expect(
+        wrapper.get('[data-testid="measure-unit-select"]').element.parentElement?.className ?? '',
+      ).toContain('max-[420px]:grid-cols-2');
+      const measureCollapseBtn = wrapper.get('[data-testid="btn-measure-collapse"]');
+      expect(measureCollapseBtn.attributes('aria-expanded')).toBe('true');
+      await measureCollapseBtn.trigger('click');
+      expect(measureCollapseBtn.attributes('aria-expanded')).toBe('false');
+      expect(wrapper.emitted('close')).toBeUndefined();
+      wrapper.unmount();
+    });
+
+    it('gates clear-all for viewer, collapses extra-tools tray even with active extra tool, syncs stacked status filters, and preserves hoisted replyDrafts', async () => {
+      const client = createStubClient();
+      const cache = new SnapshotBlobLruCache();
+      const openItem = {
+        annotationId: 'ann-open-1',
+        docId: 'doc-1',
+        revId: 'rev-1',
+        createdRevId: 'rev-1',
+        anchoredRevId: 'rev-1',
+        layoutId: 'lay-1',
+        layoutName: 'Model',
+        kind: 'rev-cloud-rect' as const,
+        geometry: { params: [0, 0, 10, 10] },
+        anchor: {
+          mode: 'manual_wcs' as const,
+          anchorWcs: [0, 0] as [number, number],
+          entityHandleHex: '0000000000000000',
+          viewportId: -1,
+          entityGeomHash32: 0,
+          entityBboxWcs: [0, 0, 10, 10] as [number, number, number, number],
+        },
+        style: {
+          color: 'red' as const,
+          lineWidthPx: 2,
+          opacity: 1,
+          fontSizePx: 14,
+          bordered: false,
+          stampPreset: 'approved' as const,
+          stampTitle: '审核通过',
+          stampAuthor: '审图员',
+          stampDate: '2026-12-13',
+        },
+        contentText: '未处理问题',
+        status: 'open' as const,
+        severity: 'major' as const,
+        assignee: '设计师',
+        authorSub: 'rev-1',
+        authorName: '审图员',
+        authorRole: 'reviewer' as const,
+        snapshotHashHex: null,
+        replies: [],
+        createdAtMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_000_000,
+        itemRev: 1,
+      };
+      const closedItem = {
+        ...openItem,
+        annotationId: 'ann-closed-1',
+        contentText: '已关闭问题',
+        status: 'closed' as const,
+      };
+
+      const wrapper = mount(MarkupModePanel, {
+        props: {
+          open: true,
+          activeKind: 'circle',
+          activeColor: 'red',
+          textBordered: false,
+          stampPickerOpen: false,
+          stampPreset: 'approved',
+          stampCustomTitle: '审图复核',
+          stampCustomAuthor: '审图员',
+          stampCustomDate: '2026-12-13',
+          markupsVisible: true,
+          hasSelection: false,
+          canUndo: false,
+          canRedo: false,
+          items: [openItem, closedItem],
+          selectedId: 'ann-open-1',
+          reviewerRole: 'viewer',
+          replyDrafts: { 'ann-open-1': '草稿已保留' },
+          client,
+          snapshotCache: cache,
+          activeDocId: 'doc-1',
+          activeRevNo: 1,
+        },
+      });
+
+      // Clear-all disabled for viewer even when items.length > 0
+      expect(
+        (wrapper.get('[data-testid="btn-markup-clear-all"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+
+      // Extra-tools tray starts open for activeKind='circle' and CAN be manually collapsed
+      expect(wrapper.get('[data-testid="btn-markup-more-tools"]').attributes('aria-pressed')).toBe(
+        'true',
+      );
+      await wrapper.get('[data-testid="btn-markup-more-tools"]').trigger('click');
+      expect(wrapper.get('[data-testid="btn-markup-more-tools"]').attributes('aria-pressed')).toBe(
+        'false',
+      );
+
+      // Sync stacked status filters: select 'closed' -> quick filter syncs to 'resolved'; click '全部' -> resets 'closed' to 'all'
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
+      await wrapper.vm.$nextTick();
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-resolved"]').attributes('aria-pressed'),
+      ).toBe('true');
+      expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="markup-quick-filter-all"]').trigger('click');
+      await wrapper.vm.$nextTick();
+      expect(
+        (wrapper.get('[data-testid="markup-filter-status"]').element as HTMLSelectElement).value,
+      ).toBe('all');
+      expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(true);
+
+      // Select 'closed' again, then switch select back to 'all' -> quick filter syncs back to 'all'
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
+      await wrapper.vm.$nextTick();
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-resolved"]').attributes('aria-pressed'),
+      ).toBe('true');
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('all');
+      await wrapper.vm.$nextTick();
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-all"]').attributes('aria-pressed'),
+      ).toBe('true');
+
+      // Select 'closed' then click '待处理' -> resets conflicting 'closed' to 'all'
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
+      await wrapper.vm.$nextTick();
+      await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
+      await wrapper.vm.$nextTick();
+      expect(
+        (wrapper.get('[data-testid="markup-filter-status"]').element as HTMLSelectElement).value,
+      ).toBe('all');
+      expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(false);
+
+      // Collapse button hides body without emitting close, closes stampPickerOpen, and clamps width on <=640px screens
+      expect(wrapper.get('[data-testid="markup-mode-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
+      await wrapper.setProps({ stampPickerOpen: true });
+      expect(wrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
+        'max-w-full',
+      );
+      const collapseBtn = wrapper.get('[data-testid="btn-markup-collapse"]');
+      expect(collapseBtn.attributes('aria-expanded')).toBe('true');
+      await collapseBtn.trigger('click');
+      expect(collapseBtn.attributes('aria-expanded')).toBe('false');
+      expect(wrapper.emitted('close')).toBeUndefined();
+      expect(wrapper.emitted('update:stampPickerOpen')?.[0]).toEqual([false]);
+      await collapseBtn.trigger('click');
+      expect(collapseBtn.attributes('aria-expanded')).toBe('true');
+
+      // Hiding MarkupModePanel also closes stampPickerOpen
+      await wrapper.setProps({ open: false, stampPickerOpen: true });
+      expect(wrapper.emitted('update:stampPickerOpen')?.at(-1)).toEqual([false]);
+      await wrapper.setProps({ open: true, stampPickerOpen: false });
+
+      // Hoisted replyDrafts value is rendered and edits emit update:replyDraft
+      await wrapper.setProps({ reviewerRole: 'reviewer' });
+      const replyInput = wrapper.get('[data-testid="markup-reply-input-ann-open-1"]');
+      expect((replyInput.element as HTMLInputElement).value).toBe('草稿已保留');
+      await replyInput.setValue('更新后的草稿');
+      expect(wrapper.emitted('update:replyDraft')?.[0]).toEqual([
+        { annotationId: 'ann-open-1', value: '更新后的草稿' },
+      ]);
+
+      wrapper.unmount();
+      cache.dispose();
+      client.dispose();
+    });
+
+    it('unwinds temporary inspector before active drawing mode on Escape, restores mode panel on close, and exits MeasureModePanel on zoom-window', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+
+      // Enter Measure mode -> open LayerPanel on top
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      // 1st Escape closes LayerPanel AND restores MeasureModePanel (still in measure mode)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
+
+      // Pressing 'z' (zoom-window) cleanly exits MeasureModePanel
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('false');
+      expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe(
+        'true',
+      );
+
+      // Enter Markup mode -> set detailed filters -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupModePanel restores with filters intact
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="markup-filter-severity"]').setValue('critical');
+      await wrapper.get('[data-testid="markup-filter-assignee"]').setValue('张工');
+      await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(
+        (wrapper.get('[data-testid="markup-filter-severity"]').element as HTMLSelectElement).value,
+      ).toBe('critical');
+      expect(
+        (wrapper.get('[data-testid="markup-filter-assignee"]').element as HTMLInputElement).value,
+      ).toBe('张工');
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-open"]').attributes('aria-pressed'),
+      ).toBe('true');
+
+      wrapper.unmount();
+      client.dispose();
+    });
+  });
+});

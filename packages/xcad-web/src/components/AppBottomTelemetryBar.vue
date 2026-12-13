@@ -18,6 +18,7 @@ const props = withDefaults(
     snapAperturePx: number;
     hasSnapBasePoint?: boolean;
     snapSettingsOpen?: boolean | null;
+    useExternalSnapPanel?: boolean;
   }>(),
   {
     spaceBadge: null,
@@ -29,6 +30,7 @@ const props = withDefaults(
     isLoading: false,
     hasSnapBasePoint: false,
     snapSettingsOpen: null,
+    useExternalSnapPanel: false,
   },
 );
 
@@ -137,6 +139,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :aperture-px="props.snapAperturePx"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
       :open="props.snapSettingsOpen"
+      :use-external-panel="Boolean(props.useExternalSnapPanel)"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
       @escape-close="emit('snap-escape-close')"

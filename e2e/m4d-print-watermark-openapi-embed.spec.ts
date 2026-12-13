@@ -296,7 +296,7 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
     // Toggle watermark back OFF so monochrome pixel inspection below tests pure CAD output cleanly.
     await page.getByTestId('toggle-watermark').click();
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('display-settings-dialog')).toBeHidden();
+    await expect(page.getByTestId('display-settings-panel')).toBeHidden();
 
     // 4. Open PrintExportDialog via Ctrl+P while viewer stays in Dark theme!
     await page.keyboard.press('Control+p');

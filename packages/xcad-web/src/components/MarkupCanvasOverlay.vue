@@ -240,7 +240,7 @@ defineExpose({ redraw, getCanvasElement });
 
     <div
       v-if="inlineEditor && inlineScreenPos"
-      class="pointer-events-auto absolute z-[25] flex items-center gap-1.5 p-1.5 bg-surface-elevated border border-border rounded-md shadow-window"
+      class="pointer-events-auto absolute z-[35] flex items-center gap-1.5 p-1.5 bg-surface-elevated border border-border rounded-md shadow-window"
       :style="{
         left: `${inlineScreenPos.leftPx}px`,
         top: `${inlineScreenPos.topPx}px`,

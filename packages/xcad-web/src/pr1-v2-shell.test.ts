@@ -364,19 +364,19 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       const client = createStubClient();
       const wrapper = mount(App, { props: { client }, attachTo: document.body });
 
-      // 1. tool-snap toggles osnap-popover open on 1st click and closed on 2nd pointerdown+click
+      // 1. tool-snap toggles snap-settings-panel open on 1st click and closed on 2nd pointerdown+click
       const snapBtn = wrapper.get('[data-testid="tool-snap"]');
       await snapBtn.trigger('pointerdown');
       await snapBtn.trigger('click');
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
       });
       expect(snapBtn.attributes('aria-pressed')).toBe('true');
 
       await snapBtn.trigger('pointerdown');
       await snapBtn.trigger('click');
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
       });
       expect(snapBtn.attributes('aria-pressed')).toBe('false');
 

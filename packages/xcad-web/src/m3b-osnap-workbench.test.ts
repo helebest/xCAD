@@ -334,9 +334,9 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
     expect(f3InInput.defaultPrevented).toBe(true);
     expect(toggleBtn.attributes('aria-pressed')).toBe('true');
 
-    // When modal DisplaySettingsDialog is open, F3 MUST NOT toggle OSnap
+    // When a modal dialog (PrintExportDialog) is open, F3 MUST NOT toggle OSnap
     await wrapper.get('[data-testid="search-close"]').trigger('click');
-    await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    await wrapper.get('[data-testid="btn-export-print"]').trigger('click');
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', cancelable: true }));
     await nextTick();
     expect(toggleBtn.attributes('aria-pressed')).toBe('true');
@@ -351,7 +351,7 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
 
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
 
     const nearestSwitch = wrapper.get('[data-testid="osnap-mode-nearest"]');

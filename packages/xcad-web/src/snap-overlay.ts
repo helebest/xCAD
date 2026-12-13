@@ -115,6 +115,7 @@ export function drawSnapReticle(
   camera: CadCamera,
   hit: SnapQueryResult | null,
   basePointWorld: WorldCoords | null = null,
+  showTooltip = true,
 ): boolean {
   const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
   const cssW = Math.max(1, Math.round(camera.viewportWidth));
@@ -207,6 +208,11 @@ export function drawSnapReticle(
     ctx.beginPath();
     ctx.arc(sx, sy, 1.8, 0, Math.PI * 2);
     ctx.fill();
+  }
+
+  if (!showTooltip) {
+    ctx.restore();
+    return true;
   }
 
   // 3. Compact localized snap-kind badge clamped inside viewport

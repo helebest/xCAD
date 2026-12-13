@@ -49,23 +49,45 @@ const DRIFT_LABELS: Readonly<Record<DriftState, string>> = {
   manual_wcs: '空间锚点',
 };
 
-const props = defineProps<{
-  open: boolean;
-  items: readonly AnnotationItem[];
-  selectedId: string | null;
-  reviewerRole: ReviewerRole;
-  reviewerSub?: string;
-  submittingReplyIds?: readonly string[];
-  client: XCadClient;
-  snapshotCache: SnapshotBlobLruCache;
-  activeDocId: string | null;
-  activeRevNo: number | null;
-}>();
+export interface MarkupListFilterState {
+  status: 'all' | MarkupStatus;
+  severity: 'all' | MarkupSeverity;
+  drift: 'all' | DriftState;
+  assignee: string;
+}
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    embedded?: boolean;
+    quickStatusGroup?: 'all' | 'open' | 'resolved';
+    filters?: MarkupListFilterState | undefined;
+    replyDrafts?: Record<string, string> | undefined;
+    items: readonly AnnotationItem[];
+    selectedId: string | null;
+    reviewerRole: ReviewerRole;
+    reviewerSub?: string;
+    submittingReplyIds?: readonly string[];
+    client: XCadClient;
+    snapshotCache: SnapshotBlobLruCache;
+    activeDocId: string | null;
+    activeRevNo: number | null;
+  }>(),
+  {
+    embedded: false,
+    quickStatusGroup: 'all',
+    reviewerSub: '',
+    submittingReplyIds: () => [],
+  },
+);
 
 const emit = defineEmits<{
   close: [];
   focus: [item: AnnotationItem];
   select: [annotationId: string];
+  'update:quickStatusGroup': [group: 'all' | 'open' | 'resolved'];
+  'update:filters': [next: MarkupListFilterState];
+  'update:replyDraft': [payload: { annotationId: string; value: string }];
   addReply: [
     payload: {
       annotationId: string;
@@ -80,14 +102,83 @@ const emit = defineEmits<{
   reanchorBatchMoved: [];
 }>();
 
-const statusFilter = ref<'all' | MarkupStatus>('all');
-const severityFilter = ref<'all' | MarkupSeverity>('all');
-const driftFilter = ref<'all' | DriftState>('all');
-const assigneeFilter = ref('');
-const replyDrafts = ref<Record<string, string>>({});
+const localStatusFilter = ref<'all' | MarkupStatus>('all');
+const localSeverityFilter = ref<'all' | MarkupSeverity>('all');
+const localDriftFilter = ref<'all' | DriftState>('all');
+const localAssigneeFilter = ref('');
+
+function updateFilterField<K extends keyof MarkupListFilterState>(
+  key: K,
+  value: MarkupListFilterState[K],
+): void {
+  if (props.filters !== undefined) {
+    emit('update:filters', { ...props.filters, [key]: value });
+    return;
+  }
+  if (key === 'status') localStatusFilter.value = value as MarkupListFilterState['status'];
+  else if (key === 'severity') localSeverityFilter.value = value as MarkupListFilterState['severity'];
+  else if (key === 'drift') localDriftFilter.value = value as MarkupListFilterState['drift'];
+  else if (key === 'assignee') localAssigneeFilter.value = value as string;
+}
+
+const statusFilter = computed<'all' | MarkupStatus>({
+  get: () => props.filters?.status ?? localStatusFilter.value,
+  set: (value) => updateFilterField('status', value),
+});
+const severityFilter = computed<'all' | MarkupSeverity>({
+  get: () => props.filters?.severity ?? localSeverityFilter.value,
+  set: (value) => updateFilterField('severity', value),
+});
+const driftFilter = computed<'all' | DriftState>({
+  get: () => props.filters?.drift ?? localDriftFilter.value,
+  set: (value) => updateFilterField('drift', value),
+});
+const assigneeFilter = computed<string>({
+  get: () => props.filters?.assignee ?? localAssigneeFilter.value,
+  set: (value) => updateFilterField('assignee', value),
+});
+const localReplyDrafts = ref<Record<string, string>>({});
 const submittingReplyIds = ref<Set<string>>(new Set());
 const snapshotTick = ref(0);
 const inspectingSnapshotId = ref<string | null>(null);
+
+const OPEN_GROUP_STATUSES = new Set<MarkupStatus>(['open', 'replied', 'reopened']);
+const RESOLVED_GROUP_STATUSES = new Set<MarkupStatus>(['resolved', 'closed']);
+let syncingStatusFilter = false;
+
+watch(
+  () => props.quickStatusGroup,
+  (group) => {
+    if (statusFilter.value === 'all') return;
+    if (
+      group === 'all' ||
+      (group === 'open' && !OPEN_GROUP_STATUSES.has(statusFilter.value)) ||
+      (group === 'resolved' && !RESOLVED_GROUP_STATUSES.has(statusFilter.value))
+    ) {
+      syncingStatusFilter = true;
+      statusFilter.value = 'all';
+    }
+  },
+);
+
+watch(statusFilter, (nextStatus) => {
+  if (syncingStatusFilter) {
+    syncingStatusFilter = false;
+    return;
+  }
+  if (!props.embedded) return;
+  if (nextStatus === 'all') {
+    if (props.quickStatusGroup !== 'all') {
+      emit('update:quickStatusGroup', 'all');
+    }
+    return;
+  }
+  if (OPEN_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'open') {
+    emit('update:quickStatusGroup', 'open');
+  } else if (RESOLVED_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'resolved') {
+    emit('update:quickStatusGroup', 'resolved');
+  }
+});
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
 const canCloseOrReopen = computed(
@@ -125,6 +216,15 @@ const reanchorableMovedAnnotations = computed(() =>
 const filteredItems = computed(() => {
   const assigneeNeedle = assigneeFilter.value.trim().toLowerCase();
   return props.items.filter((item) => {
+    if (props.quickStatusGroup === 'open') {
+      if (item.status !== 'open' && item.status !== 'replied' && item.status !== 'reopened') {
+        return false;
+      }
+    } else if (props.quickStatusGroup === 'resolved') {
+      if (item.status !== 'resolved' && item.status !== 'closed') {
+        return false;
+      }
+    }
     if (statusFilter.value !== 'all' && item.status !== statusFilter.value) return false;
     if (severityFilter.value !== 'all' && item.severity !== severityFilter.value) return false;
     if (driftFilter.value !== 'all') {
@@ -212,16 +312,21 @@ function handleRowClick(item: AnnotationItem): void {
 }
 
 function getReplyDraft(annotationId: string): string {
-  return replyDrafts.value[annotationId] ?? '';
+  const source = props.replyDrafts ?? localReplyDrafts.value;
+  return source[annotationId] ?? '';
 }
 
 function setReplyDraft(annotationId: string, value: string): void {
+  if (props.replyDrafts !== undefined) {
+    emit('update:replyDraft', { annotationId, value });
+    return;
+  }
   if (!value) {
-    const next = { ...replyDrafts.value };
+    const next = { ...localReplyDrafts.value };
     delete next[annotationId];
-    replyDrafts.value = next;
+    localReplyDrafts.value = next;
   } else {
-    replyDrafts.value = { ...replyDrafts.value, [annotationId]: value };
+    localReplyDrafts.value = { ...localReplyDrafts.value, [annotationId]: value };
   }
 }
 
@@ -263,21 +368,31 @@ function handleSubmitReply(item: AnnotationItem): void {
 </script>
 
 <template>
-  <FloatingPanel
-    :open="open"
-    title="批注列表"
-    title-id="markup-list-panel-title"
-    close-label="关闭批注列表"
-    close-test-id="btn-close-markup-list"
-    placement="top-right"
-    class="max-h-[min(560px,calc(100vh-124px))]"
-    data-testid="markup-list-panel"
+  <component
+    :is="embedded ? 'div' : FloatingPanel"
+    v-bind="
+      embedded
+        ? {
+            class: 'flex flex-col flex-1 min-h-[140px]',
+            'data-testid': 'markup-list-panel',
+          }
+        : {
+            open,
+            title: '批注列表',
+            titleId: 'markup-list-panel-title',
+            closeLabel: '关闭批注列表',
+            closeTestId: 'btn-close-markup-list',
+            placement: 'top-right',
+            class: 'max-h-[min(560px,calc(100vh-124px))]',
+            'data-testid': 'markup-list-panel',
+          }
+    "
     @close="emit('close')"
   >
-    <template #icon>
+    <template v-if="!embedded" #icon>
       <RiChat3Line class="w-[15px] h-[15px] text-text-secondary shrink-0" aria-hidden="true" />
     </template>
-    <template #title-meta>
+    <template v-if="!embedded" #title-meta>
       <Badge mono data-testid="markup-list-count">{{ filteredItems.length }}/{{ items.length }}</Badge>
     </template>
 
@@ -364,7 +479,7 @@ function handleSubmitReply(item: AnnotationItem): void {
       </Button>
     </div>
 
-    <ScrollArea class="flex-1 min-h-0">
+    <component :is="embedded ? 'div' : ScrollArea" :class="embedded ? 'flex-1' : 'flex-1 min-h-0'">
       <div
         v-if="filteredItems.length === 0"
         class="px-3 py-6 text-center text-control text-text-secondary"
@@ -569,6 +684,6 @@ function handleSubmitReply(item: AnnotationItem): void {
           </div>
         </li>
       </ul>
-    </ScrollArea>
-  </FloatingPanel>
+    </component>
+  </component>
 </template>

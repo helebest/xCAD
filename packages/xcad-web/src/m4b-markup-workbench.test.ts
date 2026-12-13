@@ -222,7 +222,12 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     bmInput.dispatchEvent(inputUndo);
     expect(inputUndo.defaultPrevented).toBe(false);
 
-    // Deterministic Escape unwind: stamp popover -> markup mode -> bookmark panel
+    // Deterministic Escape unwind: stamp popover -> markup mode; then bookmark panel separately
+    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="btn-markup-more-tools"]').trigger('click');
     await wrapper.get('[data-testid="markup-tool-stamp"]').trigger('click');
     expect(wrapper.find('[data-testid="stamp-picker-popover"]').exists()).toBe(true);
 
@@ -234,8 +239,11 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
 
+    // Re-open BookmarkPanel and verify Escape closes it cleanly
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', cancelable: true }));
+    await nextTick();
+    expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);

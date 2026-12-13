@@ -418,12 +418,14 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     await wrapper.get('[data-testid="measure-calibration-close"]').trigger('click');
     await nextTick();
 
-    // Open ledger panel -> closes layer panel if open so right floating panels do not collide
+    // Opening LayerPanel replaces MeasureModePanel, and re-selecting Measure restores MeasureModePanel with integrated ledger
     await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="btn-measure-ledger"]').trigger('click');
+    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
     await nextTick();
+    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
 

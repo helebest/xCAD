@@ -32,7 +32,7 @@ function handlePresetSelect(preset: StampPresetId): void {
   <section
     v-if="open"
     aria-label="工程审图章选择"
-    class="pointer-events-auto w-[min(288px,calc(100vw-24px))] bg-surface-elevated backdrop-blur-lg border border-border rounded-md shadow-window text-foreground text-control overflow-hidden"
+    class="pointer-events-auto w-[min(288px,100%,calc(100vw-24px))] max-w-full bg-surface-elevated backdrop-blur-lg border border-border rounded-md shadow-window text-foreground text-control overflow-hidden"
     data-testid="stamp-picker-popover"
   >
     <div class="flex items-center justify-between px-3 py-2 border-b border-border">
@@ -71,20 +71,22 @@ function handlePresetSelect(preset: StampPresetId): void {
         />
       </label>
       <div class="grid grid-cols-2 gap-2">
-        <label class="flex flex-col gap-1">
+        <label class="flex flex-col gap-1 min-w-0">
           <span class="text-meta text-text-secondary">署名</span>
           <Input
             :model-value="customAuthor"
             placeholder="审图人"
+            class="min-w-0 w-full"
             data-testid="stamp-custom-author"
             @update:model-value="emit('update:customAuthor', $event)"
           />
         </label>
-        <label class="flex flex-col gap-1">
+        <label class="flex flex-col gap-1 min-w-0">
           <span class="text-meta text-text-secondary">日期</span>
           <Input
             :model-value="customDate"
             placeholder="2026-12-01"
+            class="min-w-0 w-full"
             data-testid="stamp-custom-date"
             @update:model-value="emit('update:customDate', $event)"
           />

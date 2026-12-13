@@ -75,7 +75,8 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(page.getByTestId('markup-sub-toolbar')).toBeVisible();
     await expect(page.getByTestId('tool-markup')).toHaveAttribute('aria-pressed', 'true');
 
-    // Verify all 16 MarkupKind tools are mounted
+    // Expand extra shapes/stamps tray and verify all 16 MarkupKind tools are mounted
+    await page.getByTestId('btn-markup-more-tools').click();
     const all16 = [
       'text',
       'leader-arrow',
@@ -294,7 +295,9 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
       expect(coordHud).toMatch(/200\d{3}/);
     }).toPass({ timeout: 5000 });
 
-    // 9. Clear all (A-09) opens native <dialog> with default focus on Cancel; then confirm clears all on server
+    // 9. Re-open MarkupModePanel (mutually exclusive with BookmarkPanel) & Clear all (A-09)
+    await page.getByTestId('tool-markup').click();
+    await expect(page.getByTestId('markup-mode-panel')).toBeVisible();
     await page.getByTestId('btn-markup-clear-all').click();
     await expect(page.getByTestId('clear-markups-dialog')).toBeVisible();
     await expect(page.getByTestId('btn-cancel-clear-markups')).toBeFocused();
@@ -308,8 +311,10 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(page.getByTestId('clear-markups-dialog')).not.toBeVisible();
     await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '0');
 
-    // Clean up bookmark
-    await bmRow.locator('[data-testid^="btn-delete-bookmark-"]').click();
+    // Re-open BookmarkPanel and clean up bookmark
+    await page.getByTestId('tool-bookmarks').click();
+    await expect(page.getByTestId('bookmark-panel')).toBeVisible();
+    await page.getByTestId('bookmark-list').locator('li').first().locator('[data-testid^="btn-delete-bookmark-"]').click();
     await expect(page.getByTestId('bookmark-empty-state')).toBeVisible();
 
     expect(pageErrors).toEqual([]);
