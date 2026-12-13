@@ -998,10 +998,11 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       },
     });
 
-    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[960px]:min-w-[20ch]');
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[960px]:min-w-[23ch]');
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[1180px]:min-w-[25ch]');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('min-w-[4.5ch]');
     const slot = bar.get('[data-testid="snap-kind-slot"]');
-    expect(slot.classes()).toContain('min-w-[6.5ch]');
+    expect(slot.classes()).toContain('min-w-[54px]');
     expect(slot.text().trim()).toBe('');
     expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
 
@@ -1456,5 +1457,8 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(appSrc).toMatch(/function exitMeasureMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('measure'\);/);
     expect(appSrc).toMatch(/function exitMarkupMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('markup'\);/);
     expect(appSrc).toMatch(/watch\(\s*\[printDialogOpen, uploadDialogOpen, measureCalibrationOpen, clearMarkupsDialogOpen, printCropActive\]/);
+    expect(appSrc).toContain('const snapBaseSpace = ref<MeasureSpaceDescriptor | null>(null);');
+    expect(appSrc).toMatch(/draftSpace\.value \?\?\s*snapBaseSpace\.value \?\?/);
+    expect(appSrc).toMatch(/if \(pts\.length >= 2 && markupDraftAnchor\.value\) \{[\s\S]*?\} else \{[\s\S]*?suppressNextCanvasClick = false;/);
   });
 });

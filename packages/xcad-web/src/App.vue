@@ -429,6 +429,13 @@ watch(
 );
 const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
+const snapBaseSpace = ref<MeasureSpaceDescriptor | null>(null);
+
+watch(snapBasePoint, (bp) => {
+  if (!bp) {
+    snapBaseSpace.value = null;
+  }
+});
 
 // Precision measurement state (M3c: M-01..M-08)
 const DEFAULT_MODEL_SPACE: MeasureSpaceDescriptor = {
@@ -1147,7 +1154,9 @@ const snapBasePointText = computed<string | null>(() => {
   if (viewer && !viewer.isDisposed() && wasmReady.value && activeSceneKey.value) {
     try {
       const baseSpace =
-        draftSpace.value ?? viewer.resolveMeasureSpaceAtWorld(bp.x, bp.y, lockedViewportId.value);
+        draftSpace.value ??
+        snapBaseSpace.value ??
+        viewer.resolveMeasureSpaceAtWorld(bp.x, bp.y, lockedViewportId.value);
       const coordRec = viewer.measureCoordinateAtWorld(bp.x, bp.y, baseSpace ?? undefined);
       const ev = measureStore.evaluateItem(
         {
@@ -4030,6 +4039,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       }
       twoPointCalPointsWorld.value = [snappedWorld];
       snapBasePoint.value = snappedWorld;
+      snapBaseSpace.value = twoPointCalSpace.value;
       refreshActiveSnap();
       return;
     }
@@ -4061,6 +4071,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
         snapBasePoint.value = snappedWorld;
+        snapBaseSpace.value = draftSpace.value;
         refreshActiveSnap();
         return;
       }
@@ -4080,6 +4091,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
         snapBasePoint.value = snappedWorld;
+        snapBaseSpace.value = draftSpace.value;
         refreshActiveSnap();
         return;
       }
@@ -4088,6 +4100,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       if (Math.hypot(snappedWorld.x - prev.x, snappedWorld.y - prev.y) < 1e-6) return;
       draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
       snapBasePoint.value = snappedWorld;
+      snapBaseSpace.value = draftSpace.value;
       refreshActiveSnap();
       return;
     }
@@ -4114,6 +4127,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
         snapBasePoint.value = snappedWorld;
+        snapBaseSpace.value = draftSpace.value;
         refreshActiveSnap();
         return;
       }
@@ -4136,6 +4150,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       }
       draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
       snapBasePoint.value = snappedWorld;
+      snapBaseSpace.value = draftSpace.value;
       refreshActiveSnap();
       return;
     }
@@ -4191,6 +4206,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
         snapBasePoint.value = snappedWorld;
+        snapBaseSpace.value = draftSpace.value;
         refreshActiveSnap();
         return;
       }
@@ -4515,6 +4531,7 @@ function setSnapAperturePx(next: number): void {
 
 function clearSnapBasePoint(): void {
   snapBasePoint.value = null;
+  snapBaseSpace.value = null;
   refreshActiveSnap();
   redrawSnapOverlay();
 }
@@ -4735,6 +4752,9 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
     const pts = markupDraftPointsWcs.value;
     if (pts.length >= 2 && markupDraftAnchor.value) {
       finalizeNewMarkup(markupKind.value, pts, markupDraftAnchor.value);
+    } else {
+      // Stationary tap without a stroke: allow the subsequent click to select existing annotations.
+      suppressNextCanvasClick = false;
     }
     clearMarkupDraft();
   }
@@ -4934,6 +4954,9 @@ function handleCanvasClick(ev: MouseEvent): void {
       return;
     }
     snapBasePoint.value = candidateBase;
+    snapBaseSpace.value =
+      draftSpace.value ??
+      resolveUnlockedSpaceAtWorld(rawWorld, candidateBase, freshHit?.viewportId ?? null);
     pointerWorld.value = rawWorld;
     refreshActiveSnap();
     redrawSnapOverlay();
@@ -5412,6 +5435,7 @@ function resetSearchForSceneChange(): void {
   searchIndexError.value = null;
   activeSnapResult.value = null;
   snapBasePoint.value = null;
+  snapBaseSpace.value = null;
   clearMeasureDraft();
   clearTwoPointCalState();
   twoPointPending.value = null;

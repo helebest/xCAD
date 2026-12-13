@@ -120,7 +120,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       data-testid="status-capsule"
     >
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[640px]:min-w-[14ch] min-[960px]:min-w-[20ch]"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[640px]:min-w-[14ch] min-[960px]:min-w-[23ch] min-[1180px]:min-w-[25ch]"
         data-testid="coord-readout"
       >
         {{ coordText }}
@@ -144,7 +144,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         />
       </span>
       <span
-        class="inline-flex items-center justify-center gap-1 min-w-[6.5ch] shrink-0 max-[900px]:hidden"
+        class="inline-flex items-center justify-center gap-1 min-w-[54px] shrink-0 max-[900px]:hidden"
         data-testid="snap-kind-slot"
       >
         <template v-if="activeSnapLabel">
