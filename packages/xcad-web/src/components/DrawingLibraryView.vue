@@ -373,7 +373,8 @@ function formatItemTime(timestampMs: number): string {
             <!-- 16:10 Preview Area -->
             <button
               type="button"
-              class="relative aspect-[16/10] w-full p-0 border-0 border-b border-border-subtle bg-surface-dim overflow-hidden flex items-center justify-center cursor-pointer text-left"
+              :disabled="openingDocId === item.docId"
+              class="relative aspect-[16/10] w-full p-0 border-0 border-b border-border-subtle bg-surface-dim overflow-hidden flex items-center justify-center cursor-pointer text-left disabled:cursor-wait disabled:opacity-80"
               :aria-label="`打开图纸 ${item.title}`"
               @click="emit('openDrawing', item)"
             >

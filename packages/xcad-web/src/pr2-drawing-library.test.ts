@@ -7,6 +7,7 @@ import UploadDrawingDialog from './components/UploadDrawingDialog.vue';
 import {
   MAX_MULTIPART_BODY_BUDGET_BYTES,
   chunkCompanionImageUploads,
+  hasCadMagicSignature,
 } from './file-grouping';
 import {
   DEFAULT_GRID_PAGE_SIZE,
@@ -485,6 +486,46 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
 
       wrapper.unmount();
     });
+
+    it('rejects unsupported dropped files (.dwf/.pdf) with 不支持 while accepting disguised wrong-extension CAD files via magic sniff (R4 #5)', async () => {
+      const uploadFile = vi.fn(async (file: File) => makeDetail(350, file.name));
+      const wrapper = mount(UploadDrawingDialog, {
+        props: { open: true, uploadFile },
+      });
+
+      const dwfFile = new File(['(DWF V06.00)'], 'legacy-model.dwf', { type: 'application/octet-stream' });
+      const pdfFile = new File(['%PDF-1.7\n'], 'spec-notes.pdf', { type: 'application/pdf' });
+      const disguisedDxf = new File(['999\ncomment\n0\nSECTION\n0\nEOF\n'], 'wrong.png', {
+        type: 'image/png',
+      });
+
+      expect(hasCadMagicSignature(new TextEncoder().encode('AC1032'))).toBe(true);
+      expect(hasCadMagicSignature(new TextEncoder().encode('%PDF-1.7'))).toBe(false);
+
+      const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      const inputEl = fileInput.element as HTMLInputElement;
+      Object.defineProperty(inputEl, 'files', {
+        value: [dwfFile, pdfFile, disguisedDxf],
+        configurable: true,
+      });
+      await fileInput.trigger('change');
+
+      await vi.waitFor(() => {
+        const text = wrapper.get('[data-testid="upload-file-queue"]').text();
+        expect(text).toContain('DWF 格式待实现');
+        expect(text).toContain('不支持的文件格式');
+        expect(text).toContain('不支持');
+        expect(text).toContain('wrong.png');
+      });
+
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(1);
+      });
+      expect(uploadFile.mock.calls[0]?.[0]?.name).toBe('wrong.png');
+
+      wrapper.unmount();
+    });
   });
 
   describe('App.vue PR 2 Drawing Library & UploadDialog integration', () => {
@@ -932,6 +973,169 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
         expect(wrapper.find('[data-testid="library-row-doc-30"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="library-row-doc-40"]').exists()).toBe(true);
       });
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('discards in-flight uploads across embed tenant switch (R4 #1) and caps global annotation count workers at <= 3 across overlapping refreshes (R4 #4)', async () => {
+      let activeToken = 'token-a';
+      let resolveTenantAUpload!: (res: Response) => void;
+      const tenantAUploadPromise = new Promise<Response>((res) => {
+        resolveTenantAUpload = res;
+      });
+      let inFlightAnn = 0;
+      let peakInFlightAnn = 0;
+      const pendingAnnResolvers: Array<() => void> = [];
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const headers = new Headers(init?.headers);
+          const auth = headers.get('Authorization') ?? '';
+          if (auth.includes('token-b')) activeToken = 'token-b';
+
+          if (url.endsWith('/api/v1/health')) {
+            return new Response(
+              JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/session')) {
+            const isB = activeToken === 'token-b';
+            return new Response(
+              JSON.stringify({
+                authMode: 'jwt',
+                userSub: isB ? 'tenant-b' : 'tenant-a',
+                userName: isB ? 'Tenant B' : 'Tenant A',
+                userRole: 'reviewer',
+                docScope: isB ? 'scope-b' : 'scope-a',
+                embedAllowedOrigins: [window.location.origin],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+            return tenantAUploadPromise;
+          }
+          if (url.endsWith('/api/v1/drawings')) {
+            const items =
+              activeToken === 'token-b'
+                ? [makeSummary(90, 'tenant-b-clean.dwg')]
+                : [51, 52, 53, 54, 55].map((n) => makeSummary(n, `batch-doc-${n}.dwg`));
+            return new Response(JSON.stringify(items), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          const detailMatch = url.match(/\/api\/v1\/drawings\/doc-(\d+)$/);
+          if (detailMatch) {
+            const n = Number(detailMatch[1]);
+            return new Response(JSON.stringify(makeDetail(n, `batch-doc-${n}.dwg`)), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (/\/api\/v1\/drawings\/doc-\d+\/annotations$/.test(url)) {
+            inFlightAnn += 1;
+            peakInFlightAnn = Math.max(peakInFlightAnn, inFlightAnn);
+            await new Promise<void>((res) => {
+              pendingAnnResolvers.push(res);
+            });
+            inFlightAnn -= 1;
+            return new Response(JSON.stringify([{ annotationId: 'k1' }]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/annotations?') || url.includes('/bookmarks')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      const wrapper = mount(App, { props: { client } });
+
+      // Load 5 drawings into session so library refresh queues 5 doc-wide annotation fetches
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-55"]').exists()).toBe(true);
+      });
+      for (const id of [51, 52, 53, 54, 55]) {
+        await wrapper.get(`[data-testid="library-open-doc-${id}"]`).trigger('click');
+        await vi.waitFor(() => {
+          expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe(`batch-doc-${id}.dwg`);
+        });
+        await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+        // Drain any already-queued fetches before opening next doc
+        while (pendingAnnResolvers.length > 0) {
+          pendingAnnResolvers.shift()!();
+          await new Promise((r) => setTimeout(r, 0));
+        }
+      }
+
+      // Reset peak counter, then trigger TWO overlapping refreshes with all 5 docs in session
+      peakInFlightAnn = 0;
+      await wrapper.get('[data-testid="library-refresh-btn"]').trigger('click');
+      await wrapper.get('[data-testid="library-refresh-btn"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(pendingAnnResolvers.length).toBeGreaterThanOrEqual(3);
+      });
+      expect(peakInFlightAnn).toBeLessThanOrEqual(3);
+
+      // Drain remaining annotation resolvers cleanly
+      while (pendingAnnResolvers.length > 0) {
+        pendingAnnResolvers.shift()!();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // R4 #1: Start an upload under tenant-a via UploadDrawingDialog, then switch to tenant-b before POST resolves!
+      await wrapper.get('[data-testid="btn-add-drawing"]').trigger('click');
+      const uploadInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      const cadA = new File(['0\nEOF\n'], 'tenant-a-leaked.dxf', { type: 'application/dxf' });
+      Object.defineProperty(uploadInput.element, 'files', { value: [cadA], configurable: true });
+      await uploadInput.trigger('change');
+      await vi.waitFor(() => {
+        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+
+      // Switch embed session to tenant-b while tenant-a's POST is still pending
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: window,
+          data: {
+            type: 'xcad:init',
+            requestId: 'embed-switch-r4',
+            payload: { bearerToken: 'token-b' },
+          },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-90"]').exists()).toBe(true);
+      });
+
+      // Now resolve tenant-a's late upload -> MUST NOT leak doc-999 into tenant-b's library!
+      resolveTenantAUpload(
+        new Response(JSON.stringify(makeDetail(999, 'tenant-a-leaked.dxf')), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      expect(wrapper.find('[data-testid="library-row-doc-999"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="library-row-doc-90"]').exists()).toBe(true);
 
       wrapper.unmount();
       client.dispose();

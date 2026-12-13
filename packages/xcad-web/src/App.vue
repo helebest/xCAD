@@ -255,12 +255,19 @@ const serverDrawingSummaries = ref<DrawingSummaryDto[]>([]);
 const libraryLoading = ref<boolean>(false);
 const libraryLoadError = ref<string | null>(null);
 const libraryOpeningDocId = ref<string | null>(null);
+let libraryOpeningReqId: number | null = null;
 const uploadDialogOpen = ref<boolean>(false);
 const annotationCountByDocId = ref<Record<string, number>>({});
-const annotationCountSeqByDocId = new Map<string, number>();
-const annotationCountInFlightByDocId = new Set<string>();
+let annotationCountGlobalSeq = 0;
+const annotationCountLatestSeqByDocId = new Map<string, number>();
+const annotationCountActiveSeqByDocId = new Map<string, number>();
 const annotationCountPendingByDocId = new Set<string>();
+const annotationCountQueue: string[] = [];
+const annotationCountQueuedSet = new Set<string>();
+let activeAnnotationCountWorkers = 0;
+const MAX_ANNOTATION_COUNT_WORKERS = 3;
 let libraryFetchSeq = 0;
+let embedSessionEpoch = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
 const searchPanelOpen = ref<boolean>(false);
@@ -5206,6 +5213,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
   if (cadFiles.length === 0) return;
 
   const reqId = ++loadRequestSeq;
+  const sessionEpoch = embedSessionEpoch;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
 
@@ -5214,6 +5222,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
 
   try {
     for (const cadFile of cadFiles) {
+      if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) break;
       const imageChunks = chunkCompanionImageUploads(rasterFiles, undefined, {
         maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
         firstBatchReservedBytes: cadFile.size,
@@ -5226,6 +5235,7 @@ async function uploadFileBatch(files: File[]): Promise<void> {
           cadFile.name,
           firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
         );
+        if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) break;
         const createdRevId = detail.revId ?? undefined;
         closedDocIds.delete(detail.docId);
         if (!closedDocIds.has(detail.docId)) {
@@ -5234,8 +5244,18 @@ async function uploadFileBatch(files: File[]): Promise<void> {
         }
         // Upload any companion rasters beyond count or 240 MiB body budget in follow-up chunks.
         for (const chunk of extraImageChunks) {
-          if (closedDocIds.has(detail.docId)) break;
+          if (
+            sessionEpoch !== embedSessionEpoch ||
+            componentUnmounted ||
+            client.isDisposed() ||
+            closedDocIds.has(detail.docId)
+          ) {
+            break;
+          }
           detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
+          if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+            break;
+          }
           if (!closedDocIds.has(detail.docId)) {
             await syncUpdatedCompanionDetail(detail);
             const currentTab = drawings.value.find((d) => d.docId === detail.docId);
@@ -5245,11 +5265,18 @@ async function uploadFileBatch(files: File[]): Promise<void> {
           }
         }
       } catch (err) {
-        errors.push(err instanceof Error ? err.message : String(err));
+        if (sessionEpoch === embedSessionEpoch) {
+          errors.push(err instanceof Error ? err.message : String(err));
+        }
       }
     }
 
-    if (lastDetail && reqId === loadRequestSeq && !closedDocIds.has(lastDetail.docId)) {
+    if (
+      sessionEpoch === embedSessionEpoch &&
+      lastDetail &&
+      reqId === loadRequestSeq &&
+      !closedDocIds.has(lastDetail.docId)
+    ) {
       activeView.value = 'workbench';
       const initialLayout =
         lastDetail.layouts.find((l) => !l.isPaper) ?? lastDetail.layouts[0] ?? null;
@@ -5403,9 +5430,10 @@ async function closeDrawing(docId: string): Promise<void> {
     delete nextRevSummaries[docId];
     revisionSummariesByDocId.value = nextRevSummaries;
   }
-  annotationCountSeqByDocId.delete(docId);
-  annotationCountInFlightByDocId.delete(docId);
+  // Invalidate any in-flight annotation count fetch for this doc without resetting monotonic seqs.
+  annotationCountLatestSeqByDocId.set(docId, ++annotationCountGlobalSeq);
   annotationCountPendingByDocId.delete(docId);
+  annotationCountQueuedSet.delete(docId);
   if (docId in annotationCountByDocId.value) {
     const nextCounts = { ...annotationCountByDocId.value };
     delete nextCounts[docId];
@@ -5607,20 +5635,26 @@ async function syncUpdatedCompanionDetail(updated: DrawingDetailDto): Promise<vo
   }
 }
 
-async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
-  if (!docId || client.isDisposed() || closedDocIds.has(docId)) return;
-  if (annotationCountInFlightByDocId.has(docId)) {
-    annotationCountPendingByDocId.add(docId);
+async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
+  if (
+    !docId ||
+    client.isDisposed() ||
+    closedDocIds.has(docId) ||
+    !drawings.value.some((d) => d.docId === docId)
+  ) {
     return;
   }
-  const seq = (annotationCountSeqByDocId.get(docId) ?? 0) + 1;
-  annotationCountSeqByDocId.set(docId, seq);
-  annotationCountInFlightByDocId.add(docId);
+  const sessionEpoch = embedSessionEpoch;
+  const reqSeq = ++annotationCountGlobalSeq;
+  annotationCountLatestSeqByDocId.set(docId, reqSeq);
+  annotationCountActiveSeqByDocId.set(docId, reqSeq);
   try {
     const allAnnotations = await client.listAnnotations(docId);
     if (
-      annotationCountSeqByDocId.get(docId) !== seq ||
+      sessionEpoch !== embedSessionEpoch ||
+      annotationCountLatestSeqByDocId.get(docId) !== reqSeq ||
       closedDocIds.has(docId) ||
+      !drawings.value.some((d) => d.docId === docId) ||
       !Array.isArray(allAnnotations)
     ) {
       return;
@@ -5635,14 +5669,73 @@ async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
   } catch {
     // Keep prior cached document-wide count (or null) on fetch error — never fabricate 0.
   } finally {
-    annotationCountInFlightByDocId.delete(docId);
-    if (annotationCountPendingByDocId.delete(docId) && !closedDocIds.has(docId) && !client.isDisposed()) {
-      void refreshDocumentAnnotationCount(docId);
+    if (annotationCountActiveSeqByDocId.get(docId) === reqSeq) {
+      annotationCountActiveSeqByDocId.delete(docId);
+    }
+    if (
+      annotationCountPendingByDocId.delete(docId) &&
+      sessionEpoch === embedSessionEpoch &&
+      !closedDocIds.has(docId) &&
+      drawings.value.some((d) => d.docId === docId) &&
+      !client.isDisposed()
+    ) {
+      refreshDocumentAnnotationCount(docId, docId === activeDocId.value);
     }
   }
 }
 
-async function refreshSessionAnnotationCountsBounded(expectedFetchSeq: number): Promise<void> {
+function pumpAnnotationCountQueue(): void {
+  while (
+    activeAnnotationCountWorkers < MAX_ANNOTATION_COUNT_WORKERS &&
+    annotationCountQueue.length > 0
+  ) {
+    const nextDocId = annotationCountQueue.shift()!;
+    annotationCountQueuedSet.delete(nextDocId);
+    if (
+      !nextDocId ||
+      client.isDisposed() ||
+      closedDocIds.has(nextDocId) ||
+      !drawings.value.some((d) => d.docId === nextDocId)
+    ) {
+      continue;
+    }
+    if (annotationCountActiveSeqByDocId.has(nextDocId)) {
+      annotationCountPendingByDocId.add(nextDocId);
+      continue;
+    }
+    activeAnnotationCountWorkers += 1;
+    void runSingleAnnotationCountFetch(nextDocId).finally(() => {
+      activeAnnotationCountWorkers = Math.max(0, activeAnnotationCountWorkers - 1);
+      pumpAnnotationCountQueue();
+    });
+  }
+}
+
+function refreshDocumentAnnotationCount(docId: string, highPriority = false): void {
+  if (
+    !docId ||
+    client.isDisposed() ||
+    closedDocIds.has(docId) ||
+    !drawings.value.some((d) => d.docId === docId)
+  ) {
+    return;
+  }
+  if (annotationCountActiveSeqByDocId.has(docId)) {
+    annotationCountPendingByDocId.add(docId);
+    return;
+  }
+  if (!annotationCountQueuedSet.has(docId)) {
+    annotationCountQueuedSet.add(docId);
+    if (highPriority) {
+      annotationCountQueue.unshift(docId);
+    } else {
+      annotationCountQueue.push(docId);
+    }
+  }
+  pumpAnnotationCountQueue();
+}
+
+function enqueueSessionAnnotationCountRefreshes(): void {
   const orderedIds: string[] = [];
   const seen = new Set<string>();
   if (activeDocId.value && drawings.value.some((d) => d.docId === activeDocId.value)) {
@@ -5655,20 +5748,9 @@ async function refreshSessionAnnotationCountsBounded(expectedFetchSeq: number): 
       seen.add(sessionDoc.docId);
     }
   }
-  if (orderedIds.length === 0) return;
-
-  const MAX_CONCURRENCY = 3;
-  let cursor = 0;
-  const worker = async (): Promise<void> => {
-    while (cursor < orderedIds.length) {
-      if (expectedFetchSeq !== libraryFetchSeq || client.isDisposed()) return;
-      const docId = orderedIds[cursor++]!;
-      await refreshDocumentAnnotationCount(docId);
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(MAX_CONCURRENCY, orderedIds.length) }, () => worker()),
-  );
+  for (const docId of orderedIds) {
+    refreshDocumentAnnotationCount(docId, docId === activeDocId.value);
+  }
 }
 
 const libraryItems = computed<LibraryDrawingItem[]>(() =>
@@ -5683,22 +5765,23 @@ const libraryItems = computed<LibraryDrawingItem[]>(() =>
 
 async function refreshLibraryDrawings(): Promise<void> {
   const seq = ++libraryFetchSeq;
+  const sessionEpoch = embedSessionEpoch;
   libraryLoading.value = true;
   libraryLoadError.value = null;
   try {
     const list = await client.listDrawings();
-    if (seq !== libraryFetchSeq) return;
+    if (seq !== libraryFetchSeq || sessionEpoch !== embedSessionEpoch) return;
     serverDrawingSummaries.value = Array.isArray(list) ? list : [];
   } catch (err) {
-    if (seq !== libraryFetchSeq) return;
+    if (seq !== libraryFetchSeq || sessionEpoch !== embedSessionEpoch) return;
     libraryLoadError.value = err instanceof Error ? err.message : String(err);
   } finally {
-    if (seq === libraryFetchSeq) {
+    if (seq === libraryFetchSeq && sessionEpoch === embedSessionEpoch) {
       libraryLoading.value = false;
     }
   }
-  if (seq === libraryFetchSeq && !client.isDisposed()) {
-    void refreshSessionAnnotationCountsBounded(seq);
+  if (seq === libraryFetchSeq && sessionEpoch === embedSessionEpoch && !client.isDisposed()) {
+    enqueueSessionAnnotationCountRefreshes();
   }
 }
 
@@ -5706,6 +5789,7 @@ async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
 ): Promise<UploadFileOutcome> {
+  const sessionEpoch = embedSessionEpoch;
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
     maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
     firstBatchReservedBytes: file.size,
@@ -5717,6 +5801,9 @@ async function handleUploadSingleFromDialog(
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
   );
+  if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+    throw new Error('会话已切换，上传结果已取消');
+  }
   const createdRevId = detail.revId ?? undefined;
   // Immediately preserve the newly created server drawing before follow-up companion chunks so
   // any partial companion failure never loses or encourages duplicate re-upload of the CAD file.
@@ -5727,12 +5814,23 @@ async function handleUploadSingleFromDialog(
   let companionWarning: string | undefined;
 
   for (let i = 0; i < extraImageChunks.length; i += 1) {
-    if (closedDocIds.has(detail.docId)) break;
+    if (
+      sessionEpoch !== embedSessionEpoch ||
+      componentUnmounted ||
+      client.isDisposed() ||
+      closedDocIds.has(detail.docId)
+    ) {
+      break;
+    }
     const chunk = extraImageChunks[i]!;
     try {
       detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
+      if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+        break;
+      }
       await syncUpdatedCompanionDetail(detail);
     } catch (err) {
+      if (sessionEpoch !== embedSessionEpoch) break;
       const reason = err instanceof Error ? err.message : String(err);
       companionWarning = `部分关联配图上传失败（${reason}），可通过「补传配图」重试`;
       for (let j = i; j < extraImageChunks.length; j += 1) {
@@ -5761,9 +5859,10 @@ function handleOpenUploadedFromDialog(detail: DrawingDetailDto): void {
 }
 
 function cancelPendingLibraryColdOpen(): void {
-  if (libraryOpeningDocId.value !== null) {
+  if (libraryOpeningReqId !== null) {
     loadRequestSeq += 1;
     isLoadingDrawing.value = false;
+    libraryOpeningReqId = null;
     libraryOpeningDocId.value = null;
   }
 }
@@ -5797,35 +5896,42 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
       loadRequestSeq += 1;
       isLoadingDrawing.value = false;
       errorMessage.value = null;
+      libraryOpeningReqId = null;
+      libraryOpeningDocId.value = null;
       if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
         viewer.switchScene(activeSceneKey.value);
       }
       activeView.value = 'workbench';
       return;
     }
+    libraryOpeningReqId = null;
+    libraryOpeningDocId.value = null;
     await selectDrawing(existingSessionDoc);
     return;
   }
 
   const reqId = ++loadRequestSeq;
+  const sessionEpoch = embedSessionEpoch;
+  libraryOpeningReqId = reqId;
   libraryOpeningDocId.value = item.docId;
   errorMessage.value = null;
   try {
     const detail = await client.getDrawing(item.docId);
-    if (reqId !== loadRequestSeq) return;
+    if (reqId !== loadRequestSeq || sessionEpoch !== embedSessionEpoch) return;
     closedDocIds.delete(detail.docId);
     upsertDrawing(detail);
     await selectDrawing(detail, { requestSeq: reqId });
-    if (reqId === loadRequestSeq && detail.layouts.length === 0) {
+    if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch && detail.layouts.length === 0) {
       isLoadingDrawing.value = false;
     }
   } catch (err) {
-    if (reqId === loadRequestSeq) {
+    if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       isLoadingDrawing.value = false;
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
   } finally {
-    if (libraryOpeningDocId.value === item.docId) {
+    if (libraryOpeningReqId === reqId) {
+      libraryOpeningReqId = null;
       libraryOpeningDocId.value = null;
     }
   }
@@ -6647,28 +6753,33 @@ async function handleSerializedEmbedInit(
       );
       applySessionMetadata(session);
       initOrUpdateEmbedBridge();
+      let tenantSwitched = false;
       if (subChanged || scopeChanged) {
-        // Always invalidate any in-flight openDrawingById/loadLayout and clear tenant library caches
+        tenantSwitched = true;
+        // Always invalidate any in-flight openDrawingById/loadLayout/uploads and clear tenant library caches
         // from the prior session, even when no tabs have mounted yet.
+        embedSessionEpoch += 1;
         loadRequestSeq += 1;
         libraryFetchSeq += 1;
         serverDrawingSummaries.value = [];
         libraryLoading.value = false;
         libraryLoadError.value = null;
+        libraryOpeningReqId = null;
         libraryOpeningDocId.value = null;
         uploadDialogOpen.value = false;
         annotationCountByDocId.value = {};
-        annotationCountSeqByDocId.clear();
-        annotationCountInFlightByDocId.clear();
+        for (const id of annotationCountLatestSeqByDocId.keys()) {
+          annotationCountLatestSeqByDocId.set(id, ++annotationCountGlobalSeq);
+        }
+        annotationCountActiveSeqByDocId.clear();
         annotationCountPendingByDocId.clear();
+        annotationCountQueuedSet.clear();
+        annotationCountQueue.length = 0;
         if (drawings.value.length > 0) {
           const openIds = drawings.value.map((d) => d.docId);
           for (const openId of openIds) {
             await closeDrawing(openId);
           }
-        }
-        if (activeView.value === 'library' && !payload.docId) {
-          void refreshLibraryDrawings();
         }
       }
       collabClient?.dispose();
@@ -6677,6 +6788,9 @@ async function handleSerializedEmbedInit(
       const activeCollab = collabClient as CollabRoomClient | null;
       if (!subChanged && !scopeChanged && activeDocId.value) {
         activeCollab?.connect(activeDocId.value, activeLayoutName.value);
+      }
+      if (tenantSwitched && !payload.docId && activeView.value === 'library') {
+        void refreshLibraryDrawings();
       }
     }
   }
@@ -6690,13 +6804,19 @@ async function handleSerializedEmbedInit(
     if (typeof wm.angleDeg === 'number') handleSetWatermarkAngleDeg(wm.angleDeg);
   }
   if (payload.docId) {
-    await openDrawingById(payload.docId, payload.revId, true);
-    if (payload.layoutName && activeDrawing.value) {
-      const match = activeDrawing.value.layouts.find(
-        (l) => l.name.toLowerCase() === payload.layoutName!.toLowerCase(),
-      );
-      if (match) {
-        await loadLayout(match, true);
+    try {
+      await openDrawingById(payload.docId, payload.revId, true);
+      if (payload.layoutName && activeDrawing.value) {
+        const match = activeDrawing.value.layouts.find(
+          (l) => l.name.toLowerCase() === payload.layoutName!.toLowerCase(),
+        );
+        if (match) {
+          await loadLayout(match, true);
+        }
+      }
+    } finally {
+      if (activeView.value === 'library' && !componentUnmounted && !client.isDisposed()) {
+        void refreshLibraryDrawings();
       }
     }
   }
@@ -7109,26 +7229,28 @@ function initCollabClient(): void {
 async function openDrawingById(docId: string, revId?: string, rethrow = false): Promise<void> {
   if (!docId || client.isDisposed()) return;
   const reqId = ++loadRequestSeq;
+  const sessionEpoch = embedSessionEpoch;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
   try {
     const detail = await client.getDrawing(docId, revId);
-    if (reqId !== loadRequestSeq || client.isDisposed()) return;
+    if (reqId !== loadRequestSeq || sessionEpoch !== embedSessionEpoch || client.isDisposed()) return;
     closedDocIds.delete(detail.docId);
     upsertDrawing(detail);
     void refreshRevisionsForDoc(detail.docId);
+    activeView.value = 'workbench';
     const initialLayout =
       detail.layouts.find((l) => !l.isPaper) ?? detail.layouts[0] ?? null;
     if (initialLayout) {
       await activateDrawingLayout(detail, initialLayout, reqId, true);
     }
   } catch (err) {
-    if (reqId === loadRequestSeq) {
+    if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
     if (rethrow) throw err;
   } finally {
-    if (reqId === loadRequestSeq) {
+    if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       isLoadingDrawing.value = false;
     }
   }

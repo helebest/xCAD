@@ -1,10 +1,17 @@
 import type { CompanionImageUpload } from '@xcad/sdk';
 
 const RASTER_EXT_RE = /\.(png|jpe?g|bmp|gif)$/i;
+const SUPPORTED_CAD_EXT_RE = /\.(dwg|dxf|dws|dwt)$/i;
+const DWF_EXT_RE = /\.dwfx?$/i;
 export const MAX_COMPANION_IMAGES_PER_REQUEST = 64;
 export const MAX_CAD_UPLOAD_BYTES = 100 * 1024 * 1024;
 export const MAX_COMPANION_RASTER_BYTES = 32 * 1024 * 1024;
 export const MAX_MULTIPART_BODY_BUDGET_BYTES = 240 * 1024 * 1024;
+
+const BINARY_DXF_MAGIC = [
+  0x41, 0x75, 0x74, 0x6f, 0x43, 0x41, 0x44, 0x20, 0x42, 0x69, 0x6e, 0x61, 0x72, 0x79, 0x20, 0x44,
+  0x58, 0x46, 0x0d, 0x0a, 0x1a, 0x00,
+] as const;
 
 export interface PartitionedUploadFiles {
   cadFiles: File[];
@@ -13,6 +20,93 @@ export interface PartitionedUploadFiles {
 
 export function isCompanionRasterFile(file: Pick<File, 'name'>): boolean {
   return RASTER_EXT_RE.test(file.name.trim());
+}
+
+export function isSupportedCadExtension(file: Pick<File, 'name'>): boolean {
+  return SUPPORTED_CAD_EXT_RE.test(file.name.trim());
+}
+
+export function isDwfExtension(file: Pick<File, 'name'>): boolean {
+  return DWF_EXT_RE.test(file.name.trim());
+}
+
+/**
+ * Checks leading bytes for supported CAD signatures matching `xcad-dwg-sandbox/src/sniff.rs`:
+ * - DWG container (`AC10dd`)
+ * - Binary DXF (`AutoCAD Binary DXF\r\n\x1a\x00`)
+ * - ASCII / UTF-8 / UTF-16 DXF (optional leading `999` comment pairs followed by `0\nSECTION` or `0\nEOF`)
+ */
+export function hasCadMagicSignature(bytes: Uint8Array): boolean {
+  // DWG container: AC10dd (e.g. AC1015, AC1018, AC1021, AC1024, AC1027, AC1032)
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x41 &&
+    bytes[1] === 0x43 &&
+    bytes[2] === 0x31 &&
+    bytes[3] === 0x30 &&
+    bytes[4]! >= 0x30 &&
+    bytes[4]! <= 0x39 &&
+    bytes[5]! >= 0x30 &&
+    bytes[5]! <= 0x39
+  ) {
+    return true;
+  }
+
+  // Binary DXF header
+  if (bytes.length >= BINARY_DXF_MAGIC.length) {
+    let matchesBinary = true;
+    for (let i = 0; i < BINARY_DXF_MAGIC.length; i += 1) {
+      if (bytes[i] !== BINARY_DXF_MAGIC[i]) {
+        matchesBinary = false;
+        break;
+      }
+    }
+    if (matchesBinary) return true;
+  }
+
+  // ASCII / UTF-8 / UTF-16 DXF header (first 4096 bytes)
+  const slice = bytes.subarray(0, Math.min(bytes.length, 4096));
+  if (slice.length < 4) return false;
+
+  let text = '';
+  if (slice[0] === 0xff && slice[1] === 0xfe) {
+    // UTF-16LE BOM
+    const chars: number[] = [];
+    for (let i = 2; i + 1 < slice.length; i += 2) {
+      chars.push(slice[i]! | (slice[i + 1]! << 8));
+    }
+    text = String.fromCharCode(...chars);
+  } else if (slice[0] === 0xfe && slice[1] === 0xff) {
+    // UTF-16BE BOM
+    const chars: number[] = [];
+    for (let i = 2; i + 1 < slice.length; i += 2) {
+      chars.push((slice[i]! << 8) | slice[i + 1]!);
+    }
+    text = String.fromCharCode(...chars);
+  } else {
+    const startOffset =
+      slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf ? 3 : 0;
+    // Reject obvious binary payloads containing NUL bytes
+    for (let i = startOffset; i < slice.length; i += 1) {
+      if (slice[i] === 0x00) return false;
+    }
+    text = new TextDecoder('utf-8', { fatal: false }).decode(slice.subarray(startOffset));
+  }
+
+  const lines = text.split(/\r\n|\n|\r/);
+  let idx = 0;
+  // Skip leading blank lines
+  while (idx < lines.length && lines[idx]!.trim() === '') {
+    idx += 1;
+  }
+  // Skip leading DXF `999` comment code/value pairs
+  while (idx + 1 < lines.length && lines[idx]!.trim() === '999') {
+    idx += 2;
+  }
+  if (idx + 1 >= lines.length) return false;
+  const groupCode = lines[idx]!.trim();
+  const groupValue = lines[idx + 1]!.trim().toUpperCase();
+  return groupCode === '0' && (groupValue === 'SECTION' || groupValue === 'EOF');
 }
 
 /**

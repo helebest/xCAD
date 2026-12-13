@@ -12,6 +12,9 @@ import { computed, onUnmounted, ref, watch } from 'vue';
 import {
   MAX_CAD_UPLOAD_BYTES,
   MAX_COMPANION_RASTER_BYTES,
+  hasCadMagicSignature,
+  isDwfExtension,
+  isSupportedCadExtension,
   partitionUploadFilesWithSniff,
 } from '../file-grouping';
 import { Badge } from './ui/badge';
@@ -25,6 +28,7 @@ interface UploadQueueEntry {
   file: File;
   kind: 'cad' | 'raster';
   status: UploadQueueStatus;
+  invalidReason: 'size' | 'format' | null;
   errorText: string | null;
   detail: DrawingDetailDto | null;
 }
@@ -108,12 +112,39 @@ async function appendFiles(files: File[]): Promise<void> {
 
     const nextEntries: UploadQueueEntry[] = [];
     for (const file of cadFiles) {
+      let supportedCad = isSupportedCadExtension(file);
+      if (!supportedCad) {
+        try {
+          const probe = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
+          supportedCad = hasCadMagicSignature(probe);
+        } catch {
+          supportedCad = false;
+        }
+        if (gen !== dialogSessionGen || !props.open) return;
+      }
+
+      if (!supportedCad) {
+        nextEntries.push({
+          id: `upload-${++entrySeq}`,
+          file,
+          kind: 'cad',
+          status: 'invalid',
+          invalidReason: 'format',
+          errorText: isDwfExtension(file)
+            ? 'DWF 格式待实现，请上传 DWG / DXF / DWS / DWT'
+            : '不支持的文件格式',
+          detail: null,
+        });
+        continue;
+      }
+
       const oversized = file.size > MAX_CAD_UPLOAD_BYTES;
       nextEntries.push({
         id: `upload-${++entrySeq}`,
         file,
         kind: 'cad',
         status: oversized ? 'invalid' : 'queued',
+        invalidReason: oversized ? 'size' : null,
         errorText: oversized ? '超过 100 MB 大小限制' : null,
         detail: null,
       });
@@ -125,6 +156,7 @@ async function appendFiles(files: File[]): Promise<void> {
         file,
         kind: 'raster',
         status: oversized ? 'invalid' : 'queued',
+        invalidReason: oversized ? 'size' : null,
         errorText: oversized ? '超过 32 MB 配图大小限制' : null,
         detail: null,
       });
@@ -397,7 +429,15 @@ function handleOpenFirstUploaded(): void {
               class="inline-flex items-center gap-1 text-meta text-status-danger"
             >
               <RiErrorWarningLine class="w-[14px] h-[14px]" aria-hidden="true" />
-              <span>{{ entry.status === 'invalid' ? '超限' : '失败' }}</span>
+              <span>
+                {{
+                  entry.status === 'invalid'
+                    ? entry.invalidReason === 'format'
+                      ? '不支持'
+                      : '超限'
+                    : '失败'
+                }}
+              </span>
             </span>
 
             <IconButton
