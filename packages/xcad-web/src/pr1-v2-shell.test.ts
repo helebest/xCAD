@@ -343,17 +343,17 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.find('[data-testid="drawing-tab-strip"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-toggle-grid"]').exists()).toBe(false);
       expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(9);
-      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
 
       // Switch to 图纸库
       await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
-      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="btn-add-drawing"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
 
       // Switch back to 审阅台
       await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
-      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
 
       wrapper.unmount();
@@ -399,7 +399,7 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       const ctrlF = new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true });
       window.dispatchEvent(ctrlF);
       expect(ctrlF.defaultPrevented).toBe(false);
-      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
 
       wrapper.unmount();
       client.dispose();
