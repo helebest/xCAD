@@ -501,7 +501,7 @@
     font-weight: var(--weight-regular);
   }
 
-  :where(button, input, select, textarea, a, [tabindex]):focus-visible {
+  :where(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
     outline: 2px solid var(--color-accent);
     outline-offset: 2px;
   }
@@ -531,6 +531,82 @@
 
 .xcad-rail-scroller::-webkit-scrollbar {
   display: none;
+}
+
+/* Cross-browser technical CAD range slider (6px track + 14x14px rounded-sm thumb) */
+.xcad-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+}
+
+.xcad-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-container);
+  border: 1px solid var(--color-outline);
+}
+
+.xcad-slider::-moz-range-track {
+  height: 6px;
+  border-radius: var(--radius-sm);
+  background: var(--color-surface-container);
+  border: 1px solid var(--color-outline);
+}
+
+.xcad-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent);
+  border: 1px solid var(--color-border);
+  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.xcad-slider::-moz-range-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--color-accent);
+  border: 1px solid var(--color-border);
+  transition: background-color 100ms ease-out, border-color 100ms ease-out;
+}
+
+.xcad-slider[data-tone='focus']::-webkit-slider-thumb {
+  background: var(--color-focus-accent);
+  border-color: var(--color-focus-accent-border);
+}
+
+.xcad-slider[data-tone='focus']::-moz-range-thumb {
+  background: var(--color-focus-accent);
+  border-color: var(--color-focus-accent-border);
+}
+
+.xcad-slider[data-subordinated='true']::-webkit-slider-thumb {
+  background: var(--color-text-secondary);
+  border-color: var(--color-outline);
+}
+
+.xcad-slider[data-subordinated='true']::-moz-range-thumb {
+  background: var(--color-text-secondary);
+  border-color: var(--color-outline);
+}
+
+@media (forced-colors: active) {
+  .xcad-slider::-webkit-slider-runnable-track,
+  .xcad-slider::-moz-range-track {
+    background: Canvas;
+    border-color: ButtonText;
+  }
+
+  .xcad-slider::-webkit-slider-thumb,
+  .xcad-slider::-moz-range-thumb {
+    background: Highlight;
+    border-color: Highlight;
+  }
 }
 
 .xcad-scroller {

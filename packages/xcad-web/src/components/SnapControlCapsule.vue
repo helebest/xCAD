@@ -146,7 +146,7 @@ watch(
         :pressed="enabled"
         :data-standby="isStandby ? 'true' : undefined"
         :data-empty-mask="isEmptyMask ? 'true' : undefined"
-        aria-label="对象捕捉 (F3)"
+        :aria-label="`对象捕捉 (F3)：${fullStatusText}`"
         class="min-h-7 px-2 py-0.5 gap-1.5"
         data-testid="btn-osnap-toggle"
         @click="emit('update:enabled', !enabled)"

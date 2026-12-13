@@ -41,6 +41,7 @@ export interface SnapModeDescriptor {
   label: string;
   symbol: string;
   group: SnapModeGroupId;
+  description: string;
 }
 
 /**
@@ -66,6 +67,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.endpoint,
     symbol: SNAP_KIND_SYMBOLS.endpoint,
     group: 'geometry',
+    description: '捕捉线段、多段线与圆弧的精确端点',
   },
   {
     id: 'midpoint',
@@ -73,6 +75,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.midpoint,
     symbol: SNAP_KIND_SYMBOLS.midpoint,
     group: 'geometry',
+    description: '捕捉线段与圆弧的几何中点',
   },
   {
     id: 'intersection',
@@ -80,6 +83,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.intersection,
     symbol: SNAP_KIND_SYMBOLS.intersection,
     group: 'geometry',
+    description: '捕捉两条图元线的精确交点',
   },
   {
     id: 'perpendicular',
@@ -87,6 +91,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.perpendicular,
     symbol: SNAP_KIND_SYMBOLS.perpendicular,
     group: 'geometry',
+    description: '向目标线引垂足（测量首点自动作为基准，或 Alt+点击画布手动指定）',
   },
   {
     id: 'center',
@@ -94,6 +99,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.center,
     symbol: SNAP_KIND_SYMBOLS.center,
     group: 'curve',
+    description: '捕捉圆与圆弧的圆心',
   },
   {
     id: 'quadrant',
@@ -101,6 +107,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.quadrant,
     symbol: SNAP_KIND_SYMBOLS.quadrant,
     group: 'curve',
+    description: '捕捉圆与圆弧的 0°/90°/180°/270° 象限点',
   },
   {
     id: 'nearest',
@@ -108,6 +115,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.nearest,
     symbol: SNAP_KIND_SYMBOLS.nearest,
     group: 'curve',
+    description: '吸附曲线或线段上任意最近点（密集图纸测距建议关闭以避免干扰端点）',
   },
 ];
 

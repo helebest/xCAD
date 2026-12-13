@@ -9,11 +9,13 @@ const props = withDefaults(
     modelValue: boolean;
     disabled?: boolean;
     tone?: 'accent' | 'focus';
+    subordinated?: boolean;
     class?: string | undefined;
   }>(),
   {
     disabled: false,
     tone: 'accent',
+    subordinated: false,
   },
 );
 
@@ -53,16 +55,19 @@ function handleChange(ev: Event): void {
       data-switch-track="true"
       :data-state="modelValue ? 'checked' : 'unchecked'"
       :data-tone="tone"
+      :data-subordinated="subordinated ? 'true' : undefined"
       :class="
         cn(
           'relative inline-flex items-center w-[34px] h-5 p-0.5 rounded-sm border pointer-events-none',
           'transition-colors duration-100 ease-out motion-reduce:transition-none',
-          'peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-outline',
+          'peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent',
           modelValue
-            ? tone === 'focus'
-              ? 'bg-focus-accent border-focus-accent-border forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
-              : 'bg-accent border-accent forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
-            : 'bg-surface-container border-border forced-colors:bg-[Canvas] forced-colors:border-[ButtonText]',
+            ? subordinated
+              ? 'bg-surface-container border-outline forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
+              : tone === 'focus'
+                ? 'bg-focus-accent border-focus-accent-border forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
+                : 'bg-accent border-accent forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
+            : 'bg-surface-container border-outline forced-colors:bg-[Canvas] forced-colors:border-[ButtonText]',
           props.class,
           attrs.class as string | undefined,
         )
@@ -74,7 +79,9 @@ function handleChange(ev: Event): void {
           cn(
             'block w-3.5 h-3.5 rounded-sm transition-transform duration-100 ease-out motion-reduce:transition-none',
             modelValue
-              ? 'translate-x-[14px] bg-accent-foreground forced-colors:bg-[HighlightText]'
+              ? subordinated
+                ? 'translate-x-[14px] bg-text-secondary forced-colors:bg-[HighlightText]'
+                : 'translate-x-[14px] bg-accent-foreground forced-colors:bg-[HighlightText]'
               : 'translate-x-0 bg-foreground forced-colors:bg-[ButtonText]',
           )
         "

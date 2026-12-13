@@ -317,6 +317,9 @@ const layerPanelOpen = makePanelFlag('layers');
 const settingsOpen = makePanelFlag('display');
 const searchPanelOpen = makePanelFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
+const isNarrowMobile = ref<boolean>(
+  typeof window !== 'undefined' ? window.innerWidth <= 640 : false,
+);
 const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
 const measureLedgerOpen = makePanelFlag('measure');
@@ -6209,6 +6212,11 @@ function handleSelectPanMode(): void {
 }
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
+  if (next && typeof window !== 'undefined' && window.innerWidth <= 640) {
+    if (activeWorkbenchPanel.value !== null) {
+      activeWorkbenchPanel.value = null;
+    }
+  }
   snapPopoverOpen.value = next;
 }
 
@@ -6792,6 +6800,9 @@ function handleFullscreenChange(): void {
 }
 
 function handleWindowResize(): void {
+  if (typeof window !== 'undefined') {
+    isNarrowMobile.value = window.innerWidth <= 640;
+  }
   syncCameraSnapshot();
   syncWatermarkOverlay();
 }
@@ -8355,7 +8366,12 @@ onUnmounted(() => {
 
     <!-- Bottom-Right Detached 4:3 Interactive Minimap (B-11) -->
     <MinimapOverlay
-      :visible="activeView === 'workbench' && showMinimap && Boolean(activeDrawing)"
+      :visible="
+        activeView === 'workbench' &&
+        showMinimap &&
+        Boolean(activeDrawing) &&
+        !(snapPopoverOpen && isNarrowMobile)
+      "
       :thumbnail-url="activeThumbnailUrl"
       :scene-extents="sceneExtents"
       :camera-view-bounds="cameraViewBounds"
