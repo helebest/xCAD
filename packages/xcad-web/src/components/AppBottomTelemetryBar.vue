@@ -110,7 +110,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
     :class="[
       isSnapPopoverOpen ? 'z-[35]' : 'z-20',
       minimapVisible
-        ? 'min-[900px]:max-[1280px]:left-[calc(50%-70px)] min-[900px]:max-[1280px]:max-w-[calc(100vw-292px)]'
+        ? 'min-[1100px]:max-[1280px]:left-[calc(50%+4px)] min-[1100px]:max-[1280px]:max-w-[calc(100vw-432px)]'
         : '',
     ]"
     data-testid="bottom-status-row"

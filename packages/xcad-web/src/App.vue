@@ -1154,8 +1154,8 @@ const snapBasePointText = computed<string | null>(() => {
   if (viewer && !viewer.isDisposed() && wasmReady.value && activeSceneKey.value) {
     try {
       const baseSpace =
-        draftSpace.value ??
         snapBaseSpace.value ??
+        draftSpace.value ??
         viewer.resolveMeasureSpaceAtWorld(bp.x, bp.y, lockedViewportId.value);
       const coordRec = viewer.measureCoordinateAtWorld(bp.x, bp.y, baseSpace ?? undefined);
       const ev = measureStore.evaluateItem(
@@ -4597,8 +4597,9 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const tolWorld = Math.max(1e-4, 10 / Math.max(1e-6, cam.scale));
 
-  // 1. Blue Control Grip drag ONLY on the currently selected & editable markup!
+  // 1. Blue Control Grip drag ONLY on the currently selected & editable markup (yield to Alt+Click base-point anchor)
   if (
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
     selectedMarkupId.value &&
     markupsVisible.value &&
     markupDraftPointsWcs.value.length === 0
@@ -4626,7 +4627,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
 
   // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan (yield to Alt+Click base-point anchor)
   if (
-    !(ev.altKey && snapEnabled.value) &&
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
     canWriteMarkup.value &&
     (markupKind.value === 'freehand' || markupKind.value === 'highlighter')
   ) {
