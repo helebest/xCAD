@@ -5666,10 +5666,8 @@ async function syncUpdatedCompanionDetail(updated: DrawingDetailDto): Promise<vo
       const key = makeSceneKey(updated.docId, lay.layoutId);
       if (loadedSceneKeys.has(key)) {
         await viewer.updateRasterBindings(updated.rasterBindings, key, client);
+        void refreshSceneThumbnail(key);
       }
-    }
-    if (activeSceneKey.value) {
-      void refreshSceneThumbnail(activeSceneKey.value);
     }
   }
 }
@@ -5729,7 +5727,7 @@ async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
 }
 
 function pumpAnnotationCountQueue(): void {
-  if (componentUnmounted || client.isDisposed()) return;
+  if (componentUnmounted || client.isDisposed() || activeView.value !== 'library') return;
   while (
     activeAnnotationCountWorkers < MAX_ANNOTATION_COUNT_WORKERS &&
     annotationCountQueue.length > 0
@@ -5829,7 +5827,12 @@ async function refreshLibraryDrawings(): Promise<void> {
       libraryLoading.value = false;
     }
   }
-  if (seq === libraryFetchSeq && sessionEpoch === embedSessionEpoch && !client.isDisposed()) {
+  if (
+    seq === libraryFetchSeq &&
+    sessionEpoch === embedSessionEpoch &&
+    activeView.value === 'library' &&
+    !client.isDisposed()
+  ) {
     enqueueSessionAnnotationCountRefreshes();
   }
 }
@@ -5862,22 +5865,6 @@ async function handleUploadSingleFromDialog(
   // mid-flight) so session & library stay truthful without sending any remaining companion chunks.
   closedDocIds.delete(detail.docId);
   upsertDrawing(detail);
-  if (cancelSeq !== uploadDialogCancelSeq) {
-    void refreshLibraryDrawings();
-    const cancelledCompanionFiles: File[] = [];
-    for (const chunk of extraImageChunks) {
-      for (const item of chunk) {
-        if (item.file instanceof File) cancelledCompanionFiles.push(item.file);
-      }
-    }
-    return {
-      detail,
-      ...(cancelledCompanionFiles.length > 0 ? { failedCompanionFiles: cancelledCompanionFiles } : {}),
-      ...(extraImageChunks.length > 0
-        ? { companionWarning: '剩余关联配图上传已取消，可通过「补传配图」重试' }
-        : {}),
-    };
-  }
 
   const failedCompanionFiles: File[] = [];
   let companionWarning: string | undefined;
@@ -5906,7 +5893,7 @@ async function handleUploadSingleFromDialog(
       }
       await syncUpdatedCompanionDetail(detail);
     } catch (err) {
-      if (sessionEpoch !== embedSessionEpoch || cancelSeq !== uploadDialogCancelSeq) break;
+      if (sessionEpoch !== embedSessionEpoch) break;
       const reason = err instanceof Error ? err.message : String(err);
       companionWarning = `部分关联配图上传失败（${reason}），可通过「补传配图」重试`;
       for (let j = i; j < extraImageChunks.length; j += 1) {
@@ -5918,6 +5905,14 @@ async function handleUploadSingleFromDialog(
       }
       break;
     }
+  }
+  if (
+    (cancelSeq !== uploadDialogCancelSeq || !uploadDialogOpen.value) &&
+    sessionEpoch === embedSessionEpoch &&
+    !componentUnmounted &&
+    !client.isDisposed()
+  ) {
+    void refreshLibraryDrawings();
   }
   return {
     detail,
@@ -5970,6 +5965,9 @@ function handleSetActiveView(next: ActiveAppView): void {
     void refreshLibraryDrawings();
   } else {
     cancelPendingLibraryColdOpen();
+    annotationCountQueue.length = 0;
+    annotationCountQueuedSet.clear();
+    annotationCountPendingByDocId.clear();
   }
   activeView.value = next;
 }

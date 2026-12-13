@@ -322,24 +322,32 @@ async function handleStartUpload(): Promise<void> {
         entry.detail = outcome.detail;
         entry.errorText = outcome.companionWarning ?? null;
         if (runSeq !== activeUploadRunSeq) {
-          // Reconcile an already-committed server drawing (and retire first-chunk rasters that
-          // were sent in that initial POST) without starting any remaining queued entries.
-          const skippedFiles = new Set<File>(outcome.failedCompanionFiles ?? []);
-          const hasExplicitBindings = outcome.detail.rasterBindings !== undefined;
-          const boundNames = new Set(
-            Object.keys(outcome.detail.rasterBindings ?? {}).map((k) =>
-              k.normalize('NFC').trim().toLowerCase(),
-            ),
-          );
-          for (const qItem of queue.value) {
-            if (!submittedRasterIds.has(qItem.id) || qItem.status !== 'queued') continue;
-            if (skippedFiles.has(qItem.file)) continue;
-            const normName = normalizeRasterBasename(qItem.file.name);
-            qItem.status = 'done';
-            qItem.errorText =
-              hasExplicitBindings && !boundNames.has(normName)
-                ? '未被当前图纸引用（服务端已忽略）'
-                : null;
+          // Reconcile an already-committed server drawing without starting any remaining queued
+          // entries. Only retire/error shared rasters when every CAD in this batch completed;
+          // otherwise leave rasters queued so submitting remaining CADs still includes them.
+          const allBatchCadDone = submittedCadEntries.every((c) => c.status === 'done');
+          if (allBatchCadDone) {
+            const skippedFiles = new Set<File>(outcome.failedCompanionFiles ?? []);
+            const hasExplicitBindings = outcome.detail.rasterBindings !== undefined;
+            const boundNames = new Set(
+              Object.keys(outcome.detail.rasterBindings ?? {}).map((k) =>
+                k.normalize('NFC').trim().toLowerCase(),
+              ),
+            );
+            for (const qItem of queue.value) {
+              if (!submittedRasterIds.has(qItem.id) || qItem.status !== 'queued') continue;
+              if (skippedFiles.has(qItem.file)) {
+                qItem.status = 'error';
+                qItem.errorText = outcome.companionWarning ?? '关联配图上传已取消';
+                continue;
+              }
+              const normName = normalizeRasterBasename(qItem.file.name);
+              qItem.status = 'done';
+              qItem.errorText =
+                hasExplicitBindings && !boundNames.has(normName)
+                  ? '未被当前图纸引用（服务端已忽略）'
+                  : null;
+            }
           }
           emit('uploaded', [outcome.detail]);
           break;
