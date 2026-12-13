@@ -155,6 +155,7 @@ watch(
       </IconButton>
     </template>
 
+    <ScrollArea class="flex-1 flex flex-col">
     <div class="flex items-center gap-1.5 px-3 py-2 border-b border-border shrink-0">
       <Input
         ref="inputCompRef"
@@ -215,7 +216,7 @@ watch(
       输入关键字即时检索中英文标注与说明
     </div>
 
-    <ScrollArea v-else class="flex-1">
+    <div v-else class="flex-1">
       <ul
         class="m-0 p-0 list-none divide-y divide-border"
         role="list"
@@ -257,6 +258,7 @@ watch(
           </button>
         </li>
       </ul>
+    </div>
     </ScrollArea>
   </FloatingPanel>
 </template>

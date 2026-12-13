@@ -3649,11 +3649,19 @@ function handleUpdateCalloutOffset(id: string, offsetPx: [number, number]): void
   measureVersion.value += 1;
 }
 
-async function handleFocusMeasurement(item: EvaluatedMeasurement): Promise<void> {
-  if (hasMeasureDraft.value) {
+function handleSelectMeasurement(id: string | null): void {
+  if (
+    id !== null &&
+    !twoPointCalActive.value &&
+    (draftPointsWorld.value.length > 0 || draftFirstLineWorld.value !== null)
+  ) {
     clearMeasureDraft();
   }
-  selectedMeasureId.value = item.record.id;
+  selectedMeasureId.value = id;
+}
+
+async function handleFocusMeasurement(item: EvaluatedMeasurement): Promise<void> {
+  handleSelectMeasurement(item.record.id);
   if (viewer && !viewer.isDisposed()) {
     const bbox = computeMeasurementFocusRteBbox(item.record);
     await viewer.flyToRteBbox(bbox, { durationMs: 200, padding: 2.2 });
@@ -7952,7 +7960,7 @@ onUnmounted(() => {
         :selected-id="selectedMeasureId"
         :draft="measureDraftOverlay"
         :get-viewport-clip-polygon="getViewportClipPolygonRte"
-        @select="selectedMeasureId = $event"
+        @select="handleSelectMeasurement"
         @update:callout-offset="handleUpdateCalloutOffset"
       />
 

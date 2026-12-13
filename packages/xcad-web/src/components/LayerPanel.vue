@@ -84,6 +84,7 @@ function swatchColor(layer: ViewerLayerState): string {
       </Button>
     </template>
 
+    <ScrollArea class="flex-1 flex flex-col">
     <!-- Layers | Xrefs Tabs -->
     <div
       class="flex items-center gap-1 px-3 py-1.5 border-b border-border-subtle bg-surface-dim shrink-0"
@@ -151,7 +152,7 @@ function swatchColor(layer: ViewerLayerState): string {
         未找到匹配图层
       </div>
 
-      <ScrollArea v-else class="flex-1">
+      <div v-else class="flex-1">
         <ul class="m-0 p-0 list-none divide-y divide-border-subtle" role="list">
           <li
             v-for="layer in filteredLayers"
@@ -185,7 +186,7 @@ function swatchColor(layer: ViewerLayerState): string {
             </IconButton>
           </li>
         </ul>
-      </ScrollArea>
+      </div>
     </template>
 
     <div
@@ -196,5 +197,6 @@ function swatchColor(layer: ViewerLayerState): string {
       <p class="m-0 text-control font-medium text-foreground">外部参照解析与管理待实现</p>
       <p class="m-0 text-meta text-text-secondary">需后端 Xref 依赖图与挂载协议支持，当前仅展示主图图层</p>
     </div>
+    </ScrollArea>
   </FloatingPanel>
 </template>
