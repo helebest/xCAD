@@ -69,32 +69,32 @@ function handleSnapOpenChange(nextOpen: boolean): void {
     data-testid="bottom-status-row"
   >
     <footer
-      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
+      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 overflow-hidden px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
       data-testid="status-capsule"
     >
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate"
         data-testid="coord-readout"
       >
         {{ coordText }}
       </span>
       <span
         v-if="spaceBadge"
-        class="font-mono text-meta text-text-secondary whitespace-nowrap max-[640px]:hidden"
+        class="font-mono text-meta text-text-secondary whitespace-nowrap shrink-0 max-[640px]:hidden"
         data-testid="measure-space-badge"
       >
         {{ spaceBadge }}
       </span>
       <span
         v-if="activeSnapLabel"
-        class="font-mono text-meta text-focus-accent whitespace-nowrap"
+        class="font-mono text-meta text-focus-accent whitespace-nowrap shrink-0 max-[480px]:hidden"
         data-testid="snap-kind-badge"
       >
         {{ activeSnapLabel }}
       </span>
-      <ToolbarSeparator />
+      <ToolbarSeparator class="shrink-0" />
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums shrink-0"
         data-testid="zoom-readout"
       >
         {{ Math.round(zoomPercent) }}%

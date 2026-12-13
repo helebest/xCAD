@@ -245,8 +245,8 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     if (screenshotPath) {
       await page.getByTestId('btn-osnap-settings').click();
       await expect(page.getByTestId('snap-settings-panel')).toBeVisible();
-      // Hover an unobstructed right-half snap target so the amber center reticle + badge remain fully clear of SnapSettingsPanel
-      await hoverAndExpectSnap(150.2, 60.2, 'center', 150, 60);
+      // Hover an unobstructed left-half snap target on the AXIS crossing so the amber reticle + badge remain fully clear of the bottom-anchored osnap-popover
+      await hoverAndExpectSnap(34.2, 60.2, 'intersection', 34, 60);
       await page.screenshot({ path: screenshotPath, fullPage: false });
       await page.keyboard.press('Escape');
       await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);

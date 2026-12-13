@@ -114,10 +114,13 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     });
     expect(settingsBtn.attributes('aria-expanded')).toBe('true');
 
-    // Renders single shared SnapSettingsPanel inside osnap-popover (with tooltip switch & upcoming controls)
+    // Renders single shared SnapSettingsPanel inside osnap-popover (with topbar-aware max-height, tooltip switch & upcoming controls)
     const popover = wrapper.get('[data-testid="osnap-popover"]');
     expect(popover.attributes('id')).toBe('osnap-popover');
-    expect(popover.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
+    const embeddedPanel = popover.get('[data-testid="snap-settings-panel"]');
+    expect(embeddedPanel.classes().join(' ')).toContain(
+      'max-h-[min(480px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+    );
     expect(popover.find('[data-testid="snap-tooltip-switch"]').exists()).toBe(true);
     expect(popover.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
     expect(popover.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(true);
@@ -187,7 +190,9 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     });
     const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
     expect(standbyPanel.attributes('data-standby')).toBe('true');
-    expect(standbyPanel.classes().join(' ')).toContain('max-h-[min(220px,calc(40dvh-56px))]');
+    expect(standbyPanel.classes().join(' ')).toContain(
+      'max-h-[min(220px,calc(40dvh-56px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+    );
 
     await toggleBtn.trigger('click');
     expect(wrapper.emitted('update:enabled')?.[0]).toEqual([false]);
@@ -196,10 +201,11 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
   });
 
   it('R2 fixes: elevates AppBottomTelemetryBar above z-30 panels while open and lets F3 toggle OSnap when snap-master-switch is focused (even with TextSearchPanel open)', async () => {
-    // 1. Standalone AppBottomTelemetryBar elevates z-20 -> z-[35] for both uncontrolled and controlled open state
+    // 1. Standalone AppBottomTelemetryBar elevates z-20 -> z-[35] and protects 390px status-capsule against overflow
     const bar = mount(AppBottomTelemetryBar, {
       props: {
-        coordText: 'X 0.00 · Y 0.00',
+        coordText: 'X 123956.78 · Y 12345.67',
+        activeSnapLabel: '中点',
         zoomPercent: 100,
         snapEnabled: true,
         snapMask: SNAP_MASK_ALL,
@@ -207,6 +213,11 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
       },
       attachTo: document.body,
     });
+    const statusCapsule = bar.get('[data-testid="status-capsule"]');
+    expect(statusCapsule.classes()).toContain('overflow-hidden');
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('truncate');
+    expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
+    expect(bar.get('[data-testid="snap-kind-badge"]').classes()).toContain('max-[480px]:hidden');
     const barRoot = bar.get('[data-testid="bottom-status-row"]');
     expect(barRoot.classes()).toContain('z-20');
     await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');
