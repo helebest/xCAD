@@ -49,18 +49,28 @@ const DRIFT_LABELS: Readonly<Record<DriftState, string>> = {
   manual_wcs: '空间锚点',
 };
 
-const props = defineProps<{
-  open: boolean;
-  items: readonly AnnotationItem[];
-  selectedId: string | null;
-  reviewerRole: ReviewerRole;
-  reviewerSub?: string;
-  submittingReplyIds?: readonly string[];
-  client: XCadClient;
-  snapshotCache: SnapshotBlobLruCache;
-  activeDocId: string | null;
-  activeRevNo: number | null;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    embedded?: boolean;
+    quickStatusGroup?: 'all' | 'open' | 'resolved';
+    items: readonly AnnotationItem[];
+    selectedId: string | null;
+    reviewerRole: ReviewerRole;
+    reviewerSub?: string;
+    submittingReplyIds?: readonly string[];
+    client: XCadClient;
+    snapshotCache: SnapshotBlobLruCache;
+    activeDocId: string | null;
+    activeRevNo: number | null;
+  }>(),
+  {
+    embedded: false,
+    quickStatusGroup: 'all',
+    reviewerSub: '',
+    submittingReplyIds: () => [],
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -125,6 +135,15 @@ const reanchorableMovedAnnotations = computed(() =>
 const filteredItems = computed(() => {
   const assigneeNeedle = assigneeFilter.value.trim().toLowerCase();
   return props.items.filter((item) => {
+    if (props.quickStatusGroup === 'open') {
+      if (item.status !== 'open' && item.status !== 'replied' && item.status !== 'reopened') {
+        return false;
+      }
+    } else if (props.quickStatusGroup === 'resolved') {
+      if (item.status !== 'resolved' && item.status !== 'closed') {
+        return false;
+      }
+    }
     if (statusFilter.value !== 'all' && item.status !== statusFilter.value) return false;
     if (severityFilter.value !== 'all' && item.severity !== severityFilter.value) return false;
     if (driftFilter.value !== 'all') {
@@ -263,21 +282,31 @@ function handleSubmitReply(item: AnnotationItem): void {
 </script>
 
 <template>
-  <FloatingPanel
-    :open="open"
-    title="批注列表"
-    title-id="markup-list-panel-title"
-    close-label="关闭批注列表"
-    close-test-id="btn-close-markup-list"
-    placement="top-right"
-    class="max-h-[min(560px,calc(100vh-124px))]"
-    data-testid="markup-list-panel"
+  <component
+    :is="embedded ? 'div' : FloatingPanel"
+    v-bind="
+      embedded
+        ? {
+            class: 'flex flex-col flex-1 min-h-0 overflow-hidden',
+            'data-testid': 'markup-list-panel',
+          }
+        : {
+            open,
+            title: '批注列表',
+            titleId: 'markup-list-panel-title',
+            closeLabel: '关闭批注列表',
+            closeTestId: 'btn-close-markup-list',
+            placement: 'top-right',
+            class: 'max-h-[min(560px,calc(100vh-124px))]',
+            'data-testid': 'markup-list-panel',
+          }
+    "
     @close="emit('close')"
   >
-    <template #icon>
+    <template v-if="!embedded" #icon>
       <RiChat3Line class="w-[15px] h-[15px] text-text-secondary shrink-0" aria-hidden="true" />
     </template>
-    <template #title-meta>
+    <template v-if="!embedded" #title-meta>
       <Badge mono data-testid="markup-list-count">{{ filteredItems.length }}/{{ items.length }}</Badge>
     </template>
 
@@ -570,5 +599,5 @@ function handleSubmitReply(item: AnnotationItem): void {
         </li>
       </ul>
     </ScrollArea>
-  </FloatingPanel>
+  </component>
 </template>

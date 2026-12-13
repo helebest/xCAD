@@ -94,24 +94,23 @@ import CompareOverlayPanel, {
   type OverlaySheetUiEntry,
 } from './components/CompareOverlayPanel.vue';
 import CompareSubToolbar from './components/CompareSubToolbar.vue';
-import DisplaySettingsDialog, { type ThemePreference } from './components/DisplaySettingsDialog.vue';
+import DisplaySettingsPanel, { type ThemePreference } from './components/DisplaySettingsPanel.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import LayerPanel from './components/LayerPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
 } from './components/MarkupCanvasOverlay.vue';
-import MarkupListPanel from './components/MarkupListPanel.vue';
-import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
+import MarkupModePanel from './components/MarkupModePanel.vue';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
-import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
-import MeasureSubToolbar from './components/MeasureSubToolbar.vue';
+import MeasureModePanel from './components/MeasureModePanel.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
 import PrintExportDialog, {
   type PrintExportPreviewResult,
   type PrintExportRequest,
 } from './components/PrintExportDialog.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
+import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
 import UploadDrawingDialog, {
@@ -273,10 +272,40 @@ let uploadDialogSessionEpoch = 0;
 let uploadDialogCancelSeq = 0;
 const embedSessionKey = ref<number>(0);
 let viewNavSeq = 0;
-const layerPanelOpen = ref<boolean>(false);
-const settingsOpen = ref<boolean>(false);
-const searchPanelOpen = ref<boolean>(false);
-const snapPopoverOpen = ref<boolean>(false);
+type ActiveWorkbenchPanel =
+  | 'markup'
+  | 'measure'
+  | 'display'
+  | 'layers'
+  | 'snap'
+  | 'search'
+  | 'bookmarks'
+  | 'compare'
+  | null;
+
+const activeWorkbenchPanel = ref<ActiveWorkbenchPanel>(null);
+
+function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
+  return computed<boolean>({
+    get: () => activeWorkbenchPanel.value === panel,
+    set: (open: boolean) => {
+      if (open) {
+        activeWorkbenchPanel.value = panel;
+      } else if (activeWorkbenchPanel.value === panel) {
+        activeWorkbenchPanel.value = null;
+      }
+    },
+  });
+}
+
+const layerPanelOpen = makePanelFlag('layers');
+const settingsOpen = makePanelFlag('display');
+const searchPanelOpen = makePanelFlag('search');
+const snapPopoverOpen = makePanelFlag('snap');
+const bookmarkPanelOpen = makePanelFlag('bookmarks');
+const markupListOpen = makePanelFlag('markup');
+const measureLedgerOpen = makePanelFlag('measure');
+const comparePanelOpen = makePanelFlag('compare');
 let snapOpenedFromRail = false;
 const activeTool = ref<ViewerTool>('pan');
 const isFullscreen = ref<boolean>(false);
@@ -309,6 +338,7 @@ const cameraViewBounds = ref<[number, number, number, number] | null>(null);
 const snapEnabled = ref<boolean>(true);
 const snapMask = ref<number>(SNAP_MASK_ALL);
 const snapAperturePx = ref<number>(12);
+const snapShowTooltip = ref<boolean>(true);
 const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
 
@@ -346,8 +376,6 @@ const stampCustomDate = ref<string>(new Date().toISOString().slice(0, 10));
 const markupsVisible = ref<boolean>(true);
 const selectedMarkupId = ref<string | null>(null);
 const clearMarkupsDialogOpen = ref<boolean>(false);
-const bookmarkPanelOpen = ref<boolean>(false);
-const markupListOpen = ref<boolean>(false);
 const authMode = ref<'open' | 'bearer' | string>('open');
 const reviewerRole = ref<ReviewerRole>('reviewer');
 const reviewerName = ref<string>('审图员');
@@ -478,7 +506,6 @@ const measureActive = ref<boolean>(false);
 const measureMode = ref<MeasureToolKind>('length');
 const measureAreaMode = ref<'ring' | 'polygon'>('ring');
 const measureAngleMode = ref<'two-line' | 'three-point'>('two-line');
-const measureLedgerOpen = ref<boolean>(false);
 const measureCalibrationOpen = ref<boolean>(false);
 const selectedMeasureId = ref<string | null>(null);
 const measureNotice = ref<string | null>(null);
@@ -501,7 +528,6 @@ let canvasPointerDownPos: { x: number; y: number; button: number } | null = null
 let measureNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Drawing Compare & Multi-Sheet Overlay state (M3d: B-16)
-const comparePanelOpen = ref<boolean>(false);
 const compareActiveTab = ref<'diff' | 'overlay'>('diff');
 const compareMode = ref<CompareOverlayMode>('none');
 const diffBaseSceneKey = ref<string>('');
@@ -621,6 +647,13 @@ const activeSearchMatch = computed<TextSearchMatch | null>(() => {
 });
 
 const visibleLayerCount = computed(() => layers.value.filter((l) => l.runtimeVisible).length);
+const layerNamesById = computed<Record<number, string>>(() => {
+  const map: Record<number, string> = {};
+  for (const layer of layers.value) {
+    map[layer.layerId] = layer.name;
+  }
+  return map;
+});
 const totalPrimitiveCount = computed(() => {
   const counts = sceneSummary.value?.counts;
   if (!counts) return activeLayout.value?.primCount ?? 0;
@@ -973,12 +1006,22 @@ function exitMeasureModeForCompare(): void {
   exitMarkupMode();
 }
 
+function exitMeasureMode(): void {
+  clearMeasureDraft();
+  clearTwoPointCalState();
+  clearMeasureNotice();
+  measureActive.value = false;
+  measureLedgerOpen.value = false;
+}
+
 function handleToggleMeasureMode(): void {
   if (measureActive.value) {
-    clearMeasureDraft();
-    clearTwoPointCalState();
-    clearMeasureNotice();
-    measureActive.value = false;
+    if (activeWorkbenchPanel.value === 'measure') {
+      exitMeasureMode();
+    } else {
+      activeView.value = 'workbench';
+      measureLedgerOpen.value = true;
+    }
     return;
   }
   exitMarkupMode();
@@ -996,6 +1039,7 @@ function handleToggleMeasureMode(): void {
   }
   activeView.value = 'workbench';
   measureActive.value = true;
+  measureLedgerOpen.value = true;
 }
 
 function handleSetMeasureMode(mode: MeasureToolKind): void {
@@ -1021,37 +1065,8 @@ function handleSetMeasureDisplayUnit(unit: MeasureDisplayUnit): void {
   measureVersion.value += 1;
 }
 
-function handleToggleMeasureLedger(): void {
-  const next = !measureLedgerOpen.value;
-  measureLedgerOpen.value = next;
-  if (next) {
-    layerPanelOpen.value = false;
-    comparePanelOpen.value = false;
-    bookmarkPanelOpen.value = false;
-    markupListOpen.value = false;
-  }
-}
-
 function handleToggleLayerPanel(): void {
-  const next = !layerPanelOpen.value;
-  layerPanelOpen.value = next;
-  if (next) {
-    measureLedgerOpen.value = false;
-    comparePanelOpen.value = false;
-    bookmarkPanelOpen.value = false;
-    markupListOpen.value = false;
-  }
-}
-
-function handleToggleMarkupList(): void {
-  const next = !markupListOpen.value;
-  markupListOpen.value = next;
-  if (next) {
-    layerPanelOpen.value = false;
-    measureLedgerOpen.value = false;
-    comparePanelOpen.value = false;
-    bookmarkPanelOpen.value = false;
-  }
+  layerPanelOpen.value = !layerPanelOpen.value;
 }
 
 const activeLayoutName = computed<string>(() => activeLayout.value?.name || 'Model');
@@ -1212,19 +1227,21 @@ function exitMarkupMode(): void {
   }
   markupGripPointerId = null;
   markupActive.value = false;
+  markupListOpen.value = false;
 }
 
 function handleToggleMarkupMode(): void {
   if (markupActive.value) {
-    exitMarkupMode();
-    markupListOpen.value = false;
+    if (activeWorkbenchPanel.value === 'markup') {
+      exitMarkupMode();
+    } else {
+      activeView.value = 'workbench';
+      markupListOpen.value = true;
+    }
     return;
   }
   if (measureActive.value) {
-    clearMeasureDraft();
-    clearTwoPointCalState();
-    clearMeasureNotice();
-    measureActive.value = false;
+    exitMeasureMode();
   }
   compareRequestSeq += 1;
   if (compareMode.value !== 'none' || comparePanelOpen.value) {
@@ -1240,13 +1257,7 @@ function handleToggleMarkupMode(): void {
   }
   activeView.value = 'workbench';
   markupActive.value = true;
-  if (typeof window === 'undefined' || window.innerWidth >= 1024) {
-    layerPanelOpen.value = false;
-    measureLedgerOpen.value = false;
-    comparePanelOpen.value = false;
-    bookmarkPanelOpen.value = false;
-    markupListOpen.value = true;
-  }
+  markupListOpen.value = true;
 }
 
 function handleSetMarkupKind(kind: MarkupKind): void {
@@ -1276,14 +1287,7 @@ function handleToggleMarkupsVisible(): void {
 }
 
 function handleToggleBookmarkPanel(): void {
-  const next = !bookmarkPanelOpen.value;
-  bookmarkPanelOpen.value = next;
-  if (next) {
-    layerPanelOpen.value = false;
-    measureLedgerOpen.value = false;
-    comparePanelOpen.value = false;
-    markupListOpen.value = false;
-  }
+  bookmarkPanelOpen.value = !bookmarkPanelOpen.value;
 }
 
 function getViewportClipPolygonWcs(viewportId: number): readonly [number, number][] | null {
@@ -4176,7 +4180,18 @@ function redrawSnapOverlay(): void {
   if (!overlay || !viewer || viewer.isDisposed()) {
     return;
   }
-  drawSnapReticle(overlay, viewer.getCamera(), activeSnapResult.value, snapBasePoint.value);
+  drawSnapReticle(
+    overlay,
+    viewer.getCamera(),
+    activeSnapResult.value,
+    snapBasePoint.value,
+    snapShowTooltip.value,
+  );
+}
+
+function setSnapShowTooltip(next: boolean): void {
+  snapShowTooltip.value = next;
+  redrawSnapOverlay();
 }
 
 function refreshActiveSnap(): void {
@@ -5013,8 +5028,11 @@ async function refreshDiagnostics(): Promise<void> {
 }
 
 function openDisplaySettings(): void {
-  settingsOpen.value = true;
-  void refreshDiagnostics();
+  const next = !settingsOpen.value;
+  settingsOpen.value = next;
+  if (next) {
+    void refreshDiagnostics();
+  }
 }
 
 function triggerFileDialog(): void {
@@ -6032,10 +6050,7 @@ function handleSelectPanMode(): void {
     cancelRegistrationWizard();
   }
   if (measureActive.value) {
-    clearMeasureDraft();
-    clearTwoPointCalState();
-    clearMeasureNotice();
-    measureActive.value = false;
+    exitMeasureMode();
   }
   if (markupActive.value) {
     exitMarkupMode();
@@ -6374,7 +6389,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
 
   if (ev.key === 'F3') {
     ev.preventDefault();
-    if (ev.repeat || settingsOpen.value || measureCalibrationOpen.value || hasOpenModalDialog()) return;
+    if (ev.repeat || measureCalibrationOpen.value || hasOpenModalDialog()) return;
     if (
       searchPanelOpen.value &&
       searchResults.value.length > 0 &&
@@ -6391,7 +6406,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
   if (ev.key === 'Escape') {
     if (
       ev.defaultPrevented ||
-      settingsOpen.value ||
       printDialogOpen.value ||
       measureCalibrationOpen.value ||
       clearMarkupsDialogOpen.value ||
@@ -6458,10 +6472,15 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (snapPopoverOpen.value) {
       snapPopoverOpen.value = false;
+      handleSnapEscapeClose();
+      return;
+    }
+    if (settingsOpen.value) {
+      settingsOpen.value = false;
       return;
     }
     if (measureActive.value) {
-      handleToggleMeasureMode();
+      exitMeasureMode();
       return;
     }
     if (markupActive.value) {
@@ -6518,7 +6537,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     ev.metaKey ||
     ev.altKey ||
     activeView.value !== 'workbench' ||
-    settingsOpen.value ||
     measureCalibrationOpen.value ||
     clearMarkupsDialogOpen.value ||
     hasOpenModalDialog() ||
@@ -8028,64 +8046,6 @@ onUnmounted(() => {
       </Button>
     </div>
 
-    <!-- Contextual Precision Measurement Sub-Toolbar (M3c) -->
-    <MeasureSubToolbar
-      v-if="activeView === 'workbench' && measureActive && !registrationWizard?.active"
-      :active-mode="measureMode"
-      :area-mode="measureAreaMode"
-      :angle-mode="measureAngleMode"
-      :display-unit="measureDisplayUnit"
-      :calibration-factor="activeCalibrationFactor"
-      :ledger-open="measureLedgerOpen"
-      :item-count="activeMeasureItems.length"
-      :hint-text="measureHintText"
-      @update:active-mode="handleSetMeasureMode"
-      @update:area-mode="handleSetMeasureAreaMode"
-      @update:angle-mode="handleSetMeasureAngleMode"
-      @update:display-unit="handleSetMeasureDisplayUnit"
-      @open-calibration="handleOpenMeasureCalibration"
-      @toggle-ledger="handleToggleMeasureLedger"
-      @exit="handleToggleMeasureMode"
-    />
-
-    <!-- Contextual Parametric Review Markup Sub-Toolbar (M4b) -->
-    <MarkupSubToolbar
-      v-if="activeView === 'workbench' && markupActive && !registrationWizard?.active"
-      :active-kind="markupKind"
-      :active-color="markupColor"
-      :text-bordered="markupTextBordered"
-      :stamp-picker-open="stampPickerOpen"
-      :stamp-preset="stampPreset"
-      :stamp-custom-title="stampCustomTitle"
-      :stamp-custom-author="stampCustomAuthor"
-      :stamp-custom-date="stampCustomDate"
-      :markups-visible="markupsVisible"
-      :has-selection="Boolean(selectedMarkupId)"
-      :can-delete-selected="canDeleteSelectedMarkup"
-      :can-undo="markupCanUndo"
-      :can-redo="markupCanRedo"
-      :markup-count="activeMarkupItems.length"
-      :reviewer-role="reviewerRole"
-      :list-open="markupListOpen"
-      :right-panel-open="bookmarkPanelOpen || markupListOpen || layerPanelOpen || measureLedgerOpen || comparePanelOpen"
-      :hint-text="markupHintText"
-      @update:active-kind="handleSetMarkupKind"
-      @update:active-color="markupColor = $event"
-      @update:text-bordered="markupTextBordered = $event"
-      @update:stamp-picker-open="stampPickerOpen = $event"
-      @update:stamp-preset="stampPreset = $event"
-      @update:stamp-custom-title="stampCustomTitle = $event"
-      @update:stamp-custom-author="stampCustomAuthor = $event"
-      @update:stamp-custom-date="stampCustomDate = $event"
-      @toggle-visible="handleToggleMarkupsVisible"
-      @toggle-list="handleToggleMarkupList"
-      @undo="handleMarkupUndo"
-      @redo="handleMarkupRedo"
-      @delete-selected="handleDeleteSelectedMarkup"
-      @request-clear-all="clearMarkupsDialogOpen = true"
-      @exit="exitMarkupMode"
-    />
-
     <!-- Contextual Drawing Compare & Multi-Overlay Sub-Toolbar (M3d) -->
     <CompareSubToolbar
       v-if="activeView === 'workbench' && (compareMode !== 'none' || registrationWizard?.active) && !measureActive && !markupActive"
@@ -8250,6 +8210,7 @@ onUnmounted(() => {
       :snap-aperture-px="snapAperturePx"
       :has-snap-base-point="Boolean(snapBasePoint)"
       :snap-settings-open="snapPopoverOpen"
+      :use-external-snap-panel="true"
       @toggle-snap="setSnapEnabled"
       @update:snap-settings-open="handleSnapSettingsOpenUpdate"
       @snap-escape-close="handleSnapEscapeClose"
@@ -8258,7 +8219,7 @@ onUnmounted(() => {
       @clear-snap-base-point="clearSnapBasePoint"
     />
 
-    <!-- Floating Text Search Inspector (B-12) -->
+    <!-- Floating Text Search Inspector (B-12 / v2.0.0) -->
     <TextSearchPanel
       :open="activeView === 'workbench' && searchPanelOpen"
       :query="searchQuery"
@@ -8269,12 +8230,33 @@ onUnmounted(() => {
       :results="searchResults"
       :active-result-index="activeSearchIndex"
       :has-active-drawing="Boolean(activeDrawing)"
+      :active-layout-name="activeLayoutName"
+      :layer-names-by-id="layerNamesById"
       @close="searchPanelOpen = false"
       @update:query="handleSearchQueryUpdate"
       @update:case-sensitive="handleSearchCaseUpdate"
       @select-result="handleSelectSearchResult"
       @prev-result="handleStepSearchResult(-1)"
       @next-result="handleStepSearchResult(1)"
+    />
+
+    <!-- Floating OSnap Settings Inspector (M3b / v2.0.0) -->
+    <SnapSettingsPanel
+      :open="activeView === 'workbench' && snapPopoverOpen"
+      :enabled="snapEnabled"
+      :mask="snapMask"
+      :aperture-px="snapAperturePx"
+      :show-tooltip="snapShowTooltip"
+      :has-base-point="Boolean(snapBasePoint)"
+      @close="
+        snapPopoverOpen = false;
+        handleSnapEscapeClose();
+      "
+      @update:enabled="setSnapEnabled"
+      @update:mask="setSnapMask"
+      @update:aperture-px="setSnapAperturePx"
+      @update:show-tooltip="setSnapShowTooltip"
+      @clear-base-point="clearSnapBasePoint"
     />
 
     <!-- Floating Layer Manager Inspector -->
@@ -8325,9 +8307,9 @@ onUnmounted(() => {
       @exit-compare="handleExitCompareOverlay"
     />
 
-    <!-- Native Modal Display Settings Dialog (B-07 / B-10 / B-17) -->
-    <DisplaySettingsDialog
-      :open="settingsOpen"
+    <!-- Non-Blocking Floating Display Settings Inspector (B-07 / B-10 / B-17 / v2.0.0) -->
+    <DisplaySettingsPanel
+      :open="activeView === 'workbench' && settingsOpen"
       :theme-preference="themePreference"
       :resolved-theme="resolvedTheme"
       :show-lineweight="showLineweight"
@@ -8375,12 +8357,27 @@ onUnmounted(() => {
       @request-window-crop="handleRequestPrintWindowCrop"
     />
 
-    <!-- Floating Measurement Ledger Inspector (M3c) -->
-    <MeasureLedgerPanel
-      :open="activeView === 'workbench' && measureLedgerOpen"
+    <!-- Floating Unified Precision Measurement Mode & Ledger Inspector (M3c / v2.0.0) -->
+    <MeasureModePanel
+      :open="activeView === 'workbench' && measureLedgerOpen && !registrationWizard?.active"
+      :active-mode="measureMode"
+      :area-mode="measureAreaMode"
+      :angle-mode="measureAngleMode"
+      :display-unit="measureDisplayUnit"
+      :calibration-factor="activeCalibrationFactor"
+      :calibration-preset-label="activeCalibrationState.presetLabel"
+      :precision="measurePrecision"
       :items="activeMeasureItems"
       :selected-id="selectedMeasureId"
-      @close="measureLedgerOpen = false"
+      :hint-text="measureHintText"
+      @close="exitMeasureMode"
+      @update:active-mode="handleSetMeasureMode"
+      @update:area-mode="handleSetMeasureAreaMode"
+      @update:angle-mode="handleSetMeasureAngleMode"
+      @update:display-unit="handleSetMeasureDisplayUnit"
+      @update:precision="handleSetMeasurePrecision"
+      @apply-scale-preset="handleApplyCalibrationPreset"
+      @open-calibration="handleOpenMeasureCalibration"
       @focus="handleFocusMeasurement"
       @copy="handleCopyMeasurement"
       @remove="handleRemoveMeasurement"
@@ -8410,9 +8407,22 @@ onUnmounted(() => {
       @update:source-unit-override="handleSetMeasureSourceUnitOverride"
     />
 
-    <!-- Floating Collaborative Markup Workflow & Drift Inspector (M4c: A-11 / A-14 / A-15) -->
-    <MarkupListPanel
-      :open="activeView === 'workbench' && markupListOpen"
+    <!-- Floating Unified Collaborative Markup Mode & Workflow Inspector (M4b / M4c / v2.0.0) -->
+    <MarkupModePanel
+      :open="activeView === 'workbench' && markupListOpen && !registrationWizard?.active"
+      :active-kind="markupKind"
+      :active-color="markupColor"
+      :text-bordered="markupTextBordered"
+      :stamp-picker-open="stampPickerOpen"
+      :stamp-preset="stampPreset"
+      :stamp-custom-title="stampCustomTitle"
+      :stamp-custom-author="stampCustomAuthor"
+      :stamp-custom-date="stampCustomDate"
+      :markups-visible="markupsVisible"
+      :has-selection="Boolean(selectedMarkupId)"
+      :can-delete-selected="canDeleteSelectedMarkup"
+      :can-undo="markupCanUndo"
+      :can-redo="markupCanRedo"
       :items="activeMarkupItems"
       :selected-id="selectedMarkupId"
       :reviewer-role="reviewerRole"
@@ -8422,7 +8432,21 @@ onUnmounted(() => {
       :snapshot-cache="snapshotBlobCache"
       :active-doc-id="activeDocId"
       :active-rev-no="activeDrawing?.revNo ?? null"
-      @close="markupListOpen = false"
+      :hint-text="markupHintText"
+      @close="exitMarkupMode"
+      @update:active-kind="handleSetMarkupKind"
+      @update:active-color="markupColor = $event"
+      @update:text-bordered="markupTextBordered = $event"
+      @update:stamp-picker-open="stampPickerOpen = $event"
+      @update:stamp-preset="stampPreset = $event"
+      @update:stamp-custom-title="stampCustomTitle = $event"
+      @update:stamp-custom-author="stampCustomAuthor = $event"
+      @update:stamp-custom-date="stampCustomDate = $event"
+      @toggle-visible="handleToggleMarkupsVisible"
+      @undo="handleMarkupUndo"
+      @redo="handleMarkupRedo"
+      @delete-selected="handleDeleteSelectedMarkup"
+      @request-clear-all="clearMarkupsDialogOpen = true"
       @focus="handleFocusAnnotation"
       @select="
         selectedMarkupId = $event;

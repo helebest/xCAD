@@ -235,7 +235,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.getByTestId('layout-switcher')).toBeVisible();
     await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(9);
 
-    const toScreen = await calibrateWorldToScreen(page);
+    let toScreen = await calibrateWorldToScreen(page);
 
     // Activate Measure tool via shortcut `M`
     await page.keyboard.press('m');
@@ -300,6 +300,15 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(2);
     await expect(page.locator('[data-measure-kind="angle"]').nth(1)).toContainText('0.00°（平行）');
 
+    // Pan canvas left so the right-side ARC0 clears the right-docked MeasureModePanel
+    const canvasBox = (await page.getByTestId('cad-canvas').boundingBox())!;
+    const panY = canvasBox.y + canvasBox.height * 0.5;
+    await page.mouse.move(canvasBox.x + 560, panY);
+    await page.mouse.down({ button: 'middle' });
+    await page.mouse.move(canvasBox.x + 280, panY, { steps: 6 });
+    await page.mouse.up({ button: 'middle' });
+    toScreen = await calibrateWorldToScreen(page);
+
     // M-06: Analytic 1-click ARC0 arc length (center 180,115, R=30, 90 deg -> 47.12 mm)
     await page.getByTestId('measure-mode-arc').click();
     await clickWorld(180 + 30 * Math.SQRT1_2, 115 + 30 * Math.SQRT1_2);
@@ -315,8 +324,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       'X 120.00, Y 60.00 mm',
     );
 
-    // Open Measurement Ledger panel and verify all 8 committed records
-    await page.getByTestId('btn-measure-ledger').click();
+    // Verify integrated Measurement Ledger panel shows all 8 committed records
     await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
     await expect(page.getByTestId('measure-ledger-count')).toHaveText('8');
 

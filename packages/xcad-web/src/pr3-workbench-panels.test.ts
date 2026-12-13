@@ -1,0 +1,466 @@
+import { mount } from '@vue/test-utils';
+import {
+  SNAP_MASK_ALL,
+  SNAP_MASK_ENDPOINT,
+  SNAP_MASK_NEAREST,
+  XCadClient,
+  type EvaluatedMeasurement,
+  type TextSearchMatch,
+  type ViewerLayerState,
+} from '@xcad/sdk';
+import { beforeEach, describe, expect, it } from 'vitest';
+import App from './App.vue';
+import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
+import LayerPanel from './components/LayerPanel.vue';
+import MarkupModePanel from './components/MarkupModePanel.vue';
+import MeasureModePanel from './components/MeasureModePanel.vue';
+import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
+import TextSearchPanel from './components/TextSearchPanel.vue';
+import { computeMeasureUnitEquivalents } from './lib/measure-equivalents';
+import { SnapshotBlobLruCache } from './snapshot-blob-cache';
+
+function createStubClient(): XCadClient {
+  return new XCadClient({
+    baseUrl: 'http://127.0.0.1:8090',
+    fetchImpl: async (input) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/health')) {
+        return new Response(
+          JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/drawings')) {
+        return new Response(JSON.stringify([]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    },
+  });
+}
+
+function makeLengthMeasurement(mmLength: number): EvaluatedMeasurement {
+  return {
+    record: {
+      id: 'm-1',
+      sessionKey: 'doc-1::model',
+      spaceKey: 'model',
+      kind: 'length',
+      space: {
+        kind: 'model',
+        spaceCode: -1,
+        viewportId: null,
+        viewportScale: 1,
+        linearScale: 1,
+        isTilted3dProjection: false,
+      },
+      p0Rte: [0, 0],
+      p1Rte: [mmLength, 0],
+      p0True: [0, 0],
+      p1True: [mmLength, 0],
+      rawLength: mmLength,
+      rawDx: mmLength,
+      rawDy: 0,
+      angleDeg: 0,
+      calloutOffsetPx: [0, 0],
+      createdAtMs: 1_700_000_000_000,
+    },
+    unit: 'mm',
+    areaUnit: 'mm²',
+    precision: 2,
+    calibrationFactor: 1,
+    sourceMmPerUnit: 1,
+    primaryValue: mmLength,
+    primaryFormatted: `${mmLength.toFixed(2)} mm`,
+    secondaryFormatted: `ΔX ${mmLength.toFixed(2)} · ΔY 0.00`,
+    spaceBadge: '模型空间',
+    isTilted3dProjection: false,
+    values: {
+      length: mmLength,
+      dx: mmLength,
+      dy: 0,
+    },
+  };
+}
+
+describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestration', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  describe('lib/measure-equivalents.ts', () => {
+    it('computes exact mm/cm/m/inch live equivalents for linear and area measurements', () => {
+      const linearEq = computeMeasureUnitEquivalents(makeLengthMeasurement(2540));
+      expect(linearEq.map((e) => e.unit)).toEqual(['mm', 'cm', 'm', 'in']);
+      expect(linearEq.find((e) => e.unit === 'mm')?.formatted).toBe('2540.00');
+      expect(linearEq.find((e) => e.unit === 'cm')?.formatted).toBe('254.00');
+      expect(linearEq.find((e) => e.unit === 'm')?.formatted).toBe('2.54');
+      expect(linearEq.find((e) => e.unit === 'in')?.formatted).toBe('100.00');
+
+      const areaItem: EvaluatedMeasurement = {
+        record: {
+          id: 'm-area',
+          sessionKey: 'doc-1::model',
+          spaceKey: 'model',
+          kind: 'area',
+          mode: 'polygon',
+          space: {
+            kind: 'model',
+            spaceCode: -1,
+            viewportId: null,
+            viewportScale: 1,
+            linearScale: 1,
+            isTilted3dProjection: false,
+          },
+          pointsRte: [
+            [0, 0],
+            [1000, 0],
+            [1000, 1000],
+            [0, 1000],
+          ],
+          ringLoopsRte: [],
+          bboxRte: [0, 0, 1000, 1000],
+          centroidRte: [500, 500],
+          rawArea: 1_000_000,
+          rawPerimeter: 4000,
+          isSelfIntersecting: false,
+          calloutOffsetPx: [0, 0],
+          createdAtMs: 1_700_000_000_000,
+        },
+        unit: 'mm',
+        areaUnit: 'mm²',
+        precision: 2,
+        calibrationFactor: 1,
+        sourceMmPerUnit: 1,
+        primaryValue: 1_000_000,
+        primaryFormatted: '1000000.00 mm²',
+        secondaryFormatted: '周长 4000.00 mm',
+        spaceBadge: '模型空间',
+        isTilted3dProjection: false,
+        values: { area: 1_000_000, perimeter: 4000 },
+      };
+      const areaEq = computeMeasureUnitEquivalents(areaItem);
+      expect(areaEq.find((e) => e.unit === 'm²')?.formatted).toBe('1.00');
+      expect(areaEq.find((e) => e.unit === 'cm²')?.formatted).toBe('10000.00');
+    });
+  });
+
+  describe('DisplaySettingsPanel.vue', () => {
+    it('renders as non-blocking FloatingPanel preserving 3 themes, UCS icon, 2D rotation, enforced watermark lock, and collapsible diagnostics', async () => {
+      const wrapper = mount(DisplaySettingsPanel, {
+        props: {
+          open: true,
+          themePreference: 'dark',
+          resolvedTheme: 'dark',
+          showLineweight: true,
+          lineweightScale: 1.0,
+          showText: true,
+          showMinimap: true,
+          showUcsIcon: true,
+          viewRotationDeg: 0,
+          watermarkEnabled: false,
+          watermarkEnforced: true,
+          watermarkOpacity: 0.16,
+          watermarkAngleDeg: -28,
+          wasmHandshake: 'ok',
+          wasmError: null,
+          serverHealth: { status: 'ok', engine: 'xcad', xcfVersion: 1 },
+          serverError: null,
+          webglError: null,
+          sdkVersion: '0.1.0',
+        },
+      });
+
+      const panel = wrapper.get('[data-testid="display-settings-panel"]');
+      expect(panel.element.tagName).toBe('ASIDE');
+
+      // UCS & 2D rotation preserved
+      await wrapper.get('[data-testid="toggle-show-ucs-icon"]').setValue(false);
+      expect(wrapper.emitted('update:showUcsIcon')?.[0]).toEqual([false]);
+      await wrapper.get('[data-testid="view-rotation-90"]').trigger('click');
+      expect(wrapper.emitted('update:viewRotationDeg')?.[0]).toEqual([90]);
+
+      // Enforced watermark lock preserved
+      expect(wrapper.find('[data-testid="watermark-enforced-badge"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="toggle-watermark"]').trigger('click');
+      expect(wrapper.emitted('update:watermarkEnabled')).toBeUndefined();
+
+      // Diagnostics disclosure collapsed by default, opens on click
+      const details = wrapper.get('[data-testid="diagnostics-disclosure"]').element as HTMLDetailsElement;
+      expect(details.open).toBe(false);
+      details.open = true;
+      expect(wrapper.get('[data-testid="diag-sdk"]').text()).toContain('0.1.0');
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('SnapSettingsPanel.vue', () => {
+    it('renders 7 real WASM snap modes + disabled 待实现 切点 & polar tracking, aperture slider, and snap tooltip switch', async () => {
+      const wrapper = mount(SnapSettingsPanel, {
+        props: {
+          open: true,
+          enabled: true,
+          mask: SNAP_MASK_ALL,
+          aperturePx: 12,
+          showTooltip: true,
+          hasBasePoint: true,
+        },
+      });
+
+      expect(wrapper.get('[data-testid="snap-settings-panel"]').element.tagName).toBe('ASIDE');
+      expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
+
+      // Toggle real endpoint & nearest modes
+      await wrapper.get('[data-testid="osnap-mode-endpoint"]').setValue(false);
+      expect(wrapper.emitted('update:mask')?.[0]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_ENDPOINT);
+
+      await wrapper.get('[data-testid="osnap-mode-nearest"]').setValue(false);
+      expect(wrapper.emitted('update:mask')?.[1]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_NEAREST);
+
+      // 8th snap mode (切点) is disabled with 待实现 tooltip
+      const tangentBtn = wrapper.get('[data-testid="osnap-mode-tangent-disabled"]');
+      expect((tangentBtn.element as HTMLButtonElement).disabled).toBe(true);
+      expect(tangentBtn.attributes('title')).toContain('待实现');
+
+      // Polar tracking & 15/30/45/90 angle buttons are disabled with 待实现 tooltip
+      const polarToggle = wrapper.get('[data-testid="snap-polar-tracking-disabled"]');
+      expect((polarToggle.element as HTMLButtonElement).disabled).toBe(true);
+      expect(polarToggle.attributes('title')).toContain('待实现');
+      for (const deg of [15, 30, 45, 90]) {
+        const angleBtn = wrapper.get(`[data-testid="snap-polar-angle-${deg}"]`);
+        expect((angleBtn.element as HTMLButtonElement).disabled).toBe(true);
+        expect(angleBtn.attributes('title')).toContain('待实现');
+      }
+
+      // Snap tooltip switch emits update:showTooltip
+      await wrapper.get('[data-testid="snap-tooltip-switch"]').setValue(false);
+      expect(wrapper.emitted('update:showTooltip')?.[0]).toEqual([false]);
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('MeasureModePanel.vue', () => {
+    it('integrates 6 measure tools, settings, real-time multi-unit equivalent readout, and measurement ledger', async () => {
+      const item = makeLengthMeasurement(1500);
+      const wrapper = mount(MeasureModePanel, {
+        props: {
+          open: true,
+          activeMode: 'length',
+          areaMode: 'ring',
+          angleMode: 'two-line',
+          displayUnit: 'mm',
+          calibrationFactor: 1,
+          precision: 2,
+          items: [item],
+          selectedId: 'm-1',
+          hintText: '点击起点开始测量',
+        },
+      });
+
+      expect(wrapper.get('[data-testid="measure-mode-panel"]').element.tagName).toBe('ASIDE');
+      for (const mode of ['length', 'polyline', 'area', 'angle', 'coordinate', 'arc']) {
+        expect(wrapper.find(`[data-testid="measure-mode-${mode}"]`).exists()).toBe(true);
+      }
+
+      // Live multi-unit equivalents show 1500.00 mm / 150.00 cm / 1.50 m
+      const eqBox = wrapper.get('[data-testid="measure-unit-equivalents"]');
+      expect(eqBox.text()).toContain('1500.00');
+      expect(eqBox.text()).toContain('150.00');
+      expect(eqBox.text()).toContain('1.50');
+
+      // Ledger item is integrated
+      expect(wrapper.find('[data-testid="measure-ledger-item-m-1"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
+      expect(wrapper.emitted('openCalibration')).toHaveLength(1);
+
+      wrapper.unmount();
+    });
+  });
+
+  describe('MarkupModePanel.vue', () => {
+    it('integrates markup tools, 6 >=24px semantic color swatches, hide/clear, and workflow list with 全部/待处理/已解决 filter', async () => {
+      const client = createStubClient();
+      const cache = new SnapshotBlobLruCache(4);
+      const wrapper = mount(MarkupModePanel, {
+        props: {
+          open: true,
+          activeKind: 'rect',
+          activeColor: 'red',
+          textBordered: false,
+          stampPickerOpen: false,
+          stampPreset: 'approved',
+          stampCustomTitle: '',
+          stampCustomAuthor: '',
+          stampCustomDate: '',
+          markupsVisible: true,
+          hasSelection: false,
+          canDeleteSelected: false,
+          canUndo: false,
+          canRedo: false,
+          items: [],
+          selectedId: null,
+          reviewerRole: 'reviewer',
+          reviewerSub: 'u-1',
+          client,
+          snapshotCache: cache,
+          activeDocId: 'doc-1',
+          activeRevNo: 1,
+        },
+      });
+
+      expect(wrapper.get('[data-testid="markup-mode-panel"]').element.tagName).toBe('ASIDE');
+      for (const c of ['red', 'amber', 'emerald', 'cyan', 'blue', 'violet']) {
+        const swatch = wrapper.get(`[data-testid="markup-color-${c}"]`);
+        expect(swatch.classes().join(' ')).toContain('min-w-6');
+        expect(swatch.classes().join(' ')).toContain('min-h-6');
+      }
+
+      expect(wrapper.find('[data-testid="markup-quick-filter-all"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-quick-filter-open"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-quick-filter-resolved"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="btn-markup-toggle-visible"]').trigger('click');
+      expect(wrapper.emitted('toggleVisible')).toHaveLength(1);
+
+      wrapper.unmount();
+      cache.dispose();
+      client.dispose();
+    });
+  });
+
+  describe('LayerPanel.vue & TextSearchPanel.vue refinements', () => {
+    it('LayerPanel shows visible/total ratio, filter input, and Xref tab; TextSearchPanel shows space context and 定位 action', async () => {
+      const layers: ViewerLayerState[] = [
+        {
+          layerId: 0,
+          name: 'A-WALL',
+          rgba: [255, 255, 255, 255],
+          flags: 0,
+          visible: true,
+          frozen: false,
+          locked: false,
+          plottable: true,
+          isAci7: true,
+          defaultLwt01mm: 25,
+          aciIndex: 7,
+          runtimeVisible: true,
+          primCount: 42,
+        },
+        {
+          layerId: 1,
+          name: 'A-DOOR',
+          rgba: [255, 0, 0, 255],
+          flags: 0,
+          visible: false,
+          frozen: false,
+          locked: false,
+          plottable: true,
+          isAci7: false,
+          defaultLwt01mm: 25,
+          aciIndex: 1,
+          runtimeVisible: false,
+          primCount: 12,
+        },
+      ];
+      const layerWrap = mount(LayerPanel, {
+        props: { open: true, layers, theme: 'dark' },
+      });
+      expect(layerWrap.get('[data-testid="layer-visible-ratio"]').text()).toBe('1/2');
+      await layerWrap.get('[data-testid="layer-filter-input"]').setValue('WALL');
+      expect(layerWrap.find('[data-testid="layer-row-A-WALL"]').exists()).toBe(true);
+      expect(layerWrap.find('[data-testid="layer-row-A-DOOR"]').exists()).toBe(false);
+      await layerWrap.get('[data-testid="layer-tab-xrefs"]').trigger('click');
+      expect(layerWrap.find('[data-testid="layer-xref-empty"]').exists()).toBe(true);
+      layerWrap.unmount();
+
+      const matches: TextSearchMatch[] = [
+        {
+          runIndex: 0,
+          text: '电梯机房平面',
+          matchStartChar: 0,
+          matchCharCount: 2,
+          viewportId: -1,
+          layerId: 0,
+          entityRef: 10,
+          runBboxRte: [0, 0, 10, 10],
+          charBoxes: [],
+        },
+      ];
+      const searchWrap = mount(TextSearchPanel, {
+        props: {
+          open: true,
+          query: '电梯',
+          caseSensitive: false,
+          loadingIndex: false,
+          searching: false,
+          indexError: null,
+          results: matches,
+          activeResultIndex: 0,
+          hasActiveDrawing: true,
+          activeLayoutName: 'Model',
+          layerNamesById: { 0: 'A-TEXT' },
+        },
+      });
+      const row = searchWrap.get('[data-testid="search-result-0"]');
+      expect(row.text()).toContain('模型空间');
+      expect(row.text()).toContain('A-TEXT');
+      expect(row.text()).toContain('定位');
+      searchWrap.unmount();
+    });
+  });
+
+  describe('App.vue PR 3 mutually exclusive 6-panel orchestration', () => {
+    it('opens each of the 6 workbench panels exclusively, closes on Escape, and hides all panels in 图纸库', async () => {
+      const client = createStubClient();
+      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+
+      // 1. Open DisplaySettingsPanel -> non-blocking aside
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+
+      // 2. Open LayerPanel -> closes DisplaySettingsPanel
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+      // 3. Open SnapSettingsPanel -> closes LayerPanel
+      await wrapper.get('[data-testid="tool-snap"]').trigger('click');
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      // 4. Open TextSearchPanel -> closes SnapSettingsPanel
+      await wrapper.get('[data-testid="tool-search"]').trigger('click');
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
+
+      // 5. Open MeasureModePanel -> closes TextSearchPanel
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+
+      // 6. Open MarkupModePanel -> closes MeasureModePanel
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      // Escape closes active panel cleanly
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await wrapper.vm.$nextTick();
+      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
+
+      // Switching to 图纸库 hides active panel
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+  });
+});

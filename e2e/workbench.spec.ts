@@ -360,11 +360,11 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('canvas-context-menu')).toHaveCount(0);
 
-    // Display Settings native <dialog> opens and Escape dismisses it.
+    // Non-blocking Display Settings floating panel opens and Escape dismisses it.
     await page.getByTestId('btn-display-settings').click();
-    await expect(page.getByTestId('display-settings-dialog')).toBeVisible();
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('display-settings-dialog')).not.toBeVisible();
+    await expect(page.getByTestId('display-settings-panel')).not.toBeVisible();
 
     // Responsive 390x844 viewport with loaded multi-layout drawing:
     // - zero horizontal overflow

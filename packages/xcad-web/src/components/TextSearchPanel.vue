@@ -12,17 +12,43 @@ import { FloatingPanel } from './ui/floating-panel';
 import { Input } from './ui/input';
 import { ScrollArea } from './ui/scroll-area';
 
-const props = defineProps<{
-  open: boolean;
-  query: string;
-  caseSensitive: boolean;
-  loadingIndex: boolean;
-  searching: boolean;
-  indexError: string | null;
-  results: readonly TextSearchMatch[];
-  activeResultIndex: number;
-  hasActiveDrawing: boolean;
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    query: string;
+    caseSensitive: boolean;
+    loadingIndex: boolean;
+    searching: boolean;
+    indexError: string | null;
+    results: readonly TextSearchMatch[];
+    activeResultIndex: number;
+    hasActiveDrawing: boolean;
+    activeLayoutName?: string | null;
+    layerNamesById?: Readonly<Record<number, string>>;
+  }>(),
+  {
+    activeLayoutName: null,
+    layerNamesById: () => ({}),
+  },
+);
+
+function formatSpaceLabel(match: TextSearchMatch): string {
+  if (match.viewportId < 0) {
+    if (props.activeLayoutName && props.activeLayoutName.toLowerCase() !== 'model') {
+      return props.activeLayoutName;
+    }
+    return '模型空间';
+  }
+  if (match.viewportId === 0) {
+    return props.activeLayoutName || '图纸空间';
+  }
+  return `视口 #${match.viewportId}`;
+}
+
+function formatLayerOrEntityLabel(match: TextSearchMatch): string {
+  const layerName = props.layerNamesById?.[match.layerId];
+  return layerName ? `图层 ${layerName}` : '文字图元';
+}
 
 const emit = defineEmits<{
   close: [];
@@ -191,31 +217,33 @@ watch(
         >
           <button
             type="button"
-            class="flex items-center justify-between gap-2 w-full px-3 py-2 border-0 text-control text-left cursor-pointer transition-colors duration-150 ease-out"
+            class="flex flex-col gap-1 w-full px-3 py-2 border-0 text-control text-left cursor-pointer transition-colors duration-150 ease-out"
             :class="
               idx === activeResultIndex
-                ? 'bg-accent text-accent-foreground'
+                ? 'bg-focus-accent-surface text-foreground'
                 : 'bg-transparent text-foreground hover:bg-surface-hover'
             "
             :aria-current="idx === activeResultIndex ? 'true' : undefined"
             :data-testid="`search-result-${idx}`"
             @click="emit('selectResult', idx, item)"
           >
-            <span class="flex-1 min-w-0 truncate">
-              <span>{{ splitHighlight(item).before }}</span>
-              <span class="font-medium underline">{{ splitHighlight(item).hit }}</span>
-              <span>{{ splitHighlight(item).after }}</span>
-            </span>
-            <span
-              class="font-mono text-meta shrink-0 tabular-nums"
-              :class="
-                idx === activeResultIndex
-                  ? 'text-accent-foreground opacity-80'
-                  : 'text-text-secondary'
-              "
-            >
-              #{{ idx + 1 }}
-            </span>
+            <div class="flex items-center justify-between gap-2 w-full">
+              <span class="flex-1 min-w-0 truncate">
+                <span>{{ splitHighlight(item).before }}</span>
+                <span class="font-medium underline text-focus-accent">{{ splitHighlight(item).hit }}</span>
+                <span>{{ splitHighlight(item).after }}</span>
+              </span>
+              <span
+                class="font-mono text-meta shrink-0 tabular-nums text-focus-accent"
+                :data-testid="`search-locate-${idx}`"
+              >
+                定位
+              </span>
+            </div>
+            <div class="flex items-center justify-between gap-2 w-full text-meta text-text-secondary">
+              <span class="truncate">{{ formatLayerOrEntityLabel(item) }} · {{ formatSpaceLabel(item) }}</span>
+              <span class="font-mono shrink-0 tabular-nums">#{{ idx + 1 }}</span>
+            </div>
           </button>
         </li>
       </ul>

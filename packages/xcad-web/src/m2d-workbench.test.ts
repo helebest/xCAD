@@ -518,7 +518,8 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
     expect(wrapper.find('[data-testid="library-row-batch-doc-2"]').exists()).toBe(false);
     await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
 
-    // Restore default dark theme cleanly
+    // Restore default dark theme cleanly (re-open non-blocking DisplaySettingsPanel)
+    await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
     await wrapper.get('[data-testid="theme-option-dark"]').trigger('click');
     wrapper.unmount();
     client.dispose();

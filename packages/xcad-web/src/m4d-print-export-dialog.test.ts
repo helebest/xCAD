@@ -206,14 +206,23 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     expect((wmSwitch.element as HTMLInputElement).disabled).toBe(true);
     expect((wmSwitch.element as HTMLInputElement).checked).toBe(true);
 
-    // While another modal dialog (DisplaySettingsDialog) is open, Ctrl+P must NOT hijack or preventDefault.
+    // Close non-blocking DisplaySettingsPanel, open modal MeasureCalibrationDialog to verify Ctrl+P modal guard.
+    await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
+    await flushPromises();
+
+    // While another modal dialog (MeasureCalibrationDialog) is open, Ctrl+P must NOT hijack or preventDefault.
     const modalCtrlP = new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, cancelable: true });
     window.dispatchEvent(modalCtrlP);
     await flushPromises();
     expect(modalCtrlP.defaultPrevented).toBe(false);
 
-    // Close DisplaySettingsDialog before triggering Ctrl+P.
-    await wrapper.get('[data-testid="display-settings-dialog"]').trigger('close');
+    // Close MeasureCalibrationDialog before triggering Ctrl+P.
+    await wrapper.get('[data-testid="measure-calibration-close"]').trigger('click');
     await flushPromises();
 
     // 3. Ctrl+P opens PrintExportDialog directly and uses scrollable container (never clips footer).

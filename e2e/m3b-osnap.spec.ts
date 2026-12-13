@@ -244,12 +244,12 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     const screenshotPath = process.env.XCAD_M3B_SCREENSHOT_PATH?.trim();
     if (screenshotPath) {
       await page.getByTestId('btn-osnap-settings').click();
-      await expect(page.getByTestId('osnap-popover')).toBeVisible();
+      await expect(page.getByTestId('snap-settings-panel')).toBeVisible();
       // Re-hover dashed intersection so the crisp amber × reticle + localized badge are prominently visible
       await hoverAndExpectSnap(34.2, 60.2, 'intersection', 34, 60);
       await page.screenshot({ path: screenshotPath, fullPage: false });
       await page.keyboard.press('Escape');
-      await expect(page.getByTestId('osnap-popover')).toHaveCount(0);
+      await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
     }
 
     expect(pageErrors).toEqual([]);
@@ -304,9 +304,9 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await page.mouse.move(originPt.sx, originPt.sy);
     await expect(snapCanvas).toHaveAttribute('data-snap-kind', 'endpoint');
 
-    // Popover mode mask & aperture control
+    // Snap settings floating panel mode mask & aperture control
     await page.getByTestId('btn-osnap-settings').click();
-    await expect(page.getByTestId('osnap-popover')).toBeVisible();
+    await expect(page.getByTestId('snap-settings-panel')).toBeVisible();
     await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
 
     // Disable endpoint -> hovering (0,0) falls back to nearest
@@ -323,7 +323,7 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await page.getByTestId('btn-osnap-select-all').click();
     await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('osnap-popover')).toHaveCount(0);
+    await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
 
     // 390x844 mobile viewport zero horizontal overflow with bottom status + OSnap capsule
     await page.setViewportSize({ width: 390, height: 844 });

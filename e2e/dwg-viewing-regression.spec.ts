@@ -2695,9 +2695,9 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await waitForDrawingSettled(page, 'r17_gb_narrow_and_hairline.dxf');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
 
-    // Enable 3.0x lineweight scale via Display Settings dialog.
+    // Enable 3.0x lineweight scale via Display Settings panel.
     await page.getByTestId('btn-display-settings').click();
-    await expect(page.getByTestId('display-settings-dialog')).toBeVisible();
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
     const slider = page.getByTestId('lineweight-scale-slider');
     await slider.evaluate((el: HTMLInputElement) => {
       el.value = '3.0';
@@ -2706,7 +2706,7 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     });
     await expect(page.getByTestId('lineweight-scale-readout')).toHaveText('3.0x');
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('display-settings-dialog')).toBeHidden();
+    await expect(page.getByTestId('display-settings-panel')).toBeHidden();
 
     await page.evaluate(
       () =>
@@ -3125,10 +3125,10 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
 
     // 3. Rotate view 90 deg CCW via Display Settings -> Model X/Y axes rotate (+X points up).
     await page.getByTestId('btn-display-settings').click();
-    await expect(page.getByTestId('display-settings-dialog')).toBeVisible();
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
     await page.getByTestId('view-rotation-90').click();
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('display-settings-dialog')).toBeHidden();
+    await expect(page.getByTestId('display-settings-panel')).toBeHidden();
 
     await expect(ucsOverlay).toHaveAttribute('data-rotation-deg', '90');
     const originY90 = Number(await ucsOverlay.getAttribute('data-origin-y'));

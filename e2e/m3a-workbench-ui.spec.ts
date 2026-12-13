@@ -142,15 +142,20 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await page.keyboard.press('Escape');
     await expect(searchPanel).toHaveCount(0);
 
-    // Modal Display Settings dialog blocks single-key shortcuts and exposes all 4 themes with semantic tokens
-    await page.getByTestId('btn-display-settings').click();
-    const dialog = page.getByTestId('display-settings-dialog');
-    await expect(dialog).toBeVisible();
-
+    // Modal PrintExportDialog blocks single-key shortcuts ('z', 'l')
+    await page.getByTestId('btn-export-print').click();
+    await expect(page.getByTestId('print-export-dialog')).toBeVisible();
     await page.keyboard.press('z');
     await page.keyboard.press('l');
     await expect(page.getByTestId('tool-zoom-window')).toHaveAttribute('aria-pressed', 'false');
     await expect(layerPanel).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('print-export-dialog')).toBeHidden();
+
+    // Non-blocking Display Settings floating panel exposes all 4 themes with semantic tokens
+    await page.getByTestId('btn-display-settings').click();
+    const panel = page.getByTestId('display-settings-panel');
+    await expect(panel).toBeVisible();
 
     for (const theme of ['light', 'gray', 'dark', 'system'] as const) {
       await page.getByTestId(`theme-option-${theme}`).click();
@@ -193,7 +198,7 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     expect(boldViolations).toEqual([]);
 
     await page.keyboard.press('Escape');
-    await expect(dialog).not.toBeVisible();
+    await expect(panel).not.toBeVisible();
     expect(pageErrors).toEqual([]);
   });
 });

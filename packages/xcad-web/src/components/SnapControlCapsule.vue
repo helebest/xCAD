@@ -79,10 +79,12 @@ const props = withDefaults(
     aperturePx: number;
     hasBasePoint?: boolean;
     open?: boolean | null;
+    useExternalPanel?: boolean;
   }>(),
   {
     hasBasePoint: false,
     open: null,
+    useExternalPanel: false,
   },
 );
 
@@ -160,7 +162,23 @@ function handleClearAll(): void {
 
     <ToolbarSeparator class="h-[14px]" />
 
+    <IconButton
+      v-if="useExternalPanel"
+      label="捕捉模式设置"
+      :pressed="popoverOpen"
+      class="min-w-7 min-h-7"
+      data-testid="btn-osnap-settings"
+      @click="popoverOpen = !popoverOpen"
+    >
+      <RiArrowUpSLine
+        class="w-[15px] h-[15px] shrink-0 transition-transform duration-150 ease-out motion-reduce:transition-none"
+        :class="popoverOpen ? 'rotate-180' : ''"
+        aria-hidden="true"
+      />
+    </IconButton>
+
     <Popover
+      v-else
       v-model:open="popoverOpen"
       side="top"
       align="end"
