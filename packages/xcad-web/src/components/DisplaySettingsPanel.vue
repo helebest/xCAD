@@ -86,7 +86,7 @@ function handleWatermarkToggle(val: boolean): void {
     close-label="关闭显示设置"
     close-test-id="display-settings-close"
     placement="top-right"
-    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
+    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
     data-testid="display-settings-panel"
     @close="emit('close')"
   >

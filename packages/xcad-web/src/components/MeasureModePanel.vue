@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import {
+  RiArrowDownSLine,
+  RiArrowUpSLine,
   RiCheckLine,
   RiCompass3Line,
   RiDeleteBinLine,
@@ -13,7 +15,7 @@ import {
   RiShapeLine,
 } from '@remixicon/vue';
 import type { EvaluatedMeasurement, MeasureDisplayUnit, MeasureToolKind } from '@xcad/sdk';
-import { computed, onUnmounted, ref, type Component } from 'vue';
+import { computed, onUnmounted, ref, watch, type Component } from 'vue';
 import { computeMeasureUnitEquivalents } from '../lib/measure-equivalents';
 import {
   MEASURE_TOOL_LABELS,
@@ -92,7 +94,17 @@ const emit = defineEmits<{
 }>();
 
 const copiedId = ref<string | null>(null);
+const collapsed = ref(false);
 let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      collapsed.value = false;
+    }
+  },
+);
 
 const activeMeasurement = computed<EvaluatedMeasurement | null>(() => {
   if (props.items.length === 0) return null;
@@ -187,7 +199,7 @@ onUnmounted(() => {
     close-label="退出测量模式"
     close-test-id="btn-measure-exit"
     placement="top-right"
-    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
+    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
     data-testid="measure-mode-panel"
     @close="emit('close')"
   >
@@ -199,7 +211,19 @@ onUnmounted(() => {
       <Badge mono data-testid="measure-ledger-count">{{ items.length }}</Badge>
     </template>
 
-    <ScrollArea class="flex-1 flex flex-col">
+    <template #actions>
+      <IconButton
+        :label="collapsed ? '展开测量面板' : '折叠测量面板'"
+        :aria-expanded="!collapsed"
+        data-testid="btn-measure-collapse"
+        @click="collapsed = !collapsed"
+      >
+        <RiArrowDownSLine v-if="collapsed" class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <RiArrowUpSLine v-else class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+      </IconButton>
+    </template>
+
+    <ScrollArea v-show="!collapsed" class="flex-1 flex flex-col">
     <!-- Tool selector grid (6 measurement modes) -->
     <div class="flex flex-col gap-2 px-3 py-2.5 border-b border-border shrink-0" data-testid="measure-sub-toolbar">
       <div class="grid grid-cols-3 gap-1" role="group" aria-label="测量工具选择">

@@ -493,6 +493,17 @@ const submittingReplyIds = ref<string[]>([]);
 const markupReplyDrafts = ref<Record<string, string>>({});
 const markupReplyDraftDocById = new Map<string, string>();
 
+function clearSubmittedReplyDraft(ids: readonly string[], submittedBody: string): void {
+  const trimmed = submittedBody.trim();
+  if (!trimmed) return;
+  for (const id of ids) {
+    if (!id) continue;
+    if ((markupReplyDrafts.value[id] ?? '').trim() === trimmed) {
+      handleUpdateMarkupReplyDraft({ annotationId: id, value: '' });
+    }
+  }
+}
+
 function handleUpdateMarkupReplyDraft(payload: { annotationId: string; value: string }): void {
   if (!payload.value) {
     markupReplyDraftDocById.delete(payload.annotationId);
@@ -749,11 +760,18 @@ const activeMeasureSpace = computed<MeasureSpaceDescriptor>(() => {
     return calibrationTargetSpace.value;
   }
   if (draftSpace.value) return draftSpace.value;
-  if (activeSceneKey.value && selectedMeasureId.value) {
-    const selectedRec = measureStore.getItem(activeSceneKey.value, selectedMeasureId.value);
-    if (selectedRec) return selectedRec.space;
+  if (activeSceneKey.value) {
+    if (selectedMeasureId.value) {
+      const selectedRec = measureStore.getItem(activeSceneKey.value, selectedMeasureId.value);
+      if (selectedRec) return selectedRec.space;
+    }
+    if (hoverMeasureSpace.value) return hoverMeasureSpace.value;
+    const sceneItems = measureStore.getItems(activeSceneKey.value);
+    const lastSceneRec = sceneItems.length > 0 ? sceneItems[sceneItems.length - 1] : null;
+    if (lastSceneRec) return lastSceneRec.space;
+  } else if (hoverMeasureSpace.value) {
+    return hoverMeasureSpace.value;
   }
-  if (hoverMeasureSpace.value) return hoverMeasureSpace.value;
   if (calibrationTargetSpace.value) return calibrationTargetSpace.value;
   return defaultLayoutMeasureSpace.value;
 });
@@ -1660,6 +1678,7 @@ async function handleConflictOverwriteLocal(): Promise<void> {
           ...(action.statusTransition ? { statusTransition: action.statusTransition } : {}),
           baseRev: c.latest.itemRev,
         });
+        clearSubmittedReplyDraft([c.annotationId, res.annotation.annotationId], action.body);
         action.onSuccess?.();
         if (action.statusTransition) {
           const prevAck = annotationLastLocalAckedRev.get(res.annotation.annotationId) ?? 0;
@@ -2392,6 +2411,10 @@ async function handleAddAnnotationReply(payload: {
       ...(payload.statusTransition ? { statusTransition: payload.statusTransition } : {}),
       baseRev,
     });
+    clearSubmittedReplyDraft(
+      [payload.annotationId, serverId, res.annotation.annotationId],
+      payload.body,
+    );
     payload.onSuccess?.();
     if (payload.statusTransition) {
       const prevAck = annotationLastLocalAckedRev.get(res.annotation.annotationId) ?? 0;
@@ -3509,10 +3532,13 @@ function handleOpenMeasureCalibration(): void {
     activeSceneKey.value && selectedMeasureId.value
       ? measureStore.getItem(activeSceneKey.value, selectedMeasureId.value)
       : null;
+  const sceneItems = activeSceneKey.value ? measureStore.getItems(activeSceneKey.value) : [];
+  const lastSceneRec = sceneItems.length > 0 ? sceneItems[sceneItems.length - 1] : null;
   calibrationTargetSpace.value =
     draftSpace.value ??
     selectedRec?.space ??
     hoverMeasureSpace.value ??
+    lastSceneRec?.space ??
     defaultLayoutMeasureSpace.value;
   measureCalibrationOpen.value = true;
 }
@@ -6505,14 +6531,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       measureCalibrationOpen.value = true;
       return;
     }
-    if (hasMeasureDraft.value) {
-      clearMeasureDraft();
-      return;
-    }
-    if (hasMarkupDraft.value) {
-      clearMarkupDraft();
-      return;
-    }
     const activeDragEsc = markupManager.getActiveGripDrag();
     if (markupManager.cancelGripDrag()) {
       markupGripPointerId = null;
@@ -6523,12 +6541,6 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
         }
       }
       flushAfterGripDragEnded(activeDragEsc?.annotationId ?? null, false);
-      markupVersion.value += 1;
-      return;
-    }
-    if (selectedMarkupId.value) {
-      selectedMarkupId.value = null;
-      markupManager.select(null);
       markupVersion.value += 1;
       return;
     }
@@ -6556,6 +6568,20 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     }
     if (comparePanelOpen.value) {
       comparePanelOpen.value = false;
+      return;
+    }
+    if (hasMeasureDraft.value) {
+      clearMeasureDraft();
+      return;
+    }
+    if (hasMarkupDraft.value) {
+      clearMarkupDraft();
+      return;
+    }
+    if (selectedMarkupId.value) {
+      selectedMarkupId.value = null;
+      markupManager.select(null);
+      markupVersion.value += 1;
       return;
     }
     if (measureActive.value) {

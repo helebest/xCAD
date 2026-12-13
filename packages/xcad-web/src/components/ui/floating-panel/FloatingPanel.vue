@@ -45,7 +45,7 @@ const forwardedAttrs = computed(() => {
         'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-132px))]',
         'bg-surface-elevated backdrop-blur-md border border-border rounded-lg shadow-window',
         placement === 'top-right'
-          ? 'right-3'
+          ? 'right-3 max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))]'
           : 'left-[84px] max-[640px]:left-3',
         props.class,
         attrs.class as string | undefined,

@@ -465,7 +465,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       client.dispose();
     });
 
-    it('renders coordinate/angle semantic labels, tilted 3D & self-intersecting warnings, and 0..6 precision options in MeasureModePanel', () => {
+    it('renders coordinate/angle semantic labels, tilted 3D & self-intersecting warnings, and 0..6 precision options in MeasureModePanel', async () => {
       const coordItem: EvaluatedMeasurement = {
         record: {
           id: 'm-coord',
@@ -578,6 +578,16 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         '6',
       ]);
       expect(precisionSelect.value).toBe('5');
+
+      // Narrow-screen rail clearance + collapsible header without closing measure mode
+      expect(wrapper.get('[data-testid="measure-mode-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
+      const measureCollapseBtn = wrapper.get('[data-testid="btn-measure-collapse"]');
+      expect(measureCollapseBtn.attributes('aria-expanded')).toBe('true');
+      await measureCollapseBtn.trigger('click');
+      expect(measureCollapseBtn.attributes('aria-expanded')).toBe('false');
+      expect(wrapper.emitted('close')).toBeUndefined();
       wrapper.unmount();
     });
 
@@ -673,7 +683,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         'false',
       );
 
-      // Sync stacked status filters: select 'closed' -> quick filter syncs to 'resolved'; click '待处理' -> resets conflicting 'closed'
+      // Sync stacked status filters: select 'closed' -> quick filter syncs to 'resolved'; click '全部' -> resets 'closed' to 'all'
       await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
       await wrapper.vm.$nextTick();
       expect(
@@ -681,6 +691,29 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       ).toBe('true');
       expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(true);
 
+      await wrapper.get('[data-testid="markup-quick-filter-all"]').trigger('click');
+      await wrapper.vm.$nextTick();
+      expect(
+        (wrapper.get('[data-testid="markup-filter-status"]').element as HTMLSelectElement).value,
+      ).toBe('all');
+      expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(true);
+
+      // Select 'closed' again, then switch select back to 'all' -> quick filter syncs back to 'all'
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
+      await wrapper.vm.$nextTick();
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-resolved"]').attributes('aria-pressed'),
+      ).toBe('true');
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('all');
+      await wrapper.vm.$nextTick();
+      expect(
+        wrapper.get('[data-testid="markup-quick-filter-all"]').attributes('aria-pressed'),
+      ).toBe('true');
+
+      // Select 'closed' then click '待处理' -> resets conflicting 'closed' to 'all'
+      await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
+      await wrapper.vm.$nextTick();
       await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
       await wrapper.vm.$nextTick();
       expect(
@@ -688,6 +721,18 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       ).toBe('all');
       expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(false);
+
+      // Collapse button hides body without emitting close and clamps width on <=640px screens
+      expect(wrapper.get('[data-testid="markup-mode-panel"]').classes().join(' ')).toContain(
+        'max-[640px]:max-w-[calc(100vw-88px)]',
+      );
+      const collapseBtn = wrapper.get('[data-testid="btn-markup-collapse"]');
+      expect(collapseBtn.attributes('aria-expanded')).toBe('true');
+      await collapseBtn.trigger('click');
+      expect(collapseBtn.attributes('aria-expanded')).toBe('false');
+      expect(wrapper.emitted('close')).toBeUndefined();
+      await collapseBtn.trigger('click');
+      expect(collapseBtn.attributes('aria-expanded')).toBe('true');
 
       // Hoisted replyDrafts value is rendered and edits emit update:replyDraft
       await wrapper.setProps({ reviewerRole: 'reviewer' });

@@ -104,22 +104,33 @@ const inspectingSnapshotId = ref<string | null>(null);
 
 const OPEN_GROUP_STATUSES = new Set<MarkupStatus>(['open', 'replied', 'reopened']);
 const RESOLVED_GROUP_STATUSES = new Set<MarkupStatus>(['resolved', 'closed']);
+let syncingStatusFilter = false;
 
 watch(
   () => props.quickStatusGroup,
   (group) => {
     if (statusFilter.value === 'all') return;
-    if (group === 'open' && !OPEN_GROUP_STATUSES.has(statusFilter.value)) {
-      statusFilter.value = 'all';
-    } else if (group === 'resolved' && !RESOLVED_GROUP_STATUSES.has(statusFilter.value)) {
+    if (
+      group === 'all' ||
+      (group === 'open' && !OPEN_GROUP_STATUSES.has(statusFilter.value)) ||
+      (group === 'resolved' && !RESOLVED_GROUP_STATUSES.has(statusFilter.value))
+    ) {
+      syncingStatusFilter = true;
       statusFilter.value = 'all';
     }
   },
 );
 
 watch(statusFilter, (nextStatus) => {
+  if (syncingStatusFilter) {
+    syncingStatusFilter = false;
+    return;
+  }
   if (!props.embedded) return;
   if (nextStatus === 'all') {
+    if (props.quickStatusGroup !== 'all') {
+      emit('update:quickStatusGroup', 'all');
+    }
     return;
   }
   if (OPEN_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'open') {

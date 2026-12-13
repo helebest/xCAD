@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import {
+  RiArrowDownSLine,
   RiArrowGoBackLine,
   RiArrowGoForwardLine,
   RiArrowRightLine,
   RiArrowRightUpLine,
+  RiArrowUpSLine,
   RiAwardLine,
   RiChatQuoteLine,
   RiCheckboxBlankCircleLine,
@@ -150,8 +152,18 @@ const emit = defineEmits<{
 }>();
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
+const collapsed = ref(false);
 const showMoreShapes = ref(EXTRA_TOOLS.some((tool) => tool.id === props.activeKind));
 const quickFilter = ref<'all' | 'open' | 'resolved'>('all');
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (isOpen) {
+      collapsed.value = false;
+    }
+  },
+);
 
 watch(
   () => props.activeKind,
@@ -180,7 +192,7 @@ function handleSelectTool(kind: MarkupKind): void {
     close-label="退出批注模式"
     close-test-id="btn-markup-exit"
     placement="top-right"
-    class="max-w-[348px] w-[min(348px,calc(100vw-24px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
+    class="max-w-[348px] w-[min(348px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(348px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-228px))] max-[860px]:max-h-[calc(100vh-168px)]"
     data-testid="markup-mode-panel"
     @close="emit('close')"
   >
@@ -192,7 +204,19 @@ function handleSelectTool(kind: MarkupKind): void {
       <Badge mono>{{ items.length }}</Badge>
     </template>
 
-    <ScrollArea class="flex-1 flex flex-col">
+    <template #actions>
+      <IconButton
+        :label="collapsed ? '展开批注面板' : '折叠批注面板'"
+        :aria-expanded="!collapsed"
+        data-testid="btn-markup-collapse"
+        @click="collapsed = !collapsed"
+      >
+        <RiArrowDownSLine v-if="collapsed" class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <RiArrowUpSLine v-else class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+      </IconButton>
+    </template>
+
+    <ScrollArea v-show="!collapsed" class="flex-1 flex flex-col">
     <!-- Upper Section: Drawing Tools, 6 Semantic Swatches & Utility Actions -->
     <div
       class="flex flex-col gap-2 px-3 py-2.5 border-b border-border shrink-0"
