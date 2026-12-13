@@ -507,39 +507,55 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       }
     }
 
-    // Active amber tile hides armed dot visually while preserving it for forced-colors
-    const activeEndpointDot = panel.get(
+    // Active amber tile shows consistent non-color checkmark indicator (not hidden)
+    const activeEndpointCheck = panel.get(
       '[data-testid="osnap-tile-endpoint"] [data-osnap-armed-indicator="true"]',
     );
-    expect(activeEndpointDot.classes()).toContain('hidden');
-    expect(activeEndpointDot.classes()).toContain('forced-colors:inline-block');
+    expect(activeEndpointCheck.classes()).toContain('text-focus-accent');
+    expect(activeEndpointCheck.classes()).not.toContain('hidden');
 
-    // Touch-safe solo button: gates pointer-events when hidden and shows on @media(hover:none)
+    // Touch-safe solo button: gates pointer-events when hidden, >=28px target, tabindex=-1 when non-soloed
     const soloCenter = panel.get('[data-testid="btn-osnap-solo-center"]');
+    expect(soloCenter.classes()).toContain('min-h-7');
     expect(soloCenter.classes()).toContain('pointer-events-none');
     expect(soloCenter.classes()).toContain('[@media(hover:none)]:opacity-100');
     expect(soloCenter.classes()).toContain('[@media(hover:none)]:pointer-events-auto');
+    expect(soloCenter.attributes('tabindex')).toBe('-1');
 
-    // Section-header presets disabled when already satisfied
+    // Section-header presets >=28px and disabled when already satisfied
     const recBtn = panel.get('[data-testid="btn-osnap-recommended"]');
     const allBtn = panel.get('[data-testid="btn-osnap-select-all"]');
     const clearBtn = panel.get('[data-testid="btn-osnap-clear-all"]');
+    expect(recBtn.classes()).toContain('min-h-7');
     expect(recBtn.attributes('title')).toContain('5 项');
     expect((recBtn.element as HTMLButtonElement).disabled).toBe(true);
     expect((allBtn.element as HTMLButtonElement).disabled).toBe(false);
     expect((clearBtn.element as HTMLButtonElement).disabled).toBe(false);
 
-    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true), and clicking again restores preSoloMask
+    // Inline mode description updates on tile focus/hover
+    const descBar = panel.get('[data-testid="osnap-mode-description"]');
+    expect(descBar.text()).toContain('推荐');
+    await panel.get('[data-testid="osnap-mode-perpendicular"]').trigger('focus');
+    expect(descBar.text()).toContain('垂足');
+
+    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true, tabindex=0) + restore banner
     await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
     expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_CENTER]);
     await panel.setProps({ mask: SNAP_MASK_CENTER });
     expect(soloCenter.text().trim()).toBe('恢复');
     expect(soloCenter.attributes('aria-pressed')).toBe('true');
+    expect(soloCenter.attributes('tabindex')).toBe('0');
+    expect(panel.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
     await soloCenter.trigger('click');
     expect(panel.emitted('update:mask')?.[1]).toEqual([recommended]);
 
-    // Live aperture preview frame reflects exact aperturePx dimensions + center cursor dot
+    // Live aperture preview frame is 32x32 (w-8 h-8), has no ambiguous 1:2 label, uses border-focus-accent
+    const previewWrap = panel.get('[data-testid="osnap-aperture-preview"]');
+    expect(previewWrap.classes()).toContain('w-8');
+    expect(previewWrap.classes()).toContain('h-8');
+    expect(panel.text()).not.toContain('1:2');
     const previewBox = panel.get('[data-testid="osnap-aperture-preview-box"]');
+    expect(previewBox.classes()).toContain('border-focus-accent');
     expect(previewBox.find('[data-testid="osnap-aperture-preview-center"]').exists()).toBe(true);
     expect(previewBox.attributes('style')).toContain('width: 16px');
     expect(previewBox.attributes('style')).toContain('height: 16px');
@@ -564,6 +580,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
     expect(toggleBtn.attributes('data-empty-mask')).toBe('true');
     expect(toggleBtn.attributes('aria-label')).toBe('对象捕捉 (F3)：未选模式');
+    expect(capsule.find('[data-testid="osnap-empty-warning-dot"]').exists()).toBe(true);
     expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('未选模式');
     expect(capsule.get('[data-testid="osnap-status-compact"]').text()).toBe('0/7');
     capsule.unmount();
@@ -610,8 +627,9 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     const armedTile = panel.get('[data-testid="osnap-tile-endpoint"]');
     const unselectedTile = panel.get('[data-testid="osnap-tile-nearest"]');
     expect(armedTile.classes()).toContain('border-outline');
+    expect(armedTile.classes()).toContain('border-dashed');
     expect(armedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(true);
-    expect(unselectedTile.classes()).toContain('border-border-subtle');
+    expect(unselectedTile.classes()).toContain('border-outline');
     expect(unselectedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(false);
 
     // Clicking an unchecked mode while OFF wakes snapping
@@ -802,5 +820,112 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
         3.0,
       );
     }
+
+    // Eye-Care Gray focus-accent on composited focus-accent-surface meets >=4.5:1 WCAG AA
+    const grayFocus = readHex('--raw-focus-accent-gray');
+    const grayElevated = readRgbaRgb('--raw-surface-elevated-gray');
+    const grayTintMatch = css.match(
+      /--raw-focus-accent-surface-gray:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\)/,
+    );
+    expect(grayTintMatch).not.toBeNull();
+    const alpha = Number(grayTintMatch![4]);
+    const graySurfaceComp: [number, number, number] = [
+      Math.round(Number(grayTintMatch![1]) * alpha + grayElevated[0] * (1 - alpha)),
+      Math.round(Number(grayTintMatch![2]) * alpha + grayElevated[1] * (1 - alpha)),
+      Math.round(Number(grayTintMatch![3]) * alpha + grayElevated[2] * (1 - alpha)),
+    ];
+    expect(contrast(grayFocus, graySurfaceComp), 'gray focus-accent on focus surface').toBeGreaterThanOrEqual(
+      4.5,
+    );
+  });
+
+  it('R4 fixes: persists OSnap settings in localStorage, restores mobile MeasureModePanel after popover close, preserves preSoloMask across 图纸库, supports 2D arrow/S/Shift+F3 keys, and undo-clear', async () => {
+    // 1. Seed persisted settings in localStorage -> App loads and clamps them cleanly
+    localStorage.setItem(
+      'xcad-osnap-settings-v1',
+      JSON.stringify({ enabled: false, mask: SNAP_MASK_CENTER, aperturePx: 30, showTooltip: false }),
+    );
+    const client = createStubClient();
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-pressed')).toBe('false');
+
+    // Shift+F3 toggles osnap-popover when searchPanel is closed
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', shiftKey: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+    expect(wrapper.get('[data-testid="osnap-aperture-readout"]').text()).toBe('24 px');
+
+    // Click 推荐 -> wakes enabled=true & persists back to localStorage
+    await wrapper.get('[data-testid="btn-osnap-recommended"]').trigger('click');
+    await nextTick();
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-pressed')).toBe('true');
+    const saved = JSON.parse(localStorage.getItem('xcad-osnap-settings-v1') ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(saved.enabled).toBe(true);
+    expect(saved.aperturePx).toBe(24);
+
+    // 2D ArrowRight moves focus from endpoint -> midpoint, and S key solos midpoint
+    const endpointInput = wrapper.get('[data-testid="osnap-mode-endpoint"]');
+    (endpointInput.element as HTMLElement).focus();
+    await endpointInput.trigger('keydown', { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="osnap-mode-midpoint"]').element);
+    await wrapper.get('[data-testid="osnap-mode-midpoint"]').trigger('keydown', { key: 's' });
+    await nextTick();
+    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('仅·中点');
+
+    // Switch to 图纸库 and back -> preSoloMask survives in App.vue!
+    await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+    await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('仅·中点');
+
+    // Open popover -> 恢复先前 restores 5/7; 清空 -> 撤销清空 restores 5/7
+    await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
+    });
+    await wrapper.get('[data-testid="btn-osnap-restore-solo"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    await wrapper.get('[data-testid="btn-osnap-clear-all"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('0/7');
+    await wrapper.get('[data-testid="btn-osnap-restore-clear"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+    });
+
+    // Live region announces F3 changes
+    expect(wrapper.get('[data-testid="osnap-live-announcer"]').text()).toContain('对象捕捉已开启');
+
+    // Mobile <=640px: opening osnap-popover displaces MeasureModePanel, closing restores MeasureModePanel
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      });
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
+
+    wrapper.unmount();
+    client.dispose();
   });
 });

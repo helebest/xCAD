@@ -352,10 +352,64 @@ const sceneExtents = ref<[number, number, number, number] | null>(null);
 const cameraViewBounds = ref<[number, number, number, number] | null>(null);
 
 // 7-level OSnap state (M3b)
-const snapEnabled = ref<boolean>(true);
-const snapMask = ref<number>(SNAP_MASK_RECOMMENDED);
-const snapAperturePx = ref<number>(12);
-const snapShowTooltip = ref<boolean>(true);
+const OSNAP_SETTINGS_STORAGE_KEY = 'xcad-osnap-settings-v1';
+
+interface PersistedOsnapSettings {
+  enabled: boolean;
+  mask: number;
+  aperturePx: number;
+  showTooltip: boolean;
+}
+
+function loadPersistedOsnapSettings(): PersistedOsnapSettings {
+  const defaults: PersistedOsnapSettings = {
+    enabled: true,
+    mask: SNAP_MASK_RECOMMENDED,
+    aperturePx: 12,
+    showTooltip: true,
+  };
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return defaults;
+    const raw = window.localStorage.getItem(OSNAP_SETTINGS_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    const enabled = typeof parsed.enabled === 'boolean' ? parsed.enabled : defaults.enabled;
+    const mask =
+      typeof parsed.mask === 'number' && Number.isInteger(parsed.mask)
+        ? parsed.mask & SNAP_MASK_ALL
+        : defaults.mask;
+    const aperturePx =
+      typeof parsed.aperturePx === 'number' && Number.isFinite(parsed.aperturePx)
+        ? Math.max(6, Math.min(24, Math.round(parsed.aperturePx)))
+        : defaults.aperturePx;
+    const showTooltip =
+      typeof parsed.showTooltip === 'boolean' ? parsed.showTooltip : defaults.showTooltip;
+    return { enabled, mask, aperturePx, showTooltip };
+  } catch {
+    return defaults;
+  }
+}
+
+const initialOsnapSettings = loadPersistedOsnapSettings();
+const snapEnabled = ref<boolean>(initialOsnapSettings.enabled);
+const snapMask = ref<number>(initialOsnapSettings.mask);
+const snapPreSoloMask = ref<number | null>(null);
+const snapAperturePx = ref<number>(initialOsnapSettings.aperturePx);
+const snapShowTooltip = ref<boolean>(initialOsnapSettings.showTooltip);
+
+watch([snapEnabled, snapMask, snapAperturePx, snapShowTooltip], ([enabled, mask, aperturePx, showTooltip]) => {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(
+        OSNAP_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ enabled, mask, aperturePx, showTooltip }),
+      );
+    }
+  } catch {
+    // Ignore storage quota / private-browsing errors cleanly
+  }
+});
 const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
 
@@ -6211,21 +6265,39 @@ function handleSelectPanMode(): void {
   }
 }
 
+const mobileDisplacedModePanel = ref<'measure' | 'markup' | null>(null);
+
 function handleSnapSettingsOpenUpdate(next: boolean): void {
   if (next && typeof window !== 'undefined' && window.innerWidth <= 640) {
     if (comparePanelOpen.value) {
       pendingCompareFileOpen = false;
       compareUploadIntentSeq += 1;
     }
+    if (activeWorkbenchPanel.value === 'measure' || activeWorkbenchPanel.value === 'markup') {
+      mobileDisplacedModePanel.value = activeWorkbenchPanel.value;
+    } else {
+      mobileDisplacedModePanel.value = null;
+    }
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
+    }
+  } else if (!next && mobileDisplacedModePanel.value !== null) {
+    const restore = mobileDisplacedModePanel.value;
+    mobileDisplacedModePanel.value = null;
+    if (activeWorkbenchPanel.value === null) {
+      if (restore === 'measure' && measureActive.value) {
+        activeWorkbenchPanel.value = 'measure';
+      } else if (restore === 'markup' && markupActive.value) {
+        activeWorkbenchPanel.value = 'markup';
+      }
     }
   }
   snapPopoverOpen.value = next;
 }
 
-watch(activeWorkbenchPanel, (panel) => {
-  if (panel !== null && isNarrowMobile.value && snapPopoverOpen.value) {
+watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
+  if (panel !== null && narrow && snapPopoverOpen.value) {
+    mobileDisplacedModePanel.value = null;
     snapPopoverOpen.value = false;
   }
 });
@@ -6561,6 +6633,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (isTextEditable) return;
+    if (ev.shiftKey && !searchPanelOpen.value) {
+      handleSnapSettingsOpenUpdate(!snapPopoverOpen.value);
+      return;
+    }
     setSnapEnabled(!snapEnabled.value);
     return;
   }
@@ -8407,9 +8483,8 @@ onUnmounted(() => {
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
       :has-active-drawing="Boolean(activeDrawing)"
-      :has-right-panel-open="
-        Boolean((activeWorkbenchPanel && activeWorkbenchPanel !== 'search') || measureActive || markupActive)
-      "
+      :has-right-panel-open="Boolean(activeWorkbenchPanel && activeWorkbenchPanel !== 'search')"
+      :snap-pre-solo-mask="snapPreSoloMask"
       :snap-settings-open="snapPopoverOpen"
       @toggle-snap="setSnapEnabled"
       @update:snap-settings-open="handleSnapSettingsOpenUpdate"
@@ -8417,6 +8492,7 @@ onUnmounted(() => {
       @update:snap-mask="setSnapMask"
       @update:snap-aperture-px="setSnapAperturePx"
       @update:snap-show-tooltip="setSnapShowTooltip"
+      @update:snap-pre-solo-mask="snapPreSoloMask = $event"
       @clear-snap-base-point="clearSnapBasePoint"
     />
 

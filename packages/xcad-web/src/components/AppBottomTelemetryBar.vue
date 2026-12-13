@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
+import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import SnapControlCapsule from './SnapControlCapsule.vue';
 import { ToolbarSeparator } from './ui/toolbar';
 
@@ -21,6 +22,7 @@ const props = withDefaults(
     hasSnapBasePoint?: boolean;
     hasActiveDrawing?: boolean;
     hasRightPanelOpen?: boolean;
+    snapPreSoloMask?: number | null | undefined;
     snapSettingsOpen?: boolean | null;
   }>(),
   {
@@ -35,6 +37,7 @@ const props = withDefaults(
     hasSnapBasePoint: false,
     hasActiveDrawing: true,
     hasRightPanelOpen: false,
+    snapPreSoloMask: undefined,
     snapSettingsOpen: null,
   },
 );
@@ -47,12 +50,31 @@ const emit = defineEmits<{
   'update:snapMask': [mask: number];
   'update:snapAperturePx': [aperturePx: number];
   'update:snapShowTooltip': [showTooltip: boolean];
+  'update:snapPreSoloMask': [mask: number | null];
   'clear-snap-base-point': [];
 }>();
 
 const internalSnapOpen = ref<boolean>(false);
 const isSnapPopoverOpen = computed<boolean>(() =>
   props.snapSettingsOpen !== null ? props.snapSettingsOpen : internalSnapOpen.value,
+);
+
+const snapLiveAnnouncement = ref<string>('');
+watch(
+  [() => props.snapEnabled, () => props.snapMask],
+  ([enabled, mask]) => {
+    const count = SNAP_MODE_DESCRIPTORS.reduce(
+      (acc, m) => acc + ((mask & m.bit) !== 0 ? 1 : 0),
+      0,
+    );
+    if (!enabled) {
+      snapLiveAnnouncement.value = '对象捕捉已关闭';
+    } else if (count === 0) {
+      snapLiveAnnouncement.value = '对象捕捉已开启，当前未选择捕捉模式';
+    } else {
+      snapLiveAnnouncement.value = `对象捕捉已开启，已选 ${count} 项模式`;
+    }
+  },
 );
 
 function handleSnapOpenChange(nextOpen: boolean): void {
@@ -154,6 +176,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :has-base-point="Boolean(props.hasSnapBasePoint)"
       :has-active-drawing="Boolean(props.hasActiveDrawing)"
       :has-right-panel-open="Boolean(props.hasRightPanelOpen)"
+      :pre-solo-mask="props.snapPreSoloMask"
       :open="props.snapSettingsOpen"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
@@ -161,7 +184,16 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       @update:mask="emit('update:snapMask', $event)"
       @update:aperture-px="emit('update:snapAperturePx', $event)"
       @update:show-tooltip="emit('update:snapShowTooltip', $event)"
+      @update:pre-solo-mask="emit('update:snapPreSoloMask', $event)"
       @clear-base-point="emit('clear-snap-base-point')"
     />
+    <span
+      class="visually-hidden"
+      role="status"
+      aria-live="polite"
+      data-testid="osnap-live-announcer"
+    >
+      {{ snapLiveAnnouncement }}
+    </span>
   </div>
 </template>

@@ -118,10 +118,10 @@
   --raw-accent-fg-gray: #1f242c;
   --raw-focus-accent-light: #92400e;
   --raw-focus-accent-dark: #f59e0b;
-  --raw-focus-accent-gray: #f59e0b;
+  --raw-focus-accent-gray: #fbbf24;
   --raw-focus-accent-surface-light: #fef3c7;
   --raw-focus-accent-surface-dark: rgba(245, 158, 11, 0.14);
-  --raw-focus-accent-surface-gray: rgba(245, 158, 11, 0.16);
+  --raw-focus-accent-surface-gray: rgba(245, 158, 11, 0.12);
   --raw-focus-accent-border-light: #d97706;
   --raw-focus-accent-border-dark: #f59e0b;
   --raw-focus-accent-border-gray: #f59e0b;
