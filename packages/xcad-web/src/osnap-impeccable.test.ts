@@ -264,7 +264,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(statusCapsule.classes()).toContain('max-[640px]:min-h-[34px]');
     expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('truncate');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
-    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[899px]:hidden');
+    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[900px]:hidden');
     const barRoot = bar.get('[data-testid="bottom-status-row"]');
     expect(barRoot.classes()).toContain('z-20');
     await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -1360,6 +1360,39 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       await new Promise((r) => setTimeout(r, 15));
       await nextTick();
       expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      // Touch ordering on <776px: pointerdown -> pointerup -> dismiss during click (empty canvas tap restores LayerPanel!)
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      canvasEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      canvasEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      // Reka UI touch dismissal fires during click AFTER pointerup has already fired
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await nextTick();
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // Touch ordering on <776px tapping btn-layer-manager: pointerdown -> pointerup -> dismiss + click keeps LayerPanel open!
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      layerEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      layerEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await layerBtn.trigger('click');
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // Alt + dblclick on cad-canvas is intercepted cleanly (ev.preventDefault()) so rapid Alt+Click base edits never commit drafts
+      const altDbl = new MouseEvent('dblclick', { altKey: true, bubbles: true, cancelable: true });
+      canvasEl.dispatchEvent(altDbl);
+      expect(altDbl.defaultPrevented).toBe(true);
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
       window.dispatchEvent(new Event('resize'));
@@ -1367,7 +1400,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     appWrap.unmount();
     client.dispose();
 
-    // 2. Narrow-tablet 641-899px clearance: AppBottomTelemetryBar scopes minimap shift to min-[900px] and hides layout-readout below 1024px
+    // 2. Narrow-tablet 640-900px contiguous Tailwind v4 clearance: AppBottomTelemetryBar scopes minimap shift to min-[900px] and uses max-[1024px]:hidden
     const bar = mount(AppBottomTelemetryBar, {
       props: {
         coordText: 'X 100.00 · Y 200.00',
@@ -1383,17 +1416,16 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(bar.get('[data-testid="bottom-status-row"]').classes()).toContain(
       'min-[900px]:max-[1280px]:max-w-[calc(100vw-292px)]',
     );
-    expect(bar.get('[data-testid="bottom-status-row"]').classes()).not.toContain(
-      'min-[641px]:max-[1280px]:max-w-[calc(100vw-292px)]',
-    );
-    expect(bar.get('[data-testid="layout-readout"]').classes()).toContain('max-[1023px]:hidden');
+    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[640px]:min-w-[14ch]');
+    expect(bar.get('[data-testid="layout-readout"]').classes()).toContain('max-[1024px]:hidden');
     bar.unmount();
 
-    // 3. Verify App.vue guards: suppressNextCanvasClick on grip/freehand/print-crop capture & lastCompletedSearchKey reset on scene change
+    // 3. Verify App.vue guards: suppressNextCanvasClick survives lostpointercapture (only reset on pointercancel), Alt+dblclick guard, & lastCompletedSearchKey reset
     const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'App.vue'), 'utf8');
     expect(appSrc).toContain('let suppressNextCanvasClick = false;');
     expect(appSrc).toMatch(/function handleCanvasClick[\s\S]*?if \(suppressNextCanvasClick\) \{\s*suppressNextCanvasClick = false;\s*return;\s*\}/);
-    expect(appSrc).toMatch(/function handleCanvasPointerCancel[\s\S]*?suppressNextCanvasClick = false;/);
+    expect(appSrc).toMatch(/function handleCanvasPointerCancel[\s\S]*?if \(ev\.type === 'pointercancel'\) \{\s*suppressNextCanvasClick = false;\s*\}/);
+    expect(appSrc).toMatch(/function handleCanvasDoubleClick[\s\S]*?if \(ev\.altKey && snapEnabled\.value && !twoPointCalActive\.value\) \{\s*ev\.preventDefault\(\);\s*return;\s*\}/);
     expect(appSrc).toMatch(/hit\.hitType === 'grip'[\s\S]*?suppressNextCanvasClick = true;/);
     expect(appSrc).toMatch(/function resetSearchForSceneChange\(\): void \{[\s\S]*?lastCompletedSearchKey = '';/);
   });

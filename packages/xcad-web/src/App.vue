@@ -4709,7 +4709,11 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
 }
 
 function handleCanvasPointerCancel(ev: PointerEvent): void {
-  suppressNextCanvasClick = false;
+  // Only reset suppressNextCanvasClick on a true pointercancel (which emits no click);
+  // lostpointercapture fires after pointerup releases capture and BEFORE the synthesized click.
+  if (ev.type === 'pointercancel') {
+    suppressNextCanvasClick = false;
+  }
   if (markupGripPointerId === ev.pointerId) {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     markupGripPointerId = null;
@@ -4929,6 +4933,10 @@ function handleCanvasClick(ev: MouseEvent): void {
 }
 
 function handleCanvasDoubleClick(ev: MouseEvent): void {
+  if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
+    ev.preventDefault();
+    return;
+  }
   if (markupActive.value && hasMarkupDraft.value) {
     ev.preventDefault();
     if (
@@ -6385,13 +6393,15 @@ function handleSelectPanMode(): void {
 }
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
-let snapOutsidePointerDismissActive = false;
+let isOutsidePointerDown = false;
+let recentOutsidePointerGesture = false;
 let pendingDeferredRestorePanel: ActiveWorkbenchPanel = null;
 let deferredDisplacedRestoreTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredDisplacedPointerEndHandler: (() => void) | null = null;
 
 function cancelDeferredDisplacedRestore(): void {
-  snapOutsidePointerDismissActive = false;
+  isOutsidePointerDown = false;
+  recentOutsidePointerGesture = false;
   pendingDeferredRestorePanel = null;
   if (deferredDisplacedRestoreTimer !== null) {
     clearTimeout(deferredDisplacedRestoreTimer);
@@ -6402,6 +6412,19 @@ function cancelDeferredDisplacedRestore(): void {
     window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
     deferredDisplacedPointerEndHandler = null;
   }
+}
+
+function queueDeferredDisplacedFlush(): void {
+  if (deferredDisplacedRestoreTimer !== null) {
+    clearTimeout(deferredDisplacedRestoreTimer);
+  }
+  deferredDisplacedRestoreTimer = setTimeout(() => {
+    const toRestore = pendingDeferredRestorePanel;
+    cancelDeferredDisplacedRestore();
+    if (toRestore !== null) {
+      restoreMobileDisplacedPanel(toRestore);
+    }
+  }, 0);
 }
 
 function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null>): void {
@@ -6437,7 +6460,21 @@ function handleWindowPointerDownCapture(ev: PointerEvent): void {
     target?.closest('[data-testid="osnap-popover"], [data-testid="btn-osnap-settings"]'),
   );
   if (!insideSnap) {
-    snapOutsidePointerDismissActive = true;
+    cancelDeferredDisplacedRestore();
+    isOutsidePointerDown = true;
+    recentOutsidePointerGesture = true;
+    const onPointerEnd = () => {
+      if (deferredDisplacedPointerEndHandler) {
+        window.removeEventListener('pointerup', deferredDisplacedPointerEndHandler, true);
+        window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
+        deferredDisplacedPointerEndHandler = null;
+      }
+      isOutsidePointerDown = false;
+      queueDeferredDisplacedFlush();
+    };
+    deferredDisplacedPointerEndHandler = onPointerEnd;
+    window.addEventListener('pointerup', onPointerEnd, true);
+    window.addEventListener('pointercancel', onPointerEnd, true);
   }
 }
 
@@ -6462,28 +6499,13 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
   if (!next && mobileDisplacedPanel.value !== null) {
     const restore = mobileDisplacedPanel.value;
     mobileDisplacedPanel.value = null;
-    if (snapOutsidePointerDismissActive && typeof window !== 'undefined') {
-      // Defer outside-pointer restoration until after pointerup + click so clicking a topbar toggle
-      // (e.g., btn-layer-manager) does not double-toggle the restored panel closed.
-      snapOutsidePointerDismissActive = false;
+    if ((isOutsidePointerDown || recentOutsidePointerGesture) && typeof window !== 'undefined') {
+      // Defer outside-pointer restoration until after pointerup + click (works for both mouse
+      // pointerdown-dismiss and touch click-deferred dismiss so clicking a topbar toggle never double-toggles).
       pendingDeferredRestorePanel = restore;
-      const onPointerEnd = () => {
-        if (deferredDisplacedPointerEndHandler) {
-          window.removeEventListener('pointerup', deferredDisplacedPointerEndHandler, true);
-          window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
-          deferredDisplacedPointerEndHandler = null;
-        }
-        deferredDisplacedRestoreTimer = setTimeout(() => {
-          const toRestore = pendingDeferredRestorePanel;
-          cancelDeferredDisplacedRestore();
-          if (toRestore !== null) {
-            restoreMobileDisplacedPanel(toRestore);
-          }
-        }, 0);
-      };
-      deferredDisplacedPointerEndHandler = onPointerEnd;
-      window.addEventListener('pointerup', onPointerEnd, true);
-      window.addEventListener('pointercancel', onPointerEnd, true);
+      if (!isOutsidePointerDown) {
+        queueDeferredDisplacedFlush();
+      }
     } else {
       restoreMobileDisplacedPanel(restore);
     }

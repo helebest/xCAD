@@ -118,7 +118,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       data-testid="status-capsule"
     >
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[641px]:min-w-[14ch] min-[960px]:min-w-[20ch]"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[640px]:min-w-[14ch] min-[960px]:min-w-[20ch]"
         data-testid="coord-readout"
       >
         {{ coordText }}
@@ -133,11 +133,11 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       <SnapReticleIcon
         v-if="activeSnapKind"
         :kind="activeSnapKind"
-        class="hidden max-[899px]:inline-block w-3.5 h-3.5 text-focus-accent shrink-0"
+        class="hidden max-[900px]:inline-block w-3.5 h-3.5 text-focus-accent shrink-0"
         data-testid="snap-kind-mobile-icon"
       />
       <span
-        class="inline-flex items-center justify-center gap-1 min-w-[6.5ch] shrink-0 max-[899px]:hidden"
+        class="inline-flex items-center justify-center gap-1 min-w-[6.5ch] shrink-0 max-[900px]:hidden"
         data-testid="snap-kind-slot"
       >
         <template v-if="activeSnapLabel">
@@ -162,9 +162,9 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         {{ Math.round(zoomPercent) }}%
       </span>
       <template v-if="layoutName">
-        <ToolbarSeparator class="max-[1023px]:hidden" />
+        <ToolbarSeparator class="max-[1024px]:hidden" />
         <span
-          class="font-mono text-meta text-foreground whitespace-nowrap max-[1023px]:hidden"
+          class="font-mono text-meta text-foreground whitespace-nowrap max-[1024px]:hidden"
           data-testid="layout-readout"
         >
           {{ layoutName }}
@@ -183,7 +183,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
             (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
               ? 'max-[1180px]:hidden'
               : spaceBadge
-                ? 'max-[1023px]:hidden'
+                ? 'max-[1024px]:hidden'
                 : ''
           "
         />
@@ -193,7 +193,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
             (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
               ? 'max-[1180px]:hidden'
               : spaceBadge
-                ? 'max-[1023px]:hidden'
+                ? 'max-[1024px]:hidden'
                 : ''
           "
           data-testid="tile-progress-readout"
