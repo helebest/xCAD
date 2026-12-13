@@ -151,7 +151,7 @@ onMounted(() => {
 <template>
   <aside
     v-if="visible"
-    class="fixed right-3 bottom-3 z-20 w-[192px] aspect-[4/3] bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule overflow-hidden max-[640px]:w-[136px] max-[640px]:right-2 max-[640px]:bottom-[50px]"
+    class="fixed right-3 bottom-3 z-20 w-[192px] aspect-[4/3] bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule overflow-hidden min-[641px]:max-[899px]:bottom-[58px] min-[641px]:max-[899px]:w-[160px] max-[640px]:w-[136px] max-[640px]:right-2 max-[640px]:bottom-[50px]"
     aria-label="小地图导航"
     data-testid="minimap-overlay"
   >

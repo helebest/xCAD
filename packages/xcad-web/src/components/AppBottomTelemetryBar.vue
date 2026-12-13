@@ -108,7 +108,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
     :class="[
       isSnapPopoverOpen ? 'z-[35]' : 'z-20',
       minimapVisible
-        ? 'min-[641px]:max-[1280px]:left-[calc(50%-70px)] min-[641px]:max-[1280px]:max-w-[calc(100vw-292px)]'
+        ? 'min-[900px]:max-[1280px]:left-[calc(50%-70px)] min-[900px]:max-[1280px]:max-w-[calc(100vw-292px)]'
         : '',
     ]"
     data-testid="bottom-status-row"
@@ -162,9 +162,9 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         {{ Math.round(zoomPercent) }}%
       </span>
       <template v-if="layoutName">
-        <ToolbarSeparator class="max-[899px]:hidden" />
+        <ToolbarSeparator class="max-[1023px]:hidden" />
         <span
-          class="font-mono text-meta text-foreground whitespace-nowrap max-[899px]:hidden"
+          class="font-mono text-meta text-foreground whitespace-nowrap max-[1023px]:hidden"
           data-testid="layout-readout"
         >
           {{ layoutName }}
@@ -182,7 +182,9 @@ function handleSnapOpenChange(nextOpen: boolean): void {
           :class="
             (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
               ? 'max-[1180px]:hidden'
-              : ''
+              : spaceBadge
+                ? 'max-[1023px]:hidden'
+                : ''
           "
         />
         <span
@@ -190,7 +192,9 @@ function handleSnapOpenChange(nextOpen: boolean): void {
           :class="
             (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
               ? 'max-[1180px]:hidden'
-              : ''
+              : spaceBadge
+                ? 'max-[1023px]:hidden'
+                : ''
           "
           data-testid="tile-progress-readout"
         >

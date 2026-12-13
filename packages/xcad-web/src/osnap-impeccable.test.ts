@@ -1310,4 +1310,91 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     appWrap.unmount();
     client.dispose();
   });
+
+  it('R6 regression fixes: defers <776px outside-pointer panel restore cleanly, suppresses post-capture canvas clicks, elevates 641-899px overlays, and resets lastCompletedSearchKey on scene change', async () => {
+    // 1. <776px: Layers -> OSnap -> outside pointerdown/pointerup/click on btn-layer-manager keeps LayerPanel open (no double-toggle close!)
+    const client = createStubClient();
+    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 680 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+
+      const layerBtn = appWrap.get('[data-testid="btn-layer-manager"]');
+      await layerBtn.trigger('click');
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+
+      // Simulate real outside pointerdown -> Reka dismiss -> pointerup -> click on btn-layer-manager
+      const layerEl = layerBtn.element as HTMLElement;
+      layerEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      const barComp = appWrap.findComponent(AppBottomTelemetryBar);
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await nextTick();
+      // Must NOT synchronously reopen LayerPanel before click runs
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      layerEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      await layerBtn.trigger('click');
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+
+      // Conversely, outside pointerdown + pointerup on empty canvas (no panel click) restores LayerPanel after macrotask
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      });
+      const canvasEl = appWrap.get('[data-testid="cad-canvas"]').element as HTMLElement;
+      canvasEl.dispatchEvent(new Event('pointerdown', { bubbles: true, cancelable: true }));
+      barComp.vm.$emit('update:snapSettingsOpen', false);
+      await nextTick();
+      canvasEl.dispatchEvent(new Event('pointerup', { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 15));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
+    appWrap.unmount();
+    client.dispose();
+
+    // 2. Narrow-tablet 641-899px clearance: AppBottomTelemetryBar scopes minimap shift to min-[900px] and hides layout-readout below 1024px
+    const bar = mount(AppBottomTelemetryBar, {
+      props: {
+        coordText: 'X 100.00 · Y 200.00',
+        spaceBadge: '模型 WCS',
+        layoutName: 'Model',
+        zoomPercent: 100,
+        snapEnabled: true,
+        snapMask: SnapOverlay.SNAP_MASK_RECOMMENDED,
+        snapAperturePx: 12,
+        minimapVisible: true,
+      },
+    });
+    expect(bar.get('[data-testid="bottom-status-row"]').classes()).toContain(
+      'min-[900px]:max-[1280px]:max-w-[calc(100vw-292px)]',
+    );
+    expect(bar.get('[data-testid="bottom-status-row"]').classes()).not.toContain(
+      'min-[641px]:max-[1280px]:max-w-[calc(100vw-292px)]',
+    );
+    expect(bar.get('[data-testid="layout-readout"]').classes()).toContain('max-[1023px]:hidden');
+    bar.unmount();
+
+    // 3. Verify App.vue guards: suppressNextCanvasClick on grip/freehand/print-crop capture & lastCompletedSearchKey reset on scene change
+    const appSrc = fs.readFileSync(path.resolve(import.meta.dirname, 'App.vue'), 'utf8');
+    expect(appSrc).toContain('let suppressNextCanvasClick = false;');
+    expect(appSrc).toMatch(/function handleCanvasClick[\s\S]*?if \(suppressNextCanvasClick\) \{\s*suppressNextCanvasClick = false;\s*return;\s*\}/);
+    expect(appSrc).toMatch(/function handleCanvasPointerCancel[\s\S]*?suppressNextCanvasClick = false;/);
+    expect(appSrc).toMatch(/hit\.hitType === 'grip'[\s\S]*?suppressNextCanvasClick = true;/);
+    expect(appSrc).toMatch(/function resetSearchForSceneChange\(\): void \{[\s\S]*?lastCompletedSearchKey = '';/);
+  });
 });

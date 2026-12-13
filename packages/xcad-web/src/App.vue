@@ -658,6 +658,7 @@ const twoPointPending = ref<{
 } | null>(null);
 const calibrationTargetSpace = ref<MeasureSpaceDescriptor | null>(null);
 let canvasPointerDownPos: { x: number; y: number; button: number } | null = null;
+let suppressNextCanvasClick = false;
 let measureNoticeTimer: ReturnType<typeof setTimeout> | null = null;
 
 // Drawing Compare & Multi-Sheet Overlay state (M3d: B-16)
@@ -4521,9 +4522,11 @@ function releaseCanvasPointerCaptureSafe(pointerId: number): void {
 }
 
 function handleCanvasPointerDownCapture(ev: PointerEvent): void {
+  suppressNextCanvasClick = false;
   canvasPointerDownPos = { x: ev.clientX, y: ev.clientY, button: ev.button };
   if (ev.button !== 0 || !viewer || viewer.isDisposed() || !canvasRef.value) return;
   if (printCropActive.value) {
+    suppressNextCanvasClick = true;
     ev.stopImmediatePropagation();
     ev.stopPropagation();
     ev.preventDefault();
@@ -4557,6 +4560,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
         isPointInViewport: isPointInViewportWcs,
       });
       if (hit && hit.hitType === 'grip' && hit.annotationId === selectedMarkupId.value) {
+        suppressNextCanvasClick = true;
         ev.stopPropagation();
         try {
           canvasRef.value.setPointerCapture?.(ev.pointerId);
@@ -4577,6 +4581,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     canWriteMarkup.value &&
     (markupKind.value === 'freehand' || markupKind.value === 'highlighter')
   ) {
+    suppressNextCanvasClick = true;
     ev.stopPropagation();
     try {
       canvasRef.value.setPointerCapture?.(ev.pointerId);
@@ -4704,6 +4709,7 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
 }
 
 function handleCanvasPointerCancel(ev: PointerEvent): void {
+  suppressNextCanvasClick = false;
   if (markupGripPointerId === ev.pointerId) {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     markupGripPointerId = null;
@@ -4831,6 +4837,10 @@ function handleCanvasPointerLeave(): void {
 }
 
 function handleCanvasClick(ev: MouseEvent): void {
+  if (suppressNextCanvasClick) {
+    suppressNextCanvasClick = false;
+    return;
+  }
   if (!viewer || viewer.isDisposed()) return;
   const canvas = canvasRef.value;
   if (!canvas) return;
@@ -5356,6 +5366,7 @@ async function handleFileDrop(ev: DragEvent): Promise<void> {
 
 function resetSearchForSceneChange(): void {
   searchRequestSeq += 1;
+  lastCompletedSearchKey = '';
   searchResults.value = [];
   activeSearchIndex.value = -1;
   searchIndexError.value = null;
@@ -6374,8 +6385,66 @@ function handleSelectPanMode(): void {
 }
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
+let snapOutsidePointerDismissActive = false;
+let pendingDeferredRestorePanel: ActiveWorkbenchPanel = null;
+let deferredDisplacedRestoreTimer: ReturnType<typeof setTimeout> | null = null;
+let deferredDisplacedPointerEndHandler: (() => void) | null = null;
+
+function cancelDeferredDisplacedRestore(): void {
+  snapOutsidePointerDismissActive = false;
+  pendingDeferredRestorePanel = null;
+  if (deferredDisplacedRestoreTimer !== null) {
+    clearTimeout(deferredDisplacedRestoreTimer);
+    deferredDisplacedRestoreTimer = null;
+  }
+  if (deferredDisplacedPointerEndHandler && typeof window !== 'undefined') {
+    window.removeEventListener('pointerup', deferredDisplacedPointerEndHandler, true);
+    window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
+    deferredDisplacedPointerEndHandler = null;
+  }
+}
+
+function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null>): void {
+  if (
+    componentUnmounted ||
+    activeView.value !== 'workbench' ||
+    activeWorkbenchPanel.value !== null ||
+    snapPopoverOpen.value ||
+    hasOpenModalDialog()
+  ) {
+    return;
+  }
+  if (restore === 'measure') {
+    if (measureActive.value) activeWorkbenchPanel.value = 'measure';
+  } else if (restore === 'markup') {
+    if (markupActive.value) activeWorkbenchPanel.value = 'markup';
+  } else {
+    activeWorkbenchPanel.value = restore;
+    if (restore === 'search') {
+      const q = searchQuery.value.trim();
+      const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
+      if (q && lastCompletedSearchKey !== currentSearchKey) {
+        void ensureSearchIndexAndRun();
+      }
+    }
+  }
+}
+
+function handleWindowPointerDownCapture(ev: PointerEvent): void {
+  if (!snapPopoverOpen.value || mobileDisplacedPanel.value === null) return;
+  const target = ev.target instanceof Element ? ev.target : null;
+  const insideSnap = Boolean(
+    target?.closest('[data-testid="osnap-popover"], [data-testid="btn-osnap-settings"]'),
+  );
+  if (!insideSnap) {
+    snapOutsidePointerDismissActive = true;
+  }
+}
 
 function handleSnapSettingsOpenUpdate(next: boolean): void {
+  if (next) {
+    cancelDeferredDisplacedRestore();
+  }
   if (next && typeof window !== 'undefined' && window.innerWidth < 776) {
     if (comparePanelOpen.value) {
       pendingCompareFileOpen = false;
@@ -6386,31 +6455,51 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
     }
-  } else if (!next && mobileDisplacedPanel.value !== null) {
-    const restore = mobileDisplacedPanel.value;
-    mobileDisplacedPanel.value = null;
-    if (activeWorkbenchPanel.value === null) {
-      if (restore === 'measure') {
-        if (measureActive.value) activeWorkbenchPanel.value = 'measure';
-      } else if (restore === 'markup') {
-        if (markupActive.value) activeWorkbenchPanel.value = 'markup';
-      } else {
-        activeWorkbenchPanel.value = restore;
-        if (restore === 'search') {
-          const q = searchQuery.value.trim();
-          const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
-          if (q && lastCompletedSearchKey !== currentSearchKey) {
-            void ensureSearchIndexAndRun();
-          }
-        }
-      }
-    }
+    snapPopoverOpen.value = true;
+    return;
   }
   snapPopoverOpen.value = next;
+  if (!next && mobileDisplacedPanel.value !== null) {
+    const restore = mobileDisplacedPanel.value;
+    mobileDisplacedPanel.value = null;
+    if (snapOutsidePointerDismissActive && typeof window !== 'undefined') {
+      // Defer outside-pointer restoration until after pointerup + click so clicking a topbar toggle
+      // (e.g., btn-layer-manager) does not double-toggle the restored panel closed.
+      snapOutsidePointerDismissActive = false;
+      pendingDeferredRestorePanel = restore;
+      const onPointerEnd = () => {
+        if (deferredDisplacedPointerEndHandler) {
+          window.removeEventListener('pointerup', deferredDisplacedPointerEndHandler, true);
+          window.removeEventListener('pointercancel', deferredDisplacedPointerEndHandler, true);
+          deferredDisplacedPointerEndHandler = null;
+        }
+        deferredDisplacedRestoreTimer = setTimeout(() => {
+          const toRestore = pendingDeferredRestorePanel;
+          cancelDeferredDisplacedRestore();
+          if (toRestore !== null) {
+            restoreMobileDisplacedPanel(toRestore);
+          }
+        }, 0);
+      };
+      deferredDisplacedPointerEndHandler = onPointerEnd;
+      window.addEventListener('pointerup', onPointerEnd, true);
+      window.addEventListener('pointercancel', onPointerEnd, true);
+    } else {
+      restoreMobileDisplacedPanel(restore);
+    }
+  }
 }
+
+watch([activeWorkbenchPanel, activeView], ([panel, view]) => {
+  if (panel !== null || view !== 'workbench') {
+    cancelDeferredDisplacedRestore();
+    mobileDisplacedPanel.value = null;
+  }
+});
 
 watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
   if (panel !== null && narrow && snapPopoverOpen.value) {
+    cancelDeferredDisplacedRestore();
     mobileDisplacedPanel.value = null;
     snapPopoverOpen.value = false;
   }
@@ -7927,6 +8016,7 @@ onMounted(() => {
   window.addEventListener('keydown', handleWindowKeyDown);
   window.addEventListener('keyup', handleWindowKeyUp);
   window.addEventListener('blur', handleWindowBlur);
+  window.addEventListener('pointerdown', handleWindowPointerDownCapture, true);
   window.addEventListener('pointerdown', handleWindowPointerDown);
   window.addEventListener('storage', handleStorageSync);
   window.addEventListener('resize', handleWindowResize);
@@ -8096,6 +8186,7 @@ onUnmounted(() => {
   annotationCountPendingByDocId.clear();
   annotationCountActiveSeqByDocId.clear();
   clearMeasureNotice();
+  cancelDeferredDisplacedRestore();
   cancelDriftPendingPoll();
   embedBridge?.dispose();
   embedBridge = null;
@@ -8106,6 +8197,7 @@ onUnmounted(() => {
   window.removeEventListener('keydown', handleWindowKeyDown);
   window.removeEventListener('keyup', handleWindowKeyUp);
   window.removeEventListener('blur', handleWindowBlur);
+  window.removeEventListener('pointerdown', handleWindowPointerDownCapture, true);
   window.removeEventListener('pointerdown', handleWindowPointerDown);
   window.removeEventListener('storage', handleStorageSync);
   window.removeEventListener('resize', handleWindowResize);
