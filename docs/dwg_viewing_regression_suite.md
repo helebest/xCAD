@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R22`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R24`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 22 DWG/DXF container, checksum/recovery, 64-bit bitstream, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R22`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 24 DWG/DXF container, checksum/recovery, 64-bit bitstream, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R24`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R22`)
+## Verification Matrix (`R01`–`R24`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -36,6 +36,8 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R20` | World-scale adaptive `SPLINE`/`CIRCLE`/`ARC`/`ELLIPSE` (`$INSUNITS` mm), block spline cache, `2000`-period dash guard & OSnap self-chord filter | Regression locked | `r20_adaptive_arc_circle_ellipse_world_mm_steps_and_quadrant_alignment`, `r20_adaptive_spline_flat_micro_unclamped_hairpin_meter_and_closed_micro`, `r20_block_spline_cache_twelve_inserts_match_single_evaluation_exactly` (+ `curves.rs`, `linetype.rs`, `snap.rs` unit tests) | `r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade` | `R20 + R21` E2E spec |
 | `R21` | Stage 8 post-`f32` RTE sliver elision, explicit-dot preservation & isolated `1-ULP` micro-entity nudge (`encoder_version = 5`) | Regression locked | `r21_post_f32_sliver_elision_keeps_dots_and_nudges_isolated_micro_entities_by_one_ulp` | `r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade` | `R20 + R21` E2E spec |
 | `R22` | R2004+ `IEEE CRC-32` / `secondHeaderAddr` mirror recovery, `oda_adler32` & per-object `oda_crc16` Fail-Closed checksums, `> 32 MiB` bounded dictionary streaming & `u64` `> 256 MiB` bitstream | Regression locked | `r22_open_object_frame_allows_over_32mib_and_verifies_oda_crc16`, `r22_decode_dictionary_streams_large_bloat_dict_retaining_only_needed_keys`, `r22_oda_adler32_and_ieee_crc32_match_known_vectors`, `r22_r2004_checksums_fail_closed_and_second_header_mirror_recovers`, `r22_reassemble_section_rejects_overlapping_pages_on_core_sections`, `r22_bit_reader_u64_cursor_and_r2007_string_stream_exceed_256mib_and_512mib_bits`, `r22_over_256mib_relocated_core_tables_mirror_recovery_and_fail_closed_checksums` | `r22_over_256mib_relocated_dwg_mirror_recovery_and_fail_closed_checksums` | `R22` E2E spec |
+| `R23` | `MTEXT` inline `\F<primary>,<bigfont>` SHX pair resolution, Tier-2 BigFont compact fullwidth punctuation (`80/127 H`) & `v5 -> v6` auto-upgrade | Regression locked | `decodes_uppercase_shx_font_and_lowercase_truetype_font_with_scope_restore`, `inline_shx_pair_and_single_shx_overrides_resolve_without_truetype_cap_inflation`, `r23_mtext_inline_shx_pair_override_and_bigfont_punct_clears_following_section` | `r23_mtext_inline_shx_pair_clears_section_and_v5_to_v6_auto_upgrades` | `R23` E2E spec |
+| `R24` | `Sheet` schedule-table style-aware per-line cell text width fitting, `style_meta` propagation, `EmHeight` registration & `v6 -> v7` auto-upgrade | Regression locked | `r24_sheet_cell_text_style_aware_width_fitting_and_em_height_handles` (`aec_qa_parity.rs`), `r24_sheet_cell_text_fits_column_borders_and_em_height_in_xcf_and_srh0` | `r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades` | `R24` E2E spec |
 
 ---
 
@@ -213,6 +215,23 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - `DwgBitReader` and `locate_r2007_string_stream_u64` use pure `u64` bit addressing (`advance_bit_cursor_u64` rejects underflow before unsigned subtraction), and `open_object_frame_with_crc` slices frame headers locally (`<= 16 B`) with `MAX_OBJECT_SIZE_BYTES = 128 MiB`; large dictionaries (`> 4,096` entries) stream-filter to retain only xCAD's 5 required keys with periodic deadline checks.
   - The `295.18 MB` relocated incremental DWG and its primary-header-wiped `secondHeaderAddr` mirror copy both decode losslessly and emit byte-identical `XCF1` vs the compact baseline (rendering cleanly in WebGL2 with `0` console errors).
   - Every 1-bit data-page literal flip, system-page corruption, mixed zero/non-zero checksum, per-object `oda_crc16` flip, or core-section page overlap fails closed (`SandboxError::MalformedInput` / HTTP `400 Bad Request`) with zero dirty DB/pack records.
+
+### `R23` — `MTEXT` Inline `\F<primary>,<bigfont>` SHX Pair Resolution & Tier-2 BigFont Compact Fullwidth Punctuation (`encoder_version = 6`)
+- **Input Conditions**:
+  - An SHX + BigFont `STYLE` (`PB-AC`: `gbeitc.shx` + `hztxt.shx`, `width_factor = 0.8`) hosting a 9-paragraph `MTEXT` (`H = 169.229`, `rect_width = 5921.613`, `attachment = 1`) carrying AutoCAD inline SHX pair escapes `\A1;{\Fgbenor,hztxt|c134;\C7;...}`, including a 45-character critical single line (1 ASCII + 39 Hanzi + 5 fullwidth punctuation `）：，，。`) and a 93-character 2-line clause, positioned above a lower section title `TEXT` at `ΔY = 2926.68` (`Y = 5213.22`, top `5382.45`), alongside a stale `encoder_version = 5` SQLite cache row.
+- **Mathematical & Rendering Invariants**:
+  - `decode_mtext` distinguishes uppercase `\F...;` (`InlineStyle.font_is_shx = true`) from lowercase `\f...;` (`font_is_shx = false`) with `{...}` scope restoration while preserving `|b0|b1|i0|i1` and safely ignoring `|c134`/`|p34`.
+  - `ResolvedSpanFont::resolve` splits comma `primary,bigfont` SHX pairs (inheriting `base.font_file` / `base.bigfont_file` when either side is empty) and routes extensionless SHX overrides (`\F...;`, `.shx`, `shx_pool`, or known SHX stems) through `resolve_shx` (`em_scale = 1.0`, `|basis_v| == 169.23`, `"SimHei"`/`"FangSong"` BigFont hints, narrow `0.5628 H` Latin), eliminating the `1.40x` (`256/183`) unknown-TrueType inflation while preserving lowercase TrueType `\fSimSun|b1|i0;` Cap-Height metrics and extensionless `\FArial;` TrueType routing.
+  - Unmounted, non-GB-narrow standard Chinese BigFonts (`hztxt`/`tssdchn`/`khz*`) apply `BIGFONT_PUNCT_ADVANCE_NORM = 80 / 127 H` to fullwidth CJK punctuation identically across `wrap_mtext_block_with_measure`, `measure_paragraph_width_with_style`, `TXT0` sub-runs (splitting `basis_u` on scale transitions for 1:1 WebGL2 parity), and `CHR0` boxes — keeping pure TrueType (`R04`/`R18`), GB narrow (`R17`), mounted Tier-1 `.shx`, and `parallel_determinism` `XXH3-64` golden hashes 100% untouched.
+  - The 9 paragraphs wrap strictly into **10** monotonically decreasing baseline rows (`bottom_y ≈ 5601.47`), leaving `~1.3 H` of clean clearance above the lower section title (`0` `TXT0`/`SRH0` hits in `[0.0 .. 5400.0]`, `0` non-background pixels in the WebGL2 inter-section gap band, `Ctrl+F` search hits, and `0` console/page errors), and stale `encoder_version = 5` layouts auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 6` on `/xcf` request.
+
+### `R24` — `Sheet` Schedule-Table Style-Aware Per-Line Cell Text Fitting & `EmHeight` Registration (`encoder_version = 7`)
+- **Input Conditions**:
+  - A parameterized `Sheet` schedule table (`ver = 4/5`, `scale = 150.0`, `col_w = 43.0 -> 6450.0`, `row_h = 7.0 -> 1050.0`, `margin_ratio = 0.20 -> pad = 150.0`, `avail_w = 6150.0`, `text_h = 5.0 -> 750.0`) referencing both an SHX+BigFont style (`SIMPLEX` + `HZTXT`, `width_factor = 0.80`) and a TrueType style (`SimHei` via `style_meta`), populated with 19-char mixed CJK+ASCII parens (`"穿低压流体输送用焊接钢管(钢导管)敷设"`), 12-char digits+`℃`+Hanzi (`"280℃动作的常闭防烟阀"`), 24-char ASCII spec (`"C-02A, 100X100 - 100X100"`), short 2-char label (`"弯通"`), multi-line cells, ultra-long 28-char CJK cells, and TrueType `SimHei` schedule rows, alongside a stale `encoder_version = 6` SQLite cache row.
+- **Mathematical & Rendering Invariants**:
+  - `expand_document_custom_entities` clones `doc.style_meta` into `snapshot_doc` and registers `AecClassKind::Sheet` `Text` handles in `doc.em_height_text_handles`, ensuring TrueType-styled schedule cells render at exact `1.0 em` (`|basis_v| == 750.0`, never inflated `~1.44x` by `CapHeight`).
+  - `emit_cell_text` decodes each cell line via `decode_single_line_text_for_font` and computes its style-aware pre-`width_factor` normalized advance (exact `xcad-simplex` SHX glyph advances + narrow Latin/BigFont space/GB-narrow/compact-punct/TrueType half-width metrics) per line, compressing `line_wf` to fit `avail_w` (floor `0.20` for CJK lines, preserving `0.35` for pure-ASCII lines, and never stretching short labels above `base_wf`).
+  - Across `XCF1` (`TXT0` + `LIN0` glyph strokes), `search.xcf` (`SRH0`/`CHR0`), and Chromium WebGL2 E2E, every cell's rendered span stays strictly inside `[x_left + pad, x_right - pad]` with `0` pixels crossing vertical column grid borders into adjacent columns, `Ctrl+F` finds all rows cleanly, and stale `encoder_version = 6` layouts auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 7`.
 
 ---
 

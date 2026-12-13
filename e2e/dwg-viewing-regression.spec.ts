@@ -3810,4 +3810,466 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R23: MTEXT inline \\F<primary>,<bigfont> SHX pair & BigFont compact punctuation clear lower section title with zero gap pixels', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const p1 =
+      '1）暖通空调风管安装须严格按图施工：风口定位准确，支吊架间距合规，调试完成前严禁擅自改动。';
+    const p9 =
+      '9）冷冻水与冷却水主管按DN150及PN1.6设计，穿墙套管须依据GB50243规范预埋封堵，支吊架防锈涂装须满足设计要求，试压冲洗合格后方可绝热保温，竣工前须完成风量水力平衡调试验收。';
+    const rawMtext =
+      `\\A1;{\\Fgbenor,hztxt|c134;\\C7;${p1}` +
+      '\\P2）风机盘管及新风机组就位前应核查预留孔洞尺寸与标高。' +
+      '\\P3）空调风管采用镀锌钢板制作，咬口严密且漏风量符合规范。' +
+      '\\P4）防火阀与排烟防火阀距墙体表面不大于200mm并设独立吊架。' +
+      '\\P5）冷水管道最低点设泄水阀，最高点设自动排气阀并引至排水沟。' +
+      '\\P6）管道保温层接缝须错开粘接严密，防潮层完整无破损渗漏。' +
+      '\\P7）风管穿过变形缝两侧应设防火软接头并留足伸缩余量。' +
+      '\\P8）机房内设备基础减振器须按荷载均匀布置并调平固定。' +
+      `\\P${p9}}`;
+
+    const r23Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '4',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'NOTE_MTEXT', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'SEC_TITLE', '70', '0', '62', '1', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'TABLE_GRID', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'TABLE', '2', 'STYLE', '70', '1',
+      '0', 'STYLE', '2', 'PB-AC', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', 'gbeitc.shx', '4', 'hztxt.shx',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'TEXT', '5', '2301', '8', 'TABLE_GRID', '7', 'PB-AC',
+      '10', '0.0', '20', '8600.0', '40', '169.229', '41', '0.8', '1', '一、暖通设计总说明',
+      '0', 'MTEXT', '5', '2302', '8', 'NOTE_MTEXT', '7', 'PB-AC',
+      '10', '0.0', '20', '8309.13', '40', '169.229', '41', '5921.613',
+      '71', '1', '72', '1', '73', '1', '44', '1.0', '1', rawMtext,
+      '0', 'TEXT', '5', '2303', '8', 'SEC_TITLE', '7', 'PB-AC',
+      '10', '0.0', '20', '5213.22', '40', '169.229', '41', '0.8', '1', '二、主要空调设备参数表',
+      '0', 'LINE', '5', '2304', '8', 'TABLE_GRID',
+      '10', '0.0', '20', '5050.0', '11', '5921.613', '21', '5050.0',
+      '0', 'LINE', '5', '2305', '8', 'TABLE_GRID',
+      '10', '0.0', '20', '4400.0', '11', '5921.613', '21', '4400.0',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r23_mtext_inline_shx_pair.dxf', Buffer.from(r23Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r23_mtext_inline_shx_pair.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // Wait for fonts & 2 animation frames so GlyphAtlas finishes lazy CJK rasterization.
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      const bg = { r: 17, g: 19, b: 24 };
+
+      let redMinX = w;
+      let redMaxX = -1;
+      let redMinY = h;
+      let redMaxY = -1;
+      let redCount = 0;
+
+      let whiteMinX = w;
+      let whiteMaxX = -1;
+      let whiteMinY = h;
+      let whiteMaxY = -1;
+      let whiteCount = 0;
+
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (r > 130 && g < 85 && b < 85) {
+            redCount += 1;
+            if (x < redMinX) redMinX = x;
+            if (x > redMaxX) redMaxX = x;
+            if (y < redMinY) redMinY = y;
+            if (y > redMaxY) redMaxY = y;
+          } else if (
+            r > 120 &&
+            g > 120 &&
+            b > 120 &&
+            Math.abs(r - g) < 30 &&
+            Math.abs(g - b) < 30
+          ) {
+            whiteCount += 1;
+            if (x < whiteMinX) whiteMinX = x;
+            if (x > whiteMaxX) whiteMaxX = x;
+            if (y < whiteMinY) whiteMinY = y;
+            if (y > whiteMaxY) whiteMaxY = y;
+          }
+        }
+      }
+
+      const scanX0 = Math.max(0, Math.min(whiteMinX, redMinX));
+      const scanX1 = Math.min(w - 1, Math.max(whiteMaxX, redMaxX));
+      const gapY0 = whiteMaxY + 2;
+      const gapY1 = redMinY - 2;
+      let nonBgInGap = 0;
+      if (gapY1 >= gapY0 && scanX1 >= scanX0) {
+        for (let y = gapY0; y <= gapY1; y += 1) {
+          for (let x = scanX0; x <= scanX1; x += 1) {
+            const i = (y * w + x) * 4;
+            const dist =
+              Math.abs((data[i] ?? 0) - bg.r) +
+              Math.abs((data[i + 1] ?? 0) - bg.g) +
+              Math.abs((data[i + 2] ?? 0) - bg.b);
+            if (dist > 30) {
+              nonBgInGap += 1;
+            }
+          }
+        }
+      }
+
+      let whiteInTitleBand = 0;
+      if (redMaxY >= redMinY && scanX1 >= scanX0) {
+        for (let y = redMinY; y <= redMaxY; y += 1) {
+          for (let x = scanX0; x <= scanX1; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            if (r > 120 && g > 120 && b > 120 && Math.abs(r - g) < 30 && Math.abs(g - b) < 30) {
+              whiteInTitleBand += 1;
+            }
+          }
+        }
+      }
+
+      return {
+        redCount,
+        whiteCount,
+        whiteMinY,
+        whiteMaxY,
+        redMinY,
+        redMaxY,
+        gapHeight: gapY1 - gapY0 + 1,
+        nonBgInGap,
+        whiteInTitleBand,
+      };
+    });
+
+    expect(stats.whiteCount).toBeGreaterThan(200);
+    expect(stats.redCount).toBeGreaterThan(50);
+    expect(stats.gapHeight).toBeGreaterThanOrEqual(6);
+    expect(stats.nonBgInGap).toBe(0);
+    expect(stats.whiteInTitleBand).toBe(0);
+
+    // Verify Ctrl+F search hits MTEXT critical clauses & lower section title cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '严禁擅自改动');
+    await assertSearchHit(page, '水力平衡调试验收');
+    await assertSearchHit(page, '主要空调设备参数表');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R24: Sheet schedule-table cell text fits strictly inside column borders with zero neighbor-column bleed', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // 3-col x 4-row Sheet (ver=4, scale=150, row_h=7 -> 1050, text_h=5 -> 750, margin_ratio=0.20 -> pad=150):
+    // - Col 0 (left neighbor, empty): w=14 -> 2100
+    // - Col 1 (active cells): w=43 -> 6450 (padded avail_w = 6150)
+    // - Col 2 (right neighbor, empty): w=14 -> 2100
+    // Borders are ACI 5 (blue); cell text is ACI 3 (green).
+    const w = new DwgBitWriter();
+    w.writeBasicHeader(150.0);
+    w.writeRc(4); // sheet_ver = 4
+    // default CellAttr ver=1: style(0x04)|color(0x08)|align(0x10)|margin(0x20)|text_h(0x40) = 0x7C
+    w.writeRc(1);
+    w.writeRc(0x7c);
+    w.pushHandle(0x204e); // _TEL_DIM
+    w.writeBs(3); // ACI 3 green
+    w.writeRc(5); // MC
+    w.writeBd(0.2); // margin_ratio
+    w.writeBd(5.0); // text_h_paper -> 750 world
+    // 3 visible blue (ACI 5) grid styles: outer, inner_h, inner_v
+    for (let i = 0; i < 3; i += 1) {
+      w.writeRc(1);
+      w.writeRc(1);
+      w.writeBs(5);
+      w.pushHandle(0);
+      w.writeBd(0.0);
+    }
+    // TitleHeader (show = 0)
+    w.writeRc(1);
+    w.writeRc(1);
+    w.writeRc(2);
+    w.writeRc(0);
+    w.writeBd(7.0);
+    w.writeRc(0);
+    w.writeRc(1);
+    w.writeBs(0);
+    w.writeRc(1);
+    w.writeRc(0);
+    w.writeString('');
+    w.writeRc(1);
+    w.writeRc(0);
+
+    // 3 cols: [14, 43, 14]
+    w.writeBs(3);
+    for (const colW of [14.0, 43.0, 14.0]) {
+      w.writeRc(1);
+      w.writeRc(1);
+      w.writeRc(0);
+      w.writeRc(1);
+      w.writeRc(2);
+      w.writeRc(0);
+      w.writeBd(colW);
+    }
+    // 4 rows: each h=7.0
+    w.writeBs(4);
+    for (let r = 0; r < 4; r += 1) {
+      w.writeRc(1);
+      w.writeRc(1);
+      w.writeRc(2);
+      w.writeRc(0);
+      w.writeBd(7.0);
+      w.writeRc(0);
+    }
+    w.writeBs(0); // n_merged = 0
+
+    const rowTexts: Array<[string, number | null]> = [
+      ['穿低压流体输送用焊接钢管(钢导管)敷设', null],
+      ['280℃动作的常闭防烟阀', null],
+      ['C-02A, 100X100 - 100X100', null],
+      ['空调风管防烟防火阀联动控制', 0x204f],
+    ];
+    for (const [midTxt, styleOv] of rowTexts) {
+      for (let c = 0; c < 3; c += 1) {
+        w.writeRc(1); // Cell ver=1
+        w.writeBs(0); // merge_idx
+        w.writeRc(1); // CellAttr ver=1
+        if (c === 1 && styleOv !== null) {
+          w.writeRc(0x04);
+          w.pushHandle(styleOv);
+        } else {
+          w.writeRc(0);
+        }
+        w.writeString(c === 1 ? midTxt : '');
+      }
+    }
+    w.writeBd(7.0);
+    w.writeRc(7); // BottomLeft at [0, 0, 0]
+    w.write3Bd(0.0, 0.0, 0.0);
+    w.writeBd(0.0);
+    w.writeRc(0);
+
+    const r24Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$DWGCODEPAGE', '3', 'ANSI_936',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      classesSection(['Sheet']),
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'STYLE', '70', '2',
+      '0', 'STYLE', '5', '204E', '2', '_TEL_DIM', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', 'SIMPLEX', '4', 'HZTXT',
+      '0', 'STYLE', '5', '204F', '2', 'TT_SIMHEI', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', '', '4', '',
+      '1001', 'ACAD', '1000', 'SimHei', '1071', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      w.toDxfProxy('2401', '0', 500),
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r24_sheet_cell_fit.dxf', Buffer.from(r24Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r24_sheet_cell_fit.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      // Locate vertical and horizontal blue grid lines by column/row pixel counts.
+      const colBlue = new Int32Array(w);
+      const rowBlue = new Int32Array(h);
+      let tblMinX = w;
+      let tblMaxX = -1;
+      let tblMinY = h;
+      let tblMaxY = -1;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (b > 75 && b > r + 45 && b > g + 45) {
+            colBlue[x] = (colBlue[x] ?? 0) + 1;
+            rowBlue[y] = (rowBlue[y] ?? 0) + 1;
+            if (x < tblMinX) tblMinX = x;
+            if (x > tblMaxX) tblMaxX = x;
+            if (y < tblMinY) tblMinY = y;
+            if (y > tblMaxY) tblMaxY = y;
+          }
+        }
+      }
+      const tblW = Math.max(1, tblMaxX - tblMinX + 1);
+      const tblH = Math.max(1, tblMaxY - tblMinY + 1);
+      const vLines: number[] = [];
+      let x = tblMinX;
+      while (x <= tblMaxX) {
+        if ((colBlue[x] ?? 0) > tblH * 0.5) {
+          let xEnd = x;
+          while (xEnd + 1 <= tblMaxX && (colBlue[xEnd + 1] ?? 0) > tblH * 0.5) {
+            xEnd += 1;
+          }
+          vLines.push(Math.round((x + xEnd) / 2));
+          x = xEnd + 1;
+        } else {
+          x += 1;
+        }
+      }
+      const hLines: number[] = [];
+      let y = tblMinY;
+      while (y <= tblMaxY) {
+        if ((rowBlue[y] ?? 0) > tblW * 0.5) {
+          let yEnd = y;
+          while (yEnd + 1 <= tblMaxY && (rowBlue[yEnd + 1] ?? 0) > tblW * 0.5) {
+            yEnd += 1;
+          }
+          hLines.push(Math.round((y + yEnd) / 2));
+          y = yEnd + 1;
+        } else {
+          y += 1;
+        }
+      }
+
+      const [v0 = 0, v1 = 0, v2 = 0, v3 = 0] = vLines;
+      let greenLeft = 0;
+      let greenMiddle = 0;
+      let greenRight = 0;
+      const rowGreenCounts: number[] = [0, 0, 0, 0];
+      if (vLines.length === 4 && hLines.length === 5) {
+        for (let rIdx = 0; rIdx < 4; rIdx += 1) {
+          const ry0 = (hLines[rIdx] ?? 0) + 2;
+          const ry1 = (hLines[rIdx + 1] ?? 0) - 2;
+          for (let py = ry0; py <= ry1; py += 1) {
+            for (let px = v0; px <= v3; px += 1) {
+              const i = (py * w + px) * 4;
+              const r = data[i] ?? 0;
+              const g = data[i + 1] ?? 0;
+              const b = data[i + 2] ?? 0;
+              if (g > 130 && r < 90 && b < 90) {
+                if (px >= v0 + 2 && px <= v1 - 2) {
+                  greenLeft += 1;
+                } else if (px >= v1 + 2 && px <= v2 - 2) {
+                  greenMiddle += 1;
+                  rowGreenCounts[rIdx] = (rowGreenCounts[rIdx] ?? 0) + 1;
+                } else if (px >= v2 + 2 && px <= v3 - 2) {
+                  greenRight += 1;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      return {
+        vLines,
+        hLines,
+        rowGreenCounts,
+        greenLeft,
+        greenMiddle,
+        greenRight,
+      };
+    });
+
+    expect(stats.vLines.length).toBe(4);
+    expect(stats.hLines.length).toBe(5);
+    expect(stats.greenMiddle).toBeGreaterThan(400);
+    for (const rowCount of stats.rowGreenCounts) {
+      expect(rowCount).toBeGreaterThan(60);
+    }
+    expect(stats.greenLeft).toBe(0);
+    expect(stats.greenRight).toBe(0);
+
+    // Verify Ctrl+F search indexes all 4 schedule rows cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '穿低压流体输送用焊接钢管');
+    await assertSearchHit(page, '280℃动作的常闭防烟阀');
+    await assertSearchHit(page, 'C-02A, 100X100 - 100X100');
+    await assertSearchHit(page, '空调风管防烟防火阀联动控制');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

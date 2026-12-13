@@ -327,6 +327,10 @@ impl ShxFont {
         self.glyph_bytes.contains_key(&code)
     }
 
+    pub(crate) fn glyph_codes(&self) -> impl Iterator<Item = u32> + '_ {
+        self.glyph_bytes.keys().copied()
+    }
+
     /// Evaluates a glyph code into normalized strokes (unit height = `1.0`) and horizontal advance.
     #[must_use]
     pub fn eval_glyph(&self, code: u32) -> Option<ShxGlyph> {

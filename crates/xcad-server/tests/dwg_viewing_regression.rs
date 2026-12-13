@@ -2625,7 +2625,7 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
         repo.set_layout_encoder_version("lay-r18", 3).unwrap();
     }
 
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 5);
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 7);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut upgraded_scene = None;
     let mut upgraded_version = None;
@@ -2656,8 +2656,8 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
 
     assert_eq!(
         upgraded_version,
-        Some(5),
-        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 5"
+        Some(7),
+        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
     );
     let scene = upgraded_scene.expect("R18 upgraded scene must contain TXT0 runs");
     let search = fetch_layout_search(&app, "doc-r18", "lay-r18").await;
@@ -2880,7 +2880,7 @@ async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_
         let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
         repo.set_layout_encoder_version("lay-r20", 4).unwrap();
     }
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 5);
+    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 7);
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut upgraded = None;
     while Instant::now() < deadline {
@@ -2898,7 +2898,7 @@ async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_
         let detail_json: Value =
             serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
                 .unwrap();
-        if detail_json["layouts"][0]["encoderVersion"].as_i64() == Some(5)
+        if detail_json["layouts"][0]["encoderVersion"].as_i64() == Some(7)
             && !candidate.lines.is_empty()
         {
             upgraded = Some(candidate);
@@ -2906,7 +2906,7 @@ async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let scene = upgraded.expect("R20 stale encoder_version = 4 must auto-upgrade to 5");
+    let scene = upgraded.expect("R20 stale encoder_version = 4 must auto-upgrade to 7");
     let o = scene.head.origin_f64;
     let wcs = |p: [f32; 2]| [o[0] + f64::from(p[0]), o[1] + f64::from(p[1])];
 
@@ -4061,4 +4061,387 @@ async fn r22_over_256mib_relocated_dwg_mirror_recovery_and_fail_closed_checksums
         3,
         "rejected corrupt upload must leave zero dirty DB records (expected only the 3 valid uploads)"
     );
+}
+
+fn r23_mtext_inline_shx_pair_dxf() -> String {
+    let p1 =
+        "1）暖通空调风管安装须严格按图施工：风口定位准确，支吊架间距合规，调试完成前严禁擅自改动。";
+    let p9 = "9）冷冻水与冷却水主管按DN150及PN1.6设计，穿墙套管须依据GB50243规范预埋封堵，支吊架防锈涂装须满足设计要求，试压冲洗合格后方可绝热保温，竣工前须完成风量水力平衡调试验收。";
+    let raw_mtext = format!(
+        r"\A1;{{\Fgbenor,hztxt|c134;\C7;{p1}\P2）风机盘管及新风机组就位前应核查预留孔洞尺寸与标高。\P3）空调风管采用镀锌钢板制作，咬口严密且漏风量符合规范。\P4）防火阀与排烟防火阀距墙体表面不大于200mm并设独立吊架。\P5）冷水管道最低点设泄水阀，最高点设自动排气阀并引至排水沟。\P6）管道保温层接缝须错开粘接严密，防潮层完整无破损渗漏。\P7）风管穿过变形缝两侧应设防火软接头并留足伸缩余量。\P8）机房内设备基础减振器须按荷载均匀布置并调平固定。\P{p9}}}"
+    );
+    format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n\
+         9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+         9\r\n$INSUNITS\r\n70\r\n4\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nTABLES\r\n\
+         0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+         0\r\nSTYLE\r\n2\r\nPB-AC\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n0.8\r\n50\r\n0.0\r\n3\r\ngbeitc.shx\r\n4\r\nhztxt.shx\r\n\
+         0\r\nENDTAB\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         0\r\nTEXT\r\n5\r\n2301\r\n8\r\n0\r\n7\r\nPB-AC\r\n10\r\n0.0\r\n20\r\n8600.0\r\n40\r\n169.229\r\n41\r\n0.8\r\n1\r\n一、暖通设计总说明\r\n\
+         0\r\nMTEXT\r\n5\r\n2302\r\n8\r\n0\r\n7\r\nPB-AC\r\n10\r\n0.0\r\n20\r\n8309.13\r\n40\r\n169.229\r\n41\r\n5921.613\r\n71\r\n1\r\n73\r\n1\r\n44\r\n1.0\r\n1\r\n{raw_mtext}\r\n\
+         0\r\nTEXT\r\n5\r\n2303\r\n8\r\n0\r\n7\r\nPB-AC\r\n10\r\n0.0\r\n20\r\n5213.22\r\n40\r\n169.229\r\n41\r\n0.8\r\n1\r\n二、主要空调设备参数表\r\n\
+         0\r\nLINE\r\n5\r\n2304\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n5050.0\r\n11\r\n5921.613\r\n21\r\n5050.0\r\n\
+         0\r\nLINE\r\n5\r\n2305\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n4400.0\r\n11\r\n5921.613\r\n21\r\n4400.0\r\n\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n"
+    )
+}
+
+#[tokio::test]
+async fn r23_mtext_inline_shx_pair_clears_section_and_v5_to_v6_auto_upgrades() {
+    assert_eq!(
+        CURRENT_XCF_ENCODER_VERSION, 7,
+        "R23 stale v5 caches must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let dxf = r23_mtext_inline_shx_pair_dxf();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    let assert_r23_scene_and_search = |scene: &XcfScene, search: &XcfScene, tag: &str| {
+        let oy = scene.head.origin_f64[1];
+        let mtext_ent_idx = scene
+            .entities
+            .iter()
+            .position(|e| e.handle == 0x2302)
+            .expect("R23 MTEXT handle 0x2302") as u32;
+        let mtext_texts: Vec<_> = scene
+            .texts
+            .iter()
+            .filter(|t| t.entity_idx == mtext_ent_idx)
+            .collect();
+        assert!(!mtext_texts.is_empty(), "{tag}: MTEXT must emit TXT0 runs");
+
+        let mut row_ys: Vec<f64> = Vec::new();
+        for run in &mtext_texts {
+            let bv_len = f64::from(run.basis_v[0]).hypot(f64::from(run.basis_v[1]));
+            assert!(
+                (bv_len - 169.229).abs() < 0.05,
+                "{tag}: MTEXT |basis_v| must stay 169.23, got {bv_len:.3}"
+            );
+            let font_name = std::str::from_utf8(
+                &scene.strings[run.font_off as usize..(run.font_off + run.font_len) as usize],
+            )
+            .unwrap();
+            assert_eq!(font_name, "SimHei", "{tag}: expected SimHei BigFont hint");
+            let wy = oy + f64::from(run.anchor_rte[1]);
+            assert!(
+                wy > 5400.0,
+                "{tag}: MTEXT TXT0 baseline {wy:.2} leaked into [0..5400]"
+            );
+            if row_ys.iter().all(|&y| (y - wy).abs() > 1.0) {
+                row_ys.push(wy);
+            }
+        }
+        row_ys.sort_by(|a, b| b.total_cmp(a));
+        assert_eq!(
+            row_ys.len(),
+            10,
+            "{tag}: expected strictly 10 wrapped baseline rows, got {} ({row_ys:?})",
+            row_ys.len()
+        );
+        let bottom_y = *row_ys.last().unwrap();
+        assert!(
+            (bottom_y - 5601.47).abs() < 0.5,
+            "{tag}: 10th row baseline must land near 5601.47, got {bottom_y:.3}"
+        );
+
+        let srh_oy = search.head.origin_f64[1];
+        let mut srh_chars = 0usize;
+        for sr in &search.search_runs {
+            if (sr.entity_ref & 0x00FF_FFFF) != mtext_ent_idx {
+                continue;
+            }
+            let start = sr.chr_start as usize;
+            let end = start + sr.chr_count as usize;
+            for cb in &search.char_boxes[start..end] {
+                srh_chars += 1;
+                let min_y = (srh_oy + f64::from(cb.origin_rte[1]))
+                    .min(srh_oy + f64::from(cb.origin_rte[1]) + f64::from(cb.height_v[1]));
+                assert!(
+                    min_y > 5400.0,
+                    "{tag}: MTEXT SRH0 char box min_y={min_y:.2} overlapped [0..5400]"
+                );
+            }
+        }
+        assert!(srh_chars > 200, "{tag}: expected MTEXT SRH0 char boxes");
+    };
+
+    // 1. Fresh HTTP upload path -> immediate v6 XCF1 & search.xcf clearance.
+    let up = upload_dxf(&app, "r23_mtext_inline_shx_pair.dxf", &dxf).await;
+    let model_lay = &up.layouts[0].0;
+    let fresh_scene = fetch_layout_xcf(&app, &up.doc_id, model_lay).await;
+    let fresh_search = fetch_layout_search(&app, &up.doc_id, model_lay).await;
+    assert_r23_scene_and_search(&fresh_scene, &fresh_search, "R23 fresh HTTP upload");
+
+    // 2. Stale encoder_version = 5 cache row -> requesting /xcf auto-upgrades to v6.
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r23-stale",
+        "rev-r23-stale",
+        "lay-r23-stale",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r23-stale", 5).unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_version = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r23-stale", "lay-r23-stale").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r23-stale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.texts.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_version = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        upgraded_version,
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R23 stale encoder_version = 5 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
+    );
+    let upgraded_scene = upgraded_scene.expect("R23 upgraded scene");
+    let upgraded_search = fetch_layout_search(&app, "doc-r23-stale", "lay-r23-stale").await;
+    assert_r23_scene_and_search(&upgraded_scene, &upgraded_search, "R23 v5->v6 auto-upgrade");
+}
+
+fn r24_sheet_cell_fit_dxf() -> String {
+    let mut w = DwgBitWriter::new();
+    w.write_basic_header(150.0);
+    w.write_rc(4); // sheet_ver = 4
+                   // default CellAttr ver=1: style_id (0x04) | align (0x10) | margin_ratio (0x20) | text_h (0x40) = 0x74
+    w.write_rc(1);
+    w.write_rc(0x74);
+    w.push_handle(0x204E); // _TEL_DIM
+    w.write_rc(5); // MC
+    w.write_bd(0.20); // margin_ratio
+    w.write_bd(5.0); // text_h_paper -> 750.0 world
+    for _ in 0..3 {
+        w.write_rc(1);
+        w.write_rc(1);
+        w.write_bs(7);
+        w.push_handle(0);
+        w.write_bd(0.0);
+    }
+    // TitleHeader (show=0)
+    w.write_rc(1);
+    w.write_rc(1);
+    w.write_rc(2);
+    w.write_rc(0);
+    w.write_bd(7.0);
+    w.write_rc(0);
+    w.write_rc(1);
+    w.write_bs(0);
+    w.write_rc(1);
+    w.write_rc(0);
+    w.write_string("");
+    w.write_rc(1);
+    w.write_rc(0);
+    // 1 col (43.0 * 150 = 6450.0)
+    w.write_bs(1);
+    w.write_rc(1);
+    w.write_rc(1);
+    w.write_rc(0);
+    w.write_rc(1);
+    w.write_rc(2);
+    w.write_rc(0);
+    w.write_bd(43.0);
+    // 5 rows (7.0 * 150 = 1050.0)
+    w.write_bs(5);
+    for _ in 0..5 {
+        w.write_rc(1);
+        w.write_rc(1);
+        w.write_rc(2);
+        w.write_rc(0);
+        w.write_bd(7.0);
+        w.write_rc(0);
+    }
+    w.write_bs(0); // n_merged = 0
+    for (txt, style_ov) in [
+        ("穿低压流体输送用焊接钢管(钢导管)敷设", None),
+        ("280℃动作的常闭防烟阀", None),
+        ("C-02A, 100X100 - 100X100", None),
+        ("弯通", None),
+        ("空调风管防烟防火阀联动控制", Some(0x204F)),
+    ] {
+        w.write_rc(1);
+        w.write_bs(0);
+        w.write_rc(1);
+        if let Some(sid) = style_ov {
+            w.write_rc(0x04);
+            w.push_handle(sid);
+        } else {
+            w.write_rc(0);
+        }
+        w.write_string(txt);
+    }
+    w.write_bd(7.0);
+    w.write_rc(7); // BottomLeft at [0, 0, 0] -> X=[0..6450]
+    w.write_3bd([0.0, 0.0, 0.0]);
+    w.write_bd(0.0);
+    w.write_rc(0);
+
+    format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n\
+         9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+         9\r\n$DWGCODEPAGE\r\n3\r\nANSI_936\r\n\
+         9\r\n$INSUNITS\r\n70\r\n4\r\n\
+         0\r\nENDSEC\r\n\
+         {}\
+         0\r\nSECTION\r\n2\r\nTABLES\r\n\
+         0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+         0\r\nSTYLE\r\n5\r\n204E\r\n2\r\n_TEL_DIM\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n0.8\r\n50\r\n0.0\r\n3\r\nSIMPLEX\r\n4\r\nHZTXT\r\n\
+         0\r\nSTYLE\r\n5\r\n204F\r\n2\r\nTT_SIMHEI\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n0.8\r\n50\r\n0.0\r\n3\r\n\r\n4\r\n\r\n\
+         1001\r\nACAD\r\n1000\r\nSimHei\r\n1071\r\n0\r\n\
+         0\r\nENDTAB\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         {}\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n",
+        classes_section(&[AecClassKind::Sheet]),
+        w.to_dxf_proxy("2401", "0", 500)
+    )
+}
+
+#[tokio::test]
+async fn r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades() {
+    assert_eq!(
+        CURRENT_XCF_ENCODER_VERSION, 7,
+        "R24 requires CURRENT_XCF_ENCODER_VERSION == 7 so stale v6 schedule-table caches auto-upgrade"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let dxf = r24_sheet_cell_fit_dxf();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    let assert_r24_bounds = |scene: &XcfScene, search: &XcfScene, tag: &str| {
+        let ox = scene.head.origin_f64[0];
+        let min_x = 150.0 - 5.0;
+        let max_x = 6300.0 + 5.0;
+
+        assert!(!scene.texts.is_empty(), "{tag}: expected TXT0 runs");
+        for run in &scene.texts {
+            let bv_len = f64::from(run.basis_v[0]).hypot(f64::from(run.basis_v[1]));
+            assert!(
+                (bv_len - 750.0).abs() < 0.5,
+                "{tag}: Sheet TXT0 |basis_v| must stay 750.0 (EmHeight), got {bv_len:.2}"
+            );
+        }
+        let mut glyph_strokes = 0usize;
+        for l in &scene.lines {
+            if (unpack_order_flags(l.order_and_flags) & xcad_core::LINE_FLAG_GLYPH_STROKE) == 0 {
+                continue;
+            }
+            glyph_strokes += 1;
+            let x0 = ox + f64::from(l.p0[0]);
+            let x1 = ox + f64::from(l.p1[0]);
+            assert!(
+                x0 >= min_x && x0 <= max_x && x1 >= min_x && x1 <= max_x,
+                "{tag}: glyph stroke X [{x0:.2}, {x1:.2}] crossed padded bounds [{min_x:.2}..{max_x:.2}]"
+            );
+        }
+        assert!(glyph_strokes > 20, "{tag}: expected SHX glyph strokes");
+
+        assert_eq!(search.search_runs.len(), 5, "{tag}: expected 5 SRH0 cells");
+        for sr in &search.search_runs {
+            let text = run_text(search, sr);
+            let bb = run_wcs_bbox(search, sr);
+            assert!(
+                bb[0] >= min_x && bb[2] <= max_x,
+                "{tag}: SRH0 cell {text:?} X=[{:.2}..{:.2}] overflowed padded cell [{min_x:.2}..{max_x:.2}]",
+                bb[0],
+                bb[2]
+            );
+        }
+    };
+
+    // 1. Fresh HTTP upload -> immediate v7 bounds closure.
+    let up = upload_dxf(&app, "r24_sheet_cell_fit.dxf", &dxf).await;
+    let model_lay = &up.layouts[0].0;
+    let fresh_scene = fetch_layout_xcf(&app, &up.doc_id, model_lay).await;
+    let fresh_search = fetch_layout_search(&app, &up.doc_id, model_lay).await;
+    assert_r24_bounds(&fresh_scene, &fresh_search, "R24 fresh HTTP upload");
+
+    // 2. Stale encoder_version = 6 cache row -> /xcf auto-upgrades to v7.
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r24-stale",
+        "rev-r24-stale",
+        "lay-r24-stale",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r24-stale", 6).unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_version = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r24-stale", "lay-r24-stale").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r24-stale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(7) && !candidate.texts.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_version = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    assert_eq!(
+        upgraded_version,
+        Some(7),
+        "R24 stale encoder_version = 6 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
+    );
+    let upgraded_scene = upgraded_scene.expect("R24 upgraded scene");
+    let upgraded_search = fetch_layout_search(&app, "doc-r24-stale", "lay-r24-stale").await;
+    assert_r24_bounds(&upgraded_scene, &upgraded_search, "R24 v6->v7 auto-upgrade");
 }

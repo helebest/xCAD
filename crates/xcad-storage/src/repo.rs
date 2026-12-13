@@ -12,11 +12,15 @@ use unicode_normalization::UnicodeNormalization;
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
-/// Current XCF geometric encoder version (`5`: world-scale adaptive `SPLINE` / `CIRCLE` / `ARC` /
-/// `ELLIPSE` tessellation with `$INSUNITS` mm scaling and block spline caching, `2000`-period
+/// Current XCF geometric encoder version (`7`: `Sheet` schedule-table style-aware per-line cell
+/// text advance fitting after `%%` decoding, `snapshot_doc.style_meta` propagation, and `Sheet`
+/// `EmHeight` text registration; `6` added `MTEXT` inline `\F` / `primary,bigfont` SHX pair
+/// resolution without TrueType Cap-Height inflation and Tier-2 standard Chinese BigFont compact
+/// fullwidth punctuation `80/127 H` alignment; `5` added world-scale adaptive `SPLINE`/`CIRCLE`/
+/// `ARC`/`ELLIPSE` tessellation with `$INSUNITS` mm scaling, block spline caching, `2000`-period
 /// dash guard, and Stage 8 post-`f32` RTE sliver elision with isolated `1-ULP` micro-entity
 /// nudging; `4` added CJK/BigFont/GB-narrow & TrueType Cap-Height typography metrics).
-pub const CURRENT_XCF_ENCODER_VERSION: i64 = 5;
+pub const CURRENT_XCF_ENCODER_VERSION: i64 = 7;
 
 /// Default number of read-only SQLite WAL connections in `StorageRepo`'s read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 16;
