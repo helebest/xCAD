@@ -3564,6 +3564,7 @@ function handleOpenMeasureCalibration(): void {
     selectedRec?.space ??
     hoverMeasureSpace.value ??
     lastSceneRec?.space ??
+    calibrationTargetSpace.value ??
     defaultLayoutMeasureSpace.value;
   measureCalibrationOpen.value = true;
 }
@@ -6709,7 +6710,20 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  if (ev.key === 'Enter' && markupActive.value && hasMarkupDraft.value) {
+  const isInteractiveActionTarget =
+    ev.target instanceof Element &&
+    Boolean(
+      ev.target.closest(
+        'button, a, summary, [role="button"], [role="switch"], [role="tab"], [role="radio"], [role="checkbox"]',
+      ),
+    );
+
+  if (
+    ev.key === 'Enter' &&
+    !isInteractiveActionTarget &&
+    markupActive.value &&
+    hasMarkupDraft.value
+  ) {
     if (commitMultiVertexMarkupDraft()) {
       ev.preventDefault();
     }
@@ -6736,7 +6750,12 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  if (ev.key === 'Enter' && measureActive.value && !twoPointCalActive.value) {
+  if (
+    ev.key === 'Enter' &&
+    !isInteractiveActionTarget &&
+    measureActive.value &&
+    !twoPointCalActive.value
+  ) {
     if (commitMultiVertexMeasureDraft()) {
       ev.preventDefault();
     }
@@ -7975,7 +7994,7 @@ onUnmounted(() => {
         :visible="markupsVisible"
         :draft="markupDraftOverlay"
         :markup-version="markupVersion"
-        :inline-editor="inlineMarkupOverlayProp"
+        :inline-editor="activeView === 'workbench' ? inlineMarkupOverlayProp : null"
         :get-viewport-clip-polygon-wcs="getViewportClipPolygonWcs"
         :remote-cursors="remoteCursorsList"
         :remote-grip-ghosts="remoteGripGhostsList"
