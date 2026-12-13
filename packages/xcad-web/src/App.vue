@@ -431,11 +431,10 @@ const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
 const snapBaseSpace = ref<MeasureSpaceDescriptor | null>(null);
 
-watch(snapBasePoint, (bp) => {
-  if (!bp) {
-    snapBaseSpace.value = null;
-  }
-});
+function setSnapBase(pt: WorldCoords | null, space: MeasureSpaceDescriptor | null = null): void {
+  snapBasePoint.value = pt;
+  snapBaseSpace.value = pt ? space : null;
+}
 
 // Precision measurement state (M3c: M-01..M-08)
 const DEFAULT_MODEL_SPACE: MeasureSpaceDescriptor = {
@@ -1209,7 +1208,7 @@ function clearMeasureDraft(): void {
   draftSpace.value = null;
   lockedViewportId.value = null;
   if (measureActive.value) {
-    snapBasePoint.value = null;
+    setSnapBase(null);
     redrawSnapOverlay();
   }
 }
@@ -1219,7 +1218,7 @@ function clearTwoPointCalState(): void {
   twoPointCalPointsWorld.value = [];
   twoPointCalSpace.value = null;
   lockedViewportId.value = null;
-  snapBasePoint.value = null;
+  setSnapBase(null);
   redrawSnapOverlay();
 }
 
@@ -3903,7 +3902,7 @@ function undoMeasureDraftVertex(): boolean {
     if (twoPointCalPointsWorld.value.length === 0) {
       twoPointCalSpace.value = null;
       lockedViewportId.value = null;
-      snapBasePoint.value = null;
+      setSnapBase(null);
     }
     redrawSnapOverlay();
     return true;
@@ -3913,9 +3912,12 @@ function undoMeasureDraftVertex(): boolean {
     if (draftPointsWorld.value.length === 0) {
       draftSpace.value = null;
       lockedViewportId.value = null;
-      snapBasePoint.value = null;
+      setSnapBase(null);
     } else {
-      snapBasePoint.value = draftPointsWorld.value[draftPointsWorld.value.length - 1] ?? null;
+      setSnapBase(
+        draftPointsWorld.value[draftPointsWorld.value.length - 1] ?? null,
+        draftSpace.value,
+      );
     }
     refreshActiveSnap();
     redrawSnapOverlay();
@@ -4038,8 +4040,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
       }
       twoPointCalPointsWorld.value = [snappedWorld];
-      snapBasePoint.value = snappedWorld;
-      snapBaseSpace.value = twoPointCalSpace.value;
+      setSnapBase(snappedWorld, twoPointCalSpace.value);
       refreshActiveSnap();
       return;
     }
@@ -4070,8 +4071,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
-        snapBaseSpace.value = draftSpace.value;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -4090,8 +4090,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
-        snapBaseSpace.value = draftSpace.value;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -4099,8 +4098,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       const prev = draftPointsWorld.value[draftPointsWorld.value.length - 1]!;
       if (Math.hypot(snappedWorld.x - prev.x, snappedWorld.y - prev.y) < 1e-6) return;
       draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
-      snapBasePoint.value = snappedWorld;
-      snapBaseSpace.value = draftSpace.value;
+      setSnapBase(snappedWorld, draftSpace.value);
       refreshActiveSnap();
       return;
     }
@@ -4126,8 +4124,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
-        snapBaseSpace.value = draftSpace.value;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -4149,8 +4146,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         return;
       }
       draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
-      snapBasePoint.value = snappedWorld;
-      snapBaseSpace.value = draftSpace.value;
+      setSnapBase(snappedWorld, draftSpace.value);
       refreshActiveSnap();
       return;
     }
@@ -4205,8 +4201,7 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        snapBasePoint.value = snappedWorld;
-        snapBaseSpace.value = draftSpace.value;
+        setSnapBase(snappedWorld, draftSpace.value);
         refreshActiveSnap();
         return;
       }
@@ -4502,7 +4497,7 @@ function setSnapEnabled(next: boolean): void {
     viewer.setSnapEnabled(next);
   }
   if (!next) {
-    snapBasePoint.value = null;
+    setSnapBase(null);
     activeSnapResult.value = null;
     redrawSnapOverlay();
   } else {
@@ -4530,8 +4525,7 @@ function setSnapAperturePx(next: number): void {
 }
 
 function clearSnapBasePoint(): void {
-  snapBasePoint.value = null;
-  snapBaseSpace.value = null;
+  setSnapBase(null);
   refreshActiveSnap();
   redrawSnapOverlay();
 }
@@ -4970,10 +4964,11 @@ function handleCanvasClick(ev: MouseEvent): void {
       showMeasureNotice('已锁定当前视口，请在视口边界内继续拾取（Esc 取消）');
       return;
     }
-    snapBasePoint.value = candidateBase;
-    snapBaseSpace.value =
+    setSnapBase(
+      candidateBase,
       draftSpace.value ??
-      resolveUnlockedSpaceAtWorld(rawWorld, candidateBase, freshHit?.viewportId ?? null);
+        resolveUnlockedSpaceAtWorld(rawWorld, candidateBase, freshHit?.viewportId ?? null),
+    );
     pointerWorld.value = rawWorld;
     refreshActiveSnap();
     redrawSnapOverlay();
@@ -5451,8 +5446,7 @@ function resetSearchForSceneChange(): void {
   activeSearchIndex.value = -1;
   searchIndexError.value = null;
   activeSnapResult.value = null;
-  snapBasePoint.value = null;
-  snapBaseSpace.value = null;
+  setSnapBase(null);
   clearMeasureDraft();
   clearTwoPointCalState();
   twoPointPending.value = null;
@@ -6524,9 +6518,10 @@ function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null
     uploadDialogOpen.value ||
     measureCalibrationOpen.value ||
     clearMarkupsDialogOpen.value ||
-    printCropActive.value
+    printCropActive.value ||
+    Boolean(inlineMarkupEditor.value)
   ) {
-    // Retain displaced panel across temporary modal dialogs / print crop so it restores when the modal closes.
+    // Retain displaced panel across temporary modal dialogs / print crop / inline markup text editor.
     mobileDisplacedPanel.value = restore;
     return;
   }
@@ -6625,9 +6620,16 @@ watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
 });
 
 watch(
-  [printDialogOpen, uploadDialogOpen, measureCalibrationOpen, clearMarkupsDialogOpen, printCropActive],
-  ([printOpen, uploadOpen, calOpen, clearOpen, cropActive]) => {
-    if (printOpen || uploadOpen || calOpen || clearOpen || cropActive) return;
+  [
+    printDialogOpen,
+    uploadDialogOpen,
+    measureCalibrationOpen,
+    clearMarkupsDialogOpen,
+    printCropActive,
+    inlineMarkupEditor,
+  ],
+  ([printOpen, uploadOpen, calOpen, clearOpen, cropActive, inlineEditor]) => {
+    if (printOpen || uploadOpen || calOpen || clearOpen || cropActive || inlineEditor) return;
     if (mobileDisplacedPanel.value === null || snapPopoverOpen.value) return;
     void nextTick(() => {
       if (
@@ -6638,6 +6640,7 @@ watch(
         !measureCalibrationOpen.value &&
         !clearMarkupsDialogOpen.value &&
         !printCropActive.value &&
+        !inlineMarkupEditor.value &&
         !hasOpenModalDialog()
       ) {
         const toRestore = mobileDisplacedPanel.value;

@@ -538,13 +538,13 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     await panel.get('[data-testid="osnap-mode-perpendicular"]').trigger('focus');
     expect(descBar.text()).toContain('垂足');
 
-    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true, tabindex=0) + restore banner
+    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true, tabindex=-1 keeping toolbar 1 Tab stop) + restore banner
     await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
     expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_CENTER]);
     await panel.setProps({ mask: SNAP_MASK_CENTER });
     expect(soloCenter.text().trim()).toBe('恢复');
     expect(soloCenter.attributes('aria-pressed')).toBe('true');
-    expect(soloCenter.attributes('tabindex')).toBe('0');
+    expect(soloCenter.attributes('tabindex')).toBe('-1');
     expect(panel.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
     await soloCenter.trigger('click');
     expect(panel.emitted('update:mask')?.[1]).toEqual([recommended]);
@@ -1460,7 +1460,8 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(appSrc).toMatch(/function handleExitCompareOverlay\(\): void \{[\s\S]*?clearMobileDisplacedIf\('compare'\);/);
     expect(appSrc).toMatch(/function exitMeasureMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('measure'\);/);
     expect(appSrc).toMatch(/function exitMarkupMode\(\): void \{[\s\S]*?clearMobileDisplacedIf\('markup'\);/);
-    expect(appSrc).toMatch(/watch\(\s*\[printDialogOpen, uploadDialogOpen, measureCalibrationOpen, clearMarkupsDialogOpen, printCropActive\]/);
+    expect(appSrc).toMatch(/watch\(\s*\[\s*printDialogOpen,\s*uploadDialogOpen,\s*measureCalibrationOpen,\s*clearMarkupsDialogOpen,\s*printCropActive,\s*inlineMarkupEditor,?\s*\]/);
+    expect(appSrc).toContain('function setSnapBase(pt: WorldCoords | null, space: MeasureSpaceDescriptor | null = null): void {');
     expect(appSrc).toContain('function evictSearchIndexKey(key: string): void {');
     expect(appSrc).toContain('function dismissNarrowSnapPopoverOnCapture(): void {');
     expect(appSrc).toContain('!searchIndexLoadedKeys.has(activeSceneKey.value ?? \'\')');

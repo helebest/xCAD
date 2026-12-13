@@ -679,7 +679,7 @@ function tileSoloClasses(bit: number): string {
                   </label>
                   <button
                     type="button"
-                    :tabindex="isSoloActive(mode.bit) ? 0 : -1"
+                    tabindex="-1"
                     :aria-pressed="isSoloActive(mode.bit) ? 'true' : undefined"
                     :aria-label="
                       isSoloActive(mode.bit) ? '恢复独享前的捕捉模式' : `仅启用${mode.label}`
@@ -690,6 +690,7 @@ function tileSoloClasses(bit: number): string {
                     class="inline-flex items-center justify-center min-w-7 min-h-[30px] max-[640px]:min-h-[34px] [@media(pointer:coarse)]:min-h-[38px] px-1.5 border-l border-border-subtle rounded-none rounded-r-[5px] text-meta transition-opacity duration-100 ease-out motion-reduce:transition-none shrink-0 cursor-pointer hover:bg-surface-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent"
                     :class="tileSoloClasses(mode.bit)"
                     :data-testid="`btn-osnap-solo-${mode.id}`"
+                    @keydown="handleModeKeydown($event, mode)"
                     @click.stop="handleSolo(mode.bit)"
                   >
                     {{ isSoloActive(mode.bit) ? '恢复' : '仅' }}
