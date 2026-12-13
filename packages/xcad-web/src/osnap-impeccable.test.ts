@@ -114,21 +114,43 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     });
     expect(settingsBtn.attributes('aria-expanded')).toBe('true');
 
-    // Renders single shared SnapSettingsPanel inside osnap-popover (with topbar-aware max-height, tooltip switch & upcoming controls)
+    // Renders single shared SnapSettingsPanel outside the bordered snap-control-capsule pill (no nested-cards / broken backdrop-blur)
+    const capsulePill = wrapper.get('[data-testid="snap-control-capsule"]');
     const popover = wrapper.get('[data-testid="osnap-popover"]');
+    expect(capsulePill.element.contains(popover.element)).toBe(false);
     expect(popover.attributes('id')).toBe('osnap-popover');
+    const popoverContent = wrapper.get('[data-popover-content="true"]');
+    expect(popoverContent.attributes('aria-labelledby')).toBe('snap-settings-title');
+    expect(popoverContent.classes()).toContain('rounded-lg');
+
     const embeddedPanel = popover.get('[data-testid="snap-settings-panel"]');
     expect(embeddedPanel.classes().join(' ')).toContain(
-      'max-h-[min(480px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
     expect(popover.find('[data-testid="snap-tooltip-switch"]').exists()).toBe(true);
     expect(popover.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
     expect(popover.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(true);
 
-    // Focus automatically moves into the opened popover
+    // Switch ARIA & Slider aria-valuetext
+    const endpointSwitch = popover.get('[data-testid="osnap-mode-endpoint"]');
+    expect(endpointSwitch.attributes('aria-checked')).toBe('true');
+    expect(endpointSwitch.attributes('aria-label')).toBeUndefined();
+    expect(popover.get('[data-testid="osnap-aperture-slider"]').attributes('aria-valuetext')).toBe(
+      '12 px',
+    );
+
+    // Focus deterministically lands on snap-master-switch (NOT btn-osnap-select-all)
     await nextTick();
-    const activeEl = document.activeElement;
-    expect(activeEl && popover.element.contains(activeEl)).toBe(true);
+    expect(document.activeElement).toBe(popover.get('[data-testid="snap-master-switch"]').element);
+
+    // Modal <dialog open> shields Escape so background popover does not steal Escape from modal dialogs
+    const modal = document.createElement('dialog');
+    modal.setAttribute('open', '');
+    document.body.appendChild(modal);
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+    await nextTick();
+    expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    modal.remove();
 
     // Tooltip switch emits update:showTooltip
     await popover.get('[data-testid="snap-tooltip-switch"]').setValue(false);
@@ -191,11 +213,18 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
     expect(standbyPanel.attributes('data-standby')).toBe('true');
     expect(standbyPanel.classes().join(' ')).toContain(
-      'max-h-[min(220px,calc(40dvh-56px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(360px,calc(50dvh-180px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
 
+    // Pre-toggling off in standby confirms 已关闭 / 关 visibly while remaining non-amber
+    await wrapper.setProps({ enabled: false, hasActiveDrawing: false });
+    expect(toggleBtn.attributes('data-standby')).toBe('true');
+    expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
+    expect(fullStatus.text()).toBe('已关闭');
+    expect(compactStatus.text()).toBe('关');
+
     await toggleBtn.trigger('click');
-    expect(wrapper.emitted('update:enabled')?.[0]).toEqual([false]);
+    expect(wrapper.emitted('update:enabled')?.[0]).toEqual([true]);
 
     wrapper.unmount();
   });
@@ -215,6 +244,8 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     });
     const statusCapsule = bar.get('[data-testid="status-capsule"]');
     expect(statusCapsule.classes()).toContain('overflow-hidden');
+    expect(statusCapsule.classes()).toContain('min-h-[38px]');
+    expect(statusCapsule.classes()).toContain('max-[640px]:min-h-[34px]');
     expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('truncate');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
     expect(bar.get('[data-testid="snap-kind-badge"]').classes()).toContain('max-[480px]:hidden');

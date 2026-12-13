@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { RiArrowUpSLine, RiCrosshair2Line } from '@remixicon/vue';
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import SnapSettingsPanel from './SnapSettingsPanel.vue';
 import { Button, IconButton } from './ui/button';
@@ -15,12 +15,14 @@ const props = withDefaults(
     showTooltip?: boolean;
     hasBasePoint?: boolean;
     hasActiveDrawing?: boolean;
+    hasRightPanelOpen?: boolean;
     open?: boolean | null;
   }>(),
   {
     showTooltip: true,
     hasBasePoint: false,
     hasActiveDrawing: true,
+    hasRightPanelOpen: false,
     open: null,
   },
 );
@@ -35,9 +37,25 @@ const emit = defineEmits<{
   'clear-base-point': [];
 }>();
 
-const capsuleRef = ref<HTMLElement | null>(null);
+const capsuleHostRef = ref<HTMLElement | null>(null);
 const popoverRootRef = ref<HTMLElement | null>(null);
 const internalOpen = ref(false);
+const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
+
+function handleWindowResize(): void {
+  if (typeof window !== 'undefined') {
+    viewportWidth.value = window.innerWidth;
+  }
+}
+
+onMounted(() => {
+  handleWindowResize();
+  window.addEventListener('resize', handleWindowResize, { passive: true });
+});
+
+onUnmounted(() => {
+  window.removeEventListener('resize', handleWindowResize);
+});
 
 const popoverOpen = computed<boolean>({
   get: () => (props.open !== null ? props.open : internalOpen.value),
@@ -55,18 +73,27 @@ const isStandby = computed(() => !props.hasActiveDrawing);
 const showAmberActive = computed(() => props.hasActiveDrawing && props.enabled);
 
 const fullStatusText = computed(() => {
+  if (!props.enabled) return '已关闭';
   if (isStandby.value) return '待机';
-  return props.enabled ? `已开启 ${activeModeCount.value} 项` : '已关闭';
+  return `已开启 ${activeModeCount.value} 项`;
 });
 
 const compactStatusText = computed(() => {
+  if (!props.enabled) return '关';
   if (isStandby.value) return '待机';
-  return props.enabled ? `${activeModeCount.value}/7` : '关';
+  return `${activeModeCount.value}/7`;
+});
+
+const popoverCollisionPadding = computed(() => {
+  if (props.hasRightPanelOpen && viewportWidth.value >= 900) {
+    return { top: 68, bottom: 12, left: 80, right: 368 };
+  }
+  return { top: 68, bottom: 12, left: 76, right: 12 };
 });
 
 function focusSettingsTrigger(): void {
   void nextTick(() => {
-    const trigger = capsuleRef.value?.querySelector(
+    const trigger = capsuleHostRef.value?.querySelector(
       '[data-testid="btn-osnap-settings"]',
     ) as HTMLElement | null;
     trigger?.focus();
@@ -83,106 +110,114 @@ function handleCloseFromPanel(): void {
   focusSettingsTrigger();
 }
 
-watch(popoverOpen, (isOpen) => {
-  if (!isOpen) return;
-  void nextTick(() => {
-    const root = popoverRootRef.value;
-    if (!root) return;
-    if (document.activeElement && root.contains(document.activeElement)) return;
-    const firstControl =
-      (root.querySelector('[data-testid="snap-master-switch"]') as HTMLElement | null) ??
-      (root.querySelector('input:not([disabled]), button:not([disabled])') as HTMLElement | null);
-    firstControl?.focus();
-  });
-});
+watch(
+  [popoverOpen, popoverRootRef],
+  ([isOpen, root]) => {
+    if (!isOpen || !root) return;
+    void nextTick(() => {
+      const currentRoot = popoverRootRef.value;
+      if (!currentRoot || !popoverOpen.value) return;
+      const firstControl =
+        (currentRoot.querySelector('[data-testid="snap-master-switch"]') as HTMLElement | null) ??
+        (currentRoot.querySelector('input:not([disabled]), button:not([disabled])') as HTMLElement | null);
+      firstControl?.focus();
+    });
+  },
+  { flush: 'post' },
+);
 </script>
 
 <template>
-  <div
-    ref="capsuleRef"
-    class="pointer-events-auto shrink-0 inline-flex items-center gap-0.5 p-1 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:p-0.5"
-    data-testid="snap-control-capsule"
-  >
-    <Button
-      :variant="isStandby ? 'subtle' : 'ghost'"
-      :active-tone="isStandby ? 'accent' : 'focus'"
-      size="md"
-      :pressed="enabled"
-      :data-standby="isStandby ? 'true' : undefined"
-      aria-label="对象捕捉 (F3)"
-      class="min-h-7 px-2 py-0.5 gap-1.5"
-      data-testid="btn-osnap-toggle"
-      @click="emit('update:enabled', !enabled)"
+  <div ref="capsuleHostRef" class="pointer-events-auto shrink-0 inline-flex items-center">
+    <div
+      class="inline-flex items-center gap-0.5 p-1 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:p-0.5"
+      data-testid="snap-control-capsule"
     >
-      <RiCrosshair2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-      <span class="max-[640px]:hidden">捕捉</span>
-      <span
-        class="font-mono text-meta tabular-nums max-[1025px]:hidden"
-        :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
-        data-testid="osnap-status-text"
+      <Button
+        :variant="isStandby ? 'subtle' : 'ghost'"
+        :active-tone="isStandby ? 'accent' : 'focus'"
+        size="md"
+        :pressed="enabled"
+        :data-standby="isStandby ? 'true' : undefined"
+        aria-label="对象捕捉 (F3)"
+        class="min-h-7 px-2 py-0.5 gap-1.5"
+        data-testid="btn-osnap-toggle"
+        @click="emit('update:enabled', !enabled)"
       >
-        {{ fullStatusText }}
-      </span>
-      <span
-        class="hidden max-[1025px]:inline font-mono text-meta tabular-nums"
-        :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
-        data-testid="osnap-status-compact"
-      >
-        {{ compactStatusText }}
-      </span>
-      <span
-        class="font-mono text-meta tabular-nums"
-        :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
-      >
-        F3
-      </span>
-    </Button>
-
-    <ToolbarSeparator class="h-[14px]" />
-
-    <Popover
-      v-model:open="popoverOpen"
-      side="top"
-      align="end"
-      :side-offset="8"
-      content-class="w-[300px] max-w-[calc(100vw-24px)] p-0 overflow-hidden"
-      @escape-close="handleEscapeClose"
-    >
-      <template #trigger>
-        <IconButton
-          label="捕捉模式设置"
-          :aria-expanded="popoverOpen ? 'true' : 'false'"
-          aria-controls="osnap-popover"
-          aria-haspopup="dialog"
-          class="min-w-7 min-h-7"
-          data-testid="btn-osnap-settings"
+        <RiCrosshair2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <span class="max-[640px]:hidden">捕捉</span>
+        <span
+          class="font-mono text-meta tabular-nums max-[1025px]:hidden"
+          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
+          data-testid="osnap-status-text"
         >
-          <RiArrowUpSLine
-            class="w-[15px] h-[15px] shrink-0 transition-transform duration-150 ease-out motion-reduce:transition-none"
-            :class="popoverOpen ? 'rotate-180' : ''"
-            aria-hidden="true"
-          />
-        </IconButton>
-      </template>
+          {{ fullStatusText }}
+        </span>
+        <span
+          class="hidden max-[1025px]:inline font-mono text-meta tabular-nums"
+          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
+          data-testid="osnap-status-compact"
+        >
+          {{ compactStatusText }}
+        </span>
+        <span
+          class="font-mono text-meta tabular-nums"
+          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
+        >
+          F3
+        </span>
+      </Button>
 
-      <div id="osnap-popover" ref="popoverRootRef" class="flex flex-col" data-testid="osnap-popover">
-        <SnapSettingsPanel
-          embedded
-          :standby="isStandby"
-          :open="popoverOpen"
-          :enabled="enabled"
-          :mask="mask"
-          :aperture-px="aperturePx"
-          :show-tooltip="Boolean(showTooltip)"
-          :has-base-point="Boolean(hasBasePoint)"
-          @close="handleCloseFromPanel"
-          @update:enabled="emit('update:enabled', $event)"
-          @update:mask="emit('update:mask', $event)"
-          @update:aperture-px="emit('update:aperturePx', $event)"
-          @update:show-tooltip="emit('update:showTooltip', $event)"
-          @clear-base-point="emit('clear-base-point')"
-        />
-      </div>
-    </Popover>
+      <ToolbarSeparator class="h-[14px]" />
+
+      <Popover
+        v-model:open="popoverOpen"
+        side="top"
+        align="end"
+        :side-offset="8"
+        :collision-padding="popoverCollisionPadding"
+        :portal-to="capsuleHostRef"
+        aria-labelledby="snap-settings-title"
+        :prevent-open-auto-focus="true"
+        content-class="w-[300px] max-w-[calc(100vw-88px)] p-0 rounded-lg overflow-hidden"
+        @escape-close="handleEscapeClose"
+      >
+        <template #trigger>
+          <IconButton
+            label="捕捉模式设置"
+            :aria-expanded="popoverOpen ? 'true' : 'false'"
+            aria-controls="osnap-popover"
+            aria-haspopup="dialog"
+            class="min-w-7 min-h-7"
+            data-testid="btn-osnap-settings"
+          >
+            <RiArrowUpSLine
+              class="w-[15px] h-[15px] shrink-0 transition-transform duration-150 ease-out motion-reduce:transition-none"
+              :class="popoverOpen ? 'rotate-180' : ''"
+              aria-hidden="true"
+            />
+          </IconButton>
+        </template>
+
+        <div id="osnap-popover" ref="popoverRootRef" class="flex flex-col" data-testid="osnap-popover">
+          <SnapSettingsPanel
+            embedded
+            :standby="isStandby"
+            :open="popoverOpen"
+            :enabled="enabled"
+            :mask="mask"
+            :aperture-px="aperturePx"
+            :show-tooltip="Boolean(showTooltip)"
+            :has-base-point="Boolean(hasBasePoint)"
+            @close="handleCloseFromPanel"
+            @update:enabled="emit('update:enabled', $event)"
+            @update:mask="emit('update:mask', $event)"
+            @update:aperture-px="emit('update:aperturePx', $event)"
+            @update:show-tooltip="emit('update:showTooltip', $event)"
+            @clear-base-point="emit('clear-base-point')"
+          />
+        </div>
+      </Popover>
+    </div>
   </div>
 </template>

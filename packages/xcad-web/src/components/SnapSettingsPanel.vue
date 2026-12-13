@@ -69,8 +69,8 @@ function handleClearAll(): void {
       embedded
         ? {
             class: standby
-              ? 'flex flex-col max-h-[min(220px,calc(40dvh-56px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden'
-              : 'flex flex-col max-h-[min(480px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden',
+              ? 'flex flex-col max-h-[min(360px,calc(50dvh-180px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden'
+              : 'flex flex-col max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden',
             'data-standby': standby ? 'true' : undefined,
             'data-testid': 'snap-settings-panel',
           }
@@ -194,7 +194,6 @@ function handleClearAll(): void {
             </span>
             <Switch
               :model-value="isModeEnabled(mode.bit)"
-              :aria-label="mode.label"
               :data-testid="`osnap-mode-${mode.id}`"
               @update:model-value="toggleMode(mode.bit, $event)"
             />
@@ -279,6 +278,7 @@ function handleClearAll(): void {
               :decimals="0"
               class="w-full"
               aria-label="靶框捕捉半径"
+              :aria-valuetext="`${aperturePx} px`"
               data-testid="osnap-aperture-slider"
               @update:model-value="emit('update:aperturePx', $event)"
             />

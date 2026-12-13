@@ -8381,6 +8381,7 @@ onUnmounted(() => {
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
       :has-active-drawing="Boolean(activeDrawing)"
+      :has-right-panel-open="Boolean(activeWorkbenchPanel || measureActive || markupActive)"
       :snap-settings-open="snapPopoverOpen"
       @toggle-snap="setSnapEnabled"
       @update:snap-settings-open="handleSnapSettingsOpenUpdate"

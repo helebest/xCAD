@@ -20,6 +20,7 @@ const props = withDefaults(
     snapShowTooltip?: boolean;
     hasSnapBasePoint?: boolean;
     hasActiveDrawing?: boolean;
+    hasRightPanelOpen?: boolean;
     snapSettingsOpen?: boolean | null;
   }>(),
   {
@@ -33,6 +34,7 @@ const props = withDefaults(
     snapShowTooltip: true,
     hasSnapBasePoint: false,
     hasActiveDrawing: true,
+    hasRightPanelOpen: false,
     snapSettingsOpen: null,
   },
 );
@@ -69,7 +71,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
     data-testid="bottom-status-row"
   >
     <footer
-      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 overflow-hidden px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
+      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 min-h-[38px] overflow-hidden px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule max-[640px]:min-h-[34px] max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1"
       data-testid="status-capsule"
     >
       <span
@@ -151,6 +153,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       :show-tooltip="Boolean(props.snapShowTooltip)"
       :has-base-point="Boolean(props.hasSnapBasePoint)"
       :has-active-drawing="Boolean(props.hasActiveDrawing)"
+      :has-right-panel-open="Boolean(props.hasRightPanelOpen)"
       :open="props.snapSettingsOpen"
       @update:enabled="emit('toggle-snap', $event)"
       @update:open="handleSnapOpenChange"
