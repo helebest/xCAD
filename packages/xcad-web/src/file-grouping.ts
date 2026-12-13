@@ -128,6 +128,11 @@ export function hasCadMagicSignature(bytes: Uint8Array): boolean {
     }
   }
 
+  const parseGroupCode = (rawLine: string): number | null => {
+    const trimmed = rawLine.trim();
+    return /^[+-]?\d+$/.test(trimmed) ? Number.parseInt(trimmed, 10) : null;
+  };
+
   const lines = text.split(/\r\n|\n|\r/);
   let idx = 0;
   // Skip leading blank lines
@@ -135,13 +140,13 @@ export function hasCadMagicSignature(bytes: Uint8Array): boolean {
     idx += 1;
   }
   // Skip leading DXF `999` comment code/value pairs
-  while (idx + 1 < lines.length && lines[idx]!.trim() === '999') {
+  while (idx + 1 < lines.length && parseGroupCode(lines[idx]!) === 999) {
     idx += 2;
   }
   if (idx + 1 >= lines.length) return false;
-  const groupCode = lines[idx]!.trim();
+  const groupCode = parseGroupCode(lines[idx]!);
   const groupValue = lines[idx + 1]!.trim().toUpperCase();
-  return groupCode === '0' && (groupValue === 'SECTION' || groupValue === 'EOF');
+  return groupCode === 0 && (groupValue === 'SECTION' || groupValue === 'EOF');
 }
 
 /**

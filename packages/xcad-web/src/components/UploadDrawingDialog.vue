@@ -106,27 +106,6 @@ function normalizeRasterBasename(name: string): string {
   return name.replace(/^.*[/\\]/, '').normalize('NFC').trim().toLowerCase();
 }
 
-function reconcileRasterDuplicateConflicts(list: UploadQueueEntry[]): void {
-  const seenQueuedBasenames = new Set<string>();
-  for (const entry of list) {
-    if (entry.kind !== 'raster') continue;
-    if (entry.status !== 'queued' && !(entry.status === 'invalid' && entry.invalidReason === 'duplicate')) {
-      continue;
-    }
-    const normName = normalizeRasterBasename(entry.file.name);
-    if (seenQueuedBasenames.has(normName)) {
-      entry.status = 'invalid';
-      entry.invalidReason = 'duplicate';
-      entry.errorText = '存在同名配图冲突，请仅保留一份';
-    } else {
-      seenQueuedBasenames.add(normName);
-      entry.status = 'queued';
-      entry.invalidReason = null;
-      entry.errorText = null;
-    }
-  }
-}
-
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -180,22 +159,51 @@ async function appendFiles(files: File[]): Promise<void> {
         detail: null,
       });
     }
+    const existingQueuedBasenames = new Set(
+      queue.value
+        .filter((item) => item.kind === 'raster' && item.status === 'queued')
+        .map((item) => normalizeRasterBasename(item.file.name)),
+    );
     for (const file of rasterFiles) {
       const oversized = file.size > MAX_COMPANION_RASTER_BYTES;
+      if (oversized) {
+        nextEntries.push({
+          id: `upload-${++entrySeq}`,
+          file,
+          kind: 'raster',
+          status: 'invalid',
+          invalidReason: 'size',
+          errorText: '超过 32 MB 配图大小限制',
+          detail: null,
+        });
+        continue;
+      }
+      const normName = normalizeRasterBasename(file.name);
+      if (existingQueuedBasenames.has(normName)) {
+        nextEntries.push({
+          id: `upload-${++entrySeq}`,
+          file,
+          kind: 'raster',
+          status: 'invalid',
+          invalidReason: 'duplicate',
+          errorText: '存在同名配图冲突，请仅保留一份',
+          detail: null,
+        });
+        continue;
+      }
+      existingQueuedBasenames.add(normName);
       nextEntries.push({
         id: `upload-${++entrySeq}`,
         file,
         kind: 'raster',
-        status: oversized ? 'invalid' : 'queued',
-        invalidReason: oversized ? 'size' : null,
-        errorText: oversized ? '超过 32 MB 配图大小限制' : null,
+        status: 'queued',
+        invalidReason: null,
+        errorText: null,
         detail: null,
       });
     }
 
-    const merged = [...queue.value, ...nextEntries];
-    reconcileRasterDuplicateConflicts(merged);
-    queue.value = merged;
+    queue.value = [...queue.value, ...nextEntries];
   } finally {
     if (gen === dialogSessionGen) {
       pendingInspectCount.value = Math.max(0, pendingInspectCount.value - 1);
@@ -243,8 +251,23 @@ function handleDropzoneDrop(event: DragEvent): void {
 
 function removeEntry(id: string): void {
   if (isUploading.value) return;
+  const removed = queue.value.find((item) => item.id === id);
   const remaining = queue.value.filter((item) => item.id !== id);
-  reconcileRasterDuplicateConflicts(remaining);
+  if (removed && removed.kind === 'raster' && removed.status === 'queued') {
+    const removedNorm = normalizeRasterBasename(removed.file.name);
+    const nextCandidate = remaining.find(
+      (item) =>
+        item.kind === 'raster' &&
+        item.status === 'invalid' &&
+        item.invalidReason === 'duplicate' &&
+        normalizeRasterBasename(item.file.name) === removedNorm,
+    );
+    if (nextCandidate) {
+      nextCandidate.status = 'queued';
+      nextCandidate.invalidReason = null;
+      nextCandidate.errorText = null;
+    }
+  }
   queue.value = remaining;
 }
 
@@ -299,8 +322,25 @@ async function handleStartUpload(): Promise<void> {
         entry.detail = outcome.detail;
         entry.errorText = outcome.companionWarning ?? null;
         if (runSeq !== activeUploadRunSeq) {
-          // Reconcile an already-committed server drawing even after mid-flight cancellation,
-          // without starting any remaining queued entries.
+          // Reconcile an already-committed server drawing (and retire first-chunk rasters that
+          // were sent in that initial POST) without starting any remaining queued entries.
+          const skippedFiles = new Set<File>(outcome.failedCompanionFiles ?? []);
+          const hasExplicitBindings = outcome.detail.rasterBindings !== undefined;
+          const boundNames = new Set(
+            Object.keys(outcome.detail.rasterBindings ?? {}).map((k) =>
+              k.normalize('NFC').trim().toLowerCase(),
+            ),
+          );
+          for (const qItem of queue.value) {
+            if (!submittedRasterIds.has(qItem.id) || qItem.status !== 'queued') continue;
+            if (skippedFiles.has(qItem.file)) continue;
+            const normName = normalizeRasterBasename(qItem.file.name);
+            qItem.status = 'done';
+            qItem.errorText =
+              hasExplicitBindings && !boundNames.has(normName)
+                ? '未被当前图纸引用（服务端已忽略）'
+                : null;
+          }
           emit('uploaded', [outcome.detail]);
           break;
         }

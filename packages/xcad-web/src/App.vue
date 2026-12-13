@@ -5503,38 +5503,41 @@ async function closeDrawing(docId: string): Promise<void> {
   markupManager.clearDocScopes(docId);
   const docEpochPrefix = `${docId}\u0000`;
   const docChains: Promise<void>[] = [];
+  const closingAnnRoots = new Set<string>();
+  const closingBmRoots = new Set<string>();
   for (const [key, barrier] of clearBarrierByLayout.entries()) {
     if (key.startsWith(docEpochPrefix)) docChains.push(barrier);
   }
   for (const [root, ownerDoc] of annotationChainDocId.entries()) {
     if (ownerDoc === docId) {
+      closingAnnRoots.add(root);
       const chain = annotationMutationChains.get(root);
       if (chain) docChains.push(chain);
     }
   }
   for (const [root, ownerDoc] of bookmarkChainDocId.entries()) {
     if (ownerDoc === docId) {
+      closingBmRoots.add(root);
       const chain = bookmarkMutationChains.get(root);
       if (chain) docChains.push(chain);
     }
   }
   const evictClosedDocMarkupMaps = () => {
-    for (const key of Array.from(clearEpochByLayout.keys())) {
-      if (key.startsWith(docEpochPrefix)) clearEpochByLayout.delete(key);
-    }
-    for (const key of Array.from(pendingLocalClearEchoCountByLayout.keys())) {
-      if (key.startsWith(docEpochPrefix)) pendingLocalClearEchoCountByLayout.delete(key);
-    }
-    const closingAnnRoots = new Set<string>();
-    for (const [root, ownerDoc] of Array.from(annotationChainDocId.entries())) {
-      if (ownerDoc !== docId) continue;
-      closingAnnRoots.add(root);
-      annotationChainDocId.delete(root);
-      annotationChainLayoutKey.delete(root);
-      annotationChainEpoch.delete(root);
-      annotationFaultedChains.delete(root);
+    if (closedDocIds.has(docId)) {
+      for (const key of Array.from(clearEpochByLayout.keys())) {
+        if (key.startsWith(docEpochPrefix)) clearEpochByLayout.delete(key);
+      }
+      for (const key of Array.from(pendingLocalClearEchoCountByLayout.keys())) {
+        if (key.startsWith(docEpochPrefix)) pendingLocalClearEchoCountByLayout.delete(key);
+      }
     }
     if (closingAnnRoots.size > 0) {
+      for (const root of closingAnnRoots) {
+        annotationChainDocId.delete(root);
+        annotationChainLayoutKey.delete(root);
+        annotationChainEpoch.delete(root);
+        annotationFaultedChains.delete(root);
+      }
       for (const [id, root] of Array.from(annotationChainRootById.entries())) {
         if (!closingAnnRoots.has(root)) continue;
         annotationChainRootById.delete(id);
@@ -5543,13 +5546,10 @@ async function closeDrawing(docId: string): Promise<void> {
         stashedRemoteDuringDrag.delete(id);
       }
     }
-    const closingBmRoots = new Set<string>();
-    for (const [root, ownerDoc] of Array.from(bookmarkChainDocId.entries())) {
-      if (ownerDoc !== docId) continue;
-      closingBmRoots.add(root);
-      bookmarkChainDocId.delete(root);
-    }
     if (closingBmRoots.size > 0) {
+      for (const root of closingBmRoots) {
+        bookmarkChainDocId.delete(root);
+      }
       for (const [id, root] of Array.from(bookmarkChainRootById.entries())) {
         if (!closingBmRoots.has(root)) continue;
         bookmarkChainRootById.delete(id);
@@ -7329,6 +7329,9 @@ function initCollabClient(): void {
     onRevisionUploaded: handleCollabRevisionUploaded,
     onResyncRequired: () => {
       void syncMarkupsAndBookmarksForActiveLayout();
+      if (activeView.value === 'library' && activeDocId.value) {
+        refreshDocumentAnnotationCount(activeDocId.value, true);
+      }
     },
   });
 }
