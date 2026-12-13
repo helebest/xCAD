@@ -1,0 +1,407 @@
+<script setup lang="ts">
+import {
+  RiCheckLine,
+  RiCloseLine,
+  RiErrorWarningLine,
+  RiFileTextLine,
+  RiImageAddLine,
+  RiUploadCloud2Line,
+} from '@remixicon/vue';
+import type { DrawingDetailDto } from '@xcad/sdk';
+import { computed, ref, watch } from 'vue';
+import { partitionUploadFilesWithSniff } from '../file-grouping';
+import { Badge } from './ui/badge';
+import { Button, IconButton } from './ui/button';
+import { Dialog } from './ui/dialog';
+
+const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB
+
+type UploadQueueStatus = 'queued' | 'invalid' | 'uploading' | 'done' | 'error';
+
+interface UploadQueueEntry {
+  id: string;
+  file: File;
+  kind: 'cad' | 'raster';
+  status: UploadQueueStatus;
+  errorText: string | null;
+  detail: DrawingDetailDto | null;
+}
+
+const props = defineProps<{
+  open: boolean;
+  uploadFile: (file: File, companionRasters: File[]) => Promise<DrawingDetailDto>;
+}>();
+
+const emit = defineEmits<{
+  close: [];
+  uploaded: [details: DrawingDetailDto[]];
+  openUploaded: [detail: DrawingDetailDto];
+}>();
+
+let entrySeq = 0;
+const fileInputRef = ref<HTMLInputElement | null>(null);
+const queue = ref<UploadQueueEntry[]>([]);
+const isDragging = ref<boolean>(false);
+const isUploading = ref<boolean>(false);
+
+const validCadEntries = computed(() =>
+  queue.value.filter((item) => item.kind === 'cad' && item.status === 'queued'),
+);
+
+const validRasterFiles = computed(() =>
+  queue.value
+    .filter((item) => item.kind === 'raster' && item.status !== 'invalid')
+    .map((item) => item.file),
+);
+
+const uploadedDetails = computed<DrawingDetailDto[]>(() =>
+  queue.value
+    .filter((item) => item.kind === 'cad' && item.status === 'done' && item.detail !== null)
+    .map((item) => item.detail as DrawingDetailDto),
+);
+
+const canStartUpload = computed(
+  () => !isUploading.value && validCadEntries.value.length > 0,
+);
+
+const doneCount = computed(() => uploadedDetails.value.length);
+
+watch(
+  () => props.open,
+  (isOpen) => {
+    if (!isOpen) {
+      queue.value = [];
+      isDragging.value = false;
+      isUploading.value = false;
+      if (fileInputRef.value) {
+        fileInputRef.value.value = '';
+      }
+    }
+  },
+);
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+async function appendFiles(files: File[]): Promise<void> {
+  if (files.length === 0) return;
+  const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
+
+  const nextEntries: UploadQueueEntry[] = [];
+  for (const file of cadFiles) {
+    const oversized = file.size > MAX_UPLOAD_BYTES;
+    nextEntries.push({
+      id: `upload-${++entrySeq}`,
+      file,
+      kind: 'cad',
+      status: oversized ? 'invalid' : 'queued',
+      errorText: oversized ? '超过 100 MB 大小限制' : null,
+      detail: null,
+    });
+  }
+  for (const file of rasterFiles) {
+    const oversized = file.size > MAX_UPLOAD_BYTES;
+    nextEntries.push({
+      id: `upload-${++entrySeq}`,
+      file,
+      kind: 'raster',
+      status: oversized ? 'invalid' : 'queued',
+      errorText: oversized ? '超过 100 MB 大小限制' : null,
+      detail: null,
+    });
+  }
+
+  queue.value = [...queue.value, ...nextEntries];
+}
+
+function handleBrowseClick(): void {
+  if (isUploading.value) return;
+  fileInputRef.value?.click();
+}
+
+function handleFileInputChange(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const files = input.files ? Array.from(input.files) : [];
+  if (files.length > 0) {
+    void appendFiles(files);
+  }
+  input.value = '';
+}
+
+function handleDropzoneDragOver(event: DragEvent): void {
+  event.preventDefault();
+  event.stopPropagation();
+  if (!isUploading.value) {
+    isDragging.value = true;
+  }
+}
+
+function handleDropzoneDragLeave(event: DragEvent): void {
+  event.stopPropagation();
+  isDragging.value = false;
+}
+
+function handleDropzoneDrop(event: DragEvent): void {
+  event.preventDefault();
+  event.stopPropagation();
+  isDragging.value = false;
+  if (isUploading.value) return;
+  const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
+  if (files.length > 0) {
+    void appendFiles(files);
+  }
+}
+
+function removeEntry(id: string): void {
+  if (isUploading.value) return;
+  queue.value = queue.value.filter((item) => item.id !== id);
+}
+
+async function handleStartUpload(): Promise<void> {
+  if (!canStartUpload.value) return;
+  isUploading.value = true;
+  const companions = validRasterFiles.value;
+  const completed: DrawingDetailDto[] = [];
+
+  try {
+    for (const entry of queue.value) {
+      if (entry.kind !== 'cad' || entry.status !== 'queued') continue;
+      entry.status = 'uploading';
+      entry.errorText = null;
+      try {
+        const detail = await props.uploadFile(entry.file, companions);
+        entry.status = 'done';
+        entry.detail = detail;
+        completed.push(detail);
+      } catch (err) {
+        entry.status = 'error';
+        entry.errorText = err instanceof Error ? err.message : String(err);
+      }
+    }
+
+    if (completed.length > 0) {
+      for (const entry of queue.value) {
+        if (entry.kind === 'raster' && entry.status === 'queued') {
+          entry.status = 'done';
+        }
+      }
+      emit('uploaded', completed);
+    }
+  } finally {
+    isUploading.value = false;
+  }
+}
+
+function handleRequestClose(): void {
+  if (isUploading.value) return;
+  emit('close');
+}
+
+function handleOpenFirstUploaded(): void {
+  const first = uploadedDetails.value[0];
+  if (!first) return;
+  emit('openUploaded', first);
+  emit('close');
+}
+</script>
+
+<template>
+  <Dialog
+    :open="open"
+    title="添加图纸"
+    title-id="upload-drawing-dialog-title"
+    close-label="关闭添加图纸对话框"
+    close-test-id="btn-close-upload-dialog"
+    :closed-by="isUploading ? 'none' : 'any'"
+    class="w-[min(560px,calc(100vw-24px))]"
+    data-testid="upload-drawing-dialog"
+    @close="handleRequestClose"
+  >
+    <div class="flex flex-col gap-4 p-4">
+      <!-- Hidden file picker -->
+      <input
+        ref="fileInputRef"
+        type="file"
+        multiple
+        accept=".dwg,.dxf,.dws,.dwt,.dwf,.png,.jpg,.jpeg,.bmp,.gif"
+        class="hidden"
+        data-testid="upload-dialog-file-input"
+        @change="handleFileInputChange"
+      />
+
+      <!-- Drag & drop upload zone -->
+      <div
+        class="flex flex-col items-center justify-center gap-2 px-4 py-6 border border-dashed rounded-md text-center transition-colors duration-150 ease-out cursor-pointer"
+        :class="
+          isDragging
+            ? 'bg-focus-accent-surface border-focus-accent-border'
+            : 'bg-surface-dim border-border hover:border-outline'
+        "
+        role="button"
+        tabindex="0"
+        aria-label="点击选择或拖入 CAD 图纸文件"
+        data-testid="upload-dropzone"
+        @click="handleBrowseClick"
+        @keydown.enter.prevent="handleBrowseClick"
+        @keydown.space.prevent="handleBrowseClick"
+        @dragover="handleDropzoneDragOver"
+        @dragleave="handleDropzoneDragLeave"
+        @drop="handleDropzoneDrop"
+      >
+        <RiUploadCloud2Line class="w-7 h-7 text-text-secondary" aria-hidden="true" />
+        <p class="m-0 text-body font-medium text-foreground">
+          点击选择或将 CAD 图纸拖拽至此区域
+        </p>
+        <p class="m-0 text-meta text-text-secondary">
+          支持 DWG、DXF、DWS、DWT、DWF 及关联光栅配图（PNG/JPG/BMP/GIF），单文件上限 100 MB
+        </p>
+      </div>
+
+      <!-- Disabled unimplemented review workflow metadata fields -->
+      <div class="grid grid-cols-2 gap-3 max-[480px]:grid-cols-1">
+        <label class="flex flex-col gap-1">
+          <span class="text-meta text-text-secondary">初始审核状态</span>
+          <select
+            disabled
+            title="待实现：需后端审阅任务元数据接口支持"
+            class="h-8 px-2.5 bg-surface-dim border border-border-subtle rounded-sm text-control text-text-muted opacity-60 cursor-not-allowed"
+            data-testid="upload-initial-status-select"
+          >
+            <option value="">待实现</option>
+          </select>
+        </label>
+        <label class="flex flex-col gap-1">
+          <span class="text-meta text-text-secondary">指派审核人</span>
+          <select
+            disabled
+            title="待实现：需后端审阅任务元数据接口支持"
+            class="h-8 px-2.5 bg-surface-dim border border-border-subtle rounded-sm text-control text-text-muted opacity-60 cursor-not-allowed"
+            data-testid="upload-assignee-select"
+          >
+            <option value="">待实现</option>
+          </select>
+        </label>
+      </div>
+
+      <!-- File queue -->
+      <div
+        v-if="queue.length > 0"
+        class="flex flex-col border border-border rounded-md bg-surface overflow-hidden max-h-[220px] overflow-y-auto xcad-scroller divide-y divide-border-subtle"
+        data-testid="upload-file-queue"
+      >
+        <div
+          v-for="entry in queue"
+          :key="entry.id"
+          class="flex items-center justify-between gap-2 px-3 py-2"
+        >
+          <div class="flex items-center gap-2 min-w-0 flex-1">
+            <RiImageAddLine
+              v-if="entry.kind === 'raster'"
+              class="w-4 h-4 text-text-secondary shrink-0"
+              aria-hidden="true"
+            />
+            <RiFileTextLine
+              v-else
+              class="w-4 h-4 text-text-secondary shrink-0"
+              aria-hidden="true"
+            />
+            <div class="flex flex-col min-w-0 flex-1">
+              <span class="text-control text-foreground truncate" :title="entry.file.name">
+                {{ entry.file.name }}
+              </span>
+              <span class="text-meta font-mono tabular-nums text-text-muted">
+                {{ formatFileSize(entry.file.size) }}
+                <template v-if="entry.kind === 'raster'"> · 关联配图</template>
+                <template v-if="entry.errorText">
+                  · <span class="text-status-danger">{{ entry.errorText }}</span>
+                </template>
+              </span>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-1.5 shrink-0">
+            <Badge v-if="entry.status === 'queued'">待上传</Badge>
+            <Badge v-else-if="entry.status === 'uploading'" variant="accent">上传中…</Badge>
+            <span
+              v-else-if="entry.status === 'done'"
+              class="inline-flex items-center gap-1 text-meta text-status-success"
+            >
+              <RiCheckLine class="w-[14px] h-[14px]" aria-hidden="true" />
+              <span>已完成</span>
+            </span>
+            <span
+              v-else
+              class="inline-flex items-center gap-1 text-meta text-status-danger"
+            >
+              <RiErrorWarningLine class="w-[14px] h-[14px]" aria-hidden="true" />
+              <span>{{ entry.status === 'invalid' ? '超限' : '失败' }}</span>
+            </span>
+
+            <IconButton
+              v-if="!isUploading && entry.status !== 'done'"
+              :label="`移除 ${entry.file.name}`"
+              class="min-w-6 min-h-6"
+              @click="removeEntry(entry.id)"
+            >
+              <RiCloseLine class="w-[14px] h-[14px]" aria-hidden="true" />
+            </IconButton>
+          </div>
+        </div>
+      </div>
+
+      <!-- Footer actions -->
+      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
+        <span class="text-meta text-text-secondary font-mono tabular-nums">
+          <template v-if="doneCount > 0">已完成 {{ doneCount }} 份图纸上传</template>
+          <template v-else-if="validCadEntries.length > 0">
+            已就绪 {{ validCadEntries.length }} 份图纸
+          </template>
+          <template v-else>请选择至少 1 份有效 CAD 图纸</template>
+        </span>
+
+        <div class="flex items-center gap-2">
+          <template v-if="doneCount > 0 && !isUploading">
+            <Button
+              variant="outline"
+              size="md"
+              data-testid="btn-stay-in-library"
+              @click="handleRequestClose"
+            >
+              留在图纸库
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              data-testid="btn-open-first-uploaded"
+              @click="handleOpenFirstUploaded"
+            >
+              打开首张图纸进入审阅台
+            </Button>
+          </template>
+          <template v-else>
+            <Button
+              variant="outline"
+              size="md"
+              :disabled="isUploading"
+              @click="handleRequestClose"
+            >
+              取消
+            </Button>
+            <Button
+              variant="primary"
+              size="md"
+              :disabled="!canStartUpload"
+              data-testid="btn-confirm-upload"
+              @click="handleStartUpload"
+            >
+              {{ isUploading ? '上传解析中…' : '开始上传' }}
+            </Button>
+          </template>
+        </div>
+      </div>
+    </div>
+  </Dialog>
+</template>

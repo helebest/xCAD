@@ -494,7 +494,7 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
     expect(wrapper.find('[data-testid="library-row-batch-doc-2"]').exists()).toBe(true);
     await wrapper.get('[data-testid="library-open-batch-doc-1"]').trigger('click');
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="drawing-library-placeholder"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
       expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('sheet-1.dxf');
     });
 

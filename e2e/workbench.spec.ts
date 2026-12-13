@@ -432,14 +432,17 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
 
     // Switch to 图纸库 (v2.0.0 dual-view architecture) -> both drawings listed with ZERO extra WebGL2 canvases!
     await page.getByTestId('nav-tab-library').click();
-    await expect(page.getByTestId('drawing-library-placeholder')).toBeVisible();
+    await expect(page.getByTestId('drawing-library-view')).toBeVisible();
     const libraryRows = page.locator('[data-testid^="library-row-"]');
-    await expect(libraryRows).toHaveCount(2);
+    const sessionCloseBtns = page.locator('[data-testid^="library-close-"]');
+    await expect(sessionCloseBtns).toHaveCount(2);
+    await expect(libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).first()).toBeVisible();
+    await expect(libraryRows.filter({ hasText: 'batch_multi_layer.dxf' }).first()).toBeVisible();
 
     // Assert strictly 1 WebGL2 canvas across the entire document and 2D thumbnail snapshot rendered in 图纸库.
-    await expect(page.locator('[data-testid="drawing-library-placeholder"] img')).toHaveCount(1);
+    await expect(page.locator('[data-testid="drawing-library-view"] img')).toHaveCount(1);
     const canvasCount = await page.evaluate(() => {
-      const lib = document.querySelector('[data-testid="drawing-library-placeholder"]');
+      const lib = document.querySelector('[data-testid="drawing-library-view"]');
       return {
         libCanvases: lib ? lib.querySelectorAll('canvas').length : -1,
         libImages: lib ? lib.querySelectorAll('img').length : 0,
@@ -450,9 +453,28 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     expect(canvasCount.libImages).toBeGreaterThanOrEqual(1);
     expect(canvasCount.totalCanvases).toBe(1);
 
+    // Exercise Grid <-> List toggle & search filter in DrawingLibraryView
+    await page.getByTestId('library-view-list').click();
+    await expect(page.getByTestId('library-list-view')).toBeVisible();
+    await page.getByTestId('library-search-input').fill('batch_draw_order.dxf');
+    await expect(libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).first()).toBeVisible();
+    await page.getByTestId('library-search-clear').click();
+    await page.getByTestId('library-view-grid').click();
+    await expect(page.getByTestId('library-grid-view')).toBeVisible();
+
+    // Exercise 添加图纸 UploadDrawingDialog open/close
+    await page.getByTestId('btn-add-drawing').click();
+    await expect(page.getByTestId('upload-drawing-dialog')).toBeVisible();
+    await page.getByTestId('btn-close-upload-dialog').click();
+    await expect(page.getByTestId('upload-drawing-dialog')).not.toBeVisible();
+
     // Open batch_draw_order.dxf from 图纸库 -> switches to 审阅台 reusing the exact same WebGL2 <canvas> instance.
-    await libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).locator('[data-testid^="library-open-"]').click();
-    await expect(page.getByTestId('drawing-library-placeholder')).toHaveCount(0);
+    await libraryRows
+      .filter({ hasText: 'batch_draw_order.dxf' })
+      .first()
+      .locator('[data-testid^="library-open-"]')
+      .click();
+    await expect(page.getByTestId('drawing-library-view')).toHaveCount(0);
     await waitForDrawingSettled(page, 'batch_draw_order.dxf');
     const sameCanvasReused = await page.evaluate(() => {
       const ref = (window as unknown as { __xcadCanvasRef?: Element | null }).__xcadCanvasRef;
@@ -464,15 +486,23 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
 
     // Return to 图纸库 and switch back to batch_multi_layer.dxf.
     await page.getByTestId('nav-tab-library').click();
-    await libraryRows.filter({ hasText: 'batch_multi_layer.dxf' }).locator('[data-testid^="library-open-"]').click();
-    await expect(page.getByTestId('drawing-library-placeholder')).toHaveCount(0);
+    await libraryRows
+      .filter({ hasText: 'batch_multi_layer.dxf' })
+      .first()
+      .locator('[data-testid^="library-open-"]')
+      .click();
+    await expect(page.getByTestId('drawing-library-view')).toHaveCount(0);
     await waitForDrawingSettled(page, 'batch_multi_layer.dxf');
 
-    // Remove the inactive drawing in 图纸库 -> 1 drawing remains and stays in 图纸库 view.
+    // Remove the inactive drawing from session in 图纸库 -> 1 in-session drawing remains and stays in 图纸库 view.
     await page.getByTestId('nav-tab-library').click();
-    await libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).locator('[data-testid^="library-close-"]').click();
-    await expect(libraryRows).toHaveCount(1);
-    await expect(page.getByTestId('drawing-library-placeholder')).toBeVisible();
+    await libraryRows
+      .filter({ hasText: 'batch_draw_order.dxf' })
+      .first()
+      .locator('[data-testid^="library-close-"]')
+      .click();
+    await expect(sessionCloseBtns).toHaveCount(1);
+    await expect(page.getByTestId('drawing-library-view')).toBeVisible();
 
     expect(pageErrors).toEqual([]);
   });

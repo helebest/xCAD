@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import {
-  RiAddLine,
   RiCloseLine,
   RiErrorWarningLine,
   RiFileList2Line,
@@ -50,6 +49,7 @@ import {
   type DiffHotspot,
   type DiffVisibilityToggles,
   type DrawingDetailDto,
+  type DrawingSummaryDto,
   type EmbedBridgeHandlers,
   type EvaluatedMeasurement,
   type HealthStatus,
@@ -95,6 +95,7 @@ import CompareOverlayPanel, {
 } from './components/CompareOverlayPanel.vue';
 import CompareSubToolbar from './components/CompareSubToolbar.vue';
 import DisplaySettingsDialog, { type ThemePreference } from './components/DisplaySettingsDialog.vue';
+import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import LayerPanel from './components/LayerPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
@@ -113,8 +114,8 @@ import PrintExportDialog, {
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import UcsIconOverlay from './components/UcsIconOverlay.vue';
+import UploadDrawingDialog from './components/UploadDrawingDialog.vue';
 import XCadLogo from './components/XCadLogo.vue';
-import { Badge } from './components/ui/badge';
 import { Button, IconButton } from './components/ui/button';
 import {
   drawRegistrationAnchors,
@@ -127,6 +128,10 @@ import {
   chunkCompanionImageUploads,
   partitionUploadFilesWithSniff,
 } from './file-grouping';
+import {
+  mergeLibraryDrawings,
+  type LibraryDrawingItem,
+} from './lib/drawing-library-store';
 import { hasOpenModalDialog, isEditableEventTarget } from './lib/utils';
 import {
   computeMeasurementFocusRteBbox,
@@ -243,6 +248,13 @@ const thumbnailsBySceneKey = ref<Record<string, string>>({});
 
 // UI overlays & display parameters
 const activeView = ref<ActiveAppView>('workbench');
+const serverDrawingSummaries = ref<DrawingSummaryDto[]>([]);
+const libraryLoading = ref<boolean>(false);
+const libraryLoadError = ref<string | null>(null);
+const libraryOpeningDocId = ref<string | null>(null);
+const uploadDialogOpen = ref<boolean>(false);
+const annotationCountByDocId = ref<Record<string, number>>({});
+let libraryFetchSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
 const searchPanelOpen = ref<boolean>(false);
@@ -4975,11 +4987,13 @@ async function handleCompanionFileChange(ev: Event): Promise<void> {
 }
 
 function handleDragEnter(): void {
+  if (uploadDialogOpen.value) return;
   dragEnterDepth += 1;
   isDragOver.value = true;
 }
 
 function handleDragLeave(): void {
+  if (uploadDialogOpen.value) return;
   dragEnterDepth = Math.max(0, dragEnterDepth - 1);
   if (dragEnterDepth === 0) {
     isDragOver.value = false;
@@ -4987,6 +5001,7 @@ function handleDragLeave(): void {
 }
 
 async function handleFileDrop(ev: DragEvent): Promise<void> {
+  if (uploadDialogOpen.value) return;
   dragEnterDepth = 0;
   isDragOver.value = false;
   const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
@@ -5542,6 +5557,79 @@ function getLibraryDocThumbnail(doc: DrawingDetailDto): string | null {
   return null;
 }
 
+watch(
+  [activeDocId, markupVersion],
+  ([docId]) => {
+    if (!docId) return;
+    const count = markupManager.list().length;
+    if (annotationCountByDocId.value[docId] !== count) {
+      annotationCountByDocId.value = {
+        ...annotationCountByDocId.value,
+        [docId]: count,
+      };
+    }
+  },
+);
+
+const libraryItems = computed<LibraryDrawingItem[]>(() =>
+  mergeLibraryDrawings({
+    serverSummaries: serverDrawingSummaries.value,
+    sessionDrawings: drawings.value,
+    activeDocId: activeDocId.value,
+    getThumbnail: (_docId, sessionDoc) => (sessionDoc ? getLibraryDocThumbnail(sessionDoc) : null),
+    getAnnotationCount: (docId) => annotationCountByDocId.value[docId] ?? null,
+  }),
+);
+
+async function refreshLibraryDrawings(): Promise<void> {
+  const seq = ++libraryFetchSeq;
+  libraryLoading.value = true;
+  libraryLoadError.value = null;
+  try {
+    const list = await client.listDrawings();
+    if (seq !== libraryFetchSeq) return;
+    serverDrawingSummaries.value = Array.isArray(list) ? list : [];
+  } catch (err) {
+    if (seq !== libraryFetchSeq) return;
+    libraryLoadError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (seq === libraryFetchSeq) {
+      libraryLoading.value = false;
+    }
+  }
+}
+
+async function handleUploadSingleFromDialog(
+  file: File,
+  companionRasters: File[],
+): Promise<DrawingDetailDto> {
+  const imageChunks = chunkCompanionImageUploads(companionRasters);
+  const firstImageChunk = imageChunks[0];
+  const extraImageChunks = imageChunks.slice(1);
+  let detail = await client.uploadDrawingWithAssets(
+    file,
+    file.name,
+    firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
+  );
+  closedDocIds.delete(detail.docId);
+  for (const chunk of extraImageChunks) {
+    if (closedDocIds.has(detail.docId)) break;
+    detail = await client.uploadCompanionImages(detail.docId, chunk);
+  }
+  if (!closedDocIds.has(detail.docId)) {
+    upsertDrawing(detail);
+  }
+  return detail;
+}
+
+function handleDialogUploaded(_details: DrawingDetailDto[]): void {
+  void refreshLibraryDrawings();
+}
+
+function handleOpenUploadedFromDialog(detail: DrawingDetailDto): void {
+  void selectDrawing(detail);
+}
+
 function handleSetActiveView(next: ActiveAppView): void {
   if (next === 'library') {
     if (contextMenu.value.open) {
@@ -5552,22 +5640,42 @@ function handleSetActiveView(next: ActiveAppView): void {
     if (activeSceneKey.value) {
       void refreshSceneThumbnail(activeSceneKey.value);
     }
+    void refreshLibraryDrawings();
   }
   activeView.value = next;
 }
 
-function handleOpenDrawingFromLibrary(doc: DrawingDetailDto): void {
-  if (doc.docId === activeDocId.value) {
-    loadRequestSeq += 1;
-    isLoadingDrawing.value = false;
-    errorMessage.value = null;
-    if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
-      viewer.switchScene(activeSceneKey.value);
+async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<void> {
+  const existingSessionDoc = drawings.value.find((d) => d.docId === item.docId) ?? null;
+  if (existingSessionDoc) {
+    if (existingSessionDoc.docId === activeDocId.value) {
+      loadRequestSeq += 1;
+      isLoadingDrawing.value = false;
+      errorMessage.value = null;
+      if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
+        viewer.switchScene(activeSceneKey.value);
+      }
+      activeView.value = 'workbench';
+      return;
     }
-    activeView.value = 'workbench';
+    await selectDrawing(existingSessionDoc);
     return;
   }
-  void selectDrawing(doc);
+
+  libraryOpeningDocId.value = item.docId;
+  errorMessage.value = null;
+  try {
+    const detail = await client.getDrawing(item.docId);
+    closedDocIds.delete(detail.docId);
+    upsertDrawing(detail);
+    await selectDrawing(detail);
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (libraryOpeningDocId.value === item.docId) {
+      libraryOpeningDocId.value = null;
+    }
+  }
 }
 
 function handleSelectPanMode(): void {
@@ -7378,7 +7486,7 @@ onUnmounted(() => {
             variant="outline"
             size="lg"
             data-testid="empty-library-btn"
-            @click="activeView = 'library'"
+            @click="handleSetActiveView('library')"
           >
             <RiFileList2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
             <span>前往图纸库</span>
@@ -7426,7 +7534,7 @@ onUnmounted(() => {
       @toggle-compare="handleToggleComparePanel"
       @open-print="handleOpenPrintDialog"
       @open-settings="openDisplaySettings"
-      @add-drawing="triggerFileDialog"
+      @add-drawing="uploadDialogOpen = true"
       @update-identity="handleUpdateReviewerIdentity"
     >
       <template #revision-badge>
@@ -7450,120 +7558,28 @@ onUnmounted(() => {
       </template>
     </AppTopbar>
 
-    <!-- PR 1 Drawing Library View (Full DrawingLibraryView lands in PR 2) -->
-    <section
+    <!-- v2.0.0 Full Drawing Library Workspace (PR 2: Grid/List + Search + Pagination) -->
+    <DrawingLibraryView
       v-if="activeView === 'library'"
-      class="fixed inset-0 z-30 bg-background pt-[68px] max-[860px]:pt-[108px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
-      aria-label="图纸库"
-      data-testid="drawing-library-placeholder"
-    >
-      <div class="mx-auto max-w-[1040px] flex flex-col gap-4">
-        <div class="flex items-center justify-between gap-3 pb-3 border-b border-border">
-          <div class="flex items-center gap-2 min-w-0">
-            <h1 class="m-0 text-title font-medium text-foreground">图纸库</h1>
-            <Badge mono data-testid="library-drawing-count">{{ drawings.length }} 份图纸</Badge>
-          </div>
-          <Button
-            variant="outline"
-            size="md"
-            data-testid="library-open-file-btn"
-            @click="triggerFileDialog"
-          >
-            <RiAddLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span>导入本地图纸</span>
-          </Button>
-        </div>
+      :items="libraryItems"
+      :loading="libraryLoading"
+      :load-error="libraryLoadError"
+      :opening-doc-id="libraryOpeningDocId"
+      @open-drawing="handleOpenDrawingFromLibrary"
+      @close-drawing="closeDrawing"
+      @upload-companion="triggerCompanionUpload"
+      @open-upload="uploadDialogOpen = true"
+      @refresh="refreshLibraryDrawings"
+    />
 
-        <div
-          v-if="drawings.length === 0"
-          class="flex flex-col items-center justify-center gap-3 py-16 px-6 border border-border rounded-lg bg-surface text-center"
-          data-testid="library-empty-state"
-        >
-          <XCadLogo variant="stacked" :size="56" />
-          <div class="flex flex-col items-center gap-1">
-            <p class="m-0 text-section font-medium text-foreground">当前会话尚无已打开图纸</p>
-            <p class="m-0 text-body text-text-secondary">
-              导入 DWG、DXF、DWS 或 DWT 工程图纸后，将在此集中管理并一键切入审阅台
-            </p>
-          </div>
-          <Button
-            variant="primary"
-            size="lg"
-            data-testid="library-empty-open-btn"
-            @click="triggerFileDialog"
-          >
-            <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span>打开图纸</span>
-          </Button>
-        </div>
-
-        <div
-          v-else
-          class="border border-border rounded-lg bg-surface overflow-hidden divide-y divide-border"
-          role="list"
-          aria-label="已打开图纸列表"
-          data-testid="library-drawing-list"
-        >
-          <div
-            v-for="doc in drawings"
-            :key="doc.docId"
-            role="listitem"
-            class="flex items-center justify-between gap-3 px-4 py-3 hover:bg-surface-hover transition-colors duration-150 ease-out max-[480px]:flex-wrap"
-            :data-testid="`library-row-${doc.docId}`"
-          >
-            <div class="flex items-center gap-2.5 min-w-[140px] flex-1">
-              <img
-                v-if="getLibraryDocThumbnail(doc)"
-                :src="getLibraryDocThumbnail(doc)!"
-                alt=""
-                class="w-10 h-[30px] rounded-sm border border-border object-cover shrink-0 bg-background"
-              />
-              <RiFileList2Line
-                v-else
-                class="w-[16px] h-[16px] text-text-secondary shrink-0"
-                aria-hidden="true"
-              />
-              <span class="text-body font-medium text-foreground truncate" :title="doc.title">
-                {{ doc.title }}
-              </span>
-              <Badge mono>V{{ doc.revNo ?? 1 }}</Badge>
-              <Badge v-if="doc.docId === activeDocId" variant="accent">当前审阅</Badge>
-              <span class="text-meta font-mono text-text-secondary tabular-nums shrink-0 max-[640px]:hidden">
-                {{ doc.layouts.length }} 布局
-              </span>
-            </div>
-            <div class="flex items-center gap-1.5 shrink-0">
-              <Button
-                v-if="(doc.missingImages?.length ?? 0) > 0"
-                variant="outline"
-                size="sm"
-                class="border-status-warning text-status-warning"
-                :data-testid="`library-missing-images-${doc.docId}`"
-                @click="triggerCompanionUpload(doc.docId)"
-              >
-                <RiImageAddLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
-                <span>补传配图 ({{ doc.missingImages?.length }})</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                :data-testid="`library-open-${doc.docId}`"
-                @click="handleOpenDrawingFromLibrary(doc)"
-              >
-                打开审阅
-              </Button>
-              <IconButton
-                :label="`移出列表 ${doc.title}`"
-                :data-testid="`library-close-${doc.docId}`"
-                @click="closeDrawing(doc.docId)"
-              >
-                <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-              </IconButton>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
+    <!-- v2.0.0 Add Drawing Modal Dialog (PR 2) -->
+    <UploadDrawingDialog
+      :open="uploadDialogOpen"
+      :upload-file="handleUploadSingleFromDialog"
+      @close="uploadDialogOpen = false"
+      @uploaded="handleDialogUploaded"
+      @open-uploaded="handleOpenUploadedFromDialog"
+    />
 
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->
     <div
