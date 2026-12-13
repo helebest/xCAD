@@ -500,6 +500,7 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       });
 
       expect(hasCadMagicSignature(new TextEncoder().encode('AC1032'))).toBe(true);
+      expect(hasCadMagicSignature(new TextEncoder().encode('XCF1\x00\x00'))).toBe(true);
       expect(hasCadMagicSignature(new TextEncoder().encode('%PDF-1.7'))).toBe(false);
       // BOM-less UTF-16LE & UTF-16BE DXF detection
       const dxfAscii = '0\nSECTION\n0\nEOF\n';
@@ -996,6 +997,7 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       });
       let inFlightAnn = 0;
       let peakInFlightAnn = 0;
+      let listDrawingsCount = 0;
       const pendingAnnResolvers: Array<() => void> = [];
 
       const client = new XCadClient({
@@ -1030,6 +1032,7 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
             return tenantAUploadPromise;
           }
           if (url.endsWith('/api/v1/drawings')) {
+            listDrawingsCount += 1;
             const items =
               activeToken === 'token-b'
                 ? [makeSummary(90, 'tenant-b-clean.dwg')]
@@ -1092,12 +1095,32 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
         }
       }
 
-      // Reset peak counter, then trigger TWO overlapping refreshes with all 5 docs in session
+      // Wait for initial post-loop library refresh to settle and drain all queued fetches
+      await vi.waitFor(() => {
+        expect((wrapper.get('[data-testid="library-refresh-btn"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      while (pendingAnnResolvers.length > 0) {
+        pendingAnnResolvers.shift()!();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      // Reset counters, click refresh once, wait until listDrawings finishes and 3 annotation fetches are in-flight,
+      // then trigger a 2nd overlapping refresh while those 3 annotation fetches remain in-flight!
       peakInFlightAnn = 0;
-      await wrapper.get('[data-testid="library-refresh-btn"]').trigger('click');
+      const baseListCount = listDrawingsCount;
       await wrapper.get('[data-testid="library-refresh-btn"]').trigger('click');
       await vi.waitFor(() => {
-        expect(pendingAnnResolvers.length).toBeGreaterThanOrEqual(3);
+        expect(listDrawingsCount).toBe(baseListCount + 1);
+        expect((wrapper.get('[data-testid="library-refresh-btn"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+        expect(pendingAnnResolvers.length).toBe(3);
+      });
+      await wrapper.get('[data-testid="library-refresh-btn"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(listDrawingsCount).toBe(baseListCount + 2);
       });
       expect(peakInFlightAnn).toBeLessThanOrEqual(3);
 

@@ -4781,7 +4781,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
         if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
           break;
         }
-        cacheRevisionDetail(nextDetail);
+        await syncUpdatedCompanionDetail(nextDetail);
       } catch (err) {
         if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
           const reason = err instanceof Error ? err.message : String(err);
@@ -5361,41 +5361,41 @@ async function uploadFileBatch(files: File[]): Promise<void> {
 }
 
 async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<void> {
-  const chunks = chunkCompanionImageUploads(files);
+  const chunks = chunkCompanionImageUploads(files, undefined, {
+    maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+  });
   if (chunks.length === 0) return;
+  const sessionEpoch = embedSessionEpoch;
   const initialTab = drawings.value.find((d) => d.docId === docId);
   const targetRevId = initialTab?.revId ?? undefined;
   errorMessage.value = null;
   try {
-    let updated: DrawingDetailDto | null = null;
     for (const chunk of chunks) {
-      if (closedDocIds.has(docId) || !drawings.value.some((d) => d.docId === docId)) {
+      if (
+        sessionEpoch !== embedSessionEpoch ||
+        componentUnmounted ||
+        client.isDisposed() ||
+        closedDocIds.has(docId) ||
+        !drawings.value.some((d) => d.docId === docId)
+      ) {
         return;
       }
-      updated = await client.uploadCompanionImages(docId, chunk, targetRevId);
-    }
-    if (!updated || closedDocIds.has(docId) || !drawings.value.some((d) => d.docId === docId)) {
-      return;
-    }
-    cacheRevisionDetail(updated);
-    const currentTab = drawings.value.find((d) => d.docId === docId);
-    if (!currentTab?.revId || !updated.revId || currentTab.revId === updated.revId) {
-      upsertDrawing(updated);
-    }
-
-    if (viewer && !viewer.isDisposed() && updated.rasterBindings) {
-      for (const lay of updated.layouts) {
-        const key = makeSceneKey(updated.docId, lay.layoutId);
-        if (loadedSceneKeys.has(key)) {
-          await viewer.updateRasterBindings(updated.rasterBindings, key, client);
-        }
+      const updated = await client.uploadCompanionImages(docId, chunk, targetRevId);
+      if (
+        sessionEpoch !== embedSessionEpoch ||
+        componentUnmounted ||
+        client.isDisposed() ||
+        closedDocIds.has(docId) ||
+        !drawings.value.some((d) => d.docId === docId)
+      ) {
+        return;
       }
-      if (activeSceneKey.value) {
-        void refreshSceneThumbnail(activeSceneKey.value);
-      }
+      await syncUpdatedCompanionDetail(updated);
     }
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+    if (sessionEpoch === embedSessionEpoch) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+    }
   }
 }
 

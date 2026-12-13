@@ -1,7 +1,7 @@
 import type { CompanionImageUpload } from '@xcad/sdk';
 
 const RASTER_EXT_RE = /\.(png|jpe?g|bmp|gif)$/i;
-const SUPPORTED_CAD_EXT_RE = /\.(dwg|dxf|dws|dwt)$/i;
+const SUPPORTED_CAD_EXT_RE = /\.(dwg|dxf|dws|dwt|xcf)$/i;
 const DWF_EXT_RE = /\.dwfx?$/i;
 export const MAX_COMPANION_IMAGES_PER_REQUEST = 64;
 export const MAX_CAD_UPLOAD_BYTES = 100 * 1024 * 1024;
@@ -37,6 +37,17 @@ export function isDwfExtension(file: Pick<File, 'name'>): boolean {
  * - ASCII / UTF-8 / UTF-16 DXF (optional leading `999` comment pairs followed by `0\nSECTION` or `0\nEOF`)
  */
 export function hasCadMagicSignature(bytes: Uint8Array): boolean {
+  // Pre-converted XCF1 passthrough stream (`XCF1`)
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x58 &&
+    bytes[1] === 0x43 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x31
+  ) {
+    return true;
+  }
+
   // DWG container: AC10dd (e.g. AC1015, AC1018, AC1021, AC1024, AC1027, AC1032)
   if (
     bytes.length >= 6 &&

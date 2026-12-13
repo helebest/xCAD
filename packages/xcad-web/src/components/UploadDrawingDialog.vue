@@ -332,7 +332,7 @@ function handleOpenFirstUploaded(): void {
         ref="fileInputRef"
         type="file"
         multiple
-        accept=".dwg,.dxf,.dws,.dwt,.png,.jpg,.jpeg,.bmp,.gif"
+        accept=".dwg,.dxf,.dws,.dwt,.xcf,.png,.jpg,.jpeg,.bmp,.gif"
         class="hidden"
         data-testid="upload-dialog-file-input"
         @change="handleFileInputChange"
