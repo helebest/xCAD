@@ -354,11 +354,12 @@ onUnmounted(() => {
           v-for="eq in liveEquivalents"
           :key="`${eq.label}-${eq.unit}`"
           class="flex items-center justify-between gap-1.5 px-2 py-1 rounded-sm border text-meta"
-          :class="
+          :class="[
             eq.isCurrent
               ? 'bg-focus-accent-surface border-focus-accent-border text-focus-accent'
-              : 'bg-surface border-border-subtle text-foreground'
-          "
+              : 'bg-surface border-border-subtle text-foreground',
+            activeMeasurement?.record.kind === 'coordinate' && 'col-span-2',
+          ]"
         >
           <span class="text-text-secondary shrink-0">
             {{
@@ -369,7 +370,12 @@ onUnmounted(() => {
                 : eq.unit
             }}
           </span>
-          <span class="font-mono font-medium tabular-nums truncate">{{ eq.formatted }}</span>
+          <span
+            class="font-mono font-medium tabular-nums truncate"
+            :title="eq.formatted"
+          >
+            {{ eq.formatted }}
+          </span>
         </div>
       </div>
       <div v-else class="text-meta text-text-muted">

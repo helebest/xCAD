@@ -3650,6 +3650,9 @@ function handleUpdateCalloutOffset(id: string, offsetPx: [number, number]): void
 }
 
 async function handleFocusMeasurement(item: EvaluatedMeasurement): Promise<void> {
+  if (hasMeasureDraft.value) {
+    clearMeasureDraft();
+  }
   selectedMeasureId.value = item.record.id;
   if (viewer && !viewer.isDisposed()) {
     const bbox = computeMeasurementFocusRteBbox(item.record);

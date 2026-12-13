@@ -71,12 +71,13 @@ export function computeMeasureUnitEquivalents(
       Number.isFinite(item.sourceMmPerUnit);
     return LINEAR_EQUIVALENT_UNITS.map(({ unit, label }) => {
       const linScale = (item.calibrationFactor * item.sourceMmPerUnit) / DISPLAY_UNIT_MM[unit];
+      const areaScale = linScale * linScale;
       const divisor = DISPLAY_UNIT_MM[unit] * DISPLAY_UNIT_MM[unit];
       const converted =
         item.unit === unit
           ? item.primaryValue
           : hasExactRaw
-            ? rawArea * linScale * linScale
+            ? rawArea * areaScale
             : totalMm2 / divisor;
       return {
         unit: `${unit}²`,
