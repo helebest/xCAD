@@ -4570,12 +4570,26 @@ function releaseCanvasPointerCaptureSafe(pointerId: number): void {
   }
 }
 
+function evictSearchIndexKey(key: string): void {
+  searchIndexLoadedKeys.delete(key);
+  if (lastCompletedSearchKey.startsWith(`${key}\0`)) {
+    lastCompletedSearchKey = '';
+  }
+}
+
+function dismissNarrowSnapPopoverOnCapture(): void {
+  if (snapPopoverOpen.value && typeof window !== 'undefined' && window.innerWidth < 776) {
+    handleSnapSettingsOpenUpdate(false);
+  }
+}
+
 function handleCanvasPointerDownCapture(ev: PointerEvent): void {
   suppressNextCanvasClick = false;
   canvasPointerDownPos = { x: ev.clientX, y: ev.clientY, button: ev.button };
   if (ev.button !== 0 || !viewer || viewer.isDisposed() || !canvasRef.value) return;
   if (printCropActive.value) {
     suppressNextCanvasClick = true;
+    dismissNarrowSnapPopoverOnCapture();
     ev.stopImmediatePropagation();
     ev.stopPropagation();
     ev.preventDefault();
@@ -4611,6 +4625,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
       });
       if (hit && hit.hitType === 'grip' && hit.annotationId === selectedMarkupId.value) {
         suppressNextCanvasClick = true;
+        dismissNarrowSnapPopoverOnCapture();
         ev.stopPropagation();
         try {
           canvasRef.value.setPointerCapture?.(ev.pointerId);
@@ -4632,6 +4647,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     (markupKind.value === 'freehand' || markupKind.value === 'highlighter')
   ) {
     suppressNextCanvasClick = true;
+    dismissNarrowSnapPopoverOnCapture();
     ev.stopPropagation();
     try {
       canvasRef.value.setPointerCapture?.(ev.pointerId);
@@ -5270,7 +5286,7 @@ function handleLayoutMetadataRefreshed(detail: DrawingDetailDto, layout: LayoutD
     upsertDrawing(detail);
   }
   const sceneKey = makeSceneKey(detail.docId, layout.layoutId);
-  searchIndexLoadedKeys.delete(sceneKey);
+  evictSearchIndexKey(sceneKey);
   inFlightSearchLoads.delete(sceneKey);
   if (
     activeDocId.value === detail.docId &&
@@ -5547,7 +5563,7 @@ async function activateDrawingLayout(
     }
     viewer.switchScene(sceneKey);
     completedThumbnailScenes.delete(sceneKey);
-    searchIndexLoadedKeys.delete(sceneKey);
+    evictSearchIndexKey(sceneKey);
     const committedDoc = resolveLatestRevisionSnapshot(doc);
     upsertDrawing(committedDoc);
     activeDocId.value = committedDoc.docId;
@@ -5896,7 +5912,7 @@ async function closeDrawing(docId: string): Promise<void> {
       }
       sceneExtentsByKey.delete(key);
       fallbackSearchBridge?.evictScene(key);
-      searchIndexLoadedKeys.delete(key);
+      evictSearchIndexKey(key);
       inFlightSearchLoads.delete(key);
       completedThumbnailScenes.delete(key);
       measureStore.disposeSession(key);
@@ -6523,7 +6539,11 @@ function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null
     if (restore === 'search') {
       const q = searchQuery.value.trim();
       const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
-      if (q && lastCompletedSearchKey !== currentSearchKey) {
+      if (
+        q &&
+        (lastCompletedSearchKey !== currentSearchKey ||
+          !searchIndexLoadedKeys.has(activeSceneKey.value ?? ''))
+      ) {
         void ensureSearchIndexAndRun();
       }
     }

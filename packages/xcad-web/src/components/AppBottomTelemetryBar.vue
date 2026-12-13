@@ -109,9 +109,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
     class="fixed bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 max-w-[calc(100vw-24px)] pointer-events-none max-[640px]:bottom-2 max-[640px]:gap-1.5"
     :class="[
       isSnapPopoverOpen ? 'z-[35]' : 'z-20',
-      minimapVisible
-        ? 'min-[1100px]:max-[1280px]:left-[calc(50%+4px)] min-[1100px]:max-[1280px]:max-w-[calc(100vw-432px)]'
-        : '',
+      minimapVisible ? 'min-[1280px]:max-w-[calc(100vw-432px)]' : '',
     ]"
     data-testid="bottom-status-row"
   >
@@ -176,9 +174,10 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         >
           {{ layoutName }}
         </span>
-        <ToolbarSeparator class="max-[1180px]:hidden" />
+        <ToolbarSeparator :class="spaceBadge ? 'max-[1400px]:hidden' : 'max-[1180px]:hidden'" />
         <span
-          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums max-[1180px]:hidden"
+          class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
+          :class="spaceBadge ? 'max-[1400px]:hidden' : 'max-[1180px]:hidden'"
           data-testid="prim-readout"
         >
           {{ primitiveCount }} 图元
@@ -187,20 +186,20 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       <template v-if="(props.tileTotal ?? 0) > 0 || props.layoutName">
         <ToolbarSeparator
           :class="
-            (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
-              ? 'max-[1180px]:hidden'
-              : spaceBadge
-                ? 'max-[1024px]:hidden'
+            spaceBadge
+              ? 'max-[1400px]:hidden'
+              : (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
+                ? 'max-[1180px]:hidden'
                 : ''
           "
         />
         <span
           class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums"
           :class="
-            (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
-              ? 'max-[1180px]:hidden'
-              : spaceBadge
-                ? 'max-[1024px]:hidden'
+            spaceBadge
+              ? 'max-[1400px]:hidden'
+              : (props.tileTotal ?? 0) === 0 || (props.tileMounted ?? 0) >= (props.tileTotal ?? 0)
+                ? 'max-[1180px]:hidden'
                 : ''
           "
           data-testid="tile-progress-readout"
