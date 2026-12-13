@@ -152,7 +152,7 @@ import {
 } from './markup-overlay';
 import { computeMatchFocusRteBbox, drawSearchHighlights } from './search-highlight';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
-import { SNAP_KIND_LABELS, drawSnapReticle } from './snap-overlay';
+import { SNAP_KIND_LABELS, SNAP_MASK_RECOMMENDED, drawSnapReticle } from './snap-overlay';
 
 const THEME_STORAGE_KEY = 'xcad-color-scheme';
 const THUMB_WIDTH = 256;
@@ -350,7 +350,7 @@ const cameraViewBounds = ref<[number, number, number, number] | null>(null);
 
 // 7-level OSnap state (M3b)
 const snapEnabled = ref<boolean>(true);
-const snapMask = ref<number>(SNAP_MASK_ALL);
+const snapMask = ref<number>(SNAP_MASK_RECOMMENDED);
 const snapAperturePx = ref<number>(12);
 const snapShowTooltip = ref<boolean>(true);
 const activeSnapResult = ref<SnapQueryResult | null>(null);
@@ -8381,7 +8381,9 @@ onUnmounted(() => {
       :snap-show-tooltip="snapShowTooltip"
       :has-snap-base-point="Boolean(snapBasePoint)"
       :has-active-drawing="Boolean(activeDrawing)"
-      :has-right-panel-open="Boolean(activeWorkbenchPanel || measureActive || markupActive)"
+      :has-right-panel-open="
+        Boolean((activeWorkbenchPanel && activeWorkbenchPanel !== 'search') || measureActive || markupActive)
+      "
       :snap-settings-open="snapPopoverOpen"
       @toggle-snap="setSnapEnabled"
       @update:snap-settings-open="handleSnapSettingsOpenUpdate"

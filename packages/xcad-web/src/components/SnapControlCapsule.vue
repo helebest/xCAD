@@ -70,16 +70,22 @@ const activeModeCount = computed(() =>
 );
 
 const isStandby = computed(() => !props.hasActiveDrawing);
-const showAmberActive = computed(() => props.hasActiveDrawing && props.enabled);
+const hasSelectedModes = computed(() => activeModeCount.value > 0);
+const isEmptyMask = computed(() => props.enabled && !hasSelectedModes.value);
+const showAmberActive = computed(
+  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value,
+);
 
 const fullStatusText = computed(() => {
   if (!props.enabled) return '已关闭';
+  if (!hasSelectedModes.value) return '未选模式';
   if (isStandby.value) return '待机';
   return `已开启 ${activeModeCount.value} 项`;
 });
 
 const compactStatusText = computed(() => {
   if (!props.enabled) return '关';
+  if (!hasSelectedModes.value) return '0/7';
   if (isStandby.value) return '待机';
   return `${activeModeCount.value}/7`;
 });
@@ -134,11 +140,12 @@ watch(
       data-testid="snap-control-capsule"
     >
       <Button
-        :variant="isStandby ? 'subtle' : 'ghost'"
-        :active-tone="isStandby ? 'accent' : 'focus'"
+        :variant="isStandby || isEmptyMask ? 'subtle' : 'ghost'"
+        :active-tone="showAmberActive ? 'focus' : 'accent'"
         size="md"
         :pressed="enabled"
         :data-standby="isStandby ? 'true' : undefined"
+        :data-empty-mask="isEmptyMask ? 'true' : undefined"
         aria-label="对象捕捉 (F3)"
         class="min-h-7 px-2 py-0.5 gap-1.5"
         data-testid="btn-osnap-toggle"

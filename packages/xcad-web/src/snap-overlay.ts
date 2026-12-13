@@ -33,12 +33,27 @@ export const SNAP_KIND_SYMBOLS: Record<SnapKindName, string> = {
   nearest: '⋈',
 };
 
+export type SnapModeGroupId = 'geometry' | 'curve';
+
 export interface SnapModeDescriptor {
   id: SnapKindName;
   bit: number;
   label: string;
   symbol: string;
+  group: SnapModeGroupId;
 }
+
+/**
+ * Default precision OSnap bitmask: 5 exact geometric keypoints
+ * (endpoint, midpoint, intersection, perpendicular, center).
+ * Nearest and quadrant stay off by default to prevent noisy edge hijacking.
+ */
+export const SNAP_MASK_RECOMMENDED =
+  SNAP_MASK_ENDPOINT |
+  SNAP_MASK_MIDPOINT |
+  SNAP_MASK_INTERSECTION |
+  SNAP_MASK_PERPENDICULAR |
+  SNAP_MASK_CENTER;
 
 /**
  * Single authoritative OSnap mode metadata table shared across canvas overlays
@@ -50,42 +65,66 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     bit: SNAP_MASK_ENDPOINT,
     label: SNAP_KIND_LABELS.endpoint,
     symbol: SNAP_KIND_SYMBOLS.endpoint,
+    group: 'geometry',
   },
   {
     id: 'midpoint',
     bit: SNAP_MASK_MIDPOINT,
     label: SNAP_KIND_LABELS.midpoint,
     symbol: SNAP_KIND_SYMBOLS.midpoint,
+    group: 'geometry',
   },
   {
     id: 'intersection',
     bit: SNAP_MASK_INTERSECTION,
     label: SNAP_KIND_LABELS.intersection,
     symbol: SNAP_KIND_SYMBOLS.intersection,
+    group: 'geometry',
   },
   {
     id: 'perpendicular',
     bit: SNAP_MASK_PERPENDICULAR,
     label: SNAP_KIND_LABELS.perpendicular,
     symbol: SNAP_KIND_SYMBOLS.perpendicular,
+    group: 'geometry',
   },
   {
     id: 'center',
     bit: SNAP_MASK_CENTER,
     label: SNAP_KIND_LABELS.center,
     symbol: SNAP_KIND_SYMBOLS.center,
+    group: 'curve',
   },
   {
     id: 'quadrant',
     bit: SNAP_MASK_QUADRANT,
     label: SNAP_KIND_LABELS.quadrant,
     symbol: SNAP_KIND_SYMBOLS.quadrant,
+    group: 'curve',
   },
   {
     id: 'nearest',
     bit: SNAP_MASK_NEAREST,
     label: SNAP_KIND_LABELS.nearest,
     symbol: SNAP_KIND_SYMBOLS.nearest,
+    group: 'curve',
+  },
+];
+
+export const SNAP_MODE_GROUPS: ReadonlyArray<{
+  id: SnapModeGroupId;
+  label: string;
+  modes: readonly SnapModeDescriptor[];
+}> = [
+  {
+    id: 'geometry',
+    label: '基础特征',
+    modes: SNAP_MODE_DESCRIPTORS.filter((m) => m.group === 'geometry'),
+  },
+  {
+    id: 'curve',
+    label: '曲线与边缘',
+    modes: SNAP_MODE_DESCRIPTORS.filter((m) => m.group === 'curve'),
   },
 ];
 
