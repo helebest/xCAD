@@ -7427,3 +7427,206 @@ fn r20_plinegen_off_lwpolyline_over_2000_periods_falls_back_to_continuous() {
         "anisotropically stretched bulge exceeding 2000 periods must render continuous"
     );
 }
+
+#[test]
+fn r23_mtext_inline_shx_pair_override_and_bigfont_punct_clears_following_section() {
+    let mut doc = CadDocument::new("dxf");
+    doc.header.ins_units = 4;
+    doc.styles.push(CadTextStyle {
+        name: "PB-AC".to_string(),
+        font_file: "gbeitc.shx".to_string(),
+        bigfont_file: "hztxt.shx".to_string(),
+        width_factor: 0.8,
+        oblique_rad: 0.0,
+    });
+
+    // 9 engineering paragraphs:
+    // - Paragraph 1 is a 45-char critical single line (1 ASCII + 39 Hanzi + 5 fullwidth punct `）：，，。`)
+    //   that wraps to an extra line unless Tier-2 BigFont compact punctuation (80/127 H) is applied.
+    // - Paragraphs 2..=8 are concise single-line engineering clauses.
+    // - Paragraph 9 is a 93-char clause that wraps cleanly into 2 lines -> 10 lines total.
+    let p1 =
+        "1）暖通空调风管安装须严格按图施工：风口定位准确，支吊架间距合规，调试完成前严禁擅自改动。";
+    assert_eq!(p1.chars().count(), 45, "critical line must be 45 chars");
+    let p9 = "9）冷冻水与冷却水主管按DN150及PN1.6设计，穿墙套管须依据GB50243规范预埋封堵，支吊架防锈涂装须满足设计要求，试压冲洗合格后方可绝热保温，竣工前须完成风量水力平衡调试验收。";
+    assert_eq!(p9.chars().count(), 93, "two-line clause must be 93 chars");
+
+    let raw_mtext = format!(
+        r"\A1;{{\Fgbenor,hztxt|c134;\C7;{p1}\P2）风机盘管及新风机组就位前应核查预留孔洞尺寸与标高。\P3）空调风管采用镀锌钢板制作，咬口严密且漏风量符合规范。\P4）防火阀与排烟防火阀距墙体表面不大于200mm并设独立吊架。\P5）冷水管道最低点设泄水阀，最高点设自动排气阀并引至排水沟。\P6）管道保温层接缝须错开粘接严密，防潮层完整无破损渗漏。\P7）风管穿过变形缝两侧应设防火软接头并留足伸缩余量。\P8）机房内设备基础减振器须按荷载均匀布置并调平固定。\P{p9}}}"
+    );
+
+    let h = 169.229;
+    let rect_width = 5921.613;
+    // Top-left anchor at Y = 8309.13 -> Row 0 baseline = 8139.90 (ΔY = 2926.68 above section title Y = 5213.22),
+    // Row 9 (10th line) baseline = 8139.901 - 9 * (5/3) * 169.229 ≈ 5601.47, clearing title top 5382.45 by ~1.3 H.
+    let top_header = make_entity(
+        0x2301,
+        CadEntityKind::Text {
+            ins_pt: [0.0, 8600.0, 0.0],
+            align_pt: [0.0, 8600.0],
+            height: h,
+            rotation_rad: 0.0,
+            width_factor: 0.8,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "PB-AC".to_string(),
+            raw_text: "一、暖通设计总说明".to_string(),
+        },
+    );
+    let body_mtext = make_entity(
+        0x2302,
+        CadEntityKind::MText {
+            ins_pt: [0.0, 8309.13, 0.0],
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: h,
+            rect_width,
+            attachment: 1,
+            style: "PB-AC".to_string(),
+            raw_text: raw_mtext,
+        },
+    );
+    let lower_section_title = make_entity(
+        0x2303,
+        CadEntityKind::Text {
+            ins_pt: [0.0, 5213.22, 0.0],
+            align_pt: [0.0, 5213.22],
+            height: h,
+            rotation_rad: 0.0,
+            width_factor: 0.8,
+            oblique_rad: 0.0,
+            horiz_align: 0,
+            vert_align: 0,
+            style: "PB-AC".to_string(),
+            raw_text: "二、主要空调设备参数表".to_string(),
+        },
+    );
+    let table_top_border = make_entity(
+        0x2304,
+        CadEntityKind::Line {
+            start: [0.0, 5050.0, 0.0],
+            end: [5921.613, 5050.0, 0.0],
+        },
+    );
+    let table_bot_border = make_entity(
+        0x2305,
+        CadEntityKind::Line {
+            start: [0.0, 4400.0, 0.0],
+            end: [5921.613, 4400.0, 0.0],
+        },
+    );
+
+    doc.layouts = vec![CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            top_header,
+            body_mtext,
+            lower_section_title,
+            table_top_border,
+            table_bot_border,
+        ],
+    }];
+
+    let bundles = xcad_vectorizer::vectorize_document_bundles(
+        &doc,
+        &xcad_vectorizer::VectorizeOptions::default(),
+    )
+    .expect("vectorize R23 MTEXT");
+    let (_, scene, _) =
+        XcfScene::decode_with_analytic(&bundles[0].primary_xcf_raw_bytes).expect("decode");
+    let oy = scene.head.origin_f64[1];
+
+    // Locate MTEXT entity index via handle 0x2302.
+    let mtext_ent_idx = r21_find_entity(&scene, 0x2302);
+    let mtext_texts: Vec<_> = scene
+        .texts
+        .iter()
+        .filter(|t| t.entity_idx == mtext_ent_idx)
+        .collect();
+    assert!(
+        !mtext_texts.is_empty(),
+        "R23 MTEXT must emit TXT0 runs for CJK clauses"
+    );
+
+    // 1. Every MTEXT TXT0 run must keep SHX height |basis_v| == 169.229 (never inflated 1.40x to 236.74)
+    //    and resolve BigFont `hztxt` to SimHei hint.
+    let mut row_ys: Vec<f64> = Vec::new();
+    for run in &mtext_texts {
+        let bv_len = f64::from(run.basis_v[0]).hypot(f64::from(run.basis_v[1]));
+        assert!(
+            (bv_len - h).abs() < 0.05,
+            "MTEXT TXT0 |basis_v| must stay 169.23 (SHX em_scale=1.0), got {bv_len:.3}"
+        );
+        let font_name = std::str::from_utf8(
+            &scene.strings[run.font_off as usize..(run.font_off + run.font_len) as usize],
+        )
+        .expect("valid UTF-8 font_name");
+        assert_eq!(
+            font_name, "SimHei",
+            "\\Fgbenor,hztxt; must resolve BigFont family hint to SimHei"
+        );
+        let wy = f64::from(run.anchor_rte[1]) + oy;
+        if row_ys.iter().all(|&y| (y - wy).abs() > 1.0) {
+            row_ys.push(wy);
+        }
+    }
+    row_ys.sort_by(|a, b| b.total_cmp(a));
+
+    // 2. Strictly 10 monotonically decreasing baseline rows, bottom_y ≈ 5601.47.
+    assert_eq!(
+        row_ys.len(),
+        10,
+        "9 paragraphs (with 45-char critical line + 93-char 2-line clause) must wrap into strictly 10 baseline rows, got {} rows: {row_ys:?}",
+        row_ys.len()
+    );
+    let bottom_y = *row_ys.last().unwrap();
+    assert!(
+        (bottom_y - 5601.47).abs() < 0.5,
+        "10th row baseline must land near Y=5601.47, got {bottom_y:.3}"
+    );
+
+    // 3. Zero TXT0 overlap with [0.0 .. 5400.0] (section title top is 5382.45).
+    let txt_overlaps = mtext_texts
+        .iter()
+        .filter(|run| {
+            let y0 = f64::from(run.anchor_rte[1]) + oy;
+            y0 <= 5400.0
+        })
+        .count();
+    assert_eq!(
+        txt_overlaps, 0,
+        "MTEXT TXT0 runs must have 0 overlap into [0.0 .. 5400.0]"
+    );
+
+    // 4. Zero SRH0/CHR0 char-box overlap for the MTEXT entity into [0.0 .. 5400.0].
+    let (_, srh_scene) = XcfScene::decode(&bundles[0].search_xcf_raw_bytes).expect("decode SRH0");
+    let srh_oy = srh_scene.head.origin_f64[1];
+    let mut mtext_srh_chars = 0usize;
+    let mut mtext_srh_overlaps = 0usize;
+    for sr in &srh_scene.search_runs {
+        if (sr.entity_ref & 0x00FF_FFFF) != mtext_ent_idx {
+            continue;
+        }
+        let start = sr.chr_start as usize;
+        let end = start + sr.chr_count as usize;
+        for cb in &srh_scene.char_boxes[start..end] {
+            mtext_srh_chars += 1;
+            let min_y = (f64::from(cb.origin_rte[1]) + srh_oy)
+                .min(f64::from(cb.origin_rte[1]) + f64::from(cb.height_v[1]) + srh_oy);
+            if min_y <= 5400.0 {
+                mtext_srh_overlaps += 1;
+            }
+        }
+    }
+    assert!(
+        mtext_srh_chars > 200,
+        "expected MTEXT SRH0 char boxes, got {mtext_srh_chars}"
+    );
+    assert_eq!(
+        mtext_srh_overlaps, 0,
+        "MTEXT SRH0/CHR0 char boxes must have 0 overlap into [0.0 .. 5400.0], got {mtext_srh_overlaps}"
+    );
+}

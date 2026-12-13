@@ -24,6 +24,9 @@ pub const MAX_SCOPE_DEPTH: usize = 64;
 #[derive(Clone, Debug, PartialEq)]
 pub struct InlineStyle {
     pub font: Option<String>,
+    /// True when the active inline font override came from uppercase `\F...;` (SHX/BigFont),
+    /// false when from lowercase `\f...;` (TrueType) or unset.
+    pub font_is_shx: bool,
     pub height_factor: f64,
     pub abs_height: Option<f64>,
     pub width_factor: f64,
@@ -50,6 +53,7 @@ impl Default for InlineStyle {
     fn default() -> Self {
         Self {
             font: None,
+            font_is_shx: false,
             height_factor: 1.0,
             abs_height: None,
             width_factor: 1.0,
@@ -754,6 +758,7 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
                             let family = parts.next().unwrap_or("").trim();
                             if !family.is_empty() {
                                 style.font = Some(family.to_string());
+                                style.font_is_shx = code == b'F';
                             }
                             for part in parts {
                                 let p = part.trim();
@@ -1289,5 +1294,76 @@ mod tests {
                 .all(|l| !l.starts_with('，') && !l.starts_with('。')),
             "kinsoku must prevent leading CJK punctuation: {joined:?}"
         );
+    }
+
+    #[test]
+    fn decodes_uppercase_shx_font_and_lowercase_truetype_font_with_scope_restore() {
+        let mtext = r"\A1;{\Fgbenor,hztxt|c134;\C7;暖通设计说明{\fSimSun|b1|i0|c134|p2;宋体加粗}恢复SHX}{\Fsimplex;A}默认";
+        let block = decode_mtext(mtext);
+        assert_eq!(block.paragraphs.len(), 1);
+        let spans = &block.paragraphs[0];
+        assert_eq!(spans.len(), 5);
+
+        // Outer uppercase \F with comma SHX pair and |c134 ignored
+        assert_eq!(spans[0].text, "暖通设计说明");
+        assert_eq!(spans[0].style.font.as_deref(), Some("gbenor,hztxt"));
+        assert!(spans[0].style.font_is_shx);
+        assert_eq!(spans[0].style.color_aci, Some(7));
+        assert_eq!(spans[0].style.bold, None);
+        assert_eq!(spans[0].style.italic, None);
+
+        // Nested lowercase \f TrueType override preserves |b1|i0 and ignores |c134|p2
+        assert_eq!(spans[1].text, "宋体加粗");
+        assert_eq!(spans[1].style.font.as_deref(), Some("SimSun"));
+        assert!(!spans[1].style.font_is_shx);
+        assert_eq!(spans[1].style.bold, Some(true));
+        assert_eq!(spans[1].style.italic, Some(false));
+
+        // Exiting inner scope restores font, font_is_shx = true, bold/italic = None
+        assert_eq!(spans[2].text, "恢复SHX");
+        assert_eq!(spans[2].style.font.as_deref(), Some("gbenor,hztxt"));
+        assert!(spans[2].style.font_is_shx);
+        assert_eq!(spans[2].style.bold, None);
+        assert_eq!(spans[2].style.italic, None);
+
+        // Sibling single SHX \Fsimplex;
+        assert_eq!(spans[3].text, "A");
+        assert_eq!(spans[3].style.font.as_deref(), Some("simplex"));
+        assert!(spans[3].style.font_is_shx);
+
+        // Outside all braces restores default (font = None, font_is_shx = false)
+        assert_eq!(spans[4].text, "默认");
+        assert_eq!(spans[4].style.font, None);
+        assert!(!spans[4].style.font_is_shx);
+    }
+
+    #[test]
+    fn flag_only_font_escapes_preserve_active_font_is_shx() {
+        let block = decode_mtext(r"{\Fcustomshx;A{\f|b1;B}}{\fCalibri;C{\F|i1;D}}");
+        assert_eq!(block.paragraphs.len(), 1);
+        let spans = &block.paragraphs[0];
+        assert_eq!(spans.len(), 4);
+
+        assert_eq!(spans[0].text, "A");
+        assert_eq!(spans[0].style.font.as_deref(), Some("customshx"));
+        assert!(spans[0].style.font_is_shx);
+        assert_eq!(spans[0].style.bold, None);
+
+        // Flag-only \f|b1; must keep active SHX font_is_shx = true while enabling bold.
+        assert_eq!(spans[1].text, "B");
+        assert_eq!(spans[1].style.font.as_deref(), Some("customshx"));
+        assert!(spans[1].style.font_is_shx);
+        assert_eq!(spans[1].style.bold, Some(true));
+
+        assert_eq!(spans[2].text, "C");
+        assert_eq!(spans[2].style.font.as_deref(), Some("Calibri"));
+        assert!(!spans[2].style.font_is_shx);
+        assert_eq!(spans[2].style.italic, None);
+
+        // Flag-only \F|i1; must keep active TrueType font_is_shx = false while enabling italic.
+        assert_eq!(spans[3].text, "D");
+        assert_eq!(spans[3].style.font.as_deref(), Some("Calibri"));
+        assert!(!spans[3].style.font_is_shx);
+        assert_eq!(spans[3].style.italic, Some(true));
     }
 }

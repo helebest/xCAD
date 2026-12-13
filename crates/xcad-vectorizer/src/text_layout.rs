@@ -18,6 +18,8 @@ use xcad_dwg_sandbox::{
 
 /// Standard Chinese BigFont ASCII space (`0x20`) advance (`64 / 127 H`).
 pub const BIGFONT_SPACE_ADVANCE_NORM: f64 = 64.0 / 127.0;
+/// Standard Chinese BigFont (`hztxt` etc.) compact fullwidth punctuation advance (`80 / 127 H`).
+pub const BIGFONT_PUNCT_ADVANCE_NORM: f64 = 80.0 / 127.0;
 /// GB/T 14691 narrow Chinese BigFont (`gbcbig`/`gbhzfs`/`chineset`) horizontal ratio (`99 / 136`).
 pub const GB_NARROW_CJK_RATIO: f64 = 99.0 / 136.0;
 /// GB/T 14691 B-type narrow Latin SHX (`gbenor`/`gbeitc`) digit average advance (`0.5628 H`).
@@ -261,6 +263,60 @@ fn is_hei_bigfont_stem(stem: &str) -> bool {
     stem.starts_with("hztxt") || stem.starts_with("tssdchn") || stem.starts_with("khz")
 }
 
+fn is_standard_chinese_bigfont_stem(stem: &str) -> bool {
+    !is_gb_narrow_bigfont_stem(stem)
+        && (is_hei_bigfont_stem(stem)
+            || stem.starts_with("hzfs")
+            || stem.starts_with("hzdx")
+            || stem.starts_with("gbhz")
+            || matches!(stem, "china" | "chinese"))
+}
+
+fn is_bigfont_compact_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '、' | '。'
+            | '，'
+            | '．'
+            | '：'
+            | '；'
+            | '！'
+            | '？'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
+}
+
+fn is_known_shx_font_stem(stem: &str) -> bool {
+    matches!(
+        stem,
+        "gbenor"
+            | "gbeitc"
+            | "gbcbig"
+            | "gbhzfs"
+            | "chineset"
+            | "simplex"
+            | "complex"
+            | "txt"
+            | "xcad-simplex"
+    ) || stem.starts_with("hztxt")
+        || stem.starts_with("tssd")
+        || stem.starts_with("khz")
+        || stem.starts_with("gbhz")
+        || stem.starts_with("romans")
+        || stem.starts_with("isocp")
+        || stem.starts_with("isoct")
+        || stem.starts_with("archs")
+}
+
 fn narrow_latin_target_digit_avg(stem: &str) -> Option<f64> {
     match stem {
         "gbenor" | "gbeitc" => Some(GB_NARROW_LATIN_DIGIT_AVG),
@@ -471,6 +527,7 @@ struct ResolvedSpanFont<'a> {
     latin_x_scale: f64,
     cjk_x_scale: f64,
     use_bigfont_space: bool,
+    use_bigfont_punct: bool,
     bold: bool,
     italic: bool,
     codepage_enc: &'static xcad_dwg_sandbox::Encoding,
@@ -488,26 +545,32 @@ impl<'a> ResolvedSpanFont<'a> {
             .codepage_enc
             .unwrap_or_else(|| xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936"));
 
-        // Determine if inline `\f...;` overrides the style font.
+        // Determine if inline `\F...;` / `\f...;` overrides the style font.
         if let Some(ov_raw) = inline
             .font
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let ov_lower = ov_raw.to_ascii_lowercase();
-            if ov_lower.ends_with(".shx") {
-                return Self::resolve_shx(fonts, ov_raw, "", bold, italic, codepage_enc);
+            if let Some((raw_primary, raw_bigfont)) = ov_raw.split_once(',') {
+                let p = raw_primary.trim();
+                let b = raw_bigfont.trim();
+                let eff_primary = if p.is_empty() { base.font_file } else { p };
+                let eff_bigfont = if b.is_empty() { base.bigfont_file } else { b };
+                return Self::resolve_shx(
+                    fonts,
+                    eff_primary,
+                    eff_bigfont,
+                    bold,
+                    italic,
+                    codepage_enc,
+                );
             }
-            if ov_lower.ends_with(".ttf")
-                || ov_lower.ends_with(".ttc")
-                || ov_lower.ends_with(".otf")
-                || !ov_raw.contains('.')
-                || is_truetype_cjk_style(ov_raw, "")
-            {
-                let fam = canonical_ttf_family(ov_raw);
+            let ov_lower = ov_raw.to_ascii_lowercase();
+            let make_truetype = |raw_family: &str| {
+                let fam = canonical_ttf_family(raw_family);
                 let em_scale = fonts.ttf_em_scale(&fam, base.height_mode);
-                return Self {
+                Self {
                     is_truetype: true,
                     canonical_family: fam,
                     em_scale,
@@ -517,11 +580,61 @@ impl<'a> ResolvedSpanFont<'a> {
                     latin_x_scale: 1.0,
                     cjk_x_scale: 1.0,
                     use_bigfont_space: false,
+                    use_bigfont_punct: false,
                     bold,
                     italic,
                     codepage_enc,
+                }
+            };
+            let ov_canon = canonical_ttf_family(ov_raw);
+            let is_explicit_shx = ov_lower.ends_with(".shx");
+            let matches_registered_ttf = !is_explicit_shx
+                && !ov_canon.is_empty()
+                && fonts.ttf_pool.contains_key(&ov_canon.to_ascii_lowercase());
+            let base_is_tt = is_truetype_cjk_style(base.font_file, base.ttf_family)
+                && base.bigfont_file.trim().is_empty();
+            let base_tt_canon = if base_is_tt {
+                let raw_fam = if !base.ttf_family.trim().is_empty() {
+                    base.ttf_family
+                } else {
+                    base.font_file
                 };
+                canonical_ttf_family(raw_fam)
+            } else {
+                String::new()
+            };
+            let matches_base_ttf = !is_explicit_shx
+                && !base_tt_canon.is_empty()
+                && !ov_canon.is_empty()
+                && base_tt_canon.eq_ignore_ascii_case(&ov_canon);
+            let matches_canon_ttf = !is_explicit_shx
+                && (is_truetype_cjk_style(&ov_canon, "") || ov_canon == "NotoSansSC-xCAD");
+            if ov_lower.ends_with(".ttf")
+                || ov_lower.ends_with(".ttc")
+                || ov_lower.ends_with(".otf")
+                || is_truetype_cjk_style(ov_raw, "")
+                || matches_canon_ttf
+                || matches_registered_ttf
+                || matches_base_ttf
+            {
+                return make_truetype(ov_raw);
             }
+            let ov_stem = normalize_font_stem(ov_raw);
+            if inline.font_is_shx
+                || is_explicit_shx
+                || fonts.shx_pool.contains_key(&ov_stem)
+                || is_known_shx_font_stem(&ov_stem)
+            {
+                return Self::resolve_shx(
+                    fonts,
+                    ov_raw,
+                    base.bigfont_file,
+                    bold,
+                    italic,
+                    codepage_enc,
+                );
+            }
+            return make_truetype(ov_raw);
         }
 
         // Base style check: TrueType vs SHX + BigFont.
@@ -545,6 +658,7 @@ impl<'a> ResolvedSpanFont<'a> {
                 latin_x_scale: 1.0,
                 cjk_x_scale: 1.0,
                 use_bigfont_space: false,
+                use_bigfont_punct: false,
                 bold,
                 italic,
                 codepage_enc,
@@ -625,6 +739,15 @@ impl<'a> ResolvedSpanFont<'a> {
             && !is_gb_narrow
             && narrow_latin_target_digit_avg(&p_stem).is_none();
 
+        // Unmounted non-GB-narrow standard Chinese BigFont (e.g. hztxt/tssdchn/khz/hzfs/hzdx/gbhz)
+        // renders fullwidth CJK punctuation at a compact 80/127 H advance.
+        let use_bigfont_punct = shx_bigfont.is_none()
+            && !is_gb_narrow
+            && (is_standard_chinese_bigfont_stem(&b_stem)
+                || (b_stem.is_empty()
+                    && !fonts.shx_pool.contains_key(&p_stem)
+                    && is_standard_chinese_bigfont_stem(&p_stem)));
+
         Self {
             is_truetype: false,
             canonical_family,
@@ -635,9 +758,20 @@ impl<'a> ResolvedSpanFont<'a> {
             latin_x_scale,
             cjk_x_scale,
             use_bigfont_space,
+            use_bigfont_punct,
             bold,
             italic,
             codepage_enc,
+        }
+    }
+
+    fn char_ttf_x_scale(&self, ch: char) -> f64 {
+        if self.is_truetype {
+            1.0
+        } else if self.use_bigfont_punct && is_bigfont_compact_punct(ch) {
+            self.cjk_x_scale * BIGFONT_PUNCT_ADVANCE_NORM
+        } else {
+            self.cjk_x_scale
         }
     }
 
@@ -716,7 +850,7 @@ impl<'a> ResolvedSpanFont<'a> {
             adv * eff_h * self.em_scale * eff_wf
         } else {
             let adv = fonts.ttf_char_advance_for_family(&self.canonical_family, ch);
-            adv * eff_h * eff_wf * self.cjk_x_scale
+            adv * eff_h * eff_wf * self.char_ttf_x_scale(ch)
         }
     }
 }
@@ -1665,11 +1799,7 @@ fn route_decoded_block_grouped_with_profile(
                         }
                     } else {
                         let ttf_h = inner_h * resolved.em_scale;
-                        let x_scale = if resolved.is_truetype {
-                            1.0
-                        } else {
-                            resolved.cjk_x_scale
-                        };
+                        let x_scale = resolved.char_ttf_x_scale(ch);
                         let adv_norm =
                             fonts.ttf_char_advance_for_family(&resolved.canonical_family, ch);
                         let bu = [
@@ -1706,7 +1836,7 @@ fn route_decoded_block_grouped_with_profile(
                 let mut ttf_start_x = cursor_x;
                 let mut ttf_adv_units = 0.0f64;
                 let ttf_h = eff_h * resolved.em_scale;
-                let ttf_x_scale = if resolved.is_truetype {
+                let mut ttf_run_x_scale = if resolved.is_truetype {
                     1.0
                 } else {
                     resolved.cjk_x_scale
@@ -1715,6 +1845,7 @@ fn route_decoded_block_grouped_with_profile(
                 let flush_ttf = |ttf_acc: &mut String,
                                  ttf_start_x: f64,
                                  ttf_adv_units: &mut f64,
+                                 run_x_scale: f64,
                                  out: &mut RoutedTextOutput| {
                     if ttf_acc.is_empty() {
                         return;
@@ -1724,8 +1855,8 @@ fn route_decoded_block_grouped_with_profile(
                         anchor[1] + dir_u[1] * ttf_start_x + dir_v[1] * span_y,
                     ];
                     let bu = [
-                        dir_u[0] * ttf_h * eff_wf * ttf_x_scale,
-                        dir_u[1] * ttf_h * eff_wf * ttf_x_scale,
+                        dir_u[0] * ttf_h * eff_wf * run_x_scale,
+                        dir_u[1] * ttf_h * eff_wf * run_x_scale,
                     ];
                     let bv = [
                         (dir_v[0] + dir_u[0] * shear) * ttf_h,
@@ -1761,7 +1892,13 @@ fn route_decoded_block_grouped_with_profile(
                         anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
                     ];
                     if resolved.routes_to_shx(ch) {
-                        flush_ttf(&mut ttf_acc, ttf_start_x, &mut ttf_adv_units, &mut out);
+                        flush_ttf(
+                            &mut ttf_acc,
+                            ttf_start_x,
+                            &mut ttf_adv_units,
+                            ttf_run_x_scale,
+                            &mut out,
+                        );
                         if ch == ' ' && resolved.use_bigfont_space {
                             shx_state = ShxEvalState::default();
                             active_shx_ptr = None;
@@ -1826,15 +1963,26 @@ fn route_decoded_block_grouped_with_profile(
                     } else {
                         shx_state = ShxEvalState::default();
                         active_shx_ptr = None;
+                        let ch_x_scale = resolved.char_ttf_x_scale(ch);
+                        if !ttf_acc.is_empty() && (ch_x_scale - ttf_run_x_scale).abs() > 1e-9 {
+                            flush_ttf(
+                                &mut ttf_acc,
+                                ttf_start_x,
+                                &mut ttf_adv_units,
+                                ttf_run_x_scale,
+                                &mut out,
+                            );
+                        }
                         if ttf_acc.is_empty() {
                             ttf_start_x = cursor_x;
                             ttf_adv_units = 0.0;
+                            ttf_run_x_scale = ch_x_scale;
                         }
                         ttf_acc.push(ch);
                         let adv_norm =
                             fonts.ttf_char_advance_for_family(&resolved.canonical_family, ch);
                         ttf_adv_units += adv_norm;
-                        let step = adv_norm * ttf_h * eff_wf * ttf_x_scale;
+                        let step = adv_norm * ttf_h * eff_wf * ch_x_scale;
                         para_search_text.push(ch);
                         para_char_boxes.push(RoutedCharBox {
                             origin: char_origin,
@@ -1844,7 +1992,13 @@ fn route_decoded_block_grouped_with_profile(
                         cursor_x += step;
                     }
                 }
-                flush_ttf(&mut ttf_acc, ttf_start_x, &mut ttf_adv_units, &mut out);
+                flush_ttf(
+                    &mut ttf_acc,
+                    ttf_start_x,
+                    &mut ttf_adv_units,
+                    ttf_run_x_scale,
+                    &mut out,
+                );
             }
 
             if cursor_x > span_start_x + 1.0e-9 {
@@ -2742,5 +2896,409 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn inline_shx_pair_and_single_shx_overrides_resolve_without_truetype_cap_inflation() {
+        let fonts = TextFontResources::load_open_assets();
+        let pb_ac = TextStyleInput {
+            font_file: "gbeitc.shx",
+            bigfont_file: "hztxt.shx",
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        let ls = CadMTextLineSpacing::default();
+
+        // 1. \Fgbenor,hztxt|c134; -> SHX (em_scale = 1.0, SimHei hint, narrow Latin 0.5628 H in LIN0)
+        let pair_hz = route_mtext_with_profile(
+            &fonts,
+            r"\A1;{\Fgbenor,hztxt|c134;0123456789暖通}",
+            &pb_ac,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(
+            !pair_hz.shx_strokes.is_empty(),
+            "ASCII digits under \\Fgbenor,hztxt; must route to SHX LIN0 strokes"
+        );
+        assert_eq!(pair_hz.ttf_runs.len(), 1);
+        assert_eq!(pair_hz.ttf_runs[0].text, "暖通");
+        assert_eq!(pair_hz.ttf_runs[0].font_name, "SimHei");
+        assert!(
+            (pair_hz.ttf_runs[0].basis_v[1] - 100.0).abs() < 1e-4,
+            "SHX pair must keep basis_v == 1.0 * H (100.0), got {}",
+            pair_hz.ttf_runs[0].basis_v[1]
+        );
+        assert!(
+            (pair_hz.ttf_runs[0].anchor[0] - 10.0 * 100.0 * GB_NARROW_LATIN_DIGIT_AVG).abs() < 15.0,
+            "10 narrow gbenor digits must advance ~562.8, got {}",
+            pair_hz.ttf_runs[0].anchor[0]
+        );
+
+        // 2. \Fgbenor.shx,gbcbig.shx; -> SHX (em_scale = 1.0, FangSong hint, 99/136 H CJK, narrow Latin)
+        let pair_gb = route_mtext_with_profile(
+            &fonts,
+            r"{\Fgbenor.shx,gbcbig.shx;0123456789消防}",
+            &pb_ac,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(!pair_gb.shx_strokes.is_empty());
+        assert_eq!(pair_gb.ttf_runs.len(), 1);
+        assert_eq!(pair_gb.ttf_runs[0].font_name, "FangSong");
+        assert!(
+            (pair_gb.ttf_runs[0].basis_v[1] - 100.0).abs() < 1e-4,
+            "gbcbig SHX pair must keep basis_v == 1.0 * H"
+        );
+        assert!(
+            (pair_gb.ttf_runs[0].basis_u[0] - 100.0 * GB_NARROW_CJK_RATIO).abs() < 1e-4,
+            "gbcbig SHX pair must keep narrow CJK basis_u == 99/136 * H"
+        );
+
+        // 3. Single-SHX \Fgbenor; inherits base.bigfont_file ("hztxt.shx" -> SimHei, em_scale = 1.0)
+        let single_shx = route_mtext_with_profile(
+            &fonts,
+            r"{\Fgbenor;0123456789系统}",
+            &pb_ac,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(!single_shx.shx_strokes.is_empty());
+        assert_eq!(single_shx.ttf_runs.len(), 1);
+        assert_eq!(single_shx.ttf_runs[0].font_name, "SimHei");
+        assert!((single_shx.ttf_runs[0].basis_v[1] - 100.0).abs() < 1e-4);
+        assert!(
+            (single_shx.ttf_runs[0].anchor[0] - 10.0 * 100.0 * GB_NARROW_LATIN_DIGIT_AVG).abs()
+                < 15.0
+        );
+
+        // 4. Lowercase \fSimSun|b1|i0; still resolves as TrueType CapHeight (256/179) in TXT0
+        let tt_override = route_mtext_with_profile(
+            &fonts,
+            r"{\fSimSun|b1|i0;AB宋体}",
+            &pb_ac,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(
+            tt_override.shx_strokes.is_empty(),
+            "TrueType \\fSimSun; must route ASCII + CJK to TXT0"
+        );
+        assert_eq!(tt_override.ttf_runs.len(), 1);
+        assert_eq!(tt_override.ttf_runs[0].font_name, "SimSun");
+        assert_eq!(tt_override.ttf_runs[0].decor_flags, TEXT_DECOR_BOLD);
+        assert!(
+            (tt_override.ttf_runs[0].basis_v[1] - 100.0 * (256.0 / 179.0)).abs() < 1e-3,
+            "TrueType \\fSimSun; must preserve CapHeight 256/179 scaling, got {}",
+            tt_override.ttf_runs[0].basis_v[1]
+        );
+    }
+
+    #[test]
+    fn uppercase_inline_font_preserves_registered_or_base_truetype_while_routing_shx() {
+        let mut fonts = TextFontResources::load_open_assets();
+        let ls = CadMTextLineSpacing::default();
+
+        // 1. Base style has ttf_family = "Calibri": uppercase \FCalibri; must stay TrueType.
+        let calibri_base = TextStyleInput {
+            ttf_family: "Calibri",
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        let via_base = route_mtext_with_profile(
+            &fonts,
+            r"{\FCalibri;AB}",
+            &calibri_base,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(
+            via_base.shx_strokes.is_empty(),
+            "\\FCalibri; matching base.ttf_family must route ASCII to TXT0"
+        );
+        assert_eq!(via_base.ttf_runs.len(), 1);
+        assert_eq!(via_base.ttf_runs[0].font_name, "Calibri");
+        assert!(
+            (via_base.ttf_runs[0].basis_v[1] - 100.0 * (256.0 / 183.0)).abs() < 1e-3,
+            "\\FCalibri; matching base.ttf_family must keep CapHeight scaling, got {}",
+            via_base.ttf_runs[0].basis_v[1]
+        );
+
+        // 1b. Base style has font_file = "Calibri.ttf" with empty ttf_family: \FCalibri; stays TrueType.
+        let calibri_file_base = TextStyleInput {
+            font_file: "Calibri.ttf",
+            ttf_family: "",
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        let via_file_base = route_mtext_with_profile(
+            &fonts,
+            r"{\FCalibri;AB}",
+            &calibri_file_base,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(
+            via_file_base.shx_strokes.is_empty(),
+            "\\FCalibri; matching base font_file=\"Calibri.ttf\" must route ASCII to TXT0"
+        );
+        assert_eq!(via_file_base.ttf_runs.len(), 1);
+        assert_eq!(via_file_base.ttf_runs[0].font_name, "Calibri");
+
+        // 1c. Canonical TrueType filename aliases (\Ftimesbd;, \Fcourbd;, \Ftahomabd;, \Fverdanab;)
+        //     must route to TrueType on an SHX base style.
+        let shx_base_check = TextStyleInput {
+            font_file: "gbeitc.shx",
+            bigfont_file: "hztxt.shx",
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        for (raw, expected_fam) in [
+            (r"{\Ftimesbd;AB}", "Times New Roman"),
+            (r"{\Fcourbd;AB}", "Courier New"),
+            (r"{\Ftahomabd;AB}", "Tahoma"),
+            (r"{\Fverdanab;AB}", "Verdana"),
+        ] {
+            let out = route_mtext_with_profile(
+                &fonts,
+                raw,
+                &shx_base_check,
+                ls,
+                [0.0, 0.0],
+                100.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1,
+            );
+            assert!(
+                out.shx_strokes.is_empty(),
+                "canonical TrueType alias {raw} must route ASCII to TXT0"
+            );
+            assert_eq!(out.ttf_runs.len(), 1);
+            assert_eq!(out.ttf_runs[0].font_name, expected_fam);
+        }
+
+        // 2. Registered TTF in fonts.ttf_pool: uppercase \FCalibri; on an SHX base style must
+        //    resolve to the registered TrueType face (cap_height_ratio = 1.5).
+        fonts.ttf_pool.insert(
+            "calibri".to_string(),
+            RegisteredTtfFont {
+                bytes: Vec::new(),
+                face_index: 0,
+                cap_height_ratio: 1.5,
+            },
+        );
+        let shx_base = TextStyleInput {
+            font_file: "gbeitc.shx",
+            bigfont_file: "hztxt.shx",
+            height_mode: FontHeightMode::CapHeight,
+            ..TextStyleInput::default()
+        };
+        let via_pool = route_mtext_with_profile(
+            &fonts,
+            r"{\FCalibri;AB}",
+            &shx_base,
+            ls,
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        );
+        assert!(
+            via_pool.shx_strokes.is_empty(),
+            "\\FCalibri; registered in ttf_pool must route ASCII to TXT0"
+        );
+        assert_eq!(via_pool.ttf_runs.len(), 1);
+        assert_eq!(via_pool.ttf_runs[0].font_name, "Calibri");
+        assert!(
+            (via_pool.ttf_runs[0].basis_v[1] - 150.0).abs() < 1e-3,
+            "registered Calibri must apply its 1.5 cap_height_ratio, got {}",
+            via_pool.ttf_runs[0].basis_v[1]
+        );
+
+        // 3. Unregistered SHX names (\Fgbenor; and \Fcustomshx;) must still route via resolve_shx.
+        for raw in [r"{\Fgbenor;AB暖}", r"{\Fcustomshx;AB暖}"] {
+            let out = route_mtext_with_profile(
+                &fonts,
+                raw,
+                &shx_base,
+                ls,
+                [0.0, 0.0],
+                100.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                1,
+            );
+            assert!(
+                !out.shx_strokes.is_empty(),
+                "{raw} must route ASCII to SHX LIN0 strokes"
+            );
+            assert_eq!(out.ttf_runs.len(), 1);
+            assert!(
+                (out.ttf_runs[0].basis_v[1] - 100.0).abs() < 1e-4,
+                "{raw} must keep SHX em_scale = 1.0 (100.0), got {}",
+                out.ttf_runs[0].basis_v[1]
+            );
+        }
+    }
+
+    #[test]
+    fn bigfont_compact_punct_scopes_strictly_to_standard_chinese_bigfont_stems() {
+        let fonts = TextFontResources::load_open_assets();
+        let enc = xcad_dwg_sandbox::encoding_from_dwgcodepage("ANSI_936");
+
+        // 1. Standard Chinese BigFont (`hztxt.shx`) compresses `，` and `。` to 80/127 H.
+        let hz_style = TextStyleInput {
+            font_file: "gbenor.shx",
+            bigfont_file: "hztxt.shx",
+            ..TextStyleInput::default()
+        };
+        let hz_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "，。",
+            "gbenor.shx",
+            &hz_style,
+            enc,
+            100.0,
+            1.0,
+        );
+        let expected_hz = 2.0 * 100.0 * BIGFONT_PUNCT_ADVANCE_NORM;
+        assert!(
+            (hz_w - expected_hz).abs() < 1e-3,
+            "hztxt.shx must compress fullwidth punct to 80/127 H ({expected_hz:.3}), got {hz_w:.3}"
+        );
+        let hz_routed = route_single_line_text_with_profile(
+            &fonts,
+            "中，。",
+            "gbenor.shx",
+            &hz_style,
+            enc,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            100.0,
+            0.0,
+            1.0,
+            0.0,
+            0,
+            0,
+        );
+        assert_eq!(
+            hz_routed.ttf_runs.len(),
+            2,
+            "TXT0 must split on char_x_scale transition between Hanzi (1.0) and compact punct (80/127)"
+        );
+        assert!((hz_routed.ttf_runs[0].basis_u[0] - 100.0).abs() < 1e-4);
+        assert!(
+            (hz_routed.ttf_runs[1].basis_u[0] - 100.0 * BIGFONT_PUNCT_ADVANCE_NORM).abs() < 1e-4
+        );
+
+        // 2. Non-Chinese BigFonts (`extfont.shx`, `bigfont.shx`, `whgtxt.shx`) must keep full 1.0 H.
+        for non_cn_bf in ["extfont.shx", "bigfont.shx", "whgtxt.shx"] {
+            let st = TextStyleInput {
+                font_file: "simplex.shx",
+                bigfont_file: non_cn_bf,
+                ..TextStyleInput::default()
+            };
+            let w = measure_single_line_text_width_with_profile(
+                &fonts,
+                "，。",
+                "simplex.shx",
+                &st,
+                enc,
+                100.0,
+                1.0,
+            );
+            assert!(
+                (w - 200.0).abs() < 1e-3,
+                "non-Chinese BigFont {non_cn_bf} must preserve 1.0 H punct advance (200.0), got {w:.3}"
+            );
+        }
+
+        // 3. GB-narrow BigFont (`gbcbig.shx`) must keep 99/136 H without extra 80/127 compression.
+        let gb_style = TextStyleInput {
+            font_file: "gbenor.shx",
+            bigfont_file: "gbcbig.shx",
+            ..TextStyleInput::default()
+        };
+        let gb_w = measure_single_line_text_width_with_profile(
+            &fonts,
+            "，。",
+            "gbenor.shx",
+            &gb_style,
+            enc,
+            100.0,
+            1.0,
+        );
+        assert!(
+            (gb_w - 2.0 * 100.0 * GB_NARROW_CJK_RATIO).abs() < 1e-3,
+            "gbcbig.shx must preserve 99/136 H punct advance, got {gb_w:.3}"
+        );
+
+        // 4. Mounted primary SHX in shx_pool (`font_file = "hztxt.shx"`, `bigfont_file = ""`)
+        //    must bypass Tier-2 compact punctuation fallback.
+        let mut mounted_fonts = TextFontResources::load_open_assets();
+        let native_hz = ShxFont::parse(&build_xcad_simplex_shx()).expect("valid simplex shx");
+        mounted_fonts.register_shx_font("hztxt.shx", native_hz);
+        let primary_hz_style = TextStyleInput {
+            font_file: "hztxt.shx",
+            bigfont_file: "",
+            ..TextStyleInput::default()
+        };
+        let mounted_hz_w = measure_single_line_text_width_with_profile(
+            &mounted_fonts,
+            "，。",
+            "hztxt.shx",
+            &primary_hz_style,
+            enc,
+            100.0,
+            1.0,
+        );
+        assert!(
+            (mounted_hz_w - 200.0).abs() < 1e-3,
+            "mounted primary hztxt.shx in shx_pool must bypass Tier-2 80/127 punct scaling (200.0), got {mounted_hz_w:.3}"
+        );
     }
 }

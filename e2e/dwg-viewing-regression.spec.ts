@@ -3810,4 +3810,200 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R23: MTEXT inline \\F<primary>,<bigfont> SHX pair & BigFont compact punctuation clear lower section title with zero gap pixels', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const p1 =
+      '1）暖通空调风管安装须严格按图施工：风口定位准确，支吊架间距合规，调试完成前严禁擅自改动。';
+    const p9 =
+      '9）冷冻水与冷却水主管按DN150及PN1.6设计，穿墙套管须依据GB50243规范预埋封堵，支吊架防锈涂装须满足设计要求，试压冲洗合格后方可绝热保温，竣工前须完成风量水力平衡调试验收。';
+    const rawMtext =
+      `\\A1;{\\Fgbenor,hztxt|c134;\\C7;${p1}` +
+      '\\P2）风机盘管及新风机组就位前应核查预留孔洞尺寸与标高。' +
+      '\\P3）空调风管采用镀锌钢板制作，咬口严密且漏风量符合规范。' +
+      '\\P4）防火阀与排烟防火阀距墙体表面不大于200mm并设独立吊架。' +
+      '\\P5）冷水管道最低点设泄水阀，最高点设自动排气阀并引至排水沟。' +
+      '\\P6）管道保温层接缝须错开粘接严密，防潮层完整无破损渗漏。' +
+      '\\P7）风管穿过变形缝两侧应设防火软接头并留足伸缩余量。' +
+      '\\P8）机房内设备基础减振器须按荷载均匀布置并调平固定。' +
+      `\\P${p9}}`;
+
+    const r23Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '4',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'NOTE_MTEXT', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'SEC_TITLE', '70', '0', '62', '1', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'TABLE_GRID', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'TABLE', '2', 'STYLE', '70', '1',
+      '0', 'STYLE', '2', 'PB-AC', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', 'gbeitc.shx', '4', 'hztxt.shx',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      '0', 'TEXT', '5', '2301', '8', 'TABLE_GRID', '7', 'PB-AC',
+      '10', '0.0', '20', '8600.0', '40', '169.229', '41', '0.8', '1', '一、暖通设计总说明',
+      '0', 'MTEXT', '5', '2302', '8', 'NOTE_MTEXT', '7', 'PB-AC',
+      '10', '0.0', '20', '8309.13', '40', '169.229', '41', '5921.613',
+      '71', '1', '72', '1', '73', '1', '44', '1.0', '1', rawMtext,
+      '0', 'TEXT', '5', '2303', '8', 'SEC_TITLE', '7', 'PB-AC',
+      '10', '0.0', '20', '5213.22', '40', '169.229', '41', '0.8', '1', '二、主要空调设备参数表',
+      '0', 'LINE', '5', '2304', '8', 'TABLE_GRID',
+      '10', '0.0', '20', '5050.0', '11', '5921.613', '21', '5050.0',
+      '0', 'LINE', '5', '2305', '8', 'TABLE_GRID',
+      '10', '0.0', '20', '4400.0', '11', '5921.613', '21', '4400.0',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r23_mtext_inline_shx_pair.dxf', Buffer.from(r23Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r23_mtext_inline_shx_pair.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    // Wait for fonts & 2 animation frames so GlyphAtlas finishes lazy CJK rasterization.
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      const bg = { r: 17, g: 19, b: 24 };
+
+      let redMinX = w;
+      let redMaxX = -1;
+      let redMinY = h;
+      let redMaxY = -1;
+      let redCount = 0;
+
+      let whiteMinX = w;
+      let whiteMaxX = -1;
+      let whiteMinY = h;
+      let whiteMaxY = -1;
+      let whiteCount = 0;
+
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (r > 130 && g < 85 && b < 85) {
+            redCount += 1;
+            if (x < redMinX) redMinX = x;
+            if (x > redMaxX) redMaxX = x;
+            if (y < redMinY) redMinY = y;
+            if (y > redMaxY) redMaxY = y;
+          } else if (
+            r > 120 &&
+            g > 120 &&
+            b > 120 &&
+            Math.abs(r - g) < 30 &&
+            Math.abs(g - b) < 30
+          ) {
+            whiteCount += 1;
+            if (x < whiteMinX) whiteMinX = x;
+            if (x > whiteMaxX) whiteMaxX = x;
+            if (y < whiteMinY) whiteMinY = y;
+            if (y > whiteMaxY) whiteMaxY = y;
+          }
+        }
+      }
+
+      const scanX0 = Math.max(0, Math.min(whiteMinX, redMinX));
+      const scanX1 = Math.min(w - 1, Math.max(whiteMaxX, redMaxX));
+      const gapY0 = whiteMaxY + 2;
+      const gapY1 = redMinY - 2;
+      let nonBgInGap = 0;
+      if (gapY1 >= gapY0 && scanX1 >= scanX0) {
+        for (let y = gapY0; y <= gapY1; y += 1) {
+          for (let x = scanX0; x <= scanX1; x += 1) {
+            const i = (y * w + x) * 4;
+            const dist =
+              Math.abs((data[i] ?? 0) - bg.r) +
+              Math.abs((data[i + 1] ?? 0) - bg.g) +
+              Math.abs((data[i + 2] ?? 0) - bg.b);
+            if (dist > 30) {
+              nonBgInGap += 1;
+            }
+          }
+        }
+      }
+
+      let whiteInTitleBand = 0;
+      if (redMaxY >= redMinY && scanX1 >= scanX0) {
+        for (let y = redMinY; y <= redMaxY; y += 1) {
+          for (let x = scanX0; x <= scanX1; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            if (r > 120 && g > 120 && b > 120 && Math.abs(r - g) < 30 && Math.abs(g - b) < 30) {
+              whiteInTitleBand += 1;
+            }
+          }
+        }
+      }
+
+      return {
+        redCount,
+        whiteCount,
+        whiteMinY,
+        whiteMaxY,
+        redMinY,
+        redMaxY,
+        gapHeight: gapY1 - gapY0 + 1,
+        nonBgInGap,
+        whiteInTitleBand,
+      };
+    });
+
+    expect(stats.whiteCount).toBeGreaterThan(200);
+    expect(stats.redCount).toBeGreaterThan(50);
+    expect(stats.gapHeight).toBeGreaterThanOrEqual(6);
+    expect(stats.nonBgInGap).toBe(0);
+    expect(stats.whiteInTitleBand).toBe(0);
+
+    // Verify Ctrl+F search hits MTEXT critical clauses & lower section title cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '严禁擅自改动');
+    await assertSearchHit(page, '水力平衡调试验收');
+    await assertSearchHit(page, '主要空调设备参数表');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });
