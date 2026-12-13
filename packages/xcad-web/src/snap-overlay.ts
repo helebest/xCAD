@@ -115,7 +115,7 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     label: SNAP_KIND_LABELS.nearest,
     symbol: SNAP_KIND_SYMBOLS.nearest,
     group: 'curve',
-    description: '吸附曲线或线段上任意最近点（密集图纸测距建议关闭以避免干扰端点）',
+    description: '吸附任意线段边缘；密集图纸复核尺寸建议关闭',
   },
 ];
 
@@ -141,6 +141,15 @@ function readSemanticTokenFont(tokenName = '--font-sans'): string {
     return '';
   }
   return window.getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
+}
+
+function readSemanticTokenPx(tokenName: string, fallback: number): number {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return fallback;
+  }
+  const raw = window.getComputedStyle(document.documentElement).getPropertyValue(tokenName).trim();
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
 function traceReticlePath(
@@ -253,38 +262,90 @@ export function drawSnapReticle(
     return false;
   }
 
-  const markerColor = readSemanticTokenColor('--color-status-warning');
+  const markerColor =
+    readSemanticTokenColor('--color-focus-accent-border') ||
+    readSemanticTokenColor('--color-focus-accent') ||
+    readSemanticTokenColor('--color-status-warning');
   const haloColor = readSemanticTokenColor('--color-background');
   const surfaceColor = readSemanticTokenColor('--color-surface-elevated');
   const borderColor = readSemanticTokenColor('--color-border');
   const textColor = readSemanticTokenColor('--color-foreground');
-  const accentColor = readSemanticTokenColor('--color-accent');
   const fontFamily = readSemanticTokenFont('--font-sans');
+  const boxRadius = readSemanticTokenPx('--radius-sm', 6);
 
   ctx.scale(dpr, dpr);
   ctx.lineJoin = 'round';
   ctx.lineCap = 'round';
 
-  // Draw optional reference base point anchor (used for perpendicular snap)
+  // Draw optional high-contrast reference base point anchor (used for perpendicular snap)
   if (basePointWorld) {
-    const [bx, by] = camera.worldToScreen(basePointWorld.x, basePointWorld.y);
+    const [rawBx, rawBy] = camera.worldToScreen(basePointWorld.x, basePointWorld.y);
+    const bx = Math.round(rawBx) + 0.5;
+    const by = Math.round(rawBy) + 0.5;
     ctx.save();
-    ctx.strokeStyle = accentColor;
-    ctx.lineWidth = 1.5;
-    ctx.globalAlpha = 0.85;
+
+    // 1. Contrast halo so the base-point reticle never vanishes over dense geometry
+    ctx.strokeStyle = haloColor;
+    ctx.lineWidth = 3.5;
+    ctx.globalAlpha = 0.92;
     ctx.beginPath();
-    ctx.moveTo(bx - 5, by);
-    ctx.lineTo(bx + 5, by);
-    ctx.moveTo(bx, by - 5);
-    ctx.lineTo(bx, by + 5);
+    ctx.moveTo(bx - 6, by);
+    ctx.lineTo(bx + 6, by);
+    ctx.moveTo(bx, by - 6);
+    ctx.lineTo(bx, by + 6);
     ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(bx, by, 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 2. Crisp foreground amber crosshair + center ring
+    ctx.strokeStyle = markerColor;
+    ctx.lineWidth = 1.75;
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.moveTo(bx - 6, by);
+    ctx.lineTo(bx + 6, by);
+    ctx.moveTo(bx, by - 6);
+    ctx.lineTo(bx, by + 6);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(bx, by, 3, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 3. Compact '基准' pill badge clamped inside viewport
+    if (showTooltip) {
+      const baseLabel = '基准';
+      ctx.font = fontFamily ? `500 11px ${fontFamily}` : '500 11px';
+      const baseTextW = ctx.measureText(baseLabel).width;
+      const basePadX = 5;
+      const baseBoxW = Math.ceil(baseTextW + basePadX * 2);
+      const baseBoxH = 18;
+      let baseBoxX = bx + 9;
+      let baseBoxY = by + 8;
+      if (baseBoxX + baseBoxW > cssW - 12) baseBoxX = bx - 9 - baseBoxW;
+      if (baseBoxX < 12) baseBoxX = 12;
+      if (baseBoxY + baseBoxH > cssH - 12) baseBoxY = by - 8 - baseBoxH;
+      if (baseBoxY < 12) baseBoxY = 12;
+
+      ctx.globalAlpha = 0.96;
+      ctx.fillStyle = surfaceColor;
+      drawRoundedBox(ctx, baseBoxX, baseBoxY, baseBoxW, baseBoxH, boxRadius);
+      ctx.fill();
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = borderColor;
+      ctx.stroke();
+      ctx.fillStyle = textColor;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(baseLabel, baseBoxX + basePadX, baseBoxY + baseBoxH * 0.5 + 0.5);
+    }
 
     if (hit && hit.kind === 'perpendicular') {
       const [sx, sy] = camera.worldToScreen(hit.x, hit.y);
       ctx.setLineDash([4, 3]);
       ctx.strokeStyle = markerColor;
       ctx.lineWidth = 1.25;
-      ctx.globalAlpha = 0.78;
+      ctx.globalAlpha = 0.82;
       ctx.beginPath();
       ctx.moveTo(bx, by);
       ctx.lineTo(sx, sy);
@@ -359,7 +420,7 @@ export function drawSnapReticle(
 
   ctx.globalAlpha = 0.96;
   ctx.fillStyle = surfaceColor;
-  drawRoundedBox(ctx, boxX, boxY, boxW, boxH, 4);
+  drawRoundedBox(ctx, boxX, boxY, boxW, boxH, boxRadius);
   ctx.fill();
 
   ctx.lineWidth = 1;

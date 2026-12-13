@@ -357,14 +357,20 @@ const OSNAP_SETTINGS_STORAGE_KEY = 'xcad-osnap-settings-v1';
 interface PersistedOsnapSettings {
   enabled: boolean;
   mask: number;
+  preSoloMask: number | null;
   aperturePx: number;
   showTooltip: boolean;
+}
+
+function isSingleSnapBit(mask: number): boolean {
+  return mask > 0 && (mask & (mask - 1)) === 0;
 }
 
 function loadPersistedOsnapSettings(): PersistedOsnapSettings {
   const defaults: PersistedOsnapSettings = {
     enabled: true,
     mask: SNAP_MASK_RECOMMENDED,
+    preSoloMask: null,
     aperturePx: 12,
     showTooltip: true,
   };
@@ -379,13 +385,19 @@ function loadPersistedOsnapSettings(): PersistedOsnapSettings {
       typeof parsed.mask === 'number' && Number.isInteger(parsed.mask)
         ? parsed.mask & SNAP_MASK_ALL
         : defaults.mask;
+    const rawPreSolo =
+      typeof parsed.preSoloMask === 'number' && Number.isInteger(parsed.preSoloMask)
+        ? parsed.preSoloMask & SNAP_MASK_ALL
+        : null;
+    const preSoloMask =
+      isSingleSnapBit(mask) && rawPreSolo !== null && rawPreSolo !== 0 ? rawPreSolo : null;
     const aperturePx =
       typeof parsed.aperturePx === 'number' && Number.isFinite(parsed.aperturePx)
         ? Math.max(6, Math.min(24, Math.round(parsed.aperturePx)))
         : defaults.aperturePx;
     const showTooltip =
       typeof parsed.showTooltip === 'boolean' ? parsed.showTooltip : defaults.showTooltip;
-    return { enabled, mask, aperturePx, showTooltip };
+    return { enabled, mask, preSoloMask, aperturePx, showTooltip };
   } catch {
     return defaults;
   }
@@ -394,22 +406,25 @@ function loadPersistedOsnapSettings(): PersistedOsnapSettings {
 const initialOsnapSettings = loadPersistedOsnapSettings();
 const snapEnabled = ref<boolean>(initialOsnapSettings.enabled);
 const snapMask = ref<number>(initialOsnapSettings.mask);
-const snapPreSoloMask = ref<number | null>(null);
+const snapPreSoloMask = ref<number | null>(initialOsnapSettings.preSoloMask);
 const snapAperturePx = ref<number>(initialOsnapSettings.aperturePx);
 const snapShowTooltip = ref<boolean>(initialOsnapSettings.showTooltip);
 
-watch([snapEnabled, snapMask, snapAperturePx, snapShowTooltip], ([enabled, mask, aperturePx, showTooltip]) => {
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      window.localStorage.setItem(
-        OSNAP_SETTINGS_STORAGE_KEY,
-        JSON.stringify({ enabled, mask, aperturePx, showTooltip }),
-      );
+watch(
+  [snapEnabled, snapMask, snapPreSoloMask, snapAperturePx, snapShowTooltip],
+  ([enabled, mask, preSoloMask, aperturePx, showTooltip]) => {
+    try {
+      if (typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem(
+          OSNAP_SETTINGS_STORAGE_KEY,
+          JSON.stringify({ enabled, mask, preSoloMask, aperturePx, showTooltip }),
+        );
+      }
+    } catch {
+      // Ignore storage quota / private-browsing errors cleanly
     }
-  } catch {
-    // Ignore storage quota / private-browsing errors cleanly
-  }
-});
+  },
+);
 const activeSnapResult = ref<SnapQueryResult | null>(null);
 const snapBasePoint = ref<WorldCoords | null>(null);
 
@@ -665,6 +680,29 @@ const overlaySheets = ref<OverlaySheetUiEntry[]>([]);
 const registrationWizard = ref<RegistrationWizardState | null>(null);
 const registrationError = ref<string | null>(null);
 let manualDiffPairKey: string | null = null;
+
+// F9 On-Demand Canvas Reticle Wakeup: live WASM snap hover queries & reticles wake ONLY during picking modes or Alt hold.
+const snapAltHeld = ref<boolean>(false);
+const isSnapPickingContextActive = computed<boolean>(
+  () =>
+    activeView.value === 'workbench' &&
+    (measureActive.value ||
+      markupActive.value ||
+      twoPointCalActive.value ||
+      Boolean(registrationWizard.value?.active) ||
+      snapAltHeld.value),
+);
+
+watch(isSnapPickingContextActive, (active) => {
+  if (!active) {
+    if (activeSnapResult.value !== null) {
+      activeSnapResult.value = null;
+      redrawSnapOverlay();
+    }
+  } else {
+    refreshActiveSnap();
+  }
+});
 
 const availableCompareSheets = computed<CompareSheetOption[]>(() => {
   void revisionsCacheVersion.value;
@@ -4356,6 +4394,7 @@ function refreshActiveSnap(): void {
     !viewer ||
     viewer.isDisposed() ||
     !snapEnabled.value ||
+    !isSnapPickingContextActive.value ||
     !isPointerInCanvas ||
     !pointerWorld.value
   ) {
@@ -4772,7 +4811,14 @@ function handleCanvasClick(ev: MouseEvent): void {
     return;
   }
 
-  if (ev.altKey && snapEnabled.value && !measureActive.value && !twoPointCalActive.value) {
+  if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
+    if (
+      canvasPointerDownPos &&
+      (canvasPointerDownPos.button !== 0 ||
+        Math.hypot(ev.clientX - canvasPointerDownPos.x, ev.clientY - canvasPointerDownPos.y) > 5)
+    ) {
+      return;
+    }
     if (activeSnapResult.value) {
       snapBasePoint.value = { x: activeSnapResult.value.x, y: activeSnapResult.value.y };
     } else {
@@ -6273,8 +6319,10 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
       pendingCompareFileOpen = false;
       compareUploadIntentSeq += 1;
     }
-    if (activeWorkbenchPanel.value === 'measure' || activeWorkbenchPanel.value === 'markup') {
-      mobileDisplacedModePanel.value = activeWorkbenchPanel.value;
+    if (activeWorkbenchPanel.value === 'measure' || measureActive.value) {
+      mobileDisplacedModePanel.value = 'measure';
+    } else if (activeWorkbenchPanel.value === 'markup' || markupActive.value) {
+      mobileDisplacedModePanel.value = 'markup';
     } else {
       mobileDisplacedModePanel.value = null;
     }
@@ -6561,6 +6609,18 @@ function closeContextMenu(): void {
   }
 }
 
+function handleWindowKeyUp(ev: KeyboardEvent): void {
+  if (ev.key === 'Alt' && snapAltHeld.value) {
+    snapAltHeld.value = false;
+  }
+}
+
+function handleWindowBlur(): void {
+  if (snapAltHeld.value) {
+    snapAltHeld.value = false;
+  }
+}
+
 function handleWindowKeyDown(ev: KeyboardEvent): void {
   // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view.
   if (activeView.value !== 'workbench') {
@@ -6568,6 +6628,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       errorMessage.value = null;
     }
     return;
+  }
+
+  if (ev.key === 'Alt' && !snapAltHeld.value && !hasOpenModalDialog()) {
+    snapAltHeld.value = true;
   }
 
   // Safe Ctrl/Cmd+Z & Ctrl/Cmd+Shift+Z (or Ctrl+Y) markup undo/redo:
@@ -6617,23 +6681,18 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     if (ev.repeat || measureCalibrationOpen.value || hasOpenModalDialog()) return;
     const targetEl = ev.target instanceof Element ? ev.target : null;
     const inSearchPanel = Boolean(targetEl?.closest('[data-testid="text-search-panel"]'));
-    const inOsnapPopover = Boolean(targetEl?.closest('[data-testid="osnap-popover"]'));
     const isNonTextInput =
       targetEl instanceof HTMLInputElement &&
       ['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
         targetEl.type.toLowerCase(),
       );
     const isTextEditable = !isNonTextInput && isEditableEventTarget(ev.target);
-    if (
-      searchPanelOpen.value &&
-      searchResults.value.length > 0 &&
-      (inSearchPanel || (ev.shiftKey && !inOsnapPopover))
-    ) {
+    if (searchPanelOpen.value && searchResults.value.length > 0 && inSearchPanel) {
       handleStepSearchResult(ev.shiftKey ? -1 : 1);
       return;
     }
     if (isTextEditable) return;
-    if (ev.shiftKey && !searchPanelOpen.value) {
+    if (ev.shiftKey && !inSearchPanel) {
       handleSnapSettingsOpenUpdate(!snapPopoverOpen.value);
       return;
     }
@@ -6771,7 +6830,16 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  // Strictly shield single-key CAD shortcuts inside editable fields, open modal dialogs, non-workbench view, or modifier chords.
+  // Strictly shield single-key CAD shortcuts inside editable fields, open popovers, open modal dialogs, non-workbench view, or modifier chords.
+  const targetInPopover =
+    ev.target instanceof Element &&
+    Boolean(ev.target.closest('[data-popover-content="true"], [data-testid="osnap-popover"]'));
+  const activeInPopover =
+    typeof document !== 'undefined' &&
+    document.activeElement instanceof Element &&
+    Boolean(
+      document.activeElement.closest('[data-popover-content="true"], [data-testid="osnap-popover"]'),
+    );
   if (
     ev.ctrlKey ||
     ev.metaKey ||
@@ -6780,6 +6848,8 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     measureCalibrationOpen.value ||
     clearMarkupsDialogOpen.value ||
     hasOpenModalDialog() ||
+    targetInPopover ||
+    activeInPopover ||
     isEditableEventTarget(ev.target)
   ) {
     return;
@@ -7687,7 +7757,7 @@ onMounted(() => {
           }
           if (viewer && !viewer.isDisposed()) {
             const reg = registrationWizard.value;
-            if (snapEnabled.value) {
+            if (snapEnabled.value && isSnapPickingContextActive.value) {
               if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
                 const cross = viewer.queryCrossSheetSnapAtWorld(
                   coords.x,
@@ -7730,6 +7800,9 @@ onMounted(() => {
                     : undefined,
                 );
               }
+            } else if (activeSnapResult.value !== null) {
+              activeSnapResult.value = null;
+              redrawSnapOverlay();
             }
             if (activeSceneKey.value) {
               try {
@@ -7751,6 +7824,13 @@ onMounted(() => {
         onSnapResult: (hit) => {
           const reg = registrationWizard.value;
           if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
+            return;
+          }
+          if (!isSnapPickingContextActive.value) {
+            if (activeSnapResult.value !== null) {
+              activeSnapResult.value = null;
+              redrawSnapOverlay();
+            }
             return;
           }
           activeSnapResult.value = hit;
@@ -7794,6 +7874,8 @@ onMounted(() => {
   }
 
   window.addEventListener('keydown', handleWindowKeyDown);
+  window.addEventListener('keyup', handleWindowKeyUp);
+  window.addEventListener('blur', handleWindowBlur);
   window.addEventListener('pointerdown', handleWindowPointerDown);
   window.addEventListener('storage', handleStorageSync);
   window.addEventListener('resize', handleWindowResize);
@@ -7971,6 +8053,8 @@ onUnmounted(() => {
   snapshotBlobCache.dispose();
   markupManager.dispose();
   window.removeEventListener('keydown', handleWindowKeyDown);
+  window.removeEventListener('keyup', handleWindowKeyUp);
+  window.removeEventListener('blur', handleWindowBlur);
   window.removeEventListener('pointerdown', handleWindowPointerDown);
   window.removeEventListener('storage', handleStorageSync);
   window.removeEventListener('resize', handleWindowResize);
@@ -8104,6 +8188,7 @@ onUnmounted(() => {
       <canvas
         ref="snapOverlayCanvasRef"
         class="absolute inset-0 w-full h-full pointer-events-none z-[13]"
+        :data-snap-picking-active="isSnapPickingContextActive ? 'true' : 'false'"
         :data-snap-kind="activeSnapResult?.kind ?? ''"
         :data-snap-x="activeSnapResult ? activeSnapResult.x.toFixed(4) : ''"
         :data-snap-y="activeSnapResult ? activeSnapResult.y.toFixed(4) : ''"

@@ -97,7 +97,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
       data-testid="status-capsule"
     >
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums min-w-0 truncate min-[641px]:min-w-[20ch]"
         data-testid="coord-readout"
       >
         {{ coordText }}
@@ -110,15 +110,27 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         {{ spaceBadge }}
       </span>
       <span
-        v-if="activeSnapLabel"
-        class="font-mono text-meta text-focus-accent whitespace-nowrap shrink-0 max-[480px]:hidden"
-        data-testid="snap-kind-badge"
+        class="inline-flex items-center justify-center min-w-[4.5ch] shrink-0 max-[640px]:hidden"
+        data-testid="snap-kind-slot"
       >
-        {{ activeSnapLabel }}
+        <span
+          v-if="activeSnapLabel"
+          class="font-mono text-meta text-focus-accent whitespace-nowrap"
+          data-testid="snap-kind-badge"
+        >
+          {{ activeSnapLabel }}
+        </span>
+        <span
+          v-else
+          class="font-mono text-meta text-text-muted whitespace-nowrap"
+          aria-hidden="true"
+        >
+          ·
+        </span>
       </span>
       <ToolbarSeparator class="shrink-0" />
       <span
-        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums shrink-0"
+        class="font-mono text-meta text-foreground whitespace-nowrap tabular-nums shrink-0 min-w-[4.5ch] text-right"
         data-testid="zoom-readout"
       >
         {{ Math.round(zoomPercent) }}%

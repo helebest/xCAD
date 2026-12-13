@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RiArrowUpSLine, RiCrosshair2Line } from '@remixicon/vue';
+import { RiArrowUpSLine, RiCloseLine, RiCrosshair2Line } from '@remixicon/vue';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import SnapSettingsPanel from './SnapSettingsPanel.vue';
@@ -120,6 +120,15 @@ const compactStatusText = computed(() => {
 });
 
 const popoverCollisionPadding = computed(() => {
+  if (isStandby.value && viewportWidth.value >= 1200) {
+    // Place standby popover cleanly to the right of the centered onboarding card (max-w ~440px)
+    return {
+      top: 68,
+      bottom: 12,
+      left: Math.ceil(viewportWidth.value / 2 + 236),
+      right: 12,
+    };
+  }
   if (props.hasRightPanelOpen && viewportWidth.value >= 900) {
     return { top: 68, bottom: 12, left: 80, right: 368 };
   }
@@ -189,7 +198,7 @@ watch(
         />
         <span class="max-[640px]:hidden">捕捉</span>
         <span
-          class="font-mono text-meta tabular-nums max-[1025px]:hidden"
+          class="font-mono text-meta tabular-nums max-[1025px]:hidden min-[1025px]:min-w-[8.5ch] text-center"
           :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
           data-testid="osnap-status-text"
         >
@@ -210,9 +219,26 @@ watch(
         </span>
       </Button>
 
+      <template v-if="hasBasePoint">
+        <ToolbarSeparator class="h-[14px]" />
+        <Button
+          variant="subtle"
+          size="sm"
+          class="min-h-7 px-1.5 py-0.5 gap-1 font-mono text-meta"
+          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
+          aria-label="清除垂足参考基准点"
+          title="点击清除已设定的垂足参考基准点"
+          data-testid="btn-osnap-clear-base-pill"
+          @click="emit('clear-base-point')"
+        >
+          <span>基准</span>
+          <RiCloseLine class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+        </Button>
+      </template>
+
       <ToolbarSeparator
         class="h-[14px] transition-opacity duration-100 ease-out motion-reduce:transition-none"
-        :class="showAmberActive ? 'opacity-0' : ''"
+        :class="showAmberActive && !hasBasePoint ? 'opacity-0' : ''"
       />
 
       <Popover
@@ -230,7 +256,8 @@ watch(
       >
         <template #trigger>
           <IconButton
-            label="捕捉模式设置"
+            label="捕捉模式设置 (Shift+F3)"
+            aria-keyshortcuts="Shift+F3"
             :aria-expanded="popoverOpen ? 'true' : 'false'"
             aria-controls="osnap-popover"
             aria-haspopup="dialog"

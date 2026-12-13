@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RiArrowDownSLine, RiCheckLine, RiCloseLine, RiCrosshair2Line } from '@remixicon/vue';
 import { SNAP_MASK_ALL, type SnapKindName } from '@xcad/sdk';
-import { computed, ref } from 'vue';
+import { computed, nextTick, ref } from 'vue';
 import {
   SNAP_MASK_RECOMMENDED,
   SNAP_MODE_DESCRIPTORS,
@@ -18,6 +18,26 @@ import { Switch } from './ui/switch';
 
 const POLAR_ANGLE_PRESETS = [15, 30, 45, 90] as const;
 const DEFAULT_MODE_HINT = '方向键切换模式，S 键独享；「推荐」开启 5 项精准特征点';
+
+const TWO_COL_DOWN_MAP: Record<SnapKindName, SnapKindName> = {
+  endpoint: 'intersection',
+  midpoint: 'perpendicular',
+  intersection: 'center',
+  perpendicular: 'quadrant',
+  center: 'nearest',
+  quadrant: 'midpoint',
+  nearest: 'endpoint',
+};
+
+const TWO_COL_UP_MAP: Record<SnapKindName, SnapKindName> = {
+  endpoint: 'nearest',
+  midpoint: 'quadrant',
+  intersection: 'endpoint',
+  perpendicular: 'midpoint',
+  center: 'intersection',
+  quadrant: 'perpendicular',
+  nearest: 'center',
+};
 
 const props = withDefaults(
   defineProps<{
@@ -60,8 +80,11 @@ const effectivePreSoloMask = computed<number | null>({
 });
 
 const preClearMask = ref<number | null>(null);
+const preClearSoloMask = ref<number | null>(null);
 const activeDescriptionModeId = ref<SnapKindName | null>(null);
+const rovingModeId = ref<SnapKindName>('endpoint');
 const modeGridContainerRef = ref<HTMLElement | null>(null);
+const panelBodyRef = ref<HTMLElement | null>(null);
 
 const activeModeCount = computed(() =>
   SNAP_MODE_DESCRIPTORS.reduce((acc, mode) => acc + ((props.mask & mode.bit) !== 0 ? 1 : 0), 0),
@@ -105,18 +128,53 @@ function isSoloActive(bit: number): boolean {
   return props.mask === bit && effectivePreSoloMask.value !== null;
 }
 
+function preserveFocusAfterPreset(triggerTestId: string): void {
+  void nextTick(() => {
+    const root = panelBodyRef.value;
+    if (!root) return;
+    const active = document.activeElement as HTMLElement | null;
+    const isDropped =
+      !active ||
+      active === document.body ||
+      !root.contains(active) ||
+      (active instanceof HTMLButtonElement && active.disabled);
+    if (!isDropped) return;
+
+    const preferredOrder = [
+      'btn-osnap-recommended',
+      'btn-osnap-select-all',
+      'btn-osnap-clear-all',
+    ].filter((id) => id !== triggerTestId);
+
+    for (const id of preferredOrder) {
+      const btn = root.querySelector(`[data-testid="${id}"]`) as HTMLButtonElement | null;
+      if (btn && !btn.disabled) {
+        btn.focus();
+        return;
+      }
+    }
+    const modeInput = root.querySelector(
+      `[data-testid="osnap-mode-${rovingModeId.value}"]`,
+    ) as HTMLElement | null;
+    (modeInput ?? (root.querySelector('[data-testid="snap-master-switch"]') as HTMLElement | null))?.focus();
+  });
+}
+
 function toggleMode(bit: number, checked: boolean): void {
   effectivePreSoloMask.value = null;
   preClearMask.value = null;
+  preClearSoloMask.value = null;
   const next = checked ? (props.mask | bit) & SNAP_MASK_ALL : props.mask & ~bit;
   emit('update:mask', next);
-  if (!props.enabled && (checked || next !== 0)) {
+  // Only auto-wake OSnap when checking a mode ON; unchecking while F3 is OFF stays quiet.
+  if (!props.enabled && checked) {
     emit('update:enabled', true);
   }
 }
 
 function handleSolo(bit: number): void {
   preClearMask.value = null;
+  preClearSoloMask.value = null;
   if (props.mask === bit && effectivePreSoloMask.value !== null) {
     const restored = effectivePreSoloMask.value;
     effectivePreSoloMask.value = null;
@@ -148,34 +206,45 @@ function handleRestoreSolo(): void {
 function handleRecommended(): void {
   effectivePreSoloMask.value = null;
   preClearMask.value = null;
+  preClearSoloMask.value = null;
   emit('update:mask', SNAP_MASK_RECOMMENDED);
   if (!props.enabled) {
     emit('update:enabled', true);
   }
+  preserveFocusAfterPreset('btn-osnap-recommended');
 }
 
 function handleSelectAll(): void {
   effectivePreSoloMask.value = null;
   preClearMask.value = null;
+  preClearSoloMask.value = null;
   emit('update:mask', SNAP_MASK_ALL);
   if (!props.enabled) {
     emit('update:enabled', true);
   }
+  preserveFocusAfterPreset('btn-osnap-select-all');
 }
 
 function handleClearAll(): void {
   if (props.mask !== 0) {
     preClearMask.value = props.mask;
+    preClearSoloMask.value = effectivePreSoloMask.value;
   }
   effectivePreSoloMask.value = null;
   emit('update:mask', 0);
+  preserveFocusAfterPreset('btn-osnap-clear-all');
 }
 
 function handleRestoreClear(): void {
   if (preClearMask.value === null) return;
   const restored = preClearMask.value;
+  const restoredSolo = preClearSoloMask.value;
   preClearMask.value = null;
+  preClearSoloMask.value = null;
   emit('update:mask', restored);
+  if (restoredSolo !== null && restored !== 0 && (restored & (restored - 1)) === 0) {
+    effectivePreSoloMask.value = restoredSolo;
+  }
   if (!props.enabled) {
     emit('update:enabled', true);
   }
@@ -185,24 +254,39 @@ function handleModeKeydown(ev: KeyboardEvent, mode: SnapModeDescriptor): void {
   if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
   if (ev.key === 's' || ev.key === 'S') {
     ev.preventDefault();
+    if (ev.repeat) return;
     handleSolo(mode.bit);
     return;
   }
-  const navDelta: Record<string, number> = {
-    ArrowRight: 1,
-    ArrowLeft: -1,
-    ArrowDown: 2,
-    ArrowUp: -2,
-  };
-  const delta = navDelta[ev.key];
-  if (delta === undefined) return;
-  ev.preventDefault();
+
+  const total = SNAP_MODE_DESCRIPTORS.length;
   const idx = SNAP_MODE_DESCRIPTORS.findIndex((m) => m.id === mode.id);
   if (idx < 0) return;
-  const total = SNAP_MODE_DESCRIPTORS.length;
-  const nextIdx = (idx + delta + total) % total;
-  const targetId = SNAP_MODE_DESCRIPTORS[nextIdx]?.id;
+
+  const isSingleCol = typeof window !== 'undefined' && window.innerWidth < 360;
+  let targetId: SnapKindName | null = null;
+
+  if (ev.key === 'Home') {
+    targetId = SNAP_MODE_DESCRIPTORS[0]?.id ?? null;
+  } else if (ev.key === 'End') {
+    targetId = SNAP_MODE_DESCRIPTORS[total - 1]?.id ?? null;
+  } else if (ev.key === 'ArrowRight') {
+    targetId = SNAP_MODE_DESCRIPTORS[(idx + 1) % total]?.id ?? null;
+  } else if (ev.key === 'ArrowLeft') {
+    targetId = SNAP_MODE_DESCRIPTORS[(idx - 1 + total) % total]?.id ?? null;
+  } else if (ev.key === 'ArrowDown') {
+    targetId = isSingleCol
+      ? (SNAP_MODE_DESCRIPTORS[(idx + 1) % total]?.id ?? null)
+      : TWO_COL_DOWN_MAP[mode.id];
+  } else if (ev.key === 'ArrowUp') {
+    targetId = isSingleCol
+      ? (SNAP_MODE_DESCRIPTORS[(idx - 1 + total) % total]?.id ?? null)
+      : TWO_COL_UP_MAP[mode.id];
+  }
+
   if (!targetId) return;
+  ev.preventDefault();
+  rovingModeId.value = targetId;
   const inputEl = modeGridContainerRef.value?.querySelector(
     `[data-testid="osnap-mode-${targetId}"]`,
   ) as HTMLElement | null;
@@ -261,7 +345,7 @@ function tileSoloClasses(bit: number): string {
       embedded
         ? {
             class: standby
-              ? 'flex flex-col max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] max-[899px]:max-h-[min(256px,max(180px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden'
+              ? 'flex flex-col max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] max-[1199px]:max-h-[min(236px,max(168px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden'
               : 'flex flex-col max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden',
             'data-standby': standby ? 'true' : undefined,
             'data-testid': 'snap-settings-panel',
@@ -324,9 +408,9 @@ function tileSoloClasses(bit: number): string {
     </header>
 
     <ScrollArea class="flex-1 min-h-0">
-      <div class="flex flex-col">
-        <!-- Master F3 Switch (Full-row clickable label, >=32px hit height) -->
-        <div class="px-3 py-0.5 border-b border-border-subtle">
+      <div ref="panelBodyRef" class="flex flex-col">
+        <!-- Master F3 Switch (Full-row clickable label, >=32px hit height) + Scope Subtitle (F20) -->
+        <div class="flex flex-col gap-0.5 px-3 py-1 border-b border-border-subtle">
           <label
             for="snap-master-switch"
             class="flex items-center justify-between gap-2 min-h-8 cursor-pointer select-none"
@@ -344,6 +428,12 @@ function tileSoloClasses(bit: number): string {
               @update:model-value="emit('update:enabled', $event)"
             />
           </label>
+          <p
+            class="m-0 pb-0.5 text-meta text-text-secondary leading-snug"
+            data-testid="osnap-scope-subtitle"
+          >
+            测量、批注与配准选点时自动吸附；按住 Alt 可临时预览
+          </p>
         </div>
 
         <!-- Quiet Standby Context Note -->
@@ -474,11 +564,16 @@ function tileSoloClasses(bit: number): string {
                     <input
                       type="checkbox"
                       class="peer absolute inset-0 w-full h-full opacity-0 m-0 cursor-pointer"
+                      :tabindex="mode.id === rovingModeId ? 0 : -1"
+                      aria-keyshortcuts="S"
                       aria-describedby="osnap-mode-description"
                       :checked="isModeEnabled(mode.bit)"
                       :aria-checked="isModeEnabled(mode.bit) ? 'true' : 'false'"
                       :data-testid="`osnap-mode-${mode.id}`"
-                      @focus="activeDescriptionModeId = mode.id"
+                      @focus="
+                        rovingModeId = mode.id;
+                        activeDescriptionModeId = mode.id;
+                      "
                       @blur="
                         if (activeDescriptionModeId === mode.id) activeDescriptionModeId = null;
                       "
@@ -526,14 +621,14 @@ function tileSoloClasses(bit: number): string {
             {{ inlineModeDescription }}
           </p>
 
-          <!-- Aperture + Live Preview + Tooltip Controls -->
+          <!-- Aperture + Honest 1:1 2R Radial Preview (52x52 well) + Tooltip Controls -->
           <div class="flex flex-col gap-1 px-3 py-1.5 border-t border-border-subtle">
-            <div class="flex flex-col gap-1">
-              <div class="flex items-center justify-between gap-2">
-                <label for="osnap-aperture-slider" class="text-meta text-text-secondary">
-                  靶框捕捉半径
-                </label>
-                <div class="inline-flex items-center gap-2">
+            <div class="flex items-center gap-2.5">
+              <div class="flex flex-col gap-1 flex-1 min-w-0">
+                <div class="flex items-center justify-between gap-2">
+                  <label for="osnap-aperture-slider" class="text-meta text-text-secondary">
+                    靶框捕捉半径
+                  </label>
                   <span
                     class="font-mono text-meta tabular-nums"
                     :class="enabled ? 'text-foreground' : 'text-text-secondary'"
@@ -541,41 +636,45 @@ function tileSoloClasses(bit: number): string {
                   >
                     {{ aperturePx }} px
                   </span>
-                  <span
-                    class="inline-flex items-center justify-center w-8 h-8 rounded-sm border border-border-subtle bg-surface-dim shrink-0"
-                    :title="`靶框捕捉范围预览（半径 ${aperturePx} px）`"
-                    aria-hidden="true"
-                    data-testid="osnap-aperture-preview"
-                  >
-                    <span
-                      class="inline-flex items-center justify-center border border-dashed transition-all duration-100 ease-out motion-reduce:transition-none"
-                      :class="isEffectivelyActive ? 'border-focus-accent' : 'border-outline'"
-                      :style="{ width: `${aperturePx}px`, height: `${aperturePx}px` }"
-                      data-testid="osnap-aperture-preview-box"
-                    >
-                      <span
-                        class="block w-0.5 h-0.5"
-                        :class="isEffectivelyActive ? 'bg-focus-accent' : 'bg-outline'"
-                        data-testid="osnap-aperture-preview-center"
-                      />
-                    </span>
-                  </span>
                 </div>
+                <Slider
+                  id="osnap-aperture-slider"
+                  :model-value="aperturePx"
+                  :min="6"
+                  :max="24"
+                  :step="1"
+                  :decimals="0"
+                  :tone="isEffectivelyActive ? 'focus' : 'accent'"
+                  :subordinated="isSubordinated"
+                  class="w-full min-h-7"
+                  :aria-valuetext="`${aperturePx} px`"
+                  data-testid="osnap-aperture-slider"
+                  @update:model-value="emit('update:aperturePx', $event)"
+                />
               </div>
-              <Slider
-                id="osnap-aperture-slider"
-                :model-value="aperturePx"
-                :min="6"
-                :max="24"
-                :step="1"
-                :decimals="0"
-                :tone="isEffectivelyActive ? 'focus' : 'accent'"
-                :subordinated="isSubordinated"
-                class="w-full min-h-7"
-                :aria-valuetext="`${aperturePx} px`"
-                data-testid="osnap-aperture-slider"
-                @update:model-value="emit('update:aperturePx', $event)"
-              />
+
+              <span
+                class="relative inline-flex items-center justify-center w-[52px] h-[52px] rounded-sm border border-border-subtle bg-surface-dim shrink-0 overflow-hidden"
+                :title="`实际捕捉靶框预览：半径 ±${aperturePx} px（直径 ${aperturePx * 2}×${aperturePx * 2} px）`"
+                aria-hidden="true"
+                data-testid="osnap-aperture-preview"
+              >
+                <span class="pointer-events-none absolute inset-x-1 top-1/2 h-px bg-border-subtle" />
+                <span class="pointer-events-none absolute inset-y-1 left-1/2 w-px bg-border-subtle" />
+                <span
+                  class="relative inline-flex items-center justify-center border border-dashed transition-all duration-100 ease-out motion-reduce:transition-none"
+                  :class="isEffectivelyActive ? 'border-focus-accent' : 'border-outline'"
+                  :style="{ width: `${aperturePx * 2}px`, height: `${aperturePx * 2}px` }"
+                  :data-aperture-radius="aperturePx"
+                  data-testid="osnap-aperture-preview-box"
+                >
+                  <span
+                    class="block w-0.5 h-0.5"
+                    :class="isEffectivelyActive ? 'bg-focus-accent' : 'bg-outline'"
+                    data-testid="osnap-aperture-preview-center"
+                  />
+                </span>
+              </span>
             </div>
 
             <label
@@ -597,7 +696,9 @@ function tileSoloClasses(bit: number): string {
             </label>
 
             <div class="flex items-center justify-between gap-2">
-              <span class="text-meta text-text-secondary">Alt+点击画布设定垂足参考点</span>
+              <span class="text-meta text-text-secondary" data-testid="osnap-perp-hint">
+                测量首点自动作为垂足基准；Alt+点击画布可手动指定
+              </span>
               <Button
                 v-if="hasBasePoint"
                 variant="subtle"
