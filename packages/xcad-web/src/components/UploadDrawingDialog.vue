@@ -196,6 +196,7 @@ async function handleStartUpload(): Promise<void> {
   const companions = submittedRasterEntries.map((item) => item.file);
   const completed: DrawingDetailDto[] = [];
   const failedRasterReasons = new Map<File, string>();
+  let anyCadFailed = false;
 
   try {
     for (const entry of submittedCadEntries) {
@@ -219,6 +220,7 @@ async function handleStartUpload(): Promise<void> {
         }
       } catch (err) {
         if (gen !== dialogSessionGen) break;
+        anyCadFailed = true;
         entry.status = 'error';
         entry.errorText = err instanceof Error ? err.message : String(err);
       }
@@ -231,7 +233,9 @@ async function handleStartUpload(): Promise<void> {
         if (failReason) {
           entry.status = 'error';
           entry.errorText = failReason;
-        } else {
+        } else if (!anyCadFailed) {
+          // Only retire rasters as done when every CAD file in the batch succeeded;
+          // if any CAD file failed, keep non-errored rasters queued for retry/replacement.
           entry.status = 'done';
           entry.errorText = null;
         }

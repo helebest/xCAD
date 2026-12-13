@@ -435,6 +435,56 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
 
       wrapper.unmount();
     });
+
+    it('keeps companion rasters queued when any CAD file in the batch fails so retry still sends them (R3 #3)', async () => {
+      const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+      const rasterR = new File([pngHeader], 'shared-ref.png', { type: 'image/png' });
+      const cadA = new File(['0\nEOF\n'], 'sheet-a.dxf', { type: 'application/dxf' });
+      const cadB = new File(['0\nEOF\n'], 'sheet-b.dxf', { type: 'application/dxf' });
+      const cadBRetry = new File(['0\nEOF\n'], 'sheet-b-fixed.dxf', { type: 'application/dxf' });
+
+      const uploadFile = vi
+        .fn()
+        .mockImplementationOnce(async (file: File) => makeDetail(301, file.name))
+        .mockImplementationOnce(async () => {
+          throw new Error('corrupted sheet-b');
+        })
+        .mockImplementationOnce(async (file: File) => makeDetail(302, file.name));
+
+      const wrapper = mount(UploadDrawingDialog, {
+        props: { open: true, uploadFile },
+      });
+
+      const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      const inputEl = fileInput.element as HTMLInputElement;
+      Object.defineProperty(inputEl, 'files', { value: [cadA, cadB, rasterR], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(2);
+      });
+
+      // Because cadB failed, rasterR MUST remain queued -> uploading cadBRetry still includes [rasterR]!
+      Object.defineProperty(inputEl, 'files', { value: [cadBRetry], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(3);
+      });
+      expect(uploadFile.mock.calls[2]?.[1]).toEqual([rasterR]);
+
+      wrapper.unmount();
+    });
   });
 
   describe('App.vue PR 2 Drawing Library & UploadDialog integration', () => {
@@ -726,6 +776,162 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       });
       await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
       expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('session-b.dwg');
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('clears tenant library caches on embed subChanged/scopeChanged (R3 #1), cancels pending cold-open on workbench/upload switch (R3 #2), and replays trailing annotation count refreshes (R3 #4)', async () => {
+      let activeToken = 'token-a';
+      let resolveSlowColdOpen!: (res: Response) => void;
+      const slowColdOpenPromise = new Promise<Response>((res) => {
+        resolveSlowColdOpen = res;
+      });
+      let resolveFirstAnnFetch!: (res: Response) => void;
+      const firstAnnFetchPromise = new Promise<Response>((res) => {
+        resolveFirstAnnFetch = res;
+      });
+      let annFetchCount = 0;
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          const headers = new Headers(init?.headers);
+          const auth = headers.get('Authorization') ?? '';
+          if (auth.includes('token-b')) activeToken = 'token-b';
+
+          if (url.endsWith('/api/v1/health')) {
+            return new Response(
+              JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/session')) {
+            const isB = activeToken === 'token-b';
+            return new Response(
+              JSON.stringify({
+                authMode: 'jwt',
+                userSub: isB ? 'tenant-b' : 'tenant-a',
+                userName: isB ? 'Tenant B' : 'Tenant A',
+                userRole: 'reviewer',
+                docScope: isB ? 'scope-b' : 'scope-a',
+                embedAllowedOrigins: [window.location.origin],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings')) {
+            const items =
+              activeToken === 'token-b'
+                ? [makeSummary(40, 'tenant-b-sheet.dwg')]
+                : [makeSummary(30, 'tenant-a-sheet.dwg'), makeSummary(31, 'slow-cold-sheet.dwg')];
+            return new Response(JSON.stringify(items), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-30')) {
+            return new Response(JSON.stringify(makeDetail(30, 'tenant-a-sheet.dwg')), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings/doc-31')) {
+            return slowColdOpenPromise;
+          }
+          if (url.endsWith('/api/v1/drawings/doc-30/annotations')) {
+            annFetchCount += 1;
+            if (annFetchCount === 1) {
+              return firstAnnFetchPromise;
+            }
+            return new Response(
+              JSON.stringify([
+                { annotationId: 'n1' },
+                { annotationId: 'n2' },
+                { annotationId: 'n3' },
+                { annotationId: 'n4' },
+              ]),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.includes('/annotations?') || url.includes('/bookmarks')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      const wrapper = mount(App, { props: { client } });
+
+      // Wait for initial session bootstrap to mount EmbedBridge & enter 图纸库
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-30"]').exists()).toBe(true);
+      });
+
+      // Open doc-30 into session, then return to 图纸库 (starts 1st doc-wide annotation fetch)
+      await wrapper.get('[data-testid="library-open-doc-30"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('tenant-a-sheet.dwg');
+      });
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(annFetchCount).toBe(1);
+      });
+
+      // R3 #4: Trigger refresh while 1st annotation fetch is still in flight -> queues trailing replay
+      await wrapper.get('[data-testid="library-refresh-btn"]').trigger('click');
+      await new Promise((r) => setTimeout(r, 10));
+      resolveFirstAnnFetch(
+        new Response(JSON.stringify([{ annotationId: 'n1' }]), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(annFetchCount).toBe(2);
+        expect(wrapper.get('[data-testid="library-row-doc-30"]').text()).toContain('4 批注');
+      });
+
+      // R3 #2: Click cold-open on doc-31, then click 审阅台 before getDrawing resolves -> late response MUST NOT hijack
+      await wrapper.get('[data-testid="library-open-doc-31"]').trigger('click');
+      await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+      resolveSlowColdOpen(
+        new Response(JSON.stringify(makeDetail(31, 'slow-cold-sheet.dwg')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('tenant-a-sheet.dwg');
+
+      // R3 #1: Return to 图纸库 and dispatch xcad:init switching to tenant-b -> tenant-a rows cleared, tenant-b loaded!
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-30"]').exists()).toBe(true);
+      });
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: window,
+          data: {
+            type: 'xcad:init',
+            requestId: 'embed-switch-1',
+            payload: { bearerToken: 'token-b' },
+          },
+        }),
+      );
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-30"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="library-row-doc-40"]').exists()).toBe(true);
+      });
 
       wrapper.unmount();
       client.dispose();

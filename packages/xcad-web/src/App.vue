@@ -259,6 +259,7 @@ const uploadDialogOpen = ref<boolean>(false);
 const annotationCountByDocId = ref<Record<string, number>>({});
 const annotationCountSeqByDocId = new Map<string, number>();
 const annotationCountInFlightByDocId = new Set<string>();
+const annotationCountPendingByDocId = new Set<string>();
 let libraryFetchSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
@@ -5404,6 +5405,7 @@ async function closeDrawing(docId: string): Promise<void> {
   }
   annotationCountSeqByDocId.delete(docId);
   annotationCountInFlightByDocId.delete(docId);
+  annotationCountPendingByDocId.delete(docId);
   if (docId in annotationCountByDocId.value) {
     const nextCounts = { ...annotationCountByDocId.value };
     delete nextCounts[docId];
@@ -5607,7 +5609,10 @@ async function syncUpdatedCompanionDetail(updated: DrawingDetailDto): Promise<vo
 
 async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
   if (!docId || client.isDisposed() || closedDocIds.has(docId)) return;
-  if (annotationCountInFlightByDocId.has(docId)) return;
+  if (annotationCountInFlightByDocId.has(docId)) {
+    annotationCountPendingByDocId.add(docId);
+    return;
+  }
   const seq = (annotationCountSeqByDocId.get(docId) ?? 0) + 1;
   annotationCountSeqByDocId.set(docId, seq);
   annotationCountInFlightByDocId.add(docId);
@@ -5631,7 +5636,39 @@ async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
     // Keep prior cached document-wide count (or null) on fetch error — never fabricate 0.
   } finally {
     annotationCountInFlightByDocId.delete(docId);
+    if (annotationCountPendingByDocId.delete(docId) && !closedDocIds.has(docId) && !client.isDisposed()) {
+      void refreshDocumentAnnotationCount(docId);
+    }
   }
+}
+
+async function refreshSessionAnnotationCountsBounded(expectedFetchSeq: number): Promise<void> {
+  const orderedIds: string[] = [];
+  const seen = new Set<string>();
+  if (activeDocId.value && drawings.value.some((d) => d.docId === activeDocId.value)) {
+    orderedIds.push(activeDocId.value);
+    seen.add(activeDocId.value);
+  }
+  for (const sessionDoc of drawings.value) {
+    if (!seen.has(sessionDoc.docId)) {
+      orderedIds.push(sessionDoc.docId);
+      seen.add(sessionDoc.docId);
+    }
+  }
+  if (orderedIds.length === 0) return;
+
+  const MAX_CONCURRENCY = 3;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < orderedIds.length) {
+      if (expectedFetchSeq !== libraryFetchSeq || client.isDisposed()) return;
+      const docId = orderedIds[cursor++]!;
+      await refreshDocumentAnnotationCount(docId);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(MAX_CONCURRENCY, orderedIds.length) }, () => worker()),
+  );
 }
 
 const libraryItems = computed<LibraryDrawingItem[]>(() =>
@@ -5648,9 +5685,6 @@ async function refreshLibraryDrawings(): Promise<void> {
   const seq = ++libraryFetchSeq;
   libraryLoading.value = true;
   libraryLoadError.value = null;
-  for (const sessionDoc of drawings.value) {
-    void refreshDocumentAnnotationCount(sessionDoc.docId);
-  }
   try {
     const list = await client.listDrawings();
     if (seq !== libraryFetchSeq) return;
@@ -5662,6 +5696,9 @@ async function refreshLibraryDrawings(): Promise<void> {
     if (seq === libraryFetchSeq) {
       libraryLoading.value = false;
     }
+  }
+  if (seq === libraryFetchSeq && !client.isDisposed()) {
+    void refreshSessionAnnotationCountsBounded(seq);
   }
 }
 
@@ -5723,6 +5760,19 @@ function handleOpenUploadedFromDialog(detail: DrawingDetailDto): void {
   void selectDrawing(detail);
 }
 
+function cancelPendingLibraryColdOpen(): void {
+  if (libraryOpeningDocId.value !== null) {
+    loadRequestSeq += 1;
+    isLoadingDrawing.value = false;
+    libraryOpeningDocId.value = null;
+  }
+}
+
+function handleOpenUploadDialog(): void {
+  cancelPendingLibraryColdOpen();
+  uploadDialogOpen.value = true;
+}
+
 function handleSetActiveView(next: ActiveAppView): void {
   if (next === 'library') {
     if (contextMenu.value.open) {
@@ -5734,6 +5784,8 @@ function handleSetActiveView(next: ActiveAppView): void {
       void refreshSceneThumbnail(activeSceneKey.value);
     }
     void refreshLibraryDrawings();
+  } else {
+    cancelPendingLibraryColdOpen();
   }
   activeView.value = next;
 }
@@ -6596,14 +6648,27 @@ async function handleSerializedEmbedInit(
       applySessionMetadata(session);
       initOrUpdateEmbedBridge();
       if (subChanged || scopeChanged) {
-        // Always invalidate any in-flight openDrawingById/loadLayout from the prior session,
-        // even when no tabs have mounted yet.
+        // Always invalidate any in-flight openDrawingById/loadLayout and clear tenant library caches
+        // from the prior session, even when no tabs have mounted yet.
         loadRequestSeq += 1;
+        libraryFetchSeq += 1;
+        serverDrawingSummaries.value = [];
+        libraryLoading.value = false;
+        libraryLoadError.value = null;
+        libraryOpeningDocId.value = null;
+        uploadDialogOpen.value = false;
+        annotationCountByDocId.value = {};
+        annotationCountSeqByDocId.clear();
+        annotationCountInFlightByDocId.clear();
+        annotationCountPendingByDocId.clear();
         if (drawings.value.length > 0) {
           const openIds = drawings.value.map((d) => d.docId);
           for (const openId of openIds) {
             await closeDrawing(openId);
           }
+        }
+        if (activeView.value === 'library' && !payload.docId) {
+          void refreshLibraryDrawings();
         }
       }
       collabClient?.dispose();
@@ -7644,7 +7709,7 @@ onUnmounted(() => {
       @toggle-compare="handleToggleComparePanel"
       @open-print="handleOpenPrintDialog"
       @open-settings="openDisplaySettings"
-      @add-drawing="uploadDialogOpen = true"
+      @add-drawing="handleOpenUploadDialog"
       @update-identity="handleUpdateReviewerIdentity"
     >
       <template #revision-badge>
@@ -7679,7 +7744,7 @@ onUnmounted(() => {
       @open-drawing="handleOpenDrawingFromLibrary"
       @close-drawing="closeDrawing"
       @upload-companion="triggerCompanionUpload"
-      @open-upload="uploadDialogOpen = true"
+      @open-upload="handleOpenUploadDialog"
       @refresh="refreshLibraryDrawings"
     />
 
