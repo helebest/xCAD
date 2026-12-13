@@ -268,6 +268,9 @@ let activeAnnotationCountWorkers = 0;
 const MAX_ANNOTATION_COUNT_WORKERS = 3;
 let libraryFetchSeq = 0;
 let embedSessionEpoch = 0;
+let embedAuthTransitionPromise: Promise<void> | null = null;
+let uploadDialogSessionEpoch = 0;
+let uploadDialogCancelSeq = 0;
 const embedSessionKey = ref<number>(0);
 let viewNavSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
@@ -4724,7 +4727,9 @@ async function handleRevisionFileChange(ev: Event): Promise<void> {
 }
 
 async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: File[]): Promise<void> {
+  const sessionEpoch = embedSessionEpoch;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
+  if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) return;
   if (cadFiles.length > 1) {
     errorMessage.value = '升版上传一次仅支持单个 DWG / DXF / DWS / DWT 图纸文件（可附带光栅配图）';
     return;
@@ -4742,7 +4747,6 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
   const extraImageChunks = imageChunks.slice(1);
   const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
   const reqId = ++loadRequestSeq;
-  const sessionEpoch = embedSessionEpoch;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
   activeView.value = 'workbench';
@@ -5230,9 +5234,11 @@ function upsertDrawing(detail: DrawingDetailDto): void {
 }
 
 async function uploadFileBatch(files: File[]): Promise<void> {
+  const sessionEpoch = embedSessionEpoch;
   const originView = activeView.value;
   const originDocId = activeDocId.value;
   const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
+  if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) return;
 
   // Dropping only raster images while a drawing is active in workbench triggers Stage-2 companion binding!
   if (cadFiles.length === 0 && rasterFiles.length > 0) {
@@ -5251,7 +5257,6 @@ async function uploadFileBatch(files: File[]): Promise<void> {
   if (cadFiles.length === 0) return;
 
   const reqId = ++loadRequestSeq;
-  const sessionEpoch = embedSessionEpoch;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
 
@@ -5713,9 +5718,10 @@ async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
       annotationCountActiveSeqByDocId.delete(docId);
     }
     if (
-      annotationCountPendingByDocId.delete(docId) &&
       !componentUnmounted &&
       sessionEpoch === embedSessionEpoch &&
+      annotationCountLatestSeqByDocId.get(docId) === reqSeq &&
+      annotationCountPendingByDocId.delete(docId) &&
       !closedDocIds.has(docId) &&
       drawings.value.some((d) => d.docId === docId) &&
       !client.isDisposed()
@@ -5835,7 +5841,19 @@ async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
 ): Promise<UploadFileOutcome> {
-  const sessionEpoch = embedSessionEpoch;
+  const sessionEpoch = uploadDialogSessionEpoch;
+  const cancelSeq = uploadDialogCancelSeq;
+  if (embedAuthTransitionPromise) {
+    await embedAuthTransitionPromise;
+  }
+  if (
+    sessionEpoch !== embedSessionEpoch ||
+    cancelSeq !== uploadDialogCancelSeq ||
+    componentUnmounted ||
+    client.isDisposed()
+  ) {
+    throw new Error('会话已切换或已取消上传');
+  }
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
     maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
     firstBatchReservedBytes: file.size,
@@ -5847,8 +5865,13 @@ async function handleUploadSingleFromDialog(
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
   );
-  if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
-    throw new Error('会话已切换，上传结果已取消');
+  if (
+    sessionEpoch !== embedSessionEpoch ||
+    cancelSeq !== uploadDialogCancelSeq ||
+    componentUnmounted ||
+    client.isDisposed()
+  ) {
+    throw new Error('会话已切换或已取消上传');
   }
   const createdRevId = detail.revId ?? undefined;
   // Immediately preserve the newly created server drawing before follow-up companion chunks so
@@ -5860,8 +5883,12 @@ async function handleUploadSingleFromDialog(
   let companionWarning: string | undefined;
 
   for (let i = 0; i < extraImageChunks.length; i += 1) {
+    if (embedAuthTransitionPromise) {
+      await embedAuthTransitionPromise;
+    }
     if (
       sessionEpoch !== embedSessionEpoch ||
+      cancelSeq !== uploadDialogCancelSeq ||
       componentUnmounted ||
       client.isDisposed() ||
       closedDocIds.has(detail.docId)
@@ -5871,12 +5898,17 @@ async function handleUploadSingleFromDialog(
     const chunk = extraImageChunks[i]!;
     try {
       detail = await client.uploadCompanionImages(detail.docId, chunk, createdRevId);
-      if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+      if (
+        sessionEpoch !== embedSessionEpoch ||
+        cancelSeq !== uploadDialogCancelSeq ||
+        componentUnmounted ||
+        client.isDisposed()
+      ) {
         break;
       }
       await syncUpdatedCompanionDetail(detail);
     } catch (err) {
-      if (sessionEpoch !== embedSessionEpoch) break;
+      if (sessionEpoch !== embedSessionEpoch || cancelSeq !== uploadDialogCancelSeq) break;
       const reason = err instanceof Error ? err.message : String(err);
       companionWarning = `部分关联配图上传失败（${reason}），可通过「补传配图」重试`;
       for (let j = i; j < extraImageChunks.length; j += 1) {
@@ -5917,7 +5949,12 @@ function cancelPendingLibraryColdOpen(): void {
 
 function handleOpenUploadDialog(): void {
   cancelPendingLibraryColdOpen();
+  uploadDialogSessionEpoch = embedSessionEpoch;
   uploadDialogOpen.value = true;
+}
+
+function handleCancelActiveUploadDialog(): void {
+  uploadDialogCancelSeq += 1;
 }
 
 function handleSetActiveView(next: ActiveAppView): void {
@@ -6791,51 +6828,67 @@ async function handleSerializedEmbedInit(
     const prevToken = typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
     const prevSub = reviewerSub.value;
     const prevDocScope = activeDocScope.value;
-    client.setAuthToken(payload.bearerToken);
+    let releaseAuthTransition!: () => void;
+    const transitionPromise = new Promise<void>((res) => {
+      releaseAuthTransition = res;
+    });
+    embedAuthTransitionPromise = transitionPromise;
     let session: Awaited<ReturnType<typeof client.getSession>>;
+    let subChanged = false;
+    let scopeChanged = false;
+    let tenantSwitched = false;
     try {
-      session = await client.getSession();
-    } catch (err) {
-      client.setAuthToken(prevToken);
-      throw err;
+      client.setAuthToken(payload.bearerToken);
+      try {
+        session = await client.getSession();
+      } catch (err) {
+        client.setAuthToken(prevToken);
+        throw err;
+      }
+      if (!componentUnmounted && !client.isDisposed()) {
+        const nextDocScope = session.docScope ?? null;
+        subChanged = Boolean(session.userSub && prevSub && session.userSub !== prevSub);
+        scopeChanged = Boolean(
+          prevToken && prevToken !== payload.bearerToken && nextDocScope !== prevDocScope,
+        );
+        applySessionMetadata(session);
+        initOrUpdateEmbedBridge();
+        if (subChanged || scopeChanged) {
+          tenantSwitched = true;
+          // Always invalidate any in-flight openDrawingById/loadLayout/uploads and clear tenant library caches
+          // from the prior session, even when no tabs have mounted yet.
+          embedSessionEpoch += 1;
+          embedSessionKey.value += 1;
+          loadRequestSeq += 1;
+          isLoadingDrawing.value = false;
+          libraryFetchSeq += 1;
+          serverDrawingSummaries.value = [];
+          libraryLoading.value = false;
+          libraryLoadError.value = null;
+          libraryOpeningReqId = null;
+          libraryOpeningDocId.value = null;
+          uploadDialogOpen.value = false;
+          annotationCountByDocId.value = {};
+          for (const id of annotationCountLatestSeqByDocId.keys()) {
+            annotationCountLatestSeqByDocId.set(id, ++annotationCountGlobalSeq);
+          }
+          annotationCountActiveSeqByDocId.clear();
+          annotationCountPendingByDocId.clear();
+          annotationCountQueuedSet.clear();
+          annotationCountQueue.length = 0;
+        }
+      }
+    } finally {
+      if (embedAuthTransitionPromise === transitionPromise) {
+        embedAuthTransitionPromise = null;
+      }
+      releaseAuthTransition();
     }
     if (!componentUnmounted && !client.isDisposed()) {
-      const nextDocScope = session.docScope ?? null;
-      const subChanged = Boolean(session.userSub && prevSub && session.userSub !== prevSub);
-      const scopeChanged = Boolean(
-        prevToken && prevToken !== payload.bearerToken && nextDocScope !== prevDocScope,
-      );
-      applySessionMetadata(session);
-      initOrUpdateEmbedBridge();
-      let tenantSwitched = false;
-      if (subChanged || scopeChanged) {
-        tenantSwitched = true;
-        // Always invalidate any in-flight openDrawingById/loadLayout/uploads and clear tenant library caches
-        // from the prior session, even when no tabs have mounted yet.
-        embedSessionEpoch += 1;
-        embedSessionKey.value += 1;
-        loadRequestSeq += 1;
-        isLoadingDrawing.value = false;
-        libraryFetchSeq += 1;
-        serverDrawingSummaries.value = [];
-        libraryLoading.value = false;
-        libraryLoadError.value = null;
-        libraryOpeningReqId = null;
-        libraryOpeningDocId.value = null;
-        uploadDialogOpen.value = false;
-        annotationCountByDocId.value = {};
-        for (const id of annotationCountLatestSeqByDocId.keys()) {
-          annotationCountLatestSeqByDocId.set(id, ++annotationCountGlobalSeq);
-        }
-        annotationCountActiveSeqByDocId.clear();
-        annotationCountPendingByDocId.clear();
-        annotationCountQueuedSet.clear();
-        annotationCountQueue.length = 0;
-        if (drawings.value.length > 0) {
-          const openIds = drawings.value.map((d) => d.docId);
-          for (const openId of openIds) {
-            await closeDrawing(openId);
-          }
+      if (tenantSwitched && drawings.value.length > 0) {
+        const openIds = drawings.value.map((d) => d.docId);
+        for (const openId of openIds) {
+          await closeDrawing(openId);
         }
       }
       collabClient?.dispose();
@@ -7951,6 +8004,7 @@ onUnmounted(() => {
       @close="uploadDialogOpen = false"
       @uploaded="handleDialogUploaded"
       @open-uploaded="handleOpenUploadedFromDialog"
+      @cancel-upload="handleCancelActiveUploadDialog"
     />
 
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->

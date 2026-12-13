@@ -450,6 +450,8 @@ function formatItemTime(timestampMs: number): string {
                     variant="outline"
                     size="sm"
                     class="border-status-warning text-status-warning"
+                    :aria-label="`为 ${item.title} 补传 ${item.missingImages.length} 张缺失配图`"
+                    :title="`补传 ${item.missingImages.length} 张缺失配图`"
                     :data-testid="`library-missing-images-${item.docId}`"
                     @click="emit('uploadCompanion', item.docId)"
                   >
@@ -581,6 +583,8 @@ function formatItemTime(timestampMs: number): string {
                     variant="outline"
                     size="sm"
                     class="border-status-warning text-status-warning"
+                    :aria-label="`为 ${item.title} 补传 ${item.missingImages.length} 张缺失配图`"
+                    :title="`补传 ${item.missingImages.length} 张缺失配图`"
                     :data-testid="`library-missing-images-${item.docId}`"
                     @click="emit('uploadCompanion', item.docId)"
                   >

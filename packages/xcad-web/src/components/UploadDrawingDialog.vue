@@ -50,10 +50,13 @@ const emit = defineEmits<{
   close: [];
   uploaded: [details: DrawingDetailDto[]];
   openUploaded: [detail: DrawingDetailDto];
+  cancelUpload: [];
 }>();
 
 let entrySeq = 0;
 let dialogSessionGen = 0;
+let activeUploadRunSeq = 0;
+let activeBatchCompleted: DrawingDetailDto[] = [];
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const queue = ref<UploadQueueEntry[]>([]);
 const isDragging = ref<boolean>(false);
@@ -81,6 +84,8 @@ watch(
   (isOpen) => {
     if (!isOpen) {
       dialogSessionGen += 1;
+      activeUploadRunSeq += 1;
+      activeBatchCompleted = [];
       queue.value = [];
       isDragging.value = false;
       isUploading.value = false;
@@ -94,7 +99,12 @@ watch(
 
 onUnmounted(() => {
   dialogSessionGen += 1;
+  activeUploadRunSeq += 1;
 });
+
+function normalizeRasterBasename(name: string): string {
+  return name.replace(/^.*[/\\]/, '').normalize('NFC').trim().toLowerCase();
+}
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -149,15 +159,46 @@ async function appendFiles(files: File[]): Promise<void> {
         detail: null,
       });
     }
+    const existingQueuedRasterNames = new Set(
+      queue.value
+        .filter((item) => item.kind === 'raster' && item.status === 'queued')
+        .map((item) => normalizeRasterBasename(item.file.name)),
+    );
     for (const file of rasterFiles) {
       const oversized = file.size > MAX_COMPANION_RASTER_BYTES;
+      if (oversized) {
+        nextEntries.push({
+          id: `upload-${++entrySeq}`,
+          file,
+          kind: 'raster',
+          status: 'invalid',
+          invalidReason: 'size',
+          errorText: '超过 32 MB 配图大小限制',
+          detail: null,
+        });
+        continue;
+      }
+      const normName = normalizeRasterBasename(file.name);
+      if (existingQueuedRasterNames.has(normName)) {
+        nextEntries.push({
+          id: `upload-${++entrySeq}`,
+          file,
+          kind: 'raster',
+          status: 'invalid',
+          invalidReason: 'format',
+          errorText: '存在同名配图冲突，请仅保留一份',
+          detail: null,
+        });
+        continue;
+      }
+      existingQueuedRasterNames.add(normName);
       nextEntries.push({
         id: `upload-${++entrySeq}`,
         file,
         kind: 'raster',
-        status: oversized ? 'invalid' : 'queued',
-        invalidReason: oversized ? 'size' : null,
-        errorText: oversized ? '超过 32 MB 配图大小限制' : null,
+        status: 'queued',
+        invalidReason: null,
+        errorText: null,
         detail: null,
       });
     }
@@ -213,9 +254,28 @@ function removeEntry(id: string): void {
   queue.value = queue.value.filter((item) => item.id !== id);
 }
 
+function handleCancelActiveUpload(): void {
+  if (!isUploading.value) return;
+  activeUploadRunSeq += 1;
+  for (const entry of queue.value) {
+    if (entry.status === 'uploading') {
+      entry.status = 'error';
+      entry.errorText = '已取消上传';
+    }
+  }
+  if (activeBatchCompleted.length > 0) {
+    const partial = [...activeBatchCompleted];
+    activeBatchCompleted = [];
+    emit('uploaded', partial);
+  }
+  isUploading.value = false;
+  emit('cancelUpload');
+}
+
 async function handleStartUpload(): Promise<void> {
   if (!canStartUpload.value) return;
   const gen = dialogSessionGen;
+  const runSeq = ++activeUploadRunSeq;
   isUploading.value = true;
   const submittedCadEntries = queue.value.filter(
     (item) => item.kind === 'cad' && item.status === 'queued',
@@ -227,17 +287,18 @@ async function handleStartUpload(): Promise<void> {
   const submittedRasterIds = new Set(submittedRasterEntries.map((item) => item.id));
   const companions = submittedRasterEntries.map((item) => item.file);
   const completed: DrawingDetailDto[] = [];
+  activeBatchCompleted = completed;
   const failedRasterReasons = new Map<File, string>();
   let anyCadFailed = false;
 
   try {
     for (const entry of submittedCadEntries) {
-      if (gen !== dialogSessionGen) break;
+      if (gen !== dialogSessionGen || runSeq !== activeUploadRunSeq) break;
       entry.status = 'uploading';
       entry.errorText = null;
       try {
         const rawResult = await props.uploadFile(entry.file, companions);
-        if (gen !== dialogSessionGen) break;
+        if (gen !== dialogSessionGen || runSeq !== activeUploadRunSeq) break;
         const outcome: UploadFileOutcome =
           'detail' in rawResult ? rawResult : { detail: rawResult };
         entry.status = 'done';
@@ -251,14 +312,14 @@ async function handleStartUpload(): Promise<void> {
           }
         }
       } catch (err) {
-        if (gen !== dialogSessionGen) break;
+        if (gen !== dialogSessionGen || runSeq !== activeUploadRunSeq) break;
         anyCadFailed = true;
         entry.status = 'error';
         entry.errorText = err instanceof Error ? err.message : String(err);
       }
     }
 
-    if (gen === dialogSessionGen && completed.length > 0) {
+    if (gen === dialogSessionGen && runSeq === activeUploadRunSeq && completed.length > 0) {
       const hasExplicitRasterBindings =
         !anyCadFailed && completed.every((detail) => detail.rasterBindings !== undefined);
       const boundRasterBasenames = new Set<string>();
@@ -279,11 +340,7 @@ async function handleStartUpload(): Promise<void> {
         } else if (!anyCadFailed) {
           // Only retire rasters as done when every CAD file in the batch succeeded;
           // if any CAD file failed, keep non-errored rasters queued for retry/replacement.
-          const normName = entry.file.name
-            .replace(/^.*[/\\]/, '')
-            .normalize('NFC')
-            .trim()
-            .toLowerCase();
+          const normName = normalizeRasterBasename(entry.file.name);
           entry.status = 'done';
           entry.errorText =
             hasExplicitRasterBindings && !boundRasterBasenames.has(normName)
@@ -291,10 +348,12 @@ async function handleStartUpload(): Promise<void> {
               : null;
         }
       }
+      activeBatchCompleted = [];
       emit('uploaded', completed);
     }
   } finally {
-    if (gen === dialogSessionGen) {
+    if (gen === dialogSessionGen && runSeq === activeUploadRunSeq) {
+      activeBatchCompleted = [];
       isUploading.value = false;
     }
   }
@@ -518,10 +577,10 @@ function handleOpenFirstUploaded(): void {
               v-else
               variant="outline"
               size="md"
-              :disabled="isUploading"
-              @click="handleRequestClose"
+              data-testid="btn-cancel-upload"
+              @click="isUploading ? handleCancelActiveUpload() : handleRequestClose()"
             >
-              取消
+              {{ isUploading ? '取消上传' : '取消' }}
             </Button>
             <Button
               variant="primary"
