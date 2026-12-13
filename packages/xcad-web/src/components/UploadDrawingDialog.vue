@@ -259,6 +259,17 @@ async function handleStartUpload(): Promise<void> {
     }
 
     if (gen === dialogSessionGen && completed.length > 0) {
+      const hasExplicitRasterBindings =
+        !anyCadFailed && completed.every((detail) => detail.rasterBindings !== undefined);
+      const boundRasterBasenames = new Set<string>();
+      if (hasExplicitRasterBindings) {
+        for (const detail of completed) {
+          for (const key of Object.keys(detail.rasterBindings ?? {})) {
+            boundRasterBasenames.add(key.normalize('NFC').trim().toLowerCase());
+          }
+        }
+      }
+
       for (const entry of queue.value) {
         if (!submittedRasterIds.has(entry.id) || entry.status !== 'queued') continue;
         const failReason = failedRasterReasons.get(entry.file);
@@ -268,8 +279,16 @@ async function handleStartUpload(): Promise<void> {
         } else if (!anyCadFailed) {
           // Only retire rasters as done when every CAD file in the batch succeeded;
           // if any CAD file failed, keep non-errored rasters queued for retry/replacement.
+          const normName = entry.file.name
+            .replace(/^.*[/\\]/, '')
+            .normalize('NFC')
+            .trim()
+            .toLowerCase();
           entry.status = 'done';
-          entry.errorText = null;
+          entry.errorText =
+            hasExplicitRasterBindings && !boundRasterBasenames.has(normName)
+              ? '未被当前图纸引用（服务端已忽略）'
+              : null;
         }
       }
       emit('uploaded', completed);

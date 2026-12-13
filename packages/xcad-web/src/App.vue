@@ -268,6 +268,7 @@ let activeAnnotationCountWorkers = 0;
 const MAX_ANNOTATION_COUNT_WORKERS = 3;
 let libraryFetchSeq = 0;
 let embedSessionEpoch = 0;
+const embedSessionKey = ref<number>(0);
 let viewNavSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
@@ -4764,7 +4765,6 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
     }
     const committedRevId = nextDetail.revId ?? undefined;
     cacheRevisionDetail(nextDetail);
-    upsertDrawing(nextDetail);
     void refreshRevisionsForDoc(targetDoc.docId);
 
     for (const chunk of extraImageChunks) {
@@ -4781,7 +4781,7 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
         if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
           break;
         }
-        await syncUpdatedCompanionDetail(nextDetail);
+        cacheRevisionDetail(nextDetail);
       } catch (err) {
         if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
           const reason = err instanceof Error ? err.message : String(err);
@@ -5921,6 +5921,7 @@ function handleOpenUploadDialog(): void {
 }
 
 function handleSetActiveView(next: ActiveAppView): void {
+  if (next === activeView.value) return;
   viewNavSeq += 1;
   if (next === 'library') {
     if (contextMenu.value.open) {
@@ -5966,6 +5967,10 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
   errorMessage.value = null;
   try {
     const detail = await client.getDrawing(item.docId);
+    if (libraryOpeningReqId === reqId) {
+      libraryOpeningReqId = null;
+      libraryOpeningDocId.value = null;
+    }
     if (reqId !== loadRequestSeq || sessionEpoch !== embedSessionEpoch) return;
     closedDocIds.delete(detail.docId);
     upsertDrawing(detail);
@@ -6808,7 +6813,9 @@ async function handleSerializedEmbedInit(
         // Always invalidate any in-flight openDrawingById/loadLayout/uploads and clear tenant library caches
         // from the prior session, even when no tabs have mounted yet.
         embedSessionEpoch += 1;
+        embedSessionKey.value += 1;
         loadRequestSeq += 1;
+        isLoadingDrawing.value = false;
         libraryFetchSeq += 1;
         serverDrawingSummaries.value = [];
         libraryLoading.value = false;
@@ -7924,6 +7931,7 @@ onUnmounted(() => {
     <!-- v2.0.0 Full Drawing Library Workspace (PR 2: Grid/List + Search + Pagination) -->
     <DrawingLibraryView
       v-if="activeView === 'library'"
+      :key="embedSessionKey"
       :items="libraryItems"
       :loading="libraryLoading"
       :load-error="libraryLoadError"
