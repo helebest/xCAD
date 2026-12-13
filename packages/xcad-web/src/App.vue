@@ -215,7 +215,7 @@ let thumbCanvas: HTMLCanvasElement | null = null;
 let dragEnterDepth = 0;
 let isPointerInCanvas = false;
 let lastPointerScreen: { x: number; y: number } | null = null;
-let inViewerPointerMove = false;
+let lastCompletedSearchKey = '';
 
 // Diagnostics & runtime status
 const wasmHandshake = ref<string>('检测中');
@@ -6396,8 +6396,12 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
         if (markupActive.value) activeWorkbenchPanel.value = 'markup';
       } else {
         activeWorkbenchPanel.value = restore;
-        if (restore === 'search' && searchQuery.value.trim() && searchResults.value.length === 0) {
-          void ensureSearchIndexAndRun();
+        if (restore === 'search') {
+          const q = searchQuery.value.trim();
+          const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
+          if (q && lastCompletedSearchKey !== currentSearchKey) {
+            void ensureSearchIndexAndRun();
+          }
         }
       }
     }
@@ -6481,6 +6485,7 @@ async function runActiveSearch(): Promise<void> {
   const query = searchQuery.value.trim();
   const key = activeSceneKey.value;
   if (!key || query.length === 0) {
+    lastCompletedSearchKey = '';
     searchResults.value = [];
     activeSearchIndex.value = -1;
     redrawSearchOverlay();
@@ -6492,24 +6497,22 @@ async function runActiveSearch(): Promise<void> {
     return;
   }
 
+  const caseSensitive = searchCaseSensitive.value;
   searchRunning.value = true;
   try {
     const hits =
       viewer && !viewer.isDisposed()
-        ? await viewer.searchText(
-            query,
-            { caseSensitive: searchCaseSensitive.value, maxResults: 200 },
-            key,
-          )
+        ? await viewer.searchText(query, { caseSensitive, maxResults: 200 }, key)
         : fallbackSearchBridge
           ? await fallbackSearchBridge.searchText(key, query, {
-              caseSensitive: searchCaseSensitive.value,
+              caseSensitive,
               maxResults: 200,
             })
           : [];
     if (reqId !== searchRequestSeq || activeSceneKey.value !== key || !searchPanelOpen.value) {
       return;
     }
+    lastCompletedSearchKey = `${key}\0${query}\0${caseSensitive ? '1' : '0'}`;
     searchResults.value = hits;
     activeSearchIndex.value = hits.length > 0 ? 0 : -1;
     if (hits.length > 0) {
@@ -7818,58 +7821,53 @@ onMounted(() => {
             );
           }
           if (viewer && !viewer.isDisposed()) {
-            inViewerPointerMove = true;
-            try {
-              const reg = registrationWizard.value;
-              if (snapEnabled.value && isSnapPickingContextActive.value) {
-                if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
-                  const cross = viewer.queryCrossSheetSnapAtWorld(
-                    coords.x,
-                    coords.y,
-                    reg.targetSceneKey,
-                    getActiveRegistrationTargetAlignment(),
-                  );
-                  activeSnapResult.value = cross
-                    ? {
-                        ...cross.targetHit,
-                        x: cross.alignedWorldA[0],
-                        y: cross.alignedWorldA[1],
-                      }
-                    : null;
-                  redrawSnapOverlay();
-                } else if (reg?.active && (reg.step === 'A1' || reg.step === 'A2')) {
-                  const baseKey = getActiveRegistrationBaseSceneKey();
-                  viewer.querySnapAtWorld(
-                    coords.x,
-                    coords.y,
-                    baseKey
-                      ? {
-                          sceneKey: baseKey,
-                          radiusWorld:
-                            snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
-                        }
-                      : undefined,
-                  );
-                } else {
-                  viewer.querySnapAtWorld(
-                    coords.x,
-                    coords.y,
-                    snapBasePoint.value || lockedViewportId.value !== null
-                      ? {
-                          ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
-                          ...(lockedViewportId.value !== null
-                            ? { lockedViewportId: lockedViewportId.value }
-                            : {}),
-                        }
-                      : undefined,
-                  );
-                }
-              } else if (activeSnapResult.value !== null) {
-                activeSnapResult.value = null;
+            const reg = registrationWizard.value;
+            if (snapEnabled.value && isSnapPickingContextActive.value) {
+              if (reg?.active && (reg.step === 'B1' || reg.step === 'B2')) {
+                const cross = viewer.queryCrossSheetSnapAtWorld(
+                  coords.x,
+                  coords.y,
+                  reg.targetSceneKey,
+                  getActiveRegistrationTargetAlignment(),
+                );
+                activeSnapResult.value = cross
+                  ? {
+                      ...cross.targetHit,
+                      x: cross.alignedWorldA[0],
+                      y: cross.alignedWorldA[1],
+                    }
+                  : null;
                 redrawSnapOverlay();
+              } else if (reg?.active && (reg.step === 'A1' || reg.step === 'A2')) {
+                const baseKey = getActiveRegistrationBaseSceneKey();
+                viewer.querySnapAtWorld(
+                  coords.x,
+                  coords.y,
+                  baseKey
+                    ? {
+                        sceneKey: baseKey,
+                        radiusWorld:
+                          snapAperturePx.value / Math.max(1e-9, viewer.getCamera().scale),
+                      }
+                    : undefined,
+                );
+              } else {
+                viewer.querySnapAtWorld(
+                  coords.x,
+                  coords.y,
+                  snapBasePoint.value || lockedViewportId.value !== null
+                    ? {
+                        ...(snapBasePoint.value ? { basePointWorld: snapBasePoint.value } : {}),
+                        ...(lockedViewportId.value !== null
+                          ? { lockedViewportId: lockedViewportId.value }
+                          : {}),
+                      }
+                    : undefined,
+                );
               }
-            } finally {
-              inViewerPointerMove = false;
+            } else if (activeSnapResult.value !== null) {
+              activeSnapResult.value = null;
+              redrawSnapOverlay();
             }
             syncHoverMeasureSpaceAtPointer();
           }
@@ -7888,9 +7886,6 @@ onMounted(() => {
           }
           activeSnapResult.value = hit;
           redrawSnapOverlay();
-          if (!inViewerPointerMove) {
-            syncHoverMeasureSpaceAtPointer();
-          }
         },
         onCompareOverlayStateChange: (state) => {
           syncCompareOverlayState(state);

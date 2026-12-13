@@ -332,6 +332,14 @@ function handleEnablePerp(): void {
   if (!props.enabled) {
     emit('update:enabled', true);
   }
+  void nextTick(() => {
+    const root = panelBodyRef.value;
+    if (!root) return;
+    const nextFocus =
+      (root.querySelector('[data-testid="btn-osnap-clear-base"]') as HTMLElement | null) ??
+      (root.querySelector('[data-testid="osnap-mode-perpendicular"]') as HTMLElement | null);
+    nextFocus?.focus();
+  });
 }
 
 function handleUpcomingToggle(ev: Event): void {

@@ -264,7 +264,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(statusCapsule.classes()).toContain('max-[640px]:min-h-[34px]');
     expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('truncate');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
-    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[640px]:hidden');
+    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[899px]:hidden');
     const barRoot = bar.get('[data-testid="bottom-status-row"]');
     expect(barRoot.classes()).toContain('z-20');
     await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');

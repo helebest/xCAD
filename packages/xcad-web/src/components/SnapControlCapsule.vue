@@ -239,7 +239,7 @@ watch(
           aria-hidden="true"
           data-testid="osnap-armed-dot"
         />
-        <span class="max-[640px]:hidden">捕捉</span>
+        <span class="max-[819px]:hidden">捕捉</span>
         <span
           class="font-mono text-meta tabular-nums max-[1025px]:hidden min-[1025px]:min-w-[8.5ch] text-center"
           :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
