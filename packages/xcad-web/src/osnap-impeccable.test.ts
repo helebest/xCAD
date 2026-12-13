@@ -418,7 +418,9 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(track.classes()).toContain('h-5');
     expect(track.classes()).toContain('rounded-sm');
     expect(track.classes()).toContain('bg-focus-accent');
-    expect(sw.find('[data-switch-thumb="true"]').exists()).toBe(true);
+    expect(track.classes()).toContain('forced-colors:bg-[Highlight]');
+    const thumb = sw.get('[data-switch-thumb="true"]');
+    expect(thumb.classes()).toContain('forced-colors:bg-[HighlightText]');
     expect(sw.element.className).toContain('min-h-7');
 
     await input.setValue(false);
@@ -477,8 +479,16 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       for (const tile of tiles) {
         expect(tile.find('svg[data-snap-reticle-icon]').exists()).toBe(true);
         expect(tile.classes().join(' ')).not.toContain('shadow-');
+        // Native checkbox role on multi-select tiles (no role="switch")
+        expect(tile.get('input[type="checkbox"]').attributes('role')).toBeUndefined();
       }
     }
+
+    // Touch-safe solo button: gates pointer-events when hidden and shows on @media(hover:none)
+    const soloCenter = panel.get('[data-testid="btn-osnap-solo-center"]');
+    expect(soloCenter.classes()).toContain('pointer-events-none');
+    expect(soloCenter.classes()).toContain('[@media(hover:none)]:opacity-100');
+    expect(soloCenter.classes()).toContain('[@media(hover:none)]:pointer-events-auto');
 
     // Section-header presets disabled when already satisfied
     const recBtn = panel.get('[data-testid="btn-osnap-recommended"]');
@@ -492,8 +502,9 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
     expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_CENTER]);
 
-    // Live aperture preview frame reflects exact aperturePx dimensions
+    // Live aperture preview frame reflects exact aperturePx dimensions + center cursor dot
     const previewBox = panel.get('[data-testid="osnap-aperture-preview-box"]');
+    expect(previewBox.find('[data-testid="osnap-aperture-preview-center"]').exists()).toBe(true);
     expect(previewBox.attributes('style')).toContain('width: 16px');
     expect(previewBox.attributes('style')).toContain('height: 16px');
     await panel.setProps({ aperturePx: 24 });
@@ -532,7 +543,15 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       },
     });
     expect(panel.get('[data-testid="osnap-active-count"]').text()).toBe('已关闭');
-    expect(panel.find('[data-osnap-subordinated="true"]').exists()).toBe(true);
+    const subordinated = panel.get('[data-osnap-subordinated="true"]');
+    // Contrast-safe subordination: zero container opacity-* fade, distinct armed vs unselected tiles
+    expect(subordinated.classes().join(' ')).not.toMatch(/\bopacity-\d+\b/);
+    const armedTile = panel.get('[data-testid="osnap-tile-endpoint"]');
+    const unselectedTile = panel.get('[data-testid="osnap-tile-nearest"]');
+    expect(armedTile.classes()).toContain('border-outline');
+    expect(armedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(true);
+    expect(unselectedTile.classes()).toContain('border-border-subtle');
+    expect(unselectedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(false);
 
     // Clicking an unchecked mode while OFF wakes snapping
     await panel.get('[data-testid="osnap-mode-midpoint"]').setValue(true);

@@ -106,11 +106,11 @@ function tileClasses(bit: number): string {
   if (selected && props.enabled && !props.standby) {
     return 'bg-focus-accent-surface border-focus-accent-border text-foreground';
   }
-  if (selected && props.enabled && props.standby) {
+  if (selected) {
     return 'bg-surface-container border-outline text-foreground';
   }
-  if (selected) {
-    return 'bg-surface-container border-border text-text-secondary';
+  if (!props.enabled) {
+    return 'bg-surface-dim border-border-subtle text-text-muted hover:bg-surface-hover hover:text-foreground';
   }
   return 'bg-surface-dim border-border text-text-secondary hover:bg-surface-hover hover:text-foreground';
 }
@@ -120,10 +120,17 @@ function tileIconClasses(bit: number): string {
   if (selected && props.enabled && !props.standby) {
     return 'text-focus-accent';
   }
-  if (selected && props.enabled && props.standby) {
+  if (selected) {
     return 'text-foreground';
   }
-  return 'text-text-secondary';
+  return 'text-text-muted';
+}
+
+function tileArmedDotClasses(): string {
+  if (props.enabled && !props.standby) {
+    return 'bg-focus-accent';
+  }
+  return 'bg-foreground';
 }
 </script>
 
@@ -254,10 +261,9 @@ function tileIconClasses(bit: number): string {
           </div>
         </div>
 
-        <!-- Dependent Controls Container (subordinated visually when master is OFF) -->
+        <!-- Dependent Controls Container (contrast-safe semantic subordination when master is OFF) -->
         <div
-          class="flex flex-col transition-opacity duration-100 ease-out motion-reduce:transition-none"
-          :class="!enabled ? 'opacity-65' : ''"
+          class="flex flex-col"
           :data-osnap-subordinated="!enabled ? 'true' : undefined"
         >
 
@@ -284,7 +290,6 @@ function tileIconClasses(bit: number): string {
                   >
                     <input
                       type="checkbox"
-                      role="switch"
                       class="peer absolute inset-0 w-full h-full opacity-0 m-0 cursor-pointer"
                       :checked="isModeEnabled(mode.bit)"
                       :aria-checked="isModeEnabled(mode.bit) ? 'true' : 'false'"
@@ -293,12 +298,19 @@ function tileIconClasses(bit: number): string {
                     />
                     <SnapReticleIcon :kind="mode.id" :class="tileIconClasses(mode.bit)" />
                     <span class="text-control truncate">{{ mode.label }}</span>
+                    <span
+                      v-if="isModeEnabled(mode.bit)"
+                      aria-hidden="true"
+                      class="w-1.5 h-1.5 rounded-sm shrink-0"
+                      :class="tileArmedDotClasses()"
+                      data-osnap-armed-indicator="true"
+                    />
                   </label>
                   <button
                     type="button"
                     :aria-label="`仅启用${mode.label}`"
                     :title="`仅启用${mode.label}`"
-                    class="inline-flex items-center justify-center min-w-6 min-h-6 px-1 rounded-sm border border-transparent text-meta text-text-secondary opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 max-[640px]:opacity-100 hover:bg-surface-hover hover:text-foreground transition-opacity duration-100 ease-out motion-reduce:transition-none shrink-0 cursor-pointer"
+                    class="inline-flex items-center justify-center min-w-6 min-h-6 px-1 rounded-sm border border-transparent text-meta text-text-secondary opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto group-focus-within:opacity-100 group-focus-within:pointer-events-auto focus-visible:opacity-100 focus-visible:pointer-events-auto max-[640px]:opacity-100 max-[640px]:pointer-events-auto [@media(hover:none)]:opacity-100 [@media(hover:none)]:pointer-events-auto hover:bg-surface-hover hover:text-foreground transition-opacity duration-100 ease-out motion-reduce:transition-none shrink-0 cursor-pointer"
                     :data-testid="`btn-osnap-solo-${mode.id}`"
                     @click.stop="handleSolo(mode.bit)"
                   >
@@ -318,22 +330,30 @@ function tileIconClasses(bit: number): string {
                 </label>
                 <div class="inline-flex items-center gap-2">
                   <span
-                    class="font-mono text-meta text-foreground tabular-nums"
+                    class="font-mono text-meta tabular-nums"
+                    :class="enabled ? 'text-foreground' : 'text-text-secondary'"
                     data-testid="osnap-aperture-readout"
                   >
                     {{ aperturePx }} px
                   </span>
                   <span
                     class="inline-flex items-center justify-center w-7 h-7 rounded-sm border border-border-subtle bg-surface-dim shrink-0"
+                    :title="`靶框捕捉范围预览（半径 ${aperturePx} px，1:2 比例）`"
                     aria-hidden="true"
                     data-testid="osnap-aperture-preview"
                   >
                     <span
-                      class="block border border-dashed transition-all duration-100 ease-out motion-reduce:transition-none"
+                      class="inline-flex items-center justify-center border border-dashed transition-all duration-100 ease-out motion-reduce:transition-none"
                       :class="isEffectivelyActive ? 'border-focus-accent-border' : 'border-outline'"
                       :style="{ width: `${aperturePx}px`, height: `${aperturePx}px` }"
                       data-testid="osnap-aperture-preview-box"
-                    />
+                    >
+                      <span
+                        class="block w-0.5 h-0.5"
+                        :class="isEffectivelyActive ? 'bg-focus-accent' : 'bg-outline'"
+                        data-testid="osnap-aperture-preview-center"
+                      />
+                    </span>
                   </span>
                 </div>
               </div>
@@ -357,7 +377,9 @@ function tileIconClasses(bit: number): string {
               class="flex items-center justify-between gap-2 min-h-8 cursor-pointer select-none"
               data-testid="snap-tooltip-row"
             >
-              <span class="text-control text-foreground">显示捕捉提示标签</span>
+              <span class="text-control" :class="enabled ? 'text-foreground' : 'text-text-secondary'">
+                显示捕捉提示标签
+              </span>
               <Switch
                 id="snap-tooltip-switch"
                 :model-value="Boolean(showTooltip)"

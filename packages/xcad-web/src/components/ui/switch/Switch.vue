@@ -60,9 +60,9 @@ function handleChange(ev: Event): void {
           'peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-outline',
           modelValue
             ? tone === 'focus'
-              ? 'bg-focus-accent border-focus-accent-border'
-              : 'bg-accent border-accent'
-            : 'bg-surface-container border-border',
+              ? 'bg-focus-accent border-focus-accent-border forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
+              : 'bg-accent border-accent forced-colors:bg-[Highlight] forced-colors:border-[Highlight]'
+            : 'bg-surface-container border-border forced-colors:bg-[Canvas] forced-colors:border-[ButtonText]',
           props.class,
           attrs.class as string | undefined,
         )
@@ -73,7 +73,9 @@ function handleChange(ev: Event): void {
         :class="
           cn(
             'block w-3.5 h-3.5 rounded-sm transition-transform duration-100 ease-out motion-reduce:transition-none',
-            modelValue ? 'translate-x-[14px] bg-accent-foreground' : 'translate-x-0 bg-foreground',
+            modelValue
+              ? 'translate-x-[14px] bg-accent-foreground forced-colors:bg-[HighlightText]'
+              : 'translate-x-0 bg-foreground forced-colors:bg-[ButtonText]',
           )
         "
       />
