@@ -5,6 +5,10 @@ import App from './App.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import UploadDrawingDialog from './components/UploadDrawingDialog.vue';
 import {
+  MAX_MULTIPART_BODY_BUDGET_BYTES,
+  chunkCompanionImageUploads,
+} from './file-grouping';
+import {
   DEFAULT_GRID_PAGE_SIZE,
   DEFAULT_LIST_PAGE_SIZE,
   LIBRARY_PAGE_SIZE_OPTIONS,
@@ -265,6 +269,115 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
 
       wrapper.unmount();
     });
+
+    it('rejects >32 MB companion rasters, excludes unsupported .dwf, blocks close during upload, supports follow-up uploads after a completed batch, and guards async sniff on close', async () => {
+      let resolveFirstUpload!: (detail: DrawingDetailDto) => void;
+      const firstUploadPromise = new Promise<DrawingDetailDto>((res) => {
+        resolveFirstUpload = res;
+      });
+      const uploadFile = vi
+        .fn<(file: File, companions: File[]) => Promise<DrawingDetailDto>>()
+        .mockImplementationOnce(() => firstUploadPromise)
+        .mockImplementationOnce(async (file) => makeDetail(102, file.name));
+
+      const wrapper = mount(UploadDrawingDialog, {
+        props: { open: true, uploadFile },
+      });
+
+      // Item 8: .dwf excluded from accept and marked 待实现 in helper copy
+      const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      expect(fileInput.attributes('accept')).not.toContain('.dwf');
+      expect(wrapper.get('[data-testid="upload-dropzone"]').text()).toContain('DWF 待实现');
+
+      // Item 6: companion raster > 32 MiB rejected while <= 100 MiB CAD accepted
+      const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+      const oversizedRaster = new File([pngHeader], 'huge-site.png', { type: 'image/png' });
+      Object.defineProperty(oversizedRaster, 'size', { value: 33 * 1024 * 1024 });
+      const firstCad = new File(['0\nEOF\n'], 'batch-one.dxf', { type: 'application/dxf' });
+
+      const inputEl = fileInput.element as HTMLInputElement;
+      Object.defineProperty(inputEl, 'files', { value: [firstCad, oversizedRaster], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('32 MB');
+      });
+
+      // Item 2: during upload, header close button is disabled and blocks close
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      const closeBtn = wrapper.get('[data-testid="btn-close-upload-dialog"]').element as HTMLButtonElement;
+      expect(closeBtn.disabled).toBe(true);
+      await wrapper.get('[data-testid="upload-drawing-dialog"]').trigger('close');
+      expect(wrapper.emitted('close')).toBeUndefined();
+
+      // Finish first upload
+      resolveFirstUpload(makeDetail(101, 'batch-one.dxf'));
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="btn-open-first-uploaded"]').exists()).toBe(true);
+      });
+      expect(closeBtn.disabled).toBe(false);
+
+      // Item 4: queuing a new CAD file after a completed batch re-exposes 开始上传
+      const secondCad = new File(['0\nEOF\n'], 'batch-two.dxf', { type: 'application/dxf' });
+      Object.defineProperty(inputEl, 'files', { value: [secondCad], configurable: true });
+      await fileInput.trigger('change');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="btn-confirm-upload"]').exists()).toBe(true);
+        expect((wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled).toBe(
+          false,
+        );
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(uploadFile).toHaveBeenCalledTimes(2);
+      });
+
+      // Item 5: closing dialog while async sniff is pending discards stale files on reopen
+      let resolveSlowSlice!: (buf: ArrayBuffer) => void;
+      const slowRaster = new File([pngHeader], 'slow-raster.png', { type: 'image/png' });
+      Object.defineProperty(slowRaster, 'slice', {
+        value: () => ({
+          arrayBuffer: () =>
+            new Promise<ArrayBuffer>((res) => {
+              resolveSlowSlice = res;
+            }),
+        }),
+      });
+      Object.defineProperty(inputEl, 'files', { value: [slowRaster], configurable: true });
+      await fileInput.trigger('change');
+      await wrapper.setProps({ open: false });
+      resolveSlowSlice(pngHeader.buffer);
+      await new Promise((r) => setTimeout(r, 15));
+      await wrapper.setProps({ open: true });
+      expect(wrapper.find('[data-testid="upload-file-queue"]').exists()).toBe(false);
+
+      wrapper.unmount();
+    });
+
+    it('chunks companion image uploads by both 64-file cap and 240 MiB multipart byte budget', () => {
+      const makeSizedPng = (name: string, size: number): File => {
+        const f = new File(['x'], name, { type: 'image/png' });
+        Object.defineProperty(f, 'size', { value: size });
+        return f;
+      };
+      // 90 MiB CAD + five 30 MiB rasters => first batch fits 5*30=150 + 90 = 240 MiB; a 6th spills to chunk 1
+      const rasters = Array.from({ length: 6 }, (_, i) => makeSizedPng(`img-${i}.png`, 30 * 1024 * 1024));
+      const chunks = chunkCompanionImageUploads(rasters, 64, {
+        maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+        firstBatchReservedBytes: 90 * 1024 * 1024,
+      });
+      expect(chunks).toHaveLength(2);
+      expect(chunks[0]).toHaveLength(5);
+      expect(chunks[1]).toHaveLength(1);
+
+      // 230 MiB CAD + 20 MiB raster => batch 0 must be empty [] so raster spills cleanly to follow-up chunk
+      const spillChunks = chunkCompanionImageUploads([makeSizedPng('spill.png', 20 * 1024 * 1024)], 64, {
+        maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+        firstBatchReservedBytes: 230 * 1024 * 1024,
+      });
+      expect(spillChunks).toHaveLength(2);
+      expect(spillChunks[0]).toHaveLength(0);
+      expect(spillChunks[1]).toHaveLength(1);
+    });
   });
 
   describe('App.vue PR 2 Drawing Library & UploadDialog integration', () => {
@@ -319,6 +432,122 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
         expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('server-plan-10.dwg');
+      });
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('ignores stale cold-open getDrawing responses (Item 1) and preserves document-wide annotation counts across empty layout switches (Item 3)', async () => {
+      let resolveSlowA!: (res: Response) => void;
+      const slowAPromise = new Promise<Response>((res) => {
+        resolveSlowA = res;
+      });
+
+      const docBDetail: DrawingDetailDto = {
+        ...makeDetail(20, 'fast-plan-b.dwg'),
+        layouts: [
+          ...makeDetail(20, 'fast-plan-b.dwg').layouts,
+          {
+            layoutId: 'lay-20-paper',
+            layoutIndex: 1,
+            name: 'Layout1',
+            isPaper: true,
+            primCount: 10,
+            xcfRawLen: 128,
+            xcfStoredLen: 64,
+            etag: 'etag-20-paper',
+            xcfUrl: '/api/v1/drawings/doc-20/layouts/lay-20-paper/xcf',
+          },
+        ],
+      };
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/health')) {
+            return new Response(
+              JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings')) {
+            return new Response(
+              JSON.stringify([
+                makeSummary(19, 'slow-plan-a.dwg'),
+                makeSummary(20, 'fast-plan-b.dwg'),
+              ]),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (url.endsWith('/api/v1/drawings/doc-19')) {
+            return slowAPromise;
+          }
+          if (url.endsWith('/api/v1/drawings/doc-20')) {
+            return new Response(JSON.stringify(docBDetail), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          // Document-wide annotations (no layoutName query) returns 3 annotations across layouts,
+          // while Layout1 layout-filtered query returns 0 annotations.
+          if (url.endsWith('/api/v1/drawings/doc-20/annotations')) {
+            return new Response(JSON.stringify([{ annotationId: 'a1' }, { annotationId: 'a2' }, { annotationId: 'a3' }]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/api/v1/drawings/doc-20/annotations?')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/bookmarks')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      const wrapper = mount(App, { props: { client } });
+
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-row-doc-19"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="library-row-doc-20"]').exists()).toBe(true);
+      });
+
+      // Click slow server doc-19 first, then immediately click fast server doc-20
+      await wrapper.get('[data-testid="library-open-doc-19"]').trigger('click');
+      await wrapper.get('[data-testid="library-open-doc-20"]').trigger('click');
+
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('fast-plan-b.dwg');
+      });
+
+      // Now resolve slow doc-19 late -> doc-20 MUST stay active!
+      resolveSlowA(
+        new Response(JSON.stringify(makeDetail(19, 'slow-plan-a.dwg')), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('fast-plan-b.dwg');
+
+      // Switch to empty Paper layout (Layout1) -> return to 图纸库 -> document-wide count stays 3 (not 0!)
+      await wrapper.get('[data-testid="layout-btn-Layout1"]').trigger('click');
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.get('[data-testid="library-row-doc-20"]').text()).toContain('3 批注');
       });
 
       wrapper.unmount();

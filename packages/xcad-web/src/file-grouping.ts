@@ -2,6 +2,9 @@ import type { CompanionImageUpload } from '@xcad/sdk';
 
 const RASTER_EXT_RE = /\.(png|jpe?g|bmp|gif)$/i;
 export const MAX_COMPANION_IMAGES_PER_REQUEST = 64;
+export const MAX_CAD_UPLOAD_BYTES = 100 * 1024 * 1024;
+export const MAX_COMPANION_RASTER_BYTES = 32 * 1024 * 1024;
+export const MAX_MULTIPART_BODY_BUDGET_BYTES = 240 * 1024 * 1024;
 
 export interface PartitionedUploadFiles {
   cadFiles: File[];
@@ -106,20 +109,52 @@ export async function partitionUploadFilesWithSniff(
   return { cadFiles, rasterFiles };
 }
 
-/** Splits companion raster files into chunks of at most `maxPerBatch` (default `64`). */
+export interface CompanionChunkOptions {
+  /** Aggregate byte cap per multipart request (defaults to `MAX_MULTIPART_BODY_BUDGET_BYTES`). */
+  maxBatchBytes?: number;
+  /** Bytes already consumed by the primary CAD file in batch 0 (spills rasters to follow-up chunks if exceeded). */
+  firstBatchReservedBytes?: number;
+}
+
+/**
+ * Splits companion raster files into chunks respecting BOTH the server's per-request file cap
+ * (`maxPerBatch`, default `64`) AND aggregate multipart byte cap (`maxBatchBytes`, default `240 MiB`).
+ * When `firstBatchReservedBytes` leaves insufficient room for the first raster, batch 0 is returned as `[]`
+ * so the primary CAD upload succeeds alone and all rasters follow in bounded companion requests.
+ */
 export function chunkCompanionImageUploads(
   files: readonly File[],
   maxPerBatch = MAX_COMPANION_IMAGES_PER_REQUEST,
+  options?: CompanionChunkOptions,
 ): CompanionImageUpload[][] {
+  if (files.length === 0) return [];
   const safeBatch = Math.max(1, maxPerBatch);
+  const maxBatchBytes = Math.max(1, options?.maxBatchBytes ?? MAX_MULTIPART_BODY_BUDGET_BYTES);
+  const firstReserved = Math.max(0, options?.firstBatchReservedBytes ?? 0);
+
   const chunks: CompanionImageUpload[][] = [];
-  for (let i = 0; i < files.length; i += safeBatch) {
-    chunks.push(
-      files.slice(i, i + safeBatch).map((file) => ({
-        file,
-        filename: file.name,
-      })),
-    );
+  let current: CompanionImageUpload[] = [];
+  let currentBytes = firstReserved;
+  let isFirstBatch = true;
+
+  for (const file of files) {
+    const fileBytes = Math.max(0, file.size || 0);
+    const exceedsCount = current.length >= safeBatch;
+    const exceedsBytes = currentBytes + fileBytes > maxBatchBytes;
+
+    if (exceedsCount || (exceedsBytes && (current.length > 0 || (isFirstBatch && firstReserved > 0)))) {
+      chunks.push(current);
+      current = [];
+      currentBytes = 0;
+      isFirstBatch = false;
+    }
+
+    current.push({ file, filename: file.name });
+    currentBytes += fileBytes;
+  }
+
+  if (current.length > 0) {
+    chunks.push(current);
   }
   return chunks;
 }

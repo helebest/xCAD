@@ -12,11 +12,13 @@ const props = withDefaults(
     titleId: string;
     closeLabel?: string;
     closeTestId?: string | undefined;
+    closeDisabled?: boolean;
     closedBy?: 'any' | 'closerequest' | 'none';
     class?: string | undefined;
   }>(),
   {
     closeLabel: '关闭对话框',
+    closeDisabled: false,
     closedBy: 'any',
   },
 );
@@ -59,8 +61,16 @@ function handlePointerUp(ev: PointerEvent): void {
   pressedOutside = false;
 }
 
+const isCloseBlocked = computed(() => Boolean(props.closeDisabled) || props.closedBy === 'none');
+
 function handleNativeCancel(ev: Event): void {
-  if (props.closedBy === 'none') {
+  if (isCloseBlocked.value) {
+    ev.preventDefault();
+  }
+}
+
+function handleCloseFormSubmit(ev: Event): void {
+  if (isCloseBlocked.value) {
     ev.preventDefault();
   }
 }
@@ -69,6 +79,10 @@ function handleNativeClose(): void {
   const dialog = dialogRef.value;
   if (dialog) {
     dialog.returnValue = '';
+  }
+  if (isCloseBlocked.value && props.open) {
+    syncDialogState(true);
+    return;
   }
   if (props.open) {
     emit('close');
@@ -140,10 +154,11 @@ onUnmounted(() => {
       <h1 :id="titleId" class="m-0 text-title font-medium text-foreground">
         {{ title }}
       </h1>
-      <form method="dialog">
+      <form method="dialog" @submit="handleCloseFormSubmit">
         <button
           type="submit"
-          class="inline-flex items-center justify-center min-w-7 min-h-7 border-0 bg-transparent text-text-secondary rounded-sm cursor-pointer transition-colors duration-150 ease-out hover:bg-surface-hover hover:text-foreground"
+          :disabled="isCloseBlocked"
+          class="inline-flex items-center justify-center min-w-7 min-h-7 border-0 bg-transparent text-text-secondary rounded-sm cursor-pointer transition-colors duration-150 ease-out hover:bg-surface-hover hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed"
           :aria-label="closeLabel"
           autofocus
           :data-testid="closeTestId"

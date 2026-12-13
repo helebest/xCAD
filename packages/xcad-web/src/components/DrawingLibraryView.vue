@@ -40,11 +40,13 @@ const props = withDefaults(
     items: readonly LibraryDrawingItem[];
     loading?: boolean;
     loadError?: string | null;
+    hasCachedServerItems?: boolean;
     openingDocId?: string | null;
   }>(),
   {
     loading: false,
     loadError: null,
+    hasCachedServerItems: false,
     openingDocId: null,
   },
 );
@@ -283,7 +285,9 @@ function formatItemTime(timestampMs: number): string {
         <div class="flex items-center gap-2 min-w-0">
           <RiErrorWarningLine class="w-[15px] h-[15px] text-status-warning shrink-0" aria-hidden="true" />
           <span class="text-control text-foreground">
-            云端图纸列表同步失败（{{ loadError }}），当前仅展示本地会话图纸
+            云端图纸列表同步失败（{{ loadError }}），{{
+              hasCachedServerItems ? '当前展示已缓存及本地会话图纸' : '当前仅展示本地会话图纸'
+            }}
           </span>
         </div>
         <Button variant="outline" size="sm" @click="emit('refresh')">重试同步</Button>
@@ -387,7 +391,7 @@ function formatItemTime(timestampMs: number): string {
                 <span class="text-meta">打开后自动生成预览</span>
               </div>
 
-              <div class="absolute top-2 left-2 flex items-center gap-1">
+              <div class="absolute top-2 left-2 flex items-center gap-1 bg-surface/90 backdrop-blur-sm rounded-sm">
                 <Badge v-if="item.revNo !== null" mono>V{{ item.revNo }}</Badge>
                 <Badge v-else>云端</Badge>
               </div>

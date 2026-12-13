@@ -125,6 +125,7 @@ import {
   type RegistrationWizardState,
 } from './compare-overlay-ui';
 import {
+  MAX_MULTIPART_BODY_BUDGET_BYTES,
   chunkCompanionImageUploads,
   partitionUploadFilesWithSniff,
 } from './file-grouping';
@@ -254,6 +255,7 @@ const libraryLoadError = ref<string | null>(null);
 const libraryOpeningDocId = ref<string | null>(null);
 const uploadDialogOpen = ref<boolean>(false);
 const annotationCountByDocId = ref<Record<string, number>>({});
+const annotationCountSeqByDocId = new Map<string, number>();
 let libraryFetchSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
@@ -1445,6 +1447,7 @@ function persistCreatedAnnotation(
           if (didRebind) {
             void scheduleProblemSnapshotUpload(docId, saved);
           }
+          void refreshDocumentAnnotationCount(docId);
         }
       }
     } catch (err) {
@@ -1820,6 +1823,7 @@ function persistDeletedAnnotation(annotationId: string): void {
     if (serverId.startsWith('local-ann-')) return;
     try {
       await client.deleteAnnotation(docId, serverId);
+      void refreshDocumentAnnotationCount(docId);
     } catch (err) {
       surfaceMarkupApiError(err, docId, layoutName);
     }
@@ -1981,6 +1985,7 @@ function handleConfirmClearAllMarkups(): void {
       }
       try {
         await client.clearAnnotations(docId, layoutName);
+        void refreshDocumentAnnotationCount(docId);
       } catch (err) {
         decrementLocalClearEcho();
         surfaceMarkupApiError(err, docId, layoutName);
@@ -2498,6 +2503,7 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
       return;
     }
     inFlightSyncWsBuffer = syncWsBuffer;
+    void refreshDocumentAnnotationCount(docId);
     const [anns, bms] = await Promise.all([
       client.listAnnotations(docId, {
         layoutName,
@@ -5199,9 +5205,6 @@ async function uploadFileBatch(files: File[]): Promise<void> {
   }
   if (cadFiles.length === 0) return;
 
-  const imageChunks = chunkCompanionImageUploads(rasterFiles);
-  const firstImageChunk = imageChunks[0];
-  const extraImageChunks = imageChunks.slice(1);
   const reqId = ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
@@ -5211,6 +5214,12 @@ async function uploadFileBatch(files: File[]): Promise<void> {
 
   try {
     for (const cadFile of cadFiles) {
+      const imageChunks = chunkCompanionImageUploads(rasterFiles, undefined, {
+        maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+        firstBatchReservedBytes: cadFile.size,
+      });
+      const firstImageChunk = imageChunks[0];
+      const extraImageChunks = imageChunks.slice(1);
       try {
         let detail = await client.uploadDrawingWithAssets(
           cadFile,
@@ -5218,14 +5227,18 @@ async function uploadFileBatch(files: File[]): Promise<void> {
           firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
         );
         closedDocIds.delete(detail.docId);
-        // Upload any companion rasters beyond the 64-file multipart cap in follow-up chunks.
-        for (const chunk of extraImageChunks) {
-          if (closedDocIds.has(detail.docId)) break;
-          detail = await client.uploadCompanionImages(detail.docId, chunk);
-        }
         if (!closedDocIds.has(detail.docId)) {
           upsertDrawing(detail);
           lastDetail = detail;
+        }
+        // Upload any companion rasters beyond count or 240 MiB body budget in follow-up chunks.
+        for (const chunk of extraImageChunks) {
+          if (closedDocIds.has(detail.docId)) break;
+          detail = await client.uploadCompanionImages(detail.docId, chunk);
+          if (!closedDocIds.has(detail.docId)) {
+            upsertDrawing(detail);
+            lastDetail = detail;
+          }
         }
       } catch (err) {
         errors.push(err instanceof Error ? err.message : String(err));
@@ -5319,10 +5332,15 @@ async function uploadMissingImagesForDoc(docId: string, files: File[]): Promise<
 
 async function selectDrawing(
   doc: DrawingDetailDto,
-  options?: { preserveView?: boolean },
+  options?: { preserveView?: boolean; requestSeq?: number },
 ): Promise<void> {
+  if (options?.requestSeq !== undefined && options.requestSeq !== loadRequestSeq) {
+    return;
+  }
   if (doc.docId === activeDocId.value && (options?.preserveView || activeView.value === 'workbench')) {
-    loadRequestSeq += 1;
+    if (options?.requestSeq === undefined) {
+      loadRequestSeq += 1;
+    }
     isLoadingDrawing.value = false;
     if (viewer && !viewer.isDisposed() && activeSceneKey.value && loadedSceneKeys.has(activeSceneKey.value)) {
       viewer.switchScene(activeSceneKey.value);
@@ -5337,7 +5355,7 @@ async function selectDrawing(
     null;
   if (!targetLayout) return;
 
-  const reqId = ++loadRequestSeq;
+  const reqId = options?.requestSeq ?? ++loadRequestSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
   if (!options?.preserveView) {
@@ -5380,6 +5398,12 @@ async function closeDrawing(docId: string): Promise<void> {
     const nextRevSummaries = { ...revisionSummariesByDocId.value };
     delete nextRevSummaries[docId];
     revisionSummariesByDocId.value = nextRevSummaries;
+  }
+  annotationCountSeqByDocId.delete(docId);
+  if (docId in annotationCountByDocId.value) {
+    const nextCounts = { ...annotationCountByDocId.value };
+    delete nextCounts[docId];
+    annotationCountByDocId.value = nextCounts;
   }
   snapshotBlobCache.revokeDoc(docId);
 
@@ -5557,19 +5581,30 @@ function getLibraryDocThumbnail(doc: DrawingDetailDto): string | null {
   return null;
 }
 
-watch(
-  [activeDocId, markupVersion],
-  ([docId]) => {
-    if (!docId) return;
-    const count = markupManager.list().length;
+async function refreshDocumentAnnotationCount(docId: string): Promise<void> {
+  if (!docId || client.isDisposed() || closedDocIds.has(docId)) return;
+  const seq = (annotationCountSeqByDocId.get(docId) ?? 0) + 1;
+  annotationCountSeqByDocId.set(docId, seq);
+  try {
+    const allAnnotations = await client.listAnnotations(docId);
+    if (
+      annotationCountSeqByDocId.get(docId) !== seq ||
+      closedDocIds.has(docId) ||
+      !Array.isArray(allAnnotations)
+    ) {
+      return;
+    }
+    const count = allAnnotations.length;
     if (annotationCountByDocId.value[docId] !== count) {
       annotationCountByDocId.value = {
         ...annotationCountByDocId.value,
         [docId]: count,
       };
     }
-  },
-);
+  } catch {
+    // Keep prior cached document-wide count (or null) on fetch error — never fabricate 0.
+  }
+}
 
 const libraryItems = computed<LibraryDrawingItem[]>(() =>
   mergeLibraryDrawings({
@@ -5603,7 +5638,10 @@ async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
 ): Promise<DrawingDetailDto> {
-  const imageChunks = chunkCompanionImageUploads(companionRasters);
+  const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
+    maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+    firstBatchReservedBytes: file.size,
+  });
   const firstImageChunk = imageChunks[0];
   const extraImageChunks = imageChunks.slice(1);
   let detail = await client.uploadDrawingWithAssets(
@@ -5611,13 +5649,24 @@ async function handleUploadSingleFromDialog(
     file.name,
     firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
   );
+  // Immediately preserve the newly created server drawing before follow-up companion chunks so
+  // any partial companion failure never loses or encourages duplicate re-upload of the CAD file.
   closedDocIds.delete(detail.docId);
+  upsertDrawing(detail);
+  void refreshLibraryDrawings();
+
   for (const chunk of extraImageChunks) {
     if (closedDocIds.has(detail.docId)) break;
-    detail = await client.uploadCompanionImages(detail.docId, chunk);
-  }
-  if (!closedDocIds.has(detail.docId)) {
-    upsertDrawing(detail);
+    try {
+      detail = await client.uploadCompanionImages(detail.docId, chunk);
+      if (!closedDocIds.has(detail.docId)) {
+        upsertDrawing(detail);
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      errorMessage.value = `图纸「${detail.title}」已创建，但部分关联配图上传失败（${reason}），请通过「补传配图」重试`;
+      break;
+    }
   }
   return detail;
 }
@@ -5639,6 +5688,9 @@ function handleSetActiveView(next: ActiveAppView): void {
     snapOpenedFromRail = false;
     if (activeSceneKey.value) {
       void refreshSceneThumbnail(activeSceneKey.value);
+    }
+    if (activeDocId.value) {
+      void refreshDocumentAnnotationCount(activeDocId.value);
     }
     void refreshLibraryDrawings();
   }
@@ -5662,15 +5714,19 @@ async function handleOpenDrawingFromLibrary(item: LibraryDrawingItem): Promise<v
     return;
   }
 
+  const reqId = ++loadRequestSeq;
   libraryOpeningDocId.value = item.docId;
   errorMessage.value = null;
   try {
     const detail = await client.getDrawing(item.docId);
+    if (reqId !== loadRequestSeq) return;
     closedDocIds.delete(detail.docId);
     upsertDrawing(detail);
-    await selectDrawing(detail);
+    await selectDrawing(detail, { requestSeq: reqId });
   } catch (err) {
-    errorMessage.value = err instanceof Error ? err.message : String(err);
+    if (reqId === loadRequestSeq) {
+      errorMessage.value = err instanceof Error ? err.message : String(err);
+    }
   } finally {
     if (libraryOpeningDocId.value === item.docId) {
       libraryOpeningDocId.value = null;
@@ -6791,6 +6847,9 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
 
   if (ev.type === 'annotation.created' || ev.type === 'annotation.updated' || ev.type === 'annotation.replied') {
     const ann = ev.annotation;
+    if (ev.type === 'annotation.created' && ann.docId === curDocId) {
+      void refreshDocumentAnnotationCount(curDocId);
+    }
     if (ann.docId !== curDocId || ann.layoutName.normalize('NFC').trim() !== curLayout) return;
     if (inFlightSyncWsBuffer && inFlightSyncWsBuffer.length <= 256) {
       inFlightSyncWsBuffer.push(ev);
@@ -6843,6 +6902,7 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     }
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.deleted') {
+    void refreshDocumentAnnotationCount(curDocId);
     if (ev.layoutName && ev.layoutName.normalize('NFC').trim() !== curLayout) return;
     if (inFlightSyncWsBuffer && inFlightSyncWsBuffer.length <= 256) {
       inFlightSyncWsBuffer.push(ev);
@@ -6860,6 +6920,9 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
     }
     markupVersion.value += 1;
   } else if (ev.type === 'annotation.cleared') {
+    if (ev.docId === curDocId) {
+      void refreshDocumentAnnotationCount(curDocId);
+    }
     if (ev.docId !== curDocId || ev.layoutName.normalize('NFC').trim() !== curLayout) return;
     const layoutName = activeLayoutName.value;
     const layoutKey = makeLayoutEpochKey(curDocId, layoutName);
@@ -7564,6 +7627,7 @@ onUnmounted(() => {
       :items="libraryItems"
       :loading="libraryLoading"
       :load-error="libraryLoadError"
+      :has-cached-server-items="serverDrawingSummaries.length > 0"
       :opening-doc-id="libraryOpeningDocId"
       @open-drawing="handleOpenDrawingFromLibrary"
       @close-drawing="closeDrawing"

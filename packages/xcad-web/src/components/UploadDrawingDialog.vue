@@ -8,13 +8,15 @@ import {
   RiUploadCloud2Line,
 } from '@remixicon/vue';
 import type { DrawingDetailDto } from '@xcad/sdk';
-import { computed, ref, watch } from 'vue';
-import { partitionUploadFilesWithSniff } from '../file-grouping';
+import { computed, onUnmounted, ref, watch } from 'vue';
+import {
+  MAX_CAD_UPLOAD_BYTES,
+  MAX_COMPANION_RASTER_BYTES,
+  partitionUploadFilesWithSniff,
+} from '../file-grouping';
 import { Badge } from './ui/badge';
 import { Button, IconButton } from './ui/button';
 import { Dialog } from './ui/dialog';
-
-const MAX_UPLOAD_BYTES = 100 * 1024 * 1024; // 100 MB
 
 type UploadQueueStatus = 'queued' | 'invalid' | 'uploading' | 'done' | 'error';
 
@@ -39,19 +41,15 @@ const emit = defineEmits<{
 }>();
 
 let entrySeq = 0;
+let dialogSessionGen = 0;
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const queue = ref<UploadQueueEntry[]>([]);
 const isDragging = ref<boolean>(false);
 const isUploading = ref<boolean>(false);
+const pendingInspectCount = ref<number>(0);
 
 const validCadEntries = computed(() =>
   queue.value.filter((item) => item.kind === 'cad' && item.status === 'queued'),
-);
-
-const validRasterFiles = computed(() =>
-  queue.value
-    .filter((item) => item.kind === 'raster' && item.status !== 'invalid')
-    .map((item) => item.file),
 );
 
 const uploadedDetails = computed<DrawingDetailDto[]>(() =>
@@ -61,7 +59,7 @@ const uploadedDetails = computed<DrawingDetailDto[]>(() =>
 );
 
 const canStartUpload = computed(
-  () => !isUploading.value && validCadEntries.value.length > 0,
+  () => !isUploading.value && pendingInspectCount.value === 0 && validCadEntries.value.length > 0,
 );
 
 const doneCount = computed(() => uploadedDetails.value.length);
@@ -70,15 +68,21 @@ watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) {
+      dialogSessionGen += 1;
       queue.value = [];
       isDragging.value = false;
       isUploading.value = false;
+      pendingInspectCount.value = 0;
       if (fileInputRef.value) {
         fileInputRef.value.value = '';
       }
     }
   },
 );
+
+onUnmounted(() => {
+  dialogSessionGen += 1;
+});
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -87,34 +91,43 @@ function formatFileSize(bytes: number): string {
 }
 
 async function appendFiles(files: File[]): Promise<void> {
-  if (files.length === 0) return;
-  const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
+  if (files.length === 0 || !props.open) return;
+  const gen = dialogSessionGen;
+  pendingInspectCount.value += 1;
+  try {
+    const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
+    if (gen !== dialogSessionGen || !props.open) return;
 
-  const nextEntries: UploadQueueEntry[] = [];
-  for (const file of cadFiles) {
-    const oversized = file.size > MAX_UPLOAD_BYTES;
-    nextEntries.push({
-      id: `upload-${++entrySeq}`,
-      file,
-      kind: 'cad',
-      status: oversized ? 'invalid' : 'queued',
-      errorText: oversized ? '超过 100 MB 大小限制' : null,
-      detail: null,
-    });
-  }
-  for (const file of rasterFiles) {
-    const oversized = file.size > MAX_UPLOAD_BYTES;
-    nextEntries.push({
-      id: `upload-${++entrySeq}`,
-      file,
-      kind: 'raster',
-      status: oversized ? 'invalid' : 'queued',
-      errorText: oversized ? '超过 100 MB 大小限制' : null,
-      detail: null,
-    });
-  }
+    const nextEntries: UploadQueueEntry[] = [];
+    for (const file of cadFiles) {
+      const oversized = file.size > MAX_CAD_UPLOAD_BYTES;
+      nextEntries.push({
+        id: `upload-${++entrySeq}`,
+        file,
+        kind: 'cad',
+        status: oversized ? 'invalid' : 'queued',
+        errorText: oversized ? '超过 100 MB 大小限制' : null,
+        detail: null,
+      });
+    }
+    for (const file of rasterFiles) {
+      const oversized = file.size > MAX_COMPANION_RASTER_BYTES;
+      nextEntries.push({
+        id: `upload-${++entrySeq}`,
+        file,
+        kind: 'raster',
+        status: oversized ? 'invalid' : 'queued',
+        errorText: oversized ? '超过 32 MB 配图大小限制' : null,
+        detail: null,
+      });
+    }
 
-  queue.value = [...queue.value, ...nextEntries];
+    queue.value = [...queue.value, ...nextEntries];
+  } finally {
+    if (gen === dialogSessionGen) {
+      pendingInspectCount.value = Math.max(0, pendingInspectCount.value - 1);
+    }
+  }
 }
 
 function handleBrowseClick(): void {
@@ -162,36 +175,48 @@ function removeEntry(id: string): void {
 
 async function handleStartUpload(): Promise<void> {
   if (!canStartUpload.value) return;
+  const gen = dialogSessionGen;
   isUploading.value = true;
-  const companions = validRasterFiles.value;
+  const submittedCadEntries = queue.value.filter(
+    (item) => item.kind === 'cad' && item.status === 'queued',
+  );
+  const submittedRasterEntries = queue.value.filter(
+    (item) => item.kind === 'raster' && item.status !== 'invalid',
+  );
+  const submittedRasterIds = new Set(submittedRasterEntries.map((item) => item.id));
+  const companions = submittedRasterEntries.map((item) => item.file);
   const completed: DrawingDetailDto[] = [];
 
   try {
-    for (const entry of queue.value) {
-      if (entry.kind !== 'cad' || entry.status !== 'queued') continue;
+    for (const entry of submittedCadEntries) {
+      if (gen !== dialogSessionGen) break;
       entry.status = 'uploading';
       entry.errorText = null;
       try {
         const detail = await props.uploadFile(entry.file, companions);
+        if (gen !== dialogSessionGen) break;
         entry.status = 'done';
         entry.detail = detail;
         completed.push(detail);
       } catch (err) {
+        if (gen !== dialogSessionGen) break;
         entry.status = 'error';
         entry.errorText = err instanceof Error ? err.message : String(err);
       }
     }
 
-    if (completed.length > 0) {
+    if (gen === dialogSessionGen && completed.length > 0) {
       for (const entry of queue.value) {
-        if (entry.kind === 'raster' && entry.status === 'queued') {
+        if (submittedRasterIds.has(entry.id) && entry.status === 'queued') {
           entry.status = 'done';
         }
       }
       emit('uploaded', completed);
     }
   } finally {
-    isUploading.value = false;
+    if (gen === dialogSessionGen) {
+      isUploading.value = false;
+    }
   }
 }
 
@@ -215,18 +240,19 @@ function handleOpenFirstUploaded(): void {
     title-id="upload-drawing-dialog-title"
     close-label="关闭添加图纸对话框"
     close-test-id="btn-close-upload-dialog"
+    :close-disabled="isUploading"
     :closed-by="isUploading ? 'none' : 'any'"
     class="w-[min(560px,calc(100vw-24px))]"
     data-testid="upload-drawing-dialog"
     @close="handleRequestClose"
   >
     <div class="flex flex-col gap-4 p-4">
-      <!-- Hidden file picker -->
+      <!-- Hidden file picker (matches server-supported CAD + companion raster formats) -->
       <input
         ref="fileInputRef"
         type="file"
         multiple
-        accept=".dwg,.dxf,.dws,.dwt,.dwf,.png,.jpg,.jpeg,.bmp,.gif"
+        accept=".dwg,.dxf,.dws,.dwt,.png,.jpg,.jpeg,.bmp,.gif"
         class="hidden"
         data-testid="upload-dialog-file-input"
         @change="handleFileInputChange"
@@ -256,7 +282,7 @@ function handleOpenFirstUploaded(): void {
           点击选择或将 CAD 图纸拖拽至此区域
         </p>
         <p class="m-0 text-meta text-text-secondary">
-          支持 DWG、DXF、DWS、DWT、DWF 及关联光栅配图（PNG/JPG/BMP/GIF），单文件上限 100 MB
+          支持 DWG、DXF、DWS、DWT（DWF 待实现）及关联光栅配图（PNG/JPG/BMP/GIF），单图纸上限 100 MB、单配图上限 32 MB
         </p>
       </div>
 
@@ -355,15 +381,19 @@ function handleOpenFirstUploaded(): void {
       <!-- Footer actions -->
       <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
         <span class="text-meta text-text-secondary font-mono tabular-nums">
-          <template v-if="doneCount > 0">已完成 {{ doneCount }} 份图纸上传</template>
+          <template v-if="pendingInspectCount > 0">正在校验文件格式…</template>
+          <template v-else-if="validCadEntries.length > 0 && doneCount > 0">
+            已完成 {{ doneCount }} 份，另有 {{ validCadEntries.length }} 份待上传
+          </template>
+          <template v-else-if="doneCount > 0">已完成 {{ doneCount }} 份图纸上传</template>
           <template v-else-if="validCadEntries.length > 0">
             已就绪 {{ validCadEntries.length }} 份图纸
           </template>
           <template v-else>请选择至少 1 份有效 CAD 图纸</template>
         </span>
 
-        <div class="flex items-center gap-2">
-          <template v-if="doneCount > 0 && !isUploading">
+        <div class="flex flex-wrap items-center gap-2">
+          <template v-if="doneCount > 0 && !isUploading && validCadEntries.length === 0">
             <Button
               variant="outline"
               size="md"
@@ -383,6 +413,16 @@ function handleOpenFirstUploaded(): void {
           </template>
           <template v-else>
             <Button
+              v-if="doneCount > 0 && !isUploading"
+              variant="outline"
+              size="md"
+              data-testid="btn-stay-in-library"
+              @click="handleRequestClose"
+            >
+              留在图纸库
+            </Button>
+            <Button
+              v-else
               variant="outline"
               size="md"
               :disabled="isUploading"
