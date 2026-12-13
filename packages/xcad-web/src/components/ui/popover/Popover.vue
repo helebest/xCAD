@@ -31,6 +31,10 @@ const props = defineProps({
     >,
     default: 12,
   },
+  sticky: {
+    type: String as PropType<'partial' | 'always'>,
+    default: 'partial',
+  },
   contentClass: {
     type: String as PropType<string | undefined>,
     default: undefined,
@@ -148,6 +152,7 @@ onUnmounted(() => {
         :align="props.align"
         :side-offset="props.sideOffset"
         :collision-padding="props.collisionPadding"
+        :sticky="props.sticky"
         :class="
           cn(
             'z-40 min-w-[180px] p-2 bg-surface-elevated backdrop-blur-lg',

@@ -213,7 +213,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
     expect(standbyPanel.attributes('data-standby')).toBe('true');
     expect(standbyPanel.classes().join(' ')).toContain(
-      'max-h-[min(360px,calc(50dvh-180px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-h-[min(360px,max(180px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
 
     // Pre-toggling off in standby confirms 已关闭 / 关 visibly while remaining non-amber

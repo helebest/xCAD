@@ -69,7 +69,7 @@ function handleClearAll(): void {
       embedded
         ? {
             class: standby
-              ? 'flex flex-col max-h-[min(360px,calc(50dvh-180px),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden'
+              ? 'flex flex-col max-h-[min(360px,max(180px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden'
               : 'flex flex-col max-h-[min(600px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))] overflow-hidden',
             'data-standby': standby ? 'true' : undefined,
             'data-testid': 'snap-settings-panel',

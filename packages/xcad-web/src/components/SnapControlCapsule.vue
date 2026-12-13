@@ -176,6 +176,7 @@ watch(
         align="end"
         :side-offset="8"
         :collision-padding="popoverCollisionPadding"
+        sticky="always"
         :portal-to="capsuleHostRef"
         aria-labelledby="snap-settings-title"
         :prevent-open-auto-focus="true"
