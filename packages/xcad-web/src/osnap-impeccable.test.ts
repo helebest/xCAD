@@ -1,4 +1,16 @@
-import { SNAP_MASK_ALL, SNAP_MASK_ENDPOINT, XCadClient } from '@xcad/sdk';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  SNAP_MASK_ALL,
+  SNAP_MASK_CENTER,
+  SNAP_MASK_ENDPOINT,
+  SNAP_MASK_INTERSECTION,
+  SNAP_MASK_MIDPOINT,
+  SNAP_MASK_NEAREST,
+  SNAP_MASK_PERPENDICULAR,
+  SNAP_MASK_QUADRANT,
+  XCadClient,
+} from '@xcad/sdk';
 import { mount } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +18,8 @@ import App from './App.vue';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
+import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
+import { Switch } from './components/ui/switch';
 import * as SnapOverlay from './snap-overlay';
 
 function createStubClient(): XCadClient {
@@ -213,8 +227,9 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     const standbyPanel = wrapper.get('[data-testid="snap-settings-panel"]');
     expect(standbyPanel.attributes('data-standby')).toBe('true');
     expect(standbyPanel.classes().join(' ')).toContain(
-      'max-h-[min(360px,max(180px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
+      'max-[899px]:max-h-[min(256px,max(180px,calc(50dvh-180px)),calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
+    expect(standbyPanel.find('[data-testid="osnap-standby-hint"]').exists()).toBe(true);
 
     // Pre-toggling off in standby confirms 已关闭 / 关 visibly while remaining non-amber
     await wrapper.setProps({ enabled: false, hasActiveDrawing: false });
@@ -346,6 +361,569 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
     });
+
+    wrapper.unmount();
+    client.dispose();
+  });
+});
+
+describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, F16, F21)', () => {
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  it('F4: exports SNAP_MASK_RECOMMENDED (5 precision modes, nearest & quadrant OFF) and initializes App.vue snapMask to 5/7', async () => {
+    const recommended = (SnapOverlay as Record<string, unknown>).SNAP_MASK_RECOMMENDED as
+      | number
+      | undefined;
+    expect(recommended).toBe(
+      SNAP_MASK_ENDPOINT |
+        SNAP_MASK_MIDPOINT |
+        SNAP_MASK_INTERSECTION |
+        SNAP_MASK_PERPENDICULAR |
+        SNAP_MASK_CENTER,
+    );
+    expect((recommended ?? 0) & SNAP_MASK_NEAREST).toBe(0);
+    expect((recommended ?? 0) & SNAP_MASK_QUADRANT).toBe(0);
+
+    const client = createStubClient();
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
+    });
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    expect((wrapper.get('[data-testid="osnap-mode-endpoint"]').element as HTMLInputElement).checked).toBe(
+      true,
+    );
+    expect((wrapper.get('[data-testid="osnap-mode-nearest"]').element as HTMLInputElement).checked).toBe(
+      false,
+    );
+    expect((wrapper.get('[data-testid="osnap-mode-quadrant"]').element as HTMLInputElement).checked).toBe(
+      false,
+    );
+
+    wrapper.unmount();
+    client.dispose();
+  });
+
+  it('F8 & F21: Switch.vue renders cross-browser 34x20 track-and-thumb with >=28px hit target, tone=focus, and full-row labels in SnapSettingsPanel', async () => {
+    const sw = mount(Switch, {
+      props: { modelValue: true, tone: 'focus' },
+      attrs: { 'data-testid': 'test-switch' },
+    });
+    const input = sw.get('[data-testid="test-switch"]');
+    expect(input.attributes('type')).toBe('checkbox');
+    expect(input.attributes('role')).toBe('switch');
+    expect(input.attributes('aria-checked')).toBe('true');
+    const track = sw.get('[data-switch-track="true"]');
+    expect(track.classes()).toContain('w-[34px]');
+    expect(track.classes()).toContain('h-5');
+    expect(track.classes()).toContain('rounded-sm');
+    expect(track.classes()).toContain('bg-focus-accent');
+    expect(track.classes()).toContain('peer-focus-visible:outline-accent');
+    expect(track.classes()).toContain('forced-colors:bg-[Highlight]');
+    const thumb = sw.get('[data-switch-thumb="true"]');
+    expect(thumb.classes()).toContain('forced-colors:bg-[HighlightText]');
+    expect(sw.element.className).toContain('min-h-7');
+
+    // Unchecked Switch strengthens border-outline (>=3:1 boundary) and subordinated checked Switch mutes track/thumb
+    await sw.setProps({ modelValue: false });
+    expect(track.classes()).toContain('border-outline');
+    await sw.setProps({ modelValue: true, subordinated: true });
+    expect(track.attributes('data-subordinated')).toBe('true');
+    expect(track.classes()).toContain('bg-surface-container');
+    expect(thumb.classes()).toContain('bg-text-secondary');
+
+    await sw.setProps({ modelValue: true, subordinated: false });
+    await input.setValue(false);
+    expect(sw.emitted('update:modelValue')).toEqual([[false]]);
+    sw.unmount();
+
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: true,
+        mask: SNAP_MASK_ALL,
+        aperturePx: 14,
+        showTooltip: true,
+      },
+    });
+    const masterRow = panel.get('[data-testid="snap-master-row"]');
+    expect(masterRow.element.tagName).toBe('LABEL');
+    expect(masterRow.classes()).toContain('min-h-8');
+
+    const tooltipRow = panel.get('[data-testid="snap-tooltip-row"]');
+    expect(tooltipRow.element.tagName).toBe('LABEL');
+    expect(tooltipRow.classes()).toContain('min-h-8');
+
+    const slider = panel.get('[data-testid="osnap-aperture-slider"]');
+    expect(slider.classes()).toContain('xcad-slider');
+    expect(slider.classes()).toContain('min-h-7');
+    expect(slider.attributes('data-tone')).toBe('focus');
+    expect(slider.attributes('aria-label')).toBeUndefined();
+    panel.unmount();
+  });
+
+  it('F12, F14 & F16: renders chunked 2-column SVG reticle tile grid, section presets (推荐/全选/清空), 仅 solo, and live aperture preview box', async () => {
+    const recommended =
+      SNAP_MASK_ENDPOINT |
+      SNAP_MASK_MIDPOINT |
+      SNAP_MASK_INTERSECTION |
+      SNAP_MASK_PERPENDICULAR |
+      SNAP_MASK_CENTER;
+
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: true,
+        mask: recommended,
+        aperturePx: 16,
+        showTooltip: true,
+      },
+    });
+
+    // Chunked <=4 groups in 2-column flat tile grid with SVG SnapReticleIcon
+    const groups = panel.findAll('[data-testid="osnap-mode-group"]');
+    expect(groups.length).toBe(2);
+    for (const group of groups) {
+      expect(group.attributes('role')).toBe('group');
+      expect(group.attributes('aria-labelledby')).toMatch(/^osnap-group-/);
+      const tiles = group.findAll('[data-testid^="osnap-tile-"]');
+      expect(tiles.length).toBeGreaterThan(0);
+      expect(tiles.length).toBeLessThanOrEqual(4);
+      const grid = group.get('[data-testid="osnap-mode-grid"]');
+      expect(grid.classes()).toContain('grid-cols-2');
+      expect(grid.classes()).toContain('max-[359px]:grid-cols-1');
+      for (const tile of tiles) {
+        expect(tile.find('svg[data-snap-reticle-icon]').exists()).toBe(true);
+        expect(tile.classes().join(' ')).not.toContain('shadow-');
+        expect(tile.classes()).toContain('has-[input:focus-visible]:outline-accent');
+        expect(tile.attributes('title')?.length).toBeGreaterThan(4);
+        // Native checkbox role on multi-select tiles (no role="switch")
+        expect(tile.get('input[type="checkbox"]').attributes('role')).toBeUndefined();
+      }
+    }
+
+    // Active amber tile shows consistent non-color checkmark indicator (not hidden)
+    const activeEndpointCheck = panel.get(
+      '[data-testid="osnap-tile-endpoint"] [data-osnap-armed-indicator="true"]',
+    );
+    expect(activeEndpointCheck.classes()).toContain('text-focus-accent');
+    expect(activeEndpointCheck.classes()).not.toContain('hidden');
+
+    // Touch-safe solo button: gates pointer-events when hidden, >=28px target, tabindex=-1 when non-soloed
+    const soloCenter = panel.get('[data-testid="btn-osnap-solo-center"]');
+    expect(soloCenter.classes()).toContain('min-h-7');
+    expect(soloCenter.classes()).toContain('pointer-events-none');
+    expect(soloCenter.classes()).toContain('[@media(hover:none)]:opacity-100');
+    expect(soloCenter.classes()).toContain('[@media(hover:none)]:pointer-events-auto');
+    expect(soloCenter.attributes('tabindex')).toBe('-1');
+
+    // Section-header presets >=28px and disabled when already satisfied
+    const recBtn = panel.get('[data-testid="btn-osnap-recommended"]');
+    const allBtn = panel.get('[data-testid="btn-osnap-select-all"]');
+    const clearBtn = panel.get('[data-testid="btn-osnap-clear-all"]');
+    expect(recBtn.classes()).toContain('min-h-7');
+    expect(recBtn.attributes('title')).toContain('5 项');
+    expect((recBtn.element as HTMLButtonElement).disabled).toBe(true);
+    expect((allBtn.element as HTMLButtonElement).disabled).toBe(false);
+    expect((clearBtn.element as HTMLButtonElement).disabled).toBe(false);
+
+    // Inline mode description updates on tile focus/hover
+    const descBar = panel.get('[data-testid="osnap-mode-description"]');
+    expect(descBar.text()).toContain('推荐');
+    await panel.get('[data-testid="osnap-mode-perpendicular"]').trigger('focus');
+    expect(descBar.text()).toContain('垂足');
+
+    // Reversible Solo: "仅" emits single-bit mask, flips to visible "恢复" (aria-pressed=true, tabindex=0) + restore banner
+    await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
+    expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_CENTER]);
+    await panel.setProps({ mask: SNAP_MASK_CENTER });
+    expect(soloCenter.text().trim()).toBe('恢复');
+    expect(soloCenter.attributes('aria-pressed')).toBe('true');
+    expect(soloCenter.attributes('tabindex')).toBe('0');
+    expect(panel.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
+    await soloCenter.trigger('click');
+    expect(panel.emitted('update:mask')?.[1]).toEqual([recommended]);
+
+    // Live aperture preview frame is 32x32 (w-8 h-8), has no ambiguous 1:2 label, uses border-focus-accent
+    const previewWrap = panel.get('[data-testid="osnap-aperture-preview"]');
+    expect(previewWrap.classes()).toContain('w-8');
+    expect(previewWrap.classes()).toContain('h-8');
+    expect(panel.text()).not.toContain('1:2');
+    const previewBox = panel.get('[data-testid="osnap-aperture-preview-box"]');
+    expect(previewBox.classes()).toContain('border-focus-accent');
+    expect(previewBox.find('[data-testid="osnap-aperture-preview-center"]').exists()).toBe(true);
+    expect(previewBox.attributes('style')).toContain('width: 16px');
+    expect(previewBox.attributes('style')).toContain('height: 16px');
+    await panel.setProps({ aperturePx: 24 });
+    expect(previewBox.attributes('style')).toContain('width: 24px');
+    expect(previewBox.attributes('style')).toContain('height: 24px');
+
+    panel.unmount();
+  });
+
+  it('F5 & F6: enforces 0/7 未选模式 non-amber capsule state, F3 OFF subordination, and auto-wake on mode/solo/preset click', async () => {
+    // 1. Enabled with 0 modes -> capsule exits amber highlight and displays 未选模式 (compact 0/7)
+    const capsule = mount(SnapControlCapsule, {
+      props: {
+        enabled: true,
+        mask: 0,
+        aperturePx: 12,
+        hasActiveDrawing: true,
+      },
+    });
+    const toggleBtn = capsule.get('[data-testid="btn-osnap-toggle"]');
+    expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
+    expect(toggleBtn.attributes('data-empty-mask')).toBe('true');
+    expect(toggleBtn.attributes('aria-label')).toBe('对象捕捉 (F3)：未选模式');
+    expect(capsule.find('[data-testid="osnap-empty-warning-dot"]').exists()).toBe(true);
+    expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('未选模式');
+    expect(capsule.get('[data-testid="osnap-status-compact"]').text()).toBe('0/7');
+    capsule.unmount();
+
+    // 1b. Enabled with 0 modes inside SnapSettingsPanel -> shows inline diagnostic & drops master switch amber tone
+    const emptyPanel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: true,
+        mask: 0,
+        aperturePx: 12,
+        showTooltip: true,
+      },
+    });
+    expect(emptyPanel.get('[data-testid="osnap-empty-mask-hint"]').text()).toContain('推荐');
+    const emptyMasterTrack = emptyPanel.get('[data-testid="snap-master-row"] [data-switch-track="true"]');
+    expect(emptyMasterTrack.attributes('data-tone')).toBe('accent');
+    emptyPanel.unmount();
+
+    // 2. Master OFF -> panel badge shows 已关闭, subordinates dependent controls (slider & tooltip switch), and wakes enabled=true on mode/solo/preset click
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        enabled: false,
+        mask: SNAP_MASK_ENDPOINT,
+        aperturePx: 12,
+        showTooltip: true,
+      },
+    });
+    expect(panel.get('[data-testid="osnap-active-count"]').text()).toBe('已关闭');
+    const subordinated = panel.get('[data-osnap-subordinated="true"]');
+    // Contrast-safe subordination: zero container opacity-* fade, distinct armed vs unselected tiles, subordinated slider & tooltip switch
+    expect(subordinated.classes().join(' ')).not.toMatch(/\bopacity-\d+\b/);
+    expect(panel.get('[data-testid="osnap-aperture-slider"]').attributes('data-subordinated')).toBe(
+      'true',
+    );
+    expect(
+      panel
+        .get('[data-testid="snap-tooltip-row"] [data-switch-track="true"]')
+        .attributes('data-subordinated'),
+    ).toBe('true');
+    const armedTile = panel.get('[data-testid="osnap-tile-endpoint"]');
+    const unselectedTile = panel.get('[data-testid="osnap-tile-nearest"]');
+    expect(armedTile.classes()).toContain('border-outline');
+    expect(armedTile.classes()).toContain('border-dashed');
+    expect(armedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(true);
+    expect(unselectedTile.classes()).toContain('border-outline');
+    expect(unselectedTile.find('[data-osnap-armed-indicator="true"]').exists()).toBe(false);
+
+    // Clicking an unchecked mode while OFF wakes snapping
+    await panel.get('[data-testid="osnap-mode-midpoint"]').setValue(true);
+    expect(panel.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_ENDPOINT | SNAP_MASK_MIDPOINT]);
+    expect(panel.emitted('update:enabled')?.[0]).toEqual([true]);
+
+    // Clicking "仅" solo while OFF wakes snapping
+    await panel.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
+    expect(panel.emitted('update:mask')?.[1]).toEqual([SNAP_MASK_CENTER]);
+    expect(panel.emitted('update:enabled')?.[1]).toEqual([true]);
+
+    // Clicking "推荐" while OFF wakes snapping
+    await panel.get('[data-testid="btn-osnap-recommended"]').trigger('click');
+    expect(panel.emitted('update:enabled')?.[2]).toEqual([true]);
+
+    // Clicking "全选" while OFF wakes snapping
+    await panel.get('[data-testid="btn-osnap-select-all"]').trigger('click');
+    expect(panel.emitted('update:enabled')?.[3]).toEqual([true]);
+
+    panel.unmount();
+  });
+
+  it('F7 & #131 carry-forward: strips WASM jargon, folds upcoming capabilities in collapsed <details>, and keeps standby monochrome + search excluded from right-panel shift', async () => {
+    const panel = mount(SnapSettingsPanel, {
+      props: {
+        open: true,
+        embedded: true,
+        standby: true,
+        enabled: true,
+        mask: SNAP_MASK_ALL,
+        aperturePx: 12,
+        showTooltip: true,
+      },
+    });
+
+    // Zero WASM jargon in visible text or title tooltips
+    expect(panel.html()).not.toMatch(/WASM/i);
+
+    // Upcoming capabilities live inside collapsed-by-default <details> with static badges (no opacity-60 double-muting)
+    const disclosure = panel.get('[data-testid="osnap-upcoming-disclosure"]');
+    expect(disclosure.element.tagName).toBe('DETAILS');
+    expect((disclosure.element as HTMLDetailsElement).open).toBe(false);
+    expect(disclosure.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
+    expect(disclosure.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(true);
+    expect(disclosure.html()).not.toContain('opacity-60');
+    expect(disclosure.html()).not.toContain('opacity-65');
+
+    // Standby header & tile icons remain 100% monochrome (zero text-focus-accent amber)
+    expect(panel.html()).not.toContain('text-focus-accent');
+    expect(panel.html()).not.toContain('bg-focus-accent-surface');
+
+    panel.unmount();
+
+    // #131 carry-forward: App.vue excludes top-left TextSearchPanel from hasRightPanelOpen
+    const client = createStubClient();
+    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const barComp = appWrap.findComponent(AppBottomTelemetryBar);
+    expect(barComp.props('hasRightPanelOpen')).toBe(false);
+    await appWrap.get('[data-testid="tool-search"]').trigger('click');
+    expect(barComp.props('hasRightPanelOpen')).toBe(false);
+    await appWrap.get('[data-testid="btn-layer-manager"]').trigger('click');
+    expect(barComp.props('hasRightPanelOpen')).toBe(true);
+
+    // Gate 5 Fix 3 + R3 Fix 2: On <=640px mobile, mutual exclusion works in both directions
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      });
+      expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
+
+      // Opening LayerPanel while osnap-popover is open on <=640px auto-closes osnap-popover
+      await appWrap.get('[data-testid="btn-layer-manager"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
+
+    appWrap.unmount();
+    client.dispose();
+  });
+
+  it('R3 fixes: persists preSoloMask across popover close/reopen & solo-to-solo switches, splits forced-colors slider rules, and meets WCAG 1.4.11 >=3:1 outline contrast across all 3 themes', async () => {
+    const recommended =
+      SNAP_MASK_ENDPOINT |
+      SNAP_MASK_MIDPOINT |
+      SNAP_MASK_INTERSECTION |
+      SNAP_MASK_PERPENDICULAR |
+      SNAP_MASK_CENTER;
+
+    // 1. Solo persistence across popover close/reopen AND consecutive solo-to-solo transitions
+    const capsule = mount(SnapControlCapsule, {
+      props: {
+        enabled: true,
+        mask: recommended,
+        aperturePx: 12,
+        hasActiveDrawing: true,
+      },
+      attachTo: document.body,
+    });
+
+    const settingsBtn = capsule.get('[data-testid="btn-osnap-settings"]');
+    await settingsBtn.trigger('click');
+    await vi.waitFor(() => {
+      expect(capsule.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+
+    // Solo Perpendicular (5/7 -> 1/7), then close popover (unmounts SnapSettingsPanel)
+    await capsule.get('[data-testid="btn-osnap-solo-perpendicular"]').trigger('click');
+    expect(capsule.emitted('update:mask')?.[0]).toEqual([SNAP_MASK_PERPENDICULAR]);
+    await capsule.setProps({ mask: SNAP_MASK_PERPENDICULAR });
+
+    await settingsBtn.trigger('click');
+    await vi.waitFor(() => {
+      expect(capsule.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+    });
+
+    // Reopen popover -> Perpendicular still shows "恢复" (preSoloMask preserved!)
+    await settingsBtn.trigger('click');
+    await vi.waitFor(() => {
+      expect(capsule.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+    expect(capsule.get('[data-testid="btn-osnap-solo-perpendicular"]').text().trim()).toBe('恢复');
+
+    // Consecutive solo to Center (1/7 -> 1/7) MUST preserve original 5/7 preSoloMask
+    await capsule.get('[data-testid="btn-osnap-solo-center"]').trigger('click');
+    expect(capsule.emitted('update:mask')?.[1]).toEqual([SNAP_MASK_CENTER]);
+    await capsule.setProps({ mask: SNAP_MASK_CENTER });
+    const centerSoloBtn = capsule.get('[data-testid="btn-osnap-solo-center"]');
+    expect(centerSoloBtn.text().trim()).toBe('恢复');
+    await centerSoloBtn.trigger('click');
+    expect(capsule.emitted('update:mask')?.[2]).toEqual([recommended]);
+    capsule.unmount();
+
+    // 2. foundation.css: split -webkit- and -moz- forced-colors rules + WCAG 1.4.11 >=3:1 --raw-outline-* contrast
+    const css = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'styles', 'foundation.css'),
+      'utf8',
+    );
+    expect(css).not.toMatch(/::-webkit-slider-[a-z-]+,\s*\n?\s*\.xcad-slider::-moz-range-/);
+
+    const readHex = (name: string): [number, number, number] => {
+      const m = css.match(new RegExp(`${name}:\\s*#([0-9a-fA-F]{6})`));
+      expect(m, `missing token ${name}`).not.toBeNull();
+      const hex = m![1]!;
+      return [
+        Number.parseInt(hex.slice(0, 2), 16),
+        Number.parseInt(hex.slice(2, 4), 16),
+        Number.parseInt(hex.slice(4, 6), 16),
+      ];
+    };
+    const readRgbaRgb = (name: string): [number, number, number] => {
+      const m = css.match(new RegExp(`${name}:\\s*rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)`));
+      expect(m, `missing token ${name}`).not.toBeNull();
+      return [Number(m![1]), Number(m![2]), Number(m![3])];
+    };
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const lin = (c: number) => {
+        const s = c / 255;
+        return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+    };
+    const contrast = (a: [number, number, number], b: [number, number, number]): number => {
+      const la = relLum(a);
+      const lb = relLum(b);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    };
+
+    for (const theme of ['light', 'dark', 'gray'] as const) {
+      const outline = readHex(`--raw-outline-${theme}`);
+      const container = readHex(`--raw-surface-container-${theme}`);
+      const elevated = readRgbaRgb(`--raw-surface-elevated-${theme}`);
+      expect(contrast(outline, container), `${theme} outline vs surface-container`).toBeGreaterThanOrEqual(
+        3.0,
+      );
+      expect(contrast(outline, elevated), `${theme} outline vs surface-elevated`).toBeGreaterThanOrEqual(
+        3.0,
+      );
+    }
+
+    // Eye-Care Gray focus-accent on composited focus-accent-surface meets >=4.5:1 WCAG AA
+    const grayFocus = readHex('--raw-focus-accent-gray');
+    const grayElevated = readRgbaRgb('--raw-surface-elevated-gray');
+    const grayTintMatch = css.match(
+      /--raw-focus-accent-surface-gray:\s*rgba\((\d+),\s*(\d+),\s*(\d+),\s*([0-9.]+)\)/,
+    );
+    expect(grayTintMatch).not.toBeNull();
+    const alpha = Number(grayTintMatch![4]);
+    const graySurfaceComp: [number, number, number] = [
+      Math.round(Number(grayTintMatch![1]) * alpha + grayElevated[0] * (1 - alpha)),
+      Math.round(Number(grayTintMatch![2]) * alpha + grayElevated[1] * (1 - alpha)),
+      Math.round(Number(grayTintMatch![3]) * alpha + grayElevated[2] * (1 - alpha)),
+    ];
+    expect(contrast(grayFocus, graySurfaceComp), 'gray focus-accent on focus surface').toBeGreaterThanOrEqual(
+      4.5,
+    );
+  });
+
+  it('R4 fixes: persists OSnap settings in localStorage, restores mobile MeasureModePanel after popover close, preserves preSoloMask across 图纸库, supports 2D arrow/S/Shift+F3 keys, and undo-clear', async () => {
+    // 1. Seed persisted settings in localStorage -> App loads and clamps them cleanly
+    localStorage.setItem(
+      'xcad-osnap-settings-v1',
+      JSON.stringify({ enabled: false, mask: SNAP_MASK_CENTER, aperturePx: 30, showTooltip: false }),
+    );
+    const client = createStubClient();
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-pressed')).toBe('false');
+
+    // Shift+F3 toggles osnap-popover when searchPanel is closed
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F3', shiftKey: true, cancelable: true }));
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+    });
+    expect(wrapper.get('[data-testid="osnap-aperture-readout"]').text()).toBe('24 px');
+
+    // Click 推荐 -> wakes enabled=true & persists back to localStorage
+    await wrapper.get('[data-testid="btn-osnap-recommended"]').trigger('click');
+    await nextTick();
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-pressed')).toBe('true');
+    const saved = JSON.parse(localStorage.getItem('xcad-osnap-settings-v1') ?? '{}') as Record<
+      string,
+      unknown
+    >;
+    expect(saved.enabled).toBe(true);
+    expect(saved.aperturePx).toBe(24);
+
+    // 2D ArrowRight moves focus from endpoint -> midpoint, and S key solos midpoint
+    const endpointInput = wrapper.get('[data-testid="osnap-mode-endpoint"]');
+    (endpointInput.element as HTMLElement).focus();
+    await endpointInput.trigger('keydown', { key: 'ArrowRight' });
+    expect(document.activeElement).toBe(wrapper.get('[data-testid="osnap-mode-midpoint"]').element);
+    await wrapper.get('[data-testid="osnap-mode-midpoint"]').trigger('keydown', { key: 's' });
+    await nextTick();
+    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('仅·中点');
+
+    // Switch to 图纸库 and back -> preSoloMask survives in App.vue!
+    await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+    await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('仅·中点');
+
+    // Open popover -> 恢复先前 restores 5/7; 清空 -> 撤销清空 restores 5/7
+    await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
+    });
+    await wrapper.get('[data-testid="btn-osnap-restore-solo"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    await wrapper.get('[data-testid="btn-osnap-clear-all"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('0/7');
+    await wrapper.get('[data-testid="btn-osnap-restore-clear"]').trigger('click');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+    });
+
+    // Live region announces F3 changes
+    expect(wrapper.get('[data-testid="osnap-live-announcer"]').text()).toContain('对象捕捉已开启');
+
+    // Mobile <=640px: opening osnap-popover displaces MeasureModePanel, closing restores MeasureModePanel
+    const origWidth = window.innerWidth;
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
+      window.dispatchEvent(new Event('resize'));
+      await nextTick();
+      await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
+      });
+      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
+      window.dispatchEvent(new Event('resize'));
+    }
 
     wrapper.unmount();
     client.dispose();

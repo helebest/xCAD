@@ -250,19 +250,22 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await wrapper.get('[data-testid="osnap-mode-nearest"]').setValue(false);
       expect(wrapper.emitted('update:mask')?.[1]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_NEAREST);
 
-      // 8th snap mode (切点) is disabled with 待实现 tooltip
-      const tangentBtn = wrapper.get('[data-testid="osnap-mode-tangent-disabled"]');
-      expect((tangentBtn.element as HTMLButtonElement).disabled).toBe(true);
-      expect(tangentBtn.attributes('title')).toContain('待实现');
+      // Upcoming capabilities live inside collapsed-by-default <details> with static 待实现 badges
+      const disclosure = wrapper.get('[data-testid="osnap-upcoming-disclosure"]');
+      expect(disclosure.element.tagName).toBe('DETAILS');
+      expect((disclosure.element as HTMLDetailsElement).open).toBe(false);
 
-      // Polar tracking & 15/30/45/90 angle buttons are disabled with 待实现 tooltip
-      const polarToggle = wrapper.get('[data-testid="snap-polar-tracking-disabled"]');
-      expect((polarToggle.element as HTMLButtonElement).disabled).toBe(true);
-      expect(polarToggle.attributes('title')).toContain('待实现');
+      const tangentBadge = wrapper.get('[data-testid="osnap-mode-tangent-disabled"]');
+      expect(tangentBadge.text()).toContain('待实现');
+      expect(tangentBadge.attributes('title')).toContain('待实现');
+
+      const polarBadge = wrapper.get('[data-testid="snap-polar-tracking-disabled"]');
+      expect(polarBadge.text()).toContain('待实现');
+      expect(polarBadge.attributes('title')).toContain('待实现');
       for (const deg of [15, 30, 45, 90]) {
-        const angleBtn = wrapper.get(`[data-testid="snap-polar-angle-${deg}"]`);
-        expect((angleBtn.element as HTMLButtonElement).disabled).toBe(true);
-        expect(angleBtn.attributes('title')).toContain('待实现');
+        const angleChip = wrapper.get(`[data-testid="snap-polar-angle-${deg}"]`);
+        expect(angleChip.text()).toContain(`${deg}°`);
+        expect(angleChip.attributes('title')).toContain('待实现');
       }
 
       // Snap tooltip switch emits update:showTooltip

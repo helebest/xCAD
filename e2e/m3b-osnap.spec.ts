@@ -219,6 +219,14 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     const mirrorMidY = 60 + 24 * Math.SQRT1_2;
     await hoverAndExpectSnap(mirrorMidX + 0.2, mirrorMidY - 0.2, 'midpoint', mirrorMidX, mirrorMidY);
 
+    // Enable all 7 modes (default is 5/7 precision keypoints: quadrant & nearest off) to test quadrant + nearest
+    await page.getByTestId('btn-osnap-settings').click();
+    await expect(page.getByTestId('osnap-active-count')).toHaveText('5/7');
+    await page.getByTestId('btn-osnap-select-all').click();
+    await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('snap-settings-panel')).toHaveCount(0);
+
     // 6. Full CIRCLE quadrants at (170, 25) and (155, 40) + center (155, 25)
     await hoverAndExpectSnap(170.2, 25.1, 'quadrant', 170, 25);
     await expect(page.getByTestId('snap-kind-badge')).toHaveText('象限点');
@@ -316,6 +324,8 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     expect(capsuleBox).not.toBeNull();
     expect(popoverBox).not.toBeNull();
     expect(popoverBox!.y + popoverBox!.height).toBeLessThanOrEqual(capsuleBox!.y + 2);
+    await expect(page.getByTestId('osnap-active-count')).toHaveText('5/7');
+    await page.getByTestId('btn-osnap-select-all').click();
     await expect(page.getByTestId('osnap-active-count')).toHaveText('7/7');
 
     // Disable endpoint -> hovering (0,0) falls back to nearest

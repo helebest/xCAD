@@ -16,6 +16,7 @@ const props = withDefaults(
     hasBasePoint?: boolean;
     hasActiveDrawing?: boolean;
     hasRightPanelOpen?: boolean;
+    preSoloMask?: number | null | undefined;
     open?: boolean | null;
   }>(),
   {
@@ -23,6 +24,7 @@ const props = withDefaults(
     hasBasePoint: false,
     hasActiveDrawing: true,
     hasRightPanelOpen: false,
+    preSoloMask: undefined,
     open: null,
   },
 );
@@ -32,6 +34,7 @@ const emit = defineEmits<{
   'update:mask': [value: number];
   'update:aperturePx': [value: number];
   'update:showTooltip': [value: boolean];
+  'update:preSoloMask': [value: number | null];
   'update:open': [value: boolean];
   'escape-close': [];
   'clear-base-point': [];
@@ -40,7 +43,26 @@ const emit = defineEmits<{
 const capsuleHostRef = ref<HTMLElement | null>(null);
 const popoverRootRef = ref<HTMLElement | null>(null);
 const internalOpen = ref(false);
+const internalPreSoloMask = ref<number | null>(null);
 const viewportWidth = ref<number>(typeof window !== 'undefined' ? window.innerWidth : 1280);
+
+const effectivePreSoloMask = computed<number | null>({
+  get: () => (props.preSoloMask !== undefined ? props.preSoloMask : internalPreSoloMask.value),
+  set: (val: number | null) => {
+    internalPreSoloMask.value = val;
+    emit('update:preSoloMask', val);
+  },
+});
+
+watch(
+  () => props.mask,
+  (nextMask) => {
+    // Clear persisted solo state if mask changes externally to 0 or multi-bit mask
+    if (effectivePreSoloMask.value !== null && (nextMask === 0 || (nextMask & (nextMask - 1)) !== 0)) {
+      effectivePreSoloMask.value = null;
+    }
+  },
+);
 
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
@@ -70,17 +92,30 @@ const activeModeCount = computed(() =>
 );
 
 const isStandby = computed(() => !props.hasActiveDrawing);
-const showAmberActive = computed(() => props.hasActiveDrawing && props.enabled);
+const hasSelectedModes = computed(() => activeModeCount.value > 0);
+const isEmptyMask = computed(() => props.enabled && !hasSelectedModes.value);
+const showAmberActive = computed(
+  () => props.hasActiveDrawing && props.enabled && hasSelectedModes.value,
+);
+
+const soloModeLabel = computed<string | null>(() => {
+  if (effectivePreSoloMask.value === null || activeModeCount.value !== 1) return null;
+  return SNAP_MODE_DESCRIPTORS.find((m) => (props.mask & m.bit) !== 0)?.label ?? null;
+});
 
 const fullStatusText = computed(() => {
   if (!props.enabled) return '已关闭';
-  if (isStandby.value) return '待机';
+  if (!hasSelectedModes.value) return '未选模式';
+  if (isStandby.value) return soloModeLabel.value ? `待机 · 仅·${soloModeLabel.value}` : '待机';
+  if (soloModeLabel.value) return `仅·${soloModeLabel.value}`;
   return `已开启 ${activeModeCount.value} 项`;
 });
 
 const compactStatusText = computed(() => {
   if (!props.enabled) return '关';
+  if (!hasSelectedModes.value) return '0/7';
   if (isStandby.value) return '待机';
+  if (soloModeLabel.value) return `仅·${soloModeLabel.value}`;
   return `${activeModeCount.value}/7`;
 });
 
@@ -134,17 +169,24 @@ watch(
       data-testid="snap-control-capsule"
     >
       <Button
-        :variant="isStandby ? 'subtle' : 'ghost'"
-        :active-tone="isStandby ? 'accent' : 'focus'"
+        :variant="isStandby || isEmptyMask ? 'subtle' : 'ghost'"
+        :active-tone="showAmberActive ? 'focus' : 'accent'"
         size="md"
         :pressed="enabled"
         :data-standby="isStandby ? 'true' : undefined"
-        aria-label="对象捕捉 (F3)"
+        :data-empty-mask="isEmptyMask ? 'true' : undefined"
+        :aria-label="`对象捕捉 (F3)：${fullStatusText}`"
         class="min-h-7 px-2 py-0.5 gap-1.5"
         data-testid="btn-osnap-toggle"
         @click="emit('update:enabled', !enabled)"
       >
         <RiCrosshair2Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <span
+          v-if="isEmptyMask"
+          class="w-1.5 h-1.5 rounded-sm bg-status-warning shrink-0"
+          aria-hidden="true"
+          data-testid="osnap-empty-warning-dot"
+        />
         <span class="max-[640px]:hidden">捕捉</span>
         <span
           class="font-mono text-meta tabular-nums max-[1025px]:hidden"
@@ -168,7 +210,10 @@ watch(
         </span>
       </Button>
 
-      <ToolbarSeparator class="h-[14px]" />
+      <ToolbarSeparator
+        class="h-[14px] transition-opacity duration-100 ease-out motion-reduce:transition-none"
+        :class="showAmberActive ? 'opacity-0' : ''"
+      />
 
       <Popover
         v-model:open="popoverOpen"
@@ -210,11 +255,13 @@ watch(
             :aperture-px="aperturePx"
             :show-tooltip="Boolean(showTooltip)"
             :has-base-point="Boolean(hasBasePoint)"
+            :pre-solo-mask="effectivePreSoloMask"
             @close="handleCloseFromPanel"
             @update:enabled="emit('update:enabled', $event)"
             @update:mask="emit('update:mask', $event)"
             @update:aperture-px="emit('update:aperturePx', $event)"
             @update:show-tooltip="emit('update:showTooltip', $event)"
+            @update:pre-solo-mask="effectivePreSoloMask = $event"
             @clear-base-point="emit('clear-base-point')"
           />
         </div>

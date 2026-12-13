@@ -12,6 +12,8 @@ const props = withDefaults(
     step?: number;
     disabled?: boolean;
     decimals?: number;
+    tone?: 'accent' | 'focus';
+    subordinated?: boolean;
     class?: string | undefined;
   }>(),
   {
@@ -20,6 +22,8 @@ const props = withDefaults(
     step: 1,
     disabled: false,
     decimals: 1,
+    tone: 'accent',
+    subordinated: false,
   },
 );
 
@@ -66,9 +70,11 @@ function handleChange(ev: Event): void {
     :step="step"
     :value="modelValue"
     :disabled="disabled"
+    :data-tone="tone"
+    :data-subordinated="subordinated ? 'true' : undefined"
     :class="
       cn(
-        'w-[120px] m-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
+        'xcad-slider w-[120px] m-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed',
         props.class,
         attrs.class as string | undefined,
       )

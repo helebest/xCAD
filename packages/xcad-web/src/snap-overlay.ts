@@ -33,12 +33,28 @@ export const SNAP_KIND_SYMBOLS: Record<SnapKindName, string> = {
   nearest: '⋈',
 };
 
+export type SnapModeGroupId = 'geometry' | 'curve';
+
 export interface SnapModeDescriptor {
   id: SnapKindName;
   bit: number;
   label: string;
   symbol: string;
+  group: SnapModeGroupId;
+  description: string;
 }
+
+/**
+ * Default precision OSnap bitmask: 5 exact geometric keypoints
+ * (endpoint, midpoint, intersection, perpendicular, center).
+ * Nearest and quadrant stay off by default to prevent noisy edge hijacking.
+ */
+export const SNAP_MASK_RECOMMENDED =
+  SNAP_MASK_ENDPOINT |
+  SNAP_MASK_MIDPOINT |
+  SNAP_MASK_INTERSECTION |
+  SNAP_MASK_PERPENDICULAR |
+  SNAP_MASK_CENTER;
 
 /**
  * Single authoritative OSnap mode metadata table shared across canvas overlays
@@ -50,42 +66,73 @@ export const SNAP_MODE_DESCRIPTORS: readonly SnapModeDescriptor[] = [
     bit: SNAP_MASK_ENDPOINT,
     label: SNAP_KIND_LABELS.endpoint,
     symbol: SNAP_KIND_SYMBOLS.endpoint,
+    group: 'geometry',
+    description: '捕捉线段、多段线与圆弧的精确端点',
   },
   {
     id: 'midpoint',
     bit: SNAP_MASK_MIDPOINT,
     label: SNAP_KIND_LABELS.midpoint,
     symbol: SNAP_KIND_SYMBOLS.midpoint,
+    group: 'geometry',
+    description: '捕捉线段与圆弧的几何中点',
   },
   {
     id: 'intersection',
     bit: SNAP_MASK_INTERSECTION,
     label: SNAP_KIND_LABELS.intersection,
     symbol: SNAP_KIND_SYMBOLS.intersection,
+    group: 'geometry',
+    description: '捕捉两条图元线的精确交点',
   },
   {
     id: 'perpendicular',
     bit: SNAP_MASK_PERPENDICULAR,
     label: SNAP_KIND_LABELS.perpendicular,
     symbol: SNAP_KIND_SYMBOLS.perpendicular,
+    group: 'geometry',
+    description: '向目标线引垂足（测量首点自动作为基准，或 Alt+点击画布手动指定）',
   },
   {
     id: 'center',
     bit: SNAP_MASK_CENTER,
     label: SNAP_KIND_LABELS.center,
     symbol: SNAP_KIND_SYMBOLS.center,
+    group: 'curve',
+    description: '捕捉圆与圆弧的圆心',
   },
   {
     id: 'quadrant',
     bit: SNAP_MASK_QUADRANT,
     label: SNAP_KIND_LABELS.quadrant,
     symbol: SNAP_KIND_SYMBOLS.quadrant,
+    group: 'curve',
+    description: '捕捉圆与圆弧的 0°/90°/180°/270° 象限点',
   },
   {
     id: 'nearest',
     bit: SNAP_MASK_NEAREST,
     label: SNAP_KIND_LABELS.nearest,
     symbol: SNAP_KIND_SYMBOLS.nearest,
+    group: 'curve',
+    description: '吸附曲线或线段上任意最近点（密集图纸测距建议关闭以避免干扰端点）',
+  },
+];
+
+export const SNAP_MODE_GROUPS: ReadonlyArray<{
+  id: SnapModeGroupId;
+  label: string;
+  modes: readonly SnapModeDescriptor[];
+}> = [
+  {
+    id: 'geometry',
+    label: '基础特征',
+    modes: SNAP_MODE_DESCRIPTORS.filter((m) => m.group === 'geometry'),
+  },
+  {
+    id: 'curve',
+    label: '曲线与边缘',
+    modes: SNAP_MODE_DESCRIPTORS.filter((m) => m.group === 'curve'),
   },
 ];
 

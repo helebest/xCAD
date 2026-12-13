@@ -354,8 +354,9 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
 
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
     const nearestSwitch = wrapper.get('[data-testid="osnap-mode-nearest"]');
-    (nearestSwitch.element as HTMLInputElement).checked = false;
+    (nearestSwitch.element as HTMLInputElement).checked = true;
     await nearestSwitch.trigger('change');
     expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('6/7');
 
