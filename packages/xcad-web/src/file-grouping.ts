@@ -84,13 +84,37 @@ export function hasCadMagicSignature(bytes: Uint8Array): boolean {
     }
     text = String.fromCharCode(...chars);
   } else {
-    const startOffset =
-      slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf ? 3 : 0;
-    // Reject obvious binary payloads containing NUL bytes
-    for (let i = startOffset; i < slice.length; i += 1) {
-      if (slice[i] === 0x00) return false;
+    // Match xcad-dwg-sandbox/src/sniff.rs BOM-less UTF-16LE / UTF-16BE heuristic before rejecting NULs
+    const sampleLen = Math.min(slice.length, 64);
+    const pairs = Math.floor(sampleLen / 2);
+    let evenZeros = 0;
+    let oddZeros = 0;
+    for (let i = 0; i < pairs; i += 1) {
+      if (slice[i * 2] === 0x00) evenZeros += 1;
+      if (slice[i * 2 + 1] === 0x00) oddZeros += 1;
     }
-    text = new TextDecoder('utf-8', { fatal: false }).decode(slice.subarray(startOffset));
+    const threshold = Math.floor((pairs * 3) / 4);
+    if (pairs >= 4 && oddZeros >= threshold && evenZeros === 0) {
+      const chars: number[] = [];
+      for (let i = 0; i + 1 < slice.length; i += 2) {
+        chars.push(slice[i]! | (slice[i + 1]! << 8));
+      }
+      text = String.fromCharCode(...chars);
+    } else if (pairs >= 4 && evenZeros >= threshold && oddZeros === 0) {
+      const chars: number[] = [];
+      for (let i = 0; i + 1 < slice.length; i += 2) {
+        chars.push((slice[i]! << 8) | slice[i + 1]!);
+      }
+      text = String.fromCharCode(...chars);
+    } else {
+      const startOffset =
+        slice.length >= 3 && slice[0] === 0xef && slice[1] === 0xbb && slice[2] === 0xbf ? 3 : 0;
+      // Reject obvious binary payloads containing NUL bytes
+      for (let i = startOffset; i < slice.length; i += 1) {
+        if (slice[i] === 0x00) return false;
+      }
+      text = new TextDecoder('utf-8', { fatal: false }).decode(slice.subarray(startOffset));
+    }
   }
 
   const lines = text.split(/\r\n|\n|\r/);

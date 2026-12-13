@@ -67,6 +67,7 @@ function hasStoredPageSize(): boolean {
   }
 }
 
+const librarySectionRef = ref<HTMLElement | null>(null);
 const searchKeyword = ref<string>('');
 const viewMode = ref<LibraryViewMode>(readSavedLibraryViewMode());
 const hasManualPageSize = ref<boolean>(hasStoredPageSize());
@@ -94,6 +95,12 @@ watch(
   },
 );
 
+function resetScrollTop(): void {
+  if (librarySectionRef.value) {
+    librarySectionRef.value.scrollTop = 0;
+  }
+}
+
 function setViewMode(next: LibraryViewMode): void {
   if (viewMode.value === next) return;
   viewMode.value = next;
@@ -102,6 +109,7 @@ function setViewMode(next: LibraryViewMode): void {
     pageSize.value = next === 'list' ? DEFAULT_LIST_PAGE_SIZE : DEFAULT_GRID_PAGE_SIZE;
   }
   currentPage.value = 1;
+  resetScrollTop();
 }
 
 function handlePageSizeChange(event: Event): void {
@@ -112,23 +120,27 @@ function handlePageSizeChange(event: Event): void {
     pageSize.value = next;
     saveLibraryPageSize(next);
     currentPage.value = 1;
+    resetScrollTop();
   }
 }
 
 function clearFilters(): void {
   searchKeyword.value = '';
   currentPage.value = 1;
+  resetScrollTop();
 }
 
 function goPrevPage(): void {
   if (pagination.value.currentPage > 1) {
     currentPage.value = pagination.value.currentPage - 1;
+    resetScrollTop();
   }
 }
 
 function goNextPage(): void {
   if (pagination.value.currentPage < pagination.value.totalPages) {
     currentPage.value = pagination.value.currentPage + 1;
+    resetScrollTop();
   }
 }
 
@@ -139,6 +151,7 @@ function formatItemTime(timestampMs: number): string {
 
 <template>
   <section
+    ref="librarySectionRef"
     class="fixed inset-0 z-30 bg-background pt-[64px] max-[860px]:pt-[104px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
     aria-label="图纸库"
     data-testid="drawing-library-view"

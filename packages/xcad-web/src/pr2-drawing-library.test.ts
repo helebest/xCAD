@@ -501,6 +501,16 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
 
       expect(hasCadMagicSignature(new TextEncoder().encode('AC1032'))).toBe(true);
       expect(hasCadMagicSignature(new TextEncoder().encode('%PDF-1.7'))).toBe(false);
+      // BOM-less UTF-16LE & UTF-16BE DXF detection
+      const dxfAscii = '0\nSECTION\n0\nEOF\n';
+      const utf16Le = new Uint8Array(dxfAscii.length * 2);
+      const utf16Be = new Uint8Array(dxfAscii.length * 2);
+      for (let i = 0; i < dxfAscii.length; i += 1) {
+        utf16Le[i * 2] = dxfAscii.charCodeAt(i);
+        utf16Be[i * 2 + 1] = dxfAscii.charCodeAt(i);
+      }
+      expect(hasCadMagicSignature(utf16Le)).toBe(true);
+      expect(hasCadMagicSignature(utf16Be)).toBe(true);
 
       const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
       const inputEl = fileInput.element as HTMLInputElement;

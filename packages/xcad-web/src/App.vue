@@ -268,6 +268,7 @@ let activeAnnotationCountWorkers = 0;
 const MAX_ANNOTATION_COUNT_WORKERS = 3;
 let libraryFetchSeq = 0;
 let embedSessionEpoch = 0;
+let viewNavSeq = 0;
 const layerPanelOpen = ref<boolean>(false);
 const settingsOpen = ref<boolean>(false);
 const searchPanelOpen = ref<boolean>(false);
@@ -4732,11 +4733,15 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
     errorMessage.value = '请选择有效的 DWG / DXF / DWS / DWT 图纸文件用于升版上传';
     return;
   }
-  const imageChunks = chunkCompanionImageUploads(rasterFiles);
+  const imageChunks = chunkCompanionImageUploads(rasterFiles, undefined, {
+    maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
+    firstBatchReservedBytes: cadFile.size,
+  });
   const firstImageChunk = imageChunks[0];
   const extraImageChunks = imageChunks.slice(1);
   const prevLayoutNorm = activeLayoutName.value.normalize('NFC').trim();
   const reqId = ++loadRequestSeq;
+  const sessionEpoch = embedSessionEpoch;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
   activeView.value = 'workbench';
@@ -4749,17 +4754,50 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
       cadFile.name,
       firstImageChunk && firstImageChunk.length > 0 ? firstImageChunk : undefined,
     );
-    for (const chunk of extraImageChunks) {
-      if (closedDocIds.has(targetDoc.docId)) break;
-      nextDetail = await client.uploadCompanionImages(
-        targetDoc.docId,
-        chunk,
-        nextDetail.revId ?? undefined,
-      );
+    if (
+      sessionEpoch !== embedSessionEpoch ||
+      componentUnmounted ||
+      client.isDisposed() ||
+      closedDocIds.has(targetDoc.docId)
+    ) {
+      return;
     }
-    if (closedDocIds.has(targetDoc.docId)) return;
+    const committedRevId = nextDetail.revId ?? undefined;
     cacheRevisionDetail(nextDetail);
+    upsertDrawing(nextDetail);
     void refreshRevisionsForDoc(targetDoc.docId);
+
+    for (const chunk of extraImageChunks) {
+      if (
+        sessionEpoch !== embedSessionEpoch ||
+        componentUnmounted ||
+        client.isDisposed() ||
+        closedDocIds.has(targetDoc.docId)
+      ) {
+        break;
+      }
+      try {
+        nextDetail = await client.uploadCompanionImages(targetDoc.docId, chunk, committedRevId);
+        if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+          break;
+        }
+        await syncUpdatedCompanionDetail(nextDetail);
+      } catch (err) {
+        if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
+          const reason = err instanceof Error ? err.message : String(err);
+          errorMessage.value = `新版本已提交，但部分关联配图上传失败（${reason}），可通过「补传配图」重试`;
+        }
+        break;
+      }
+    }
+    if (
+      sessionEpoch !== embedSessionEpoch ||
+      componentUnmounted ||
+      client.isDisposed() ||
+      closedDocIds.has(targetDoc.docId)
+    ) {
+      return;
+    }
 
     const matchedLayout =
       nextDetail.layouts.find((l) => l.name.normalize('NFC').trim() === prevLayoutNorm) ??
@@ -4770,11 +4808,11 @@ async function uploadRevisionForActiveDoc(targetDoc: DrawingDetailDto, files: Fi
       await activateDrawingLayout(nextDetail, matchedLayout, reqId, true);
     }
   } catch (err) {
-    if (reqId === loadRequestSeq) {
+    if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       errorMessage.value = err instanceof Error ? err.message : String(err);
     }
   } finally {
-    if (reqId === loadRequestSeq) {
+    if (reqId === loadRequestSeq && sessionEpoch === embedSessionEpoch) {
       isLoadingDrawing.value = false;
     }
   }
@@ -5638,6 +5676,7 @@ async function syncUpdatedCompanionDetail(updated: DrawingDetailDto): Promise<vo
 async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
   if (
     !docId ||
+    componentUnmounted ||
     client.isDisposed() ||
     closedDocIds.has(docId) ||
     !drawings.value.some((d) => d.docId === docId)
@@ -5651,6 +5690,7 @@ async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
   try {
     const allAnnotations = await client.listAnnotations(docId);
     if (
+      componentUnmounted ||
       sessionEpoch !== embedSessionEpoch ||
       annotationCountLatestSeqByDocId.get(docId) !== reqSeq ||
       closedDocIds.has(docId) ||
@@ -5674,6 +5714,7 @@ async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
     }
     if (
       annotationCountPendingByDocId.delete(docId) &&
+      !componentUnmounted &&
       sessionEpoch === embedSessionEpoch &&
       !closedDocIds.has(docId) &&
       drawings.value.some((d) => d.docId === docId) &&
@@ -5685,6 +5726,7 @@ async function runSingleAnnotationCountFetch(docId: string): Promise<void> {
 }
 
 function pumpAnnotationCountQueue(): void {
+  if (componentUnmounted || client.isDisposed()) return;
   while (
     activeAnnotationCountWorkers < MAX_ANNOTATION_COUNT_WORKERS &&
     annotationCountQueue.length > 0
@@ -5693,6 +5735,7 @@ function pumpAnnotationCountQueue(): void {
     annotationCountQueuedSet.delete(nextDocId);
     if (
       !nextDocId ||
+      componentUnmounted ||
       client.isDisposed() ||
       closedDocIds.has(nextDocId) ||
       !drawings.value.some((d) => d.docId === nextDocId)
@@ -5706,7 +5749,9 @@ function pumpAnnotationCountQueue(): void {
     activeAnnotationCountWorkers += 1;
     void runSingleAnnotationCountFetch(nextDocId).finally(() => {
       activeAnnotationCountWorkers = Math.max(0, activeAnnotationCountWorkers - 1);
-      pumpAnnotationCountQueue();
+      if (!componentUnmounted && !client.isDisposed()) {
+        pumpAnnotationCountQueue();
+      }
     });
   }
 }
@@ -5714,6 +5759,7 @@ function pumpAnnotationCountQueue(): void {
 function refreshDocumentAnnotationCount(docId: string, highPriority = false): void {
   if (
     !docId ||
+    componentUnmounted ||
     client.isDisposed() ||
     closedDocIds.has(docId) ||
     !drawings.value.some((d) => d.docId === docId)
@@ -5860,8 +5906,10 @@ function handleOpenUploadedFromDialog(detail: DrawingDetailDto): void {
 
 function cancelPendingLibraryColdOpen(): void {
   if (libraryOpeningReqId !== null) {
-    loadRequestSeq += 1;
-    isLoadingDrawing.value = false;
+    if (libraryOpeningReqId === loadRequestSeq) {
+      loadRequestSeq += 1;
+      isLoadingDrawing.value = false;
+    }
     libraryOpeningReqId = null;
     libraryOpeningDocId.value = null;
   }
@@ -5873,6 +5921,7 @@ function handleOpenUploadDialog(): void {
 }
 
 function handleSetActiveView(next: ActiveAppView): void {
+  viewNavSeq += 1;
   if (next === 'library') {
     if (contextMenu.value.open) {
       closeContextMenu();
@@ -7230,15 +7279,27 @@ async function openDrawingById(docId: string, revId?: string, rethrow = false): 
   if (!docId || client.isDisposed()) return;
   const reqId = ++loadRequestSeq;
   const sessionEpoch = embedSessionEpoch;
+  const startViewNavSeq = viewNavSeq;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
   try {
     const detail = await client.getDrawing(docId, revId);
-    if (reqId !== loadRequestSeq || sessionEpoch !== embedSessionEpoch || client.isDisposed()) return;
+    if (
+      reqId !== loadRequestSeq ||
+      sessionEpoch !== embedSessionEpoch ||
+      componentUnmounted ||
+      client.isDisposed()
+    ) {
+      return;
+    }
     closedDocIds.delete(detail.docId);
     upsertDrawing(detail);
     void refreshRevisionsForDoc(detail.docId);
-    activeView.value = 'workbench';
+    if (viewNavSeq === startViewNavSeq) {
+      activeView.value = 'workbench';
+    } else if (activeView.value === 'library') {
+      enqueueSessionAnnotationCountRefreshes();
+    }
     const initialLayout =
       detail.layouts.find((l) => !l.isPaper) ?? detail.layouts[0] ?? null;
     if (initialLayout) {
@@ -7550,7 +7611,12 @@ watch(
 onUnmounted(() => {
   componentUnmounted = true;
   loadRequestSeq += 1;
+  libraryFetchSeq += 1;
   searchRequestSeq += 1;
+  annotationCountQueue.length = 0;
+  annotationCountQueuedSet.clear();
+  annotationCountPendingByDocId.clear();
+  annotationCountActiveSeqByDocId.clear();
   clearMeasureNotice();
   cancelDriftPendingPoll();
   embedBridge?.dispose();
