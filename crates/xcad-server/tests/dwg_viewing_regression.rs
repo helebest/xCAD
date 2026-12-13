@@ -3293,3 +3293,772 @@ async fn r21_v4_to_v5_upgrade_keeps_unchanged_circle_annotation_intact_while_cat
         "POST /reanchor across un-migrated encoder versions must require strict hash_eq"
     );
 }
+
+fn build_r22_authenticated_ac1024_dwg_bytes(relocate_over_256mib: bool) -> (Vec<u8>, usize) {
+    use xcad_dwg_sandbox::dwg::container_r2004::{ieee_crc32, oda_adler32, unmask_r2004_header};
+    use xcad_dwg_sandbox::dwg::header_classes::oda_crc16;
+
+    struct Bw {
+        buf: Vec<u8>,
+        bits: usize,
+    }
+    impl Bw {
+        fn new() -> Self {
+            Self {
+                buf: Vec::new(),
+                bits: 0,
+            }
+        }
+        fn bit(&mut self, b: bool) {
+            if self.bits.is_multiple_of(8) {
+                self.buf.push(0);
+            }
+            if b {
+                self.buf[self.bits >> 3] |= 1 << (7 - (self.bits & 7));
+            }
+            self.bits += 1;
+        }
+        fn u(&mut self, v: u64, n: usize) {
+            for i in (0..n).rev() {
+                self.bit(((v >> i) & 1) != 0);
+            }
+        }
+        fn rc(&mut self, v: u8) {
+            self.u(u64::from(v), 8);
+        }
+        fn rs(&mut self, v: u16) {
+            for b in v.to_le_bytes() {
+                self.rc(b);
+            }
+        }
+        fn bs(&mut self, v: u16) {
+            if v == 0 {
+                self.u(2, 2);
+            } else if v == 256 {
+                self.u(3, 2);
+            } else if v < 256 {
+                self.u(1, 2);
+                self.rc(v as u8);
+            } else {
+                self.u(0, 2);
+                self.rs(v);
+            }
+        }
+        fn bl(&mut self, v: u32) {
+            if v == 0 {
+                self.u(2, 2);
+            } else if v < 256 {
+                self.u(1, 2);
+                self.rc(v as u8);
+            } else {
+                self.u(0, 2);
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+        }
+        fn bd(&mut self, v: f64) {
+            if v == 0.0 {
+                self.u(2, 2);
+            } else if v == 1.0 {
+                self.u(1, 2);
+            } else {
+                self.u(0, 2);
+                for b in v.to_le_bytes() {
+                    self.rc(b);
+                }
+            }
+        }
+        fn rd(&mut self, v: f64) {
+            for b in v.to_le_bytes() {
+                self.rc(b);
+            }
+        }
+        fn bot(&mut self, v: u16) {
+            self.u(0, 2);
+            self.rc(v as u8);
+        }
+        fn tu(&mut self, s: &str) {
+            let units: Vec<u16> = s.encode_utf16().collect();
+            self.bs(units.len() as u16);
+            for u in units {
+                self.rs(u);
+            }
+        }
+        fn append_bits(&mut self, other: &Bw) {
+            for i in 0..other.bits {
+                let b = (other.buf[i >> 3] >> (7 - (i & 7))) & 1;
+                self.bit(b != 0);
+            }
+        }
+    }
+    let pack_obj = |dat: &Bw, str_opt: Option<&Bw>, hdl: &Bw| -> Vec<u8> {
+        let mut body = Bw::new();
+        body.append_bits(dat);
+        if let Some(sb) = str_opt {
+            body.append_bits(sb);
+            body.rs(sb.bits as u16);
+            body.bit(true);
+        } else {
+            body.bit(false);
+        }
+        let bitsize = body.bits;
+        body.append_bits(hdl);
+        let total_bytes = body.bits.div_ceil(8);
+        let hdl_bits = total_bytes * 8 - bitsize;
+        let mut raw = body.buf;
+        raw.resize(total_bytes, 0);
+        let mut out = Vec::new();
+        out.extend_from_slice(&(total_bytes as u16).to_le_bytes());
+        out.push(hdl_bits as u8);
+        out.extend_from_slice(&raw);
+        let crc = oda_crc16(&out, 0xC0C1);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out
+    };
+    let encode_mc = |v: i64| -> Vec<u8> {
+        let neg = v < 0;
+        let mut mag = v.unsigned_abs();
+        let mut out = Vec::new();
+        loop {
+            if mag < 0x40 {
+                out.push((mag as u8) | if neg { 0x40 } else { 0 });
+                break;
+            }
+            out.push(((mag & 0x7F) as u8) | 0x80);
+            mag >>= 7;
+        }
+        out
+    };
+    let encode_umc = |mut v: u64| -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            if v < 0x80 {
+                out.push(v as u8);
+                break;
+            }
+            out.push(((v & 0x7F) as u8) | 0x80);
+            v >>= 7;
+        }
+        out
+    };
+    let encode_lz77_literals = |raw: &[u8]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(raw.len() + 8);
+        if raw.len() <= 18 {
+            out.push((raw.len() - 3) as u8);
+        } else {
+            out.push(0x00);
+            let mut rem = raw.len() - 18;
+            while rem > 0xFF {
+                out.push(0x00);
+                rem -= 0xFF;
+            }
+            out.push(rem as u8);
+        }
+        out.extend_from_slice(raw);
+        out.push(0x11);
+        out
+    };
+    let encode_lz77_zero_page = |len: usize| -> Vec<u8> {
+        let mut out = vec![0x01, 0x00, 0x00, 0x00, 0x00, 0x20];
+        let mut extra = len - 4 - 33;
+        while extra > 0xFF {
+            out.push(0x00);
+            extra -= 0xFF;
+        }
+        out.push(extra as u8);
+        out.push(0x00);
+        out.push(0x00);
+        out.push(0x11);
+        out
+    };
+
+    let make_block_header = |handle: u8, name: &str, owned: &[u8]| -> Vec<u8> {
+        let mut d = Bw::new();
+        d.bot(49);
+        d.rc(0x01);
+        d.rc(handle);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        for _ in 0..5 {
+            d.bit(false);
+        }
+        d.bl(owned.len() as u32);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.bd(0.0);
+        d.rc(0);
+        d.bl(0);
+        d.bs(0);
+        d.bit(true);
+        d.rc(0);
+        let mut s = Bw::new();
+        s.tu(name);
+        s.tu("");
+        s.tu("");
+        let mut h = Bw::new();
+        h.rc(0x41);
+        h.rc(0x01);
+        h.rc(0x00);
+        h.rc(0x00);
+        for &oh in owned {
+            h.rc(0x41);
+            h.rc(oh);
+        }
+        h.rc(0x00);
+        h.rc(0x00);
+        pack_obj(&d, Some(&s), &h)
+    };
+    let make_line = |handle: u8, x1: f64, y1: f64, x2: f64, y2: f64| -> Vec<u8> {
+        let mut d = Bw::new();
+        d.bot(19);
+        d.rc(0x01);
+        d.rc(handle);
+        d.bs(0);
+        d.bit(false);
+        d.u(2, 2);
+        d.bl(0);
+        d.bit(true);
+        d.bs(256);
+        d.bd(1.0);
+        d.u(0, 2);
+        d.u(0, 2);
+        d.u(0, 2);
+        d.rc(0);
+        d.bit(false);
+        d.bit(false);
+        d.bit(false);
+        d.bs(0);
+        d.rc(29);
+        d.bit(true);
+        d.rd(x1);
+        d.u(3, 2);
+        d.rd(x2);
+        d.rd(y1);
+        d.u(3, 2);
+        d.rd(y2);
+        d.bit(true);
+        d.bit(true);
+        let mut h = Bw::new();
+        h.rc(0x41);
+        h.rc(0x10);
+        pack_obj(&d, None, &h)
+    };
+    let obj_bc = {
+        let mut d = Bw::new();
+        d.bot(48);
+        d.rc(0x01);
+        d.rc(0x01);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bl(0);
+        let mut h = Bw::new();
+        h.rc(0x00);
+        h.rc(0x41);
+        h.rc(0x1F);
+        h.rc(0x41);
+        h.rc(0x30);
+        pack_obj(&d, None, &h)
+    };
+    let obj_lc = {
+        let mut d = Bw::new();
+        d.bot(50);
+        d.rc(0x01);
+        d.rc(0x02);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bl(1);
+        let mut h = Bw::new();
+        h.rc(0x00);
+        h.rc(0x41);
+        h.rc(0x10);
+        pack_obj(&d, None, &h)
+    };
+    let obj_l0 = {
+        let mut d = Bw::new();
+        d.bot(51);
+        d.rc(0x01);
+        d.rc(0x10);
+        d.bs(0);
+        d.bl(0);
+        d.bit(true);
+        d.bs(0);
+        d.bs(0x0010);
+        d.bs(7);
+        d.bl(0);
+        d.rc(0);
+        let mut s = Bw::new();
+        s.tu("0");
+        let mut h = Bw::new();
+        h.rc(0x41);
+        h.rc(0x02);
+        h.rc(0x00);
+        h.rc(0x00);
+        h.rc(0x00);
+        pack_obj(&d, Some(&s), &h)
+    };
+    let obj_ms = make_block_header(0x1F, "*Model_Space", &[0x40]);
+    let obj_ps = make_block_header(0x30, "*Paper_Space", &[]);
+    let obj_ln = make_line(0x40, 15.0, 25.0, 215.0, 125.0);
+
+    const PAGE_SIZE: usize = 0x7400;
+    let mut page0_raw = Vec::new();
+    let mut tail_page_raw = Vec::new();
+    let (off_bc, off_lc, off_l0, off_ms, off_ps, off_ln, total_obj_size): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        usize,
+    );
+    if relocate_over_256mib {
+        off_lc = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_lc);
+        off_l0 = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_l0);
+        off_ps = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_ps);
+        off_ln = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_ln);
+        page0_raw.resize(PAGE_SIZE, 0);
+
+        let tail_base = (9_939usize * PAGE_SIZE) as i64;
+        tail_page_raw.extend_from_slice(&[0u8; 4]);
+        off_bc = tail_base + tail_page_raw.len() as i64;
+        tail_page_raw.extend_from_slice(&obj_bc);
+        off_ms = tail_base + tail_page_raw.len() as i64;
+        tail_page_raw.extend_from_slice(&obj_ms);
+        tail_page_raw.resize(PAGE_SIZE, 0);
+        total_obj_size = 9_940usize * PAGE_SIZE;
+    } else {
+        off_bc = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_bc);
+        off_lc = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_lc);
+        off_l0 = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_l0);
+        off_ms = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_ms);
+        off_ps = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_ps);
+        off_ln = page0_raw.len() as i64;
+        page0_raw.extend_from_slice(&obj_ln);
+        total_obj_size = page0_raw.len();
+    }
+
+    let mut hbody = Vec::new();
+    let pairs = [
+        (0x01u64, off_bc),
+        (0x02u64, off_lc),
+        (0x10u64, off_l0),
+        (0x1Fu64, off_ms),
+        (0x30u64, off_ps),
+        (0x40u64, off_ln),
+    ];
+    let mut prev_h = 0u64;
+    let mut prev_o = 0i64;
+    for (h, o) in pairs {
+        hbody.extend_from_slice(&encode_umc(h - prev_h));
+        hbody.extend_from_slice(&encode_mc(o - prev_o));
+        prev_h = h;
+        prev_o = o;
+    }
+    hbody.extend_from_slice(&[0x00, 0x00]);
+    let mut hsec = Vec::new();
+    hsec.extend_from_slice(&((2 + hbody.len()) as u16).to_be_bytes());
+    hsec.extend_from_slice(&hbody);
+    let hcrc = oda_crc16(&hsec, 0xC0C1);
+    hsec.extend_from_slice(&hcrc.to_be_bytes());
+    let tstart = hsec.len();
+    hsec.extend_from_slice(&2u16.to_be_bytes());
+    let tcrc = oda_crc16(&hsec[tstart..], 0xC0C1);
+    hsec.extend_from_slice(&tcrc.to_be_bytes());
+
+    let mut file = vec![0u8; 0x100];
+    file[0..6].copy_from_slice(b"AC1024");
+    file[0x13..0x15].copy_from_slice(&30u16.to_le_bytes());
+
+    let mut page_map_raw = Vec::new();
+    let mut info_raw = Vec::new();
+    info_raw.extend_from_slice(&(if relocate_over_256mib { 4u32 } else { 3u32 }).to_le_bytes());
+    info_raw.extend_from_slice(&[0u8; 16]);
+
+    let mut next_pid: i32 = 1;
+    let write_data_page = |file: &mut Vec<u8>,
+                           page_map_raw: &mut Vec<u8>,
+                           pid: i32,
+                           sec_id: u32,
+                           comp: &[u8],
+                           data_crc: u32,
+                           start_off: u64|
+     -> usize {
+        let addr = file.len();
+        let mut hdr_words: [u32; 8] = [
+            0x4163_043B,
+            sec_id,
+            comp.len() as u32,
+            (32 + comp.len()) as u32,
+            start_off as u32,
+            (start_off >> 32) as u32,
+            0,
+            data_crc,
+        ];
+        let mut plain = [0u8; 32];
+        for (k, w) in hdr_words.iter().enumerate() {
+            plain[k * 4..(k + 1) * 4].copy_from_slice(&w.to_le_bytes());
+        }
+        hdr_words[6] = oda_adler32(data_crc, &plain);
+        let mask = 0x4164_536Bu32 ^ (addr as u32);
+        for w in hdr_words {
+            file.extend_from_slice(&(w ^ mask).to_le_bytes());
+        }
+        file.extend_from_slice(comp);
+        page_map_raw.extend_from_slice(&pid.to_le_bytes());
+        page_map_raw.extend_from_slice(&((32 + comp.len()) as u32).to_le_bytes());
+        addr
+    };
+    let push_desc = |info_raw: &mut Vec<u8>,
+                     name: &str,
+                     sec_size: u64,
+                     max_decomp: u32,
+                     sec_id: u32,
+                     pages: &[(i32, u32, u64)]| {
+        info_raw.extend_from_slice(&sec_size.to_le_bytes());
+        info_raw.extend_from_slice(&(pages.len() as u32).to_le_bytes());
+        info_raw.extend_from_slice(&max_decomp.to_le_bytes());
+        info_raw.extend_from_slice(&0u32.to_le_bytes());
+        info_raw.extend_from_slice(&2u32.to_le_bytes());
+        info_raw.extend_from_slice(&sec_id.to_le_bytes());
+        info_raw.extend_from_slice(&0u32.to_le_bytes());
+        let mut nb = [0u8; 64];
+        nb[..name.len()].copy_from_slice(name.as_bytes());
+        info_raw.extend_from_slice(&nb);
+        for &(pid, csz, soff) in pages {
+            info_raw.extend_from_slice(&pid.to_le_bytes());
+            info_raw.extend_from_slice(&csz.to_le_bytes());
+            info_raw.extend_from_slice(&soff.to_le_bytes());
+        }
+    };
+
+    let hdr_raw = b"NO_HEADER_SENTINEL_R22".to_vec();
+    let hdr_comp = encode_lz77_literals(&hdr_raw);
+    let hdr_pid = next_pid;
+    next_pid += 1;
+    write_data_page(
+        &mut file,
+        &mut page_map_raw,
+        hdr_pid,
+        1,
+        &hdr_comp,
+        oda_adler32(0, &hdr_comp),
+        0,
+    );
+    push_desc(
+        &mut info_raw,
+        "AcDb:Header",
+        hdr_raw.len() as u64,
+        hdr_raw.len() as u32,
+        1,
+        &[(hdr_pid, hdr_comp.len() as u32, 0)],
+    );
+
+    if relocate_over_256mib {
+        file.extend_from_slice(&[0xDDu8; 0x20]);
+        page_map_raw.extend_from_slice(&(-1i32).to_le_bytes());
+        page_map_raw.extend_from_slice(&0x20u32.to_le_bytes());
+        page_map_raw.extend_from_slice(&[0u8; 16]);
+    }
+
+    let hdl_comp = encode_lz77_literals(&hsec);
+    let hdl_pid = next_pid;
+    next_pid += 1;
+    write_data_page(
+        &mut file,
+        &mut page_map_raw,
+        hdl_pid,
+        2,
+        &hdl_comp,
+        oda_adler32(0, &hdl_comp),
+        0,
+    );
+    push_desc(
+        &mut info_raw,
+        "AcDb:Handles",
+        hsec.len() as u64,
+        hsec.len() as u32,
+        2,
+        &[(hdl_pid, hdl_comp.len() as u32, 0)],
+    );
+
+    let mut obj_pages = Vec::new();
+    let p0_comp = encode_lz77_literals(&page0_raw);
+    let p0_pid = next_pid;
+    next_pid += 1;
+    let first_obj_page_addr = write_data_page(
+        &mut file,
+        &mut page_map_raw,
+        p0_pid,
+        3,
+        &p0_comp,
+        oda_adler32(0, &p0_comp),
+        0,
+    );
+    obj_pages.push((p0_pid, p0_comp.len() as u32, 0u64));
+
+    if relocate_over_256mib {
+        let zero_comp = encode_lz77_zero_page(PAGE_SIZE);
+        let zero_crc = oda_adler32(0, &zero_comp);
+        for p_idx in 1..9_939usize {
+            let pid = next_pid;
+            next_pid += 1;
+            let soff = (p_idx * PAGE_SIZE) as u64;
+            write_data_page(
+                &mut file,
+                &mut page_map_raw,
+                pid,
+                3,
+                &zero_comp,
+                zero_crc,
+                soff,
+            );
+            obj_pages.push((pid, zero_comp.len() as u32, soff));
+        }
+        let tail_comp = encode_lz77_literals(&tail_page_raw);
+        let tail_pid = next_pid;
+        next_pid += 1;
+        let tail_soff = (9_939usize * PAGE_SIZE) as u64;
+        write_data_page(
+            &mut file,
+            &mut page_map_raw,
+            tail_pid,
+            3,
+            &tail_comp,
+            oda_adler32(0, &tail_comp),
+            tail_soff,
+        );
+        obj_pages.push((tail_pid, tail_comp.len() as u32, tail_soff));
+    }
+    push_desc(
+        &mut info_raw,
+        "AcDb:AcDbObjects",
+        total_obj_size as u64,
+        if relocate_over_256mib {
+            PAGE_SIZE as u32
+        } else {
+            total_obj_size as u32
+        },
+        3,
+        &obj_pages,
+    );
+
+    if relocate_over_256mib {
+        let prev_comp = encode_lz77_zero_page(31_744);
+        let prev_pid = next_pid;
+        next_pid += 1;
+        write_data_page(
+            &mut file,
+            &mut page_map_raw,
+            prev_pid,
+            16,
+            &prev_comp,
+            oda_adler32(0, &prev_comp),
+            0,
+        );
+        push_desc(
+            &mut info_raw,
+            "AcDb:Preview",
+            31_744,
+            31_744,
+            16,
+            &[(prev_pid, prev_comp.len() as u32, 0)],
+        );
+    }
+
+    let info_pid = next_pid;
+    next_pid += 1;
+    let info_comp = encode_lz77_literals(&info_raw);
+    let mut info_hdr = [0u8; 20];
+    info_hdr[0..4].copy_from_slice(&0x4163_003Bu32.to_le_bytes());
+    info_hdr[4..8].copy_from_slice(&(info_raw.len() as u32).to_le_bytes());
+    info_hdr[8..12].copy_from_slice(&(info_comp.len() as u32).to_le_bytes());
+    info_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
+    let info_crc = oda_adler32(oda_adler32(0, &info_hdr), &info_comp);
+    info_hdr[16..20].copy_from_slice(&info_crc.to_le_bytes());
+    file.extend_from_slice(&info_hdr);
+    file.extend_from_slice(&info_comp);
+    page_map_raw.extend_from_slice(&info_pid.to_le_bytes());
+    page_map_raw.extend_from_slice(&((20 + info_comp.len()) as u32).to_le_bytes());
+
+    let map_pid = next_pid;
+    let map_addr = file.len() as u64;
+    let map_comp = encode_lz77_literals(&page_map_raw);
+    let mut map_hdr = [0u8; 20];
+    map_hdr[0..4].copy_from_slice(&0x4163_0E3Bu32.to_le_bytes());
+    map_hdr[4..8].copy_from_slice(&(page_map_raw.len() as u32).to_le_bytes());
+    map_hdr[8..12].copy_from_slice(&(map_comp.len() as u32).to_le_bytes());
+    map_hdr[12..16].copy_from_slice(&2u32.to_le_bytes());
+    let map_crc = oda_adler32(oda_adler32(0, &map_hdr), &map_comp);
+    map_hdr[16..20].copy_from_slice(&map_crc.to_le_bytes());
+    file.extend_from_slice(&map_hdr);
+    file.extend_from_slice(&map_comp);
+
+    let mirror_addr = file.len() as u64;
+    let mut plain_hdr = vec![0u8; 0x6C];
+    plain_hdr[0..12].copy_from_slice(b"AcFssFcAJMB\0");
+    plain_hdr[0x28..0x2C].copy_from_slice(&10u32.to_le_bytes());
+    plain_hdr[0x34..0x3C].copy_from_slice(&mirror_addr.to_le_bytes());
+    plain_hdr[0x50..0x54].copy_from_slice(&map_pid.to_le_bytes());
+    plain_hdr[0x54..0x5C].copy_from_slice(&(map_addr - 0x100).to_le_bytes());
+    plain_hdr[0x5C..0x60].copy_from_slice(&info_pid.to_le_bytes());
+    plain_hdr[0x60..0x64].copy_from_slice(&4u32.to_le_bytes());
+    let hdr_crc = ieee_crc32(&plain_hdr);
+    plain_hdr[0x68..0x6C].copy_from_slice(&hdr_crc.to_le_bytes());
+    let masked_108 = unmask_r2004_header(&plain_hdr);
+    file[0x80..0xEC].copy_from_slice(&masked_108);
+    file.extend_from_slice(&masked_108);
+
+    (file, first_obj_page_addr)
+}
+
+#[tokio::test]
+async fn r22_over_256mib_relocated_dwg_mirror_recovery_and_fail_closed_checksums() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+    let boundary = "xcad-r22-boundary";
+
+    let upload_dwg = |filename: &str, bytes: &[u8]| {
+        let mp = build_multipart_body(boundary, "file", filename, bytes);
+        let router = app.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri("/api/v1/drawings")
+                        .header(
+                            header::CONTENT_TYPE,
+                            format!("multipart/form-data; boundary={boundary}"),
+                        )
+                        .body(Body::from(mp))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let fetch_raw_xcf = |doc_id: String, layout_id: String| {
+        let router = app.clone();
+        async move {
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/v1/drawings/{doc_id}/layouts/{layout_id}/xcf"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap()
+        }
+    };
+
+    // 1. Compact baseline upload -> 201 Created.
+    let (base_dwg, _) = build_r22_authenticated_ac1024_dwg_bytes(false);
+    let resp_base = upload_dwg("r22_base.dwg", &base_dwg).await;
+    assert_eq!(resp_base.status(), StatusCode::CREATED);
+    let base_json: Value =
+        serde_json::from_slice(&to_bytes(resp_base.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    let base_xcf = fetch_raw_xcf(
+        base_json["docId"].as_str().unwrap().to_string(),
+        base_json["layouts"][0]["layoutId"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    )
+    .await;
+
+    // 2. 295.18 MB (> 256 MiB) relocated-core-tables incremental DWG -> 201 Created & byte-identical XCF1!
+    let (reloc_dwg, first_obj_page_addr) = build_r22_authenticated_ac1024_dwg_bytes(true);
+    let resp_reloc = upload_dwg("r22_relocated_295mb.dwg", &reloc_dwg).await;
+    assert_eq!(resp_reloc.status(), StatusCode::CREATED);
+    let reloc_json: Value =
+        serde_json::from_slice(&to_bytes(resp_reloc.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    assert!(reloc_json["layouts"].as_array().unwrap().len() >= 2);
+    let reloc_xcf = fetch_raw_xcf(
+        reloc_json["docId"].as_str().unwrap().to_string(),
+        reloc_json["layouts"][0]["layoutId"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    )
+    .await;
+    assert_eq!(
+        reloc_xcf.as_ref(),
+        base_xcf.as_ref(),
+        "295.18 MB relocated incremental DWG must produce byte-identical Model XCF1 vs compact baseline"
+    );
+
+    // 3. Primary-header-wiped DWG with valid secondHeaderAddr mirror -> 201 Created & byte-identical XCF1!
+    let mut mirror_dwg = reloc_dwg.clone();
+    mirror_dwg[0x80..0xEC].fill(0x55);
+    let resp_mirror = upload_dwg("r22_mirror_recovery.dwg", &mirror_dwg).await;
+    assert_eq!(resp_mirror.status(), StatusCode::CREATED);
+    let mirror_json: Value = serde_json::from_slice(
+        &to_bytes(resp_mirror.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let mirror_xcf = fetch_raw_xcf(
+        mirror_json["docId"].as_str().unwrap().to_string(),
+        mirror_json["layouts"][0]["layoutId"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    )
+    .await;
+    assert_eq!(mirror_xcf.as_ref(), base_xcf.as_ref());
+
+    // 4. 1-bit literal-corrupted dataChecksum DWG -> 400 Bad Request with zero dirty DB/pack records!
+    let lz77_hdr_len = 1 + (0x7400usize - 18).div_ceil(255);
+    let mut bad_lit_dwg = reloc_dwg.clone();
+    bad_lit_dwg[first_obj_page_addr + 32 + lz77_hdr_len + 8] ^= 0x01;
+    let resp_bad = upload_dwg("r22_corrupt_data_crc.dwg", &bad_lit_dwg).await;
+    assert_eq!(
+        resp_bad.status(),
+        StatusCode::BAD_REQUEST,
+        "1-bit literal payload corruption must fail closed with 400 Bad Request"
+    );
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_json: Value =
+        serde_json::from_slice(&to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap())
+            .unwrap();
+    let docs = list_json["items"]
+        .as_array()
+        .or_else(|| list_json.as_array())
+        .expect("drawings list array");
+    assert_eq!(
+        docs.len(),
+        3,
+        "rejected corrupt upload must leave zero dirty DB records (expected only the 3 valid uploads)"
+    );
+}

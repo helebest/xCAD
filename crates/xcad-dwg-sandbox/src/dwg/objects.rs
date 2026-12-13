@@ -2,21 +2,23 @@
 //! `IMAGEDEF`, `SPATIAL_FILTER`, and `XRECORD`.
 
 use super::bits::{
-    decode_dwg_lineweight, locate_r2007_string_stream, DwgBitReader, DwgColorValue, DwgRelease,
+    decode_dwg_lineweight, locate_r2007_string_stream_u64, DwgBitReader, DwgColorValue, DwgRelease,
 };
-use super::header_classes::{DwgClassDef, HandleIndex, ParsedHeader};
+use super::header_classes::{oda_crc16, DwgClassDef, HandleIndex, ParsedHeader};
 use super::{check_deadline, DwgContainer};
 use crate::ir::{CadLineweight, CadSpatialFilter, SandboxError};
 use encoding_rs::Encoding;
 use std::collections::HashMap;
 use std::time::Instant;
 
-const MAX_OBJECT_SIZE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OBJECT_SIZE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_REACTORS: usize = 100_000;
 const MAX_TABLE_ENTRIES: usize = 250_000;
 const MAX_BLOCK_OWNED_ENTITIES: usize = 2_000_000;
-const MAX_DICT_ITEMS: usize = 250_000;
+const MAX_DICT_ITEMS: usize = 1_000_000;
+const STREAMING_DICT_THRESHOLD: usize = 4_096;
 const MAX_XRECORD_ITEMS: usize = 65_536;
+const ODA_OBJECT_CRC16_SEED: u16 = 0xC0C1;
 
 /// Normalized object/entity type resolved across fixed (`< 500`) and dynamic (`>= 500`) class codes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -777,6 +779,25 @@ fn raw_type_has_r2007_strings(raw_type: u16) -> bool {
     )
 }
 
+enum FrameOpenError {
+    CrcMismatch(SandboxError),
+    Other(SandboxError),
+}
+
+impl FrameOpenError {
+    fn into_sandbox(self) -> SandboxError {
+        match self {
+            Self::CrcMismatch(e) | Self::Other(e) => e,
+        }
+    }
+}
+
+impl From<SandboxError> for FrameOpenError {
+    fn from(err: SandboxError) -> Self {
+        Self::Other(err)
+    }
+}
+
 /// Opens a single object record at `offset` inside `objects_section` and parses its framing,
 /// object handle, and EED chain.
 pub fn open_object_frame<'a>(
@@ -785,88 +806,146 @@ pub fn open_object_frame<'a>(
     release: DwgRelease,
     classes: &[DwgClassDef],
 ) -> Result<RawObjectFrame<'a>, SandboxError> {
+    open_object_frame_with_crc(objects_section, offset, release, classes, false)
+}
+
+/// Opens a single object record at `offset` inside `objects_section`, optionally verifying the
+/// trailing 2-byte little-endian ODA CRC-16 (`seed = 0xC0C1`) over `offset..body_end`.
+pub fn open_object_frame_with_crc<'a>(
+    objects_section: &'a [u8],
+    offset: usize,
+    release: DwgRelease,
+    classes: &[DwgClassDef],
+    verify_crc: bool,
+) -> Result<RawObjectFrame<'a>, SandboxError> {
+    open_object_frame_inner(objects_section, offset, release, classes, verify_crc)
+        .map_err(FrameOpenError::into_sandbox)
+}
+
+fn open_object_frame_inner<'a>(
+    objects_section: &'a [u8],
+    offset: usize,
+    release: DwgRelease,
+    classes: &[DwgClassDef],
+    verify_crc: bool,
+) -> Result<RawObjectFrame<'a>, FrameOpenError> {
     if offset >= objects_section.len() {
-        return Err(SandboxError::MalformedInput(
+        return Err(FrameOpenError::Other(SandboxError::MalformedInput(
             "DWG object offset out of bounds".into(),
-        ));
+        )));
     }
-    let mut hdr_reader = DwgBitReader::new(&objects_section[offset..]);
-    let obj_size = hdr_reader.read_ms()? as usize;
+    // Slice frame header locally (`MS <= 4 B` + `UMC <= 10 B` <= 16 B) so cursor math stays
+    // decoupled from multi-hundred-MiB `objects_section` length.
+    let hdr_end = objects_section.len().min(offset.saturating_add(16));
+    let mut hdr_reader = DwgBitReader::new(&objects_section[offset..hdr_end]);
+    let obj_size = hdr_reader.read_ms().map_err(FrameOpenError::Other)? as usize;
     if obj_size == 0 || obj_size > MAX_OBJECT_SIZE_BYTES {
-        return Err(SandboxError::MalformedInput(format!(
-            "invalid DWG object byte size {obj_size}"
+        return Err(FrameOpenError::Other(SandboxError::MalformedInput(
+            format!("invalid DWG object byte size {obj_size}"),
         )));
     }
     let hdlstream_size_r2010 = if release.is_r2010_plus() {
-        hdr_reader.read_umc()? as usize
+        hdr_reader.read_umc().map_err(FrameOpenError::Other)? as usize
     } else {
         0
     };
     let body_start = offset + (hdr_reader.bit_pos() >> 3);
-    let body_end = body_start
-        .checked_add(obj_size)
-        .ok_or_else(|| SandboxError::MalformedInput("DWG object range overflow".into()))?;
-    let body = objects_section
-        .get(body_start..body_end)
-        .ok_or_else(|| SandboxError::MalformedInput("DWG object record extends past EOF".into()))?;
+    let body_end = body_start.checked_add(obj_size).ok_or_else(|| {
+        FrameOpenError::Other(SandboxError::MalformedInput(
+            "DWG object range overflow".into(),
+        ))
+    })?;
+    let body = objects_section.get(body_start..body_end).ok_or_else(|| {
+        FrameOpenError::Other(SandboxError::MalformedInput(
+            "DWG object record extends past EOF".into(),
+        ))
+    })?;
+
+    if verify_crc {
+        let crc_end = body_end.checked_add(2).ok_or_else(|| {
+            FrameOpenError::CrcMismatch(SandboxError::MalformedInput(
+                "DWG object CRC-16 offset overflow".into(),
+            ))
+        })?;
+        if crc_end > objects_section.len() {
+            return Err(FrameOpenError::CrcMismatch(SandboxError::MalformedInput(
+                format!("DWG object at 0x{offset:x} missing trailing 2-byte ODA CRC-16 trailer"),
+            )));
+        }
+        let stored_crc =
+            u16::from_le_bytes([objects_section[body_end], objects_section[body_end + 1]]);
+        let calc_crc = oda_crc16(&objects_section[offset..body_end], ODA_OBJECT_CRC16_SEED);
+        if stored_crc != calc_crc {
+            return Err(FrameOpenError::CrcMismatch(SandboxError::MalformedInput(
+                format!(
+                    "DWG object at 0x{offset:x} ODA CRC-16 mismatch (stored=0x{stored_crc:04x}, computed=0x{calc_crc:04x})"
+                ),
+            )));
+        }
+    }
 
     let mut dat = DwgBitReader::new(body);
     let raw_type = if release.is_r2010_plus() {
-        dat.read_bot()?
+        dat.read_bot().map_err(FrameOpenError::Other)?
     } else {
-        dat.read_bs()?
+        dat.read_bs().map_err(FrameOpenError::Other)?
     };
     let kind = resolve_object_kind(raw_type, classes);
 
-    let total_bits = obj_size.saturating_mul(8);
-    let bitsize = if release.is_r2010_plus() {
-        if hdlstream_size_r2010 > total_bits {
-            return Err(SandboxError::MalformedInput(format!(
-                "DWG R2010+ handle stream size {hdlstream_size_r2010} exceeds object bits {total_bits}"
+    let total_bits_u64 = (obj_size as u64).saturating_mul(8);
+    let bitsize_u64 = if release.is_r2010_plus() {
+        let hdl_bits = hdlstream_size_r2010 as u64;
+        if hdl_bits > total_bits_u64 {
+            return Err(FrameOpenError::Other(SandboxError::MalformedInput(
+                format!(
+                    "DWG R2010+ handle stream size {hdl_bits} exceeds object bits {total_bits_u64}"
+                ),
             )));
         }
-        total_bits - hdlstream_size_r2010
+        total_bits_u64 - hdl_bits
     } else {
-        let bs = dat.read_rl()? as usize;
-        if bs > total_bits {
-            return Err(SandboxError::MalformedInput(format!(
-                "DWG object bitsize {bs} exceeds object bits {total_bits}"
+        let bs = u64::from(dat.read_rl().map_err(FrameOpenError::Other)?);
+        if bs > total_bits_u64 {
+            return Err(FrameOpenError::Other(SandboxError::MalformedInput(
+                format!("DWG object bitsize {bs} exceeds object bits {total_bits_u64}"),
             )));
         }
         bs
     };
 
-    let hdl_dat = DwgBitReader::with_bit_range(body, bitsize, total_bits);
+    let hdl_dat = DwgBitReader::with_bit_range_u64(body, bitsize_u64, total_bits_u64);
 
-    let (str_dat, data_end_bit) =
-        if release.is_r2007_plus() && raw_type_has_r2007_strings(raw_type) && bitsize > 0 {
-            let (has_str, s_start, s_end) = locate_r2007_string_stream(body, bitsize as u32, false);
+    let (str_dat, data_end_bit_u64) =
+        if release.is_r2007_plus() && raw_type_has_r2007_strings(raw_type) && bitsize_u64 > 0 {
+            let (has_str, s_start, s_end) =
+                locate_r2007_string_stream_u64(body, bitsize_u64, false);
             if has_str {
-                let s_start_usize = (s_start as usize).min(bitsize);
+                let s_start_clamped = s_start.min(bitsize_u64);
                 (
-                    Some(DwgBitReader::with_bit_range(
+                    Some(DwgBitReader::with_bit_range_u64(
                         body,
-                        s_start_usize,
-                        (s_end as usize).min(bitsize),
+                        s_start_clamped,
+                        s_end.min(bitsize_u64),
                     )),
-                    s_start_usize,
+                    s_start_clamped,
                 )
             } else {
-                (None, bitsize)
+                (None, bitsize_u64)
             }
         } else {
-            (None, bitsize)
+            (None, bitsize_u64)
         };
 
     // Bound `dat` to the numeric data end so truncated payloads cannot read into
     // trailing string-stream or handle-stream bits.
-    let dat_start = dat.bit_pos();
-    if dat_start > data_end_bit {
-        return Err(SandboxError::MalformedInput(format!(
-            "DWG object header bit position {dat_start} exceeds numeric data end {data_end_bit}"
-        )));
+    let dat_start_u64 = dat.bit_pos_u64();
+    if dat_start_u64 > data_end_bit_u64 {
+        return Err(FrameOpenError::Other(SandboxError::MalformedInput(format!(
+            "DWG object header bit position {dat_start_u64} exceeds numeric data end {data_end_bit_u64}"
+        ))));
     }
-    dat = DwgBitReader::with_bit_range(body, dat_start, data_end_bit);
+    dat = DwgBitReader::with_bit_range_u64(body, dat_start_u64, data_end_bit_u64);
+    let bitsize = bitsize_u64 as usize;
 
     let obj_handle = dat.read_h()?.resolve(0);
 
@@ -1478,18 +1557,35 @@ fn decode_imagedef(
         .read_text(release, frame.str_dat.as_mut(), legacy_enc)
 }
 
+fn is_retained_large_dict_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("ACAD_FILTER")
+        || key.eq_ignore_ascii_case("SPATIAL")
+        || key.eq_ignore_ascii_case("ACAD_XREC_ROUNDTRIP")
+        || key.eq_ignore_ascii_case("ACAD_IMAGE_DICT")
+        || key.eq_ignore_ascii_case("ACAD_LAYOUT")
+}
+
 fn decode_dictionary(
     frame: &mut RawObjectFrame<'_>,
     release: DwgRelease,
     legacy_enc: &'static Encoding,
+    deadline: Option<Instant>,
 ) -> Result<Vec<(String, u64)>, SandboxError> {
     let _hdr = read_common_object_header(frame, release, false)?;
     let num_items = (frame.dat.read_bl()? as usize).min(MAX_DICT_ITEMS);
     let _cloning = frame.dat.read_bs()?;
     let _is_hardowner = frame.dat.read_rc()?;
 
-    let mut entries = Vec::with_capacity(num_items.min(1024));
-    for _ in 0..num_items {
+    let stream_filter = num_items > STREAMING_DICT_THRESHOLD;
+    let mut entries = Vec::with_capacity(if stream_filter {
+        8
+    } else {
+        num_items.min(1024)
+    });
+    for idx in 0..num_items {
+        if (idx & 0xFF) == 0 {
+            check_deadline(deadline, "DWG dictionary decode")?;
+        }
         if frame.hdl_dat.remaining_bits() < 8 {
             break;
         }
@@ -1497,7 +1593,9 @@ fn decode_dictionary(
             .dat
             .read_text(release, frame.str_dat.as_mut(), legacy_enc)?;
         let val_handle = frame.hdl_dat.read_h()?.resolve(frame.handle);
-        entries.push((key, val_handle));
+        if !stream_filter || is_retained_large_dict_key(&key) {
+            entries.push((key, val_handle));
+        }
     }
     Ok(entries)
 }
@@ -1706,6 +1804,27 @@ pub fn decode_non_graphical_objects(
     deadline: Option<Instant>,
     remaining_bytes: &mut usize,
 ) -> Result<DwgObjectStore, SandboxError> {
+    decode_non_graphical_objects_with_crc(
+        container,
+        header,
+        classes,
+        handles,
+        deadline,
+        remaining_bytes,
+        false,
+    )
+}
+
+/// Pass 2 with optional Fail-Closed per-object ODA CRC-16 verification (`§5.4.4`).
+pub fn decode_non_graphical_objects_with_crc(
+    container: &DwgContainer,
+    header: &ParsedHeader,
+    classes: &[DwgClassDef],
+    handles: &HandleIndex,
+    deadline: Option<Instant>,
+    remaining_bytes: &mut usize,
+    verify_object_crc: bool,
+) -> Result<DwgObjectStore, SandboxError> {
     let mut store = DwgObjectStore::default();
     let release = container.release;
     let enc = header.legacy_encoding;
@@ -1714,9 +1833,16 @@ pub fn decode_non_graphical_objects(
         if (idx & 0x3FF) == 0 {
             check_deadline(deadline, "DWG non-graphical object decode")?;
         }
-        let Ok(mut frame) = open_object_frame(&container.objects_section, offset, release, classes)
-        else {
-            continue;
+        let mut frame = match open_object_frame_inner(
+            &container.objects_section,
+            offset,
+            release,
+            classes,
+            verify_object_crc,
+        ) {
+            Ok(f) => f,
+            Err(FrameOpenError::CrcMismatch(err)) => return Err(err),
+            Err(FrameOpenError::Other(_)) => continue,
         };
         if frame.handle != map_handle {
             continue;
@@ -1862,18 +1988,22 @@ pub fn decode_non_graphical_objects(
                 }
             }
             DwgObjectKind::Dictionary => {
-                if let Ok(entries) = decode_dictionary(&mut frame, release, enc) {
-                    if frame.handle != 0 {
-                        let mut bytes =
-                            entries
+                match decode_dictionary(&mut frame, release, enc, deadline) {
+                    Ok(entries) => {
+                        if frame.handle != 0 {
+                            let mut bytes = entries
                                 .capacity()
                                 .saturating_mul(std::mem::size_of::<(String, u64)>());
-                        for (k, _) in &entries {
-                            bytes = bytes.saturating_add(k.capacity());
+                            for (k, _) in &entries {
+                                bytes = bytes.saturating_add(k.capacity());
+                            }
+                            charge_store_bytes(remaining_bytes, bytes)?;
+                            store.dictionaries.insert(frame.handle, entries);
                         }
-                        charge_store_bytes(remaining_bytes, bytes)?;
-                        store.dictionaries.insert(frame.handle, entries);
                     }
+                    Err(err @ SandboxError::Timeout(_))
+                    | Err(err @ SandboxError::MemoryLimitExceeded(_)) => return Err(err),
+                    Err(_) => {}
                 }
             }
             DwgObjectKind::SpatialFilter => {
@@ -2306,5 +2436,189 @@ mod tests {
         assert_eq!(lt.dashes.len(), 1);
         assert_eq!(lt.dashes[0].text, "GAS");
         assert_eq!(lt.dashes[0].style_handle, 0x30);
+    }
+
+    fn encode_ms(val: u32, out: &mut Vec<u8>) {
+        if val < 0x8000 {
+            out.extend_from_slice(&(val as u16).to_le_bytes());
+        } else {
+            let lo = ((val & 0x7FFF) as u16) | 0x8000;
+            let hi = ((val >> 15) & 0x7FFF) as u16;
+            out.extend_from_slice(&lo.to_le_bytes());
+            out.extend_from_slice(&hi.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn r22_open_object_frame_allows_over_32mib_and_verifies_oda_crc16() {
+        use crate::dwg::header_classes::oda_crc16;
+
+        // Build a synthetic R2010 object record exceeding the old 32 MiB cap (33 MiB)
+        // with a valid 2-byte little-endian ODA CRC-16 trailer.
+        let obj_size: usize = 33 * 1024 * 1024;
+        let mut rec = Vec::with_capacity(obj_size + 16);
+        encode_ms(obj_size as u32, &mut rec);
+        rec.push(0x00); // UMC hdlstream_size = 0 bits
+        let body_start = rec.len();
+        rec.resize(body_start + obj_size, 0u8);
+        // Write minimal R2010 DICTIONARY body at start: BOT=42 (0b00 + 42), handle 0x41 0x77, EED=0 (BS 2)
+        let mut bw = TestBitWriter::new();
+        bw.write_bb(0);
+        bw.write_rc(42); // DICTIONARY
+        bw.write_rc(0x01); // handle code=0, size=1
+        bw.write_rc(0x77); // handle=0x77
+        bw.write_bs(0); // EED terminator
+        let prefix = bw.finish();
+        rec[body_start..body_start + prefix.len()].copy_from_slice(&prefix);
+
+        let crc = oda_crc16(&rec, 0xC0C1);
+        rec.extend_from_slice(&crc.to_le_bytes());
+
+        // Verified CRC succeeds on > 32 MiB object.
+        let frame = open_object_frame_with_crc(&rec, 0, DwgRelease::R2010, &[], true)
+            .expect("33 MiB object with valid CRC-16 must open");
+        assert_eq!(frame.kind, DwgObjectKind::Dictionary);
+        assert_eq!(frame.handle, 0x77);
+
+        // 1-bit flip in body fails CRC-16 check.
+        let mut bad_body = rec.clone();
+        bad_body[body_start + 128] ^= 0x01;
+        assert!(matches!(
+            open_object_frame_with_crc(&bad_body, 0, DwgRelease::R2010, &[], true),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // 1-bit flip in CRC trailer fails CRC-16 check.
+        let mut bad_crc = rec.clone();
+        *bad_crc.last_mut().unwrap() ^= 0x80;
+        assert!(matches!(
+            open_object_frame_with_crc(&bad_crc, 0, DwgRelease::R2010, &[], true),
+            Err(SandboxError::MalformedInput(_))
+        ));
+
+        // Missing 2-byte CRC trailer fails when verify_crc=true, but succeeds when verify_crc=false.
+        let no_crc = &rec[..rec.len() - 2];
+        assert!(matches!(
+            open_object_frame_with_crc(no_crc, 0, DwgRelease::R2010, &[], true),
+            Err(SandboxError::MalformedInput(_))
+        ));
+        assert!(open_object_frame(no_crc, 0, DwgRelease::R2010, &[]).is_ok());
+    }
+
+    #[test]
+    fn r22_decode_dictionary_streams_large_bloat_dict_retaining_only_needed_keys() {
+        // 1. Large dictionary (> 4,096 entries): stream-scan and retain ONLY xCAD's 5 needed keys.
+        let total = 5_000usize;
+        let mut dw = TestBitWriter::new();
+        dw.write_bl(0); // num_reactors
+        dw.write_bit(true); // is_xdic_missing
+        dw.write_bl(total as u32); // num_items
+        dw.write_bs(0); // cloning
+        dw.write_rc(0); // is_hardowner
+        let dat_bytes = dw.finish();
+
+        let mut sw = TestBitWriter::new();
+        let mut hdl_bytes = vec![0x41u8, 0x10]; // owner handle = 0x10
+        for i in 0..total {
+            let key = match i {
+                10 => "ACAD_FILTER".to_string(),
+                1000 => "spatial".to_string(),
+                2500 => "ACAD_XREC_ROUNDTRIP".to_string(),
+                4096 => "acad_image_dict".to_string(),
+                4999 => "ACAD_LAYOUT".to_string(),
+                _ => format!("BLOAT_ENTRY_{i:05}"),
+            };
+            sw.write_tu(&key);
+            let h = (0x1000 + i) as u16;
+            hdl_bytes.push(0x42); // code=4, size=2
+            hdl_bytes.extend_from_slice(&h.to_be_bytes());
+        }
+        let str_bytes = sw.finish();
+
+        let mut frame = RawObjectFrame {
+            raw_type: 42,
+            kind: DwgObjectKind::Dictionary,
+            handle: 0xDA32A,
+            body: &dat_bytes,
+            bitsize: dat_bytes.len() * 8,
+            dat: DwgBitReader::new(&dat_bytes),
+            str_dat: Some(DwgBitReader::new(&str_bytes)),
+            hdl_dat: DwgBitReader::new(&hdl_bytes),
+            eed: Vec::new(),
+        };
+        let entries = decode_dictionary(
+            &mut frame,
+            DwgRelease::R2010,
+            encoding_rs::WINDOWS_1252,
+            None,
+        )
+        .expect("large dictionary must stream cleanly");
+        assert_eq!(entries.len(), 5, "must retain only the 5 needed keys");
+        assert!(entries.capacity() <= 16, "must not over-allocate bloat vec");
+        assert_eq!(entries[0], ("ACAD_FILTER".to_string(), 0x1000 + 10));
+        assert_eq!(entries[1], ("spatial".to_string(), 0x1000 + 1000));
+        assert_eq!(
+            entries[2],
+            ("ACAD_XREC_ROUNDTRIP".to_string(), 0x1000 + 2500)
+        );
+        assert_eq!(entries[3], ("acad_image_dict".to_string(), 0x1000 + 4096));
+        assert_eq!(entries[4], ("ACAD_LAYOUT".to_string(), 0x1000 + 4999));
+
+        // 2. Expired deadline triggers Timeout during periodic check.
+        let mut frame_to = RawObjectFrame {
+            raw_type: 42,
+            kind: DwgObjectKind::Dictionary,
+            handle: 0xDA32A,
+            body: &dat_bytes,
+            bitsize: dat_bytes.len() * 8,
+            dat: DwgBitReader::new(&dat_bytes),
+            str_dat: Some(DwgBitReader::new(&str_bytes)),
+            hdl_dat: DwgBitReader::new(&hdl_bytes),
+            eed: Vec::new(),
+        };
+        let expired = Instant::now().checked_sub(std::time::Duration::from_millis(5));
+        assert!(matches!(
+            decode_dictionary(
+                &mut frame_to,
+                DwgRelease::R2010,
+                encoding_rs::WINDOWS_1252,
+                expired
+            ),
+            Err(SandboxError::Timeout(_))
+        ));
+
+        // 3. Small dictionary (<= 4,096 entries) retains 100% of custom keys.
+        let mut dw_s = TestBitWriter::new();
+        dw_s.write_bl(0);
+        dw_s.write_bit(true);
+        dw_s.write_bl(3);
+        dw_s.write_bs(0);
+        dw_s.write_rc(0);
+        let dat_s = dw_s.finish();
+        let mut sw_s = TestBitWriter::new();
+        sw_s.write_tu("CUSTOM_KEY_A");
+        sw_s.write_tu("CUSTOM_KEY_B");
+        sw_s.write_tu("ACAD_LAYOUT");
+        let str_s = sw_s.finish();
+        let hdl_s = vec![0x41, 0x10, 0x41, 0x21, 0x41, 0x22, 0x41, 0x23];
+        let mut frame_s = RawObjectFrame {
+            raw_type: 42,
+            kind: DwgObjectKind::Dictionary,
+            handle: 0x99,
+            body: &dat_s,
+            bitsize: dat_s.len() * 8,
+            dat: DwgBitReader::new(&dat_s),
+            str_dat: Some(DwgBitReader::new(&str_s)),
+            hdl_dat: DwgBitReader::new(&hdl_s),
+            eed: Vec::new(),
+        };
+        let small = decode_dictionary(
+            &mut frame_s,
+            DwgRelease::R2010,
+            encoding_rs::WINDOWS_1252,
+            None,
+        )
+        .expect("small dictionary");
+        assert_eq!(small.len(), 3);
     }
 }

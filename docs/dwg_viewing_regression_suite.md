@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R21`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R22`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 21 DWG/DXF container, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R21`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 22 DWG/DXF container, checksum/recovery, 64-bit bitstream, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R22`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R21`)
+## Verification Matrix (`R01`–`R22`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -35,6 +35,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R19` | Derived `HATCH` planar cross-edge trimming & 2D `$UCSICON` HUD (`LAYOUT_FLAG_UCSICON_OFF`) | Regression locked | `r19_derived_asymmetric_hatch_trim_and_ucsicon_layout_flag` (+ `xcf.rs`, `ir.rs`, `dxf/mod.rs`, `ucs-icon.test.ts`, `ucs-icon-overlay.test.ts`) | `r19_derived_hatch_trimming_and_ucsicon_off_lay0_roundtrip` | `R19` E2E spec |
 | `R20` | World-scale adaptive `SPLINE`/`CIRCLE`/`ARC`/`ELLIPSE` (`$INSUNITS` mm), block spline cache, `2000`-period dash guard & OSnap self-chord filter | Regression locked | `r20_adaptive_arc_circle_ellipse_world_mm_steps_and_quadrant_alignment`, `r20_adaptive_spline_flat_micro_unclamped_hairpin_meter_and_closed_micro`, `r20_block_spline_cache_twelve_inserts_match_single_evaluation_exactly` (+ `curves.rs`, `linetype.rs`, `snap.rs` unit tests) | `r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade` | `R20 + R21` E2E spec |
 | `R21` | Stage 8 post-`f32` RTE sliver elision, explicit-dot preservation & isolated `1-ULP` micro-entity nudge (`encoder_version = 5`) | Regression locked | `r21_post_f32_sliver_elision_keeps_dots_and_nudges_isolated_micro_entities_by_one_ulp` | `r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_v5_upgrade` | `R20 + R21` E2E spec |
+| `R22` | R2004+ `IEEE CRC-32` / `secondHeaderAddr` mirror recovery, `oda_adler32` & per-object `oda_crc16` Fail-Closed checksums, `> 32 MiB` bounded dictionary streaming & `u64` `> 256 MiB` bitstream | Regression locked | `r22_open_object_frame_allows_over_32mib_and_verifies_oda_crc16`, `r22_decode_dictionary_streams_large_bloat_dict_retaining_only_needed_keys`, `r22_oda_adler32_and_ieee_crc32_match_known_vectors`, `r22_r2004_checksums_fail_closed_and_second_header_mirror_recovers`, `r22_reassemble_section_rejects_overlapping_pages_on_core_sections`, `r22_bit_reader_u64_cursor_and_r2007_string_stream_exceed_256mib_and_512mib_bits`, `r22_over_256mib_relocated_core_tables_mirror_recovery_and_fail_closed_checksums` | `r22_over_256mib_relocated_dwg_mirror_recovery_and_fail_closed_checksums` | `R22` E2E spec |
 
 ---
 
@@ -202,6 +203,16 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - Explicit dots (`LINE_FLAG_DOT_POINT`: `POINT`, zero-length linetype dots, `HATCH` `DOTS`) stay 100% untouched; every other `LIN0` record satisfies `p0 != p1` after `f32` RTE quantization.
   - Collapsed non-dot slivers are dropped when their entity keeps another drawable record (non-collapsed `LIN0` or visible non-zero-area quantized `TRI0`; OSnap-only `ARC0` never counts) or a surviving same-layer, same-`viewport_id` line touches the collapsed vertex (indexed in `O(orphans)` memory); truly isolated entities keep exactly one longest (`f64`) representative nudged by exactly one `f32` ULP along its dominant axis (`+-0.0 -> +-f32::MIN_POSITIVE`).
   - `LAY0.prim_count`, `ENT0`, `Compact` / `ProgressiveLod0` / tiles derive from the surviving records; `CURRENT_XCF_ENCODER_VERSION = 5` auto-upgrades stale `v4` cache rows, hashes curves from tessellation-independent analytic parameters, and preserves `Intact` drift status for unchanged curve annotations across `v4 -> v5` upgrades while still flagging in-place text edits as `Reshaped`.
+
+### `R22` — R2004+ Fail-Closed Checksums, `secondHeaderAddr` Mirror Recovery, `> 32 MiB` Dictionary Streaming & `> 256 MiB` 64-Bit Bitstream
+- **Input Conditions**:
+  - Authenticated `AC1024` containers carrying `IEEE 802.3 CRC-32` (`0xEDB88320`), trailing `secondHeaderAddr` mirror headers, `oda_adler32` (`mod 0xFFF1`, `0x15B0` block stride) on `Section Page Map` (`0x41630E3B`), `Section Info` (`0x4163003B`), and 32-byte data pages (`0x4163043B`), plus per-object 2-byte little-endian `oda_crc16` (`seed = 0xC0C1`) trailers.
+  - A compact (`~1.6 MiB` on disk via LZ77 zero-run filler pages) `295.18 MB` (`> 256 MiB` = `> 2^31` bits) incremental `AcDb:AcDbObjects` container relocating `0x1` (`BLOCK_CONTROL`), `0x1F` (`*Model_Space`), and `0x22` (`LAYOUT`) past `off = 295,148,548` with `|delta_offset| > 268 MB` 5-byte signed `MC` deltas, `0x00` microblock tail padding, negative Page Map gaps, and `31,744 B` `AcDb:Preview`.
+  - Adversarial mutations: wiped primary `0x80..0xEC` header (mirror intact), 1-bit literal data-page payload flip (`LZ77 written == expected_len`), 1-bit system-page checksum flip, mixed zero/non-zero data-page checksums, 1-bit per-object `oda_crc16` flip, overlapping core-section page intervals, and `> 32 MiB` / `5,000+`-entry bloat `AcDbDictionary` records.
+- **Mathematical & Rendering Invariants**:
+  - `DwgBitReader` and `locate_r2007_string_stream_u64` use pure `u64` bit addressing (`advance_bit_cursor_u64` rejects underflow before unsigned subtraction), and `open_object_frame_with_crc` slices frame headers locally (`<= 16 B`) with `MAX_OBJECT_SIZE_BYTES = 128 MiB`; large dictionaries (`> 4,096` entries) stream-filter to retain only xCAD's 5 required keys with periodic deadline checks.
+  - The `295.18 MB` relocated incremental DWG and its primary-header-wiped `secondHeaderAddr` mirror copy both decode losslessly and emit byte-identical `XCF1` vs the compact baseline (rendering cleanly in WebGL2 with `0` console errors).
+  - Every 1-bit data-page literal flip, system-page corruption, mixed zero/non-zero checksum, per-object `oda_crc16` flip, or core-section page overlap fails closed (`SandboxError::MalformedInput` / HTTP `400 Bad Request`) with zero dirty DB/pack records.
 
 ---
 
