@@ -189,7 +189,10 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
 
   it('mounts tool-export-print first in 8-item rail, opens PrintExportDialog on Ctrl+P (guarded in inputs), and locks enforced watermark in DisplaySettingsDialog', async () => {
     const { client } = createStubClient({ watermarkEnforced: true });
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     await flushPromises();
 
     // 1. Left rail has 8 tools and 导出打印 is in the topbar right; watermark canvas is mounted.

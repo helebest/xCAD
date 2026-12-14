@@ -324,7 +324,7 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto('/');
+    await page.goto('/?view=workbench');
     const rail = page.getByTestId('left-tool-rail');
     await expect(rail).toBeVisible();
     await expect(rail.locator('button')).toHaveCount(8);

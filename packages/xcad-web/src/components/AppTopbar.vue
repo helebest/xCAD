@@ -10,12 +10,12 @@ import {
 } from '@remixicon/vue';
 import type { CollabConnectionState, LayoutDto, ReviewerRole } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import MiddleEllipsisText from './MiddleEllipsisText.vue';
 import ReviewerIdentityCapsule from './ReviewerIdentityCapsule.vue';
 import XCadLogo from './XCadLogo.vue';
 import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { FloatingToolbar, ToolbarSeparator } from './ui/toolbar';
-import { Tooltip } from './ui/tooltip';
 
 export type ActiveAppView = 'library' | 'workbench';
 
@@ -69,18 +69,12 @@ const emit = defineEmits<{
 const topbarRef = ref<HTMLElement | null>(null);
 const navRef = ref<HTMLElement | null>(null);
 const layoutTablistRef = ref<HTMLElement | null>(null);
-const drawingTitleRef = ref<HTMLElement | null>(null);
-const drawingTitleHeadRef = ref<HTMLElement | null>(null);
-const drawingTitleTailRef = ref<HTMLElement | null>(null);
-const drawingTitleSingleRef = ref<HTMLElement | null>(null);
-const isTitleTruncated = ref(false);
 const layoutOverflow = ref(false);
 const canScrollLayoutPrev = ref(false);
 const canScrollLayoutNext = ref(false);
 
 let topbarResizeObserver: ResizeObserver | null = null;
 let layoutResizeObserver: ResizeObserver | null = null;
-let titleResizeObserver: ResizeObserver | null = null;
 
 const hasBackgroundDrawing = computed(
   () => props.activeView === 'library' && Boolean(props.activeDrawingTitle),
@@ -92,25 +86,11 @@ const workbenchNavAriaLabel = computed(() =>
     : undefined,
 );
 
-const LONG_TITLE_THRESHOLD = 22;
-const LONG_TITLE_TAIL_LEN = 10;
-
 const hasWorkbenchCenter = computed(
   () =>
     props.activeView === 'workbench' &&
     (Boolean(props.activeDrawingTitle) || (props.layouts?.length ?? 0) > 0),
 );
-
-const splitDrawingTitle = computed<{ head: string; tail: string } | null>(() => {
-  const raw = props.activeDrawingTitle;
-  if (!raw) return null;
-  const chars = Array.from(raw);
-  if (chars.length <= LONG_TITLE_THRESHOLD) return null;
-  return {
-    head: chars.slice(0, -LONG_TITLE_TAIL_LEN).join(''),
-    tail: chars.slice(-LONG_TITLE_TAIL_LEN).join(''),
-  };
-});
 
 function isActiveLayoutTab(layout: LayoutDto, idx: number): boolean {
   if (props.activeLayoutId && props.layouts.some((l) => l.layoutId === props.activeLayoutId)) {
@@ -128,22 +108,6 @@ function syncTopbarOffset(): void {
       `${Math.ceil(rect.bottom + 12)}px`,
     );
   }
-}
-
-function syncTitleTruncation(): void {
-  const titleEl = drawingTitleRef.value;
-  if (!titleEl) {
-    isTitleTruncated.value = false;
-    return;
-  }
-  const headEl = drawingTitleHeadRef.value;
-  const tailEl = drawingTitleTailRef.value;
-  const singleEl = drawingTitleSingleRef.value;
-  isTitleTruncated.value =
-    titleEl.scrollWidth - titleEl.clientWidth > 1 ||
-    Boolean(headEl && headEl.scrollWidth - headEl.clientWidth > 1) ||
-    Boolean(tailEl && tailEl.scrollWidth - tailEl.clientWidth > 1) ||
-    Boolean(singleEl && singleEl.scrollWidth - singleEl.clientWidth > 1);
 }
 
 function syncLayoutOverflow(): void {
@@ -247,22 +211,9 @@ function observeLayoutTablist(): void {
   syncLayoutOverflow();
 }
 
-function observeDrawingTitle(): void {
-  titleResizeObserver?.disconnect();
-  titleResizeObserver = null;
-  if (typeof ResizeObserver !== 'undefined' && drawingTitleRef.value) {
-    titleResizeObserver = new ResizeObserver(() => {
-      syncTitleTruncation();
-    });
-    titleResizeObserver.observe(drawingTitleRef.value);
-  }
-  syncTitleTruncation();
-}
-
 function handleWindowResize(): void {
   syncTopbarOffset();
   syncLayoutOverflow();
-  syncTitleTruncation();
 }
 
 watch(
@@ -275,19 +226,9 @@ watch(
   },
 );
 
-watch(
-  () => [props.activeView, props.activeDrawingTitle, drawingTitleRef.value],
-  () => {
-    void nextTick(() => {
-      observeDrawingTitle();
-    });
-  },
-);
-
 onMounted(() => {
   syncTopbarOffset();
   observeLayoutTablist();
-  observeDrawingTitle();
   if (typeof ResizeObserver !== 'undefined' && topbarRef.value) {
     topbarResizeObserver = new ResizeObserver(() => {
       syncTopbarOffset();
@@ -304,8 +245,6 @@ onUnmounted(() => {
   topbarResizeObserver = null;
   layoutResizeObserver?.disconnect();
   layoutResizeObserver = null;
-  titleResizeObserver?.disconnect();
-  titleResizeObserver = null;
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', handleWindowResize);
   }
@@ -386,20 +325,12 @@ onUnmounted(() => {
         class="inline-flex items-center gap-2 h-8 min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px] max-[860px]:max-w-full shrink"
         data-testid="active-drawing-info"
       >
-        <Tooltip
+        <MiddleEllipsisText
           :text="activeDrawingTitle"
-          :disabled="!isTitleTruncated"
-          content-class="max-w-[420px] whitespace-normal break-all"
-        >
-          <span
-            ref="drawingTitleRef"
-            tabindex="0"
-            class="inline-flex items-center min-w-0 max-w-full overflow-hidden text-control leading-none font-medium text-foreground cursor-default rounded-sm"
-            data-testid="active-drawing-title"
-            @mouseenter="syncTitleTruncation"
-            @focusin="syncTitleTruncation"
-          ><template v-if="splitDrawingTitle"><span ref="drawingTitleHeadRef" class="truncate min-w-0 leading-[20px]">{{ splitDrawingTitle.head }}</span><span ref="drawingTitleTailRef" class="shrink-0 max-w-full truncate leading-[20px] pr-px">{{ splitDrawingTitle.tail }}</span></template><span v-else ref="drawingTitleSingleRef" class="truncate min-w-0 leading-[20px] pr-px">{{ activeDrawingTitle }}</span></span>
-        </Tooltip>
+          :focusable="true"
+          class="text-control leading-none font-medium text-foreground cursor-default rounded-sm"
+          data-testid="active-drawing-title"
+        />
         <span class="shrink-0 inline-flex items-center">
           <slot name="revision-badge">
             <Badge
@@ -552,6 +483,21 @@ onUnmounted(() => {
         >
           <RiAddLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
           <span class="leading-none">添加图纸</span>
+        </Button>
+
+        <Button
+          variant="outline"
+          active-tone="neutral"
+          size="md"
+          :pressed="settingsOpen"
+          aria-label="显示设置"
+          :aria-expanded="settingsOpen"
+          class="h-8 min-h-8 px-2.5 py-0 leading-none"
+          data-testid="btn-display-settings"
+          @click="emit('openSettings')"
+        >
+          <RiEqualizerLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+          <span class="max-[1200px]:hidden leading-none">显示设置</span>
         </Button>
       </template>
 

@@ -1,3 +1,52 @@
+<script lang="ts">
+import type { ActiveAppView } from './components/AppTopbar.vue';
+
+export interface ResolveInitialActiveViewOptions {
+  search?: string | undefined;
+  isEmbeddedFrame?: boolean | undefined;
+  initialView?: ActiveAppView | undefined;
+}
+
+export function resolveInitialActiveView(
+  options: ResolveInitialActiveViewOptions = {},
+): ActiveAppView {
+  if (options.initialView === 'library' || options.initialView === 'workbench') {
+    return options.initialView;
+  }
+
+  const search =
+    options.search ?? (typeof window !== 'undefined' ? (window.location?.search ?? '') : '');
+  const params = new URLSearchParams(search);
+  const viewParam = params.get('view')?.trim().toLowerCase();
+  if (viewParam === 'library') {
+    return 'library';
+  }
+  if (viewParam === 'workbench') {
+    return 'workbench';
+  }
+  if ((params.get('docId')?.trim() ?? '').length > 0) {
+    return 'workbench';
+  }
+  if ((params.get('parentOrigin')?.trim() ?? '').length > 0) {
+    return 'workbench';
+  }
+
+  let embedded = options.isEmbeddedFrame;
+  if (embedded === undefined && typeof window !== 'undefined') {
+    try {
+      embedded = window.self !== window.top;
+    } catch {
+      embedded = true;
+    }
+  }
+  if (embedded) {
+    return 'workbench';
+  }
+
+  return 'library';
+}
+</script>
+
 <script setup lang="ts">
 import {
   RiCloseLine,
@@ -85,7 +134,7 @@ import {
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
-import AppTopbar, { type ActiveAppView } from './components/AppTopbar.vue';
+import AppTopbar from './components/AppTopbar.vue';
 import BookmarkPanel from './components/BookmarkPanel.vue';
 import CanvasContextMenu from './components/CanvasContextMenu.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
@@ -161,6 +210,7 @@ const THUMB_HEIGHT = 192;
 const props = defineProps<{
   client?: XCadClient;
   apiBaseUrl?: string;
+  initialView?: ActiveAppView;
 }>();
 
 function resolveDefaultBaseUrl(): string {
@@ -253,13 +303,21 @@ const closedDocIds = new Set<string>();
 const thumbnailsBySceneKey = ref<Record<string, string>>({});
 
 // UI overlays & display parameters
-const activeView = ref<ActiveAppView>('workbench');
+const activeView = ref<ActiveAppView>(
+  resolveInitialActiveView({ initialView: props.initialView }),
+);
+watch(activeView, () => {
+  if (settingsOpen.value) {
+    settingsOpen.value = false;
+  }
+});
 const serverDrawingSummaries = ref<DrawingSummaryDto[]>([]);
 const libraryLoading = ref<boolean>(false);
 const libraryLoadError = ref<string | null>(null);
 const libraryOpeningDocId = ref<string | null>(null);
 let libraryOpeningReqId: number | null = null;
 const uploadDialogOpen = ref<boolean>(false);
+const pendingUploadDialogFiles = ref<File[]>([]);
 const annotationCountByDocId = ref<Record<string, number>>({});
 let annotationCountGlobalSeq = 0;
 const annotationCountLatestSeqByDocId = new Map<string, number>();
@@ -5381,7 +5439,7 @@ async function refreshDiagnostics(): Promise<void> {
 function openDisplaySettings(): void {
   const next = !settingsOpen.value;
   settingsOpen.value = next;
-  if (next) {
+  if (next && activeView.value === 'workbench') {
     void refreshDiagnostics();
   }
 }
@@ -5437,6 +5495,11 @@ async function handleFileDrop(ev: DragEvent): Promise<void> {
   pendingCompareFileOpen = false;
   const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
   if (files.length === 0) return;
+  if (activeView.value === 'library') {
+    pendingUploadDialogFiles.value = files;
+    handleOpenUploadDialog();
+    return;
+  }
   await uploadFileBatch(files, { forCompare: false });
 }
 
@@ -6238,7 +6301,64 @@ const libraryItems = computed<LibraryDrawingItem[]>(() =>
   }),
 );
 
+const libraryUnsavedDocIds = computed<Set<string>>(() => {
+  void measureVersion.value;
+  void revisionsCacheVersion.value;
+  void markupVersion.value;
+  const unsaved = new Set<string>();
+  const serverDocIds = new Set(serverDrawingSummaries.value.map((s) => s.docId));
+
+  for (const doc of drawings.value) {
+    if (!serverDocIds.has(doc.docId)) {
+      unsaved.add(doc.docId);
+    }
+    const allRevs: DrawingDetailDto[] = [doc];
+    const cachedRevs = revisionsByDocId.get(doc.docId);
+    if (cachedRevs) {
+      for (const revDoc of cachedRevs.values()) {
+        if (revDoc !== doc) allRevs.push(revDoc);
+      }
+    }
+    for (const revDoc of allRevs) {
+      for (const lay of revDoc.layouts) {
+        if (measureStore.getItems(makeSceneKey(doc.docId, lay.layoutId)).length > 0) {
+          unsaved.add(doc.docId);
+          break;
+        }
+      }
+      if (unsaved.has(doc.docId)) break;
+    }
+  }
+
+  for (const [annId, draftText] of Object.entries(markupReplyDrafts.value)) {
+    if (!draftText.trim()) continue;
+    const mappedDocId = markupReplyDraftDocById.get(annId);
+    if (mappedDocId) {
+      unsaved.add(mappedDocId);
+    } else {
+      const matched = markupManager.list().find((m) => m.annotationId === annId);
+      if (matched?.docId) {
+        unsaved.add(matched.docId);
+      } else if (activeDocId.value) {
+        unsaved.add(activeDocId.value);
+      }
+    }
+  }
+
+  if (inlineMarkupEditor.value) {
+    const edDocId = inlineMarkupEditor.value.docId ?? activeDocId.value;
+    if (edDocId) {
+      unsaved.add(edDocId);
+    }
+  }
+
+  return unsaved;
+});
+
 async function refreshLibraryDrawings(): Promise<void> {
+  if (typeof client.listDrawings !== 'function') {
+    return;
+  }
   const seq = ++libraryFetchSeq;
   const sessionEpoch = embedSessionEpoch;
   libraryLoading.value = true;
@@ -6382,6 +6502,9 @@ function handleCancelActiveUploadDialog(): void {
 function handleSetActiveView(next: ActiveAppView): void {
   if (next === activeView.value) return;
   viewNavSeq += 1;
+  if (settingsOpen.value) {
+    settingsOpen.value = false;
+  }
   if (next === 'library') {
     if (contextMenu.value.open) {
       closeContextMenu();
@@ -6957,8 +7080,15 @@ function handleWindowBlur(): void {
 function handleWindowKeyDown(ev: KeyboardEvent): void {
   // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view.
   if (activeView.value !== 'workbench') {
-    if (ev.key === 'Escape' && !ev.defaultPrevented && !hasOpenModalDialog() && errorMessage.value) {
-      errorMessage.value = null;
+    if (ev.key === 'Escape' && !ev.defaultPrevented && !hasOpenModalDialog()) {
+      if (settingsOpen.value) {
+        ev.preventDefault();
+        settingsOpen.value = false;
+        return;
+      }
+      if (errorMessage.value) {
+        errorMessage.value = null;
+      }
     }
     return;
   }
@@ -8270,7 +8400,9 @@ onMounted(() => {
   };
   void bootstrapSessionAndEmbed();
 
-  if (typeof window !== 'undefined' && window.location?.search) {
+  if (activeView.value === 'library') {
+    void refreshLibraryDrawings();
+  } else if (typeof window !== 'undefined' && window.location?.search) {
     const params = new URLSearchParams(window.location.search);
     const initialDocId = params.get('docId')?.trim();
     const initialRevId = params.get('revId')?.trim() || undefined;
@@ -8610,19 +8742,26 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Drag-and-drop overlay -->
-      <div
-        v-if="isDragOver"
-        class="fixed inset-3 z-[45] flex items-center justify-center bg-surface opacity-95 border-2 border-dashed border-accent rounded-lg pointer-events-none"
-        data-testid="drop-overlay"
-        aria-hidden="true"
-      >
-        <div class="inline-flex items-center gap-2 px-4 py-3 border border-border rounded-md bg-surface-elevated text-foreground shadow-window">
-          <RiFolderOpenLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
-          <span class="text-section font-medium">释放文件以打开图纸或绑定关联光栅图</span>
-        </div>
-      </div>
     </main>
+
+    <!-- Drag-and-drop overlay (works above both Workbench & Drawing Library) -->
+    <div
+      v-if="isDragOver"
+      class="fixed inset-3 z-[45] flex items-center justify-center bg-surface opacity-95 border-2 border-dashed border-accent rounded-lg pointer-events-none"
+      data-testid="drop-overlay"
+      aria-hidden="true"
+    >
+      <div class="inline-flex items-center gap-2 px-4 py-3 border border-border rounded-md bg-surface-elevated text-foreground shadow-window">
+        <RiFolderOpenLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
+        <span class="text-section font-medium">
+          {{
+            activeView === 'library'
+              ? '释放文件以加入添加图纸上传队列'
+              : '释放文件以打开图纸或绑定关联光栅图'
+          }}
+        </span>
+      </div>
+    </div>
 
     <!-- v2.0.0 Single-Row Dual-View Floating Topbar -->
     <AppTopbar
@@ -8683,6 +8822,7 @@ onUnmounted(() => {
       :load-error="libraryLoadError"
       :has-cached-server-items="serverDrawingSummaries.length > 0"
       :opening-doc-id="libraryOpeningDocId"
+      :unsaved-doc-ids="libraryUnsavedDocIds"
       @open-drawing="handleOpenDrawingFromLibrary"
       @close-drawing="closeDrawing"
       @upload-companion="triggerCompanionUpload"
@@ -8694,7 +8834,12 @@ onUnmounted(() => {
     <UploadDrawingDialog
       :open="uploadDialogOpen"
       :upload-file="handleUploadSingleFromDialog"
-      @close="uploadDialogOpen = false"
+      :initial-files="pendingUploadDialogFiles"
+      @close="
+        uploadDialogOpen = false;
+        pendingUploadDialogFiles = [];
+      "
+      @consumed-initial-files="pendingUploadDialogFiles = []"
       @uploaded="handleDialogUploaded"
       @open-uploaded="handleOpenUploadedFromDialog"
       @cancel-upload="handleCancelActiveUploadDialog"
@@ -8766,7 +8911,7 @@ onUnmounted(() => {
 
     <!-- Non-modal 409 Conflict Resolution Banner (M4c) -->
     <div
-      v-if="conflictBanner"
+      v-if="activeView === 'workbench' && conflictBanner"
       class="fixed top-[var(--xcad-topbar-offset,60px)] left-1/2 -translate-x-1/2 z-[36] flex flex-wrap items-center gap-2 max-w-[min(640px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-warning rounded-md shadow-window"
       role="alert"
       aria-live="assertive"
@@ -8986,7 +9131,8 @@ onUnmounted(() => {
 
     <!-- Non-Blocking Floating Display Settings Inspector (B-07 / B-10 / B-17 / v2.0.0) -->
     <DisplaySettingsPanel
-      :open="activeView === 'workbench' && settingsOpen"
+      :open="settingsOpen"
+      :mode="activeView === 'library' ? 'theme-only' : 'full'"
       :theme-preference="themePreference"
       :resolved-theme="resolvedTheme"
       :show-lineweight="showLineweight"

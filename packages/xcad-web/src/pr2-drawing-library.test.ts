@@ -163,10 +163,11 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       }));
     }
 
-    it('renders grid (default 12/page) & list (default 20/page) views, disables unimplemented filters/actions with 待实现, supports page-size switching and search reset to page 1', async () => {
+    it('renders grid (default 12/page) & list (default 20/page) views, omits unimplemented 待实现 clutter, supports custom upward page-size listbox and search reset to page 1', async () => {
       const items = buildItems(25);
       const wrapper = mount(DrawingLibraryView, {
         props: { items, loading: false, loadError: null },
+        attachTo: document.body,
       });
 
       // Default view is grid with 12 items on page 1 of 3
@@ -175,21 +176,13 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       expect(wrapper.get('[data-testid="library-total-count"]').text()).toContain('25');
       expect(wrapper.get('[data-testid="library-page-indicator"]').text()).toContain('1 / 3');
 
-      // Status filters: 全部 active; 批注中/待审核/已通过 disabled with 待实现 tooltip
-      expect(wrapper.get('[data-testid="library-filter-all"]').attributes('aria-pressed')).toBe('true');
-      for (const id of ['library-filter-annotating', 'library-filter-pending', 'library-filter-approved']) {
-        const btn = wrapper.get(`[data-testid="${id}"]`);
-        expect((btn.element as HTMLButtonElement).disabled).toBe(true);
-        expect(btn.attributes('title')).toContain('待实现');
-      }
-
-      // Disabled delete & more buttons carry 待实现 tooltip
-      const delBtn = wrapper.get('[data-testid="library-delete-disabled-doc-1"]');
-      const moreBtn = wrapper.get('[data-testid="library-more-disabled-doc-1"]');
-      expect((delBtn.element as HTMLButtonElement).disabled).toBe(true);
-      expect(delBtn.attributes('title')).toContain('待实现');
-      expect((moreBtn.element as HTMLButtonElement).disabled).toBe(true);
-      expect(moreBtn.attributes('title')).toContain('待实现');
+      // Zero unimplemented dead filters/buttons or 待实现 strings
+      expect(wrapper.html()).not.toContain('待实现');
+      expect(wrapper.find('[data-testid="library-filter-annotating"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid^="library-delete-disabled-"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid^="library-more-disabled-"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="library-more-doc-1"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="library-more-doc-2"]').exists()).toBe(false);
 
       // Go to page 2, then type a search keyword -> must reset to page 1
       await wrapper.get('[data-testid="library-page-next"]').trigger('click');
@@ -211,13 +204,24 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       expect(wrapper.findAll('[data-testid^="library-row-"]')).toHaveLength(20);
       expect(wrapper.get('[data-testid="library-page-indicator"]').text()).toContain('1 / 2');
 
-      // Unimplemented list columns render "--" with title="待实现"
+      // List view renders honest 6 columns with clean "—" for unknown cold metadata (zero title="待实现")
       const listRow2 = wrapper.get('[data-testid="library-row-doc-2"]');
-      expect(listRow2.findAll('[title="待实现"]').length).toBeGreaterThanOrEqual(3);
+      expect(listRow2.findAll('[title*="待实现"]')).toHaveLength(0);
+      expect(listRow2.text()).toContain('—');
 
-      // Change page size to 50 -> all 25 rows fit on 1 page and persist to localStorage
-      await wrapper.get('[data-testid="library-page-size-select"]').setValue('50');
-      expect(wrapper.findAll('[data-testid^="library-row-"]')).toHaveLength(25);
+      // Change page size to 50 via custom upward Popover Listbox -> all 25 rows fit on 1 page and persist
+      await wrapper.get('[data-testid="library-page-size-trigger"]').trigger('click');
+      let opt50: HTMLElement | null = null;
+      await vi.waitFor(() => {
+        opt50 = document.body.querySelector(
+          '[data-testid="library-page-size-option-50"]',
+        ) as HTMLElement | null;
+        expect(opt50).not.toBeNull();
+      });
+      opt50!.click();
+      await vi.waitFor(() => {
+        expect(wrapper.findAll('[data-testid^="library-row-"]')).toHaveLength(25);
+      });
       expect(localStorage.getItem(LIBRARY_STORAGE_PAGE_SIZE_KEY)).toBe('50');
 
       // Open action emits openDrawing with item

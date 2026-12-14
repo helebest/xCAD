@@ -384,7 +384,10 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
 
   it('adds 5th measure tool to left-tool-rail, guards M shortcut in inputs/modals, opens sub-toolbar/ledger/calibration, and exits via Escape', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
     const measureBtn = wrapper.get('[data-testid="tool-measure"]');
@@ -524,7 +527,10 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
 
     // 3. Pressing Escape while MeasureCalibrationDialog is open does NOT exit measurement mode
     const client = createStubClient();
-    const app = mount(App, { props: { client }, attachTo: document.body });
+    const app = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
     await nextTick();
     await app.get('[data-testid="btn-measure-calibration"]').trigger('click');

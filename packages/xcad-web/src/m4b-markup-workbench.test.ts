@@ -167,7 +167,10 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
 
   it('orders the 7 left-tool-rail items per ui_design_rules.md, enforces 5-way mode mutual exclusion, Escape unwind, and shields Ctrl+Z inside editable inputs', async () => {
     const client = createStubClient('reviewer');
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     await flushPromises();
 
     const rail = wrapper.get('[data-testid="left-tool-rail"]');

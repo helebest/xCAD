@@ -471,7 +471,10 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
   describe('App.vue PR 3 mutually exclusive 6-panel orchestration', () => {
     it('opens each of the 6 workbench panels exclusively, closes on Escape, and hides all panels in 图纸库', async () => {
       const client = createStubClient();
-      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
 
       // 1. Open DisplaySettingsPanel -> non-blocking aside
       await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
@@ -827,7 +830,10 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
 
     it('unwinds temporary inspector before active drawing mode on Escape, restores mode panel on close, and exits MeasureModePanel on zoom-window', async () => {
       const client = createStubClient();
-      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
 
       // Enter Measure mode -> open LayerPanel on top
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');

@@ -297,7 +297,10 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
 
   it('mounts SnapControlCapsule & snap-reticle-canvas, keeps left-tool-rail at 4 buttons, and toggles OSnap via F3 with modal/input guards', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     expect(wrapper.find('[data-testid="snap-reticle-canvas"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="snap-control-capsule"]').exists()).toBe(true);
@@ -347,7 +350,10 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
 
   it('opens OSnap popover in App.vue and updates mode mask and aperture readout', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
@@ -428,7 +434,10 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
       },
     });
 
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     const fileInput = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
     const file = new File(['0\nEOF\n'], 'multi-layout.dxf', { type: 'application/octet-stream' });
     Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });

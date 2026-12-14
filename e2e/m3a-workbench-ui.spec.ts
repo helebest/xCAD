@@ -16,7 +16,7 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await page.goto('/');
+    await page.goto('/?view=workbench');
 
     const rail = page.getByTestId('left-tool-rail');
     await expect(rail).toHaveAttribute('role', 'toolbar');

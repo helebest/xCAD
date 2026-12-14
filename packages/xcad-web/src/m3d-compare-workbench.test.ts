@@ -286,7 +286,7 @@ describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
   it('mounts btn-compare-drawings in the top toolbar while preserving the exact 5-button left-tool-rail', async () => {
     const client = createStubClient();
     const wrapper = mount(App, {
-      props: { client },
+      props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
     await flushPromises();

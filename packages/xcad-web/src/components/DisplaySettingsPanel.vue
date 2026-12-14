@@ -12,6 +12,7 @@ export type ThemePreference = 'system' | BackgroundTheme;
 const props = withDefaults(
   defineProps<{
     open: boolean;
+    mode?: 'full' | 'theme-only';
     themePreference: ThemePreference;
     resolvedTheme: BackgroundTheme;
     showLineweight: boolean;
@@ -32,6 +33,7 @@ const props = withDefaults(
     sdkVersion: string;
   }>(),
   {
+    mode: 'full',
     lineweightScale: 1.0,
     showText: true,
     showMinimap: true,
@@ -86,7 +88,7 @@ function handleWatermarkToggle(val: boolean): void {
     close-label="关闭显示设置"
     close-test-id="display-settings-close"
     placement="top-right"
-    class="max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)] max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
+    class="z-[35] max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)] max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
     data-testid="display-settings-panel"
     @close="emit('close')"
   >
@@ -98,10 +100,7 @@ function handleWatermarkToggle(val: boolean): void {
       <div class="flex flex-col divide-y divide-border-subtle">
         <!-- Theme Selection -->
         <div class="flex flex-col gap-2 px-3.5 py-3">
-          <div class="flex flex-col gap-0.5">
-            <div class="text-body font-medium text-foreground">画布与界面主题</div>
-            <div class="text-meta text-text-secondary">实时切换底色并自动触发 ACI 7 黑白反色</div>
-          </div>
+          <div class="text-body font-medium text-foreground">界面主题</div>
           <ToggleGroup
             :model-value="props.themePreference"
             label="主题选择"
@@ -123,6 +122,7 @@ function handleWatermarkToggle(val: boolean): void {
           </ToggleGroup>
         </div>
 
+        <template v-if="props.mode !== 'theme-only'">
         <!-- Rendering & Lineweight -->
         <div class="flex flex-col gap-2.5 px-3.5 py-3">
           <div class="flex items-center justify-between gap-2">
@@ -376,6 +376,7 @@ function handleWatermarkToggle(val: boolean): void {
             </div>
           </div>
         </details>
+        </template>
       </div>
     </ScrollArea>
   </FloatingPanel>

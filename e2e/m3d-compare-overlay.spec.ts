@@ -634,11 +634,14 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     await elecVisSwitch.click();
     await page.waitForTimeout(100);
 
-    // Close one participating drawing via 图纸库 -> gracefully drops to 3/4 with zero errors
+    // Clear cache for one participating drawing via 图纸库 ⋯ -> 清空审阅缓存 -> gracefully drops to 3/4 with zero errors
     await page.getByTestId('nav-tab-library').click();
-    const closeBtns = page.locator('[data-testid^="library-close-"]');
-    expect(await closeBtns.count()).toBe(4);
-    await closeBtns.first().click();
+    await expect(page.getByTestId('library-refresh-btn')).toHaveAttribute('aria-busy', 'false');
+    const moreBtns = page.locator('[data-testid^="library-more-"]');
+    await expect(moreBtns).toHaveCount(4);
+    await moreBtns.first().click();
+    await page.locator('button[role="menuitem"][data-testid^="library-clear-cache-"]').first().click();
+    await expect(moreBtns).toHaveCount(3);
     await page.getByTestId('nav-tab-workbench').click();
     await expect(page.getByTestId('overlay-sheet-row-3')).toHaveCount(0);
     await expect(page.getByTestId('compare-sub-toolbar')).toContainText('3/4');

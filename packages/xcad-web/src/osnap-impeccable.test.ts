@@ -279,7 +279,10 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
 
     // 2. App.vue integration: z-[35] elevation + F3 toggles OSnap when snap-master-switch is focused
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     const statusRow = wrapper.get('[data-testid="bottom-status-row"]');
     const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
     expect(statusRow.classes()).toContain('z-20');
@@ -321,7 +324,10 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
 
   it('F1, F2, F19: App.vue keeps Measure/Markup/Layer panels open when opening bottom OSnap popover, unwinds Escape cleanly, and closes popover in 图纸库', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     // Empty canvas starts in quiet standby on SnapControlCapsule
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('data-standby')).toBe('true');
@@ -387,7 +393,10 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect((recommended ?? 0) & SNAP_MASK_QUADRANT).toBe(0);
 
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
@@ -698,7 +707,10 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
 
     // #131 carry-forward: App.vue excludes top-left TextSearchPanel from hasRightPanelOpen
     const client = createStubClient();
-    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const appWrap = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     const barComp = appWrap.findComponent(AppBottomTelemetryBar);
     expect(barComp.props('hasRightPanelOpen')).toBe(false);
     await appWrap.get('[data-testid="tool-search"]').trigger('click');
@@ -858,7 +870,10 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       JSON.stringify({ enabled: false, mask: SNAP_MASK_CENTER, aperturePx: 30, showTooltip: false }),
     );
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-pressed')).toBe('false');
 
     // Shift+F3 toggles osnap-popover when searchPanel is closed
@@ -949,7 +964,10 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
 
   it('F9: keeps canvas snap picking calm in passive Pan mode and wakes only on Measure, Markup, or held Alt (clearing on keyup/blur)', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     const reticle = wrapper.get('[data-testid="snap-reticle-canvas"]');
     expect(reticle.attributes('data-snap-picking-active')).toBe('false');
@@ -1221,7 +1239,10 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       }),
     );
     const client = createStubClient();
-    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const appWrap = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     expect(appWrap.get('[data-testid="osnap-status-text"]').text()).toContain('仅·圆心');
 
     await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -1315,7 +1336,10 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
   it('R6 regression fixes: defers <776px outside-pointer panel restore cleanly, suppresses post-capture canvas clicks, elevates 641-899px overlays, and resets lastCompletedSearchKey on scene change', async () => {
     // 1. <776px: Layers -> OSnap -> outside pointerdown/pointerup/click on btn-layer-manager keeps LayerPanel open (no double-toggle close!)
     const client = createStubClient();
-    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const appWrap = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     const origWidth = window.innerWidth;
     try {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 680 });

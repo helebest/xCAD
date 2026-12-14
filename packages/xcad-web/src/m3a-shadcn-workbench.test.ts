@@ -501,7 +501,10 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
 
   it('exposes roving-tabindex vertical toolbar on left-tool-rail and guards single-key shortcuts inside inputs and modal dialogs', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     const rail = wrapper.get('[data-testid="left-tool-rail"]');
     expect(rail.attributes('role')).toBe('toolbar');
@@ -689,7 +692,10 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
     // 6. LayerPanel + ContextMenu open -> single Escape closes ONLY ContextMenu (LayerPanel stays open)
     //    and does not move focus onto aria-hidden="true" anchor, and repeat 'l'/'z' keys are ignored.
     const client = createStubClient();
-    const appWrap = mount(App, { props: { client }, attachTo: document.body });
+    const appWrap = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
 
     // Non-toggle button on App omits aria-pressed.
     expect(appWrap.get('[data-testid="empty-open-btn"]').attributes('aria-pressed')).toBeUndefined();

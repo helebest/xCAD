@@ -44,6 +44,7 @@ export type UploadFileHandlerResult = DrawingDetailDto | UploadFileOutcome;
 const props = defineProps<{
   open: boolean;
   uploadFile: (file: File, companionRasters: File[]) => Promise<UploadFileHandlerResult>;
+  initialFiles?: readonly File[];
 }>();
 
 const emit = defineEmits<{
@@ -51,6 +52,7 @@ const emit = defineEmits<{
   uploaded: [details: DrawingDetailDto[]];
   openUploaded: [detail: DrawingDetailDto];
   cancelUpload: [];
+  consumedInitialFiles: [];
 }>();
 
 let entrySeq = 0;
@@ -95,6 +97,17 @@ watch(
       }
     }
   },
+);
+
+watch(
+  () => [props.open, props.initialFiles] as const,
+  ([isOpen, initial]) => {
+    if (!isOpen || !initial || initial.length === 0) return;
+    const batch = [...initial];
+    emit('consumedInitialFiles');
+    void appendFiles(batch);
+  },
+  { immediate: true },
 );
 
 onUnmounted(() => {
