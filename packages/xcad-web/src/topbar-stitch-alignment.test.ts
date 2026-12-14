@@ -299,6 +299,7 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       const info = wrapper.get('[data-testid="active-drawing-info"]');
       const infoClasses = info.classes();
+      expect(infoClasses).toContain('gap-2');
       expect(infoClasses).toContain('min-w-[72px]');
       expect(infoClasses).toContain('xl:min-w-[120px]');
       expect(infoClasses).toContain('max-w-[240px]');
@@ -317,7 +318,10 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(spans).toHaveLength(2);
       expect(spans[0]!.classes()).toContain('truncate');
       expect(spans[0]!.classes()).toContain('min-w-0');
+      expect(spans[0]!.classes()).toContain('leading-[20px]');
       expect(spans[1]!.classes()).toContain('shrink-0');
+      expect(spans[1]!.classes()).toContain('leading-[20px]');
+      expect(spans[1]!.classes()).toContain('pr-px');
       expect(spans[1]!.text()).toBe('_A-102.dwg');
       expect(spans[0]!.text() + spans[1]!.text()).toBe(longTitle);
 
@@ -341,11 +345,14 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
         expect(tooltipContent.text()).toContain(longTitle);
       });
 
-      // Short filename (<= 22 chars) renders single span without splitting
+      // Short filename (<= 22 chars) renders single span without splitting and preserves descender clearance + pr-px
       await wrapper.setProps({ activeDrawingTitle: 'floorplan-main.dwg' });
       const shortTitleEl = wrapper.get('[data-testid="active-drawing-title"]');
       expect(shortTitleEl.text()).toBe('floorplan-main.dwg');
-      expect(shortTitleEl.findAll('span')).toHaveLength(1);
+      const shortSpans = shortTitleEl.findAll('span');
+      expect(shortSpans).toHaveLength(1);
+      expect(shortSpans[0]!.classes()).toContain('leading-[20px]');
+      expect(shortSpans[0]!.classes()).toContain('pr-px');
 
       wrapper.unmount();
     });
@@ -433,9 +440,9 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(openRoleBadge.classes()).toContain('max-[640px]:hidden');
       expect(openRoleBadge.classes()).toContain('text-control');
       expect(openRoleBadge.classes()).toContain('leading-none');
-      expect(trigger.get('[data-testid="reviewer-identity-name"]').classes()).toContain(
-        'leading-none',
-      );
+      const openName = trigger.get('[data-testid="reviewer-identity-name"]');
+      expect(openName.classes()).toContain('leading-[20px]');
+      expect(openName.classes()).toContain('pr-px');
 
       // Open popover: simplified title, honest offline badge, muted short session id, radiogroup arrow roving
       await trigger.trigger('click');
@@ -643,6 +650,8 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
         '[data-testid="reviewer-identity-locked"] [data-testid="reviewer-identity-name"]',
       );
       expect(bearerName.classes()).toContain('max-[640px]:hidden');
+      expect(bearerName.classes()).toContain('leading-[20px]');
+      expect(bearerName.classes()).toContain('pr-px');
 
       wrapper.unmount();
     });

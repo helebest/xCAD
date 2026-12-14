@@ -130,7 +130,7 @@ function handleApply(): void {
       ></span>
       <RiLockLine class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
       <span
-        class="max-w-[96px] truncate py-0.5 font-medium leading-none max-[640px]:hidden"
+        class="max-w-[96px] truncate font-medium leading-[20px] pr-px max-[640px]:hidden"
         data-testid="reviewer-identity-name"
       >
         {{ userName }}
@@ -171,7 +171,7 @@ function handleApply(): void {
           ></span>
           <RiUser3Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
           <span
-            class="max-w-[84px] truncate py-0.5 font-medium leading-none max-[640px]:hidden"
+            class="max-w-[84px] truncate font-medium leading-[20px] pr-px max-[640px]:hidden"
             data-testid="reviewer-identity-name"
           >
             {{ userName }}

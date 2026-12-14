@@ -350,7 +350,7 @@ onUnmounted(() => {
     >
       <div
         v-if="activeDrawingTitle"
-        class="inline-flex items-center gap-1.5 h-8 min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px] max-[860px]:max-w-full shrink"
+        class="inline-flex items-center gap-2 h-8 min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px] max-[860px]:max-w-full shrink"
         data-testid="active-drawing-info"
       >
         <Tooltip
@@ -365,7 +365,7 @@ onUnmounted(() => {
             data-testid="active-drawing-title"
             @mouseenter="syncTitleTruncation"
             @focusin="syncTitleTruncation"
-          ><template v-if="splitDrawingTitle"><span ref="drawingTitleHeadRef" class="truncate min-w-0 py-0.5 leading-none">{{ splitDrawingTitle.head }}</span><span ref="drawingTitleTailRef" class="shrink-0 max-w-full truncate py-0.5 leading-none">{{ splitDrawingTitle.tail }}</span></template><span v-else ref="drawingTitleSingleRef" class="truncate min-w-0 py-0.5 leading-none">{{ activeDrawingTitle }}</span></span>
+          ><template v-if="splitDrawingTitle"><span ref="drawingTitleHeadRef" class="truncate min-w-0 leading-[20px]">{{ splitDrawingTitle.head }}</span><span ref="drawingTitleTailRef" class="shrink-0 max-w-full truncate leading-[20px] pr-px">{{ splitDrawingTitle.tail }}</span></template><span v-else ref="drawingTitleSingleRef" class="truncate min-w-0 leading-[20px] pr-px">{{ activeDrawingTitle }}</span></span>
         </Tooltip>
         <span class="shrink-0 inline-flex items-center">
           <slot name="revision-badge">
