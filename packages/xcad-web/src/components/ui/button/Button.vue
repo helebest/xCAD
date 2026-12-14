@@ -26,13 +26,9 @@ const buttonVariants = cva(
         capsule: [
           'border border-border bg-surface backdrop-blur-md text-foreground rounded-md shadow-capsule',
           'hover:bg-surface-hover',
-          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:border-accent aria-[pressed=true]:font-medium',
-          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:border-accent data-[state=on]:font-medium',
         ],
         outline: [
           'border border-border bg-transparent text-foreground hover:bg-surface-hover',
-          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:border-accent aria-[pressed=true]:font-medium',
-          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:border-accent data-[state=on]:font-medium',
         ],
         primary:
           'border border-accent bg-accent text-accent-foreground font-medium hover:opacity-90',
@@ -46,6 +42,7 @@ const buttonVariants = cva(
       activeTone: {
         accent: '',
         focus: '',
+        neutral: '',
       },
       size: {
         sm: 'min-w-7 min-h-7 px-2 py-1 text-meta',
@@ -70,6 +67,67 @@ const buttonVariants = cva(
         class: [
           'aria-[pressed=true]:bg-focus-accent-surface aria-[pressed=true]:border-focus-accent-border aria-[pressed=true]:text-focus-accent aria-[pressed=true]:font-medium',
           'data-[state=on]:bg-focus-accent-surface data-[state=on]:border-focus-accent-border data-[state=on]:text-focus-accent data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'ghost',
+        activeTone: 'neutral',
+        class: [
+          'text-text-secondary hover:text-foreground',
+          'aria-[pressed=true]:bg-surface-container aria-[pressed=true]:text-foreground aria-[pressed=true]:font-medium',
+          'aria-[selected=true]:bg-surface-container aria-[selected=true]:text-foreground aria-[selected=true]:font-medium',
+          'data-[state=on]:bg-surface-container data-[state=on]:text-foreground data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'outline',
+        activeTone: 'accent',
+        class: [
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:border-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:border-accent data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'outline',
+        activeTone: 'focus',
+        class: [
+          'aria-[pressed=true]:bg-focus-accent-surface aria-[pressed=true]:border-focus-accent-border aria-[pressed=true]:text-focus-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-focus-accent-surface data-[state=on]:border-focus-accent-border data-[state=on]:text-focus-accent data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'outline',
+        activeTone: 'neutral',
+        class: [
+          'border-border bg-surface text-text-secondary hover:bg-surface-container hover:text-foreground',
+          'aria-[pressed=true]:border-outline aria-[pressed=true]:bg-surface-container aria-[pressed=true]:text-foreground aria-[pressed=true]:font-medium',
+          'aria-[selected=true]:border-outline aria-[selected=true]:bg-surface-container aria-[selected=true]:text-foreground aria-[selected=true]:font-medium',
+          'data-[state=on]:border-outline data-[state=on]:bg-surface-container data-[state=on]:text-foreground data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'capsule',
+        activeTone: 'accent',
+        class: [
+          'aria-[pressed=true]:bg-accent aria-[pressed=true]:text-accent-foreground aria-[pressed=true]:border-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-accent data-[state=on]:text-accent-foreground data-[state=on]:border-accent data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'capsule',
+        activeTone: 'focus',
+        class: [
+          'aria-[pressed=true]:bg-focus-accent-surface aria-[pressed=true]:border-focus-accent-border aria-[pressed=true]:text-focus-accent aria-[pressed=true]:font-medium',
+          'data-[state=on]:bg-focus-accent-surface data-[state=on]:border-focus-accent-border data-[state=on]:text-focus-accent data-[state=on]:font-medium',
+        ],
+      },
+      {
+        variant: 'capsule',
+        activeTone: 'neutral',
+        class: [
+          'aria-[pressed=true]:border-outline aria-[pressed=true]:bg-surface-container aria-[pressed=true]:text-foreground aria-[pressed=true]:font-medium',
+          'aria-[selected=true]:border-outline aria-[selected=true]:bg-surface-container aria-[selected=true]:text-foreground aria-[selected=true]:font-medium',
+          'data-[state=on]:border-outline data-[state=on]:bg-surface-container data-[state=on]:text-foreground data-[state=on]:font-medium',
         ],
       },
       {
@@ -163,7 +221,7 @@ function handleClick(ev: MouseEvent): void {
     :aria-disabled="props.ariaDisabled ? 'true' : undefined"
     :aria-pressed="props.pressed !== undefined ? (props.pressed ? 'true' : 'false') : undefined"
     :data-state="props.pressed !== undefined ? (props.pressed ? 'on' : 'off') : undefined"
-    :data-active-tone="props.activeTone === 'focus' ? 'focus' : undefined"
+    :data-active-tone="props.activeTone === 'accent' ? undefined : props.activeTone"
     :class="cn(buttonVariants({ variant: props.variant, activeTone: props.activeTone, size: props.size }), props.class, attrs.class as string | undefined)"
     @click="handleClick"
   >

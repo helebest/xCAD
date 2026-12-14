@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import {
+  RiArrowDownSLine,
   RiCheckLine,
   RiContrast2Line,
   RiHistoryLine,
@@ -67,10 +68,16 @@ function formatRevTime(ms: number): string {
     <template #trigger>
       <Button
         :variant="compact ? 'ghost' : 'capsule'"
+        :active-tone="compact ? 'neutral' : 'accent'"
         :size="compact ? 'sm' : 'md'"
         :aria-expanded="open"
         aria-label="图纸历史版本"
-        :class="compact ? 'min-h-6 px-1 py-0 gap-1' : 'min-h-[38px] px-2.5 py-1 gap-1.5'"
+        title="查看历史版本或上传新版本"
+        :class="
+          compact
+            ? 'min-h-7 px-2 py-0.5 gap-1 rounded-sm border border-border bg-surface-container text-foreground hover:bg-surface-hover'
+            : 'min-h-8 px-2.5 py-1 gap-1.5'
+        "
         data-testid="btn-revision-history"
       >
         <RiHistoryLine
@@ -78,7 +85,18 @@ function formatRevTime(ms: number): string {
           class="w-[15px] h-[15px] shrink-0"
           aria-hidden="true"
         />
-        <Badge mono data-testid="active-revision-badge">V{{ activeRevNo ?? 1 }}</Badge>
+        <Badge
+          mono
+          :class="compact ? 'text-foreground' : undefined"
+          data-testid="active-revision-badge"
+        >
+          V{{ activeRevNo ?? 1 }}
+        </Badge>
+        <RiArrowDownSLine
+          v-if="compact"
+          class="w-3 h-3 shrink-0 text-text-secondary"
+          aria-hidden="true"
+        />
       </Button>
     </template>
 

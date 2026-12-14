@@ -16,7 +16,7 @@ colors:
   text-muted: "#8694a8"
   border: "#2d3340"
   border-subtle: "#222732"
-  outline: "#606774"
+  outline: "#788296"
   accent: "#f2f4f8"
   accent-foreground: "#111318"
   focus-accent: "#f59e0b"
@@ -36,7 +36,7 @@ colors:
   text-muted-light: "#596375"
   border-light: "#d8dde6"
   border-subtle-light: "#e4e8ef"
-  outline-light: "#94a3b8"
+  outline-light: "#697386"
   accent-light: "#14171f"
   accent-foreground-light: "#ffffff"
   focus-accent-light: "#92400e"
@@ -56,11 +56,11 @@ colors:
   text-muted-gray: "#adb7c7"
   border-gray: "#464f5e"
   border-subtle-gray: "#3a4250"
-  outline-gray: "#7b8698"
+  outline-gray: "#94a0b4"
   accent-gray: "#eef1f5"
   accent-foreground-gray: "#1f242c"
-  focus-accent-gray: "#f59e0b"
-  focus-accent-surface-gray: "rgba(245, 158, 11, 0.16)"
+  focus-accent-gray: "#fbbf24"
+  focus-accent-surface-gray: "rgba(245, 158, 11, 0.12)"
   focus-accent-border-gray: "#f59e0b"
   diff-added: "#4ade80"
   diff-removed: "#f87171"
@@ -238,7 +238,7 @@ components:
 
 # Design System: xCAD (v2.0.0)
 
-> **Stitch Source of Truth:** Project `MIGRATED COPY of xCAD v1.0` (`3953867854718077872`, Design System `v2.0.0` + 14 interactive visual screens covering Brand Identity, Drawing Library, and Review Workbench across Dark / Light / Eye-Care Gray themes).
+> **Stitch Source of Truth:** Project `MIGRATED COPY of xCAD v1.0` (`3953867854718077872`, Design System `v2.0.0` + 15 interactive visual screens covering Brand Identity, Drawing Library, and Review Workbench across Dark / Light / Eye-Care Gray themes).
 
 ## Overview
 
@@ -253,7 +253,7 @@ All concrete color primitives, typography stacks, pixel scales, radii, and float
 **Key Characteristics:**
 - **Dual-View Architecture (`图纸库` | `审阅台`):** Top-level switcher decouples multi-drawing browsing, status filtering, search, and batch upload (`<= 100 MB`) from the distraction-free full-bleed CAD review workbench.
 - **Full-Bleed Canvas Priority:** 100% viewport drawing surface (`100vw × 100vh`) with detached translucent floating HUD capsules (`12px` edge gutter) and zero permanent sidebars.
-- **Neutral Chrome + Calibrated Amber Focus:** Quiet neutral surfaces paired with a single calibrated amber focus accent (`#f59e0b` dark & gray / `#92400e` text on `#fef3c7` tint with `#d97706` border in light) for active tool state, OSnap focus, and active annotation cues.
+- **Neutral Chrome + Calibrated Amber Focus:** Quiet neutral surfaces paired with pure-neutral topbar selection (`surface-container` + `outline`) and a single calibrated amber focus accent (`#f59e0b` dark / `#fbbf24` gray / `#92400e` text on `#fef3c7` tint with `#d97706` border in light) reserved for active canvas rail/mode tools, OSnap focus, and active annotation cues.
 - **Three Polarity-Aware Themes:** Dark (`#111318`), Light (`#f8f9fa`), and Eye-Care Gray (`#252a32`) with automatic system polarity (`light-dark()`) and automatic ACI 7 black/white inversion on the drawing canvas.
 - **Hairline Structural Discipline:** Flat interior surfaces separated by crisp `1px` borders, zero nested cards, zero gradients, zero glow, and zero decorative pills.
 - **Two-Weight Technical Typography:** Regular (`400`) and Medium (`500`) weights only, paired with tabular-numerals monospace telemetry (`JetBrains Mono`) so coordinates, zoom percentages, and measurement readouts never jitter.
@@ -280,7 +280,7 @@ At runtime, `packages/xcad-web/index.html` and `foundation.css` default to syste
 - **Drafting Ink Accent — Light Theme (`accent`):** `#14171f` fill, `#ffffff` foreground — Inverted monochrome ink fill for primary buttons in Light mode.
 - **Slate Mist Accent — Eye-Care Gray Theme (`accent`):** `#eef1f5` fill, `#1f242c` foreground — Balanced low-glare monochrome fill for long review sessions in Eye-Care Gray mode.
 - **Precision Amber Focus (`focus-accent` / `focus-accent-surface` / `focus-accent-border`):**
-  - **Dark & Eye-Care Gray:** `#f59e0b` foreground/border with subtle translucent amber tint (`rgba(245, 158, 11, 0.14–0.16)`) for active rail/mode tools, current OSnap vertex, and active annotation/search focus.
+  - **Dark & Eye-Care Gray:** `#f59e0b` (dark) / `#fbbf24` (gray) foreground with `#f59e0b` border and subtle translucent amber tint (`rgba(245, 158, 11, 0.14)` dark / `0.12` gray) for active rail/mode tools, current OSnap vertex, and active annotation/search focus.
   - **Light Theme (WCAG AA `>= 4.5:1` text / `>= 3:1` border):** `#92400e` active tool text/icon (`6.14:1`) on `#fef3c7` warm tint with `#d97706` border (`3.19:1` on `#ffffff`).
 
 ### Secondary (System Status Signals)
@@ -301,7 +301,7 @@ At runtime, `packages/xcad-web/index.html` and `foundation.css` default to syste
 - **Interactive Hover Surface (`surface-hover`):** Slate Hover (`#252a35` dark), Mist Hover (`#eceff3` light), Muted Slate Hover (`#3c4452` gray) — subtle hover fills for buttons, list rows, menu items, and subtle badges.
 - **Primary Foreground (`foreground`):** Crisp Chalk (`#f2f4f8` dark), Carbon Ink (`#14171f` light), Soft Chalk (`#eef1f5` gray) — primary labels, active icons, and headings.
 - **Secondary & Muted Text (`text-secondary` / `text-muted`):** Cool Graphite (`#9aa3b2` / `#8694a8` dark), Muted Slate (`#5c6474` / `#596375` light), Soft Graphite (`#a9b2c1` / `#adb7c7` gray) — captions, inactive rail labels, metadata, placeholders, and disabled/secondary hints (`>= 4.5:1` on `surface-container`).
-- **Structural Hairline Border (`border` / `border-subtle` / `outline`):** Hairline Slate (`#2d3340` / `#222732` / `#606774` dark), Technical Rule (`#d8dde6` / `#e4e8ef` / `#94a3b8` light), Mid Slate (`#464f5e` gray) — crisp `1px` capsule outlines, toolbar separators, interior row dividers, and focus/input outlines.
+- **Structural Hairline Border (`border` / `border-subtle` / `outline`):** Hairline Slate (`#2d3340` / `#222732` / `#788296` dark), Technical Rule (`#d8dde6` / `#e4e8ef` / `#697386` light), Mid Slate (`#464f5e` / `#3a4250` / `#94a0b4` gray) — crisp `1px` structural borders, toolbar separators, interior row dividers, and focus/active outlines.
 - **Modal Backdrop Scrim (`backdrop-scrim`):** `rgba(10, 12, 16, 0.48)` with `backdrop-filter: blur(2px)`.
 - **High-Contrast Scrollbar (`>= 3:1` WCAG 1.4.11):** Thumb `#6d778a` / Track `#1a1e26` (dark), `#697386` / `#eceff3` (light), `#808b9f` / `#2b313b` (gray).
 
@@ -332,11 +332,11 @@ At runtime, `packages/xcad-web/index.html` and `foundation.css` default to syste
 
 ## Layout
 
-xCAD uses a **Dual-View Architecture (`图纸库` | `审阅台`)** anchored by a compact top header bar, with the **Review Workbench** maintaining a **Viewport-Anchored Floating HUD Topology** over an edge-to-edge `100vw × 100vh` (`overflow: hidden`) WebGL2 canvas (`<main>`). Spacing is locked to a strict `4px` base unit (`--spacing: 4px`), with a `12px` outer HUD gutter on desktop (`8px` on viewports `<= 640px`).
+xCAD uses a **Dual-View Architecture (`图纸库` | `审阅台`)** anchored by a shared **`48px (h-12)` sticky full-bleed frosted top header bar** (`bg-surface-elevated backdrop-blur-md border-b border-border`), while the **Review Workbench** keeps all canvas-side controls as **Detached Floating HUD Capsules** over an edge-to-edge `100vw × 100vh` (`overflow: hidden`) WebGL2 canvas (`<main>`). Spacing is locked to a strict `4px` base unit (`--spacing: 4px`), with `12px` outer HUD gutter on desktop (`8px` on viewports `<= 640px`), and `AppTopbar` dynamically publishes `--xcad-topbar-offset` (`Math.ceil(rect.bottom + 12)px`, `60px` single-row desktop) via `ResizeObserver` for all downstream views, sub-toolbars, panels, and banners.
 
 ### View 1: Drawing Library (`图纸库`)
-Dedicated multi-drawing workspace for managing, searching, filtering, and importing engineering drawings before entering the review canvas:
-- **Top Header:** Compact `xCAD` capsule lockup, primary view switcher (`图纸库` | `审阅台`), primary CTA (`添加图纸`), and reviewer identity badge.
+Dedicated multi-drawing workspace (`pt-[var(--xcad-topbar-offset,60px)]`) for managing, searching, filtering, and importing engineering drawings before entering the review canvas:
+- **Top Header (`h-12` sticky):** Clickable `xCAD` horizontal lockup (`返回图纸库`), `<nav aria-label="主导航">` view switcher (`图纸库` | `审阅台`, with subtle ready dot & tooltip when a background drawing is open), sole topbar primary CTA (`添加图纸`, `bg-accent`), and flat `min-h-8` reviewer identity trigger.
 - **Filter & View Bar:** Keyword search input (`搜索图纸名称、图号或审核人...`), review status filters (`全部` / `批注中` / `待审核` / `已通过`), total count (`共 N 份图纸`), and `宫格 | 列表` view switcher.
 - **Grid & List Views:**
   - **Grid View (`宫格`):** Drawing thumbnail cards with filename, version tag (`V#`), annotation count, reviewer, relative timestamp, quick `打开`, delete, and overflow menu.
@@ -345,13 +345,13 @@ Dedicated multi-drawing workspace for managing, searching, filtering, and import
 
 ### View 2: Review Workbench (`审阅台`) — Spatial Zones & Z-Index Stack
 1. **Full-Bleed Canvas Stack (`z-0` to `z-[15]`):** Base WebGL2 CAD canvas plus pointer-transparent 2D overlay canvases (search highlights, OSnap reticle, measurement overlay, markup overlay, 2-point registration anchors, diagonal anti-screenshot watermark, dashed selection rectangles, and centered empty-state onboarding card).
-2. **Single-Row Compact Top Floating Bar (`fixed top-3 left-3 right-3 z-40`, `pointer-events-none` container):**
-   - **Left:** `xCAD` compact capsule lockup + `图纸库 | 审阅台` switcher + active drawing filename & version badge (`V#`) (with multi-drawing switcher/tab strip support).
-   - **Center:** Model / Layout space segmented switcher (`模型 | 首层平面 | 核心筒详图 ...`).
-   - **Right:** `图层` (Layer Manager), `版本对比` (Compare Overlay), `导出打印` (Print/Export), `显示设置` (Display Settings — Dark/Light/Eye-Care Gray theme, lineweight + scale `1.0x`, drawing text, minimap, dynamic watermark opacity/angle), and `审图人` identity avatar/popover.
-3. **Secondary Contextual Row (`fixed top-[58px] left-1/2 -translate-x-1/2 z-[24]`–`z-[36]`):**
+2. **Sticky Full-Bleed Top Bar (`fixed top-0 inset-x-0 z-40 min-h-12 bg-surface-elevated backdrop-blur-md border-b border-border`, Pure Neutral Active States):**
+   - **Left (`shrink-0`):** Clickable `xCAD` horizontal lockup (`返回图纸库`) + hairline separator + `<nav aria-label="主导航">` (`图纸库 | 审阅台`, pure-neutral `bg-surface-container text-foreground font-medium` active state with `aria-current="page"`).
+   - **Center (`flex-1 min-w-0`):** Active drawing filename with dual-span middle ellipsis (`> 22` chars retains last 10 chars such as `_A-102.dwg` + multi-line `<Tooltip>`), `min-h-7` `V#` revision dropdown trigger (`bg-surface-container border-border`), and Model/Layout ARIA `tablist` (`bg-surface-dim border-border rounded-md p-0.5`, roving `tabindex`, arrow/Home/End navigation, and conditional overflow `‹`/`›` controls).
+   - **Right (`shrink-0`):** Flat `<FloatingToolbar :capsule="false">` housing `图层` (with `text-current opacity-80` count) & `版本对比` | separator | `导出打印` (`Ctrl+P` tooltip) & `显示设置` using pure-neutral `outline` (`border-outline bg-surface-container text-foreground font-medium` when active, zero amber tint), plus flat `min-h-8` `ReviewerIdentityCapsule`.
+3. **Secondary Contextual Row (`fixed top-[var(--xcad-topbar-offset,60px)] left-1/2 -translate-x-1/2 z-[24]`–`z-[36]`):**
    - Single active contextual sub-toolbar (`MeasureSubToolbar`, `MarkupSubToolbar`, or `CompareSubToolbar`) with optional floating hint pill directly beneath. Automatically shifts left (`lg:left-[calc(50%-156px)]`) when a right-hand floating inspector panel is open.
-   - Non-blocking top-center banners: missing companion images (`z-[25]`), measurement notice (`top-[106px] z-[32]`), error alert (`top-[60px] z-[35]`), and 409 conflict resolution (`top-[60px] z-[36]`).
+   - Non-blocking top-center banners: missing companion images (`z-[25]`), measurement notice (`top-[calc(var(--xcad-topbar-offset,60px)+46px)] z-[32]`), error alert (`z-[35]`), and 409 conflict resolution (`z-[36]`).
 4. **Left Floating Vertical Tool Rail (`fixed left-3 top-1/2 -translate-y-1/2 z-20`):**
    - Detached vertical capsule (`rounded-lg`, `max-h-[calc(100dvh-136px)]`, hidden-scrollbar scroll) hosting the 8 core workbench entries in 3 semantic groups: 视图控制 (`全屏`, `全图`, `放大`), 互斥主交互模式 (`平移`, `测量`, `批注`), and 定位与标记 (`查找`, `书签`).
 5. **Floating Inspector Panels (`FloatingPanel`, `fixed top-[60px] z-30`):**
@@ -366,8 +366,9 @@ Dedicated multi-drawing workspace for managing, searching, filtering, and import
    - **Bottom-Right (`right-3 bottom-3`):** Detached `4:3` interactive `MinimapOverlay` (`192×144px` desktop; `136px` wide at `bottom-[50px]` on `<= 640px`).
 
 ### Responsive Adaptation
-- **Tablet (`<= 1024px`):** Secondary top-capsule text labels hide (`max-[1024px]:hidden`), leaving crisp icon + mono counter readouts; drawing tab max-width tightens from `184px` to `132px`.
-- **Compact / Mobile (`<= 640px`):** Outer HUD margin tightens to `8px`; top header wraps with the drawing tab strip reordering to `order-3`; vertical rail buttons compact from `60×48px` to `56×44px`; telemetry capsule keeps coordinates, OSnap badge, and zoom `%` while hiding layout/primitive/tile segments.
+- **Compact Desktop / Tablet (`< 1200px`):** Secondary topbar action text labels hide (`max-[1200px]:hidden`) with `<Tooltip>` guidance (including shortcut hints such as `导出与打印 (Ctrl+P)`), leaving crisp icon + mono counter readouts and ample center space; center filename container scales smoothly via `min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px]`, while the layout `tablist` keeps `min-w-[84px] max-[480px]:min-w-0 p-0.5`.
+- **Narrow Split (`<= 860px`):** Center drawing filename + layout switcher wraps cleanly onto row 2 (`max-[860px]:order-3 max-[860px]:basis-full`) while `ResizeObserver` updates `--xcad-topbar-offset` so downstream views, sub-toolbars, and floating panels stay collision-free.
+- **Compact / Mobile (`<= 640px`):** Topbar horizontal padding tightens to `px-2.5`, reviewer role badge hides alongside name; vertical rail buttons compact from `60×48px` to `56×44px`; telemetry capsule keeps coordinates, OSnap badge, and zoom `%` while hiding layout/primitive/tile segments.
 
 ## Elevation & Depth
 
@@ -410,10 +411,10 @@ Tactile, compact technical controls with clear monochrome polarity inversion on 
 - **Sizes:** `sm` (`min-h-7 px-2 py-1 text-meta`), `md` (`min-h-7 px-2.5 py-1 text-control`), `lg` (`min-h-8 px-3.5 py-1.5 text-control`), `icon` (`min-w-7 min-h-7 p-0`), `rail` (`60×48px` vertical icon+label stack; `56×44px` on `<= 640px`).
 - **Variants:**
   - `primary`: Solid `accent` fill, `accent-foreground` text, `weight-medium`, `hover:opacity-90`.
-  - `ghost`: Transparent resting surface, `foreground` text, `hover:bg-surface-hover`, flips to `accent` / `accent-foreground` (`weight-medium`) when `aria-pressed="true"` or `data-state="on"`.
+  - `ghost`: Transparent resting surface, `foreground` text (`text-secondary` with `activeTone="neutral"`), `hover:bg-surface-hover`; flips to `accent`/`accent-foreground` (`activeTone="accent"`), `focus-accent-surface` (`activeTone="focus"`), or pure-neutral `bg-surface-container text-foreground font-medium` (`activeTone="neutral"`).
   - `subtle`: Quiet `text-secondary` resting state for panel header actions (`全显`, `全隐`, `全选`, `清空`) and close icons (`IconButton` default).
-  - `capsule`: Standalone floating HUD trigger (`bg-surface backdrop-blur-md border-border rounded-md shadow-capsule`, `min-h-[38px]` in top bar).
-  - `outline`: `1px` `border` hairline over transparent background (`保留对方修改`, `补传配图`).
+  - `capsule`: Standalone floating HUD trigger (`bg-surface backdrop-blur-md border-border rounded-md shadow-capsule`).
+  - `outline`: `1px` `border` hairline over transparent or `surface` background (`activeTone="neutral"` rests at `border-border bg-surface text-text-secondary hover:bg-surface-container hover:text-foreground` and activates at `border-outline bg-surface-container text-foreground font-medium` for topbar actions).
   - `danger`: `1px` `status-danger` border and text for destructive actions.
   - `rail`: Vertical stack (`18px` Remix Icon + `11px` single-line label) inside the left tool rail.
 - **States:** `active:scale-[0.98]`, `disabled:opacity-45`, clear `2px solid accent` `:focus-visible` outline (`outline-offset: 2px`).
@@ -459,7 +460,7 @@ Accessible blocking dialogs built on native `<dialog showModal()>`: `DisplaySett
 - **Contextual Sub-Toolbars (`MarkupSubToolbar.vue`, `MeasureSubToolbar.vue`, `CompareSubToolbar.vue`):** Top-center floating capsules grouping parametric CAD tools with hairline separators, 6 semantic markup color swatches (`12×12px` `rounded-sm` inside `20×20px` selectable frames), undo/redo/visibility controls, and a non-interactive floating instruction hint chip beneath.
 - **Bottom Telemetry + OSnap Row (`App.vue`, `SnapControlCapsule.vue`):** Twin detached bottom-center capsules pairing real-time tabular WCS coordinates, space indicator, active OSnap kind (amber), zoom `%`, layout name, and primitive count with a quick `F3` OSnap toggle and upward popover configuring all 7 snap modes + `6–24 px` aperture slider.
 - **4:3 Interactive Minimap (`MinimapOverlay.vue`):** Bottom-right detached `192×144px` (`aspect-[4/3]`) capsule (`rounded-md shadow-capsule`) overlaying a live `accent`-stroked viewport rectangle (`14%` fill / `95%` stroke) over the drawing thumbnail with direct drag-to-pan navigation.
-- **Reviewer Identity Capsule (`ReviewerIdentityCapsule.vue`):** Top-right capsule showing live collaboration connection indicator dot (`6×6px` `rounded-sm` in `status-success` / `status-warning` / `text-secondary`), reviewer name, role badge, online peer count, and popover for role/name switching (or locked read-only state in bearer auth mode).
+- **Reviewer Identity Control (`ReviewerIdentityCapsule.vue`):** Top-right flat `min-h-8` header trigger (`bg-surface border-border rounded-sm`, no capsule shadow) showing live collaboration connection indicator dot (`6×6px` `rounded-sm` in `status-success` / `status-warning` / `text-secondary`), accessible connection status in `title`/`aria-label`, reviewer name, role badge (`max-[640px]:hidden`), online peer count, and popover with honest `在线`/`重连中…`/`未连接` badge and arrow-roving role `radiogroup` (or locked read-only state with status dot in bearer auth mode).
 
 ## Do's and Don'ts
 

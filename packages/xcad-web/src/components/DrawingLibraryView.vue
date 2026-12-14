@@ -152,7 +152,7 @@ function formatItemTime(timestampMs: number): string {
 <template>
   <section
     ref="librarySectionRef"
-    class="fixed inset-0 z-30 bg-background pt-[64px] max-[860px]:pt-[104px] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
+    class="fixed inset-0 z-30 bg-background pt-[var(--xcad-topbar-offset,60px)] px-6 pb-6 overflow-y-auto xcad-scroller max-[640px]:px-3"
     aria-label="图纸库"
     data-testid="drawing-library-view"
   >
