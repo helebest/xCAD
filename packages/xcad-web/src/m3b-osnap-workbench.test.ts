@@ -16,6 +16,7 @@ import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import {
   SNAP_KIND_LABELS,
@@ -282,7 +283,9 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
   function createStubClient(): XCadClient {
     return new XCadClient({
       baseUrl: 'http://127.0.0.1:8090',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
+        const stubRes = handleStubDrawingFetch(input, init);
+        if (stubRes) return stubRes;
         const url = String(input);
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -301,6 +304,7 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
 
     expect(wrapper.find('[data-testid="snap-reticle-canvas"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="snap-control-capsule"]').exists()).toBe(true);
@@ -354,17 +358,18 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
 
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
 
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
     const nearestSwitch = wrapper.get('[data-testid="osnap-mode-nearest"]');
     (nearestSwitch.element as HTMLInputElement).checked = true;
     await nearestSwitch.trigger('change');
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('6/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 6/7');
 
     const slider = wrapper.get('[data-testid="osnap-aperture-slider"]');
     (slider.element as HTMLInputElement).value = '20';

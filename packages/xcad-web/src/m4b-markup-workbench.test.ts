@@ -8,6 +8,7 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
+import { makeStubDrawingDetail, openStubDrawingInApp } from './test-workbench-stub';
 import BookmarkPanel from './components/BookmarkPanel.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
 import MarkupCanvasOverlay from './components/MarkupCanvasOverlay.vue';
@@ -22,6 +23,9 @@ function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = '
     getCoreHandshake: vi.fn(async () => 'XCF1:v1'),
     checkServerHealth: vi.fn(async () => ({ status: 'ok', engine: 'xcad-server', xcfVersion: 1 })),
     listDrawings: vi.fn(async () => []),
+    uploadDrawingWithAssets: vi.fn(async () => makeStubDrawingDetail()),
+    fetchLayoutXcf: vi.fn(async () => new Uint8Array(64).buffer),
+    listRevisions: vi.fn(async () => []),
     getDrawing: vi.fn(async () => {
       throw new Error('not found');
     }),
@@ -172,6 +176,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
       attachTo: document.body,
     });
     await flushPromises();
+    await openStubDrawingInApp(wrapper);
 
     const rail = wrapper.get('[data-testid="left-tool-rail"]');
     expect(rail.classes().join(' ')).toContain('overflow-y-auto');

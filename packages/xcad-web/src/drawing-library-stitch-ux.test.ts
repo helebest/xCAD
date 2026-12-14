@@ -47,6 +47,50 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
           isEmbeddedFrame: false,
         }),
       ).toBe('workbench');
+      // Malformed / invalid parentOrigin, invalid view, empty docId, or unknown params in standalone window fall back to library
+      expect(
+        resolveInitialActiveView({
+          search: '?parentOrigin=foo',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('library');
+      expect(
+        resolveInitialActiveView({
+          search: '?parentOrigin=*',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('library');
+      expect(
+        resolveInitialActiveView({
+          search: '?parentOrigin=null',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('library');
+      expect(
+        resolveInitialActiveView({
+          search: '?parentOrigin=javascript:alert(1)',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('library');
+      expect(
+        resolveInitialActiveView({
+          search: '?view=abc',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('library');
+      expect(
+        resolveInitialActiveView({
+          search: '?docId=%20&foo=1',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('library');
+      // Invalid view paired with a valid docId ignores invalid view and routes to workbench
+      expect(
+        resolveInitialActiveView({
+          search: '?view=invalid&docId=doc-valid-9',
+          isEmbeddedFrame: false,
+        }),
+      ).toBe('workbench');
       expect(resolveInitialActiveView({ search: '', isEmbeddedFrame: true })).toBe('workbench');
       expect(
         resolveInitialActiveView({
@@ -116,7 +160,8 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       });
       const wbWrapper = mount(App, { props: { client: wbClient, initialView: 'workbench' } });
       expect(wbWrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
-      expect(wbWrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
+      expect(wbWrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+      expect(wbWrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
       await new Promise((r) => setTimeout(r, 20));
       expect(workbenchListCalls).toBe(0);
       wbWrapper.unmount();
@@ -742,6 +787,319 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       // Must NOT silently upload or force-jump to workbench
       expect(uploadPosts).toBe(0);
       expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+  });
+
+  describe('Slice 7: Empty workbench chrome shielding, cold-load 404 zero-flash, and last-drawing cleanup', () => {
+    it('shields left rail, bottom telemetry, topbar drawing tools, canvas context menu, and workbench shortcuts when workbench has no active drawing (keeping Escape for DisplaySettingsPanel)', async () => {
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async () => new Response('Not Found', { status: 404 }),
+      });
+
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
+      await flushPromises();
+
+      // Empty workbench hides drawing-dependent chrome
+      expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="coord-readout"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-compare-drawings"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-export-print"]').exists()).toBe(false);
+
+      // Keeps 显示设置 + 审图员 in topbar right zone
+      expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="reviewer-identity-capsule"]').exists()).toBe(true);
+
+      // Blocks canvas right-click context menu when no drawing is active
+      await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', {
+        clientX: 200,
+        clientY: 180,
+      });
+      expect(wrapper.find('[data-testid="canvas-context-menu"]').exists()).toBe(false);
+
+      // Shields workbench shortcuts (l, m, a, b, z, f, F3, Ctrl+P, Ctrl+F)
+      for (const key of ['l', 'm', 'a', 'b', 'z', 'f', 'F3']) {
+        const ev = new KeyboardEvent('keydown', { key, cancelable: true });
+        window.dispatchEvent(ev);
+        expect(ev.defaultPrevented).toBe(false);
+      }
+      const ctrlP = new KeyboardEvent('keydown', { key: 'p', ctrlKey: true, cancelable: true });
+      window.dispatchEvent(ctrlP);
+      expect(ctrlP.defaultPrevented).toBe(false);
+      const ctrlF = new KeyboardEvent('keydown', { key: 'f', ctrlKey: true, cancelable: true });
+      window.dispatchEvent(ctrlF);
+      expect(ctrlF.defaultPrevented).toBe(false);
+
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="print-export-dialog"][open]').exists()).toBe(false);
+
+      // Escape still closes DisplaySettingsPanel cleanly in empty workbench
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await flushPromises();
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+
+    it('shows centered cold-load indicator with zero toolbar flash during ?docId=missing-404 and recovers cleanly with error-banner + empty-prompt', async () => {
+      const prevSearch = window.location.search;
+      window.history.replaceState({}, '', '/?docId=missing-404');
+
+      let resolve404!: (res: Response) => void;
+      const pending404 = new Promise<Response>((res) => {
+        resolve404 = res;
+      });
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/drawings/missing-404')) {
+            return pending404;
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      try {
+        const wrapper = mount(App, { props: { client }, attachTo: document.body });
+        await flushPromises();
+
+        // While cold-loading: centered loading-indicator (count === 1), NO empty-prompt, NO left rail / bottom bar / layer btn
+        expect(wrapper.findAll('[data-testid="loading-indicator"]')).toHaveLength(1);
+        expect(wrapper.get('[data-testid="loading-indicator"]').text()).toContain('正在加载图纸');
+        expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
+
+        // Resolve with 404 -> loading clears, error-banner + empty-prompt show, still zero workbench chrome
+        resolve404(
+          new Response(JSON.stringify({ error: 'Drawing not found' }), {
+            status: 404,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+        await vi.waitFor(() => {
+          expect(wrapper.findAll('[data-testid="loading-indicator"]')).toHaveLength(0);
+          expect(wrapper.find('[data-testid="error-banner"]').exists()).toBe(true);
+          expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+        });
+        expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
+
+        wrapper.unmount();
+      } finally {
+        client.dispose();
+        window.history.replaceState({}, '', prevSearch ? `/${prevSearch}` : '/');
+      }
+    });
+
+    it('clears all floating panels and modes when closing the last open drawing so returning to workbench shows pure empty state', async () => {
+      const sampleDetail = {
+        docId: 'doc-last',
+        title: 'sole-sheet.dxf',
+        revId: 'rev-1',
+        revNo: 1,
+        sourceSha256: 'sha-last',
+        sourceFormat: 'dxf',
+        status: 'ready',
+        createdAtMs: 1_700_000_000_000,
+        layouts: [
+          {
+            layoutId: 'lay-last-model',
+            layoutIndex: 0,
+            name: 'Model',
+            isPaper: false,
+            primCount: 10,
+            xcfRawLen: 64,
+            xcfStoredLen: 64,
+            etag: 'e-last',
+            xcfUrl: '/api/v1/drawings/doc-last/layouts/lay-last-model/xcf',
+          },
+        ],
+      };
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+            return new Response(JSON.stringify(sampleDetail), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings')) {
+            return new Response(JSON.stringify([makeSummary(1, 'sole-sheet.dxf')]).replace('doc-1', 'doc-last'), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
+
+      // Upload sole drawing -> full workbench chrome appears
+      const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
+      Object.defineProperty(inputEl, 'files', {
+        value: [new File(['0\nEOF\n'], 'sole-sheet.dxf')],
+        configurable: true,
+      });
+      await wrapper.get('[data-testid="file-input"]').trigger('change');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(true);
+      });
+
+      // Open LayerPanel and switch to 图纸库, then clear cache for sole drawing
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="library-more-doc-last"]').exists()).toBe(true);
+      });
+      expect(wrapper.find('[data-testid="workbench-ready-dot"]').exists()).toBe(true);
+
+      await wrapper.get('[data-testid="library-more-doc-last"]').trigger('click');
+      let clearBtn: HTMLButtonElement | null = null;
+      await vi.waitFor(() => {
+        clearBtn = document.body.querySelector(
+          '[data-testid="library-clear-cache-doc-last"]',
+        ) as HTMLButtonElement | null;
+        expect(clearBtn).not.toBeNull();
+      });
+      clearBtn!.click();
+      await flushPromises();
+
+      // Ready dot disappears; returning to 审阅台 shows pure empty state with ZERO residual panels
+      expect(wrapper.find('[data-testid="workbench-ready-dot"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
+      expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
+
+      wrapper.unmount();
+      client.dispose();
+    });
+  });
+
+  describe('Slice 8: Unified empty-prompt (+ 添加图纸) & UploadDrawingDialog sourceView adaptation', () => {
+    it('shows 添加 DWG、DXF、DWS 或 DWT 图纸开始审阅 + 添加图纸 CTA opening UploadDrawingDialog(sourceView="workbench") with 前往图纸库 / 立即打开审阅 post-upload actions', async () => {
+      const uploadedDetail = {
+        docId: 'doc-uploaded-wb',
+        title: 'wb-upload-sheet.dxf',
+        revId: 'rev-1',
+        revNo: 1,
+        sourceSha256: 'sha-wb',
+        sourceFormat: 'dxf',
+        status: 'ready',
+        createdAtMs: 1_700_000_000_000,
+        layouts: [
+          {
+            layoutId: 'lay-wb-model',
+            layoutIndex: 0,
+            name: 'Model',
+            isPaper: false,
+            primCount: 15,
+            xcfRawLen: 64,
+            xcfStoredLen: 64,
+            etag: 'e-wb',
+            xcfUrl: '/api/v1/drawings/doc-uploaded-wb/layouts/lay-wb-model/xcf',
+          },
+        ],
+      };
+
+      const client = new XCadClient({
+        baseUrl: 'http://127.0.0.1:8090',
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+            return new Response(JSON.stringify(uploadedDetail), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.endsWith('/api/v1/drawings')) {
+            return new Response(JSON.stringify([]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
+          }
+          return new Response('Not Found', { status: 404 });
+        },
+      });
+
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
+
+      const emptyPrompt = wrapper.get('[data-testid="empty-prompt"]');
+      expect(emptyPrompt.text()).toContain('添加 DWG、DXF、DWS 或 DWT 图纸开始审阅');
+      const openBtn = wrapper.get('[data-testid="empty-open-btn"]');
+      expect(openBtn.text()).toContain('添加图纸');
+      expect(wrapper.get('[data-testid="empty-library-btn"]').text()).toContain('前往图纸库');
+
+      // Clicking 添加图纸 opens UploadDrawingDialog
+      await openBtn.trigger('click');
+      expect(wrapper.find('[data-testid="upload-drawing-dialog"][open]').exists()).toBe(true);
+
+      // Queue & upload a DXF file
+      const dialogInput = wrapper.get('[data-testid="upload-dialog-file-input"]')
+        .element as HTMLInputElement;
+      Object.defineProperty(dialogInput, 'files', {
+        value: [new File(['0\nSECTION\n0\nEOF\n'], 'wb-upload-sheet.dxf')],
+        configurable: true,
+      });
+      await wrapper.get('[data-testid="upload-dialog-file-input"]').trigger('change');
+      await vi.waitFor(() => {
+        expect(
+          (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+        ).toBe(false);
+      });
+      await wrapper.get('[data-testid="btn-confirm-upload"]').trigger('click');
+
+      // Post-upload actions adapt for sourceView="workbench": 前往图纸库 + 立即打开审阅
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="btn-go-library"]').exists()).toBe(true);
+        expect(wrapper.get('[data-testid="btn-go-library"]').text()).toContain('前往图纸库');
+        expect(wrapper.get('[data-testid="btn-open-first-uploaded"]').text()).toContain(
+          '立即打开审阅',
+        );
+      });
+
+      // Clicking 立即打开审阅 loads the drawing and reveals full workbench chrome!
+      await wrapper.get('[data-testid="btn-open-first-uploaded"]').trigger('click');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="coord-readout"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(true);
+      });
 
       wrapper.unmount();
       client.dispose();

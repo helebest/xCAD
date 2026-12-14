@@ -7,11 +7,14 @@ import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import AppTopbar from './components/AppTopbar.vue';
 import XCadLogo from './components/XCadLogo.vue';
 import { Button } from './components/ui/button';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 
 function createStubClient(): XCadClient {
   return new XCadClient({
     baseUrl: 'http://127.0.0.1:8090',
-    fetchImpl: async (input) => {
+    fetchImpl: async (input, init) => {
+      const stubRes = handleStubDrawingFetch(input, init);
+      if (stubRes) return stubRes;
       const url = String(input);
       if (url.endsWith('/api/v1/health')) {
         return new Response(
@@ -346,9 +349,14 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
 
-      // Switch to 审阅台
+      // Switch to 审阅台 -> empty workbench shields left rail until a drawing is loaded
       await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
       expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+
+      // Load a drawing -> 8-item left rail appears cleanly
+      await openStubDrawingInApp(wrapper);
       expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
 
       // Switch back to 图纸库
@@ -366,6 +374,7 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
         props: { client, initialView: 'workbench' },
         attachTo: document.body,
       });
+      await openStubDrawingInApp(wrapper);
 
       // 1. btn-osnap-settings toggles osnap-popover/snap-settings-panel open on 1st click and closed on 2nd click
       const snapBtn = wrapper.get('[data-testid="btn-osnap-settings"]');

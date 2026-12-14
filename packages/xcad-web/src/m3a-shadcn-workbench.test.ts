@@ -5,6 +5,7 @@ import { XCadClient } from '@xcad/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { defineComponent, h, nextTick } from 'vue';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import Badge from './components/ui/badge/Badge.vue';
 import Button from './components/ui/button/Button.vue';
 import IconButton from './components/ui/button/IconButton.vue';
@@ -486,7 +487,9 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
   function createStubClient(): XCadClient {
     return new XCadClient({
       baseUrl: 'http://127.0.0.1:8090',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
+        const stubRes = handleStubDrawingFetch(input, init);
+        if (stubRes) return stubRes;
         const url = String(input);
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -505,6 +508,7 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
 
     const rail = wrapper.get('[data-testid="left-tool-rail"]');
     expect(rail.attributes('role')).toBe('toolbar');
@@ -699,6 +703,7 @@ describe('M3a Refactored Workbench App toolbar semantics & shortcut input-hijack
 
     // Non-toggle button on App omits aria-pressed.
     expect(appWrap.get('[data-testid="empty-open-btn"]').attributes('aria-pressed')).toBeUndefined();
+    await openStubDrawingInApp(appWrap);
     expect(appWrap.get('[data-testid="tool-fit"]').attributes('aria-pressed')).toBeUndefined();
 
     // Open LayerPanel via 'l', confirm repeated 'l' does not flicker it closed.

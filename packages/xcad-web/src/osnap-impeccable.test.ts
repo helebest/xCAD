@@ -15,6 +15,7 @@ import { mount } from '@vue/test-utils';
 import { nextTick } from 'vue';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import AppBottomTelemetryBar from './components/AppBottomTelemetryBar.vue';
 import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
@@ -25,7 +26,9 @@ import * as SnapOverlay from './snap-overlay';
 function createStubClient(): XCadClient {
   return new XCadClient({
     baseUrl: 'http://127.0.0.1:8090',
-    fetchImpl: async (input) => {
+    fetchImpl: async (input, init) => {
+      const stub = handleStubDrawingFetch(input, init);
+      if (stub) return stub;
       const url = String(input);
       if (url.endsWith('/api/v1/health')) {
         return new Response(JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }), {
@@ -283,6 +286,7 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
     const statusRow = wrapper.get('[data-testid="bottom-status-row"]');
     const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
     expect(statusRow.classes()).toContain('z-20');
@@ -328,9 +332,10 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
-
-    // Empty canvas starts in quiet standby on SnapControlCapsule
-    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('data-standby')).toBe('true');
+    // Empty workbench shields bottom-status-row; once a drawing is open, SnapControlCapsule mounts and tool-snap stays absent
+    expect(wrapper.find('[data-testid="bottom-status-row"]').exists()).toBe(false);
+    await openStubDrawingInApp(wrapper);
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('data-standby')).toBeUndefined();
     expect(wrapper.find('[data-testid="tool-snap"]').exists()).toBe(false);
 
     // 1. Open MeasureModePanel -> open bottom OSnap popover -> MeasureModePanel MUST remain open!
@@ -397,11 +402,12 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
     expect((wrapper.get('[data-testid="osnap-mode-endpoint"]').element as HTMLInputElement).checked).toBe(
       true,
     );
@@ -711,6 +717,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(appWrap);
     const barComp = appWrap.findComponent(AppBottomTelemetryBar);
     expect(barComp.props('hasRightPanelOpen')).toBe(false);
     await appWrap.get('[data-testid="tool-search"]').trigger('click');
@@ -874,6 +881,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-pressed')).toBe('false');
 
     // Shift+F3 toggles osnap-popover when searchPanel is closed
@@ -914,11 +922,11 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
       expect(wrapper.find('[data-testid="btn-osnap-restore-solo"]').exists()).toBe(true);
     });
     await wrapper.get('[data-testid="btn-osnap-restore-solo"]').trigger('click');
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
     await wrapper.get('[data-testid="btn-osnap-clear-all"]').trigger('click');
     expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('0/7');
     await wrapper.get('[data-testid="btn-osnap-restore-clear"]').trigger('click');
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
     await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
@@ -968,6 +976,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
 
     const reticle = wrapper.get('[data-testid="snap-reticle-canvas"]');
     expect(reticle.attributes('data-snap-picking-active')).toBe('false');
@@ -1243,6 +1252,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(appWrap);
     expect(appWrap.get('[data-testid="osnap-status-text"]').text()).toContain('仅·圆心');
 
     await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -1340,6 +1350,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(appWrap);
     const origWidth = window.innerWidth;
     try {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 680 });

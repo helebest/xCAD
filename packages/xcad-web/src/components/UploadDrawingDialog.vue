@@ -41,11 +41,17 @@ export interface UploadFileOutcome {
 
 export type UploadFileHandlerResult = DrawingDetailDto | UploadFileOutcome;
 
-const props = defineProps<{
-  open: boolean;
-  uploadFile: (file: File, companionRasters: File[]) => Promise<UploadFileHandlerResult>;
-  initialFiles?: readonly File[];
-}>();
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    uploadFile: (file: File, companionRasters: File[]) => Promise<UploadFileHandlerResult>;
+    initialFiles?: readonly File[];
+    sourceView?: 'library' | 'workbench';
+  }>(),
+  {
+    sourceView: 'library',
+  },
+);
 
 const emit = defineEmits<{
   close: [];
@@ -53,6 +59,7 @@ const emit = defineEmits<{
   openUploaded: [detail: DrawingDetailDto];
   cancelUpload: [];
   consumedInitialFiles: [];
+  goLibrary: [];
 }>();
 
 let entrySeq = 0;
@@ -431,6 +438,12 @@ function handleOpenFirstUploaded(): void {
   emit('openUploaded', first);
   emit('close');
 }
+
+function handleGoLibrary(): void {
+  if (isUploading.value) return;
+  emit('goLibrary');
+  emit('close');
+}
 </script>
 
 <template>
@@ -610,6 +623,16 @@ function handleOpenFirstUploaded(): void {
         <div class="flex flex-wrap items-center gap-2">
           <template v-if="doneCount > 0 && !isUploading && validCadEntries.length === 0">
             <Button
+              v-if="sourceView === 'workbench'"
+              variant="outline"
+              size="md"
+              data-testid="btn-go-library"
+              @click="handleGoLibrary"
+            >
+              前往图纸库
+            </Button>
+            <Button
+              v-else
               variant="outline"
               size="md"
               data-testid="btn-stay-in-library"
@@ -623,12 +646,21 @@ function handleOpenFirstUploaded(): void {
               data-testid="btn-open-first-uploaded"
               @click="handleOpenFirstUploaded"
             >
-              打开首张图纸进入审阅台
+              {{ sourceView === 'workbench' ? '立即打开审阅' : '打开首张图纸进入审阅台' }}
             </Button>
           </template>
           <template v-else>
             <Button
-              v-if="doneCount > 0 && !isUploading"
+              v-if="doneCount > 0 && !isUploading && sourceView === 'workbench'"
+              variant="outline"
+              size="md"
+              data-testid="btn-go-library"
+              @click="handleGoLibrary"
+            >
+              前往图纸库
+            </Button>
+            <Button
+              v-else-if="doneCount > 0 && !isUploading"
               variant="outline"
               size="md"
               data-testid="btn-stay-in-library"

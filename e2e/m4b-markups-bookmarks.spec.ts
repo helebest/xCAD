@@ -325,6 +325,8 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.goto('/?view=workbench');
+    await uploadFixture(page, 'm4b_mobile_rail.dxf', buildM4bModelAndPaperDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     const rail = page.getByTestId('left-tool-rail');
     await expect(rail).toBeVisible();
     await expect(rail.locator('button')).toHaveCount(8);

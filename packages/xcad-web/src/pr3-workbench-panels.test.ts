@@ -18,11 +18,14 @@ import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import { computeMeasureUnitEquivalents } from './lib/measure-equivalents';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 
 function createStubClient(): XCadClient {
   return new XCadClient({
     baseUrl: 'http://127.0.0.1:8090',
-    fetchImpl: async (input) => {
+    fetchImpl: async (input, init) => {
+      const stubRes = handleStubDrawingFetch(input, init);
+      if (stubRes) return stubRes;
       const url = String(input);
       if (url.endsWith('/api/v1/health')) {
         return new Response(
@@ -475,6 +478,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: { client, initialView: 'workbench' },
         attachTo: document.body,
       });
+      await openStubDrawingInApp(wrapper);
 
       // 1. Open DisplaySettingsPanel -> non-blocking aside
       await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
@@ -834,6 +838,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: { client, initialView: 'workbench' },
         attachTo: document.body,
       });
+      await openStubDrawingInApp(wrapper);
 
       // Enter Measure mode -> open LayerPanel on top
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');

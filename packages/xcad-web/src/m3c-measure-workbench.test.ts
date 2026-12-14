@@ -9,6 +9,7 @@ import { mount } from '@vue/test-utils';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
@@ -369,7 +370,9 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
   function createStubClient(): XCadClient {
     return new XCadClient({
       baseUrl: 'http://stub.local',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
+        const stub = handleStubDrawingFetch(input, init);
+        if (stub) return stub;
         const url = String(input);
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -388,6 +391,7 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(wrapper);
 
     expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
     const measureBtn = wrapper.get('[data-testid="tool-measure"]');
@@ -531,6 +535,7 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    await openStubDrawingInApp(app);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
     await nextTick();
     await app.get('[data-testid="btn-measure-calibration"]').trigger('click');

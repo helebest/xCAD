@@ -1,4 +1,5 @@
 <script lang="ts">
+import { normalizeEmbedOrigin } from '@xcad/sdk';
 import type { ActiveAppView } from './components/AppTopbar.vue';
 
 export interface ResolveInitialActiveViewOptions {
@@ -27,7 +28,7 @@ export function resolveInitialActiveView(
   if ((params.get('docId')?.trim() ?? '').length > 0) {
     return 'workbench';
   }
-  if ((params.get('parentOrigin')?.trim() ?? '').length > 0) {
+  if (normalizeEmbedOrigin(params.get('parentOrigin')) !== null) {
     return 'workbench';
   }
 
@@ -49,11 +50,13 @@ export function resolveInitialActiveView(
 
 <script setup lang="ts">
 import {
+  RiAddLine,
   RiCloseLine,
   RiErrorWarningLine,
   RiFileList2Line,
   RiFolderOpenLine,
   RiImageAddLine,
+  RiRefreshLine,
 } from '@remixicon/vue';
 import {
   AnnotationConflictError,
@@ -873,6 +876,7 @@ const resolvedTheme = computed<BackgroundTheme>(() =>
 const activeDrawing = computed<DrawingDetailDto | null>(
   () => drawings.value.find((d) => d.docId === activeDocId.value) ?? null,
 );
+const hasActiveDrawing = computed<boolean>(() => Boolean(activeDrawing.value));
 
 const activeLayout = computed<LayoutDto | null>(
   () => activeDrawing.value?.layouts.find((l) => l.layoutId === activeLayoutId.value) ?? null,
@@ -6093,6 +6097,24 @@ async function closeDrawing(docId: string): Promise<void> {
     cameraViewBounds.value = null;
     tileProgress.value = null;
     resetSearchForSceneChange();
+    if (contextMenu.value.open) {
+      closeContextMenu();
+    }
+    snapPopoverOpen.value = false;
+    if (measureActive.value || measureLedgerOpen.value) {
+      exitMeasureMode();
+    }
+    if (markupActive.value || markupListOpen.value) {
+      exitMarkupMode();
+    }
+    if (compareMode.value !== 'none' || comparePanelOpen.value || registrationWizard.value?.active) {
+      handleExitCompareOverlay();
+    }
+    activeWorkbenchPanel.value = null;
+    activeTool.value = 'pan';
+    if (viewer && !viewer.isDisposed()) {
+      viewer.setTool('pan');
+    }
     return;
   }
 
@@ -7039,6 +7061,9 @@ async function handleToggleFullscreen(): Promise<void> {
 
 function handleCanvasContextMenu(ev: MouseEvent): void {
   ev.preventDefault();
+  if (activeView.value !== 'workbench' || !hasActiveDrawing.value) {
+    return;
+  }
   if (twoPointCalActive.value) {
     clearTwoPointCalState();
     measureCalibrationOpen.value = true;
@@ -7078,8 +7103,9 @@ function handleWindowBlur(): void {
 }
 
 function handleWindowKeyDown(ev: KeyboardEvent): void {
-  // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view.
-  if (activeView.value !== 'workbench') {
+  // Shield all workbench shortcuts (Ctrl+Z/Y, Ctrl+P, Ctrl+F, F3, single-key CAD tools) when in 图纸库 view
+  // or when 审阅台 has no active drawing loaded yet.
+  if (activeView.value !== 'workbench' || !hasActiveDrawing.value) {
     if (ev.key === 'Escape' && !ev.defaultPrevented && !hasOpenModalDialog()) {
       if (settingsOpen.value) {
         ev.preventDefault();
@@ -8704,15 +8730,30 @@ onUnmounted(() => {
         aria-hidden="true"
       ></div>
 
+      <!-- Centered cold-load indicator when workbench has no active drawing yet -->
+      <div
+        v-if="activeView === 'workbench' && !hasActiveDrawing && isLoadingDrawing"
+        class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] inline-flex items-center gap-2.5 px-5 py-3.5 bg-surface backdrop-blur-md border border-border rounded-lg shadow-window text-body text-foreground"
+        role="status"
+        aria-live="polite"
+        data-testid="loading-indicator"
+      >
+        <RiRefreshLine
+          class="w-[18px] h-[18px] text-text-secondary animate-spin motion-reduce:animate-none shrink-0"
+          aria-hidden="true"
+        />
+        <span>正在加载图纸…</span>
+      </div>
+
       <!-- Subtle empty-state onboarding capsule when no drawing is open -->
       <div
-        v-if="activeView === 'workbench' && !activeDrawing && !isLoadingDrawing"
+        v-if="activeView === 'workbench' && !hasActiveDrawing && !isLoadingDrawing"
         class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-[15] flex flex-col items-center gap-3 px-6 py-5 max-w-[calc(100vw-32px)] text-center bg-surface backdrop-blur-md border border-border rounded-lg shadow-window"
         data-testid="empty-prompt"
       >
         <XCadLogo variant="stacked" :size="52" />
         <div class="flex flex-col items-center gap-1">
-          <p class="m-0 text-section font-medium text-foreground">打开 DWG、DXF、DWS 或 DWT 图纸开始浏览</p>
+          <p class="m-0 text-section font-medium text-foreground">添加 DWG、DXF、DWS 或 DWT 图纸开始审阅</p>
           <p class="m-0 text-body text-text-secondary">
             支持多图批量拖入、关联光栅配图、渐进瓦片加载与全文文字检索
           </p>
@@ -8725,10 +8766,10 @@ onUnmounted(() => {
             variant="primary"
             size="lg"
             data-testid="empty-open-btn"
-            @click="triggerFileDialog(false)"
+            @click="handleOpenUploadDialog"
           >
-            <RiFolderOpenLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span>打开图纸</span>
+            <RiAddLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span>添加图纸</span>
           </Button>
           <Button
             variant="outline"
@@ -8777,6 +8818,7 @@ onUnmounted(() => {
       :compare-panel-open="comparePanelOpen"
       :print-active="printDialogOpen || printCropActive"
       :settings-open="settingsOpen"
+      :show-workbench-tools="hasActiveDrawing"
       :auth-mode="authMode"
       :user-name="reviewerName"
       :user-role="reviewerRole"
@@ -8835,11 +8877,13 @@ onUnmounted(() => {
       :open="uploadDialogOpen"
       :upload-file="handleUploadSingleFromDialog"
       :initial-files="pendingUploadDialogFiles"
+      :source-view="activeView"
       @close="
         uploadDialogOpen = false;
         pendingUploadDialogFiles = [];
       "
       @consumed-initial-files="pendingUploadDialogFiles = []"
+      @go-library="handleSetActiveView('library')"
       @uploaded="handleDialogUploaded"
       @open-uploaded="handleOpenUploadedFromDialog"
       @cancel-upload="handleCancelActiveUploadDialog"
@@ -8976,7 +9020,7 @@ onUnmounted(() => {
 
     <!-- v2.0.0 Left Floating Vertical Tool Rail (8 core entries) -->
     <AppLeftToolRail
-      v-if="activeView === 'workbench'"
+      v-if="activeView === 'workbench' && hasActiveDrawing"
       :is-fullscreen="isFullscreen"
       :active-tool="activeTool"
       :measure-active="measureActive"
@@ -9019,7 +9063,7 @@ onUnmounted(() => {
 
     <!-- v2.0.0 Bottom Floating Telemetry + OSnap Capsule Row -->
     <AppBottomTelemetryBar
-      v-if="activeView === 'workbench'"
+      v-if="activeView === 'workbench' && hasActiveDrawing"
       :coord-text="statusCoordText"
       :space-badge="statusSpaceBadge"
       :active-snap-label="activeSnapLabel"

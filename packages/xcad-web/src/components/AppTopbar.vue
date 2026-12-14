@@ -33,6 +33,7 @@ const props = withDefaults(
     comparePanelOpen?: boolean;
     printActive?: boolean;
     settingsOpen?: boolean;
+    showWorkbenchTools?: boolean;
     authMode: 'open' | 'bearer' | string;
     userName: string;
     userRole: ReviewerRole;
@@ -52,6 +53,7 @@ const props = withDefaults(
     comparePanelOpen: false,
     printActive: false,
     settingsOpen: false,
+    showWorkbenchTools: true,
   },
 );
 
@@ -404,57 +406,59 @@ onUnmounted(() => {
     <div class="flex items-center gap-2 shrink-0 max-[640px]:gap-1.5">
       <template v-if="activeView === 'workbench'">
         <FloatingToolbar :capsule="false" label="审阅台顶栏工具" class="gap-1.5">
-          <Button
-            variant="outline"
-            active-tone="neutral"
-            size="md"
-            :pressed="layerPanelOpen"
-            aria-label="图层管理"
-            :aria-expanded="layerPanelOpen"
-            class="h-8 min-h-8 px-2.5 py-0 leading-none"
-            data-testid="btn-layer-manager"
-            @click="emit('toggleLayers')"
-          >
-            <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span class="max-[1200px]:hidden leading-none">图层</span>
-            <span
-              class="font-mono text-control leading-none tabular-nums text-current opacity-80"
-              data-testid="layer-count-badge"
+          <template v-if="showWorkbenchTools">
+            <Button
+              variant="outline"
+              active-tone="neutral"
+              size="md"
+              :pressed="layerPanelOpen"
+              aria-label="图层管理"
+              :aria-expanded="layerPanelOpen"
+              class="h-8 min-h-8 px-2.5 py-0 leading-none"
+              data-testid="btn-layer-manager"
+              @click="emit('toggleLayers')"
             >
-              {{ visibleLayerCount }}/{{ totalLayerCount }}
-            </span>
-          </Button>
+              <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+              <span class="max-[1200px]:hidden leading-none">图层</span>
+              <span
+                class="font-mono text-control leading-none tabular-nums text-current opacity-80"
+                data-testid="layer-count-badge"
+              >
+                {{ visibleLayerCount }}/{{ totalLayerCount }}
+              </span>
+            </Button>
 
-          <Button
-            variant="outline"
-            active-tone="neutral"
-            size="md"
-            :pressed="compareActive"
-            aria-label="版本对比"
-            :aria-expanded="comparePanelOpen"
-            class="h-8 min-h-8 px-2.5 py-0 leading-none"
-            data-testid="btn-compare-drawings"
-            @click="emit('toggleCompare')"
-          >
-            <RiSplitCellsHorizontal class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span class="max-[1200px]:hidden leading-none">版本对比</span>
-          </Button>
+            <Button
+              variant="outline"
+              active-tone="neutral"
+              size="md"
+              :pressed="compareActive"
+              aria-label="版本对比"
+              :aria-expanded="comparePanelOpen"
+              class="h-8 min-h-8 px-2.5 py-0 leading-none"
+              data-testid="btn-compare-drawings"
+              @click="emit('toggleCompare')"
+            >
+              <RiSplitCellsHorizontal class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+              <span class="max-[1200px]:hidden leading-none">版本对比</span>
+            </Button>
 
-          <ToolbarSeparator />
+            <ToolbarSeparator />
 
-          <Button
-            variant="outline"
-            active-tone="neutral"
-            size="md"
-            :pressed="printActive"
-            aria-label="导出打印"
-            class="h-8 min-h-8 px-2.5 py-0 leading-none"
-            data-testid="btn-export-print"
-            @click="emit('openPrint')"
-          >
-            <RiPrinterLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span class="max-[1200px]:hidden leading-none">导出打印</span>
-          </Button>
+            <Button
+              variant="outline"
+              active-tone="neutral"
+              size="md"
+              :pressed="printActive"
+              aria-label="导出打印"
+              class="h-8 min-h-8 px-2.5 py-0 leading-none"
+              data-testid="btn-export-print"
+              @click="emit('openPrint')"
+            >
+              <RiPrinterLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+              <span class="max-[1200px]:hidden leading-none">导出打印</span>
+            </Button>
+          </template>
 
           <Button
             variant="outline"
