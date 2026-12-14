@@ -118,8 +118,7 @@ function handleApply(): void {
     <!-- Bearer mode: locked signed identity read-only -->
     <div
       v-if="isBearerLocked"
-      class="inline-flex items-center gap-1.5 min-h-8 px-2.5 py-1 bg-surface border border-border rounded-sm text-control text-foreground"
-      :title="`已签名锁定身份：${userName}（${roleLabel}）· 协同状态：${connectionStateLabel}`"
+      class="inline-flex items-center gap-1.5 h-8 min-h-8 px-2.5 py-0 bg-surface border border-border rounded-sm text-control leading-none text-foreground"
       :aria-label="`已签名锁定身份：${userName}（${roleLabel}），协同${connectionStateLabel}`"
       data-testid="reviewer-identity-locked"
     >
@@ -130,18 +129,25 @@ function handleApply(): void {
         data-testid="reviewer-connection-dot"
       ></span>
       <RiLockLine class="w-[14px] h-[14px] text-text-secondary shrink-0" aria-hidden="true" />
-      <span class="max-w-[96px] truncate font-medium max-[640px]:hidden" data-testid="reviewer-identity-name">
+      <span
+        class="max-w-[96px] truncate py-0.5 font-medium leading-none max-[640px]:hidden"
+        data-testid="reviewer-identity-name"
+      >
         {{ userName }}
       </span>
-      <Badge class="max-[640px]:hidden" data-testid="reviewer-identity-role">{{ roleLabel }}</Badge>
+      <Badge
+        class="text-control leading-none max-[640px]:hidden"
+        data-testid="reviewer-identity-role"
+      >
+        {{ roleLabel }}
+      </Badge>
       <span
         v-if="peerCount > 0"
-        class="inline-flex items-center gap-0.5 text-meta font-mono tabular-nums text-status-success shrink-0"
-        :title="`当前布局在线协作者 ${peerCount + 1} 人`"
+        class="inline-flex items-center gap-0.5 text-control leading-none font-mono tabular-nums text-status-success shrink-0"
         data-testid="collab-peer-count"
       >
         <RiGroupLine class="w-3 h-3 shrink-0" aria-hidden="true" />
-        <span>{{ peerCount + 1 }}</span>
+        <span class="leading-none">{{ peerCount + 1 }}</span>
       </span>
     </div>
 
@@ -153,9 +159,8 @@ function handleApply(): void {
           active-tone="neutral"
           size="md"
           :aria-expanded="open"
-          :title="`审图身份：${userName}（${roleLabel}）· 协同状态：${connectionStateLabel}`"
           :aria-label="`审图人员身份设置：${userName}（${roleLabel}），协同${connectionStateLabel}`"
-          class="min-h-8 px-2.5 py-1 gap-1.5 bg-surface border-border text-foreground hover:bg-surface-container rounded-sm"
+          class="h-8 min-h-8 px-2.5 py-0 gap-1.5 bg-surface border-border text-foreground hover:bg-surface-container rounded-sm leading-none"
           data-testid="btn-reviewer-identity"
         >
           <span
@@ -165,17 +170,25 @@ function handleApply(): void {
             data-testid="reviewer-connection-dot"
           ></span>
           <RiUser3Line class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-w-[84px] truncate font-medium max-[640px]:hidden" data-testid="reviewer-identity-name">
+          <span
+            class="max-w-[84px] truncate py-0.5 font-medium leading-none max-[640px]:hidden"
+            data-testid="reviewer-identity-name"
+          >
             {{ userName }}
           </span>
-          <Badge class="max-[640px]:hidden" data-testid="reviewer-identity-role">{{ roleLabel }}</Badge>
+          <Badge
+            class="text-control leading-none max-[640px]:hidden"
+            data-testid="reviewer-identity-role"
+          >
+            {{ roleLabel }}
+          </Badge>
           <span
             v-if="peerCount > 0"
-            class="inline-flex items-center gap-0.5 text-meta font-mono tabular-nums text-status-success shrink-0"
+            class="inline-flex items-center gap-0.5 text-control leading-none font-mono tabular-nums text-status-success shrink-0"
             data-testid="collab-peer-count"
           >
             <RiGroupLine class="w-3 h-3 shrink-0" aria-hidden="true" />
-            <span>{{ peerCount + 1 }}</span>
+            <span class="leading-none">{{ peerCount + 1 }}</span>
           </span>
         </Button>
       </template>

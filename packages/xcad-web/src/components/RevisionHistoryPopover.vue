@@ -72,11 +72,10 @@ function formatRevTime(ms: number): string {
         :size="compact ? 'sm' : 'md'"
         :aria-expanded="open"
         aria-label="图纸历史版本"
-        title="查看历史版本或上传新版本"
         :class="
           compact
-            ? 'min-h-7 px-2 py-0.5 gap-1 rounded-sm border border-border bg-surface-container text-foreground hover:bg-surface-hover'
-            : 'min-h-8 px-2.5 py-1 gap-1.5'
+            ? 'h-7 min-h-7 px-2 py-0 gap-1 rounded-sm border border-border bg-surface-container text-foreground hover:bg-surface-hover leading-none'
+            : 'h-8 min-h-8 px-2.5 py-0 gap-1.5 leading-none'
         "
         data-testid="btn-revision-history"
       >
@@ -87,7 +86,7 @@ function formatRevTime(ms: number): string {
         />
         <Badge
           mono
-          :class="compact ? 'text-foreground' : undefined"
+          :class="compact ? 'text-control leading-none text-foreground' : 'leading-none'"
           data-testid="active-revision-badge"
         >
           V{{ activeRevNo ?? 1 }}

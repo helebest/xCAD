@@ -163,24 +163,40 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(layerBtnClasses).not.toContain('shadow-capsule');
 
       const countBadge = layerBtn.get('[data-testid="layer-count-badge"]');
+      expect(countBadge.classes()).toContain('text-control');
+      expect(countBadge.classes()).toContain('leading-none');
       expect(countBadge.classes()).toContain('text-current');
       expect(countBadge.classes()).toContain('opacity-80');
 
-      const printBtn = rightToolbar.get('[data-testid="btn-export-print"]');
-      await printBtn.trigger('focus');
-      await vi.waitFor(() => {
-        expect(wrapper.text()).toContain('导出与打印 (Ctrl+P)');
-      });
+      // Right zone: NO visual <Tooltip> or native title attributes (keep aria-label for screen readers)
+      for (const id of [
+        'btn-layer-manager',
+        'btn-compare-drawings',
+        'btn-export-print',
+        'btn-display-settings',
+      ]) {
+        const btn = rightToolbar.get(`[data-testid="${id}"]`);
+        expect(btn.attributes('title')).toBeUndefined();
+        expect(btn.attributes('aria-label')).toBeTruthy();
+        await btn.trigger('focus');
+      }
+      expect(wrapper.find('[role="tooltip"]').exists()).toBe(false);
 
-      // Switch to library view with active background drawing -> shows ready dot & tooltip + sole primary CTA
+      // Left zone: NO visual <Tooltip> or native title attributes (keep aria-label)
+      expect(homeBtn.attributes('title')).toBeUndefined();
+      expect(libTab.attributes('title')).toBeUndefined();
+      expect(wbTab.attributes('title')).toBeUndefined();
+      await homeBtn.trigger('focus');
+      expect(wrapper.find('[role="tooltip"]').exists()).toBe(false);
+
+      // Switch to library view with active background drawing -> shows ready dot & screen-reader aria-label, no visual tooltip + sole primary CTA
       await wrapper.setProps({ activeView: 'library' });
       expect(libTab.attributes('aria-current')).toBe('page');
       expect(wbTab.attributes('aria-current')).toBeUndefined();
       expect(wbTab.find('[data-testid="workbench-ready-dot"]').exists()).toBe(true);
+      expect(wbTab.attributes('aria-label')).toContain('floorplan-main.dwg');
       await wbTab.trigger('focus');
-      await vi.waitFor(() => {
-        expect(wrapper.text()).toContain('返回当前审阅：floorplan-main.dwg');
-      });
+      expect(wrapper.find('[role="tooltip"]').exists()).toBe(false);
 
       const addBtn = wrapper.get('[data-testid="btn-add-drawing"]');
       expect(addBtn.classes().join(' ')).toContain('bg-accent');
@@ -291,9 +307,11 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(infoClasses).toContain('2xl:max-w-[580px]');
 
       const titleEl = wrapper.get('[data-testid="active-drawing-title"]');
-      // Exact DOM textContent preserved with zero extra whitespace
+      // Exact DOM textContent preserved with zero extra whitespace and NO native title (prevents dual tooltip)
       expect(titleEl.text()).toBe(longTitle);
-      expect(titleEl.attributes('title')).toBe(longTitle);
+      expect(titleEl.attributes('title')).toBeUndefined();
+      expect(titleEl.classes()).toContain('text-control');
+      expect(titleEl.classes()).toContain('leading-none');
 
       const spans = titleEl.findAll('span');
       expect(spans).toHaveLength(2);
@@ -303,7 +321,19 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(spans[1]!.text()).toBe('_A-102.dwg');
       expect(spans[0]!.text() + spans[1]!.text()).toBe(longTitle);
 
-      // Focus opens multi-line Tooltip with full filename
+      // When NOT truncated (scrollWidth <= clientWidth), focusing does NOT open a redundant tooltip
+      await titleEl.trigger('focus');
+      await flushPromises();
+      expect(wrapper.find('[role="tooltip"]').exists()).toBe(false);
+
+      // When genuinely truncated (head span scrollWidth > clientWidth), focusing opens single custom multi-line Tooltip
+      const headEl = spans[0]!.element as HTMLElement;
+      Object.defineProperty(headEl, 'clientWidth', { value: 110, configurable: true });
+      Object.defineProperty(headEl, 'scrollWidth', { value: 320, configurable: true });
+      window.dispatchEvent(new Event('resize'));
+      await flushPromises();
+
+      await titleEl.trigger('blur');
       await titleEl.trigger('focus');
       await vi.waitFor(() => {
         const tooltipContent = wrapper.find('[role="tooltip"]');
@@ -363,11 +393,16 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(classes).toContain('bg-surface-container');
       expect(classes).toContain('text-foreground');
       expect(classes).toContain('hover:bg-surface-hover');
-      expect(trigger.attributes('title')).toBe('查看历史版本或上传新版本');
+      expect(classes).toContain('leading-none');
+      // No native title attribute (prevents native tooltip clutter; keeps aria-label)
+      expect(trigger.attributes('title')).toBeUndefined();
+      expect(trigger.attributes('aria-label')).toBe('图纸历史版本');
 
       const badge = trigger.get('[data-testid="active-revision-badge"]');
       expect(badge.text()).toBe('V2');
       expect(badge.classes()).toContain('font-mono');
+      expect(badge.classes()).toContain('text-control');
+      expect(badge.classes()).toContain('leading-none');
       expect(trigger.find('svg').exists()).toBe(true);
 
       wrapper.unmount();
@@ -389,12 +424,17 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       const trigger = openWrap.get('[data-testid="btn-reviewer-identity"]');
       expect(trigger.classes()).toContain('min-h-8');
+      expect(trigger.classes()).toContain('h-8');
       expect(trigger.classes()).not.toContain('min-h-[38px]');
       expect(trigger.classes()).not.toContain('shadow-capsule');
       expect(trigger.attributes('aria-label')).toContain('未连接');
-      expect(trigger.attributes('title')).toContain('未连接');
-      expect(trigger.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
-        'max-[640px]:hidden',
+      expect(trigger.attributes('title')).toBeUndefined();
+      const openRoleBadge = trigger.get('[data-testid="reviewer-identity-role"]');
+      expect(openRoleBadge.classes()).toContain('max-[640px]:hidden');
+      expect(openRoleBadge.classes()).toContain('text-control');
+      expect(openRoleBadge.classes()).toContain('leading-none');
+      expect(trigger.get('[data-testid="reviewer-identity-name"]').classes()).toContain(
+        'leading-none',
       );
 
       // Open popover: simplified title, honest offline badge, muted short session id, radiogroup arrow roving
@@ -451,13 +491,21 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       const locked = bearerWrap.get('[data-testid="reviewer-identity-locked"]');
       expect(locked.classes()).toContain('min-h-8');
+      expect(locked.classes()).toContain('h-8');
       expect(locked.classes()).not.toContain('min-h-[38px]');
       expect(locked.classes()).not.toContain('shadow-capsule');
       expect(locked.find('[data-testid="reviewer-connection-dot"]').exists()).toBe(true);
-      expect(locked.attributes('title')).toContain('重连中…');
+      expect(locked.attributes('title')).toBeUndefined();
       expect(locked.attributes('aria-label')).toContain('重连中…');
+      expect(locked.get('[data-testid="collab-peer-count"]').attributes('title')).toBeUndefined();
       expect(locked.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
         'max-[640px]:hidden',
+      );
+      expect(locked.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
+        'text-control',
+      );
+      expect(locked.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
+        'leading-none',
       );
 
       bearerWrap.unmount();
@@ -572,10 +620,16 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       const switcher = wrapper.get('[data-testid="layout-switcher"]');
       expect(switcher.classes()).toContain('min-w-0');
       expect(switcher.classes()).toContain('shrink');
+      expect(switcher.classes()).toContain('h-8');
+      expect(switcher.classes()).not.toContain('p-0.5');
       const tablist = switcher.get('[role="tablist"]');
       expect(tablist.classes()).toContain('min-w-[84px]');
       expect(tablist.classes()).toContain('max-[480px]:min-w-0');
-      expect(tablist.classes()).toContain('p-0.5');
+      expect(tablist.classes()).toContain('px-0.5');
+      expect(tablist.classes()).not.toContain('p-0.5');
+      const firstTab = tablist.get('[role="tab"]');
+      expect(firstTab.classes()).toContain('h-[26px]');
+      expect(firstTab.classes()).toContain('leading-none');
 
       const titleEl = wrapper.get('[data-testid="active-drawing-title"]');
       expect(titleEl.classes()).toContain('overflow-hidden');

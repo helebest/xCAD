@@ -68,21 +68,27 @@ const emit = defineEmits<{
 
 const topbarRef = ref<HTMLElement | null>(null);
 const layoutTablistRef = ref<HTMLElement | null>(null);
+const drawingTitleRef = ref<HTMLElement | null>(null);
+const drawingTitleHeadRef = ref<HTMLElement | null>(null);
+const drawingTitleTailRef = ref<HTMLElement | null>(null);
+const drawingTitleSingleRef = ref<HTMLElement | null>(null);
+const isTitleTruncated = ref(false);
 const layoutOverflow = ref(false);
 const canScrollLayoutPrev = ref(false);
 const canScrollLayoutNext = ref(false);
 
 let topbarResizeObserver: ResizeObserver | null = null;
 let layoutResizeObserver: ResizeObserver | null = null;
+let titleResizeObserver: ResizeObserver | null = null;
 
 const hasBackgroundDrawing = computed(
   () => props.activeView === 'library' && Boolean(props.activeDrawingTitle),
 );
 
-const workbenchNavTooltip = computed(() =>
+const workbenchNavAriaLabel = computed(() =>
   hasBackgroundDrawing.value
-    ? `返回当前审阅：${props.activeDrawingTitle}`
-    : '切换至审阅台',
+    ? `审阅台（返回当前审阅：${props.activeDrawingTitle}）`
+    : undefined,
 );
 
 const LONG_TITLE_THRESHOLD = 22;
@@ -121,6 +127,22 @@ function syncTopbarOffset(): void {
       `${Math.ceil(rect.bottom + 12)}px`,
     );
   }
+}
+
+function syncTitleTruncation(): void {
+  const titleEl = drawingTitleRef.value;
+  if (!titleEl) {
+    isTitleTruncated.value = false;
+    return;
+  }
+  const headEl = drawingTitleHeadRef.value;
+  const tailEl = drawingTitleTailRef.value;
+  const singleEl = drawingTitleSingleRef.value;
+  isTitleTruncated.value =
+    titleEl.scrollWidth - titleEl.clientWidth > 1 ||
+    Boolean(headEl && headEl.scrollWidth - headEl.clientWidth > 1) ||
+    Boolean(tailEl && tailEl.scrollWidth - tailEl.clientWidth > 1) ||
+    Boolean(singleEl && singleEl.scrollWidth - singleEl.clientWidth > 1);
 }
 
 function syncLayoutOverflow(): void {
@@ -197,9 +219,22 @@ function observeLayoutTablist(): void {
   syncLayoutOverflow();
 }
 
+function observeDrawingTitle(): void {
+  titleResizeObserver?.disconnect();
+  titleResizeObserver = null;
+  if (typeof ResizeObserver !== 'undefined' && drawingTitleRef.value) {
+    titleResizeObserver = new ResizeObserver(() => {
+      syncTitleTruncation();
+    });
+    titleResizeObserver.observe(drawingTitleRef.value);
+  }
+  syncTitleTruncation();
+}
+
 function handleWindowResize(): void {
   syncTopbarOffset();
   syncLayoutOverflow();
+  syncTitleTruncation();
 }
 
 watch(
@@ -212,9 +247,19 @@ watch(
   },
 );
 
+watch(
+  () => [props.activeView, props.activeDrawingTitle, drawingTitleRef.value],
+  () => {
+    void nextTick(() => {
+      observeDrawingTitle();
+    });
+  },
+);
+
 onMounted(() => {
   syncTopbarOffset();
   observeLayoutTablist();
+  observeDrawingTitle();
   if (typeof ResizeObserver !== 'undefined' && topbarRef.value) {
     topbarResizeObserver = new ResizeObserver(() => {
       syncTopbarOffset();
@@ -231,6 +276,8 @@ onUnmounted(() => {
   topbarResizeObserver = null;
   layoutResizeObserver?.disconnect();
   layoutResizeObserver = null;
+  titleResizeObserver?.disconnect();
+  titleResizeObserver = null;
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', handleWindowResize);
   }
@@ -248,17 +295,15 @@ onUnmounted(() => {
   >
     <!-- Left Zone: Clickable Brand Lockup + Primary View Navigation -->
     <div class="flex items-center gap-2 shrink-0">
-      <Tooltip text="返回图纸库">
-        <button
-          type="button"
-          class="inline-flex items-center px-1 py-0.5 rounded-sm border-0 bg-transparent cursor-pointer hover:bg-surface-hover transition-colors duration-150 ease-out shrink-0"
-          aria-label="返回图纸库"
-          data-testid="btn-topbar-home"
-          @click="emit('update:activeView', 'library')"
-        >
-          <XCadLogo variant="horizontal" :size="22" />
-        </button>
-      </Tooltip>
+      <button
+        type="button"
+        class="inline-flex items-center h-8 px-1 py-0 rounded-sm border-0 bg-transparent cursor-pointer hover:bg-surface-hover transition-colors duration-150 ease-out shrink-0"
+        aria-label="返回图纸库"
+        data-testid="btn-topbar-home"
+        @click="emit('update:activeView', 'library')"
+      >
+        <XCadLogo variant="horizontal" :size="22" />
+      </button>
 
       <ToolbarSeparator />
 
@@ -269,33 +314,32 @@ onUnmounted(() => {
           size="md"
           :pressed="activeView === 'library'"
           :aria-current="activeView === 'library' ? 'page' : undefined"
-          class="min-h-8 px-2.5 shrink-0"
+          class="h-8 min-h-8 px-2.5 py-0 leading-none shrink-0"
           data-testid="nav-tab-library"
           @click="emit('update:activeView', 'library')"
         >
-          图纸库
+          <span class="leading-none">图纸库</span>
         </Button>
 
-        <Tooltip :text="workbenchNavTooltip">
-          <Button
-            variant="ghost"
-            active-tone="neutral"
-            size="md"
-            :pressed="activeView === 'workbench'"
-            :aria-current="activeView === 'workbench' ? 'page' : undefined"
-            class="min-h-8 px-2.5 shrink-0"
-            data-testid="nav-tab-workbench"
-            @click="emit('update:activeView', 'workbench')"
-          >
-            <span>审阅台</span>
-            <span
-              v-if="hasBackgroundDrawing"
-              class="w-1.5 h-1.5 rounded-sm bg-text-secondary shrink-0"
-              aria-hidden="true"
-              data-testid="workbench-ready-dot"
-            ></span>
-          </Button>
-        </Tooltip>
+        <Button
+          variant="ghost"
+          active-tone="neutral"
+          size="md"
+          :pressed="activeView === 'workbench'"
+          :aria-current="activeView === 'workbench' ? 'page' : undefined"
+          :aria-label="workbenchNavAriaLabel"
+          class="h-8 min-h-8 px-2.5 py-0 leading-none shrink-0"
+          data-testid="nav-tab-workbench"
+          @click="emit('update:activeView', 'workbench')"
+        >
+          <span class="leading-none">审阅台</span>
+          <span
+            v-if="hasBackgroundDrawing"
+            class="w-1.5 h-1.5 rounded-sm bg-text-secondary shrink-0"
+            aria-hidden="true"
+            data-testid="workbench-ready-dot"
+          ></span>
+        </Button>
       </nav>
     </div>
 
@@ -306,30 +350,39 @@ onUnmounted(() => {
     >
       <div
         v-if="activeDrawingTitle"
-        class="inline-flex items-center gap-1.5 min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px] max-[860px]:max-w-full shrink"
+        class="inline-flex items-center gap-1.5 h-8 min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px] max-[860px]:max-w-full shrink"
         data-testid="active-drawing-info"
       >
         <Tooltip
           :text="activeDrawingTitle"
+          :disabled="!isTitleTruncated"
           content-class="max-w-[420px] whitespace-normal break-all"
         >
           <span
+            ref="drawingTitleRef"
             tabindex="0"
-            class="inline-flex items-center min-w-0 max-w-full overflow-hidden text-control font-medium text-foreground cursor-default rounded-sm"
-            :title="activeDrawingTitle"
+            class="inline-flex items-center min-w-0 max-w-full overflow-hidden text-control leading-none font-medium text-foreground cursor-default rounded-sm"
             data-testid="active-drawing-title"
-          ><template v-if="splitDrawingTitle"><span class="truncate min-w-0">{{ splitDrawingTitle.head }}</span><span class="shrink-0 max-w-full truncate">{{ splitDrawingTitle.tail }}</span></template><span v-else class="truncate min-w-0">{{ activeDrawingTitle }}</span></span>
+            @mouseenter="syncTitleTruncation"
+            @focusin="syncTitleTruncation"
+          ><template v-if="splitDrawingTitle"><span ref="drawingTitleHeadRef" class="truncate min-w-0 py-0.5 leading-none">{{ splitDrawingTitle.head }}</span><span ref="drawingTitleTailRef" class="shrink-0 max-w-full truncate py-0.5 leading-none">{{ splitDrawingTitle.tail }}</span></template><span v-else ref="drawingTitleSingleRef" class="truncate min-w-0 py-0.5 leading-none">{{ activeDrawingTitle }}</span></span>
         </Tooltip>
         <span class="shrink-0 inline-flex items-center">
           <slot name="revision-badge">
-            <Badge mono data-testid="active-drawing-version">V{{ activeDrawingRevNo ?? 1 }}</Badge>
+            <Badge
+              mono
+              class="text-control leading-none"
+              data-testid="active-drawing-version"
+            >
+              V{{ activeDrawingRevNo ?? 1 }}
+            </Badge>
           </slot>
         </span>
       </div>
 
       <div
         v-if="(layouts?.length ?? 0) > 0"
-        class="inline-flex items-center min-w-0 shrink rounded-md border border-border bg-surface-dim p-0.5 max-w-[min(360px,calc(100vw-160px))] max-[860px]:max-w-full"
+        class="inline-flex items-center h-8 px-0.5 min-w-0 shrink rounded-md border border-border bg-surface-dim max-w-[min(360px,calc(100vw-160px))] max-[860px]:max-w-full"
         data-testid="layout-switcher"
       >
         <button
@@ -348,7 +401,7 @@ onUnmounted(() => {
           ref="layoutTablistRef"
           role="tablist"
           aria-label="模型与布局切换"
-          class="layout-capsule inline-flex items-center gap-0.5 min-w-[84px] max-[480px]:min-w-0 p-0.5 overflow-x-auto"
+          class="layout-capsule inline-flex items-center gap-0.5 h-full min-w-[84px] max-[480px]:min-w-0 px-0.5 overflow-x-auto"
           @scroll="syncLayoutOverflow"
           @keydown="handleLayoutKeyDown"
         >
@@ -362,7 +415,7 @@ onUnmounted(() => {
             :aria-selected="lay.layoutId === activeLayoutId ? 'true' : 'false'"
             :tabindex="isActiveLayoutTab(lay, idx) ? 0 : -1"
             :data-testid="`layout-btn-${lay.name}`"
-            class="min-h-7 px-2.5 text-control shrink-0"
+            class="h-[26px] min-h-0 px-2.5 py-0 text-control leading-none shrink-0"
             @click="emit('selectLayout', lay)"
           >
             {{ lay.name }}
@@ -387,80 +440,72 @@ onUnmounted(() => {
     <div class="flex items-center gap-2 shrink-0 max-[640px]:gap-1.5">
       <template v-if="activeView === 'workbench'">
         <FloatingToolbar :capsule="false" label="审阅台顶栏工具" class="gap-1.5">
-          <Tooltip text="图层管理">
-            <Button
-              variant="outline"
-              active-tone="neutral"
-              size="md"
-              :pressed="layerPanelOpen"
-              aria-label="图层管理"
-              :aria-expanded="layerPanelOpen"
-              class="min-h-8 px-2.5 py-1"
-              data-testid="btn-layer-manager"
-              @click="emit('toggleLayers')"
+          <Button
+            variant="outline"
+            active-tone="neutral"
+            size="md"
+            :pressed="layerPanelOpen"
+            aria-label="图层管理"
+            :aria-expanded="layerPanelOpen"
+            class="h-8 min-h-8 px-2.5 py-0 leading-none"
+            data-testid="btn-layer-manager"
+            @click="emit('toggleLayers')"
+          >
+            <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span class="max-[1200px]:hidden leading-none">图层</span>
+            <span
+              class="font-mono text-control leading-none tabular-nums text-current opacity-80"
+              data-testid="layer-count-badge"
             >
-              <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-              <span class="max-[1200px]:hidden">图层</span>
-              <span
-                class="font-mono text-meta tabular-nums text-current opacity-80"
-                data-testid="layer-count-badge"
-              >
-                {{ visibleLayerCount }}/{{ totalLayerCount }}
-              </span>
-            </Button>
-          </Tooltip>
+              {{ visibleLayerCount }}/{{ totalLayerCount }}
+            </span>
+          </Button>
 
-          <Tooltip text="版本对比">
-            <Button
-              variant="outline"
-              active-tone="neutral"
-              size="md"
-              :pressed="compareActive"
-              aria-label="版本对比"
-              :aria-expanded="comparePanelOpen"
-              class="min-h-8 px-2.5 py-1"
-              data-testid="btn-compare-drawings"
-              @click="emit('toggleCompare')"
-            >
-              <RiSplitCellsHorizontal class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-              <span class="max-[1200px]:hidden">版本对比</span>
-            </Button>
-          </Tooltip>
+          <Button
+            variant="outline"
+            active-tone="neutral"
+            size="md"
+            :pressed="compareActive"
+            aria-label="版本对比"
+            :aria-expanded="comparePanelOpen"
+            class="h-8 min-h-8 px-2.5 py-0 leading-none"
+            data-testid="btn-compare-drawings"
+            @click="emit('toggleCompare')"
+          >
+            <RiSplitCellsHorizontal class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span class="max-[1200px]:hidden leading-none">版本对比</span>
+          </Button>
 
           <ToolbarSeparator />
 
-          <Tooltip text="导出与打印 (Ctrl+P)">
-            <Button
-              variant="outline"
-              active-tone="neutral"
-              size="md"
-              :pressed="printActive"
-              aria-label="导出打印"
-              class="min-h-8 px-2.5 py-1"
-              data-testid="btn-export-print"
-              @click="emit('openPrint')"
-            >
-              <RiPrinterLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-              <span class="max-[1200px]:hidden">导出打印</span>
-            </Button>
-          </Tooltip>
+          <Button
+            variant="outline"
+            active-tone="neutral"
+            size="md"
+            :pressed="printActive"
+            aria-label="导出打印"
+            class="h-8 min-h-8 px-2.5 py-0 leading-none"
+            data-testid="btn-export-print"
+            @click="emit('openPrint')"
+          >
+            <RiPrinterLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span class="max-[1200px]:hidden leading-none">导出打印</span>
+          </Button>
 
-          <Tooltip text="显示设置">
-            <Button
-              variant="outline"
-              active-tone="neutral"
-              size="md"
-              :pressed="settingsOpen"
-              aria-label="显示设置"
-              :aria-expanded="settingsOpen"
-              class="min-h-8 px-2.5 py-1"
-              data-testid="btn-display-settings"
-              @click="emit('openSettings')"
-            >
-              <RiEqualizerLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-              <span class="max-[1200px]:hidden">显示设置</span>
-            </Button>
-          </Tooltip>
+          <Button
+            variant="outline"
+            active-tone="neutral"
+            size="md"
+            :pressed="settingsOpen"
+            aria-label="显示设置"
+            :aria-expanded="settingsOpen"
+            class="h-8 min-h-8 px-2.5 py-0 leading-none"
+            data-testid="btn-display-settings"
+            @click="emit('openSettings')"
+          >
+            <RiEqualizerLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+            <span class="max-[1200px]:hidden leading-none">显示设置</span>
+          </Button>
         </FloatingToolbar>
       </template>
 
@@ -468,12 +513,12 @@ onUnmounted(() => {
         <Button
           variant="primary"
           size="md"
-          class="min-h-8 px-3 py-1 rounded-sm"
+          class="h-8 min-h-8 px-3 py-0 rounded-sm leading-none"
           data-testid="btn-add-drawing"
           @click="emit('addDrawing')"
         >
           <RiAddLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span>添加图纸</span>
+          <span class="leading-none">添加图纸</span>
         </Button>
       </template>
 
