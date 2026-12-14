@@ -877,6 +877,9 @@ const activeDrawing = computed<DrawingDetailDto | null>(
   () => drawings.value.find((d) => d.docId === activeDocId.value) ?? null,
 );
 const hasActiveDrawing = computed<boolean>(() => Boolean(activeDrawing.value));
+const displaySettingsMode = computed<'full' | 'theme-only'>(() =>
+  activeView.value === 'workbench' && hasActiveDrawing.value ? 'full' : 'theme-only',
+);
 
 const activeLayout = computed<LayoutDto | null>(
   () => activeDrawing.value?.layouts.find((l) => l.layoutId === activeLayoutId.value) ?? null,
@@ -5443,10 +5446,16 @@ async function refreshDiagnostics(): Promise<void> {
 function openDisplaySettings(): void {
   const next = !settingsOpen.value;
   settingsOpen.value = next;
-  if (next && activeView.value === 'workbench') {
+  if (next && displaySettingsMode.value === 'full') {
     void refreshDiagnostics();
   }
 }
+
+watch(displaySettingsMode, (mode, prevMode) => {
+  if (mode === 'full' && prevMode !== 'full' && settingsOpen.value) {
+    void refreshDiagnostics();
+  }
+});
 
 function triggerFileDialog(forCompare: unknown = false): void {
   pendingCompareFileOpen = forCompare === true;
@@ -9176,7 +9185,7 @@ onUnmounted(() => {
     <!-- Non-Blocking Floating Display Settings Inspector (B-07 / B-10 / B-17 / v2.0.0) -->
     <DisplaySettingsPanel
       :open="settingsOpen"
-      :mode="activeView === 'library' ? 'theme-only' : 'full'"
+      :mode="displaySettingsMode"
       :theme-preference="themePreference"
       :resolved-theme="resolvedTheme"
       :show-lineweight="showLineweight"

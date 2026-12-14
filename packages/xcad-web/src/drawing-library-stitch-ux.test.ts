@@ -259,11 +259,34 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       themeOnlyWrap.unmount();
     });
 
-    it('exposes 显示设置 in library topbar right zone, opens theme-only DisplaySettingsPanel without calling health diagnostics, closes on Escape and view switch', async () => {
+    it('exposes 显示设置 in library and empty workbench as theme-only without calling health diagnostics, transitioning to full mode once a drawing is active', async () => {
       let healthCalls = 0;
+      const sampleDetail = {
+        docId: 'doc-settings-1',
+        title: 'settings-sheet.dxf',
+        revId: 'rev-1',
+        revNo: 1,
+        sourceSha256: 'sha-settings-1',
+        sourceFormat: 'dxf',
+        status: 'ready',
+        createdAtMs: 1_700_000_000_000,
+        layouts: [
+          {
+            layoutId: 'lay-settings-model',
+            layoutIndex: 0,
+            name: 'Model',
+            isPaper: false,
+            primCount: 12,
+            xcfRawLen: 64,
+            xcfStoredLen: 64,
+            etag: 'e-settings',
+            xcfUrl: '/api/v1/drawings/doc-settings-1/layouts/lay-settings-model/xcf',
+          },
+        ],
+      };
       const client = new XCadClient({
         baseUrl: 'http://127.0.0.1:8090',
-        fetchImpl: async (input) => {
+        fetchImpl: async (input, init) => {
           const url = String(input);
           if (url.endsWith('/api/v1/health')) {
             healthCalls += 1;
@@ -272,11 +295,20 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
               { status: 200, headers: { 'Content-Type': 'application/json' } },
             );
           }
+          if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+            return new Response(JSON.stringify(sampleDetail), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
           if (url.endsWith('/api/v1/drawings')) {
             return new Response(JSON.stringify([]), {
               status: 200,
               headers: { 'Content-Type': 'application/json' },
             });
+          }
+          if (url.includes('/xcf')) {
+            return new Response(new Uint8Array(64), { status: 200 });
           }
           return new Response('Not Found', { status: 404 });
         },
@@ -297,8 +329,17 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       await settingsBtn.trigger('click');
       expect(settingsBtn.attributes('aria-expanded')).toBe('true');
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-light"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-ucs-icon"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="view-rotation-0"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-watermark"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       expect(healthCalls).toBe(healthCallsAfterMount);
 
       // Escape closes DisplaySettingsPanel in library view
@@ -306,21 +347,58 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       await new Promise((r) => setTimeout(r, 10));
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
 
-      // Re-open in library, then switch to workbench -> panel auto-closes on view transition
+      // Re-open in library, then switch to empty workbench -> panel auto-closes on view transition
       await settingsBtn.trigger('click');
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
       await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
 
-      // Open in workbench -> full mode renders canvas controls & triggers diagnostics
+      // Open in empty workbench (no active drawing) -> MUST match library theme-only panel and NOT call health diagnostics
       await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
-      expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-light"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-ucs-icon"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="view-rotation-0"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-watermark"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
+      expect(healthCalls).toBe(healthCallsAfterMount);
+
+      // Load a drawing while DisplaySettingsPanel is already open -> transitions seamlessly to full mode and refreshes diagnostics once
+      const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
+      Object.defineProperty(inputEl, 'files', {
+        value: [new File(['0\nSECTION\n0\nEOF\n'], 'settings-sheet.dxf')],
+        configurable: true,
+      });
+      await wrapper.get('[data-testid="file-input"]').trigger('change');
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="toggle-show-ucs-icon"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="view-rotation-0"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="toggle-watermark"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
+        expect(healthCalls).toBe(healthCallsAfterMount + 1);
+      });
       expect(wrapper.get('[data-testid="display-settings-panel"]').text()).toContain('界面主题');
       expect(wrapper.get('[data-testid="display-settings-panel"]').text()).not.toContain(
         '实时切换底色',
       );
+
+      // Close and reopen in loaded workbench -> remains full mode and refreshes diagnostics exactly once more
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
       await vi.waitFor(() => {
-        expect(healthCalls).toBeGreaterThan(healthCallsAfterMount);
+        expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(true);
+        expect(healthCalls).toBe(healthCallsAfterMount + 2);
       });
 
       wrapper.unmount();
@@ -842,9 +920,20 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="print-export-dialog"][open]').exists()).toBe(false);
 
-      // Escape still closes DisplaySettingsPanel cleanly in empty workbench
+      // Escape still closes theme-only DisplaySettingsPanel cleanly in empty workbench
       await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-light"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-show-ucs-icon"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="view-rotation-0"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="toggle-watermark"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
       await flushPromises();
       expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
@@ -991,13 +1080,19 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       clearBtn!.click();
       await flushPromises();
 
-      // Ready dot disappears; returning to 审阅台 shows pure empty state with ZERO residual panels
+      // Ready dot disappears; returning to 审阅台 shows pure empty state with ZERO residual panels and theme-only DisplaySettingsPanel
       expect(wrapper.find('[data-testid="workbench-ready-dot"]').exists()).toBe(false);
       await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
       expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+      expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
 
       wrapper.unmount();
       client.dispose();
