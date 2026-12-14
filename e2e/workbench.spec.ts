@@ -179,14 +179,23 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     });
     expect(fontLoaded).toBe(true);
 
-    // Switch to 审阅台 and open full Display Settings panel to verify live WASM + xcad-server + WebGL2 diagnostics.
+    // Switch to empty 审阅台 (no active drawing) -> 显示设置 MUST match 图纸库 theme-only panel.
     await page.getByTestId('nav-tab-workbench').click();
     await page.getByTestId('btn-display-settings').click();
-    await expect(page.getByTestId('diag-wasm')).toContainText('XCF1:v1');
-    await expect(page.getByTestId('diag-server')).toContainText('ok');
-    await expect(page.getByTestId('diag-server')).toContainText('XCF v1');
-    await expect(page.getByTestId('diag-webgl')).toContainText('WebGL2');
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
+    await expect(page.getByTestId('theme-option-dark')).toBeVisible();
+    await expect(page.getByTestId('theme-option-light')).toBeVisible();
+    await expect(page.getByTestId('theme-option-gray')).toBeVisible();
+    await expect(page.getByTestId('theme-option-system')).toBeVisible();
+    await expect(page.getByTestId('toggle-lineweight')).toHaveCount(0);
+    await expect(page.getByTestId('toggle-show-text')).toHaveCount(0);
+    await expect(page.getByTestId('toggle-show-minimap')).toHaveCount(0);
+    await expect(page.getByTestId('toggle-show-ucs-icon')).toHaveCount(0);
+    await expect(page.getByTestId('view-rotation-0')).toHaveCount(0);
+    await expect(page.getByTestId('toggle-watermark')).toHaveCount(0);
+    await expect(page.getByTestId('diagnostics-disclosure')).toHaveCount(0);
     await page.keyboard.press('Escape');
+    await expect(page.getByTestId('display-settings-panel')).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });
@@ -204,6 +213,19 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     await page.getByTestId('file-input').setInputFiles(r2000Cp936Dwg);
     await waitForDrawingSettled(page, 'sample_r2000_cp936.dwg');
     await expect(page.getByTestId('prim-readout')).not.toHaveText('0 图元');
+
+    // With an active drawing loaded in 审阅台, 显示设置 opens in full mode with live WASM + xcad-server + WebGL2 diagnostics.
+    await page.getByTestId('btn-display-settings').click();
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
+    await expect(page.getByTestId('toggle-lineweight')).toBeVisible();
+    await expect(page.getByTestId('diagnostics-disclosure')).toBeVisible();
+    await page.getByTestId('diagnostics-toggle').click();
+    await expect(page.getByTestId('diag-wasm')).toContainText('XCF1:v1');
+    await expect(page.getByTestId('diag-server')).toContainText('ok');
+    await expect(page.getByTestId('diag-server')).toContainText('XCF v1');
+    await expect(page.getByTestId('diag-webgl')).toContainText('WebGL2');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('display-settings-panel')).toHaveCount(0);
 
     const dwgStats = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
     expect(dwgStats.nonBgCount).toBeGreaterThan(20);

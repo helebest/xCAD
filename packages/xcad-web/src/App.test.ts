@@ -16,7 +16,7 @@ function createDeferred<T>() {
 
 function createMockClient(handlers: {
   healthOk?: boolean;
-  uploadFail?: boolean;
+  uploadFail?: boolean | (() => boolean);
   onHealthCall?: () => void;
 } = {}): XCadClient {
   return new XCadClient({
@@ -34,7 +34,11 @@ function createMockClient(handlers: {
         );
       }
       if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
-        if (handlers.uploadFail) {
+        const shouldFailUpload =
+          typeof handlers.uploadFail === 'function'
+            ? handlers.uploadFail()
+            : Boolean(handlers.uploadFail);
+        if (shouldFailUpload) {
           return new Response(
             JSON.stringify({ error: 'bad_request', message: 'Unsupported CAD format' }),
             { status: 400, headers: { 'Content-Type': 'application/json' } },
@@ -263,15 +267,22 @@ describe('@xcad/web Workbench App', () => {
   });
 
   it('gracefully reports offline server health and malformed upload error banner', async () => {
-    const client = createMockClient({ healthOk: false, uploadFail: true });
+    let failNextUpload = false;
+    const client = createMockClient({ healthOk: false, uploadFail: () => failNextUpload });
     const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
 
+    // Empty workbench keeps DisplaySettingsPanel in theme-only mode (no diagnostics until a drawing is active).
     await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
+    expect(wrapper.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
+
+    // Loading a drawing switches DisplaySettingsPanel to full mode and exposes offline server diagnostics.
+    await openStubDrawingInApp(wrapper);
     await vi.waitFor(() => {
       expect(wrapper.get('[data-testid="diag-wasm"]').text()).toContain('XCF1:v1');
       expect(wrapper.get('[data-testid="diag-server"]').text()).toContain('ECONNREFUSED');
     });
 
+    failNextUpload = true;
     const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
     const badFile = new File(['not-a-cad-file'], 'broken.dwg', { type: 'application/octet-stream' });
     Object.defineProperty(inputEl, 'files', { value: [badFile], configurable: true });
