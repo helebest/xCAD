@@ -16,7 +16,32 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await page.goto('/');
+    await page.goto('/?view=workbench');
+
+    // Empty workbench shields drawing-dependent chrome and exposes + 添加图纸 onboarding CTA.
+    await expect(page.getByTestId('left-tool-rail')).toHaveCount(0);
+    await expect(page.getByTestId('coord-readout')).toHaveCount(0);
+    await expect(page.getByTestId('btn-layer-manager')).toHaveCount(0);
+    const emptyOpenBtn = page.getByTestId('empty-open-btn');
+    await expect(emptyOpenBtn).toContainText('添加图纸');
+    await expect(emptyOpenBtn).not.toHaveAttribute('aria-pressed', /.*/);
+    const openBox = await emptyOpenBtn.boundingBox();
+    expect(openBox).not.toBeNull();
+    expect(openBox!.height).toBeGreaterThanOrEqual(27.5);
+
+    // Horizontal top-left toolbar traversal (图纸库 <-> 审阅台)
+    const libraryTab = page.getByTestId('nav-tab-library');
+    const workbenchTab = page.getByTestId('nav-tab-workbench');
+    await libraryTab.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(workbenchTab).toBeFocused();
+    await page.keyboard.press('ArrowLeft');
+    await expect(libraryTab).toBeFocused();
+
+    // Load a drawing -> 8-item left rail & workbench chrome appear cleanly
+    await uploadBuffer(page, 'm3a_ui_rail_nav.dxf', buildMultiLayerDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('layout-switcher')).toBeVisible();
 
     const rail = page.getByTestId('left-tool-rail');
     await expect(rail).toHaveAttribute('role', 'toolbar');
@@ -42,24 +67,10 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await page.keyboard.press('Home');
     await expect(fullscreenBtn).toBeFocused();
 
-    // Horizontal top-left toolbar traversal (图纸库 <-> 审阅台)
-    const libraryTab = page.getByTestId('nav-tab-library');
-    const workbenchTab = page.getByTestId('nav-tab-workbench');
-    await libraryTab.focus();
-    await page.keyboard.press('ArrowRight');
-    await expect(workbenchTab).toBeFocused();
-    await page.keyboard.press('ArrowLeft');
-    await expect(libraryTab).toBeFocused();
-
     // Non-toggle action buttons MUST omit aria-pressed and maintain >= 28px hit targets.
-    const emptyOpenBtn = page.getByTestId('empty-open-btn');
-    await expect(emptyOpenBtn).not.toHaveAttribute('aria-pressed', /.*/);
     await expect(fitBtn).not.toHaveAttribute('aria-pressed', /.*/);
-    const openBox = await emptyOpenBtn.boundingBox();
     const fitBox = await fitBtn.boundingBox();
-    expect(openBox).not.toBeNull();
     expect(fitBox).not.toBeNull();
-    expect(openBox!.height).toBeGreaterThanOrEqual(27.5);
     expect(fitBox!.width).toBeGreaterThanOrEqual(28);
     expect(fitBox!.height).toBeGreaterThanOrEqual(28);
 

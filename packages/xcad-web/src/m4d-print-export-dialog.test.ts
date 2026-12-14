@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils';
 import { CadCamera, XCadClient, type EvaluatedMeasurement } from '@xcad/sdk';
 import { describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import PrintExportDialog, {
   type PrintExportPreviewResult,
   type PrintExportRequest,
@@ -146,7 +147,9 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
   function createStubClient(opts?: { watermarkEnforced?: boolean; embedAllowedOrigins?: string[] }) {
     const client = new XCadClient({
       baseUrl: 'http://127.0.0.1:8090',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
+        const stub = handleStubDrawingFetch(input, init);
+        if (stub) return stub;
         const url = String(input);
         if (url.endsWith('/api/v1/health')) {
           return new Response(JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }), {
@@ -189,8 +192,12 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
 
   it('mounts tool-export-print first in 8-item rail, opens PrintExportDialog on Ctrl+P (guarded in inputs), and locks enforced watermark in DisplaySettingsDialog', async () => {
     const { client } = createStubClient({ watermarkEnforced: true });
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     await flushPromises();
+    await openStubDrawingInApp(wrapper);
 
     // 1. Left rail has 8 tools and 导出打印 is in the topbar right; watermark canvas is mounted.
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');

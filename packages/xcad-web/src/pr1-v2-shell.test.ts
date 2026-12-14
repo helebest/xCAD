@@ -7,11 +7,14 @@ import AppLeftToolRail from './components/AppLeftToolRail.vue';
 import AppTopbar from './components/AppTopbar.vue';
 import XCadLogo from './components/XCadLogo.vue';
 import { Button } from './components/ui/button';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 
 function createStubClient(): XCadClient {
   return new XCadClient({
     baseUrl: 'http://127.0.0.1:8090',
-    fetchImpl: async (input) => {
+    fetchImpl: async (input, init) => {
+      const stubRes = handleStubDrawingFetch(input, init);
+      if (stubRes) return stubRes;
       const url = String(input);
       if (url.endsWith('/api/v1/health')) {
         return new Response(
@@ -205,13 +208,14 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.get('[data-testid="btn-add-drawing"]').text()).toContain('添加图纸');
       expect(wrapper.find('[data-testid="reviewer-identity-capsule"]').exists()).toBe(true);
 
-      // Workbench-only controls hidden in library view
+      // Library mode shows 添加图纸 + 显示设置 + ReviewerIdentityCapsule, while hiding workbench-only controls
       expect(wrapper.find('[data-testid="active-drawing-info"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-compare-drawings"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-export-print"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="btn-display-settings"]').text()).toContain('显示设置');
 
       await wrapper.get('[data-testid="btn-add-drawing"]').trigger('click');
       expect(wrapper.emitted('addDrawing')).toHaveLength(1);
@@ -332,27 +336,33 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
   });
 
   describe('App.vue dual-view integration', () => {
-    it('defaults to workbench view with 8-item rail and switches cleanly to 图纸库 and back', async () => {
+    it('defaults to 图纸库 on standalone / and switches cleanly to 审阅台 (8-item rail) and back', async () => {
       const client = createStubClient();
       const wrapper = mount(App, { props: { client } });
 
-      // Default view is workbench
+      // Default view on standalone / is 图纸库 (Drawing Library)
       expect(wrapper.find('[data-testid="app-topbar"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="drawing-tab-strip"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-toggle-grid"]').exists()).toBe(false);
-      expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
-      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
-
-      // Switch to 图纸库
-      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
       expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="btn-add-drawing"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
 
-      // Switch back to 审阅台
+      // Switch to 审阅台 -> empty workbench shields left rail until a drawing is loaded
       await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
       expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="empty-prompt"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
+
+      // Load a drawing -> 8-item left rail appears cleanly
+      await openStubDrawingInApp(wrapper);
+      expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
+
+      // Switch back to 图纸库
+      await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
+      expect(wrapper.find('[data-testid="drawing-library-view"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="left-tool-rail"]').exists()).toBe(false);
 
       wrapper.unmount();
       client.dispose();
@@ -360,7 +370,11 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
 
     it('closes osnap-popover on second btn-osnap-settings click, hides floating panels in library view, and shields workbench shortcuts in library view', async () => {
       const client = createStubClient();
-      const wrapper = mount(App, { props: { client }, attachTo: document.body });
+      const wrapper = mount(App, {
+        props: { client, initialView: 'workbench' },
+        attachTo: document.body,
+      });
+      await openStubDrawingInApp(wrapper);
 
       // 1. btn-osnap-settings toggles osnap-popover/snap-settings-panel open on 1st click and closed on 2nd click
       const snapBtn = wrapper.get('[data-testid="btn-osnap-settings"]');

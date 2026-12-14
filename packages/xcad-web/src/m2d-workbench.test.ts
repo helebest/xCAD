@@ -451,7 +451,7 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
       },
     });
 
-    const wrapper = mount(App, { props: { client } });
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
 
     // Multi-file batch upload: 2 DXFs + 1 companion PNG (with real PNG magic bytes)
     const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
@@ -512,9 +512,23 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
       expect(searchFetchCalls).toBeGreaterThanOrEqual(1);
     });
 
-    // Removing a drawing in 图纸库 removes it from the list
+    // Removing a drawing in 图纸库 via ⋯ -> 清空审阅缓存 (confirms local-only session drawing) removes it from the list
     await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
-    await wrapper.get('[data-testid="library-close-batch-doc-2"]').trigger('click');
+    await wrapper.get('[data-testid="library-more-batch-doc-2"]').trigger('click');
+    let clearDoc2Btn: HTMLButtonElement | null = null;
+    await vi.waitFor(() => {
+      clearDoc2Btn = document.body.querySelector(
+        '[data-testid="library-clear-cache-batch-doc-2"]',
+      ) as HTMLButtonElement | null;
+      expect(clearDoc2Btn).not.toBeNull();
+    });
+    clearDoc2Btn!.click();
+    await vi.waitFor(() => {
+      expect(
+        wrapper.find('[data-testid="library-clear-cache-confirm-dialog"][open]').exists(),
+      ).toBe(true);
+    });
+    await wrapper.get('[data-testid="library-clear-cache-confirm-btn"]').trigger('click');
     expect(wrapper.find('[data-testid="library-row-batch-doc-2"]').exists()).toBe(false);
     await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
 
@@ -560,7 +574,7 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
       },
     });
 
-    const wrapper = mount(App, { props: { client } });
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
     const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
     // Batch upload [tab-b, tab-a] -> last uploaded (`tab-a`) becomes active immediately; `tab-b` is cold!
     Object.defineProperty(inputEl, 'files', {
@@ -578,7 +592,21 @@ describe('M2d Workbench App integration (B-01/B-02/B-07/B-10/B-11/B-12 + compani
     expect(wrapper.find('[data-testid="library-row-tab-b"]').exists()).toBe(true);
     await wrapper.get('[data-testid="library-open-tab-b"]').trigger('click');
     await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
-    await wrapper.get('[data-testid="library-close-tab-b"]').trigger('click');
+    await wrapper.get('[data-testid="library-more-tab-b"]').trigger('click');
+    let clearTabBBtn: HTMLButtonElement | null = null;
+    await vi.waitFor(() => {
+      clearTabBBtn = document.body.querySelector(
+        '[data-testid="library-clear-cache-tab-b"]',
+      ) as HTMLButtonElement | null;
+      expect(clearTabBBtn).not.toBeNull();
+    });
+    clearTabBBtn!.click();
+    await vi.waitFor(() => {
+      expect(
+        wrapper.find('[data-testid="library-clear-cache-confirm-dialog"][open]').exists(),
+      ).toBe(true);
+    });
+    await wrapper.get('[data-testid="library-clear-cache-confirm-btn"]').trigger('click');
     expect(wrapper.find('[data-testid="library-row-tab-b"]').exists()).toBe(false);
 
     // Resolve `tab-b`'s late fetch -> `tab-a` MUST stay active and `tab-b` MUST NOT commit!

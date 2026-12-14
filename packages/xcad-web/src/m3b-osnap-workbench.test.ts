@@ -16,6 +16,7 @@ import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import SnapControlCapsule from './components/SnapControlCapsule.vue';
 import {
   SNAP_KIND_LABELS,
@@ -282,7 +283,9 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
   function createStubClient(): XCadClient {
     return new XCadClient({
       baseUrl: 'http://127.0.0.1:8090',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
+        const stubRes = handleStubDrawingFetch(input, init);
+        if (stubRes) return stubRes;
         const url = String(input);
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -297,7 +300,11 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
 
   it('mounts SnapControlCapsule & snap-reticle-canvas, keeps left-tool-rail at 4 buttons, and toggles OSnap via F3 with modal/input guards', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await openStubDrawingInApp(wrapper);
 
     expect(wrapper.find('[data-testid="snap-reticle-canvas"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="snap-control-capsule"]').exists()).toBe(true);
@@ -347,18 +354,22 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
 
   it('opens OSnap popover in App.vue and updates mode mask and aperture readout', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await openStubDrawingInApp(wrapper);
 
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
     });
 
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('5/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 5/7');
     const nearestSwitch = wrapper.get('[data-testid="osnap-mode-nearest"]');
     (nearestSwitch.element as HTMLInputElement).checked = true;
     await nearestSwitch.trigger('change');
-    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('6/7');
+    expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('已就绪 · 6/7');
 
     const slider = wrapper.get('[data-testid="osnap-aperture-slider"]');
     (slider.element as HTMLInputElement).value = '20';
@@ -428,7 +439,10 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
       },
     });
 
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
     const fileInput = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
     const file = new File(['0\nEOF\n'], 'multi-layout.dxf', { type: 'application/octet-stream' });
     Object.defineProperty(fileInput, 'files', { value: [file], configurable: true });

@@ -154,6 +154,15 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
 
     await page.goto('/');
 
+    // Standalone / lands on Drawing Library (图纸库) by default, with theme-only Display Settings in topbar.
+    await expect(page.getByTestId('drawing-library-view')).toBeVisible();
+    await page.getByTestId('btn-display-settings').click();
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
+    await expect(page.getByTestId('theme-option-gray')).toBeVisible();
+    await expect(page.getByTestId('toggle-lineweight')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('display-settings-panel')).toHaveCount(0);
+
     const hasWebGL2 = await page.evaluate(() => {
       const probe = document.createElement('canvas');
       return !!probe.getContext('webgl2');
@@ -170,7 +179,8 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     });
     expect(fontLoaded).toBe(true);
 
-    // Open Display Settings native <dialog> and verify live WASM + xcad-server + WebGL2 diagnostics.
+    // Switch to 审阅台 and open full Display Settings panel to verify live WASM + xcad-server + WebGL2 diagnostics.
+    await page.getByTestId('nav-tab-workbench').click();
     await page.getByTestId('btn-display-settings').click();
     await expect(page.getByTestId('diag-wasm')).toContainText('XCF1:v1');
     await expect(page.getByTestId('diag-server')).toContainText('ok');
@@ -434,8 +444,8 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await page.getByTestId('nav-tab-library').click();
     await expect(page.getByTestId('drawing-library-view')).toBeVisible();
     const libraryRows = page.locator('[data-testid^="library-row-"]');
-    const sessionCloseBtns = page.locator('[data-testid^="library-close-"]');
-    await expect(sessionCloseBtns).toHaveCount(2);
+    const sessionMoreBtns = page.locator('[data-testid^="library-more-"][data-in-session="true"]');
+    await expect(sessionMoreBtns).toHaveCount(2);
     await expect(libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).first()).toBeVisible();
     await expect(libraryRows.filter({ hasText: 'batch_multi_layer.dxf' }).first()).toBeVisible();
 
@@ -461,6 +471,18 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await page.getByTestId('library-search-clear').click();
     await page.getByTestId('library-view-grid').click();
     await expect(page.getByTestId('library-grid-view')).toBeVisible();
+
+    // Exercise custom Stitch upward Page-Size Listbox on FIRST open via keyboard (12 -> ArrowDown+Enter -> 20) and mouse (-> 50)
+    await page.getByTestId('library-page-size-trigger').click();
+    await expect(page.getByTestId('library-page-size-option-12')).toBeFocused();
+    await page.keyboard.press('ArrowDown');
+    await expect(page.getByTestId('library-page-size-option-20')).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('library-page-size-trigger')).toContainText('20 条/页');
+    await page.getByTestId('library-page-size-trigger').click();
+    await expect(page.getByTestId('library-page-size-option-50')).toBeVisible();
+    await page.getByTestId('library-page-size-option-50').click();
+    await expect(page.getByTestId('library-page-size-trigger')).toContainText('50 条/页');
 
     // Exercise 添加图纸 UploadDrawingDialog open/close
     await page.getByTestId('btn-add-drawing').click();
@@ -494,15 +516,28 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await expect(page.getByTestId('drawing-library-view')).toHaveCount(0);
     await waitForDrawingSettled(page, 'batch_multi_layer.dxf');
 
-    // Remove the inactive drawing from session in 图纸库 -> 1 in-session drawing remains and stays in 图纸库 view.
+    // Clear cache for the inactive drawing in 图纸库 via ⋯ -> 清空审阅缓存 -> 1 in-session drawing remains and stays in 图纸库 view.
     await page.getByTestId('nav-tab-library').click();
+    await expect(page.getByTestId('library-refresh-btn')).toHaveAttribute('aria-busy', 'false');
     await libraryRows
       .filter({ hasText: 'batch_draw_order.dxf' })
       .first()
-      .locator('[data-testid^="library-close-"]')
+      .locator('[data-testid^="library-more-"]')
       .click();
-    await expect(sessionCloseBtns).toHaveCount(1);
+    await page.locator('button[role="menuitem"][data-testid^="library-clear-cache-"]').first().click();
+    await expect(sessionMoreBtns).toHaveCount(1);
     await expect(page.getByTestId('drawing-library-view')).toBeVisible();
+
+    // Cleared cloud record still renders uniform ⋯ button, opening subtle empty-options placeholder
+    await libraryRows
+      .filter({ hasText: 'batch_draw_order.dxf' })
+      .first()
+      .locator('[data-testid^="library-more-"]')
+      .click();
+    await expect(page.locator('[data-testid^="library-more-empty-"]').first()).toContainText(
+      '暂无可执行操作',
+    );
+    await page.keyboard.press('Escape');
 
     expect(pageErrors).toEqual([]);
   });

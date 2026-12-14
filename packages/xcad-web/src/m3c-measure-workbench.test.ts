@@ -9,6 +9,7 @@ import { mount } from '@vue/test-utils';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
@@ -369,7 +370,9 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
   function createStubClient(): XCadClient {
     return new XCadClient({
       baseUrl: 'http://stub.local',
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
+        const stub = handleStubDrawingFetch(input, init);
+        if (stub) return stub;
         const url = String(input);
         if (url.endsWith('/api/v1/health')) {
           return new Response(
@@ -384,7 +387,11 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
 
   it('adds 5th measure tool to left-tool-rail, guards M shortcut in inputs/modals, opens sub-toolbar/ledger/calibration, and exits via Escape', async () => {
     const client = createStubClient();
-    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await openStubDrawingInApp(wrapper);
 
     expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
     const measureBtn = wrapper.get('[data-testid="tool-measure"]');
@@ -524,7 +531,11 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
 
     // 3. Pressing Escape while MeasureCalibrationDialog is open does NOT exit measurement mode
     const client = createStubClient();
-    const app = mount(App, { props: { client }, attachTo: document.body });
+    const app = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    await openStubDrawingInApp(app);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
     await nextTick();
     await app.get('[data-testid="btn-measure-calibration"]').trigger('click');

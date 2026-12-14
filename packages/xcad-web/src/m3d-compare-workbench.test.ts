@@ -2,6 +2,7 @@ import { CadCamera, XCadClient, createIdentityAlignment } from '@xcad/sdk';
 import { flushPromises, mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
+import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 import CompareCurtainHandle from './components/CompareCurtainHandle.vue';
 import CompareOverlayPanel, { type OverlaySheetUiEntry } from './components/CompareOverlayPanel.vue';
 import CompareSubToolbar from './components/CompareSubToolbar.vue';
@@ -264,7 +265,9 @@ describe('M3d CompareOverlayPanel (TDD Cycle 2)', () => {
 });
 
 function createStubClient(): XCadClient {
-  const fetchMock: typeof fetch = async (input) => {
+  const fetchMock: typeof fetch = async (input, init) => {
+    const stub = handleStubDrawingFetch(input, init);
+    if (stub) return stub;
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     if (url.endsWith('/api/v1/health')) {
       return new Response(JSON.stringify({ status: 'ok', engine: 'xcad-server', xcfVersion: 1 }), {
@@ -286,10 +289,11 @@ describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
   it('mounts btn-compare-drawings in the top toolbar while preserving the exact 5-button left-tool-rail', async () => {
     const client = createStubClient();
     const wrapper = mount(App, {
-      props: { client },
+      props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
     await flushPromises();
+    await openStubDrawingInApp(wrapper);
 
     expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(8);
     const compareBtn = wrapper.get('[data-testid="btn-compare-drawings"]');

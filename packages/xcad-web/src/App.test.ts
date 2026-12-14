@@ -2,6 +2,7 @@ import { mount } from '@vue/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 import { XCadClient } from '@xcad/sdk';
 import App from './App.vue';
+import { openStubDrawingInApp } from './test-workbench-stub';
 
 function createDeferred<T>() {
   let resolve!: (val: T) => void;
@@ -94,7 +95,8 @@ describe('@xcad/web Workbench App', () => {
         healthCalls += 1;
       },
     });
-    const wrapper = mount(App, { props: { client } });
+    const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
+    await openStubDrawingInApp(wrapper);
 
     // v2.0.0 left tool rail exposes exact 8 core workbench tools (OSnap lives exclusively in bottom capsule).
     const railButtons = wrapper.findAll('[data-testid="left-tool-rail"] button');
@@ -219,7 +221,7 @@ describe('@xcad/web Workbench App', () => {
       },
     });
 
-    const wrapper = mount(App, { props: { client } });
+    const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
 
     // Upload doc-1 and wait until Model is active.
     const inputEl = wrapper.get('[data-testid="file-input"]').element as HTMLInputElement;
@@ -262,7 +264,7 @@ describe('@xcad/web Workbench App', () => {
 
   it('gracefully reports offline server health and malformed upload error banner', async () => {
     const client = createMockClient({ healthOk: false, uploadFail: true });
-    const wrapper = mount(App, { props: { client } });
+    const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
 
     await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
     await vi.waitFor(() => {
@@ -289,7 +291,8 @@ describe('@xcad/web Workbench App', () => {
 
   it('opens canvas context menu on right-click and closes on Escape', async () => {
     const client = createMockClient({ healthOk: true });
-    const wrapper = mount(App, { props: { client } });
+    const wrapper = mount(App, { props: { client, initialView: 'workbench' } });
+    await openStubDrawingInApp(wrapper);
 
     await wrapper.get('[data-testid="cad-canvas"]').trigger('contextmenu', {
       clientX: 200,
