@@ -637,7 +637,7 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     // Clear cache for one participating drawing via 图纸库 ⋯ -> 清空审阅缓存 -> gracefully drops to 3/4 with zero errors
     await page.getByTestId('nav-tab-library').click();
     await expect(page.getByTestId('library-refresh-btn')).toHaveAttribute('aria-busy', 'false');
-    const moreBtns = page.locator('[data-testid^="library-more-"]');
+    const moreBtns = page.locator('[data-testid^="library-more-"][data-in-session="true"]');
     await expect(moreBtns).toHaveCount(4);
     await moreBtns.first().click();
     await page.locator('button[role="menuitem"][data-testid^="library-clear-cache-"]').first().click();

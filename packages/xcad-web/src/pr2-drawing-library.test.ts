@@ -182,7 +182,13 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       expect(wrapper.find('[data-testid^="library-delete-disabled-"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid^="library-more-disabled-"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="library-more-doc-1"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="library-more-doc-2"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="library-more-doc-2"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="library-more-doc-1"]').attributes('data-in-session')).toBe(
+        'true',
+      );
+      expect(wrapper.get('[data-testid="library-more-doc-2"]').attributes('data-in-session')).toBe(
+        'false',
+      );
 
       // Go to page 2, then type a search keyword -> must reset to page 1
       await wrapper.get('[data-testid="library-page-next"]').trigger('click');

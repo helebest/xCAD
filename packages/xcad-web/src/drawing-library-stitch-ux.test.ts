@@ -438,10 +438,16 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(wrapper.get('[data-testid="library-open-doc-session"]').text()).toBe('打开审阅');
       expect(wrapper.get('[data-testid="library-open-doc-cloud"]').text()).toBe('打开审阅');
 
-      // ⋯ menu rendered ONLY for isInSession === true
+      // ⋯ menu rendered uniformly on ALL records (both isInSession and cloud) for laser alignment
       expect(wrapper.find('[data-testid="library-more-doc-active"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="library-more-doc-session"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="library-more-doc-cloud"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="library-more-doc-cloud"]').exists()).toBe(true);
+      expect(
+        wrapper.get('[data-testid="library-more-doc-active"]').attributes('data-in-session'),
+      ).toBe('true');
+      expect(
+        wrapper.get('[data-testid="library-more-doc-cloud"]').attributes('data-in-session'),
+      ).toBe('false');
 
       // MiddleEllipsisText applied on long filename in Grid card (no native title)
       const activeRow = wrapper.get('[data-testid="library-row-doc-active"]');
@@ -456,6 +462,11 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       // List view has exact 6 honest columns: 图纸名称 | 版本 | 布局数 | 批注数 | 更新时间 | 操作
       const headers = wrapper.findAll('thead th').map((th) => th.text().trim());
       expect(headers).toEqual(['图纸名称', '版本', '布局数', '批注数', '更新时间', '操作']);
+
+      // List view also renders ⋯ uniformly on ALL rows (including cloud-only doc-cloud)
+      expect(wrapper.find('[data-testid="library-more-doc-active"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="library-more-doc-session"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="library-more-doc-cloud"]').exists()).toBe(true);
 
       // List thumbnail uses object-contain and clicking list title opens drawing
       const listImg = wrapper.get('[data-testid="library-row-doc-active"] img');
@@ -518,6 +529,30 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(
         wrapper.find('[data-testid="library-clear-cache-confirm-dialog"][open]').exists(),
       ).toBe(false);
+
+      // 3. doc-cloud (isInSession === false) opens ⋯ menu with subtle empty-options placeholder, zero clear-cache action, zero 待实现, and closes cleanly on Escape
+      await wrapper.get('[data-testid="library-more-doc-cloud"]').trigger('click');
+      await flushPromises();
+      let emptyPlaceholder: HTMLElement | null = null;
+      await vi.waitFor(() => {
+        emptyPlaceholder = document.body.querySelector(
+          '[data-testid="library-more-empty-doc-cloud"]',
+        ) as HTMLElement | null;
+        expect(emptyPlaceholder).not.toBeNull();
+      });
+      expect(emptyPlaceholder!.textContent).toContain('暂无可执行操作');
+      expect(emptyPlaceholder!.textContent).not.toContain('待实现');
+      expect(
+        document.body.querySelector('[data-testid="library-clear-cache-doc-cloud"]'),
+      ).toBeNull();
+
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
+      await flushPromises();
+      await vi.waitFor(() => {
+        expect(
+          document.body.querySelector('[data-testid="library-more-empty-doc-cloud"]'),
+        ).toBeNull();
+      });
 
       wrapper.unmount();
     });

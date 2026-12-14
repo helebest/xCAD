@@ -444,7 +444,7 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await page.getByTestId('nav-tab-library').click();
     await expect(page.getByTestId('drawing-library-view')).toBeVisible();
     const libraryRows = page.locator('[data-testid^="library-row-"]');
-    const sessionMoreBtns = page.locator('[data-testid^="library-more-"]');
+    const sessionMoreBtns = page.locator('[data-testid^="library-more-"][data-in-session="true"]');
     await expect(sessionMoreBtns).toHaveCount(2);
     await expect(libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).first()).toBeVisible();
     await expect(libraryRows.filter({ hasText: 'batch_multi_layer.dxf' }).first()).toBeVisible();
@@ -527,6 +527,17 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await page.locator('button[role="menuitem"][data-testid^="library-clear-cache-"]').first().click();
     await expect(sessionMoreBtns).toHaveCount(1);
     await expect(page.getByTestId('drawing-library-view')).toBeVisible();
+
+    // Cleared cloud record still renders uniform ⋯ button, opening subtle empty-options placeholder
+    await libraryRows
+      .filter({ hasText: 'batch_draw_order.dxf' })
+      .first()
+      .locator('[data-testid^="library-more-"]')
+      .click();
+    await expect(page.locator('[data-testid^="library-more-empty-"]').first()).toContainText(
+      '暂无可执行操作',
+    );
+    await page.keyboard.press('Escape');
 
     expect(pageErrors).toEqual([]);
   });

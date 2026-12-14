@@ -643,7 +643,7 @@ function formatItemTime(timestampMs: number): string {
                   </Button>
                 </div>
 
-                <div v-if="item.isInSession" class="flex items-center shrink-0">
+                <div class="flex items-center shrink-0">
                   <Popover
                     :open="openMoreDocId === item.docId"
                     side="bottom"
@@ -659,6 +659,7 @@ function formatItemTime(timestampMs: number): string {
                         :aria-label="`更多操作 ${item.title}`"
                         :aria-expanded="openMoreDocId === item.docId"
                         aria-haspopup="menu"
+                        :data-in-session="item.isInSession ? 'true' : 'false'"
                         class="min-w-7 min-h-7"
                         :data-testid="`library-more-${item.docId}`"
                       >
@@ -667,6 +668,7 @@ function formatItemTime(timestampMs: number): string {
                     </template>
                     <div role="menu" :aria-label="`${item.title} 更多操作`" class="flex flex-col">
                       <button
+                        v-if="item.isInSession"
                         type="button"
                         role="menuitem"
                         class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
@@ -679,6 +681,13 @@ function formatItemTime(timestampMs: number): string {
                         />
                         <span>清空审阅缓存</span>
                       </button>
+                      <div
+                        v-else
+                        class="px-2.5 py-1.5 text-meta text-text-muted select-none"
+                        :data-testid="`library-more-empty-${item.docId}`"
+                      >
+                        暂无可执行操作
+                      </div>
                     </div>
                   </Popover>
                 </div>
@@ -811,7 +820,6 @@ function formatItemTime(timestampMs: number): string {
                     }}
                   </Button>
                   <Popover
-                    v-if="item.isInSession"
                     :open="openMoreDocId === item.docId"
                     side="bottom"
                     align="end"
@@ -826,6 +834,7 @@ function formatItemTime(timestampMs: number): string {
                         :aria-label="`更多操作 ${item.title}`"
                         :aria-expanded="openMoreDocId === item.docId"
                         aria-haspopup="menu"
+                        :data-in-session="item.isInSession ? 'true' : 'false'"
                         class="min-w-7 min-h-7"
                         :data-testid="`library-more-${item.docId}`"
                       >
@@ -834,6 +843,7 @@ function formatItemTime(timestampMs: number): string {
                     </template>
                     <div role="menu" :aria-label="`${item.title} 更多操作`" class="flex flex-col">
                       <button
+                        v-if="item.isInSession"
                         type="button"
                         role="menuitem"
                         class="flex items-center gap-2 w-full px-2.5 py-1.5 rounded-sm border-0 bg-transparent text-left text-control text-foreground hover:bg-surface-hover cursor-pointer transition-colors duration-150 ease-out"
@@ -846,6 +856,13 @@ function formatItemTime(timestampMs: number): string {
                         />
                         <span>清空审阅缓存</span>
                       </button>
+                      <div
+                        v-else
+                        class="px-2.5 py-1.5 text-meta text-text-muted select-none"
+                        :data-testid="`library-more-empty-${item.docId}`"
+                      >
+                        暂无可执行操作
+                      </div>
                     </div>
                   </Popover>
                 </div>
