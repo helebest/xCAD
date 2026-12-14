@@ -150,6 +150,18 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(wbTab.classes().join(' ')).toContain('bg-surface-container');
       expect(wbTab.classes().join(' ')).not.toContain('bg-accent');
 
+      // Horizontal keyboard traversal inside <nav aria-label="主导航"> (ArrowRight/ArrowLeft/Home/End)
+      (libTab.element as HTMLElement).focus();
+      expect(document.activeElement).toBe(libTab.element);
+      await libTab.trigger('keydown', { key: 'ArrowRight' });
+      expect(document.activeElement).toBe(wbTab.element);
+      await wbTab.trigger('keydown', { key: 'ArrowLeft' });
+      expect(document.activeElement).toBe(libTab.element);
+      await libTab.trigger('keydown', { key: 'End' });
+      expect(document.activeElement).toBe(wbTab.element);
+      await wbTab.trigger('keydown', { key: 'Home' });
+      expect(document.activeElement).toBe(libTab.element);
+
       // Right zone: FloatingToolbar (capsule=false) with pure neutral outline actions + Tooltip
       const rightToolbar = wrapper.get('[role="toolbar"][aria-label="审阅台顶栏工具"]');
       expect(rightToolbar.classes()).not.toContain('shadow-capsule');

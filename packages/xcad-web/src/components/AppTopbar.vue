@@ -67,6 +67,7 @@ const emit = defineEmits<{
 }>();
 
 const topbarRef = ref<HTMLElement | null>(null);
+const navRef = ref<HTMLElement | null>(null);
 const layoutTablistRef = ref<HTMLElement | null>(null);
 const drawingTitleRef = ref<HTMLElement | null>(null);
 const drawingTitleHeadRef = ref<HTMLElement | null>(null);
@@ -168,6 +169,33 @@ function scrollLayouts(delta: number): void {
     el.scrollLeft += delta;
   }
   syncLayoutOverflow();
+}
+
+function handleNavKeyDown(ev: KeyboardEvent): void {
+  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.defaultPrevented) return;
+  const nav = navRef.value;
+  if (!nav) return;
+  const items = Array.from(nav.querySelectorAll<HTMLElement>('button:not([disabled])'));
+  if (items.length === 0) return;
+
+  const target = ev.target as HTMLElement | null;
+  const currentIdx = target ? items.indexOf(target) : -1;
+  if (currentIdx < 0) return;
+
+  let nextIdx: number | null = null;
+  if (ev.key === 'ArrowRight') {
+    nextIdx = (currentIdx + 1) % items.length;
+  } else if (ev.key === 'ArrowLeft') {
+    nextIdx = (currentIdx - 1 + items.length) % items.length;
+  } else if (ev.key === 'Home') {
+    nextIdx = 0;
+  } else if (ev.key === 'End') {
+    nextIdx = items.length - 1;
+  }
+
+  if (nextIdx === null) return;
+  ev.preventDefault();
+  items[nextIdx]?.focus({ preventScroll: true });
 }
 
 function handleLayoutKeyDown(ev: KeyboardEvent): void {
@@ -307,7 +335,12 @@ onUnmounted(() => {
 
       <ToolbarSeparator />
 
-      <nav aria-label="主导航" class="inline-flex items-center gap-1 shrink-0">
+      <nav
+        ref="navRef"
+        aria-label="主导航"
+        class="inline-flex items-center gap-1 shrink-0"
+        @keydown="handleNavKeyDown"
+      >
         <Button
           variant="ghost"
           active-tone="neutral"
