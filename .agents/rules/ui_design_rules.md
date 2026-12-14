@@ -91,15 +91,15 @@ globs: "*.vue, *.css, *.html, packages/xcad-web/**"
 
 ## Workbench Spatial Topology (v2.0.0)
 
-The `@xcad/web` application uses a **Dual-View Architecture (`图纸库` | `审阅台`)**, decoupling multi-drawing library management from the full-bleed review canvas, while the **Review Workbench** maximizes drawing visibility over a `100%` full-bleed canvas using **detached floating capsules** (never heavy full-width solid bars or permanent canvas-squeezing sidebars):
+The `@xcad/web` application uses a **Dual-View Architecture (`图纸库` | `审阅台`)**, anchored by a shared **`48px (h-12)` sticky high-opacity frosted top header bar** (`fixed top-0 inset-x-0 z-40 min-h-12 bg-surface-elevated backdrop-blur-md border-b border-border`) with **pure-neutral active states** (`bg-surface-container` + `border-outline`, zero amber tint in topbar chrome except the Logo snap vertex), while the **Review Workbench** maximizes drawing visibility over a `100%` full-bleed canvas using **detached floating HUD capsules** for all canvas-side controls (never permanent canvas-squeezing sidebars). `AppTopbar` publishes `--xcad-topbar-offset` (`Math.ceil(rect.bottom + 12)px`, `60px` desktop) via `ResizeObserver` for all downstream views, sub-toolbars, panels, and banners.
 
 1. **Drawing Library View (`图纸库`)**:
-   - **Top bar**: Compact `xCAD` crosshair `X` capsule lockup, primary view switcher (`图纸库 | 审阅台`), primary CTA (`添加图纸` batch upload dialog supporting `<= 100 MB` DWG/DXF/PDF with parse/thumbnail progress, initial review status, and reviewer assignment), and reviewer identity.
+   - **Sticky Top Bar (`h-12`)**: Clickable `xCAD` crosshair `X` horizontal lockup (`返回图纸库`), `<nav>` primary view switcher (`图纸库 | 审阅台`, with subtle background-drawing ready dot & `aria-label`, zero hover tooltips), sole topbar `bg-accent` primary CTA (`添加图纸` batch upload dialog supporting `<= 100 MB` DWG/DXF/PDF with parse/thumbnail progress, initial review status, and reviewer assignment), and flat `h-8` reviewer identity control.
    - **Filter & View toolbar**: Keyword search, status filters (`全部` / `批注中` / `待审核` / `已通过`), total count, and `宫格 | 列表` view switcher.
-2. **Review Workbench (`审阅台`) — Top Floating Capsule Row**:
-   - **Left**: Compact `xCAD` lockup, `图纸库 | 审阅台` view switcher, active drawing filename & version (`V#`) (with multi-drawing switcher/tab strip).
-   - **Center**: Layout switcher (`模型 | 首层平面 | 核心筒详图 ...`).
-   - **Right**: `图层`, `版本对比`, `导出打印`, `显示设置` (Dark / Light / Eye-Care Gray theme switch, lineweight + scale, drawing text, minimap toggle, dynamic watermark opacity/angle), and reviewer identity (`审图人员`).
+2. **Review Workbench (`审阅台`) — Shared `h-12` Sticky Top Bar (3 Zones, Unified `text-control leading-none` Optical Centerline)**:
+   - **Left (`shrink-0`)**: Clickable `xCAD` lockup + `<nav>` `图纸库 | 审阅台` view switcher (`bg-surface-container` pure-neutral active state with `aria-current="page"`, zero hover tooltips).
+   - **Center (`flex-1 min-w-0`)**: Active drawing filename with dual-span middle ellipsis (`> 22` chars retains last 10 chars such as `_A-102.dwg`; single custom multi-line `<Tooltip>` opens only when truncated, zero native `title`), `h-7` `V#` revision history dropdown trigger (`bg-surface-container border-border`), and `h-8` Model/Layout ARIA `tablist` (`bg-surface-dim border-border rounded-md px-0.5`, `h-[26px]` tabs, arrow/Home/End roving tabindex, and conditional overflow `‹`/`›` controls).
+   - **Right (`shrink-0`)**: Flat `<FloatingToolbar :capsule="false">` housing `图层` & `版本对比` | separator | `导出打印` & `显示设置` using pure-neutral `outline` (`border-outline bg-surface-container`, zero hover tooltips, full `aria-label` semantics), plus flat `h-8` reviewer identity (`审图人员`) with accessible connection status (`aria-label`) and arrow-roving role `radiogroup`.
 3. **Left Vertical Floating Tool Rail (8 Core Entries in 3 Groups, Remix Icon + Short Label)**:
    - 视图控制 (`全屏`, `全图`, `放大`) | 互斥主交互模式 (`平移`, `测量`, `批注`) | 定位与标记 (`查找`, `书签`).
 4. **Contextual Mode & Inspector Floating Panels**:

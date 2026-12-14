@@ -207,6 +207,7 @@ let fallbackSearchBridge: SharedXcfWorkerBridge | null = null;
 let driftPollTimer: ReturnType<typeof setTimeout> | null = null;
 let driftPollAttempts = 0;
 let loadRequestSeq = 0;
+let inFlightLayoutSwitchReqId: number | null = null;
 let searchRequestSeq = 0;
 let compareRequestSeq = 0;
 let pendingCompareFileOpen = false;
@@ -6037,9 +6038,18 @@ async function closeDrawing(docId: string): Promise<void> {
 
 async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
   const doc = activeDrawing.value;
-  if (!doc || layout.layoutId === activeLayoutId.value) return;
+  if (!doc) return;
+  if (layout.layoutId === activeLayoutId.value) {
+    if (inFlightLayoutSwitchReqId !== null && inFlightLayoutSwitchReqId === loadRequestSeq) {
+      loadRequestSeq += 1;
+      inFlightLayoutSwitchReqId = null;
+      isLoadingDrawing.value = false;
+    }
+    return;
+  }
 
   const reqId = ++loadRequestSeq;
+  inFlightLayoutSwitchReqId = reqId;
   errorMessage.value = null;
   isLoadingDrawing.value = true;
   try {
@@ -6050,6 +6060,9 @@ async function loadLayout(layout: LayoutDto, rethrow = false): Promise<void> {
     }
     if (rethrow) throw err;
   } finally {
+    if (inFlightLayoutSwitchReqId === reqId) {
+      inFlightLayoutSwitchReqId = null;
+    }
     if (reqId === loadRequestSeq) {
       isLoadingDrawing.value = false;
     }
@@ -8690,7 +8703,7 @@ onUnmounted(() => {
     <!-- Stage-2 Missing Companion Raster Images Action Banner -->
     <div
       v-if="activeView === 'workbench' && activeDrawing && activeMissingImages.length > 0"
-      class="fixed top-[58px] max-[860px]:top-[102px] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
+      class="fixed top-[var(--xcad-topbar-offset,60px)] left-1/2 -translate-x-1/2 z-[25] inline-flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-2.5 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
       role="status"
       data-testid="missing-images-banner"
     >
@@ -8734,7 +8747,7 @@ onUnmounted(() => {
     <!-- Non-blocking Measurement Notice Toast -->
     <div
       v-if="activeView === 'workbench' && measureNotice && !errorMessage"
-      class="fixed top-[106px] left-1/2 -translate-x-1/2 z-[32] flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-3 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
+      class="fixed top-[calc(var(--xcad-topbar-offset,60px)+46px)] left-1/2 -translate-x-1/2 z-[32] flex items-center gap-2 max-w-[min(520px,calc(100vw-24px))] px-3 py-1.5 bg-surface-elevated border border-status-warning rounded-md shadow-capsule"
       role="status"
       aria-live="polite"
       data-testid="measure-notice-banner"
@@ -8754,7 +8767,7 @@ onUnmounted(() => {
     <!-- Non-modal 409 Conflict Resolution Banner (M4c) -->
     <div
       v-if="conflictBanner"
-      class="fixed top-[60px] left-1/2 -translate-x-1/2 z-[36] flex flex-wrap items-center gap-2 max-w-[min(640px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-warning rounded-md shadow-window"
+      class="fixed top-[var(--xcad-topbar-offset,60px)] left-1/2 -translate-x-1/2 z-[36] flex flex-wrap items-center gap-2 max-w-[min(640px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-warning rounded-md shadow-window"
       role="alert"
       aria-live="assertive"
       data-testid="conflict-banner"
@@ -8799,7 +8812,7 @@ onUnmounted(() => {
     <!-- Non-blocking Error Notification Toast -->
     <div
       v-if="errorMessage"
-      class="fixed top-[60px] max-[860px]:top-[104px] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
+      class="fixed top-[var(--xcad-topbar-offset,60px)] left-1/2 -translate-x-1/2 z-[35] flex items-center gap-2 max-w-[min(560px,calc(100vw-24px))] px-3 py-2 bg-surface-elevated border border-status-danger rounded-md shadow-window"
       role="alert"
       aria-live="assertive"
       data-testid="error-banner"

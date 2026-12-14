@@ -38,6 +38,10 @@ const props = defineProps({
     type: String as PropType<string | undefined>,
     default: undefined,
   },
+  disabled: {
+    type: Boolean,
+    default: false,
+  },
 });
 
 const rootProps = computed(() => (props.open !== undefined ? { open: props.open } : {}));
@@ -49,7 +53,7 @@ const rootProps = computed(() => (props.open !== undefined ? { open: props.open 
       <TooltipTrigger as-child>
         <slot />
       </TooltipTrigger>
-      <TooltipPortal :disabled="true" :force-mount="true">
+      <TooltipPortal v-if="!props.disabled" :disabled="true" :force-mount="true">
         <TooltipContent
           :side="props.side"
           :side-offset="props.sideOffset"
