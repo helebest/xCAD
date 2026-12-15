@@ -164,6 +164,11 @@ impl<'a> AecBitStreamReader<'a> {
         self.total_bits.saturating_sub(self.bit_pos)
     }
 
+    /// Restores the primary bitstream cursor to a previously saved bit offset.
+    pub fn set_bit_pos(&mut self, pos: usize) {
+        self.bit_pos = pos.min(self.total_bits);
+    }
+
     /// Remaining unread bits in the R2007+ string sub-stream.
     #[inline]
     #[must_use]

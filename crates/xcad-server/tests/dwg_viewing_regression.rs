@@ -2625,7 +2625,7 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
         repo.set_layout_encoder_version("lay-r18", 3).unwrap();
     }
 
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 7);
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 7) };
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut upgraded_scene = None;
     let mut upgraded_version = None;
@@ -2656,8 +2656,8 @@ async fn r18_truetype_cap_height_mtext_spacing_table_clearance_and_v3_to_v4_upgr
 
     assert_eq!(
         upgraded_version,
-        Some(7),
-        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R18 stale encoder_version = 3 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION"
     );
     let scene = upgraded_scene.expect("R18 upgraded scene must contain TXT0 runs");
     let search = fetch_layout_search(&app, "doc-r18", "lay-r18").await;
@@ -2880,7 +2880,7 @@ async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_
         let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
         repo.set_layout_encoder_version("lay-r20", 4).unwrap();
     }
-    assert_eq!(CURRENT_XCF_ENCODER_VERSION, 7);
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 7) };
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut upgraded = None;
     while Instant::now() < deadline {
@@ -2898,7 +2898,7 @@ async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_
         let detail_json: Value =
             serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
                 .unwrap();
-        if detail_json["layouts"][0]["encoderVersion"].as_i64() == Some(7)
+        if detail_json["layouts"][0]["encoderVersion"].as_i64() == Some(CURRENT_XCF_ENCODER_VERSION)
             && !candidate.lines.is_empty()
         {
             upgraded = Some(candidate);
@@ -2906,7 +2906,7 @@ async fn r20_r21_adaptive_spline_block_compression_f32_sliver_elision_and_v4_to_
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    let scene = upgraded.expect("R20 stale encoder_version = 4 must auto-upgrade to 7");
+    let scene = upgraded.expect("R20 stale encoder_version = 4 must auto-upgrade to current");
     let o = scene.head.origin_f64;
     let wcs = |p: [f32; 2]| [o[0] + f64::from(p[0]), o[1] + f64::from(p[1])];
 
@@ -4092,10 +4092,12 @@ fn r23_mtext_inline_shx_pair_dxf() -> String {
 
 #[tokio::test]
 async fn r23_mtext_inline_shx_pair_clears_section_and_v5_to_v6_auto_upgrades() {
-    assert_eq!(
-        CURRENT_XCF_ENCODER_VERSION, 7,
-        "R23 stale v5 caches must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
-    );
+    const {
+        assert!(
+            CURRENT_XCF_ENCODER_VERSION >= 7,
+            "R23 stale v5 caches must auto-upgrade to CURRENT_XCF_ENCODER_VERSION (>= 7)"
+        );
+    }
 
     let dir = TempDir::new().unwrap();
     let dxf = r23_mtext_inline_shx_pair_dxf();
@@ -4333,10 +4335,12 @@ fn r24_sheet_cell_fit_dxf() -> String {
 
 #[tokio::test]
 async fn r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades() {
-    assert_eq!(
-        CURRENT_XCF_ENCODER_VERSION, 7,
-        "R24 requires CURRENT_XCF_ENCODER_VERSION == 7 so stale v6 schedule-table caches auto-upgrade"
-    );
+    const {
+        assert!(
+            CURRENT_XCF_ENCODER_VERSION >= 7,
+            "R24 requires CURRENT_XCF_ENCODER_VERSION >= 7 so stale v6 schedule-table caches auto-upgrade"
+        );
+    }
 
     let dir = TempDir::new().unwrap();
     let dxf = r24_sheet_cell_fit_dxf();
@@ -4428,7 +4432,7 @@ async fn r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades() {
             serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
                 .unwrap();
         let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
-        if ver == Some(7) && !candidate.texts.is_empty() {
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.texts.is_empty() {
             upgraded_scene = Some(candidate);
             upgraded_version = ver;
             break;
@@ -4438,10 +4442,316 @@ async fn r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades() {
 
     assert_eq!(
         upgraded_version,
-        Some(7),
-        "R24 stale encoder_version = 6 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION = 7"
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R24 stale encoder_version = 6 must auto-upgrade to CURRENT_XCF_ENCODER_VERSION"
     );
     let upgraded_scene = upgraded_scene.expect("R24 upgraded scene");
     let upgraded_search = fetch_layout_search(&app, "doc-r24-stale", "lay-r24-stale").await;
     assert_r24_bounds(&upgraded_scene, &upgraded_search, "R24 v6->v7 auto-upgrade");
+}
+
+#[tokio::test]
+async fn r25_keyhole_xclip_hatch_flag33_multi_island_and_v7_to_v8_auto_upgrade() {
+    assert_eq!(
+        CURRENT_XCF_ENCODER_VERSION, 8,
+        "R25 requires CURRENT_XCF_ENCODER_VERSION == 8 so stale v7 caches auto-upgrade"
+    );
+
+    let ident_40 = "40\r\n1.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n\
+                    40\r\n0.0\r\n40\r\n1.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n\
+                    40\r\n0.0\r\n40\r\n0.0\r\n40\r\n1.0\r\n40\r\n0.0\r\n";
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n\
+         9\r\n$ACADVER\r\n1\r\nAC1024\r\n\
+         9\r\n$XCLIPFRAME\r\n280\r\n1\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+         0\r\nBLOCK\r\n8\r\n0\r\n2\r\nKEYHOLE_PLAN\r\n70\r\n0\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n\
+         0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n500\r\n11\r\n1000\r\n21\r\n500\r\n\
+         0\r\nTEXT\r\n8\r\n0\r\n10\r\n440\r\n20\r\n480\r\n40\r\n20\r\n1\r\nHOLE_CLIPPED\r\n\
+         0\r\nTEXT\r\n8\r\n0\r\n10\r\n80\r\n20\r\n480\r\n40\r\n20\r\n1\r\nOUTER_KEPT\r\n\
+         0\r\nENDBLK\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         0\r\nINSERT\r\n5\r\n400\r\n102\r\n{{ACAD_XDICTIONARY\r\n360\r\n401\r\n102\r\n}}\r\n8\r\n0\r\n2\r\nKEYHOLE_PLAN\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n\
+         0\r\nHATCH\r\n8\r\n0\r\n2\r\nSOLID\r\n70\r\n1\r\n71\r\n0\r\n91\r\n1\r\n\
+         92\r\n33\r\n93\r\n10\r\n\
+         72\r\n1\r\n10\r\n1100\r\n20\r\n0\r\n11\r\n1300\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1300\r\n20\r\n0\r\n11\r\n1300\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1300\r\n20\r\n200\r\n11\r\n1100\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1100\r\n20\r\n200\r\n11\r\n1100\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1500\r\n20\r\n0\r\n11\r\n1700\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1700\r\n20\r\n0\r\n11\r\n1700\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1700\r\n20\r\n200\r\n11\r\n1500\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1500\r\n20\r\n200\r\n11\r\n1500\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1900\r\n20\r\n0\r\n11\r\n2200\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n2200\r\n20\r\n0\r\n11\r\n2200\r\n21\r\n300\r\n\
+         97\r\n0\r\n75\r\n0\r\n76\r\n1\r\n98\r\n0\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+         0\r\nDICTIONARY\r\n5\r\n401\r\n100\r\nAcDbDictionary\r\n3\r\nACAD_FILTER\r\n350\r\n402\r\n\
+         0\r\nDICTIONARY\r\n5\r\n402\r\n100\r\nAcDbDictionary\r\n3\r\nSPATIAL\r\n350\r\n403\r\n\
+         0\r\nSPATIAL_FILTER\r\n5\r\n403\r\n100\r\nAcDbFilter\r\n100\r\nAcDbSpatialFilter\r\n\
+         70\r\n10\r\n\
+         10\r\n-1.0e10\r\n20\r\n-1.0e10\r\n\
+         10\r\n1.0e10\r\n20\r\n-1.0e10\r\n\
+         10\r\n1.0e10\r\n20\r\n1.0e10\r\n\
+         10\r\n-1.0e10\r\n20\r\n1.0e10\r\n\
+         10\r\n-1.0e10\r\n20\r\n-1.0e10\r\n\
+         10\r\n400.0\r\n20\r\n400.0\r\n\
+         10\r\n600.0\r\n20\r\n400.0\r\n\
+         10\r\n600.0\r\n20\r\n600.0\r\n\
+         10\r\n400.0\r\n20\r\n600.0\r\n\
+         10\r\n400.0\r\n20\r\n400.0\r\n\
+         71\r\n1\r\n72\r\n0\r\n73\r\n0\r\n{ident_40}{ident_40}290\r\n0\r\n\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n"
+    );
+
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    let assert_r25 = |scene: &XcfScene, search: &XcfScene, tag: &str| {
+        let ext = scene.head.wcs_extents;
+        assert!(
+            ext.iter().all(|v| v.is_finite())
+                && (ext[2] - ext[0]) < 3000.0
+                && (ext[3] - ext[1]) < 3000.0,
+            "{tag}: keyhole wcs_extents must stay finite & tight, got {ext:?}"
+        );
+        let texts: Vec<String> = search
+            .search_runs
+            .iter()
+            .map(|r| run_text(search, r).to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "OUTER_KEPT"),
+            "{tag}: exterior text must remain in SRH0: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "HOLE_CLIPPED"),
+            "{tag}: keyhole interior text must be clipped out of SRH0: {texts:?}"
+        );
+        let ox = scene.head.origin_f64[0];
+        let mut i1 = 0usize;
+        let mut i2 = 0usize;
+        let mut dangling = 0usize;
+        for t in &scene.tris {
+            let cx = ox + (f64::from(t.v0[0]) + f64::from(t.v1[0]) + f64::from(t.v2[0])) / 3.0;
+            if (1100.0..=1300.0).contains(&cx) {
+                i1 += 1;
+            } else if (1500.0..=1700.0).contains(&cx) {
+                i2 += 1;
+            } else if cx > 1850.0 {
+                dangling += 1;
+            }
+        }
+        assert!(
+            i1 >= 2 && i2 >= 2,
+            "{tag}: both hatch islands must triangulate ({i1}, {i2})"
+        );
+        assert_eq!(
+            dangling, 0,
+            "{tag}: dangling wall chain must emit 0 triangles"
+        );
+    };
+
+    // 1. Fresh HTTP upload.
+    let up = upload_dxf(&app, "r25_keyhole_hatch.dxf", &dxf).await;
+    let model_lay = &up.layouts[0].0;
+    let fresh_scene = fetch_layout_xcf(&app, &up.doc_id, model_lay).await;
+    let fresh_search = fetch_layout_search(&app, &up.doc_id, model_lay).await;
+    assert_r25(&fresh_scene, &fresh_search, "R25 fresh upload");
+
+    // 2. Stale encoder_version = 7 cache -> auto-upgrades to v8.
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r25-stale",
+        "rev-r25-stale",
+        "lay-r25-stale",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r25-stale", 7).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_version = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r25-stale", "lay-r25-stale").await;
+        let detail_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r25-stale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let detail_json: Value =
+            serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
+                .unwrap();
+        let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(8) && !candidate.tris.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_version = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        upgraded_version,
+        Some(8),
+        "R25 v7 cache must auto-upgrade to v8"
+    );
+    let upgraded_search = fetch_layout_search(&app, "doc-r25-stale", "lay-r25-stale").await;
+    assert_r25(
+        &upgraded_scene.unwrap(),
+        &upgraded_search,
+        "R25 v7->v8 upgrade",
+    );
+}
+
+#[tokio::test]
+async fn r26_mtext_px_world_p_aec_mtext_pipe_fitting_and_18_layouts() {
+    // Build synthetic DXF with:
+    // - \pxi-2,l3,t5; and \pi-1000,l1500,t500; MTEXT entities (H=500, rect_width=5000)
+    // - AecMText (align_mode=10 Baseline-Left, line_gap=250, h=350)
+    // - 5-port PipeFitting (4 horizontal + 5th vertical riser |dz|=1.0)
+    // - 18 named paper layouts (Model + Layout01..Layout18 = 19 layouts)
+    let mut w_mt = DwgBitWriter::new();
+    w_mt.write_basic_header(100.0);
+    w_mt.write_rc(2);
+    w_mt.push_handle(0x260F); // NOTE_SONG TrueType style
+    w_mt.write_string("AEC_ROW0\\PAEC_ROW1");
+    w_mt.write_3bd([100.0, 200.0, 0.0]);
+    w_mt.write_bd(3.5); // 3.5 * 100 = 350.0
+    w_mt.write_bd(0.0);
+    w_mt.write_rc(10); // Baseline-Left
+    w_mt.write_rc(0);
+    w_mt.write_rc(1);
+    w_mt.write_bd(4000.0);
+    w_mt.write_bd(250.0); // exact line_gap = 250 -> step = 600
+
+    let mut w_pf = DwgBitWriter::new();
+    w_pf.write_basic_header(100.0);
+    for b in [1u8, 0, 1, 1, 6, 1, 0, 0] {
+        w_pf.write_rc(b);
+    }
+    w_pf.write_bd(0.0);
+    w_pf.write_3bd([8000.0, 2000.0, 0.0]);
+    w_pf.write_bl(5);
+    for dir in [
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ] {
+        w_pf.write_3bd(dir);
+    }
+
+    let mut extra_paper_ents = String::new();
+    for idx in 1..=18u32 {
+        extra_paper_ents.push_str(&format!(
+            "0\r\nLINE\r\n8\r\n0\r\n67\r\n1\r\n410\r\nLayout{idx:02}\r\n10\r\n0\r\n20\r\n0\r\n11\r\n100\r\n21\r\n100\r\n"
+        ));
+    }
+
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n\
+         9\r\n$ACADVER\r\n1\r\nAC1021\r\n\
+         9\r\n$DWGCODEPAGE\r\n3\r\nANSI_936\r\n\
+         0\r\nENDSEC\r\n\
+         {}\
+         0\r\nSECTION\r\n2\r\nTABLES\r\n\
+         0\r\nTABLE\r\n2\r\nSTYLE\r\n\
+         0\r\nSTYLE\r\n5\r\n260F\r\n2\r\nNOTE_SONG\r\n70\r\n0\r\n40\r\n0.0\r\n41\r\n1.0\r\n3\r\n\r\n4\r\n\r\n\
+         1001\r\nACAD\r\n1000\r\nSimSun\r\n1071\r\n0\r\n\
+         0\r\nENDTAB\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         0\r\nMTEXT\r\n5\r\n2610\r\n8\r\n0\r\n7\r\nNOTE_SONG\r\n10\r\n0.0\r\n20\r\n10000.0\r\n40\r\n500.0\r\n41\r\n5000.0\r\n71\r\n1\r\n1\r\n\\pxi-2,l3,t5;1.^I结构总说明第一条段落测试\r\n\
+         0\r\nMTEXT\r\n5\r\n2611\r\n8\r\n0\r\n7\r\nNOTE_SONG\r\n10\r\n0.0\r\n20\r\n5000.0\r\n40\r\n500.0\r\n41\r\n5000.0\r\n71\r\n1\r\n1\r\n\\pi-1000,l1500,t500;2.^I暖通总说明第二条段落测试\r\n\
+         {}{}{}\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n",
+        classes_section(&[AecClassKind::AecMText, AecClassKind::PipeFitting]),
+        w_mt.to_dxf_proxy("2612", "0", 500),
+        w_pf.to_dxf_proxy("2613", "0", 501),
+        extra_paper_ents
+    );
+
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+    let up = upload_dxf(&app, "r26_mtext_aec_18layouts.dxf", &dxf).await;
+    assert_eq!(
+        up.layouts.len(),
+        19,
+        "Model + 18 paper layouts must all be created"
+    );
+
+    let model_lay = &up.layouts[0].0;
+    let scene = fetch_layout_xcf(&app, &up.doc_id, model_lay).await;
+    let search = fetch_layout_search(&app, &up.doc_id, model_lay).await;
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+
+    // Verify SRH0 contains all searchable clauses.
+    let srh_all: Vec<String> = search
+        .search_runs
+        .iter()
+        .map(|r| run_text(&search, r).to_string())
+        .collect();
+    assert!(srh_all.iter().any(|s| s.contains("结构总说明")));
+    assert!(srh_all.iter().any(|s| s.contains("暖通总说明")));
+    assert!(srh_all.iter().any(|s| s.contains("AEC_ROW0")));
+    assert!(srh_all.iter().any(|s| s.contains("AEC_ROW1")));
+
+    // Verify AecMText baseline y=200 & exact line_gap step = 600 in TXT0.
+    let mut aec_y0 = None;
+    let mut aec_y1 = None;
+    for t in &scene.texts {
+        let s = std::str::from_utf8(
+            &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+        )
+        .unwrap();
+        let ay = oy + f64::from(t.anchor_rte[1]);
+        if s.contains("AEC_ROW0") {
+            aec_y0 = Some(ay);
+        } else if s.contains("AEC_ROW1") {
+            aec_y1 = Some(ay);
+        }
+    }
+    let y0 = aec_y0.expect("AEC_ROW0 TXT0");
+    let y1 = aec_y1.expect("AEC_ROW1 TXT0");
+    assert!(
+        (y0 - 200.0).abs() < 1.0,
+        "AEC_ROW0 baseline expected 200.0, got {y0:.2}"
+    );
+    assert!(
+        ((y0 - y1) - 600.0).abs() < 1.0,
+        "AEC_ROW0 -> AEC_ROW1 step expected 600.0, got {:.2}",
+        y0 - y1
+    );
+
+    // Verify 5-port PipeFitting emitted lines around (8000, 2000).
+    let pf_lines = scene
+        .lines
+        .iter()
+        .filter(|l| {
+            let x0 = ox + f64::from(l.p0[0]);
+            let y0 = oy + f64::from(l.p0[1]);
+            (x0 - 8000.0).abs() <= 100.0 && (y0 - 2000.0).abs() <= 100.0
+        })
+        .count();
+    assert!(
+        pf_lines >= 12,
+        "5-port PipeFitting (4 branches + 4 flanges + riser circle) must emit >= 12 LIN0 strokes near (8000,2000), got {pf_lines}"
+    );
 }

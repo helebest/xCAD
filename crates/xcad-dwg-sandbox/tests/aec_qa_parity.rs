@@ -6810,3 +6810,369 @@ fn r24_codex_round2_handleless_sheet_aectext_stability_and_scale_decor_bounds() 
         "left-aligned %%u text must offset anchor_x right by 0.15 * H (262.5), got {r1_x:.2}"
     );
 }
+
+#[test]
+fn r26_aec_mtext_baseline_align_10_to_12_and_exact_line_gap() {
+    let build_mt = |handle: u64,
+                    pos: [f64; 3],
+                    rot: f64,
+                    align_mode: u8,
+                    ref_w: f64,
+                    line_gap: f64|
+     -> CadEntity {
+        let mut w = BitWriter::new(23, "ANSI_1252");
+        w.write_basic_header(100.0);
+        w.write_rc(2); // text_ver = 2
+        w.push_handle(0);
+        w.write_string("Line0\\PLine1");
+        w.write_3bd(pos);
+        w.write_bd(3.5); // 3.5 * 100 = 350.0 world height
+        w.write_bd(rot);
+        w.write_rc(align_mode);
+        w.write_rc(0);
+        w.write_rc(1); // m_ver = 1
+        w.write_bd(ref_w);
+        w.write_bd(line_gap);
+        let mut e = wrap_custom(w.finish(AecClassKind::AecMText));
+        e.common.handle = handle;
+        e
+    };
+
+    let mut doc = CadDocument::new("dwg");
+    let m10 = build_mt(0x910, [100.0, 200.0, 0.0], 0.0, 10, 4000.0, 250.0);
+    let m11 = build_mt(
+        0x911,
+        [500.0, 600.0, 0.0],
+        std::f64::consts::FRAC_PI_2,
+        11,
+        4000.0,
+        250.0,
+    );
+    let m12 = build_mt(0x912, [900.0, 200.0, 0.0], 0.0, 12, 4000.0, 0.0);
+    let t11 = build_aec_text(100.0, 0, "SINGLE-BC", 3.5, 11, false);
+    let t12 = build_aec_text(100.0, 0, "SINGLE-BR", 3.5, 12, false);
+
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![m10, m11, m12, t11, t12],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let ents = &doc.layouts[0].entities;
+    assert_eq!(ents.len(), 5);
+
+    // 1. align_mode=10 (Baseline-Left, rot=0) -> attachment=1, ins_pt shifted +350 in +Y, exact line_spacing step = 350+250 = 600.
+    match &ents[0].kind {
+        CadEntityKind::MText {
+            ins_pt,
+            attachment,
+            height,
+            ..
+        } => {
+            assert_eq!(*attachment, 1, "align_mode 10 must map to Top-Left (1)");
+            assert!((height - 350.0).abs() < 1e-6);
+            assert!((ins_pt[0] - 100.0).abs() < 1e-6);
+            assert!(
+                (ins_pt[1] - 550.0).abs() < 1e-6,
+                "row-0 baseline anchor must shift +h perpendicular to 550.0, got {}",
+                ins_pt[1]
+            );
+        }
+        other => panic!("expected MText, got {other:?}"),
+    }
+    let ls = doc
+        .mtext_line_spacing
+        .get(&0x910)
+        .expect("AecMText with line_gap > 0 must register exact CadMTextLineSpacing");
+    assert_eq!(ls.style, 2, "line_gap must use Exact spacing (style=2)");
+    let expected_step = 350.0 + 250.0;
+    let computed_step = (5.0 / 3.0) * 350.0 * ls.factor;
+    assert!(
+        (computed_step - expected_step).abs() < 1e-6,
+        "exact step must equal h + line_gap = {expected_step}, got {computed_step}"
+    );
+
+    // 2. align_mode=11 (Baseline-Center, rot=+90 deg) -> attachment=2, perp up = (-1, 0), ins_pt = [500-350, 600, 0].
+    match &ents[1].kind {
+        CadEntityKind::MText {
+            ins_pt, attachment, ..
+        } => {
+            assert_eq!(*attachment, 2, "align_mode 11 must map to Top-Center (2)");
+            assert!(
+                (ins_pt[0] - 150.0).abs() < 1e-6 && (ins_pt[1] - 600.0).abs() < 1e-6,
+                "rotated 90deg baseline anchor must shift (-h, 0) to (150, 600), got {ins_pt:?}"
+            );
+        }
+        other => panic!("expected MText, got {other:?}"),
+    }
+
+    // 3. align_mode=12 (Baseline-Right, rot=0, line_gap=0) -> attachment=3, no line_spacing override.
+    match &ents[2].kind {
+        CadEntityKind::MText {
+            ins_pt, attachment, ..
+        } => {
+            assert_eq!(*attachment, 3, "align_mode 12 must map to Top-Right (3)");
+            assert!((ins_pt[0] - 900.0).abs() < 1e-6 && (ins_pt[1] - 550.0).abs() < 1e-6);
+        }
+        other => panic!("expected MText, got {other:?}"),
+    }
+    assert!(!doc.mtext_line_spacing.contains_key(&0x912));
+
+    // 4. Single-line AecText align_mode=11 & 12 -> Baseline Center (1,0) & Baseline Right (2,0).
+    assert!(matches!(
+        &ents[3].kind,
+        CadEntityKind::Text {
+            horiz_align: 1,
+            vert_align: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &ents[4].kind,
+        CadEntityKind::Text {
+            horiz_align: 2,
+            vert_align: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn r26_pipe_fitting_four_port_flange_ticks_and_five_port_riser_circle() {
+    let build_pf = |ports: &[[f64; 3]]| -> CadEntity {
+        let mut w = BitWriter::new(23, "ANSI_1252");
+        w.write_basic_header(100.0); // paper_scale = 100 -> r_scale = 75.0
+        for b in [1u8, 0, 1, 1, 6, 1, 0, 0] {
+            w.write_rc(b);
+        }
+        w.write_bd(0.0);
+        w.write_3bd([1000.0, 2000.0, 0.0]);
+        if !ports.is_empty() {
+            w.write_bl(ports.len() as i32);
+            for &p in ports {
+                w.write_3bd(p);
+            }
+        }
+        wrap_custom(w.finish(AecClassKind::PipeFitting))
+    };
+
+    let doc = CadDocument::new("dwg");
+
+    // 1. 4-port cross: 4 branch lines + 4 perpendicular flange ticks, 0 riser circles.
+    let pf4 = build_pf(&[
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+    ]);
+    let out4 = expand_custom_entity(&pf4, &doc);
+    let lines4 = out4
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+        .count();
+    let circles4 = out4
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Circle { .. }))
+        .count();
+    assert_eq!(
+        lines4, 8,
+        "4-port cross must emit 4 branches + 4 flange ticks"
+    );
+    assert_eq!(
+        circles4, 0,
+        "4-port horizontal cross must emit 0 riser circles"
+    );
+
+    // 2. 5-port cross + vertical riser (|dz| > 0.7): 4 branches + 4 flange ticks + 1 riser circle (r = 0.6 * 75 = 45.0).
+    let pf5 = build_pf(&[
+        [1.0, 0.0, 0.0],
+        [-1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ]);
+    let out5 = expand_custom_entity(&pf5, &doc);
+    let lines5 = out5
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+        .count();
+    let circles5: Vec<f64> = out5
+        .entities
+        .iter()
+        .filter_map(|e| match e.kind {
+            CadEntityKind::Circle { center, radius } => {
+                assert!((center[0] - 1000.0).abs() < 1e-6 && (center[1] - 2000.0).abs() < 1e-6);
+                Some(radius)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        lines5, 8,
+        "5-port fitting must emit 4 branches + 4 flange ticks"
+    );
+    assert_eq!(
+        circles5.len(),
+        1,
+        "5th vertical riser port must emit 1 riser circle"
+    );
+    assert!(
+        (circles5[0] - 0.6 * 75.0).abs() < 1e-6,
+        "riser circle radius must be 0.6 * r_scale (45.0), got {}",
+        circles5[0]
+    );
+
+    // 3. Compact 22-bit 2-port elbow payload (`BL(2)` + 2x `3BD` unit vectors = 22 bits < 32 bits)
+    //    must parse cleanly into 2 branch lines instead of falling back to 3-primitive crosshair.
+    let pf2 = build_pf(&[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+    let out2 = expand_custom_entity(&pf2, &doc);
+    let lines2 = out2
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+        .count();
+    let circles2 = out2
+        .entities
+        .iter()
+        .filter(|e| matches!(e.kind, CadEntityKind::Circle { .. }))
+        .count();
+    assert_eq!(
+        lines2, 2,
+        "compact 22-bit 2-port fitting must emit 2 branch lines"
+    );
+    assert_eq!(
+        circles2, 0,
+        "compact 2-port horizontal elbow must emit 0 riser circles"
+    );
+}
+
+#[test]
+fn r26_aec_mtext_paper_scaled_ref_w_line_gap_wipeout_and_large_gap() {
+    let build_mt = |handle: u64,
+                    pos: [f64; 3],
+                    height: f64,
+                    align_mode: u8,
+                    mask_flags: u8,
+                    ref_w: f64,
+                    line_gap: f64,
+                    text: &str|
+     -> CadEntity {
+        let mut w = BitWriter::new(23, "ANSI_1252");
+        w.write_basic_header(100.0);
+        w.write_rc(2);
+        w.push_handle(0);
+        w.write_string(text);
+        w.write_3bd(pos);
+        w.write_bd(height);
+        w.write_bd(0.0);
+        w.write_rc(align_mode);
+        w.write_rc(mask_flags);
+        w.write_rc(1);
+        w.write_bd(ref_w);
+        w.write_bd(line_gap);
+        let mut e = wrap_custom(w.finish(AecClassKind::AecMText));
+        e.common.handle = handle;
+        e
+    };
+
+    let mut doc = CadDocument::new("dwg");
+    // 1. Paper-unit ref_w=60.0 & line_gap=1.5 with height=3.0, unit_scale=100 -> h=300, rect_w=6000, gap=150, wipeout downward!
+    let m_paper = build_mt(
+        0x920,
+        [100.0, 200.0, 0.0],
+        3.0,
+        10,
+        1,
+        60.0,
+        1.5,
+        "第一行说明\\P第二行说明",
+    );
+    // 2. Large exact world-unit line_gap=3500 (10*h) with h=350 -> factor=6.6 must NOT clamp to 4.0!
+    let m_large_gap = build_mt(
+        0x921,
+        [100.0, 2000.0, 0.0],
+        3.5,
+        1,
+        0,
+        4000.0,
+        3500.0,
+        "Top\\PBottom",
+    );
+
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![m_paper, m_large_gap],
+    });
+    expand_document_custom_entities(&mut doc);
+
+    let ents = &doc.layouts[0].entities;
+    assert_eq!(ents.len(), 3, "1 wipeout + 2 MText entities");
+
+    // Check downward-aligned wipeout around ins_pt=(100, 500) with width=6000, est_h=750 -> X=[100..6100], Y=[-250..500].
+    match &ents[0].kind {
+        CadEntityKind::Wipeout { boundary, .. } => {
+            let min_x = boundary.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+            let max_x = boundary
+                .iter()
+                .map(|p| p[0])
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_y = boundary.iter().map(|p| p[1]).fold(f64::INFINITY, f64::min);
+            let max_y = boundary
+                .iter()
+                .map(|p| p[1])
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                (min_x - 100.0).abs() < 1e-3 && (max_x - 6100.0).abs() < 1e-3,
+                "wipeout X must match scaled rect_w [100..6100], got [{min_x}..{max_x}]"
+            );
+            assert!(
+                (min_y - (-250.0)).abs() < 1e-3 && (max_y - 500.0).abs() < 1e-3,
+                "wipeout Y must grow downward from ins_pt [-250..500], got [{min_y}..{max_y}]"
+            );
+        }
+        other => panic!("expected Wipeout, got {other:?}"),
+    }
+
+    // Check scaled rect_width = 6000.0 (not 60.0!) and paper-scaled line_gap = 150.0 (step = 450.0).
+    match &ents[1].kind {
+        CadEntityKind::MText {
+            rect_width, height, ..
+        } => {
+            assert!((*height - 300.0).abs() < 1e-6);
+            assert!(
+                (*rect_width - 6000.0).abs() < 1e-6,
+                "paper-unit ref_w=60 must scale by paper_scale=100 to 6000, got {rect_width}"
+            );
+        }
+        other => panic!("expected MText, got {other:?}"),
+    }
+    let ls_paper = doc
+        .mtext_line_spacing
+        .get(&0x920)
+        .expect("paper line_gap spacing");
+    let step_paper = (5.0 / 3.0) * 300.0 * ls_paper.factor;
+    assert!(
+        (step_paper - 450.0).abs() < 1e-4,
+        "paper-scaled step must be 300 + 150 = 450, got {step_paper}"
+    );
+
+    // Check large exact gap: h=350, gap=3500 -> step = 3850.0 (unclamped!).
+    let ls_large = doc
+        .mtext_line_spacing
+        .get(&0x921)
+        .expect("large line_gap spacing");
+    let step_large = (5.0 / 3.0) * 350.0 * ls_large.factor;
+    assert!(
+        (step_large - 3850.0).abs() < 1e-3,
+        "large exact gap must preserve 350 + 3500 = 3850 without 4.0 clamp, got {step_large}"
+    );
+}

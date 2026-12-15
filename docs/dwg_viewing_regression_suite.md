@@ -1,6 +1,6 @@
-# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R24`)
+# xCAD DWG/DXF Viewing Parity Regression Suite (`R01`–`R26`)
 
-This document specifies xCAD's permanent, specification-driven automated regression suite covering 24 DWG/DXF container, checksum/recovery, 64-bit bitstream, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R24`).
+This document specifies xCAD's permanent, specification-driven automated regression suite covering 26 DWG/DXF container, checksum/recovery, 64-bit bitstream, viewing, layout, typography, hatch-trimming, 2D HUD, adaptive-curve, `f32` quantization, text-indexing, and architectural/MEP custom-entity invariants (`R01`–`R26`).
 
 Every regression case is verified using deterministic synthetic CAD fixtures across up to three automated layers:
 
@@ -10,7 +10,7 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 
 ---
 
-## Verification Matrix (`R01`–`R24`)
+## Verification Matrix (`R01`–`R26`)
 
 | Case ID | Domain | Expected Disposition | Layer 1 (`qa_viewing_parity.rs`) | Layer 2 (`dwg_viewing_regression.rs`) | Layer 3 (`e2e/dwg-viewing-regression.spec.ts`) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -38,6 +38,8 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 | `R22` | R2004+ `IEEE CRC-32` / `secondHeaderAddr` mirror recovery, `oda_adler32` & per-object `oda_crc16` Fail-Closed checksums, `> 32 MiB` bounded dictionary streaming & `u64` `> 256 MiB` bitstream | Regression locked | `r22_open_object_frame_allows_over_32mib_and_verifies_oda_crc16`, `r22_decode_dictionary_streams_large_bloat_dict_retaining_only_needed_keys`, `r22_oda_adler32_and_ieee_crc32_match_known_vectors`, `r22_r2004_checksums_fail_closed_and_second_header_mirror_recovers`, `r22_reassemble_section_rejects_overlapping_pages_on_core_sections`, `r22_bit_reader_u64_cursor_and_r2007_string_stream_exceed_256mib_and_512mib_bits`, `r22_over_256mib_relocated_core_tables_mirror_recovery_and_fail_closed_checksums` | `r22_over_256mib_relocated_dwg_mirror_recovery_and_fail_closed_checksums` | `R22` E2E spec |
 | `R23` | `MTEXT` inline `\F<primary>,<bigfont>` SHX pair resolution, Tier-2 BigFont compact fullwidth punctuation (`80/127 H`) & `v5 -> v6` auto-upgrade | Regression locked | `decodes_uppercase_shx_font_and_lowercase_truetype_font_with_scope_restore`, `inline_shx_pair_and_single_shx_overrides_resolve_without_truetype_cap_inflation`, `r23_mtext_inline_shx_pair_override_and_bigfont_punct_clears_following_section` | `r23_mtext_inline_shx_pair_clears_section_and_v5_to_v6_auto_upgrades` | `R23` E2E spec |
 | `R24` | `Sheet` schedule-table style-aware per-line cell text width fitting, `style_meta` propagation, `EmHeight` registration & `v6 -> v7` auto-upgrade | Regression locked | `r24_sheet_cell_text_style_aware_width_fitting_and_em_height_handles` (`aec_qa_parity.rs`), `r24_sheet_cell_text_fits_column_borders_and_em_height_in_xcf_and_srh0` | `r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades` | `R24` E2E spec |
+| `R25` | Keyhole inverted `SPATIAL_FILTER` unwrapping, finite `$XCLIPFRAME`, `HATCH flag = 33` multi-island extraction & open-gap rejection, proxy explicit non-`ACI 7` color lock & `v7 -> v8` auto-upgrade | Regression locked | `r25_unwrap_keyhole_spatial_filter_extracts_finite_hole_and_toggles_inverted` (`ir.rs`), `r25_chain_hatch_loop_multi_cycles_extracts_islands_and_rejects_open_gaps` (`ir.rs`), `r25_keyhole_inverted_xclip_hatch_multi_island_and_proxy_explicit_color_lock` | `r25_keyhole_xclip_hatch_flag33_multi_island_and_v7_to_v8_auto_upgrade` | `R25` E2E spec |
+| `R26` | `MTEXT` `\px` vs `\p` paragraph indent/tab disambiguation, `AecText`/`AecMText` `align_mode 10..12` baseline & `line_gap`, 5-port `PipeFitting`, & `AppTopbar` layout wheel horizontal scroll | Regression locked | `r26_mtext_px_and_world_p_paragraph_indent_and_tabs` (`text_codes.rs`), `r26_aec_mtext_baseline_align_10_to_12_and_exact_line_gap` & `r26_pipe_fitting_four_port_flange_ticks_and_five_port_riser_circle` (`aec_qa_parity.rs`), `r26_mtext_px_world_p_indent_tabs_aec_mtext_baseline_line_gap_and_pipe_fitting_5port` | `r26_mtext_px_world_p_aec_mtext_pipe_fitting_and_18_layouts` | `R26` E2E spec |
 
 ---
 
@@ -232,6 +234,30 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - `expand_document_custom_entities` clones `doc.style_meta` into `snapshot_doc` and registers `AecClassKind::Sheet` `Text` handles in `doc.em_height_text_handles`, ensuring TrueType-styled schedule cells render at exact `1.0 em` (`|basis_v| == 750.0`, never inflated `~1.44x` by `CapHeight`).
   - `emit_cell_text` decodes each cell line via `decode_single_line_text_for_font` and computes its style-aware pre-`width_factor` normalized advance (exact `xcad-simplex` SHX glyph advances + narrow Latin/BigFont space/GB-narrow/compact-punct/TrueType half-width metrics) per line, compressing `line_wf` to fit `avail_w` (floor `0.20` for CJK lines, preserving `0.35` for pure-ASCII lines, and never stretching short labels above `base_wf`).
   - Across `XCF1` (`TXT0` + `LIN0` glyph strokes), `search.xcf` (`SRH0`/`CHR0`), and Chromium WebGL2 E2E, every cell's rendered span stays strictly inside `[x_left + pad, x_right - pad]` with `0` pixels crossing vertical column grid borders into adjacent columns, `Ctrl+F` finds all rows cleanly, and stale `encoder_version = 6` layouts auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 7`.
+
+### `R25` — Keyhole Inverted `SPATIAL_FILTER` Unwrapping, `HATCH flag = 33` Multi-Island & Open-Gap Rejection, Proxy Color Lock (`encoder_version = 8`)
+- **Input Conditions**:
+  - A CAD drawing containing an `INSERT` clipped by a keyhole-encoded `SPATIAL_FILTER` (`>= 7` vertices with `>= 4` outer `±1e10` infinity-box vertices bridged to a finite interior hole contour) under `$XCLIPFRAME = 1` and `2`;
+  - A non-polyline derived `HATCH` (`flag = 33`) containing two disjoint closed islands alongside an unclosed dangling wall-segment chain (`gap > max(0.05, 1.0e-3 * perimeter)`);
+  - A custom entity carrying `proxy_graphics` with explicit `0x0E` (`ACI 1` red) and `0x16` (`TrueColor`) color overrides hosted on an `ACI 7` parent layer;
+  - A stale `encoder_version = 7` SQLite cache row.
+- **Mathematical & Rendering Invariants**:
+  - `unwrap_keyhole_spatial_filter` strips the `±1e10` outer frame and closing slit duplicate, toggles `inverted = true`, emits only finite `$XCLIPFRAME` borders, keeps `HEAD.wcs_extents` tightly finite (`span < 3000`), preserves exterior block geometry, and clips interior hole geometry (`0` leaked primitives / `0` non-background pixels inside the hole).
+  - `chain_hatch_loop_multi_cycles` extracts both closed islands as independent `CadHatchLoop` entries while discarding the unclosed dangling wall chain (`0` cross-drawing forced-closure triangles).
+  - Proxy sub-entities with explicit non-`ACI 7` colors emit `LINE_FLAG_ACI7 == 0` / `TRI_FLAG_ACI7 == 0` and preserve exact explicit RGBA under an `ACI 7` parent layer.
+  - Stale `encoder_version = 7` caches auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 8` on request.
+
+### `R26` — `MTEXT` `\px` vs `\p` Paragraph Indent/Tabs, `AecMText` `align_mode 10..12` & `line_gap`, 5-Port `PipeFitting` & 18-Layout Wheel Scroll
+- **Input Conditions**:
+  - `MTEXT` entities carrying both AutoCAD height-multiple `\pxi-2,l3,t5;` and world-unit `\pi-1000,l1500,t500;` (`H = 500`, `rect_width = 5000`) hanging indents and inline tab stops;
+  - `AecMText` entities with `align_mode ∈ {10, 11, 12}` (Baseline Left/Center/Right) and `line_gap > 0`, plus single-line `AecText` with `align_mode ∈ {11, 12}`;
+  - Multi-port `PipeFitting` entities with `4` horizontal ports and a `5th` vertical riser port (`|dz| > 0.7`);
+  - An 18+ layout drawing exercised with vertical mouse-wheel events on `AppTopbar`'s overflowing layout tablist.
+- **Mathematical & Rendering Invariants**:
+  - Both `\pxi-2,l3,t5;` and `\pi-1000,l1500,t500;` (`H = 500`) place row `0` at $X_0 = 500.0$ and wrapped continuation rows at $X_{\text{wrap}} = 1500.0$ (`< 1e-3` error), advance inline `\t` to the next resolved tab stop / hanging-indent margin, and remain searchable in `SRH0`.
+  - `AecMText` `align_mode 10..12` maps to Top-Left/Center/Right with perpendicular $+h$ shift so row `0` sits strictly on the baseline and subsequent rows step down by exact $\Delta Y = h + \text{line\_gap}$.
+  - 4-port `PipeFitting` emits 4 branches + 4 perpendicular cross-flange ticks; 5th-port `|dz| > 0.7` adds a centered vertical riser circle of radius `0.6 * r_scale`.
+  - Vertical wheel events (`|deltaY| > |deltaX|`) on overflowing `AppTopbar` layout tablists scroll horizontally (`scrollLeft > 0`) in live Chromium.
 
 ---
 

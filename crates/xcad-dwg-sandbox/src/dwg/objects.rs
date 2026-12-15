@@ -641,11 +641,13 @@ impl DwgObjectStore {
         }
 
         let override_pts = if has_inv_section { sec_pts } else { fb_pts };
-        let boundary = if inverted && override_pts.len() >= 2 {
+        let raw_boundary = if inverted && override_pts.len() >= 2 {
             override_pts
         } else {
             sf.clip_verts.clone()
         };
+        let (boundary, inverted) =
+            crate::ir::unwrap_keyhole_spatial_filter(&raw_boundary, inverted);
 
         Some(CadSpatialFilter {
             boundary,

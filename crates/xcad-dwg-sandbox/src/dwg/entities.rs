@@ -7,9 +7,9 @@ use super::header_classes::{DwgClassDef, HandleIndex, ParsedHeader};
 use super::objects::{open_object_frame, DwgObjectKind, DwgObjectStore, RawObjectFrame};
 use super::{check_deadline, DwgContainer};
 use crate::ir::{
-    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadCustomEntity, CadDocument,
-    CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLineweight,
-    CadPolylineVertex, CadRasterImage, CadViewport, SandboxError,
+    chain_hatch_loop_multi_cycles, finalize_user_defined_hatch_deflines, CadCustomEntity,
+    CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop,
+    CadLineweight, CadPolylineVertex, CadRasterImage, CadViewport, SandboxError,
 };
 use encoding_rs::Encoding;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2938,7 +2938,7 @@ fn decode_hatch(
             has_derived = true;
         }
         let is_poly = (path_flag & 0x02) != 0;
-        let (closed, vertices) = if is_poly {
+        let extracted_loops: Vec<(bool, Vec<CadPolylineVertex>)> = if is_poly {
             let bulges_present = frame.dat.read_b()?;
             let closed = frame.dat.read_b()?;
             let nv = frame.dat.read_bl()? as usize;
@@ -2958,7 +2958,7 @@ fn decode_hatch(
                 };
                 verts.push(CadPolylineVertex { x, y, bulge });
             }
-            (closed, verts)
+            vec![(closed, verts)]
         } else {
             let num_segs = frame.dat.read_bl()? as usize;
             if num_segs > MAX_HATCH_EDGES {
@@ -3185,7 +3185,10 @@ fn decode_hatch(
                     edges.push(edge_pts);
                 }
             }
-            (true, chain_hatch_loop_edges(edges))
+            chain_hatch_loop_multi_cycles(edges, path_flag as i32)
+                .into_iter()
+                .map(|verts| (true, verts))
+                .collect()
         };
 
         let num_boundary_handles = frame.dat.read_bl()? as usize;
@@ -3200,7 +3203,11 @@ fn decode_hatch(
             }
             let _ = frame.hdl_dat.read_h()?;
         }
-        loops.push(CadHatchLoop { closed, vertices });
+        for (closed, vertices) in extracted_loops {
+            if !vertices.is_empty() {
+                loops.push(CadHatchLoop { closed, vertices });
+            }
+        }
     }
 
     let hatch_style_raw = frame.dat.read_bs()?;

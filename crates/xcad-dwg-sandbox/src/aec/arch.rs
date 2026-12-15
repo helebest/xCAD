@@ -13,7 +13,7 @@ use crate::aec::cipher::{
 use crate::aec::class_registry::AecClassKind;
 use crate::ir::{
     CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
-    CadPolylineVertex,
+    CadMTextLineSpacing, CadPolylineVertex,
 };
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
@@ -275,6 +275,7 @@ fn default_curtain_wall_spec() -> CurtainWallSpec {
 fn validate_arch_parsed_item(item: &ArchParsedItem) -> Result<(), AecError> {
     match item {
         ArchParsedItem::Entities(ents) => validate_aec_entities(ents),
+        ArchParsedItem::MTextWithSpacing { entities, .. } => validate_aec_entities(entities),
         ArchParsedItem::Wall(w) => {
             validate_aec_pt3(w.start_pt)?;
             validate_aec_pt3(w.end_pt)?;
@@ -408,6 +409,10 @@ pub struct ColumnDescriptor {
 #[derive(Clone, Debug)]
 pub enum ArchParsedItem {
     Entities(Vec<CadEntity>),
+    MTextWithSpacing {
+        entities: Vec<CadEntity>,
+        line_spacing: Option<CadMTextLineSpacing>,
+    },
     Wall(WallDescriptor),
     Opening(OpeningDescriptor),
     CornerWindow(CornerWindowDescriptor),
@@ -507,11 +512,15 @@ pub(crate) fn parse_arch_entity_with_proxy(
             parse_north_thumb(raw, &header, common).map(ArchParsedItem::Entities)
         }
         AecClassKind::Apron => parse_apron(raw, &header, common).map(ArchParsedItem::Entities),
-        AecClassKind::AecText => {
-            parse_aec_text(raw, &header, common, doc, false).map(ArchParsedItem::Entities)
-        }
+        AecClassKind::AecText => parse_aec_text(raw, &header, common, doc, false)
+            .map(|(ents, _)| ArchParsedItem::Entities(ents)),
         AecClassKind::AecMText => {
-            parse_aec_text(raw, &header, common, doc, true).map(ArchParsedItem::Entities)
+            parse_aec_text(raw, &header, common, doc, true).map(|(entities, line_spacing)| {
+                ArchParsedItem::MTextWithSpacing {
+                    entities,
+                    line_spacing,
+                }
+            })
         }
         AecClassKind::MultiLeader => {
             parse_multileader(raw, &header, common, doc).map(ArchParsedItem::Entities)
@@ -535,6 +544,7 @@ pub(crate) fn parse_arch_entity_with_proxy(
 pub fn materialize_arch_standalone(item: &ArchParsedItem) -> Vec<CadEntity> {
     match item {
         ArchParsedItem::Entities(ents) => ents.clone(),
+        ArchParsedItem::MTextWithSpacing { entities, .. } => entities.clone(),
         ArchParsedItem::Wall(w) => emit_wall_geometry(w, &[]),
         ArchParsedItem::Opening(o) => emit_opening_geometry(o, 200.0, None),
         ArchParsedItem::CornerWindow(cw) => emit_corner_window_geometry(cw, None, None),
@@ -3545,7 +3555,7 @@ fn parse_aec_text(
     common: &CadEntityCommon,
     doc: &CadDocument,
     is_mtext: bool,
-) -> Result<Vec<CadEntity>, AecError> {
+) -> Result<(Vec<CadEntity>, Option<CadMTextLineSpacing>), AecError> {
     let text_ver = raw.read_rc()?;
     if text_ver == 0 || text_ver > 4 {
         return Err(AecError::UnsupportedVersion(u16::from(text_ver)));
@@ -3563,7 +3573,7 @@ fn parse_aec_text(
         let _ = raw.pop_handle();
     }
 
-    let (ref_w, ref_h) = if is_mtext && raw.remaining_bits() >= 8 {
+    let (ref_w, line_gap) = if is_mtext && raw.remaining_bits() >= 8 {
         let m_ver = raw.read_rc()?;
         if m_ver > 2 {
             return Err(AecError::UnsupportedVersion(u16::from(m_ver)));
@@ -3575,14 +3585,38 @@ fn parse_aec_text(
     };
 
     let s = header.paper_scale();
+    let height_was_paper_scaled = height > 1.0e-4 && height < 500.0;
     let h = if height > 1.0e-4 {
-        if height < 500.0 {
+        if height_was_paper_scaled {
             height * s
         } else {
             height
         }
     } else {
         3.5 * s
+    };
+    // Scale paper-unit `ref_w` and `line_gap` consistently with paper-scaled `height` so
+    // multiline `AecMText` boxes never collapse to 1-character-per-row vertical streaks,
+    // while leaving already-world-unit values untouched.
+    let eff_ref_w = if ref_w.is_finite() && ref_w > 0.0 {
+        if height_was_paper_scaled && ((s > 1.0 && ref_w < (3.0 * h).max(1200.0)) || s < 1.0) {
+            ref_w * s
+        } else {
+            ref_w
+        }
+    } else {
+        0.0
+    };
+    let eff_line_gap = if line_gap.is_finite() && line_gap > 0.0 {
+        if height_was_paper_scaled
+            && ((s > 1.0 && line_gap < 0.2 * h && line_gap <= 10.0 * height) || s < 1.0)
+        {
+            line_gap * s
+        } else {
+            line_gap
+        }
+    } else {
+        0.0
     };
     let style = resolve_style_name(doc, style_id);
     let style_rec = if style_id != 0 {
@@ -3603,59 +3637,117 @@ fn parse_aec_text(
         .filter(|ob| ob.is_finite())
         .unwrap_or(0.0);
     let mut out = Vec::new();
+    let mut mtext_spacing: Option<CadMTextLineSpacing> = None;
 
-    // Optional background wipeout mask
+    let (sr, cr) = rot.sin_cos();
+    let (mtext_ins_pt, mtext_attachment) = match align_mode {
+        10..=12 => {
+            // Baseline Left (10), Baseline Center (11), Baseline Right (12):
+            // shift anchor perpendicular +h so row 0 sits strictly on the baseline while
+            // subsequent rows grow downward under Top-Left/Center/Right attachment.
+            let shifted = [pos[0] - h * sr, pos[1] + h * cr, pos[2]];
+            (shifted, u16::from(align_mode - 9))
+        }
+        _ => (pos, u16::from(align_mode.clamp(1, 9))),
+    };
+    let (text_h_align, text_v_align) = match align_mode {
+        1 => (0, 3),
+        2 => (1, 3),
+        3 => (2, 3),
+        4 => (0, 2),
+        5 => (1, 2),
+        6 => (2, 2),
+        7 => (0, 1),
+        8 => (1, 1),
+        9 => (2, 1),
+        10 => (0, 0),
+        11 => (1, 0),
+        12 => (2, 0),
+        _ => (0, 0),
+    };
+
+    // Optional background wipeout mask aligned to resolved anchor & downward multiline growth.
     if (mask_flags & 1) != 0 {
-        let est_w = if ref_w > 1.0 {
-            ref_w
+        let max_line_chars = text_str
+            .split("\\P")
+            .flat_map(|p| p.split('\n'))
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let est_w = if eff_ref_w > 1.0 {
+            eff_ref_w
         } else {
-            (text_str.chars().count().max(1) as f64) * h * 0.8
+            max_line_chars * h * width_factor.max(0.7)
         };
-        let est_h = if ref_h > 1.0 { ref_h } else { h * 1.3 };
-        let (sr, cr) = rot.sin_cos();
-        let xf = |lx: f64, ly: f64| [pos[0] + lx * cr - ly * sr, pos[1] + lx * sr + ly * cr];
+        let (anchor_pt, x0, x1, y0, y1) = if is_mtext {
+            let line_count = text_str
+                .split("\\P")
+                .flat_map(|p| p.split('\n'))
+                .count()
+                .max(1) as f64;
+            let step_y = if eff_line_gap > 0.0 {
+                h + eff_line_gap
+            } else {
+                h * (5.0 / 3.0)
+            };
+            let est_h = (h + (line_count - 1.0) * step_y).max(h * 1.1);
+            let (lx0, lx1) = match mtext_attachment {
+                2 | 5 | 8 => (-0.5 * est_w, 0.5 * est_w),
+                3 | 6 | 9 => (-est_w, 0.0),
+                _ => (0.0, est_w),
+            };
+            let (ly0, ly1) = match mtext_attachment {
+                1..=3 => (-est_h, 0.0),
+                4..=6 => (-0.5 * est_h, 0.5 * est_h),
+                _ => (0.0, est_h),
+            };
+            (mtext_ins_pt, lx0, lx1, ly0, ly1)
+        } else {
+            let (lx0, lx1) = match text_h_align {
+                1 => (-0.5 * est_w, 0.5 * est_w),
+                2 => (-est_w, 0.0),
+                _ => (0.0, est_w),
+            };
+            let (ly0, ly1) = match text_v_align {
+                3 => (-h, 0.0),
+                2 => (-0.5 * h, 0.5 * h),
+                _ => (0.0, h),
+            };
+            (pos, lx0, lx1, ly0, ly1)
+        };
+        let xf = |lx: f64, ly: f64| {
+            [
+                anchor_pt[0] + lx * cr - ly * sr,
+                anchor_pt[1] + lx * sr + ly * cr,
+            ]
+        };
         out.push(CadEntity {
             common: common.clone(),
             kind: CadEntityKind::Wipeout {
-                boundary: vec![
-                    xf(0.0, 0.0),
-                    xf(est_w, 0.0),
-                    xf(est_w, est_h),
-                    xf(0.0, est_h),
-                ],
+                boundary: vec![xf(x0, y0), xf(x1, y0), xf(x1, y1), xf(x0, y1)],
                 elevation: pos[2],
             },
         });
     }
 
     if is_mtext {
-        let (sr, cr) = rot.sin_cos();
-        let attachment = u16::from(align_mode.clamp(1, 9));
+        if eff_line_gap > 0.0 {
+            mtext_spacing = Some(CadMTextLineSpacing::exact_from_gap(h, eff_line_gap));
+        }
         out.push(CadEntity {
             common: common.clone(),
             kind: CadEntityKind::MText {
-                ins_pt: pos,
+                ins_pt: mtext_ins_pt,
                 x_axis_dir: [cr, sr, 0.0],
                 height: h,
-                rect_width: ref_w.max(0.0),
-                attachment,
+                rect_width: eff_ref_w,
+                attachment: mtext_attachment,
                 style,
                 raw_text: text_str,
             },
         });
     } else {
-        let (horiz_align, vert_align) = match align_mode {
-            1 => (0, 3),
-            2 => (1, 3),
-            3 => (2, 3),
-            4 => (0, 2),
-            5 => (1, 2),
-            6 => (2, 2),
-            7 => (0, 1),
-            8 => (1, 1),
-            9 => (2, 1),
-            _ => (0, 0),
-        };
         out.push(CadEntity {
             common: common.clone(),
             kind: CadEntityKind::Text {
@@ -3665,15 +3757,15 @@ fn parse_aec_text(
                 rotation_rad: rot,
                 width_factor,
                 oblique_rad,
-                horiz_align,
-                vert_align,
+                horiz_align: text_h_align,
+                vert_align: text_v_align,
                 style,
                 raw_text: text_str,
             },
         });
     }
 
-    Ok(out)
+    Ok((out, mtext_spacing))
 }
 
 fn parse_block_insert(

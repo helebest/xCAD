@@ -113,8 +113,9 @@ pub const fn select_output_mode(primitive_count: usize) -> OutputMode {
 
 /// Maximum nested `INSERT` / `MINSERT` block expansion depth.
 pub const MAX_BLOCK_DEPTH: usize = 32;
-/// Hard safety budget on total emitted primitives per layout (guards against MINSERT bombs).
-pub const MAX_LAYOUT_PRIMITIVES: usize = 4_000_000;
+/// Hard safety budget on total emitted primitives per layout (guards against MINSERT bombs while
+/// accommodating dense multi-discipline prefab drawings).
+pub const MAX_LAYOUT_PRIMITIVES: usize = 16_000_000;
 /// Hard safety budget on total expanded block instances per layout.
 pub const MAX_EXPANDED_BLOCKS: usize = 100_000;
 /// Hard safety budget on total `CHR0` character boxes per layout (guards against MINSERT text bombs).
@@ -4809,14 +4810,19 @@ fn emit_entity(
                         let mut pushed_clip = false;
                         if let Some(sf) = ctx.doc.insert_spatial_filters.get(&ent.common.handle) {
                             if sf.clip_enabled {
+                                let (eff_boundary, eff_inverted) =
+                                    xcad_dwg_sandbox::ir::unwrap_keyhole_spatial_filter(
+                                        &sf.boundary,
+                                        sf.inverted,
+                                    );
                                 let world_ins_4x4 = Mat4d::from_mat3d_with_z(
                                     child_xform,
                                     child_z_xform.0,
                                     child_z_xform.1,
                                 );
                                 if let Some(vol) = ClipVolume::new(
-                                    &sf.boundary,
-                                    sf.inverted,
+                                    &eff_boundary,
+                                    eff_inverted,
                                     &sf.inv_orig_blk_row12,
                                     &sf.to_clip_row12,
                                     world_ins_4x4,
@@ -4828,8 +4834,41 @@ fn emit_entity(
                                     if ctx.doc.header.xclipframe == 1
                                         || ctx.doc.header.xclipframe == 2
                                     {
-                                        let frame_pts3 = vol.boundary_wcs3();
-                                        if frame_pts3.len() >= 3 {
+                                        let clip_pts = vol.boundary_clip();
+                                        let (mut c_min_x, mut c_min_y) =
+                                            (f64::INFINITY, f64::INFINITY);
+                                        let (mut c_max_x, mut c_max_y) =
+                                            (f64::NEG_INFINITY, f64::NEG_INFINITY);
+                                        let mut all_clip_finite = !clip_pts.is_empty();
+                                        for p in clip_pts {
+                                            if !p[0].is_finite()
+                                                || !p[1].is_finite()
+                                                || p[0].abs() >= 1.0e9
+                                                || p[1].abs() >= 1.0e9
+                                            {
+                                                all_clip_finite = false;
+                                                break;
+                                            }
+                                            c_min_x = c_min_x.min(p[0]);
+                                            c_min_y = c_min_y.min(p[1]);
+                                            c_max_x = c_max_x.max(p[0]);
+                                            c_max_y = c_max_y.max(p[1]);
+                                        }
+                                        let clip_bounded = all_clip_finite
+                                            && (c_max_x - c_min_x) < 1.0e8
+                                            && (c_max_y - c_min_y) < 1.0e8;
+                                        let frame_pts3 = if clip_bounded {
+                                            vol.boundary_wcs3()
+                                        } else {
+                                            Vec::new()
+                                        };
+                                        if frame_pts3.len() >= 3
+                                            && frame_pts3.iter().all(|p| {
+                                                p[0].is_finite()
+                                                    && p[1].is_finite()
+                                                    && p[2].is_finite()
+                                            })
+                                        {
                                             let frame_layer_id = if ctx.doc.header.xclipframe == 2
                                                 && style.layer_plottable
                                             {

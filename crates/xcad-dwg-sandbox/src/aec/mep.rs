@@ -1209,24 +1209,135 @@ fn parse_pipe_fitting(
     let center = raw.read_3bd()?;
     validate_aec_pt3(center)?;
 
+    // Optional multi-port direction vectors (either following `center` in the bitstream or
+    // populated in property map entries `Port1..Port6` / `Dir1..Dir6`).
+    // Compact unit-vector 2-port payloads (`BL(2)` + 2x `3BD`) can be as small as 22 bits,
+    // so snapshot `bit_pos` and roll back cleanly on unexpected EOF or invalid counts.
+    let mut port_dirs: Vec<[f64; 3]> = Vec::new();
+    if raw.remaining_bits() >= 10 {
+        let saved_pos = raw.bit_pos();
+        let mut parsed_ports: Vec<[f64; 3]> = Vec::new();
+        let mut ok = false;
+        if let Ok(n_ports) = raw.read_bl() {
+            if (1..=16).contains(&n_ports) {
+                ok = true;
+                for _ in 0..(n_ports as usize) {
+                    if let Ok(dir) = raw.read_3bd() {
+                        if validate_aec_pt3(dir).is_ok() {
+                            let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+                            if len.is_finite() && len > 1.0e-6 {
+                                parsed_ports.push([dir[0] / len, dir[1] / len, dir[2] / len]);
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if ok && !parsed_ports.is_empty() {
+            port_dirs = parsed_ports;
+        } else {
+            raw.set_bit_pos(saved_pos);
+        }
+    }
+    if port_dirs.is_empty() {
+        for key in [
+            "Port1", "Port2", "Port3", "Port4", "Port5", "Port6", "Dir1", "Dir2", "Dir3", "Dir4",
+            "Dir5", "Dir6",
+        ] {
+            if let Some(dir) =
+                prop_pt3_any(&header.prop_map, &header.prop_map, &header.prop_table, key)
+            {
+                if validate_aec_pt3(dir).is_ok() {
+                    let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+                    if len.is_finite() && len > 1.0e-6 {
+                        port_dirs.push([dir[0] / len, dir[1] / len, dir[2] / len]);
+                    }
+                }
+            }
+        }
+    }
+
     let blk_scale = symbol_block_unit_scale(header);
-    let r = (0.75 * header.paper_scale()).clamp(45.0 * blk_scale, 150.0 * blk_scale);
+    let r_scale = (0.75 * header.paper_scale()).clamp(45.0 * blk_scale, 150.0 * blk_scale);
     let z = center[2];
+
+    if port_dirs.len() >= 2 {
+        let mut out = Vec::new();
+        let has_cross_flanges = port_dirs.len() >= 4;
+        let mut has_vertical_riser = false;
+
+        for dir in &port_dirs {
+            if dir[2].abs() > 0.7 {
+                has_vertical_riser = true;
+                continue;
+            }
+            let xy_len = dir[0].hypot(dir[1]);
+            if xy_len <= 1.0e-4 {
+                continue;
+            }
+            let ux = dir[0] / xy_len;
+            let uy = dir[1] / xy_len;
+            let tip = [center[0] + ux * r_scale, center[1] + uy * r_scale];
+            out.push(make_line(common, [center[0], center[1]], tip, z));
+
+            if has_cross_flanges {
+                // Perpendicular flange tick near the branch tip disambiguates >= 4-port crosses
+                // from unconnected overlapping pipes.
+                let nx = -uy;
+                let ny = ux;
+                let flange_pt = [
+                    center[0] + ux * (0.85 * r_scale),
+                    center[1] + uy * (0.85 * r_scale),
+                ];
+                let tick_hw = 0.35 * r_scale;
+                out.push(make_line(
+                    common,
+                    [flange_pt[0] - nx * tick_hw, flange_pt[1] - ny * tick_hw],
+                    [flange_pt[0] + nx * tick_hw, flange_pt[1] + ny * tick_hw],
+                    z,
+                ));
+            }
+        }
+
+        if has_vertical_riser {
+            out.push(CadEntity {
+                common: common.clone(),
+                kind: CadEntityKind::Circle {
+                    center,
+                    radius: 0.6 * r_scale,
+                },
+            });
+        }
+
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+
     Ok(vec![
         CadEntity {
             common: common.clone(),
-            kind: CadEntityKind::Circle { center, radius: r },
+            kind: CadEntityKind::Circle {
+                center,
+                radius: r_scale,
+            },
         },
         make_line(
             common,
-            [center[0] - r, center[1]],
-            [center[0] + r, center[1]],
+            [center[0] - r_scale, center[1]],
+            [center[0] + r_scale, center[1]],
             z,
         ),
         make_line(
             common,
-            [center[0], center[1] - r],
-            [center[0], center[1] + r],
+            [center[0], center[1] - r_scale],
+            [center[0], center[1] + r_scale],
             z,
         ),
     ])

@@ -137,6 +137,26 @@ function scrollLayouts(delta: number): void {
   syncLayoutOverflow();
 }
 
+function handleLayoutWheel(ev: WheelEvent): void {
+  const el = layoutTablistRef.value;
+  if (!el || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const maxScroll = el.scrollWidth - el.clientWidth;
+  if (maxScroll <= 1) return;
+  if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+
+  let deltaPx = ev.deltaY;
+  if (ev.deltaMode === 1) {
+    deltaPx *= 16;
+  } else if (ev.deltaMode === 2) {
+    deltaPx *= el.clientWidth > 0 ? el.clientWidth : 240;
+  }
+  if (!Number.isFinite(deltaPx) || deltaPx === 0) return;
+
+  ev.preventDefault();
+  el.scrollLeft = Math.max(0, Math.min(maxScroll, el.scrollLeft + deltaPx));
+  syncLayoutOverflow();
+}
+
 function handleNavKeyDown(ev: KeyboardEvent): void {
   if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.defaultPrevented) return;
   const nav = navRef.value;
@@ -369,6 +389,7 @@ onUnmounted(() => {
           aria-label="模型与布局切换"
           class="layout-capsule inline-flex items-center gap-0.5 h-full min-w-[84px] max-[480px]:min-w-0 px-0.5 overflow-x-auto"
           @scroll="syncLayoutOverflow"
+          @wheel="handleLayoutWheel"
           @keydown="handleLayoutKeyDown"
         >
           <Button
