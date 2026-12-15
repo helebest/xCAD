@@ -1,7 +1,7 @@
 /**
  * CI original-IP & namespace hygiene gate for xCAD.
  *
- * Scans `crates/**`, `packages/**`, `assets/**`, and `e2e/**` (skipping build artifacts
+ * Scans `crates/**`, `packages/**`, `assets/**`, `e2e/**`, and `docs/**` (skipping build artifacts
  * and binary files) to forbid third-party closed-source C++ symbol prefixes, disassembly
  * RVA citations, local host paths, competitor/RE terms, external sample filenames, and
  * external DXF class name literals outside the single allowlisted registry.
@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..');
-const SCAN_ROOTS = ['crates', 'packages', 'assets', 'e2e'];
+const SCAN_ROOTS = ['crates', 'packages', 'assets', 'e2e', 'docs'];
 const SKIP_DIRS = new Set(['target', 'node_modules', 'dist', '.git', '.verify', 'coverage', '.vite', '.impeccable']);
 const BINARY_EXTS = new Set([
   '.wasm',
@@ -75,7 +75,7 @@ const FORBIDDEN_RULES = [
   },
   {
     id: 'external-dxf-class-outside-registry',
-    regex: /\bTCH_[A-Z0-9_]+\b/i,
+    regex: /\b(?:TCH|IAEC|IHVAC|IWT|IELEC|IMEP)_[A-Z0-9_]+\b/i,
     description: 'external DXF class literal outside allowlisted class_registry.rs',
     allowlisted: (relPath) => relPath === CLASS_REGISTRY_ALLOWLIST,
   },
@@ -172,7 +172,7 @@ export function runSelfTest() {
   // 1. Allowlisted class_registry.rs passes with external DXF class literals.
   const vReg = scanContent(
     CLASS_REGISTRY_ALLOWLIST,
-    'pub fn lookup(name: &str) -> bool { matches!(name, "TCH_WALL" | "TCH_OPENING") }',
+    'pub fn lookup(name: &str) -> bool { matches!(name, "TCH_WALL" | "TCH_OPENING" | "IAEC_WALL" | "IHVAC_DUCT" | "IWT_PIPE" | "IELEC_PANEL" | "IMEP_PIPE_FLANGE") }',
   );
   if (vReg.length !== 0) {
     failures.push(`allowlisted class_registry.rs should pass, got: ${JSON.stringify(vReg)}`);
@@ -191,10 +191,17 @@ export function runSelfTest() {
     failures.push('allowlisted .pat files should pass');
   }
 
-  // 3. Non-allowlisted files MUST fail on forbidden symbols, RVAs, host paths, RE terms, and TCH_* literals.
+  // 3. Non-allowlisted files (including docs/) MUST fail on forbidden symbols, RVAs, host paths, RE terms, and external class literals.
   const mustFailCases = [
     { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const X: &str = "TCH_WALL";', rule: 'external-dxf-class-outside-registry' },
     { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const x: &str = "tch_wall";', rule: 'external-dxf-class-outside-registry' },
+    { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const X: &str = "IAEC_WALL";', rule: 'external-dxf-class-outside-registry' },
+    { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const X: &str = "IHVAC_DUCT";', rule: 'external-dxf-class-outside-registry' },
+    { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const X: &str = "IWT_PIPE";', rule: 'external-dxf-class-outside-registry' },
+    { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const X: &str = "IELEC_BOX";', rule: 'external-dxf-class-outside-registry' },
+    { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'const X: &str = "IMEP_PIPE_FLANGE";', rule: 'external-dxf-class-outside-registry' },
+    { file: 'docs/spec.md', text: 'Wire name IAEC_OPENING must not appear in docs.', rule: 'external-dxf-class-outside-registry' },
+    { file: 'docs/spec.md', text: 'Never cite C:\\Users\\dev\\file.rs in docs.', rule: 'local-host-path' },
     { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'struct OdDbEntity;', rule: 'third-party-cpp-symbol' },
     { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: 'fn test() { /* OdGiGeometry */ }', rule: 'third-party-cpp-symbol' },
     { file: 'crates/xcad-dwg-sandbox/src/other.rs', text: '// see 0x18004A2B0', rule: 'disassembly-rva' },

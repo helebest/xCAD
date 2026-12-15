@@ -63,7 +63,7 @@ xCAD/
 │   ├── xcad-core/                   # [同源共享核心] XCF v1 二进制协议、紧凑 Hilbert R-Tree、7 级解析捕捉、
 │   │                                #   双精度矩阵 Mat4d、16 类批注过程式几何 (同时编译 native 与 wasm32)
 │   ├── xcad-dwg-sandbox/            # [CAD 解析与写回] Wasmtime AOT 沙箱运行 LibreDWG、纯 Rust 流式 DXF/DWF 解析、
-│   │                                #   SHX/SHP/FON/TTC 字体引擎、天正 TCH_* 与 GrData 展开、DWG/DXF 双保险写回器
+│   │                                #   SHX/SHP/FON/TTC 字体引擎、参数化 AEC 与 proxy_graphics 展开、DWG/DXF 双保险写回器
 │   ├── xcad-vectorizer/             # [高吞吐几何管线] Rayon 并行离散、80k/800k 填充防爆裁剪与带孔三角剖分、
 │   │                                #   LOD0 骨干分级器与空间瓦片切分、图框自动识别器、矢量 PDF/PNG 导出、3D Adapter
 │   ├── xcad-storage/                # [存储底座] 64 MiB 追加写 Pack 分卷异步定位读写 (pread/pwrite) + SQLite WAL 仓储
@@ -97,7 +97,7 @@ flowchart TD
 
     subgraph Compute["Rust 零 GC 几何与转换计算层 (xcad-dwg-sandbox + xcad-vectorizer)"]
         SANDBOX["Wasmtime AOT 内存受限沙箱 (LibreDWG 解析 + 坏图容错修复 B-14) + 纯 Rust DXF/DWF/SHP/SHX/FON 引擎"]
-        VEC2D["Rayon 并行 2D 矢量化管线 (天正 TCH/GrData 展开 -> 80k/800k 填充剖分 -> LOD0 骨干分流 + 空间瓦片打包)"]
+        VEC2D["Rayon 并行 2D 矢量化管线 (AEC/proxy_graphics 展开 -> 80k/800k 填充剖分 -> LOD0 骨干分流 + 空间瓦片打包)"]
         OUT2D["输出与写回引擎 (图框自动识别批量多页矢量 PDF O-03 / R2000 DWG 回读自检 + UTF-8 DXF 批注写回 A-12)"]
         ENG3D["三期 3D 转换底座 (内置 OCCT/IFC/Rhino3dm/3DXML 开源管线 + External3DAdapter 专有格式插件桥)"]
     end
@@ -159,7 +159,7 @@ flowchart TD
 1. **Wasmtime 内存隔离沙箱 + 纯 Rust 原生解析器双轨协同（`xcad-dwg-sandbox`）**
    - **二进制 `.dwg` / `.dws` / `.dwt`**：由 Rust 内置 `wasmtime`（开启 Cranelift AOT 编译缓存）在独立受限线性内存实例中运行开源 LibreDWG WASM 模块；单任务绑定 Epoch 超时中断与内存上限看门狗，遇到局部损坏图纸（`B-14`）自动执行容错跳过与句柄表重建，绝不会因畸形字节导致主服务进程崩溃。
    - **文本/二进制 `.dxf` 与 `.dwf/.dwfx`**：采用纯 Rust 零拷贝状态机直接流式解析（跳过 WASM 桥接，百兆 `.dxf` 解析吞吐达数百 MB/s）；二期内置纯 Rust `.dwf/.dwfx`（ZIP 内嵌 W2D 几何操作码与 XPS 路径）解析器，直接输出统一中间几何树。
-   - **天正全专业与自定义代理实体（`2.1`）**：在 Rust 中实现天正建筑/暖通/给排水/电气核心参数化构件（墙体布尔修剪、门窗开洞符号、轴网轴号、楼梯、散水、坡道、标高、钢筋符号等）原生几何展开器，并串联 39 操作码 `AcDbProxyEntity` `GrData` 图形缓存流保底解码器，确保任意第三方专业软件生成的代理实体均不退化为空白或方框。
+   - **建筑/机电全专业与自定义代理实体（`2.1`）**：在 Rust 中实现建筑/暖通/给排水/电气核心参数化构件（墙体布尔修剪、门窗开洞符号、轴网轴号、楼梯、散水、坡道、标高、钢筋符号等）原生几何展开器，并串联 39 操作码 `ACAD_PROXY_ENTITY` `proxy_graphics` 图形缓存流保底解码器，确保任意第三方专业软件生成的代理实体均不退化为空白或方框。
 
 2. **100% 版权清洁的多格式字体引擎（`2.3`）**
    - **仓库内置合规字库**：`assets/fonts-open/` 仅内置宽松开源授权字库——包括 SIL OFL 授权的**思源黑体 / Noto Sans CJK 大字符集中文字库**（覆盖 GB18030 生僻字）以及自主原创编译的**标准工程西文/符号矢量 `.shx` 字库**（含建筑Ⅰ~Ⅳ级钢筋符号私用区映射）。
@@ -241,7 +241,7 @@ flowchart TD
 
 | 需求章节 | 格式 / 能力项 | xCAD 技术方案与承载模块 | 交付分期 |
 | :--- | :--- | :--- | :---: |
-| **2.1 二维格式** | `.dwg` (R12~最新)、`.dxf`、`.dws`、`.dwt` + **天正全专业专有实体** | `xcad-dwg-sandbox`（Wasmtime LibreDWG + 纯 Rust DXF 流解析 + 天正 `TCH_*` 参数化展开 + `GrData` 保底流） | **Phase 1** |
+| **2.1 二维格式** | `.dwg` (R12~最新)、`.dxf`、`.dws`、`.dwt` + **建筑/机电全专业专有实体** | `xcad-dwg-sandbox`（纯 Rust DWG/DXF 流解析 + 参数化 AEC/MEP 展开 + `proxy_graphics` 保底流） | **Phase 1** |
 | **2.1 二维格式** | `.dwf`（含 `.dwfx` 设计 Web 格式） | `xcad-dwg-sandbox` 纯 Rust W2D / XPS 矢量流提取器，接入统一 `XCF v1` 管线 | **Phase 2** |
 | **2.2 三维格式** | `.stp/.step`, `.igs/.iges`, `.ifc`, `.gltf`, `.stl`, `.obj`, `.3dm`, `.3dxml` + 剖切/爆炸/结构树/多视图 | 原生内置 OCCT / `web-ifc` / `rhino3dm` / Rust 网格解析器 + `@xcad/sdk` 3D 剖切爆炸视图引擎（Phase 1 预留分卷与路由槽位） | **Phase 3** |
 | **2.2 三维格式** | `.dgn`, `.rvt/.rfa`, `.sat/.sab`, `.x_t/.x_b`, `.jt`, `.cgr`, `.model`, `.CATPart/.CATProduct`, `.ipt/.iam`, `.prt/.asm`, `.sldprt/.sldasm`, `.par/.psm`, `.vda` | `xcad-vectorizer` 标准 `External3DAdapter` 插件桥接契约（转 `XCF-3D` 接入同一套三维剖切/爆炸/结构树前端） | **Phase 3** |

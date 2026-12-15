@@ -7,7 +7,7 @@
 //! 3. Per-file parse/vectorize latency, entity counts, and primitive summaries.
 //!
 //! Usage:
-//!   cargo run --release -p xcad-vectorizer --example audit_external_corpus -- --dir <path> [--json-out <file>] [--limit <n>]
+//!   cargo run --release -p xcad-vectorizer --example audit_external_corpus -- --dir <path> [--json-out <file>] [--limit <n>] [--force-parametric]
 
 use serde_json::{json, Value};
 use std::env;
@@ -16,7 +16,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use xcad_dwg_sandbox::{parse_cad_bytes, CadEntityKind, DwgSandboxConfig};
+use xcad_dwg_sandbox::{
+    parse_cad_bytes_with_options, AecExpandOptions, CadEntityKind, DwgSandboxConfig,
+};
 use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
 
 const KEYHOLE_SPAN_LIMIT: f64 = 1.0e8;
@@ -25,6 +27,7 @@ struct CliArgs {
     dir: PathBuf,
     json_out: Option<PathBuf>,
     limit: Option<usize>,
+    force_parametric: bool,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -32,6 +35,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut dir: Option<PathBuf> = None;
     let mut json_out: Option<PathBuf> = None;
     let mut limit: Option<usize> = None;
+    let mut force_parametric = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -56,9 +60,12 @@ fn parse_args() -> Result<CliArgs, String> {
                     .map_err(|_| format!("invalid --limit integer: {val}"))?;
                 limit = Some(parsed);
             }
+            "--force-parametric" => {
+                force_parametric = true;
+            }
             "--help" | "-h" => {
                 return Err(
-                    "Usage: audit_external_corpus --dir <path> [--json-out <file>] [--limit <n>]"
+                    "Usage: audit_external_corpus --dir <path> [--json-out <file>] [--limit <n>] [--force-parametric]"
                         .to_string(),
                 );
             }
@@ -85,6 +92,7 @@ fn parse_args() -> Result<CliArgs, String> {
         dir: resolved_dir,
         json_out,
         limit,
+        force_parametric,
     })
 }
 
@@ -109,7 +117,7 @@ fn collect_cad_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn audit_single_file(root: &Path, path: &Path) -> Value {
+fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -> Value {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -131,11 +139,11 @@ fn audit_single_file(root: &Path, path: &Path) -> Value {
 
     let t_parse = Instant::now();
     let parse_res = catch_unwind(AssertUnwindSafe(|| {
-        parse_cad_bytes(&bytes, &DwgSandboxConfig::default())
+        parse_cad_bytes_with_options(&bytes, &DwgSandboxConfig::default(), expand_opts)
     }));
     let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
 
-    let doc = match parse_res {
+    let (doc, aec_tel) = match parse_res {
         Err(_) => {
             return json!({
                 "file": rel,
@@ -155,7 +163,7 @@ fn audit_single_file(root: &Path, path: &Path) -> Value {
                 "error": err.to_string(),
             });
         }
-        Ok(Ok(doc)) => doc,
+        Ok(Ok(pair)) => pair,
     };
 
     let layout_entities: usize = doc.layouts.iter().map(|l| l.entities.len()).sum();
@@ -301,6 +309,12 @@ fn audit_single_file(root: &Path, path: &Path) -> Value {
         "ole_vector_ok": ole_vector_ok,
         "ole_raster_ok": ole_raster_ok,
         "ole_empty_or_err": ole_empty_or_err,
+        "proxy_fastpath": aec_tel.proxy_fastpath,
+        "native_parametric": aec_tel.native_parametric,
+        "empty_by_spec": aec_tel.empty_by_spec,
+        "empty_no_proxy": aec_tel.empty_no_proxy,
+        "std_decoded": aec_tel.std_decoded,
+        "std_zero_rem": aec_tel.std_zero_rem,
         "embedded_rasters": doc.embedded_rasters.len(),
         "total_prims": total_prims,
         "total_lines": total_lines,
@@ -340,9 +354,19 @@ fn main() -> ExitCode {
     let mut total_ole_vector_ok: usize = 0;
     let mut total_ole_raster_ok: usize = 0;
     let mut total_ole_empty_or_err: usize = 0;
+    let mut total_proxy_fastpath: usize = 0;
+    let mut total_native_parametric: usize = 0;
+    let mut total_empty_by_spec: usize = 0;
+    let mut total_empty_no_proxy: usize = 0;
+    let mut total_std_decoded: usize = 0;
+    let mut total_std_zero_rem: usize = 0;
+
+    let expand_opts = AecExpandOptions {
+        force_parametric: cli.force_parametric,
+    };
 
     for path in &files {
-        let rep = audit_single_file(&cli.dir, path);
+        let rep = audit_single_file(&cli.dir, path, &expand_opts);
         let status = rep["status"].as_str().unwrap_or("unknown");
         if rep["panicked"].as_bool().unwrap_or(false) {
             panics += 1;
@@ -360,17 +384,27 @@ fn main() -> ExitCode {
                 total_ole_vector_ok += rep["ole_vector_ok"].as_u64().unwrap_or(0) as usize;
                 total_ole_raster_ok += rep["ole_raster_ok"].as_u64().unwrap_or(0) as usize;
                 total_ole_empty_or_err += rep["ole_empty_or_err"].as_u64().unwrap_or(0) as usize;
+                total_proxy_fastpath += rep["proxy_fastpath"].as_u64().unwrap_or(0) as usize;
+                total_native_parametric += rep["native_parametric"].as_u64().unwrap_or(0) as usize;
+                total_empty_by_spec += rep["empty_by_spec"].as_u64().unwrap_or(0) as usize;
+                total_empty_no_proxy += rep["empty_no_proxy"].as_u64().unwrap_or(0) as usize;
+                total_std_decoded += rep["std_decoded"].as_u64().unwrap_or(0) as usize;
+                total_std_zero_rem += rep["std_zero_rem"].as_u64().unwrap_or(0) as usize;
             }
             "parse_error" => parse_errors += 1,
             "vectorize_error" => vectorize_errors += 1,
             _ => {}
         }
         println!(
-            "[audit] {:<14} parse={:>7.1}ms vec={:>7.1}ms prims={:>8} finite={} exploded={} file={}",
+            "[audit] {:<14} parse={:>7.1}ms vec={:>7.1}ms prims={:>8} pf={} np={} zrem={}/{} finite={} exploded={} file={}",
             status,
             rep["parse_ms"].as_f64().unwrap_or(0.0),
             rep["vectorize_ms"].as_f64().unwrap_or(0.0),
             rep["total_prims"].as_u64().unwrap_or(0),
+            rep["proxy_fastpath"].as_u64().unwrap_or(0),
+            rep["native_parametric"].as_u64().unwrap_or(0),
+            rep["std_zero_rem"].as_u64().unwrap_or(0),
+            rep["std_decoded"].as_u64().unwrap_or(0),
             rep["bbox_finite"].as_bool().unwrap_or(false),
             rep["bbox_exploded"].as_bool().unwrap_or(false),
             rep["file"].as_str().unwrap_or("")
@@ -380,6 +414,7 @@ fn main() -> ExitCode {
 
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let summary = json!({
+        "force_parametric": cli.force_parametric,
         "total_files": files.len(),
         "ok_files": ok_files,
         "parse_errors": parse_errors,
@@ -391,6 +426,12 @@ fn main() -> ExitCode {
         "ole_vector_ok": total_ole_vector_ok,
         "ole_raster_ok": total_ole_raster_ok,
         "ole_empty_or_err": total_ole_empty_or_err,
+        "proxy_fastpath": total_proxy_fastpath,
+        "native_parametric": total_native_parametric,
+        "empty_by_spec": total_empty_by_spec,
+        "empty_no_proxy": total_empty_no_proxy,
+        "std_decoded": total_std_decoded,
+        "std_zero_rem": total_std_zero_rem,
         "total_ms": total_ms,
         "files": reports,
     });
@@ -419,7 +460,8 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "[audit_external_corpus] SUMMARY: total={} ok={} parse_err={} vec_err={} panics={} non_finite={} exploded={} ole_frames={} ole_vec={} ole_ras={} ole_err={} elapsed={:.1}ms",
+        "[audit_external_corpus] SUMMARY: mode={} total={} ok={} parse_err={} vec_err={} panics={} non_finite={} exploded={} ole_frames={} ole_vec={} ole_ras={} ole_err={} proxy_fastpath={} native_parametric={} empty_by_spec={} empty_no_proxy={} zero_rem={}/{} elapsed={:.1}ms",
+        if cli.force_parametric { "force_parametric" } else { "hybrid" },
         files.len(),
         ok_files,
         parse_errors,
@@ -431,6 +473,12 @@ fn main() -> ExitCode {
         total_ole_vector_ok,
         total_ole_raster_ok,
         total_ole_empty_or_err,
+        total_proxy_fastpath,
+        total_native_parametric,
+        total_empty_by_spec,
+        total_empty_no_proxy,
+        total_std_zero_rem,
+        total_std_decoded,
         total_ms
     );
 

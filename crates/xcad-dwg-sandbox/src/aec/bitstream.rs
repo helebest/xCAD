@@ -169,6 +169,21 @@ impl<'a> AecBitStreamReader<'a> {
         self.bit_pos = pos.min(self.total_bits);
     }
 
+    /// Captures `(bit_pos, str_pos, handle_idx)` for transactional stream probing.
+    #[inline]
+    #[must_use]
+    pub const fn snapshot_all(&self) -> (usize, usize, usize) {
+        (self.bit_pos, self.str_pos, self.handle_idx)
+    }
+
+    /// Restores `(bit_pos, str_pos, handle_idx)` captured by [`Self::snapshot_all`].
+    #[inline]
+    pub fn restore_all(&mut self, snap: (usize, usize, usize)) {
+        self.bit_pos = snap.0.min(self.total_bits);
+        self.str_pos = snap.1.min(self.str_end);
+        self.handle_idx = snap.2.min(self.linked_handles.len());
+    }
+
     /// Remaining unread bits in the R2007+ string sub-stream.
     #[inline]
     #[must_use]

@@ -12,19 +12,22 @@ pub mod sniff;
 pub mod text_codes;
 
 pub use aec::{
-    expand_custom_entity, expand_document_custom_entities, is_ephemeral_sheet_em_handle,
+    expand_custom_entity, expand_custom_entity_with_options, expand_document_custom_entities,
+    expand_document_custom_entities_with_options, is_ephemeral_sheet_em_handle,
     lookup_cjk_advance_norm, AecBitStreamReader, AecCipherCursor, AecClassKind, AecEntityHeader,
-    AecExpandOutput,
+    AecExpandOptions, AecExpandOutput, AecExpandTelemetry, StandardAecClassKind, StandardAecGroup,
+    StandardDecodeOutcome, StandardOdaBitWriter, StandardOdaEngine, StandardOdaReader,
+    StandardStreamRemainders,
 };
 pub use dwg::{
     collect_bounded_spatial_filters, count_common_entity_handles, effective_sandbox_budget,
     extract_unknown_entity_custom_handles, locate_r2007_string_stream, parse_dwg_bytes,
-    CommonEntityHandleFlags, DwgRelease, DwgSandboxConfig, DEFAULT_DWG_MEMORY_CAP_BYTES,
-    DEFAULT_DWG_TIMEOUT, DEFAULT_MAX_DWG_OBJECTS, LARGE_DWG_MEMORY_CAP_BYTES,
-    LARGE_DWG_THRESHOLD_BYTES, LARGE_DWG_TIMEOUT, MAX_DWG_MEMORY_CAP_BYTES,
-    MAX_TOTAL_SPATIAL_FILTER_VERTS,
+    parse_dwg_bytes_with_options, CommonEntityHandleFlags, DwgRelease, DwgSandboxConfig,
+    DEFAULT_DWG_MEMORY_CAP_BYTES, DEFAULT_DWG_TIMEOUT, DEFAULT_MAX_DWG_OBJECTS,
+    LARGE_DWG_MEMORY_CAP_BYTES, LARGE_DWG_THRESHOLD_BYTES, LARGE_DWG_TIMEOUT,
+    MAX_DWG_MEMORY_CAP_BYTES, MAX_TOTAL_SPATIAL_FILTER_VERTS,
 };
-pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
+pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes, parse_dxf_bytes_with_options};
 pub use encoding_rs::Encoding;
 pub use ir::{
     chain_hatch_loop_edges, chain_hatch_loop_multi_cycles, unwrap_keyhole_spatial_filter, CadBlock,
@@ -35,7 +38,8 @@ pub use ir::{
     CadViewport, SandboxError,
 };
 pub use proxy_graphics::{
-    expand_custom_proxies_fallback, ProxyGraphicsDecoder, ProxyGraphicsOutput,
+    expand_custom_proxies_fallback, has_drawable_proxy_graphics, ProxyGraphicsDecoder,
+    ProxyGraphicsOutput,
 };
 pub use shx::{
     build_xcad_simplex_shx, ShxEvalState, ShxFont, ShxFormat, ShxGlyph, ShxStroke,
@@ -57,9 +61,21 @@ pub fn parse_cad_bytes(
     bytes: &[u8],
     config: &DwgSandboxConfig,
 ) -> Result<CadDocument, SandboxError> {
+    parse_cad_bytes_with_options(bytes, config, &AecExpandOptions::default()).map(|(doc, _)| doc)
+}
+
+/// Parses arbitrary CAD bytes with explicit [`AecExpandOptions`], returning both the normalized
+/// [`CadDocument`] and custom-entity routing/remainder telemetry.
+pub fn parse_cad_bytes_with_options(
+    bytes: &[u8],
+    config: &DwgSandboxConfig,
+    expand_opts: &AecExpandOptions,
+) -> Result<(CadDocument, AecExpandTelemetry), SandboxError> {
     match sniff_container(bytes) {
-        ContainerFormat::Dwg { .. } => parse_dwg_bytes(bytes, config),
-        ContainerFormat::BinaryDxf | ContainerFormat::AsciiDxf { .. } => parse_dxf_bytes(bytes),
+        ContainerFormat::Dwg { .. } => parse_dwg_bytes_with_options(bytes, config, expand_opts),
+        ContainerFormat::BinaryDxf | ContainerFormat::AsciiDxf { .. } => {
+            parse_dxf_bytes_with_options(bytes, expand_opts)
+        }
         ContainerFormat::Unknown => Err(SandboxError::UnsupportedFormat(
             "unrecognized CAD container magic".to_string(),
         )),

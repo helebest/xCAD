@@ -1193,11 +1193,148 @@ fn parse_equipment(
     })
 }
 
+fn try_parse_pipe_fitting_multiport_substream(
+    raw: &mut AecBitStreamReader<'_>,
+    header: &AecEntityHeader,
+    common: &CadEntityCommon,
+) -> Option<Vec<CadEntity>> {
+    let snap = raw.snapshot_all();
+    let res = (|| -> Option<Vec<CadEntity>> {
+        let base_ver = raw.read_rc().ok()?;
+        if base_ver > 1 {
+            return None;
+        }
+        let _fitting_type = raw.read_rc().ok()?;
+        let port_count = usize::from(raw.read_rc().ok()?);
+        if port_count == 0 || port_count > 32 {
+            return None;
+        }
+
+        struct SubPort {
+            pt: [f64; 3],
+            dir: [f64; 3],
+            dia: u8,
+        }
+        let mut ports = Vec::with_capacity(port_count);
+        for _ in 0..port_count {
+            let port_ver = raw.read_rc().ok()?;
+            if port_ver > 4 {
+                return None;
+            }
+            let pcur = AecCipherCursor::for_segment(raw, u16::from(port_ver), 3, "").ok()?;
+            let dia = pcur.read_u8(raw).ok()?;
+            let _role = pcur.read_u8(raw).ok()?;
+            let _sys_idx = pcur.read_u8(raw).ok()?;
+            let _flags = pcur.read_u8(raw).ok()?;
+            let _label = raw.read_string().ok()?;
+            let _pipe_h = raw.pop_handle();
+            let pt = pcur.read_point3d(raw).ok()?;
+            let dir = pcur.read_vec3d(raw).ok()?;
+            if port_ver > 1 {
+                let _extra = raw.read_string().ok()?;
+            }
+            let d_len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+            if validate_aec_pt3(pt).is_err()
+                || validate_aec_pt3(dir).is_err()
+                || !d_len.is_finite()
+                || !(1.0e-4..=1.0e4).contains(&d_len)
+            {
+                return None;
+            }
+            ports.push(SubPort { pt, dir, dia });
+        }
+        let _spec_name = raw.read_string().ok()?;
+        let fit_ver = raw.read_rc().ok()?;
+        if fit_ver > 2 {
+            return None;
+        }
+        let fcur = AecCipherCursor::for_segment(raw, u16::from(fit_ver), 2, &header.stamp).ok()?;
+        let center = fcur.read_point3d(raw).ok()?;
+        if validate_aec_pt3(center).is_err()
+            || raw.remaining_bits() > 7
+            || raw.str_remaining_bits() > 0
+        {
+            return None;
+        }
+
+        let blk_scale = symbol_block_unit_scale(header);
+        let r_scale = (0.75 * header.paper_scale()).clamp(45.0 * blk_scale, 150.0 * blk_scale);
+        let z = center[2];
+        let mut out = Vec::new();
+        let mut has_vertical_riser = false;
+        let mut max_dia = 0.0f64;
+
+        for p in &ports {
+            max_dia = max_dia.max(f64::from(p.dia));
+            let d_len = (p.dir[0] * p.dir[0] + p.dir[1] * p.dir[1] + p.dir[2] * p.dir[2]).sqrt();
+            let dz = if d_len > 1.0e-6 {
+                (p.dir[2] / d_len).abs()
+            } else {
+                0.0
+            };
+            if dz > 0.5 {
+                has_vertical_riser = true;
+                continue;
+            }
+            let dx = p.pt[0] - center[0];
+            let dy = p.pt[1] - center[1];
+            let dist = dx.hypot(dy);
+            let (ux, uy, tip) = if dist > 1.0e-3 {
+                (dx / dist, dy / dist, [p.pt[0], p.pt[1]])
+            } else {
+                let xy = p.dir[0].hypot(p.dir[1]);
+                if xy <= 1.0e-4 {
+                    continue;
+                }
+                let ux = p.dir[0] / xy;
+                let uy = p.dir[1] / xy;
+                (ux, uy, [center[0] + ux * r_scale, center[1] + uy * r_scale])
+            };
+            out.push(make_line(common, [center[0], center[1]], tip, z));
+            let nx = -uy;
+            let ny = ux;
+            let tick_hw = 0.3 * r_scale;
+            out.push(make_line(
+                common,
+                [tip[0] - nx * tick_hw, tip[1] - ny * tick_hw],
+                [tip[0] + nx * tick_hw, tip[1] + ny * tick_hw],
+                z,
+            ));
+        }
+
+        if has_vertical_riser {
+            let r = if max_dia > 1.0 {
+                (0.5 * max_dia * blk_scale).clamp(25.0 * blk_scale, r_scale)
+            } else {
+                0.6 * r_scale
+            };
+            out.push(CadEntity {
+                common: common.clone(),
+                kind: CadEntityKind::Circle { center, radius: r },
+            });
+        }
+
+        if out.is_empty() || validate_aec_entities(&out).is_err() {
+            None
+        } else {
+            Some(out)
+        }
+    })();
+
+    if res.is_none() {
+        raw.restore_all(snap);
+    }
+    res
+}
+
 fn parse_pipe_fitting(
     raw: &mut AecBitStreamReader<'_>,
     header: &AecEntityHeader,
     common: &CadEntityCommon,
 ) -> Result<Vec<CadEntity>, AecError> {
+    if let Some(ents) = try_parse_pipe_fitting_multiport_substream(raw, header, common) {
+        return Ok(ents);
+    }
     let pf_ver = raw.read_rc()?;
     if pf_ver == 0 || pf_ver > 5 {
         return Err(AecError::UnsupportedVersion(u16::from(pf_ver)));
@@ -1973,5 +2110,58 @@ mod tests {
             parse_mep_entity(AecClassKind::DuctElbow, &custom, &mut r, &common, &doc).is_err(),
             "corrupt fitting proxy must not be returned by parse_mep_entity"
         );
+    }
+
+    #[test]
+    fn pipe_fitting_multiport_substream_emits_arms_ticks_and_vertical_riser() {
+        let doc = CadDocument::new("DWG");
+        let common = CadEntityCommon::default();
+        let mut w = AecBitStreamWriter::new(23, "ANSI_1252");
+        w.write_rc(2);
+        w.write_bd(100.0);
+        // base_ver = 0 (<= 1), fitting_type = 3 (tee), port_count = 3 (2 horiz + 1 vertical riser)
+        w.write_rc(0);
+        w.write_rc(3);
+        w.write_rc(3);
+        let ports = [
+            ([1200.0, 800.0, 0.0], [1.0, 0.0, 0.0]),
+            ([800.0, 800.0, 0.0], [-1.0, 0.0, 0.0]),
+            ([1000.0, 800.0, 200.0], [0.0, 0.0, 1.0]),
+        ];
+        for (pt, dir) in ports {
+            w.write_rc(1); // port_ver = 1 (<= 3 -> zero-key unencrypted)
+            w.write_rc(100); // dia
+            w.write_rc(0); // role
+            w.write_rc(1); // sys_idx
+            w.write_rc(0); // flags
+            w.write_string("P");
+            w.push_handle(0);
+            w.write_3bd(pt);
+            w.write_3bd(dir);
+        }
+        w.write_string("DN100");
+        w.write_rc(1); // fit_ver = 1 (<= 2 -> unencrypted entity-key sub-reader)
+        w.write_3bd([1000.0, 800.0, 0.0]);
+
+        let custom = w.finish(AecClassKind::PipeFitting.canonical_dxf_name());
+        let mut r = AecBitStreamReader::from_custom_entity(&custom, "ANSI_1252");
+        let MepParsedItem::Entities { entities, .. } =
+            parse_mep_entity(AecClassKind::PipeFitting, &custom, &mut r, &common, &doc).unwrap()
+        else {
+            panic!("expected PipeFitting Entities");
+        };
+        let lines = entities
+            .iter()
+            .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+            .count();
+        let circles = entities
+            .iter()
+            .filter(|e| matches!(e.kind, CadEntityKind::Circle { .. }))
+            .count();
+        assert_eq!(
+            lines, 4,
+            "2 horizontal ports must emit 2 arms + 2 end ticks"
+        );
+        assert_eq!(circles, 1, "vertical riser port must emit 1 riser circle");
     }
 }

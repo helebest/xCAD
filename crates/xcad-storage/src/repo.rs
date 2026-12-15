@@ -12,7 +12,10 @@ use unicode_normalization::UnicodeNormalization;
 /// Current SQLite WAL schema version for xCAD (`v2`: progressive tiles, search index, and rasters).
 pub const XCAD_SCHEMA_VERSION: i64 = 2;
 
-/// Current XCF geometric encoder version (`9`: pure-Rust `OLE2FRAME` `[MS-CFB]`/`[MS-WMF]`/
+/// Current XCF geometric encoder version (`10`: 54-class `StandardAecClassKind` registry,
+/// `$O(k)` `has_drawable_proxy_graphics` hybrid fast-path gate, non-obfuscated standard ODA
+/// 3-stream zero-remainder kernel + Core 20 Arch/MEP parametric decoders, and multi-port
+/// sub-reader `PipeFitting` support; `9`: pure-Rust `OLE2FRAME` `[MS-CFB]`/`[MS-WMF]`/
 /// `[MS-EMF]`/`"WMFC"`/DIB-to-BMP offline rendering engine, `XCF1` Bit-7 `LITERAL_COLOR`
 /// three-theme color protection, and automatic `VolumeKind::RASTER` embedded raster persistence;
 /// `8` added keyhole inverted `SPATIAL_FILTER` unwrapping and finite `$XCLIPFRAME` isolation,
@@ -27,7 +30,7 @@ pub const XCAD_SCHEMA_VERSION: i64 = 2;
 /// with `$INSUNITS` mm scaling, block spline caching, `2000`-period dash guard, and Stage 8
 /// post-`f32` RTE sliver elision with isolated `1-ULP` micro-entity nudging; `4` added
 /// CJK/BigFont/GB-narrow & TrueType Cap-Height typography metrics).
-pub const CURRENT_XCF_ENCODER_VERSION: i64 = 9;
+pub const CURRENT_XCF_ENCODER_VERSION: i64 = 10;
 
 /// Default number of read-only SQLite WAL connections in `StorageRepo`'s read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 16;

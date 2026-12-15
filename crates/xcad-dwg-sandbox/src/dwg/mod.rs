@@ -167,6 +167,17 @@ pub fn parse_dwg_bytes(
     bytes: &[u8],
     config: &DwgSandboxConfig,
 ) -> Result<CadDocument, SandboxError> {
+    parse_dwg_bytes_with_options(bytes, config, &crate::aec::AecExpandOptions::default())
+        .map(|(doc, _)| doc)
+}
+
+/// Parses binary DWG bytes with explicit custom-entity expansion options, returning both
+/// the normalized [`CadDocument`] and custom-entity routing/remainder telemetry.
+pub fn parse_dwg_bytes_with_options(
+    bytes: &[u8],
+    config: &DwgSandboxConfig,
+    expand_opts: &crate::aec::AecExpandOptions,
+) -> Result<(CadDocument, crate::aec::AecExpandTelemetry), SandboxError> {
     if bytes.len() < 6 || &bytes[0..4] != b"AC10" {
         return Err(SandboxError::MalformedInput(
             "input does not start with valid AC10xx DWG magic".to_string(),
@@ -623,9 +634,9 @@ pub fn parse_dwg_bytes(
         });
     }
 
-    crate::aec::expand_document_custom_entities(&mut doc);
+    let telemetry = crate::aec::expand_document_custom_entities_with_options(&mut doc, expand_opts);
     check_deadline(deadline, "DWG decode completion")?;
-    Ok(doc)
+    Ok((doc, telemetry))
 }
 
 #[cfg(test)]

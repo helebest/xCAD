@@ -271,6 +271,19 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - `XCF1` emits `#FFFFFF` paper backing `TRI0` -> shading `TRI0` -> `IMG0` -> strokes `LIN0` -> TrueType `TXT0` + `SRH0`/`CHR0` with Bit-7 `*_FLAG_LITERAL_COLOR` (`0x80`) set and `*_FLAG_ACI7` strictly `0`, preserving literal white paper, colored shading, black ink, and orange raster pixels unchanged across `dark`, `gray`, and `light` themes while supporting `Ctrl+F` search.
   - Both fresh upload and `v8 -> v9` background auto-upgrade automatically persist extracted embedded rasters into `PackStore` `VolumeKind::RASTER` and bind `xcad_rev_raster_refs` + `xcad_rev_raster_access`, achieving `missingImages == []` and HTTP `200` on `/api/v1/drawings/:doc_id/images/:hash`.
 
+### `R28` — `$O(k)` Hybrid Proxy Gate & Standard ODA Core 13 Architectural Classes (`encoder_version = 10`)
+- **Input Conditions**:
+  - Dual-channel synthetic DWG (`AC1032` / R2018+) and DXF `ACAD_PROXY_ENTITY` payloads carrying `StandardAecClassKind` Core 13 Architectural entities (`Arrow` including 0-vertex `EmptyBySpec` shell, `Wall` straight & curved clipped by hosted `Opening`, `Column` with concrete fill & holes, `AxisLabel`, `SymbElevation`, `Text` with `^U`/`^D`, `MText` with exact `line_gap`, `MultiLeader`, `Dimension`, `Sheet` with `corner_mode 0..=4` and `grow_dir`, polymorphic `Space` with shoelace area, and `DrawingName`), paired with both drawable (`0x07` polygon) proxy streams and `0x13`-only `SelectionMarker` shells.
+- **Mathematical & Rendering Invariants**:
+  - `has_drawable_proxy_graphics` routes `0x07` drawable streams through `ProxyGraphicsDecoder` fast-path and bypasses `0x13`-only shells directly to `StandardOdaEngine` (with `force_parametric = true` bypassing proxy fast-path for golden audits).
+  - All 13 Core Architectural decoders achieve exact 3-stream zero-remainder (`data_bits_left == 0 && str_bits_left == 0`), 0-vertex `Arrow` returns `EmptyBySpec` (`0` primitives), hosted `Opening` clips `Wall` spans cleanly (including hybrid mode), and `SRH0`/`Ctrl+F` indexes `Opening`, `AxisLabel`, `SymbElevation`, `Sheet`, and `Space` labels cleanly in WebGL2.
+
+### `R29` — Standard ODA Core 7 MEP Classes, `rstar` MEP Crossing Breaks, Multi-Port `PipeFitting` & `v9 -> v10` Auto-Upgrade (`encoder_version = 10`)
+- **Input Conditions**:
+  - Synthetic standard ODA payloads covering all Core 7 MEP classes (`PlumbingFitting` single/double-line + vertical riser, `PlumbingPipe` `imp=0` horizontal + `imp=1` vertical riser circle + `imp=2` 270° riser break arc, `HvacDuct` `imp=0` straight + `imp=1` GB/T 50114 vertical shaft riser + `imp=2` multi-segment, `HvacDuctFitting` normal + zero-size degenerate `Unhandled` guard, `HvacDuctFlange` horizontal + vertical, `HvacPipeFitting` `imp=8` VRF refrigerant branch equilateral triangle + 2 outlet stubs, and `HvacLabel` `imp=0` duct callout), crossing horizontal pipes/ducts at `|dZ| > 1e-3`, multi-port sub-reader `AecClassKind::PipeFitting`, and a stale `encoder_version = 9` SQLite cache row.
+- **Mathematical & Rendering Invariants**:
+  - All 7 Core MEP decoders achieve exact 3-stream zero-remainder (`data_bits_left == 0 && str_bits_left == 0`); zero-size degenerate `HvacDuctFitting` returns `Unhandled` (`0` primitives at origin); crossing horizontal `PlumbingPipe` / `HvacDuct` segments break/dash lower crossings via `rstar` R-Tree (`HIDDEN` linetype auto-registered); `HvacLabel` duct callouts are searchable via `SRH0`/`Ctrl+F`; and stale `encoder_version = 9` caches auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 10` on request.
+
 ---
 
 ## Running the Regression Suite

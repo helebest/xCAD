@@ -7009,6 +7009,10 @@ fn emit_entity(
             if out.is_empty_proxy_stub(stub_key) {
                 return Ok(());
             }
+            if !xcad_dwg_sandbox::has_drawable_proxy_graphics(&proxy.proxy_graphics) {
+                out.mark_empty_proxy_stub(stub_key);
+                return Ok(());
+            }
             let decoded = ProxyGraphicsDecoder::decode(&proxy.proxy_graphics, &ent.common, ctx.doc);
             if decoded.entities.is_empty() {
                 out.mark_empty_proxy_stub(stub_key);

@@ -12,6 +12,7 @@ pub mod cipher;
 pub mod class_registry;
 pub mod mep;
 pub mod sheet;
+pub mod standard_oda;
 pub mod topology;
 
 use arch::parse_arch_entity_with_proxy;
@@ -25,7 +26,7 @@ pub use cipher::{
     AecPipeProtoHeader, AecPolyCurveHeader, AecPolyPathHeader, AecPropValue, AecPropertyMap,
     AecPropertyTable, AecStairHeader, AecSymbWithTextHeader, MAX_CIPHER_SUB_VER, MAX_KERNEL_VER,
 };
-pub use class_registry::AecClassKind;
+pub use class_registry::{AecClassKind, StandardAecClassKind, StandardAecGroup};
 pub use mep::{
     materialize_mep_standalone, parse_mep_entity, MepParsedItem, MepSegmentDescriptor,
     MepSystemKind,
@@ -33,6 +34,12 @@ pub use mep::{
 pub use sheet::{
     is_ephemeral_sheet_em_handle, lookup_cjk_advance_norm, parse_sheet,
     EPHEMERAL_SHEET_EM_HANDLE_END, EPHEMERAL_SHEET_EM_HANDLE_START,
+};
+pub use standard_oda::{
+    emit_std_wall_geometry, try_extract_std_opening_cutout, StandardArchParsed,
+    StandardDecodeOutcome, StandardEngineDecodeResult, StandardEngineItem, StandardMepParsed,
+    StandardOdaBitWriter, StandardOdaEngine, StandardOdaReader, StandardOpeningCutout,
+    StandardStreamRemainders, StandardWallDescriptor,
 };
 pub use topology::{
     solve_arch_topology, solve_arch_topology_indexed, solve_mep_topology,
@@ -45,8 +52,41 @@ use crate::ir::{
     CadCustomEntity, CadDocument, CadEntity, CadEntityKind, CadLinetype, CadLinetypeElement,
     CadTextStyle,
 };
-use crate::proxy_graphics::ProxyGraphicsDecoder;
+use crate::proxy_graphics::{has_drawable_proxy_graphics, ProxyGraphicsDecoder};
 use std::collections::HashSet;
+
+/// Options controlling custom entity expansion routing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AecExpandOptions {
+    /// When `true`, bypasses the `$O(k)` drawable proxy-graphics fast-path for registered
+    /// [`StandardAecClassKind`] entities so parametric bitstream decoding & 3-stream
+    /// zero-remainder verification run unconditionally (used in golden tests and corpus audits).
+    pub force_parametric: bool,
+}
+
+/// Custom-entity routing and 3-stream zero-remainder diagnostics collected during document expansion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AecExpandTelemetry {
+    pub total_custom_proxies: usize,
+    pub proxy_fastpath: usize,
+    pub native_parametric: usize,
+    pub empty_by_spec: usize,
+    pub empty_no_proxy: usize,
+    pub std_decoded: usize,
+    pub std_zero_rem: usize,
+}
+
+impl AecExpandTelemetry {
+    fn merge(&mut self, other: Self) {
+        self.total_custom_proxies += other.total_custom_proxies;
+        self.proxy_fastpath += other.proxy_fastpath;
+        self.native_parametric += other.native_parametric;
+        self.empty_by_spec += other.empty_by_spec;
+        self.empty_no_proxy += other.empty_no_proxy;
+        self.std_decoded += other.std_decoded;
+        self.std_zero_rem += other.std_zero_rem;
+    }
+}
 
 /// Cumulative safety cap on total expanded entities retained across all blocks and layouts
 /// during a single `expand_document_custom_entities` pass.
@@ -66,6 +106,16 @@ pub struct AecExpandOutput {
 /// or bitstream decoding fails.
 #[must_use]
 pub fn expand_custom_entity(ent: &CadEntity, doc: &CadDocument) -> AecExpandOutput {
+    expand_custom_entity_with_options(ent, doc, &AecExpandOptions::default())
+}
+
+/// Expands a single `CadEntityKind::CustomProxy` entity with explicit [`AecExpandOptions`].
+#[must_use]
+pub fn expand_custom_entity_with_options(
+    ent: &CadEntity,
+    doc: &CadDocument,
+    opts: &AecExpandOptions,
+) -> AecExpandOutput {
     let CadEntityKind::CustomProxy(ref custom) = ent.kind else {
         return AecExpandOutput {
             entities: vec![ent.clone()],
@@ -73,6 +123,76 @@ pub fn expand_custom_entity(ent: &CadEntity, doc: &CadDocument) -> AecExpandOutp
             used_proxy_fallback: false,
         };
     };
+
+    if let Some(std_kind) = StandardAecClassKind::from_dxf_name(&custom.dxf_class_name) {
+        let has_pg = has_drawable_proxy_graphics(&custom.proxy_graphics);
+        if !opts.force_parametric && has_pg {
+            let decoded = ProxyGraphicsDecoder::decode(&custom.proxy_graphics, &ent.common, doc);
+            if !decoded.entities.is_empty() {
+                return AecExpandOutput {
+                    entities: decoded.entities,
+                    synthetic_styles: decoded.synthetic_styles,
+                    used_proxy_fallback: true,
+                };
+            }
+        }
+        if let Ok(res) = StandardOdaEngine::decode(std_kind, custom, &ent.common, doc) {
+            match res.item {
+                StandardEngineItem::Arch(StandardArchParsed::Wall(w)) => {
+                    return AecExpandOutput {
+                        entities: emit_std_wall_geometry(&w, &[]),
+                        synthetic_styles: Vec::new(),
+                        used_proxy_fallback: false,
+                    };
+                }
+                StandardEngineItem::Arch(StandardArchParsed::Opening { entities, .. })
+                | StandardEngineItem::Arch(StandardArchParsed::MText { entities, .. })
+                | StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    StandardDecodeOutcome::Handled(entities),
+                ))
+                | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    StandardDecodeOutcome::Handled(entities),
+                )) => {
+                    return AecExpandOutput {
+                        entities,
+                        synthetic_styles: Vec::new(),
+                        used_proxy_fallback: false,
+                    };
+                }
+                StandardEngineItem::Mep(StandardMepParsed::Segment(seg)) => {
+                    let (entities, _) = mep::emit_mep_segment_geometry(&seg, &[]);
+                    return AecExpandOutput {
+                        entities,
+                        synthetic_styles: Vec::new(),
+                        used_proxy_fallback: false,
+                    };
+                }
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    StandardDecodeOutcome::EmptyBySpec,
+                ))
+                | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    StandardDecodeOutcome::EmptyBySpec,
+                )) => {
+                    return AecExpandOutput::default();
+                }
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    StandardDecodeOutcome::Unhandled,
+                ))
+                | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    StandardDecodeOutcome::Unhandled,
+                )) => {
+                    if opts.force_parametric && has_pg {
+                        return decode_proxy_fallback(custom, ent, doc);
+                    }
+                    return AecExpandOutput::default();
+                }
+            }
+        }
+        if has_pg {
+            return decode_proxy_fallback(custom, ent, doc);
+        }
+        return AecExpandOutput::default();
+    }
 
     if custom.original_data_format == 0 && !custom.entity_bits.is_empty() {
         if let Some(kind) = AecClassKind::from_dxf_name(&custom.dxf_class_name) {
@@ -131,15 +251,26 @@ fn decode_proxy_fallback(
 }
 
 /// Returns `true` if `ent` represents drawable block content (i.e. anything other than an
-/// unexpandable unknown `CustomProxy` without valid proxy graphics).
+/// unexpandable or non-graphical `CustomProxy` without drawable proxy graphics).
 #[inline]
 pub(crate) fn entity_is_drawable_block_content(ent: &CadEntity) -> bool {
-    !matches!(
-        &ent.kind,
-        CadEntityKind::CustomProxy(c)
-            if c.proxy_graphics.len() <= 8
-                && AecClassKind::from_dxf_name(&c.dxf_class_name).is_none()
-    )
+    match &ent.kind {
+        CadEntityKind::CustomProxy(c) => {
+            if has_drawable_proxy_graphics(&c.proxy_graphics) {
+                return true;
+            }
+            if AecClassKind::from_dxf_name(&c.dxf_class_name).is_some() {
+                return true;
+            }
+            if let Some(std_kind) = StandardAecClassKind::from_dxf_name(&c.dxf_class_name) {
+                return !c.entity_bits.is_empty()
+                    && std_kind.group() != StandardAecGroup::NonGraphicalShellG3
+                    && std_kind.is_core20();
+            }
+            false
+        }
+        _ => true,
+    }
 }
 
 /// Expands all custom and proxy entities across every `CadBlock` and `CadLayout` in `doc`,
@@ -148,6 +279,16 @@ pub(crate) fn entity_is_drawable_block_content(ent: &CadEntity) -> bool {
 /// entities to `MAX_DOCUMENT_EXPANDED_ENTITIES`, and auto-registering the `"HIDDEN"` linetype
 /// if any lower MEP crossing switches to dashed hidden lines.
 pub fn expand_document_custom_entities(doc: &mut CadDocument) {
+    let _ = expand_document_custom_entities_with_options(doc, &AecExpandOptions::default());
+}
+
+/// Expands all custom and proxy entities across every `CadBlock` and `CadLayout` in `doc` using
+/// explicit [`AecExpandOptions`], returning routing and 3-stream zero-remainder telemetry.
+pub fn expand_document_custom_entities_with_options(
+    doc: &mut CadDocument,
+    opts: &AecExpandOptions,
+) -> AecExpandTelemetry {
+    let mut telemetry = AecExpandTelemetry::default();
     let has_any_custom = doc.blocks.values().any(|b| {
         b.entities
             .iter()
@@ -159,7 +300,7 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
     });
 
     if !has_any_custom {
-        return;
+        return telemetry;
     }
 
     // Track layout block names so we solve each layout once and sync its mirror block without double work.
@@ -281,9 +422,10 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         if layout_block_names.contains(&blk_name.to_ascii_uppercase()) {
             continue;
         }
-        let (mut styles, hidden) = expand_entity_container(
+        let (mut styles, hidden, blk_tel) = expand_entity_container(
             &mut blk.entities,
             &snapshot_doc,
+            opts,
             &mut remaining_entity_budget,
             &mut em_height_handles,
             &mut next_em_synth_handle,
@@ -292,13 +434,15 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         );
         new_styles.append(&mut styles);
         needs_hidden_linetype |= hidden;
+        telemetry.merge(blk_tel);
     }
 
     // 2. Expand & topology-solve every CadLayout ONCE (and sync matching mirror block if present).
     for lay in &mut doc.layouts {
-        let (mut styles, hidden) = expand_entity_container(
+        let (mut styles, hidden, lay_tel) = expand_entity_container(
             &mut lay.entities,
             &snapshot_doc,
+            opts,
             &mut remaining_entity_budget,
             &mut em_height_handles,
             &mut next_em_synth_handle,
@@ -307,6 +451,7 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
         );
         new_styles.append(&mut styles);
         needs_hidden_linetype |= hidden;
+        telemetry.merge(lay_tel);
 
         if let Some(mirror_blk) = doc.blocks.get_mut(&lay.block_name) {
             if lay.entities.len() <= remaining_entity_budget {
@@ -336,6 +481,7 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
     if needs_hidden_linetype {
         ensure_hidden_linetype(doc);
     }
+    telemetry
 }
 
 fn ensure_hidden_linetype(doc: &mut CadDocument) {
@@ -375,6 +521,7 @@ enum ContainerSlot {
     CornerWindow { idx: usize, orig: CadEntity },
     Column { idx: usize, orig: CadEntity },
     MepSegment { idx: usize, orig: CadEntity },
+    StdWall { idx: usize },
 }
 
 fn push_with_budget(dst: &mut Vec<CadEntity>, src: Vec<CadEntity>, remaining_budget: &mut usize) {
@@ -391,21 +538,24 @@ fn push_with_budget(dst: &mut Vec<CadEntity>, src: Vec<CadEntity>, remaining_bud
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn expand_entity_container(
     entities: &mut Vec<CadEntity>,
     doc: &CadDocument,
+    opts: &AecExpandOptions,
     remaining_budget: &mut usize,
     em_height_handles: &mut std::collections::BTreeSet<u64>,
     next_em_synth_handle: &mut u64,
     mtext_spacings: &mut std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
     next_mtext_synth_handle: &mut u64,
-) -> (Vec<CadTextStyle>, bool) {
+) -> (Vec<CadTextStyle>, bool, AecExpandTelemetry) {
+    let mut telemetry = AecExpandTelemetry::default();
     if !entities
         .iter()
         .any(|e| matches!(e.kind, CadEntityKind::CustomProxy(_)))
     {
         *remaining_budget = remaining_budget.saturating_sub(entities.len());
-        return (Vec::new(), false);
+        return (Vec::new(), false, telemetry);
     }
 
     let old = core::mem::take(entities);
@@ -417,6 +567,8 @@ fn expand_entity_container(
     let mut corner_windows = Vec::new();
     let mut columns = Vec::new();
     let mut mep_segments = Vec::new();
+    let mut std_walls: Vec<StandardWallDescriptor> = Vec::new();
+    let mut std_opening_cutouts: Vec<StandardOpeningCutout> = Vec::new();
 
     for ent in old {
         let CadEntityKind::CustomProxy(ref custom) = ent.kind else {
@@ -427,8 +579,149 @@ fn expand_entity_container(
         if *remaining_budget == 0 {
             break;
         }
+        telemetry.total_custom_proxies += 1;
+
+        // 1. Standard non-obfuscated ODA 54-class hybrid routing ($O(k)$ proxy gate + StandardOdaEngine).
+        if let Some(std_kind) = StandardAecClassKind::from_dxf_name(&custom.dxf_class_name) {
+            let has_pg = has_drawable_proxy_graphics(&custom.proxy_graphics);
+            if !opts.force_parametric && has_pg {
+                // Pre-extract Opening cutout even on proxy fast-path so parametrically decoded
+                // walls in the same container still clip around this door/window.
+                if std_kind == StandardAecClassKind::Opening {
+                    if let Some(cutout) = try_extract_std_opening_cutout(
+                        custom,
+                        &doc.header.codepage,
+                        &ent.common,
+                        doc,
+                    ) {
+                        std_opening_cutouts.push(cutout);
+                    }
+                }
+                let mut decoded =
+                    ProxyGraphicsDecoder::decode(&custom.proxy_graphics, &ent.common, doc);
+                if !decoded.entities.is_empty() {
+                    telemetry.proxy_fastpath += 1;
+                    styles.append(&mut decoded.synthetic_styles);
+                    slots.push(ContainerSlot::Direct(decoded.entities));
+                    continue;
+                }
+            }
+
+            let decode_res = StandardOdaEngine::decode(std_kind, custom, &ent.common, doc);
+            match decode_res {
+                Ok(res) => {
+                    let is_unhandled = matches!(
+                        res.item,
+                        StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                            StandardDecodeOutcome::Unhandled
+                        )) | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                            StandardDecodeOutcome::Unhandled
+                        ))
+                    );
+                    if !is_unhandled {
+                        telemetry.std_decoded += 1;
+                        if res.remainders.is_zero_bit_remainder() {
+                            telemetry.std_zero_rem += 1;
+                        }
+                    }
+                    match res.item {
+                        StandardEngineItem::Arch(StandardArchParsed::Wall(w)) => {
+                            let idx = std_walls.len();
+                            std_walls.push(*w);
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::StdWall { idx });
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::Opening {
+                            entities: ents,
+                            cutout,
+                        }) => {
+                            std_opening_cutouts.push(cutout);
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::Direct(ents));
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::MText {
+                            mut entities,
+                            line_spacing,
+                        }) => {
+                            if let Some(ls) = line_spacing {
+                                for item in &mut entities {
+                                    if matches!(item.kind, CadEntityKind::MText { .. }) {
+                                        if item.common.handle == 0 {
+                                            item.common.handle = *next_mtext_synth_handle;
+                                            *next_mtext_synth_handle =
+                                                next_mtext_synth_handle.saturating_add(1);
+                                        }
+                                        mtext_spacings.insert(item.common.handle, ls);
+                                    }
+                                }
+                            }
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::Direct(entities));
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                            StandardDecodeOutcome::Handled(ents),
+                        ))
+                        | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                            StandardDecodeOutcome::Handled(ents),
+                        )) => {
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::Direct(ents));
+                        }
+                        StandardEngineItem::Mep(StandardMepParsed::Segment(seg)) => {
+                            let idx = mep_segments.len();
+                            mep_segments.push(*seg);
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::MepSegment {
+                                idx,
+                                orig: ent.clone(),
+                            });
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                            StandardDecodeOutcome::EmptyBySpec,
+                        ))
+                        | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                            StandardDecodeOutcome::EmptyBySpec,
+                        )) => {
+                            telemetry.empty_by_spec += 1;
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                            StandardDecodeOutcome::Unhandled,
+                        ))
+                        | StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                            StandardDecodeOutcome::Unhandled,
+                        )) => {
+                            if opts.force_parametric && has_pg {
+                                let mut fallback = decode_proxy_fallback(custom, &ent, doc);
+                                if !fallback.entities.is_empty() {
+                                    telemetry.proxy_fastpath += 1;
+                                    styles.append(&mut fallback.synthetic_styles);
+                                    slots.push(ContainerSlot::Direct(fallback.entities));
+                                    continue;
+                                }
+                            }
+                            telemetry.empty_no_proxy += 1;
+                        }
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    if has_pg {
+                        let mut fallback = decode_proxy_fallback(custom, &ent, doc);
+                        if !fallback.entities.is_empty() {
+                            telemetry.proxy_fastpath += 1;
+                            styles.append(&mut fallback.synthetic_styles);
+                            slots.push(ContainerSlot::Direct(fallback.entities));
+                            continue;
+                        }
+                    }
+                    telemetry.empty_no_proxy += 1;
+                    continue;
+                }
+            }
+        }
 
         let mut handled_slot: Option<ContainerSlot> = None;
+        let mut handled_used_proxy = false;
         if custom.original_data_format == 0 && !custom.entity_bits.is_empty() {
             if let Some(kind) = AecClassKind::from_dxf_name(&custom.dxf_class_name) {
                 let mut reader =
@@ -441,10 +734,11 @@ fn expand_entity_container(
                             MepParsedItem::Entities {
                                 entities: ents,
                                 mut synthetic_styles,
-                                ..
+                                used_proxy_fallback,
                             } => {
                                 if !ents.is_empty() {
                                     styles.append(&mut synthetic_styles);
+                                    handled_used_proxy = used_proxy_fallback;
                                     handled_slot = Some(ContainerSlot::Direct(ents));
                                 }
                             }
@@ -557,19 +851,29 @@ fn expand_entity_container(
         }
 
         if let Some(slot) = handled_slot {
+            if handled_used_proxy {
+                telemetry.proxy_fastpath += 1;
+            } else {
+                telemetry.native_parametric += 1;
+            }
             slots.push(slot);
             continue;
         }
 
-        // Fallback to 39-opcode ProxyGraphicsDecoder.
-        let mut fallback = decode_proxy_fallback(custom, &ent, doc);
-        if !fallback.entities.is_empty() {
-            styles.append(&mut fallback.synthetic_styles);
-            slots.push(ContainerSlot::Direct(fallback.entities));
-        } else {
-            // Preserve unexpanded proxy stub when neither native nor proxy graphics produced geometry.
-            slots.push(ContainerSlot::Direct(vec![ent]));
+        // Fallback to 39-opcode ProxyGraphicsDecoder (gated by $O(k)$ drawable check).
+        if has_drawable_proxy_graphics(&custom.proxy_graphics) {
+            let mut fallback = decode_proxy_fallback(custom, &ent, doc);
+            if !fallback.entities.is_empty() {
+                telemetry.proxy_fastpath += 1;
+                styles.append(&mut fallback.synthetic_styles);
+                slots.push(ContainerSlot::Direct(fallback.entities));
+                continue;
+            }
         }
+        telemetry.empty_no_proxy += 1;
+        // Preserve unexpanded opaque proxy metadata stub for callers/inspectors; the vectorizer
+        // emits 0 primitives when `!has_drawable_proxy_graphics` (never synthesizes fake boxes).
+        slots.push(ContainerSlot::Direct(vec![ent]));
     }
 
     let mut arch_out = if !walls.is_empty()
@@ -589,6 +893,22 @@ fn expand_entity_container(
         (Vec::new(), false)
     };
 
+    // Index StandardOpeningCutouts once in O(O) by `host_wall_id` plus unhosted fallback so
+    // per-wall clipping runs in O(W + O) instead of O(W * O).
+    let mut std_cutouts_by_wall: std::collections::HashMap<u64, Vec<&StandardOpeningCutout>> =
+        std::collections::HashMap::new();
+    let mut std_unhosted_cutouts: Vec<&StandardOpeningCutout> = Vec::new();
+    for op in &std_opening_cutouts {
+        if op.host_wall_id != 0 {
+            std_cutouts_by_wall
+                .entry(op.host_wall_id)
+                .or_default()
+                .push(op);
+        } else {
+            std_unhosted_cutouts.push(op);
+        }
+    }
+
     // Splice each item's materialized geometry back at its exact original draw-order slot,
     // falling back to ProxyGraphicsDecoder whenever a parsed descriptor yields 0 entities.
     let mut next = Vec::with_capacity(slots.len());
@@ -598,31 +918,91 @@ fn expand_entity_container(
         }
         match slot {
             ContainerSlot::Direct(ents) => push_with_budget(&mut next, ents, remaining_budget),
+            ContainerSlot::StdWall { idx } => {
+                let wall = &std_walls[idx];
+                let ents = match (
+                    wall.handle != 0,
+                    std_cutouts_by_wall.get(&wall.handle),
+                    std_unhosted_cutouts.is_empty(),
+                ) {
+                    (true, Some(hosted), true) => emit_std_wall_geometry(wall, hosted),
+                    (true, Some(hosted), false) => {
+                        let mut combined =
+                            Vec::with_capacity(hosted.len() + std_unhosted_cutouts.len());
+                        combined.extend_from_slice(hosted);
+                        combined.extend_from_slice(&std_unhosted_cutouts);
+                        emit_std_wall_geometry(wall, &combined)
+                    }
+                    (_, None, false) => emit_std_wall_geometry(wall, &std_unhosted_cutouts),
+                    _ => emit_std_wall_geometry(wall, &[]),
+                };
+                push_with_budget(&mut next, ents, remaining_budget);
+            }
             ContainerSlot::Wall { idx, orig } => {
                 let ents = core::mem::take(&mut arch_out.wall_entities[idx]);
-                splice_or_fallback(ents, orig, doc, &mut next, &mut styles, remaining_budget);
+                splice_or_fallback(
+                    ents,
+                    orig,
+                    doc,
+                    &mut next,
+                    &mut styles,
+                    remaining_budget,
+                    &mut telemetry,
+                );
             }
             ContainerSlot::Opening { idx, orig } => {
                 let ents = core::mem::take(&mut arch_out.opening_entities[idx]);
-                splice_or_fallback(ents, orig, doc, &mut next, &mut styles, remaining_budget);
+                splice_or_fallback(
+                    ents,
+                    orig,
+                    doc,
+                    &mut next,
+                    &mut styles,
+                    remaining_budget,
+                    &mut telemetry,
+                );
             }
             ContainerSlot::CornerWindow { idx, orig } => {
                 let ents = core::mem::take(&mut arch_out.corner_window_entities[idx]);
-                splice_or_fallback(ents, orig, doc, &mut next, &mut styles, remaining_budget);
+                splice_or_fallback(
+                    ents,
+                    orig,
+                    doc,
+                    &mut next,
+                    &mut styles,
+                    remaining_budget,
+                    &mut telemetry,
+                );
             }
             ContainerSlot::Column { idx, orig } => {
                 let ents = core::mem::take(&mut arch_out.column_entities[idx]);
-                splice_or_fallback(ents, orig, doc, &mut next, &mut styles, remaining_budget);
+                splice_or_fallback(
+                    ents,
+                    orig,
+                    doc,
+                    &mut next,
+                    &mut styles,
+                    remaining_budget,
+                    &mut telemetry,
+                );
             }
             ContainerSlot::MepSegment { idx, orig } => {
                 let ents = core::mem::take(&mut mep_seg_entities[idx]);
-                splice_or_fallback(ents, orig, doc, &mut next, &mut styles, remaining_budget);
+                splice_or_fallback(
+                    ents,
+                    orig,
+                    doc,
+                    &mut next,
+                    &mut styles,
+                    remaining_budget,
+                    &mut telemetry,
+                );
             }
         }
     }
 
     *entities = next;
-    (styles, needs_hidden_linetype)
+    (styles, needs_hidden_linetype, telemetry)
 }
 
 fn splice_or_fallback(
@@ -632,19 +1012,23 @@ fn splice_or_fallback(
     next: &mut Vec<CadEntity>,
     styles: &mut Vec<CadTextStyle>,
     remaining_budget: &mut usize,
+    telemetry: &mut AecExpandTelemetry,
 ) {
     if !ents.is_empty() {
         push_with_budget(next, ents, remaining_budget);
         return;
     }
+    telemetry.native_parametric = telemetry.native_parametric.saturating_sub(1);
     if let CadEntityKind::CustomProxy(ref custom) = orig.kind {
         let mut fallback = decode_proxy_fallback(custom, &orig, doc);
         if !fallback.entities.is_empty() {
+            telemetry.proxy_fastpath += 1;
             styles.append(&mut fallback.synthetic_styles);
             push_with_budget(next, fallback.entities, remaining_budget);
             return;
         }
     }
+    telemetry.empty_no_proxy += 1;
     push_with_budget(next, vec![orig], remaining_budget);
 }
 
