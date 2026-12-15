@@ -1,0 +1,393 @@
+//! Black-box external CAD corpus audit CLI.
+//!
+//! Recursively scans a caller-supplied read-only directory (`--dir <path>` or
+//! `XCAD_VERIFY_CORPUS_DIR`) for `.dwg` / `.dxf` drawings and verifies:
+//! 1. Zero-panic parsing and vectorization within sandbox budgets;
+//! 2. Finite, non-exploded `bbox_wcs` across all non-empty layouts (`span < 1e8`);
+//! 3. Per-file parse/vectorize latency, entity counts, and primitive summaries.
+//!
+//! Usage:
+//!   cargo run --release -p xcad-vectorizer --example audit_external_corpus -- --dir <path> [--json-out <file>] [--limit <n>]
+
+use serde_json::{json, Value};
+use std::env;
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Instant;
+use xcad_dwg_sandbox::{parse_cad_bytes, DwgSandboxConfig};
+use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+const KEYHOLE_SPAN_LIMIT: f64 = 1.0e8;
+
+struct CliArgs {
+    dir: PathBuf,
+    json_out: Option<PathBuf>,
+    limit: Option<usize>,
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    let mut args = env::args().skip(1);
+    let mut dir: Option<PathBuf> = None;
+    let mut json_out: Option<PathBuf> = None;
+    let mut limit: Option<usize> = None;
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--dir" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value after --dir".to_string())?;
+                dir = Some(PathBuf::from(val));
+            }
+            "--json-out" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value after --json-out".to_string())?;
+                json_out = Some(PathBuf::from(val));
+            }
+            "--limit" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value after --limit".to_string())?;
+                let parsed = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --limit integer: {val}"))?;
+                limit = Some(parsed);
+            }
+            "--help" | "-h" => {
+                return Err(
+                    "Usage: audit_external_corpus --dir <path> [--json-out <file>] [--limit <n>]"
+                        .to_string(),
+                );
+            }
+            other => {
+                return Err(format!("unknown argument: {other}"));
+            }
+        }
+    }
+
+    let resolved_dir = dir
+        .or_else(|| env::var_os("XCAD_VERIFY_CORPUS_DIR").map(PathBuf::from))
+        .ok_or_else(|| {
+            "corpus directory required via --dir <path> or XCAD_VERIFY_CORPUS_DIR".to_string()
+        })?;
+
+    if !resolved_dir.is_dir() {
+        return Err(format!(
+            "corpus path is not an existing directory: {}",
+            resolved_dir.display()
+        ));
+    }
+
+    Ok(CliArgs {
+        dir: resolved_dir,
+        json_out,
+        limit,
+    })
+}
+
+fn collect_cad_files(root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut items: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|v| v.path())).collect();
+    items.sort();
+    for path in items {
+        if path.is_dir() {
+            collect_cad_files(&path, out);
+        } else if path.is_file() {
+            let ext_ok = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("dwg") || e.eq_ignore_ascii_case("dxf"));
+            if ext_ok {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn audit_single_file(root: &Path, path: &Path) -> Value {
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(err) => {
+            return json!({
+                "file": rel,
+                "status": "io_error",
+                "error": err.to_string(),
+                "panicked": false,
+            });
+        }
+    };
+    let file_bytes = bytes.len();
+
+    let t_parse = Instant::now();
+    let parse_res = catch_unwind(AssertUnwindSafe(|| {
+        parse_cad_bytes(&bytes, &DwgSandboxConfig::default())
+    }));
+    let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+    let doc = match parse_res {
+        Err(_) => {
+            return json!({
+                "file": rel,
+                "file_bytes": file_bytes,
+                "status": "parse_panic",
+                "panicked": true,
+                "parse_ms": parse_ms,
+            });
+        }
+        Ok(Err(err)) => {
+            return json!({
+                "file": rel,
+                "file_bytes": file_bytes,
+                "status": "parse_error",
+                "panicked": false,
+                "parse_ms": parse_ms,
+                "error": err.to_string(),
+            });
+        }
+        Ok(Ok(doc)) => doc,
+    };
+
+    let layout_entities: usize = doc.layouts.iter().map(|l| l.entities.len()).sum();
+    let block_entities: usize = doc.blocks.values().map(|b| b.entities.len()).sum();
+    let spatial_filters = doc.insert_spatial_filters.len();
+
+    let t_vec = Instant::now();
+    let vec_res = catch_unwind(AssertUnwindSafe(|| {
+        vectorize_document_bundles(&doc, &VectorizeOptions::default())
+    }));
+    let vectorize_ms = t_vec.elapsed().as_secs_f64() * 1000.0;
+
+    let bundles = match vec_res {
+        Err(_) => {
+            return json!({
+                "file": rel,
+                "file_bytes": file_bytes,
+                "source_format": doc.source_format,
+                "status": "vectorize_panic",
+                "panicked": true,
+                "parse_ms": parse_ms,
+                "vectorize_ms": vectorize_ms,
+                "layout_entities": layout_entities,
+                "block_entities": block_entities,
+            });
+        }
+        Ok(Err(err)) => {
+            return json!({
+                "file": rel,
+                "file_bytes": file_bytes,
+                "source_format": doc.source_format,
+                "status": "vectorize_error",
+                "panicked": false,
+                "parse_ms": parse_ms,
+                "vectorize_ms": vectorize_ms,
+                "layout_entities": layout_entities,
+                "block_entities": block_entities,
+                "error": err.to_string(),
+            });
+        }
+        Ok(Ok(bundles)) => bundles,
+    };
+
+    let mut all_bboxes_finite = true;
+    let mut any_bbox_exploded = false;
+    let mut total_prims: u64 = 0;
+    let mut total_lines: usize = 0;
+    let mut total_tris: usize = 0;
+    let mut total_texts: usize = 0;
+    let mut total_search_runs: usize = 0;
+    let mut layout_reports = Vec::with_capacity(bundles.len());
+
+    for b in &bundles {
+        let ext = b.primary_scene.head.wcs_extents;
+        let finite = ext.iter().all(|v| v.is_finite());
+        let span_x = if finite {
+            (ext[2] - ext[0]).abs()
+        } else {
+            f64::INFINITY
+        };
+        let span_y = if finite {
+            (ext[3] - ext[1]).abs()
+        } else {
+            f64::INFINITY
+        };
+        let exploded = b.prim_count > 0
+            && (!finite || span_x >= KEYHOLE_SPAN_LIMIT || span_y >= KEYHOLE_SPAN_LIMIT);
+
+        if b.prim_count > 0 && !finite {
+            all_bboxes_finite = false;
+        }
+        if exploded {
+            any_bbox_exploded = true;
+        }
+
+        total_prims = total_prims.saturating_add(u64::from(b.prim_count));
+        total_lines += b.primary_scene.lines.len();
+        total_tris += b.primary_scene.tris.len();
+        total_texts += b.primary_scene.texts.len();
+        total_search_runs += b.search_scene.search_runs.len();
+
+        layout_reports.push(json!({
+            "name": b.name,
+            "is_paper": b.is_paper,
+            "prim_count": b.prim_count,
+            "lines": b.primary_scene.lines.len(),
+            "tris": b.primary_scene.tris.len(),
+            "texts": b.primary_scene.texts.len(),
+            "entities": b.primary_scene.entities.len(),
+            "images": b.primary_scene.images.len(),
+            "tiles": b.tiles.len(),
+            "search_runs": b.search_scene.search_runs.len(),
+            "bbox_wcs": ext,
+            "bbox_finite": finite,
+            "bbox_exploded": exploded,
+            "span_x": if finite { json!(span_x) } else { Value::Null },
+            "span_y": if finite { json!(span_y) } else { Value::Null },
+        }));
+    }
+
+    json!({
+        "file": rel,
+        "file_bytes": file_bytes,
+        "source_format": doc.source_format,
+        "dwg_version": doc.header.version,
+        "status": "ok",
+        "panicked": false,
+        "parse_ms": parse_ms,
+        "vectorize_ms": vectorize_ms,
+        "layout_count": bundles.len(),
+        "layout_entities": layout_entities,
+        "block_entities": block_entities,
+        "spatial_filters": spatial_filters,
+        "total_prims": total_prims,
+        "total_lines": total_lines,
+        "total_tris": total_tris,
+        "total_texts": total_texts,
+        "total_search_runs": total_search_runs,
+        "bbox_finite": all_bboxes_finite,
+        "bbox_exploded": any_bbox_exploded,
+        "layouts": layout_reports,
+    })
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_args() {
+        Ok(c) => c,
+        Err(msg) => {
+            eprintln!("[audit_external_corpus] {msg}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let t_total = Instant::now();
+    let mut files = Vec::new();
+    collect_cad_files(&cli.dir, &mut files);
+    if let Some(limit) = cli.limit {
+        files.truncate(limit);
+    }
+
+    let mut reports = Vec::with_capacity(files.len());
+    let mut ok_files: usize = 0;
+    let mut parse_errors: usize = 0;
+    let mut vectorize_errors: usize = 0;
+    let mut panics: usize = 0;
+    let mut non_finite_bboxes: usize = 0;
+    let mut exploded_bboxes: usize = 0;
+
+    for path in &files {
+        let rep = audit_single_file(&cli.dir, path);
+        let status = rep["status"].as_str().unwrap_or("unknown");
+        if rep["panicked"].as_bool().unwrap_or(false) {
+            panics += 1;
+        }
+        match status {
+            "ok" => {
+                ok_files += 1;
+                if !rep["bbox_finite"].as_bool().unwrap_or(true) {
+                    non_finite_bboxes += 1;
+                }
+                if rep["bbox_exploded"].as_bool().unwrap_or(false) {
+                    exploded_bboxes += 1;
+                }
+            }
+            "parse_error" => parse_errors += 1,
+            "vectorize_error" => vectorize_errors += 1,
+            _ => {}
+        }
+        println!(
+            "[audit] {:<14} parse={:>7.1}ms vec={:>7.1}ms prims={:>8} finite={} exploded={} file={}",
+            status,
+            rep["parse_ms"].as_f64().unwrap_or(0.0),
+            rep["vectorize_ms"].as_f64().unwrap_or(0.0),
+            rep["total_prims"].as_u64().unwrap_or(0),
+            rep["bbox_finite"].as_bool().unwrap_or(false),
+            rep["bbox_exploded"].as_bool().unwrap_or(false),
+            rep["file"].as_str().unwrap_or("")
+        );
+        reports.push(rep);
+    }
+
+    let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+    let summary = json!({
+        "total_files": files.len(),
+        "ok_files": ok_files,
+        "parse_errors": parse_errors,
+        "vectorize_errors": vectorize_errors,
+        "panics": panics,
+        "non_finite_bboxes": non_finite_bboxes,
+        "exploded_bboxes": exploded_bboxes,
+        "total_ms": total_ms,
+        "files": reports,
+    });
+
+    if let Some(json_path) = &cli.json_out {
+        if let Some(parent) = json_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        match serde_json::to_string_pretty(&summary) {
+            Ok(text) => {
+                if let Err(err) = fs::write(json_path, text) {
+                    eprintln!(
+                        "[audit_external_corpus] failed to write {}: {err}",
+                        json_path.display()
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+            Err(err) => {
+                eprintln!("[audit_external_corpus] failed to serialize JSON: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    }
+
+    println!(
+        "[audit_external_corpus] SUMMARY: total={} ok={} parse_err={} vec_err={} panics={} non_finite={} exploded={} elapsed={:.1}ms",
+        files.len(),
+        ok_files,
+        parse_errors,
+        vectorize_errors,
+        panics,
+        non_finite_bboxes,
+        exploded_bboxes,
+        total_ms
+    );
+
+    if panics > 0 {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}

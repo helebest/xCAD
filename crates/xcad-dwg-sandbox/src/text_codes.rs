@@ -92,10 +92,124 @@ pub struct DecodedTextSpan {
     pub stacked: Option<(String, String, StackStyle)>,
 }
 
+/// Parsed `MTEXT` paragraph indentation and tab-stop specification (`\px...;` or `\p...;`).
+///
+/// When `is_relative_em == true` (`\px...;`), indent and tab-stop values are direct multiples of
+/// the nominal entity height `H`. When `is_relative_em == false` (`\p...;` without `x`), values
+/// are stored in world drawing units and normalized by `H` during wrapping/layout (with small
+/// values `|v| <= 8.0` under `H >= 50.0` preserving multiple semantics for compatibility).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParagraphFormatting {
+    pub first_indent_em: f64,
+    pub left_indent_em: f64,
+    pub right_indent_em: f64,
+    pub tab_stops_em: Vec<f64>,
+    pub is_relative_em: bool,
+}
+
+/// World-unit resolved paragraph indents and tab stops for a concrete nominal text height `H`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ResolvedParagraphFormatting {
+    pub first_indent: f64,
+    pub left_indent: f64,
+    pub right_indent: f64,
+    pub tab_stops: Vec<f64>,
+}
+
+impl ParagraphFormatting {
+    fn normalize_to_em(&self, val: f64, base_height: f64) -> f64 {
+        if !val.is_finite() || !base_height.is_finite() || base_height <= 1.0e-6 {
+            return 0.0;
+        }
+        if self.is_relative_em || (val.abs() <= 8.0 && base_height >= 50.0) {
+            val.clamp(-50.0, 50.0)
+        } else {
+            (val / base_height).clamp(-50.0, 50.0)
+        }
+    }
+
+    /// Resolves paragraph indents and tab stops into world drawing units for `base_height`.
+    #[must_use]
+    pub fn resolve_world(&self, base_height: f64) -> ResolvedParagraphFormatting {
+        let h = if base_height.is_finite() && base_height > 1.0e-6 {
+            base_height
+        } else {
+            2.5
+        };
+        let first_indent = self.normalize_to_em(self.first_indent_em, h) * h;
+        let left_indent = self.normalize_to_em(self.left_indent_em, h) * h;
+        let right_indent = self.normalize_to_em(self.right_indent_em, h) * h;
+        let mut tab_stops: Vec<f64> = self
+            .tab_stops_em
+            .iter()
+            .map(|&v| self.normalize_to_em(v, h) * h)
+            .filter(|v| v.is_finite() && *v > 1.0e-6)
+            .collect();
+        tab_stops.sort_by(f64::total_cmp);
+        ResolvedParagraphFormatting {
+            first_indent,
+            left_indent,
+            right_indent,
+            tab_stops,
+        }
+    }
+
+    /// Returns the starting X offset (in world units) for the first or a wrapped continuation line.
+    #[must_use]
+    pub fn line_start_x(&self, is_first_line: bool, base_height: f64) -> f64 {
+        let r = self.resolve_world(base_height);
+        if is_first_line {
+            r.left_indent + r.first_indent
+        } else {
+            r.left_indent
+        }
+    }
+
+    /// Returns the effective right margin in paragraph X coordinates for a box of `rect_width`.
+    #[must_use]
+    pub fn effective_right_margin(&self, rect_width: f64, base_height: f64) -> f64 {
+        let r = self.resolve_world(base_height);
+        let h = if base_height.is_finite() && base_height > 1.0e-6 {
+            base_height
+        } else {
+            2.5
+        };
+        (rect_width - r.right_indent).max(r.left_indent + h)
+    }
+
+    /// Computes the next tab-stop X position (in world units) strictly greater than `cursor_x`.
+    #[must_use]
+    pub fn next_tab_stop_world(&self, cursor_x: f64, base_height: f64) -> f64 {
+        let h = if base_height.is_finite() && base_height > 1.0e-6 {
+            base_height
+        } else {
+            2.5
+        };
+        let r = self.resolve_world(h);
+        if let Some(&stop) = r.tab_stops.iter().find(|&&s| s > cursor_x + 1.0e-6) {
+            return stop;
+        }
+        if r.left_indent > cursor_x + 1.0e-6 {
+            return r.left_indent;
+        }
+        let step = r
+            .tab_stops
+            .last()
+            .copied()
+            .filter(|&v| v > 1.0e-3)
+            .unwrap_or(4.0 * h);
+        ((cursor_x / step).floor() + 1.0) * step
+    }
+}
+
 /// A decoded CAD text block organized into paragraphs (lines).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DecodedTextBlock {
     pub paragraphs: Vec<Vec<DecodedTextSpan>>,
+    /// Parallel per-paragraph formatting (`paragraphs.len()` entries when populated).
+    pub paragraph_formats: Vec<ParagraphFormatting>,
+    /// Per-line horizontal starting X offset in world units (populated by `wrap_mtext_block_with_measure`).
+    pub line_x_offsets: Vec<f64>,
 }
 
 impl DecodedTextBlock {
@@ -298,6 +412,8 @@ pub fn decode_single_line_text(raw: &str) -> DecodedTextBlock {
 
     DecodedTextBlock {
         paragraphs: vec![spans],
+        paragraph_formats: vec![ParagraphFormatting::default()],
+        line_x_offsets: vec![0.0],
     }
 }
 
@@ -580,6 +696,8 @@ pub fn decode_single_line_text_for_font(
 
     DecodedTextBlock {
         paragraphs: vec![spans],
+        paragraph_formats: vec![ParagraphFormatting::default()],
+        line_x_offsets: vec![0.0],
     }
 }
 
@@ -603,10 +721,13 @@ pub fn map_percent_numeric_code(code: u32) -> Option<char> {
 pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
     let pre = decode_unicode_and_mif_escapes(raw);
     let mut paragraphs: Vec<Vec<DecodedTextSpan>> = Vec::new();
+    let mut paragraph_formats: Vec<ParagraphFormatting> = Vec::new();
     let mut cur_para: Vec<DecodedTextSpan> = Vec::new();
+    let mut cur_para_fmt = ParagraphFormatting::default();
+    let mut latched_para_fmt: Option<ParagraphFormatting> = None;
     let mut cur_text = String::new();
     let mut style = InlineStyle::default();
-    let mut stack: Vec<InlineStyle> = Vec::new();
+    let mut stack: Vec<(InlineStyle, ParagraphFormatting)> = Vec::new();
 
     let flush =
         |cur_text: &mut String, cur_para: &mut Vec<DecodedTextSpan>, style: &InlineStyle| {
@@ -629,14 +750,15 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
             b'{' => {
                 flush(&mut cur_text, &mut cur_para, &style);
                 if stack.len() < MAX_SCOPE_DEPTH {
-                    stack.push(style.clone());
+                    stack.push((style.clone(), cur_para_fmt.clone()));
                 }
                 i += 1;
             }
             b'}' => {
                 flush(&mut cur_text, &mut cur_para, &style);
-                if let Some(prev) = stack.pop() {
-                    style = prev;
+                if let Some((prev_style, prev_fmt)) = stack.pop() {
+                    style = prev_style;
+                    cur_para_fmt = prev_fmt;
                 }
                 i += 1;
             }
@@ -646,7 +768,17 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
             b'\n' => {
                 flush(&mut cur_text, &mut cur_para, &style);
                 paragraphs.push(core::mem::take(&mut cur_para));
+                paragraph_formats.push(
+                    latched_para_fmt
+                        .take()
+                        .unwrap_or_else(|| cur_para_fmt.clone()),
+                );
                 i += 1;
+            }
+            b'^' if i + 1 < len && bytes[i + 1] == b'I' => {
+                // DXF caret-I ASCII tab escape inside MTEXT.
+                cur_text.push('\t');
+                i += 2;
             }
             b'%' if i + 2 < len && bytes[i + 1] == b'%' => {
                 // Handle %%c/%%d/%%p/%%%/%%130..%%133 inside MTEXT too.
@@ -705,6 +837,11 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
                     b'P' => {
                         flush(&mut cur_text, &mut cur_para, &style);
                         paragraphs.push(core::mem::take(&mut cur_para));
+                        paragraph_formats.push(
+                            latched_para_fmt
+                                .take()
+                                .unwrap_or_else(|| cur_para_fmt.clone()),
+                        );
                         i += 2;
                     }
                     b'L' => {
@@ -872,8 +1009,11 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
                         }
                     }
                     b'p' => {
-                        // Paragraph properties (`\pxq...;`) - skip cleanly until semicolon.
-                        if let Some((_, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                        // Paragraph properties (`\px...;` relative height multiples or `\p...;` world units).
+                        flush(&mut cur_text, &mut cur_para, &style);
+                        if let Some((arg, next_idx)) = read_until_semicolon(&pre, i + 2) {
+                            parse_paragraph_formatting(arg, &mut cur_para_fmt);
+                            latched_para_fmt = Some(cur_para_fmt.clone());
                             i = next_idx;
                         } else {
                             i += 2;
@@ -898,9 +1038,112 @@ pub fn decode_mtext(raw: &str) -> DecodedTextBlock {
     flush(&mut cur_text, &mut cur_para, &style);
     if !cur_para.is_empty() || paragraphs.is_empty() {
         paragraphs.push(cur_para);
+        paragraph_formats.push(latched_para_fmt.take().unwrap_or(cur_para_fmt));
     }
+    let line_x_offsets = vec![0.0; paragraphs.len()];
 
-    DecodedTextBlock { paragraphs }
+    DecodedTextBlock {
+        paragraphs,
+        paragraph_formats,
+        line_x_offsets,
+    }
+}
+
+fn parse_paragraph_formatting(arg: &str, fmt: &mut ParagraphFormatting) {
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        *fmt = ParagraphFormatting::default();
+        return;
+    }
+    let (is_relative, rest) = if let Some(after_x) = trimmed
+        .strip_prefix('x')
+        .or_else(|| trimmed.strip_prefix('X'))
+    {
+        (true, after_x)
+    } else {
+        (false, trimmed)
+    };
+    fmt.is_relative_em = is_relative;
+
+    let parse_val = |raw_num: &str| -> Option<f64> {
+        let v = raw_num.trim().parse::<f64>().ok()?;
+        if !v.is_finite() || v.abs() > 1.0e8 {
+            return None;
+        }
+        Some(if is_relative { v.clamp(-50.0, 50.0) } else { v })
+    };
+
+    let parse_tab = |raw_tok: &str| -> Option<f64> {
+        let s = raw_tok.trim();
+        let num_str = if s.len() >= 2
+            && matches!(
+                s.as_bytes()[0],
+                b'c' | b'C' | b'r' | b'R' | b'd' | b'D' | b'l' | b'L'
+            ) {
+            &s[1..]
+        } else {
+            s
+        };
+        let v = parse_val(num_str)?;
+        if v > 1.0e-6 {
+            Some(v)
+        } else {
+            None
+        }
+    };
+
+    let mut in_tabs = false;
+    for raw_part in rest.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let first = part.as_bytes()[0];
+        if in_tabs && (first.is_ascii_digit() || first == b'+' || first == b'-' || first == b'.') {
+            if fmt.tab_stops_em.len() < 64 {
+                if let Some(v) = parse_tab(part) {
+                    fmt.tab_stops_em.push(v);
+                }
+            }
+            continue;
+        }
+        match first {
+            b'i' | b'I' => {
+                in_tabs = false;
+                if let Some(v) = parse_val(&part[1..]) {
+                    fmt.first_indent_em = v;
+                }
+            }
+            b'l' | b'L' => {
+                in_tabs = false;
+                if let Some(v) = parse_val(&part[1..]) {
+                    fmt.left_indent_em = v;
+                }
+            }
+            b'r' | b'R' => {
+                in_tabs = false;
+                if let Some(v) = parse_val(&part[1..]) {
+                    fmt.right_indent_em = v;
+                }
+            }
+            b't' | b'T' => {
+                in_tabs = true;
+                fmt.tab_stops_em.clear();
+                if let Some(v) = parse_tab(&part[1..]) {
+                    fmt.tab_stops_em.push(v);
+                }
+            }
+            _ => {
+                if in_tabs && fmt.tab_stops_em.len() < 64 {
+                    if let Some(v) = parse_tab(part) {
+                        fmt.tab_stops_em.push(v);
+                        continue;
+                    }
+                }
+                in_tabs = false;
+            }
+        }
+    }
 }
 
 fn read_until_semicolon(s: &str, start: usize) -> Option<(&str, usize)> {
@@ -1095,12 +1338,20 @@ pub fn wrap_mtext_block_with_measure<F>(
 where
     F: FnMut(char, &InlineStyle, f64, f64) -> f64,
 {
-    if !rect_width.is_finite()
-        || rect_width <= 0.0
-        || !base_height.is_finite()
-        || base_height <= 0.0
-    {
+    if !base_height.is_finite() || base_height <= 0.0 {
         return block.clone();
+    }
+    if !rect_width.is_finite() || rect_width <= 0.0 {
+        let mut out = block.clone();
+        out.line_x_offsets = (0..out.paragraphs.len())
+            .map(|idx| {
+                out.paragraph_formats
+                    .get(idx)
+                    .map(|f| f.line_start_x(true, base_height))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        return out;
     }
     let wf0 = if base_width_factor.is_finite() && base_width_factor > 0.05 {
         base_width_factor.clamp(0.05, 20.0)
@@ -1109,14 +1360,29 @@ where
     };
 
     let mut out_paragraphs: Vec<Vec<DecodedTextSpan>> = Vec::new();
-    for para in &block.paragraphs {
+    let mut out_formats: Vec<ParagraphFormatting> = Vec::new();
+    let mut out_x_offsets: Vec<f64> = Vec::new();
+
+    for (para_idx, para) in block.paragraphs.iter().enumerate() {
+        let para_fmt = block
+            .paragraph_formats
+            .get(para_idx)
+            .cloned()
+            .unwrap_or_default();
+        let first_x = para_fmt.line_start_x(true, base_height);
+        let wrap_x = para_fmt.line_start_x(false, base_height);
+        let right_edge = para_fmt.effective_right_margin(rect_width, base_height);
+
         // Preserve explicit blank paragraphs (`\P\P`).
         if para.is_empty() {
             out_paragraphs.push(Vec::new());
+            out_formats.push(para_fmt);
+            out_x_offsets.push(first_x);
             continue;
         }
         let mut cur_line: Vec<DecodedTextSpan> = Vec::new();
-        let mut cur_width = 0.0f64;
+        let mut cur_line_start_x = first_x;
+        let mut cursor_x = first_x;
 
         for span in para {
             let eff_h = span
@@ -1130,25 +1396,55 @@ where
 
             if span.stacked.is_some() {
                 let sw = eff_h * 0.8 * eff_wf;
-                if cur_width > 0.0 && cur_width + sw > rect_width {
+                if cursor_x > cur_line_start_x && cursor_x + sw > right_edge {
                     out_paragraphs.push(core::mem::take(&mut cur_line));
-                    cur_width = 0.0;
+                    out_formats.push(para_fmt.clone());
+                    out_x_offsets.push(cur_line_start_x);
+                    cur_line_start_x = wrap_x;
+                    cursor_x = wrap_x;
                 }
                 cur_line.push(span.clone());
-                cur_width += sw;
+                cursor_x += sw;
                 continue;
             }
 
             let tokens = tokenize_for_wrap(&span.text);
             let mut acc = String::new();
             for tok in tokens {
+                if tok == "\t" {
+                    let raw_next_x = para_fmt.next_tab_stop_world(cursor_x, base_height);
+                    let next_x = if raw_next_x > cursor_x + 1.0e-6 {
+                        raw_next_x
+                    } else {
+                        cursor_x + 0.5 * eff_h * eff_wf
+                    };
+                    if cursor_x > cur_line_start_x && next_x > right_edge {
+                        if !acc.is_empty() {
+                            cur_line.push(DecodedTextSpan {
+                                text: core::mem::take(&mut acc),
+                                style: span.style.clone(),
+                                stacked: None,
+                            });
+                        }
+                        out_paragraphs.push(core::mem::take(&mut cur_line));
+                        out_formats.push(para_fmt.clone());
+                        out_x_offsets.push(cur_line_start_x);
+                        cur_line_start_x = wrap_x;
+                        cursor_x = wrap_x;
+                    } else {
+                        acc.push('\t');
+                        cursor_x = next_x;
+                    }
+                    continue;
+                }
+
                 let tok_w: f64 = tok
                     .chars()
                     .filter(|c| !c.is_control())
                     .map(|c| measure_char(c, &span.style, eff_h, eff_wf))
                     .sum();
 
-                if cur_width > 0.0 && cur_width + tok_w > rect_width {
+                if cursor_x > cur_line_start_x && cursor_x + tok_w > right_edge {
                     if !acc.is_empty() {
                         cur_line.push(DecodedTextSpan {
                             text: core::mem::take(&mut acc),
@@ -1157,7 +1453,10 @@ where
                         });
                     }
                     out_paragraphs.push(core::mem::take(&mut cur_line));
-                    cur_width = 0.0;
+                    out_formats.push(para_fmt.clone());
+                    out_x_offsets.push(cur_line_start_x);
+                    cur_line_start_x = wrap_x;
+                    cursor_x = wrap_x;
                     // Drop leading whitespace after a soft wrap.
                     let trimmed = tok.trim_start();
                     if trimmed.is_empty() {
@@ -1169,10 +1468,10 @@ where
                         .map(|c| measure_char(c, &span.style, eff_h, eff_wf))
                         .sum();
                     acc.push_str(trimmed);
-                    cur_width += tw;
+                    cursor_x += tw;
                 } else {
                     acc.push_str(&tok);
-                    cur_width += tok_w;
+                    cursor_x += tok_w;
                 }
             }
             if !acc.is_empty() {
@@ -1184,13 +1483,19 @@ where
             }
         }
         out_paragraphs.push(cur_line);
+        out_formats.push(para_fmt);
+        out_x_offsets.push(cur_line_start_x);
     }
 
     if out_paragraphs.is_empty() {
         out_paragraphs.push(Vec::new());
+        out_formats.push(ParagraphFormatting::default());
+        out_x_offsets.push(0.0);
     }
     DecodedTextBlock {
         paragraphs: out_paragraphs,
+        paragraph_formats: out_formats,
+        line_x_offsets: out_x_offsets,
     }
 }
 
@@ -1449,5 +1754,92 @@ mod tests {
         assert_eq!(spans[3].style.font.as_deref(), Some("Calibri"));
         assert!(!spans[3].style.font_is_shx);
         assert_eq!(spans[3].style.italic, Some(true));
+    }
+
+    #[test]
+    fn r26_mtext_px_and_world_p_paragraph_indent_and_tabs() {
+        // 1. \px...; relative height-multiples mode: first_indent=-2H, left=3H, right=1H, tabs=[5H, 10H].
+        let px_block = decode_mtext(r"\pxi-2,l3,r1,t5,10;1.	钢筋混凝土结构施工总说明测试段落");
+        assert_eq!(px_block.paragraphs.len(), 1);
+        assert_eq!(px_block.paragraph_formats.len(), 1);
+        let fmt_px = &px_block.paragraph_formats[0];
+        assert!(fmt_px.is_relative_em);
+        assert!((fmt_px.first_indent_em - (-2.0)).abs() < 1e-9);
+        assert!((fmt_px.left_indent_em - 3.0).abs() < 1e-9);
+        assert!((fmt_px.right_indent_em - 1.0).abs() < 1e-9);
+        assert_eq!(fmt_px.tab_stops_em, vec![5.0, 10.0]);
+
+        let wrapped_px =
+            wrap_mtext_block_with_measure(&px_block, 500.0, 1.0, 5000.0, |ch, _st, eh, wf| {
+                eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+            });
+        assert!(wrapped_px.paragraphs.len() >= 2, "must wrap into >=2 lines");
+        assert_eq!(wrapped_px.line_x_offsets.len(), wrapped_px.paragraphs.len());
+        assert!(
+            (wrapped_px.line_x_offsets[0] - 500.0).abs() < 1e-6,
+            "row 0 X_0 = (3 - 2) * 500 = 500, got {}",
+            wrapped_px.line_x_offsets[0]
+        );
+        assert!(
+            (wrapped_px.line_x_offsets[1] - 1500.0).abs() < 1e-6,
+            "wrapped row 1 X_wrap = 3 * 500 = 1500, got {}",
+            wrapped_px.line_x_offsets[1]
+        );
+        // Tab from cursor 1100 (X_0=500 + "1." width 600) snaps to explicit 5*H = 2500.
+        assert!((fmt_px.next_tab_stop_world(1100.0, 500.0) - 2500.0).abs() < 1e-6);
+
+        // 2. \p...; world-unit mode without 'x': \pi-1000,l1500,t500; with H=500 -> same indents!
+        let p_world = decode_mtext(r"\pi-1000,l1500,t500;1.	暖通空调设计说明总则长段内容");
+        assert_eq!(p_world.paragraph_formats.len(), 1);
+        let fmt_w = &p_world.paragraph_formats[0];
+        assert!(!fmt_w.is_relative_em);
+        let resolved_w = fmt_w.resolve_world(500.0);
+        assert!((resolved_w.first_indent - (-1000.0)).abs() < 1e-6);
+        assert!((resolved_w.left_indent - 1500.0).abs() < 1e-6);
+        assert_eq!(resolved_w.tab_stops, vec![500.0]);
+        let wrapped_w =
+            wrap_mtext_block_with_measure(&p_world, 500.0, 1.0, 5000.0, |ch, _st, eh, wf| {
+                eh * wf * if is_cjk_char(ch) { 1.0 } else { 0.6 }
+            });
+        assert!(wrapped_w.paragraphs.len() >= 2);
+        assert!((wrapped_w.line_x_offsets[0] - 500.0).abs() < 1e-6);
+        assert!((wrapped_w.line_x_offsets[1] - 1500.0).abs() < 1e-6);
+        // After "1." at cursor 1100 (> 500, < left_indent 1500), hanging-indent tab snaps to 1500.
+        assert!((fmt_w.next_tab_stop_world(1100.0, 500.0) - 1500.0).abs() < 1e-6);
+
+        // 3. Compatibility: small values (|v| <= 8.0) under \p without 'x' when H >= 50.0 keep multiple semantics.
+        let p_compat = decode_mtext(r"\pi-2,l3;Compat");
+        let resolved_c = p_compat.paragraph_formats[0].resolve_world(500.0);
+        assert!((resolved_c.first_indent - (-1000.0)).abs() < 1e-6);
+        assert!((resolved_c.left_indent - 1500.0).abs() < 1e-6);
+
+        // 4. Brace-wrapped {\pxi-2,l3,t5;...} must NOT lose paragraph formatting when `}` pops before EOF/\P!
+        let braced = decode_mtext(r"{\pxi-2,l3,t5;1.	BracedPara}\PNextDefault");
+        assert_eq!(braced.paragraphs.len(), 2);
+        assert_eq!(braced.paragraph_formats.len(), 2);
+        assert!(braced.paragraph_formats[0].is_relative_em);
+        assert!((braced.paragraph_formats[0].first_indent_em - (-2.0)).abs() < 1e-9);
+        assert!((braced.paragraph_formats[0].left_indent_em - 3.0).abs() < 1e-9);
+        assert_eq!(braced.paragraph_formats[0].tab_stops_em, vec![5.0]);
+        // Subsequent paragraph after `}` restores outer default formatting.
+        assert!((braced.paragraph_formats[1].left_indent_em - 0.0).abs() < 1e-9);
+
+        // 5. Close tab stop: "12." ending at X=1400 with tab stop 1500 must advance exact 100 (NOT overshoot to 1650).
+        let close_tab = decode_mtext(r"\pi-1000,l1500,t500;12.	AB");
+        let wrapped_close = wrap_mtext_block_with_measure(
+            &close_tab,
+            500.0,
+            1.0,
+            2000.0, // right edge 2000: if tab lands at 1500 + "AB"(500)=2000 -> stays on 1 line; if overshoots to 1650 -> wraps!
+            |ch, _st, _eh, _wf| match ch {
+                '1' | '2' | '.' => 300.0, // X_0=500 + 900 = 1400
+                _ => 250.0,               // "AB" = 500 -> 1500+500 = 2000 <= 2000 (fits 1 line!)
+            },
+        );
+        assert_eq!(
+            wrapped_close.paragraphs.len(),
+            1,
+            "close tab stop at 1500 from 1400 must NOT overshoot to 1650 and force a wrap"
+        );
     }
 }

@@ -26,11 +26,11 @@ pub use dwg::{
 pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
 pub use encoding_rs::Encoding;
 pub use ir::{
-    chain_hatch_loop_edges, CadBlock, CadColor, CadCustomEntity, CadDocument, CadEntity,
-    CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout,
-    CadLayoutMeta, CadLinetype, CadLinetypeElement, CadLineweight, CadMTextLineSpacing,
-    CadPolylineVertex, CadRasterImage, CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta,
-    CadViewport, SandboxError,
+    chain_hatch_loop_edges, chain_hatch_loop_multi_cycles, unwrap_keyhole_spatial_filter, CadBlock,
+    CadColor, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon, CadEntityKind,
+    CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLayoutMeta, CadLinetype,
+    CadLinetypeElement, CadLineweight, CadMTextLineSpacing, CadPolylineVertex, CadRasterImage,
+    CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta, CadViewport, SandboxError,
 };
 pub use proxy_graphics::{
     expand_custom_proxies_fallback, ProxyGraphicsDecoder, ProxyGraphicsOutput,
@@ -44,9 +44,9 @@ pub use text_codes::{
     decode_mtext, decode_single_line_text, decode_single_line_text_for_font,
     decode_unicode_and_mif_escapes, is_cjk_char, is_engineering_rebar_font, is_truetype_font_style,
     map_percent_numeric_code, wrap_mtext_block, wrap_mtext_block_with_measure, DecodedTextBlock,
-    DecodedTextSpan, InlineStyle, StackStyle, REBAR_ALT_PUA_BASE, REBAR_GRADE1_CHAR,
-    REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR, REBAR_PUA_BASE,
-    STEEL_SECTION_ALT_PUA_BASE, STEEL_SECTION_PUA_BASE,
+    DecodedTextSpan, InlineStyle, ParagraphFormatting, ResolvedParagraphFormatting, StackStyle,
+    REBAR_ALT_PUA_BASE, REBAR_GRADE1_CHAR, REBAR_GRADE2_CHAR, REBAR_GRADE3_CHAR, REBAR_GRADE4_CHAR,
+    REBAR_PUA_BASE, STEEL_SECTION_ALT_PUA_BASE, STEEL_SECTION_PUA_BASE,
 };
 
 /// Parses arbitrary CAD bytes (DWG, Binary DXF, or ASCII DXF) purely by magic-byte sniffing,

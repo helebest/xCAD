@@ -469,13 +469,437 @@ pub fn chain_hatch_loop_edges(edges: Vec<Vec<CadPolylineVertex>>) -> Vec<CadPoly
     out
 }
 
+fn chain_perimeter_and_gap(chain: &[CadPolylineVertex]) -> (f64, f64) {
+    if chain.len() < 2 {
+        return (0.0, f64::INFINITY);
+    }
+    let mut perimeter = 0.0f64;
+    for w in chain.windows(2) {
+        let len = (w[1].x - w[0].x).hypot(w[1].y - w[0].y);
+        if len.is_finite() {
+            perimeter += len;
+        }
+    }
+    let first = chain[0];
+    let last = chain[chain.len() - 1];
+    let gap = (first.x - last.x).hypot(first.y - last.y);
+    (perimeter, gap)
+}
+
+fn chain_signed_area_abs(chain: &[CadPolylineVertex]) -> f64 {
+    if chain.len() < 3 {
+        return 0.0;
+    }
+    let base = chain[0];
+    let mut s = 0.0f64;
+    for i in 0..chain.len() {
+        let a = chain[i];
+        let b = chain[(i + 1) % chain.len()];
+        let x0 = a.x - base.x;
+        let y0 = a.y - base.y;
+        let x1 = b.x - base.x;
+        let y1 = b.y - base.y;
+        s += x0 * y1 - x1 * y0;
+    }
+    0.5 * s.abs()
+}
+
+fn chain_has_non_collinear_2d_span(chain: &[CadPolylineVertex]) -> bool {
+    if chain.len() < 4 {
+        return false;
+    }
+    let a = chain[0];
+    let mut best_b = a;
+    let mut best_d2 = 0.0f64;
+    for &v in &chain[1..] {
+        let d2 = (v.x - a.x).powi(2) + (v.y - a.y).powi(2);
+        if d2.is_finite() && d2 > best_d2 {
+            best_d2 = d2;
+            best_b = v;
+        }
+    }
+    if best_d2 <= 1.0e-12 {
+        return false;
+    }
+    let base_len = best_d2.sqrt();
+    let dx = best_b.x - a.x;
+    let dy = best_b.y - a.y;
+    let mut max_cross = 0.0f64;
+    for &v in &chain[1..] {
+        let cross = ((v.x - a.x) * dy - (v.y - a.y) * dx).abs();
+        if cross.is_finite() && cross > max_cross {
+            max_cross = cross;
+        }
+    }
+    max_cross > 1.0e-9 && (max_cross / base_len) > 1.0e-6
+}
+
+fn is_valid_closed_hatch_cycle(chain: &[CadPolylineVertex], has_bulge: bool) -> bool {
+    let min_verts = if has_bulge { 2 } else { 3 };
+    if chain.len() < min_verts {
+        return false;
+    }
+    let (perimeter, gap) = chain_perimeter_and_gap(chain);
+    if !perimeter.is_finite() || !gap.is_finite() || perimeter <= 1.0e-9 {
+        return false;
+    }
+    let gap_limit = (1.0e-3 * perimeter).max(0.05);
+    if gap > gap_limit {
+        return false;
+    }
+    if has_bulge {
+        true
+    } else {
+        let area = chain_signed_area_abs(chain);
+        (area.is_finite() && area > 1.0e-9) || chain_has_non_collinear_2d_span(chain)
+    }
+}
+
+/// Multi-cycle topology chaining, planar cross-edge face extraction, and open-gap rejection for
+/// non-polyline `HATCH` boundary paths (including derived `flag & 0x20 != 0` / `flag = 33` paths).
+///
+/// Extracts **all** area-significant closed cycles (supporting multiple disjoint islands packed
+/// inside a single boundary path) and rejects dangling open edge chains whose closing or step gap
+/// exceeds `max(0.05, 1.0e-3 * perimeter)` rather than force-closing them into giant triangles.
+#[must_use]
+pub fn chain_hatch_loop_multi_cycles(
+    edges: Vec<Vec<CadPolylineVertex>>,
+    loop_flags: i32,
+) -> Vec<Vec<CadPolylineVertex>> {
+    const JOIN_EPS_SQ: f64 = 1.0e-12;
+    const MAX_GREEDY_EDGES: usize = 2048;
+    const MAX_STAGE4_SEGS: usize = 256;
+    const MAX_STAGE4_SPLITS: usize = 1024;
+
+    let non_empty: Vec<Vec<CadPolylineVertex>> =
+        edges.into_iter().filter(|e| !e.is_empty()).collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut has_bulge = false;
+    for edge in &non_empty {
+        for v in edge {
+            if v.x.is_finite() && v.y.is_finite() {
+                min_x = min_x.min(v.x);
+                min_y = min_y.min(v.y);
+                max_x = max_x.max(v.x);
+                max_y = max_y.max(v.y);
+            }
+            if v.bulge.abs() > 1.0e-12 {
+                has_bulge = true;
+            }
+        }
+    }
+
+    if non_empty.len() == 1 {
+        let single = non_empty.into_iter().next().unwrap_or_default();
+        let is_derived_multi = (loop_flags & 0x20) != 0;
+        if !is_derived_multi && (single.len() >= 3 || has_bulge) {
+            return vec![single];
+        }
+        return if is_valid_closed_hatch_cycle(&single, has_bulge) {
+            vec![single]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let n = non_empty.len();
+    let total_verts: usize = non_empty.iter().map(Vec::len).sum();
+    let diag = if min_x.is_finite() && max_x.is_finite() {
+        (max_x - min_x).hypot(max_y - min_y).max(1.0)
+    } else {
+        1.0
+    };
+    let head_tail_tol = (1.0e-4 * diag).max(1.0e-4);
+    let head_tail_tol_sq = head_tail_tol * head_tail_tol;
+
+    // Stage 2: O(N) fast path when already ordered head-to-tail and cleanly closed.
+    let already_ordered = non_empty.windows(2).all(|pair| {
+        if let (Some(prev_end), Some(next_start)) = (pair[0].last(), pair[1].first()) {
+            let dx = next_start.x - prev_end.x;
+            let dy = next_start.y - prev_end.y;
+            dx * dx + dy * dy <= JOIN_EPS_SQ
+        } else {
+            false
+        }
+    });
+    let ordered_closed = match (
+        non_empty.last().and_then(|e| e.last()),
+        non_empty.first().and_then(|e| e.first()),
+    ) {
+        (Some(tail), Some(head)) => {
+            let dx = head.x - tail.x;
+            let dy = head.y - tail.y;
+            dx * dx + dy * dy <= head_tail_tol_sq
+        }
+        _ => false,
+    };
+
+    if already_ordered && ordered_closed {
+        let mut out: Vec<CadPolylineVertex> = Vec::with_capacity(total_verts);
+        for edge in non_empty {
+            let skip_first = match (out.last(), edge.first()) {
+                (Some(tail), Some(head)) => {
+                    let dx = head.x - tail.x;
+                    let dy = head.y - tail.y;
+                    dx * dx + dy * dy <= JOIN_EPS_SQ
+                }
+                _ => false,
+            };
+            out.extend(edge.into_iter().skip(usize::from(skip_first)));
+        }
+        return if is_valid_closed_hatch_cycle(&out, has_bulge) {
+            vec![out]
+        } else {
+            Vec::new()
+        };
+    }
+
+    if n > MAX_GREEDY_EDGES {
+        // O(N) contiguous head-to-tail island splitting so large multi-island paths never bridge
+        // unrelated islands into one giant loop.
+        let mut runs: Vec<Vec<CadPolylineVertex>> = Vec::new();
+        let mut cur: Vec<CadPolylineVertex> = Vec::new();
+        let flush_run = |run: &mut Vec<CadPolylineVertex>,
+                         out: &mut Vec<Vec<CadPolylineVertex>>| {
+            let finished = core::mem::take(run);
+            if is_valid_closed_hatch_cycle(&finished, has_bulge) {
+                out.push(finished);
+            }
+        };
+        for edge in non_empty {
+            let mut should_split = false;
+            let mut skip_first = false;
+            if let (Some(tail), Some(head)) = (cur.last(), edge.first()) {
+                let d2 = (head.x - tail.x).powi(2) + (head.y - tail.y).powi(2);
+                let cur_already_closed = cur.len() >= 3
+                    && cur.first().is_some_and(|first| {
+                        (first.x - tail.x).powi(2) + (first.y - tail.y).powi(2) <= JOIN_EPS_SQ
+                    });
+                if cur_already_closed || d2 > head_tail_tol_sq {
+                    should_split = true;
+                } else if d2 <= JOIN_EPS_SQ {
+                    skip_first = true;
+                }
+            }
+            if should_split {
+                flush_run(&mut cur, &mut runs);
+            }
+            cur.extend(edge.into_iter().skip(usize::from(skip_first)));
+        }
+        flush_run(&mut cur, &mut runs);
+        return runs;
+    }
+
+    // Stage 3: Connected-component endpoint chaining (extracts every disjoint closed island
+    // without bridging across unrelated islands).
+    let join_tol = (1.0e-4 * diag).max(1.0e-3);
+    let join_tol_sq = join_tol * join_tol;
+    let mut closed_cycles: Vec<Vec<CadPolylineVertex>> = Vec::new();
+    let mut leftover_edges: Vec<Vec<CadPolylineVertex>> = Vec::new();
+
+    let extract_components =
+        |src_edges: &[Vec<CadPolylineVertex>],
+         step_tol_sq: f64,
+         out_closed: &mut Vec<Vec<CadPolylineVertex>>,
+         out_leftover: &mut Vec<Vec<CadPolylineVertex>>| {
+            let m = src_edges.len();
+            let mut used = vec![false; m];
+            for seed in 0..m {
+                if used[seed] {
+                    continue;
+                }
+                used[seed] = true;
+                let mut comp_indices = vec![seed];
+                let mut chain = src_edges[seed].clone();
+                let mut max_step_gap_sq = 0.0f64;
+
+                let is_closed_tight = |c: &[CadPolylineVertex]| -> bool {
+                    let min_v = if has_bulge { 2 } else { 3 };
+                    if c.len() < min_v {
+                        return false;
+                    }
+                    let f = c[0];
+                    let l = c[c.len() - 1];
+                    (f.x - l.x).powi(2) + (f.y - l.y).powi(2) <= step_tol_sq
+                };
+
+                // Extend from tail.
+                while !is_closed_tight(&chain) {
+                    let Some(&tail) = chain.last() else {
+                        break;
+                    };
+                    let mut best: Option<(usize, bool, f64)> = None;
+                    for (i, edge) in src_edges.iter().enumerate() {
+                        if used[i] {
+                            continue;
+                        }
+                        let (Some(&start), Some(&end)) = (edge.first(), edge.last()) else {
+                            continue;
+                        };
+                        let d_s = (start.x - tail.x).powi(2) + (start.y - tail.y).powi(2);
+                        if d_s <= step_tol_sq && best.map(|(_, _, bd)| d_s < bd).unwrap_or(true) {
+                            best = Some((i, false, d_s));
+                        }
+                        let d_e = (end.x - tail.x).powi(2) + (end.y - tail.y).powi(2);
+                        if d_e <= step_tol_sq && best.map(|(_, _, bd)| d_e < bd).unwrap_or(true) {
+                            best = Some((i, true, d_e));
+                        }
+                    }
+                    let Some((idx, rev, dist_sq)) = best else {
+                        break;
+                    };
+                    used[idx] = true;
+                    comp_indices.push(idx);
+                    max_step_gap_sq = max_step_gap_sq.max(dist_sq);
+                    let edge = &src_edges[idx];
+                    let skip = usize::from(dist_sq <= JOIN_EPS_SQ);
+                    if rev {
+                        chain.extend(edge.iter().rev().skip(skip).copied());
+                    } else {
+                        chain.extend(edge.iter().skip(skip).copied());
+                    }
+                }
+
+                // Extend from head if not yet closed.
+                while !is_closed_tight(&chain) {
+                    let Some(&head) = chain.first() else {
+                        break;
+                    };
+                    let mut best: Option<(usize, bool, f64)> = None;
+                    for (i, edge) in src_edges.iter().enumerate() {
+                        if used[i] {
+                            continue;
+                        }
+                        let (Some(&start), Some(&end)) = (edge.first(), edge.last()) else {
+                            continue;
+                        };
+                        // Prepending edge forward requires edge.last() near head.
+                        let d_e = (end.x - head.x).powi(2) + (end.y - head.y).powi(2);
+                        if d_e <= step_tol_sq && best.map(|(_, _, bd)| d_e < bd).unwrap_or(true) {
+                            best = Some((i, false, d_e));
+                        }
+                        // Prepending edge reversed requires edge.first() near head.
+                        let d_s = (start.x - head.x).powi(2) + (start.y - head.y).powi(2);
+                        if d_s <= step_tol_sq && best.map(|(_, _, bd)| d_s < bd).unwrap_or(true) {
+                            best = Some((i, true, d_s));
+                        }
+                    }
+                    let Some((idx, rev, dist_sq)) = best else {
+                        break;
+                    };
+                    used[idx] = true;
+                    comp_indices.push(idx);
+                    max_step_gap_sq = max_step_gap_sq.max(dist_sq);
+                    let edge = &src_edges[idx];
+                    let skip = usize::from(dist_sq <= JOIN_EPS_SQ);
+                    let mut prefix: Vec<CadPolylineVertex> =
+                        Vec::with_capacity(edge.len() + chain.len());
+                    if rev {
+                        prefix.extend(edge.iter().rev().copied());
+                    } else {
+                        prefix.extend(edge.iter().copied());
+                    }
+                    prefix.extend(chain.into_iter().skip(skip));
+                    chain = prefix;
+                }
+
+                let (perim, _) = chain_perimeter_and_gap(&chain);
+                let gap_limit = (1.0e-3 * perim).max(0.05);
+                if max_step_gap_sq <= gap_limit * gap_limit
+                    && is_valid_closed_hatch_cycle(&chain, has_bulge)
+                {
+                    out_closed.push(chain);
+                } else {
+                    for idx in comp_indices {
+                        out_leftover.push(src_edges[idx].clone());
+                    }
+                }
+            }
+        };
+
+    extract_components(
+        &non_empty,
+        join_tol_sq,
+        &mut closed_cycles,
+        &mut leftover_edges,
+    );
+
+    // Stage 4: Planar cross-edge intersection splitting + degree-1 tail pruning + ALL positive-area
+    // interior simple faces on leftover edges (handles overshooting derived islands while preserving
+    // untouched sibling slightly-gapped islands for Stage 4b recovery).
+    if !leftover_edges.is_empty() && !has_bulge {
+        let (planar_cycles, used_leftover) = try_planar_trim_hatch_loops_tracked(
+            &leftover_edges,
+            diag,
+            MAX_STAGE4_SEGS,
+            MAX_STAGE4_SPLITS,
+        );
+        if !planar_cycles.is_empty() {
+            closed_cycles.extend(planar_cycles);
+            let remaining: Vec<Vec<CadPolylineVertex>> = leftover_edges
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, e)| {
+                    (!used_leftover.get(idx).copied().unwrap_or(false)).then_some(e)
+                })
+                .collect();
+            leftover_edges = remaining;
+        }
+    }
+
+    // Stage 4b: Sub-tolerance slightly-gapped loop recovery (strictly bounded by open-gap limit;
+    // NO Stage 5 forced closure of open dangling chains for derived/multi-boundary paths
+    // `flag & 0x24 != 0`, e.g. `flag = 33`).
+    if !leftover_edges.is_empty() {
+        let relaxed_tol = (1.0e-3 * diag).max(0.05);
+        let mut rejected = Vec::new();
+        extract_components(
+            &leftover_edges,
+            relaxed_tol * relaxed_tol,
+            &mut closed_cycles,
+            &mut rejected,
+        );
+        if closed_cycles.is_empty() && (loop_flags & 0x24) == 0 && !rejected.is_empty() {
+            let fallback = chain_hatch_loop_edges(rejected);
+            if fallback.len() >= 3 {
+                closed_cycles.push(fallback);
+            }
+        }
+    }
+
+    closed_cycles
+}
+
 fn try_planar_trim_hatch_loop(
     chains: &[Vec<CadPolylineVertex>],
     diag: f64,
     max_segs: usize,
     max_splits: usize,
 ) -> Option<Vec<CadPolylineVertex>> {
+    let (mut cycles, _) = try_planar_trim_hatch_loops_tracked(chains, diag, max_segs, max_splits);
+    if cycles.is_empty() {
+        return None;
+    }
+    cycles.sort_by(|a, b| chain_signed_area_abs(b).total_cmp(&chain_signed_area_abs(a)));
+    cycles.into_iter().next()
+}
+
+fn try_planar_trim_hatch_loops_tracked(
+    chains: &[Vec<CadPolylineVertex>],
+    diag: f64,
+    max_segs: usize,
+    max_splits: usize,
+) -> (Vec<Vec<CadPolylineVertex>>, Vec<bool>) {
     use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+
+    let empty_used = vec![false; chains.len()];
 
     struct RawSeg {
         a: [f64; 2],
@@ -503,12 +927,12 @@ fn try_planar_trim_hatch_loop(
                 edge_idx,
             });
             if segs.len() > max_segs {
-                return None;
+                return (Vec::new(), empty_used);
             }
         }
     }
     if segs.len() < 3 {
-        return None;
+        return (Vec::new(), empty_used);
     }
 
     let snap_tol = (1.0e-5 * diag).max(1.0e-5);
@@ -546,7 +970,7 @@ fn try_planar_trim_hatch_loop(
                 split_params[j].push(uc);
                 total_splits = total_splits.saturating_add(2);
                 if total_splits > max_splits {
-                    return None;
+                    return (Vec::new(), empty_used);
                 }
             }
         }
@@ -585,6 +1009,7 @@ fn try_planar_trim_hatch_loop(
     };
 
     let mut unique_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut edge_owners: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
     for (seg_idx, seg) in segs.iter().enumerate() {
         let params = &mut split_params[seg_idx];
         params.sort_by(f64::total_cmp);
@@ -620,13 +1045,14 @@ fn try_planar_trim_hatch_loop(
                     (cur_node, prev_node)
                 };
                 unique_edges.insert((u, v));
+                edge_owners.entry((u, v)).or_default().push(seg.edge_idx);
                 prev_node = cur_node;
             }
         }
     }
 
     if unique_edges.len() < 3 {
-        return None;
+        return (Vec::new(), empty_used);
     }
 
     // 3. Iterative degree-1 dangling-tail pruning.
@@ -663,16 +1089,19 @@ fn try_planar_trim_hatch_loop(
         }
     }
     if half_edges.len() < 6 {
-        return None;
+        return (Vec::new(), empty_used);
     }
 
     // 4. Directed half-edge tightest right-turn simple face walk.
+    // Bounded interior faces trace CCW with strictly positive rebased signed area (`> 1e-9`),
+    // while unbounded outer component boundaries trace CW with negative signed area.
     let tau_full = core::f64::consts::TAU;
     let max_walk_steps = half_edges.len().saturating_mul(2);
     let mut visited_he: HashSet<(usize, usize)> = HashSet::with_capacity(half_edges.len());
-    let mut best_loop: Option<(f64, Vec<usize>)> = None;
+    let mut seen_cycles: HashSet<Vec<usize>> = HashSet::new();
+    let mut inner_faces: Vec<Vec<usize>> = Vec::new();
 
-    let shoelace_abs = |cycle: &[usize]| -> f64 {
+    let shoelace_signed = |cycle: &[usize]| -> f64 {
         let base = nodes[cycle[0]];
         let mut s = 0.0f64;
         for i in 0..cycle.len() {
@@ -684,7 +1113,20 @@ fn try_planar_trim_hatch_loop(
             let y1 = p1[1] - base[1];
             s += x0 * y1 - x1 * y0;
         }
-        0.5 * s.abs()
+        0.5 * s
+    };
+
+    let canonical_cycle_key = |cycle: &[usize]| -> Vec<usize> {
+        let min_pos = cycle
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, &v)| v)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let mut key = Vec::with_capacity(cycle.len());
+        key.extend_from_slice(&cycle[min_pos..]);
+        key.extend_from_slice(&cycle[..min_pos]);
+        key
     };
 
     for &(start_u, start_v) in &half_edges {
@@ -701,12 +1143,12 @@ fn try_planar_trim_hatch_loop(
             visited_he.insert((prev, curr));
             if curr == start_u {
                 if path.len() >= 3 {
-                    let area = shoelace_abs(&path);
-                    if area.is_finite()
-                        && area > 1.0e-9
-                        && best_loop.as_ref().map(|(ba, _)| area > *ba).unwrap_or(true)
-                    {
-                        best_loop = Some((area, path));
+                    let area = shoelace_signed(&path);
+                    if area.is_finite() && area > 1.0e-9 {
+                        let key = canonical_cycle_key(&path);
+                        if seen_cycles.insert(key) {
+                            inner_faces.push(path);
+                        }
                     }
                 }
                 break;
@@ -715,12 +1157,12 @@ fn try_planar_trim_hatch_loop(
                 // Extract clean simple sub-cycle rather than forming a figure-8.
                 let sub = path[revisit_pos..].to_vec();
                 if sub.len() >= 3 {
-                    let area = shoelace_abs(&sub);
-                    if area.is_finite()
-                        && area > 1.0e-9
-                        && best_loop.as_ref().map(|(ba, _)| area > *ba).unwrap_or(true)
-                    {
-                        best_loop = Some((area, sub));
+                    let area = shoelace_signed(&sub);
+                    if area.is_finite() && area > 1.0e-9 {
+                        let key = canonical_cycle_key(&sub);
+                        if seen_cycles.insert(key) {
+                            inner_faces.push(sub);
+                        }
                     }
                 }
                 break;
@@ -769,17 +1211,36 @@ fn try_planar_trim_hatch_loop(
         }
     }
 
-    let (_, cycle) = best_loop?;
-    Some(
-        cycle
-            .into_iter()
-            .map(|nid| CadPolylineVertex {
-                x: nodes[nid][0],
-                y: nodes[nid][1],
-                bulge: 0.0,
-            })
-            .collect(),
-    )
+    let mut used_chains = empty_used;
+    for cycle in &inner_faces {
+        for i in 0..cycle.len() {
+            let a = cycle[i];
+            let b = cycle[(i + 1) % cycle.len()];
+            let key = if a < b { (a, b) } else { (b, a) };
+            if let Some(owners) = edge_owners.get(&key) {
+                for &edge_idx in owners {
+                    if let Some(slot) = used_chains.get_mut(edge_idx) {
+                        *slot = true;
+                    }
+                }
+            }
+        }
+    }
+
+    let out_cycles = inner_faces
+        .into_iter()
+        .map(|cycle| {
+            cycle
+                .into_iter()
+                .map(|nid| CadPolylineVertex {
+                    x: nodes[nid][0],
+                    y: nodes[nid][1],
+                    bulge: 0.0,
+                })
+                .collect()
+        })
+        .collect();
+    (out_cycles, used_chains)
 }
 
 /// Normalized paper-space viewport entity.
@@ -1056,6 +1517,101 @@ impl Default for CadSpatialFilter {
     }
 }
 
+/// Unwraps a keyhole-encoded inverted `SPATIAL_FILTER` boundary polygon.
+///
+/// Some CAD writers encode an inverted polygonal clip region by bridging an outer infinity box
+/// (`|u| >= 1e8 || |v| >= 1e8`, `>= 4` vertices) to a finite interior hole contour (`>= 3`
+/// distinct vertices) via a zero-width slit (`points.len() >= 7`). When detected, this extracts
+/// the finite interior hole polygon (stripping slit-bridge duplicate vertices) and toggles
+/// `inverted`.
+#[must_use]
+pub fn unwrap_keyhole_spatial_filter(points: &[[f64; 2]], inverted: bool) -> (Vec<[f64; 2]>, bool) {
+    const INF_COORD_THRESHOLD: f64 = 1.0e8;
+    const BRIDGE_DUP_EPS: f64 = 1.0e-6;
+
+    if points.len() < 7 {
+        return (points.to_vec(), inverted);
+    }
+
+    let mut inf_pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    let mut inner_pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
+    for &pt in points {
+        if !pt[0].is_finite() || !pt[1].is_finite() {
+            continue;
+        }
+        if pt[0].abs() >= INF_COORD_THRESHOLD || pt[1].abs() >= INF_COORD_THRESHOLD {
+            inf_pts.push(pt);
+        } else {
+            // Strip consecutive duplicate slit-bridge vertices.
+            if let Some(&prev) = inner_pts.last() {
+                if (pt[0] - prev[0]).hypot(pt[1] - prev[1]) < BRIDGE_DUP_EPS {
+                    continue;
+                }
+            }
+            inner_pts.push(pt);
+        }
+    }
+
+    // Strip duplicate closing bridge vertex when the slit closes back on vertex 0.
+    while inner_pts.len() >= 4 {
+        let first = inner_pts[0];
+        let last = inner_pts[inner_pts.len() - 1];
+        if (first[0] - last[0]).hypot(first[1] - last[1]) < BRIDGE_DUP_EPS {
+            inner_pts.pop();
+        } else {
+            break;
+        }
+    }
+
+    if inf_pts.len() < 4 || inner_pts.len() < 3 {
+        return (points.to_vec(), inverted);
+    }
+
+    // Require genuine outer infinity-box separation & strict 4-sided enclosure around `inner_pts`
+    // so ordinary finite geodetic/survey polygons straddling `1e8` are NEVER misclassified.
+    let mut in_min_x = f64::INFINITY;
+    let mut in_min_y = f64::INFINITY;
+    let mut in_max_x = f64::NEG_INFINITY;
+    let mut in_max_y = f64::NEG_INFINITY;
+    for &[x, y] in &inner_pts {
+        in_min_x = in_min_x.min(x);
+        in_min_y = in_min_y.min(y);
+        in_max_x = in_max_x.max(x);
+        in_max_y = in_max_y.max(y);
+    }
+    let in_span = (in_max_x - in_min_x).hypot(in_max_y - in_min_y).max(1.0);
+
+    let mut out_min_x = f64::INFINITY;
+    let mut out_min_y = f64::INFINITY;
+    let mut out_max_x = f64::NEG_INFINITY;
+    let mut out_max_y = f64::NEG_INFINITY;
+    for &[x, y] in &inf_pts {
+        out_min_x = out_min_x.min(x);
+        out_min_y = out_min_y.min(y);
+        out_max_x = out_max_x.max(x);
+        out_max_y = out_max_y.max(y);
+    }
+    let out_span_x = out_max_x - out_min_x;
+    let out_span_y = out_max_y - out_min_y;
+    let min_margin = (in_min_x - out_min_x)
+        .min(out_max_x - in_max_x)
+        .min(in_min_y - out_min_y)
+        .min(out_max_y - in_max_y);
+
+    let is_enclosing_inf_box = out_span_x >= INF_COORD_THRESHOLD
+        && out_span_y >= INF_COORD_THRESHOLD
+        && out_span_x >= 100.0 * in_span
+        && out_span_y >= 100.0 * in_span
+        && min_margin >= 1.0e7
+        && min_margin >= 10.0 * in_span;
+
+    if is_enclosing_inf_box {
+        (inner_pts, !inverted)
+    } else {
+        (points.to_vec(), inverted)
+    }
+}
+
 /// Extended layout geometry and plot-settings metadata (`LAYOUT` / `PLOTSETTINGS`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CadLayoutMeta {
@@ -1104,6 +1660,26 @@ impl Default for CadMTextLineSpacing {
             style: 1,
             factor: 1.0,
         }
+    }
+}
+
+impl CadMTextLineSpacing {
+    /// Builds an exact (`style = 2`) line-spacing descriptor whose row-to-row pitch equals
+    /// `height + line_gap` under the standard `5/3 * H * factor` cadence.
+    #[must_use]
+    pub fn exact_from_gap(height: f64, line_gap: f64) -> Self {
+        let h = if height.is_finite() && height > 1.0e-6 {
+            height
+        } else {
+            2.5
+        };
+        let gap = if line_gap.is_finite() && line_gap > 0.0 {
+            line_gap
+        } else {
+            0.0
+        };
+        let factor = ((h + gap) / ((5.0 / 3.0) * h)).clamp(0.25, 50.0);
+        Self { style: 2, factor }
     }
 }
 
@@ -1411,6 +1987,199 @@ mod tests {
             chained.len(),
             count + 1,
             "1100-edge unordered/reversed clean ring must deduplicate shared endpoints via Stage 3"
+        );
+    }
+
+    #[test]
+    fn r25_unwrap_keyhole_spatial_filter_extracts_finite_hole_and_toggles_inverted() {
+        // 1. Standard ±1e10 outer frame bridged to a finite inner rectangle [10..20, 10..20] with closing bridge duplicate.
+        let keyhole = [
+            [-1.0e10, -1.0e10],
+            [1.0e10, -1.0e10],
+            [1.0e10, 1.0e10],
+            [-1.0e10, 1.0e10],
+            [-1.0e10, -1.0e10],
+            [10.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 20.0],
+            [10.0, 20.0],
+            [10.0, 10.0],
+        ];
+        let (pts, inv) = unwrap_keyhole_spatial_filter(&keyhole, false);
+        assert!(inv, "keyhole outer infinity box must toggle inverted=true");
+        assert_eq!(
+            pts,
+            vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]],
+            "closing bridge duplicate must be stripped"
+        );
+
+        // 2. Cyclic rotation where the slit bridge splits inner vertices with consecutive duplicates.
+        let rotated_keyhole = [
+            [10.0, 10.0],
+            [-1.0e10, -1.0e10],
+            [1.0e10, -1.0e10],
+            [1.0e10, 1.0e10],
+            [-1.0e10, 1.0e10],
+            [10.0, 10.0],
+            [20.0, 10.0],
+            [20.0, 20.0],
+            [10.0, 20.0],
+        ];
+        let (pts2, inv2) = unwrap_keyhole_spatial_filter(&rotated_keyhole, true);
+        assert!(!inv2, "toggling already-inverted keyhole yields false");
+        assert_eq!(
+            pts2,
+            vec![[10.0, 10.0], [20.0, 10.0], [20.0, 20.0], [10.0, 20.0]]
+        );
+
+        // 3. Normal finite clip polygon (<4 infinity vertices) or <7 vertices remains untouched.
+        let normal = [[0.0, 0.0], [100.0, 0.0], [100.0, 50.0], [0.0, 50.0]];
+        let (pts3, inv3) = unwrap_keyhole_spatial_filter(&normal, false);
+        assert!(!inv3);
+        assert_eq!(pts3, normal.to_vec());
+
+        // 4. Geodetic survey clip polygon straddling X = 1e8 (4 verts >= 1e8, 3 verts < 1e8)
+        //    is a finite local boundary, NOT an enclosing infinity box -> MUST stay untouched!
+        let geodetic_straddle = [
+            [9.999e7, 3.560e7],
+            [1.0001e8, 3.560e7],
+            [1.0001e8, 3.561e7],
+            [1.00005e8, 3.561e7],
+            [1.00002e8, 3.5605e7],
+            [9.9995e7, 3.561e7],
+            [9.999e7, 3.5605e7],
+        ];
+        let (pts4, inv4) = unwrap_keyhole_spatial_filter(&geodetic_straddle, false);
+        assert!(
+            !inv4,
+            "geodetic survey clip straddling 1e8 must NOT flip inverted"
+        );
+        assert_eq!(
+            pts4,
+            geodetic_straddle.to_vec(),
+            "geodetic survey clip straddling 1e8 must keep all 7 vertices"
+        );
+    }
+
+    #[test]
+    fn r25_chain_hatch_loop_multi_cycles_extracts_islands_and_rejects_open_gaps() {
+        // 1. flag = 33 path containing TWO disjoint closed islands + ONE dangling open L-chain:
+        //    Island A: [0..100, 0..50] (area = 5000)
+        //    Island B: [300..360, 0..40] (area = 2400, overshooting derived edges)
+        //    Dangling L: (600,0)->(700,0)->(700,100) (gap = 141.42 > max(0.05, 0.2))
+        let edges = vec![
+            // Island A (unordered + reversed)
+            vec![pt(0.0, 0.0), pt(100.0, 0.0)],
+            vec![pt(100.0, 50.0), pt(0.0, 50.0)],
+            vec![pt(100.0, 0.0), pt(100.0, 50.0)],
+            vec![pt(0.0, 50.0), pt(0.0, 0.0)],
+            // Island B (overshooting derived walls)
+            vec![pt(298.0, 0.0), pt(362.0, 0.0)],
+            vec![pt(360.0, -2.0), pt(360.0, 42.0)],
+            vec![pt(362.0, 40.0), pt(298.0, 40.0)],
+            vec![pt(300.0, 42.0), pt(300.0, -2.0)],
+            // Open dangling wall segments (must be rejected, zero fake closing triangle!)
+            vec![pt(600.0, 0.0), pt(700.0, 0.0)],
+            vec![pt(700.0, 0.0), pt(700.0, 100.0)],
+        ];
+        let cycles = chain_hatch_loop_multi_cycles(edges, 33);
+        assert_eq!(
+            cycles.len(),
+            2,
+            "expected exactly 2 closed islands and 0 dangling open chains, got {}",
+            cycles.len()
+        );
+        let mut areas: Vec<f64> = cycles.iter().map(|c| poly_area(c)).collect();
+        areas.sort_by(f64::total_cmp);
+        assert!(
+            (areas[0] - 2400.0).abs() < 1e-4,
+            "island B area must be 2400.0, got {}",
+            areas[0]
+        );
+        assert!(
+            (areas[1] - 5000.0).abs() < 1e-4,
+            "island A area must be 5000.0, got {}",
+            areas[1]
+        );
+
+        // 2. Pure open dangling wall chain (gap = 50.0 > max(0.05, 1e-3 * 200)) -> 0 cycles!
+        let dangling_only = vec![
+            vec![pt(0.0, 0.0), pt(100.0, 0.0)],
+            vec![pt(100.0, 0.0), pt(100.0, 50.0)],
+            vec![pt(100.0, 50.0), pt(50.0, 50.0)],
+        ];
+        let rejected = chain_hatch_loop_multi_cycles(dangling_only, 33);
+        assert!(
+            rejected.is_empty(),
+            "open dangling chain with large gap must yield 0 loops, got {}",
+            rejected.len()
+        );
+
+        // 3. Slightly-gapped valid closed rectangle (gap = 0.02 <= max(0.05, 1e-3 * 400)) -> 1 cycle!
+        let tiny_gap = vec![
+            vec![pt(0.0, 0.0), pt(100.0, 0.0)],
+            vec![pt(100.0, 0.0), pt(100.0, 100.0)],
+            vec![pt(100.0, 100.0), pt(0.0, 100.0)],
+            vec![pt(0.0, 100.0), pt(0.0, 0.02)],
+        ];
+        let accepted = chain_hatch_loop_multi_cycles(tiny_gap, 33);
+        assert_eq!(accepted.len(), 1, "sub-tolerance gap must remain accepted");
+        assert!((poly_area(&accepted[0]) - 10_000.0).abs() < 2.0);
+
+        // 4. Symmetric closed figure-8 / bowtie (signed area == 0, non-zero even-odd area) must NOT be dropped!
+        let figure8 = vec![
+            vec![pt(0.0, 0.0), pt(10.0, 10.0)],
+            vec![pt(10.0, 10.0), pt(10.0, 0.0)],
+            vec![pt(10.0, 0.0), pt(0.0, 10.0)],
+            vec![pt(0.0, 10.0), pt(0.0, 0.0)],
+        ];
+        let fig8_cycles = chain_hatch_loop_multi_cycles(figure8, 1);
+        assert!(
+            !fig8_cycles.is_empty(),
+            "closed symmetric figure-8 with signed_area==0 must be preserved for even-odd triangulation"
+        );
+
+        // 5. > MAX_GREEDY_EDGES (2200 edges) across TWO disjoint ordered circular islands must split into 2 loops!
+        let mut big_two_islands = Vec::with_capacity(2200);
+        for cx in [0.0f64, 500.0f64] {
+            let n = 1100usize;
+            for i in 0..n {
+                let a0 = (i as f64) * core::f64::consts::TAU / (n as f64);
+                let a1 = (((i + 1) % n) as f64) * core::f64::consts::TAU / (n as f64);
+                big_two_islands.push(vec![
+                    pt(cx + 50.0 * a0.cos(), 50.0 * a0.sin()),
+                    pt(cx + 50.0 * a1.cos(), 50.0 * a1.sin()),
+                ]);
+            }
+        }
+        let big_cycles = chain_hatch_loop_multi_cycles(big_two_islands, 33);
+        assert_eq!(
+            big_cycles.len(),
+            2,
+            ">2048-edge path with 2 ordered islands must split in O(N) into 2 closed cycles, got {}",
+            big_cycles.len()
+        );
+
+        // 6. Stage 4 overshooting island + sibling slightly-gapped island (gap 0.03 > join_tol) in same path:
+        //    Stage 4 must NOT wipe the sibling island before Stage 4b recovers it!
+        let mixed_stage4_4b = vec![
+            // Overshooting Island 1: [0..20, 0..10]
+            vec![pt(-1.0, 0.0), pt(21.0, 0.0)],
+            vec![pt(20.0, -1.0), pt(20.0, 11.0)],
+            vec![pt(21.0, 10.0), pt(-1.0, 10.0)],
+            vec![pt(0.0, 11.0), pt(0.0, -1.0)],
+            // Slightly-gapped Island 2: [50..70, 0..10] with 0.03 step gap at corner (70, 0)
+            vec![pt(50.0, 0.0), pt(70.0, 0.0)],
+            vec![pt(70.0, 0.03), pt(70.0, 10.0)],
+            vec![pt(70.0, 10.0), pt(50.0, 10.0)],
+            vec![pt(50.0, 10.0), pt(50.0, 0.0)],
+        ];
+        let mixed_cycles = chain_hatch_loop_multi_cycles(mixed_stage4_4b, 33);
+        assert_eq!(
+            mixed_cycles.len(),
+            2,
+            "Stage 4 must preserve sibling slightly-gapped island for Stage 4b recovery, got {}",
+            mixed_cycles.len()
         );
     }
 }

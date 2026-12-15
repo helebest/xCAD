@@ -268,7 +268,10 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
 
     let mut new_styles: Vec<CadTextStyle> = Vec::new();
     let mut em_height_handles: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut mtext_spacings: std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing> =
+        std::collections::BTreeMap::new();
     let mut next_em_synth_handle: u64 = 0x7FFF_0000_0000_0001;
+    let mut next_mtext_synth_handle: u64 = 0x7FFD_0000_0000_0001;
     let mut needs_hidden_linetype = false;
     let mut remaining_entity_budget = MAX_DOCUMENT_EXPANDED_ENTITIES;
 
@@ -283,6 +286,8 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
             &mut remaining_entity_budget,
             &mut em_height_handles,
             &mut next_em_synth_handle,
+            &mut mtext_spacings,
+            &mut next_mtext_synth_handle,
         );
         new_styles.append(&mut styles);
         needs_hidden_linetype |= hidden;
@@ -296,6 +301,8 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
             &mut remaining_entity_budget,
             &mut em_height_handles,
             &mut next_em_synth_handle,
+            &mut mtext_spacings,
+            &mut next_mtext_synth_handle,
         );
         new_styles.append(&mut styles);
         needs_hidden_linetype |= hidden;
@@ -311,6 +318,7 @@ pub fn expand_document_custom_entities(doc: &mut CadDocument) {
     }
 
     doc.em_height_text_handles.extend(em_height_handles);
+    doc.mtext_line_spacing.extend(mtext_spacings);
 
     // 3. Register any synthesized text styles from proxy fallback.
     for st in new_styles {
@@ -388,6 +396,8 @@ fn expand_entity_container(
     remaining_budget: &mut usize,
     em_height_handles: &mut std::collections::BTreeSet<u64>,
     next_em_synth_handle: &mut u64,
+    mtext_spacings: &mut std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
+    next_mtext_synth_handle: &mut u64,
 ) -> (Vec<CadTextStyle>, bool) {
     if !entities
         .iter()
@@ -486,6 +496,26 @@ fn expand_entity_container(
                                     }
                                 }
                                 handled_slot = Some(ContainerSlot::Direct(ents));
+                            }
+                        }
+                        ArchParsedItem::MTextWithSpacing {
+                            mut entities,
+                            line_spacing,
+                        } => {
+                            if !entities.is_empty() {
+                                if let Some(ls) = line_spacing {
+                                    for item in &mut entities {
+                                        if matches!(item.kind, CadEntityKind::MText { .. }) {
+                                            if item.common.handle == 0 {
+                                                item.common.handle = *next_mtext_synth_handle;
+                                                *next_mtext_synth_handle =
+                                                    next_mtext_synth_handle.saturating_add(1);
+                                            }
+                                            mtext_spacings.insert(item.common.handle, ls);
+                                        }
+                                    }
+                                }
+                                handled_slot = Some(ContainerSlot::Direct(entities));
                             }
                         }
                         ArchParsedItem::Wall(w) => {

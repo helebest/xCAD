@@ -11,9 +11,9 @@ use xcad_core::{
 use xcad_dwg_sandbox::{
     build_xcad_simplex_shx, decode_mtext, decode_single_line_text,
     decode_single_line_text_for_font, is_cjk_char, wrap_mtext_block_with_measure,
-    CadMTextLineSpacing, DecodedTextBlock, DecodedTextSpan, InlineStyle, ShxEvalState, ShxFont,
-    StackStyle, REBAR_ALT_PUA_BASE, REBAR_PUA_BASE, STEEL_SECTION_ALT_PUA_BASE,
-    STEEL_SECTION_PUA_BASE,
+    CadMTextLineSpacing, DecodedTextBlock, DecodedTextSpan, InlineStyle, ParagraphFormatting,
+    ShxEvalState, ShxFont, StackStyle, REBAR_ALT_PUA_BASE, REBAR_PUA_BASE,
+    STEEL_SECTION_ALT_PUA_BASE, STEEL_SECTION_PUA_BASE,
 };
 
 /// Standard Chinese BigFont ASCII space (`0x20`) advance (`64 / 127 H`).
@@ -914,7 +914,19 @@ fn measure_paragraph_width_with_style(
     wf0: f64,
     style_input: &TextStyleInput<'_>,
 ) -> f64 {
-    let mut w = 0.0f64;
+    measure_paragraph_width_with_style_and_fmt(fonts, para, h0, wf0, style_input, 0.0, None)
+}
+
+fn measure_paragraph_width_with_style_and_fmt(
+    fonts: &TextFontResources,
+    para: &[DecodedTextSpan],
+    h0: f64,
+    wf0: f64,
+    style_input: &TextStyleInput<'_>,
+    start_x: f64,
+    para_fmt: Option<&ParagraphFormatting>,
+) -> f64 {
+    let mut cursor_x = start_x;
     let mut shx_state = ShxEvalState::default();
     let mut active_shx_ptr: Option<*const ShxFont> = None;
     for span in para {
@@ -926,10 +938,25 @@ fn measure_paragraph_width_with_style(
         if span.style.circled_chars > 0 && !text.is_empty() {
             shx_state = ShxEvalState::default();
             active_shx_ptr = None;
-            w += 1.4 * eff_h * eff_wf;
+            cursor_x += 1.4 * eff_h * eff_wf;
             continue;
         }
         for ch in text.chars() {
+            if ch == '\t' {
+                shx_state = ShxEvalState::default();
+                active_shx_ptr = None;
+                let raw_next_x = para_fmt
+                    .map(|f| f.next_tab_stop_world(cursor_x, h0))
+                    .unwrap_or_else(|| {
+                        ParagraphFormatting::default().next_tab_stop_world(cursor_x, h0)
+                    });
+                cursor_x = if raw_next_x > cursor_x + 1.0e-6 {
+                    raw_next_x
+                } else {
+                    cursor_x + 0.5 * eff_h * eff_wf
+                };
+                continue;
+            }
             if ch.is_control() {
                 continue;
             }
@@ -937,7 +964,7 @@ fn measure_paragraph_width_with_style(
                 if ch == ' ' && resolved.use_bigfont_space {
                     shx_state = ShxEvalState::default();
                     active_shx_ptr = None;
-                    w += BIGFONT_SPACE_ADVANCE_NORM * eff_h * eff_wf;
+                    cursor_x += BIGFONT_SPACE_ADVANCE_NORM * eff_h * eff_wf;
                     continue;
                 }
                 let (font_ref, glyph_code, x_scale) = if let (Some(bf), Some(bf_code)) =
@@ -961,16 +988,16 @@ fn measure_paragraph_width_with_style(
                     } else {
                         g.advance
                     };
-                    w += adv * eff_h * eff_wf * x_scale;
+                    cursor_x += adv * eff_h * eff_wf * x_scale;
                 }
             } else {
                 shx_state = ShxEvalState::default();
                 active_shx_ptr = None;
-                w += resolved.measure_char_world_advance(fonts, ch, eff_h, eff_wf);
+                cursor_x += resolved.measure_char_world_advance(fonts, ch, eff_h, eff_wf);
             }
         }
     }
-    w
+    cursor_x - start_x
 }
 
 fn legacy_style_input(prefer_ttf_ascii: bool) -> TextStyleInput<'static> {
@@ -1432,19 +1459,29 @@ pub fn route_mtext_with_profile(
     } else {
         1.0
     };
+    let is_exact = line_spacing.style == 2;
+    let max_ls_factor = if is_exact { 50.0 } else { 4.0 };
     let ls_factor = if line_spacing.factor.is_finite() && line_spacing.factor > 0.0 {
-        line_spacing.factor.clamp(0.25, 4.0)
+        line_spacing.factor.clamp(0.25, max_ls_factor)
     } else {
         1.0
     };
-    let is_exact = line_spacing.style == 2;
 
     let decoded = decode_mtext(raw_text);
     let mut wrapped_paragraphs = Vec::new();
+    let mut wrapped_formats = Vec::new();
+    let mut wrapped_x_offsets = Vec::new();
     let mut line_para_groups = Vec::new();
     for (src_idx, para) in decoded.paragraphs.iter().enumerate() {
+        let para_fmt = decoded
+            .paragraph_formats
+            .get(src_idx)
+            .cloned()
+            .unwrap_or_default();
         let single = DecodedTextBlock {
             paragraphs: vec![para.clone()],
+            paragraph_formats: vec![para_fmt.clone()],
+            line_x_offsets: vec![0.0],
         };
         let sub_wrapped = wrap_mtext_block_with_measure(
             &single,
@@ -1456,17 +1493,35 @@ pub fn route_mtext_with_profile(
                 resolved.measure_char_world_advance(fonts, ch, eff_h, eff_wf)
             },
         );
-        for line in sub_wrapped.paragraphs {
+        for (sub_i, line) in sub_wrapped.paragraphs.into_iter().enumerate() {
             wrapped_paragraphs.push(line);
+            wrapped_formats.push(
+                sub_wrapped
+                    .paragraph_formats
+                    .get(sub_i)
+                    .cloned()
+                    .unwrap_or_else(|| para_fmt.clone()),
+            );
+            wrapped_x_offsets.push(
+                sub_wrapped
+                    .line_x_offsets
+                    .get(sub_i)
+                    .copied()
+                    .unwrap_or(0.0),
+            );
             line_para_groups.push(src_idx);
         }
     }
     if wrapped_paragraphs.is_empty() {
         wrapped_paragraphs.push(Vec::new());
+        wrapped_formats.push(ParagraphFormatting::default());
+        wrapped_x_offsets.push(0.0);
         line_para_groups.push(0);
     }
     let wrapped = DecodedTextBlock {
         paragraphs: wrapped_paragraphs,
+        paragraph_formats: wrapped_formats,
+        line_x_offsets: wrapped_x_offsets,
     };
 
     // Compute exact per-line vertical baselines (`line_ys`) under Exact (`73=2`) or AtLeast (`73=1`).
@@ -1614,17 +1669,26 @@ fn route_decoded_block_grouped_with_profile(
             }
             active_group = Some(group_id);
         }
+        let line_x_off = block.line_x_offsets.get(line_idx).copied().unwrap_or(0.0);
+        let para_fmt = block.paragraph_formats.get(line_idx);
         let line_w = match h_align {
             HorizAlign::Left => 0.0,
-            HorizAlign::Center | HorizAlign::Right => {
-                measure_paragraph_width_with_style(fonts, para, h0, wf0, style_input)
-            }
+            HorizAlign::Center | HorizAlign::Right => measure_paragraph_width_with_style_and_fmt(
+                fonts,
+                para,
+                h0,
+                wf0,
+                style_input,
+                line_x_off,
+                para_fmt,
+            ),
         };
-        let mut cursor_x = match h_align {
+        let align_shift_x = match h_align {
             HorizAlign::Left => 0.0,
             HorizAlign::Center => -0.5 * line_w,
             HorizAlign::Right => -line_w,
         };
+        let mut cursor_x = line_x_off + align_shift_x;
         let line_y = line_ys
             .get(line_idx)
             .copied()
@@ -1826,6 +1890,46 @@ fn route_decoded_block_grouped_with_profile(
                     (dir_v[1] + dir_u[1] * shear) * ttf_h,
                 ];
                 for ch in text_str.chars() {
+                    if ch == '\t' {
+                        flush_ttf(
+                            &mut ttf_acc,
+                            ttf_start_x,
+                            &mut ttf_adv_units,
+                            ttf_run_x_scale,
+                            &mut out,
+                        );
+                        shx_state = ShxEvalState::default();
+                        active_shx_ptr = None;
+                        // Resolve tab stops in unaligned paragraph-local X coordinates so
+                        // center/right-aligned lines never feed negative cursor_x into tab lookup.
+                        let para_x = cursor_x - align_shift_x;
+                        let raw_next_x = para_fmt
+                            .map(|f| f.next_tab_stop_world(para_x, h0))
+                            .unwrap_or_else(|| {
+                                ParagraphFormatting::default().next_tab_stop_world(para_x, h0)
+                            });
+                        let step = if raw_next_x > para_x + 1.0e-6 {
+                            raw_next_x - para_x
+                        } else {
+                            0.5 * eff_h * eff_wf
+                        };
+                        let char_origin = [
+                            anchor[0] + dir_u[0] * cursor_x + dir_v[0] * span_y,
+                            anchor[1] + dir_u[1] * cursor_x + dir_v[1] * span_y,
+                        ];
+                        para_search_text.push(' ');
+                        para_char_boxes.push(RoutedCharBox {
+                            origin: char_origin,
+                            adv_u: [dir_u[0] * step, dir_u[1] * step],
+                            height_v: if resolved.is_truetype {
+                                ttf_height_v
+                            } else {
+                                shx_height_v
+                            },
+                        });
+                        cursor_x += step;
+                        continue;
+                    }
                     if ch.is_control() {
                         continue;
                     }
@@ -3256,5 +3360,76 @@ mod tests {
                 "CJK advance table drift at U+{cp:04X} ({ch:?})"
             );
         }
+    }
+
+    #[test]
+    fn r26_mtext_center_right_tabs_and_close_tab_stops() {
+        let fonts = TextFontResources::default();
+        let style_input = TextStyleInput {
+            font_file: "",
+            bigfont_file: "",
+            ttf_family: "SimSun",
+            bold: false,
+            italic: false,
+            height_mode: FontHeightMode::CapHeight,
+            codepage_enc: None,
+        };
+
+        // 1. Right-aligned (attachment=3) tabbed MTEXT at anchor_x=0.0 must end at X <= 0.0 (never jump past right anchor!).
+        let right = route_mtext_with_profile(
+            &fonts,
+            r"{\pxt5;1.	Body}",
+            &style_input,
+            CadMTextLineSpacing::default(),
+            [0.0, 0.0],
+            500.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            3, // Top-Right
+        );
+        assert!(right.ttf_runs.len() >= 2);
+        let max_right_x = right
+            .ttf_runs
+            .iter()
+            .map(|r| r.anchor[0] + r.basis_u[0] * r.advance_units)
+            .fold(f64::NEG_INFINITY, f64::max);
+        assert!(
+            max_right_x.abs() < 1.0,
+            "right-aligned tabbed MTEXT must terminate strictly at anchor X=0.0, got {max_right_x:.3}"
+        );
+
+        // 2. Close tab stops: with width_factor=0.8, "12." ends at ~1358 (<1500, within 0.5*H*wf=200);
+        //    both "1.\tA" and "12.\tB" must land on exact X=1500.0 without overshooting past 1500.
+        let close = route_mtext_with_profile(
+            &fonts,
+            r"\pi-1000,l1500,t500;1.	A\P12.	B",
+            &style_input,
+            CadMTextLineSpacing::default(),
+            [0.0, 0.0],
+            500.0,
+            0.0,
+            0.0,
+            0.8,
+            0.0,
+            1, // Top-Left
+        );
+        let x_a = close
+            .ttf_runs
+            .iter()
+            .find(|r| r.text == "A")
+            .expect("run A")
+            .anchor[0];
+        let x_b = close
+            .ttf_runs
+            .iter()
+            .find(|r| r.text == "B")
+            .expect("run B")
+            .anchor[0];
+        assert!(
+            (x_a - 1500.0).abs() < 1e-3 && (x_b - 1500.0).abs() < 1e-3,
+            "close tab stops must align both 'A' ({x_a:.3}) and 'B' ({x_b:.3}) to exact 1500.0"
+        );
     }
 }

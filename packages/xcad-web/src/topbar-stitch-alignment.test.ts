@@ -292,6 +292,155 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       wrapper.unmount();
     });
+
+    it('translates vertical mouse wheel into horizontal scroll on overflowing layout tablist, normalizes deltaMode, updates overflow buttons, and skips non-overflowing or horizontal-dominant wheel events', async () => {
+      const layouts = makeLayouts(
+        Array.from({ length: 18 }, (_, i) => (i === 0 ? 'Model' : `Sheet-${String(i).padStart(2, '0')}`)),
+      );
+      const wrapper = mount(AppTopbar, {
+        props: {
+          ...baseIdentityProps,
+          activeView: 'workbench',
+          activeDrawingTitle: 'many-layouts.dxf',
+          activeDrawingRevNo: 1,
+          layouts,
+          activeLayoutId: 'lay-0',
+        },
+        attachTo: document.body,
+      });
+
+      const tablist = wrapper.get('[data-testid="layout-switcher"] [role="tablist"]');
+      const tablistEl = tablist.element as HTMLElement;
+
+      // 1. Non-overflowing tablist MUST NOT intercept vertical wheel events.
+      Object.defineProperty(tablistEl, 'clientWidth', { value: 400, configurable: true });
+      Object.defineProperty(tablistEl, 'scrollWidth', { value: 300, configurable: true });
+      Object.defineProperty(tablistEl, 'scrollLeft', { value: 0, writable: true, configurable: true });
+      window.dispatchEvent(new Event('resize'));
+      await flushPromises();
+
+      const nonOverflowEv = new WheelEvent('wheel', {
+        deltaY: 120,
+        deltaX: 0,
+        deltaMode: 0,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(nonOverflowEv);
+      expect(nonOverflowEv.defaultPrevented).toBe(false);
+      expect(tablistEl.scrollLeft).toBe(0);
+
+      // 2. Overflowing tablist: pixel / line / page vertical wheel scrolls horizontally & updates prev/next buttons.
+      Object.defineProperty(tablistEl, 'clientWidth', { value: 180, configurable: true });
+      Object.defineProperty(tablistEl, 'scrollWidth', { value: 900, configurable: true });
+      window.dispatchEvent(new Event('resize'));
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="layout-scroll-prev"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="layout-scroll-next"]').exists()).toBe(true);
+      });
+
+      const prevBtn = wrapper.get('[data-testid="layout-scroll-prev"]');
+      const nextBtn = wrapper.get('[data-testid="layout-scroll-next"]');
+      expect(prevBtn.attributes('disabled')).toBeDefined();
+      expect(nextBtn.attributes('disabled')).toBeUndefined();
+
+      // Pixel mode (deltaMode = 0)
+      const pixelWheel = new WheelEvent('wheel', {
+        deltaY: 120,
+        deltaX: 0,
+        deltaMode: 0,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(pixelWheel);
+      await flushPromises();
+      expect(pixelWheel.defaultPrevented).toBe(true);
+      expect(tablistEl.scrollLeft).toBe(120);
+      expect(prevBtn.attributes('disabled')).toBeUndefined();
+      expect(nextBtn.attributes('disabled')).toBeUndefined();
+
+      // Horizontal-dominant wheel (|deltaX| >= |deltaY|) MUST NOT be intercepted.
+      const horizWheel = new WheelEvent('wheel', {
+        deltaY: 12,
+        deltaX: 60,
+        deltaMode: 0,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(horizWheel);
+      expect(horizWheel.defaultPrevented).toBe(false);
+      expect(tablistEl.scrollLeft).toBe(120);
+
+      // Modifier-held wheel (Ctrl/Meta pinch zoom, Alt) MUST NOT be intercepted.
+      for (const modKey of ['ctrlKey', 'metaKey', 'altKey'] as const) {
+        const modWheel = new WheelEvent('wheel', {
+          deltaY: 120,
+          deltaX: 0,
+          deltaMode: 0,
+          cancelable: true,
+          [modKey]: true,
+        });
+        // happy-dom WheelEvent omits MouseEventInit modifier fields unless defined on the instance.
+        if (!modWheel[modKey]) {
+          Object.defineProperty(modWheel, modKey, { value: true, configurable: true });
+        }
+        expect(modWheel[modKey]).toBe(true);
+        tablistEl.dispatchEvent(modWheel);
+        expect(modWheel.defaultPrevented).toBe(false);
+        expect(tablistEl.scrollLeft).toBe(120);
+      }
+
+      // Line mode (deltaMode = 1 -> 16px per line)
+      const lineWheel = new WheelEvent('wheel', {
+        deltaY: 3,
+        deltaX: 0,
+        deltaMode: 1,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(lineWheel);
+      await flushPromises();
+      expect(lineWheel.defaultPrevented).toBe(true);
+      expect(tablistEl.scrollLeft).toBe(168);
+
+      // Page mode (deltaMode = 2 -> clientWidth per page)
+      const pageWheel = new WheelEvent('wheel', {
+        deltaY: 1,
+        deltaX: 0,
+        deltaMode: 2,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(pageWheel);
+      await flushPromises();
+      expect(pageWheel.defaultPrevented).toBe(true);
+      expect(tablistEl.scrollLeft).toBe(348);
+
+      // Clamp to right edge -> disables next button
+      const endWheel = new WheelEvent('wheel', {
+        deltaY: 1000,
+        deltaX: 0,
+        deltaMode: 0,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(endWheel);
+      await flushPromises();
+      expect(endWheel.defaultPrevented).toBe(true);
+      expect(tablistEl.scrollLeft).toBe(720);
+      expect(prevBtn.attributes('disabled')).toBeUndefined();
+      expect(nextBtn.attributes('disabled')).toBeDefined();
+
+      // Clamp back to start -> disables prev button & re-enables next button
+      const startWheel = new WheelEvent('wheel', {
+        deltaY: -1000,
+        deltaX: 0,
+        deltaMode: 0,
+        cancelable: true,
+      });
+      tablistEl.dispatchEvent(startWheel);
+      await flushPromises();
+      expect(startWheel.defaultPrevented).toBe(true);
+      expect(tablistEl.scrollLeft).toBe(0);
+      expect(prevBtn.attributes('disabled')).toBeDefined();
+      expect(nextBtn.attributes('disabled')).toBeUndefined();
+
+      wrapper.unmount();
+    });
   });
 
   describe('Slice 2 — Long CAD Filename Dual-Span Middle Ellipsis', () => {

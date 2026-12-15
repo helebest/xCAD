@@ -4272,4 +4272,421 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R25: keyhole inverted SPATIAL_FILTER unwraps finite $XCLIPFRAME and HATCH flag=33 extracts multi-island cycles while rejecting open gaps', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const r25Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '9', '$XCLIPFRAME', '280', '1',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '3',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'FRAME_BLUE', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'HATCH_GREEN', '70', '0', '62', '3', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'BLOCKS',
+      '0', 'BLOCK', '8', '0', '2', 'KEYHOLE_BLK', '70', '0',
+      '10', '0', '20', '0', '30', '0',
+      // Red solid covering [500..4500, 1000..9000]; inverted keyhole [1500..3500, 3000..7000] punches a clean hole.
+      dxfSolid('0', 1, 500, 1000, 4500, 9000),
+      '0', 'TEXT', '8', '0', '10', '1800', '20', '4800', '40', '320', '1', 'KEYHOLE_CLIP_HIDDEN',
+      '0', 'TEXT', '8', '0', '10', '750', '20', '1450', '40', '320', '1', 'KEYHOLE_OUTSIDE_KEEP',
+      '0', 'ENDBLK', '8', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Blue outer reference frame [0..10000, 0..10000]
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '0', '11', '10000', '21', '0',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '10000', '20', '0', '11', '10000', '21', '10000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '10000', '20', '10000', '11', '0', '21', '10000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '10000', '11', '0', '21', '0',
+      // INSERT with keyhole inverted SPATIAL_FILTER bridging ±1e10 outer box to inner hole [1500..3500, 3000..7000]
+      '0', 'INSERT', '5', '2510',
+      '102', '{ACAD_XDICTIONARY', '360', '2511', '102', '}',
+      '8', '0', '2', 'KEYHOLE_BLK', '10', '0', '20', '0', '30', '0',
+      // HATCH flag=33 (External | Derived, non-polyline) with 2 closed islands + 1 unclosed dangling L-chain
+      '0', 'HATCH', '5', '2520', '8', 'HATCH_GREEN', '62', '3',
+      '10', '0', '20', '0', '30', '0',
+      '210', '0', '220', '0', '230', '1',
+      '2', 'SOLID',
+      '70', '1',
+      '71', '0',
+      '91', '1',
+      '92', '33',
+      '93', '10',
+      // Island 1: [5800..7300, 1500..4000]
+      '72', '1', '10', '5800', '20', '1500', '11', '7300', '21', '1500',
+      '72', '1', '10', '7300', '20', '1500', '11', '7300', '21', '4000',
+      '72', '1', '10', '7300', '20', '4000', '11', '5800', '21', '4000',
+      '72', '1', '10', '5800', '20', '4000', '11', '5800', '21', '1500',
+      // Island 2: [7700..9200, 6000..8500]
+      '72', '1', '10', '7700', '20', '6000', '11', '9200', '21', '6000',
+      '72', '1', '10', '9200', '20', '6000', '11', '9200', '21', '8500',
+      '72', '1', '10', '9200', '20', '8500', '11', '7700', '21', '8500',
+      '72', '1', '10', '7700', '20', '8500', '11', '7700', '21', '6000',
+      // Unclosed dangling L-chain (gap ~3605 >> tolerance): MUST NOT be forced closed into a giant triangle
+      '72', '1', '10', '5800', '20', '4600', '11', '9200', '21', '4600',
+      '72', '1', '10', '9200', '20', '4600', '11', '9200', '21', '5800',
+      '97', '0',
+      '75', '0',
+      '76', '1',
+      '98', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'OBJECTS',
+      '0', 'DICTIONARY', '5', '2511', '100', 'AcDbDictionary', '3', 'ACAD_FILTER', '350', '2512',
+      '0', 'DICTIONARY', '5', '2512', '100', 'AcDbDictionary', '3', 'SPATIAL', '350', '2513',
+      '0', 'SPATIAL_FILTER', '5', '2513',
+      '100', 'AcDbFilter',
+      '100', 'AcDbSpatialFilter',
+      '70', '9',
+      '10', '-10000000000.0', '20', '-10000000000.0',
+      '10', '10000000000.0', '20', '-10000000000.0',
+      '10', '10000000000.0', '20', '10000000000.0',
+      '10', '-10000000000.0', '20', '10000000000.0',
+      '10', '1500.0', '20', '3000.0',
+      '10', '1500.0', '20', '7000.0',
+      '10', '3500.0', '20', '7000.0',
+      '10', '3500.0', '20', '3000.0',
+      '10', '1500.0', '20', '3000.0',
+      '71', '1',
+      '72', '0',
+      '73', '0',
+      IDENT_40,
+      IDENT_40,
+      '290', '0',
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r25_keyhole_xclip_hatch_multi.dxf', Buffer.from(r25Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r25_keyhole_xclip_hatch_multi.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      const bg = { r: 17, g: 19, b: 24 };
+
+      // Detect blue [0..10000, 0..10000] reference frame to prove zoomToExtents filled the viewport.
+      let minX = w;
+      let maxX = -1;
+      let minY = h;
+      let maxY = -1;
+      let blueCount = 0;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (b > 75 && b > r + 45 && b > g + 45) {
+            blueCount += 1;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      const sampleWorld = (wx0: number, wy0: number, wx1: number, wy1: number) => {
+        const px0 = Math.max(0, Math.round(minX + (wx0 / 10000) * (maxX - minX)));
+        const px1 = Math.min(w - 1, Math.round(minX + (wx1 / 10000) * (maxX - minX)));
+        const py0 = Math.max(0, Math.round(minY + (1 - wy1 / 10000) * (maxY - minY)));
+        const py1 = Math.min(h - 1, Math.round(minY + (1 - wy0 / 10000) * (maxY - minY)));
+        let total = 0;
+        let redCount = 0;
+        let greenCount = 0;
+        let nonBgCount = 0;
+        for (let y = py0; y <= py1; y += 1) {
+          for (let x = px0; x <= px1; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            total += 1;
+            if (r > 130 && g < 85 && b < 85) redCount += 1;
+            if (g > 130 && r < 90 && b < 90) greenCount += 1;
+            const dist = Math.abs(r - bg.r) + Math.abs(g - bg.g) + Math.abs(b - bg.b);
+            if (dist > 30) nonBgCount += 1;
+          }
+        }
+        return { total, redCount, greenCount, nonBgCount };
+      };
+
+      const frameW = maxX >= minX ? maxX - minX + 1 : 0;
+      const frameH = maxY >= minY ? maxY - minY + 1 : 0;
+      return {
+        canvasW: w,
+        canvasH: h,
+        blueCount,
+        frameW,
+        frameH,
+        keyholeLeftRing: sampleWorld(700, 3500, 1300, 6500),
+        keyholeRightRing: sampleWorld(3700, 3500, 4300, 6500),
+        keyholeInterior: sampleWorld(1800, 3400, 3200, 6600),
+        hatchIsland1: sampleWorld(6050, 1800, 7050, 3700),
+        hatchIsland2: sampleWorld(7950, 6300, 8950, 8200),
+        danglingOpenGap: sampleWorld(7800, 4780, 8950, 5200),
+      };
+    });
+
+    // Finite zoomToExtents: outer frame fills the viewport instead of collapsing to 1px under ±1e10.
+    expect(stats.blueCount).toBeGreaterThan(200);
+    expect(stats.frameW).toBeGreaterThan(stats.canvasW * 0.25);
+    expect(stats.frameH).toBeGreaterThan(stats.canvasH * 0.4);
+
+    // Inverted keyhole keeps outer red ring and clips interior cleanly to background.
+    expect(stats.keyholeLeftRing.redCount).toBeGreaterThan(stats.keyholeLeftRing.total * 0.5);
+    expect(stats.keyholeRightRing.redCount).toBeGreaterThan(stats.keyholeRightRing.total * 0.5);
+    expect(stats.keyholeInterior.redCount).toBe(0);
+    expect(stats.keyholeInterior.nonBgCount).toBe(0);
+
+    // HATCH flag=33 renders both closed islands in green and leaves open dangling gap background-only.
+    expect(stats.hatchIsland1.greenCount).toBeGreaterThan(stats.hatchIsland1.total * 0.5);
+    expect(stats.hatchIsland2.greenCount).toBeGreaterThan(stats.hatchIsland2.total * 0.5);
+    expect(stats.danglingOpenGap.greenCount).toBe(0);
+    expect(stats.danglingOpenGap.nonBgCount).toBe(0);
+
+    // Ctrl+F search verifies outside text is retained and keyhole interior text is clipped.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, 'KEYHOLE_OUTSIDE_KEEP');
+    await assertSearchMiss(page, 'KEYHOLE_CLIP_HIDDEN');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R26: MTEXT \\px & world-unit \\p hanging indent render cleanly without overlap and 18-layout AppTopbar scrolls horizontally on mouse wheel', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const paperBlockLines: string[] = [];
+    const layoutObjectLines: string[] = [];
+    for (let i = 0; i < 17; i += 1) {
+      const blkHandle = (0x3000 + i).toString(16).toUpperCase();
+      const recHandle = (0x3100 + i).toString(16).toUpperCase();
+      const layHandle = (0x3200 + i).toString(16).toUpperCase();
+      const blkName = i === 0 ? '*Paper_Space' : `*Paper_Space${i - 1}`;
+      const layName = `Sheet-${String(i + 1).padStart(2, '0')}`;
+      paperBlockLines.push(
+        '0', 'BLOCK', '5', blkHandle, '330', recHandle, '8', '0', '2', blkName, '70', '0',
+        '10', '0', '20', '0', '30', '0',
+        '0', 'ENDBLK', '8', '0',
+      );
+      layoutObjectLines.push(
+        '0', 'LAYOUT', '5', layHandle,
+        '100', 'AcDbPlotSettings', '72', '0',
+        '100', 'AcDbLayout', '1', layName, '71', String(i + 1),
+        '10', '0.0', '20', '0.0', '11', '297.0', '21', '210.0',
+        '330', recHandle,
+      );
+    }
+
+    const r26Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '9', '$TILEMODE', '70', '1',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '4',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'FRAME_BLUE', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'PX_TEXT', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'PW_TEXT', '70', '0', '62', '3', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'TABLE', '2', 'STYLE', '70', '1',
+      '0', 'STYLE', '2', 'NOTE_ST', '70', '0', '40', '0.0', '41', '0.8', '50', '0.0',
+      '3', 'gbeitc.shx', '4', 'hztxt.shx',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'BLOCKS',
+      ...paperBlockLines,
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Blue reference frame [0..12000, 0..9000]
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '0', '11', '12000', '21', '0',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '0', '11', '12000', '21', '9000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '9000', '11', '0', '21', '9000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '9000', '11', '0', '21', '0',
+      // Brace-wrapped relative-em hanging indent ({\pxi-2,l3,t5;...}) at H=500 -> row 0 starts at X+500, wrapped rows at X+1500
+      '0', 'MTEXT', '5', '2601', '8', 'PX_TEXT', '7', 'NOTE_ST',
+      '10', '800.0', '20', '8200.0', '40', '500.0', '41', '10000.0',
+      '71', '1', '72', '1', '73', '1', '44', '1.0',
+      '1', '{\\pxi-2,l3,t5;1.\t第一条相对字高悬挂缩进施工说明文字，折行后第二行起始横坐标须严格对齐左缩进并保持清晰留白。}',
+      // World-unit hanging indent (\pi-1000,l1500,t500;) at H=500 -> normalized to same i=-2, l=3 em hanging indent
+      '0', 'MTEXT', '5', '2602', '8', 'PW_TEXT', '7', 'NOTE_ST',
+      '10', '800.0', '20', '4200.0', '40', '500.0', '41', '10000.0',
+      '71', '1', '72', '1', '73', '1', '44', '1.0',
+      '1', '\\pi-1000,l1500,t500;2.\t第二条世界单位悬挂缩进施工说明文字，折行后第二行起始横坐标须严格对齐左缩进并保持清晰留白。',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'OBJECTS',
+      ...layoutObjectLines,
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r26_mtext_indent_and_18_layouts.dxf', Buffer.from(r26Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r26_mtext_indent_and_18_layouts.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    // 1. Verify both \px (white) and \p (green) MTEXT blocks wrap with hanging indent and zero overlap.
+    const textStats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      const whitePts: Array<[number, number]> = [];
+      const greenPts: Array<[number, number]> = [];
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (r > 120 && g > 120 && b > 120 && Math.abs(r - g) < 30 && Math.abs(g - b) < 30) {
+            whitePts.push([x, y]);
+          } else if (g > 130 && r < 90 && b < 90) {
+            greenPts.push([x, y]);
+          }
+        }
+      }
+
+      const analyzeBand = (pts: Array<[number, number]>) => {
+        if (pts.length === 0) {
+          return { count: 0, minY: h, maxY: -1, topMinX: w, lowerMinX: w };
+        }
+        let minY = h;
+        let maxY = -1;
+        for (const [, y] of pts) {
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+        const spanY = Math.max(1, maxY - minY);
+        const topCutY = minY + spanY * 0.22;
+        const lowerCutY = minY + spanY * 0.68;
+        let topMinX = w;
+        let lowerMinX = w;
+        for (const [x, y] of pts) {
+          if (y <= topCutY && x < topMinX) topMinX = x;
+          if (y >= lowerCutY && x < lowerMinX) lowerMinX = x;
+        }
+        return { count: pts.length, minY, maxY, topMinX, lowerMinX };
+      };
+
+      return {
+        pxBlock: analyzeBand(whitePts),
+        pwBlock: analyzeBand(greenPts),
+      };
+    });
+
+    expect(textStats.pxBlock.count).toBeGreaterThan(150);
+    expect(textStats.pwBlock.count).toBeGreaterThan(150);
+    expect(textStats.pxBlock.maxY + 4).toBeLessThan(textStats.pwBlock.minY);
+    expect(textStats.pxBlock.lowerMinX - textStats.pxBlock.topMinX).toBeGreaterThanOrEqual(10);
+    expect(textStats.pwBlock.lowerMinX - textStats.pwBlock.topMinX).toBeGreaterThanOrEqual(10);
+
+    // 2. Verify Ctrl+F indexes both MTEXT paragraphs cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, '相对字高悬挂缩进');
+    await assertSearchHit(page, '世界单位悬挂缩进');
+    await page.keyboard.press('Escape');
+
+    // 3. Verify 18-layout AppTopbar renders overflow controls and scrolls horizontally via mouse wheel.
+    const tablist = page.locator('[data-testid="layout-switcher"] [role="tablist"]');
+    await expect(tablist.locator('[role="tab"]')).toHaveCount(18);
+    const prevBtn = page.getByTestId('layout-scroll-prev');
+    const nextBtn = page.getByTestId('layout-scroll-next');
+    await expect(prevBtn).toBeVisible();
+    await expect(nextBtn).toBeVisible();
+    await expect(prevBtn).toBeDisabled();
+    await expect(nextBtn).toBeEnabled();
+
+    const initialScrollLeft = await tablist.evaluate((el) => el.scrollLeft);
+    expect(initialScrollLeft).toBe(0);
+
+    const tablistBox = await tablist.boundingBox();
+    expect(tablistBox).not.toBeNull();
+    await page.mouse.move(
+      tablistBox!.x + tablistBox!.width / 2,
+      tablistBox!.y + tablistBox!.height / 2,
+    );
+    await page.mouse.wheel(0, 240);
+
+    await expect
+      .poll(async () => tablist.evaluate((el) => el.scrollLeft))
+      .toBeGreaterThan(0);
+    await expect(prevBtn).toBeEnabled();
+
+    await page.mouse.wheel(0, -480);
+    await expect
+      .poll(async () => tablist.evaluate((el) => el.scrollLeft))
+      .toBe(0);
+    await expect(prevBtn).toBeDisabled();
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

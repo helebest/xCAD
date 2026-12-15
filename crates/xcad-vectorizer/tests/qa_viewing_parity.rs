@@ -8074,3 +8074,409 @@ fn r24_sheet_cell_text_fits_column_borders_and_em_height_in_xcf_and_srh0() {
         );
     }
 }
+
+#[test]
+fn r25_keyhole_inverted_xclip_hatch_multi_island_and_proxy_explicit_color_lock() {
+    use xcad_core::{LINE_FLAG_ACI7, TRI_FLAG_ACI7};
+    use xcad_dwg_sandbox::{parse_dxf_bytes, CadColor, CadCustomEntity, CadLayer};
+
+    // 1. Keyhole inverted SPATIAL_FILTER (±1e10 outer frame bridged to [400..600, 400..600] hole)
+    //    with $XCLIPFRAME = 1, plus HATCH flag = 33 containing 2 closed islands + open dangling L.
+    let ident_40 = "40\r\n1.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n\
+                    40\r\n0.0\r\n40\r\n1.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n\
+                    40\r\n0.0\r\n40\r\n0.0\r\n40\r\n1.0\r\n40\r\n0.0\r\n";
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n\
+         9\r\n$ACADVER\r\n1\r\nAC1024\r\n\
+         9\r\n$XCLIPFRAME\r\n280\r\n1\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nBLOCKS\r\n\
+         0\r\nBLOCK\r\n8\r\n0\r\n2\r\nKEYHOLE_BLK\r\n70\r\n0\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n\
+         0\r\nLINE\r\n8\r\n0\r\n10\r\n0\r\n20\r\n500\r\n11\r\n1000\r\n21\r\n500\r\n\
+         0\r\nLINE\r\n8\r\n0\r\n10\r\n450\r\n20\r\n450\r\n11\r\n550\r\n21\r\n550\r\n\
+         0\r\nENDBLK\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         0\r\nINSERT\r\n5\r\n300\r\n102\r\n{{ACAD_XDICTIONARY\r\n360\r\n301\r\n102\r\n}}\r\n8\r\n0\r\n2\r\nKEYHOLE_BLK\r\n10\r\n0\r\n20\r\n0\r\n30\r\n0\r\n\
+         0\r\nHATCH\r\n8\r\n0\r\n2\r\nSOLID\r\n70\r\n1\r\n71\r\n0\r\n91\r\n1\r\n\
+         92\r\n33\r\n93\r\n10\r\n\
+         72\r\n1\r\n10\r\n1100\r\n20\r\n0\r\n11\r\n1300\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1300\r\n20\r\n0\r\n11\r\n1300\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1300\r\n20\r\n200\r\n11\r\n1100\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1100\r\n20\r\n200\r\n11\r\n1100\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1500\r\n20\r\n0\r\n11\r\n1700\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1700\r\n20\r\n0\r\n11\r\n1700\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1700\r\n20\r\n200\r\n11\r\n1500\r\n21\r\n200\r\n\
+         72\r\n1\r\n10\r\n1500\r\n20\r\n200\r\n11\r\n1500\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n1900\r\n20\r\n0\r\n11\r\n2200\r\n21\r\n0\r\n\
+         72\r\n1\r\n10\r\n2200\r\n20\r\n0\r\n11\r\n2200\r\n21\r\n300\r\n\
+         97\r\n0\r\n75\r\n0\r\n76\r\n1\r\n98\r\n0\r\n\
+         0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nOBJECTS\r\n\
+         0\r\nDICTIONARY\r\n5\r\n301\r\n100\r\nAcDbDictionary\r\n3\r\nACAD_FILTER\r\n350\r\n302\r\n\
+         0\r\nDICTIONARY\r\n5\r\n302\r\n100\r\nAcDbDictionary\r\n3\r\nSPATIAL\r\n350\r\n303\r\n\
+         0\r\nSPATIAL_FILTER\r\n5\r\n303\r\n100\r\nAcDbFilter\r\n100\r\nAcDbSpatialFilter\r\n\
+         70\r\n10\r\n\
+         10\r\n-1.0e10\r\n20\r\n-1.0e10\r\n\
+         10\r\n1.0e10\r\n20\r\n-1.0e10\r\n\
+         10\r\n1.0e10\r\n20\r\n1.0e10\r\n\
+         10\r\n-1.0e10\r\n20\r\n1.0e10\r\n\
+         10\r\n-1.0e10\r\n20\r\n-1.0e10\r\n\
+         10\r\n400.0\r\n20\r\n400.0\r\n\
+         10\r\n600.0\r\n20\r\n400.0\r\n\
+         10\r\n600.0\r\n20\r\n600.0\r\n\
+         10\r\n400.0\r\n20\r\n600.0\r\n\
+         10\r\n400.0\r\n20\r\n400.0\r\n\
+         71\r\n1\r\n72\r\n0\r\n73\r\n0\r\n{ident_40}{ident_40}290\r\n0\r\n\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n"
+    );
+
+    let doc = parse_dxf_bytes(dxf.as_bytes()).expect("R25 DXF must parse");
+    let sf = doc
+        .insert_spatial_filters
+        .get(&0x300)
+        .expect("SPATIAL_FILTER must resolve");
+    assert!(
+        sf.inverted,
+        "keyhole SPATIAL_FILTER must unwrap to inverted=true"
+    );
+    assert_eq!(
+        sf.boundary.len(),
+        4,
+        "inner hole must have 4 finite vertices"
+    );
+    assert!(
+        sf.boundary
+            .iter()
+            .all(|p| p[0].abs() < 1e4 && p[1].abs() < 1e4),
+        "unwrapped boundary must exclude ±1e10 vertices"
+    );
+
+    let layouts = vectorize_document(&doc).expect("R25 vectorize");
+    let scene = &layouts[0].scene;
+    let ext = scene.head.wcs_extents;
+    let span_x = ext[2] - ext[0];
+    let span_y = ext[3] - ext[1];
+    assert!(
+        ext.iter().all(|v| v.is_finite()) && span_x < 5000.0 && span_y < 5000.0,
+        "R25 wcs_extents must stay finite & bounded (no ±1e10 explosion): {ext:?}"
+    );
+
+    // Keyhole interior (420..580, 420..580) must have ZERO clipped segments inside; exterior [0..400] & [600..1000] kept.
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+    let mut kept_left = false;
+    let mut kept_right = false;
+    for l in &scene.lines {
+        let x0 = ox + f64::from(l.p0[0]);
+        let y0 = oy + f64::from(l.p0[1]);
+        let x1 = ox + f64::from(l.p1[0]);
+        let y1 = oy + f64::from(l.p1[1]);
+        let mx = 0.5 * (x0 + x1);
+        let my = 0.5 * (y0 + y1);
+        assert!(
+            !(mx > 405.0 && mx < 595.0 && my > 405.0 && my < 595.0),
+            "segment midpoint ({mx:.1}, {my:.1}) leaked inside inverted keyhole [400..600]"
+        );
+        if (my - 500.0).abs() < 1.0 && mx > 10.0 && mx < 390.0 {
+            kept_left = true;
+        }
+        if (my - 500.0).abs() < 1.0 && mx > 610.0 && mx < 990.0 {
+            kept_right = true;
+        }
+    }
+    assert!(
+        kept_left && kept_right,
+        "exterior segments around keyhole must remain visible"
+    );
+
+    // HATCH flag=33 multi-island: triangles cover BOTH [1100..1300] and [1500..1700], ZERO in dangling [1900..2200]!
+    let mut island1_tris = 0usize;
+    let mut island2_tris = 0usize;
+    let mut dangling_tris = 0usize;
+    for t in &scene.tris {
+        let cx = ox + (f64::from(t.v0[0]) + f64::from(t.v1[0]) + f64::from(t.v2[0])) / 3.0;
+        if (1100.0..=1300.0).contains(&cx) {
+            island1_tris += 1;
+        } else if (1500.0..=1700.0).contains(&cx) {
+            island2_tris += 1;
+        } else if cx > 1850.0 {
+            dangling_tris += 1;
+        }
+    }
+    assert!(island1_tris >= 2, "island 1 must triangulate");
+    assert!(island2_tris >= 2, "island 2 must triangulate");
+    assert_eq!(
+        dangling_tris, 0,
+        "open dangling wall chain must emit 0 triangles"
+    );
+
+    // 2. Regression lock: proxy_graphics explicit 0x0E (ACI 1 red) & 0x16 (TrueColor crimson)
+    //    sub-entities hosted on an ACI 7 parent layer must NEVER set LINE_FLAG_ACI7 / TRI_FLAG_ACI7.
+    let mut pg = Vec::new();
+    pg.extend_from_slice(&0u32.to_le_bytes()); // total_size placeholder
+    pg.extend_from_slice(&0u32.to_le_bytes()); // num_records placeholder
+    let mut rec_count = 0u32;
+    let mut push_rec = |rtype: u32, body: &[u8]| {
+        pg.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+        pg.extend_from_slice(&rtype.to_le_bytes());
+        pg.extend_from_slice(body);
+        rec_count += 1;
+    };
+    // 0x0E: explicit ACI 1 (Red)
+    push_rec(0x0E, &1u32.to_le_bytes());
+    // 0x06: 2-vertex polyline from (0,0,0) to (100,0,0)
+    let mut poly_body = Vec::new();
+    poly_body.extend_from_slice(&2u32.to_le_bytes());
+    for pt in [[0.0f64, 0.0, 0.0], [100.0, 0.0, 0.0]] {
+        for c in pt {
+            poly_body.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    push_rec(0x06, &poly_body);
+    // 0x16: TrueColor [220, 20, 40] (0xC2 << 24 | RGB) + 0x14 FillAlways + 0x07 filled polygon
+    let cm: u32 = (0xC2u32 << 24) | (220u32 << 16) | (20u32 << 8) | 40u32;
+    push_rec(0x16, &cm.to_le_bytes());
+    push_rec(0x14, &1u32.to_le_bytes()); // fill_type = FillAlways
+    let mut pg_tri = Vec::new();
+    pg_tri.extend_from_slice(&3u32.to_le_bytes());
+    for pt in [[0.0f64, 20.0, 0.0], [100.0, 20.0, 0.0], [50.0, 80.0, 0.0]] {
+        for c in pt {
+            pg_tri.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    push_rec(0x07, &pg_tri);
+    let total_sz = pg.len() as u32;
+    pg[0..4].copy_from_slice(&total_sz.to_le_bytes());
+    pg[4..8].copy_from_slice(&rec_count.to_le_bytes());
+
+    let mut proxy_doc = CadDocument::new("dxf");
+    proxy_doc.layers = vec![CadLayer {
+        name: "STAMP_ACI7".to_string(),
+        color: CadColor::Aci(7),
+        ..CadLayer::default()
+    }];
+    proxy_doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![CadEntity {
+            common: CadEntityCommon {
+                handle: 0x555,
+                layer: "STAMP_ACI7".to_string(),
+                color: CadColor::ByLayer,
+                ..CadEntityCommon::default()
+            },
+            kind: CadEntityKind::CustomProxy(CadCustomEntity {
+                dxf_class_name: "UNKNOWN_STAMP_PROXY".to_string(),
+                proxy_graphics: pg,
+                entity_bits: Vec::new(),
+                num_entity_bits: 0,
+                original_data_format: 1,
+                linked_handles: Vec::new(),
+                dwg_version_code: 29,
+                has_string_stream: false,
+                str_start_bit: 0,
+                str_end_bit: 0,
+            }),
+        }],
+    });
+    let proxy_layouts = vectorize_document(&proxy_doc).expect("proxy color vectorize");
+    let pscene = &proxy_layouts[0].scene;
+    assert!(!pscene.lines.is_empty(), "expected 0x0E red proxy line");
+    let mut saw_aci1_red_line = false;
+    for l in &pscene.lines {
+        assert_eq!(
+            unpack_order_flags(l.order_and_flags) & LINE_FLAG_ACI7,
+            0,
+            "explicit ACI 1 / TrueColor proxy line on ACI 7 layer must NOT set LINE_FLAG_ACI7"
+        );
+        if l.rgba == [255, 0, 0, 255] {
+            saw_aci1_red_line = true;
+        }
+        assert!(
+            l.rgba == [255, 0, 0, 255] || l.rgba == [220, 20, 40, 255],
+            "proxy line must retain explicit red/crimson RGBA, got {:?}",
+            l.rgba
+        );
+    }
+    assert!(
+        saw_aci1_red_line,
+        "0x0E ACI 1 pure red line must be present"
+    );
+    assert!(!pscene.tris.is_empty(), "expected 0x16 TrueColor proxy tri");
+    for t in &pscene.tris {
+        assert_eq!(
+            unpack_order_flags(t.order_and_flags) & TRI_FLAG_ACI7,
+            0,
+            "explicit TrueColor proxy tri on ACI 7 layer must NOT set TRI_FLAG_ACI7"
+        );
+        assert_eq!(
+            t.rgba,
+            [220, 20, 40, 255],
+            "explicit TrueColor tri must keep exact RGB"
+        );
+    }
+}
+
+#[test]
+fn r26_mtext_px_world_p_indent_tabs_aec_mtext_baseline_line_gap_and_pipe_fitting_5port() {
+    use xcad_dwg_sandbox::ir::CadMTextLineSpacing;
+    use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+
+    let mut doc = CadDocument::new("dxf");
+    doc.styles.push(CadTextStyle {
+        name: "NOTE_STYLE".to_string(),
+        font_file: String::new(),
+        bigfont_file: String::new(),
+        width_factor: 1.0,
+        oblique_rad: 0.0,
+    });
+    doc.style_meta.insert(
+        "NOTE_STYLE".to_string(),
+        CadTextStyleMeta {
+            fixed_height: 0.0,
+            ttf_family: "SimSun".to_string(),
+        },
+    );
+
+    // 1. MTEXT with \pxi-2,l3,t5; (H=500, rect_width=5000) -> X_0 = 500, X_wrap = 1500.
+    // 2. MTEXT with \pi-1000,l1500,t500; (H=500, rect_width=5000) -> identical X_0 = 500, X_wrap = 1500.
+    // 3. MTEXT representing expanded AecMText align_mode=10 (Baseline-Left at y=200 -> ins_pt y=550,
+    //    attachment=1, h=350, exact line_gap=250 -> row0 baseline y=200, row1 baseline y=-400).
+    let mt_px = make_entity(
+        0x2601,
+        CadEntityKind::MText {
+            ins_pt: [0.0, 10_000.0, 0.0],
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: 500.0,
+            rect_width: 5000.0,
+            attachment: 1,
+            style: "NOTE_STYLE".to_string(),
+            raw_text: r"\pxi-2,l3,t5;1.	钢筋混凝土结构施工总说明测试段落内容".to_string(),
+        },
+    );
+    let mt_world = make_entity(
+        0x2602,
+        CadEntityKind::MText {
+            ins_pt: [0.0, 5_000.0, 0.0],
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: 500.0,
+            rect_width: 5000.0,
+            attachment: 1,
+            style: "NOTE_STYLE".to_string(),
+            raw_text: r"\pi-1000,l1500,t500;2.	暖通空调工程设计说明测试段落内容".to_string(),
+        },
+    );
+    let mt_aec = make_entity(
+        0x2603,
+        CadEntityKind::MText {
+            ins_pt: [100.0, 550.0, 0.0], // shifted +350 from baseline y=200
+            x_axis_dir: [1.0, 0.0, 0.0],
+            height: 350.0,
+            rect_width: 0.0,
+            attachment: 1,
+            style: "NOTE_STYLE".to_string(),
+            raw_text: "ROW0_BASE\\PROW1_STEP".to_string(),
+        },
+    );
+    doc.mtext_line_spacing
+        .insert(0x2603, CadMTextLineSpacing::exact_from_gap(350.0, 250.0));
+
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![mt_px, mt_world, mt_aec],
+    });
+
+    let bundles =
+        vectorize_document_bundles(&doc, &VectorizeOptions::default()).expect("R26 vectorize");
+    let scene = &bundles[0].primary_scene;
+    let ox = scene.head.origin_f64[0];
+    let oy = scene.head.origin_f64[1];
+
+    // Check \pxi-2,l3,t5; runs: "1." starts at X=500, tabbed body starts at X=2500 (5*H), wrapped row starts at X=1500 (3*H).
+    let mut px_runs: Vec<(f64, f64, String)> = Vec::new();
+    let mut world_runs: Vec<(f64, f64, String)> = Vec::new();
+    let mut row0_y = None;
+    let mut row1_y = None;
+    for t in &scene.texts {
+        let s = std::str::from_utf8(
+            &scene.strings[t.text_off as usize..(t.text_off + t.text_len) as usize],
+        )
+        .unwrap()
+        .to_string();
+        let ax = ox + f64::from(t.anchor_rte[0]);
+        let ay = oy + f64::from(t.anchor_rte[1]);
+        if ay > 7_000.0 {
+            px_runs.push((ax, ay, s));
+        } else if ay > 2_000.0 {
+            world_runs.push((ax, ay, s));
+        } else if s.contains("ROW0_BASE") {
+            row0_y = Some(ay);
+        } else if s.contains("ROW1_STEP") {
+            row1_y = Some(ay);
+        }
+    }
+
+    assert!(
+        px_runs
+            .iter()
+            .any(|(x, _, s)| s == "1." && (*x - 500.0).abs() < 1e-2),
+        "R26 \\px row 0 prefix '1.' must start at X=500, got {px_runs:?}"
+    );
+    assert!(
+        px_runs
+            .iter()
+            .any(|(x, _, s)| s.starts_with('钢') && (*x - 2500.0).abs() < 1e-2),
+        "R26 \\px tab stop t5 must jump body to X=2500 (5*H), got {px_runs:?}"
+    );
+    let px_top_y = px_runs
+        .iter()
+        .map(|(_, y, _)| *y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        px_runs
+            .iter()
+            .any(|(x, y, _)| *y < px_top_y - 100.0 && (*x - 1500.0).abs() < 1e-2),
+        "R26 \\px wrapped continuation line must start at X=1500 (3*H), got {px_runs:?}"
+    );
+
+    assert!(
+        world_runs
+            .iter()
+            .any(|(x, _, s)| s == "2." && (*x - 500.0).abs() < 1e-2),
+        "R26 world \\p row 0 prefix '2.' must start at X=500, got {world_runs:?}"
+    );
+    assert!(
+        world_runs
+            .iter()
+            .any(|(x, _, s)| s.starts_with('暖') && (*x - 1500.0).abs() < 1e-2),
+        "R26 world \\p hanging-indent tab must align body to X=1500, got {world_runs:?}"
+    );
+    let w_top_y = world_runs
+        .iter()
+        .map(|(_, y, _)| *y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        world_runs
+            .iter()
+            .any(|(x, y, _)| *y < w_top_y - 100.0 && (*x - 1500.0).abs() < 1e-2),
+        "R26 world \\p wrapped continuation line must start at X=1500, got {world_runs:?}"
+    );
+
+    let y0 = row0_y.expect("ROW0_BASE");
+    let y1 = row1_y.expect("ROW1_STEP");
+    assert!(
+        (y0 - 200.0).abs() < 1e-2,
+        "AecMText align_mode=10 row 0 must sit strictly on baseline y=200.0, got {y0:.3}"
+    );
+    assert!(
+        ((y0 - y1) - 600.0).abs() < 1e-2,
+        "AecMText line_gap=250 must step down by exact h + line_gap = 600.0, got {:.3}",
+        y0 - y1
+    );
+}

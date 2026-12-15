@@ -8,7 +8,7 @@
 
 use crate::dwg::locate_r2007_string_stream;
 use crate::ir::{
-    chain_hatch_loop_edges, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
+    chain_hatch_loop_multi_cycles, finalize_user_defined_hatch_deflines, CadBlock, CadColor,
     CadComplexLinetypeElement, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon,
     CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLayoutMeta, CadLinetype,
     CadLinetypeElement, CadLineweight, CadPolylineVertex, CadRasterImage, CadSpatialFilter,
@@ -823,7 +823,9 @@ fn parse_dxf_stream(
                 }
             }
         }
-        let next_total = total_sf_verts.saturating_add(boundary_slice.len());
+        let (unwrapped_boundary, unwrapped_inverted) =
+            crate::ir::unwrap_keyhole_spatial_filter(boundary_slice, inverted);
+        let next_total = total_sf_verts.saturating_add(unwrapped_boundary.len());
         if next_total > MAX_TOTAL_SPATIAL_FILTER_VERTS {
             break;
         }
@@ -831,9 +833,9 @@ fn parse_dxf_stream(
         doc.insert_spatial_filters.insert(
             *ins_handle,
             CadSpatialFilter {
-                boundary: boundary_slice.to_vec(),
+                boundary: unwrapped_boundary,
                 clip_enabled: pending_sf.filter.clip_enabled,
-                inverted,
+                inverted: unwrapped_inverted,
                 inv_orig_blk_row12: pending_sf.filter.inv_orig_blk_row12,
                 to_clip_row12: pending_sf.filter.to_clip_row12,
             },
@@ -2429,6 +2431,7 @@ struct RawEntityAcc {
     hatch_in_loop: bool,
     hatch_loop_is_poly: bool,
     hatch_loop_closed: bool,
+    hatch_loop_flags: i32,
     hatch_expected_items: Option<usize>,
     hatch_poly_count: usize,
     hatch_edge_count: usize,
@@ -2550,20 +2553,32 @@ impl RawEntityAcc {
     }
 
     fn flush_hatch_loop(&mut self) {
-        let vertices = if self.hatch_loop_is_poly {
+        if self.hatch_loop_is_poly {
             self.flush_poly_vertex();
-            core::mem::take(&mut self.hatch_cur_verts)
+            let vertices = core::mem::take(&mut self.hatch_cur_verts);
+            if !vertices.is_empty() {
+                self.hatch_loops.push(CadHatchLoop {
+                    closed: self.hatch_loop_closed,
+                    vertices,
+                });
+            }
         } else {
             self.flush_hatch_edge();
-            chain_hatch_loop_edges(core::mem::take(&mut self.hatch_cur_edges))
-        };
-        if !vertices.is_empty() {
-            self.hatch_loops.push(CadHatchLoop {
-                closed: self.hatch_loop_closed,
-                vertices,
-            });
+            let cycles = chain_hatch_loop_multi_cycles(
+                core::mem::take(&mut self.hatch_cur_edges),
+                self.hatch_loop_flags,
+            );
+            for vertices in cycles {
+                if !vertices.is_empty() {
+                    self.hatch_loops.push(CadHatchLoop {
+                        closed: self.hatch_loop_closed,
+                        vertices,
+                    });
+                }
+            }
         }
         self.hatch_in_loop = false;
+        self.hatch_loop_flags = 0;
         self.hatch_expected_items = None;
         self.hatch_poly_count = 0;
         self.hatch_edge_count = 0;
@@ -2699,6 +2714,7 @@ impl RawEntityAcc {
                         self.hatch_in_loop = true;
                         self.hatch_loop_is_poly = (flag & 2) != 0;
                         self.hatch_loop_closed = true;
+                        self.hatch_loop_flags = flag.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                         self.hatch_edge.edge_type = 0;
                     }
                     return;
@@ -3298,6 +3314,7 @@ impl RawEntityAcc {
                     self.hatch_in_loop = true;
                     self.hatch_loop_is_poly = (flag & 2) != 0;
                     self.hatch_loop_closed = true;
+                    self.hatch_loop_flags = flag.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                     self.hatch_edge.edge_type = 0;
                 }
             }
@@ -4570,7 +4587,7 @@ mod tests {
                 ]
             })
             .collect();
-        let chained = chain_hatch_loop_edges(ordered_edges);
+        let chained = crate::ir::chain_hatch_loop_edges(ordered_edges);
         assert_eq!(chained.len(), 3001);
     }
 
