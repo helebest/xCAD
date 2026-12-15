@@ -140,6 +140,57 @@ Primitives follow standard ODA DWG bit encodings:
 
 ---
 
-## 6. Deferred Extended Classes (34 Classes)
+## 6. Expanded +34 Classes (G1 + G2 + G3 — Full 54-Class Coverage)
 
-The remaining 34 registered `StandardAecClassKind` classes (`ExtArchG1`, `ExtMepG1`, `DerivedArchG2`, `DerivedMepG2`, `NonGraphicalShellG3`) are reserved in `class_registry.rs` for the subsequent expanded-class iteration. In the Core 20 iteration, non-Core classes use `ProxyGraphicsDecoder` when `has_drawable_proxy_graphics` is true and return `StandardDecodeOutcome::Unhandled` (`0` entities, no fake boxes) otherwise.
+### 6.1 G1 Standalone Architectural Classes (9)
+
+| `StandardAecClassKind` | Base Chain | Parametric Geometry Summary |
+| :--- | :--- | :--- |
+| `BlockInsert` | `EntityBase` | Resolves `active_h = if block_3d_h != 0 { block_3d_h } else { block_2d_h }`; emits `CadEntityKind::Insert` with raw `scale_3d` (never multiplied by `EntityBase.scale`); returns `EmptyBySpec` when both handles are `0` or unresolved. |
+| `DrawingIndex` | `SymbBase` | Index circle $R = \text{radius\_mm} \cdot S$, optional horizontal divider (`has_divider`), upper/lower labels, optional callout `note_text`. |
+| `RectStair` | `ComposeStairBase` | Rotated/mirrored local frame at `pos`: `floor_pos == 0` clips flight 1 along diagonal cut + up arrow; `floor_pos ∈ {1, 2}` draws twin flights, stairwell, landing, double handrails, arrows, and up/down text gated by `(display_flags & 0x400) != 0`. |
+| `CutLine` | `EntityBase` | Draws `Curve2d` segments, inserting `zigzag_count` Z-break kinks (half-amplitude `1.05 * S * zigzag_scale`, half-span `0.5625 * S * zigzag_scale`, flipped by `flip`) at midpoints where `seg_types[i] == 1`. |
+| `IndexPointer` | `SymbBase` | Leader `tip_pt -> elbow_pt -> shelf`, tip dot/tick, `n_circles` chained index circles ($R = \text{circle\_r\_mm} \cdot S$) with upper/lower labels, plus `top_text`/`bot_text`. |
+| `LineStair` | `StairBase` | Side stringers + `step_count` parallel treads + optional diagonal double cut line when `(stair_flags & 0x02) != 0`. |
+| `SectionMark` | `SymbBase` | End section bars (`10 * S`), view-direction ticks (`6 * S`) along `view_angle`, optional connect line, and `label` at `label_pos1` (and `label_pos2` when `show_both_ends`). |
+| `PromptSymbol` | `SymbBase` | Rotated `(width_mm * S) × (height_mm * S)` box + diagonal X cross + right-offset `text`. |
+| `NorthThumb` | `SymbBase` | Circle $R = \text{radius\_mm} \cdot S$ + filled pointer triangle (base `0.25 * R` at `angle - π`, apex at `angle`) + `label`. |
+
+### 6.2 G1 Dual-Mode MEP Classes (6 — Block Pose First + GB/T 50114/50106 Fallback)
+
+| `StandardAecClassKind` | Base Chain | Block Pose & Parametric Fallback Summary |
+| :--- | :--- | :--- |
+| `HvacDuctValve` | `PipeNodeBase` | Block `h_body` scaled to `(valve_len / bw, duct_w / bh)` at `center`/`rot_rad` + optional `h_actuator` + `label_text`; fallback: `valve_len × duct_w` damper box + diagonal blade + actuator stem. |
+| `HvacTerminal` | `PipeNodeBase` | Block `h_block_2d` scaled to `(width / bw, height / bh)` at `center`/`rot_rad` + optional `label_text`; fallback: GB/T 50114 concentric diffuser boxes + X blades or louver slats. |
+| `HvacWaterEquipment` | `PipeEquipmentBase` | Polymorphic `imp_type_id ∈ 0..=9` subtype tails (`0`, `1|5|8|9`, `2|3|4`, `6`, `7`); block `h_block_2d` scaled to `(width, depth)` at `rot_rad`; fallback: `width × depth` equipment frame + internal cross + port stubs. |
+| `PlumbingEquipment` | `PipeEquipmentBase` | Block `h_block` scaled by `if use_raw_scale || scale_mode != 0 { scale_vec } else { (S/100) * scale_vec }`; fallback: equipment box + center circle + port stubs. |
+| `PlumbingValve` | `PipeNodeBase` | Block `h_block` scaled by `if use_fixed_len { nominal_len / ref_w } else { (S/100) * size_factor }`; fallback: GB/T 50106 bowtie double-triangle valve symbol. |
+| `HvacAxialFan` | `PipeNodeBase` | Block `h_block` rotated to `atan2(flow_dir.y, flow_dir.x)` (scaled `(length/1000, width/1000)` when block bbox is ~`1000×1000`, else `1:1`); fallback: fan casing + impeller circle + flow chevron. |
+
+### 6.3 G2 Shared-Kernel Derived Classes (8 Arch + 4 MEP = 12)
+
+- **Arch (8)**:
+  - `CircleWall`: `WallBase` + `RC v (<=0), 3BD center, BD radius` -> concentric rings `radius + left_w` & `(radius - right_w).max(1e-3)` with polar `Opening` cutout subtraction and radial jamb caps.
+  - `PolyWall`: `WallBase` + `RC v (<=0), Curve2d curve` -> multi-segment straight/arc double-skin wall with per-segment `Opening` cutout subtraction and end/jamb caps.
+  - `SectWall` & `SectSlab`: `Wall` payload + `RC s_ver (<=0)` -> reuses straight/curved wall kernel (`SectWall` participates in `Opening` cutouts).
+  - `SectBeam`: `Column` payload + `RC s_ver (<=0)` -> reuses column contour + solid fill kernel.
+  - `ArcStair`: `StairBase` + `RC a_ver (<=0), 3BD center, BD inner_r, BD outer_r, BD start_ang, BD sweep_ang` -> inner/outer arcs + `step_count` radial treads.
+  - `CurveStair`: `StairBase` + `RC c_ver (<=1), 3BD pt1, 3BD pt2, BD bulge1, 3BD pt3, 3BD pt4, BD bulge2, [c_ver>0: BD extra_param]` -> two bulge rails + `step_count` arc-length interpolated treads.
+  - `LockedInsert`: `EntityBase` + `RC v (<=0), sBL lock_mode, T block_name, T lock_key` -> case-insensitive `block_name` lookup -> identity `Insert`, or `EmptyBySpec` if absent.
+- **MEP (4)**:
+  - `MepPipeFlange`: `PipeFlangeBase` -> parallel double flange ticks perpendicular to `dir` at `pt` (or concentric circles when `|dir.z| > 0.7`).
+  - `HvacFlange`: `PipeFlangeBase` + `RC v (<=0), sBL flange_style, BD pipe_dn, BD flange_thick, T spec_str` -> parallel double flange ticks / vertical concentric circles.
+  - `PlumbingPipeFlange`: `PipeFlangeBase` + `RC v (<=0), BD pipe_dn, sRC flange_style, H host_pipe_h` -> parallel double flange ticks / vertical concentric circles.
+  - `HvacValve`: `PipeNodeBase` + `RC v (<=1), 3×H (h_block, h_block_3d, h_block_aux), BD valve_len, sBL valve_type, 2×T (sys_name, spec_str), BD size_scale, B, 3×BD (d1, d2, rot_rad), [v>0: B]` -> block `h_block` scaled by `(S/100) * size_scale` at `rot_rad`, or GB/T 50114 bowtie valve fallback.
+
+### 6.4 G3 Non-Graphical / Metadata / Abstract Base Shells (7 -> `EmptyBySpec`)
+
+All 7 G3 shells consume their exact bitstreams to 3-stream zero-remainder and return `StandardDecodeOutcome::EmptyBySpec` (`0` primitives, `0` extents impact):
+- `ObjectDict` (`ArchObjectBase`)
+- `SettingDict` (`ArchObjectBase` + `RC v (<=2), [v>0: BL], T, RC, 4×BD, [v>0: RC, B], 3×B, [v>1: 2×RC]`)
+- `MaterialDict` (`ArchObjectBase` + `RC v (<=0), 2×BD, 2×T, 2×BS, 2×B, 2×H, RC, B`)
+- `FloorDef` (`EntityBase` + `RC v (<=0), T, BD, 3BD, BD, H, BD, BL, B, 3BD min_pt, 3BD max_pt` — `min_pt`/`max_pt` NEVER pollute drawing extents)
+- `HvacAuxiliaryGraph` (`PipeBase` + `RC base_ver (<=0), BD, RC v (<=0), 6×3BD, 2×B, 2×BD, sBL, BD`)
+- `MepPipeEquipmentBase` (`PipeEquipmentBase`)
+- `MepPipeNodeBase` (`PipeNodeBase`)
+

@@ -1,11 +1,15 @@
-//! Standard non-obfuscated ODA parametric AEC/MEP engine (Core 20 classes + 3-stream
-//! zero-remainder telemetry).
+//! Standard non-obfuscated ODA parametric AEC/MEP engine (full 54-class coverage:
+//! Core 20 + G1 15 + G2 12 + G3 7 + 3-stream zero-remainder telemetry).
 
 #![forbid(unsafe_code)]
 
 pub mod base;
 pub mod core_arch;
 pub mod core_mep;
+pub mod ext_g1_arch;
+pub mod ext_g1_mep;
+pub mod ext_g2_derived;
+pub mod ext_g3_shells;
 
 pub use base::{
     StandardArchObjectBase, StandardColumnBase, StandardComposeStairBase, StandardCurve2d,
@@ -21,6 +25,7 @@ pub use core_arch::{
     StandardOpeningCutout, StandardWallDescriptor,
 };
 pub use core_mep::StandardMepParsed;
+pub use ext_g2_derived::{emit_std_circle_wall_geometry, StandardCircleWallDescriptor};
 
 use crate::aec::bitstream::AecError;
 use crate::aec::class_registry::StandardAecClassKind;
@@ -125,10 +130,146 @@ impl StandardOdaEngine {
             StandardAecClassKind::HvacLabel => {
                 StandardEngineItem::Mep(core_mep::parse_std_hvac_label(&mut r, common, doc)?)
             }
-            // Remaining 34 extended classes (reserved for Iteration 4).
-            _ => StandardEngineItem::Arch(StandardArchParsed::Outcome(
-                StandardDecodeOutcome::Unhandled,
+            // G1 Standalone Arch (9)
+            StandardAecClassKind::BlockInsert => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_block_insert(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::DrawingIndex => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_drawing_index(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::RectStair => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_rect_stair(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::CutLine => StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                ext_g1_arch::parse_std_cut_line(&mut r, common)?,
             )),
+            StandardAecClassKind::IndexPointer => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_index_pointer(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::LineStair => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g1_arch::parse_std_line_stair(&mut r, common)?),
+            ),
+            StandardAecClassKind::SectionMark => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_section_mark(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::PromptSymbol => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_prompt_symbol(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::NorthThumb => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g1_arch::parse_std_north_thumb(&mut r, common, doc)?,
+                ))
+            }
+            // G1 Dual-Mode MEP (6)
+            StandardAecClassKind::HvacDuctValve => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g1_mep::parse_std_hvac_duct_valve(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::HvacTerminal => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g1_mep::parse_std_hvac_terminal(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::HvacWaterEquipment => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g1_mep::parse_std_hvac_water_equipment(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::PlumbingEquipment => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g1_mep::parse_std_plumbing_equipment(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::PlumbingValve => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g1_mep::parse_std_plumbing_valve(&mut r, common, doc)?,
+                ))
+            }
+            StandardAecClassKind::HvacAxialFan => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g1_mep::parse_std_hvac_axial_fan(&mut r, common, doc)?,
+                ))
+            }
+            // G2 Shared-Kernel Arch (8)
+            StandardAecClassKind::CircleWall => {
+                StandardEngineItem::Arch(ext_g2_derived::parse_std_circle_wall(&mut r, common)?)
+            }
+            StandardAecClassKind::PolyWall => {
+                StandardEngineItem::Arch(ext_g2_derived::parse_std_poly_wall(&mut r, common)?)
+            }
+            StandardAecClassKind::SectWall | StandardAecClassKind::SectSlab => {
+                StandardEngineItem::Arch(ext_g2_derived::parse_std_sect_wall_or_slab(
+                    &mut r, common,
+                )?)
+            }
+            StandardAecClassKind::SectBeam => {
+                StandardEngineItem::Arch(ext_g2_derived::parse_std_sect_beam(&mut r, common)?)
+            }
+            StandardAecClassKind::ArcStair => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g2_derived::parse_std_arc_stair(&mut r, common)?),
+            ),
+            StandardAecClassKind::CurveStair => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g2_derived::parse_std_curve_stair(&mut r, common)?),
+            ),
+            StandardAecClassKind::LockedInsert => {
+                StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                    ext_g2_derived::parse_std_locked_insert(&mut r, common, doc)?,
+                ))
+            }
+            // G2 Shared-Kernel MEP (4)
+            StandardAecClassKind::MepPipeFlange => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g2_derived::parse_std_mep_pipe_flange(&mut r, common)?,
+                ))
+            }
+            StandardAecClassKind::HvacFlange => StandardEngineItem::Mep(
+                StandardMepParsed::Outcome(ext_g2_derived::parse_std_hvac_flange(&mut r, common)?),
+            ),
+            StandardAecClassKind::PlumbingPipeFlange => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g2_derived::parse_std_plumbing_pipe_flange(&mut r, common)?,
+                ))
+            }
+            StandardAecClassKind::HvacValve => StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                ext_g2_derived::parse_std_hvac_valve(&mut r, common, doc)?,
+            )),
+            // G3 Non-Graphical / Dictionary / Abstract Base Shells (7 -> EmptyBySpec)
+            StandardAecClassKind::ObjectDict => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g3_shells::parse_std_object_dict(&mut r)?),
+            ),
+            StandardAecClassKind::SettingDict => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g3_shells::parse_std_setting_dict(&mut r)?),
+            ),
+            StandardAecClassKind::MaterialDict => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g3_shells::parse_std_material_dict(&mut r)?),
+            ),
+            StandardAecClassKind::FloorDef => StandardEngineItem::Arch(
+                StandardArchParsed::Outcome(ext_g3_shells::parse_std_floor_def(&mut r)?),
+            ),
+            StandardAecClassKind::HvacAuxiliaryGraph => StandardEngineItem::Mep(
+                StandardMepParsed::Outcome(ext_g3_shells::parse_std_hvac_auxiliary_graph(&mut r)?),
+            ),
+            StandardAecClassKind::MepPipeEquipmentBase => {
+                StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                    ext_g3_shells::parse_std_mep_pipe_equipment_base(&mut r)?,
+                ))
+            }
+            StandardAecClassKind::MepPipeNodeBase => StandardEngineItem::Mep(
+                StandardMepParsed::Outcome(ext_g3_shells::parse_std_mep_pipe_node_base(&mut r)?),
+            ),
         };
 
         Ok(StandardEngineDecodeResult {
@@ -1307,11 +1448,1571 @@ mod tests {
             vec![1, 2, 3],
             build_selection_marker_only_proxy(),
         )));
+        // G2 CircleWall with entity_bits -> drawable!
+        assert!(entity_is_drawable_block_content(&make_proxy(
+            StandardAecClassKind::CircleWall,
+            vec![1, 2, 3],
+            build_selection_marker_only_proxy(),
+        )));
         // Any class with drawable proxy graphics -> drawable.
         assert!(entity_is_drawable_block_content(&make_proxy(
             StandardAecClassKind::ObjectDict,
             Vec::new(),
             build_drawable_line_proxy(0.0, 0.0, 100.0, 0.0),
         )));
+    }
+
+    #[test]
+    fn g1_arch_9_and_g1_mep_6_classes_decode_with_zero_remainder() {
+        let mut doc = CadDocument::new("dwg");
+        doc.block_handle_names
+            .insert(0x9001, "BLK_SYM_2D".to_string());
+        doc.blocks.insert(
+            "BLK_SYM_2D".to_string(),
+            crate::ir::CadBlock {
+                name: "BLK_SYM_2D".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: vec![CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [1000.0, 1000.0, 0.0],
+                    },
+                }],
+            },
+        );
+        let common = CadEntityCommon::default();
+
+        // 21. BlockInsert (uses raw scale_3d, never multiplied by EntityBase.scale; 0 handles -> EmptyBySpec)
+        let mut w_bi = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_bi.write_entity_base(0, None, 100.0, 0.0);
+        w_bi.write_rc(0);
+        w_bi.write_bl(0);
+        w_bi.write_h(0x9001);
+        w_bi.write_h(0);
+        w_bi.write_3bd([500.0, 600.0, 0.0]);
+        w_bi.write_3bd([2.0, 3.0, 1.0]);
+        w_bi.write_bd(0.5);
+        w_bi.write_3bd([0.0, 0.0, 1.0]);
+        let r_bi = StandardOdaEngine::decode(
+            StandardAecClassKind::BlockInsert,
+            &w_bi.finish(
+                StandardAecClassKind::BlockInsert.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_bi.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_bi.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(StandardDecodeOutcome::Handled(ref v)))
+                if matches!(v[0].kind, CadEntityKind::Insert { scale, .. } if scale == [2.0, 3.0, 1.0])
+        ));
+
+        let mut w_bi_empty = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_bi_empty.write_entity_base(0, None, 100.0, 0.0);
+        w_bi_empty.write_rc(0);
+        w_bi_empty.write_bl(0);
+        w_bi_empty.write_h(0);
+        w_bi_empty.write_h(0);
+        w_bi_empty.write_3bd([0.0, 0.0, 0.0]);
+        w_bi_empty.write_3bd([1.0, 1.0, 1.0]);
+        w_bi_empty.write_bd(0.0);
+        w_bi_empty.write_3bd([0.0, 0.0, 1.0]);
+        let r_bi_e = StandardOdaEngine::decode(
+            StandardAecClassKind::BlockInsert,
+            &w_bi_empty.finish(
+                StandardAecClassKind::BlockInsert.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_bi_e.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_bi_e.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        // 22. DrawingIndex
+        let mut w_di = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_di.write_symb_base(100.0, 0);
+        w_di.write_rc(2);
+        w_di.write_3bd([1000.0, 1000.0, 0.0]);
+        w_di.write_bd(5.0);
+        w_di.write_bd(0.0);
+        w_di.write_t("J-01");
+        w_di.write_t("A1");
+        w_di.write_rc(0);
+        w_di.write_b(true);
+        w_di.write_t("NOTE");
+        w_di.write_bd(100.0);
+        w_di.write_bd(0.0);
+        w_di.write_h(0);
+        w_di.write_rc(0);
+        w_di.write_b(true);
+        w_di.write_3bd([1800.0, 1000.0, 0.0]);
+        let r_di = StandardOdaEngine::decode(
+            StandardAecClassKind::DrawingIndex,
+            &w_di.finish(
+                StandardAecClassKind::DrawingIndex.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_di.remainders.is_zero_bit_remainder());
+
+        // 23. RectStair (both floor_pos=0 and floor_pos=1 with 0x400 label gate)
+        for floor_pos in [0u8, 1u8] {
+            let mut w_rs = StandardOdaBitWriter::new(33, "ANSI_1252");
+            w_rs.write_entity_base(0, None, 100.0, 0.0);
+            w_rs.write_rc(1); // ComposeStairBase c_ver = 1
+            w_rs.write_bl(0x400);
+            w_rs.write_rc(floor_pos);
+            for d in [0.0, 280.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+                w_rs.write_bd(d);
+            }
+            w_rs.write_sbs(0);
+            w_rs.write_bd(0.3);
+            w_rs.write_bd(0.0);
+            w_rs.write_3bd([0.0, 0.0, 0.0]);
+            w_rs.write_bd(3.0);
+            w_rs.write_bd(0.0);
+            w_rs.write_bd(0.0);
+            w_rs.write_bs(1);
+            for _ in 0..6 {
+                w_rs.write_h(0);
+            }
+            w_rs.write_t("UP");
+            w_rs.write_t("DN");
+            w_rs.write_h(0);
+            w_rs.write_rc(1); // r_ver = 1
+            w_rs.write_bd(1200.0);
+            w_rs.write_bd(1200.0);
+            w_rs.write_bs(8);
+            w_rs.write_bs(8);
+            w_rs.write_bd(2600.0);
+            w_rs.write_rc(0);
+            w_rs.write_rc(0);
+            for _ in 0..6 {
+                w_rs.write_bd(0.0);
+            }
+            let r_rs = StandardOdaEngine::decode(
+                StandardAecClassKind::RectStair,
+                &w_rs.finish(
+                    StandardAecClassKind::RectStair.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .unwrap();
+            assert!(r_rs.remainders.is_zero_bit_remainder());
+        }
+
+        // 24. CutLine
+        let mut w_cl = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_cl.write_entity_base(0, None, 100.0, 0.0);
+        w_cl.write_rc(1);
+        w_cl.write_curve2d(false, &[([0.0, 0.0, 0.0], 0.0), ([3000.0, 0.0, 0.0], 0.0)]);
+        w_cl.write_rc(0);
+        w_cl.write_b(false);
+        w_cl.write_rc(1);
+        w_cl.write_rc(1);
+        w_cl.write_b(false);
+        w_cl.write_src(2);
+        w_cl.write_bd(1.0);
+        let r_cl = StandardOdaEngine::decode(
+            StandardAecClassKind::CutLine,
+            &w_cl.finish(
+                StandardAecClassKind::CutLine.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_cl.remainders.is_zero_bit_remainder());
+
+        // 25. IndexPointer
+        let mut w_ip = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_ip.write_symb_base(100.0, 0);
+        w_ip.write_rc(0);
+        w_ip.write_rc(0);
+        w_ip.write_3bd([0.0, 0.0, 0.0]);
+        w_ip.write_3bd([500.0, 500.0, 0.0]);
+        w_ip.write_bd(5.0);
+        w_ip.write_bd(12.0);
+        w_ip.write_bd(0.0);
+        w_ip.write_t("TOP");
+        w_ip.write_t("BOT");
+        w_ip.write_bd(0.0);
+        w_ip.write_h(0);
+        w_ip.write_rc(0);
+        w_ip.write_rc(1);
+        w_ip.write_t("1");
+        w_ip.write_t("A");
+        let r_ip = StandardOdaEngine::decode(
+            StandardAecClassKind::IndexPointer,
+            &w_ip.finish(
+                StandardAecClassKind::IndexPointer.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_ip.remainders.is_zero_bit_remainder());
+
+        // 26. LineStair
+        let mut w_ls = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_ls.write_entity_base(0, None, 100.0, 0.0);
+        w_ls.write_rc(0);
+        w_ls.write_bs(10);
+        w_ls.write_bd(150.0);
+        w_ls.write_rc(0x02); // diagonal break
+        w_ls.write_bd(0.4);
+        w_ls.write_bd(0.6);
+        w_ls.write_bl(0);
+        w_ls.write_bd(0.0);
+        w_ls.write_bd(0.0);
+        w_ls.write_bd(0.0);
+        w_ls.write_h(0);
+        w_ls.write_h(0);
+        w_ls.write_rc(0);
+        w_ls.write_bd(280.0);
+        w_ls.write_bd(1200.0);
+        w_ls.write_3bd([0.0, 0.0, 0.0]);
+        w_ls.write_bd(0.0);
+        w_ls.write_bd(0.0);
+        let r_ls = StandardOdaEngine::decode(
+            StandardAecClassKind::LineStair,
+            &w_ls.finish(
+                StandardAecClassKind::LineStair.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_ls.remainders.is_zero_bit_remainder());
+
+        // 27. SectionMark
+        let mut w_sm = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_sm.write_symb_base(100.0, 0);
+        w_sm.write_rc(1);
+        w_sm.write_bd(std::f64::consts::FRAC_PI_2);
+        w_sm.write_b(true);
+        w_sm.write_t("1-1");
+        w_sm.write_3bd([0.0, 200.0, 0.0]);
+        w_sm.write_3bd([4000.0, 200.0, 0.0]);
+        w_sm.write_curve2d(false, &[([0.0, 0.0, 0.0], 0.0), ([4000.0, 0.0, 0.0], 0.0)]);
+        w_sm.write_t("");
+        w_sm.write_bd(3.0);
+        w_sm.write_b(true);
+        w_sm.write_rc(0);
+        w_sm.write_3bd([0.0, 0.0, 0.0]);
+        w_sm.write_3bd([0.0, 0.0, 0.0]);
+        w_sm.write_h(0);
+        let r_sm = StandardOdaEngine::decode(
+            StandardAecClassKind::SectionMark,
+            &w_sm.finish(
+                StandardAecClassKind::SectionMark.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_sm.remainders.is_zero_bit_remainder());
+
+        // 28. PromptSymbol
+        let mut w_ps = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_ps.write_symb_base(100.0, 0);
+        w_ps.write_rc(1);
+        w_ps.write_bd(8.0);
+        w_ps.write_bd(8.0);
+        w_ps.write_bd(0.0);
+        w_ps.write_t("P1");
+        w_ps.write_rc(0);
+        w_ps.write_3bd([500.0, 500.0, 0.0]);
+        w_ps.write_bl(1);
+        let r_ps = StandardOdaEngine::decode(
+            StandardAecClassKind::PromptSymbol,
+            &w_ps.finish(
+                StandardAecClassKind::PromptSymbol.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_ps.remainders.is_zero_bit_remainder());
+
+        // 29. NorthThumb
+        let mut w_nt = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_nt.write_symb_base(100.0, 0);
+        w_nt.write_rc(1);
+        w_nt.write_3bd([1000.0, 1000.0, 0.0]);
+        w_nt.write_bd(10.0);
+        w_nt.write_bd(std::f64::consts::FRAC_PI_2);
+        w_nt.write_bd(14.0);
+        w_nt.write_bd(std::f64::consts::FRAC_PI_2);
+        w_nt.write_t("N");
+        let r_nt = StandardOdaEngine::decode(
+            StandardAecClassKind::NorthThumb,
+            &w_nt.finish(
+                StandardAecClassKind::NorthThumb.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_nt.remainders.is_zero_bit_remainder());
+
+        // 30. HvacDuctValve (block mode + parametric fallback)
+        for h_body in [0x9001u64, 0u64] {
+            let mut w_dv = StandardOdaBitWriter::new(33, "ANSI_1252");
+            w_dv.write_pipe_node_base(0, 100.0, [2000.0, 2000.0, 0.0]);
+            w_dv.write_rc(5);
+            w_dv.write_bd(800.0);
+            w_dv.write_bd(400.0);
+            w_dv.write_bd(500.0);
+            w_dv.write_t("FD");
+            w_dv.write_bd(0.0);
+            w_dv.write_h(h_body);
+            for _ in 0..4 {
+                w_dv.write_h(0);
+            }
+            w_dv.write_bl(0);
+            w_dv.write_t("SA");
+            w_dv.write_b(true);
+            w_dv.write_sbs(0);
+            w_dv.write_t("FD-1");
+            w_dv.write_3bd([0.0, 500.0, 0.0]);
+            w_dv.write_bd(3.5);
+            w_dv.write_h(0);
+            let r_dv = StandardOdaEngine::decode(
+                StandardAecClassKind::HvacDuctValve,
+                &w_dv.finish(
+                    StandardAecClassKind::HvacDuctValve.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .unwrap();
+            assert!(r_dv.remainders.is_zero_bit_remainder());
+        }
+
+        // 31. HvacTerminal
+        let mut w_ht = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_ht.write_pipe_node_base(0, 100.0, [3000.0, 3000.0, 0.0]);
+        w_ht.write_rc(4);
+        w_ht.write_sbl(0);
+        w_ht.write_t("SA");
+        w_ht.write_t("SFK");
+        w_ht.write_t("600x600");
+        w_ht.write_bd(600.0);
+        w_ht.write_bd(600.0);
+        w_ht.write_bd(250.0);
+        w_ht.write_bd(0.0);
+        w_ht.write_bd(0.0);
+        w_ht.write_3bd([3000.0, 3000.0, 0.0]);
+        w_ht.write_bd(400.0);
+        w_ht.write_bd(0.0);
+        w_ht.write_bd(0.0);
+        w_ht.write_h(0);
+        w_ht.write_h(0);
+        w_ht.write_id_array(&[]);
+        w_ht.write_id_array(&[]);
+        w_ht.write_sbs(0);
+        w_ht.write_t("SFK-1");
+        w_ht.write_3bd([0.0, 400.0, 0.0]);
+        w_ht.write_bd(3.0);
+        w_ht.write_h(0);
+        w_ht.write_3bd([0.0, 0.0, 0.0]);
+        let r_ht = StandardOdaEngine::decode(
+            StandardAecClassKind::HvacTerminal,
+            &w_ht.finish(
+                StandardAecClassKind::HvacTerminal.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_ht.remainders.is_zero_bit_remainder());
+
+        // 32. HvacWaterEquipment (all imp_type_id 0..=9 subtype tails!)
+        for imp in 0..=9 {
+            let mut w_we = StandardOdaBitWriter::new(33, "ANSI_1252");
+            w_we.write_pipe_entity_base(imp, 100.0, [0.0, 0.0, 1.0]);
+            w_we.write_rc(0);
+            w_we.write_3bd([4000.0, 4000.0, 0.0]);
+            w_we.write_sbl(0);
+            w_we.write_rc(1);
+            w_we.write_h(0);
+            w_we.write_h(0);
+            w_we.write_h(0);
+            w_we.write_bd(1200.0);
+            w_we.write_bd(800.0);
+            w_we.write_bd(900.0);
+            w_we.write_bd(0.0);
+            w_we.write_sbl(0);
+            for _ in 0..4 {
+                w_we.write_t("");
+            }
+            w_we.write_sbl(0); // 0 ports
+            w_we.write_bd(0.0); // v > 0
+            match imp {
+                0 => {
+                    w_we.write_rc(1);
+                    w_we.write_sbl(0);
+                    w_we.write_bd(0.0);
+                    w_we.write_sbl(0);
+                }
+                1 | 5 | 8 | 9 => {
+                    w_we.write_rc(0);
+                }
+                2..=4 => {
+                    w_we.write_rc(0);
+                    w_we.write_sbl(0);
+                }
+                6 => {
+                    w_we.write_rc(1);
+                    w_we.write_3bd([0.0, 0.0, 0.0]);
+                    w_we.write_3bd([0.0, 0.0, 0.0]);
+                    w_we.write_bd(0.0);
+                    w_we.write_3bd([0.0, 0.0, 0.0]);
+                    for _ in 0..4 {
+                        w_we.write_b(false);
+                    }
+                    w_we.write_h(0);
+                    w_we.write_h(0);
+                    w_we.write_t("");
+                    w_we.write_t("");
+                    w_we.write_bd(0.0);
+                    w_we.write_bd(0.0);
+                    w_we.write_b(false);
+                    w_we.write_t("");
+                    w_we.write_t("");
+                    for _ in 0..6 {
+                        w_we.write_sbl(0);
+                    }
+                    w_we.write_bd(0.0);
+                    w_we.write_h(0);
+                    w_we.write_h(0);
+                    w_we.write_bd(0.0);
+                    w_we.write_bd(0.0);
+                }
+                _ => {
+                    w_we.write_rc(0);
+                    w_we.write_3bd([0.0, 0.0, 0.0]);
+                    w_we.write_sbl(0);
+                    w_we.write_b(false);
+                    w_we.write_h(0);
+                    w_we.write_bd(0.0);
+                    w_we.write_t("");
+                    w_we.write_t("");
+                    w_we.write_b(false);
+                    for _ in 0..3 {
+                        w_we.write_bd(0.0);
+                    }
+                    w_we.write_b(false);
+                    w_we.write_bd(0.0);
+                    w_we.write_bd(0.0);
+                }
+            }
+            let r_we = StandardOdaEngine::decode(
+                StandardAecClassKind::HvacWaterEquipment,
+                &w_we.finish(
+                    StandardAecClassKind::HvacWaterEquipment.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .unwrap();
+            assert!(
+                r_we.remainders.is_zero_bit_remainder(),
+                "HvacWaterEquipment imp={imp} must have 0 remainder"
+            );
+        }
+
+        // 33. PlumbingEquipment
+        let mut w_pe = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_pe.write_pipe_entity_base(0, 100.0, [0.0, 0.0, 1.0]);
+        w_pe.write_rc(0);
+        w_pe.write_3bd([1500.0, 1500.0, 0.0]);
+        w_pe.write_sbl(0);
+        w_pe.write_rc(4);
+        w_pe.write_t("PUMP");
+        w_pe.write_3bd([1.0, 1.0, 1.0]);
+        w_pe.write_bd(0.0);
+        w_pe.write_h(0);
+        w_pe.write_h(0);
+        w_pe.write_b(false);
+        w_pe.write_src(0);
+        w_pe.write_sbl(0);
+        w_pe.write_b(false);
+        for _ in 0..16 {
+            w_pe.write_bd(0.0);
+        }
+        w_pe.write_src(0);
+        let r_pe = StandardOdaEngine::decode(
+            StandardAecClassKind::PlumbingEquipment,
+            &w_pe.finish(
+                StandardAecClassKind::PlumbingEquipment.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_pe.remainders.is_zero_bit_remainder());
+
+        // 34. PlumbingValve
+        let mut w_pv = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_pv.write_pipe_node_base(0, 100.0, [2500.0, 2500.0, 0.0]);
+        w_pv.write_rc(1);
+        w_pv.write_t("GV");
+        w_pv.write_bd(100.0);
+        w_pv.write_bd(400.0);
+        w_pv.write_bd(0.0);
+        w_pv.write_bd(1.0);
+        w_pv.write_b(true);
+        w_pv.write_bd(0.0);
+        w_pv.write_bs(0);
+        w_pv.write_b(false);
+        w_pv.write_bd(400.0);
+        w_pv.write_bd(250.0);
+        w_pv.write_bd(250.0);
+        w_pv.write_bd(400.0);
+        w_pv.write_h(0);
+        w_pv.write_h(0);
+        w_pv.write_3bd([1.0, 0.0, 0.0]);
+        let r_pv = StandardOdaEngine::decode(
+            StandardAecClassKind::PlumbingValve,
+            &w_pv.finish(
+                StandardAecClassKind::PlumbingValve.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_pv.remainders.is_zero_bit_remainder());
+
+        // 35. HvacAxialFan
+        let mut w_af = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_af.write_pipe_node_base(0, 100.0, [3500.0, 3500.0, 0.0]);
+        w_af.write_rc(1);
+        w_af.write_h(0x9001);
+        w_af.write_b(false);
+        w_af.write_h(0);
+        w_af.write_t("AXF");
+        w_af.write_t("SA");
+        w_af.write_t("FAN");
+        w_af.write_bd(800.0);
+        w_af.write_bd(1000.0);
+        w_af.write_bd(0.0);
+        w_af.write_3bd([1.0, 0.0, 0.0]);
+        w_af.write_b(false);
+        w_af.write_b(false);
+        w_af.write_sbl(0);
+        w_af.write_bd(0.0);
+        w_af.write_bd(0.0);
+        w_af.write_b(false);
+        w_af.write_bd(0.0);
+        w_af.write_bd(0.0);
+        w_af.write_sbl(0);
+        w_af.write_sbl(0);
+        for _ in 0..4 {
+            w_af.write_bd(0.0);
+        }
+        w_af.write_3bd([0.0, 0.0, 0.0]);
+        w_af.write_3bd([0.0, 0.0, 0.0]);
+        w_af.write_bd(0.0);
+        w_af.write_bd(0.0);
+        w_af.write_b(false);
+        w_af.write_h(0);
+        w_af.write_bd(0.0);
+        w_af.write_sbl(0);
+        let r_af = StandardOdaEngine::decode(
+            StandardAecClassKind::HvacAxialFan,
+            &w_af.finish(
+                StandardAecClassKind::HvacAxialFan.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_af.remainders.is_zero_bit_remainder());
+    }
+
+    #[test]
+    fn g2_derived_12_and_g3_shells_7_decode_with_zero_remainder() {
+        let mut doc = CadDocument::new("dwg");
+        doc.blocks.insert(
+            "LOCKED_BLK".to_string(),
+            crate::ir::CadBlock {
+                name: "LOCKED_BLK".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: vec![CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [100.0, 0.0, 0.0],
+                    },
+                }],
+            },
+        );
+        let common = CadEntityCommon::default();
+
+        // 36. CircleWall (+ polar Opening cutout test)
+        let mut w_cw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_wall_base(&mut w_cw, 120.0, 120.0);
+        w_cw.write_rc(0);
+        w_cw.write_3bd([2000.0, 2000.0, 0.0]);
+        w_cw.write_bd(1500.0);
+        let mut cw_common = common.clone();
+        cw_common.handle = 0x5001;
+        let r_cw = StandardOdaEngine::decode(
+            StandardAecClassKind::CircleWall,
+            &w_cw.finish(
+                StandardAecClassKind::CircleWall.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &cw_common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_cw.remainders.is_zero_bit_remainder());
+        if let StandardEngineItem::Arch(StandardArchParsed::CircleWall(cw)) = r_cw.item {
+            let cut = StandardOpeningCutout {
+                host_wall_id: 0x5001,
+                center_pt: [2000.0, 3500.0, 0.0],
+                width: 900.0,
+                angle: 0.0,
+                wall_w: 240.0,
+            };
+            let clipped = emit_std_circle_wall_geometry(&cw, &[&cut]);
+            assert!(clipped
+                .iter()
+                .any(|e| matches!(e.kind, CadEntityKind::Arc { .. })));
+            assert!(clipped
+                .iter()
+                .any(|e| matches!(e.kind, CadEntityKind::Line { .. })));
+        } else {
+            panic!("expected CircleWall");
+        }
+
+        // 37. PolyWall
+        let mut w_pw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_wall_base(&mut w_pw, 100.0, 100.0);
+        w_pw.write_rc(0);
+        w_pw.write_curve2d(
+            false,
+            &[
+                ([0.0, 0.0, 0.0], 0.0),
+                ([3000.0, 0.0, 0.0], 0.0),
+                ([3000.0, 3000.0, 0.0], 0.0),
+            ],
+        );
+        let r_pw = StandardOdaEngine::decode(
+            StandardAecClassKind::PolyWall,
+            &w_pw.finish(
+                StandardAecClassKind::PolyWall.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_pw.remainders.is_zero_bit_remainder());
+
+        // 38 & 39. SectWall & SectSlab
+        for kind in [
+            StandardAecClassKind::SectWall,
+            StandardAecClassKind::SectSlab,
+        ] {
+            let mut w_sw = StandardOdaBitWriter::new(33, "ANSI_1252");
+            write_wall_base(&mut w_sw, 100.0, 100.0);
+            w_sw.write_rc(0);
+            w_sw.write_3bd([0.0, 0.0, 0.0]);
+            w_sw.write_3bd([4000.0, 0.0, 0.0]);
+            w_sw.write_bd(0.0);
+            w_sw.write_rc(0); // s_ver
+            let r_sw = StandardOdaEngine::decode(
+                kind,
+                &w_sw.finish(kind.canonical_std_dxf_name(), Vec::new()),
+                &common,
+                &doc,
+            )
+            .unwrap();
+            assert!(r_sw.remainders.is_zero_bit_remainder());
+        }
+
+        // 40. SectBeam
+        let mut w_sb = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_column_base(&mut w_sb, "CONCRETE");
+        w_sb.write_rc(0);
+        w_sb.write_src(0);
+        w_sb.write_curve2d(
+            true,
+            &[
+                ([0.0, 0.0, 0.0], 0.0),
+                ([400.0, 0.0, 0.0], 0.0),
+                ([400.0, 600.0, 0.0], 0.0),
+                ([0.0, 600.0, 0.0], 0.0),
+            ],
+        );
+        w_sb.write_sbl(0);
+        w_sb.write_rc(0);
+        w_sb.write_rc(0); // s_ver
+        let r_sb = StandardOdaEngine::decode(
+            StandardAecClassKind::SectBeam,
+            &w_sb.finish(
+                StandardAecClassKind::SectBeam.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_sb.remainders.is_zero_bit_remainder());
+
+        // 41. ArcStair
+        let mut w_as = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_as.write_entity_base(0, None, 100.0, 0.0);
+        w_as.write_rc(0);
+        w_as.write_bs(8);
+        w_as.write_bd(150.0);
+        w_as.write_rc(0);
+        w_as.write_bd(0.0);
+        w_as.write_bd(0.0);
+        w_as.write_bl(0);
+        w_as.write_bd(0.0);
+        w_as.write_bd(0.0);
+        w_as.write_bd(0.0);
+        w_as.write_h(0);
+        w_as.write_h(0);
+        w_as.write_rc(0);
+        w_as.write_3bd([0.0, 0.0, 0.0]);
+        w_as.write_bd(1000.0);
+        w_as.write_bd(2200.0);
+        w_as.write_bd(0.0);
+        w_as.write_bd(std::f64::consts::PI);
+        let r_as = StandardOdaEngine::decode(
+            StandardAecClassKind::ArcStair,
+            &w_as.finish(
+                StandardAecClassKind::ArcStair.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_as.remainders.is_zero_bit_remainder());
+
+        // 42. CurveStair
+        let mut w_cs = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_cs.write_entity_base(0, None, 100.0, 0.0);
+        w_cs.write_rc(0);
+        w_cs.write_bs(6);
+        w_cs.write_bd(150.0);
+        w_cs.write_rc(0);
+        w_cs.write_bd(0.0);
+        w_cs.write_bd(0.0);
+        w_cs.write_bl(0);
+        w_cs.write_bd(0.0);
+        w_cs.write_bd(0.0);
+        w_cs.write_bd(0.0);
+        w_cs.write_h(0);
+        w_cs.write_h(0);
+        w_cs.write_rc(1);
+        w_cs.write_3bd([0.0, 0.0, 0.0]);
+        w_cs.write_3bd([3000.0, 0.0, 0.0]);
+        w_cs.write_bd(0.3);
+        w_cs.write_3bd([0.0, 1200.0, 0.0]);
+        w_cs.write_3bd([3000.0, 1200.0, 0.0]);
+        w_cs.write_bd(0.3);
+        w_cs.write_bd(0.0);
+        let r_cs = StandardOdaEngine::decode(
+            StandardAecClassKind::CurveStair,
+            &w_cs.finish(
+                StandardAecClassKind::CurveStair.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_cs.remainders.is_zero_bit_remainder());
+
+        // 43. LockedInsert (case-insensitive match -> identity Insert)
+        let mut w_li = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_li.write_entity_base(0, None, 100.0, 0.0);
+        w_li.write_rc(0);
+        w_li.write_sbl(1);
+        w_li.write_t("locked_blk");
+        w_li.write_t("k");
+        let r_li = StandardOdaEngine::decode(
+            StandardAecClassKind::LockedInsert,
+            &w_li.finish(
+                StandardAecClassKind::LockedInsert.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_li.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_li.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(StandardDecodeOutcome::Handled(ref v)))
+                if matches!(&v[0].kind, CadEntityKind::Insert { block_name, .. } if block_name == "LOCKED_BLK")
+        ));
+
+        // 44..46. MepPipeFlange, HvacFlange, PlumbingPipeFlange
+        let write_flange_base = |w: &mut StandardOdaBitWriter| {
+            w.write_pipe_sys_base(0, 100.0, [0.0, 0.0, 1.0]);
+            w.write_rc(0);
+            w.write_rc(0);
+            w.write_3bd([1000.0, 1000.0, 0.0]);
+            w.write_3bd([1.0, 0.0, 0.0]);
+            w.write_bd(240.0);
+            w.write_bd(30.0);
+            w.write_src(0);
+        };
+        let mut w_mf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_flange_base(&mut w_mf);
+        assert!(StandardOdaEngine::decode(
+            StandardAecClassKind::MepPipeFlange,
+            &w_mf.finish(
+                StandardAecClassKind::MepPipeFlange.canonical_std_dxf_name(),
+                Vec::new()
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap()
+        .remainders
+        .is_zero_bit_remainder());
+
+        let mut w_hf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_flange_base(&mut w_hf);
+        w_hf.write_rc(0);
+        w_hf.write_sbl(0);
+        w_hf.write_bd(200.0);
+        w_hf.write_bd(25.0);
+        w_hf.write_t("FL");
+        assert!(StandardOdaEngine::decode(
+            StandardAecClassKind::HvacFlange,
+            &w_hf.finish(
+                StandardAecClassKind::HvacFlange.canonical_std_dxf_name(),
+                Vec::new()
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap()
+        .remainders
+        .is_zero_bit_remainder());
+
+        let mut w_pf = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_flange_base(&mut w_pf);
+        w_pf.write_rc(0);
+        w_pf.write_bd(150.0);
+        w_pf.write_src(0);
+        w_pf.write_h(0);
+        assert!(StandardOdaEngine::decode(
+            StandardAecClassKind::PlumbingPipeFlange,
+            &w_pf.finish(
+                StandardAecClassKind::PlumbingPipeFlange.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap()
+        .remainders
+        .is_zero_bit_remainder());
+
+        // 47. HvacValve
+        let mut w_hv = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_hv.write_pipe_node_base(0, 100.0, [2000.0, 2000.0, 0.0]);
+        w_hv.write_rc(1);
+        w_hv.write_h(0);
+        w_hv.write_h(0);
+        w_hv.write_h(0);
+        w_hv.write_bd(350.0);
+        w_hv.write_sbl(0);
+        w_hv.write_t("CHW");
+        w_hv.write_t("DN100");
+        w_hv.write_bd(1.0);
+        w_hv.write_b(false);
+        w_hv.write_bd(0.0);
+        w_hv.write_bd(0.0);
+        w_hv.write_bd(0.0);
+        w_hv.write_b(false);
+        assert!(StandardOdaEngine::decode(
+            StandardAecClassKind::HvacValve,
+            &w_hv.finish(
+                StandardAecClassKind::HvacValve.canonical_std_dxf_name(),
+                Vec::new()
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap()
+        .remainders
+        .is_zero_bit_remainder());
+
+        // 48..54. All 7 G3 Non-Graphical Shells -> EmptyBySpec + exact 0 remainder!
+        let mut w_od = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_od.write_rc(1);
+        w_od.write_empty_prop_map();
+        w_od.write_bl(0);
+        let r_od = StandardOdaEngine::decode(
+            StandardAecClassKind::ObjectDict,
+            &w_od.finish(
+                StandardAecClassKind::ObjectDict.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_od.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_od.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        let mut w_sd = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_sd.write_rc(0);
+        w_sd.write_empty_prop_map();
+        w_sd.write_rc(2);
+        w_sd.write_bl(0);
+        w_sd.write_t("SET");
+        w_sd.write_rc(0);
+        for _ in 0..4 {
+            w_sd.write_bd(0.0);
+        }
+        w_sd.write_rc(0);
+        w_sd.write_b(false);
+        for _ in 0..3 {
+            w_sd.write_b(false);
+        }
+        w_sd.write_rc(0);
+        w_sd.write_rc(0);
+        let r_sd = StandardOdaEngine::decode(
+            StandardAecClassKind::SettingDict,
+            &w_sd.finish(
+                StandardAecClassKind::SettingDict.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_sd.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_sd.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        let mut w_md = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_md.write_rc(0);
+        w_md.write_empty_prop_map();
+        w_md.write_rc(0);
+        w_md.write_bd(0.0);
+        w_md.write_bd(0.0);
+        w_md.write_t("MAT1");
+        w_md.write_t("MAT2");
+        w_md.write_bs(0);
+        w_md.write_bs(0);
+        w_md.write_b(false);
+        w_md.write_b(false);
+        w_md.write_h(0);
+        w_md.write_h(0);
+        w_md.write_rc(0);
+        w_md.write_b(false);
+        let r_md = StandardOdaEngine::decode(
+            StandardAecClassKind::MaterialDict,
+            &w_md.finish(
+                StandardAecClassKind::MaterialDict.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_md.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_md.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        let mut w_fd = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_fd.write_entity_base(0, None, 100.0, 0.0);
+        w_fd.write_rc(0);
+        w_fd.write_t("F1");
+        w_fd.write_bd(0.0);
+        w_fd.write_3bd([1.0e7, 1.0e7, 0.0]);
+        w_fd.write_bd(3600.0);
+        w_fd.write_h(0);
+        w_fd.write_bd(120.0);
+        w_fd.write_bl(0);
+        w_fd.write_b(true);
+        w_fd.write_3bd([1.0e7, 1.0e7, 0.0]);
+        w_fd.write_3bd([1.001e7, 1.001e7, 0.0]);
+        let r_fd = StandardOdaEngine::decode(
+            StandardAecClassKind::FloorDef,
+            &w_fd.finish(
+                StandardAecClassKind::FloorDef.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_fd.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_fd.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        let mut w_ag = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_ag.write_pipe_base(0, 100.0, [0.0, 0.0, 1.0]);
+        w_ag.write_rc(0);
+        w_ag.write_bd(0.0);
+        w_ag.write_rc(0);
+        for _ in 0..6 {
+            w_ag.write_3bd([0.0, 0.0, 0.0]);
+        }
+        w_ag.write_b(false);
+        w_ag.write_b(false);
+        w_ag.write_bd(0.0);
+        w_ag.write_bd(0.0);
+        w_ag.write_sbl(0);
+        w_ag.write_bd(0.0);
+        let r_ag = StandardOdaEngine::decode(
+            StandardAecClassKind::HvacAuxiliaryGraph,
+            &w_ag.finish(
+                StandardAecClassKind::HvacAuxiliaryGraph.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_ag.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_ag.item,
+            StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        let mut w_peb = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_peb.write_pipe_entity_base(0, 100.0, [0.0, 0.0, 1.0]);
+        w_peb.write_rc(0);
+        w_peb.write_3bd([0.0, 0.0, 0.0]);
+        w_peb.write_sbl(0);
+        let r_peb = StandardOdaEngine::decode(
+            StandardAecClassKind::MepPipeEquipmentBase,
+            &w_peb.finish(
+                StandardAecClassKind::MepPipeEquipmentBase.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_peb.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_peb.item,
+            StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        let mut w_pnb = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_pnb.write_pipe_node_base(0, 100.0, [0.0, 0.0, 0.0]);
+        let r_pnb = StandardOdaEngine::decode(
+            StandardAecClassKind::MepPipeNodeBase,
+            &w_pnb.finish(
+                StandardAecClassKind::MepPipeNodeBase.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_pnb.remainders.is_zero_bit_remainder());
+        assert!(matches!(
+            r_pnb.item,
+            StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+    }
+
+    #[test]
+    fn iter4_round1_geometry_and_fallback_hardening() {
+        let mut doc = CadDocument::new("dwg");
+        // Empty block (no drawable entities) + missing block handle + 1D symbol block
+        doc.block_handle_names
+            .insert(0x901, "EMPTY_MEP_BLK".to_string());
+        doc.blocks.insert(
+            "EMPTY_MEP_BLK".to_string(),
+            crate::ir::CadBlock {
+                name: "EMPTY_MEP_BLK".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: Vec::new(),
+            },
+        );
+        doc.block_handle_names
+            .insert(0x902, "MISSING_MEP_BLK".to_string());
+        doc.block_handle_names
+            .insert(0x903, "ONE_D_BLK".to_string());
+        doc.blocks.insert(
+            "ONE_D_BLK".to_string(),
+            crate::ir::CadBlock {
+                name: "ONE_D_BLK".to_string(),
+                base_pt: [0.0, 0.0, 0.0],
+                entities: vec![CadEntity {
+                    common: CadEntityCommon::default(),
+                    kind: CadEntityKind::Line {
+                        start: [0.0, 0.0, 0.0],
+                        end: [100.0, 0.0, 0.0],
+                    },
+                }],
+            },
+        );
+        let common = CadEntityCommon::default();
+
+        // 1. PolyWall hosted opening must NOT cut a phantom doorway into opposite parallel segment.
+        let mut w_pw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_wall_base(&mut w_pw, 100.0, 100.0);
+        w_pw.write_rc(0);
+        w_pw.write_curve2d(
+            true,
+            &[
+                ([0.0, 0.0, 0.0], 0.0),
+                ([4000.0, 0.0, 0.0], 0.0),
+                ([4000.0, 3000.0, 0.0], 0.0),
+                ([0.0, 3000.0, 0.0], 0.0),
+            ],
+        );
+        let mut pw_common = common.clone();
+        pw_common.handle = 0x7100;
+        let r_pw = StandardOdaEngine::decode(
+            StandardAecClassKind::PolyWall,
+            &w_pw.finish(
+                StandardAecClassKind::PolyWall.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &pw_common,
+            &doc,
+        )
+        .unwrap();
+        let StandardEngineItem::Arch(StandardArchParsed::PolyWall(segs)) = r_pw.item else {
+            panic!("expected PolyWall segments");
+        };
+        assert_eq!(segs.len(), 4);
+        let cut = StandardOpeningCutout {
+            host_wall_id: 0x7100,
+            center_pt: [2000.0, 0.0, 0.0],
+            width: 900.0,
+            angle: 0.0,
+            wall_w: 200.0,
+        };
+        let bot_ents = emit_std_wall_geometry(&segs[0], &[&cut]);
+        let top_ents = emit_std_wall_geometry(&segs[2], &[&cut]);
+        let top_unclipped = emit_std_wall_geometry(&segs[2], &[]);
+        // Bottom segment IS split into 2 spans (more lines than unbroken 4-line wall).
+        assert!(
+            bot_ents.len() > top_unclipped.len(),
+            "hosted opening must cut bottom PolyWall segment"
+        );
+        // Opposite parallel top segment (3000mm away) must stay completely unbroken!
+        assert_eq!(
+            top_ents.len(),
+            top_unclipped.len(),
+            "opposite PolyWall segment must not get a phantom opening cutout"
+        );
+
+        // 2. Empty/missing MEP symbol blocks must fall back to GB/T parametric symbology (not invisible Insert),
+        //    and LockedInsert referencing an empty block must return EmptyBySpec.
+        for bad_h in [0x901_u64, 0x902_u64] {
+            // HvacDuctValve
+            let mut w_dv = StandardOdaBitWriter::new(33, "ANSI_1252");
+            w_dv.write_pipe_node_base(0, 100.0, [1000.0, 1000.0, 0.0]);
+            w_dv.write_rc(0);
+            w_dv.write_bd(500.0);
+            w_dv.write_bd(300.0);
+            w_dv.write_bd(400.0);
+            w_dv.write_t("FD");
+            w_dv.write_bd(0.0);
+            w_dv.write_h(bad_h);
+            w_dv.write_h(bad_h);
+            w_dv.write_h(0);
+            w_dv.write_h(0);
+            w_dv.write_h(0);
+            w_dv.write_bl(0);
+            w_dv.write_t("SA");
+            w_dv.write_b(true);
+            let r_dv = StandardOdaEngine::decode(
+                StandardAecClassKind::HvacDuctValve,
+                &w_dv.finish(
+                    StandardAecClassKind::HvacDuctValve.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .unwrap();
+            let StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                StandardDecodeOutcome::Handled(ents),
+            )) = r_dv.item
+            else {
+                panic!("expected Handled parametric fallback for HvacDuctValve");
+            };
+            assert!(!ents.is_empty());
+            assert!(
+                !ents
+                    .iter()
+                    .any(|e| matches!(e.kind, CadEntityKind::Insert { .. })),
+                "empty/missing block handle {bad_h:#x} must not emit invisible Insert"
+            );
+
+            // HvacValve
+            let mut w_hv = StandardOdaBitWriter::new(33, "ANSI_1252");
+            w_hv.write_pipe_node_base(0, 100.0, [2000.0, 2000.0, 0.0]);
+            w_hv.write_rc(0);
+            w_hv.write_h(bad_h);
+            w_hv.write_h(0);
+            w_hv.write_h(0);
+            w_hv.write_bd(180.0);
+            w_hv.write_sbl(0);
+            w_hv.write_t("CHW");
+            w_hv.write_t("DN50");
+            w_hv.write_bd(1.0);
+            w_hv.write_b(false);
+            w_hv.write_bd(0.0);
+            w_hv.write_bd(0.0);
+            w_hv.write_bd(0.0);
+            let r_hv = StandardOdaEngine::decode(
+                StandardAecClassKind::HvacValve,
+                &w_hv.finish(
+                    StandardAecClassKind::HvacValve.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .unwrap();
+            let StandardEngineItem::Mep(StandardMepParsed::Outcome(
+                StandardDecodeOutcome::Handled(ents),
+            )) = r_hv.item
+            else {
+                panic!("expected Handled parametric fallback for HvacValve");
+            };
+            assert!(!ents.is_empty());
+            assert!(!ents
+                .iter()
+                .any(|e| matches!(e.kind, CadEntityKind::Insert { .. })));
+        }
+
+        // LockedInsert pointing to EMPTY_MEP_BLK -> EmptyBySpec
+        let mut w_li = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_li.write_entity_base(0, None, 100.0, 0.0);
+        w_li.write_rc(0);
+        w_li.write_sbl(1);
+        w_li.write_t("empty_mep_blk");
+        w_li.write_t("");
+        let r_li = StandardOdaEngine::decode(
+            StandardAecClassKind::LockedInsert,
+            &w_li.finish(
+                StandardAecClassKind::LockedInsert.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(matches!(
+            r_li.item,
+            StandardEngineItem::Arch(StandardArchParsed::Outcome(
+                StandardDecodeOutcome::EmptyBySpec
+            ))
+        ));
+
+        // 3. 1D symbol block must NOT explode scale to 6,000,000x, and small valid dims (> 1.0) are preserved.
+        let build_term = |w_mm: f64, h_mm: f64, blk_h: u64| {
+            let mut w_ht = StandardOdaBitWriter::new(33, "ANSI_1252");
+            w_ht.write_pipe_node_base(0, 100.0, [500.0, 500.0, 0.0]);
+            w_ht.write_rc(0);
+            w_ht.write_sbl(0);
+            w_ht.write_t("SA");
+            w_ht.write_t("Diffuser");
+            w_ht.write_t("D60");
+            w_ht.write_bd(w_mm);
+            w_ht.write_bd(h_mm);
+            w_ht.write_bd(100.0);
+            w_ht.write_bd(0.0);
+            w_ht.write_bd(0.0);
+            w_ht.write_3bd([0.0, 0.0, 0.0]);
+            w_ht.write_bd(0.0);
+            w_ht.write_bd(0.0);
+            w_ht.write_bd(0.0);
+            w_ht.write_h(blk_h);
+            w_ht.write_h(0);
+            w_ht.write_bl(0);
+            w_ht.write_bl(0);
+            w_ht.finish(
+                StandardAecClassKind::HvacTerminal.canonical_std_dxf_name(),
+                Vec::new(),
+            )
+        };
+        let r_1d = StandardOdaEngine::decode(
+            StandardAecClassKind::HvacTerminal,
+            &build_term(600.0, 600.0, 0x903),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        let StandardEngineItem::Mep(StandardMepParsed::Outcome(StandardDecodeOutcome::Handled(
+            ents_1d,
+        ))) = r_1d.item
+        else {
+            panic!("expected Handled Insert for 1D symbol block");
+        };
+        match &ents_1d[0].kind {
+            CadEntityKind::Insert { scale, .. } => {
+                assert!((scale[0] - 6.0).abs() < 1.0e-6, "sx={}", scale[0]);
+                assert!(
+                    (scale[1] - 6.0).abs() < 1.0e-6,
+                    "1D block must use uniform scale instead of dividing by 1e-4, got sy={}",
+                    scale[1]
+                );
+            }
+            other => panic!("expected Insert, got {other:?}"),
+        }
+
+        let r_small = StandardOdaEngine::decode(
+            StandardAecClassKind::HvacTerminal,
+            &build_term(60.0, 40.0, 0),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        let StandardEngineItem::Mep(StandardMepParsed::Outcome(StandardDecodeOutcome::Handled(
+            ents_small,
+        ))) = r_small.item
+        else {
+            panic!("expected Handled parametric small terminal");
+        };
+        if let CadEntityKind::LwPolyline { vertices, .. } = &ents_small[0].kind {
+            let min_x = vertices.iter().map(|v| v.x).fold(f64::INFINITY, f64::min);
+            let max_x = vertices
+                .iter()
+                .map(|v| v.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_y = vertices.iter().map(|v| v.y).fold(f64::INFINITY, f64::min);
+            let max_y = vertices
+                .iter()
+                .map(|v| v.y)
+                .fold(f64::NEG_INFINITY, f64::max);
+            assert!(
+                ((max_x - min_x) - 60.0).abs() < 1.0e-6,
+                "small width 60 must be preserved, got {}",
+                max_x - min_x
+            );
+            assert!(
+                ((max_y - min_y) - 40.0).abs() < 1.0e-6,
+                "small height 40 must be preserved, got {}",
+                max_y - min_y
+            );
+        } else {
+            panic!("expected outer LwPolyline frame");
+        }
+
+        // 4. RectStair bottom-floor negative-slope diagonal cut (x_top < x_bot) preserves clipped treads.
+        let mut w_rs = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w_rs.write_entity_base(0, None, 100.0, 0.0);
+        w_rs.write_rc(1); // ComposeStairBase c_ver = 1
+        w_rs.write_bl(0);
+        w_rs.write_rc(0); // floor_pos = 0 (bottom floor)
+        for d in [0.0, 300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+            w_rs.write_bd(d); // dims[1] = tread_w = 300.0
+        }
+        w_rs.write_sbs(0);
+        w_rs.write_bd(-std::f64::consts::FRAC_PI_4); // cut_angle = -pi/4 -> slope = -1.0 (x_bot=2250, x_top=1050)
+        w_rs.write_bd(0.0); // rotation
+        w_rs.write_3bd([0.0, 0.0, 0.0]); // pos
+        w_rs.write_bd(3.0);
+        w_rs.write_bd(0.0);
+        w_rs.write_bd(0.0);
+        w_rs.write_bs(1);
+        for _ in 0..6 {
+            w_rs.write_h(0);
+        }
+        w_rs.write_t("");
+        w_rs.write_t("");
+        w_rs.write_h(0);
+        w_rs.write_rc(1); // r_ver = 1
+        w_rs.write_bd(1200.0); // flight1_w
+        w_rs.write_bd(1200.0); // landing_depth
+        w_rs.write_bs(10); // steps1 (run1 = 3000)
+        w_rs.write_bs(10); // steps2
+        w_rs.write_bd(2600.0); // total_w
+        w_rs.write_rc(0);
+        w_rs.write_rc(0);
+        for _ in 0..6 {
+            w_rs.write_bd(0.0);
+        }
+        let r_rs = StandardOdaEngine::decode(
+            StandardAecClassKind::RectStair,
+            &w_rs.finish(
+                StandardAecClassKind::RectStair.canonical_std_dxf_name(),
+                Vec::new(),
+            ),
+            &common,
+            &doc,
+        )
+        .unwrap();
+        assert!(r_rs.remainders.is_zero_bit_remainder());
+        let StandardEngineItem::Arch(StandardArchParsed::Outcome(StandardDecodeOutcome::Handled(
+            stair_ents,
+        ))) = r_rs.item
+        else {
+            panic!("expected Handled RectStair");
+        };
+        // Check partially clipped vertical tread lines at x = 1200, 1500, 1800, 2100 (each starting at y=0).
+        for (tx, expected_y1) in [
+            (1200.0, 1050.0),
+            (1500.0, 750.0),
+            (1800.0, 450.0),
+            (2100.0, 150.0),
+        ] {
+            let found = stair_ents.iter().any(|e| {
+                matches!(
+                    e.kind,
+                    CadEntityKind::Line { start, end }
+                        if (start[0] - tx).abs() < 1.0e-3
+                            && (end[0] - tx).abs() < 1.0e-3
+                            && start[1].abs() < 1.0e-3
+                            && (end[1] - expected_y1).abs() < 1.0e-3
+                )
+            });
+            assert!(
+                found,
+                "negative-slope RectStair must keep clipped tread at x={tx} up to y={expected_y1}"
+            );
+        }
+
+        // 5a. CircleWall with opening at 90 deg must NOT emit artificial seam jambs at 0 / TAU.
+        let cw = crate::aec::standard_oda::ext_g2_derived::StandardCircleWallDescriptor {
+            handle: 0x7200,
+            common: common.clone(),
+            center: [2000.0, 2000.0, 0.0],
+            radius: 1500.0,
+            left_w: 120.0,
+            right_w: 120.0,
+        };
+        let cw_cut = StandardOpeningCutout {
+            host_wall_id: 0x7200,
+            center_pt: [2000.0, 3500.0, 0.0],
+            width: 900.0,
+            angle: 0.0,
+            wall_w: 240.0,
+        };
+        let cw_ents = emit_std_circle_wall_geometry(&cw, &[&cw_cut]);
+        let arc_count = cw_ents
+            .iter()
+            .filter(|e| matches!(e.kind, CadEntityKind::Arc { .. }))
+            .count();
+        let jamb_count = cw_ents
+            .iter()
+            .filter(|e| matches!(e.kind, CadEntityKind::Line { .. }))
+            .count();
+        assert_eq!(
+            arc_count, 2,
+            "single opening must merge wraparound into 1 outer + 1 inner arc"
+        );
+        assert_eq!(
+            jamb_count, 2,
+            "single opening must emit only 2 jambs (no +X seam jambs)"
+        );
+        assert!(
+            !cw_ents.iter().any(|e| matches!(
+                e.kind,
+                CadEntityKind::Line { start, end }
+                    if (start[1] - 2000.0).abs() < 1.0e-3
+                        && (end[1] - 2000.0).abs() < 1.0e-3
+                        && start[0] > 2000.0
+            )),
+            "must not emit artificial seam jamb along +X (angle 0)"
+        );
+
+        // 5b. validate_aec_dim rejects out-of-range wall widths on CircleWall and PolyWall.
+        let mut w_bad_cw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_wall_base(&mut w_bad_cw, 1.0e12, 120.0);
+        w_bad_cw.write_rc(0);
+        w_bad_cw.write_3bd([0.0, 0.0, 0.0]);
+        w_bad_cw.write_bd(1500.0);
+        assert!(
+            StandardOdaEngine::decode(
+                StandardAecClassKind::CircleWall,
+                &w_bad_cw.finish(
+                    StandardAecClassKind::CircleWall.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .is_err(),
+            "CircleWall must reject out-of-range left_w"
+        );
+
+        let mut w_bad_pw = StandardOdaBitWriter::new(33, "ANSI_1252");
+        write_wall_base(&mut w_bad_pw, 120.0, 1.0e12);
+        w_bad_pw.write_rc(0);
+        w_bad_pw.write_curve2d(false, &[([0.0, 0.0, 0.0], 0.0), ([1000.0, 0.0, 0.0], 0.0)]);
+        assert!(
+            StandardOdaEngine::decode(
+                StandardAecClassKind::PolyWall,
+                &w_bad_pw.finish(
+                    StandardAecClassKind::PolyWall.canonical_std_dxf_name(),
+                    Vec::new(),
+                ),
+                &common,
+                &doc,
+            )
+            .is_err(),
+            "PolyWall must reject out-of-range right_w"
+        );
     }
 }

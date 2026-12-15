@@ -12,6 +12,7 @@ use crate::aec::standard_oda::base::{
     StandardColumnBase, StandardCurve2d, StandardDecodeOutcome, StandardEntityBase,
     StandardOdaReader, StandardOpeningBase, StandardSymbBase, StandardWallBase, MAX_ID_ARRAY,
 };
+use crate::aec::standard_oda::ext_g2_derived::StandardCircleWallDescriptor;
 use crate::ir::{
     CadColor, CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchLoop,
     CadMTextLineSpacing, CadPolylineVertex,
@@ -53,11 +54,13 @@ pub struct StandardWallDescriptor {
     pub is_concrete: bool,
 }
 
-/// Structured output for a single Core Arch standard ODA entity.
+/// Structured output for a single Core/Derived Arch standard ODA entity.
 #[derive(Clone, Debug)]
 pub enum StandardArchParsed {
     Outcome(StandardDecodeOutcome),
     Wall(Box<StandardWallDescriptor>),
+    CircleWall(Box<StandardCircleWallDescriptor>),
+    PolyWall(Vec<StandardWallDescriptor>),
     Opening {
         entities: Vec<CadEntity>,
         cutout: StandardOpeningCutout,
@@ -361,16 +364,14 @@ pub fn emit_std_wall_geometry(
                 }
                 let matches_host =
                     w.handle != 0 && op.host_wall_id != 0 && op.host_wall_id == w.handle;
+                if !matches_host && op.host_wall_id != 0 && w.handle != 0 {
+                    continue;
+                }
                 let ox = op.center_pt[0] - center[0];
                 let oy = op.center_pt[1] - center[1];
                 let rad_dist = ox.hypot(oy);
-                if !matches_host {
-                    if op.host_wall_id != 0 && w.handle != 0 {
-                        continue;
-                    }
-                    if (rad_dist - r_abs).abs() > max_perp {
-                        continue;
-                    }
+                if (rad_dist - r_abs).abs() > max_perp {
+                    continue;
                 }
                 let a_op = oy.atan2(ox);
                 let delta = if w.bulge > 0.0 {
@@ -444,17 +445,15 @@ pub fn emit_std_wall_geometry(
             continue;
         }
         let matches_host = w.handle != 0 && op.host_wall_id != 0 && op.host_wall_id == w.handle;
+        if !matches_host && op.host_wall_id != 0 && w.handle != 0 {
+            continue;
+        }
         let rx = op.center_pt[0] - w.start_pt[0];
         let ry = op.center_pt[1] - w.start_pt[1];
         let along = rx * tx + ry * ty;
         let perp = (rx * nx + ry * ny).abs();
-        if !matches_host {
-            if op.host_wall_id != 0 && w.handle != 0 {
-                continue;
-            }
-            if perp > max_perp || along < -op.width * 0.5 || along > len + op.width * 0.5 {
-                continue;
-            }
+        if perp > max_perp || along < -op.width * 0.5 || along > len + op.width * 0.5 {
+            continue;
         }
         let hw = op.width * 0.5;
         let s0 = (along - hw).clamp(0.0, len);

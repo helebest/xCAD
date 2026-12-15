@@ -364,10 +364,13 @@ function classesSection(variants: string[]): string {
   return lines.join('\r\n');
 }
 
-function stdClassesSection(variants: string[]): string {
+function stdClassesSection(variants: string[], extraRawClasses: readonly string[] = []): string {
   const lines = ['0', 'SECTION', '2', 'CLASSES'];
   for (const v of variants) {
     lines.push('0', 'CLASS', '1', stdClassName(v), '91', '1');
+  }
+  for (const rawName of extraRawClasses) {
+    lines.push('0', 'CLASS', '1', rawName, '91', '1');
   }
   lines.push('0', 'ENDSEC');
   return lines.join('\r\n');
@@ -6335,6 +6338,476 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await page.keyboard.press('Control+f');
     await expect(page.getByTestId('text-search-panel')).toBeVisible();
     await assertSearchHit(page, 'SA-800x500');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R30: 54-class G1/G2 standard-ODA entities render in WebGL2 with searchable text while G3 FloorDef and unknown no-proxy shells emit zero extents pollution', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const shell0x13 = buildSelectionMarkerOnlyProxy(1);
+
+    // --- G1 Arch ---
+    // 1. RectStair (ComposeStairBase + RectStair r_ver=1, display_flags=0x400 -> "上R30"/"下R30")
+    const rectStair = new StandardOdaBitWriter();
+    rectStair.writeEntityBase(0, { scale: 100.0 });
+    rectStair.writeRc(0); // ComposeStairBase c_ver = 0
+    rectStair.writeBl(0x400); // display_flags: show up/down text
+    rectStair.writeRc(1); // floor_pos = 1 (standard twin flights)
+    for (const d of [0, 300.0, 0, 0, 0, 0, 0, 0, 0, 0]) {
+      rectStair.writeBd(d);
+    }
+    rectStair.writeSbs(0); // extra_flag16
+    rectStair.writeBd(0.0); // cut_angle
+    rectStair.writeBd(0.0); // rotation
+    rectStair.write3Bd(1000.0, 5800.0, 0.0); // pos
+    rectStair.writeBd(3.5); // text_h_mm
+    rectStair.writeBd(0.0); // cut_off1
+    rectStair.writeBd(0.0); // cut_off2
+    rectStair.writeBs(1); // handrail_flags
+    for (let i = 0; i < 6; i += 1) rectStair.pushHandle(0);
+    rectStair.writeString('上R30');
+    rectStair.writeString('下R30');
+    // RectStair tail (r_ver = 1)
+    rectStair.writeRc(1);
+    rectStair.writeBd(1200.0); // flight1_w
+    rectStair.writeBd(1200.0); // landing_depth
+    rectStair.writeBs(8); // steps1
+    rectStair.writeBs(8); // steps2
+    rectStair.writeBd(2600.0); // total_w
+    rectStair.writeRc(0); // mirror_flag
+    rectStair.writeRc(0); // layout_mode
+    for (let i = 0; i < 6; i += 1) rectStair.writeBd(0.0);
+
+    // 2. DrawingIndex ("J-01" / "R30_IDX") at (5400, 8200)
+    const drawIdx = new StandardOdaBitWriter();
+    drawIdx.writeSymbBase(100.0);
+    drawIdx.writeRc(0); // v = 0
+    drawIdx.write3Bd(5400.0, 8200.0, 0.0);
+    drawIdx.writeBd(5.0); // radius_mm
+    drawIdx.writeBd(0.0); // ring_w_mm
+    drawIdx.writeString('J-01');
+    drawIdx.writeString('R30_IDX');
+    drawIdx.writeRc(0); // style_mode
+    drawIdx.writeBit(0); // show_note
+    drawIdx.writeString('');
+    drawIdx.writeBd(0.0);
+    drawIdx.writeBd(0.0);
+    drawIdx.pushHandle(0);
+    drawIdx.writeRc(0); // index_type
+
+    // 3. NorthThumb ("N") at (7400, 8200)
+    const northThumb = new StandardOdaBitWriter();
+    northThumb.writeSymbBase(100.0);
+    northThumb.writeRc(1); // v = 1
+    northThumb.write3Bd(7400.0, 8200.0, 0.0);
+    northThumb.writeBd(6.0); // radius_mm
+    northThumb.writeBd(Math.PI / 2); // angle
+    northThumb.writeBd(8.0); // text_dist_mm
+    northThumb.writeBd(Math.PI / 2); // text_angle
+    northThumb.writeString('N');
+
+    // 4. CutLine (zigzag break) along Y=6200 from X=4800..8200
+    const cutLine = new StandardOdaBitWriter();
+    cutLine.writeEntityBase(0, { scale: 100.0 });
+    cutLine.writeRc(1); // v = 1
+    cutLine.writeCurve2d(
+      [
+        [4800, 6200, 0],
+        [8200, 6200, 0],
+      ],
+      false,
+    );
+    cutLine.writeRc(0); // style_flags
+    cutLine.writeBit(0); // flip
+    cutLine.writeRc(1); // n_seg_types
+    cutLine.writeRc(1); // zigzag segment
+    cutLine.writeBit(0); // extra_bool
+    cutLine.writeSrc(1); // zigzag_count
+    cutLine.writeBd(1.0); // zigzag_scale
+
+    // 5. SectionMark ("1-1") along Y=7000 from X=4800..8200
+    const secMark = new StandardOdaBitWriter();
+    secMark.writeSymbBase(100.0);
+    secMark.writeRc(0); // v = 0
+    secMark.writeBd(Math.PI / 2); // view_angle
+    secMark.writeBit(1); // show_both_ends
+    secMark.writeString('1-1');
+    secMark.write3Bd(4800.0, 7350.0, 0.0);
+    secMark.write3Bd(8200.0, 7350.0, 0.0);
+    secMark.writeCurve2d(
+      [
+        [4800, 7000, 0],
+        [8200, 7000, 0],
+      ],
+      false,
+    );
+
+    // --- G1 Dual-Mode MEP (no blocks -> GB/T 50114 / 50106 parametric fallbacks) ---
+    // 6. HvacTerminal (diffuser fallback, cyan) at (10400, 8000)
+    const hvacTerm = new StandardOdaBitWriter();
+    hvacTerm.writePipeNodeBase(0, [10400, 8000, 0], 100.0);
+    hvacTerm.writeRc(0); // v = 0
+    hvacTerm.writeSbl(0); // term_type = diffuser
+    hvacTerm.writeString('SA');
+    hvacTerm.writeString('SFK');
+    hvacTerm.writeString('600x600');
+    hvacTerm.writeBd(1000.0); // width
+    hvacTerm.writeBd(1000.0); // height
+    hvacTerm.writeBd(300.0); // depth
+    hvacTerm.writeBd(0.0);
+    hvacTerm.writeBd(0.0); // rot_rad
+    hvacTerm.write3Bd(10400.0, 8000.0, 0.0);
+    hvacTerm.writeBd(500.0);
+    hvacTerm.writeBd(0.0);
+    hvacTerm.writeBd(0.0);
+    hvacTerm.pushHandle(0); // h_block_2d absent
+    hvacTerm.pushHandle(0); // h_block_3d absent
+    hvacTerm.writeIdArray();
+    hvacTerm.writeIdArray();
+
+    // 7. HvacDuctValve (damper box + label "FD-R30", red) at (13200, 8000)
+    const ductValve = new StandardOdaBitWriter();
+    ductValve.writePipeNodeBase(0, [13200, 8000, 0], 100.0);
+    ductValve.writeRc(2); // v = 2 (includes flip_bit + label_text)
+    ductValve.writeBd(900.0); // duct_w
+    ductValve.writeBd(700.0); // valve_len
+    ductValve.writeBd(500.0); // duct_h
+    ductValve.writeString('FD');
+    ductValve.writeBd(0.0); // rot_rad
+    for (let i = 0; i < 5; i += 1) ductValve.pushHandle(0);
+    ductValve.writeBl(0);
+    ductValve.writeString('SA');
+    ductValve.writeBit(1); // has_actuator
+    ductValve.writeBit(0); // flip_bit (v > 0 && v < 4)
+    ductValve.writeString('FD-R30'); // label_text (v > 1)
+    ductValve.write3Bd(0.0, 650.0, 0.0); // label_off
+
+    // 8. PlumbingValve (bowtie fallback, cyan) at (10400, 6200)
+    const wtValve = new StandardOdaBitWriter();
+    wtValve.writePipeNodeBase(0, [10400, 6200, 0], 100.0);
+    wtValve.writeRc(0); // v = 0
+    wtValve.writeString('GV');
+    wtValve.writeBd(100.0);
+    wtValve.writeBd(900.0); // nominal_len
+    wtValve.writeBd(0.0);
+    wtValve.writeBd(1.0); // size_factor
+    wtValve.writeBit(1); // use_fixed_len
+    wtValve.writeBd(0.0); // rot_rad
+    wtValve.writeBs(0); // flip_mode
+    wtValve.writeBit(0); // has_bypass
+    wtValve.writeBd(900.0);
+    wtValve.writeBd(500.0);
+    wtValve.writeBd(500.0);
+    wtValve.writeBd(900.0);
+    wtValve.pushHandle(0);
+    wtValve.pushHandle(0);
+
+    // 9. HvacAxialFan (casing + impeller + chevron fallback, red) at (13200, 6200)
+    const axialFan = new StandardOdaBitWriter();
+    axialFan.writePipeNodeBase(0, [13200, 6200, 0], 100.0);
+    axialFan.writeRc(0); // v = 0
+    axialFan.pushHandle(0); // h_block
+    axialFan.writeBit(0); // is_schematic
+    axialFan.pushHandle(0); // h_block_3d
+    axialFan.writeString('AXF-800');
+    axialFan.writeString('SA');
+    axialFan.writeString('FAN');
+    axialFan.writeBd(900.0); // width
+    axialFan.writeBd(1100.0); // length
+    axialFan.writeBd(0.0);
+    axialFan.write3Bd(1.0, 0.0, 0.0); // flow_dir
+    axialFan.writeBit(0);
+    axialFan.writeBit(0);
+    axialFan.writeSbl(0);
+    axialFan.writeBd(0.0);
+    axialFan.writeBd(0.0);
+    axialFan.writeBit(0);
+    axialFan.writeBd(0.0);
+    axialFan.writeBd(0.0);
+    axialFan.writeSbl(0);
+    axialFan.writeSbl(0);
+    for (let i = 0; i < 4; i += 1) axialFan.writeBd(0.0);
+    axialFan.write3Bd(0.0, 0.0, 0.0);
+    axialFan.write3Bd(0.0, 0.0, 0.0);
+    axialFan.writeBd(0.0);
+    axialFan.writeBd(0.0);
+    axialFan.writeBit(0);
+
+    // --- G2 Shared-Kernel Derived ---
+    // 10. CircleWall (handle 0x3020, yellow) centered at (3200, 2800), R=1600, clipped at top (3200, 4400) by Opening
+    const circleWall = new StandardOdaBitWriter();
+    circleWall.writeWallBase(180.0, 180.0, 100.0);
+    circleWall.writeRc(0); // v = 0
+    circleWall.write3Bd(3200.0, 2800.0, 0.0);
+    circleWall.writeBd(1600.0);
+
+    const circleOpening = new StandardOdaBitWriter();
+    circleOpening.writeEntityBase(0, { scale: 100.0 });
+    circleOpening.writeRc(0); // OpeningBase ver = 0
+    circleOpening.writeBl(0);
+    circleOpening.writeString('');
+    circleOpening.write3Bd(3200.0, 4400.0, 0.0);
+    circleOpening.pushHandle(0);
+    circleOpening.writeBs(7);
+    for (const d of [3.5, 0.0, 2100.0, 0.0, 360.0, 0.0, 0.0, 0.0, 0.0, 0.0]) {
+      circleOpening.writeBd(d);
+    }
+    circleOpening.writeCurve2d([], false);
+    for (let i = 0; i < 4; i += 1) circleOpening.pushHandle(0);
+    circleOpening.writeBd(0.0);
+    circleOpening.writeBd(0.0);
+    circleOpening.writeRc(0); // Opening v = 0
+    circleOpening.writeBl(0); // sub_type
+    circleOpening.pushHandle(0x3020); // host_wall_id = CircleWall
+    circleOpening.writeSrc(0);
+    circleOpening.write3Bd(3200.0, 4400.0, 0.0); // center at top of circle
+    circleOpening.writeBd(900.0); // width
+    circleOpening.writeBd(0.0); // tangent angle
+    circleOpening.writeRc(0);
+    circleOpening.pushHandle(0);
+    circleOpening.pushHandle(0);
+    circleOpening.writeBd(0.0);
+    circleOpening.writeBd(0.0);
+    circleOpening.writeBd(0.0);
+    circleOpening.writeSrc(0);
+    circleOpening.writeBd(0.0);
+
+    // 11. ArcStair (green) centered at (8200, 2000), R_in=900, R_out=2100, sweep=PI
+    const arcStair = new StandardOdaBitWriter();
+    arcStair.writeEntityBase(0, { scale: 100.0 });
+    arcStair.writeRc(0); // StairBase s_ver = 0
+    arcStair.writeBs(10); // step_count
+    arcStair.writeBd(150.0); // step_height
+    arcStair.writeRc(0); // stair_flags
+    arcStair.writeBd(0.0);
+    arcStair.writeBd(0.0);
+    arcStair.writeBl(0); // stair_mode
+    arcStair.writeBd(0.0);
+    arcStair.writeBd(0.0);
+    arcStair.writeBd(0.0);
+    arcStair.pushHandle(0);
+    arcStair.pushHandle(0);
+    arcStair.writeRc(0); // ArcStair a_ver = 0
+    arcStair.write3Bd(8200.0, 2000.0, 0.0);
+    arcStair.writeBd(900.0);
+    arcStair.writeBd(2100.0);
+    arcStair.writeBd(0.0);
+    arcStair.writeBd(Math.PI);
+
+    // 12. MepPipeFlange (cyan) at (12600, 2800)
+    const pipeFlange = new StandardOdaBitWriter();
+    pipeFlange.writePipeSysBase(0, [0, 0, 1], 100.0);
+    pipeFlange.writeRc(0); // attach_ver
+    pipeFlange.writeRc(0); // fl_ver
+    pipeFlange.write3Bd(12600.0, 2800.0, 0.0);
+    pipeFlange.write3Bd(1.0, 0.0, 0.0);
+    pipeFlange.writeBd(1200.0); // flange_w
+    pipeFlange.writeBd(800.0); // flange_h
+    pipeFlange.writeSrc(0); // shape
+
+    // --- G3 Non-Graphical Shell & Unknown No-Proxy Guard (at ±1e7!) ---
+    // 13. FloorDef at [1e7, 1e7, 0] -> MUST emit 0 primitives and 0 extents pollution!
+    const farFloorDef = new StandardOdaBitWriter();
+    farFloorDef.writeEntityBase(0, { scale: 100.0 });
+    farFloorDef.writeRc(0); // v = 0
+    farFloorDef.writeString('F1_FAR');
+    farFloorDef.writeBd(0.0);
+    farFloorDef.write3Bd(1.0e7, 1.0e7, 0.0);
+    farFloorDef.writeBd(3600.0);
+    farFloorDef.pushHandle(0);
+    farFloorDef.writeBd(120.0);
+    farFloorDef.writeBl(0);
+    farFloorDef.writeBit(1);
+    farFloorDef.write3Bd(1.0e7, 1.0e7, 0.0);
+    farFloorDef.write3Bd(1.001e7, 1.001e7, 0.0);
+
+    // 14. Unregistered unknown class ("CUSTOM_UNKNOWN_PHASE32_TEST") at [-1e7, -1e7, 0] with 0x13-only shell
+    const unknownFar = new StandardOdaBitWriter();
+    unknownFar.writeEntityBase(0, { scale: 100.0 });
+    unknownFar.write3Bd(-1.0e7, -1.0e7, 0.0);
+
+    const r30Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      stdClassesSection(
+        [
+          'RectStair',
+          'DrawingIndex',
+          'NorthThumb',
+          'CutLine',
+          'SectionMark',
+          'HvacTerminal',
+          'HvacDuctValve',
+          'PlumbingValve',
+          'HvacAxialFan',
+          'CircleWall',
+          'Opening',
+          'ArcStair',
+          'MepPipeFlange',
+          'FloorDef',
+        ],
+        ['CUSTOM_UNKNOWN_PHASE32_TEST'],
+      ),
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '6',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'FRAME_BLUE', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'ARCH_GREEN', '70', '0', '62', '3', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'MEP_CYAN', '70', '0', '62', '4', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'MEP_RED', '70', '0', '62', '1', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'WALL_YELLOW', '70', '0', '62', '2', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Blue reference frame [0..15000, 0..10000]
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '0', '11', '15000', '21', '0',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '15000', '20', '0', '11', '15000', '21', '10000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '15000', '20', '10000', '11', '0', '21', '10000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '10000', '11', '0', '21', '0',
+      rectStair.toDxfProxy('3001', 'ARCH_GREEN', 500, shell0x13),
+      drawIdx.toDxfProxy('3002', '0', 501, shell0x13),
+      northThumb.toDxfProxy('3003', '0', 502, shell0x13),
+      cutLine.toDxfProxy('3004', 'ARCH_GREEN', 503, shell0x13),
+      secMark.toDxfProxy('3005', '0', 504, shell0x13),
+      hvacTerm.toDxfProxy('3006', 'MEP_CYAN', 505, shell0x13),
+      ductValve.toDxfProxy('3007', 'MEP_RED', 506, shell0x13),
+      wtValve.toDxfProxy('3008', 'MEP_CYAN', 507, shell0x13),
+      axialFan.toDxfProxy('3009', 'MEP_RED', 508, shell0x13),
+      circleWall.toDxfProxy('3020', 'WALL_YELLOW', 509, shell0x13),
+      circleOpening.toDxfProxy('3021', '0', 510, shell0x13),
+      arcStair.toDxfProxy('3022', 'ARCH_GREEN', 511, shell0x13),
+      pipeFlange.toDxfProxy('3023', 'MEP_CYAN', 512, shell0x13),
+      farFloorDef.toDxfProxy('3024', '0', 513, shell0x13),
+      unknownFar.toDxfProxy('3025', '0', 514, shell0x13),
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r30_standard_oda_full54_g1_g2_g3.dxf', Buffer.from(r30Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r30_standard_oda_full54_g1_g2_g3.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      const bg = { r: 17, g: 19, b: 24 };
+
+      let minX = w;
+      let maxX = -1;
+      let minY = h;
+      let maxY = -1;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (b > 75 && b > r + 45 && b > g + 45) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      const sampleWorld = (wx0: number, wy0: number, wx1: number, wy1: number) => {
+        const px0 = Math.max(0, Math.round(minX + (wx0 / 15000) * (maxX - minX)));
+        const px1 = Math.min(w - 1, Math.round(minX + (wx1 / 15000) * (maxX - minX)));
+        const py0 = Math.max(0, Math.round(minY + (1 - wy1 / 10000) * (maxY - minY)));
+        const py1 = Math.min(h - 1, Math.round(minY + (1 - wy0 / 10000) * (maxY - minY)));
+        let greenCount = 0;
+        let cyanCount = 0;
+        let redCount = 0;
+        let yellowCount = 0;
+        let nonBgCount = 0;
+        for (let y = py0; y <= py1; y += 1) {
+          for (let x = px0; x <= px1; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            if (g > 130 && r < 90 && b < 90) greenCount += 1;
+            if (g > 130 && b > 130 && r < 90) cyanCount += 1;
+            if (r > 130 && g < 85 && b < 85) redCount += 1;
+            if (r > 130 && g > 130 && b < 90) yellowCount += 1;
+            const dist = Math.abs(r - bg.r) + Math.abs(g - bg.g) + Math.abs(b - bg.b);
+            if (dist > 30) nonBgCount += 1;
+          }
+        }
+        return { greenCount, cyanCount, redCount, yellowCount, nonBgCount };
+      };
+
+      return {
+        canvasW: w,
+        canvasH: h,
+        frameW: maxX >= minX ? maxX - minX + 1 : 0,
+        frameH: maxY >= minY ? maxY - minY + 1 : 0,
+        rectStairRegion: sampleWorld(800, 5600, 4000, 9600),
+        indexNorthRegion: sampleWorld(4600, 6000, 8400, 9200),
+        mepCyanRegion: sampleWorld(9500, 5500, 11400, 8900),
+        mepRedRegion: sampleWorld(12300, 5500, 14200, 8900),
+        circleWallIntactBottom: sampleWorld(2200, 800, 4200, 1600),
+        circleWallOpeningGap: sampleWorld(2950, 4150, 3450, 4650),
+        arcStairRegion: sampleWorld(5800, 1800, 10600, 4400),
+        pipeFlangeRegion: sampleWorld(12000, 1800, 13400, 3800),
+      };
+    });
+
+    // 1. Tight zoomToExtents proves G3 FloorDef (1e7) and unknown no-proxy (-1e7) add zero extents pollution.
+    expect(stats.frameW).toBeGreaterThan(stats.canvasW * 0.35);
+    expect(stats.frameH).toBeGreaterThan(stats.canvasH * 0.4);
+
+    // 2. G1 & G2 parametric geometry renders visibly in WebGL2, and CircleWall opening gap stays clipped.
+    expect(stats.rectStairRegion.greenCount).toBeGreaterThan(50);
+    expect(stats.indexNorthRegion.nonBgCount).toBeGreaterThan(50);
+    expect(stats.mepCyanRegion.cyanCount).toBeGreaterThan(30);
+    expect(stats.mepRedRegion.redCount).toBeGreaterThan(30);
+    expect(stats.circleWallIntactBottom.yellowCount).toBeGreaterThan(20);
+    expect(stats.circleWallOpeningGap.yellowCount).toBe(0);
+    expect(stats.arcStairRegion.greenCount).toBeGreaterThan(40);
+    expect(stats.pipeFlangeRegion.cyanCount).toBeGreaterThan(10);
+
+    // 3. Ctrl+F indexes DrawingIndex, HvacDuctValve, and RectStair text cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, 'R30_IDX');
+    await assertSearchHit(page, 'FD-R30');
+    await assertSearchHit(page, '上R30');
     await page.keyboard.press('Escape');
 
     expect(pageErrors).toEqual([]);
