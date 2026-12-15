@@ -4452,10 +4452,7 @@ async fn r24_sheet_cell_text_fits_column_borders_and_v6_to_v7_auto_upgrades() {
 
 #[tokio::test]
 async fn r25_keyhole_xclip_hatch_flag33_multi_island_and_v7_to_v8_auto_upgrade() {
-    assert_eq!(
-        CURRENT_XCF_ENCODER_VERSION, 8,
-        "R25 requires CURRENT_XCF_ENCODER_VERSION == 8 so stale v7 caches auto-upgrade"
-    );
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 8) };
 
     let ident_40 = "40\r\n1.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n\
                     40\r\n0.0\r\n40\r\n1.0\r\n40\r\n0.0\r\n40\r\n0.0\r\n\
@@ -4598,7 +4595,7 @@ async fn r25_keyhole_xclip_hatch_flag33_multi_island_and_v7_to_v8_auto_upgrade()
             serde_json::from_slice(&to_bytes(detail_resp.into_body(), 65536).await.unwrap())
                 .unwrap();
         let ver = detail_json["layouts"][0]["encoderVersion"].as_i64();
-        if ver == Some(8) && !candidate.tris.is_empty() {
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.tris.is_empty() {
             upgraded_scene = Some(candidate);
             upgraded_version = ver;
             break;
@@ -4607,8 +4604,8 @@ async fn r25_keyhole_xclip_hatch_flag33_multi_island_and_v7_to_v8_auto_upgrade()
     }
     assert_eq!(
         upgraded_version,
-        Some(8),
-        "R25 v7 cache must auto-upgrade to v8"
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R25 v7 cache must auto-upgrade to CURRENT_XCF_ENCODER_VERSION"
     );
     let upgraded_search = fetch_layout_search(&app, "doc-r25-stale", "lay-r25-stale").await;
     assert_r25(
@@ -4753,5 +4750,531 @@ async fn r26_mtext_px_world_p_aec_mtext_pipe_fitting_and_18_layouts() {
     assert!(
         pf_lines >= 12,
         "5-port PipeFitting (4 branches + 4 flanges + riser circle) must emit >= 12 LIN0 strokes near (8000,2000), got {pf_lines}"
+    );
+}
+
+#[tokio::test]
+async fn r27_ole2frame_wmfc_emf_aldus_wmf_24bit_dib_upload_and_v8_to_v9_upgrade() {
+    use xcad_core::{
+        LINE_FLAG_ACI7, LINE_FLAG_LITERAL_COLOR, TEXT_FLAG_ACI7, TEXT_FLAG_LITERAL_COLOR,
+        TRI_FLAG_ACI7, TRI_FLAG_LITERAL_COLOR,
+    };
+
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 9) };
+
+    fn build_cfb_v3_single(name: &str, payload: &[u8]) -> Vec<u8> {
+        let sector_size = 512usize;
+        let freese = 0xFFFF_FFFFu32;
+        let eoc = 0xFFFF_FFFEu32;
+        let fatsec = 0xFFFF_FFFDu32;
+        let cutoff = 4096usize;
+        let mut reg_sectors: Vec<[u8; 512]> = Vec::new();
+        let mut fat: Vec<u32> = vec![fatsec, eoc];
+        let (stream_start, mf_start, mf_cnt, root_start, root_size) = if payload.len() < cutoff {
+            let n_mini = payload.len().div_ceil(64).max(1);
+            let mut mini_data = vec![0u8; n_mini * 64];
+            mini_data[..payload.len()].copy_from_slice(payload);
+            let mut mf_bytes = Vec::with_capacity(n_mini * 4);
+            for i in 0..n_mini {
+                let nxt = if i + 1 < n_mini { (i + 1) as u32 } else { eoc };
+                mf_bytes.extend_from_slice(&nxt.to_le_bytes());
+            }
+            let mf_s = (2 + reg_sectors.len()) as u32;
+            let mut mf_sec = [0xFFu8; 512];
+            mf_sec[..mf_bytes.len()].copy_from_slice(&mf_bytes);
+            reg_sectors.push(mf_sec);
+            fat.push(eoc);
+
+            let ms_s = (2 + reg_sectors.len()) as u32;
+            let n_ms = mini_data.len().div_ceil(sector_size);
+            for i in 0..n_ms {
+                let mut sec = [0u8; 512];
+                let s = i * sector_size;
+                let e = (s + sector_size).min(mini_data.len());
+                sec[..e - s].copy_from_slice(&mini_data[s..e]);
+                reg_sectors.push(sec);
+                fat.push(if i + 1 < n_ms {
+                    ms_s + i as u32 + 1
+                } else {
+                    eoc
+                });
+            }
+            (0u32, mf_s, 1u32, ms_s, mini_data.len() as u32)
+        } else {
+            let st = (2 + reg_sectors.len()) as u32;
+            let n_sec = payload.len().div_ceil(sector_size);
+            for i in 0..n_sec {
+                let mut sec = [0u8; 512];
+                let s = i * sector_size;
+                let e = (s + sector_size).min(payload.len());
+                sec[..e - s].copy_from_slice(&payload[s..e]);
+                reg_sectors.push(sec);
+                fat.push(if i + 1 < n_sec {
+                    st + i as u32 + 1
+                } else {
+                    eoc
+                });
+            }
+            (st, eoc, 0u32, eoc, 0u32)
+        };
+
+        let mut hdr = [0u8; 512];
+        hdr[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        hdr[0x18..0x1A].copy_from_slice(&0x003Eu16.to_le_bytes());
+        hdr[0x1A..0x1C].copy_from_slice(&3u16.to_le_bytes());
+        hdr[0x1C..0x1E].copy_from_slice(&0xFFFEu16.to_le_bytes());
+        hdr[0x1E..0x20].copy_from_slice(&9u16.to_le_bytes());
+        hdr[0x20..0x22].copy_from_slice(&6u16.to_le_bytes());
+        hdr[0x2C..0x30].copy_from_slice(&1u32.to_le_bytes());
+        hdr[0x30..0x34].copy_from_slice(&1u32.to_le_bytes());
+        hdr[0x38..0x3C].copy_from_slice(&(cutoff as u32).to_le_bytes());
+        hdr[0x3C..0x40].copy_from_slice(&mf_start.to_le_bytes());
+        hdr[0x40..0x44].copy_from_slice(&mf_cnt.to_le_bytes());
+        hdr[0x44..0x48].copy_from_slice(&eoc.to_le_bytes());
+        hdr[0x4C..0x50].copy_from_slice(&0u32.to_le_bytes());
+        for i in 1..109 {
+            hdr[0x4C + i * 4..0x4C + (i + 1) * 4].copy_from_slice(&freese.to_le_bytes());
+        }
+        let mut fat_sec = [0xFFu8; 512];
+        for (i, &v) in fat.iter().enumerate().take(128) {
+            fat_sec[i * 4..(i + 1) * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut dir_sec = [0u8; 512];
+        let write_entry = |slot: &mut [u8], label: &str, kind: u8, start: u32, size: u32| {
+            let mut u: Vec<u16> = label.encode_utf16().collect();
+            u.push(0);
+            for (i, cu) in u.iter().take(32).enumerate() {
+                slot[i * 2..(i + 1) * 2].copy_from_slice(&cu.to_le_bytes());
+            }
+            slot[0x40..0x42].copy_from_slice(&((u.len() * 2) as u16).to_le_bytes());
+            slot[0x42] = kind;
+            slot[0x43] = 1;
+            slot[0x44..0x48].copy_from_slice(&freese.to_le_bytes());
+            slot[0x48..0x4C].copy_from_slice(&freese.to_le_bytes());
+            slot[0x4C..0x50].copy_from_slice(&freese.to_le_bytes());
+            slot[0x74..0x78].copy_from_slice(&start.to_le_bytes());
+            slot[0x78..0x7C].copy_from_slice(&size.to_le_bytes());
+        };
+        write_entry(&mut dir_sec[0..128], "Root Entry", 5, root_start, root_size);
+        write_entry(
+            &mut dir_sec[128..256],
+            name,
+            2,
+            stream_start,
+            payload.len() as u32,
+        );
+
+        let mut out = Vec::with_capacity((3 + reg_sectors.len()) * 512);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&fat_sec);
+        out.extend_from_slice(&dir_sec);
+        for s in reg_sectors {
+            out.extend_from_slice(&s);
+        }
+        out
+    }
+
+    fn wrap_ole_128b(corners: [[f64; 3]; 4], corner_off: usize, cfb: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 128];
+        b[0..2].copy_from_slice(&0x5580u16.to_le_bytes());
+        for (ci, pt) in corners.iter().enumerate() {
+            let base = corner_off + ci * 24;
+            for (axis, &v) in pt.iter().enumerate() {
+                b[base + axis * 8..base + (axis + 1) * 8].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        b.extend_from_slice(cfb);
+        b
+    }
+
+    fn format_ole2frame_dxf(handle: &str, ul: [f64; 2], lr: [f64; 2], blob: &[u8]) -> String {
+        let mut s = format!(
+            "0\r\nOLE2FRAME\r\n5\r\n{handle}\r\n8\r\n0\r\n70\r\n2\r\n71\r\n2\r\n72\r\n1\r\n\
+             10\r\n{}\r\n20\r\n{}\r\n30\r\n0.0\r\n11\r\n{}\r\n21\r\n{}\r\n31\r\n0.0\r\n90\r\n{}\r\n",
+            ul[0],
+            ul[1],
+            lr[0],
+            lr[1],
+            blob.len()
+        );
+        for chunk in blob.chunks(127) {
+            s.push_str("310\r\n");
+            for &byte in chunk {
+                use std::fmt::Write;
+                let _ = write!(&mut s, "{byte:02X}");
+            }
+            s.push_str("\r\n");
+        }
+        s
+    }
+
+    // 1. Build EMF table (PATCOPY #DCE6F1 header + #000000 grid + UTF-16LE "OLE设备清单" / "R27_TABLE_OK")
+    //    wrapped inside 2-chunk "WMFC" WMF container.
+    let mut emf_recs: Vec<Vec<u8>> = Vec::new();
+    let push_emf = |recs: &mut Vec<Vec<u8>>, rtype: u32, payload: &[u8]| {
+        let padded = (8 + payload.len()).div_ceil(4) * 4;
+        let mut r = vec![0u8; padded];
+        r[0..4].copy_from_slice(&rtype.to_le_bytes());
+        r[4..8].copy_from_slice(&(padded as u32).to_le_bytes());
+        r[8..8 + payload.len()].copy_from_slice(payload);
+        recs.push(r);
+    };
+    let mut b_pay = Vec::new();
+    b_pay.extend_from_slice(&1u32.to_le_bytes());
+    b_pay.extend_from_slice(&0u32.to_le_bytes());
+    b_pay.extend_from_slice(&0x00F1_E6DCu32.to_le_bytes()); // #DCE6F1
+    b_pay.extend_from_slice(&0u32.to_le_bytes());
+    push_emf(&mut emf_recs, 39, &b_pay);
+    push_emf(&mut emf_recs, 37, &1u32.to_le_bytes());
+    let mut blt = vec![0u8; 92];
+    blt[24..28].copy_from_slice(&400i32.to_le_bytes());
+    blt[28..32].copy_from_slice(&50i32.to_le_bytes());
+    blt[32..36].copy_from_slice(&0x00F0_0021u32.to_le_bytes()); // PATCOPY
+    push_emf(&mut emf_recs, 76, &blt);
+    let mut p_pay = Vec::new();
+    p_pay.extend_from_slice(&2u32.to_le_bytes());
+    p_pay.extend_from_slice(&0u32.to_le_bytes());
+    p_pay.extend_from_slice(&1i32.to_le_bytes());
+    p_pay.extend_from_slice(&0i32.to_le_bytes());
+    p_pay.extend_from_slice(&0u32.to_le_bytes());
+    push_emf(&mut emf_recs, 38, &p_pay);
+    push_emf(&mut emf_recs, 37, &2u32.to_le_bytes());
+    push_emf(&mut emf_recs, 37, &0x8000_0005u32.to_le_bytes());
+    let mut rect_p = Vec::new();
+    for v in [0i32, 0, 400, 200] {
+        rect_p.extend_from_slice(&v.to_le_bytes());
+    }
+    push_emf(&mut emf_recs, 43, &rect_p);
+    let mut f_pay = vec![0u8; 96];
+    f_pay[0..4].copy_from_slice(&3u32.to_le_bytes());
+    f_pay[4..8].copy_from_slice(&(-20i32).to_le_bytes());
+    f_pay[20..24].copy_from_slice(&400i32.to_le_bytes());
+    f_pay[27] = 134;
+    for (i, cu) in "SimSun".encode_utf16().enumerate() {
+        f_pay[32 + i * 2..32 + (i + 1) * 2].copy_from_slice(&cu.to_le_bytes());
+    }
+    push_emf(&mut emf_recs, 82, &f_pay);
+    push_emf(&mut emf_recs, 37, &3u32.to_le_bytes());
+    push_emf(&mut emf_recs, 24, &0u32.to_le_bytes());
+    for (x, y, txt) in [(20i32, 12i32, "OLE设备清单"), (20, 80, "R27_TABLE_OK")] {
+        let u: Vec<u16> = txt.encode_utf16().collect();
+        let mut tp = vec![0u8; 68 + u.len() * 2];
+        tp[28..32].copy_from_slice(&x.to_le_bytes());
+        tp[32..36].copy_from_slice(&y.to_le_bytes());
+        tp[36..40].copy_from_slice(&(u.len() as u32).to_le_bytes());
+        tp[40..44].copy_from_slice(&76u32.to_le_bytes());
+        for (i, cu) in u.iter().enumerate() {
+            tp[68 + i * 2..68 + (i + 1) * 2].copy_from_slice(&cu.to_le_bytes());
+        }
+        push_emf(&mut emf_recs, 84, &tp);
+    }
+    let mut eof_p = vec![0u8; 12];
+    eof_p[8..12].copy_from_slice(&20u32.to_le_bytes());
+    push_emf(&mut emf_recs, 14, &eof_p);
+    let emf_body_len: usize = emf_recs.iter().map(Vec::len).sum();
+    let mut emf_bytes = vec![0u8; 88];
+    emf_bytes[0..4].copy_from_slice(&1u32.to_le_bytes());
+    emf_bytes[4..8].copy_from_slice(&88u32.to_le_bytes());
+    emf_bytes[16..20].copy_from_slice(&400i32.to_le_bytes());
+    emf_bytes[20..24].copy_from_slice(&200i32.to_le_bytes());
+    emf_bytes[40..44].copy_from_slice(&0x464D_4520u32.to_le_bytes());
+    emf_bytes[44..48].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+    emf_bytes[48..52].copy_from_slice(&((88 + emf_body_len) as u32).to_le_bytes());
+    emf_bytes[52..56].copy_from_slice(&((1 + emf_recs.len()) as u32).to_le_bytes());
+    emf_bytes[56..58].copy_from_slice(&8u16.to_le_bytes());
+    for r in emf_recs {
+        emf_bytes.extend_from_slice(&r);
+    }
+    // Wrap EMF across 3 [MS-WMF] 2.3.6.14 WMFC escape records (CurrentRecordSize at 32, TOTAL size at 40)
+    let c1 = emf_bytes.len() / 3;
+    let c2 = (emf_bytes.len() * 2) / 3;
+    let wmfc_chunks = [&emf_bytes[..c1], &emf_bytes[c1..c2], &emf_bytes[c2..]];
+    let mut wmfc_recs = Vec::new();
+    let mut consumed = 0usize;
+    for ch in wmfc_chunks {
+        consumed += ch.len();
+        let rem = emf_bytes.len().saturating_sub(consumed);
+        let padded_len = ch.len() + (ch.len() & 1);
+        let rb = 44 + padded_len;
+        let mut r = vec![0u8; rb];
+        r[0..4].copy_from_slice(&((rb / 2) as u32).to_le_bytes());
+        r[4..6].copy_from_slice(&0x0626u16.to_le_bytes());
+        r[6..8].copy_from_slice(&0x000Fu16.to_le_bytes());
+        r[8..10].copy_from_slice(&((34 + ch.len()) as u16).to_le_bytes());
+        r[10..14].copy_from_slice(&0x4346_4D57u32.to_le_bytes());
+        r[14..18].copy_from_slice(&1u32.to_le_bytes());
+        r[18..22].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+        r[28..32].copy_from_slice(&(wmfc_chunks.len() as u32).to_le_bytes());
+        r[32..36].copy_from_slice(&(ch.len() as u32).to_le_bytes()); // CurrentRecordSize
+        r[36..40].copy_from_slice(&(rem as u32).to_le_bytes()); // RemainingBytes
+        r[40..44].copy_from_slice(&(emf_bytes.len() as u32).to_le_bytes()); // EnhancedMetafileDataSize (TOTAL)
+        r[44..44 + ch.len()].copy_from_slice(ch);
+        wmfc_recs.push(r);
+    }
+    wmfc_recs.push(vec![3, 0, 0, 0, 0, 0]);
+    let w_body: usize = wmfc_recs.iter().map(Vec::len).sum();
+    let mut wmfc_wmf = Vec::with_capacity(18 + w_body);
+    wmfc_wmf.extend_from_slice(&1u16.to_le_bytes());
+    wmfc_wmf.extend_from_slice(&9u16.to_le_bytes());
+    wmfc_wmf.extend_from_slice(&0x0300u16.to_le_bytes());
+    wmfc_wmf.extend_from_slice(&(((18 + w_body) / 2) as u32).to_le_bytes());
+    wmfc_wmf.extend_from_slice(&0u16.to_le_bytes());
+    wmfc_wmf.extend_from_slice(&(((18 + w_body) / 2) as u32).to_le_bytes());
+    wmfc_wmf.extend_from_slice(&0u16.to_le_bytes());
+    for r in wmfc_recs {
+        wmfc_wmf.extend_from_slice(&r);
+    }
+    let ole1_corners = [
+        [0.0, 200.0, 0.0],
+        [400.0, 200.0, 0.0],
+        [400.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0],
+    ];
+    let ole1_blob = wrap_ole_128b(
+        ole1_corners,
+        0x02,
+        &build_cfb_v3_single("CONTENTS", &wmfc_wmf),
+    );
+
+    // 2. Build headerless 24-bit orange DIB (32x24) inside CFB v3 with 0x10-aligned 128B header.
+    let stride = (32usize * 3).div_ceil(4) * 4;
+    let img_sz = stride * 24;
+    let mut dib24 = Vec::with_capacity(40 + img_sz);
+    dib24.extend_from_slice(&40u32.to_le_bytes());
+    dib24.extend_from_slice(&32i32.to_le_bytes());
+    dib24.extend_from_slice(&24i32.to_le_bytes());
+    dib24.extend_from_slice(&1u16.to_le_bytes());
+    dib24.extend_from_slice(&24u16.to_le_bytes());
+    dib24.extend_from_slice(&0u32.to_le_bytes());
+    dib24.extend_from_slice(&(img_sz as u32).to_le_bytes());
+    dib24.extend_from_slice(&2835i32.to_le_bytes());
+    dib24.extend_from_slice(&2835i32.to_le_bytes());
+    dib24.extend_from_slice(&0u32.to_le_bytes());
+    dib24.extend_from_slice(&0u32.to_le_bytes());
+    for _ in 0..24 {
+        let mut row = vec![0u8; stride];
+        for x in 0..32 {
+            row[x * 3] = 20; // B
+            row[x * 3 + 1] = 120; // G
+            row[x * 3 + 2] = 240; // R
+        }
+        dib24.extend_from_slice(&row);
+    }
+    let ole2_corners = [
+        [450.0, 200.0, 0.0],
+        [650.0, 200.0, 0.0],
+        [650.0, 0.0, 0.0],
+        [450.0, 0.0, 0.0],
+    ];
+    let ole2_blob = wrap_ole_128b(ole2_corners, 0x10, &build_cfb_v3_single("CONTENTS", &dib24));
+
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1024\r\n0\r\nENDSEC\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         {}\
+         {}\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n",
+        format_ole2frame_dxf("2701", [0.0, 200.0], [400.0, 0.0], &ole1_blob),
+        format_ole2frame_dxf("2702", [450.0, 200.0], [650.0, 0.0], &ole2_blob),
+    );
+
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    let assert_r27_scene = |scene: &XcfScene, search: &XcfScene, expected_hash: u64, tag: &str| {
+        assert!(
+            scene.tris.iter().any(|t| {
+                t.rgba == [255, 255, 255, 255]
+                    && (unpack_order_flags(t.order_and_flags) & TRI_FLAG_LITERAL_COLOR) != 0
+                    && (unpack_order_flags(t.order_and_flags) & TRI_FLAG_ACI7) == 0
+            }),
+            "{tag}: white paper backing TRI0 must set Bit-7 LITERAL_COLOR and clear ACI7"
+        );
+        assert!(
+            scene.tris.iter().any(|t| {
+                t.rgba == [0xDC, 0xE6, 0xF1, 255]
+                    && (unpack_order_flags(t.order_and_flags) & TRI_FLAG_LITERAL_COLOR) != 0
+            }),
+            "{tag}: PATCOPY header shading TRI0 must preserve exact #DCE6F1 literal color"
+        );
+        assert!(
+            !scene.lines.is_empty()
+                && scene.lines.iter().all(|l| {
+                    let fl = unpack_order_flags(l.order_and_flags);
+                    (fl & LINE_FLAG_LITERAL_COLOR) != 0 && (fl & LINE_FLAG_ACI7) == 0
+                }),
+            "{tag}: OLE gridlines must set LINE_FLAG_LITERAL_COLOR and never LINE_FLAG_ACI7"
+        );
+        assert!(
+            !scene.texts.is_empty()
+                && scene.texts.iter().all(|t| {
+                    let fl = unpack_order_flags(t.order_and_flags);
+                    (fl & TEXT_FLAG_LITERAL_COLOR) != 0 && (fl & TEXT_FLAG_ACI7) == 0
+                }),
+            "{tag}: OLE TXT0 runs must set TEXT_FLAG_LITERAL_COLOR and never TEXT_FLAG_ACI7"
+        );
+        let srh_texts: Vec<String> = search
+            .search_runs
+            .iter()
+            .map(|r| run_text(search, r).to_string())
+            .collect();
+        assert!(
+            srh_texts.iter().any(|s| s.contains("OLE设备清单")),
+            "{tag}: SRH0 must contain CJK OLE text: {srh_texts:?}"
+        );
+        assert!(
+            srh_texts.iter().any(|s| s.contains("R27_TABLE_OK")),
+            "{tag}: SRH0 must contain ASCII OLE text: {srh_texts:?}"
+        );
+        assert_eq!(scene.images.len(), 1, "{tag}: expected 1 embedded DIB IMG0");
+        assert_eq!(
+            scene.images[0].asset_hash64, expected_hash,
+            "{tag}: IMG0 asset_hash64 must match persisted VolumeKind::RASTER binding"
+        );
+    };
+
+    // 1. Fresh HTTP upload path
+    let up = upload_dxf(&app, "r27_ole2frame.dxf", &dxf).await;
+    let detail_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/{}", up.doc_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail_resp.status(), StatusCode::OK);
+    let detail_json: Value =
+        serde_json::from_slice(&to_bytes(detail_resp.into_body(), 131_072).await.unwrap()).unwrap();
+    assert_eq!(
+        detail_json["missingImages"].as_array().map(Vec::len),
+        Some(0),
+        "R27 upload must have missingImages == []"
+    );
+    let bindings = detail_json["rasterBindings"]
+        .as_object()
+        .expect("rasterBindings map");
+    assert_eq!(
+        bindings.len(),
+        1,
+        "expected 1 auto-persisted OLE DIB binding"
+    );
+    let hash_hex = bindings
+        .values()
+        .next()
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hash_u64 = u64::from_str_radix(&hash_hex, 16).unwrap();
+
+    // Fetch embedded BMP via authorized /images/:hash endpoint
+    let img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/{}/images/{hash_hex}", up.doc_id))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(img_resp.status(), StatusCode::OK);
+    let img_bytes = to_bytes(img_resp.into_body(), 262_144).await.unwrap();
+    assert!(
+        img_bytes.starts_with(b"BM"),
+        "persisted embedded OLE DIB must serve valid BMP bytes"
+    );
+
+    let fresh_scene = fetch_layout_xcf(&app, &up.doc_id, &up.layouts[0].0).await;
+    let fresh_search = fetch_layout_search(&app, &up.doc_id, &up.layouts[0].0).await;
+    assert_r27_scene(&fresh_scene, &fresh_search, hash_u64, "R27 fresh upload");
+
+    // 2. Stale v8 -> v9 background auto-upgrade path (with ZERO pre-bound raster refs!)
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r27-stale-v8",
+        "rev-r27-stale-v8",
+        "lay-r27-stale-v8",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r27-stale-v8", 8)
+            .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_version = None;
+    let mut upgraded_hash = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r27-stale-v8", "lay-r27-stale-v8").await;
+        let d_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r27-stale-v8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let d_json: Value =
+            serde_json::from_slice(&to_bytes(d_resp.into_body(), 131_072).await.unwrap()).unwrap();
+        let ver = d_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.images.is_empty() {
+            assert_eq!(
+                d_json["missingImages"].as_array().map(Vec::len),
+                Some(0),
+                "R27 v8->v9 upgraded revision must have missingImages == []"
+            );
+            let h_hex = d_json["rasterBindings"]
+                .as_object()
+                .and_then(|m| m.values().next())
+                .and_then(Value::as_str)
+                .expect("R27 v8->v9 must bind embedded raster ref")
+                .to_string();
+            upgraded_hash = Some((h_hex.clone(), u64::from_str_radix(&h_hex, 16).unwrap()));
+            upgraded_scene = Some(candidate);
+            upgraded_version = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        upgraded_version,
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R27 v8 cache must auto-upgrade to v9"
+    );
+    let (up_hex, up_hash) = upgraded_hash.expect("upgraded raster hash");
+    let up_img_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/doc-r27-stale-v8/images/{up_hex}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        up_img_resp.status(),
+        StatusCode::OK,
+        "v8->v9 upgraded revision must serve auto-persisted OLE BMP via /images/:hash"
+    );
+    let upgraded_search = fetch_layout_search(&app, "doc-r27-stale-v8", "lay-r27-stale-v8").await;
+    assert_r27_scene(
+        &upgraded_scene.unwrap(),
+        &upgraded_search,
+        up_hash,
+        "R27 v8->v9 auto-upgrade",
     );
 }

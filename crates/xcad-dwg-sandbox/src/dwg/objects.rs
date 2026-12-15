@@ -47,6 +47,7 @@ pub enum DwgObjectKind {
     Hatch,
     Wipeout,
     Image,
+    Ole2Frame,
     AcadTable,
     ProxyEntity,
     CustomEntity(String),
@@ -112,6 +113,7 @@ impl DwgObjectKind {
                 | Self::Hatch
                 | Self::Wipeout
                 | Self::Image
+                | Self::Ole2Frame
                 | Self::AcadTable
                 | Self::ProxyEntity
                 | Self::CustomEntity(_)
@@ -706,6 +708,7 @@ pub fn resolve_object_kind(raw_type: u16, classes: &[DwgClassDef]) -> DwgObjectK
         65 => DwgObjectKind::Vport,
         66 => DwgObjectKind::AppIdControl,
         67 => DwgObjectKind::AppId,
+        74 => DwgObjectKind::Ole2Frame,
         77 => DwgObjectKind::LwPolyline,
         78 => DwgObjectKind::Hatch,
         79 => DwgObjectKind::Xrecord,
@@ -728,6 +731,7 @@ pub fn resolve_object_kind(raw_type: u16, classes: &[DwgClassDef]) -> DwgObjectK
                 "WIPEOUT" => DwgObjectKind::Wipeout,
                 "IMAGE" => DwgObjectKind::Image,
                 "IMAGEDEF" => DwgObjectKind::ImageDef,
+                "OLE2FRAME" => DwgObjectKind::Ole2Frame,
                 "SPATIAL_FILTER" => DwgObjectKind::SpatialFilter,
                 "ACAD_TABLE" => DwgObjectKind::AcadTable,
                 "ACAD_PROXY_ENTITY" => DwgObjectKind::ProxyEntity,
@@ -771,7 +775,9 @@ fn raw_type_has_r2007_strings(raw_type: u16) -> bool {
                 | 71
                 | 72
                 | 73
-                | 74
+                // Note: type 74 (`OLE2FRAME`) carries no `TU` string fields in its entity body and
+                // terminates with `unknown: RC = 0x03` (LSB 1), so probing a string stream at
+                // `bitsize - 1` would falsely truncate the binary OLE payload.
                 | 78
                 | 79
                 | 81
@@ -917,26 +923,28 @@ fn open_object_frame_inner<'a>(
 
     let hdl_dat = DwgBitReader::with_bit_range_u64(body, bitsize_u64, total_bits_u64);
 
-    let (str_dat, data_end_bit_u64) =
-        if release.is_r2007_plus() && raw_type_has_r2007_strings(raw_type) && bitsize_u64 > 0 {
-            let (has_str, s_start, s_end) =
-                locate_r2007_string_stream_u64(body, bitsize_u64, false);
-            if has_str {
-                let s_start_clamped = s_start.min(bitsize_u64);
-                (
-                    Some(DwgBitReader::with_bit_range_u64(
-                        body,
-                        s_start_clamped,
-                        s_end.min(bitsize_u64),
-                    )),
+    let (str_dat, data_end_bit_u64) = if release.is_r2007_plus()
+        && kind != DwgObjectKind::Ole2Frame
+        && raw_type_has_r2007_strings(raw_type)
+        && bitsize_u64 > 0
+    {
+        let (has_str, s_start, s_end) = locate_r2007_string_stream_u64(body, bitsize_u64, false);
+        if has_str {
+            let s_start_clamped = s_start.min(bitsize_u64);
+            (
+                Some(DwgBitReader::with_bit_range_u64(
+                    body,
                     s_start_clamped,
-                )
-            } else {
-                (None, bitsize_u64)
-            }
+                    s_end.min(bitsize_u64),
+                )),
+                s_start_clamped,
+            )
         } else {
             (None, bitsize_u64)
-        };
+        }
+    } else {
+        (None, bitsize_u64)
+    };
 
     // Bound `dat` to the numeric data end so truncated payloads cannot read into
     // trailing string-stream or handle-stream bits.

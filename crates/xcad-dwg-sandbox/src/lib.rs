@@ -5,6 +5,7 @@ pub mod aec;
 pub mod dwg;
 pub mod dxf;
 pub mod ir;
+pub mod ole;
 pub mod proxy_graphics;
 pub mod shx;
 pub mod sniff;
@@ -27,10 +28,11 @@ pub use dxf::{encoding_from_dwgcodepage, parse_dxf_bytes};
 pub use encoding_rs::Encoding;
 pub use ir::{
     chain_hatch_loop_edges, chain_hatch_loop_multi_cycles, unwrap_keyhole_spatial_filter, CadBlock,
-    CadColor, CadCustomEntity, CadDocument, CadEntity, CadEntityCommon, CadEntityKind,
-    CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLayoutMeta, CadLinetype,
-    CadLinetypeElement, CadLineweight, CadMTextLineSpacing, CadPolylineVertex, CadRasterImage,
-    CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta, CadViewport, SandboxError,
+    CadColor, CadCustomEntity, CadDocument, CadEmbeddedRaster, CadEntity, CadEntityCommon,
+    CadEntityKind, CadHatchDefLine, CadHatchLoop, CadLayer, CadLayout, CadLayoutMeta, CadLinetype,
+    CadLinetypeElement, CadLineweight, CadMTextLineSpacing, CadOle2Frame, CadOleText,
+    CadPolylineVertex, CadRasterImage, CadTextStyle, CadTextStyleFontFlags, CadTextStyleMeta,
+    CadViewport, SandboxError,
 };
 pub use proxy_graphics::{
     expand_custom_proxies_fallback, ProxyGraphicsDecoder, ProxyGraphicsOutput,

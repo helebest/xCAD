@@ -142,6 +142,7 @@ export {
   DELTA_L_MIN,
   TEXT_VERTEX_STRIDE,
   packLayerAndAtlasPage,
+  resolveSceneColorCpu,
 } from './shaders.js';
 export {
   SharedGpuContext,
@@ -195,7 +196,10 @@ export {
 } from './viewer.js';
 export {
   LAYOUT_FLAG_UCSICON_OFF,
+  LINE_FLAG_LITERAL_COLOR,
   SharedXcfWorkerBridge,
+  TEXT_FLAG_LITERAL_COLOR,
+  TRI_FLAG_LITERAL_COLOR,
   makeSceneKey,
   type SearchIndexSummary,
   type TextSearchMatch,

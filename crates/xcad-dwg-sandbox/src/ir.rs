@@ -235,6 +235,8 @@ pub struct CadEntityCommon {
     /// Optional `(pattern_scale, pattern_angle_rad)` carried for non-solid `HATCH` entities
     /// that lack inline `DefLine`s and require predefined `.pat` library resolution.
     pub hatch_pattern_transform: Option<(f64, f64)>,
+    /// When `true`, emit `XCF1` Bit-7 `LITERAL_COLOR` (`0x80`) and bypass theme ACI-7/contrast transforms.
+    pub literal_color: bool,
 }
 
 impl Default for CadEntityCommon {
@@ -255,6 +257,7 @@ impl Default for CadEntityCommon {
             owner_handle: None,
             layout_name: String::new(),
             hatch_pattern_transform: None,
+            literal_color: false,
         }
     }
 }
@@ -1325,6 +1328,47 @@ pub struct CadRasterImage {
     pub clip_verts: Vec<[f64; 2]>,
 }
 
+/// Embedded raster image extracted from an `OLE2FRAME` compound container or metafile record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CadEmbeddedRaster {
+    pub synthetic_imagedef_handle: u64,
+    pub virtual_name: String,
+    pub raw_bytes: Vec<u8>,
+}
+
+/// Searchable TrueType text run extracted from an `OLE2FRAME` metafile (`EXTTEXTOUTW`/`EXTTEXTOUTA`/`META_TEXTOUT`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CadOleText {
+    pub ins_pt: [f64; 3],
+    pub height: f64,
+    pub rotation_rad: f64,
+    pub width_factor: f64,
+    pub horiz_align: u16,
+    pub vert_align: u16,
+    pub text: String,
+    pub font_family: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub rgba: [u8; 4],
+}
+
+/// Decoded `OLE2FRAME` vector, text, and embedded raster payload mapped into CAD world space.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CadOle2Frame {
+    /// Four WCS frame corners `[UL, UR, LR, LL]`.
+    pub corners: [[f64; 3]; 4],
+    /// Whether vector fills, strokes, or text were decoded (triggers `#FFFFFF` paper backing quad).
+    pub has_vector_content: bool,
+    /// Decoded vector fills and strokes (all carrying `literal_color = true`).
+    pub vector_entities: Vec<CadEntity>,
+    /// Decoded TrueType text runs (all rendered with `TEXT_FLAG_LITERAL_COLOR` + `SRH0`/`CHR0`).
+    pub texts: Vec<CadOleText>,
+    /// Decoded embedded raster placements mapped to sub-quads or the full OLE frame.
+    pub raster_images: Vec<CadRasterImage>,
+    /// `true` when decoding produced at least one vector primitive, text run, or embedded raster.
+    pub decoded_ok: bool,
+}
+
 /// Normalized geometry variants across DWG and DXF.
 #[derive(Clone, Debug, PartialEq)]
 pub enum CadEntityKind {
@@ -1423,6 +1467,7 @@ pub enum CadEntityKind {
     },
     CustomProxy(CadCustomEntity),
     RasterImage(CadRasterImage),
+    Ole2Frame(CadOle2Frame),
 }
 
 /// Applies AutoCAD user-defined `HATCH` synthesis & `double_flag` perpendicular line expansion
@@ -1748,6 +1793,8 @@ pub struct CadDocument {
     /// Handles of custom AEC single-line text entities whose height is defined in `1.0 em`
     /// rather than TrueType Cap-Height (`upm / capHeight`).
     pub em_height_text_handles: BTreeSet<u64>,
+    /// Embedded raster images extracted from `OLE2FRAME` payloads, ready for `VolumeKind::RASTER` persistence.
+    pub embedded_rasters: Vec<CadEmbeddedRaster>,
 }
 
 impl CadDocument {
@@ -1775,6 +1822,7 @@ impl CadDocument {
             style_font_flags: BTreeMap::new(),
             mtext_line_spacing: BTreeMap::new(),
             em_height_text_handles: BTreeSet::new(),
+            embedded_rasters: Vec::new(),
         }
     }
 

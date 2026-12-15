@@ -8480,3 +8480,244 @@ fn r26_mtext_px_world_p_indent_tabs_aec_mtext_baseline_line_gap_and_pipe_fitting
         y0 - y1
     );
 }
+
+#[test]
+fn r27_ole2frame_literal_color_draw_order_affine_and_embedded_raster() {
+    use std::collections::HashMap;
+    use xcad_core::{
+        unpack_draw_order, LINE_FLAG_ACI7, LINE_FLAG_LITERAL_COLOR, TEXT_FLAG_ACI7,
+        TEXT_FLAG_LITERAL_COLOR, TRI_FLAG_ACI7, TRI_FLAG_LITERAL_COLOR,
+    };
+    use xcad_dwg_sandbox::{CadColor, CadOle2Frame, CadOleText, CadRasterImage};
+    use xcad_vectorizer::{
+        collect_referenced_rasters, vectorize_document_bundles, VectorizeOptions,
+    };
+
+    let mut doc = CadDocument::new("dxf");
+    let synth_handle = 0x8000_0000_0270_0000u64;
+    doc.image_defs
+        .insert(synth_handle, "ole_embed_0000000000000270_0.bmp".to_string());
+
+    let ole_vec = CadOle2Frame {
+        corners: [
+            [100.0, 200.0, 0.0],
+            [300.0, 200.0, 0.0],
+            [300.0, 100.0, 0.0],
+            [100.0, 100.0, 0.0],
+        ],
+        has_vector_content: true,
+        vector_entities: vec![
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 0x2701,
+                    color: CadColor::TrueColor([0xDC, 0xE6, 0xF1]),
+                    literal_color: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Hatch {
+                    is_solid: true,
+                    hatch_style: 0,
+                    elevation: 0.0,
+                    pattern_name: "SOLID".to_string(),
+                    loops: vec![CadHatchLoop {
+                        closed: true,
+                        vertices: vec![
+                            CadPolylineVertex {
+                                x: 100.0,
+                                y: 200.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 300.0,
+                                y: 200.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 300.0,
+                                y: 170.0,
+                                bulge: 0.0,
+                            },
+                            CadPolylineVertex {
+                                x: 100.0,
+                                y: 170.0,
+                                bulge: 0.0,
+                            },
+                        ],
+                    }],
+                    def_lines: Vec::new(),
+                },
+            },
+            CadEntity {
+                common: CadEntityCommon {
+                    handle: 0x2701,
+                    color: CadColor::TrueColor([0, 0, 0]),
+                    literal_color: true,
+                    ..CadEntityCommon::default()
+                },
+                kind: CadEntityKind::Line {
+                    start: [100.0, 170.0, 0.0],
+                    end: [300.0, 170.0, 0.0],
+                },
+            },
+        ],
+        texts: vec![
+            CadOleText {
+                ins_pt: [110.0, 190.0, 0.0],
+                height: 12.0,
+                rotation_rad: 0.0,
+                width_factor: 1.0,
+                horiz_align: 0,
+                vert_align: 3,
+                text: "OLE设备清单".to_string(),
+                font_family: "SimSun".to_string(),
+                bold: false,
+                italic: false,
+                rgba: [0, 0, 0, 255],
+            },
+            CadOleText {
+                ins_pt: [110.0, 150.0, 0.0],
+                height: 12.0,
+                rotation_rad: 0.0,
+                width_factor: 1.0,
+                horiz_align: 0,
+                vert_align: 3,
+                text: "RAW_%%d_%%u_LITERAL".to_string(),
+                font_family: "Arial".to_string(),
+                bold: false,
+                italic: false,
+                rgba: [0, 0, 0, 255],
+            },
+        ],
+        raster_images: Vec::new(),
+        decoded_ok: true,
+    };
+
+    let ole_bmp = CadOle2Frame {
+        corners: [
+            [350.0, 200.0, 0.0],
+            [450.0, 200.0, 0.0],
+            [450.0, 100.0, 0.0],
+            [350.0, 100.0, 0.0],
+        ],
+        has_vector_content: false,
+        vector_entities: Vec::new(),
+        texts: Vec::new(),
+        raster_images: vec![CadRasterImage {
+            ins_pt: [350.0, 100.0, 0.0],
+            u_vec: [100.0 / 32.0, 0.0, 0.0],
+            v_vec: [0.0, 100.0 / 32.0, 0.0],
+            image_size: [32.0, 32.0],
+            imagedef_handle: synth_handle,
+            display_flags: 3,
+            clipping_enabled: false,
+            clip_boundary_type: 1,
+            clip_inverted: false,
+            fade: 0,
+            clip_verts: Vec::new(),
+        }],
+        decoded_ok: true,
+    };
+
+    doc.layouts.push(CadLayout {
+        name: "Model".to_string(),
+        block_name: "*Model_Space".to_string(),
+        is_paper: false,
+        tab_order: 0,
+        entities: vec![
+            make_entity(0x2701, CadEntityKind::Ole2Frame(ole_vec)),
+            make_entity(0x2702, CadEntityKind::Ole2Frame(ole_bmp)),
+        ],
+    });
+
+    let expected_rasters = collect_referenced_rasters(&doc);
+    assert_eq!(
+        expected_rasters,
+        vec!["ole_embed_0000000000000270_0.bmp".to_string()]
+    );
+    let mut raster_hashes = HashMap::new();
+    raster_hashes.insert(
+        "ole_embed_0000000000000270_0.bmp".to_string(),
+        0x1234_5678_9ABC_DEF0,
+    );
+
+    let bundles = vectorize_document_bundles(
+        &doc,
+        &VectorizeOptions {
+            progressive_threshold_prims: usize::MAX,
+            raster_hashes,
+        },
+    )
+    .expect("R27 OLE2FRAME vectorize");
+    let scene = &bundles[0].primary_scene;
+    let search = &bundles[0].search_scene;
+
+    // 1. White paper backing + PATCOPY shading carry TRI_FLAG_LITERAL_COLOR and NEVER TRI_FLAG_ACI7.
+    let mut white_order = None;
+    let mut shade_order = None;
+    for t in &scene.tris {
+        let fl = unpack_order_flags(t.order_and_flags);
+        assert_ne!(
+            fl & TRI_FLAG_LITERAL_COLOR,
+            0,
+            "OLE tri must set Bit-7 LITERAL_COLOR"
+        );
+        assert_eq!(
+            fl & TRI_FLAG_ACI7,
+            0,
+            "OLE tri must NEVER set TRI_FLAG_ACI7"
+        );
+        if t.rgba == [255, 255, 255, 255] {
+            white_order = Some(unpack_draw_order(t.order_and_flags));
+        } else if t.rgba == [0xDC, 0xE6, 0xF1, 255] {
+            shade_order = Some(unpack_draw_order(t.order_and_flags));
+        }
+    }
+    let w_ord = white_order.expect("white paper backing TRI0 must exist");
+    let s_ord = shade_order.expect("PATCOPY shading TRI0 must exist");
+    assert!(
+        w_ord < s_ord,
+        "white paper backing ({w_ord}) must draw strictly before shading ({s_ord})"
+    );
+
+    // 2. Gridline stroke carries LINE_FLAG_LITERAL_COLOR and draws after shading.
+    assert!(!scene.lines.is_empty());
+    let l_fl = unpack_order_flags(scene.lines[0].order_and_flags);
+    assert_ne!(l_fl & LINE_FLAG_LITERAL_COLOR, 0);
+    assert_eq!(l_fl & LINE_FLAG_ACI7, 0);
+    assert!(s_ord < unpack_draw_order(scene.lines[0].order_and_flags));
+
+    // 3. OLE text carries TEXT_FLAG_LITERAL_COLOR, exact black RGBA, and is indexed in SRH0.
+    assert!(!scene.texts.is_empty(), "OLE text must emit TXT0");
+    for txt in &scene.texts {
+        let fl = unpack_order_flags(txt.order_and_flags);
+        assert_ne!(
+            fl & TEXT_FLAG_LITERAL_COLOR,
+            0,
+            "OLE TXT0 must set Bit-7 LITERAL_COLOR"
+        );
+        assert_eq!(
+            fl & TEXT_FLAG_ACI7,
+            0,
+            "OLE TXT0 must NEVER set TEXT_FLAG_ACI7"
+        );
+        assert_eq!(txt.rgba, [0, 0, 0, 255]);
+    }
+    assert!(
+        search.search_runs.iter().any(|r| {
+            let s = &search.strings[r.text_off as usize..(r.text_off + r.text_len) as usize];
+            std::str::from_utf8(s).is_ok_and(|t| t.contains("OLE设备清单"))
+        }),
+        "OLE text must be searchable in SRH0"
+    );
+    assert!(
+        search.search_runs.iter().any(|r| {
+            let s = &search.strings[r.text_off as usize..(r.text_off + r.text_len) as usize];
+            std::str::from_utf8(s).is_ok_and(|t| t == "RAW_%%d_%%u_LITERAL")
+        }),
+        "GDI literal OLE text must NOT interpret CAD %%d / %%u control codes"
+    );
+
+    // 4. Embedded raster emits IMG0 with exact bound asset_hash64.
+    assert_eq!(scene.images.len(), 1);
+    assert_eq!(scene.images[0].asset_hash64, 0x1234_5678_9ABC_DEF0);
+}

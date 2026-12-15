@@ -63,6 +63,8 @@ pub const LINE_FLAG_DOT_POINT: u8 = 1 << 3;
 pub const LINE_FLAG_ARC_TESSELLATION: u8 = 1 << 4;
 pub const LINE_FLAG_LINETYPE_DASH: u8 = 1 << 5;
 pub const LINE_FLAG_HATCH_PATTERN: u8 = 1 << 6;
+/// Bit 7 (`0x80`): literal sRGB RGBA color (bypasses theme ACI-7 inversion and contrast push).
+pub const LINE_FLAG_LITERAL_COLOR: u8 = 1 << 7;
 
 // Analytic arc flags (`XcfArcRecord.flags`).
 pub const ARC_FLAG_FULL_CIRCLE: u8 = 1 << 0;
@@ -75,6 +77,13 @@ pub const RING_FLAG_IS_HATCH: u8 = 1 << 1;
 pub const TRI_FLAG_ACI7: u8 = 1 << 0;
 pub const TRI_FLAG_WIPEOUT_MASK: u8 = 1 << 1;
 pub const TRI_FLAG_TRANSLUCENT: u8 = 1 << 2;
+/// Bit 7 (`0x80`): literal sRGB RGBA color (bypasses theme ACI-7 inversion and contrast push).
+pub const TRI_FLAG_LITERAL_COLOR: u8 = 1 << 7;
+
+// Text render flags (high 8 bits of `XcfTextRecord.order_and_flags`).
+pub const TEXT_FLAG_ACI7: u8 = 1 << 0;
+/// Bit 7 (`0x80`): literal sRGB RGBA color (bypasses theme ACI-7 inversion and contrast push).
+pub const TEXT_FLAG_LITERAL_COLOR: u8 = 1 << 7;
 
 // Raster image render flags (high 8 bits of `XcfImageRecord.order_and_flags`).
 pub const IMG_FLAG_ACI7: u8 = 1 << 0;
@@ -2521,5 +2530,75 @@ mod tests {
             scene.encode(XcfMode::Compact, XcfCompression::Raw),
             Err(XcfError::NonZeroReservedField("XcfLayoutEntry.flags"))
         ));
+    }
+
+    #[test]
+    fn r27_literal_color_flag_roundtrips_with_unchanged_record_layout() {
+        assert_eq!(LINE_FLAG_LITERAL_COLOR, 128);
+        assert_eq!(TRI_FLAG_LITERAL_COLOR, 128);
+        assert_eq!(TEXT_FLAG_LITERAL_COLOR, 128);
+        assert_eq!(TEXT_FLAG_ACI7, LINE_FLAG_ACI7);
+        assert_eq!(core::mem::size_of::<XcfLineRecord>() % 8, 0);
+        assert_eq!(core::mem::size_of::<XcfTriRecord>() % 8, 0);
+        assert_eq!(core::mem::size_of::<XcfTextRecord>() % 8, 0);
+
+        let mut pool = XcfStringPool::default();
+        let (text_off, text_len) = pool.push("R27_CELL").unwrap();
+        let (font_off, font_len) = pool.push("sans-serif").unwrap();
+        let mut scene = XcfScene::empty_model();
+        scene.strings = pool.into_bytes();
+        scene.lines.push(XcfLineRecord {
+            p0: [0.0, 0.0],
+            p1: [10.0, 0.0],
+            rgba: [0, 0, 0, 255],
+            layer_id: 0,
+            viewport_id: 0,
+            lwt_01mm: 0,
+            order_and_flags: pack_order_and_flags(1, LINE_FLAG_LITERAL_COLOR),
+            entity_idx: 0,
+        });
+        scene.tris.push(XcfTriRecord {
+            v0: [0.0, 0.0],
+            v1: [10.0, 0.0],
+            v2: [10.0, 10.0],
+            rgba: [255, 255, 255, 255],
+            layer_id: 0,
+            viewport_id: 0,
+            reserved: 0,
+            order_and_flags: pack_order_and_flags(2, TRI_FLAG_LITERAL_COLOR),
+            entity_idx: 0,
+        });
+        scene.texts.push(XcfTextRecord {
+            anchor_rte: [1.0, 2.0],
+            basis_u: [2.0, 0.0],
+            basis_v: [0.0, 2.0],
+            rgba: [0, 0, 0, 255],
+            text_off,
+            text_len,
+            font_off,
+            font_len,
+            layer_id: 0,
+            viewport_id: 0,
+            decor_flags: 0,
+            order_and_flags: pack_order_and_flags(3, TEXT_FLAG_LITERAL_COLOR),
+            entity_idx: 0,
+        });
+
+        let encoded = scene
+            .encode(XcfMode::Compact, XcfCompression::Raw)
+            .expect("encode literal color flags");
+        let (_, decoded) = XcfScene::decode(&encoded).expect("decode literal color flags");
+        assert_eq!(
+            unpack_order_flags(decoded.lines[0].order_and_flags),
+            LINE_FLAG_LITERAL_COLOR
+        );
+        assert_eq!(
+            unpack_order_flags(decoded.tris[0].order_and_flags),
+            TRI_FLAG_LITERAL_COLOR
+        );
+        assert_eq!(
+            unpack_order_flags(decoded.texts[0].order_and_flags),
+            TEXT_FLAG_LITERAL_COLOR
+        );
     }
 }

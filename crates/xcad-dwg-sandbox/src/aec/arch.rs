@@ -256,7 +256,9 @@ pub(crate) fn validate_aec_entities(entities: &[CadEntity]) -> Result<(), AecErr
                 validate_aec_pt3(img.u_vec)?;
                 validate_aec_pt3(img.v_vec)?;
             }
-            CadEntityKind::Viewport(_) | CadEntityKind::CustomProxy(_) => {}
+            CadEntityKind::Viewport(_)
+            | CadEntityKind::CustomProxy(_)
+            | CadEntityKind::Ole2Frame(_) => {}
         }
     }
     Ok(())

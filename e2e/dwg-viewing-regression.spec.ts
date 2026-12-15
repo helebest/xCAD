@@ -4689,4 +4689,519 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);
   });
+
+  test('R27: OLE2FRAME EMF table preserves white paper backing and dark ink across dark/gray/light themes with Ctrl+F search and zero-missing-image embedded 24-bit DIB', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // Pure-TS [MS-CFB] v3 (512B sector) container storing a single regular FAT stream (>= 4096 B).
+    const buildCfbV3SingleStream = (streamName: string, rawPayload: Uint8Array): Uint8Array => {
+      const sectorSize = 512;
+      const streamLen = Math.max(4096, rawPayload.length);
+      const numStreamSectors = Math.ceil(streamLen / sectorSize);
+      const totalSectors = 2 + numStreamSectors; // sector 0 = FAT, sector 1 = Directory, 2.. = stream
+      const out = new Uint8Array((1 + totalSectors) * sectorSize);
+      const dv = new DataView(out.buffer);
+
+      // File header (bytes 0..512)
+      out.set([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], 0);
+      dv.setUint16(0x18, 0x003e, true); // MinorVersion
+      dv.setUint16(0x1a, 0x0003, true); // MajorVersion = 3
+      dv.setUint16(0x1c, 0xfffe, true); // ByteOrder = LE
+      dv.setUint16(0x1e, 9, true); // SectorShift = 9 (512B)
+      dv.setUint16(0x20, 6, true); // MiniSectorShift = 6 (64B)
+      dv.setUint32(0x2c, 1, true); // Number of FAT sectors
+      dv.setUint32(0x30, 1, true); // First directory sector = 1
+      dv.setUint32(0x38, 0x1000, true); // MiniStreamCutoffSize = 4096
+      dv.setUint32(0x3c, 0xfffffffe, true); // FirstMiniFatSector = ENDOFCHAIN
+      dv.setUint32(0x40, 0, true); // Number of MiniFAT sectors
+      dv.setUint32(0x44, 0xfffffffe, true); // FirstDifatSector = ENDOFCHAIN
+      dv.setUint32(0x48, 0, true); // Number of DIFAT sectors
+      dv.setUint32(0x4c, 0, true); // DIFAT[0] = sector 0 (FAT)
+      for (let i = 1; i < 109; i += 1) {
+        dv.setUint32(0x4c + i * 4, 0xffffffff, true); // FREESECT
+      }
+
+      // Sector 0 (offset 512): FAT
+      const fatOff = sectorSize;
+      for (let i = 0; i < 128; i += 1) {
+        dv.setUint32(fatOff + i * 4, 0xffffffff, true);
+      }
+      dv.setUint32(fatOff + 0 * 4, 0xfffffffd, true); // FATSECT
+      dv.setUint32(fatOff + 1 * 4, 0xfffffffe, true); // Directory ENDOFCHAIN
+      for (let k = 0; k < numStreamSectors; k += 1) {
+        const nextSec = k + 1 < numStreamSectors ? 2 + k + 1 : 0xfffffffe;
+        dv.setUint32(fatOff + (2 + k) * 4, nextSec, true);
+      }
+
+      // Sector 1 (offset 1024): Directory (Entry 0 = Root Entry, Entry 1 = Stream)
+      const writeDirEntry = (
+        slot: number,
+        name: string,
+        objType: number,
+        childId: number,
+        startSector: number,
+        size: number,
+      ) => {
+        const base = sectorSize * 2 + slot * 128;
+        for (let i = 0; i < name.length; i += 1) {
+          dv.setUint16(base + i * 2, name.charCodeAt(i), true);
+        }
+        dv.setUint16(base + name.length * 2, 0, true);
+        dv.setUint16(base + 0x40, (name.length + 1) * 2, true);
+        out[base + 0x42] = objType;
+        out[base + 0x43] = 1; // Black RB node
+        dv.setUint32(base + 0x44, 0xffffffff, true); // LeftSibling = NOSTREAM
+        dv.setUint32(base + 0x48, 0xffffffff, true); // RightSibling = NOSTREAM
+        dv.setUint32(base + 0x4c, childId >>> 0, true); // ChildID
+        dv.setUint32(base + 0x74, startSector >>> 0, true); // StartingSectorLocation
+        dv.setUint32(base + 0x78, size >>> 0, true); // StreamSize (low 32)
+      };
+      writeDirEntry(0, 'Root Entry', 5, 1, 0xfffffffe, 0);
+      writeDirEntry(1, streamName, 2, 0xffffffff, 2, streamLen);
+
+      // Sectors 2..: Stream payload (zero-padded to >= 4096 B so it uses regular FAT)
+      out.set(rawPayload, sectorSize * 3);
+      return out;
+    };
+
+    // Pure-TS [MS-EMF] vector table (1000x600 logical space) with PATCOPY header shading,
+    // black #000000 grid lines, CJK + ASCII text ("OLE设备清单", "R27_TABLE_OK"), and an
+    // unobstructed lower-right cell exposing pure #FFFFFF paper backing.
+    const buildR27EmfTable = (): Uint8Array => {
+      const records: Uint8Array[] = [];
+      const u32Rec = (type: number, words: number[]): Uint8Array => {
+        const buf = new Uint8Array((2 + words.length) * 4);
+        const dv = new DataView(buf.buffer);
+        dv.setUint32(0, type, true);
+        dv.setUint32(4, buf.length, true);
+        for (let i = 0; i < words.length; i += 1) {
+          dv.setInt32(8 + i * 4, words[i] ?? 0, true);
+        }
+        return buf;
+      };
+
+      // Placeholder EMR_HEADER (108 B) patched once record count & total bytes are known.
+      const hdr = new Uint8Array(108);
+      records.push(hdr);
+
+      // Mapping mode & extents
+      records.push(u32Rec(17, [8])); // EMR_SETMAPMODE (MM_ANISOTROPIC)
+      records.push(u32Rec(10, [0, 0])); // EMR_SETWINDOWORGEX
+      records.push(u32Rec(9, [1000, 600])); // EMR_SETWINDOWEXTEX
+      records.push(u32Rec(12, [0, 0])); // EMR_SETVIEWPORTORGEX
+      records.push(u32Rec(11, [1000, 600])); // EMR_SETVIEWPORTEXTEX
+
+      // Soft blue-tint header fill via EMR_CREATEBRUSHINDIRECT + EMR_BITBLT(PATCOPY)
+      records.push(u32Rec(39, [1, 0, 0x00f5dcc8, 0])); // ihBrush=1, BS_SOLID, RGB(200,220,245)
+      records.push(u32Rec(37, [1])); // EMR_SELECTOBJECT(1)
+      const bitblt = new Uint8Array(100);
+      const bdv = new DataView(bitblt.buffer);
+      bdv.setUint32(0, 76, true); // EMR_BITBLT
+      bdv.setUint32(4, 100, true);
+      bdv.setInt32(8, 20, true);
+      bdv.setInt32(12, 20, true);
+      bdv.setInt32(16, 980, true);
+      bdv.setInt32(20, 180, true);
+      bdv.setInt32(24, 20, true); // xDest
+      bdv.setInt32(28, 20, true); // yDest
+      bdv.setInt32(32, 960, true); // cxDest
+      bdv.setInt32(36, 160, true); // cyDest
+      bdv.setUint32(40, 0x00f00021, true); // dwRop = PATCOPY
+      bdv.setFloat32(52, 1.0, true); // xformSrc eM11
+      bdv.setFloat32(64, 1.0, true); // xformSrc eM22
+      records.push(bitblt);
+
+      // Black #000000 grid lines via EMR_CREATEPEN + EMR_MOVETOEX / EMR_LINETO
+      records.push(u32Rec(38, [2, 0, 4, 0, 0x00000000])); // ihPen=2, PS_SOLID, width=4, black
+      records.push(u32Rec(37, [2])); // EMR_SELECTOBJECT(2)
+      const addLine = (x0: number, y0: number, x1: number, y1: number) => {
+        records.push(u32Rec(27, [x0, y0])); // EMR_MOVETOEX
+        records.push(u32Rec(54, [x1, y1])); // EMR_LINETO
+      };
+      addLine(20, 20, 980, 20);
+      addLine(20, 180, 980, 180);
+      addLine(20, 380, 980, 380);
+      addLine(20, 580, 980, 580);
+      addLine(20, 20, 20, 580);
+      addLine(500, 20, 500, 580);
+      addLine(980, 20, 980, 580);
+
+      // Font (ihFont=3, lfHeight=-72, GB2312_CHARSET=134, "SimSun") & black text color
+      const fontRec = new Uint8Array(332);
+      const fdv = new DataView(fontRec.buffer);
+      fdv.setUint32(0, 82, true); // EMR_EXTCREATEFONTINDIRECTW
+      fdv.setUint32(4, 332, true);
+      fdv.setUint32(8, 3, true); // ihFont = 3
+      fdv.setInt32(12, -72, true); // lfHeight
+      fdv.setInt32(28, 400, true); // lfWeight
+      fontRec[35] = 134; // lfCharSet = GB2312_CHARSET
+      const face = 'SimSun';
+      for (let i = 0; i < face.length; i += 1) {
+        fdv.setUint16(40 + i * 2, face.charCodeAt(i), true);
+      }
+      records.push(fontRec);
+      records.push(u32Rec(37, [3])); // EMR_SELECTOBJECT(3)
+      records.push(u32Rec(24, [0x00000000])); // EMR_SETTEXTCOLOR = #000000
+      records.push(u32Rec(22, [0])); // EMR_SETTEXTALIGN = TA_LEFT | TA_TOP
+
+      const addExtTextOutW = (x: number, y: number, text: string) => {
+        const strBytes = text.length * 2;
+        const paddedStrBytes = (strBytes + 3) & ~3;
+        const offString = 76;
+        const offDx = offString + paddedStrBytes;
+        const recSize = offDx + text.length * 4;
+        const buf = new Uint8Array(recSize);
+        const dv = new DataView(buf.buffer);
+        dv.setUint32(0, 84, true); // EMR_EXTTEXTOUTW
+        dv.setUint32(4, recSize, true);
+        dv.setInt32(8, x, true);
+        dv.setInt32(12, y, true);
+        dv.setInt32(16, x + text.length * 50, true);
+        dv.setInt32(20, y + 72, true);
+        dv.setUint32(24, 1, true); // GM_COMPATIBLE
+        dv.setFloat32(28, 1.0, true); // exScale
+        dv.setFloat32(32, 1.0, true); // eyScale
+        dv.setInt32(36, x, true); // ptlReference.x
+        dv.setInt32(40, y, true); // ptlReference.y
+        dv.setUint32(44, text.length, true); // nChars
+        dv.setUint32(48, offString, true); // offString
+        dv.setUint32(52, 0, true); // fOptions
+        dv.setUint32(72, offDx, true); // offDx
+        for (let i = 0; i < text.length; i += 1) {
+          const code = text.charCodeAt(i);
+          dv.setUint16(offString + i * 2, code, true);
+          dv.setUint32(offDx + i * 4, code > 0x7f ? 60 : 38, true);
+        }
+        records.push(buf);
+      };
+      addExtTextOutW(50, 65, 'OLE设备清单');
+      addExtTextOutW(50, 245, 'R27_TABLE_OK');
+
+      // EMR_EOF (20 B)
+      const eof = new Uint8Array(20);
+      const edv = new DataView(eof.buffer);
+      edv.setUint32(0, 14, true);
+      edv.setUint32(4, 20, true);
+      edv.setUint32(8, 0, true);
+      edv.setUint32(12, 16, true);
+      edv.setUint32(16, 20, true);
+      records.push(eof);
+
+      let totalBytes = 0;
+      for (const r of records) totalBytes += r.length;
+
+      const hdv = new DataView(hdr.buffer);
+      hdv.setUint32(0, 1, true); // EMR_HEADER
+      hdv.setUint32(4, 108, true);
+      hdv.setInt32(8, 0, true);
+      hdv.setInt32(12, 0, true);
+      hdv.setInt32(16, 1000, true);
+      hdv.setInt32(20, 600, true);
+      hdv.setInt32(24, 0, true);
+      hdv.setInt32(28, 0, true);
+      hdv.setInt32(32, 10000, true);
+      hdv.setInt32(36, 6000, true);
+      hdv.setUint32(40, 0x464d4520, true); // " EMF"
+      hdv.setUint32(44, 0x00010000, true);
+      hdv.setUint32(48, totalBytes, true);
+      hdv.setUint32(52, records.length, true);
+      hdv.setUint16(56, 5, true); // nHandles
+      hdv.setInt32(72, 1000, true);
+      hdv.setInt32(76, 600, true);
+      hdv.setInt32(80, 100, true);
+      hdv.setInt32(84, 60, true);
+      hdv.setInt32(100, 100000, true);
+      hdv.setInt32(104, 60000, true);
+
+      const out = new Uint8Array(totalBytes);
+      let off = 0;
+      for (const r of records) {
+        out.set(r, off);
+        off += r.length;
+      }
+      return out;
+    };
+
+    // Pure-TS 24-bit uncompressed BMP (64x64 vivid orange RGB(230, 80, 30)) for embedded DIB OLE test.
+    const build24BitBmp = (width: number, height: number, r: number, g: number, b: number): Uint8Array => {
+      const rowStride = (width * 3 + 3) & ~3;
+      const pixelBytes = rowStride * height;
+      const totalSize = 14 + 40 + pixelBytes;
+      const out = new Uint8Array(totalSize);
+      const dv = new DataView(out.buffer);
+      out[0] = 0x42; // 'B'
+      out[1] = 0x4d; // 'M'
+      dv.setUint32(2, totalSize, true);
+      dv.setUint32(10, 54, true); // bfOffBits
+      dv.setUint32(14, 40, true); // biSize = BITMAPINFOHEADER
+      dv.setInt32(18, width, true);
+      dv.setInt32(22, height, true);
+      dv.setUint16(26, 1, true); // biPlanes
+      dv.setUint16(28, 24, true); // biBitCount = 24
+      dv.setUint32(30, 0, true); // BI_RGB
+      dv.setUint32(34, pixelBytes, true);
+      for (let y = 0; y < height; y += 1) {
+        for (let x = 0; x < width; x += 1) {
+          const p = 54 + y * rowStride + x * 3;
+          out[p] = b;
+          out[p + 1] = g;
+          out[p + 2] = r;
+        }
+      }
+      return out;
+    };
+
+    // 128-byte 0x5580 OLE2FRAME outer affine header followed immediately by [MS-CFB] payload.
+    const buildOle2FramePayload = (
+      ul: [number, number, number],
+      ur: [number, number, number],
+      lr: [number, number, number],
+      ll: [number, number, number],
+      cfbBytes: Uint8Array,
+    ): Uint8Array => {
+      const out = new Uint8Array(128 + cfbBytes.length);
+      const dv = new DataView(out.buffer);
+      dv.setUint16(0, 0x5580, true);
+      dv.setUint16(2, 2, true);
+      dv.setUint32(4, 1, true);
+      const writePt = (off: number, pt: [number, number, number]) => {
+        dv.setFloat64(off, pt[0], true);
+        dv.setFloat64(off + 8, pt[1], true);
+        dv.setFloat64(off + 16, pt[2], true);
+      };
+      writePt(16, ul);
+      writePt(40, ur);
+      writePt(64, lr);
+      writePt(88, ll);
+      dv.setUint32(112, 1, true); // DVASPECT_CONTENT
+      dv.setUint32(116, cfbBytes.length, true);
+      out.set(cfbBytes, 128);
+      return out;
+    };
+
+    const dxfOle2Frame = (
+      handleHex: string,
+      layer: string,
+      userType: string,
+      ul: [number, number, number],
+      lr: [number, number, number],
+      payload: Uint8Array,
+    ): string => {
+      const lines: string[] = [
+        '0', 'OLE2FRAME',
+        '5', handleHex,
+        '100', 'AcDbEntity',
+        '8', layer,
+        '100', 'AcDbOle2Frame',
+        '70', '2',
+        '3', userType,
+        '10', String(ul[0]), '20', String(ul[1]), '30', String(ul[2]),
+        '11', String(lr[0]), '21', String(lr[1]), '31', String(lr[2]),
+        '71', '3',
+        '72', '0',
+        '90', String(payload.length),
+      ];
+      for (let i = 0; i < payload.length; i += 120) {
+        let hex = '';
+        const end = Math.min(payload.length, i + 120);
+        for (let j = i; j < end; j += 1) {
+          hex += (payload[j] ?? 0).toString(16).toUpperCase().padStart(2, '0');
+        }
+        lines.push('310', hex);
+      }
+      lines.push('1', 'OLE');
+      return lines.join('\r\n');
+    };
+
+    const vectorCfb = buildCfbV3SingleStream('CONTENTS', buildR27EmfTable());
+    const vectorPayload = buildOle2FramePayload(
+      [500, 7000, 0],
+      [6500, 7000, 0],
+      [6500, 1000, 0],
+      [500, 1000, 0],
+      vectorCfb,
+    );
+
+    const rasterCfb = buildCfbV3SingleStream('CONTENTS', build24BitBmp(64, 64, 230, 80, 30));
+    const rasterPayload = buildOle2FramePayload(
+      [7200, 6500, 0],
+      [11500, 6500, 0],
+      [11500, 1500, 0],
+      [7200, 1500, 0],
+      rasterCfb,
+    );
+
+    const r27Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '2',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'FRAME_BLUE', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Blue reference frame [0..12000, 0..8000]
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '0', '11', '12000', '21', '0',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '0', '11', '12000', '21', '8000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '8000', '11', '0', '21', '8000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '8000', '11', '0', '21', '0',
+      dxfOle2Frame('2701', '0', 'Static Enhanced Metafile', [500, 7000, 0], [6500, 1000, 0], vectorPayload),
+      dxfOle2Frame('2702', '0', 'Paintbrush Picture', [7200, 6500, 0], [11500, 1500, 0], rasterPayload),
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    const uploadResponsePromise = page.waitForResponse(
+      (resp) => resp.url().includes('/api/v1/drawings') && resp.request().method() === 'POST',
+    );
+    await uploadBuffer(page, 'r27_ole2frame_dual_track.dxf', Buffer.from(r27Dxf, 'utf8'));
+    const uploadResp = await uploadResponsePromise;
+    expect(uploadResp.status()).toBe(201);
+    const uploadJson = (await uploadResp.json()) as { missingImages?: string[] };
+    expect(uploadJson.missingImages ?? []).toEqual([]);
+
+    await waitForDrawingSettled(page, 'r27_ole2frame_dual_track.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+    await expect(page.getByTestId('missing-images-banner')).toHaveCount(0);
+
+    // Wait for fonts and embedded raster texture decode/upload to settle.
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const sampleR27Canvas = async () =>
+      page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+        if (!canvas || canvas.width === 0 || canvas.height === 0) {
+          throw new Error('cad-canvas missing');
+        }
+        const scratch = document.createElement('canvas');
+        scratch.width = canvas.width;
+        scratch.height = canvas.height;
+        const ctx = scratch.getContext('2d', { willReadFrequently: true });
+        if (!ctx) throw new Error('2D context missing');
+        ctx.drawImage(canvas, 0, 0);
+        const { width: w, height: h } = scratch;
+        const data = ctx.getImageData(0, 0, w, h).data;
+
+        // Locate blue [0..12000, 0..8000] reference frame (remains blue across all 3 themes).
+        let minX = w;
+        let maxX = -1;
+        let minY = h;
+        let maxY = -1;
+        for (let y = 0; y < h; y += 1) {
+          for (let x = 0; x < w; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            if (b > 75 && b > r + 45 && b > g + 45) {
+              if (x < minX) minX = x;
+              if (x > maxX) maxX = x;
+              if (y < minY) minY = y;
+              if (y > maxY) maxY = y;
+            }
+          }
+        }
+
+        const sampleWorld = (wx0: number, wy0: number, wx1: number, wy1: number) => {
+          const px0 = Math.max(0, Math.round(minX + (wx0 / 12000) * (maxX - minX)));
+          const px1 = Math.min(w - 1, Math.round(minX + (wx1 / 12000) * (maxX - minX)));
+          const py0 = Math.max(0, Math.round(minY + (1 - wy1 / 8000) * (maxY - minY)));
+          const py1 = Math.min(h - 1, Math.round(minY + (1 - wy0 / 8000) * (maxY - minY)));
+          let total = 0;
+          let whitePaperCount = 0;
+          let darkInkCount = 0;
+          let orangeRasterCount = 0;
+          for (let y = py0; y <= py1; y += 1) {
+            for (let x = px0; x <= px1; x += 1) {
+              const i = (y * w + x) * 4;
+              const r = data[i] ?? 0;
+              const g = data[i + 1] ?? 0;
+              const b = data[i + 2] ?? 0;
+              total += 1;
+              if (r >= 250 && g >= 250 && b >= 250) whitePaperCount += 1;
+              if (r < 60 && g < 60 && b < 60) darkInkCount += 1;
+              if (r > 180 && g > 45 && g < 130 && b < 75) orangeRasterCount += 1;
+            }
+          }
+          return { total, whitePaperCount, darkInkCount, orangeRasterCount };
+        };
+
+        return {
+          frameW: maxX >= minX ? maxX - minX + 1 : 0,
+          frameH: maxY >= minY ? maxY - minY + 1 : 0,
+          // Unobstructed lower-right cell of vector OLE table -> pure #FFFFFF paper backing
+          paperCell: sampleWorld(4100, 1650, 5800, 2550),
+          // Upper + middle table rows -> dark #000000 grid lines & text
+          inkBand: sampleWorld(700, 3000, 6300, 6600),
+          // Embedded 24-bit DIB bitmap interior -> vivid orange RGB(230, 80, 30)
+          rasterBox: sampleWorld(7600, 1900, 11100, 6100),
+        };
+      });
+
+    // Verify all 3 themes: dark, gray, and light.
+    for (const theme of ['dark', 'gray', 'light'] as const) {
+      await page.getByTestId('btn-display-settings').click();
+      await page.getByTestId(`theme-option-${theme}`).click();
+      await page.keyboard.press('Escape');
+      await expect
+        .poll(async () => page.evaluate(() => document.documentElement.getAttribute('data-theme')))
+        .toBe(theme);
+
+      await expect
+        .poll(
+          async () => {
+            const s = await sampleR27Canvas();
+            return s.rasterBox.orangeRasterCount;
+          },
+          { timeout: 10000 },
+        )
+        .toBeGreaterThan(200);
+
+      const stats = await sampleR27Canvas();
+      expect(stats.frameW, `${theme}: frameW`).toBeGreaterThan(200);
+      expect(stats.frameH, `${theme}: frameH`).toBeGreaterThan(150);
+      expect(
+        stats.paperCell.whitePaperCount,
+        `${theme}: OLE paper backing stays pure white (>= 250)`,
+      ).toBeGreaterThan(stats.paperCell.total * 0.85);
+      expect(
+        stats.inkBand.darkInkCount,
+        `${theme}: OLE grid lines & text stay dark and readable`,
+      ).toBeGreaterThan(40);
+      expect(
+        stats.rasterBox.orangeRasterCount,
+        `${theme}: embedded 24-bit DIB renders orange pixels`,
+      ).toBeGreaterThan(stats.rasterBox.total * 0.6);
+    }
+
+    // Verify Ctrl+F full-text search indexes both CJK and ASCII OLE table text.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, 'OLE设备清单');
+    await assertSearchHit(page, 'R27_TABLE_OK');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
 });

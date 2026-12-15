@@ -515,6 +515,8 @@ pub fn parse_dwg_bytes(
             &mut seen_entities,
             &mut doc.polyline_vertex_widths,
             &mut doc.mtext_line_spacing,
+            &mut doc.embedded_rasters,
+            &mut doc.image_defs,
             &mut decode_budget,
         )?;
 

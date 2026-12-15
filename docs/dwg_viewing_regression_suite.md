@@ -259,6 +259,18 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
   - 4-port `PipeFitting` emits 4 branches + 4 perpendicular cross-flange ticks; 5th-port `|dz| > 0.7` adds a centered vertical riser circle of radius `0.6 * r_scale`.
   - Vertical wheel events (`|deltaY| > |deltaX|`) on overflowing `AppTopbar` layout tablists scroll horizontally (`scrollLeft > 0`) in live Chromium.
 
+### `R27` — `OLE2FRAME` Offline Vector/Raster Rendering, Bit-7 `LITERAL_COLOR` Three-Theme Protection & `v8 -> v9` Embedded Raster Auto-Upgrade (`encoder_version = 9`)
+- **Input Conditions**:
+  - Binary DWG (`fixedType == 74`, both `R2000` and `R2010`/`R2018` ending with `unknown: RC = 0x03` LSB-1) and DXF `OLE2FRAME` (`70`, `310` hex chunks, `10/11` fallback corners) carrying:
+    1. An outer `128 B` `0x5580`/`0x5581` 4-corner header (both canonical `0x02` and 8-byte aligned `0x10` corner layouts) + `[MS-CFB]` v3/v4 container with `"WMFC"` multi-chunk `[MS-EMF]` table (`PATCOPY` `#DCE6F1` cell shading, `#000000` gridlines, UTF-16LE CJK + ASCII text);
+    2. An Aldus Placeable `[MS-WMF]` table with GBK CJK text;
+    3. A headerless 24-bit `BITMAPINFOHEADER` DIB inside `[MS-CFB]` `"CONTENTS"` (and a stale `encoder_version = 8` SQLite cache row with zero pre-bound raster refs).
+- **Mathematical & Rendering Invariants**:
+  - `raw_type_has_r2007_strings(74) == false` guarantees R2007+ binary DWG `OLE2FRAME` streams ending in `0x03` never suffer false string-stream truncation.
+  - Pure-Rust `#![forbid(unsafe_code)]` `[MS-CFB]` (with `visited_sectors` cycle protection) + bounded `[MS-WMF]`/`[MS-EMF]`/`"WMFC"` GDI VM + DIB-to-BMP synthesizer decode all 3 variants within `32 MiB`/entity and `128 MiB`/drawing caps.
+  - `XCF1` emits `#FFFFFF` paper backing `TRI0` -> shading `TRI0` -> `IMG0` -> strokes `LIN0` -> TrueType `TXT0` + `SRH0`/`CHR0` with Bit-7 `*_FLAG_LITERAL_COLOR` (`0x80`) set and `*_FLAG_ACI7` strictly `0`, preserving literal white paper, colored shading, black ink, and orange raster pixels unchanged across `dark`, `gray`, and `light` themes while supporting `Ctrl+F` search.
+  - Both fresh upload and `v8 -> v9` background auto-upgrade automatically persist extracted embedded rasters into `PackStore` `VolumeKind::RASTER` and bind `xcad_rev_raster_refs` + `xcad_rev_raster_access`, achieving `missingImages == []` and HTTP `200` on `/api/v1/drawings/:doc_id/images/:hash`.
+
 ---
 
 ## Running the Regression Suite

@@ -1,12 +1,19 @@
 import { describe, expect, it } from 'vitest';
 import {
   ATLAS_SIZE,
+  DARK_BG_RGBA,
   DELTA_L_MIN,
+  GRAY_BG_RGBA,
   GlyphAtlas,
   INITIAL_ATLAS_LAYERS,
+  LIGHT_BG_RGBA,
+  LINE_FLAG_LITERAL_COLOR,
   MAX_ATLAS_LAYERS,
+  TEXT_FLAG_LITERAL_COLOR,
   TEXT_VERTEX_STRIDE,
+  TRI_FLAG_LITERAL_COLOR,
   packLayerAndAtlasPage,
+  resolveSceneColorCpu,
 } from './index.js';
 import {
   DOT_VERT_SRC,
@@ -16,6 +23,7 @@ import {
   LINE_VERT_SRC,
   TEXT_FRAG_SRC,
   TEXT_VERT_SRC,
+  TRI_VERT_SRC,
 } from './shaders.js';
 
 function createArrayTextureMockGl(maxArrayLayers = 256) {
@@ -185,6 +193,70 @@ describe('M2d shaders & TEXTURE_2D_ARRAY multi-page LRU GlyphAtlas', () => {
     // IMG0 shaders
     expect(IMAGE_VERT_SRC).toContain('isLayerVisible');
     expect(IMAGE_FRAG_SRC).toContain('u_imageTex');
+  });
+
+  it('exports Bit-7 LITERAL_COLOR constants and bypasses resolveSceneColor in all 5 vertex shaders across dark, gray, and light themes', () => {
+    expect(LINE_FLAG_LITERAL_COLOR).toBe(128);
+    expect(TRI_FLAG_LITERAL_COLOR).toBe(128);
+    expect(TEXT_FLAG_LITERAL_COLOR).toBe(128);
+
+    const fiveColorVertShaders = [
+      { name: 'FLAT_VERT_SRC', src: FLAT_VERT_SRC, hasWipeout: true },
+      { name: 'TRI_VERT_SRC', src: TRI_VERT_SRC, hasWipeout: true },
+      { name: 'DOT_VERT_SRC', src: DOT_VERT_SRC, hasWipeout: false },
+      { name: 'LINE_VERT_SRC', src: LINE_VERT_SRC, hasWipeout: false },
+      { name: 'TEXT_VERT_SRC', src: TEXT_VERT_SRC, hasWipeout: false },
+    ] as const;
+
+    for (const shader of fiveColorVertShaders) {
+      expect(shader.src, `${shader.name} must unpack Bit-7 literal color`).toContain(
+        'bool isLiteralColor = (flags & 128u) != 0u;',
+      );
+      expect(shader.src, `${shader.name} must bypass resolveSceneColor on literal color`).toMatch(
+        /isLiteralColor[\s\S]*?a_rgba/,
+      );
+      if (shader.hasWipeout) {
+        // Wipeout mask MUST remain higher priority than literal color.
+        const wipeIdx = shader.src.indexOf('if (isWipeout)');
+        const litIdx = shader.src.indexOf('else if (isLiteralColor)');
+        expect(wipeIdx, `${shader.name} wipeout branch`).toBeGreaterThan(-1);
+        expect(litIdx, `${shader.name} literal color else-if branch`).toBeGreaterThan(wipeIdx);
+      }
+    }
+
+    // Verify exact 3-theme color resolution semantics (dark, gray enforceContrast=1, light lightBg=1 + enforceContrast=1).
+    const themes = [
+      { name: 'dark', lightBg: 0, bg: DARK_BG_RGBA, enforceContrast: 0 },
+      { name: 'gray', lightBg: 0, bg: GRAY_BG_RGBA, enforceContrast: 1 },
+      { name: 'light', lightBg: 1, bg: LIGHT_BG_RGBA, enforceContrast: 1 },
+    ] as const;
+    const whitePaper: readonly [number, number, number] = [1, 1, 1];
+    const blackInk: readonly [number, number, number] = [0, 0, 0];
+    const grayCell: readonly [number, number, number] = [0x25 / 255, 0x2a / 255, 0x32 / 255];
+
+    for (const theme of themes) {
+      // Literal colors stay 100% invariant across all 3 themes (even if isAci7 were also set).
+      expect(
+        resolveSceneColorCpu(whitePaper, true, true, theme.lightBg, theme.bg, theme.enforceContrast),
+        `${theme.name}: literal white paper`,
+      ).toEqual([1, 1, 1]);
+      expect(
+        resolveSceneColorCpu(blackInk, true, true, theme.lightBg, theme.bg, theme.enforceContrast),
+        `${theme.name}: literal black ink`,
+      ).toEqual([0, 0, 0]);
+      expect(
+        resolveSceneColorCpu(grayCell, false, true, theme.lightBg, theme.bg, theme.enforceContrast),
+        `${theme.name}: literal near-bg cell fill`,
+      ).toEqual(grayCell);
+    }
+
+    // Non-literal colors keep existing ACI 7 inversion and gray-theme contrast push intact.
+    expect(resolveSceneColorCpu(whitePaper, true, false, 1, LIGHT_BG_RGBA, 0)).toEqual([0, 0, 0]);
+    expect(resolveSceneColorCpu(blackInk, true, false, 0, DARK_BG_RGBA, 0)).toEqual([1, 1, 1]);
+    const liftedGray = resolveSceneColorCpu(grayCell, false, false, 0, GRAY_BG_RGBA, 1);
+    const lFg = 0.2126 * liftedGray[0] + 0.7152 * liftedGray[1] + 0.0722 * liftedGray[2];
+    const lBg = 0.2126 * GRAY_BG_RGBA[0] + 0.7152 * GRAY_BG_RGBA[1] + 0.0722 * GRAY_BG_RGBA[2];
+    expect(Math.abs(lFg - lBg)).toBeGreaterThanOrEqual(DELTA_L_MIN - 1e-6);
   });
 
   it('allocates 4-layer TEXTURE_2D_ARRAY, expands 4->8 layers deleting old texture + bumping generation, and evicts LRU page on 8-page fill', () => {
