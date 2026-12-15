@@ -43,6 +43,37 @@ function className(variant: string): string {
   return name;
 }
 
+let cachedStdClassNames: Record<string, string> | null = null;
+
+function loadCanonicalStdClassNames(): Record<string, string> {
+  if (cachedStdClassNames) return cachedStdClassNames;
+  const src = fs.readFileSync(classRegistryPath, 'utf8');
+  const map: Record<string, string> = {};
+  const fnMatch = src.match(
+    /pub const fn canonical_std_dxf_name[\s\S]*?match\s+self\s*\{([\s\S]*?)\n\s*\}/,
+  );
+  if (!fnMatch?.[1]) {
+    throw new Error('Failed to locate canonical_std_dxf_name in class_registry.rs');
+  }
+  const re = /Self::([A-Za-z0-9_]+)\s*=>\s*"([^"]+)"/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(fnMatch[1])) !== null) {
+    if (m[1] && m[2]) {
+      map[m[1]] = m[2];
+    }
+  }
+  cachedStdClassNames = map;
+  return map;
+}
+
+function stdClassName(variant: string): string {
+  const name = loadCanonicalStdClassNames()[variant];
+  if (!name) {
+    throw new Error(`Missing canonical DXF class name for StandardAecClassKind::${variant}`);
+  }
+  return name;
+}
+
 class DwgBitWriter {
   private readonly dataBuf: number[] = [];
   private dataBits = 0;
@@ -331,6 +362,421 @@ function classesSection(variants: string[]): string {
   }
   lines.push('0', 'ENDSEC');
   return lines.join('\r\n');
+}
+
+function stdClassesSection(variants: string[]): string {
+  const lines = ['0', 'SECTION', '2', 'CLASSES'];
+  for (const v of variants) {
+    lines.push('0', 'CLASS', '1', stdClassName(v), '91', '1');
+  }
+  lines.push('0', 'ENDSEC');
+  return lines.join('\r\n');
+}
+
+/**
+ * Non-obfuscated standard ODA R2007+ bitstream writer for `StandardAecClassKind` E2E fixtures.
+ * Always writes the exact trailing `has_strings` sentinel bit (`1` + string stream or `0`) so
+ * 3-stream zero-remainder invariants (`data_bits_left == 0 && str_bits_left == 0`) hold cleanly.
+ */
+class StandardOdaBitWriter {
+  private readonly dataBuf: number[] = [];
+  private dataBits = 0;
+  private readonly strBuf: number[] = [];
+  private strBits = 0;
+  private readonly handles: number[] = [];
+
+  private static pushBit(buf: number[], bitLen: number, bit: number): number {
+    if (bitLen % 8 === 0) buf.push(0);
+    if ((bit & 1) !== 0) {
+      const idx = bitLen >> 3;
+      const shift = 7 - (bitLen & 7);
+      buf[idx] = (buf[idx] ?? 0) | (1 << shift);
+    }
+    return bitLen + 1;
+  }
+
+  private static pushBits(buf: number[], bitLen: number, val: number, n: number): number {
+    let len = bitLen;
+    for (let i = n - 1; i >= 0; i -= 1) {
+      len = StandardOdaBitWriter.pushBit(buf, len, (val >>> i) & 1);
+    }
+    return len;
+  }
+
+  private static pushRc(buf: number[], bitLen: number, v: number): number {
+    return StandardOdaBitWriter.pushBits(buf, bitLen, v & 0xff, 8);
+  }
+
+  private static pushRs(buf: number[], bitLen: number, v: number): number {
+    let len = StandardOdaBitWriter.pushRc(buf, bitLen, v & 0xff);
+    len = StandardOdaBitWriter.pushRc(buf, len, (v >>> 8) & 0xff);
+    return len;
+  }
+
+  private static pushBs(buf: number[], bitLen: number, v: number): number {
+    const u = v & 0xffff;
+    if (u === 0) return StandardOdaBitWriter.pushBits(buf, bitLen, 2, 2);
+    if (u === 256) return StandardOdaBitWriter.pushBits(buf, bitLen, 3, 2);
+    if (u > 0 && u < 256) {
+      const len = StandardOdaBitWriter.pushBits(buf, bitLen, 1, 2);
+      return StandardOdaBitWriter.pushRc(buf, len, u);
+    }
+    const len = StandardOdaBitWriter.pushBits(buf, bitLen, 0, 2);
+    return StandardOdaBitWriter.pushRs(buf, len, u);
+  }
+
+  writeBit(b: number): void {
+    this.dataBits = StandardOdaBitWriter.pushBit(this.dataBuf, this.dataBits, b);
+  }
+
+  writeRc(v: number): void {
+    this.dataBits = StandardOdaBitWriter.pushRc(this.dataBuf, this.dataBits, v);
+  }
+
+  writeSrc(v: number): void {
+    this.writeRc(v & 0xff);
+  }
+
+  writeRs(v: number): void {
+    this.dataBits = StandardOdaBitWriter.pushRs(this.dataBuf, this.dataBits, v);
+  }
+
+  writeRl(v: number): void {
+    this.writeRs(v & 0xffff);
+    this.writeRs((v >>> 16) & 0xffff);
+  }
+
+  writeRd(v: number): void {
+    const ab = new ArrayBuffer(8);
+    new DataView(ab).setFloat64(0, v, true);
+    const bytes = new Uint8Array(ab);
+    for (let i = 0; i < 8; i += 1) {
+      this.writeRc(bytes[i] ?? 0);
+    }
+  }
+
+  writeBs(v: number): void {
+    this.dataBits = StandardOdaBitWriter.pushBs(this.dataBuf, this.dataBits, v);
+  }
+
+  writeSbs(v: number): void {
+    this.writeBs(v & 0xffff);
+  }
+
+  writeBl(v: number): void {
+    const u = v >>> 0;
+    if (u === 0) {
+      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
+    } else if (u > 0 && u < 256) {
+      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
+      this.writeRc(u);
+    } else {
+      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
+      this.writeRl(u);
+    }
+  }
+
+  writeSbl(v: number): void {
+    this.writeBl(v >>> 0);
+  }
+
+  writeBd(v: number): void {
+    if (Object.is(v, 0)) {
+      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 2, 2);
+    } else if (v === 1.0) {
+      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 1, 2);
+    } else {
+      this.dataBits = StandardOdaBitWriter.pushBits(this.dataBuf, this.dataBits, 0, 2);
+      this.writeRd(v);
+    }
+  }
+
+  write2Rd(x: number, y: number): void {
+    this.writeRd(x);
+    this.writeRd(y);
+  }
+
+  write3Bd(x: number, y: number, z: number): void {
+    this.writeBd(x);
+    this.writeBd(y);
+    this.writeBd(z);
+  }
+
+  writeString(s: string): void {
+    const units: number[] = [];
+    for (let i = 0; i < s.length; i += 1) {
+      units.push(s.charCodeAt(i));
+    }
+    units.push(0);
+    this.strBits = StandardOdaBitWriter.pushBs(this.strBuf, this.strBits, units.length);
+    for (const u of units) {
+      this.strBits = StandardOdaBitWriter.pushRs(this.strBuf, this.strBits, u);
+    }
+  }
+
+  pushHandle(h: number): void {
+    this.handles.push(h);
+  }
+
+  writeIdArray(ids: readonly number[] = []): void {
+    this.writeSbl(ids.length);
+    for (const h of ids) {
+      this.pushHandle(h);
+    }
+  }
+
+  writeEmptyPropMap(): void {
+    this.writeSbl(0);
+  }
+
+  writeEntityBase(
+    ver: number,
+    opts?: {
+      polymorphic?: boolean;
+      impTypeId?: number;
+      impVer?: number;
+      scale?: number;
+      elev?: number;
+    },
+  ): void {
+    this.writeRc(ver);
+    if (opts?.polymorphic && ver > 1) {
+      this.writeSbl(opts.impTypeId ?? 0);
+      this.writeRc(opts.impVer ?? 0);
+    }
+    this.writeEmptyPropMap();
+    this.writeBd(opts?.scale ?? 100.0);
+    this.writeBd(opts?.elev ?? 0.0);
+    this.writeRc(0); // flag_byte
+    this.writeIdArray();
+    this.writeIdArray();
+    if (ver > 0) {
+      this.writeBl(0); // extra_flags
+    }
+  }
+
+  writeCurve2d(pts: ReadonlyArray<readonly [number, number, number]>, isClosed: boolean): void {
+    this.writeSbl(pts.length);
+    this.writeSrc(isClosed ? 1 : 0);
+    for (const [x, y, bulge] of pts) {
+      this.write3Bd(x, y, 0.0);
+      this.writeBd(bulge);
+    }
+  }
+
+  writeSymbBase(scale = 100.0): void {
+    this.writeEntityBase(0, { scale });
+    this.writeRc(0); // sym_ver = 0
+    this.writeBs(0); // sym_flags
+    this.writeBd(1.0); // sym_scale
+    this.pushHandle(0); // style_id1
+  }
+
+  writeColumnBase(scale = 100.0, height = 3000.0): void {
+    this.writeEntityBase(0, { scale });
+    this.writeRc(0); // ver = 0
+    this.writeBd(height);
+    this.pushHandle(0); // mat_id1
+    this.writeRc(0); // mat_flag
+    this.writeBd(0.0); // elev
+    this.pushHandle(0); // mat_id2
+    this.writeIdArray();
+    this.writeIdArray();
+    this.writeIdArray();
+  }
+
+  writeWallBase(leftW: number, rightW: number, scale = 100.0): void {
+    this.writeColumnBase(scale, 3000.0);
+    this.writeRc(0); // wb_ver = 0
+    this.writeBl(0); // wall_type
+    this.writeRc(0); // wall_mat
+    this.writeBd(leftW);
+    this.writeBd(rightW);
+    this.writeBd(0.0);
+    this.writeBd(0.0);
+    this.writeSbl(0); // n_skins
+    this.writeIdArray(); // wall_assoc
+  }
+
+  writePipeSysBase(
+    impTypeId: number,
+    normal: readonly [number, number, number] = [0, 0, 1],
+    scale = 100.0,
+  ): void {
+    this.writeEntityBase(2, { polymorphic: true, impTypeId, impVer: 0, scale });
+    this.writeRc(0); // ver = 0
+    this.writeIdArray();
+    this.writeIdArray();
+    this.write3Bd(normal[0], normal[1], normal[2]);
+    this.writeSbs(1); // sys_code
+  }
+
+  writePipeEntityBase(
+    impTypeId: number,
+    normal: readonly [number, number, number] = [0, 0, 1],
+    scale = 100.0,
+  ): void {
+    this.writePipeSysBase(impTypeId, normal, scale);
+    this.writeRc(0); // ver = 0
+    this.writeSbl(0); // PipeConnectorArray n = 0
+    this.writeSbl(0); // pipe_entity_flag
+  }
+
+  writePipeBase(
+    impTypeId: number,
+    normal: readonly [number, number, number] = [0, 0, 1],
+    scale = 100.0,
+  ): void {
+    this.writePipeEntityBase(impTypeId, normal, scale);
+    this.writeRc(0); // ver = 0
+    this.writeSbl(0);
+    this.writeSbs(0);
+  }
+
+  writePipeEquipmentBase(
+    impTypeId: number,
+    center: readonly [number, number, number],
+    scale = 100.0,
+  ): void {
+    this.writePipeEntityBase(impTypeId, [0, 0, 1], scale);
+    this.writeRc(0); // eq_ver = 0
+    this.write3Bd(center[0], center[1], center[2]);
+    this.writeSbl(0); // eq_flags
+  }
+
+  writePipeNodeBase(
+    impTypeId: number,
+    center: readonly [number, number, number],
+    scale = 100.0,
+  ): void {
+    this.writePipeEquipmentBase(impTypeId, center, scale);
+    this.writeRc(0); // node_ver = 0
+    this.writeSbl(0); // node_flags
+  }
+
+  toDxfProxy(
+    handleHex: string,
+    layer: string,
+    classId: number,
+    proxyGraphics?: Uint8Array,
+  ): string {
+    const combined = this.dataBuf.slice();
+    let totalBits = this.dataBits;
+
+    if (this.strBits > 0) {
+      const strStart = totalBits;
+      for (let bitIdx = 0; bitIdx < this.strBits; bitIdx += 1) {
+        const b = ((this.strBuf[bitIdx >> 3] ?? 0) >>> (7 - (bitIdx & 7))) & 1;
+        totalBits = StandardOdaBitWriter.pushBit(combined, totalBits, b);
+      }
+      const lenBits = totalBits - strStart;
+      if (lenBits < 0x8000) {
+        totalBits = StandardOdaBitWriter.pushRs(combined, totalBits, lenBits);
+      } else {
+        const hi = (lenBits >>> 15) & 0x7fff;
+        const lo = (lenBits & 0x7fff) | 0x8000;
+        totalBits = StandardOdaBitWriter.pushRs(combined, totalBits, hi);
+        totalBits = StandardOdaBitWriter.pushRs(combined, totalBits, lo);
+      }
+      totalBits = StandardOdaBitWriter.pushBit(combined, totalBits, 1);
+    } else {
+      // Explicit R2007+ has_strings = 0 sentinel at bit `num_entity_bits - 1`.
+      totalBits = StandardOdaBitWriter.pushBit(combined, totalBits, 0);
+    }
+
+    const pushHexChunks = (lines: string[], bytes: Uint8Array | number[]) => {
+      for (let i = 0; i < bytes.length; i += 120) {
+        let hex = '';
+        const end = Math.min(bytes.length, i + 120);
+        for (let j = i; j < end; j += 1) {
+          hex += (bytes[j] ?? 0).toString(16).toUpperCase().padStart(2, '0');
+        }
+        lines.push('310', hex);
+      }
+    };
+
+    const lines = [
+      '0',
+      'ACAD_PROXY_ENTITY',
+      '5',
+      handleHex,
+      '100',
+      'AcDbEntity',
+      '8',
+      layer,
+      '100',
+      'AcDbProxyEntity',
+      '90',
+      '498',
+      '91',
+      String(classId),
+      '95',
+      '27',
+      '70',
+      '0',
+    ];
+    if (proxyGraphics && proxyGraphics.length > 0) {
+      lines.push('92', String(proxyGraphics.length));
+      pushHexChunks(lines, proxyGraphics);
+    }
+    lines.push('93', String(totalBits));
+    pushHexChunks(lines, combined);
+    for (const h of this.handles) {
+      lines.push('340', h.toString(16).toUpperCase());
+    }
+    lines.push('94', '0');
+    return lines.join('\r\n');
+  }
+}
+
+/** Proxy graphics stream containing ONLY opcode `0x13` (`SelectionMarker`), rejected by the O(k) drawable gate. */
+function buildSelectionMarkerOnlyProxy(markerId = 1): Uint8Array {
+  const out = new Uint8Array(20);
+  const dv = new DataView(out.buffer);
+  dv.setUint32(0, 20, true);
+  dv.setUint32(4, 0, true);
+  dv.setUint32(8, 12, true); // rec_size
+  dv.setUint32(12, 0x13, true); // SelectionMarker
+  dv.setUint32(16, markerId, true);
+  return out;
+}
+
+/** Drawable proxy graphics stream with `0x0E` ACI color, `0x14` FillAlways, and `0x07` filled Polygon. */
+function buildDrawablePolygonProxy(
+  aci: number,
+  pts: ReadonlyArray<readonly [number, number, number]>,
+): Uint8Array {
+  const polyRecSize = 8 + 4 + pts.length * 24;
+  const totalLen = 8 + 12 + 12 + polyRecSize;
+  const out = new Uint8Array(totalLen);
+  const dv = new DataView(out.buffer);
+  let off = 0;
+  dv.setUint32(off, totalLen, true);
+  off += 4;
+  dv.setUint32(off, 0, true);
+  off += 4;
+  // 0x0E Color (ACI)
+  dv.setUint32(off, 12, true);
+  dv.setUint32(off + 4, 0x0e, true);
+  dv.setUint32(off + 8, aci, true);
+  off += 12;
+  // 0x14 FillType (1 = FillAlways)
+  dv.setUint32(off, 12, true);
+  dv.setUint32(off + 4, 0x14, true);
+  dv.setUint32(off + 8, 1, true);
+  off += 12;
+  // 0x07 Polygon
+  dv.setUint32(off, polyRecSize, true);
+  dv.setUint32(off + 4, 0x07, true);
+  dv.setUint32(off + 8, pts.length, true);
+  off += 12;
+  for (const [x, y, z] of pts) {
+    dv.setFloat64(off, x, true);
+    dv.setFloat64(off + 8, y, true);
+    dv.setFloat64(off + 16, z, true);
+    off += 24;
+  }
+  return out;
 }
 
 const IDENT_40 = [
@@ -5199,6 +5645,696 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await expect(page.getByTestId('text-search-panel')).toBeVisible();
     await assertSearchHit(page, 'OLE设备清单');
     await assertSearchHit(page, 'R27_TABLE_OK');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R28: O(k) hybrid proxy gate and StandardAecClassKind Core Architectural entities render geometry and searchable text in WebGL2', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    // 1. Hybrid fast-path: Wall carrying drawable 0x07 magenta polygon proxy graphics at [800..2600, 6800..8400]
+    const fastPathWall = new StandardOdaBitWriter();
+    fastPathWall.writeWallBase(120.0, 120.0, 100.0);
+    fastPathWall.writeRc(0);
+    fastPathWall.write3Bd(800.0, 7600.0, 0.0);
+    fastPathWall.write3Bd(2600.0, 7600.0, 0.0);
+    fastPathWall.writeBd(0.0);
+    const drawableProxy = buildDrawablePolygonProxy(6, [
+      [800, 6800, 0],
+      [2600, 6800, 0],
+      [2600, 8400, 0],
+      [800, 8400, 0],
+    ]);
+
+    // 2. Hybrid 0x13-only shell -> native parametric Column (concrete fill in red) at [3600..5400, 6600..8400]
+    const shellCol = new StandardOdaBitWriter();
+    shellCol.writeColumnBase(100.0, 3000.0);
+    shellCol.writeRc(0); // v = 0
+    shellCol.writeSrc(0); // col_type
+    shellCol.writeCurve2d(
+      [
+        [3600, 6600, 0],
+        [5400, 6600, 0],
+        [5400, 8400, 0],
+        [3600, 8400, 0],
+      ],
+      true,
+    );
+    shellCol.writeSbl(0); // n_holes
+    shellCol.writeRc(0); // fill_flag = 0 -> concrete solid fill
+
+    // 3. Native parametric Wall (handle 0x2810, green) clipped by hosted Opening ("M1221")
+    const nativeWall = new StandardOdaBitWriter();
+    nativeWall.writeWallBase(200.0, 200.0, 100.0);
+    nativeWall.writeRc(0);
+    nativeWall.write3Bd(1000.0, 4400.0, 0.0);
+    nativeWall.write3Bd(6500.0, 4400.0, 0.0);
+    nativeWall.writeBd(0.0);
+
+    const nativeOpening = new StandardOdaBitWriter();
+    nativeOpening.writeEntityBase(0, { scale: 100.0 });
+    nativeOpening.writeRc(0); // OpeningBase ver = 0
+    nativeOpening.writeBl(0); // flags
+    nativeOpening.writeString('M1221');
+    nativeOpening.write3Bd(3550.0, 3800.0, 0.0);
+    nativeOpening.pushHandle(0); // text_style_id
+    nativeOpening.writeBs(7); // label_color
+    // 10 x BD: ds[0]=text_h_mm, ds[2]=open_h, ds[4]=wall_w
+    for (const d of [3.5, 0.0, 2100.0, 0.0, 400.0, 0.0, 0.0, 0.0, 0.0, 0.0]) {
+      nativeOpening.writeBd(d);
+    }
+    nativeOpening.writeCurve2d([], false);
+    for (let i = 0; i < 4; i += 1) nativeOpening.pushHandle(0);
+    nativeOpening.writeBd(0.0);
+    nativeOpening.writeBd(0.0);
+    nativeOpening.writeRc(0); // Opening v = 0
+    nativeOpening.writeBl(0); // sub_type = 0 (swing door)
+    nativeOpening.pushHandle(0x2810); // host_wall_id
+    nativeOpening.writeSrc(0); // align_flag
+    nativeOpening.write3Bd(3750.0, 4400.0, 0.0);
+    nativeOpening.writeBd(1200.0); // width
+    nativeOpening.writeBd(0.0); // angle
+    nativeOpening.writeRc(0); // flip_flags
+    nativeOpening.pushHandle(0);
+    nativeOpening.pushHandle(0);
+    nativeOpening.writeBd(0.0);
+    nativeOpening.writeBd(0.0);
+    nativeOpening.writeBd(0.0);
+    nativeOpening.writeSrc(0);
+    nativeOpening.writeBd(0.0);
+
+    // 4. Native parametric AxisLabel ("A1") at bottom-left
+    const axisLabel = new StandardOdaBitWriter();
+    axisLabel.writeSymbBase(100.0);
+    axisLabel.writeRc(0); // v = 0
+    axisLabel.writeCurve2d(
+      [
+        [1500, 1500, 0],
+        [1500, 2800, 0],
+      ],
+      false,
+    );
+    axisLabel.writeBs(1); // n_items
+    axisLabel.writeString('A1');
+    axisLabel.writeBd(0.0);
+    axisLabel.writeBd(0.0);
+    axisLabel.writeBd(0.0);
+    axisLabel.writeBs(0);
+    axisLabel.writeBs(1); // axis_flags
+    axisLabel.writeBd(0.0);
+    axisLabel.writeBd(2.0);
+    axisLabel.writeBd(2.0);
+    axisLabel.writeBd(4.0); // radius_mm
+    axisLabel.writeBit(0);
+
+    // 5. Native parametric SymbElevation ("±0.000") at top-right
+    const elevSym = new StandardOdaBitWriter();
+    elevSym.writeSymbBase(100.0);
+    elevSym.writeRc(0); // v = 0
+    elevSym.writeRc(0); // elev_style
+    elevSym.write3Bd(8200.0, 7400.0, 0.0);
+    elevSym.writeString('±0.000');
+    elevSym.writeBd(15.0); // bar_len_mm
+    elevSym.writeBd(0.0);
+    elevSym.writeBd(0.0);
+    elevSym.writeBd(0.0);
+    elevSym.write3Bd(0.0, 0.0, 0.0);
+    elevSym.writeRc(0);
+    elevSym.writeString('');
+    elevSym.write3Bd(0.0, 0.0, 0.0);
+
+    // 6. Native parametric Sheet (2x2 schedule table with "R28_SHEET_OK") at bottom-center
+    const stdSheet = new StandardOdaBitWriter();
+    stdSheet.writeEntityBase(0, { scale: 100.0 });
+    stdSheet.writeRc(0); // v = 0
+    // CellAttr default_attr
+    stdSheet.writeRc(1);
+    stdSheet.writeRc(0x7c);
+    stdSheet.pushHandle(0);
+    stdSheet.writeBs(7);
+    stdSheet.writeRc(5);
+    stdSheet.writeBd(0.15);
+    stdSheet.writeBd(3.5);
+    // 3 x LineStyle (outer, inner_h, inner_v)
+    for (let i = 0; i < 3; i += 1) {
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(1);
+      stdSheet.writeBs(5);
+      stdSheet.pushHandle(0);
+      stdSheet.writeBd(0.0);
+    }
+    // TitleHeader (show = 0)
+    stdSheet.writeRc(1);
+    stdSheet.writeRc(1);
+    stdSheet.writeRc(2);
+    stdSheet.writeRc(0);
+    stdSheet.writeBd(6.0);
+    stdSheet.writeRc(0);
+    stdSheet.writeRc(1);
+    stdSheet.writeBs(0);
+    stdSheet.writeRc(1);
+    stdSheet.writeRc(0);
+    stdSheet.writeString('');
+    stdSheet.writeRc(1);
+    stdSheet.writeRc(0);
+    stdSheet.writeBd(7.0); // def_row_h
+    stdSheet.writeRc(2); // corner_mode = 2 (BottomLeft)
+    stdSheet.write3Bd(3600.0, 1200.0, 0.0);
+    stdSheet.writeBd(0.0); // rot_angle
+    stdSheet.writeRc(0); // auto_mode
+    // 2 cols x 14mm (1400 world)
+    stdSheet.writeBs(2);
+    for (let c = 0; c < 2; c += 1) {
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(0);
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(2);
+      stdSheet.writeRc(0);
+      stdSheet.writeBd(14.0);
+    }
+    // 2 rows x 7mm (700 world)
+    stdSheet.writeBs(2);
+    for (let r = 0; r < 2; r += 1) {
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(2);
+      stdSheet.writeRc(0);
+      stdSheet.writeBd(7.0);
+      stdSheet.writeRc(0);
+    }
+    stdSheet.writeBs(0); // n_merged
+    for (const cellText of ['编号', '名称', 'S1', 'R28_SHEET_OK']) {
+      stdSheet.writeRc(1);
+      stdSheet.writeBs(0);
+      stdSheet.writeRc(1);
+      stdSheet.writeRc(0);
+      stdSheet.writeString(cellText);
+    }
+
+    // 7. Polymorphic Space ("配电室R28") at bottom-right
+    const stdSpace = new StandardOdaBitWriter();
+    stdSpace.writeEntityBase(2, { polymorphic: true, impTypeId: 0, impVer: 0, scale: 100.0 });
+    stdSpace.writeRc(0); // v = 0
+    stdSpace.write3Bd(8400.0, 3200.0, 0.0);
+    stdSpace.writeString('R28');
+    stdSpace.writeString('配电室R28');
+    stdSpace.writeCurve2d(
+      [
+        [7200, 1400, 0],
+        [11200, 1400, 0],
+        [11200, 4400, 0],
+        [7200, 4400, 0],
+      ],
+      true,
+    );
+    stdSpace.writeCurve2d([], false);
+    stdSpace.writeBl(1); // display_flags
+    stdSpace.pushHandle(0);
+    stdSpace.writeBd(4.0); // text_h_mm
+    stdSpace.writeBd(0.0); // text_rot
+    stdSpace.writeBd(100.0); // space_scale
+    stdSpace.writeIdArray();
+    stdSpace.writeIdArray();
+    stdSpace.writeSrc(0);
+    stdSpace.writeString('');
+    stdSpace.writeBs(0);
+    stdSpace.pushHandle(0);
+    stdSpace.writeBd(0.0);
+    stdSpace.writeBd(0.0);
+    stdSpace.writeRc(0);
+    stdSpace.writeString('');
+    stdSpace.writeBs(0);
+
+    const r28Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      stdClassesSection([
+        'Wall',
+        'Opening',
+        'Column',
+        'AxisLabel',
+        'SymbElevation',
+        'Sheet',
+        'Space',
+      ]),
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '4',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'FRAME_BLUE', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'COL_RED', '70', '0', '62', '1', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'WALL_GREEN', '70', '0', '62', '3', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Blue reference frame [0..12000, 0..9000]
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '0', '11', '12000', '21', '0',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '0', '11', '12000', '21', '9000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '9000', '11', '0', '21', '9000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '9000', '11', '0', '21', '0',
+      fastPathWall.toDxfProxy('2801', '0', 500, drawableProxy),
+      shellCol.toDxfProxy('2802', 'COL_RED', 502, buildSelectionMarkerOnlyProxy(1)),
+      nativeWall.toDxfProxy('2810', 'WALL_GREEN', 500),
+      nativeOpening.toDxfProxy('2811', '0', 501),
+      axisLabel.toDxfProxy('2812', '0', 503),
+      elevSym.toDxfProxy('2813', '0', 504),
+      stdSheet.toDxfProxy('2814', '0', 505),
+      stdSpace.toDxfProxy('2815', '0', 506),
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r28_standard_oda_core_arch.dxf', Buffer.from(r28Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r28_standard_oda_core_arch.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+      const bg = { r: 17, g: 19, b: 24 };
+
+      let minX = w;
+      let maxX = -1;
+      let minY = h;
+      let maxY = -1;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (b > 75 && b > r + 45 && b > g + 45) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      const sampleWorld = (wx0: number, wy0: number, wx1: number, wy1: number) => {
+        const px0 = Math.max(0, Math.round(minX + (wx0 / 12000) * (maxX - minX)));
+        const px1 = Math.min(w - 1, Math.round(minX + (wx1 / 12000) * (maxX - minX)));
+        const py0 = Math.max(0, Math.round(minY + (1 - wy1 / 9000) * (maxY - minY)));
+        const py1 = Math.min(h - 1, Math.round(minY + (1 - wy0 / 9000) * (maxY - minY)));
+        let total = 0;
+        let magentaCount = 0;
+        let redCount = 0;
+        let greenCount = 0;
+        let nonBgCount = 0;
+        for (let y = py0; y <= py1; y += 1) {
+          for (let x = px0; x <= px1; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            total += 1;
+            if (r > 130 && b > 130 && g < 90) magentaCount += 1;
+            if (r > 130 && g < 85 && b < 85) redCount += 1;
+            if (g > 130 && r < 90 && b < 90) greenCount += 1;
+            const dist = Math.abs(r - bg.r) + Math.abs(g - bg.g) + Math.abs(b - bg.b);
+            if (dist > 30) nonBgCount += 1;
+          }
+        }
+        return { total, magentaCount, redCount, greenCount, nonBgCount };
+      };
+
+      return {
+        frameW: maxX >= minX ? maxX - minX + 1 : 0,
+        frameH: maxY >= minY ? maxY - minY + 1 : 0,
+        proxyFastPathBox: sampleWorld(1100, 7100, 2300, 8100),
+        columnBox: sampleWorld(3900, 6900, 5100, 8100),
+        wallLeftSpan: sampleWorld(1200, 4050, 2800, 4750),
+        wallRightSpan: sampleWorld(4700, 4050, 6300, 4750),
+        axisRegion: sampleWorld(800, 900, 2400, 3200),
+        elevRegion: sampleWorld(7600, 6800, 10600, 8200),
+      };
+    });
+
+    expect(stats.frameW).toBeGreaterThan(200);
+    expect(stats.frameH).toBeGreaterThan(150);
+    // Drawable 0x07 proxy fast-path renders magenta polygon.
+    expect(stats.proxyFastPathBox.magentaCount).toBeGreaterThan(stats.proxyFastPathBox.total * 0.5);
+    // 0x13-only shell bypasses proxy fast-path and renders native concrete-filled red Column.
+    expect(stats.columnBox.redCount).toBeGreaterThan(stats.columnBox.total * 0.5);
+    // Native green Wall spans render on both sides of the Opening cutout.
+    expect(stats.wallLeftSpan.greenCount).toBeGreaterThan(15);
+    expect(stats.wallRightSpan.greenCount).toBeGreaterThan(15);
+    // AxisLabel & SymbElevation emit visible non-background WebGL2 primitives.
+    expect(stats.axisRegion.nonBgCount).toBeGreaterThan(15);
+    expect(stats.elevRegion.nonBgCount).toBeGreaterThan(15);
+
+    // Ctrl+F indexes Opening, AxisLabel, SymbElevation, Sheet, and Space text cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, 'M1221');
+    await assertSearchHit(page, '±0.000');
+    await assertSearchHit(page, 'R28_SHEET_OK');
+    await assertSearchHit(page, '配电室R28');
+    await page.keyboard.press('Escape');
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test('R29: StandardAecClassKind Core MEP entities render HVAC ducts, VRF branch triangle, plumbing pipe/fitting, and searchable duct callout in WebGL2', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+
+    const writeDuctBase = (w: StandardOdaBitWriter, width: number, height: number) => {
+      w.writeRc(0); // DuctBase v = 0
+      w.writeBl(0); // shape = 0 (rect)
+      w.writeBd(width);
+      w.writeBd(height);
+      w.writeBit(0);
+      w.writeBit(0);
+      w.writeBit(0);
+      w.writeString('SA');
+      for (let i = 0; i < 5; i += 1) {
+        w.writeRc(0);
+        w.pushHandle(0);
+        w.writeBd(0.0);
+        w.writeBd(0.0);
+      }
+      w.writeIdArray();
+      w.writeIdArray();
+      w.writeBit(0);
+      w.writeBd(0.0);
+    };
+
+    // 1. Horizontal straight HvacDuct (imp=0, green) across [1000..5600, 5800..6600]
+    const hvacHoriz = new StandardOdaBitWriter();
+    hvacHoriz.writePipeBase(0, [0, 0, 1], 100.0);
+    writeDuctBase(hvacHoriz, 800.0, 500.0);
+    hvacHoriz.write3Bd(1000.0, 6200.0, 0.0);
+    hvacHoriz.write3Bd(5600.0, 6200.0, 0.0);
+    hvacHoriz.writeBd(0.0);
+    hvacHoriz.writeBit(0);
+
+    // 2. Vertical shaft riser HvacDuct (imp=1, green) at (7600, 6200)
+    const hvacRiser = new StandardOdaBitWriter();
+    hvacRiser.writePipeBase(1, [1, 0, 0], 100.0);
+    writeDuctBase(hvacRiser, 1000.0, 800.0);
+    hvacRiser.write3Bd(7600.0, 6200.0, 0.0);
+    hvacRiser.writeBit(0);
+    hvacRiser.writeBd(3000.0);
+    hvacRiser.writeBit(0);
+    hvacRiser.writeBit(0);
+
+    // 3. HvacPipeFitting (imp=8 VRF refrigerant branch triangle, red) at (9800, 6200)
+    const vrfBranch = new StandardOdaBitWriter();
+    vrfBranch.writePipeNodeBase(8, [9800, 6200, 0], 100.0);
+    vrfBranch.writeRc(0);
+    vrfBranch.writeString('VRF');
+    vrfBranch.writeBit(0);
+    vrfBranch.writeBit(0);
+    vrfBranch.writeBd(0.0);
+    vrfBranch.writeString('');
+    vrfBranch.writeBit(0);
+    vrfBranch.writeBd(0.0);
+    for (let i = 0; i < 4; i += 1) {
+      vrfBranch.writeRc(0);
+      vrfBranch.pushHandle(0);
+      vrfBranch.writeBd(0.0);
+      vrfBranch.writeBd(0.0);
+    }
+    // BranchDefList: n = 1
+    vrfBranch.writeBl(1);
+    vrfBranch.writeRc(0); // bv = 0
+    vrfBranch.writeBl(0); // shape
+    vrfBranch.writeBd(200.0);
+    vrfBranch.writeBd(200.0);
+    vrfBranch.write3Bd(9800.0, 6200.0, 0.0);
+    vrfBranch.write3Bd(1.0, 0.0, 0.0);
+    vrfBranch.write3Bd(0.0, 0.0, 1.0);
+    vrfBranch.writeBl(0);
+    // imp == 8 tail
+    vrfBranch.writeRc(0); // v = 0
+    vrfBranch.writeBit(0); // b_flip
+    vrfBranch.writeBd(900.0); // tri_height
+    vrfBranch.writeBd(400.0); // stub_len
+    vrfBranch.writeBl(0);
+    vrfBranch.writeBit(0);
+    vrfBranch.writeBl(0);
+    vrfBranch.writeBd(0.0);
+
+    // 4. Horizontal PlumbingPipe (imp=0, cyan) across [1000..5600, 2600]
+    const wtPipe = new StandardOdaBitWriter();
+    wtPipe.writePipeBase(0, [0, 0, 1], 100.0);
+    wtPipe.writeRc(0); // WtPipeBase v = 0
+    wtPipe.writeString('J');
+    wtPipe.writeString('DN100');
+    wtPipe.writeBd(100.0);
+    wtPipe.writeBl(0);
+    wtPipe.writeBd(110.0);
+    wtPipe.pushHandle(0);
+    wtPipe.writeSrc(1); // double-line mode
+    wtPipe.writeSrc(0);
+    wtPipe.writeString('');
+    wtPipe.writeBd(0.0);
+    wtPipe.pushHandle(0);
+    wtPipe.writeBit(0);
+    // imp == 0 horizontal segment
+    wtPipe.write3Bd(1000.0, 2600.0, 0.0);
+    wtPipe.write3Bd(5600.0, 2600.0, 0.0);
+    wtPipe.writeBd(0.0);
+    wtPipe.writeBd(0.0);
+    wtPipe.writeBd(0.0);
+    wtPipe.writeBl(0);
+
+    // 5. PlumbingFitting (imp=3 tee, cyan) at (5600, 2600)
+    const wtTee = new StandardOdaBitWriter();
+    wtTee.writePipeNodeBase(3, [5600, 2600, 0], 100.0);
+    wtTee.writeRc(1); // v = 1
+    wtTee.writeBd(0.0);
+    wtTee.pushHandle(0);
+    wtTee.writeSrc(0); // single-line
+    wtTee.writeBl(2); // n_branches = 2
+    for (const [px, py, dx, dy] of [
+      [6800, 2600, 1, 0],
+      [5600, 3800, 0, 1],
+    ] as const) {
+      wtTee.writeBd(100.0);
+      wtTee.writeBd(110.0);
+      wtTee.write3Bd(px, py, 0.0);
+      wtTee.writeBit(0);
+      wtTee.writeBit(0);
+      wtTee.writeBd(0.0);
+      wtTee.write3Bd(dx, dy, 0.0);
+      wtTee.writeBl(0);
+      wtTee.writeBd(0.0); // v > 0
+    }
+    wtTee.writeString('J');
+    wtTee.pushHandle(0);
+    wtTee.writeBit(0);
+
+    // 6. HvacLabel (imp=0 duct callout "SA-800x500", white)
+    const hvacLabel = new StandardOdaBitWriter();
+    hvacLabel.writeEntityBase(2, { polymorphic: true, impTypeId: 0, impVer: 0, scale: 100.0 });
+    hvacLabel.writeRc(0); // v = 0
+    hvacLabel.writeBl(1); // n_items = 1
+    hvacLabel.writeRc(0);
+    hvacLabel.writeString('SA-800x500');
+    hvacLabel.writeString('');
+    hvacLabel.writeString('');
+    hvacLabel.writeString('');
+    hvacLabel.writeBl(0);
+    hvacLabel.writeBl(0);
+    hvacLabel.writeBit(0);
+    hvacLabel.writeString('');
+    hvacLabel.writeBl(0);
+    hvacLabel.writeBd(4.0); // text_h_mm
+    // style_block: H, 4xBD, 3xH, BD width_factor, B
+    hvacLabel.pushHandle(0);
+    hvacLabel.writeBd(0.0);
+    hvacLabel.writeBd(0.0);
+    hvacLabel.writeBd(0.0);
+    hvacLabel.writeBd(0.0);
+    hvacLabel.pushHandle(0);
+    hvacLabel.pushHandle(0);
+    hvacLabel.pushHandle(0);
+    hvacLabel.writeBd(0.8);
+    hvacLabel.writeBit(0);
+    hvacLabel.pushHandle(0); // host_id
+    // imp == 0 tail
+    hvacLabel.write3Bd(2200.0, 4400.0, 0.0); // text_pos
+    hvacLabel.write3Bd(3000.0, 6200.0, 0.0); // attach_pt
+    hvacLabel.write3Bd(2600.0, 4800.0, 0.0); // elbow_pt
+    hvacLabel.writeBd(0.0); // rot_rad
+    hvacLabel.writeBl(0);
+    hvacLabel.writeBl(0);
+    hvacLabel.writeBl(0);
+    hvacLabel.writeBd(0.0);
+    hvacLabel.writeBit(0);
+
+    const r29Dxf = [
+      '0', 'SECTION', '2', 'HEADER',
+      '9', '$ACADVER', '1', 'AC1021',
+      '9', '$INSUNITS', '70', '4',
+      '9', '$UCSICON', '70', '0',
+      '0', 'ENDSEC',
+      stdClassesSection([
+        'HvacDuct',
+        'HvacPipeFitting',
+        'PlumbingPipe',
+        'PlumbingFitting',
+        'HvacLabel',
+      ]),
+      '0', 'SECTION', '2', 'TABLES',
+      '0', 'TABLE', '2', 'LAYER', '70', '5',
+      '0', 'LAYER', '2', '0', '70', '0', '62', '7', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'FRAME_BLUE', '70', '0', '62', '5', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'DUCT_GREEN', '70', '0', '62', '3', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'VRF_RED', '70', '0', '62', '1', '6', 'Continuous', '370', '0',
+      '0', 'LAYER', '2', 'PIPE_CYAN', '70', '0', '62', '4', '6', 'Continuous', '370', '0',
+      '0', 'ENDTAB',
+      '0', 'ENDSEC',
+      '0', 'SECTION', '2', 'ENTITIES',
+      // Blue reference frame [0..12000, 0..8000]
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '0', '11', '12000', '21', '0',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '0', '11', '12000', '21', '8000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '12000', '20', '8000', '11', '0', '21', '8000',
+      '0', 'LINE', '8', 'FRAME_BLUE', '10', '0', '20', '8000', '11', '0', '21', '0',
+      hvacHoriz.toDxfProxy('2901', 'DUCT_GREEN', 500),
+      hvacRiser.toDxfProxy('2902', 'DUCT_GREEN', 500),
+      vrfBranch.toDxfProxy('2903', 'VRF_RED', 501),
+      wtPipe.toDxfProxy('2904', 'PIPE_CYAN', 502),
+      wtTee.toDxfProxy('2905', 'PIPE_CYAN', 503),
+      hvacLabel.toDxfProxy('2906', '0', 504),
+      '0', 'ENDSEC',
+      '0', 'EOF',
+      '',
+    ].join('\r\n');
+
+    await page.goto('/');
+    await uploadBuffer(page, 'r29_standard_oda_core_mep.dxf', Buffer.from(r29Dxf, 'utf8'));
+    await waitForDrawingSettled(page, 'r29_standard_oda_core_mep.dxf');
+    await expect(page.getByTestId('error-banner')).toHaveCount(0);
+
+    await page.evaluate(async () => {
+      if (document.fonts?.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    });
+
+    const stats = await page.evaluate(() => {
+      const canvas = document.querySelector<HTMLCanvasElement>('[data-testid="cad-canvas"]');
+      if (!canvas || canvas.width === 0 || canvas.height === 0) {
+        throw new Error('cad-canvas missing');
+      }
+      const scratch = document.createElement('canvas');
+      scratch.width = canvas.width;
+      scratch.height = canvas.height;
+      const ctx = scratch.getContext('2d', { willReadFrequently: true });
+      if (!ctx) throw new Error('2D context missing');
+      ctx.drawImage(canvas, 0, 0);
+      const { width: w, height: h } = scratch;
+      const data = ctx.getImageData(0, 0, w, h).data;
+
+      let minX = w;
+      let maxX = -1;
+      let minY = h;
+      let maxY = -1;
+      for (let y = 0; y < h; y += 1) {
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          const r = data[i] ?? 0;
+          const g = data[i + 1] ?? 0;
+          const b = data[i + 2] ?? 0;
+          if (b > 75 && b > r + 45 && b > g + 45) {
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+
+      const sampleWorld = (wx0: number, wy0: number, wx1: number, wy1: number) => {
+        const px0 = Math.max(0, Math.round(minX + (wx0 / 12000) * (maxX - minX)));
+        const px1 = Math.min(w - 1, Math.round(minX + (wx1 / 12000) * (maxX - minX)));
+        const py0 = Math.max(0, Math.round(minY + (1 - wy1 / 8000) * (maxY - minY)));
+        const py1 = Math.min(h - 1, Math.round(minY + (1 - wy0 / 8000) * (maxY - minY)));
+        let greenCount = 0;
+        let redCount = 0;
+        let cyanCount = 0;
+        for (let y = py0; y <= py1; y += 1) {
+          for (let x = px0; x <= px1; x += 1) {
+            const i = (y * w + x) * 4;
+            const r = data[i] ?? 0;
+            const g = data[i + 1] ?? 0;
+            const b = data[i + 2] ?? 0;
+            if (g > 130 && r < 90 && b < 90) greenCount += 1;
+            if (r > 130 && g < 85 && b < 85) redCount += 1;
+            if (g > 130 && b > 130 && r < 90) cyanCount += 1;
+          }
+        }
+        return { greenCount, redCount, cyanCount };
+      };
+
+      return {
+        frameW: maxX >= minX ? maxX - minX + 1 : 0,
+        frameH: maxY >= minY ? maxY - minY + 1 : 0,
+        horizDuct: sampleWorld(800, 5500, 5800, 6900),
+        riserDuct: sampleWorld(6800, 5400, 8400, 7000),
+        vrfBranch: sampleWorld(9200, 5200, 11400, 7200),
+        plumbingRun: sampleWorld(800, 2100, 7000, 4000),
+      };
+    });
+
+    expect(stats.frameW).toBeGreaterThan(200);
+    expect(stats.frameH).toBeGreaterThan(150);
+    expect(stats.horizDuct.greenCount).toBeGreaterThan(40);
+    expect(stats.riserDuct.greenCount).toBeGreaterThan(30);
+    expect(stats.vrfBranch.redCount).toBeGreaterThan(20);
+    expect(stats.plumbingRun.cyanCount).toBeGreaterThan(40);
+
+    // Ctrl+F indexes HvacLabel duct callout text cleanly.
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await assertSearchHit(page, 'SA-800x500');
     await page.keyboard.press('Escape');
 
     expect(pageErrors).toEqual([]);

@@ -5278,3 +5278,561 @@ async fn r27_ole2frame_wmfc_emf_aldus_wmf_24bit_dib_upload_and_v8_to_v9_upgrade(
         "R27 v8->v9 auto-upgrade",
     );
 }
+
+fn format_std_proxy_dxf(
+    handle_hex: &str,
+    layer: &str,
+    class_id: i32,
+    custom: &xcad_dwg_sandbox::CadCustomEntity,
+) -> String {
+    let mut lines = vec![
+        "0".to_string(),
+        "ACAD_PROXY_ENTITY".to_string(),
+        "5".to_string(),
+        handle_hex.to_string(),
+        "100".to_string(),
+        "AcDbEntity".to_string(),
+        "8".to_string(),
+        layer.to_string(),
+        "100".to_string(),
+        "AcDbProxyEntity".to_string(),
+        "90".to_string(),
+        "498".to_string(),
+        "91".to_string(),
+        class_id.to_string(),
+        "95".to_string(),
+        custom.dwg_version_code.to_string(),
+        "70".to_string(),
+        custom.original_data_format.to_string(),
+    ];
+    if !custom.proxy_graphics.is_empty() {
+        lines.push("92".to_string());
+        lines.push(custom.proxy_graphics.len().to_string());
+        for chunk in custom.proxy_graphics.chunks(120) {
+            lines.push("310".to_string());
+            let mut hex = String::with_capacity(chunk.len() * 2);
+            for b in chunk {
+                use std::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02X}");
+            }
+            lines.push(hex);
+        }
+    }
+    lines.push("93".to_string());
+    lines.push(custom.num_entity_bits.to_string());
+    for chunk in custom.entity_bits.chunks(120) {
+        lines.push("310".to_string());
+        let mut hex = String::with_capacity(chunk.len() * 2);
+        for b in chunk {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02X}");
+        }
+        lines.push(hex);
+    }
+    for &h in &custom.linked_handles {
+        lines.push("330".to_string());
+        lines.push(format!("{h:X}"));
+    }
+    lines.push("94".to_string());
+    lines.push("0".to_string());
+    lines.join("\r\n")
+}
+
+fn format_std_classes_dxf(kinds: &[xcad_dwg_sandbox::StandardAecClassKind]) -> String {
+    let mut lines = vec![
+        "0".to_string(),
+        "SECTION".to_string(),
+        "2".to_string(),
+        "CLASSES".to_string(),
+    ];
+    for &kind in kinds {
+        let wire = kind.canonical_std_dxf_name();
+        lines.extend([
+            "0".to_string(),
+            "CLASS".to_string(),
+            "1".to_string(),
+            wire.to_string(),
+            "2".to_string(),
+            wire.to_string(),
+            "3".to_string(),
+            "XCAD_STD_TEST".to_string(),
+            "90".to_string(),
+            "0".to_string(),
+            "91".to_string(),
+            "1".to_string(),
+            "280".to_string(),
+            "0".to_string(),
+            "281".to_string(),
+            "1".to_string(),
+        ]);
+    }
+    lines.extend(["0".to_string(), "ENDSEC".to_string()]);
+    lines.join("\r\n")
+}
+
+#[tokio::test]
+async fn r28_standard_oda_hybrid_proxy_gate_and_core_arch_dual_channel_zero_remainder() {
+    use xcad_dwg_sandbox::{
+        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecClassKind, StandardOdaBitWriter,
+    };
+
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 10) };
+
+    // Build drawable 0x06 polyline proxy graphics (red fast-path) vs 0x13-only SelectionMarker shell.
+    let mut drawable_pg = Vec::new();
+    drawable_pg.extend_from_slice(&(8u32 + 60).to_le_bytes());
+    drawable_pg.extend_from_slice(&1u32.to_le_bytes());
+    drawable_pg.extend_from_slice(&60u32.to_le_bytes());
+    drawable_pg.extend_from_slice(&6u32.to_le_bytes());
+    drawable_pg.extend_from_slice(&2u32.to_le_bytes());
+    for v in [1000.0_f64, 7000.0, 0.0, 2200.0, 7000.0, 0.0] {
+        drawable_pg.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut shell_pg = Vec::new();
+    shell_pg.extend_from_slice(&20u32.to_le_bytes());
+    shell_pg.extend_from_slice(&1u32.to_le_bytes());
+    shell_pg.extend_from_slice(&12u32.to_le_bytes());
+    shell_pg.extend_from_slice(&0x13u32.to_le_bytes());
+    shell_pg.extend_from_slice(&1u32.to_le_bytes());
+
+    let write_wall_payload = |x0: f64, x1: f64, y: f64, pg: Vec<u8>| {
+        let mut w = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w.write_entity_base(1, None, 100.0, 0.0);
+        w.write_rc(3);
+        w.write_bd(3000.0);
+        w.write_rc(0);
+        w.write_bd(0.0);
+        w.write_id_array(&[]);
+        w.write_id_array(&[]);
+        w.write_id_array(&[]);
+        w.write_sbl(0);
+        w.write_t("CONCRETE");
+        w.write_t("");
+        w.write_rc(0);
+        w.write_bl(0);
+        w.write_rc(1);
+        w.write_bd(120.0);
+        w.write_bd(120.0);
+        w.write_bd(0.0);
+        w.write_bd(0.0);
+        w.write_sbl(0);
+        w.write_id_array(&[]);
+        w.write_rc(0);
+        w.write_3bd([x0, y, 0.0]);
+        w.write_3bd([x1, y, 0.0]);
+        w.write_bd(0.0);
+        w.finish(StandardAecClassKind::Wall.canonical_std_dxf_name(), pg)
+    };
+
+    let fast_wall = write_wall_payload(1000.0, 2200.0, 7000.0, drawable_pg);
+    let shell_wall = write_wall_payload(1000.0, 6000.0, 4000.0, shell_pg);
+
+    // Hosted Opening clipping shell_wall (handle 0x2802)
+    let mut w_op = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_op.write_entity_base(0, None, 100.0, 0.0);
+    w_op.write_rc(0);
+    w_op.write_bl(0);
+    w_op.write_t("R28_DOOR_M1221");
+    w_op.write_3bd([3500.0, 3600.0, 0.0]);
+    w_op.write_h(0);
+    w_op.write_bs(7);
+    for d in [3.5, 0.0, 2100.0, 0.0, 240.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        w_op.write_bd(d);
+    }
+    w_op.write_curve2d(false, &[]);
+    for _ in 0..4 {
+        w_op.write_h(0);
+    }
+    w_op.write_bd(0.0);
+    w_op.write_bd(0.0);
+    w_op.write_rc(0);
+    w_op.write_bl(0);
+    w_op.write_h(0x2802);
+    w_op.write_src(0);
+    w_op.write_3bd([3500.0, 4000.0, 0.0]);
+    w_op.write_bd(1200.0);
+    w_op.write_bd(0.0);
+    w_op.write_rc(0);
+    w_op.write_h(0);
+    w_op.write_h(0);
+    w_op.write_bd(0.0);
+    w_op.write_bd(0.0);
+    w_op.write_bd(0.0);
+    w_op.write_src(0);
+    w_op.write_bd(0.0);
+    let op_custom = w_op.finish(
+        StandardAecClassKind::Opening.canonical_std_dxf_name(),
+        Vec::new(),
+    );
+
+    // Zero-vertex Arrow shell -> EmptyBySpec (0 primitives!)
+    let mut w_ar = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_ar.write_symb_base(100.0, 0);
+    w_ar.write_rc(0);
+    w_ar.write_t("");
+    w_ar.write_3bd([0.0, 0.0, 0.0]);
+    w_ar.write_t("");
+    w_ar.write_3bd([0.0, 0.0, 0.0]);
+    w_ar.write_bd(3.0);
+    w_ar.write_curve2d(false, &[]);
+    w_ar.write_rc(0);
+    w_ar.write_rc(0);
+    w_ar.write_bd(0.3);
+    let arrow_empty = w_ar.finish(
+        StandardAecClassKind::Arrow.canonical_std_dxf_name(),
+        Vec::new(),
+    );
+
+    // Polymorphic Space with shoelace area
+    let mut w_sp = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_sp.write_entity_base(2, Some(0), 100.0, 0.0);
+    w_sp.write_rc(0);
+    w_sp.write_3bd([8000.0, 2000.0, 0.0]);
+    w_sp.write_t("S28");
+    w_sp.write_t("R28_ROOM_OK");
+    w_sp.write_curve2d(
+        true,
+        &[
+            ([6000.0, 1000.0, 0.0], 0.0),
+            ([10000.0, 1000.0, 0.0], 0.0),
+            ([10000.0, 4000.0, 0.0], 0.0),
+            ([6000.0, 4000.0, 0.0], 0.0),
+        ],
+    );
+    w_sp.write_curve2d(false, &[]);
+    w_sp.write_bl(0x02);
+    w_sp.write_h(0);
+    w_sp.write_bd(4.0);
+    w_sp.write_bd(0.0);
+    w_sp.write_bd(100.0);
+    w_sp.write_id_array(&[]);
+    w_sp.write_id_array(&[]);
+    w_sp.write_src(0);
+    w_sp.write_t("");
+    w_sp.write_bs(0);
+    w_sp.write_h(0);
+    w_sp.write_bd(0.0);
+    w_sp.write_bd(0.0);
+    w_sp.write_rc(0);
+    w_sp.write_t("");
+    w_sp.write_bs(0);
+    let space_custom = w_sp.finish(
+        StandardAecClassKind::Space.canonical_std_dxf_name(),
+        Vec::new(),
+    );
+
+    let classes = format_std_classes_dxf(&[
+        StandardAecClassKind::Wall,
+        StandardAecClassKind::Opening,
+        StandardAecClassKind::Arrow,
+        StandardAecClassKind::Space,
+    ]);
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1032\r\n0\r\nENDSEC\r\n\
+         {classes}\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         {}\r\n{}\r\n{}\r\n{}\r\n{}\r\n\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n",
+        format_std_proxy_dxf("2801", "0", 500, &fast_wall),
+        format_std_proxy_dxf("2802", "0", 500, &shell_wall),
+        format_std_proxy_dxf("2803", "0", 501, &op_custom),
+        format_std_proxy_dxf("2804", "0", 502, &arrow_empty),
+        format_std_proxy_dxf("2805", "0", 503, &space_custom),
+    );
+
+    // 1. Verify hybrid vs force_parametric routing & exact 3-stream zero-remainder on DXF channel.
+    let (_doc_h, tel_h) = parse_dxf_bytes_with_options(
+        dxf.as_bytes(),
+        &AecExpandOptions {
+            force_parametric: false,
+        },
+    )
+    .expect("R28 hybrid DXF parse");
+    assert_eq!(
+        tel_h.proxy_fastpath, 1,
+        "drawable 0x06 Wall must take proxy fast-path"
+    );
+    assert_eq!(
+        tel_h.native_parametric, 3,
+        "0x13 shell Wall + Opening + Space must decode natively"
+    );
+    assert_eq!(
+        tel_h.empty_by_spec, 1,
+        "0-vertex Arrow must report EmptyBySpec"
+    );
+    assert_eq!(tel_h.std_decoded, 4);
+    assert_eq!(
+        tel_h.std_zero_rem, 4,
+        "all decoded R28 entities must hit 0 bit remainder"
+    );
+
+    let (_doc_fp, tel_fp) = parse_dxf_bytes_with_options(
+        dxf.as_bytes(),
+        &AecExpandOptions {
+            force_parametric: true,
+        },
+    )
+    .expect("R28 force_parametric DXF parse");
+    assert_eq!(tel_fp.proxy_fastpath, 0);
+    assert_eq!(tel_fp.std_decoded, 5);
+    assert_eq!(
+        tel_fp.std_zero_rem, 5,
+        "force_parametric must hit 5/5 0 bit remainder"
+    );
+
+    // 2. Full xcad-server HTTP upload -> XCF1 + SRH0 verification.
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+    let up = upload_dxf(&app, "r28_standard_arch.dxf", &dxf).await;
+    let scene = fetch_layout_xcf(&app, &up.doc_id, &up.layouts[0].0).await;
+    let search = fetch_layout_search(&app, &up.doc_id, &up.layouts[0].0).await;
+
+    assert!(
+        scene.lines.len() >= 10,
+        "R28 must emit wall/door/proxy lines"
+    );
+    assert!(
+        !scene.tris.is_empty(),
+        "R28 concrete wall must emit solid fill TRI0"
+    );
+    let texts: Vec<String> = search
+        .search_runs
+        .iter()
+        .map(|r| run_text(&search, r).to_string())
+        .collect();
+    assert!(
+        texts.iter().any(|s| s.contains("R28_DOOR_M1221")),
+        "R28 SRH0 must index Opening label: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|s| s.contains("R28_ROOM_OK")),
+        "R28 SRH0 must index Space label: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|s| s.contains("12.00m²")),
+        "R28 SRH0 must index Space shoelace area: {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn r29_standard_oda_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
+    use xcad_dwg_sandbox::{
+        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecClassKind, StandardOdaBitWriter,
+    };
+
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 10) };
+
+    // 1. Upper horizontal PlumbingPipe (z=1000) crossing lower horizontal PlumbingPipe (z=0) -> rstar break!
+    let build_wt_pipe = |p1: [f64; 3], p2: [f64; 3], double_line: i8| {
+        let mut w = StandardOdaBitWriter::new(33, "ANSI_1252");
+        w.write_pipe_base(0, 100.0, [0.0, 0.0, 1.0]);
+        w.write_rc(0);
+        w.write_t("J");
+        w.write_t("DN100");
+        w.write_bd(150.0);
+        w.write_bl(0);
+        w.write_bd(160.0);
+        w.write_h(0);
+        w.write_src(double_line);
+        w.write_src(0);
+        w.write_t("");
+        w.write_bd(0.0);
+        w.write_h(0);
+        w.write_b(false);
+        w.write_3bd(p1);
+        w.write_3bd(p2);
+        w.write_bd(0.0);
+        w.write_bd(0.0);
+        w.write_bd(0.0);
+        w.write_bl(0);
+        w.finish(
+            StandardAecClassKind::PlumbingPipe.canonical_std_dxf_name(),
+            Vec::new(),
+        )
+    };
+    let pipe_upper = build_wt_pipe([2000.0, 0.0, 1000.0], [2000.0, 4000.0, 1000.0], 1);
+    let pipe_lower = build_wt_pipe([0.0, 2000.0, 0.0], [4000.0, 2000.0, 0.0], 1);
+
+    // 2. HvacPipeFitting imp=8 VRF refrigerant branch triangle
+    let mut w_vrf = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_vrf.write_pipe_node_base(8, 100.0, [6000.0, 2000.0, 0.0]);
+    w_vrf.write_rc(0);
+    w_vrf.write_t("VRF");
+    w_vrf.write_b(false);
+    w_vrf.write_b(false);
+    w_vrf.write_bd(0.0);
+    w_vrf.write_t("");
+    w_vrf.write_b(false);
+    w_vrf.write_bd(0.0);
+    for _ in 0..4 {
+        w_vrf.write_rc(0);
+        w_vrf.write_h(0);
+        w_vrf.write_bd(0.0);
+        w_vrf.write_bd(0.0);
+    }
+    w_vrf.write_bl(1);
+    w_vrf.write_rc(0);
+    w_vrf.write_bl(0);
+    w_vrf.write_bd(150.0);
+    w_vrf.write_bd(150.0);
+    w_vrf.write_3bd([6000.0, 2000.0, 0.0]);
+    w_vrf.write_3bd([1.0, 0.0, 0.0]);
+    w_vrf.write_3bd([0.0, 0.0, 1.0]);
+    w_vrf.write_bl(0);
+    w_vrf.write_rc(0);
+    w_vrf.write_b(false);
+    w_vrf.write_bd(600.0);
+    w_vrf.write_bd(250.0);
+    w_vrf.write_bl(0);
+    w_vrf.write_b(false);
+    w_vrf.write_bl(0);
+    w_vrf.write_bd(0.0);
+    let vrf_custom = w_vrf.finish(
+        StandardAecClassKind::HvacPipeFitting.canonical_std_dxf_name(),
+        Vec::new(),
+    );
+
+    // 3. HvacLabel imp=0 duct callout
+    let mut w_hl = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_hl.write_entity_base(2, Some(0), 100.0, 0.0);
+    w_hl.write_rc(0);
+    w_hl.write_bl(1);
+    w_hl.write_rc(0);
+    w_hl.write_t("R29_SA_800x500");
+    w_hl.write_t("");
+    w_hl.write_t("");
+    w_hl.write_t("");
+    w_hl.write_bl(0);
+    w_hl.write_bl(0);
+    w_hl.write_b(false);
+    w_hl.write_t("");
+    w_hl.write_bl(0);
+    w_hl.write_bd(4.0);
+    w_hl.write_h(0);
+    for _ in 0..4 {
+        w_hl.write_bd(0.0);
+    }
+    for _ in 0..3 {
+        w_hl.write_h(0);
+    }
+    w_hl.write_bd(0.8);
+    w_hl.write_b(false);
+    w_hl.write_h(0);
+    w_hl.write_3bd([2600.0, 3200.0, 0.0]);
+    w_hl.write_3bd([2000.0, 2000.0, 0.0]);
+    w_hl.write_3bd([2300.0, 2800.0, 0.0]);
+    w_hl.write_bd(0.0);
+    w_hl.write_bl(0);
+    w_hl.write_bl(0);
+    w_hl.write_bl(0);
+    w_hl.write_bd(0.0);
+    w_hl.write_b(false);
+    let hl_custom = w_hl.finish(
+        StandardAecClassKind::HvacLabel.canonical_std_dxf_name(),
+        Vec::new(),
+    );
+
+    let classes = format_std_classes_dxf(&[
+        StandardAecClassKind::PlumbingPipe,
+        StandardAecClassKind::HvacPipeFitting,
+        StandardAecClassKind::HvacLabel,
+    ]);
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1032\r\n0\r\nENDSEC\r\n\
+         {classes}\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         {}\r\n{}\r\n{}\r\n{}\r\n\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n",
+        format_std_proxy_dxf("2901", "0", 500, &pipe_upper),
+        format_std_proxy_dxf("2902", "0", 500, &pipe_lower),
+        format_std_proxy_dxf("2903", "0", 501, &vrf_custom),
+        format_std_proxy_dxf("2904", "0", 502, &hl_custom),
+    );
+
+    // 1. Verify 4/4 zero-remainder + rstar MEP crossing registered HIDDEN linetype!
+    let (doc_mep, tel_mep) =
+        parse_dxf_bytes_with_options(dxf.as_bytes(), &AecExpandOptions::default())
+            .expect("R29 DXF parse");
+    assert_eq!(tel_mep.std_decoded, 4);
+    assert_eq!(tel_mep.std_zero_rem, 4);
+    assert!(
+        doc_mep
+            .linetypes
+            .iter()
+            .any(|lt| lt.name.eq_ignore_ascii_case("HIDDEN")),
+        "R29 crossing PlumbingPipes at |dZ|=1000 must auto-register HIDDEN linetype"
+    );
+
+    // 2. Verify stale v9 -> v10 auto-upgrade path on xcad-server!
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r29-stale-v9",
+        "rev-r29-stale-v9",
+        "lay-r29-stale-v9",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r29-stale-v9", 9)
+            .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_ver = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r29-stale-v9", "lay-r29-stale-v9").await;
+        let d_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r29-stale-v9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let d_json: Value =
+            serde_json::from_slice(&to_bytes(d_resp.into_body(), 131_072).await.unwrap()).unwrap();
+        let ver = d_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.lines.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_ver = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        upgraded_ver,
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R29 stale v9 cache must auto-upgrade to v10"
+    );
+    let scene = upgraded_scene.unwrap();
+    assert!(
+        scene.lines.len() >= 15,
+        "R29 must emit crossing pipe segments, VRF triangle/stubs, and callout leader"
+    );
+    let search = fetch_layout_search(&app, "doc-r29-stale-v9", "lay-r29-stale-v9").await;
+    let texts: Vec<String> = search
+        .search_runs
+        .iter()
+        .map(|r| run_text(&search, r).to_string())
+        .collect();
+    assert!(
+        texts.iter().any(|s| s.contains("R29_SA_800x500")),
+        "R29 SRH0 must index HvacLabel duct callout: {texts:?}"
+    );
+}

@@ -448,33 +448,43 @@ fn trim_ascii_ws(mut s: &[u8]) -> &[u8] {
 
 /// Parses an ASCII (UTF-8 / UTF-16 / GB18030) or Binary DXF byte slice into a normalized `CadDocument`.
 pub fn parse_dxf_bytes(bytes: &[u8]) -> Result<CadDocument, SandboxError> {
+    parse_dxf_bytes_with_options(bytes, &crate::aec::AecExpandOptions::default())
+        .map(|(doc, _)| doc)
+}
+
+/// Parses an ASCII or Binary DXF byte slice with explicit custom-entity expansion options,
+/// returning both the normalized [`CadDocument`] and custom-entity routing/remainder telemetry.
+pub fn parse_dxf_bytes_with_options(
+    bytes: &[u8],
+    expand_opts: &crate::aec::AecExpandOptions,
+) -> Result<(CadDocument, crate::aec::AecExpandTelemetry), SandboxError> {
     let format = sniff_container(bytes);
     match format {
         ContainerFormat::BinaryDxf => {
             let mut stream = DxfStream::Binary(BinaryDxfCursor::new(bytes));
-            parse_dxf_stream(&mut stream, UTF_8, false)
+            parse_dxf_stream(&mut stream, UTF_8, false, expand_opts)
         }
         ContainerFormat::AsciiDxf { encoding } => match encoding {
             TextEncoding::Utf16Le => {
                 let body = bytes.strip_prefix(&[0xFF, 0xFE]).unwrap_or(bytes);
                 let (decoded, _, _) = UTF_16LE.decode(body);
                 let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(decoded.as_bytes()));
-                parse_dxf_stream(&mut stream, UTF_8, true)
+                parse_dxf_stream(&mut stream, UTF_8, true, expand_opts)
             }
             TextEncoding::Utf16Be => {
                 let body = bytes.strip_prefix(&[0xFE, 0xFF]).unwrap_or(bytes);
                 let (decoded, _, _) = UTF_16BE.decode(body);
                 let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(decoded.as_bytes()));
-                parse_dxf_stream(&mut stream, UTF_8, true)
+                parse_dxf_stream(&mut stream, UTF_8, true, expand_opts)
             }
             TextEncoding::Gb18030 => {
                 let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(bytes));
-                parse_dxf_stream(&mut stream, GB18030, false)
+                parse_dxf_stream(&mut stream, GB18030, false, expand_opts)
             }
             TextEncoding::Utf8 => {
                 let has_utf8_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
                 let mut stream = DxfStream::Ascii(AsciiDxfCursor::new(bytes));
-                parse_dxf_stream(&mut stream, UTF_8, has_utf8_bom)
+                parse_dxf_stream(&mut stream, UTF_8, has_utf8_bom, expand_opts)
             }
         },
         ContainerFormat::Dwg { version } => Err(SandboxError::UnsupportedFormat(format!(
@@ -652,7 +662,8 @@ fn parse_dxf_stream(
     stream: &mut DxfStream<'_>,
     initial_encoding: &'static Encoding,
     force_unicode: bool,
-) -> Result<CadDocument, SandboxError> {
+    expand_opts: &crate::aec::AecExpandOptions,
+) -> Result<(CadDocument, crate::aec::AecExpandTelemetry), SandboxError> {
     let mut doc = CadDocument::new("dxf");
     doc.layers.clear();
     doc.styles.clear();
@@ -1058,8 +1069,8 @@ fn parse_dxf_stream(
         let _ = strip_vp1_ucsicon(&mut blk.entities);
     }
 
-    crate::aec::expand_document_custom_entities(&mut doc);
-    Ok(doc)
+    let telemetry = crate::aec::expand_document_custom_entities_with_options(&mut doc, expand_opts);
+    Ok((doc, telemetry))
 }
 
 fn skip_until_endsec(stream: &mut DxfStream<'_>) {
@@ -2643,9 +2654,12 @@ impl RawEntityAcc {
                         return;
                     }
                     95 => {
-                        // Group 95 packs `(maint_version << 8) | dwg_version` (e.g. `0x0117` -> R2000 `23`).
+                        // Group 95 packs `(maint_version << 16) | dwg_version` or
+                        // `(maint_version << 8) | dwg_version` (e.g. `0x0117` -> R2000 `23`).
                         if let Some(v) = tok.as_i64() {
-                            self.proxy_version_code = ((v as u64) & 0x00FF) as u16;
+                            let low16 = ((v as u64) & 0xFFFF) as u16;
+                            self.proxy_version_code =
+                                if low16 <= 255 { low16 } else { low16 & 0x00FF };
                         }
                         return;
                     }
@@ -3776,8 +3790,10 @@ impl RawEntityAcc {
                 } else {
                     ctx.default_dwg_version_code
                 };
+                let is_std_aec =
+                    crate::aec::StandardAecClassKind::from_dxf_name(&dxf_class_name).is_some();
                 let (has_string_stream, str_start_bit, str_end_bit) = if dwg_version_code >= 27
-                    && self.proxy_original_data_format == 0
+                    && (self.proxy_original_data_format == 0 || is_std_aec)
                     && self.proxy_num_entity_bits > 0
                     && !self.proxy_entity_bits.is_empty()
                 {

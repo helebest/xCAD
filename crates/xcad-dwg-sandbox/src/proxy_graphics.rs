@@ -30,6 +30,53 @@ pub struct ProxyGraphicsOutput {
     pub synthetic_styles: Vec<CadTextStyle>,
 }
 
+/// Zero-allocation `$O(k)` header scan returning `true` iff `bytes` contains at least one
+/// drawable proxy graphics geometry record (`0x02..=0x0D`, `0x20`, `0x21`, `0x24`, or `0x26`).
+///
+/// Streams that are `<= 8` bytes, truncated, malformed, or contain only metadata/state/selection
+/// marker records (such as `0x01` Extents or `0x13` SelectionMarker) return `false`.
+#[must_use]
+pub fn has_drawable_proxy_graphics(bytes: &[u8]) -> bool {
+    if bytes.len() <= 8 {
+        return false;
+    }
+    let declared_total = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    let end_pos = if declared_total >= 8 && declared_total <= bytes.len() {
+        declared_total
+    } else {
+        bytes.len()
+    };
+
+    let mut pos = 8usize;
+    let mut records_seen = 0usize;
+    while pos + 8 <= end_pos && records_seen < MAX_PROXY_RECORDS {
+        records_seen += 1;
+        let rec_size =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let rec_type = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        if rec_size < 8 {
+            return false;
+        }
+        let Some(next_pos) = pos.checked_add(rec_size) else {
+            return false;
+        };
+        if next_pos > end_pos {
+            return false;
+        }
+        if matches!(rec_type, 0x02..=0x0D | 0x20 | 0x21 | 0x24 | 0x26) {
+            return true;
+        }
+        pos = next_pos;
+    }
+    false
+}
+
 /// 39-opcode (`0x00..=0x26`) universal CAD proxy graphics decoder.
 pub struct ProxyGraphicsDecoder;
 
@@ -3200,6 +3247,51 @@ mod tests {
             }
             other => panic!("expected scaled Text, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn has_drawable_proxy_graphics_distinguishes_selection_marker_shells_from_geometry() {
+        // Empty / <= 8-byte streams return false.
+        assert!(!has_drawable_proxy_graphics(&[]));
+        assert!(!has_drawable_proxy_graphics(&[8, 0, 0, 0, 0, 0, 0, 0]));
+
+        // Extents (0x01) + SelectionMarker (0x13) + Color (0x0E) + Layer (0x10) only -> false!
+        let mut shell_only = StreamBuilder::new();
+        shell_only.push_record(0x01, &[0u8; 48]);
+        shell_only.push_record(0x13, &1u32.to_le_bytes());
+        shell_only.push_record(0x0E, &7u32.to_le_bytes());
+        shell_only.push_record(0x10, &0u32.to_le_bytes());
+        assert!(!has_drawable_proxy_graphics(&shell_only.finish()));
+
+        // Every drawable opcode in {0x02..=0x0D, 0x20, 0x21, 0x24, 0x26} returns true!
+        for opcode in [
+            0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0x21,
+            0x24, 0x26,
+        ] {
+            let mut sb = StreamBuilder::new();
+            sb.push_record(0x13, &0u32.to_le_bytes());
+            sb.push_record(opcode, &[0u8; 8]);
+            assert!(
+                has_drawable_proxy_graphics(&sb.finish()),
+                "opcode 0x{opcode:02X} must be detected as drawable"
+            );
+        }
+
+        // Truncated record header claiming rec_size past end returns false safely.
+        let mut trunc = Vec::new();
+        trunc.extend_from_slice(&64u32.to_le_bytes());
+        trunc.extend_from_slice(&1u32.to_le_bytes());
+        trunc.extend_from_slice(&128u32.to_le_bytes());
+        trunc.extend_from_slice(&0x06u32.to_le_bytes());
+        assert!(!has_drawable_proxy_graphics(&trunc));
+
+        // Zero rec_size guard returns false without infinite loop.
+        let mut zero_sz = Vec::new();
+        zero_sz.extend_from_slice(&16u32.to_le_bytes());
+        zero_sz.extend_from_slice(&1u32.to_le_bytes());
+        zero_sz.extend_from_slice(&0u32.to_le_bytes());
+        zero_sz.extend_from_slice(&0x06u32.to_le_bytes());
+        assert!(!has_drawable_proxy_graphics(&zero_sz));
     }
 
     proptest! {
