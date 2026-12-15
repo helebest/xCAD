@@ -49,6 +49,8 @@ export const LINE_FLAG_WIPEOUT_FRAME = 1 << 2;
 export const LINE_FLAG_DOT_POINT = 1 << 3;
 export const LINE_FLAG_ARC_TESSELLATION = 1 << 4;
 export const LINE_FLAG_LINETYPE_DASH = 1 << 5;
+export const LINE_FLAG_HATCH_PATTERN = 1 << 6;
+export const LINE_FLAG_LITERAL_COLOR = 1 << 7;
 
 export const ARC_FLAG_FULL_CIRCLE = 1 << 0;
 export const RING_FLAG_HAS_HOLES = 1 << 0;
@@ -64,6 +66,10 @@ export const SNAP_CHUNK_RNV0 = 5;
 export const TRI_FLAG_ACI7 = 1 << 0;
 export const TRI_FLAG_WIPEOUT_MASK = 1 << 1;
 export const TRI_FLAG_TRANSLUCENT = 1 << 2;
+export const TRI_FLAG_LITERAL_COLOR = 1 << 7;
+
+export const TEXT_FLAG_ACI7 = 1 << 0;
+export const TEXT_FLAG_LITERAL_COLOR = 1 << 7;
 
 export const IMG_FLAG_ACI7 = 1 << 0;
 export const IMG_FLAG_TRANSPARENT = 1 << 1;

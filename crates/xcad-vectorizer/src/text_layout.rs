@@ -1221,6 +1221,48 @@ pub fn route_single_line_text_with_profile(
     )
 }
 
+/// Routes a pre-decoded literal single-line text string (such as GDI metafile text from
+/// `OLE2FRAME` `EXTTEXTOUTW`/`EXTTEXTOUTA`) without interpreting AutoCAD `%%` control codes
+/// (`%%d`, `%%u`, `%%c`, etc.) or `\U+` escapes.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn route_literal_single_line_text_with_profile(
+    fonts: &TextFontResources,
+    literal_text: &str,
+    style_input: &TextStyleInput<'_>,
+    ins_pt: [f64; 2],
+    align_pt: [f64; 2],
+    height: f64,
+    rotation_rad: f64,
+    width_factor: f64,
+    oblique_rad: f64,
+    horiz_align: u16,
+    vert_align: u16,
+) -> RoutedTextOutput {
+    let block = DecodedTextBlock {
+        paragraphs: vec![vec![DecodedTextSpan {
+            text: literal_text.to_string(),
+            style: InlineStyle::default(),
+            stacked: None,
+        }]],
+        paragraph_formats: vec![xcad_dwg_sandbox::ParagraphFormatting::default()],
+        line_x_offsets: vec![0.0],
+    };
+    route_single_line_block_aligned_with_profile(
+        fonts,
+        &block,
+        ins_pt,
+        align_pt,
+        height,
+        rotation_rad,
+        width_factor,
+        oblique_rad,
+        horiz_align,
+        vert_align,
+        style_input,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn route_single_line_block_aligned(
     fonts: &TextFontResources,

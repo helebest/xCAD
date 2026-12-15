@@ -697,11 +697,16 @@ impl<'a> DwgBitReader<'a> {
         Ok(DwgHandleRef { code, size, value })
     }
 
-    /// Reads `n` raw bytes (`TF`) into a newly allocated vector.
+    /// Reads `n` raw bytes (`TF`) into a newly allocated vector (capped at `MAX_FIELD_BYTES`).
     pub fn read_bytes(&mut self, n: usize) -> Result<Vec<u8>, SandboxError> {
-        if n > MAX_FIELD_BYTES {
+        self.read_bytes_capped(n, MAX_FIELD_BYTES)
+    }
+
+    /// Reads `n` raw bytes (`TF`) into a newly allocated vector with an explicit byte cap.
+    pub fn read_bytes_capped(&mut self, n: usize, cap: usize) -> Result<Vec<u8>, SandboxError> {
+        if n > cap {
             return Err(SandboxError::MalformedInput(format!(
-                "DWG byte field length {n} exceeds cap {MAX_FIELD_BYTES}"
+                "DWG byte field length {n} exceeds cap {cap}"
             )));
         }
         let need_bits = (n as u64)

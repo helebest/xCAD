@@ -24,6 +24,59 @@ export function packLayerAndAtlasPage(layerId: number, atlasPage: number): numbe
   return ((layerId & 0xffff) | ((atlasPage & 0xff) << 16)) >>> 0;
 }
 
+/**
+ * CPU mirror of the GLSL `resolveSceneColor` + Bit-7 `LITERAL_COLOR` contract shared across
+ * `FLAT_VERT_SRC`, `TRI_VERT_SRC`, `DOT_VERT_SRC`, `LINE_VERT_SRC`, and `TEXT_VERT_SRC`.
+ */
+export function resolveSceneColorCpu(
+  rgb: readonly [number, number, number],
+  isAci7: boolean,
+  isLiteralColor: boolean,
+  lightBg: number,
+  bgRgb: readonly [number, number, number, ...number[]],
+  enforceContrast: number,
+): [number, number, number] {
+  if (isLiteralColor) {
+    return [rgb[0], rgb[1], rgb[2]];
+  }
+  let c: [number, number, number] = isAci7
+    ? lightBg !== 0
+      ? [0, 0, 0]
+      : [1, 1, 1]
+    : [rgb[0], rgb[1], rgb[2]];
+  if (enforceContrast === 0) return c;
+  const relLum = (v: readonly [number, number, number, ...number[]]): number =>
+    0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2];
+  const lFg = relLum(c);
+  const lBg = relLum(bgRgb);
+  if (Math.abs(lFg - lBg) < DELTA_L_MIN) {
+    const targetL =
+      lightBg === 0 ? Math.min(1, lBg + DELTA_L_MIN + 0.04) : Math.max(0, lBg - DELTA_L_MIN - 0.04);
+    if (lFg > 0.001) {
+      const gain = targetL / lFg;
+      c = [
+        Math.min(1, Math.max(0, c[0] * gain)),
+        Math.min(1, Math.max(0, c[1] * gain)),
+        Math.min(1, Math.max(0, c[2] * gain)),
+      ];
+      const postL = relLum(c);
+      if (Math.abs(postL - lBg) < DELTA_L_MIN) {
+        const lift = lightBg === 0 ? 1 : 0;
+        const denom = Math.max(0.001, Math.abs(lift - postL));
+        const t = Math.min(1, Math.max(0, (DELTA_L_MIN + 0.02 - Math.abs(postL - lBg)) / denom));
+        c = [
+          c[0] + (lift - c[0]) * t,
+          c[1] + (lift - c[1]) * t,
+          c[2] + (lift - c[2]) * t,
+        ];
+      }
+    } else {
+      c = [targetL, targetL, targetL];
+    }
+  }
+  return c;
+}
+
 const COMMON_HEADER = `#version 300 es
 precision highp float;
 precision highp int;
@@ -125,9 +178,12 @@ void main() {
 
   bool isAci7 = (flags & 1u) != 0u;
   bool isWipeout = (u_allowWipeout != 0) && ((flags & 2u) != 0u);
+  bool isLiteralColor = (flags & 128u) != 0u;
   v_isWipeout = isWipeout ? 1 : 0;
   if (isWipeout) {
     v_color = vec4(u_bgColor.rgb, 1.0);
+  } else if (isLiteralColor) {
+    v_color = a_rgba;
   } else {
     v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
   }
@@ -169,9 +225,12 @@ void main() {
   uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
   bool isWipeout = (flags & 2u) != 0u;
+  bool isLiteralColor = (flags & 128u) != 0u;
   v_isWipeout = isWipeout ? 1 : 0;
   if (isWipeout) {
     v_color = vec4(u_bgColor.rgb, 1.0);
+  } else if (isLiteralColor) {
+    v_color = a_rgba;
   } else {
     v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
   }
@@ -265,6 +324,7 @@ void main() {
   gl_Position = vec4(clip.xy, z, 1.0);
 
   bool isAci7 = (flags & 1u) != 0u;
+  bool isLiteralColor = (flags & 128u) != 0u;
 
   float sizePx = clamp(1.25 * u_dpr, 1.25, 2.5);
   float effLwt = float(lwt01mm) * u_lwtScale;
@@ -274,7 +334,9 @@ void main() {
   }
   gl_PointSize = sizePx;
 
-  v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
+  v_color = isLiteralColor
+    ? a_rgba
+    : vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
 }
 `;
 
@@ -359,6 +421,7 @@ void main() {
 
   bool isAci7 = (flags & 1u) != 0u;
   bool isDotFlag = (flags & 8u) != 0u;
+  bool isLiteralColor = (flags & 128u) != 0u;
 
   // Crisp 1.0 physical pixel hairline for default/thin lines and all SHX glyph strokes;
   // scale explicit heavy lineweights (effLwt > 25) cleanly via u_lwtScale when showLineweight is enabled.
@@ -415,7 +478,9 @@ void main() {
   vec2 ndcXY = screenPos / halfVp;
   float z = drawOrderToNdcZ(a_orderAndFlags);
   gl_Position = vec4(ndcXY, z, 1.0);
-  v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
+  v_color = isLiteralColor
+    ? a_rgba
+    : vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
 }
 `;
 
@@ -490,9 +555,12 @@ void main() {
 
   uint flags = (a_orderAndFlags >> 24u) & 255u;
   bool isAci7 = (flags & 1u) != 0u;
+  bool isLiteralColor = (flags & 128u) != 0u;
   v_uv = a_uv;
   v_atlasPage = float(atlasPage);
-  v_color = vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
+  v_color = isLiteralColor
+    ? a_rgba
+    : vec4(resolveSceneColor(a_rgba.rgb, isAci7, u_lightBg, u_bgColor.rgb, u_enforceContrast), a_rgba.a);
 }
 `;
 

@@ -583,6 +583,10 @@ struct DxfEntitySidecar {
     insert_ext_dicts: std::collections::BTreeMap<u64, u64>,
     polyline_vertex_widths: std::collections::BTreeMap<u64, Vec<[f64; 2]>>,
     mtext_line_spacing: std::collections::BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
+    embedded_rasters: Vec<crate::ir::CadEmbeddedRaster>,
+    ole_image_defs: std::collections::BTreeMap<u64, String>,
+    remaining_ole_bytes: usize,
+    remaining_ole_vertices: usize,
     next_synthetic_handle: u64,
 }
 
@@ -593,6 +597,10 @@ impl DxfEntitySidecar {
             insert_ext_dicts: std::collections::BTreeMap::new(),
             polyline_vertex_widths: std::collections::BTreeMap::new(),
             mtext_line_spacing: std::collections::BTreeMap::new(),
+            embedded_rasters: Vec::new(),
+            ole_image_defs: std::collections::BTreeMap::new(),
+            remaining_ole_bytes: crate::ole::MAX_OLE2_DOC_BYTES,
+            remaining_ole_vertices: 2_000_000,
             next_synthetic_handle: SYNTHETIC_HANDLE_BASE,
         }
     }
@@ -896,6 +904,10 @@ fn parse_dxf_stream(
         resolve_vp(&mut blk.entities);
     }
     let _ = strip_vp1_ucsicon(&mut model_entities);
+    for (h, name) in sidecar.ole_image_defs {
+        doc.image_defs.insert(h, name);
+    }
+    doc.embedded_rasters.extend(sidecar.embedded_rasters);
 
     // Assemble layouts: Model + multi-sheet Paper layouts routed by `330` owner handle / `410` layout name.
     doc.layouts.push(CadLayout {
@@ -2415,6 +2427,9 @@ struct RawEntityAcc {
     image_clipping: bool,
     image_clip_inverted: bool,
     image_fade: u8,
+    // OLE2FRAME binary chunks (group 310)
+    ole_data: Vec<u8>,
+    ole_data_overflow: bool,
     // ACAD_PROXY_ENTITY strict section-gated state machine
     proxy_phase: ProxyParsePhase,
     proxy_class_id: i32,
@@ -2586,6 +2601,21 @@ impl RawEntityAcc {
 
     fn feed(&mut self, tok: &DxfToken<'_>, enc: &'static Encoding, ctx: &DxfEntityContext<'_>) {
         let code = tok.code();
+
+        if self.kind_name == "OLE2FRAME" && code == 310 {
+            if !self.ole_data_overflow {
+                let chunk = tok.decode_binary_chunk(ctx.is_binary);
+                if self.ole_data.len().saturating_add(chunk.len())
+                    <= crate::ole::MAX_OLE2_ENTITY_BYTES
+                {
+                    self.ole_data.extend_from_slice(&chunk);
+                } else {
+                    self.ole_data_overflow = true;
+                    self.ole_data.clear();
+                }
+            }
+            return;
+        }
 
         // Dedicated ACAD_PROXY_ENTITY strict section-gated state machine:
         //   - Before `100: AcDbProxyEntity`: `330` goes ONLY to `common.owner_handle`.
@@ -3785,6 +3815,62 @@ impl RawEntityAcc {
                 fade: self.image_fade,
                 clip_verts: self.wipeout_verts,
             }),
+            "OLE2FRAME" => {
+                if self.ole_data_overflow || self.ole_data.is_empty() {
+                    return None;
+                }
+                if self.ole_data.len() > sidecar.remaining_ole_bytes {
+                    return None;
+                }
+                sidecar.remaining_ole_bytes -= self.ole_data.len();
+                let ent_handle = if self.common.handle != 0 {
+                    self.common.handle
+                } else {
+                    sidecar.alloc_synthetic_handle()
+                };
+                let fallback_ul_lr = if self.has_p11 {
+                    Some((self.p10, self.p11))
+                } else {
+                    None
+                };
+                let rasters_before = sidecar.embedded_rasters.len();
+                let ole_frame = crate::ole::decode_ole2frame_payload(
+                    ent_handle,
+                    &self.common,
+                    &self.ole_data,
+                    fallback_ul_lr,
+                    &mut sidecar.embedded_rasters,
+                    &mut sidecar.ole_image_defs,
+                )?;
+                let ole_verts: usize = ole_frame
+                    .vector_entities
+                    .iter()
+                    .map(|e| match &e.kind {
+                        CadEntityKind::LwPolyline { vertices, .. } => vertices.len(),
+                        CadEntityKind::Hatch { loops, .. } => {
+                            loops.iter().map(|l| l.vertices.len()).sum()
+                        }
+                        CadEntityKind::Line { .. } => 2,
+                        _ => 0,
+                    })
+                    .fold(0usize, usize::saturating_add);
+                let new_raster_bytes: usize = sidecar.embedded_rasters[rasters_before..]
+                    .iter()
+                    .map(|r| r.raw_bytes.len())
+                    .fold(0usize, usize::saturating_add);
+                if ole_verts > sidecar.remaining_ole_vertices
+                    || new_raster_bytes > sidecar.remaining_ole_bytes
+                {
+                    for r in &sidecar.embedded_rasters[rasters_before..] {
+                        sidecar.ole_image_defs.remove(&r.synthetic_imagedef_handle);
+                    }
+                    sidecar.embedded_rasters.truncate(rasters_before);
+                    return None;
+                }
+                sidecar.remaining_ole_vertices -= ole_verts;
+                sidecar.remaining_ole_bytes -= new_raster_bytes;
+                CadEntityKind::Ole2Frame(ole_frame)
+            }
             _ => return None,
         };
 

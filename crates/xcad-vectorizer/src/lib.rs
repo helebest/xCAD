@@ -40,7 +40,8 @@ pub use crate::progressive::{
     MAX_PROGRESSIVE_TILES, TILE_GRID_8X8_THRESHOLD_PRIMS,
 };
 use crate::text_layout::{
-    is_truetype_cjk_style, measure_single_line_text_width, route_mtext_with_profile,
+    is_truetype_cjk_style, measure_single_line_text_width,
+    route_literal_single_line_text_with_profile, route_mtext_with_profile,
     route_single_line_text_for_style_with_ttf, route_single_line_text_with_profile, FontHeightMode,
     RoutedCharBox, TextFontResources, TextStyleInput,
 };
@@ -71,9 +72,10 @@ use xcad_core::{
     IMG_FLAG_CLIP_INVERTED, IMG_FLAG_TRANSPARENT, LAYER_FLAG_ACI7, LAYER_FLAG_FROZEN,
     LAYER_FLAG_LOCKED, LAYER_FLAG_PLOTTABLE, LAYER_FLAG_VISIBLE, LAYOUT_FLAG_UCSICON_OFF,
     LINE_FLAG_ACI7, LINE_FLAG_ARC_TESSELLATION, LINE_FLAG_DOT_POINT, LINE_FLAG_GLYPH_STROKE,
-    LINE_FLAG_HATCH_PATTERN, LINE_FLAG_LINETYPE_DASH, LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER,
-    RING_FLAG_HAS_HOLES, RING_FLAG_IS_HATCH, TRI_FLAG_ACI7, TRI_FLAG_TRANSLUCENT,
-    TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
+    LINE_FLAG_HATCH_PATTERN, LINE_FLAG_LINETYPE_DASH, LINE_FLAG_LITERAL_COLOR,
+    LINE_FLAG_WIPEOUT_FRAME, MAX_DRAW_ORDER, RING_FLAG_HAS_HOLES, RING_FLAG_IS_HATCH,
+    TEXT_FLAG_ACI7, TEXT_FLAG_LITERAL_COLOR, TRI_FLAG_ACI7, TRI_FLAG_LITERAL_COLOR,
+    TRI_FLAG_TRANSLUCENT, TRI_FLAG_WIPEOUT_MASK, XCF_PROTOCOL_VERSION,
 };
 use xcad_dwg_sandbox::{
     encoding_from_dwgcodepage, is_engineering_rebar_font, CadColor, CadDocument, CadEntity,
@@ -373,11 +375,36 @@ struct InheritedProps {
 struct ResolvedStyle {
     rgba: [u8; 4],
     is_aci7: bool,
+    literal_color: bool,
     lwt_01mm: u8,
     layer_id: u16,
     layer_frozen: bool,
     layer_visible: bool,
     layer_plottable: bool,
+}
+
+impl ResolvedStyle {
+    #[inline]
+    const fn line_color_flag(self) -> u8 {
+        if self.literal_color {
+            LINE_FLAG_LITERAL_COLOR
+        } else if self.is_aci7 {
+            LINE_FLAG_ACI7
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    const fn tri_color_flag(self) -> u8 {
+        if self.literal_color {
+            TRI_FLAG_LITERAL_COLOR
+        } else if self.is_aci7 {
+            TRI_FLAG_ACI7
+        } else {
+            0
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -423,6 +450,7 @@ struct RawTextPrim {
     advance_units: f64,
     rgba: [u8; 4],
     is_aci7: bool,
+    literal_color: bool,
     layer_id: u16,
     viewport_id: u8,
     decor_flags: u8,
@@ -1640,7 +1668,7 @@ impl LayoutCollector {
         // Carry `LINE_FLAG_LINETYPE_DASH` so `xcad-core::snap` (`LIN0_SKIP_MASK`) skips this
         // visual hairline backup and relies exclusively on the logical `SEG0` / `ARC0` emitted
         // by the wide polyline (zero double-counting in snap/length measurement).
-        let flags = LINE_FLAG_LINETYPE_DASH | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        let flags = LINE_FLAG_LINETYPE_DASH | style.line_color_flag();
         let template = RawLinePrim {
             p0,
             p1,
@@ -2211,8 +2239,8 @@ fn effective_chord_tol(radius: f64, total_scale: f64, in_paper_viewport: bool) -
 #[must_use]
 pub fn collect_referenced_rasters(doc: &CadDocument) -> Vec<String> {
     let mut set = BTreeSet::new();
-    let mut visit = |ent: &CadEntity| {
-        if let CadEntityKind::RasterImage(img) = &ent.kind {
+    let mut visit = |ent: &CadEntity| match &ent.kind {
+        CadEntityKind::RasterImage(img) => {
             if let Some(raw_path) = doc.image_defs.get(&img.imagedef_handle) {
                 let norm = normalize_raster_basename(raw_path);
                 if !norm.is_empty() {
@@ -2220,6 +2248,17 @@ pub fn collect_referenced_rasters(doc: &CadDocument) -> Vec<String> {
                 }
             }
         }
+        CadEntityKind::Ole2Frame(ole) => {
+            for img in &ole.raster_images {
+                if let Some(raw_path) = doc.image_defs.get(&img.imagedef_handle) {
+                    let norm = normalize_raster_basename(raw_path);
+                    if !norm.is_empty() {
+                        set.insert(norm);
+                    }
+                }
+            }
+        }
+        _ => {}
     };
     for layout in &doc.layouts {
         for ent in &layout.entities {
@@ -3860,7 +3899,13 @@ fn vectorize_single_layout_bundle_inner(
         if let Some(c) = layer_prim_counts.get_mut(txt.layer_id as usize) {
             *c = c.saturating_add(1);
         }
-        let text_flags = if txt.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        let text_flags = if txt.literal_color {
+            TEXT_FLAG_LITERAL_COLOR
+        } else if txt.is_aci7 {
+            TEXT_FLAG_ACI7
+        } else {
+            0
+        };
         let draw_order = if use_direct_order {
             txt.raw_order as u32
         } else {
@@ -4547,10 +4592,18 @@ impl<'a> EmitContext<'a> {
             CadColor::ByBlock => inherited.color,
             other => other,
         };
-        let (rgba, is_aci7) = match resolved_color {
-            CadColor::Aci(a) => (aci_to_rgba(a, alpha), a == 7),
-            CadColor::TrueColor([r, g, b]) => ([r, g, b, alpha], false),
-            _ => ([255, 255, 255, alpha], true),
+        let (rgba, is_aci7) = if ent.common.literal_color {
+            match resolved_color {
+                CadColor::TrueColor([r, g, b]) => ([r, g, b, alpha], false),
+                CadColor::Aci(a) => (aci_to_rgba(a, alpha), false),
+                _ => ([255, 255, 255, alpha], false),
+            }
+        } else {
+            match resolved_color {
+                CadColor::Aci(a) => (aci_to_rgba(a, alpha), a == 7),
+                CadColor::TrueColor([r, g, b]) => ([r, g, b, alpha], false),
+                _ => ([255, 255, 255, alpha], true),
+            }
         };
 
         let resolved_lw = match ent.common.lineweight {
@@ -4576,6 +4629,7 @@ impl<'a> EmitContext<'a> {
             ResolvedStyle {
                 rgba,
                 is_aci7,
+                literal_color: ent.common.literal_color,
                 lwt_01mm,
                 layer_id,
                 layer_frozen: layer_rec.frozen,
@@ -4883,8 +4937,7 @@ fn emit_entity(
                                                 ctx.viewport_id,
                                             );
                                             let frame_order = out.alloc_order();
-                                            let frame_flags =
-                                                if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+                                            let frame_flags = style.line_color_flag();
                                             for i in 0..frame_pts3.len() {
                                                 let a3 = frame_pts3[i];
                                                 let b3 = frame_pts3[(i + 1) % frame_pts3.len()];
@@ -4967,7 +5020,7 @@ fn emit_entity(
                 let dxy = [p1_w[0] - p0_w[0], p1_w[1] - p0_w[1]];
                 let dxy_len_sq = dxy[0] * dxy[0] + dxy[1] * dxy[1];
                 let patterned = is_patterned_linetype_with_complex(lt_def, lt_complex, out_ltscale);
-                let base_flags = (if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 })
+                let base_flags = style.line_color_flag()
                     | if patterned {
                         LINE_FLAG_LINETYPE_DASH
                     } else {
@@ -5175,7 +5228,7 @@ fn emit_entity(
             with_entity_plane(out, ocs_z_plane(*elevation), deferred_proj, |out| {
                 if const_width.is_finite() && *const_width > 1.0e-6 {
                     let hw = *const_width * 0.5;
-                    let mut tri_flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                    let mut tri_flags = style.tri_color_flag();
                     if style.rgba[3] < 255 {
                         tri_flags |= TRI_FLAG_TRANSLUCENT;
                     }
@@ -5351,7 +5404,7 @@ fn emit_entity(
                     }
                 } else if has_var_width {
                     let vw = var_widths.map(Vec::as_slice).unwrap_or(&[]);
-                    let mut tri_flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                    let mut tri_flags = style.tri_color_flag();
                     if style.rgba[3] < 255 {
                         tri_flags |= TRI_FLAG_TRANSLUCENT;
                     }
@@ -6296,7 +6349,7 @@ fn emit_entity(
             let entity_idx =
                 out.begin_entity(ent.common.handle, style.layer_id, 7, ctx.viewport_id);
             let order = out.alloc_order();
-            let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+            let mut flags = style.tri_color_flag();
             if style.rgba[3] < 255 {
                 flags |= TRI_FLAG_TRANSLUCENT;
             }
@@ -6482,7 +6535,7 @@ fn emit_entity(
                         .map(|lp| lp.iter().map(|&p| map_ocs(p)).collect())
                         .collect();
                     let tris = triangulate_hatch_loops_styled(&poly_loops, *hatch_style);
-                    let mut flags = if style.is_aci7 { TRI_FLAG_ACI7 } else { 0 };
+                    let mut flags = style.tri_color_flag();
                     if style.rgba[3] < 255 {
                         flags |= TRI_FLAG_TRANSLUCENT;
                     }
@@ -6614,8 +6667,8 @@ fn emit_entity(
                                 TrackedHatchClipOutcome::Outcome(HatchClipOutcome::Segments(
                                     segs,
                                 )) => {
-                                    let base_flags = LINE_FLAG_HATCH_PATTERN
-                                        | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+                                    let base_flags =
+                                        LINE_FLAG_HATCH_PATTERN | style.line_color_flag();
                                     for seg in segs {
                                         let p0 = map_ocs(seg.p0);
                                         let p1 = if seg.is_dot { p0 } else { map_ocs(seg.p1) };
@@ -6682,8 +6735,7 @@ fn emit_entity(
                         viewport_id: ctx.viewport_id,
                         lwt_01mm: style.lwt_01mm,
                         raw_order: frame_order,
-                        flags: LINE_FLAG_WIPEOUT_FRAME
-                            | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                        flags: LINE_FLAG_WIPEOUT_FRAME | style.line_color_flag(),
                         entity_idx,
                     })?;
                 }
@@ -6889,7 +6941,7 @@ fn emit_entity(
                     viewport_id: ctx.viewport_id,
                     lwt_01mm: style.lwt_01mm,
                     raw_order: order,
-                    flags: LINE_FLAG_DOT_POINT | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                    flags: LINE_FLAG_DOT_POINT | style.line_color_flag(),
                     entity_idx,
                 })
             })?;
@@ -7074,6 +7126,137 @@ fn emit_entity(
                     alpha,
                 })
             })?;
+        }
+        CadEntityKind::Ole2Frame(ole) => {
+            if !ole.decoded_ok {
+                return Ok(());
+            }
+            // 1. White paper backing quad (`#FFFFFF`, Bit-7 LITERAL_COLOR) for vector/text OLE frames.
+            if ole.has_vector_content {
+                let bg_ent_idx =
+                    out.begin_entity(ent.common.handle, style.layer_id, 15, ctx.viewport_id);
+                let bg_order = out.alloc_order();
+                let p_ul = to_out_wcs(ole.corners[0]);
+                let p_ur = to_out_wcs(ole.corners[1]);
+                let p_lr = to_out_wcs(ole.corners[2]);
+                let p_ll = to_out_wcs(ole.corners[3]);
+                let plane = affine_z_plane_from_3pts(
+                    to_wcs3(ole.corners[0]),
+                    to_wcs3(ole.corners[1]),
+                    to_wcs3(ole.corners[3]),
+                );
+                with_entity_plane(out, plane, deferred_proj, |out| {
+                    out.push_tri(RawTriPrim {
+                        v0: p_ul,
+                        v1: p_ur,
+                        v2: p_lr,
+                        rgba: [255, 255, 255, 255],
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        raw_order: bg_order,
+                        flags: TRI_FLAG_LITERAL_COLOR,
+                        entity_idx: bg_ent_idx,
+                    })?;
+                    out.push_tri(RawTriPrim {
+                        v0: p_ul,
+                        v1: p_lr,
+                        v2: p_ll,
+                        rgba: [255, 255, 255, 255],
+                        layer_id: style.layer_id,
+                        viewport_id: ctx.viewport_id,
+                        raw_order: bg_order,
+                        flags: TRI_FLAG_LITERAL_COLOR,
+                        entity_idx: bg_ent_idx,
+                    })
+                })?;
+            }
+            // 2. Filled shapes (`PATCOPY` shading, filled rectangles/polygons)
+            for child in &ole.vector_entities {
+                if matches!(
+                    child.kind,
+                    CadEntityKind::Hatch { .. } | CadEntityKind::Solid { .. }
+                ) {
+                    emit_entity(ctx, child, xform, z_xform, inherited, depth + 1, out)?;
+                }
+            }
+            // 3. Embedded raster images (`IMG0`)
+            for img in &ole.raster_images {
+                let child = CadEntity {
+                    common: ent.common.clone(),
+                    kind: CadEntityKind::RasterImage(img.clone()),
+                };
+                emit_entity(ctx, &child, xform, z_xform, inherited, depth + 1, out)?;
+            }
+            // 4. Stroked geometry (gridlines, borders, polylines)
+            for child in &ole.vector_entities {
+                if !matches!(
+                    child.kind,
+                    CadEntityKind::Hatch { .. } | CadEntityKind::Solid { .. }
+                ) {
+                    emit_entity(ctx, child, xform, z_xform, inherited, depth + 1, out)?;
+                }
+            }
+            // 5. Searchable TrueType text runs (`TXT0` with `TEXT_FLAG_LITERAL_COLOR` + `SRH0`/`CHR0`)
+            if !ole.texts.is_empty() {
+                let codepage_enc = encoding_from_dwgcodepage(&ctx.doc.header.codepage);
+                for ole_txt in &ole.texts {
+                    if ole_txt.text.is_empty() {
+                        continue;
+                    }
+                    let txt_ent_idx =
+                        out.begin_entity(ent.common.handle, style.layer_id, 10, ctx.viewport_id);
+                    let txt_order = out.alloc_order();
+                    let fam = if ole_txt.font_family.trim().is_empty() {
+                        "Arial"
+                    } else {
+                        ole_txt.font_family.as_str()
+                    };
+                    let style_input = TextStyleInput {
+                        font_file: "arial.ttf",
+                        bigfont_file: "",
+                        ttf_family: fam,
+                        bold: ole_txt.bold,
+                        italic: ole_txt.italic,
+                        height_mode: FontHeightMode::EmHeight,
+                        codepage_enc: Some(codepage_enc),
+                    };
+                    let ins2 = [ole_txt.ins_pt[0], ole_txt.ins_pt[1]];
+                    let routed = route_literal_single_line_text_with_profile(
+                        ctx.fonts,
+                        &ole_txt.text,
+                        &style_input,
+                        ins2,
+                        ins2,
+                        ole_txt.height,
+                        ole_txt.rotation_rad,
+                        ole_txt.width_factor,
+                        0.0,
+                        ole_txt.horiz_align,
+                        ole_txt.vert_align,
+                    );
+                    let txt_style = ResolvedStyle {
+                        rgba: ole_txt.rgba,
+                        is_aci7: false,
+                        literal_color: true,
+                        ..style
+                    };
+                    with_entity_plane(out, ocs_z_plane(ole_txt.ins_pt[2]), deferred_proj, |out| {
+                        emit_routed_text(
+                            ctx,
+                            &routed,
+                            ole_txt.ins_pt[2],
+                            None,
+                            xform,
+                            z_xform,
+                            ole_txt.rotation_rad,
+                            txt_style,
+                            txt_order,
+                            txt_ent_idx,
+                            out,
+                        )
+                    })?;
+                }
+            }
         }
     }
 
@@ -7720,7 +7903,7 @@ where
         return Ok(());
     }
     if hw0 <= 1.0e-9 && hw1 <= 1.0e-9 {
-        let line_flags = zero_line_flags | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 };
+        let line_flags = zero_line_flags | style.line_color_flag();
         out.push_line(RawLinePrim {
             p0: to_out(p0),
             p1: to_out(p1),
@@ -7909,7 +8092,7 @@ where
                     flags: LINE_FLAG_DOT_POINT
                         | dash_flag
                         | c.extra_line_flags
-                        | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                        | style.line_color_flag(),
                     entity_idx,
                 })?;
             }
@@ -8054,6 +8237,7 @@ fn push_text_clipped_split(
                 advance_units: sub_adv.max(0.1),
                 rgba: prim.rgba,
                 is_aci7: prim.is_aci7,
+                literal_color: prim.literal_color,
                 layer_id: prim.layer_id,
                 viewport_id: prim.viewport_id,
                 decor_flags: prim.decor_flags,
@@ -8076,6 +8260,7 @@ fn push_text_clipped_split(
             advance_units: sub_adv.max(0.1),
             rgba: prim.rgba,
             is_aci7: prim.is_aci7,
+            literal_color: prim.literal_color,
             layer_id: prim.layer_id,
             viewport_id: prim.viewport_id,
             decor_flags: prim.decor_flags,
@@ -8243,7 +8428,7 @@ where
                 viewport_id: ctx.viewport_id,
                 lwt_01mm: 0,
                 raw_order: order,
-                flags: LINE_FLAG_GLYPH_STROKE | if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+                flags: LINE_FLAG_GLYPH_STROKE | style.line_color_flag(),
                 entity_idx,
             })?;
         }
@@ -8266,6 +8451,7 @@ where
                     advance_units: run.advance_units,
                     rgba: style.rgba,
                     is_aci7: style.is_aci7,
+                    literal_color: style.literal_color,
                     layer_id: style.layer_id,
                     viewport_id: ctx.viewport_id,
                     decor_flags: run.decor_flags,
@@ -9199,6 +9385,13 @@ fn collect_entity_coarse_box(
                 img.ins_pt[1] + img.u_vec[1] * w + img.v_vec[1] * h,
             );
         }
+        CadEntityKind::Ole2Frame(ole) => {
+            if ole.decoded_ok {
+                for c in &ole.corners {
+                    include(c[0], c[1]);
+                }
+            }
+        }
         CadEntityKind::Insert {
             block_name,
             ins_pt,
@@ -9726,7 +9919,7 @@ fn emit_styled_polyline_with_flags_and_budget(
         plinegen,
         text_budget,
     );
-    let base_flags = (if style.is_aci7 { LINE_FLAG_ACI7 } else { 0 })
+    let base_flags = style.line_color_flag()
         | extra_flags
         | if patterned {
             LINE_FLAG_LINETYPE_DASH
@@ -9900,9 +10093,16 @@ fn emit_routed_text(
     };
 
     for s in &routed.shx_strokes {
-        let (rgba, is_aci7) = match s.color_aci_override {
-            Some(a) => (aci_to_rgba(a, style.rgba[3]), a == 7),
-            None => (style.rgba, style.is_aci7),
+        let (rgba, color_flag) = if style.literal_color {
+            (style.rgba, LINE_FLAG_LITERAL_COLOR)
+        } else {
+            match s.color_aci_override {
+                Some(a) => (
+                    aci_to_rgba(a, style.rgba[3]),
+                    if a == 7 { LINE_FLAG_ACI7 } else { 0 },
+                ),
+                None => (style.rgba, style.line_color_flag()),
+            }
         };
         out.push_line(RawLinePrim {
             p0: map_pt(s.p0),
@@ -9912,7 +10112,7 @@ fn emit_routed_text(
             viewport_id: ctx.viewport_id,
             lwt_01mm: 0,
             raw_order: order,
-            flags: LINE_FLAG_GLYPH_STROKE | if is_aci7 { LINE_FLAG_ACI7 } else { 0 },
+            flags: LINE_FLAG_GLYPH_STROKE | color_flag,
             entity_idx,
         })?;
     }
@@ -9927,9 +10127,13 @@ fn emit_routed_text(
             run.anchor[0] + run.basis_v[0],
             run.anchor[1] + run.basis_v[1],
         ]);
-        let (rgba, is_aci7) = match run.color_aci_override {
-            Some(a) => (aci_to_rgba(a, style.rgba[3]), a == 7),
-            None => (style.rgba, style.is_aci7),
+        let (rgba, is_aci7) = if style.literal_color {
+            (style.rgba, false)
+        } else {
+            match run.color_aci_override {
+                Some(a) => (aci_to_rgba(a, style.rgba[3]), a == 7),
+                None => (style.rgba, style.is_aci7),
+            }
         };
         push_text_clipped_split(
             ctx.fonts,
@@ -9940,6 +10144,7 @@ fn emit_routed_text(
                 advance_units: run.advance_units,
                 rgba,
                 is_aci7,
+                literal_color: style.literal_color,
                 layer_id: style.layer_id,
                 viewport_id: ctx.viewport_id,
                 decor_flags: run.decor_flags,

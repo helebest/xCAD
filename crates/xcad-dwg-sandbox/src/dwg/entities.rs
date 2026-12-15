@@ -8,8 +8,8 @@ use super::objects::{open_object_frame, DwgObjectKind, DwgObjectStore, RawObject
 use super::{check_deadline, DwgContainer};
 use crate::ir::{
     chain_hatch_loop_multi_cycles, finalize_user_defined_hatch_deflines, CadCustomEntity,
-    CadDocument, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine, CadHatchLoop,
-    CadLineweight, CadPolylineVertex, CadRasterImage, CadViewport, SandboxError,
+    CadDocument, CadEmbeddedRaster, CadEntity, CadEntityCommon, CadEntityKind, CadHatchDefLine,
+    CadHatchLoop, CadLineweight, CadPolylineVertex, CadRasterImage, CadViewport, SandboxError,
 };
 use encoding_rs::Encoding;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -42,6 +42,7 @@ pub struct DecodeBudget {
     pub remaining_entities: usize,
     pub remaining_vertices: usize,
     pub remaining_bytes: usize,
+    pub remaining_ole_bytes: usize,
 }
 
 impl DecodeBudget {
@@ -52,7 +53,18 @@ impl DecodeBudget {
             remaining_entities: max_entities.max(1),
             remaining_vertices: DEFAULT_MAX_DECODED_VERTICES,
             remaining_bytes: max_bytes,
+            remaining_ole_bytes: crate::ole::MAX_OLE2_DOC_BYTES,
         }
+    }
+
+    pub fn charge_ole_bytes(&mut self, bytes: usize) -> Result<(), SandboxError> {
+        if bytes > self.remaining_ole_bytes {
+            return Err(SandboxError::MemoryLimitExceeded(
+                "cumulative OLE2FRAME binary payload exceeded 128 MiB safety budget".into(),
+            ));
+        }
+        self.remaining_ole_bytes -= bytes;
+        Ok(())
     }
 
     pub fn check_deadline(&self, stage: &str) -> Result<(), SandboxError> {
@@ -421,6 +433,31 @@ fn estimate_entity_non_vertex_heap_bytes(ent: &CadEntity) -> usize {
                         .saturating_mul(std::mem::size_of::<u64>()),
                 );
         }
+        CadEntityKind::Ole2Frame(ole) => {
+            bytes = bytes.saturating_add(
+                ole.vector_entities
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CadEntity>()),
+            );
+            for ve in &ole.vector_entities {
+                bytes = bytes.saturating_add(estimate_entity_non_vertex_heap_bytes(ve));
+            }
+            bytes = bytes.saturating_add(
+                ole.texts
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<crate::ir::CadOleText>()),
+            );
+            for t in &ole.texts {
+                bytes = bytes
+                    .saturating_add(t.text.capacity())
+                    .saturating_add(t.font_family.capacity());
+            }
+            bytes = bytes.saturating_add(
+                ole.raster_images
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CadRasterImage>()),
+            );
+        }
         _ => {}
     }
     bytes
@@ -554,6 +591,22 @@ pub(crate) fn estimate_entity_heap_bytes(ent: &CadEntity) -> usize {
                         .capacity()
                         .saturating_mul(std::mem::size_of::<u64>()),
                 );
+        }
+        CadEntityKind::Ole2Frame(ole) => {
+            for ve in &ole.vector_entities {
+                bytes = bytes.saturating_add(estimate_entity_heap_bytes(ve));
+            }
+            for t in &ole.texts {
+                bytes = bytes
+                    .saturating_add(std::mem::size_of::<crate::ir::CadOleText>())
+                    .saturating_add(t.text.capacity())
+                    .saturating_add(t.font_family.capacity());
+            }
+            bytes = bytes.saturating_add(
+                ole.raster_images
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<CadRasterImage>()),
+            );
         }
         _ => {}
     }
@@ -759,6 +812,7 @@ fn make_entity_common(
         owner_handle: None,
         layout_name: String::new(),
         hatch_pattern_transform: None,
+        literal_color: false,
     }
 }
 
@@ -895,6 +949,8 @@ pub fn decode_block_entities(
     seen: &mut HashSet<u64>,
     polyline_vertex_widths: &mut BTreeMap<u64, Vec<[f64; 2]>>,
     mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
+    embedded_rasters: &mut Vec<CadEmbeddedRaster>,
+    image_defs: &mut BTreeMap<u64, String>,
     budget: &mut DecodeBudget,
 ) -> Result<Vec<CadEntity>, SandboxError> {
     let Some(bh) = ctx.store.blocks.get(block_idx) else {
@@ -924,6 +980,8 @@ pub fn decode_block_entities(
                     seen,
                     polyline_vertex_widths,
                     mtext_line_spacing,
+                    embedded_rasters,
+                    image_defs,
                     budget,
                 ))? {
                     budget.charge_decoded_entities(&decoded)?;
@@ -961,6 +1019,8 @@ pub fn decode_block_entities(
                         seen,
                         polyline_vertex_widths,
                         mtext_line_spacing,
+                        embedded_rasters,
+                        image_defs,
                         budget,
                     ))?
                 {
@@ -1002,6 +1062,8 @@ pub fn decode_block_entities(
                     seen,
                     polyline_vertex_widths,
                     mtext_line_spacing,
+                    embedded_rasters,
+                    image_defs,
                     budget,
                 ))? {
                     budget.charge_decoded_entities(&decoded)?;
@@ -1039,6 +1101,8 @@ pub fn decode_block_entities(
                     seen,
                     polyline_vertex_widths,
                     mtext_line_spacing,
+                    embedded_rasters,
+                    image_defs,
                     budget,
                 ))? {
                     budget.charge_decoded_entities(&decoded)?;
@@ -1063,6 +1127,8 @@ pub(crate) fn decode_entity_frame(
     seen: &mut HashSet<u64>,
     polyline_vertex_widths: &mut BTreeMap<u64, Vec<[f64; 2]>>,
     mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
+    embedded_rasters: &mut Vec<CadEmbeddedRaster>,
+    image_defs: &mut BTreeMap<u64, String>,
     budget: &mut DecodeBudget,
 ) -> Result<Vec<CadEntity>, SandboxError> {
     let (entities, _next) = decode_entity_frame_with_next(
@@ -1076,6 +1142,8 @@ pub(crate) fn decode_entity_frame(
         seen,
         polyline_vertex_widths,
         mtext_line_spacing,
+        embedded_rasters,
+        image_defs,
         budget,
     )?;
     Ok(entities)
@@ -1093,6 +1161,8 @@ fn decode_entity_frame_with_next(
     seen: &mut HashSet<u64>,
     polyline_vertex_widths: &mut BTreeMap<u64, Vec<[f64; 2]>>,
     mtext_line_spacing: &mut BTreeMap<u64, crate::ir::CadMTextLineSpacing>,
+    embedded_rasters: &mut Vec<CadEmbeddedRaster>,
+    image_defs: &mut BTreeMap<u64, String>,
     budget: &mut DecodeBudget,
 ) -> Result<(Vec<CadEntity>, u64), SandboxError> {
     let capture_preview = matches!(
@@ -1234,6 +1304,21 @@ fn decode_entity_frame_with_next(
         }
         DwgObjectKind::Image => {
             vec![decode_image(ctx, frame, &hdr, in_paper_space, block_key)?]
+        }
+        DwgObjectKind::Ole2Frame => {
+            match decode_ole2frame(
+                ctx,
+                frame,
+                &hdr,
+                in_paper_space,
+                block_key,
+                embedded_rasters,
+                image_defs,
+                budget,
+            )? {
+                Some(e) => vec![e],
+                None => Vec::new(),
+            }
         }
         DwgObjectKind::Viewport => {
             vec![decode_viewport(
@@ -3448,6 +3533,72 @@ fn decode_image(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_ole2frame(
+    ctx: &EntityDecodeContext<'_>,
+    frame: &mut RawObjectFrame<'_>,
+    hdr: &CommonEntityHeader,
+    in_paper_space: bool,
+    block_key: &str,
+    embedded_rasters: &mut Vec<CadEmbeddedRaster>,
+    image_defs: &mut BTreeMap<u64, String>,
+    budget: &mut DecodeBudget,
+) -> Result<Option<CadEntity>, SandboxError> {
+    let _flag = frame.dat.read_bs()?;
+    // R2000+ carries `mode: BS` (1=link, 2=embedded, 3=static) before `data_length: BL`.
+    let _mode = frame.dat.read_bs()?;
+    let data_len = usize::try_from(frame.dat.read_bl()?).unwrap_or(usize::MAX);
+    if data_len == 0 || data_len > crate::ole::MAX_OLE2_ENTITY_BYTES {
+        return Ok(None);
+    }
+    budget.charge_ole_bytes(data_len)?;
+    let data = frame
+        .dat
+        .read_bytes_capped(data_len, crate::ole::MAX_OLE2_ENTITY_BYTES)?;
+    if frame.dat.remaining_bits() >= 8 {
+        let _ = frame.dat.read_rc();
+    }
+    let common = make_entity_common(
+        ctx,
+        frame.handle,
+        hdr,
+        [0.0, 0.0, 1.0],
+        in_paper_space,
+        block_key,
+    );
+    let rasters_before = embedded_rasters.len();
+    let Some(ole_frame) = crate::ole::decode_ole2frame_payload(
+        frame.handle,
+        &common,
+        &data,
+        None,
+        embedded_rasters,
+        image_defs,
+    ) else {
+        return Ok(None);
+    };
+    let ole_verts: usize = ole_frame
+        .vector_entities
+        .iter()
+        .map(|e| match &e.kind {
+            CadEntityKind::LwPolyline { vertices, .. } => vertices.len(),
+            CadEntityKind::Hatch { loops, .. } => loops.iter().map(|l| l.vertices.len()).sum(),
+            CadEntityKind::Line { .. } => 2,
+            _ => 0,
+        })
+        .fold(0usize, usize::saturating_add);
+    budget.charge_vertices(ole_verts)?;
+    let new_raster_bytes: usize = embedded_rasters[rasters_before..]
+        .iter()
+        .map(|r| r.raw_bytes.len().saturating_add(r.virtual_name.len()))
+        .fold(0usize, usize::saturating_add);
+    budget.charge_bytes(new_raster_bytes)?;
+    Ok(Some(CadEntity {
+        common,
+        kind: CadEntityKind::Ole2Frame(ole_frame),
+    }))
+}
+
 fn resolve_viewport_clip_polygon(
     ctx: &EntityDecodeContext<'_>,
     clip_handle: u64,
@@ -3891,6 +4042,8 @@ mod tests {
         let mut seen = HashSet::new();
         let mut widths = BTreeMap::new();
         let mut mtext_ls = BTreeMap::new();
+        let mut rasters = Vec::new();
+        let mut img_defs = BTreeMap::new();
         let mut budget = DecodeBudget::new(None, 100_000, 64 * 1024 * 1024);
         let entities = decode_block_entities(
             &ctx,
@@ -3902,6 +4055,8 @@ mod tests {
             &mut seen,
             &mut widths,
             &mut mtext_ls,
+            &mut rasters,
+            &mut img_defs,
             &mut budget,
         )
         .expect("decode mspace");
@@ -3955,6 +4110,8 @@ mod tests {
         let mut seen = HashSet::new();
         let mut widths = BTreeMap::new();
         let mut mtext_ls = BTreeMap::new();
+        let mut rasters = Vec::new();
+        let mut img_defs = BTreeMap::new();
         let mut budget = DecodeBudget::new(None, 100_000, 64 * 1024 * 1024);
         let entities = decode_block_entities(
             &ctx,
@@ -3966,6 +4123,8 @@ mod tests {
             &mut seen,
             &mut widths,
             &mut mtext_ls,
+            &mut rasters,
+            &mut img_defs,
             &mut budget,
         )
         .expect("decode pspace");
@@ -4444,6 +4603,7 @@ mod tests {
             remaining_entities: 100,
             remaining_vertices: 1,
             remaining_bytes: 1024 * 1024,
+            remaining_ole_bytes: crate::ole::MAX_OLE2_DOC_BYTES,
         };
         assert!(matches!(
             decode_lwpolyline(
@@ -4856,6 +5016,192 @@ mod tests {
                     assert!((rotation_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
                 }
                 other => panic!("expected Insert, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn r27_dwg_ole2frame_type74_decodes_r2000_r2010_and_r2018_without_r2007_string_truncation() {
+        use crate::ole::{
+            build_test_ole2_blob, cfb::build_test_cfb_v3, emf::build_test_emf_table,
+            wmf::build_test_wmfc_wrapped_emf,
+        };
+
+        let corners = [
+            [10.0, 210.0, 0.0],
+            [410.0, 210.0, 0.0],
+            [410.0, 10.0, 0.0],
+            [10.0, 10.0, 0.0],
+        ];
+        let wmfc = build_test_wmfc_wrapped_emf(&build_test_emf_table());
+        let cfb = build_test_cfb_v3(&[("CONTENTS", &wmfc)]);
+        let ole_blob = build_test_ole2_blob(corners, 0x02, &cfb);
+
+        for release in [DwgRelease::R2000, DwgRelease::R2010, DwgRelease::R2018] {
+            // 1. Verify open_object_frame framing on fixed type 74 AND dynamic class-resolved
+            //    raw_type >= 500 ("OLE2FRAME") with exact hdlstream_size padding so the LSB 1 of
+            //    unknown=0x03 lands strictly at bit `bitsize - 1`.
+            if release.is_r2010_plus() {
+                let dyn_classes = [DwgClassDef {
+                    class_num: 500,
+                    proxy_flags: 0,
+                    app_name: "ObjectDBX Classes".to_string(),
+                    cpp_name: "AcDbOle2Frame".to_string(),
+                    dxf_name: "OLE2FRAME".to_string(),
+                    was_zombie: false,
+                    item_class_id: 0x01F2,
+                }];
+                for (raw_ty, cls_slice) in [(74u16, &[][..]), (500u16, &dyn_classes[..])] {
+                    let mut obj_w = EntityBitWriter::new();
+                    if raw_ty < 256 {
+                        obj_w.write_bb(0);
+                        obj_w.write_rc(raw_ty as u8);
+                    } else {
+                        obj_w.write_bb(1);
+                        obj_w.write_rc((raw_ty - 0x1F0) as u8);
+                    }
+                    obj_w.write_rc(0x01);
+                    obj_w.write_rc(0x74);
+                    obj_w.write_bs(0); // EED size = 0
+                    obj_w.write_bs(2); // flag
+                    obj_w.write_bs(2); // mode = embedded
+                    obj_w.write_bl(ole_blob.len() as u32);
+                    obj_w.write_bytes(&ole_blob);
+                    obj_w.write_rc(0x03); // unknown = 3 (LSB == 1 right at bitsize - 1!)
+                    let data_bits = obj_w.bit_pos;
+                    let body = obj_w.finish();
+                    let pad_bits = body.len() * 8 - data_bits;
+
+                    let mut record = Vec::new();
+                    let sz = body.len();
+                    if sz < 0x8000 {
+                        record.extend_from_slice(&(sz as u16).to_le_bytes());
+                    } else {
+                        let lo = ((sz & 0x7FFF) as u16) | 0x8000;
+                        let hi = (sz >> 15) as u16;
+                        record.extend_from_slice(&lo.to_le_bytes());
+                        record.extend_from_slice(&hi.to_le_bytes());
+                    }
+                    // UMC hdlstream_size = pad_bits so bitsize_u64 == data_bits (bit bitsize-1 == 1!)
+                    record.push(pad_bits as u8);
+                    record.extend_from_slice(&body);
+                    record.extend_from_slice(&[0u8; 2]);
+                    let mut opened = open_object_frame(&record, 0, release, cls_slice)
+                        .expect("R2010+ OLE2FRAME frame must open cleanly");
+                    assert_eq!(opened.kind, DwgObjectKind::Ole2Frame);
+                    assert_eq!(opened.bitsize, data_bits);
+                    assert!(
+                        opened.str_dat.is_none(),
+                        "raw_type={raw_ty} ending in unknown=0x03 at bitsize-1 must NOT falsely open R2007+ string stream"
+                    );
+                    assert_eq!(opened.dat.read_bs().unwrap(), 2);
+                    assert_eq!(opened.dat.read_bs().unwrap(), 2);
+                    let got_len = opened.dat.read_bl().unwrap() as usize;
+                    assert_eq!(got_len, ole_blob.len());
+                    let got_blob = opened
+                        .dat
+                        .read_bytes_capped(got_len, crate::ole::MAX_OLE2_ENTITY_BYTES)
+                        .expect("full OLE2FRAME payload must remain intact without truncation");
+                    assert_eq!(got_blob, ole_blob);
+                    assert_eq!(opened.dat.read_rc().unwrap(), 0x03);
+                }
+            }
+
+            // 2. Direct decode_ole2frame across R2000, R2010, R2018.
+            let mut dw = EntityBitWriter::new();
+            dw.write_bs(2);
+            dw.write_bs(2);
+            dw.write_bl(ole_blob.len() as u32);
+            dw.write_bytes(&ole_blob);
+            dw.write_rc(0x03);
+            let dbits = dw.bit_pos;
+            let dbytes = dw.finish();
+            let mut frame = RawObjectFrame {
+                raw_type: 74,
+                kind: DwgObjectKind::Ole2Frame,
+                handle: 0x740 + u64::from(release.dwg_version_code()),
+                body: &dbytes,
+                bitsize: dbits,
+                dat: DwgBitReader::with_bit_range(&dbytes, 0, dbits),
+                str_dat: None,
+                hdl_dat: DwgBitReader::new(&[]),
+                eed: Vec::new(),
+            };
+            let header = ParsedHeader {
+                header: crate::ir::CadHeader::default(),
+                legacy_encoding: encoding_rs::WINDOWS_1252,
+                block_control_handle: 0,
+                layer_control_handle: 0,
+                style_control_handle: 0,
+                ltype_control_handle: 0,
+                appid_control_handle: 0,
+                block_record_mspace: 0,
+                block_record_pspace: 0,
+            };
+            let classes: Vec<DwgClassDef> = Vec::new();
+            let handles = HandleIndex {
+                map: HashMap::new(),
+                ordered: Vec::new(),
+                invalid_offset_count: 0,
+            };
+            let store = DwgObjectStore::default();
+            let container = DwgContainer {
+                release,
+                maint_version: 0,
+                codepage: 30,
+                header_section: Vec::new(),
+                classes_section: Vec::new(),
+                handles_section: Vec::new(),
+                objects_section: Vec::new(),
+                template_section: Vec::new(),
+            };
+            let ctx = EntityDecodeContext {
+                release,
+                legacy_enc: encoding_rs::WINDOWS_1252,
+                header: &header,
+                classes: &classes,
+                handles: &handles,
+                container: &container,
+                store: &store,
+            };
+            let hdr = CommonEntityHeader {
+                entmode: 2,
+                owner_handle: 0,
+                xdic_handle: 0,
+                next_entity: 0,
+                layer_handle: 0,
+                ltype_handle: 0,
+                ltype_flags: 0,
+                color: DwgColorValue::default(),
+                ltype_scale: 1.0,
+                invisible: false,
+                lineweight: CadLineweight::ByLayer,
+                preview: Vec::new(),
+                after_common_bit_pos: 0,
+            };
+            let mut rasters = Vec::new();
+            let mut defs = BTreeMap::new();
+            let mut budget = DecodeBudget::new(None, 10_000, 64 * 1024 * 1024);
+            let ent = decode_ole2frame(
+                &ctx,
+                &mut frame,
+                &hdr,
+                false,
+                "*Model_Space",
+                &mut rasters,
+                &mut defs,
+                &mut budget,
+            )
+            .expect("decode_ole2frame must not error")
+            .expect("decode_ole2frame must produce CadEntity");
+            match ent.kind {
+                CadEntityKind::Ole2Frame(ole) => {
+                    assert!(ole.decoded_ok, "release={release:?}");
+                    assert!(ole.has_vector_content, "release={release:?}");
+                    assert!(ole.texts.iter().any(|t| t.text == "设备清单"));
+                    assert!(ole.texts.iter().any(|t| t.text == "R27_EMF_OK"));
+                }
+                other => panic!("expected Ole2Frame, got {other:?}"),
             }
         }
     }

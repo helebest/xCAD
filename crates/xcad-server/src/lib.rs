@@ -446,12 +446,28 @@ fn upgrade_revision_blocking(state: &AppState, rev_item: &OutdatedRevisionRecord
 
     match parsed {
         ParsedDrawing::Cad(doc) => {
-            let raster_hashes: HashMap<String, u64> = state
+            let mut raster_hashes: HashMap<String, u64> = state
                 .repo
                 .get_raster_bindings_for_revision(&rev_item.rev_id)
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            if let Err(err) = ensure_embedded_rasters_bound_blocking(
+                &state.pack,
+                &state.repo,
+                &rev_item.rev_id,
+                &doc,
+                &mut raster_hashes,
+            ) {
+                // Transient storage failure: abort upgrade without stamping encoder_version = 9
+                // so the next access retries and persists embedded OLE rasters cleanly.
+                state.telemetry.record_bg_error(
+                    "encoder_upgrade_embedded_rasters",
+                    &rev_item.rev_id,
+                    &err.message,
+                );
+                return;
+            }
             let opts = VectorizeOptions {
                 progressive_threshold_prims: state.progressive_threshold_prims,
                 raster_hashes,
@@ -555,12 +571,27 @@ fn recover_single_layout_blocking(state: &AppState, item: &IncompleteLayoutRecor
 
     let bundle = match parsed {
         ParsedDrawing::Cad(doc) => {
-            let raster_hashes: HashMap<String, u64> = state
+            let mut raster_hashes: HashMap<String, u64> = state
                 .repo
                 .get_raster_bindings_for_revision(&item.rev_id)
                 .unwrap_or_default()
                 .into_iter()
                 .collect();
+            if let Err(err) = ensure_embedded_rasters_bound_blocking(
+                &state.pack,
+                &state.repo,
+                &item.rev_id,
+                &doc,
+                &mut raster_hashes,
+            ) {
+                state.telemetry.record_bg_error(
+                    "startup_recovery_embedded_rasters",
+                    &item.layout_id,
+                    &err.message,
+                );
+                let _ = state.repo.mark_layout_failed(&item.layout_id);
+                return;
+            }
             let opts = VectorizeOptions {
                 progressive_threshold_prims: state.progressive_threshold_prims,
                 raster_hashes,
@@ -1329,6 +1360,51 @@ fn persist_rasters_dedup(
     Ok(PersistedRasters { assets, refs })
 }
 
+/// Normalizes, deduplicates, persists to `VolumeKind::RASTER`, and binds any `OLE2FRAME`
+/// embedded rasters from `doc` that are not yet present in `raster_hashes` for `rev_id`
+/// (used during `v8 -> v9` background encoder upgrades and startup recovery).
+///
+/// Returns `Err` on any `PackStore` or SQLite persistence failure so callers leave
+/// `encoder_version < CURRENT_XCF_ENCODER_VERSION` for safe retry instead of stamping `v9`
+/// with unbound `asset_hash64 == 0` images.
+fn ensure_embedded_rasters_bound_blocking(
+    pack: &PackStore,
+    repo: &StorageRepo,
+    rev_id: &str,
+    doc: &CadDocument,
+    raster_hashes: &mut HashMap<String, u64>,
+) -> Result<(), ApiError> {
+    if doc.embedded_rasters.is_empty() {
+        return Ok(());
+    }
+    let mut pending = Vec::new();
+    for er in &doc.embedded_rasters {
+        let norm = crate::raster::normalize_basename(&er.virtual_name);
+        if norm.is_empty() || raster_hashes.contains_key(&norm) {
+            continue;
+        }
+        if let Ok(nr) = normalize_raster_upload(&er.virtual_name, &er.raw_bytes) {
+            pending.push(nr);
+        }
+    }
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let PersistedRasters { assets, refs } = persist_rasters_dedup(pack, repo, &pending)?;
+    if !refs.is_empty() {
+        repo.upsert_raster_assets_and_refs(rev_id, &assets, &refs)
+            .map_err(|e| {
+                ApiError::internal(format!(
+                    "failed persisting embedded OLE raster bindings for {rev_id}: {e}"
+                ))
+            })?;
+        for (name, hash) in refs {
+            raster_hashes.insert(name, hash);
+        }
+    }
+    Ok(())
+}
+
 async fn read_companion_image_field(
     field: &mut axum::extract::multipart::Field<'_>,
     filename: &str,
@@ -1786,8 +1862,16 @@ async fn ingest_drawing_multipart(
                         }
                         ParsedDrawing::Cad(doc) => {
                             let expected_rasters = collect_referenced_rasters(&doc);
+                            let mut combined_rasters = normalized_rasters;
+                            for er in &doc.embedded_rasters {
+                                if let Ok(nr) =
+                                    normalize_raster_upload(&er.virtual_name, &er.raw_bytes)
+                                {
+                                    combined_rasters.push(nr);
+                                }
+                            }
                             let (matched_rasters, raster_hashes, raster_bindings_u64) =
-                                filter_expected_rasters(normalized_rasters, &expected_rasters);
+                                filter_expected_rasters(combined_rasters, &expected_rasters);
                             let opts = VectorizeOptions {
                                 progressive_threshold_prims: progressive_threshold,
                                 raster_hashes: raster_hashes.clone(),

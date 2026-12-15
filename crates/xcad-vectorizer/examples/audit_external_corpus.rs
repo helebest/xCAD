@@ -16,7 +16,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
-use xcad_dwg_sandbox::{parse_cad_bytes, DwgSandboxConfig};
+use xcad_dwg_sandbox::{parse_cad_bytes, CadEntityKind, DwgSandboxConfig};
 use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
 
 const KEYHOLE_SPAN_LIMIT: f64 = 1.0e8;
@@ -161,6 +161,34 @@ fn audit_single_file(root: &Path, path: &Path) -> Value {
     let layout_entities: usize = doc.layouts.iter().map(|l| l.entities.len()).sum();
     let block_entities: usize = doc.blocks.values().map(|b| b.entities.len()).sum();
     let spatial_filters = doc.insert_spatial_filters.len();
+    let mut ole_frames: usize = 0;
+    let mut ole_vector_ok: usize = 0;
+    let mut ole_raster_ok: usize = 0;
+    let mut ole_empty_or_err: usize = 0;
+    let mut count_ole = |ent: &xcad_dwg_sandbox::CadEntity| {
+        if let CadEntityKind::Ole2Frame(ole) = &ent.kind {
+            ole_frames += 1;
+            if ole.has_vector_content {
+                ole_vector_ok += 1;
+            }
+            if !ole.raster_images.is_empty() {
+                ole_raster_ok += 1;
+            }
+            if !ole.decoded_ok {
+                ole_empty_or_err += 1;
+            }
+        }
+    };
+    for layout in &doc.layouts {
+        for ent in &layout.entities {
+            count_ole(ent);
+        }
+    }
+    for block in doc.blocks.values() {
+        for ent in &block.entities {
+            count_ole(ent);
+        }
+    }
 
     let t_vec = Instant::now();
     let vec_res = catch_unwind(AssertUnwindSafe(|| {
@@ -269,6 +297,11 @@ fn audit_single_file(root: &Path, path: &Path) -> Value {
         "layout_entities": layout_entities,
         "block_entities": block_entities,
         "spatial_filters": spatial_filters,
+        "ole_frames": ole_frames,
+        "ole_vector_ok": ole_vector_ok,
+        "ole_raster_ok": ole_raster_ok,
+        "ole_empty_or_err": ole_empty_or_err,
+        "embedded_rasters": doc.embedded_rasters.len(),
         "total_prims": total_prims,
         "total_lines": total_lines,
         "total_tris": total_tris,
@@ -303,6 +336,10 @@ fn main() -> ExitCode {
     let mut panics: usize = 0;
     let mut non_finite_bboxes: usize = 0;
     let mut exploded_bboxes: usize = 0;
+    let mut total_ole_frames: usize = 0;
+    let mut total_ole_vector_ok: usize = 0;
+    let mut total_ole_raster_ok: usize = 0;
+    let mut total_ole_empty_or_err: usize = 0;
 
     for path in &files {
         let rep = audit_single_file(&cli.dir, path);
@@ -319,6 +356,10 @@ fn main() -> ExitCode {
                 if rep["bbox_exploded"].as_bool().unwrap_or(false) {
                     exploded_bboxes += 1;
                 }
+                total_ole_frames += rep["ole_frames"].as_u64().unwrap_or(0) as usize;
+                total_ole_vector_ok += rep["ole_vector_ok"].as_u64().unwrap_or(0) as usize;
+                total_ole_raster_ok += rep["ole_raster_ok"].as_u64().unwrap_or(0) as usize;
+                total_ole_empty_or_err += rep["ole_empty_or_err"].as_u64().unwrap_or(0) as usize;
             }
             "parse_error" => parse_errors += 1,
             "vectorize_error" => vectorize_errors += 1,
@@ -346,6 +387,10 @@ fn main() -> ExitCode {
         "panics": panics,
         "non_finite_bboxes": non_finite_bboxes,
         "exploded_bboxes": exploded_bboxes,
+        "ole_frames": total_ole_frames,
+        "ole_vector_ok": total_ole_vector_ok,
+        "ole_raster_ok": total_ole_raster_ok,
+        "ole_empty_or_err": total_ole_empty_or_err,
         "total_ms": total_ms,
         "files": reports,
     });
@@ -374,7 +419,7 @@ fn main() -> ExitCode {
     }
 
     println!(
-        "[audit_external_corpus] SUMMARY: total={} ok={} parse_err={} vec_err={} panics={} non_finite={} exploded={} elapsed={:.1}ms",
+        "[audit_external_corpus] SUMMARY: total={} ok={} parse_err={} vec_err={} panics={} non_finite={} exploded={} ole_frames={} ole_vec={} ole_ras={} ole_err={} elapsed={:.1}ms",
         files.len(),
         ok_files,
         parse_errors,
@@ -382,6 +427,10 @@ fn main() -> ExitCode {
         panics,
         non_finite_bboxes,
         exploded_bboxes,
+        total_ole_frames,
+        total_ole_vector_ok,
+        total_ole_raster_ok,
+        total_ole_empty_or_err,
         total_ms
     );
 
