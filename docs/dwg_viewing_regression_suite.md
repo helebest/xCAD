@@ -284,6 +284,17 @@ Every regression case is verified using deterministic synthetic CAD fixtures acr
 - **Mathematical & Rendering Invariants**:
   - All 7 Core MEP decoders achieve exact 3-stream zero-remainder (`data_bits_left == 0 && str_bits_left == 0`); zero-size degenerate `HvacDuctFitting` returns `Unhandled` (`0` primitives at origin); crossing horizontal `PlumbingPipe` / `HvacDuct` segments break/dash lower crossings via `rstar` R-Tree (`HIDDEN` linetype auto-registered); `HvacLabel` duct callouts are searchable via `SRH0`/`Ctrl+F`; and stale `encoder_version = 9` caches auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 10` on request.
 
+### `R30` — Full 54-Class Standard ODA Coverage (`G1` 15 + `G2` 12 + `G3` 7), Zero-Extents-Pollution Guards & `v10 -> v11` Auto-Upgrade (`encoder_version = 11`)
+- **Input Conditions**:
+  - Synthetic standard ODA payloads (using `0x13`-only `SelectionMarker` proxy shells so every entity routes through the native 54-class engine) covering all +34 extended classes:
+    - **G1 Standalone Arch (9)**: `BlockInsert` (raw `scale_3d` without `EntityBase.scale` multiplication), `DrawingIndex`, `RectStair` (`display_flags = 0x400` `"上R30"`/`"下R30"` gate), `CutLine` (midpoint Z-break kinks), `IndexPointer`, `LineStair`, `SectionMark`, `PromptSymbol`, `NorthThumb`;
+    - **G1 Dual-Mode MEP (6)**: `HvacDuctValve` (`"FD-R30"`), `HvacTerminal`, `HvacWaterEquipment` (all `imp 0..=9` subtype tails), `PlumbingEquipment`, `PlumbingValve`, `HvacAxialFan` (linked block pose + GB/T 50114/50106 parametric fallback);
+    - **G2 Shared-Kernel Derived (12)**: `CircleWall` (polar `Opening` cutout subtraction + radial jamb caps), `PolyWall`, `SectWall`, `SectSlab`, `SectBeam`, `ArcStair`, `CurveStair`, `LockedInsert` (case-insensitive `block_name` lookup), `MepPipeFlange`, `HvacFlange`, `PlumbingPipeFlange`, `HvacValve`;
+    - **G3 Non-Graphical Shells (7)** (`ObjectDict`, `SettingDict`, `MaterialDict`, `FloorDef` at `[1e7, 1e7, 0]`, `HvacAuxiliaryGraph`, `MepPipeEquipmentBase`, `MepPipeNodeBase`) plus an unregistered unknown no-proxy class at `[-1e7, -1e7, 0]`, and a stale `encoder_version = 10` SQLite cache row.
+- **Mathematical & Rendering Invariants**:
+  - Every single one of the 34 new classes decodes with exact 3-stream zero-remainder (`data_bits_left == 0 && str_bits_left == 0`); all 7 G3 shells return `EmptyBySpec` (`0` primitives) and unknown no-proxy shells emit `0` fake boxes.
+  - `HEAD.wcs_extents` stays tightly bounded around the `[0..15000]` scene (`span < 25,000`, zero `±1e7` pollution), `CircleWall` opening gap has `0` yellow pixels in WebGL2, `Ctrl+F` finds `"R30_IDX"`, `"FD-R30"`, and `"上R30"`, and stale `encoder_version = 10` caches auto-upgrade to `CURRENT_XCF_ENCODER_VERSION = 11`.
+
 ---
 
 ## Running the Regression Suite

@@ -5836,3 +5836,303 @@ async fn r29_standard_oda_core_mep_crossings_and_v9_to_v10_auto_upgrade() {
         "R29 SRH0 must index HvacLabel duct callout: {texts:?}"
     );
 }
+
+#[tokio::test]
+async fn r30_standard_oda_full_54_g1_g2_g3_zero_extents_pollution_and_v10_to_v11_upgrade() {
+    use xcad_dwg_sandbox::{
+        parse_dxf_bytes_with_options, AecExpandOptions, StandardAecClassKind, StandardOdaBitWriter,
+    };
+
+    const { assert!(CURRENT_XCF_ENCODER_VERSION >= 11) };
+
+    let mut shell_pg = Vec::new();
+    shell_pg.extend_from_slice(&20u32.to_le_bytes());
+    shell_pg.extend_from_slice(&1u32.to_le_bytes());
+    shell_pg.extend_from_slice(&12u32.to_le_bytes());
+    shell_pg.extend_from_slice(&0x13u32.to_le_bytes());
+    shell_pg.extend_from_slice(&1u32.to_le_bytes());
+
+    // G1 Arch: RectStair ("上R30"/"下R30"), DrawingIndex ("R30_IDX")
+    let mut w_rs = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_rs.write_entity_base(0, None, 100.0, 0.0);
+    w_rs.write_rc(0);
+    w_rs.write_bl(0x400);
+    w_rs.write_rc(1);
+    for d in [0.0, 300.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        w_rs.write_bd(d);
+    }
+    w_rs.write_sbs(0);
+    w_rs.write_bd(0.0);
+    w_rs.write_bd(0.0);
+    w_rs.write_3bd([1000.0, 5800.0, 0.0]);
+    w_rs.write_bd(3.5);
+    w_rs.write_bd(0.0);
+    w_rs.write_bd(0.0);
+    w_rs.write_bs(1);
+    for _ in 0..6 {
+        w_rs.write_h(0);
+    }
+    w_rs.write_t("上R30");
+    w_rs.write_t("下R30");
+    w_rs.write_rc(1);
+    w_rs.write_bd(1200.0);
+    w_rs.write_bd(1200.0);
+    w_rs.write_bs(8);
+    w_rs.write_bs(8);
+    w_rs.write_bd(2600.0);
+    w_rs.write_rc(0);
+    w_rs.write_rc(0);
+    for _ in 0..6 {
+        w_rs.write_bd(0.0);
+    }
+    let rect_stair = w_rs.finish(
+        StandardAecClassKind::RectStair.canonical_std_dxf_name(),
+        shell_pg.clone(),
+    );
+
+    let mut w_di = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_di.write_symb_base(100.0, 0);
+    w_di.write_rc(0);
+    w_di.write_3bd([5400.0, 8200.0, 0.0]);
+    w_di.write_bd(5.0);
+    w_di.write_bd(0.0);
+    w_di.write_t("J-01");
+    w_di.write_t("R30_IDX");
+    w_di.write_rc(0);
+    w_di.write_b(false);
+    w_di.write_t("");
+    w_di.write_bd(0.0);
+    w_di.write_bd(0.0);
+    w_di.write_h(0);
+    w_di.write_rc(0);
+    let draw_idx = w_di.finish(
+        StandardAecClassKind::DrawingIndex.canonical_std_dxf_name(),
+        shell_pg.clone(),
+    );
+
+    // G1 MEP: HvacDuctValve ("FD-R30")
+    let mut w_dv = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_dv.write_pipe_node_base(0, 100.0, [13200.0, 8000.0, 0.0]);
+    w_dv.write_rc(2);
+    w_dv.write_bd(900.0);
+    w_dv.write_bd(700.0);
+    w_dv.write_bd(500.0);
+    w_dv.write_t("FD");
+    w_dv.write_bd(0.0);
+    for _ in 0..5 {
+        w_dv.write_h(0);
+    }
+    w_dv.write_bl(0);
+    w_dv.write_t("SA");
+    w_dv.write_b(true);
+    w_dv.write_b(false);
+    w_dv.write_t("FD-R30");
+    w_dv.write_3bd([0.0, 650.0, 0.0]);
+    let duct_valve = w_dv.finish(
+        StandardAecClassKind::HvacDuctValve.canonical_std_dxf_name(),
+        shell_pg.clone(),
+    );
+
+    // G2 Arch: CircleWall clipped by hosted Opening
+    let mut w_cw = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_cw.write_entity_base(1, None, 100.0, 0.0);
+    w_cw.write_rc(3);
+    w_cw.write_bd(3000.0);
+    w_cw.write_rc(0);
+    w_cw.write_bd(0.0);
+    w_cw.write_id_array(&[]);
+    w_cw.write_id_array(&[]);
+    w_cw.write_id_array(&[]);
+    w_cw.write_sbl(0);
+    w_cw.write_t("");
+    w_cw.write_t("");
+    w_cw.write_rc(0);
+    w_cw.write_bl(0);
+    w_cw.write_rc(0);
+    w_cw.write_bd(180.0);
+    w_cw.write_bd(180.0);
+    w_cw.write_bd(0.0);
+    w_cw.write_bd(0.0);
+    w_cw.write_sbl(0);
+    w_cw.write_id_array(&[]);
+    w_cw.write_rc(0);
+    w_cw.write_3bd([3200.0, 2800.0, 0.0]);
+    w_cw.write_bd(1600.0);
+    let circle_wall = w_cw.finish(
+        StandardAecClassKind::CircleWall.canonical_std_dxf_name(),
+        shell_pg.clone(),
+    );
+
+    let mut w_op = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_op.write_entity_base(0, None, 100.0, 0.0);
+    w_op.write_rc(0);
+    w_op.write_bl(0);
+    w_op.write_t("");
+    w_op.write_3bd([3200.0, 4400.0, 0.0]);
+    w_op.write_h(0);
+    w_op.write_bs(7);
+    for d in [3.5, 0.0, 2100.0, 0.0, 360.0, 0.0, 0.0, 0.0, 0.0, 0.0] {
+        w_op.write_bd(d);
+    }
+    w_op.write_curve2d(false, &[]);
+    for _ in 0..4 {
+        w_op.write_h(0);
+    }
+    w_op.write_bd(0.0);
+    w_op.write_bd(0.0);
+    w_op.write_rc(0);
+    w_op.write_bl(0);
+    w_op.write_h(0x3020);
+    w_op.write_src(0);
+    w_op.write_3bd([3200.0, 4400.0, 0.0]);
+    w_op.write_bd(900.0);
+    w_op.write_bd(0.0);
+    w_op.write_rc(0);
+    w_op.write_h(0);
+    w_op.write_h(0);
+    w_op.write_bd(0.0);
+    w_op.write_bd(0.0);
+    w_op.write_bd(0.0);
+    w_op.write_src(0);
+    w_op.write_bd(0.0);
+    let circle_op = w_op.finish(
+        StandardAecClassKind::Opening.canonical_std_dxf_name(),
+        shell_pg.clone(),
+    );
+
+    // G3 Shell: FloorDef at [1e7, 1e7, 0] -> MUST emit 0 primitives and 0 extents pollution!
+    let mut w_fd = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_fd.write_entity_base(0, None, 100.0, 0.0);
+    w_fd.write_rc(0);
+    w_fd.write_t("F1_FAR");
+    w_fd.write_bd(0.0);
+    w_fd.write_3bd([1.0e7, 1.0e7, 0.0]);
+    w_fd.write_bd(3600.0);
+    w_fd.write_h(0);
+    w_fd.write_bd(120.0);
+    w_fd.write_bl(0);
+    w_fd.write_b(true);
+    w_fd.write_3bd([1.0e7, 1.0e7, 0.0]);
+    w_fd.write_3bd([1.001e7, 1.001e7, 0.0]);
+    let far_floor_def = w_fd.finish(
+        StandardAecClassKind::FloorDef.canonical_std_dxf_name(),
+        shell_pg.clone(),
+    );
+
+    // Unknown unregistered class with 0x13-only shell at [-1e7, -1e7, 0] -> 0 fake boxes!
+    let mut w_unk = StandardOdaBitWriter::new(33, "ANSI_1252");
+    w_unk.write_entity_base(0, None, 100.0, 0.0);
+    w_unk.write_3bd([-1.0e7, -1.0e7, 0.0]);
+    let unknown_far = w_unk.finish("CUSTOM_UNKNOWN_R30_SHELL", shell_pg);
+
+    let mut classes = format_std_classes_dxf(&[
+        StandardAecClassKind::RectStair,
+        StandardAecClassKind::DrawingIndex,
+        StandardAecClassKind::HvacDuctValve,
+        StandardAecClassKind::CircleWall,
+        StandardAecClassKind::Opening,
+        StandardAecClassKind::FloorDef,
+    ]);
+    // Insert the extra unregistered class right before ENDSEC (class_id 506).
+    classes = classes.replace(
+        "0\r\nENDSEC",
+        "0\r\nCLASS\r\n1\r\nCUSTOM_UNKNOWN_R30_SHELL\r\n2\r\nCUSTOM_UNKNOWN_R30_SHELL\r\n3\r\nXCAD_TEST\r\n90\r\n0\r\n91\r\n1\r\n280\r\n0\r\n281\r\n1\r\n0\r\nENDSEC",
+    );
+
+    let dxf = format!(
+        "0\r\nSECTION\r\n2\r\nHEADER\r\n9\r\n$ACADVER\r\n1\r\nAC1032\r\n0\r\nENDSEC\r\n\
+         {classes}\r\n\
+         0\r\nSECTION\r\n2\r\nENTITIES\r\n\
+         {}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n{}\r\n\
+         0\r\nENDSEC\r\n0\r\nEOF\r\n",
+        format_std_proxy_dxf("3001", "0", 500, &rect_stair),
+        format_std_proxy_dxf("3002", "0", 501, &draw_idx),
+        format_std_proxy_dxf("3003", "0", 502, &duct_valve),
+        format_std_proxy_dxf("3020", "0", 503, &circle_wall),
+        format_std_proxy_dxf("3021", "0", 504, &circle_op),
+        format_std_proxy_dxf("3022", "0", 505, &far_floor_def),
+        format_std_proxy_dxf("3023", "0", 506, &unknown_far),
+    );
+
+    // 1. Verify 6/6 registered entities hit 0-bit remainder, FloorDef reports EmptyBySpec,
+    //    and unknown no-proxy reports empty_no_proxy!
+    let (_doc, tel) = parse_dxf_bytes_with_options(dxf.as_bytes(), &AecExpandOptions::default())
+        .expect("R30 DXF parse");
+    assert_eq!(tel.std_decoded, 6);
+    assert_eq!(tel.std_zero_rem, 6);
+    assert_eq!(tel.empty_by_spec, 1);
+    assert_eq!(tel.empty_no_proxy, 1);
+
+    // 2. Verify stale v10 -> v11 auto-upgrade + tight WCS extents (< 25000, zero ±1e7 pollution!)
+    let dir = TempDir::new().unwrap();
+    let state = AppState::from_config(
+        ServerConfig::new(dir.path()),
+        Arc::new(SandboxVectorizerConverter::default()),
+    )
+    .unwrap();
+    let app = build_app_router_with_state(state);
+
+    seed_stale_v2_layout(
+        dir.path(),
+        "doc-r30-stale-v10",
+        "rev-r30-stale-v10",
+        "lay-r30-stale-v10",
+        dxf.as_bytes(),
+    );
+    {
+        let repo = StorageRepo::open(dir.path().join("xcad_meta.sqlite3")).unwrap();
+        repo.set_layout_encoder_version("lay-r30-stale-v10", 10)
+            .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut upgraded_scene = None;
+    let mut upgraded_ver = None;
+    while Instant::now() < deadline {
+        let candidate = fetch_layout_xcf(&app, "doc-r30-stale-v10", "lay-r30-stale-v10").await;
+        let d_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings/doc-r30-stale-v10")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let d_json: Value =
+            serde_json::from_slice(&to_bytes(d_resp.into_body(), 131_072).await.unwrap()).unwrap();
+        let ver = d_json["layouts"][0]["encoderVersion"].as_i64();
+        if ver == Some(CURRENT_XCF_ENCODER_VERSION) && !candidate.lines.is_empty() {
+            upgraded_scene = Some(candidate);
+            upgraded_ver = ver;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        upgraded_ver,
+        Some(CURRENT_XCF_ENCODER_VERSION),
+        "R30 stale v10 cache must auto-upgrade to v11"
+    );
+    let scene = upgraded_scene.unwrap();
+    let ext = scene.head.wcs_extents;
+    let span_x = (ext[2] - ext[0]).abs();
+    let span_y = (ext[3] - ext[1]).abs();
+    assert!(
+        ext.iter().all(|v| v.is_finite()) && span_x < 25_000.0 && span_y < 25_000.0,
+        "R30 WCS extents must exclude FloorDef (±1e7) and unknown no-proxy shells, got {ext:?}"
+    );
+    let search = fetch_layout_search(&app, "doc-r30-stale-v10", "lay-r30-stale-v10").await;
+    let texts: Vec<String> = search
+        .search_runs
+        .iter()
+        .map(|r| run_text(&search, r).to_string())
+        .collect();
+    for needle in ["R30_IDX", "FD-R30", "上R30"] {
+        assert!(
+            texts.iter().any(|s| s.contains(needle)),
+            "R30 SRH0 must index {needle}: {texts:?}"
+        );
+    }
+}

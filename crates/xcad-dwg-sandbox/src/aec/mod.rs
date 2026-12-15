@@ -36,10 +36,11 @@ pub use sheet::{
     EPHEMERAL_SHEET_EM_HANDLE_END, EPHEMERAL_SHEET_EM_HANDLE_START,
 };
 pub use standard_oda::{
-    emit_std_wall_geometry, try_extract_std_opening_cutout, StandardArchParsed,
-    StandardDecodeOutcome, StandardEngineDecodeResult, StandardEngineItem, StandardMepParsed,
-    StandardOdaBitWriter, StandardOdaEngine, StandardOdaReader, StandardOpeningCutout,
-    StandardStreamRemainders, StandardWallDescriptor,
+    emit_std_circle_wall_geometry, emit_std_wall_geometry, try_extract_std_opening_cutout,
+    StandardArchParsed, StandardCircleWallDescriptor, StandardDecodeOutcome,
+    StandardEngineDecodeResult, StandardEngineItem, StandardMepParsed, StandardOdaBitWriter,
+    StandardOdaEngine, StandardOdaReader, StandardOpeningCutout, StandardStreamRemainders,
+    StandardWallDescriptor,
 };
 pub use topology::{
     solve_arch_topology, solve_arch_topology_indexed, solve_mep_topology,
@@ -141,6 +142,24 @@ pub fn expand_custom_entity_with_options(
                 StandardEngineItem::Arch(StandardArchParsed::Wall(w)) => {
                     return AecExpandOutput {
                         entities: emit_std_wall_geometry(&w, &[]),
+                        synthetic_styles: Vec::new(),
+                        used_proxy_fallback: false,
+                    };
+                }
+                StandardEngineItem::Arch(StandardArchParsed::CircleWall(cw)) => {
+                    return AecExpandOutput {
+                        entities: emit_std_circle_wall_geometry(&cw, &[]),
+                        synthetic_styles: Vec::new(),
+                        used_proxy_fallback: false,
+                    };
+                }
+                StandardEngineItem::Arch(StandardArchParsed::PolyWall(segs)) => {
+                    let mut entities = Vec::new();
+                    for seg in &segs {
+                        entities.extend(emit_std_wall_geometry(seg, &[]));
+                    }
+                    return AecExpandOutput {
+                        entities,
                         synthetic_styles: Vec::new(),
                         used_proxy_fallback: false,
                     };
@@ -264,8 +283,7 @@ pub(crate) fn entity_is_drawable_block_content(ent: &CadEntity) -> bool {
             }
             if let Some(std_kind) = StandardAecClassKind::from_dxf_name(&c.dxf_class_name) {
                 return !c.entity_bits.is_empty()
-                    && std_kind.group() != StandardAecGroup::NonGraphicalShellG3
-                    && std_kind.is_core20();
+                    && std_kind.group() != StandardAecGroup::NonGraphicalShellG3;
             }
             false
         }
@@ -310,47 +328,60 @@ pub fn expand_document_custom_entities_with_options(
         .map(|l| l.block_name.to_ascii_uppercase())
         .collect();
 
-    let has_sheet = doc.blocks.values().any(|b| {
-        b.entities.iter().any(|e| {
-            matches!(
-                &e.kind,
-                CadEntityKind::CustomProxy(c)
-                    if AecClassKind::from_dxf_name(&c.dxf_class_name) == Some(AecClassKind::Sheet)
-            )
-        })
-    }) || doc.layouts.iter().any(|l| {
-        l.entities.iter().any(|e| {
-            matches!(
-                &e.kind,
-                CadEntityKind::CustomProxy(c)
-                    if AecClassKind::from_dxf_name(&c.dxf_class_name) == Some(AecClassKind::Sheet)
-            )
-        })
-    });
+    let entity_needs_full_blocks = |e: &CadEntity| -> bool {
+        matches!(
+            &e.kind,
+            CadEntityKind::CustomProxy(c)
+                if AecClassKind::from_dxf_name(&c.dxf_class_name) == Some(AecClassKind::Sheet)
+                    || ((opts.force_parametric || !has_drawable_proxy_graphics(&c.proxy_graphics))
+                        && matches!(
+                            StandardAecClassKind::from_dxf_name(&c.dxf_class_name),
+                            Some(
+                                StandardAecClassKind::HvacDuctValve
+                                    | StandardAecClassKind::HvacTerminal
+                                    | StandardAecClassKind::HvacWaterEquipment
+                                    | StandardAecClassKind::HvacAxialFan
+                            )
+                        ))
+        )
+    };
+    let entity_needs_block_presence = |e: &CadEntity| -> bool {
+        matches!(
+            &e.kind,
+            CadEntityKind::CustomProxy(c)
+                if matches!(
+                    AecClassKind::from_dxf_name(&c.dxf_class_name),
+                    Some(AecClassKind::Opening | AecClassKind::GroupOpening)
+                ) || ((opts.force_parametric || !has_drawable_proxy_graphics(&c.proxy_graphics))
+                    && matches!(
+                        StandardAecClassKind::from_dxf_name(&c.dxf_class_name),
+                        Some(
+                            StandardAecClassKind::LockedInsert
+                                | StandardAecClassKind::PlumbingEquipment
+                                | StandardAecClassKind::PlumbingValve
+                                | StandardAecClassKind::HvacValve
+                        )
+                    ))
+        )
+    };
+    let needs_full_blocks = doc
+        .blocks
+        .values()
+        .any(|b| b.entities.iter().any(entity_needs_full_blocks))
+        || doc
+            .layouts
+            .iter()
+            .any(|l| l.entities.iter().any(entity_needs_full_blocks));
+    let has_sheet = needs_full_blocks;
     let needs_block_presence = !has_sheet
-        && (doc.blocks.values().any(|b| {
-            b.entities.iter().any(|e| {
-                matches!(
-                    &e.kind,
-                    CadEntityKind::CustomProxy(c)
-                        if matches!(
-                            AecClassKind::from_dxf_name(&c.dxf_class_name),
-                            Some(AecClassKind::Opening | AecClassKind::GroupOpening)
-                        )
-                )
-            })
-        }) || doc.layouts.iter().any(|l| {
-            l.entities.iter().any(|e| {
-                matches!(
-                    &e.kind,
-                    CadEntityKind::CustomProxy(c)
-                        if matches!(
-                            AecClassKind::from_dxf_name(&c.dxf_class_name),
-                            Some(AecClassKind::Opening | AecClassKind::GroupOpening)
-                        )
-                )
-            })
-        }));
+        && (doc
+            .blocks
+            .values()
+            .any(|b| b.entities.iter().any(entity_needs_block_presence))
+            || doc
+                .layouts
+                .iter()
+                .any(|l| l.entities.iter().any(entity_needs_block_presence)));
     let snapshot_blocks = if has_sheet {
         doc.blocks
             .iter()
@@ -522,6 +553,8 @@ enum ContainerSlot {
     Column { idx: usize, orig: CadEntity },
     MepSegment { idx: usize, orig: CadEntity },
     StdWall { idx: usize },
+    StdCircleWall { idx: usize },
+    StdPolyWall { start: usize, len: usize },
 }
 
 fn push_with_budget(dst: &mut Vec<CadEntity>, src: Vec<CadEntity>, remaining_budget: &mut usize) {
@@ -568,6 +601,7 @@ fn expand_entity_container(
     let mut columns = Vec::new();
     let mut mep_segments = Vec::new();
     let mut std_walls: Vec<StandardWallDescriptor> = Vec::new();
+    let mut std_circle_walls: Vec<StandardCircleWallDescriptor> = Vec::new();
     let mut std_opening_cutouts: Vec<StandardOpeningCutout> = Vec::new();
 
     for ent in old {
@@ -630,6 +664,19 @@ fn expand_entity_container(
                             std_walls.push(*w);
                             telemetry.native_parametric += 1;
                             slots.push(ContainerSlot::StdWall { idx });
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::CircleWall(cw)) => {
+                            let idx = std_circle_walls.len();
+                            std_circle_walls.push(*cw);
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::StdCircleWall { idx });
+                        }
+                        StandardEngineItem::Arch(StandardArchParsed::PolyWall(segs)) => {
+                            let start = std_walls.len();
+                            let len = segs.len();
+                            std_walls.extend(segs);
+                            telemetry.native_parametric += 1;
+                            slots.push(ContainerSlot::StdPolyWall { start, len });
                         }
                         StandardEngineItem::Arch(StandardArchParsed::Opening {
                             entities: ents,
@@ -937,6 +984,49 @@ fn expand_entity_container(
                     _ => emit_std_wall_geometry(wall, &[]),
                 };
                 push_with_budget(&mut next, ents, remaining_budget);
+            }
+            ContainerSlot::StdCircleWall { idx } => {
+                let cw = &std_circle_walls[idx];
+                let ents = match (
+                    cw.handle != 0,
+                    std_cutouts_by_wall.get(&cw.handle),
+                    std_unhosted_cutouts.is_empty(),
+                ) {
+                    (true, Some(hosted), true) => emit_std_circle_wall_geometry(cw, hosted),
+                    (true, Some(hosted), false) => {
+                        let mut combined =
+                            Vec::with_capacity(hosted.len() + std_unhosted_cutouts.len());
+                        combined.extend_from_slice(hosted);
+                        combined.extend_from_slice(&std_unhosted_cutouts);
+                        emit_std_circle_wall_geometry(cw, &combined)
+                    }
+                    (_, None, false) => emit_std_circle_wall_geometry(cw, &std_unhosted_cutouts),
+                    _ => emit_std_circle_wall_geometry(cw, &[]),
+                };
+                push_with_budget(&mut next, ents, remaining_budget);
+            }
+            ContainerSlot::StdPolyWall { start, len } => {
+                let mut combined_ents = Vec::new();
+                for wall in &std_walls[start..start + len] {
+                    let ents = match (
+                        wall.handle != 0,
+                        std_cutouts_by_wall.get(&wall.handle),
+                        std_unhosted_cutouts.is_empty(),
+                    ) {
+                        (true, Some(hosted), true) => emit_std_wall_geometry(wall, hosted),
+                        (true, Some(hosted), false) => {
+                            let mut combined =
+                                Vec::with_capacity(hosted.len() + std_unhosted_cutouts.len());
+                            combined.extend_from_slice(hosted);
+                            combined.extend_from_slice(&std_unhosted_cutouts);
+                            emit_std_wall_geometry(wall, &combined)
+                        }
+                        (_, None, false) => emit_std_wall_geometry(wall, &std_unhosted_cutouts),
+                        _ => emit_std_wall_geometry(wall, &[]),
+                    };
+                    combined_ents.extend(ents);
+                }
+                push_with_budget(&mut next, combined_ents, remaining_budget);
             }
             ContainerSlot::Wall { idx, orig } => {
                 let ents = core::mem::take(&mut arch_out.wall_entities[idx]);
