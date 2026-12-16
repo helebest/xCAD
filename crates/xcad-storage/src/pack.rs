@@ -639,6 +639,48 @@ impl PackStore {
             }
         }
     }
+
+    /// Reads an exact byte sub-range `[range_start, range_start + range_len)` from an
+    /// `XcpkCodec::Raw` slice in `O(range_len)` I/O without loading the entire slice.
+    pub fn read_slice_raw_range(
+        &self,
+        kind: VolumeKind,
+        vol_seq: u32,
+        offset: u64,
+        range_start: u64,
+        range_len: usize,
+    ) -> Result<(XcpkSliceHeader, Vec<u8>), StorageError> {
+        let vol_path = self.volume_path(kind, vol_seq);
+        let handle = self
+            .readers
+            .checkout((kind.volume_id(), vol_seq), &vol_path)?;
+        let file = handle.file()?;
+
+        let mut hdr_bytes = [0u8; 32];
+        read_exact_at(file, offset, &mut hdr_bytes)?;
+        let header: XcpkSliceHeader = bytemuck::pod_read_unaligned(&hdr_bytes);
+        let codec = header.validate(kind)?;
+        if codec != XcpkCodec::Raw {
+            return Err(StorageError::InvalidCodec(header.codec));
+        }
+
+        let range_end = range_start
+            .checked_add(range_len as u64)
+            .ok_or(StorageError::InvalidSliceHeader("range overflow"))?;
+        if range_end > header.stored_len {
+            return Err(StorageError::InvalidSliceHeader("range out of bounds"));
+        }
+
+        let data_offset = offset
+            .checked_add(HEADER_SIZE_U64)
+            .and_then(|o| o.checked_add(range_start))
+            .ok_or(StorageError::InvalidSliceHeader("offset overflow"))?;
+        let mut buf = vec![0u8; range_len];
+        if range_len > 0 {
+            read_exact_at(file, data_offset, &mut buf)?;
+        }
+        Ok((header, buf))
+    }
 }
 
 fn scan_existing_volumes(root_dir: &Path) -> Result<HashMap<u8, VolumeCursor>, StorageError> {

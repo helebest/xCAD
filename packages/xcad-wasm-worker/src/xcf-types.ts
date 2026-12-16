@@ -18,6 +18,9 @@ export const XCF_SEG0_RECORD_BYTES = 24;
 export const XCF_RNG0_RECORD_BYTES = 56;
 export const XCF_RNL0_RECORD_BYTES = 8;
 export const XCF_RNV0_RECORD_BYTES = 8;
+export const XCF_LAYM_RECORD_BYTES = 16;
+export const XCF_RAS0_HEADER_BYTES = 16;
+export const XCF_SUBF_RECORD_BYTES = 48;
 
 export const XCF_MAX_DRAW_ORDER = (1 << 22) - 1;
 export const XCF_DRAW_ORDER_MASK = XCF_MAX_DRAW_ORDER;
@@ -27,12 +30,28 @@ export const XCF_MODE_COMPACT = 0 as const;
 export const XCF_MODE_PROGRESSIVE_LOD0 = 1 as const;
 export const XCF_MODE_PROGRESSIVE_TILE = 2 as const;
 export const XCF_MODE_SEARCH_INDEX = 3 as const;
+export const XCF_MODE_PROGRESSIVE_ARCHIVE = 4 as const;
 
 export type XcfModeValue =
   | typeof XCF_MODE_COMPACT
   | typeof XCF_MODE_PROGRESSIVE_LOD0
   | typeof XCF_MODE_PROGRESSIVE_TILE
-  | typeof XCF_MODE_SEARCH_INDEX;
+  | typeof XCF_MODE_SEARCH_INDEX
+  | typeof XCF_MODE_PROGRESSIVE_ARCHIVE;
+
+export const RAS0_MIME_PNG = 1 as const;
+export const RAS0_MIME_JPEG = 2 as const;
+export const RAS0_MIME_BMP = 3 as const;
+export const RAS0_MIME_GIF = 4 as const;
+
+export const SUBFRAME_KIND_LOD0 = 0 as const;
+export const SUBFRAME_KIND_TILE = 1 as const;
+export const SUBFRAME_KIND_SEARCH_INDEX = 2 as const;
+
+export type XcfSubframeKind =
+  | typeof SUBFRAME_KIND_LOD0
+  | typeof SUBFRAME_KIND_TILE
+  | typeof SUBFRAME_KIND_SEARCH_INDEX;
 
 export const LAYER_FLAG_VISIBLE = 1 << 0;
 export const LAYER_FLAG_FROZEN = 1 << 1;
@@ -42,6 +61,8 @@ export const LAYER_FLAG_ACI7 = 1 << 4;
 
 /** Layout flag (`XcfLayoutEntry.flags`): bit 0 hides the 2D `$UCSICON` HUD for this layout. */
 export const LAYOUT_FLAG_UCSICON_OFF = 1 << 0;
+/** Layout flag (`XcfLayoutEntry.flags`): bit 1 marks the active layout carried by this standalone XCF. */
+export const LAYOUT_FLAG_ACTIVE = 1 << 1;
 
 export const LINE_FLAG_ACI7 = 1 << 0;
 export const LINE_FLAG_GLYPH_STROKE = 1 << 1;
@@ -102,7 +123,11 @@ export type XcfKnownTag =
   | 'SEG0'
   | 'RNG0'
   | 'RNL0'
-  | 'RNV0';
+  | 'RNV0'
+  | 'LAYM'
+  | 'RAS0'
+  | 'SUBF'
+  | 'BLOB';
 
 export interface XcfChunkSlice {
   tag: string;
@@ -127,6 +152,8 @@ export interface XcfSceneHeadMeta {
   layoutKind: number;
   psltscale: number;
   bgHint: number;
+  /** Optional encoder generation encoded in `HEAD.reserved[0..2]` (`u16` LE). */
+  encoderVersion?: number;
 }
 
 export interface XcfLayoutMeta {
@@ -138,6 +165,76 @@ export interface XcfLayoutMeta {
   flags: number;
   /** True when `LAYOUT_FLAG_UCSICON_OFF` is set on this layout (`$UCSICON` hidden). */
   ucsIconOff?: boolean;
+  /** True when `LAYOUT_FLAG_ACTIVE` (`1 << 1`) is set on this layout. */
+  isActive?: boolean;
+  /** Canonical layout global name from `TAG_LAYM` (e.g. `*Model_Space`, `*Paper_Space`). */
+  globalName?: string;
+  /** Uppercase hexadecimal layout handle from `TAG_LAYM` (e.g. `1F`). */
+  handleHex?: string;
+}
+
+export interface XcfInlineRasterSlice {
+  /** Canonical 16-char lowercase hex XXH3/asset hash matching `IMG0.assetHash64Hex`. */
+  assetHashHex: string;
+  /** Resolved MIME type (`image/png`, `image/jpeg`, `image/bmp`, `image/gif`, or `application/octet-stream`). */
+  mimeType: string;
+  /** Raw wire `mime_kind` code (`1=png`, `2=jpeg`, `3=bmp`, `4=gif`). */
+  mimeKind: number;
+  /** Entry flags from `XcfInlineRasterHeader.flags`. */
+  flags: number;
+  /** Byte offset of the image payload inside the `Raw(0)` frame buffer. */
+  byteOffset: number;
+  /** Exact unpadded byte length of the image payload. */
+  byteLength: number;
+  /** View over the unpadded image bytes. */
+  bytes: Uint8Array;
+}
+
+export interface XcfSubframeEntry {
+  /** Exact byte offset from byte `0` of the outer `ProgressiveArchive` `.xcf` file. */
+  fileOffset: number;
+  /** Stored (typically `Deflate(1)`) byte length of this sub-frame. */
+  byteLen: number;
+  /** Uncompressed `Raw(0)` byte length of this sub-frame. */
+  rawLen: number;
+  /** Canonical 16-char lowercase hex XXH3-64 digest matching sub-frame `XcfHeader.checksum_xxh3`. */
+  etagXxh3Hex: string;
+  /** Local RTE bounding box `[minX, minY, maxX, maxY]`. */
+  bboxRte: [number, number, number, number];
+  /** Hilbert curve sort key for spatial tiles. */
+  hilbertCode: number;
+  /** Tile index (`0..K-1`) for `Tile` sub-frames. */
+  tileId: number;
+  /** Sub-frame kind (`0=Lod0`, `1=Tile`, `2=SearchIndex`). */
+  subframeKind: XcfSubframeKind;
+  /** Sub-frame flags. */
+  flags: number;
+}
+
+export interface XcfProgressiveArchiveDirectory {
+  version: number;
+  chunkCount: number;
+  rawByteLen: number;
+  checksumXxh3Hex: string;
+  subfByteOffset: number;
+  subfPayloadLen: number;
+  subframes: XcfSubframeEntry[];
+  lod0: XcfSubframeEntry | null;
+  tiles: XcfSubframeEntry[];
+  searchIndex: XcfSubframeEntry | null;
+}
+
+export interface XcfHeaderInspection {
+  version: number;
+  mode: XcfModeValue;
+  compression: number;
+  chunkCount: number;
+  rawByteLen: number;
+  checksumXxh3Hex: string;
+  /** Present when `mode === XCF_MODE_PROGRESSIVE_ARCHIVE` and at least 40 bytes were provided. */
+  subfPayloadLen?: number;
+  /** Minimum prefix bytes (`40 + subfPayloadLen`) needed to parse `TAG_SUBF`. */
+  subfRequiredBytes?: number;
 }
 
 export interface XcfLayerMeta {
@@ -283,6 +380,10 @@ export interface XcfIndexedPayload {
   tiles: XcfTileMeta[];
   /** Parsed `IMG0` raster image placement records. */
   images: XcfImageMeta[];
+  /** Parsed `RAS0` inline raster image slices embedded directly inside the XCF frame. */
+  inlineRasters?: XcfInlineRasterSlice[];
+  /** True when the mounted frame carries inline `SRH0`/`CHR0` search chunks. */
+  hasInlineSearch?: boolean;
   /** Count of `SRH0` searchable text runs (present in `SearchIndex`). */
   searchRunsCount: number;
   /** Count of `CHR0` per-character oriented parallelogram boxes (present in `SearchIndex`). */
@@ -322,6 +423,18 @@ export interface WorkerMountSceneRequest {
   sceneKey: string;
   buffer: ArrayBuffer;
   chunkSize?: number;
+  deferBackground?: boolean;
+}
+
+export interface WorkerHydrateSceneBackgroundRequest {
+  id: number;
+  type: 'hydrateSceneBackground';
+  sceneKey: string;
+}
+
+export interface SceneBackgroundHydrationResult {
+  snapPackBuffer?: ArrayBuffer;
+  searchSummary?: SearchIndexSummary;
 }
 
 export interface WorkerMountTileRequest {
@@ -359,6 +472,7 @@ export interface WorkerEvictSceneRequest {
 export type WorkerRequest =
   | WorkerIndexRequest
   | WorkerMountSceneRequest
+  | WorkerHydrateSceneBackgroundRequest
   | WorkerMountTileRequest
   | WorkerMountSearchRequest
   | WorkerSearchTextRequest
@@ -394,6 +508,12 @@ export type WorkerResponse =
       ok: true;
       kind: 'searchMatches';
       matches: TextSearchMatch[];
+    }
+  | {
+      id: number;
+      ok: true;
+      kind: 'hydrateBackground';
+      result: SceneBackgroundHydrationResult;
     }
   | {
       id: number;

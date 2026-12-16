@@ -28,6 +28,7 @@ pub const MAX_SEARCH_SCAN_BYTES: usize = 64 * 1024 * 1024;
 pub const TAG_HEAD: [u8; 4] = *b"HEAD";
 pub const TAG_STR0: [u8; 4] = *b"STR0";
 pub const TAG_LAY0: [u8; 4] = *b"LAY0";
+pub const TAG_LAYM: [u8; 4] = *b"LAYM";
 pub const TAG_LYR0: [u8; 4] = *b"LYR0";
 pub const TAG_VPT0: [u8; 4] = *b"VPT0";
 pub const TAG_VPC0: [u8; 4] = *b"VPC0";
@@ -38,7 +39,10 @@ pub const TAG_ENT0: [u8; 4] = *b"ENT0";
 pub const TAG_SRH0: [u8; 4] = *b"SRH0";
 pub const TAG_CHR0: [u8; 4] = *b"CHR0";
 pub const TAG_IMG0: [u8; 4] = *b"IMG0";
+pub const TAG_RAS0: [u8; 4] = *b"RAS0";
 pub const TAG_TIL0: [u8; 4] = *b"TIL0";
+pub const TAG_SUBF: [u8; 4] = *b"SUBF";
+pub const TAG_BLOB: [u8; 4] = *b"BLOB";
 pub const TAG_ARC0: [u8; 4] = *b"ARC0";
 pub const TAG_SEG0: [u8; 4] = *b"SEG0";
 pub const TAG_RNG0: [u8; 4] = *b"RNG0";
@@ -47,6 +51,20 @@ pub const TAG_RNV0: [u8; 4] = *b"RNV0";
 
 // Layout directory flags (`XcfLayoutEntry.flags`).
 pub const LAYOUT_FLAG_UCSICON_OFF: u8 = 1 << 0;
+/// Bit 1 (`0x02`): marks the active layout packaged inside a standalone self-contained `.xcf`.
+pub const LAYOUT_FLAG_ACTIVE: u8 = 1 << 1;
+const LAYOUT_FLAG_KNOWN_MASK: u8 = LAYOUT_FLAG_UCSICON_OFF | LAYOUT_FLAG_ACTIVE;
+
+// Inline raster MIME kinds (`XcfInlineRasterHeader.mime_kind`).
+pub const RASTER_MIME_PNG: u8 = 1;
+pub const RASTER_MIME_JPEG: u8 = 2;
+pub const RASTER_MIME_BMP: u8 = 3;
+pub const RASTER_MIME_GIF: u8 = 4;
+
+// ProgressiveArchive subframe kinds (`XcfSubframeEntry.subframe_kind`).
+pub const SUBFRAME_KIND_LOD0: u8 = 0;
+pub const SUBFRAME_KIND_TILE: u8 = 1;
+pub const SUBFRAME_KIND_SEARCH_INDEX: u8 = 2;
 
 // Layer flags (`XcfLayerRecord.flags`).
 pub const LAYER_FLAG_VISIBLE: u16 = 1 << 0;
@@ -129,6 +147,7 @@ pub enum XcfMode {
     ProgressiveLod0 = 1,
     ProgressiveTile = 2,
     SearchIndex = 3,
+    ProgressiveArchive = 4,
 }
 
 impl XcfMode {
@@ -141,6 +160,7 @@ impl XcfMode {
             1 => Ok(Self::ProgressiveLod0),
             2 => Ok(Self::ProgressiveTile),
             3 => Ok(Self::SearchIndex),
+            4 => Ok(Self::ProgressiveArchive),
             other => Err(XcfError::UnsupportedMode(other as u8)),
         }
     }
@@ -151,24 +171,63 @@ impl XcfMode {
 #[must_use]
 pub const fn is_chunk_allowed_for_mode(mode: XcfMode, tag: [u8; 4]) -> bool {
     match mode {
-        XcfMode::Compact => !matches!(tag, TAG_TIL0 | TAG_SRH0 | TAG_CHR0),
-        XcfMode::ProgressiveLod0 => !matches!(tag, TAG_SRH0 | TAG_CHR0),
+        XcfMode::Compact => !matches!(tag, TAG_TIL0 | TAG_SUBF | TAG_BLOB),
+        XcfMode::ProgressiveLod0 => !matches!(tag, TAG_SRH0 | TAG_CHR0 | TAG_SUBF | TAG_BLOB),
         XcfMode::ProgressiveTile => !matches!(
             tag,
-            TAG_LAY0 | TAG_LYR0 | TAG_VPT0 | TAG_VPC0 | TAG_IMG0 | TAG_TIL0 | TAG_SRH0 | TAG_CHR0
-        ),
-        XcfMode::SearchIndex => !matches!(
-            tag,
             TAG_LAY0
+                | TAG_LAYM
                 | TAG_LYR0
                 | TAG_VPT0
                 | TAG_VPC0
                 | TAG_IMG0
+                | TAG_RAS0
+                | TAG_TIL0
+                | TAG_SRH0
+                | TAG_CHR0
+                | TAG_SUBF
+                | TAG_BLOB
+        ),
+        XcfMode::SearchIndex => !matches!(
+            tag,
+            TAG_LAY0
+                | TAG_LAYM
+                | TAG_LYR0
+                | TAG_VPT0
+                | TAG_VPC0
+                | TAG_IMG0
+                | TAG_RAS0
                 | TAG_TIL0
                 | TAG_LIN0
                 | TAG_TRI0
                 | TAG_TXT0
                 | TAG_ENT0
+                | TAG_ARC0
+                | TAG_SEG0
+                | TAG_RNG0
+                | TAG_RNL0
+                | TAG_RNV0
+                | TAG_SUBF
+                | TAG_BLOB
+        ),
+        XcfMode::ProgressiveArchive => !matches!(
+            tag,
+            TAG_HEAD
+                | TAG_STR0
+                | TAG_LAY0
+                | TAG_LAYM
+                | TAG_LYR0
+                | TAG_VPT0
+                | TAG_VPC0
+                | TAG_IMG0
+                | TAG_RAS0
+                | TAG_TIL0
+                | TAG_LIN0
+                | TAG_TRI0
+                | TAG_TXT0
+                | TAG_ENT0
+                | TAG_SRH0
+                | TAG_CHR0
                 | TAG_ARC0
                 | TAG_SEG0
                 | TAG_RNG0
@@ -275,6 +334,8 @@ pub enum XcfError {
         mode: u8,
         tag: [u8; 4],
     },
+    InvalidInlineRaster(&'static str),
+    InvalidSubframeEntry(&'static str),
     NonZeroReservedField(&'static str),
     LengthOverflow,
 }
@@ -376,7 +437,24 @@ pub struct XcfSceneHead {
     pub layout_kind: u8,
     pub psltscale: u8,
     pub bg_hint: u8,
+    /// Bytes `0..2`: optional little-endian `u16` encoder version (`0` for legacy frames).
+    /// Bytes `2..6`: reserved (must remain `[0; 4]`).
     pub reserved: [u8; 6],
+}
+
+impl XcfSceneHead {
+    /// Returns the optional little-endian encoder version recorded in `reserved[0..2]`.
+    #[must_use]
+    pub const fn encoder_version(&self) -> u16 {
+        u16::from_le_bytes([self.reserved[0], self.reserved[1]])
+    }
+
+    /// Sets the little-endian encoder version in `reserved[0..2]`, keeping `reserved[2..6]` untouched.
+    pub fn set_encoder_version(&mut self, version: u16) {
+        let le = version.to_le_bytes();
+        self.reserved[0] = le[0];
+        self.reserved[1] = le[1];
+    }
 }
 
 /// `LAY0` layout directory entry: 48 bytes, 8-byte aligned, zero implicit padding.
@@ -390,6 +468,63 @@ pub struct XcfLayoutEntry {
     pub layout_id: u16,
     pub is_paper: u8,
     pub flags: u8,
+}
+
+/// `LAYM` parallel layout metadata record (1:1 with `LAY0`): 16 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct XcfLayoutMetaRecord {
+    pub layout_handle: u64,
+    pub global_name_off: u32,
+    pub global_name_len: u32,
+}
+
+/// `RAS0` inline raster asset entry header: 16 bytes, 8-byte aligned, zero implicit padding.
+/// Followed immediately by `byte_len` raw image bytes and `0..7` zero pad bytes (`xcf_align8(16 + byte_len)`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pod, Zeroable)]
+pub struct XcfInlineRasterHeader {
+    pub asset_hash64: u64,
+    pub byte_len: u32,
+    /// `1 = image/png`, `2 = image/jpeg`, `3 = image/bmp`, `4 = image/gif`.
+    pub mime_kind: u8,
+    pub flags: u8,
+    pub reserved: [u8; 2],
+}
+
+/// Owned inline raster entry stored inside a `RAS0` chunk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XcfInlineRaster {
+    pub asset_hash64: u64,
+    pub mime_kind: u8,
+    pub bytes: Vec<u8>,
+}
+
+/// `SUBF` progressive archive subframe directory entry: 48 bytes, 8-byte aligned, zero implicit padding.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct XcfSubframeEntry {
+    /// Exact byte offset from byte `0` of the outer `.xcf` archive file for direct `HTTP Range` slicing.
+    pub file_offset: u64,
+    pub byte_len: u32,
+    pub raw_len: u32,
+    pub etag_xxh3: u64,
+    pub bbox_rte: [f32; 4],
+    pub hilbert_code: u32,
+    pub tile_id: u16,
+    /// `0 = Lod0`, `1 = Tile`, `2 = SearchIndex`.
+    pub subframe_kind: u8,
+    pub flags: u8,
+}
+
+/// Input descriptor for encoding one sub-frame into an `XcfMode::ProgressiveArchive` container.
+#[derive(Clone, Copy, Debug)]
+pub struct XcfArchiveSubframeInput<'a> {
+    pub subframe_kind: u8,
+    pub tile_id: u16,
+    pub hilbert_code: u32,
+    pub bbox_rte: [f32; 4],
+    pub frame_bytes: &'a [u8],
 }
 
 /// `LYR0` layer table record: 24 bytes, 4-byte aligned, zero implicit padding.
@@ -746,6 +881,335 @@ pub(crate) fn validate_ring_vertex_record(rnv: &XcfRingVertex) -> Result<(), Xcf
     Ok(())
 }
 
+/// Validates a `RAS0` inline raster entry header.
+pub(crate) fn validate_inline_raster_header(hdr: &XcfInlineRasterHeader) -> Result<(), XcfError> {
+    if !(RASTER_MIME_PNG..=RASTER_MIME_GIF).contains(&hdr.mime_kind) {
+        return Err(XcfError::InvalidInlineRaster(
+            "XcfInlineRasterHeader.mime_kind",
+        ));
+    }
+    if hdr.flags != 0 {
+        return Err(XcfError::NonZeroReservedField(
+            "XcfInlineRasterHeader.flags",
+        ));
+    }
+    if hdr.reserved != [0; 2] {
+        return Err(XcfError::NonZeroReservedField(
+            "XcfInlineRasterHeader.reserved",
+        ));
+    }
+    if hdr.byte_len == 0 {
+        return Err(XcfError::InvalidInlineRaster(
+            "XcfInlineRasterHeader.byte_len",
+        ));
+    }
+    Ok(())
+}
+
+/// Encodes inline raster assets into the canonical 8-byte aligned `RAS0` chunk payload.
+pub fn encode_inline_rasters(rasters: &[XcfInlineRaster]) -> Result<Vec<u8>, XcfError> {
+    let mut total_len = 0usize;
+    for r in rasters {
+        let byte_len = u32::try_from(r.bytes.len()).map_err(|_| XcfError::LengthOverflow)?;
+        let hdr = XcfInlineRasterHeader {
+            asset_hash64: r.asset_hash64,
+            byte_len,
+            mime_kind: r.mime_kind,
+            flags: 0,
+            reserved: [0; 2],
+        };
+        validate_inline_raster_header(&hdr)?;
+        let entry_len = xcf_align8(
+            core::mem::size_of::<XcfInlineRasterHeader>()
+                .checked_add(r.bytes.len())
+                .ok_or(XcfError::LengthOverflow)?,
+        );
+        total_len = total_len
+            .checked_add(entry_len)
+            .ok_or(XcfError::LengthOverflow)?;
+    }
+    let mut out = Vec::with_capacity(total_len);
+    for r in rasters {
+        let byte_len = u32::try_from(r.bytes.len()).map_err(|_| XcfError::LengthOverflow)?;
+        let hdr = XcfInlineRasterHeader {
+            asset_hash64: r.asset_hash64,
+            byte_len,
+            mime_kind: r.mime_kind,
+            flags: 0,
+            reserved: [0; 2],
+        };
+        out.extend_from_slice(bytemuck::bytes_of(&hdr));
+        out.extend_from_slice(&r.bytes);
+        let pad = xcf_align8(r.bytes.len()) - r.bytes.len();
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 8][..pad]);
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes and validates a `RAS0` chunk payload into owned inline raster entries.
+pub fn decode_inline_rasters(payload: &[u8]) -> Result<Vec<XcfInlineRaster>, XcfError> {
+    if !payload.len().is_multiple_of(8) {
+        return Err(XcfError::InvalidInlineRaster("RAS0 payload alignment"));
+    }
+    let hdr_size = core::mem::size_of::<XcfInlineRasterHeader>();
+    let mut offset = 0usize;
+    let mut out = Vec::new();
+    while offset < payload.len() {
+        let hdr_end = offset
+            .checked_add(hdr_size)
+            .ok_or(XcfError::InvalidInlineRaster("RAS0 header overflow"))?;
+        let hdr_slice = payload
+            .get(offset..hdr_end)
+            .ok_or(XcfError::InvalidInlineRaster("RAS0 truncated header"))?;
+        let hdr: XcfInlineRasterHeader = bytemuck::pod_read_unaligned(hdr_slice);
+        validate_inline_raster_header(&hdr)?;
+        let byte_len = usize::try_from(hdr.byte_len).map_err(|_| XcfError::LengthOverflow)?;
+        let data_end = hdr_end
+            .checked_add(byte_len)
+            .ok_or(XcfError::InvalidInlineRaster("RAS0 payload overflow"))?;
+        let aligned_end = hdr_end
+            .checked_add(xcf_align8(byte_len))
+            .ok_or(XcfError::InvalidInlineRaster("RAS0 aligned overflow"))?;
+        let data = payload
+            .get(hdr_end..data_end)
+            .ok_or(XcfError::InvalidInlineRaster("RAS0 truncated bytes"))?;
+        let pad = payload
+            .get(data_end..aligned_end)
+            .ok_or(XcfError::InvalidInlineRaster("RAS0 truncated padding"))?;
+        if pad.iter().any(|&b| b != 0) {
+            return Err(XcfError::NonZeroChunkPadding {
+                tag: TAG_RAS0,
+                offset: data_end,
+            });
+        }
+        out.push(XcfInlineRaster {
+            asset_hash64: hdr.asset_hash64,
+            mime_kind: hdr.mime_kind,
+            bytes: data.to_vec(),
+        });
+        offset = aligned_end;
+    }
+    Ok(out)
+}
+
+/// Validates a single `SUBF` subframe directory entry.
+pub(crate) fn validate_subframe_entry(entry: &XcfSubframeEntry) -> Result<(), XcfError> {
+    if entry.flags != 0 {
+        return Err(XcfError::NonZeroReservedField("XcfSubframeEntry.flags"));
+    }
+    if entry.subframe_kind > SUBFRAME_KIND_SEARCH_INDEX {
+        return Err(XcfError::InvalidSubframeEntry(
+            "XcfSubframeEntry.subframe_kind",
+        ));
+    }
+    if entry.byte_len < core::mem::size_of::<XcfHeader>() as u32 {
+        return Err(XcfError::InvalidSubframeEntry("XcfSubframeEntry.byte_len"));
+    }
+    if !entry.raw_len.is_multiple_of(8) {
+        return Err(XcfError::UnalignedRawByteLen(entry.raw_len));
+    }
+    if entry.raw_len as usize > XCF_MAX_RAW_BYTES {
+        return Err(XcfError::RawByteLenExceedsLimit(entry.raw_len));
+    }
+    if !entry.bbox_rte.iter().all(|v| v.is_finite()) {
+        return Err(XcfError::InvalidSubframeEntry("XcfSubframeEntry.bbox_rte"));
+    }
+    Ok(())
+}
+
+/// Encodes one or more `Deflate(1)` sub-frames into a single `XcfMode::ProgressiveArchive` (`Raw(0)`)
+/// container with `TAG_SUBF` at offset `32` followed immediately by `TAG_BLOB`.
+pub fn encode_progressive_archive(
+    subframes: &[XcfArchiveSubframeInput<'_>],
+) -> Result<Vec<u8>, XcfError> {
+    if subframes.is_empty() {
+        return Err(XcfError::InvalidSubframeEntry(
+            "ProgressiveArchive requires at least one subframe",
+        ));
+    }
+    let header_size = core::mem::size_of::<XcfHeader>();
+    let chunk_hdr_size = core::mem::size_of::<XcfChunkHeader>();
+    let entry_size = core::mem::size_of::<XcfSubframeEntry>();
+
+    let subf_payload_len = subframes
+        .len()
+        .checked_mul(entry_size)
+        .ok_or(XcfError::LengthOverflow)?;
+    let blob_payload_file_offset = header_size
+        .checked_add(chunk_hdr_size)
+        .and_then(|n| n.checked_add(subf_payload_len))
+        .and_then(|n| n.checked_add(chunk_hdr_size))
+        .ok_or(XcfError::LengthOverflow)?;
+
+    let mut entries = Vec::with_capacity(subframes.len());
+    let mut blob_rel_offset = 0usize;
+
+    for sf in subframes {
+        let hdr_slice = sf
+            .frame_bytes
+            .get(0..header_size)
+            .ok_or(XcfError::TruncatedHeader)?;
+        let sf_hdr: XcfHeader = bytemuck::pod_read_unaligned(hdr_slice);
+        if sf_hdr.magic != XCF_MAGIC {
+            return Err(XcfError::InvalidMagic(sf_hdr.magic));
+        }
+        if sf_hdr.version != XCF_PROTOCOL_VERSION {
+            return Err(XcfError::UnsupportedVersion(sf_hdr.version));
+        }
+        let sf_comp = sf_hdr.compression()?;
+        if sf_comp != XcfCompression::Deflate {
+            return Err(XcfError::UnsupportedCompression(sf_comp as u8));
+        }
+        let byte_len = u32::try_from(sf.frame_bytes.len()).map_err(|_| XcfError::LengthOverflow)?;
+        let file_offset = u64::try_from(
+            blob_payload_file_offset
+                .checked_add(blob_rel_offset)
+                .ok_or(XcfError::LengthOverflow)?,
+        )
+        .map_err(|_| XcfError::LengthOverflow)?;
+        let entry = XcfSubframeEntry {
+            file_offset,
+            byte_len,
+            raw_len: sf_hdr.raw_byte_len,
+            etag_xxh3: sf_hdr.checksum_xxh3,
+            bbox_rte: sf.bbox_rte,
+            hilbert_code: sf.hilbert_code,
+            tile_id: sf.tile_id,
+            subframe_kind: sf.subframe_kind,
+            flags: 0,
+        };
+        validate_subframe_entry(&entry)?;
+        entries.push(entry);
+
+        let aligned = xcf_align8(sf.frame_bytes.len());
+        blob_rel_offset = blob_rel_offset
+            .checked_add(aligned)
+            .ok_or(XcfError::LengthOverflow)?;
+    }
+
+    let blob_payload_len = blob_rel_offset;
+    let raw_chunks_len = chunk_hdr_size
+        .checked_add(subf_payload_len)
+        .and_then(|n| n.checked_add(chunk_hdr_size))
+        .and_then(|n| n.checked_add(blob_payload_len))
+        .ok_or(XcfError::LengthOverflow)?;
+    let raw_byte_len = u32::try_from(raw_chunks_len).map_err(|_| XcfError::LengthOverflow)?;
+    let mode_flags = XcfHeader::pack_mode_flags(XcfMode::ProgressiveArchive, XcfCompression::Raw);
+    let mut header = XcfHeader::new(mode_flags, 2, raw_byte_len, 0);
+
+    let total_len = header_size
+        .checked_add(raw_chunks_len)
+        .ok_or(XcfError::LengthOverflow)?;
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&[0u8; core::mem::size_of::<XcfHeader>()]);
+
+    push_chunk(&mut out, TAG_SUBF, bytemuck::cast_slice(&entries))?;
+
+    let blob_chunk_hdr = XcfChunkHeader {
+        tag: TAG_BLOB,
+        payload_len: u32::try_from(blob_payload_len).map_err(|_| XcfError::LengthOverflow)?,
+    };
+    out.extend_from_slice(bytemuck::bytes_of(&blob_chunk_hdr));
+    for sf in subframes {
+        out.extend_from_slice(sf.frame_bytes);
+        let pad = xcf_align8(sf.frame_bytes.len()) - sf.frame_bytes.len();
+        if pad > 0 {
+            out.extend_from_slice(&[0u8; 8][..pad]);
+        }
+    }
+    debug_assert_eq!(out.len(), total_len);
+    header.checksum_xxh3 = compute_xcf_checksum(&header, &out[header_size..]);
+    out[..header_size].copy_from_slice(bytemuck::bytes_of(&header));
+    Ok(out)
+}
+
+/// Parses the `TAG_SUBF` subframe directory from a prefix slice (at least `40 + subf_payload_len` bytes)
+/// of an `XcfMode::ProgressiveArchive` container.
+pub fn parse_progressive_archive_directory(
+    prefix_bytes: &[u8],
+) -> Result<(XcfHeader, Vec<XcfSubframeEntry>), XcfError> {
+    let header_size = core::mem::size_of::<XcfHeader>();
+    let chunk_hdr_size = core::mem::size_of::<XcfChunkHeader>();
+    let header_slice = prefix_bytes
+        .get(0..header_size)
+        .ok_or(XcfError::TruncatedHeader)?;
+    let header: XcfHeader = read_pod_unaligned(header_slice).ok_or(XcfError::TruncatedHeader)?;
+
+    if header.magic != XCF_MAGIC {
+        return Err(XcfError::InvalidMagic(header.magic));
+    }
+    if header.version != XCF_PROTOCOL_VERSION {
+        return Err(XcfError::UnsupportedVersion(header.version));
+    }
+    if header.reserved != 0 {
+        return Err(XcfError::NonZeroHeaderReserved(header.reserved));
+    }
+    let mode = header.mode()?;
+    if mode != XcfMode::ProgressiveArchive {
+        return Err(XcfError::UnsupportedMode(mode as u8));
+    }
+    let comp = header.compression()?;
+    if comp != XcfCompression::Raw {
+        return Err(XcfError::UnsupportedCompression(comp as u8));
+    }
+    if !header.raw_byte_len.is_multiple_of(8) {
+        return Err(XcfError::UnalignedRawByteLen(header.raw_byte_len));
+    }
+
+    let subf_hdr_slice = prefix_bytes
+        .get(header_size..header_size + chunk_hdr_size)
+        .ok_or(XcfError::TruncatedChunkHeader { offset: 0 })?;
+    let subf_hdr: XcfChunkHeader =
+        read_pod_unaligned(subf_hdr_slice).ok_or(XcfError::TruncatedChunkHeader { offset: 0 })?;
+    if subf_hdr.tag != TAG_SUBF {
+        return Err(XcfError::InvalidSubframeEntry(
+            "expected TAG_SUBF at offset 32",
+        ));
+    }
+
+    let payload_len =
+        usize::try_from(subf_hdr.payload_len).map_err(|_| XcfError::LengthOverflow)?;
+    let payload_start = header_size + chunk_hdr_size;
+    let payload_end = payload_start
+        .checked_add(payload_len)
+        .ok_or(XcfError::LengthOverflow)?;
+    let payload =
+        prefix_bytes
+            .get(payload_start..payload_end)
+            .ok_or(XcfError::TruncatedChunkPayload {
+                tag: TAG_SUBF,
+                offset: 0,
+            })?;
+    let entries = decode_pod_vec::<XcfSubframeEntry>(TAG_SUBF, payload)?;
+
+    let total_file_len = u64::from(header_size as u32)
+        .checked_add(u64::from(header.raw_byte_len))
+        .ok_or(XcfError::LengthOverflow)?;
+    let min_blob_offset = u64::try_from(
+        payload_start
+            .checked_add(xcf_align8(payload_len))
+            .and_then(|n| n.checked_add(chunk_hdr_size))
+            .ok_or(XcfError::LengthOverflow)?,
+    )
+    .map_err(|_| XcfError::LengthOverflow)?;
+
+    for entry in &entries {
+        validate_subframe_entry(entry)?;
+        let end = entry
+            .file_offset
+            .checked_add(u64::from(entry.byte_len))
+            .ok_or(XcfError::LengthOverflow)?;
+        if entry.file_offset < min_blob_offset || end > total_file_len {
+            return Err(XcfError::InvalidSubframeEntry(
+                "XcfSubframeEntry file range out of bounds",
+            ));
+        }
+    }
+    Ok((header, entries))
+}
+
 /// Aligns a byte length upward to the nearest 8-byte boundary.
 #[must_use]
 pub const fn xcf_align8(len: usize) -> usize {
@@ -885,15 +1349,19 @@ pub fn decode_header_and_raw_chunks(bytes: &[u8]) -> Result<(XcfHeader, Cow<'_, 
     if header.reserved != 0 {
         return Err(XcfError::NonZeroHeaderReserved(header.reserved));
     }
-    let _mode = header.mode()?;
+    let mode = header.mode()?;
     let compression = header.compression()?;
+
+    if mode == XcfMode::ProgressiveArchive && compression != XcfCompression::Raw {
+        return Err(XcfError::UnsupportedCompression(compression as u8));
+    }
 
     if !header.raw_byte_len.is_multiple_of(8) {
         return Err(XcfError::UnalignedRawByteLen(header.raw_byte_len));
     }
     let raw_len = usize::try_from(header.raw_byte_len)
         .map_err(|_| XcfError::RawByteLenExceedsLimit(header.raw_byte_len))?;
-    if raw_len > XCF_MAX_RAW_BYTES {
+    if mode != XcfMode::ProgressiveArchive && raw_len > XCF_MAX_RAW_BYTES {
         return Err(XcfError::RawByteLenExceedsLimit(header.raw_byte_len));
     }
 
@@ -1115,6 +1583,64 @@ impl XcfAnalyticChunks {
     }
 }
 
+/// Optional standalone self-contained metadata & inline raster chunks (`LAYM`, `RAS0`) paired with an `XcfScene`.
+/// Kept separate from `XcfScene`'s frozen 14 fields for zero-breakage compatibility.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct XcfStandaloneExtras {
+    pub layout_meta: Vec<XcfLayoutMetaRecord>,
+    pub inline_rasters: Vec<XcfInlineRaster>,
+}
+
+impl XcfStandaloneExtras {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.layout_meta.is_empty() && self.inline_rasters.is_empty()
+    }
+
+    pub fn validate_for_scene(&self, scene: &XcfScene, mode: XcfMode) -> Result<(), XcfError> {
+        if !self.layout_meta.is_empty() {
+            if !is_chunk_allowed_for_mode(mode, TAG_LAYM) {
+                return Err(XcfError::DisallowedChunkForMode {
+                    mode: mode as u8,
+                    tag: TAG_LAYM,
+                });
+            }
+            if self.layout_meta.len() != scene.layouts.len() {
+                return Err(XcfError::InvalidChunkRecordSize {
+                    tag: TAG_LAYM,
+                    payload_len: self.layout_meta.len()
+                        * core::mem::size_of::<XcfLayoutMetaRecord>(),
+                    record_size: core::mem::size_of::<XcfLayoutMetaRecord>(),
+                });
+            }
+            for meta in &self.layout_meta {
+                let _ = read_str(&scene.strings, meta.global_name_off, meta.global_name_len)?;
+            }
+        }
+        if !self.inline_rasters.is_empty() {
+            if !is_chunk_allowed_for_mode(mode, TAG_RAS0) {
+                return Err(XcfError::DisallowedChunkForMode {
+                    mode: mode as u8,
+                    tag: TAG_RAS0,
+                });
+            }
+            for r in &self.inline_rasters {
+                let byte_len =
+                    u32::try_from(r.bytes.len()).map_err(|_| XcfError::LengthOverflow)?;
+                let hdr = XcfInlineRasterHeader {
+                    asset_hash64: r.asset_hash64,
+                    byte_len,
+                    mime_kind: r.mime_kind,
+                    flags: 0,
+                    reserved: [0; 2],
+                };
+                validate_inline_raster_header(&hdr)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Complete owned XCF v1 scene representation for encoding and decoding.
 #[derive(Clone, Debug, PartialEq)]
 pub struct XcfScene {
@@ -1186,11 +1712,15 @@ impl XcfScene {
     fn encoded_chunk_slices<'a>(
         &'a self,
         analytic: &'a XcfAnalyticChunks,
-    ) -> [([u8; 4], &'a [u8]); 19] {
+        layout_meta: &'a [XcfLayoutMetaRecord],
+        ras0_payload: &'a [u8],
+    ) -> [([u8; 4], &'a [u8]); 21] {
+        // Core geometry chunks first; optional [RAS0, SRH0, CHR0] placed at tail.
         [
             (TAG_HEAD, bytemuck::bytes_of(&self.head)),
             (TAG_STR0, &self.strings),
             (TAG_LAY0, bytemuck::cast_slice(&self.layouts)),
+            (TAG_LAYM, bytemuck::cast_slice(layout_meta)),
             (TAG_LYR0, bytemuck::cast_slice(&self.layers)),
             (TAG_VPT0, bytemuck::cast_slice(&self.viewports)),
             (TAG_VPC0, bytemuck::cast_slice(&self.clip_verts)),
@@ -1200,13 +1730,14 @@ impl XcfScene {
             (TAG_TRI0, bytemuck::cast_slice(&self.tris)),
             (TAG_TXT0, bytemuck::cast_slice(&self.texts)),
             (TAG_ENT0, bytemuck::cast_slice(&self.entities)),
-            (TAG_SRH0, bytemuck::cast_slice(&self.search_runs)),
-            (TAG_CHR0, bytemuck::cast_slice(&self.char_boxes)),
             (TAG_ARC0, bytemuck::cast_slice(&analytic.arcs)),
             (TAG_SEG0, bytemuck::cast_slice(&analytic.segs)),
             (TAG_RNG0, bytemuck::cast_slice(&analytic.rings)),
             (TAG_RNL0, bytemuck::cast_slice(&analytic.ring_loops)),
             (TAG_RNV0, bytemuck::cast_slice(&analytic.ring_verts)),
+            (TAG_RAS0, ras0_payload),
+            (TAG_SRH0, bytemuck::cast_slice(&self.search_runs)),
+            (TAG_CHR0, bytemuck::cast_slice(&self.char_boxes)),
         ]
     }
 
@@ -1216,7 +1747,16 @@ impl XcfScene {
         &self,
         analytic: &XcfAnalyticChunks,
     ) -> Result<(u32, usize), XcfError> {
-        let chunks = self.encoded_chunk_slices(analytic);
+        self.measure_encoded_chunks_with_extras(analytic, &[], &[])
+    }
+
+    fn measure_encoded_chunks_with_extras(
+        &self,
+        analytic: &XcfAnalyticChunks,
+        layout_meta: &[XcfLayoutMetaRecord],
+        ras0_payload: &[u8],
+    ) -> Result<(u32, usize), XcfError> {
+        let chunks = self.encoded_chunk_slices(analytic, layout_meta, ras0_payload);
         let mut chunk_count = 0u32;
         let mut raw_len = 0usize;
         let chunk_hdr_len = core::mem::size_of::<XcfChunkHeader>();
@@ -1247,9 +1787,11 @@ impl XcfScene {
     fn write_encoded_chunks(
         &self,
         analytic: &XcfAnalyticChunks,
+        layout_meta: &[XcfLayoutMetaRecord],
+        ras0_payload: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), XcfError> {
-        let chunks = self.encoded_chunk_slices(analytic);
+        let chunks = self.encoded_chunk_slices(analytic, layout_meta, ras0_payload);
         for (idx, &(tag, payload)) in chunks.iter().enumerate() {
             if idx > 0 && payload.is_empty() {
                 continue;
@@ -1266,10 +1808,31 @@ impl XcfScene {
         mode: XcfMode,
         compression: XcfCompression,
     ) -> Result<Vec<u8>, XcfError> {
+        self.encode_with_extras(analytic, &XcfStandaloneExtras::default(), mode, compression)
+    }
+
+    /// Encodes the scene together with analytic chunks and standalone extras (`LAYM`, `RAS0`).
+    pub fn encode_with_extras(
+        &self,
+        analytic: &XcfAnalyticChunks,
+        extras: &XcfStandaloneExtras,
+        mode: XcfMode,
+        compression: XcfCompression,
+    ) -> Result<Vec<u8>, XcfError> {
+        if mode == XcfMode::ProgressiveArchive {
+            return Err(XcfError::UnsupportedMode(mode as u8));
+        }
         self.validate_invariants_for_mode(mode)?;
         analytic.validate_for_mode(mode)?;
+        extras.validate_for_scene(self, mode)?;
 
-        let (chunk_count, raw_len) = self.measure_encoded_chunks(analytic)?;
+        let ras0_payload = if extras.inline_rasters.is_empty() {
+            Vec::new()
+        } else {
+            encode_inline_rasters(&extras.inline_rasters)?
+        };
+        let (chunk_count, raw_len) =
+            self.measure_encoded_chunks_with_extras(analytic, &extras.layout_meta, &ras0_payload)?;
         let raw_byte_len = u32::try_from(raw_len).map_err(|_| XcfError::LengthOverflow)?;
         let mode_flags = XcfHeader::pack_mode_flags(mode, compression);
         let mut header = XcfHeader::new(mode_flags, chunk_count, raw_byte_len, 0);
@@ -1282,7 +1845,12 @@ impl XcfScene {
                     .ok_or(XcfError::LengthOverflow)?;
                 let mut frame = Vec::with_capacity(total_len);
                 frame.extend_from_slice(&[0u8; core::mem::size_of::<XcfHeader>()]);
-                self.write_encoded_chunks(analytic, &mut frame)?;
+                self.write_encoded_chunks(
+                    analytic,
+                    &extras.layout_meta,
+                    &ras0_payload,
+                    &mut frame,
+                )?;
                 debug_assert_eq!(frame.len(), total_len);
                 header.checksum_xxh3 = compute_xcf_checksum(&header, &frame[hdr_len..]);
                 frame[..hdr_len].copy_from_slice(bytemuck::bytes_of(&header));
@@ -1290,7 +1858,12 @@ impl XcfScene {
             }
             XcfCompression::Deflate => {
                 let mut raw_chunks = Vec::with_capacity(raw_len);
-                self.write_encoded_chunks(analytic, &mut raw_chunks)?;
+                self.write_encoded_chunks(
+                    analytic,
+                    &extras.layout_meta,
+                    &ras0_payload,
+                    &mut raw_chunks,
+                )?;
                 debug_assert_eq!(raw_chunks.len(), raw_len);
                 header.checksum_xxh3 = compute_xcf_checksum(&header, &raw_chunks);
                 let body = miniz_oxide::deflate::compress_to_vec_zlib(&raw_chunks, 6);
@@ -1309,7 +1882,7 @@ impl XcfScene {
     /// checksum, chunk alignment, padding bytes, string pool bounds, reserved fields,
     /// and all analytic geometry chunks (`ARC0`, `SEG0`, `RNG0`, `RNL0`, `RNV0`).
     pub fn decode(bytes: &[u8]) -> Result<(XcfHeader, Self), XcfError> {
-        let (header, scene, _analytic) = Self::decode_with_analytic(bytes)?;
+        let (header, scene, _analytic, _extras) = Self::decode_with_extras(bytes)?;
         Ok((header, scene))
     }
 
@@ -1317,6 +1890,14 @@ impl XcfScene {
     pub fn decode_with_analytic(
         bytes: &[u8],
     ) -> Result<(XcfHeader, Self, XcfAnalyticChunks), XcfError> {
+        let (header, scene, analytic, _extras) = Self::decode_with_extras(bytes)?;
+        Ok((header, scene, analytic))
+    }
+
+    /// Decodes an XCF v1 binary frame returning `XcfScene`, `XcfAnalyticChunks`, and `XcfStandaloneExtras`.
+    pub fn decode_with_extras(
+        bytes: &[u8],
+    ) -> Result<(XcfHeader, Self, XcfAnalyticChunks, XcfStandaloneExtras), XcfError> {
         let (header, raw_chunks) = decode_header_and_raw_chunks(bytes)?;
         let mode = header.mode()?;
         let chunks = parse_chunks(&raw_chunks, header.chunk_count)?;
@@ -1324,6 +1905,7 @@ impl XcfScene {
         let mut head: Option<XcfSceneHead> = None;
         let mut strings: Option<Vec<u8>> = None;
         let mut layouts = Vec::new();
+        let mut layout_meta = Vec::new();
         let mut layers = Vec::new();
         let mut viewports = Vec::new();
         let mut clip_verts = Vec::new();
@@ -1332,6 +1914,7 @@ impl XcfScene {
         let mut texts = Vec::new();
         let mut entities = Vec::new();
         let mut images = Vec::new();
+        let mut inline_rasters = Vec::new();
         let mut tiles = Vec::new();
         let mut search_runs = Vec::new();
         let mut char_boxes = Vec::new();
@@ -1371,6 +1954,12 @@ impl XcfScene {
                 TAG_LAY0 => {
                     layouts.extend(decode_pod_vec::<XcfLayoutEntry>(TAG_LAY0, chunk.payload)?);
                 }
+                TAG_LAYM => {
+                    layout_meta.extend(decode_pod_vec::<XcfLayoutMetaRecord>(
+                        TAG_LAYM,
+                        chunk.payload,
+                    )?);
+                }
                 TAG_LYR0 => {
                     layers.extend(decode_pod_vec::<XcfLayerRecord>(TAG_LYR0, chunk.payload)?);
                 }
@@ -1397,6 +1986,9 @@ impl XcfScene {
                 }
                 TAG_IMG0 => {
                     images.extend(decode_pod_vec::<XcfImageRecord>(TAG_IMG0, chunk.payload)?);
+                }
+                TAG_RAS0 => {
+                    inline_rasters.extend(decode_inline_rasters(chunk.payload)?);
                 }
                 TAG_TIL0 => {
                     tiles.extend(decode_pod_vec::<XcfTileEntry>(TAG_TIL0, chunk.payload)?);
@@ -1451,9 +2043,14 @@ impl XcfScene {
             ring_loops,
             ring_verts,
         };
+        let extras = XcfStandaloneExtras {
+            layout_meta,
+            inline_rasters,
+        };
         scene.validate_invariants_for_mode(mode)?;
         analytic.validate_for_mode(mode)?;
-        Ok((header, scene, analytic))
+        extras.validate_for_scene(&scene, mode)?;
+        Ok((header, scene, analytic, extras))
     }
 
     fn validate_invariants_for_mode(&self, mode: XcfMode) -> Result<(), XcfError> {
@@ -1483,11 +2080,11 @@ impl XcfScene {
     }
 
     pub fn validate_invariants(&self) -> Result<(), XcfError> {
-        if self.head.reserved != [0; 6] {
+        if self.head.reserved[2..6] != [0; 4] {
             return Err(XcfError::NonZeroReservedField("XcfSceneHead.reserved"));
         }
         for lay in &self.layouts {
-            if (lay.flags & !LAYOUT_FLAG_UCSICON_OFF) != 0 {
+            if (lay.flags & !LAYOUT_FLAG_KNOWN_MASK) != 0 {
                 return Err(XcfError::NonZeroReservedField("XcfLayoutEntry.flags"));
             }
             let _ = read_str(&self.strings, lay.name_off, lay.name_len)?;
@@ -2525,7 +3122,7 @@ mod tests {
         let (_, decoded) = XcfScene::decode(&encoded).expect("decode ok");
         assert_eq!(decoded.layouts[0].flags, LAYOUT_FLAG_UCSICON_OFF);
 
-        scene.layouts[0].flags = 1 << 1; // reserved bit
+        scene.layouts[0].flags = 1 << 2; // reserved bit (bit 0 = UCSICON_OFF, bit 1 = ACTIVE)
         assert!(matches!(
             scene.encode(XcfMode::Compact, XcfCompression::Raw),
             Err(XcfError::NonZeroReservedField("XcfLayoutEntry.flags"))
@@ -2600,5 +3197,281 @@ mod tests {
             unpack_order_flags(decoded.texts[0].order_and_flags),
             TEXT_FLAG_LITERAL_COLOR
         );
+    }
+
+    #[test]
+    fn standalone_wire_structs_have_exact_zero_padding_layouts() {
+        assert_eq!(size_of::<XcfLayoutMetaRecord>(), 16);
+        assert_eq!(align_of::<XcfLayoutMetaRecord>(), 8);
+        assert_eq!(offset_of!(XcfLayoutMetaRecord, layout_handle), 0);
+        assert_eq!(offset_of!(XcfLayoutMetaRecord, global_name_off), 8);
+        assert_eq!(offset_of!(XcfLayoutMetaRecord, global_name_len), 12);
+
+        assert_eq!(size_of::<XcfInlineRasterHeader>(), 16);
+        assert_eq!(align_of::<XcfInlineRasterHeader>(), 8);
+        assert_eq!(offset_of!(XcfInlineRasterHeader, asset_hash64), 0);
+        assert_eq!(offset_of!(XcfInlineRasterHeader, byte_len), 8);
+        assert_eq!(offset_of!(XcfInlineRasterHeader, mime_kind), 12);
+        assert_eq!(offset_of!(XcfInlineRasterHeader, flags), 13);
+        assert_eq!(offset_of!(XcfInlineRasterHeader, reserved), 14);
+
+        assert_eq!(size_of::<XcfSubframeEntry>(), 48);
+        assert_eq!(align_of::<XcfSubframeEntry>(), 8);
+        assert_eq!(offset_of!(XcfSubframeEntry, file_offset), 0);
+        assert_eq!(offset_of!(XcfSubframeEntry, byte_len), 8);
+        assert_eq!(offset_of!(XcfSubframeEntry, raw_len), 12);
+        assert_eq!(offset_of!(XcfSubframeEntry, etag_xxh3), 16);
+        assert_eq!(offset_of!(XcfSubframeEntry, bbox_rte), 24);
+        assert_eq!(offset_of!(XcfSubframeEntry, hilbert_code), 40);
+        assert_eq!(offset_of!(XcfSubframeEntry, tile_id), 44);
+        assert_eq!(offset_of!(XcfSubframeEntry, subframe_kind), 46);
+        assert_eq!(offset_of!(XcfSubframeEntry, flags), 47);
+    }
+
+    #[test]
+    fn compact_standalone_roundtrips_laym_ras0_srh0_and_orders_tail_chunks() {
+        let mut pool = XcfStringPool::new();
+        let (m_off, m_len) = pool.push("Model").unwrap();
+        let (mg_off, mg_len) = pool.push("*Model_Space").unwrap();
+        let (p_off, p_len) = pool.push("Layout1").unwrap();
+        let (pg_off, pg_len) = pool.push("*Paper_Space").unwrap();
+        let (srh_off, srh_len) = pool.push("A1").unwrap();
+
+        let mut scene = XcfScene::empty_model();
+        scene.head.set_encoder_version(11);
+        scene.strings = pool.into_bytes();
+        scene.layouts = vec![
+            XcfLayoutEntry {
+                extents_f64: [0.0, 0.0, 100.0, 50.0],
+                name_off: m_off,
+                name_len: m_len,
+                prim_count: 1,
+                layout_id: 0,
+                is_paper: 0,
+                flags: LAYOUT_FLAG_ACTIVE,
+            },
+            XcfLayoutEntry {
+                extents_f64: [0.0, 0.0, 297.0, 210.0],
+                name_off: p_off,
+                name_len: p_len,
+                prim_count: 0,
+                layout_id: 1,
+                is_paper: 1,
+                flags: LAYOUT_FLAG_UCSICON_OFF,
+            },
+        ];
+        scene.lines.push(XcfLineRecord {
+            p0: [0.0, 0.0],
+            p1: [10.0, 0.0],
+            rgba: [255, 255, 255, 255],
+            layer_id: 0,
+            viewport_id: 0,
+            lwt_01mm: 25,
+            order_and_flags: pack_order_and_flags(1, LINE_FLAG_ACI7),
+            entity_idx: 0,
+        });
+        scene.search_runs.push(XcfSearchRun {
+            bbox_rte: [0.0, 0.0, 10.0, 5.0],
+            text_off: srh_off,
+            text_len: srh_len,
+            chr_start: 0,
+            chr_count: 2,
+            entity_ref: pack_entity_ref(0, 0),
+            layer_id: 0,
+            viewport_id: 0,
+            flags: 0,
+        });
+        scene.char_boxes = vec![
+            XcfCharBox {
+                origin_rte: [0.0, 0.0],
+                adv_u: [5.0, 0.0],
+                height_v: [0.0, 5.0],
+            },
+            XcfCharBox {
+                origin_rte: [5.0, 0.0],
+                adv_u: [5.0, 0.0],
+                height_v: [0.0, 5.0],
+            },
+        ];
+
+        let extras = XcfStandaloneExtras {
+            layout_meta: vec![
+                XcfLayoutMetaRecord {
+                    layout_handle: 0x1F,
+                    global_name_off: mg_off,
+                    global_name_len: mg_len,
+                },
+                XcfLayoutMetaRecord {
+                    layout_handle: 0x2A,
+                    global_name_off: pg_off,
+                    global_name_len: pg_len,
+                },
+            ],
+            inline_rasters: vec![
+                XcfInlineRaster {
+                    asset_hash64: 0x1122_3344_5566_7788,
+                    mime_kind: RASTER_MIME_PNG,
+                    bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01],
+                },
+                XcfInlineRaster {
+                    asset_hash64: 0x99AA_BBCC_DDEE_FF00,
+                    mime_kind: RASTER_MIME_JPEG,
+                    bytes: vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00],
+                },
+            ],
+        };
+
+        let deflated = scene
+            .encode_with_extras(
+                &XcfAnalyticChunks::default(),
+                &extras,
+                XcfMode::Compact,
+                XcfCompression::Deflate,
+            )
+            .expect("compact standalone encode");
+        let (hdr, dec_scene, _, dec_extras) =
+            XcfScene::decode_with_extras(&deflated).expect("compact standalone decode");
+        assert_eq!(hdr.mode().unwrap(), XcfMode::Compact);
+        assert_eq!(dec_scene.head.encoder_version(), 11);
+        assert_eq!(dec_scene, scene);
+        assert_eq!(dec_extras, extras);
+
+        // Verify chunk ordering: geometry (LIN0) comes before [RAS0, SRH0, CHR0] at tail.
+        let (_, raw_chunks) = decode_header_and_raw_chunks(&deflated).unwrap();
+        let tags: Vec<[u8; 4]> = parse_chunks(&raw_chunks, hdr.chunk_count)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.tag)
+            .collect();
+        let lin_pos = tags.iter().position(|&t| t == TAG_LIN0).unwrap();
+        let ras_pos = tags.iter().position(|&t| t == TAG_RAS0).unwrap();
+        let srh_pos = tags.iter().position(|&t| t == TAG_SRH0).unwrap();
+        let chr_pos = tags.iter().position(|&t| t == TAG_CHR0).unwrap();
+        assert!(lin_pos < ras_pos && ras_pos < srh_pos && srh_pos < chr_pos);
+
+        // Reject non-zero reserved[2..6] in HEAD.
+        let mut bad_head = scene.clone();
+        bad_head.head.reserved[2] = 1;
+        assert!(matches!(
+            bad_head.encode(XcfMode::Compact, XcfCompression::Raw),
+            Err(XcfError::NonZeroReservedField("XcfSceneHead.reserved"))
+        ));
+    }
+
+    #[test]
+    fn progressive_archive_roundtrips_and_slices_exact_range_subframes() {
+        let mut lod0_scene = XcfScene::empty_model();
+        lod0_scene.head.set_encoder_version(11);
+        let lod0_bytes = lod0_scene
+            .encode(XcfMode::ProgressiveLod0, XcfCompression::Deflate)
+            .unwrap();
+
+        let mut tile_scene = XcfScene::empty_model();
+        tile_scene.lines.push(XcfLineRecord {
+            p0: [0.0, 0.0],
+            p1: [5.0, 5.0],
+            rgba: [255, 0, 0, 255],
+            layer_id: 0,
+            viewport_id: 0,
+            lwt_01mm: 25,
+            order_and_flags: pack_order_and_flags(1, 0),
+            entity_idx: 0,
+        });
+        let tile_bytes = tile_scene
+            .encode(XcfMode::ProgressiveTile, XcfCompression::Deflate)
+            .unwrap();
+
+        let search_scene = XcfScene::empty_model();
+        let search_bytes = search_scene
+            .encode(XcfMode::SearchIndex, XcfCompression::Deflate)
+            .unwrap();
+
+        let archive = encode_progressive_archive(&[
+            XcfArchiveSubframeInput {
+                subframe_kind: SUBFRAME_KIND_LOD0,
+                tile_id: 0,
+                hilbert_code: 0,
+                bbox_rte: [0.0, 0.0, 10.0, 10.0],
+                frame_bytes: &lod0_bytes,
+            },
+            XcfArchiveSubframeInput {
+                subframe_kind: SUBFRAME_KIND_TILE,
+                tile_id: 7,
+                hilbert_code: 42,
+                bbox_rte: [0.0, 0.0, 5.0, 5.0],
+                frame_bytes: &tile_bytes,
+            },
+            XcfArchiveSubframeInput {
+                subframe_kind: SUBFRAME_KIND_SEARCH_INDEX,
+                tile_id: 0,
+                hilbert_code: 0,
+                bbox_rte: [0.0, 0.0, 10.0, 10.0],
+                frame_bytes: &search_bytes,
+            },
+        ])
+        .expect("encode progressive archive");
+
+        // Partial prefix parse (exactly 40 + 3 * 48 = 184 bytes).
+        let (arch_hdr, entries) =
+            parse_progressive_archive_directory(&archive[..40 + 3 * 48]).expect("parse prefix");
+        assert_eq!(arch_hdr.mode().unwrap(), XcfMode::ProgressiveArchive);
+        assert_eq!(arch_hdr.compression().unwrap(), XcfCompression::Raw);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].subframe_kind, SUBFRAME_KIND_LOD0);
+        assert_eq!(entries[1].subframe_kind, SUBFRAME_KIND_TILE);
+        assert_eq!(entries[1].tile_id, 7);
+        assert_eq!(entries[1].hilbert_code, 42);
+        assert_eq!(entries[2].subframe_kind, SUBFRAME_KIND_SEARCH_INDEX);
+
+        // Exact HTTP Range slice from outer archive must yield the exact Deflate sub-frames.
+        let s0 = &archive[entries[0].file_offset as usize
+            ..(entries[0].file_offset as usize + entries[0].byte_len as usize)];
+        let s1 = &archive[entries[1].file_offset as usize
+            ..(entries[1].file_offset as usize + entries[1].byte_len as usize)];
+        let s2 = &archive[entries[2].file_offset as usize
+            ..(entries[2].file_offset as usize + entries[2].byte_len as usize)];
+        assert_eq!(s0, lod0_bytes.as_slice());
+        assert_eq!(s1, tile_bytes.as_slice());
+        assert_eq!(s2, search_bytes.as_slice());
+        assert_eq!(XcfScene::decode(s0).unwrap().1, lod0_scene);
+        assert_eq!(XcfScene::decode(s1).unwrap().1, tile_scene);
+        assert_eq!(XcfScene::decode(s2).unwrap().1, search_scene);
+
+        // Reject ProgressiveArchive with Deflate compression even when raw_byte_len > 256 MiB (zip-bomb guard).
+        let bomb_hdr = XcfHeader::new(
+            XcfHeader::pack_mode_flags(XcfMode::ProgressiveArchive, XcfCompression::Deflate),
+            2,
+            (XCF_MAX_RAW_BYTES as u32) + 8,
+            0,
+        );
+        let mut bomb_frame = Vec::from(bytemuck::bytes_of(&bomb_hdr));
+        bomb_frame.extend_from_slice(&[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        assert!(matches!(
+            decode_header_and_raw_chunks(&bomb_frame),
+            Err(XcfError::UnsupportedCompression(1))
+        ));
+
+        // Reject non-empty TAG_LAYM when LAY0 is empty.
+        let mut pool = XcfStringPool::new();
+        let (g_off, g_len) = pool.push("*Model_Space").unwrap();
+        let mut empty_lay0_scene = XcfScene::empty_model();
+        empty_lay0_scene.strings = pool.into_bytes();
+        let orphan_extras = XcfStandaloneExtras {
+            layout_meta: vec![XcfLayoutMetaRecord {
+                layout_handle: 1,
+                global_name_off: g_off,
+                global_name_len: g_len,
+            }],
+            inline_rasters: Vec::new(),
+        };
+        assert!(matches!(
+            empty_lay0_scene.encode_with_extras(
+                &XcfAnalyticChunks::default(),
+                &orphan_extras,
+                XcfMode::Compact,
+                XcfCompression::Raw,
+            ),
+            Err(XcfError::InvalidChunkRecordSize { tag: TAG_LAYM, .. })
+        ));
     }
 }

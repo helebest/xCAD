@@ -111,6 +111,23 @@ export interface CompanionImageUpload {
   filename: string;
 }
 
+export type StandaloneXcfSource = ArrayBuffer | Uint8Array | string;
+
+export interface LoadStandaloneXcfOptions {
+  /** Optional scene key override (defaults to viewer's default scene key). */
+  sceneKey?: string;
+  /** Optional HTTP request headers forwarded on URL Range / stream requests. */
+  headers?: Record<string, string>;
+  /** Fit camera to scene extents on load (default `true`; pass `false` to preserve camera on hot-swap). */
+  defaultViewport?: boolean;
+  /** Optional AbortSignal to cancel loading or streaming. */
+  signal?: AbortSignal;
+  /** Optional custom `fetch` implementation (useful in tests or proxied hosts). */
+  fetchImpl?: typeof fetch;
+  /** Optional callback fired once Phase-B background hydration (RAS0 textures, SnapPack, inline search) finishes. */
+  onBackgroundHydrated?: () => void;
+}
+
 export interface XCadClientOptions {
   baseUrl?: string;
   fetchImpl?: typeof fetch;

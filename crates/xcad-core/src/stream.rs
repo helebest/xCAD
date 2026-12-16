@@ -1,13 +1,16 @@
 use crate::xcf::{
     decode_header_and_raw_chunks, is_chunk_allowed_for_mode, read_str, validate_arc_record,
-    validate_ring_loop_record, validate_ring_record, validate_ring_vertex_record,
-    validate_seg_record, xcf_align8, XcfArcRecord, XcfCharBox, XcfChunkHeader, XcfClipVertex,
-    XcfCompression, XcfEntityRecord, XcfError, XcfHeader, XcfImageRecord, XcfLayerRecord,
-    XcfLayoutEntry, XcfLineRecord, XcfRingLoop, XcfRingRecord, XcfRingVertex, XcfSceneHead,
-    XcfSearchRun, XcfSnapSegRecord, XcfTextRecord, XcfTileEntry, XcfTriRecord, XcfViewportRecord,
-    ORDER_RESERVED_MASK, TAG_ARC0, TAG_CHR0, TAG_ENT0, TAG_HEAD, TAG_IMG0, TAG_LAY0, TAG_LIN0,
-    TAG_LYR0, TAG_RNG0, TAG_RNL0, TAG_RNV0, TAG_SEG0, TAG_SRH0, TAG_STR0, TAG_TIL0, TAG_TRI0,
-    TAG_TXT0, TAG_VPC0, TAG_VPT0, XCF_MAGIC, XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
+    validate_inline_raster_header, validate_ring_loop_record, validate_ring_record,
+    validate_ring_vertex_record, validate_seg_record, validate_subframe_entry, xcf_align8,
+    XcfArcRecord, XcfCharBox, XcfChunkHeader, XcfClipVertex, XcfCompression, XcfEntityRecord,
+    XcfError, XcfHeader, XcfImageRecord, XcfInlineRasterHeader, XcfLayerRecord, XcfLayoutEntry,
+    XcfLayoutMetaRecord, XcfLineRecord, XcfMode, XcfRingLoop, XcfRingRecord, XcfRingVertex,
+    XcfSceneHead, XcfSearchRun, XcfSnapSegRecord, XcfSubframeEntry, XcfTextRecord, XcfTileEntry,
+    XcfTriRecord, XcfViewportRecord, LAYOUT_FLAG_ACTIVE, LAYOUT_FLAG_UCSICON_OFF,
+    ORDER_RESERVED_MASK, TAG_ARC0, TAG_BLOB, TAG_CHR0, TAG_ENT0, TAG_HEAD, TAG_IMG0, TAG_LAY0,
+    TAG_LAYM, TAG_LIN0, TAG_LYR0, TAG_RAS0, TAG_RNG0, TAG_RNL0, TAG_RNV0, TAG_SEG0, TAG_SRH0,
+    TAG_STR0, TAG_SUBF, TAG_TIL0, TAG_TRI0, TAG_TXT0, TAG_VPC0, TAG_VPT0, XCF_MAGIC,
+    XCF_MAX_RAW_BYTES, XCF_PROTOCOL_VERSION,
 };
 use core::mem::size_of;
 use xxhash_rust::xxh3::Xxh3;
@@ -114,11 +117,13 @@ fn expected_record_size(tag: [u8; 4]) -> Option<usize> {
     match tag {
         TAG_HEAD => Some(size_of::<XcfSceneHead>()),
         TAG_LAY0 => Some(size_of::<XcfLayoutEntry>()),
+        TAG_LAYM => Some(size_of::<XcfLayoutMetaRecord>()),
         TAG_LYR0 => Some(size_of::<XcfLayerRecord>()),
         TAG_VPT0 => Some(size_of::<XcfViewportRecord>()),
         TAG_VPC0 => Some(size_of::<XcfClipVertex>()),
         TAG_IMG0 => Some(size_of::<XcfImageRecord>()),
         TAG_TIL0 => Some(size_of::<XcfTileEntry>()),
+        TAG_SUBF => Some(size_of::<XcfSubframeEntry>()),
         TAG_LIN0 => Some(size_of::<XcfLineRecord>()),
         TAG_TRI0 => Some(size_of::<XcfTriRecord>()),
         TAG_TXT0 => Some(size_of::<XcfTextRecord>()),
@@ -132,6 +137,13 @@ fn expected_record_size(tag: [u8; 4]) -> Option<usize> {
         TAG_RNV0 => Some(size_of::<XcfRingVertex>()),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RasStreamState {
+    Header { buf: [u8; 16], filled: usize },
+    Data { remaining: usize, pad: usize },
+    Pad { remaining: usize },
 }
 
 /// O(1)-memory streaming validator and chunk/range indexer for `XCF v1` `Raw(0)` frames.
@@ -159,6 +171,13 @@ pub struct XcfStreamValidator {
 
     has_head: bool,
     has_str0: bool,
+    has_subf: bool,
+    has_blob: bool,
+    blob_range: Option<(u64, u64)>,
+    subf_ranges: Vec<(u64, u32)>,
+    lay0_count: usize,
+    laym_count: usize,
+    ras_state: RasStreamState,
     str0_len: usize,
     /// Captured `STR0` bytes so streaming validation verifies exact UTF-8 boundaries across
     /// `LAY0`/`LYR0`/`TXT0`/`IMG0`/`SRH0` and `SRH0` `chr_count == chars().count()` parity.
@@ -216,6 +235,16 @@ impl XcfStreamValidator {
             cur_rec_size: 0,
             has_head: false,
             has_str0: false,
+            has_subf: false,
+            has_blob: false,
+            blob_range: None,
+            subf_ranges: Vec::new(),
+            lay0_count: 0,
+            laym_count: 0,
+            ras_state: RasStreamState::Header {
+                buf: [0; 16],
+                filled: 0,
+            },
             str0_len: 0,
             str0_bytes: Vec::new(),
             str_refs: Vec::new(),
@@ -267,7 +296,7 @@ impl XcfStreamValidator {
                         if hdr.reserved != 0 {
                             return Err(XcfError::NonZeroHeaderReserved(hdr.reserved));
                         }
-                        let _mode = hdr.mode()?;
+                        let mode = hdr.mode()?;
                         let comp = hdr.compression()?;
                         if comp != XcfCompression::Raw {
                             return Err(XcfError::UnsupportedCompression(comp as u8));
@@ -277,7 +306,7 @@ impl XcfStreamValidator {
                         }
                         let raw_len = usize::try_from(hdr.raw_byte_len)
                             .map_err(|_| XcfError::RawByteLenExceedsLimit(hdr.raw_byte_len))?;
-                        if raw_len > XCF_MAX_RAW_BYTES {
+                        if mode != XcfMode::ProgressiveArchive && raw_len > XCF_MAX_RAW_BYTES {
                             return Err(XcfError::RawByteLenExceedsLimit(hdr.raw_byte_len));
                         }
                         let mut normalized = hdr;
@@ -372,6 +401,27 @@ impl XcfStreamValidator {
                             self.has_str0 = true;
                             self.str0_len = payload_len;
                             self.str0_bytes.reserve(payload_len);
+                        } else if chunk_hdr.tag == TAG_RAS0 {
+                            if !payload_len.is_multiple_of(8) {
+                                return Err(XcfError::InvalidInlineRaster(
+                                    "RAS0 payload alignment",
+                                ));
+                            }
+                            self.ras_state = RasStreamState::Header {
+                                buf: [0; 16],
+                                filled: 0,
+                            };
+                        } else if chunk_hdr.tag == TAG_BLOB {
+                            if self.has_blob {
+                                return Err(XcfError::DuplicateSingletonChunk(TAG_BLOB));
+                            }
+                            self.has_blob = true;
+                            let start = u64::try_from(self.frame_offset)
+                                .map_err(|_| XcfError::LengthOverflow)?;
+                            let end = start
+                                .checked_add(u64::from(chunk_hdr.payload_len))
+                                .ok_or(XcfError::LengthOverflow)?;
+                            self.blob_range = Some((start, end));
                         } else if let Some(rec_sz) = expected_record_size(chunk_hdr.tag) {
                             if !payload_len.is_multiple_of(rec_sz) {
                                 return Err(XcfError::InvalidChunkRecordSize {
@@ -380,7 +430,22 @@ impl XcfStreamValidator {
                                     record_size: rec_sz,
                                 });
                             }
-                            if chunk_hdr.tag == TAG_VPC0 {
+                            if chunk_hdr.tag == TAG_SUBF {
+                                if self.has_subf {
+                                    return Err(XcfError::DuplicateSingletonChunk(TAG_SUBF));
+                                }
+                                self.has_subf = true;
+                            } else if chunk_hdr.tag == TAG_LAY0 {
+                                self.lay0_count = self
+                                    .lay0_count
+                                    .checked_add(payload_len / rec_sz)
+                                    .ok_or(XcfError::LengthOverflow)?;
+                            } else if chunk_hdr.tag == TAG_LAYM {
+                                self.laym_count = self
+                                    .laym_count
+                                    .checked_add(payload_len / rec_sz)
+                                    .ok_or(XcfError::LengthOverflow)?;
+                            } else if chunk_hdr.tag == TAG_VPC0 {
                                 self.vpc_count = self
                                     .vpc_count
                                     .checked_add(payload_len / rec_sz)
@@ -415,9 +480,9 @@ impl XcfStreamValidator {
                         self.cur_padding_remaining = xcf_align8(payload_len) - payload_len;
                         self.rec_filled = 0;
                         self.cur_rec_size = match chunk_hdr.tag {
-                            TAG_HEAD | TAG_LAY0 | TAG_LYR0 | TAG_VPT0 | TAG_IMG0 | TAG_TIL0
-                            | TAG_LIN0 | TAG_TRI0 | TAG_TXT0 | TAG_SRH0 | TAG_ARC0 | TAG_SEG0
-                            | TAG_RNG0 | TAG_RNL0 | TAG_RNV0 => {
+                            TAG_HEAD | TAG_LAY0 | TAG_LAYM | TAG_LYR0 | TAG_VPT0 | TAG_IMG0
+                            | TAG_TIL0 | TAG_SUBF | TAG_LIN0 | TAG_TRI0 | TAG_TXT0 | TAG_SRH0
+                            | TAG_ARC0 | TAG_SEG0 | TAG_RNG0 | TAG_RNL0 | TAG_RNV0 => {
                                 expected_record_size(chunk_hdr.tag).unwrap_or(0)
                             }
                             _ => 0,
@@ -443,12 +508,19 @@ impl XcfStreamValidator {
 
                     if self.cur_tag == TAG_STR0 {
                         self.str0_bytes.extend_from_slice(slice);
+                    } else if self.cur_tag == TAG_RAS0 {
+                        self.consume_ras0(slice)?;
                     }
                     if self.cur_rec_size > 0 {
                         self.consume_records(slice)?;
                     }
 
                     if self.cur_payload_remaining == 0 {
+                        if self.cur_tag == TAG_RAS0
+                            && !matches!(self.ras_state, RasStreamState::Header { filled: 0, .. })
+                        {
+                            return Err(XcfError::InvalidInlineRaster("RAS0 truncated entry"));
+                        }
                         if self.cur_padding_remaining > 0 {
                             self.state = StreamState::ChunkPadding;
                         } else {
@@ -473,6 +545,73 @@ impl XcfStreamValidator {
 
                     if self.cur_padding_remaining == 0 {
                         self.state = StreamState::ChunkHeader;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn consume_ras0(&mut self, mut slice: &[u8]) -> Result<(), XcfError> {
+        while !slice.is_empty() {
+            match self.ras_state {
+                RasStreamState::Header {
+                    mut buf,
+                    mut filled,
+                } => {
+                    let need = 16 - filled;
+                    let take = need.min(slice.len());
+                    buf[filled..filled + take].copy_from_slice(&slice[..take]);
+                    filled += take;
+                    slice = &slice[take..];
+                    if filled == 16 {
+                        let hdr: XcfInlineRasterHeader = bytemuck::pod_read_unaligned(&buf);
+                        validate_inline_raster_header(&hdr)?;
+                        let byte_len =
+                            usize::try_from(hdr.byte_len).map_err(|_| XcfError::LengthOverflow)?;
+                        let pad = xcf_align8(byte_len) - byte_len;
+                        self.ras_state = RasStreamState::Data {
+                            remaining: byte_len,
+                            pad,
+                        };
+                    } else {
+                        self.ras_state = RasStreamState::Header { buf, filled };
+                    }
+                }
+                RasStreamState::Data { mut remaining, pad } => {
+                    let take = remaining.min(slice.len());
+                    remaining -= take;
+                    slice = &slice[take..];
+                    if remaining == 0 {
+                        if pad > 0 {
+                            self.ras_state = RasStreamState::Pad { remaining: pad };
+                        } else {
+                            self.ras_state = RasStreamState::Header {
+                                buf: [0; 16],
+                                filled: 0,
+                            };
+                        }
+                    } else {
+                        self.ras_state = RasStreamState::Data { remaining, pad };
+                    }
+                }
+                RasStreamState::Pad { mut remaining } => {
+                    let take = remaining.min(slice.len());
+                    if slice[..take].iter().any(|&b| b != 0) {
+                        return Err(XcfError::NonZeroChunkPadding {
+                            tag: TAG_RAS0,
+                            offset: self.payload_bytes_seen,
+                        });
+                    }
+                    remaining -= take;
+                    slice = &slice[take..];
+                    if remaining == 0 {
+                        self.ras_state = RasStreamState::Header {
+                            buf: [0; 16],
+                            filled: 0,
+                        };
+                    } else {
+                        self.ras_state = RasStreamState::Pad { remaining };
                     }
                 }
             }
@@ -523,13 +662,25 @@ impl XcfStreamValidator {
         match self.cur_tag {
             TAG_HEAD => {
                 let head: XcfSceneHead = bytemuck::pod_read_unaligned(rec);
-                if head.reserved != [0; 6] {
+                if head.reserved[2..6] != [0; 4] {
                     return Err(XcfError::NonZeroReservedField("XcfSceneHead.reserved"));
                 }
             }
             TAG_LAY0 => {
                 let lay: XcfLayoutEntry = bytemuck::pod_read_unaligned(rec);
+                if (lay.flags & !(LAYOUT_FLAG_UCSICON_OFF | LAYOUT_FLAG_ACTIVE)) != 0 {
+                    return Err(XcfError::NonZeroReservedField("XcfLayoutEntry.flags"));
+                }
                 self.record_str_ref(lay.name_off, lay.name_len)?;
+            }
+            TAG_LAYM => {
+                let meta: XcfLayoutMetaRecord = bytemuck::pod_read_unaligned(rec);
+                self.record_str_ref(meta.global_name_off, meta.global_name_len)?;
+            }
+            TAG_SUBF => {
+                let entry: XcfSubframeEntry = bytemuck::pod_read_unaligned(rec);
+                validate_subframe_entry(&entry)?;
+                self.subf_ranges.push((entry.file_offset, entry.byte_len));
             }
             TAG_LYR0 => {
                 let lyr: XcfLayerRecord = bytemuck::pod_read_unaligned(rec);
@@ -744,8 +895,34 @@ impl XcfStreamValidator {
                 actual: actual_count,
             });
         }
-        if !self.has_head {
+        let mode = hdr.mode()?;
+        if mode == XcfMode::ProgressiveArchive {
+            if !self.has_subf || !self.has_blob {
+                return Err(XcfError::InvalidSubframeEntry(
+                    "ProgressiveArchive requires TAG_SUBF and TAG_BLOB",
+                ));
+            }
+            if let Some((blob_start, blob_end)) = self.blob_range {
+                for &(file_off, byte_len) in &self.subf_ranges {
+                    let end = file_off
+                        .checked_add(u64::from(byte_len))
+                        .ok_or(XcfError::LengthOverflow)?;
+                    if file_off < blob_start || end > blob_end {
+                        return Err(XcfError::InvalidSubframeEntry(
+                            "XcfSubframeEntry range outside TAG_BLOB",
+                        ));
+                    }
+                }
+            }
+        } else if !self.has_head {
             return Err(XcfError::MissingHeadChunk);
+        }
+        if self.laym_count > 0 && self.laym_count != self.lay0_count {
+            return Err(XcfError::InvalidChunkRecordSize {
+                tag: TAG_LAYM,
+                payload_len: self.laym_count * size_of::<XcfLayoutMetaRecord>(),
+                record_size: size_of::<XcfLayoutMetaRecord>(),
+            });
         }
         if self.max_clip_end > self.vpc_count {
             return Err(XcfError::InvalidClipVertexRange {
@@ -842,6 +1019,25 @@ pub fn decompress_frame_to_raw(bytes: &[u8]) -> Result<Vec<u8>, XcfError> {
             Ok(out)
         }
     }
+}
+
+/// Compresses a validated `Raw(0)` XCF v1 frame directly into a `Deflate(1)` frame without
+/// re-decoding chunk records, preserving exact uncompressed chunk bytes and recomputing the
+/// canonical `Deflate(1)` XXH3-64 checksum.
+pub fn compress_raw_frame_to_deflate(raw_frame: &[u8]) -> Result<Vec<u8>, XcfError> {
+    let (hdr, raw_chunks) = decode_header_and_raw_chunks(raw_frame)?;
+    let mode = hdr.mode()?;
+    if mode == crate::xcf::XcfMode::ProgressiveArchive {
+        return Err(XcfError::UnsupportedMode(mode as u8));
+    }
+    let new_flags = XcfHeader::pack_mode_flags(mode, XcfCompression::Deflate);
+    let mut new_hdr = XcfHeader::new(new_flags, hdr.chunk_count, hdr.raw_byte_len, 0);
+    new_hdr.checksum_xxh3 = crate::xcf::compute_xcf_checksum(&new_hdr, &raw_chunks);
+    let body = miniz_oxide::deflate::compress_to_vec_zlib(&raw_chunks, 6);
+    let mut out = Vec::with_capacity(core::mem::size_of::<XcfHeader>() + body.len());
+    out.extend_from_slice(bytemuck::bytes_of(&new_hdr));
+    out.extend_from_slice(&body);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1240,6 +1436,139 @@ mod tests {
         assert!(matches!(
             XcfScene::decode(&srh_bomb_frame),
             Err(XcfError::LengthOverflow)
+        ));
+    }
+
+    #[test]
+    fn stream_validator_validates_compact_laym_ras0_srh0_and_progressive_archive() {
+        use crate::xcf::{
+            encode_progressive_archive, XcfAnalyticChunks, XcfArchiveSubframeInput,
+            XcfInlineRaster, XcfLayoutMetaRecord, XcfStandaloneExtras, RASTER_MIME_PNG,
+            SUBFRAME_KIND_LOD0, SUBFRAME_KIND_TILE,
+        };
+
+        let mut pool = XcfStringPool::new();
+        let (m_off, m_len) = pool.push("Model").unwrap();
+        let (g_off, g_len) = pool.push("*Model_Space").unwrap();
+        let (s_off, s_len) = pool.push("OK").unwrap();
+
+        let mut scene = XcfScene::empty_model();
+        scene.head.set_encoder_version(11);
+        scene.strings = pool.into_bytes();
+        scene.layouts.push(XcfLayoutEntry {
+            extents_f64: [0.0, 0.0, 10.0, 10.0],
+            name_off: m_off,
+            name_len: m_len,
+            prim_count: 0,
+            layout_id: 0,
+            is_paper: 0,
+            flags: LAYOUT_FLAG_ACTIVE,
+        });
+        scene.search_runs.push(XcfSearchRun {
+            bbox_rte: [0.0, 0.0, 10.0, 5.0],
+            text_off: s_off,
+            text_len: s_len,
+            chr_start: 0,
+            chr_count: 2,
+            entity_ref: crate::xcf::ENTITY_REF_NONE,
+            layer_id: 0,
+            viewport_id: 0,
+            flags: 0,
+        });
+        scene.char_boxes = vec![
+            XcfCharBox {
+                origin_rte: [0.0, 0.0],
+                adv_u: [5.0, 0.0],
+                height_v: [0.0, 5.0],
+            };
+            2
+        ];
+
+        let extras = XcfStandaloneExtras {
+            layout_meta: vec![XcfLayoutMetaRecord {
+                layout_handle: 0x1F,
+                global_name_off: g_off,
+                global_name_len: g_len,
+            }],
+            inline_rasters: vec![XcfInlineRaster {
+                asset_hash64: 0xCAFE_BABE,
+                mime_kind: RASTER_MIME_PNG,
+                bytes: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x42],
+            }],
+        };
+
+        let compact_raw = scene
+            .encode_with_extras(
+                &XcfAnalyticChunks::default(),
+                &extras,
+                XcfMode::Compact,
+                XcfCompression::Raw,
+            )
+            .unwrap();
+        for step in [1usize, 5, 19, 128] {
+            let mut v = XcfStreamValidator::new();
+            for c in compact_raw.chunks(step) {
+                v.push(c).unwrap();
+            }
+            let idx = v.finish().unwrap();
+            assert!(idx.chunks.iter().any(|c| c.tag == TAG_LAYM));
+            assert!(idx.chunks.iter().any(|c| c.tag == TAG_RAS0));
+            assert!(idx.chunks.iter().any(|c| c.tag == TAG_SRH0));
+        }
+
+        // ProgressiveArchive streaming validation across 7-byte slices.
+        let lod0_def = XcfScene::empty_model()
+            .encode(XcfMode::ProgressiveLod0, XcfCompression::Deflate)
+            .unwrap();
+        let tile_def = XcfScene::empty_model()
+            .encode(XcfMode::ProgressiveTile, XcfCompression::Deflate)
+            .unwrap();
+        let archive = encode_progressive_archive(&[
+            XcfArchiveSubframeInput {
+                subframe_kind: SUBFRAME_KIND_LOD0,
+                tile_id: 0,
+                hilbert_code: 0,
+                bbox_rte: [0.0, 0.0, 1.0, 1.0],
+                frame_bytes: &lod0_def,
+            },
+            XcfArchiveSubframeInput {
+                subframe_kind: SUBFRAME_KIND_TILE,
+                tile_id: 0,
+                hilbert_code: 1,
+                bbox_rte: [0.0, 0.0, 1.0, 1.0],
+                frame_bytes: &tile_def,
+            },
+        ])
+        .unwrap();
+        let mut v_arch = XcfStreamValidator::new();
+        for c in archive.chunks(7) {
+            v_arch.push(c).unwrap();
+        }
+        let arch_idx = v_arch.finish().unwrap();
+        assert_eq!(arch_idx.chunks.len(), 2);
+        assert_eq!(arch_idx.chunks[0].tag, TAG_SUBF);
+        assert_eq!(arch_idx.chunks[1].tag, TAG_BLOB);
+
+        // Reject orphan TAG_LAYM when LAY0 is absent in stream validator.
+        let head = XcfScene::empty_model().head;
+        let laym_rec = XcfLayoutMetaRecord {
+            layout_handle: 1,
+            global_name_off: 0,
+            global_name_len: 12,
+        };
+        let orphan_laym_frame = build_raw_frame_unchecked(
+            XcfMode::Compact,
+            &[
+                (TAG_HEAD, bytemuck::bytes_of(&head)),
+                (TAG_STR0, b"*Model_Space"),
+                (TAG_LAYM, bytemuck::bytes_of(&laym_rec)),
+            ],
+        );
+        let mut v_bad = XcfStreamValidator::new();
+        v_bad.push(&orphan_laym_frame).unwrap();
+        assert!(matches!(
+            v_bad.finish(),
+            Err(XcfError::InvalidChunkRecordSize { tag: TAG_LAYM, .. })
         ));
     }
 }

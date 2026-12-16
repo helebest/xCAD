@@ -326,6 +326,7 @@ pub fn issue_bearer_token(
 }
 
 const BEARER_V2_KEY_DERIVATION_DOMAIN: &[u8] = b"xcad-bearer-v2-key\0";
+const ARTIFACT_DOWNLOAD_KEY_DERIVATION_DOMAIN: &[u8] = b"xcad-conversion-artifact-dl-v1\0";
 
 /// Derives a cryptographically disjoint 32-byte HMAC signing key for v2 structured bearer tokens
 /// so a v2 signature can never validate under legacy v1 HMAC verification (even with arbitrary
@@ -335,6 +336,50 @@ fn derive_v2_key(secret: &[u8]) -> [u8; 32] {
     hasher.update(BEARER_V2_KEY_DERIVATION_DOMAIN);
     hasher.update(secret);
     hasher.finalize().into()
+}
+
+fn derive_artifact_download_key(secret: &[u8]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(ARTIFACT_DOWNLOAD_KEY_DERIVATION_DOMAIN);
+    hasher.update(secret);
+    hasher.finalize().into()
+}
+
+/// Signs a time-bounded HMAC-SHA256 query signature for downloading a conversion artifact
+/// (`?exp=<exp_unix_secs>&sig=<hex>`) under `XCAD_AUTH_MODE=bearer`.
+pub fn sign_artifact_download(
+    secret: &[u8],
+    job_id: &str,
+    artifact_id: &str,
+    exp_unix_secs: u64,
+) -> Result<String, AuthError> {
+    let key = derive_artifact_download_key(secret);
+    let payload = format!("{job_id}.{artifact_id}.{exp_unix_secs}");
+    let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| AuthError::InvalidSignature)?;
+    mac.update(payload.as_bytes());
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+/// Verifies a time-bounded HMAC-SHA256 query signature for a conversion artifact download.
+pub fn verify_artifact_download_sig(
+    secret: &[u8],
+    job_id: &str,
+    artifact_id: &str,
+    exp_unix_secs: u64,
+    sig_hex: &str,
+    now_secs: u64,
+) -> Result<(), AuthError> {
+    let sig_bytes = hex::decode(sig_hex.trim()).map_err(|_| AuthError::MalformedHeader)?;
+    let key = derive_artifact_download_key(secret);
+    let payload = format!("{job_id}.{artifact_id}.{exp_unix_secs}");
+    let mut mac = HmacSha256::new_from_slice(&key).map_err(|_| AuthError::InvalidSignature)?;
+    mac.update(payload.as_bytes());
+    mac.verify_slice(&sig_bytes)
+        .map_err(|_| AuthError::InvalidSignature)?;
+    if exp_unix_secs <= now_secs {
+        return Err(AuthError::Expired);
+    }
+    Ok(())
 }
 
 /// Issues a structured v2 HMAC-SHA256 bearer token: `v2.<hex_claims_json>.<exp_unix_secs>.<hex_mac>`

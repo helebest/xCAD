@@ -11,6 +11,7 @@ ttf-parser.workspace = true
 unicode-normalization.workspace = true
 xcad-core = { path = "../xcad-core" }
 xcad-dwg-sandbox = { path = "../xcad-dwg-sandbox" }
+xxhash-rust.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon.workspace = true

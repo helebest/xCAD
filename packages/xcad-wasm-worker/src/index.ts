@@ -22,13 +22,21 @@ import {
   LAYER_FLAG_LOCKED,
   LAYER_FLAG_PLOTTABLE,
   LAYER_FLAG_VISIBLE,
+  LAYOUT_FLAG_ACTIVE,
   LAYOUT_FLAG_UCSICON_OFF,
+  RAS0_MIME_BMP,
+  RAS0_MIME_GIF,
+  RAS0_MIME_JPEG,
+  RAS0_MIME_PNG,
   SNAP_CHUNK_ARC0,
   SNAP_CHUNK_LIN0,
   SNAP_CHUNK_RNG0,
   SNAP_CHUNK_RNL0,
   SNAP_CHUNK_RNV0,
   SNAP_CHUNK_SEG0,
+  SUBFRAME_KIND_LOD0,
+  SUBFRAME_KIND_SEARCH_INDEX,
+  SUBFRAME_KIND_TILE,
   XCF_ARC0_RECORD_BYTES,
   XCF_CHR0_RECORD_BYTES,
   XCF_DRAW_ORDER_MASK,
@@ -36,23 +44,28 @@ import {
   XCF_HEADER_BYTES,
   XCF_IMG0_RECORD_BYTES,
   XCF_LAY0_RECORD_BYTES,
+  XCF_LAYM_RECORD_BYTES,
   XCF_LIN0_RECORD_BYTES,
   XCF_LYR0_RECORD_BYTES,
   XCF_MODE_COMPACT,
+  XCF_MODE_PROGRESSIVE_ARCHIVE,
   XCF_MODE_PROGRESSIVE_LOD0,
   XCF_MODE_PROGRESSIVE_TILE,
   XCF_MODE_SEARCH_INDEX,
   XCF_ORDER_FLAGS_SHIFT,
+  XCF_RAS0_HEADER_BYTES,
   XCF_RNG0_RECORD_BYTES,
   XCF_RNL0_RECORD_BYTES,
   XCF_RNV0_RECORD_BYTES,
   XCF_SEG0_RECORD_BYTES,
   XCF_SRH0_RECORD_BYTES,
+  XCF_SUBF_RECORD_BYTES,
   XCF_TIL0_RECORD_BYTES,
   XCF_TRI0_RECORD_BYTES,
   XCF_TXT0_RECORD_BYTES,
   XCF_VPC0_RECORD_BYTES,
   XCF_VPT0_RECORD_BYTES,
+  type SceneBackgroundHydrationResult,
   type SearchIndexSummary,
   type TextSearchMatch,
   type TextSearchOptions,
@@ -61,15 +74,20 @@ import {
   type WorkerRequest,
   type WorkerResponse,
   type XcfChunkSlice,
+  type XcfHeaderInspection,
   type XcfImageMeta,
   type XcfIndexRange,
   type XcfIndexedPayload,
+  type XcfInlineRasterSlice,
   type XcfKnownTag,
   type XcfLayerMeta,
   type XcfLayoutMeta,
   type XcfModeValue,
+  type XcfProgressiveArchiveDirectory,
   type XcfRangeTables,
   type XcfSceneHeadMeta,
+  type XcfSubframeEntry,
+  type XcfSubframeKind,
   type XcfTileMeta,
   type XcfViewportMeta,
 } from './xcf-types.js';
@@ -342,7 +360,185 @@ const KNOWN_TAGS = new Set<XcfKnownTag>([
   'RNG0',
   'RNL0',
   'RNV0',
+  'LAYM',
+  'RAS0',
+  'SUBF',
+  'BLOB',
 ]);
+
+function toUint8View(input: ArrayBuffer | Uint8Array): Uint8Array {
+  return input instanceof Uint8Array ? input : new Uint8Array(input);
+}
+
+/**
+ * Inspects the fixed 32-byte `XCF1` header (and optional 8-byte `TAG_SUBF` chunk header at
+ * offset `32` when `mode === XCF_MODE_PROGRESSIVE_ARCHIVE`) from a full or partial prefix buffer.
+ */
+export function inspectXcfHeader(slice: ArrayBuffer | Uint8Array): XcfHeaderInspection {
+  const bytes = toUint8View(slice);
+  if (bytes.byteLength < XCF_HEADER_BYTES) {
+    throw new Error(`Truncated XCF header (${bytes.byteLength} < ${XCF_HEADER_BYTES})`);
+  }
+  if (
+    bytes[0] !== 0x58 ||
+    bytes[1] !== 0x43 ||
+    bytes[2] !== 0x46 ||
+    bytes[3] !== 0x31
+  ) {
+    throw new Error('Invalid XCF magic (expected XCF1)');
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const version = view.getUint16(4, true);
+  if (version !== 1) {
+    throw new Error(`Unsupported XCF protocol version: ${version}`);
+  }
+  const modeFlags = view.getUint16(6, true);
+  if ((modeFlags & 0xff00) !== 0) {
+    throw new Error(`Invalid XCF mode_flags reserved bits: 0x${modeFlags.toString(16)}`);
+  }
+  const modeBits = modeFlags & 0x0f;
+  const compression = (modeFlags >>> 4) & 0x0f;
+  if (
+    modeBits !== XCF_MODE_COMPACT &&
+    modeBits !== XCF_MODE_PROGRESSIVE_LOD0 &&
+    modeBits !== XCF_MODE_PROGRESSIVE_TILE &&
+    modeBits !== XCF_MODE_SEARCH_INDEX &&
+    modeBits !== XCF_MODE_PROGRESSIVE_ARCHIVE
+  ) {
+    throw new Error(`Unsupported XCF stream mode: ${modeBits}`);
+  }
+  const chunkCount = view.getUint32(8, true);
+  const rawByteLen = view.getUint32(12, true);
+  const checksumXxh3Hex = formatU64Hex(view.getUint32(16, true), view.getUint32(20, true));
+
+  const out: XcfHeaderInspection = {
+    version,
+    mode: modeBits as XcfModeValue,
+    compression,
+    chunkCount,
+    rawByteLen,
+    checksumXxh3Hex,
+  };
+
+  if (modeBits === XCF_MODE_PROGRESSIVE_ARCHIVE && bytes.byteLength >= XCF_HEADER_BYTES + 8) {
+    const tag = String.fromCharCode(bytes[32]!, bytes[33]!, bytes[34]!, bytes[35]!);
+    if (tag !== 'SUBF') {
+      throw new Error(`Expected TAG_SUBF at offset 32 in ProgressiveArchive, got '${tag}'`);
+    }
+    const subfPayloadLen = view.getUint32(36, true);
+    out.subfPayloadLen = subfPayloadLen;
+    out.subfRequiredBytes = XCF_HEADER_BYTES + 8 + subfPayloadLen;
+  }
+
+  return out;
+}
+
+/**
+ * Parses the `TAG_SUBF` subframe directory of a `ProgressiveArchive` (`mode = 4`, `Raw(0)`)
+ * container directly from a partial prefix slice (`>= 40 + subfPayloadLen` bytes) or full file.
+ */
+export function parseProgressiveArchiveDirectory(
+  headerSlice: ArrayBuffer | Uint8Array,
+): XcfProgressiveArchiveDirectory {
+  const bytes = toUint8View(headerSlice);
+  const info = inspectXcfHeader(bytes);
+  if (info.mode !== XCF_MODE_PROGRESSIVE_ARCHIVE) {
+    throw new Error(
+      `Expected ProgressiveArchive(4) frame for SUBF directory, got mode ${info.mode}`,
+    );
+  }
+  if (info.compression !== 0) {
+    throw new Error(
+      `ProgressiveArchive outer container must be Raw(0), got compression ${info.compression}`,
+    );
+  }
+  if (bytes.byteLength < XCF_HEADER_BYTES + 8 || info.subfPayloadLen === undefined) {
+    throw new Error(
+      `Truncated SUBF chunk header: need at least ${XCF_HEADER_BYTES + 8} bytes, got ${bytes.byteLength}`,
+    );
+  }
+  const subfPayloadLen = info.subfPayloadLen;
+  if (subfPayloadLen % XCF_SUBF_RECORD_BYTES !== 0) {
+    throw new Error(
+      `Invalid SUBF payload length ${subfPayloadLen}: not a multiple of ${XCF_SUBF_RECORD_BYTES}`,
+    );
+  }
+  const requiredBytes = XCF_HEADER_BYTES + 8 + subfPayloadLen;
+  if (bytes.byteLength < requiredBytes) {
+    throw new Error(
+      `Truncated SUBF directory: need ${requiredBytes} bytes, got ${bytes.byteLength}`,
+    );
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = subfPayloadLen / XCF_SUBF_RECORD_BYTES;
+  const subframes: XcfSubframeEntry[] = new Array(count);
+  let lod0: XcfSubframeEntry | null = null;
+  const tiles: XcfSubframeEntry[] = [];
+  let searchIndex: XcfSubframeEntry | null = null;
+
+  for (let i = 0; i < count; i += 1) {
+    const o = XCF_HEADER_BYTES + 8 + i * XCF_SUBF_RECORD_BYTES;
+    const offsetLo = view.getUint32(o, true);
+    const offsetHi = view.getUint32(o + 4, true);
+    const fileOffset = offsetHi * 0x1_0000_0000 + offsetLo;
+    const byteLen = view.getUint32(o + 8, true);
+    const rawLen = view.getUint32(o + 12, true);
+    const etagLo = view.getUint32(o + 16, true);
+    const etagHi = view.getUint32(o + 20, true);
+    const bboxRte: [number, number, number, number] = [
+      view.getFloat32(o + 24, true),
+      view.getFloat32(o + 28, true),
+      view.getFloat32(o + 32, true),
+      view.getFloat32(o + 36, true),
+    ];
+    const hilbertCode = view.getUint32(o + 40, true);
+    const tileId = view.getUint16(o + 44, true);
+    const kindRaw = bytes[o + 46]!;
+    const flags = bytes[o + 47]!;
+
+    if (
+      kindRaw !== SUBFRAME_KIND_LOD0 &&
+      kindRaw !== SUBFRAME_KIND_TILE &&
+      kindRaw !== SUBFRAME_KIND_SEARCH_INDEX
+    ) {
+      throw new Error(`Unknown SUBF subframe_kind ${kindRaw} at index ${i}`);
+    }
+
+    const entry: XcfSubframeEntry = {
+      fileOffset,
+      byteLen,
+      rawLen,
+      etagXxh3Hex: formatU64Hex(etagLo, etagHi),
+      bboxRte,
+      hilbertCode,
+      tileId,
+      subframeKind: kindRaw as XcfSubframeKind,
+      flags,
+    };
+    subframes[i] = entry;
+    if (entry.subframeKind === SUBFRAME_KIND_LOD0) {
+      if (!lod0) lod0 = entry;
+    } else if (entry.subframeKind === SUBFRAME_KIND_TILE) {
+      tiles.push(entry);
+    } else if (entry.subframeKind === SUBFRAME_KIND_SEARCH_INDEX) {
+      if (!searchIndex) searchIndex = entry;
+    }
+  }
+
+  return {
+    version: info.version,
+    chunkCount: info.chunkCount,
+    rawByteLen: info.rawByteLen,
+    checksumXxh3Hex: info.checksumXxh3Hex,
+    subfByteOffset: XCF_HEADER_BYTES + 8,
+    subfPayloadLen,
+    subframes,
+    lod0,
+    tiles,
+    searchIndex,
+  };
+}
 
 function isKnownTag(tag: string): tag is XcfKnownTag {
   return KNOWN_TAGS.has(tag as XcfKnownTag);
@@ -424,6 +620,72 @@ function readPoolString(strPool: Uint8Array, off: number, len: number): string {
   return utf8Decoder.decode(strPool.subarray(off, off + len));
 }
 
+function formatHandleUpperHex(lo: number, hi: number): string {
+  const val = (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+  return val.toString(16).toUpperCase();
+}
+
+function ras0MimeKindToString(mimeKind: number): string {
+  switch (mimeKind) {
+    case RAS0_MIME_PNG:
+      return 'image/png';
+    case RAS0_MIME_JPEG:
+      return 'image/jpeg';
+    case RAS0_MIME_BMP:
+      return 'image/bmp';
+    case RAS0_MIME_GIF:
+      return 'image/gif';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+function align8(n: number): number {
+  return (n + 7) & ~7;
+}
+
+/**
+ * Parses 8-byte aligned inline raster image entries from one or more `TAG_RAS0` chunk slices.
+ */
+export function parseInlineRasters(
+  view: DataView,
+  rawBuffer: ArrayBuffer,
+  slices: readonly XcfChunkSlice[] | undefined,
+): XcfInlineRasterSlice[] {
+  if (!slices || slices.length === 0) return [];
+  const out: XcfInlineRasterSlice[] = [];
+  for (const slice of slices) {
+    const sliceEnd = slice.byteOffset + slice.byteLength;
+    let cursor = slice.byteOffset;
+    while (cursor + XCF_RAS0_HEADER_BYTES <= sliceEnd) {
+      const hashLo = view.getUint32(cursor, true);
+      const hashHi = view.getUint32(cursor + 4, true);
+      const byteLength = view.getUint32(cursor + 8, true);
+      const mimeKind = view.getUint8(cursor + 12);
+      const flags = view.getUint8(cursor + 13);
+      const imgOffset = cursor + XCF_RAS0_HEADER_BYTES;
+      if (imgOffset + byteLength > sliceEnd) {
+        throw new Error(
+          `Truncated RAS0 entry payload (${imgOffset + byteLength} > ${sliceEnd})`,
+        );
+      }
+      out.push({
+        assetHashHex: formatU64Hex(hashLo, hashHi),
+        mimeType: ras0MimeKindToString(mimeKind),
+        mimeKind,
+        flags,
+        byteOffset: imgOffset,
+        byteLength,
+        bytes: new Uint8Array(rawBuffer, imgOffset, byteLength),
+      });
+      const step = align8(XCF_RAS0_HEADER_BYTES + byteLength);
+      if (step <= 0) break;
+      cursor += step;
+    }
+  }
+  return out;
+}
+
 function parseHeadMeta(
   view: DataView,
   slice: XcfChunkSlice,
@@ -435,6 +697,7 @@ function parseHeadMeta(
     view.getUint32(o + 40, true),
     view.getUint32(o + 44, true),
   ];
+  const encoderVersionRaw = view.getUint16(o + 58, true);
   return {
     originF64Bits,
     head: {
@@ -451,6 +714,7 @@ function parseHeadMeta(
       layoutKind: view.getUint8(o + 55),
       psltscale: view.getUint8(o + 56),
       bgHint: view.getUint8(o + 57),
+      ...(encoderVersionRaw > 0 ? { encoderVersion: encoderVersionRaw } : {}),
     },
   };
 }
@@ -459,6 +723,7 @@ function parseLayoutsMeta(
   view: DataView,
   slices: readonly XcfChunkSlice[] | undefined,
   strPool: Uint8Array,
+  laymSlices?: readonly XcfChunkSlice[] | undefined,
 ): XcfLayoutMeta[] {
   if (!slices || slices.length === 0) return [];
   const out: XcfLayoutMeta[] = [];
@@ -482,9 +747,28 @@ function parseLayoutsMeta(
         isPaper: view.getUint8(o + 46) !== 0,
         flags,
         ucsIconOff: (flags & LAYOUT_FLAG_UCSICON_OFF) !== 0,
+        isActive: (flags & LAYOUT_FLAG_ACTIVE) !== 0,
       });
     }
   }
+
+  if (laymSlices && laymSlices.length > 0) {
+    let idx = 0;
+    for (const slice of laymSlices) {
+      const count = Math.floor(slice.byteLength / XCF_LAYM_RECORD_BYTES);
+      for (let i = 0; i < count && idx < out.length; i += 1, idx += 1) {
+        const o = slice.byteOffset + i * XCF_LAYM_RECORD_BYTES;
+        const handleLo = view.getUint32(o, true);
+        const handleHi = view.getUint32(o + 4, true);
+        const globalNameOff = view.getUint32(o + 8, true);
+        const globalNameLen = view.getUint32(o + 12, true);
+        const target = out[idx]!;
+        target.handleHex = formatHandleUpperHex(handleLo, handleHi);
+        target.globalName = readPoolString(strPool, globalNameOff, globalNameLen);
+      }
+    }
+  }
+
   return out;
 }
 
@@ -705,6 +989,8 @@ export interface ValidateAndIndexOptions {
   expectedOriginF64Bits?: readonly [number, number, number, number];
   /** Expected 16-char lowercase hex XXH3-64 checksum (`TIL0.etag_xxh3`) for tile lock validation. */
   expectedEtagXxh3?: string;
+  /** When `true`, skips building `WasmSnapPackBuilder` in Phase A so geometry returns immediately. */
+  skipSnapPack?: boolean;
 }
 
 /**
@@ -813,11 +1099,12 @@ export async function validateAndIndexXcf(
     }
   }
 
-  const layouts = parseLayoutsMeta(view, chunksByTag.LAY0, strPool);
+  const layouts = parseLayoutsMeta(view, chunksByTag.LAY0, strPool, chunksByTag.LAYM);
   const layers = parseLayersMeta(view, chunksByTag.LYR0, strPool);
   const viewports = parseViewportsMeta(view, chunksByTag.VPT0);
   const tiles = parseTilesMeta(view, chunksByTag.TIL0);
   const images = parseImagesMeta(view, chunksByTag.IMG0, strPool);
+  const inlineRasters = parseInlineRasters(view, rawBuffer, chunksByTag.RAS0);
   const searchRunsCount = sumChunkRecords(chunksByTag.SRH0, XCF_SRH0_RECORD_BYTES);
   const charBoxesCount = sumChunkRecords(chunksByTag.CHR0, XCF_CHR0_RECORD_BYTES);
 
@@ -880,7 +1167,7 @@ export async function validateAndIndexXcf(
   };
 
   const snapPackBuffer =
-    mode !== XCF_MODE_SEARCH_INDEX
+    mode !== XCF_MODE_SEARCH_INDEX && !options.skipSnapPack
       ? buildSnapPackFromChunks(rawBuffer, chunksByTag, chunkSize)
       : undefined;
 
@@ -899,6 +1186,8 @@ export async function validateAndIndexXcf(
     viewports,
     tiles,
     images,
+    ...(inlineRasters.length > 0 ? { inlineRasters } : {}),
+    ...(searchRunsCount > 0 ? { hasInlineSearch: true } : {}),
     searchRunsCount,
     charBoxesCount,
     counts,
@@ -908,10 +1197,128 @@ export async function validateAndIndexXcf(
   };
 }
 
+interface PendingSnapChunk {
+  kind: number;
+  bytes: Uint8Array;
+}
+
+interface PendingInlineSearch {
+  buffer: ArrayBuffer;
+  strSlice: XcfChunkSlice;
+  srhSlice: XcfChunkSlice;
+  chrSlice: XcfChunkSlice;
+}
+
 interface SceneCacheEntry {
   originF64Bits: [number, number, number, number];
   tileEtags: Map<number, string>;
   searchIndex: CompiledSearchIndex | null;
+  pendingSearch: PendingInlineSearch | null;
+  pendingSnapChunks: PendingSnapChunk[] | null;
+  chunkSize: number;
+}
+
+function extractPendingSnapChunks(
+  rawBuffer: ArrayBuffer,
+  chunksByTag: Partial<Record<XcfKnownTag, XcfChunkSlice[]>>,
+): PendingSnapChunk[] | null {
+  const specs: Array<[XcfKnownTag, number]> = [
+    ['LIN0', SNAP_CHUNK_LIN0],
+    ['SEG0', SNAP_CHUNK_SEG0],
+    ['ARC0', SNAP_CHUNK_ARC0],
+    ['RNG0', SNAP_CHUNK_RNG0],
+    ['RNL0', SNAP_CHUNK_RNL0],
+    ['RNV0', SNAP_CHUNK_RNV0],
+  ];
+  const out: PendingSnapChunk[] = [];
+  for (const [tag, kind] of specs) {
+    const slices = chunksByTag[tag];
+    if (!slices) continue;
+    for (const s of slices) {
+      if (s.byteLength <= 0) continue;
+      const copy = new Uint8Array(s.byteLength);
+      copy.set(new Uint8Array(rawBuffer, s.byteOffset, s.byteLength));
+      out.push({ kind, bytes: copy });
+    }
+  }
+  return out.length > 0 ? out : null;
+}
+
+function buildSnapPackFromPending(
+  chunks: readonly PendingSnapChunk[],
+  chunkSize: number,
+): ArrayBuffer {
+  const builder = new WasmSnapPackBuilder();
+  try {
+    for (const chunk of chunks) {
+      if (chunk.bytes.byteLength === 0) continue;
+      builder.begin_chunk(chunk.kind);
+      for (let off = 0; off < chunk.bytes.byteLength; off += chunkSize) {
+        const end = Math.min(off + chunkSize, chunk.bytes.byteLength);
+        builder.push_bytes(chunk.bytes.subarray(off, end));
+      }
+    }
+    const packBytes = builder.finish();
+    return ensureStandaloneJsArrayBuffer(packBytes);
+  } finally {
+    builder.free();
+  }
+}
+
+function extractPendingInlineSearch(payload: XcfIndexedPayload): PendingInlineSearch | null {
+  if (payload.searchRunsCount <= 0) return null;
+  const raw = new Uint8Array(payload.buffer);
+  const strSliceOrig = payload.chunkMap.STR0;
+  const srhSlices = payload.chunksByTag.SRH0 ?? [];
+  const chrSlices = payload.chunksByTag.CHR0 ?? [];
+  const strLen = strSliceOrig ? strSliceOrig.byteLength : 0;
+  let srhLen = 0;
+  for (const s of srhSlices) srhLen += s.byteLength;
+  let chrLen = 0;
+  for (const s of chrSlices) chrLen += s.byteLength;
+  if (srhLen === 0) return null;
+
+  const strAligned = align8(strLen);
+  const srhAligned = align8(srhLen);
+  const totalBytes = strAligned + srhAligned + chrLen;
+  const packed = new Uint8Array(totalBytes);
+
+  if (strSliceOrig && strLen > 0) {
+    packed.set(raw.subarray(strSliceOrig.byteOffset, strSliceOrig.byteOffset + strLen), 0);
+  }
+  let srhCursor = strAligned;
+  for (const s of srhSlices) {
+    packed.set(raw.subarray(s.byteOffset, s.byteOffset + s.byteLength), srhCursor);
+    srhCursor += s.byteLength;
+  }
+  let chrCursor = strAligned + srhAligned;
+  for (const s of chrSlices) {
+    packed.set(raw.subarray(s.byteOffset, s.byteOffset + s.byteLength), chrCursor);
+    chrCursor += s.byteLength;
+  }
+
+  return {
+    buffer: packed.buffer,
+    strSlice: { tag: 'STR0', byteOffset: 0, byteLength: strLen },
+    srhSlice: { tag: 'SRH0', byteOffset: strAligned, byteLength: srhLen },
+    chrSlice: { tag: 'CHR0', byteOffset: strAligned + srhAligned, byteLength: chrLen },
+  };
+}
+
+function compilePendingSearch(pending: PendingInlineSearch): CompiledSearchIndex {
+  const syntheticPayload = {
+    buffer: pending.buffer,
+    chunkMap: {
+      STR0: pending.strSlice,
+      SRH0: pending.srhSlice,
+      CHR0: pending.chrSlice,
+    },
+    chunksByTag: {
+      SRH0: [pending.srhSlice],
+      CHR0: [pending.chrSlice],
+    },
+  } as unknown as XcfIndexedPayload;
+  return new CompiledSearchIndex(syntheticPayload);
 }
 
 /**
@@ -926,11 +1333,14 @@ export class WorkerSceneRegistry {
     sceneKey: string,
     buffer: ArrayBuffer,
     chunkSize?: number,
+    options?: { deferBackground?: boolean },
   ): Promise<XcfIndexedPayload> {
-    const payload = await validateAndIndexXcf(
-      buffer,
-      chunkSize !== undefined ? { chunkSize } : {},
-    );
+    const deferBackground = Boolean(options?.deferBackground);
+    const resolvedChunkSize = Math.max(256, chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES);
+    const payload = await validateAndIndexXcf(buffer, {
+      chunkSize: resolvedChunkSize,
+      skipSnapPack: deferBackground,
+    });
     if (
       payload.mode !== XCF_MODE_COMPACT &&
       payload.mode !== XCF_MODE_PROGRESSIVE_LOD0
@@ -943,12 +1353,45 @@ export class WorkerSceneRegistry {
     for (const t of payload.tiles) {
       tileEtags.set(t.tileId, t.etagXxh3Hex);
     }
+    const pendingSearch = extractPendingInlineSearch(payload);
+    const pendingSnapChunks = deferBackground
+      ? extractPendingSnapChunks(payload.buffer, payload.chunksByTag)
+      : null;
+
     this.scenes.set(sceneKey, {
       originF64Bits: payload.originF64Bits,
       tileEtags,
       searchIndex: null,
+      pendingSearch,
+      pendingSnapChunks,
+      chunkSize: resolvedChunkSize,
     });
     return payload;
+  }
+
+  /**
+   * Phase-B background hydration: builds deferred `WasmSnapPackBuilder` and compiles inline
+   * `SRH0`/`CHR0` `CompiledSearchIndex` without blocking Phase-A geometry paint.
+   */
+  async hydrateSceneBackground(sceneKey: string): Promise<SceneBackgroundHydrationResult> {
+    await ensureCoreInitialized();
+    const entry = this.scenes.get(sceneKey);
+    if (!entry) {
+      return {};
+    }
+    const result: SceneBackgroundHydrationResult = {};
+    if (entry.pendingSnapChunks) {
+      const snapChunks = entry.pendingSnapChunks;
+      entry.pendingSnapChunks = null;
+      result.snapPackBuffer = buildSnapPackFromPending(snapChunks, entry.chunkSize);
+    }
+    if (entry.pendingSearch && !entry.searchIndex) {
+      const pending = entry.pendingSearch;
+      entry.pendingSearch = null;
+      entry.searchIndex = compilePendingSearch(pending);
+      result.searchSummary = entry.searchIndex.getSummary();
+    }
+    return result;
   }
 
   async mountTile(
@@ -1012,11 +1455,15 @@ export class WorkerSceneRegistry {
     const compiled = new CompiledSearchIndex(payload);
     if (existing) {
       existing.searchIndex = compiled;
+      existing.pendingSearch = null;
     } else {
       this.scenes.set(sceneKey, {
         originF64Bits: payload.originF64Bits,
         tileEtags: new Map(),
         searchIndex: compiled,
+        pendingSearch: null,
+        pendingSnapChunks: null,
+        chunkSize: Math.max(256, chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES),
       });
     }
     return compiled.getSummary();
@@ -1028,14 +1475,23 @@ export class WorkerSceneRegistry {
     options?: TextSearchOptions,
   ): TextSearchMatch[] {
     const entry = this.scenes.get(sceneKey);
-    if (!entry || !entry.searchIndex) {
+    if (!entry) {
+      return [];
+    }
+    if (!entry.searchIndex && entry.pendingSearch) {
+      const pending = entry.pendingSearch;
+      entry.pendingSearch = null;
+      entry.searchIndex = compilePendingSearch(pending);
+    }
+    if (!entry.searchIndex) {
       return [];
     }
     return entry.searchIndex.search(query, options);
   }
 
   hasSearchIndex(sceneKey: string): boolean {
-    return Boolean(this.scenes.get(sceneKey)?.searchIndex);
+    const entry = this.scenes.get(sceneKey);
+    return Boolean(entry && (entry.searchIndex || entry.pendingSearch));
   }
 
   evictScene(sceneKey: string): void {
@@ -1109,6 +1565,8 @@ export class XcfWorkerBridge {
             job.resolve(msg.summary);
           } else if (msg.kind === 'searchMatches') {
             job.resolve(msg.matches);
+          } else if (msg.kind === 'hydrateBackground') {
+            job.resolve(msg.result);
           } else {
             job.resolve(undefined);
           }
@@ -1236,9 +1694,14 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
   private readonly trackedScenes = new Set<string>();
   private readonly scenesWithSearch = new Set<string>();
 
-  async mountScene(sceneKey: string, buffer: ArrayBuffer): Promise<XcfIndexedPayload> {
+  async mountScene(
+    sceneKey: string,
+    buffer: ArrayBuffer,
+    options?: { deferBackground?: boolean },
+  ): Promise<XcfIndexedPayload> {
     this.assertActive();
     this.assertTransferableBuffer(buffer);
+    const deferBackground = Boolean(options?.deferBackground);
 
     const worker = this.ensureWorker();
     const payload = worker
@@ -1250,14 +1713,41 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
             sceneKey,
             buffer,
             chunkSize: this.chunkSize,
+            ...(deferBackground ? { deferBackground: true } : {}),
           }),
           [buffer],
         )
-      : await this.localRegistry.mountScene(sceneKey, buffer, this.chunkSize);
+      : await this.localRegistry.mountScene(sceneKey, buffer, this.chunkSize, {
+          deferBackground,
+        });
 
     this.trackedScenes.add(sceneKey);
-    this.scenesWithSearch.delete(sceneKey);
+    if (payload.hasInlineSearch) {
+      this.scenesWithSearch.add(sceneKey);
+    } else {
+      this.scenesWithSearch.delete(sceneKey);
+    }
     return payload;
+  }
+
+  /**
+   * Phase-B background hydration: builds deferred SnapPack and compiles inline `SRH0`/`CHR0`
+   * inside the Worker after Phase-A geometry paint.
+   */
+  async hydrateSceneBackground(sceneKey: string): Promise<SceneBackgroundHydrationResult> {
+    this.assertActive();
+    const worker = this.ensureWorker();
+    const result = worker
+      ? await this.postWorkerRequest<SceneBackgroundHydrationResult>(worker, (id) => ({
+          id,
+          type: 'hydrateSceneBackground',
+          sceneKey,
+        }))
+      : await this.localRegistry.hydrateSceneBackground(sceneKey);
+    if (result.searchSummary && result.searchSummary.runCount > 0) {
+      this.scenesWithSearch.add(sceneKey);
+    }
+    return result;
   }
 
   async mountTile(

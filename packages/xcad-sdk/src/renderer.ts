@@ -1470,10 +1470,13 @@ export class SceneGpuResident implements GpuResidentHandle {
     return didRebucket;
   }
 
-  /** Uploads a decoded `ImageBitmap` / pixel source into an `RGBA8` texture keyed by `assetHashHex`. */
+  /** Uploads a decoded `ImageBitmap` / `HTMLImageElement` / pixel source into an `RGBA8` texture keyed by `assetHashHex`. */
   uploadImageTexture(
     assetHashHex: string,
-    source: ImageBitmap | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
+    source:
+      | ImageBitmap
+      | HTMLImageElement
+      | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
   ): void {
     if (this.disposed || !this.resident || !assetHashHex) return;
     const gl = this.ctx.gl;
@@ -1496,8 +1499,10 @@ export class SceneGpuResident implements GpuResidentHandle {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
-    const width = source.width;
-    const height = source.height;
+    const isHtmlImage =
+      typeof HTMLImageElement !== 'undefined' && source instanceof HTMLImageElement;
+    const width = isHtmlImage ? source.naturalWidth || source.width : source.width;
+    const height = isHtmlImage ? source.naturalHeight || source.height : source.height;
     if ('data' in source) {
       gl.texImage2D(
         gl.TEXTURE_2D,
@@ -1511,14 +1516,23 @@ export class SceneGpuResident implements GpuResidentHandle {
         source.data,
       );
     } else {
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA8,
-        gl.RGBA ?? 0x1908,
-        gl.UNSIGNED_BYTE,
-        source,
-      );
+      if (isHtmlImage && gl.UNPACK_FLIP_Y_WEBGL !== undefined) {
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+      }
+      try {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA8,
+          gl.RGBA ?? 0x1908,
+          gl.UNSIGNED_BYTE,
+          source,
+        );
+      } finally {
+        if (isHtmlImage && gl.UNPACK_FLIP_Y_WEBGL !== undefined) {
+          gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+        }
+      }
     }
     gl.bindTexture(gl.TEXTURE_2D, null);
 
@@ -2034,7 +2048,10 @@ export class XCadWebGL2Renderer {
 
   uploadImageTexture(
     assetHashHex: string,
-    source: ImageBitmap | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
+    source:
+      | ImageBitmap
+      | HTMLImageElement
+      | { width: number; height: number; data: Uint8Array | Uint8ClampedArray },
     sceneKey?: string,
   ): void {
     const target = sceneKey ? this.ownedScenes.get(sceneKey) : this.activeScene;

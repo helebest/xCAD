@@ -37,7 +37,9 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
     }
 
     if (req.type === 'mountScene') {
-      const payload = await registry.mountScene(req.sceneKey, req.buffer, req.chunkSize);
+      const payload = await registry.mountScene(req.sceneKey, req.buffer, req.chunkSize, {
+        ...(req.deferBackground ? { deferBackground: true } : {}),
+      });
       const response: WorkerResponse = {
         id: req.id,
         ok: true,
@@ -47,6 +49,22 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const transfer: Transferable[] = [payload.buffer];
       if (payload.snapPackBuffer) {
         transfer.push(payload.snapPackBuffer);
+      }
+      workerScope.postMessage(response, transfer);
+      return;
+    }
+
+    if (req.type === 'hydrateSceneBackground') {
+      const result = await registry.hydrateSceneBackground(req.sceneKey);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'hydrateBackground',
+        result,
+      };
+      const transfer: Transferable[] = [];
+      if (result.snapPackBuffer) {
+        transfer.push(result.snapPackBuffer);
       }
       workerScope.postMessage(response, transfer);
       return;
