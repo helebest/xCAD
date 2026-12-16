@@ -1,13 +1,236 @@
 use crate::AppState;
 use axum::{
-    body::Body,
+    body::{Body, Bytes},
     extract::State,
-    http::{header, HeaderName, HeaderValue, Method, Request, StatusCode},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
     response::{IntoResponse, Response},
 };
+use flate2::{write::GzEncoder, Compression};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+use xxhash_rust::xxh3::xxh3_64;
 
 const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
+const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+
+#[derive(Clone)]
+struct CachedSdkBundle {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+    raw_bytes: Bytes,
+    raw_etag: String,
+    gzip_bytes: Option<Bytes>,
+    gzip_etag: String,
+}
+
+static SDK_BUNDLE_CACHE: OnceLock<Mutex<Option<CachedSdkBundle>>> = OnceLock::new();
+
+fn load_cached_sdk_bundle(path: PathBuf) -> Option<CachedSdkBundle> {
+    let meta = std::fs::metadata(&path).ok()?;
+    let modified = meta.modified().ok();
+    let len = meta.len();
+
+    let cache = SDK_BUNDLE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.path == path && entry.modified == modified && entry.len == len {
+                return Some(entry.clone());
+            }
+        }
+    }
+
+    let raw = std::fs::read(&path).ok()?;
+    let hash = xxh3_64(&raw);
+    let raw_etag = format!("\"xcad-sdk-{hash:016x}\"");
+    let gzip_etag = format!("\"xcad-sdk-{hash:016x}-gzip\"");
+    let gzip_bytes = {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        if enc.write_all(&raw).is_ok() {
+            enc.finish().ok().map(Bytes::from)
+        } else {
+            None
+        }
+    };
+
+    let bundle = CachedSdkBundle {
+        path,
+        modified,
+        len,
+        raw_bytes: Bytes::from(raw),
+        raw_etag,
+        gzip_bytes,
+        gzip_etag,
+    };
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(bundle.clone());
+    }
+    Some(bundle)
+}
+
+/// Resolves the standalone single-file `XCadSDK.js` UMD bundle path in priority order:
+/// 1. Explicit `XCAD_SDK_UMD_PATH` override (when configured and existing as a file)
+/// 2. `<static_dir>/statics/XCadSDK.js` (when `static_dir` is configured and the file exists)
+/// 3. Workspace `<base_dir>/packages/xcad-sdk/dist/umd/XCadSDK.js`
+#[must_use]
+pub fn resolve_sdk_umd_path(
+    explicit_path: Option<&Path>,
+    static_root: Option<&Path>,
+    base_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(p) = explicit_path {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(root) = static_root {
+        let candidate = root.join("statics").join("XCadSDK.js");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    let workspace_candidate = base_dir
+        .join("packages")
+        .join("xcad-sdk")
+        .join("dist")
+        .join("umd")
+        .join("XCadSDK.js");
+    if workspace_candidate.is_file() {
+        return Some(workspace_candidate);
+    }
+    None
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|item| {
+        let mut parts = item.trim().split(';');
+        let enc = parts.next().unwrap_or("").trim();
+        if !enc.eq_ignore_ascii_case("gzip") {
+            return false;
+        }
+        // Reject explicit q=0 opt-out.
+        for param in parts {
+            let trimmed = param.trim();
+            if let Some(q) = trimmed
+                .strip_prefix("q=")
+                .or_else(|| trimmed.strip_prefix("Q="))
+            {
+                if q.trim().parse::<f32>().ok().is_some_and(|v| v <= 0.0) {
+                    return false;
+                }
+            }
+        }
+        true
+    })
+}
+
+fn etag_matches_if_none_match(headers: &HeaderMap, quoted_etag: &str) -> bool {
+    let Some(raw) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    raw.split(',').any(|tok| {
+        let t = tok.trim();
+        t == "*" || t == quoted_etag || t.strip_prefix("W/") == Some(quoted_etag)
+    })
+}
+
+/// Serves `GET` / `HEAD` `/statics/XCadSDK.js` for cross-origin `<script>` embedding.
+///
+/// Exempt from `Authorization: Bearer` even in `XCAD_AUTH_MODE=bearer` because browser `<script>`
+/// tags cannot attach custom auth headers. Supports `ETag` (`304 Not Modified`), optional `gzip`
+/// compression, and `Cross-Origin-Resource-Policy: cross-origin` (+ CORS `*` via `cors_layer`).
+pub(crate) async fn serve_standalone_sdk_handler(
+    State(state): State<AppState>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    if method != Method::GET && method != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let is_head = method == Method::HEAD;
+    let use_gzip = accepts_gzip(&headers);
+    let explicit_sdk = state.sdk_umd_path.clone();
+    let static_root = state.static_root.clone();
+
+    let resolved_bundle = tokio::task::spawn_blocking(move || -> Option<CachedSdkBundle> {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let path = resolve_sdk_umd_path(
+            explicit_sdk.as_deref().map(PathBuf::as_path),
+            static_root.as_deref().map(PathBuf::as_path),
+            &cwd,
+        )
+        .or_else(|| {
+            let manifest_workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+            resolve_sdk_umd_path(None, None, &manifest_workspace)
+        })?;
+        load_cached_sdk_bundle(path)
+    })
+    .await;
+
+    let bundle = match resolved_bundle {
+        Ok(Some(bundle)) => bundle,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    // RFC 9110 §8.8.3.3: distinct strong ETags for identity vs gzip representations.
+    let (encoded_gzip, quoted_etag, payload) = match (use_gzip, bundle.gzip_bytes) {
+        (true, Some(gz)) => (true, bundle.gzip_etag.as_str(), gz),
+        _ => (false, bundle.raw_etag.as_str(), bundle.raw_bytes),
+    };
+
+    if etag_matches_if_none_match(&headers, quoted_etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        if let Ok(v) = HeaderValue::from_str(quoted_etag) {
+            resp.headers_mut().insert(header::ETAG, v);
+        }
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=300"),
+        );
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp.headers_mut()
+            .insert(CORP_HEADER, HeaderValue::from_static("cross-origin"));
+        return resp;
+    }
+
+    let content_len = payload.len();
+    let body = if is_head {
+        Body::empty()
+    } else {
+        Body::from(payload)
+    };
+
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/javascript; charset=utf-8",
+        )
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .header(header::VARY, "Accept-Encoding")
+        .header(CORP_HEADER, "cross-origin")
+        .header(header::CONTENT_LENGTH, content_len.to_string())
+        .header(header::ETAG, quoted_etag);
+    if encoded_gzip {
+        builder = builder.header(header::CONTENT_ENCODING, "gzip");
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
 
 /// Resolves the static frontend directory from `XCAD_STATIC_DIR` (if set and non-empty),
 /// falling back to `<base_dir>/web-dist` when that directory exists (`S-01`).

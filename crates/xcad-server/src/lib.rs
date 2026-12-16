@@ -123,6 +123,8 @@ pub struct ServerConfig {
     pub embed_allowed_origins: Vec<String>,
     /// Optional static frontend bundle directory (`XCAD_STATIC_DIR` or `./web-dist`, `S-01`).
     pub static_dir: Option<PathBuf>,
+    /// Optional explicit path to single-file standalone `XCadSDK.js` UMD bundle (`XCAD_SDK_UMD_PATH`).
+    pub sdk_umd_path: Option<PathBuf>,
     /// Outbound webhook SSRF policy for `/openapi/v1/conversions` `notifyUrl`.
     pub ssrf_policy: ssrf::SsrfPolicy,
 }
@@ -140,6 +142,7 @@ impl ServerConfig {
             watermark_force: false,
             embed_allowed_origins: Vec::new(),
             static_dir: None,
+            sdk_umd_path: None,
             ssrf_policy: ssrf::SsrfPolicy::default(),
         }
     }
@@ -258,6 +261,7 @@ pub struct AppState {
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
     pub static_root: Option<Arc<PathBuf>>,
+    pub sdk_umd_path: Option<Arc<PathBuf>>,
     pub ssrf_policy: Arc<ssrf::SsrfPolicy>,
     in_flight_tile_batches: InFlightTileBatchMap,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -284,6 +288,7 @@ impl AppState {
             Some(dir) if dir.is_dir() => std::fs::canonicalize(&dir).ok().map(Arc::new),
             _ => None,
         };
+        let sdk_umd_path = config.sdk_umd_path.map(Arc::new);
 
         let state = Self {
             repo,
@@ -299,6 +304,7 @@ impl AppState {
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(embed_allowed_origins),
             static_root,
+            sdk_umd_path,
             ssrf_policy: Arc::new(config.ssrf_policy),
             in_flight_tile_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clock: Arc::new(now_unix_secs),
@@ -3878,6 +3884,11 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         .route(
             "/api/v1/drawings/{doc_id}/layouts/{layout_id}/search.xcf",
             get(get_search_xcf_handler),
+        )
+        .route(
+            "/statics/XCadSDK.js",
+            get(static_host::serve_standalone_sdk_handler)
+                .head(static_host::serve_standalone_sdk_handler),
         );
     let router = openapi::mount_openapi_routes(router);
     let router = if state.static_root.is_some() {

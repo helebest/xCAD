@@ -57,6 +57,8 @@ export interface ProgramInfo {
 export interface SharedGpuContextOptions {
   preserveDrawingBuffer?: boolean;
   fontFamily?: string;
+  /** When `true`, calls `WEBGL_lose_context.loseContext()` after freeing all GL handles on `dispose()`. */
+  loseContextOnDispose?: boolean;
   onGlyphAtlasInvalidated?: () => void;
   onSharedBytesChanged?: (key: string, bytes: number) => void;
 }
@@ -128,6 +130,7 @@ export class SharedGpuContext {
   readonly gl: WebGL2RenderingContext;
   readonly canvas: HTMLCanvasElement | null;
   private readonly fontFamily: string | undefined;
+  private readonly loseContextOnDispose: boolean;
   private disposed = false;
   private contextLost = false;
   private contextGeneration = 1;
@@ -230,6 +233,7 @@ export class SharedGpuContext {
     }
 
     this.fontFamily = options.fontFamily;
+    this.loseContextOnDispose = Boolean(options.loseContextOnDispose);
     if (options.onGlyphAtlasInvalidated) {
       this.atlasInvalidatedListeners.add(options.onGlyphAtlasInvalidated);
     }
@@ -1275,6 +1279,17 @@ export class SharedGpuContext {
     this.contextRestoredListeners.clear();
     this.atlasInvalidatedListeners.clear();
     this.sharedBytesCallbacks.clear();
+
+    if (this.loseContextOnDispose && typeof gl.getExtension === 'function') {
+      try {
+        const loseExt = gl.getExtension('WEBGL_lose_context') as
+          | { loseContext?: () => void }
+          | null;
+        loseExt?.loseContext?.();
+      } catch {
+        // Ignore if context is already lost.
+      }
+    }
   }
 
   destroy(): void {

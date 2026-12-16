@@ -196,6 +196,7 @@ export interface RendererOptions {
   lineweightScale?: number;
   showText?: boolean;
   preserveDrawingBuffer?: boolean;
+  loseContextOnDispose?: boolean;
   fontFamily?: string;
   sharedContext?: SharedGpuContext;
   resourcePool?: GpuResourcePool;

@@ -112,6 +112,34 @@ export * from './watermark.js';
 export * from './capture.js';
 export * from './embed-bridge.js';
 export * from './ucs-icon.js';
+export { XCadSDK, STANDALONE_SDK_VERSION } from './standalone/xcad-sdk.js';
+export { XCAD_SDK_SCOPED_CSS, ensureSdkStylesInjected } from './standalone/styles.js';
+export { XCadSdkHud, isToolbarGroupHidden, isToolbarItemHidden } from './standalone/hud.js';
+export { XCadSdkTips } from './standalone/tips.js';
+export { getSdkStrings, type XCadSdkStrings } from './standalone/i18n.js';
+export type {
+  XCadAnnotationChangeEvent,
+  XCadBackgroundMode,
+  XCadChangeLayoutEvent,
+  XCadCommandTriggerEvent,
+  XCadLayerInfo,
+  XCadLayoutInfo,
+  XCadMeasureResultEvent,
+  XCadMeasureToolKind,
+  XCadMeasuresController,
+  XCadRenderOptions,
+  XCadRenderSource,
+  XCadSdkEventListener,
+  XCadSdkEventMap,
+  XCadSdkEventName,
+  XCadSdkLanguage,
+  XCadSdkOptions,
+  XCadSwitchLayerEvent,
+  XCadTipsApi,
+  XCadToolbarGroupKey,
+  XCadToolbarHideItems,
+  XCadZoomEvent,
+} from './standalone/types.js';
 export { CadCamera } from './camera.js';
 export {
   ASCII_ADVANCE_PER_MILLE,

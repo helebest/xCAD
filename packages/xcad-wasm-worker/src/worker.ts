@@ -1,4 +1,4 @@
-import { WorkerSceneRegistry, validateAndIndexXcf } from './index.js';
+import { WorkerSceneRegistry, initCoreFromWasmModule, validateAndIndexXcf } from './index.js';
 import type { WorkerRequest, WorkerResponse } from './xcf-types.js';
 
 interface DedicatedWorkerScopeLike {
@@ -16,6 +16,17 @@ workerScope.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   }
 
   try {
+    if (req.type === 'initWasmModule') {
+      await initCoreFromWasmModule(req.module);
+      const response: WorkerResponse = {
+        id: req.id,
+        ok: true,
+        kind: 'wasmInitialized',
+      };
+      workerScope.postMessage(response);
+      return;
+    }
+
     if (req.type === 'index') {
       const payload = await validateAndIndexXcf(req.buffer, {
         ...(req.chunkSize !== undefined ? { chunkSize: req.chunkSize } : {}),

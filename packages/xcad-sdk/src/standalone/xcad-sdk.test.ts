@@ -1,0 +1,848 @@
+import { deflateSync } from 'node:zlib';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  LAYER_FLAG_VISIBLE,
+  LAYOUT_FLAG_ACTIVE,
+  XCF_HEADER_BYTES,
+  XCF_LAY0_RECORD_BYTES,
+  XCF_LAYM_RECORD_BYTES,
+  XCF_LIN0_RECORD_BYTES,
+  XCF_LYR0_RECORD_BYTES,
+  XCF_MAX_DRAW_ORDER,
+  XCF_MODE_COMPACT,
+  computeXcfRawChecksumParts,
+} from 'xcad-wasm-worker';
+import {
+  SharedGpuContext,
+  XCAD_SDK_SCOPED_CSS,
+  XCadSDK,
+  isToolbarGroupHidden,
+  isToolbarItemHidden,
+} from '../index.js';
+
+function align8(n: number): number {
+  return (n + 7) & ~7;
+}
+
+function pushChunk(chunks: Uint8Array[], tag: string, payload: Uint8Array): void {
+  const padded = align8(payload.byteLength);
+  const b = new Uint8Array(8 + padded);
+  for (let i = 0; i < 4; i += 1) b[i] = tag.charCodeAt(i);
+  new DataView(b.buffer).setUint32(4, payload.byteLength, true);
+  b.set(payload, 8);
+  chunks.push(b);
+}
+
+async function buildMultiLayoutCompactXcf(activeIndex: 0 | 1): Promise<ArrayBuffer> {
+  const enc = new TextEncoder();
+  const strParts: Uint8Array[] = [];
+  let strLen = 0;
+  const pushStr = (s: string): [number, number] => {
+    const b = enc.encode(s);
+    const off = strLen;
+    strParts.push(b);
+    strLen += b.byteLength;
+    return [off, b.byteLength];
+  };
+
+  const [lyr0Off, lyr0Len] = pushStr('0');
+  const [lyr1Off, lyr1Len] = pushStr('WALL');
+  const [lay0Off, lay0Len] = pushStr('Model');
+  const [lay0GlobalOff, lay0GlobalLen] = pushStr('*Model_Space');
+  const [lay1Off, lay1Len] = pushStr('布局1');
+  const [lay1GlobalOff, lay1GlobalLen] = pushStr('*Paper_Space');
+
+  const strPool = new Uint8Array(strLen);
+  let sp = 0;
+  for (const p of strParts) {
+    strPool.set(p, sp);
+    sp += p.byteLength;
+  }
+
+  const head = new Uint8Array(64);
+  const hdv = new DataView(head.buffer);
+  hdv.setFloat64(0, 0, true);
+  hdv.setFloat64(8, 0, true);
+  hdv.setFloat64(16, 100, true);
+  hdv.setFloat64(24, 100, true);
+  hdv.setFloat32(48, 1.0, true);
+  hdv.setUint16(52, 4, true);
+  hdv.setUint8(54, 1);
+  hdv.setUint8(55, activeIndex === 1 ? 1 : 0);
+  hdv.setUint16(58, 3, true); // encoderVersion = 3
+
+  const lay0 = new Uint8Array(2 * XCF_LAY0_RECORD_BYTES);
+  const layDv = new DataView(lay0.buffer);
+  layDv.setUint32(32, lay0Off, true);
+  layDv.setUint32(36, lay0Len, true);
+  layDv.setUint32(40, 1, true);
+  layDv.setUint16(44, 0, true);
+  lay0[46] = 0;
+  lay0[47] = activeIndex === 0 ? LAYOUT_FLAG_ACTIVE : 0;
+
+  const l1 = XCF_LAY0_RECORD_BYTES;
+  layDv.setUint32(l1 + 32, lay1Off, true);
+  layDv.setUint32(l1 + 36, lay1Len, true);
+  layDv.setUint32(l1 + 40, 1, true);
+  layDv.setUint16(l1 + 44, 1, true);
+  lay0[l1 + 46] = 1;
+  lay0[l1 + 47] = activeIndex === 1 ? LAYOUT_FLAG_ACTIVE : 0;
+
+  const laym = new Uint8Array(2 * XCF_LAYM_RECORD_BYTES);
+  const laymDv = new DataView(laym.buffer);
+  laymDv.setBigUint64(0, 0x1fn, true);
+  laymDv.setUint32(8, lay0GlobalOff, true);
+  laymDv.setUint32(12, lay0GlobalLen, true);
+  laymDv.setBigUint64(16, 0x1a2bn, true);
+  laymDv.setUint32(24, lay1GlobalOff, true);
+  laymDv.setUint32(28, lay1GlobalLen, true);
+
+  const lyr = new Uint8Array(2 * XCF_LYR0_RECORD_BYTES);
+  const lyrDv = new DataView(lyr.buffer);
+  lyrDv.setUint32(0, lyr0Off, true);
+  lyrDv.setUint32(4, lyr0Len, true);
+  lyr[12] = 255;
+  lyr[13] = 255;
+  lyr[14] = 255;
+  lyr[15] = 255;
+  lyrDv.setUint16(16, 0, true);
+  lyrDv.setUint16(18, LAYER_FLAG_VISIBLE, true);
+
+  const b1 = XCF_LYR0_RECORD_BYTES;
+  lyrDv.setUint32(b1, lyr1Off, true);
+  lyrDv.setUint32(b1 + 4, lyr1Len, true);
+  lyr[b1 + 12] = 255;
+  lyr[b1 + 13] = 0;
+  lyr[b1 + 14] = 0;
+  lyr[b1 + 15] = 255;
+  lyrDv.setUint16(b1 + 16, 1, true);
+  lyrDv.setUint16(b1 + 18, LAYER_FLAG_VISIBLE, true);
+
+  const lin = new Uint8Array(XCF_LIN0_RECORD_BYTES);
+  const linDv = new DataView(lin.buffer);
+  linDv.setFloat32(0, 0, true);
+  linDv.setFloat32(4, 0, true);
+  linDv.setFloat32(8, 80, true);
+  linDv.setFloat32(12, 40, true);
+  lin[16] = 255;
+  lin[17] = 255;
+  lin[18] = 255;
+  lin[19] = 255;
+  linDv.setUint16(20, 0, true);
+  linDv.setUint32(24, 1 & XCF_MAX_DRAW_ORDER, true);
+
+  const chunks: Uint8Array[] = [];
+  pushChunk(chunks, 'HEAD', head);
+  pushChunk(chunks, 'STR0', strPool);
+  pushChunk(chunks, 'LAY0', lay0);
+  pushChunk(chunks, 'LAYM', laym);
+  pushChunk(chunks, 'LYR0', lyr);
+  pushChunk(chunks, 'LIN0', lin);
+
+  const rawLen = chunks.reduce((s, c) => s + c.byteLength, 0);
+  const raw = new Uint8Array(rawLen);
+  let off = 0;
+  for (const c of chunks) {
+    raw.set(c, off);
+    off += c.byteLength;
+  }
+  const hdr = new Uint8Array(XCF_HEADER_BYTES);
+  hdr[0] = 'X'.charCodeAt(0);
+  hdr[1] = 'C'.charCodeAt(0);
+  hdr[2] = 'F'.charCodeAt(0);
+  hdr[3] = '1'.charCodeAt(0);
+  const dv = new DataView(hdr.buffer);
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, (XCF_MODE_COMPACT & 0x0f) | (1 << 4), true);
+  dv.setUint32(8, chunks.length, true);
+  dv.setUint32(12, rawLen, true);
+  const [lo, hi] = await computeXcfRawChecksumParts(hdr, raw);
+  dv.setUint32(16, lo, true);
+  dv.setUint32(20, hi, true);
+  const body = new Uint8Array(deflateSync(raw));
+  const frame = new Uint8Array(XCF_HEADER_BYTES + body.byteLength);
+  frame.set(hdr, 0);
+  frame.set(body, XCF_HEADER_BYTES);
+  return frame.buffer;
+}
+
+function createMockGlTracker() {
+  const live = { programs: 0, vaos: 0, buffers: 0, fbos: 0, renderbuffers: 0, textures: 0 };
+  let loseContextCount = 0;
+  let liveAtLoseContext = -1;
+
+  const gl = {
+    VERTEX_SHADER: 0x8b31,
+    FRAGMENT_SHADER: 0x8b30,
+    COMPILE_STATUS: 0x8b81,
+    LINK_STATUS: 0x8b82,
+    INVALID_INDEX: 0xffffffff,
+    MAX_SAMPLES: 0x8d57,
+    MAX_ARRAY_TEXTURE_LAYERS: 0x88ff,
+    MAX_RENDERBUFFER_SIZE: 0x84e8,
+    ARRAY_BUFFER: 0x8892,
+    UNIFORM_BUFFER: 0x8a11,
+    STATIC_DRAW: 0x88e4,
+    DYNAMIC_DRAW: 0x88e8,
+    FLOAT: 0x1406,
+    UNSIGNED_BYTE: 0x1401,
+    UNSIGNED_INT: 0x1405,
+    FRAMEBUFFER: 0x8d40,
+    READ_FRAMEBUFFER: 0x8ca8,
+    DRAW_FRAMEBUFFER: 0x8ca9,
+    RENDERBUFFER: 0x8d41,
+    RGBA8: 0x8058,
+    RGBA: 0x1908,
+    DEPTH24_STENCIL8: 0x88f0,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    DEPTH_STENCIL_ATTACHMENT: 0x821a,
+    TEXTURE_2D: 0x0de1,
+    TEXTURE_2D_ARRAY: 0x8c1a,
+    TEXTURE0: 0x84c0,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    TEXTURE_MIN_FILTER: 0x2801,
+    TEXTURE_MAG_FILTER: 0x2800,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    LINEAR: 0x2601,
+    NEAREST: 0x2600,
+    CLAMP_TO_EDGE: 0x812f,
+    R8: 0x8229,
+    RED: 0x1903,
+    SCISSOR_TEST: 0x0c11,
+    STENCIL_TEST: 0x0b90,
+    DEPTH_TEST: 0x0b71,
+    BLEND: 0x0be2,
+    LEQUAL: 0x0203,
+    ALWAYS: 0x0207,
+    EQUAL: 0x0202,
+    KEEP: 0x1e00,
+    INVERT: 0x150a,
+    SRC_ALPHA: 0x0302,
+    ONE_MINUS_SRC_ALPHA: 0x0303,
+    ONE: 1,
+    POINTS: 0x0000,
+    LINES: 0x0001,
+    TRIANGLES: 0x0004,
+    TRIANGLE_FAN: 0x0006,
+    COLOR_BUFFER_BIT: 0x4000,
+    DEPTH_BUFFER_BIT: 0x0100,
+    STENCIL_BUFFER_BIT: 0x0400,
+    getParameter(p: number) {
+      if (p === 0x8d57) return 4;
+      if (p === 0x88ff) return 256;
+      if (p === 0x84e8) return 4096;
+      return 0;
+    },
+    createShader: () => ({}),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => '',
+    deleteShader: () => {},
+    createProgram: () => {
+      live.programs += 1;
+      return {};
+    },
+    attachShader: () => {},
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => '',
+    deleteProgram: () => {
+      live.programs -= 1;
+    },
+    getUniformBlockIndex: () => 0,
+    uniformBlockBinding: () => {},
+    getUniformLocation: () => ({}),
+    createBuffer: () => {
+      live.buffers += 1;
+      return {};
+    },
+    deleteBuffer: () => {
+      live.buffers -= 1;
+    },
+    bindBuffer: () => {},
+    bindBufferBase: () => {},
+    bufferData: () => {},
+    bufferSubData: () => {},
+    createVertexArray: () => {
+      live.vaos += 1;
+      return {};
+    },
+    deleteVertexArray: () => {
+      live.vaos -= 1;
+    },
+    bindVertexArray: () => {},
+    enableVertexAttribArray: () => {},
+    vertexAttribPointer: () => {},
+    vertexAttribIPointer: () => {},
+    vertexAttribDivisor: () => {},
+    createFramebuffer: () => {
+      live.fbos += 1;
+      return {};
+    },
+    deleteFramebuffer: () => {
+      live.fbos -= 1;
+    },
+    bindFramebuffer: () => {},
+    framebufferRenderbuffer: () => {},
+    framebufferTexture2D: () => {},
+    createRenderbuffer: () => {
+      live.renderbuffers += 1;
+      return {};
+    },
+    deleteRenderbuffer: () => {
+      live.renderbuffers -= 1;
+    },
+    bindRenderbuffer: () => {},
+    renderbufferStorageMultisample: () => {},
+    renderbufferStorage: () => {},
+    createTexture: () => {
+      live.textures += 1;
+      return {};
+    },
+    deleteTexture: () => {
+      live.textures -= 1;
+    },
+    activeTexture: () => {},
+    bindTexture: () => {},
+    pixelStorei: () => {},
+    texParameteri: () => {},
+    texImage2D: () => {},
+    texSubImage2D: () => {},
+    texImage3D: () => {},
+    texSubImage3D: () => {},
+    readPixels: () => {},
+    viewport: () => {},
+    scissor: () => {},
+    enable: () => {},
+    disable: () => {},
+    colorMask: () => {},
+    depthMask: () => {},
+    depthFunc: () => {},
+    stencilMask: () => {},
+    stencilFunc: () => {},
+    stencilOp: () => {},
+    blendFunc: () => {},
+    blendFuncSeparate: () => {},
+    clearColor: () => {},
+    clearDepth: () => {},
+    clearStencil: () => {},
+    clear: () => {},
+    useProgram: () => {},
+    uniform1i: () => {},
+    uniform1ui: () => {},
+    uniform1f: () => {},
+    uniform2f: () => {},
+    uniform3f: () => {},
+    uniform4f: () => {},
+    uniform4fv: () => {},
+    uniformMatrix3fv: () => {},
+    uniformMatrix4fv: () => {},
+    drawArrays: () => {},
+    drawArraysInstanced: () => {},
+    blitFramebuffer: () => {},
+    invalidateFramebuffer: () => {},
+    checkFramebufferStatus: () => 0x8cd5,
+    isContextLost: () => false,
+    getExtension: (name: string) => {
+      if (name === 'WEBGL_lose_context') {
+        return {
+          loseContext: () => {
+            loseContextCount += 1;
+            liveAtLoseContext =
+              live.programs + live.vaos + live.buffers + live.fbos + live.renderbuffers + live.textures;
+          },
+        };
+      }
+      return null;
+    },
+  } as unknown as WebGL2RenderingContext;
+
+  return {
+    gl,
+    live,
+    getLoseContextCount: () => loseContextCount,
+    getLiveAtLoseContext: () => liveAtLoseContext,
+  };
+}
+
+class MiniEl {
+  readonly tagName: string;
+  className = '';
+  title = '';
+  textContent = '';
+  type = '';
+  value = '';
+  checked = false;
+  width = 800;
+  height = 600;
+  clientWidth = 800;
+  clientHeight = 600;
+  style: Record<string, string> = {};
+  parentNode: MiniEl | null = null;
+  readonly children: MiniEl[] = [];
+  readonly attrs = new Map<string, string>();
+  readonly listeners = new Map<string, Array<{ fn: (ev: unknown) => void; capture: boolean }>>();
+  readonly ownerDocument: MiniDoc;
+  readonly classList: {
+    add: (...c: string[]) => void;
+    remove: (...c: string[]) => void;
+    toggle: (c: string, force?: boolean) => void;
+    contains: (c: string) => boolean;
+  };
+  private readonly glFactory: (() => WebGL2RenderingContext) | null;
+
+  constructor(tag: string, doc: MiniDoc, glFactory: (() => WebGL2RenderingContext) | null = null) {
+    this.tagName = tag.toUpperCase();
+    this.ownerDocument = doc;
+    this.glFactory = glFactory;
+    this.classList = {
+      add: (...cls) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) s.add(c);
+        this.className = Array.from(s).join(' ');
+      },
+      remove: (...cls) => {
+        const s = new Set(this.className.split(/\s+/).filter(Boolean));
+        for (const c of cls) s.delete(c);
+        this.className = Array.from(s).join(' ');
+      },
+      toggle: (c, force) => {
+        const has = this.classList.contains(c);
+        const next = force !== undefined ? force : !has;
+        if (next) this.classList.add(c);
+        else this.classList.remove(c);
+      },
+      contains: (c) => this.className.split(/\s+/).filter(Boolean).includes(c),
+    };
+  }
+
+  get childElementCount(): number {
+    return this.children.length;
+  }
+
+  appendChild<T extends MiniEl>(child: T): T {
+    child.parentNode = this;
+    this.children.push(child);
+    return child;
+  }
+
+  remove(): void {
+    if (!this.parentNode) return;
+    const idx = this.parentNode.children.indexOf(this);
+    if (idx >= 0) this.parentNode.children.splice(idx, 1);
+    this.parentNode = null;
+  }
+
+  setAttribute(k: string, v: string): void {
+    this.attrs.set(k, v);
+  }
+
+  getAttribute(k: string): string | null {
+    return this.attrs.get(k) ?? null;
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void, opts?: boolean | { capture?: boolean }): void {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+    let list = this.listeners.get(type);
+    if (!list) {
+      list = [];
+      this.listeners.set(type, list);
+    }
+    if (!list.some((e) => e.fn === fn && e.capture === capture)) {
+      list.push({ fn, capture });
+    }
+  }
+
+  removeEventListener(type: string, fn: (ev: unknown) => void, opts?: boolean | { capture?: boolean }): void {
+    const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.findIndex((e) => e.fn === fn && e.capture === capture);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+
+  dispatch(type: string, ev: Record<string, unknown> = {}): void {
+    const list = this.listeners.get(type) ?? [];
+    const ordered = [...list.filter((e) => e.capture), ...list.filter((e) => !e.capture)];
+    let immediateStopped = false;
+    const origStop = ev.stopImmediatePropagation as (() => void) | undefined;
+    const origPrevent = ev.preventDefault as (() => void) | undefined;
+    const wrappedEv = {
+      ...ev,
+      preventDefault: () => {
+        wrappedEv.defaultPrevented = true;
+        origPrevent?.();
+      },
+      stopImmediatePropagation: () => {
+        immediateStopped = true;
+        origStop?.();
+      },
+    };
+    for (const entry of ordered) {
+      if (immediateStopped) break;
+      entry.fn(wrappedEv);
+    }
+  }
+
+  click(): void {
+    this.dispatch('click', {});
+  }
+
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width: 800, height: 600, right: 800, bottom: 600 };
+  }
+
+  getContext(id: string) {
+    if (id === 'webgl2' && this.glFactory) return this.glFactory();
+    return null;
+  }
+
+  getRootNode() {
+    return this.ownerDocument;
+  }
+
+  queryAll(pred: (el: MiniEl) => boolean): MiniEl[] {
+    const out: MiniEl[] = [];
+    const walk = (n: MiniEl) => {
+      for (const c of n.children) {
+        if (pred(c)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector: string): MiniEl | null {
+    const m = /^style\[([^=]+)="([^"]+)"\]$/.exec(selector);
+    if (m) {
+      return (
+        this.queryAll((el) => el.tagName === 'STYLE' && el.getAttribute(m[1]!) === m[2]!)[0] ?? null
+      );
+    }
+    return null;
+  }
+}
+
+class MiniDoc {
+  readonly head: MiniEl;
+  readonly body: MiniEl;
+  readonly documentElement: MiniEl;
+  readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+  private readonly glFactory: () => WebGL2RenderingContext;
+
+  constructor(glFactory: () => WebGL2RenderingContext) {
+    this.glFactory = glFactory;
+    this.documentElement = new MiniEl('html', this);
+    this.head = new MiniEl('head', this);
+    this.body = new MiniEl('body', this);
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+  }
+
+  createElement(tag: string): MiniEl {
+    return new MiniEl(tag, this, tag === 'canvas' ? this.glFactory : null);
+  }
+
+  createElementNS(_ns: string, tag: string): MiniEl {
+    return new MiniEl(tag, this);
+  }
+
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(fn);
+  }
+
+  removeEventListener(type: string, fn: (ev: unknown) => void): void {
+    this.listeners.get(type)?.delete(fn);
+  }
+
+  querySelector(sel: string): MiniEl | null {
+    return this.head.querySelector(sel) ?? this.body.querySelector(sel);
+  }
+}
+
+describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS isolation & 6+2 HUD', () => {
+  it('calls WEBGL_lose_context.loseContext() strictly after deleting all GL handles when loseContextOnDispose=true', () => {
+    const t1 = createMockGlTracker();
+    const ctx1 = new SharedGpuContext(t1.gl, { loseContextOnDispose: true });
+    expect(ctx1.getAllocatedResourceCount()).toBeGreaterThan(0);
+    ctx1.dispose();
+    expect(ctx1.getAllocatedResourceCount()).toBe(0);
+    expect(t1.getLoseContextCount()).toBe(1);
+    expect(t1.getLiveAtLoseContext()).toBe(0);
+
+    // Default (loseContextOnDispose omitted/false) must NOT force loseContext
+    const t2 = createMockGlTracker();
+    const ctx2 = new SharedGpuContext(t2.gl);
+    ctx2.dispose();
+    expect(t2.getLoseContextCount()).toBe(0);
+  });
+
+  it('scopes 100% of XCAD_SDK_SCOPED_CSS selectors strictly under .xcad-sdk-stage and styles capsule SVGs (EI-03)', () => {
+    const withoutComments = XCAD_SDK_SCOPED_CSS.replace(/\/\*[\s\S]*?\*\//g, '');
+    const blocks = withoutComments.split('}').map((b) => b.trim()).filter(Boolean);
+    expect(blocks.length).toBeGreaterThan(10);
+    for (const block of blocks) {
+      const selectorPart = block.split('{')[0]!.trim();
+      const selectors = selectorPart.split(',').map((s) => s.trim()).filter(Boolean);
+      for (const sel of selectors) {
+        expect(sel.startsWith('.xcad-sdk-stage')).toBe(true);
+      }
+    }
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-capsule svg');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('white-space: nowrap;');
+  });
+
+  it('enforces toolbarHideItems empty-array whole-group hiding and exact 6+2 DOM truth table (EI-03)', () => {
+    expect(isToolbarGroupHidden('save', { save: [] }, false, false)).toBe(true);
+    expect(isToolbarGroupHidden('tools', {}, true, false)).toBe(true);
+    expect(isToolbarGroupHidden('viewport', { viewport: ['fullscreen'] }, false, false)).toBe(false);
+    expect(isToolbarItemHidden('viewport', 'fullscreen', { viewport: ['fullscreen'] }, false, false)).toBe(true);
+    expect(isToolbarItemHidden('viewport', 'fit', { viewport: ['fullscreen'] }, false, false)).toBe(false);
+
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      toolbarHideItems: { save: [] },
+      isHideMarks: true,
+      disableWorker: true,
+    });
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-group') === 'save')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-group') === 'tools')).toHaveLength(0);
+
+    const leftEntries = stage.queryAll((el) => el.getAttribute('data-xcad-entry') !== null);
+    expect(leftEntries.map((el) => el.getAttribute('data-xcad-entry'))).toEqual([
+      'fit',
+      'zoomWindow',
+      'fullscreen',
+      'bgColor',
+      'measures',
+      'annotations',
+    ]);
+
+    const capsules = stage.queryAll((el) => el.getAttribute('data-xcad-capsule') !== null);
+    expect(capsules.map((el) => el.getAttribute('data-xcad-capsule'))).toEqual([
+      'layer',
+      'layout',
+    ]);
+
+    sdk.destroy();
+
+    // Pure headless mode (isHideToolbar: true) renders 0 toolbar/capsule nodes
+    const sdkHeadless = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      isHideToolbar: true,
+      disableWorker: true,
+    });
+    const headlessStage = sdkHeadless.getStageElement() as unknown as MiniEl;
+    expect(headlessStage.queryAll((el) => el.getAttribute('data-xcad-bar') !== null)).toHaveLength(0);
+    sdkHeadless.destroy();
+  });
+
+  it('supports paper-space layoutInfo, changeLayout/switchLayer events, requireAuth, hot-swap render, and 12x destroy/recreate cycles with 0 leaks (EI-09, EI-11)', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const paperBuf = await buildMultiLayoutCompactXcf(1);
+
+    const tracker = createMockGlTracker();
+    let glCreatedCount = 0;
+    const doc = new MiniDoc(() => {
+      glCreatedCount += 1;
+      return tracker.gl;
+    });
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    // 1. requireAuth blocks render until setAccessToken succeeds
+    const authSdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      requireAuth: true,
+      disableWorker: true,
+    });
+    await expect(authSdk.render(modelBuf.slice(0))).rejects.toThrow(/access token/i);
+    expect(authSdk.setAccessToken('')).toBe(false);
+    expect(authSdk.setAccessToken('tok-valid')).toBe(true);
+    await authSdk.render(paperBuf.slice(0), { fileId: 'file-101' });
+
+    // Active paper-space layoutInfo matches TAG_LAYM + LAYOUT_FLAG_ACTIVE + encoderVersion
+    expect(authSdk.layoutInfo).toEqual({
+      id: 1,
+      handle: '1A2B',
+      globalName: '*Paper_Space',
+      nickName: '布局1',
+      isModel: false,
+      isActive: true,
+      encoderVersion: 3,
+    });
+    expect(authSdk.layouts).toHaveLength(2);
+    expect(authSdk.layers.map((l) => ({ name: l.name, status: l.status }))).toEqual([
+      { name: '0', status: true },
+      { name: 'WALL', status: true },
+    ]);
+    expect(authSdk.allowAnnotationModify).toBe(false);
+    expect(authSdk.measures.setProportion(2.5)).toBe(2.5);
+    expect(authSdk.measures.proportion).toBe(2.5);
+
+    // Clicking layout capsule & selecting Model emits exact changeLayout payload
+    const layoutEvents: unknown[] = [];
+    authSdk.on('changeLayout', (ev) => layoutEvents.push(ev));
+    const stage = authSdk.getStageElement() as unknown as MiniEl;
+    stage.queryAll((el) => el.getAttribute('data-xcad-capsule') === 'layout')[0]!.click();
+    stage.queryAll((el) => el.getAttribute('data-xcad-layout-global') === '*Model_Space')[0]!.click();
+    expect(layoutEvents).toEqual([
+      { id: 0, nickName: 'Model', globalName: '*Model_Space', handle: '1F' },
+    ]);
+
+    // Clicking layer capsule & toggling Select-All emits switchLayer
+    const layerEvents: unknown[] = [];
+    authSdk.on('switchLayer', (ev) => layerEvents.push(ev));
+    stage.queryAll((el) => el.getAttribute('data-xcad-capsule') === 'layer')[0]!.click();
+    const allCb = stage.queryAll((el) => el.getAttribute('data-xcad-layer-all') === '1')[0]!;
+    allCb.checked = false;
+    allCb.dispatch('change');
+    expect(layerEvents).toEqual([{ all: true, status: false }]);
+    expect(authSdk.layers.every((l) => l.status === false)).toBe(true);
+
+    // Same-instance hot-swap render(modelBuf) reuses the exact same WebGL2 context!
+    const glCountBeforeHotSwap = glCreatedCount;
+    await authSdk.render(modelBuf.slice(0));
+    expect(glCreatedCount).toBe(glCountBeforeHotSwap);
+    expect(authSdk.layoutInfo?.globalName).toBe('*Model_Space');
+    expect(authSdk.layoutInfo?.isModel).toBe(true);
+
+    // enable/disable zoom & pan controls
+    authSdk.disableZoom();
+    expect(authSdk.getViewer().isZoomEnabled()).toBe(false);
+    authSdk.enableZoom(1.5);
+    expect(authSdk.getViewer().isZoomEnabled()).toBe(true);
+    authSdk.disablePan();
+    expect(authSdk.getViewer().isPanEnabled()).toBe(false);
+    authSdk.enablePan(1.2);
+    expect(authSdk.getViewer().isPanEnabled()).toBe(true);
+
+    authSdk.destroy();
+    expect(authSdk.isDisposed()).toBe(true);
+
+    // 2. 12 consecutive destroy/recreate cycles on one container: 0 leaked GL handles, 12 loseContext calls, style tag injected only once
+    const loseBefore = tracker.getLoseContextCount();
+    const fetchSpy = vi.fn();
+    for (let round = 0; round < 12; round += 1) {
+      const sdk = new XCadSDK({
+        container: container as unknown as HTMLElement,
+        apiHost: '',
+        toolbarHideItems: { save: [] },
+        isHideMarks: true,
+        disableWorker: true,
+      });
+      await sdk.render((round % 2 === 0 ? modelBuf : paperBuf).slice(0), {
+        fetchImpl: fetchSpy as unknown as typeof fetch,
+      });
+      sdk.destroy();
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(tracker.getLoseContextCount() - loseBefore).toBe(12);
+    expect(tracker.live).toEqual({
+      programs: 0,
+      vaos: 0,
+      buffers: 0,
+      fbos: 0,
+      renderbuffers: 0,
+      textures: 0,
+    });
+    expect(
+      doc.head.queryAll((el) => el.getAttribute('data-xcad-sdk-styles') === '1'),
+    ).toHaveLength(1);
+    expect(container.children).toHaveLength(0);
+  });
+
+  it('guards disableZoom() against zoom-window & dblclick, intercepts area dblclick without fitExtents reset, resets HUD search/bookmarks on hot render(), and updates zoom on bookmark jump', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const paperBuf = await buildMultiLayoutCompactXcf(1);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    // 1. disableZoom() blocks zoom-window tool activation AND dblclick fitExtents()
+    sdk.zoom = 250;
+    const zoomedBefore = sdk.zoom;
+    sdk.disableZoom();
+    sdk.getViewer().setTool('zoom-window');
+    expect(sdk.getViewer().getTool()).toBe('pan');
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+    expect(sdk.zoom).toBeCloseTo(zoomedBefore, 4);
+    sdk.enableZoom();
+
+    // 2. Area measurement dblclick prevents camera reset and ignores detail>=2 duplicate click
+    const measureEvents: unknown[] = [];
+    sdk.on('measureResult', (ev) => measureEvents.push(ev));
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'area')[0]!.click();
+    sdk.zoom = 300;
+    const zoomDuringArea = sdk.zoom;
+    canvasEl.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 100, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 200, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 200, detail: 2 });
+    let stopped = false;
+    let prevented = false;
+    canvasEl.dispatch('dblclick', {
+      defaultPrevented: false,
+      preventDefault: () => {
+        prevented = true;
+      },
+      stopImmediatePropagation: () => {
+        stopped = true;
+      },
+    });
+    expect(prevented).toBe(true);
+    expect(stopped).toBe(true);
+    expect(measureEvents).toHaveLength(1);
+    expect(sdk.zoom).toBeCloseTo(zoomDuringArea, 4);
+
+    // 3. Tools bookmarks jump fires zoom callback & hot render() clears stale search/bookmarks
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'tools')[0]!.click();
+    const searchInput = stage.queryAll((el) => el.getAttribute('data-xcad-search-input') === '1')[0]!;
+    searchInput.value = 'OLD-QUERY';
+    searchInput.dispatch('input');
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'bookmarkAdd')[0]!.click();
+    const bmRow = stage.queryAll((el) => el.textContent.startsWith('#1'))[0]!;
+    const zoomEvents: number[] = [];
+    sdk.on('zoom', (ev) => zoomEvents.push(ev.zoom));
+    sdk.zoom = 120;
+    zoomEvents.length = 0;
+    bmRow.click();
+    expect(zoomEvents.length).toBeGreaterThanOrEqual(1);
+    expect(sdk.zoom).toBeCloseTo(zoomDuringArea, 2);
+
+    // Hot-swap render() clears previous search query & bookmarks
+    await sdk.render(paperBuf.slice(0));
+    const searchInputAfter = stage.queryAll(
+      (el) => el.getAttribute('data-xcad-search-input') === '1',
+    )[0]!;
+    expect(searchInputAfter.value).toBe('');
+    expect(stage.queryAll((el) => el.textContent.startsWith('#1'))).toHaveLength(0);
+
+    sdk.destroy();
+  });
+});
