@@ -10,6 +10,7 @@ pub mod linetype;
 mod parallel;
 pub mod pat;
 pub mod progressive;
+pub mod standalone;
 pub mod text_layout;
 pub mod triangulate;
 pub mod xclip;
@@ -38,6 +39,12 @@ pub use crate::progressive::{
     normalize_raster_basename, xy_to_hilbert, HILBERT_CELL_SUBCHUNK_TRIGGER_PRIMS,
     HILBERT_SUBCHUNK_TARGET_PRIMS, LOD0_BACKBONE_BUDGET_PRIMS, LOD0_TIER0_HARD_CAP_PRIMS,
     MAX_PROGRESSIVE_TILES, TILE_GRID_8X8_THRESHOLD_PRIMS,
+};
+pub use crate::standalone::{
+    canonical_layout_global_name, collect_embedded_inline_rasters, compute_inline_raster_hash64,
+    geometry_chunk_hashes, mux_bundle_to_standalone_xcf, resolve_layout_handle,
+    sniff_inline_raster_mime_kind, vectorize_standalone_layout_xcf, StandaloneXcfArtifact,
+    StandaloneXcfOptions, GEOMETRY_PARITY_TAGS, STANDALONE_DEFAULT_ENCODER_VERSION,
 };
 use crate::text_layout::{
     is_truetype_cjk_style, measure_single_line_text_width,

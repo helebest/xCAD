@@ -7,7 +7,7 @@
 //! 3. Per-file parse/vectorize latency, entity counts, and primitive summaries.
 //!
 //! Usage:
-//!   cargo run --release -p xcad-vectorizer --example audit_external_corpus -- --dir <path> [--json-out <file>] [--limit <n>] [--force-parametric]
+//!   cargo run --release -p xcad-vectorizer --example audit_external_corpus -- --dir <path> [--json-out <file>] [--limit <n>] [--force-parametric] [--standalone-xcf] [--export-xcf-dir <dir>]
 
 use serde_json::{json, Value};
 use std::env;
@@ -16,10 +16,18 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
+use xcad_core::{
+    decompress_frame_to_raw, parse_progressive_archive_directory, XcfMode, XcfScene,
+    SUBFRAME_KIND_LOD0, SUBFRAME_KIND_SEARCH_INDEX, SUBFRAME_KIND_TILE, XCF_MAX_RAW_BYTES,
+};
 use xcad_dwg_sandbox::{
     parse_cad_bytes_with_options, AecExpandOptions, CadEntityKind, DwgSandboxConfig,
 };
-use xcad_vectorizer::{vectorize_document_bundles, VectorizeOptions};
+use xcad_vectorizer::{
+    collect_embedded_inline_rasters, geometry_chunk_hashes, mux_bundle_to_standalone_xcf,
+    vectorize_document_bundles, StandaloneXcfOptions, VectorizeOptions,
+};
+use xxhash_rust::xxh3::xxh3_64;
 
 const KEYHOLE_SPAN_LIMIT: f64 = 1.0e8;
 
@@ -28,6 +36,8 @@ struct CliArgs {
     json_out: Option<PathBuf>,
     limit: Option<usize>,
     force_parametric: bool,
+    standalone_xcf: bool,
+    export_xcf_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -36,6 +46,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut json_out: Option<PathBuf> = None;
     let mut limit: Option<usize> = None;
     let mut force_parametric = false;
+    let mut standalone_xcf = false;
+    let mut export_xcf_dir: Option<PathBuf> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -63,9 +75,18 @@ fn parse_args() -> Result<CliArgs, String> {
             "--force-parametric" => {
                 force_parametric = true;
             }
+            "--standalone-xcf" => {
+                standalone_xcf = true;
+            }
+            "--export-xcf-dir" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value after --export-xcf-dir".to_string())?;
+                export_xcf_dir = Some(PathBuf::from(val));
+            }
             "--help" | "-h" => {
                 return Err(
-                    "Usage: audit_external_corpus --dir <path> [--json-out <file>] [--limit <n>] [--force-parametric]"
+                    "Usage: audit_external_corpus --dir <path> [--json-out <file>] [--limit <n>] [--force-parametric] [--standalone-xcf] [--export-xcf-dir <dir>]"
                         .to_string(),
                 );
             }
@@ -93,6 +114,8 @@ fn parse_args() -> Result<CliArgs, String> {
         json_out,
         limit,
         force_parametric,
+        standalone_xcf,
+        export_xcf_dir,
     })
 }
 
@@ -117,7 +140,13 @@ fn collect_cad_files(root: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -> Value {
+fn audit_single_file(
+    root: &Path,
+    path: &Path,
+    expand_opts: &AecExpandOptions,
+    standalone_xcf: bool,
+    export_xcf_dir: Option<&Path>,
+) -> Value {
     let rel = path
         .strip_prefix(root)
         .unwrap_or(path)
@@ -198,9 +227,23 @@ fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -
         }
     }
 
+    let mut standalone_opts = StandaloneXcfOptions::default();
+    if standalone_xcf {
+        collect_embedded_inline_rasters(
+            &doc,
+            &mut standalone_opts.vectorize.raster_hashes,
+            &mut standalone_opts.inline_rasters,
+        );
+    }
+
     let t_vec = Instant::now();
+    let vec_opts = if standalone_xcf {
+        standalone_opts.vectorize.clone()
+    } else {
+        VectorizeOptions::default()
+    };
     let vec_res = catch_unwind(AssertUnwindSafe(|| {
-        vectorize_document_bundles(&doc, &VectorizeOptions::default())
+        vectorize_document_bundles(&doc, &vec_opts)
     }));
     let vectorize_ms = t_vec.elapsed().as_secs_f64() * 1000.0;
 
@@ -242,9 +285,11 @@ fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -
     let mut total_tris: usize = 0;
     let mut total_texts: usize = 0;
     let mut total_search_runs: usize = 0;
+    let mut standalone_parity_ok = true;
+    let mut max_subframe_raw_bytes: u64 = 0;
     let mut layout_reports = Vec::with_capacity(bundles.len());
 
-    for b in &bundles {
+    for (layout_idx, b) in bundles.iter().enumerate() {
         let ext = b.primary_scene.head.wcs_extents;
         let finite = ext.iter().all(|v| v.is_finite());
         let span_x = if finite {
@@ -273,7 +318,251 @@ fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -
         total_texts += b.primary_scene.texts.len();
         total_search_runs += b.search_scene.search_runs.len();
 
-        layout_reports.push(json!({
+        let standalone_report = if standalone_xcf {
+            let t_mux = Instant::now();
+            match mux_bundle_to_standalone_xcf(&doc, layout_idx, b, &standalone_opts) {
+                Ok(artifact) => {
+                    let mux_ms = t_mux.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(export_dir) = export_xcf_dir {
+                        let _ = fs::create_dir_all(export_dir);
+                        let stem: String = rel
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let out_path = export_dir.join(format!("{stem}__L{layout_idx}.xcf"));
+                        let _ = fs::write(out_path, &artifact.xcf_bytes);
+                    }
+
+                    let mut parity_errors: Vec<String> = Vec::new();
+                    let mut lod0_bytes: usize = 0;
+                    let mut lod0_decode_ms: f64 = 0.0;
+                    let mut layout_max_subframe_raw: u64 = 0;
+
+                    match artifact.xcf_mode {
+                        XcfMode::Compact => {
+                            lod0_bytes = artifact.xcf_bytes.len();
+                            let t_dec = Instant::now();
+                            match XcfScene::decode_with_extras(&artifact.xcf_bytes) {
+                                Ok((hdr, dec_scene, _, dec_extras)) => {
+                                    lod0_decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
+                                    layout_max_subframe_raw = u64::from(hdr.raw_byte_len);
+                                    if (hdr.raw_byte_len as usize) >= XCF_MAX_RAW_BYTES {
+                                        parity_errors.push(format!(
+                                            "compact raw_byte_len {} >= XCF_MAX_RAW_BYTES",
+                                            hdr.raw_byte_len
+                                        ));
+                                    }
+                                    match (
+                                        geometry_chunk_hashes(&artifact.xcf_bytes),
+                                        geometry_chunk_hashes(&b.primary_xcf_raw_bytes),
+                                    ) {
+                                        (Ok(h_sa), Ok(h_pk)) => {
+                                            if h_sa != h_pk {
+                                                parity_errors.push(
+                                                    "compact geometry XXH3-64 mismatch vs PackStore"
+                                                        .to_string(),
+                                                );
+                                            }
+                                        }
+                                        _ => parity_errors.push(
+                                            "failed hashing compact geometry chunks".to_string(),
+                                        ),
+                                    }
+                                    if dec_scene.lines.len() != b.primary_scene.lines.len()
+                                        || dec_scene.tris.len() != b.primary_scene.tris.len()
+                                        || dec_scene.texts.len() != b.primary_scene.texts.len()
+                                        || dec_scene.images.len() != b.primary_scene.images.len()
+                                        || dec_scene.head.wcs_extents
+                                            != b.primary_scene.head.wcs_extents
+                                        || dec_scene.search_runs.len()
+                                            != b.search_scene.search_runs.len()
+                                        || dec_extras.layout_meta.len() != dec_scene.layouts.len()
+                                    {
+                                        parity_errors.push(
+                                            "compact primitive/bbox/search/laym count mismatch"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    parity_errors.push(format!("compact decode failed: {e}"));
+                                }
+                            }
+                        }
+                        XcfMode::ProgressiveArchive => {
+                            match parse_progressive_archive_directory(&artifact.xcf_bytes) {
+                                Ok((_, entries)) => {
+                                    for e in &entries {
+                                        layout_max_subframe_raw =
+                                            layout_max_subframe_raw.max(u64::from(e.raw_len));
+                                        if (e.raw_len as usize) >= XCF_MAX_RAW_BYTES {
+                                            parity_errors.push(format!(
+                                                "subframe kind={} tile={} raw_len {} >= XCF_MAX_RAW_BYTES",
+                                                e.subframe_kind, e.tile_id, e.raw_len
+                                            ));
+                                        }
+                                    }
+                                    if let Some(lod0_e) = entries
+                                        .iter()
+                                        .find(|e| e.subframe_kind == SUBFRAME_KIND_LOD0)
+                                    {
+                                        lod0_bytes = lod0_e.byte_len as usize;
+                                        let slice = &artifact.xcf_bytes[lod0_e.file_offset as usize
+                                            ..(lod0_e.file_offset as usize
+                                                + lod0_e.byte_len as usize)];
+                                        let t_dec = Instant::now();
+                                        match XcfScene::decode_with_extras(slice) {
+                                            Ok((_, dec_scene, _, dec_extras)) => {
+                                                lod0_decode_ms =
+                                                    t_dec.elapsed().as_secs_f64() * 1000.0;
+                                                match (
+                                                    geometry_chunk_hashes(slice),
+                                                    geometry_chunk_hashes(&b.primary_xcf_raw_bytes),
+                                                ) {
+                                                    (Ok(h_sa), Ok(h_pk)) if h_sa == h_pk => {}
+                                                    _ => parity_errors.push(
+                                                        "lod0 geometry XXH3-64 mismatch"
+                                                            .to_string(),
+                                                    ),
+                                                }
+                                                if dec_scene.lines.len()
+                                                    != b.primary_scene.lines.len()
+                                                    || dec_scene.tris.len()
+                                                        != b.primary_scene.tris.len()
+                                                    || dec_scene.texts.len()
+                                                        != b.primary_scene.texts.len()
+                                                    || dec_scene.images.len()
+                                                        != b.primary_scene.images.len()
+                                                    || dec_scene.head.wcs_extents
+                                                        != b.primary_scene.head.wcs_extents
+                                                    || dec_extras.layout_meta.len()
+                                                        != dec_scene.layouts.len()
+                                                {
+                                                    parity_errors.push(
+                                                        "lod0 primitive/bbox/laym mismatch"
+                                                            .to_string(),
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => parity_errors
+                                                .push(format!("lod0 decode failed: {e}")),
+                                        }
+                                    } else {
+                                        parity_errors.push("missing Lod0 subframe".to_string());
+                                    }
+
+                                    let tile_entries: Vec<_> = entries
+                                        .iter()
+                                        .filter(|e| e.subframe_kind == SUBFRAME_KIND_TILE)
+                                        .collect();
+                                    if tile_entries.len() != b.tiles.len() {
+                                        parity_errors.push(format!(
+                                            "tile subframe count {} != bundle tiles {}",
+                                            tile_entries.len(),
+                                            b.tiles.len()
+                                        ));
+                                    } else {
+                                        for (te, bt) in tile_entries.iter().zip(b.tiles.iter()) {
+                                            let slice = &artifact.xcf_bytes[te.file_offset as usize
+                                                ..(te.file_offset as usize + te.byte_len as usize)];
+                                            match decompress_frame_to_raw(slice) {
+                                                Ok(raw) => {
+                                                    if xxh3_64(&raw) != xxh3_64(&bt.xcf_raw_bytes) {
+                                                        parity_errors.push(format!(
+                                                            "tile {} XXH3-64 mismatch",
+                                                            bt.tile_id
+                                                        ));
+                                                    }
+                                                }
+                                                Err(e) => parity_errors.push(format!(
+                                                    "tile {} decompress failed: {e}",
+                                                    bt.tile_id
+                                                )),
+                                            }
+                                        }
+                                    }
+
+                                    if !b.search_scene.search_runs.is_empty() {
+                                        match entries
+                                            .iter()
+                                            .find(|e| e.subframe_kind == SUBFRAME_KIND_SEARCH_INDEX)
+                                        {
+                                            Some(se) => {
+                                                let slice = &artifact.xcf_bytes[se.file_offset
+                                                    as usize
+                                                    ..(se.file_offset as usize
+                                                        + se.byte_len as usize)];
+                                                match decompress_frame_to_raw(slice) {
+                                                    Ok(raw) => {
+                                                        if xxh3_64(&raw)
+                                                            != xxh3_64(&b.search_xcf_raw_bytes)
+                                                        {
+                                                            parity_errors.push(
+                                                                "search subframe XXH3-64 mismatch"
+                                                                    .to_string(),
+                                                            );
+                                                        }
+                                                    }
+                                                    Err(e) => parity_errors.push(format!(
+                                                        "search subframe decompress failed: {e}"
+                                                    )),
+                                                }
+                                            }
+                                            None => parity_errors
+                                                .push("missing SearchIndex subframe".to_string()),
+                                        }
+                                    }
+                                }
+                                Err(e) => parity_errors
+                                    .push(format!("archive directory parse failed: {e}")),
+                            }
+                        }
+                        other => {
+                            parity_errors.push(format!("unexpected standalone mode {other:?}"));
+                        }
+                    }
+
+                    max_subframe_raw_bytes = max_subframe_raw_bytes.max(layout_max_subframe_raw);
+                    if !parity_errors.is_empty() {
+                        standalone_parity_ok = false;
+                    }
+                    Some(json!({
+                        "mode": match artifact.xcf_mode {
+                            XcfMode::Compact => "compact",
+                            XcfMode::ProgressiveArchive => "progressive-archive",
+                            _ => "other",
+                        },
+                        "layout_global_name": artifact.layout_global_name,
+                        "layout_handle_hex": artifact.layout_handle_hex,
+                        "xcf_bytes": artifact.xcf_bytes.len(),
+                        "lod0_bytes": lod0_bytes,
+                        "lod0_decode_ms": lod0_decode_ms,
+                        "mux_ms": mux_ms,
+                        "inline_rasters": artifact.inline_raster_count,
+                        "max_subframe_raw_bytes": layout_max_subframe_raw,
+                        "parity_ok": parity_errors.is_empty(),
+                        "parity_errors": parity_errors,
+                    }))
+                }
+                Err(e) => {
+                    standalone_parity_ok = false;
+                    Some(json!({
+                        "parity_ok": false,
+                        "parity_errors": [format!("mux failed: {e}")],
+                    }))
+                }
+            }
+        } else {
+            None
+        };
+
+        let mut layout_json = json!({
             "name": b.name,
             "is_paper": b.is_paper,
             "prim_count": b.prim_count,
@@ -289,7 +578,11 @@ fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -
             "bbox_exploded": exploded,
             "span_x": if finite { json!(span_x) } else { Value::Null },
             "span_y": if finite { json!(span_y) } else { Value::Null },
-        }));
+        });
+        if let Some(sa) = standalone_report {
+            layout_json["standalone_xcf"] = sa;
+        }
+        layout_reports.push(layout_json);
     }
 
     json!({
@@ -323,6 +616,8 @@ fn audit_single_file(root: &Path, path: &Path, expand_opts: &AecExpandOptions) -
         "total_search_runs": total_search_runs,
         "bbox_finite": all_bboxes_finite,
         "bbox_exploded": any_bbox_exploded,
+        "standalone_parity_ok": standalone_parity_ok,
+        "max_subframe_raw_bytes": max_subframe_raw_bytes,
         "layouts": layout_reports,
     })
 }
@@ -360,13 +655,21 @@ fn main() -> ExitCode {
     let mut total_empty_no_proxy: usize = 0;
     let mut total_std_decoded: usize = 0;
     let mut total_std_zero_rem: usize = 0;
+    let mut standalone_parity_failures: usize = 0;
+    let mut max_subframe_raw_bytes_overall: u64 = 0;
 
     let expand_opts = AecExpandOptions {
         force_parametric: cli.force_parametric,
     };
 
     for path in &files {
-        let rep = audit_single_file(&cli.dir, path, &expand_opts);
+        let rep = audit_single_file(
+            &cli.dir,
+            path,
+            &expand_opts,
+            cli.standalone_xcf,
+            cli.export_xcf_dir.as_deref(),
+        );
         let status = rep["status"].as_str().unwrap_or("unknown");
         if rep["panicked"].as_bool().unwrap_or(false) {
             panics += 1;
@@ -380,6 +683,11 @@ fn main() -> ExitCode {
                 if rep["bbox_exploded"].as_bool().unwrap_or(false) {
                     exploded_bboxes += 1;
                 }
+                if cli.standalone_xcf && !rep["standalone_parity_ok"].as_bool().unwrap_or(false) {
+                    standalone_parity_failures += 1;
+                }
+                max_subframe_raw_bytes_overall = max_subframe_raw_bytes_overall
+                    .max(rep["max_subframe_raw_bytes"].as_u64().unwrap_or(0));
                 total_ole_frames += rep["ole_frames"].as_u64().unwrap_or(0) as usize;
                 total_ole_vector_ok += rep["ole_vector_ok"].as_u64().unwrap_or(0) as usize;
                 total_ole_raster_ok += rep["ole_raster_ok"].as_u64().unwrap_or(0) as usize;
@@ -415,6 +723,7 @@ fn main() -> ExitCode {
     let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
     let summary = json!({
         "force_parametric": cli.force_parametric,
+        "standalone_xcf": cli.standalone_xcf,
         "total_files": files.len(),
         "ok_files": ok_files,
         "parse_errors": parse_errors,
@@ -422,6 +731,8 @@ fn main() -> ExitCode {
         "panics": panics,
         "non_finite_bboxes": non_finite_bboxes,
         "exploded_bboxes": exploded_bboxes,
+        "standalone_parity_failures": standalone_parity_failures,
+        "max_subframe_raw_bytes": max_subframe_raw_bytes_overall,
         "ole_frames": total_ole_frames,
         "ole_vector_ok": total_ole_vector_ok,
         "ole_raster_ok": total_ole_raster_ok,
@@ -482,7 +793,7 @@ fn main() -> ExitCode {
         total_ms
     );
 
-    if panics > 0 {
+    if panics > 0 || standalone_parity_failures > 0 {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

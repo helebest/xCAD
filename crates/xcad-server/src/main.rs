@@ -62,6 +62,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let explicit_static = std::env::var("XCAD_STATIC_DIR").ok();
     config.static_dir =
         xcad_server::static_host::resolve_static_dir(explicit_static.as_deref(), &cwd);
+    config.ssrf_policy = xcad_server::ssrf::SsrfPolicy::from_env();
 
     let app = build_app_router_with_config(config)?;
     let listener = TcpListener::bind(addr).await?;

@@ -19,6 +19,7 @@ import {
   type TextSearchMatch,
   type TextSearchOptions,
   type XcfIndexedPayload,
+  type XcfInlineRasterSlice,
 } from 'xcad-wasm-worker';
 import { CadCamera } from './camera.js';
 import {
@@ -74,8 +75,13 @@ import {
   TileStreamer,
   buildTileDescriptorsFromLod0,
   type MultiSceneSheetStreamTarget,
+  type TileFetchClientLike,
   type TileStreamDescriptor,
 } from './tile-streamer.js';
+import {
+  decodeInlineRasterSlice,
+  resolveStandaloneXcfSource,
+} from './standalone-loader.js';
 import {
   MAX_OVERLAY_SHEETS,
   SNAP_MASK_ALL,
@@ -88,6 +94,7 @@ import {
   type DiffHotspot,
   type FlyToBboxOptions,
   type InitialAlignmentResult,
+  type LoadStandaloneXcfOptions,
   type MultiOverlayConfig,
   type OverlaySheetLayerConfig,
   type PickPrimitiveOptions,
@@ -98,6 +105,7 @@ import {
   type SnapQueryOptions,
   type SnapQueryResult,
   type SnapSettings,
+  type StandaloneXcfSource,
   type ThumbnailBitmapResult,
   type TileStreamProgress,
   type ViewerLayerState,
@@ -133,6 +141,10 @@ interface ViewerSceneRecord {
   layoutGeneration: number | null;
   xcfChecksumHex: string | null;
   layerVisibleBitset: Uint32Array;
+  backgroundHydrationPromise: Promise<void> | null;
+  ensureSearchIndex: (() => Promise<void>) | null;
+  streamCleanup: (() => void) | null;
+  inlineRasters: XcfInlineRasterSlice[];
 }
 
 function readXcfHeaderChecksumHex(buffer: ArrayBuffer): string | null {
@@ -448,6 +460,9 @@ export class XCadViewer {
         const keysToRestore = new Set<string>([this.activeSceneKey, ...this.comparePinnedKeys]);
         for (const key of keysToRestore) {
           const rec = this.sceneRecords.get(key);
+          if (rec && rec.inlineRasters.length > 0) {
+            void this.decodeInlineRastersForRecord(rec, rec.inlineRasters);
+          }
           const recClient = rec?.client ?? this.client;
           if (rec && recClient && rec.docId) {
             void this.loadMissingRasterTexturesForRecord(rec, recClient);
@@ -2564,6 +2579,93 @@ export class XCadViewer {
   }
 
   /**
+   * Standalone single-file `.xcf` loader supporting all 3 progressive modes:
+   * 1. `Compact` `ArrayBuffer`/`Uint8Array`: Two-phase non-blocking paint (Phase A uploads VBOs &
+   *    resolves first frame immediately; Phase B decodes inline `RAS0` bitmaps with `0` HTTP
+   *    requests and builds `WasmSnapPackBuilder` + inline `CompiledSearchIndex` in background).
+   * 2. `ProgressiveArchive` `ArrayBuffer`/`Uint8Array`: Parses `TAG_SUBF`, mounts ONLY `Lod0`
+   *    first (`< 50 ms` first paint), streams visible `Tile` sub-frames from memory by viewport
+   *    priority, and indexes `SearchIndex` in background / on demand.
+   * 3. URL (`string`): Probes `Range: bytes=0-65535`; uses `206 Partial Content` for instant `Lod0`
+   *    + on-demand `Range` tiles & lazy `SearchIndex`, or falls back to `200 OK` `ReadableStream`
+   *    incremental early `Lod0` mount as soon as prefix bytes arrive!
+   */
+  async loadStandaloneXcf(
+    source: StandaloneXcfSource,
+    options: LoadStandaloneXcfOptions = {},
+  ): Promise<ViewerSceneSummary> {
+    this.assertActive();
+    const sceneKey = options.sceneKey ?? this.renderer.getDefaultSceneKey();
+    const preserveCamera = options.defaultViewport === false;
+    const mySeq = ++this.viewerLoadSeq;
+    this.cancelFlyAnimation();
+
+    const resolved = await resolveStandaloneXcfSource(source, options);
+    if (this.disposed || mySeq !== this.viewerLoadSeq) {
+      if (resolved.kind === 'progressiveArchive') {
+        resolved.cancel();
+      }
+      if (this.disposed) {
+        throw new Error('XCadViewer was disposed while loading standalone XCF');
+      }
+      const existing = this.sceneRecords.get(sceneKey)?.summary ?? this.sceneSummary;
+      if (existing) {
+        return existing;
+      }
+      const abortErr = new Error('Standalone XCF load superseded by a newer request');
+      abortErr.name = 'AbortError';
+      throw abortErr;
+    }
+
+    if (resolved.kind === 'singleFrame') {
+      return this.loadSceneBufferInternal(sceneKey, resolved.buffer, {
+        preserveCamera,
+        deferBackground: true,
+        reservedLoadSeq: mySeq,
+        ...(options.onBackgroundHydrated
+          ? { onBackgroundHydrated: options.onBackgroundHydrated }
+          : {}),
+      });
+    }
+
+    // ProgressiveArchive: mount Lod0 sub-frame immediately, wire TileStreamer & lazy SearchIndex!
+    try {
+      const summary = await this.loadSceneBufferInternal(sceneKey, resolved.lod0Buffer, {
+        preserveCamera,
+        deferBackground: true,
+        reservedLoadSeq: mySeq,
+        tileDescriptors: resolved.tileDescriptors,
+        tileFetchClient: resolved.tileClient,
+        streamCleanup: resolved.cancel,
+        ...(resolved.fetchSearchIndex
+          ? {
+              fetchSearchIndex: resolved.fetchSearchIndex,
+              eagerIndexSearch: resolved.eagerIndexSearch,
+            }
+          : {}),
+        ...(options.onBackgroundHydrated
+          ? { onBackgroundHydrated: options.onBackgroundHydrated }
+          : {}),
+      });
+      return summary;
+    } catch (err) {
+      resolved.cancel();
+      throw err;
+    }
+  }
+
+  /**
+   * Awaits completion of Phase-B background hydration (`RAS0` bitmap texture decode, deferred
+   * `WasmSnapPackBuilder`, and inline `CompiledSearchIndex`) for `sceneKey`.
+   */
+  async waitForBackgroundHydration(sceneKey = this.activeSceneKey): Promise<void> {
+    const record = this.sceneRecords.get(sceneKey);
+    if (record?.backgroundHydrationPromise) {
+      await record.backgroundHydrationPromise;
+    }
+  }
+
+  /**
    * Multi-tab / multi-layout scene loader sharing the single `SharedGpuContext` and
    * `SharedXcfWorkerBridge`, automatically wiring `TileStreamer` for `ProgressiveLod0(1)`
    * and authorized `IMG0` texture loading!
@@ -2573,12 +2675,34 @@ export class XCadViewer {
     buffer: ArrayBuffer,
     options: LoadSceneOptions = {},
   ): Promise<ViewerSceneSummary> {
+    return this.loadSceneBufferInternal(sceneKey, buffer, options);
+  }
+
+  private async loadSceneBufferInternal(
+    sceneKey: string,
+    buffer: ArrayBuffer,
+    options: LoadSceneOptions & {
+      deferBackground?: boolean;
+      reservedLoadSeq?: number;
+      tileFetchClient?: TileFetchClientLike;
+      fetchSearchIndex?: (signal?: AbortSignal) => Promise<ArrayBuffer>;
+      eagerIndexSearch?: boolean;
+      streamCleanup?: () => void;
+      onBackgroundHydrated?: () => void;
+    } = {},
+  ): Promise<ViewerSceneSummary> {
     this.assertActive();
     const backgroundRefresh = Boolean(options.backgroundRefresh);
     const activate = options.activate ?? true;
+    const deferBackground = Boolean(options.deferBackground);
     const seqBefore = this.viewerLoadSeq;
-    const mySeq = !backgroundRefresh && activate ? ++this.viewerLoadSeq : seqBefore;
-    if (!backgroundRefresh && activate) {
+    const mySeq =
+      options.reservedLoadSeq !== undefined
+        ? options.reservedLoadSeq
+        : !backgroundRefresh && activate
+          ? ++this.viewerLoadSeq
+          : seqBefore;
+    if (options.reservedLoadSeq === undefined && !backgroundRefresh && activate) {
       this.cancelFlyAnimation();
     }
 
@@ -2586,11 +2710,26 @@ export class XCadViewer {
     const xcfChecksumHex = readXcfHeaderChecksumHex(buffer);
 
     const [indexed] = await Promise.all([
-      this.workerBridge.mountScene(sceneKey, buffer),
+      this.workerBridge.mountScene(
+        sceneKey,
+        buffer,
+        deferBackground ? { deferBackground: true } : undefined,
+      ),
       ensureCoreInitialized(),
     ]);
     if (this.disposed) {
+      options.streamCleanup?.();
       throw new Error('XCadViewer was disposed while loading XCF payload');
+    }
+    if (options.reservedLoadSeq !== undefined && options.reservedLoadSeq !== this.viewerLoadSeq) {
+      options.streamCleanup?.();
+      const existing = this.sceneRecords.get(sceneKey)?.summary ?? this.sceneSummary;
+      if (existing) {
+        return existing;
+      }
+      const abortErr = new Error('Standalone XCF load superseded by a newer request');
+      abortErr.name = 'AbortError';
+      throw abortErr;
     }
 
     const prevRecord = this.sceneRecords.get(sceneKey);
@@ -2619,6 +2758,8 @@ export class XCadViewer {
       this.disposeRecordSnap(prevRecord, true);
       prevRecord.tileStreamer?.dispose();
       prevRecord.rasterAbort?.abort();
+      prevRecord.streamCleanup?.();
+      prevRecord.streamCleanup = null;
     }
 
     this.renderer.uploadScene(indexed, sceneKey, shouldActivate);
@@ -2691,6 +2832,20 @@ export class XCadViewer {
     }
 
     const activeClient = options.client ?? this.client;
+    const resolvedTileClient: TileFetchClientLike | null =
+      options.tileFetchClient ?? activeClient;
+
+    const retainedInlineRasters: XcfInlineRasterSlice[] = (indexed.inlineRasters ?? []).map((r) => {
+      const compactCopy = new Uint8Array(r.bytes.byteLength);
+      compactCopy.set(r.bytes);
+      return {
+        ...r,
+        byteOffset: 0,
+        byteLength: compactCopy.byteLength,
+        bytes: compactCopy,
+      };
+    });
+
     const record: ViewerSceneRecord = {
       sceneKey,
       docId: options.docId ?? null,
@@ -2711,28 +2866,63 @@ export class XCadViewer {
       vpc0Bytes,
       driftReloadAttempted: false,
       encoderUpgradeTimer: null,
-      encoderVersion: options.encoderVersion ?? null,
+      encoderVersion: options.encoderVersion ?? indexed.head.encoderVersion ?? null,
       etag: options.etag ?? xcfChecksumHex,
       layoutGeneration: options.layoutGeneration ?? null,
       xcfChecksumHex,
       layerVisibleBitset,
+      backgroundHydrationPromise: null,
+      ensureSearchIndex: null,
+      streamCleanup: options.streamCleanup ?? null,
+      inlineRasters: retainedInlineRasters,
     };
 
-    // Configure TileStreamer if ProgressiveLod0 with tiles and a client is available.
+    if (options.fetchSearchIndex) {
+      const fetchSearch = options.fetchSearchIndex;
+      let searchLoadPromise: Promise<void> | null = null;
+      record.ensureSearchIndex = () => {
+        if (this.workerBridge.hasSearchIndex(sceneKey)) {
+          return Promise.resolve();
+        }
+        if (!searchLoadPromise) {
+          searchLoadPromise = (async () => {
+            const ac = new AbortController();
+            try {
+              const searchBuf = await fetchSearch(ac.signal);
+              if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+              await this.workerBridge.mountSearchIndex(sceneKey, searchBuf);
+            } catch (err) {
+              searchLoadPromise = null;
+              throw err;
+            }
+          })();
+        }
+        return searchLoadPromise;
+      };
+    }
+
+    // Configure TileStreamer if ProgressiveLod0 with tiles and a tile fetch client is available.
     let tileStreamer: TileStreamer | null = null;
+    const hasCustomArchiveDescriptors = Boolean(
+      options.tileDescriptors && options.tileDescriptors.length > 0,
+    );
     if (
       indexed.mode === XCF_MODE_PROGRESSIVE_LOD0 &&
-      indexed.tiles.length > 0 &&
-      activeClient &&
-      (options.tileDescriptors || (options.docId && options.layoutId))
+      resolvedTileClient &&
+      (hasCustomArchiveDescriptors || (indexed.tiles.length > 0 && options.docId && options.layoutId))
     ) {
-      const descriptors =
+      const til0EtagById = new Map(indexed.tiles.map((t) => [t.tileId, t.etagXxh3Hex]));
+      const descriptors = (
         options.tileDescriptors ??
-        buildTileDescriptorsFromLod0(options.docId!, options.layoutId!, indexed.tiles);
+        buildTileDescriptorsFromLod0(options.docId!, options.layoutId!, indexed.tiles)
+      ).map((d) => {
+        const canonicalTil0Etag = til0EtagById.get(d.tileId);
+        return canonicalTil0Etag ? { ...d, etagXxh3Hex: canonicalTil0Etag } : d;
+      });
       tileStreamer = new TileStreamer({
         sceneKey,
         tiles: descriptors,
-        client: activeClient,
+        client: resolvedTileClient,
         workerBridge: this.workerBridge,
         onTileReady: (tileId, indexedTile) => {
           if (this.disposed) return;
@@ -2742,6 +2932,9 @@ export class XCadViewer {
             record.snapScene?.mount_slot(tileId + 1, new Uint8Array(indexedTile.snapPackBuffer));
           }
           record.ent0Table.mountFromIndexed(tileId + 1, indexedTile);
+          if (indexedTile.inlineRasters && indexedTile.inlineRasters.length > 0) {
+            void this.decodeInlineRastersForRecord(record, indexedTile.inlineRasters);
+          }
           if (this.activeSceneKey === sceneKey || this.isSceneParticipatingInCompare(sceneKey)) {
             this.scheduleRender();
           }
@@ -2792,7 +2985,76 @@ export class XCadViewer {
       this.updateActiveTileStreamer();
     }
 
-    if (indexed.images.length > 0 && activeClient && record.docId) {
+    // Phase-B non-blocking background hydration:
+    // 1. Decode inline RAS0 bitmaps (0 HTTP requests!)
+    // 2. Build deferred WasmSnapPackBuilder + compile inline SRH0/CHR0 search index in Worker
+    // 3. Eagerly index in-memory ProgressiveArchive SearchIndex in background
+    const inlineRasters = record.inlineRasters;
+    const inlineHashes = new Set(inlineRasters.map((r) => r.assetHashHex));
+    const needsBgHydration =
+      deferBackground || inlineRasters.length > 0 || Boolean(options.eagerIndexSearch && record.ensureSearchIndex);
+
+    if (needsBgHydration) {
+      const hydrationPromise = Promise.resolve().then(async () => {
+        if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+        const tasks: Promise<void>[] = [];
+
+        if (inlineRasters.length > 0) {
+          tasks.push(this.decodeInlineRastersForRecord(record, inlineRasters));
+        }
+
+        if (deferBackground) {
+          tasks.push(
+            (async () => {
+              let bg;
+              try {
+                bg = await this.workerBridge.hydrateSceneBackground(sceneKey);
+              } catch (err) {
+                if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+                throw err;
+              }
+              if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+              if (bg.snapPackBuffer && bg.snapPackBuffer.byteLength > 0) {
+                const hadSnapScene = record.snapScene !== null;
+                record.snapPacks.set(0, bg.snapPackBuffer);
+                if (
+                  this.activeSceneKey === sceneKey ||
+                  this.resourcePool.isSceneResident(sceneKey)
+                ) {
+                  const snap = this.ensureRecordSnapScene(record);
+                  if (hadSnapScene) {
+                    snap?.mount_slot(0, new Uint8Array(bg.snapPackBuffer));
+                  }
+                }
+              }
+            })(),
+          );
+        }
+
+        if (options.eagerIndexSearch && record.ensureSearchIndex) {
+          tasks.push(
+            record.ensureSearchIndex().catch(() => {
+              // On-demand searchText() will retry if background pre-indexing failed.
+            }),
+          );
+        }
+
+        await Promise.all(tasks);
+        if (!this.disposed && this.sceneRecords.get(sceneKey) === record) {
+          options.onBackgroundHydrated?.();
+        }
+      });
+      // Prevent UnhandledPromiseRejection if viewer is disposed or caller never awaits waitForBackgroundHydration().
+      void hydrationPromise.catch(() => {});
+      record.backgroundHydrationPromise = hydrationPromise;
+    }
+
+    const residentForRasters = this.renderer.getOrCreateScene(sceneKey);
+    const hasUnembeddedImages = indexed.images.some((img) => {
+      const effHash = resolveEffectiveImageHash(img, residentForRasters.rasterBindings);
+      return Boolean(effHash) && !inlineHashes.has(effHash);
+    });
+    if (hasUnembeddedImages && activeClient && record.docId) {
       void this.loadMissingRasterTexturesForRecord(record, activeClient);
     }
 
@@ -2976,6 +3238,9 @@ export class XCadViewer {
     this.renderNow();
     this.updateActiveTileStreamer();
 
+    if (record.inlineRasters.length > 0) {
+      void this.decodeInlineRastersForRecord(record, record.inlineRasters);
+    }
     const activeClient = record.client ?? this.client;
     if (record.summary.images && record.summary.images.length > 0 && activeClient && record.docId) {
       void this.loadMissingRasterTexturesForRecord(record, activeClient);
@@ -3026,6 +3291,9 @@ export class XCadViewer {
       this.disposeRecordSnap(record, true);
       record.tileStreamer?.dispose();
       record.rasterAbort?.abort();
+      record.streamCleanup?.();
+      record.streamCleanup = null;
+      record.inlineRasters = [];
       this.sceneRecords.delete(sceneKey);
     }
     this.renderer.removeScene(sceneKey);
@@ -3063,6 +3331,55 @@ export class XCadViewer {
     }
     if (this.activeSceneKey === sceneKey) {
       this.renderNow();
+    }
+  }
+
+  private async decodeInlineRastersForRecord(
+    record: ViewerSceneRecord,
+    rasters: readonly XcfInlineRasterSlice[],
+  ): Promise<void> {
+    if (this.disposed || rasters.length === 0) return;
+    const resident = this.renderer.getOrCreateScene(record.sceneKey);
+    const ac = record.rasterAbort ?? new AbortController();
+    record.rasterAbort = ac;
+
+    let uploadedAny = false;
+    for (const slice of rasters) {
+      if (this.disposed || ac.signal.aborted || this.sceneRecords.get(record.sceneKey) !== record) {
+        return;
+      }
+      if (!slice.assetHashHex || resident.imageTextures.has(slice.assetHashHex)) {
+        continue;
+      }
+      try {
+        const decoded = await decodeInlineRasterSlice(slice, ac.signal);
+        if (!decoded) continue;
+        try {
+          if (
+            this.disposed ||
+            ac.signal.aborted ||
+            this.sceneRecords.get(record.sceneKey) !== record
+          ) {
+            return;
+          }
+          this.renderer.uploadImageTexture(slice.assetHashHex, decoded.source, record.sceneKey);
+          uploadedAny = true;
+        } finally {
+          decoded.close();
+        }
+      } catch {
+        // Ignore individual corrupt raster slices without breaking scene rendering.
+      }
+    }
+
+    if (uploadedAny && !this.disposed) {
+      const participating = this.isSceneParticipatingInCompare(record.sceneKey);
+      if (this.activeSceneKey === record.sceneKey || participating) {
+        this.scheduleRender();
+        if (this.compareMode === 'diff' && participating) {
+          this.scheduleHotspotRefresh();
+        }
+      }
     }
   }
 
@@ -3167,6 +3484,10 @@ export class XCadViewer {
     sceneKey = this.activeSceneKey,
   ): Promise<TextSearchMatch[]> {
     this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    if (record?.ensureSearchIndex && !this.workerBridge.hasSearchIndex(sceneKey)) {
+      await record.ensureSearchIndex();
+    }
     return this.workerBridge.searchText(sceneKey, query, options);
   }
 
@@ -3982,6 +4303,9 @@ export class XCadViewer {
       this.disposeRecordSnap(record, true);
       record.tileStreamer?.dispose();
       record.rasterAbort?.abort();
+      record.streamCleanup?.();
+      record.streamCleanup = null;
+      record.inlineRasters = [];
     }
     this.sceneRecords.clear();
     this.watermarkListeners.clear();

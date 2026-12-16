@@ -600,7 +600,7 @@ async fn openapi_spec_handler() -> Json<Value> {
 
 #[must_use]
 pub fn build_openapi_3_1_spec() -> Value {
-    json!({
+    let mut spec = json!({
         "openapi": "3.1.0",
         "info": {
             "title": "xCAD OpenAPI v1",
@@ -1052,7 +1052,173 @@ pub fn build_openapi_3_1_spec() -> Value {
                 }
             }
         }
-    })
+    });
+
+    if let Some(schemas) = spec["components"]["schemas"].as_object_mut() {
+        schemas.insert(
+            "ConversionLayoutSummary".to_string(),
+            json!({
+                "type": "object",
+                "required": ["layoutIndex", "layoutNickName", "layoutGlobalName", "layoutHandleHex", "isPaper"],
+                "properties": {
+                    "layoutIndex": { "type": "integer" },
+                    "layoutNickName": { "type": "string" },
+                    "layoutGlobalName": { "type": "string" },
+                    "layoutHandleHex": { "type": "string" },
+                    "isPaper": { "type": "boolean" }
+                }
+            }),
+        );
+        schemas.insert(
+            "ConversionArtifact".to_string(),
+            json!({
+                "type": "object",
+                "required": [
+                    "artifactId", "layoutIndex", "layoutNickName", "layoutGlobalName",
+                    "layoutHandleHex", "isPaper", "xcfMode", "encoderVersion",
+                    "primCount", "tileCount", "inlineRasterCount", "searchRunCount",
+                    "byteLen", "etag", "xcfUrl"
+                ],
+                "properties": {
+                    "artifactId": { "type": "string" },
+                    "layoutIndex": { "type": "integer" },
+                    "layoutNickName": { "type": "string" },
+                    "layoutGlobalName": { "type": "string" },
+                    "layoutHandleHex": { "type": "string" },
+                    "isPaper": { "type": "boolean" },
+                    "xcfMode": { "type": "string", "enum": ["compact", "progressive-archive"] },
+                    "encoderVersion": { "type": "integer" },
+                    "primCount": { "type": "integer" },
+                    "tileCount": { "type": "integer" },
+                    "inlineRasterCount": { "type": "integer" },
+                    "searchRunCount": { "type": "integer" },
+                    "byteLen": { "type": "integer" },
+                    "etag": { "type": "string" },
+                    "xcfUrl": { "type": "string" }
+                }
+            }),
+        );
+        schemas.insert(
+            "ConversionJob".to_string(),
+            json!({
+                "type": "object",
+                "required": [
+                    "jobId", "status", "scope", "includeSearch",
+                    "sourceFilename", "createdAtMs", "layouts", "artifacts"
+                ],
+                "properties": {
+                    "jobId": { "type": "string" },
+                    "status": { "type": "string", "enum": ["queued", "running", "succeeded", "failed"] },
+                    "scope": { "type": "string", "enum": ["single", "all"] },
+                    "requestedLayout": { "type": ["string", "null"] },
+                    "includeSearch": { "type": "boolean" },
+                    "extData": { "type": ["string", "null"] },
+                    "sourceFilename": { "type": "string" },
+                    "sourceFormat": { "type": ["string", "null"] },
+                    "errorMessage": { "type": ["string", "null"] },
+                    "createdAtMs": { "type": "integer" },
+                    "startedAtMs": { "type": ["integer", "null"] },
+                    "finishedAtMs": { "type": ["integer", "null"] },
+                    "layouts": { "type": "array", "items": { "$ref": "#/components/schemas/ConversionLayoutSummary" } },
+                    "artifacts": { "type": "array", "items": { "$ref": "#/components/schemas/ConversionArtifact" } }
+                }
+            }),
+        );
+    }
+
+    if let Some(paths) = spec["paths"].as_object_mut() {
+        paths.insert(
+            "/openapi/v1/conversions".to_string(),
+            json!({
+                "post": {
+                    "summary": "Submit an asynchronous CAD-to-standalone-XCF conversion job",
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "multipart/form-data": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["file"],
+                                    "properties": {
+                                        "file": { "type": "string", "format": "binary" },
+                                        "fileStream": { "type": "string", "format": "binary" },
+                                        "images": { "type": "array", "items": { "type": "string", "format": "binary" } },
+                                        "scope": { "type": "string", "enum": ["single", "all"], "default": "single" },
+                                        "layout": { "type": "string" },
+                                        "includeSearch": { "type": "boolean", "default": true },
+                                        "notifyUrl": { "type": "string", "format": "uri" },
+                                        "extData": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "202": {
+                            "description": "Conversion job queued",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversionJob" } } }
+                        },
+                        "400": {
+                            "description": "Invalid request or SSRF policy blocked notifyUrl",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        }
+                    }
+                }
+            }),
+        );
+        paths.insert(
+            "/openapi/v1/conversions/{jobId}".to_string(),
+            json!({
+                "get": {
+                    "summary": "Poll asynchronous conversion job status and standalone .xcf artifact manifest",
+                    "parameters": [
+                        { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Conversion job status and artifacts",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ConversionJob" } } }
+                        },
+                        "404": {
+                            "description": "Conversion job not found",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        }
+                    }
+                }
+            }),
+        );
+        paths.insert(
+            "/openapi/v1/conversions/{jobId}/artifacts/{artifactId}".to_string(),
+            json!({
+                "get": {
+                    "summary": "Download a self-contained .xcf conversion artifact with HTTP Range and ETag support",
+                    "parameters": [
+                        { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "artifactId", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "exp", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "sig", "in": "query", "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Full standalone .xcf binary payload",
+                            "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "206": {
+                            "description": "Partial byte-range slice of a standalone .xcf payload",
+                            "content": { "application/octet-stream": { "schema": { "type": "string", "format": "binary" } } }
+                        },
+                        "304": { "description": "Not Modified (ETag match)" },
+                        "416": {
+                            "description": "Requested Range Not Satisfiable",
+                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApiError" } } }
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
+    spec
 }
 
 /// Mounts the `/openapi/v1/*` route family onto the shared Axum router.
@@ -1090,6 +1256,18 @@ pub(crate) fn mount_openapi_routes(router: Router<AppState>) -> Router<AppState>
         .route(
             "/openapi/v1/drawings/{doc_id}/snapshots/{snapshot_hash_hex}",
             get(annotations::get_snapshot_handler),
+        )
+        .route(
+            "/openapi/v1/conversions",
+            post(crate::conversions::create_conversion_handler),
+        )
+        .route(
+            "/openapi/v1/conversions/{job_id}",
+            get(crate::conversions::get_conversion_job_handler),
+        )
+        .route(
+            "/openapi/v1/conversions/{job_id}/artifacts/{artifact_id}",
+            get(crate::conversions::download_conversion_artifact_handler),
         )
         .route(
             "/openapi/v1/sessions/token",

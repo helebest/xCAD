@@ -1,11 +1,13 @@
 pub mod annotations;
 pub mod auth;
 pub mod collab;
+pub mod conversions;
 pub mod converter;
 pub mod drift;
 pub mod openapi;
 pub mod raster;
 pub mod scheduler;
+pub mod ssrf;
 pub mod static_host;
 
 use crate::auth::{
@@ -121,6 +123,8 @@ pub struct ServerConfig {
     pub embed_allowed_origins: Vec<String>,
     /// Optional static frontend bundle directory (`XCAD_STATIC_DIR` or `./web-dist`, `S-01`).
     pub static_dir: Option<PathBuf>,
+    /// Outbound webhook SSRF policy for `/openapi/v1/conversions` `notifyUrl`.
+    pub ssrf_policy: ssrf::SsrfPolicy,
 }
 
 impl ServerConfig {
@@ -136,6 +140,7 @@ impl ServerConfig {
             watermark_force: false,
             embed_allowed_origins: Vec::new(),
             static_dir: None,
+            ssrf_policy: ssrf::SsrfPolicy::default(),
         }
     }
 }
@@ -253,6 +258,7 @@ pub struct AppState {
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
     pub static_root: Option<Arc<PathBuf>>,
+    pub ssrf_policy: Arc<ssrf::SsrfPolicy>,
     in_flight_tile_batches: InFlightTileBatchMap,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     _ephemeral_dir: Option<Arc<TempDir>>,
@@ -293,6 +299,7 @@ impl AppState {
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(embed_allowed_origins),
             static_root,
+            ssrf_policy: Arc::new(config.ssrf_policy),
             in_flight_tile_batches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             clock: Arc::new(now_unix_secs),
             _ephemeral_dir: None,
@@ -300,6 +307,10 @@ impl AppState {
 
         state.trigger_startup_encoder_upgrades()?;
         state.trigger_startup_recovery()?;
+        let _ = state.repo.fail_incomplete_conversion_jobs(
+            "server restarted before conversion completed",
+            now_epoch_ms(),
+        )?;
         Ok(state)
     }
 
@@ -931,6 +942,22 @@ impl ApiError {
         }
     }
 
+    pub(crate) fn ssrf_blocked(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "ssrf_blocked",
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn range_not_satisfiable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::RANGE_NOT_SATISFIABLE,
+            code: "range_not_satisfiable",
+            message: message.into(),
+        }
+    }
+
     pub(crate) fn forbidden(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -1192,13 +1219,15 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
     }
 
     // Strictly scope auth interception to `/api/v1/*` (exempt `/api/v1/health` and `/api/v1/embed/config`)
-    // and `/openapi/v1/*` (exempt `GET /openapi/v1/openapi.json`).
+    // and `/openapi/v1/*` (exempt `GET /openapi/v1/openapi.json` and `GET /openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`,
+    // which performs dual Bearer-header / `?exp=&sig=` HMAC verification inside its handler).
     // `/ws/v1/collab`, `/healthz`, and static routes pass through untouched.
     let requires_api_auth = (path.starts_with("/api/v1/")
         && path != "/api/v1/health"
         && path != "/api/v1/embed/config")
         || (path.starts_with("/openapi/v1/")
-            && !(method == Method::GET && path == "/openapi/v1/openapi.json"));
+            && !(method == Method::GET && path == "/openapi/v1/openapi.json")
+            && !(method == Method::GET && conversions::is_conversion_artifact_download_path(path)));
     if !requires_api_auth {
         return next.run(req).await;
     }
@@ -1219,6 +1248,7 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
 
 async fn cors_layer(req: Request, next: Next) -> Response {
     let is_layout_route = req.uri().path().contains("/layouts/");
+    let is_conversion_route = req.uri().path().starts_with("/openapi/v1/conversions");
     let mut response = if req.method() == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
@@ -1241,13 +1271,21 @@ async fn cors_layer(req: Request, next: Next) -> Response {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static(
-            "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear",
-        ),
+        if is_conversion_route {
+            HeaderValue::from_static(
+                "Authorization, Content-Type, If-None-Match, Range, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear",
+            )
+        } else {
+            HeaderValue::from_static(
+                "Authorization, Content-Type, If-None-Match, Accept, X-XCad-User-Sub, X-XCad-User-Name, X-XCad-User-Role, X-XCad-Confirm-Clear",
+            )
+        },
     );
     headers.insert(
         header::ACCESS_CONTROL_EXPOSE_HEADERS,
-        if expose_retry {
+        if is_conversion_route {
+            HeaderValue::from_static("ETag, Accept-Ranges, Content-Range, Content-Length")
+        } else if expose_retry {
             HeaderValue::from_static("ETag, Retry-After")
         } else {
             HeaderValue::from_static("ETag")

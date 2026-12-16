@@ -1,4 +1,9 @@
-import type { SharedXcfWorkerBridge, XcfIndexedPayload, XcfTileMeta } from 'xcad-wasm-worker';
+import type {
+  SharedXcfWorkerBridge,
+  XcfIndexedPayload,
+  XcfSubframeEntry,
+  XcfTileMeta,
+} from 'xcad-wasm-worker';
 import type { CadCamera } from './camera.js';
 import { mapCameraViewportToSheetRteRect } from './compare-overlay.js';
 import type { SheetAlignmentTransform, TileStreamProgress } from './types.js';
@@ -96,6 +101,22 @@ export function buildTileDescriptorsFromLod0(
     etagXxh3Hex: t.etagXxh3Hex,
     hilbertCode: t.hilbertCode,
     tileUrl: `/api/v1/drawings/${encodeURIComponent(docId)}/layouts/${encodeURIComponent(layoutId)}/tiles/${t.tileId}/xcf`,
+  }));
+}
+
+/**
+ * Builds `TileStreamDescriptor[]` from `TAG_SUBF` `Tile` sub-frame entries inside a
+ * single-file `ProgressiveArchive` `.xcf` container.
+ */
+export function buildTileDescriptorsFromArchive(
+  subframeTiles: readonly XcfSubframeEntry[],
+): TileStreamDescriptor[] {
+  return subframeTiles.map((t) => ({
+    tileId: t.tileId,
+    bboxRte: t.bboxRte,
+    etagXxh3Hex: t.etagXxh3Hex,
+    hilbertCode: t.hilbertCode,
+    tileUrl: `xcf-subframe://${t.tileId}@${t.fileOffset}+${t.byteLen}`,
   }));
 }
 

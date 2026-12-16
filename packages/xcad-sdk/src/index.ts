@@ -165,6 +165,7 @@ export {
   MAX_TILE_CONCURRENCY,
   MultiSceneTileScheduler,
   TileStreamer,
+  buildTileDescriptorsFromArchive,
   buildTileDescriptorsFromLod0,
   type MultiSceneSheetStreamTarget,
   type MultiSceneTileSchedulerOptions,
@@ -172,6 +173,13 @@ export {
   type TileStreamDescriptor,
   type TileStreamerOptions,
 } from './tile-streamer.js';
+export {
+  IncrementalArchiveStreamBuffer,
+  decodeInlineRasterSlice,
+  resolveStandaloneXcfSource,
+  type DecodedInlineRaster,
+  type ResolvedStandaloneXcf,
+} from './standalone-loader.js';
 export {
   DARK_BG_RGBA,
   GRAY_BG_RGBA,
@@ -195,17 +203,34 @@ export {
   type LoadSceneOptions,
 } from './viewer.js';
 export {
+  LAYOUT_FLAG_ACTIVE,
   LAYOUT_FLAG_UCSICON_OFF,
   LINE_FLAG_LITERAL_COLOR,
+  RAS0_MIME_BMP,
+  RAS0_MIME_GIF,
+  RAS0_MIME_JPEG,
+  RAS0_MIME_PNG,
+  SUBFRAME_KIND_LOD0,
+  SUBFRAME_KIND_SEARCH_INDEX,
+  SUBFRAME_KIND_TILE,
   SharedXcfWorkerBridge,
   TEXT_FLAG_LITERAL_COLOR,
   TRI_FLAG_LITERAL_COLOR,
+  XCF_MODE_PROGRESSIVE_ARCHIVE,
+  inspectXcfHeader,
   makeSceneKey,
+  parseProgressiveArchiveDirectory,
+  type SceneBackgroundHydrationResult,
   type SearchIndexSummary,
   type TextSearchMatch,
   type TextSearchOptions,
   type XcfCharBox,
+  type XcfHeaderInspection,
   type XcfImageMeta,
+  type XcfInlineRasterSlice,
+  type XcfProgressiveArchiveDirectory,
+  type XcfSubframeEntry,
+  type XcfSubframeKind,
   type XcfTileMeta,
 } from 'xcad-wasm-worker';
 
