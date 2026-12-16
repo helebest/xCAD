@@ -203,8 +203,111 @@ export function makeSceneKey(docId: string, layoutId: string): string {
   return `${docId}:${layoutId}`;
 }
 
+declare const __XCAD_UMD_STANDALONE__: boolean | undefined;
+declare const __XCAD_INLINE_WASM_BASE64__: string | undefined;
+declare const __XCAD_INLINE_WORKER_CODE__: string | undefined;
+
+const WASM_MODULE_CACHE_KEY = Symbol.for('xcad.sdk.wasmModuleCacheV2');
+
+// Capture compile-time esbuild `define` strings ONCE so large inline payloads are never duplicated in UMD.
+const INLINE_WASM_BASE64: string =
+  typeof __XCAD_INLINE_WASM_BASE64__ === 'string' ? __XCAD_INLINE_WASM_BASE64__ : '';
+const INLINE_WORKER_CODE: string =
+  typeof __XCAD_INLINE_WORKER_CODE__ === 'string' ? __XCAD_INLINE_WORKER_CODE__ : '';
+
 let initPromise: Promise<void> | null = null;
 let wasmLinearMemory: WebAssembly.Memory | null = null;
+let localCachedWasmModule: WebAssembly.Module | null = null;
+let localWasmCacheFingerprint: string | null = null;
+
+function fnv1a32Hex(input: string | Uint8Array): string {
+  let h = 0x811c9dc5;
+  if (typeof input === 'string') {
+    for (let i = 0; i < input.length; i += 1) {
+      h ^= input.charCodeAt(i) & 0xff;
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+  } else {
+    for (let i = 0; i < input.byteLength; i += 1) {
+      h ^= input[i]!;
+      h = Math.imul(h, 0x01000193) >>> 0;
+    }
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+function getInlineWasmFingerprint(): string | null {
+  if (INLINE_WASM_BASE64.length > 0) {
+    if (!localWasmCacheFingerprint) {
+      localWasmCacheFingerprint = `inline:${INLINE_WASM_BASE64.length}:${fnv1a32Hex(INLINE_WASM_BASE64)}`;
+    }
+    return localWasmCacheFingerprint;
+  }
+  return localWasmCacheFingerprint;
+}
+
+function getGlobalWasmCacheMap(): Map<string, WebAssembly.Module> {
+  const g = globalThis as Record<symbol, unknown>;
+  let map = g[WASM_MODULE_CACHE_KEY];
+  if (!(map instanceof Map)) {
+    map = new Map<string, WebAssembly.Module>();
+    g[WASM_MODULE_CACHE_KEY] = map;
+  }
+  return map as Map<string, WebAssembly.Module>;
+}
+
+function decodeBase64ToBytes(base64: string): Uint8Array<ArrayBuffer> {
+  if (typeof atob === 'function') {
+    const bin = atob(base64);
+    const out = new Uint8Array(new ArrayBuffer(bin.length));
+    for (let i = 0; i < bin.length; i += 1) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  }
+  const buf = Buffer.from(base64, 'base64');
+  const out = new Uint8Array(new ArrayBuffer(buf.byteLength));
+  out.set(buf);
+  return out;
+}
+
+/** Returns the fingerprint-scoped cached `WebAssembly.Module` shared across repeated loads of the same SDK bundle and Workers. */
+export function getCachedWasmModule(): WebAssembly.Module | null {
+  if (localCachedWasmModule) return localCachedWasmModule;
+  const fp = getInlineWasmFingerprint();
+  if (!fp) return null;
+  const existing = getGlobalWasmCacheMap().get(fp);
+  if (existing && typeof WebAssembly !== 'undefined' && existing instanceof WebAssembly.Module) {
+    localCachedWasmModule = existing;
+    return existing;
+  }
+  return null;
+}
+
+function setCachedWasmModule(mod: WebAssembly.Module, fingerprint?: string): void {
+  localCachedWasmModule = mod;
+  const fp = fingerprint ?? getInlineWasmFingerprint();
+  if (fp) {
+    localWasmCacheFingerprint = fp;
+    getGlobalWasmCacheMap().set(fp, mod);
+  }
+}
+
+/**
+ * Initializes `xcad-core` directly from a pre-compiled `WebAssembly.Module` (received via
+ * Structured Clone inside a Dedicated Blob Worker or reused from module cache) with zero
+ * Base64 decode and zero WASM JIT recompilation.
+ */
+export async function initCoreFromWasmModule(module: WebAssembly.Module): Promise<void> {
+  setCachedWasmModule(module);
+  if (!initPromise) {
+    initPromise = (async () => {
+      const output = await initWasm({ module_or_path: module });
+      wasmLinearMemory = output.memory;
+    })();
+  }
+  return initPromise;
+}
 
 function isNodeRuntime(): boolean {
   return (
@@ -215,7 +318,7 @@ function isNodeRuntime(): boolean {
   );
 }
 
-async function resolveNodeWasmBytes(wasmUrl: URL): Promise<Uint8Array> {
+async function resolveNodeWasmBytes(wasmUrl: URL): Promise<Uint8Array<ArrayBuffer>> {
   const fsSpecifier = 'node:fs/promises';
   const fsSyncSpecifier = 'node:fs';
   const pathSpecifier = 'node:path';
@@ -247,7 +350,10 @@ async function resolveNodeWasmBytes(wasmUrl: URL): Promise<Uint8Array> {
 
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
-      return readFile(candidate);
+      const raw = await readFile(candidate);
+      const copy = new Uint8Array(new ArrayBuffer(raw.byteLength));
+      copy.set(raw);
+      return copy;
     }
   }
   throw new Error(`Unable to locate xcad_core_bg.wasm from ${wasmUrl.href}`);
@@ -255,16 +361,56 @@ async function resolveNodeWasmBytes(wasmUrl: URL): Promise<Uint8Array> {
 
 /**
  * Initializes the compiled `xcad-core` WebAssembly module once across both
- * browser/Worker (`fetch` + URL) and Node.js (`fs/promises` readFile) runtimes.
+ * browser/Worker (`__XCAD_INLINE_WASM_BASE64__`, `WebAssembly.Module` cache, or URL fetch)
+ * and Node.js (`fs/promises` readFile) runtimes.
  */
 export async function ensureCoreInitialized(): Promise<void> {
   if (!initPromise) {
     initPromise = (async () => {
-      const wasmUrl = new URL('../pkg/xcad_core_bg.wasm', import.meta.url);
-      const output = isNodeRuntime()
-        ? await initWasm({ module_or_path: await resolveNodeWasmBytes(wasmUrl) })
-        : await initWasm({ module_or_path: wasmUrl });
-      wasmLinearMemory = output.memory;
+      const cached = getCachedWasmModule();
+      if (cached) {
+        const output = await initWasm({ module_or_path: cached });
+        wasmLinearMemory = output.memory;
+        return;
+      }
+
+      if (INLINE_WASM_BASE64.length > 0) {
+        const fp = getInlineWasmFingerprint()!;
+        const bytes = decodeBase64ToBytes(INLINE_WASM_BASE64);
+        const compiled = await WebAssembly.compile(bytes);
+        setCachedWasmModule(compiled, fp);
+        const output = await initWasm({ module_or_path: compiled });
+        wasmLinearMemory = output.memory;
+        return;
+      }
+
+      if (typeof __XCAD_UMD_STANDALONE__ === 'undefined' || !__XCAD_UMD_STANDALONE__) {
+        const wasmUrl = new URL('../pkg/xcad_core_bg.wasm', import.meta.url);
+        if (isNodeRuntime()) {
+          const bytes = await resolveNodeWasmBytes(wasmUrl);
+          const fp = `raw:${bytes.byteLength}:${fnv1a32Hex(bytes)}`;
+          const fromGlobal = getGlobalWasmCacheMap().get(fp);
+          const compiled = fromGlobal ?? (await WebAssembly.compile(bytes));
+          setCachedWasmModule(compiled, fp);
+          const output = await initWasm({ module_or_path: compiled });
+          wasmLinearMemory = output.memory;
+          return;
+        }
+        const resp = await fetch(wasmUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch xcad_core_bg.wasm: HTTP ${resp.status}`);
+        }
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const fp = `raw:${bytes.byteLength}:${fnv1a32Hex(bytes)}`;
+        const fromGlobal = getGlobalWasmCacheMap().get(fp);
+        const compiled = fromGlobal ?? (await WebAssembly.compile(bytes));
+        setCachedWasmModule(compiled, fp);
+        const output = await initWasm({ module_or_path: compiled });
+        wasmLinearMemory = output.memory;
+        return;
+      }
+
+      throw new Error('WASM module is not initialized (missing inline WASM or pre-compiled module)');
     })();
   }
   return initPromise;
@@ -1512,6 +1658,8 @@ export interface XcfWorkerBridgeOptions {
   disableWorker?: boolean;
   /** Streaming chunk size fed to WASM (default `256 KiB`). */
   chunkSize?: number;
+  /** Optional inline worker JS source (defaults to build-injected `__XCAD_INLINE_WORKER_CODE__` in UMD). */
+  inlineWorkerCode?: string;
 }
 
 interface PendingJob {
@@ -1526,16 +1674,21 @@ interface PendingJob {
  */
 export class XcfWorkerBridge {
   private worker: Worker | null = null;
+  private workerBlobUrl: string | null = null;
+  private workerWasmReady: Promise<void> | null = null;
   private workerFailed = false;
   private disposed = false;
   private nextId = 1;
   protected readonly chunkSize: number;
   private readonly disableWorker: boolean;
+  private readonly inlineWorkerCode: string | null;
   private readonly pending = new Map<number, PendingJob>();
 
   constructor(options: XcfWorkerBridgeOptions = {}) {
     this.disableWorker = options.disableWorker ?? false;
     this.chunkSize = options.chunkSize ?? DEFAULT_STREAM_CHUNK_BYTES;
+    const injectedCode = INLINE_WORKER_CODE.length > 0 ? INLINE_WORKER_CODE : null;
+    this.inlineWorkerCode = options.inlineWorkerCode ?? injectedCode;
   }
 
   protected ensureWorker(): Worker | null {
@@ -1545,10 +1698,23 @@ export class XcfWorkerBridge {
     if (this.worker) {
       return this.worker;
     }
+    let createdBlobUrl: string | null = null;
     try {
-      const worker = new Worker(new URL('./worker.js', import.meta.url), {
-        type: 'module',
-      });
+      let worker: Worker;
+      if (this.inlineWorkerCode !== null && typeof Blob !== 'undefined' && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        const blob = new Blob([this.inlineWorkerCode], { type: 'application/javascript' });
+        createdBlobUrl = URL.createObjectURL(blob);
+        this.workerBlobUrl = createdBlobUrl;
+        worker = new Worker(createdBlobUrl);
+      } else if (typeof __XCAD_UMD_STANDALONE__ === 'undefined' || !__XCAD_UMD_STANDALONE__) {
+        worker = new Worker(new URL('./worker.js', import.meta.url), {
+          type: 'module',
+        });
+      } else {
+        this.workerFailed = true;
+        return null;
+      }
+
       worker.onmessage = (event: MessageEvent<WorkerResponse | WorkerIndexResponse>) => {
         const msg = event.data;
         const job = this.pending.get(msg.id);
@@ -1580,14 +1746,69 @@ export class XcfWorkerBridge {
         this.terminateWorker(new Error(message));
       };
       this.worker = worker;
+
+      // Share the fingerprint-scoped compiled WebAssembly.Module via Structured Clone so every
+      // Blob/Dedicated Worker skips Base64 decode & WASM JIT compilation (< 15 ms rebuild).
+      const onWasmInitError = (err: unknown) => {
+        if (this.disposed || this.worker !== worker) return;
+        this.workerFailed = true;
+        this.terminateWorker(err instanceof Error ? err : new Error(String(err)));
+      };
+
+      const cached = getCachedWasmModule();
+      if (cached) {
+        this.workerWasmReady = this.postWorkerRequestDirect<void>(worker, (id) => ({
+          id,
+          type: 'initWasmModule',
+          module: cached,
+        })).catch(onWasmInitError);
+      } else if (createdBlobUrl !== null) {
+        this.workerWasmReady = ensureCoreInitialized()
+          .then(() => {
+            const mod = getCachedWasmModule();
+            if (!mod) {
+              throw new Error('Failed to obtain compiled WebAssembly.Module for inline Worker');
+            }
+            if (this.disposed || this.worker !== worker) return;
+            return this.postWorkerRequestDirect<void>(worker, (id) => ({
+              id,
+              type: 'initWasmModule',
+              module: mod,
+            }));
+          })
+          .catch(onWasmInitError);
+      }
+
       return worker;
     } catch {
+      const toRevoke = this.workerBlobUrl ?? createdBlobUrl;
+      if (toRevoke && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(toRevoke);
+      }
+      this.workerBlobUrl = null;
       this.workerFailed = true;
       return null;
     }
   }
 
-  protected postWorkerRequest<T>(
+  /**
+   * Ensures any spawned Worker has completed `initWasmModule` before callers transfer
+   * `ArrayBuffer`s. Returns `null` if worker initialization failed so callers cleanly fall back
+   * to main-thread execution without detaching buffers.
+   */
+  protected async ensureReadyWorker(): Promise<Worker | null> {
+    const worker = this.ensureWorker();
+    if (!worker) return null;
+    if (this.workerWasmReady) {
+      await this.workerWasmReady;
+    }
+    if (this.disposed || this.workerFailed || this.worker !== worker) {
+      return null;
+    }
+    return worker;
+  }
+
+  private postWorkerRequestDirect<T>(
     worker: Worker,
     buildRequest: (id: number) => WorkerRequest,
     transfer: Transferable[] = [],
@@ -1609,10 +1830,33 @@ export class XcfWorkerBridge {
     });
   }
 
+  protected postWorkerRequest<T>(
+    worker: Worker,
+    buildRequest: (id: number) => WorkerRequest,
+    transfer: Transferable[] = [],
+  ): Promise<T> {
+    if (this.workerWasmReady) {
+      return this.workerWasmReady.then(() => {
+        if (this.disposed || this.worker !== worker) {
+          throw new Error('XcfWorkerBridge has been disposed');
+        }
+        return this.postWorkerRequestDirect<T>(worker, buildRequest, transfer);
+      });
+    }
+    return this.postWorkerRequestDirect<T>(worker, buildRequest, transfer);
+  }
+
   private terminateWorker(rejectReason?: Error): void {
+    this.workerWasmReady = null;
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;
+    }
+    if (this.workerBlobUrl) {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(this.workerBlobUrl);
+      }
+      this.workerBlobUrl = null;
     }
     if (rejectReason) {
       for (const job of this.pending.values()) {
@@ -1654,7 +1898,8 @@ export class XcfWorkerBridge {
     this.assertActive();
     this.assertTransferableBuffer(buffer);
 
-    const worker = this.ensureWorker();
+    const worker = await this.ensureReadyWorker();
+    this.assertActive();
     if (!worker) {
       return validateAndIndexXcf(buffer, { chunkSize: this.chunkSize });
     }
@@ -1703,7 +1948,8 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
     this.assertTransferableBuffer(buffer);
     const deferBackground = Boolean(options?.deferBackground);
 
-    const worker = this.ensureWorker();
+    const worker = await this.ensureReadyWorker();
+    this.assertActive();
     const payload = worker
       ? await this.postWorkerRequest<XcfIndexedPayload>(
           worker,
@@ -1736,7 +1982,8 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
    */
   async hydrateSceneBackground(sceneKey: string): Promise<SceneBackgroundHydrationResult> {
     this.assertActive();
-    const worker = this.ensureWorker();
+    const worker = await this.ensureReadyWorker();
+    this.assertActive();
     const result = worker
       ? await this.postWorkerRequest<SceneBackgroundHydrationResult>(worker, (id) => ({
           id,
@@ -1759,7 +2006,8 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
     this.assertActive();
     this.assertTransferableBuffer(buffer);
 
-    const worker = this.ensureWorker();
+    const worker = await this.ensureReadyWorker();
+    this.assertActive();
     if (worker) {
       return this.postWorkerRequest<XcfIndexedPayload>(
         worker,
@@ -1788,7 +2036,8 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
     this.assertActive();
     this.assertTransferableBuffer(buffer);
 
-    const worker = this.ensureWorker();
+    const worker = await this.ensureReadyWorker();
+    this.assertActive();
     const summary = worker
       ? await this.postWorkerRequest<SearchIndexSummary>(
           worker,
@@ -1816,7 +2065,8 @@ export class SharedXcfWorkerBridge extends XcfWorkerBridge {
     this.assertActive();
     if (query.length === 0) return [];
 
-    const worker = this.ensureWorker();
+    const worker = await this.ensureReadyWorker();
+    this.assertActive();
     if (worker) {
       return this.postWorkerRequest<TextSearchMatch[]>(worker, (id) => ({
         id,

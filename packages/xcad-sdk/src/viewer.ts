@@ -312,6 +312,11 @@ export class XCadViewer {
   private viewerLoadSeq = 0;
   private readonly sceneRecords = new Map<string, ViewerSceneRecord>();
 
+  private zoomEnabled = true;
+  private zoomSpeed = 1;
+  private panEnabled = true;
+  private panSpeed = 1;
+
   private dragging = false;
   private dragMode: ViewerTool | null = null;
   private dragStartX = 0;
@@ -371,6 +376,9 @@ export class XCadViewer {
         ...(options.preserveDrawingBuffer !== undefined
           ? { preserveDrawingBuffer: options.preserveDrawingBuffer }
           : {}),
+        ...(options.loseContextOnDispose !== undefined
+          ? { loseContextOnDispose: options.loseContextOnDispose }
+          : {}),
         ...(options.fontFamily !== undefined ? { fontFamily: options.fontFamily } : {}),
       });
       this.ownsSharedContext = true;
@@ -423,7 +431,7 @@ export class XCadViewer {
     this.onPointerCancelBound = () => this.handlePointerCancel();
     this.onWheelBound = (ev) => this.handleWheel(ev);
     this.onDblClickBound = (ev) => {
-      if (!ev.defaultPrevented) {
+      if (!ev.defaultPrevented && this.zoomEnabled) {
         this.fitExtents();
       }
     };
@@ -555,7 +563,42 @@ export class XCadViewer {
     return this.tool;
   }
 
+  setZoomEnabled(enabled: boolean, speed?: number): void {
+    this.zoomEnabled = Boolean(enabled);
+    if (speed !== undefined && Number.isFinite(speed) && speed > 0) {
+      this.zoomSpeed = Math.min(10, Math.max(0.1, speed));
+    }
+    if (!this.zoomEnabled) {
+      if (this.dragging && this.dragMode === 'zoom-window') {
+        this.handlePointerCancel();
+      }
+      if (this.tool === 'zoom-window') {
+        this.tool = 'pan';
+        this.options.onToolChange?.('pan');
+        this.options.onWindowZoomChange?.(null);
+      }
+    }
+  }
+
+  isZoomEnabled(): boolean {
+    return this.zoomEnabled;
+  }
+
+  setPanEnabled(enabled: boolean, speed?: number): void {
+    this.panEnabled = Boolean(enabled);
+    if (speed !== undefined && Number.isFinite(speed) && speed > 0) {
+      this.panSpeed = Math.min(10, Math.max(0.1, speed));
+    }
+  }
+
+  isPanEnabled(): boolean {
+    return this.panEnabled;
+  }
+
   setTool(tool: ViewerTool): void {
+    if (tool === 'zoom-window' && !this.zoomEnabled) {
+      return;
+    }
     this.tool = tool;
     this.options.onToolChange?.(tool);
     if (tool !== 'zoom-window') {
@@ -3533,6 +3576,21 @@ export class XCadViewer {
     this.updateActiveTileStreamer();
   }
 
+  /** Restores camera center & scale cleanly, firing `onCameraChange`, redrawing, and refreshing `TileStreamer`. */
+  setCameraView(centerX: number, centerY: number, scale: number): void {
+    this.assertActive();
+    if (!Number.isFinite(centerX) || !Number.isFinite(centerY) || !Number.isFinite(scale) || scale <= 0) {
+      return;
+    }
+    this.cancelFlyAnimation();
+    this.camera.centerX = centerX;
+    this.camera.centerY = centerY;
+    this.camera.scale = Math.min(1e7, Math.max(1e-7, scale));
+    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this.renderNow();
+    this.updateActiveTileStreamer();
+  }
+
   /**
    * Locks or unlocks server-enforced watermarking (`XCAD_WATERMARK_FORCE` / Bearer claim).
    * When locked `true`, neither `setWatermark({ enabled: false })` nor `captureViewport({ includeWatermark: false })`
@@ -4098,10 +4156,13 @@ export class XCadViewer {
   private handlePointerDown(ev: PointerEvent): void {
     if (this.disposed) return;
     if (ev.button !== 0 && ev.button !== 1) return;
+    const requestedMode = ev.button === 1 ? 'pan' : this.tool;
+    if (requestedMode === 'pan' && !this.panEnabled) return;
+    if (requestedMode === 'zoom-window' && !this.zoomEnabled) return;
     this.cancelFlyAnimation();
     const [x, y] = this.getLocalPointer(ev);
     this.dragging = true;
-    this.dragMode = ev.button === 1 ? 'pan' : this.tool;
+    this.dragMode = requestedMode;
     this.activePointerId = ev.pointerId;
     this.dragStartX = x;
     this.dragStartY = y;
@@ -4135,8 +4196,8 @@ export class XCadViewer {
       return;
     }
 
-    const dx = x - this.lastPointerX;
-    const dy = y - this.lastPointerY;
+    const dx = (x - this.lastPointerX) * this.panSpeed;
+    const dy = (y - this.lastPointerY) * this.panSpeed;
     this.lastPointerX = x;
     this.lastPointerY = y;
     this.camera.panByScreenDelta(dx, dy);
@@ -4180,7 +4241,7 @@ export class XCadViewer {
       this.tool = 'pan';
       this.options.onToolChange?.('pan');
       this.options.onWindowZoomChange?.(null);
-      if (Math.abs(x - this.dragStartX) >= 6 && Math.abs(y - this.dragStartY) >= 6) {
+      if (this.zoomEnabled && Math.abs(x - this.dragStartX) >= 6 && Math.abs(y - this.dragStartY) >= 6) {
         this.camera.zoomToScreenWindow(this.dragStartX, this.dragStartY, x, y);
         this.options.onCameraChange?.(this.camera.getZoomPercent());
         this.renderNow();
@@ -4191,10 +4252,12 @@ export class XCadViewer {
 
   private handleWheel(ev: WheelEvent): void {
     if (this.disposed) return;
+    if (!this.zoomEnabled) return;
     ev.preventDefault();
     this.cancelFlyAnimation();
     const [x, y] = this.getLocalPointer(ev);
-    const factor = ev.deltaY < 0 ? 1.15 : 1 / 1.15;
+    const step = Math.pow(1.15, this.zoomSpeed);
+    const factor = ev.deltaY < 0 ? step : 1 / step;
     this.camera.zoomAtScreenPoint(factor, x, y);
     this.options.onCameraChange?.(this.camera.getZoomPercent());
     this.options.onPointerMove?.(this.camera.screenToWorld(x, y));

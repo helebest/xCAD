@@ -410,6 +410,12 @@ export interface XcfIndexedPayload {
   };
 }
 
+export interface WorkerInitWasmModuleRequest {
+  id: number;
+  type: 'initWasmModule';
+  module: WebAssembly.Module;
+}
+
 export interface WorkerIndexRequest {
   id: number;
   type: 'index';
@@ -470,6 +476,7 @@ export interface WorkerEvictSceneRequest {
 }
 
 export type WorkerRequest =
+  | WorkerInitWasmModuleRequest
   | WorkerIndexRequest
   | WorkerMountSceneRequest
   | WorkerHydrateSceneBackgroundRequest
@@ -514,6 +521,11 @@ export type WorkerResponse =
       ok: true;
       kind: 'hydrateBackground';
       result: SceneBackgroundHydrationResult;
+    }
+  | {
+      id: number;
+      ok: true;
+      kind: 'wasmInitialized';
     }
   | {
       id: number;

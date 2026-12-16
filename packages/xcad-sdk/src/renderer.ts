@@ -1769,6 +1769,9 @@ export class XCadWebGL2Renderer {
         ...(options.preserveDrawingBuffer !== undefined
           ? { preserveDrawingBuffer: options.preserveDrawingBuffer }
           : {}),
+        ...(options.loseContextOnDispose !== undefined
+          ? { loseContextOnDispose: options.loseContextOnDispose }
+          : {}),
       });
       this.ownsSharedContext = true;
     }

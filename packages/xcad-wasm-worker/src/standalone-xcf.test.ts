@@ -11,6 +11,7 @@ import {
   SUBFRAME_KIND_SEARCH_INDEX,
   SUBFRAME_KIND_TILE,
   SharedXcfWorkerBridge,
+  XcfWorkerBridge,
   XCF_CHR0_RECORD_BYTES,
   XCF_HEADER_BYTES,
   XCF_LAY0_RECORD_BYTES,
@@ -24,6 +25,8 @@ import {
   XCF_SRH0_RECORD_BYTES,
   XCF_SUBF_RECORD_BYTES,
   computeXcfRawChecksumParts,
+  ensureCoreInitialized,
+  getCachedWasmModule,
   inspectXcfHeader,
   parseInlineRasters,
   parseProgressiveArchiveDirectory,
@@ -573,5 +576,119 @@ describe('standalone XCF extensions (SUBF / LAYM / RAS0 / inline search)', () =>
     expect(matches[0]!.charBoxes).toHaveLength(scalarCount);
 
     bridge.dispose();
+  });
+
+  it('caches compiled WebAssembly.Module by fingerprint, revokes Blob URL on dispose() or CSP throw, and falls back on initWasmModule error', async () => {
+    await ensureCoreInitialized();
+    const mod1 = getCachedWasmModule();
+    expect(mod1).toBeInstanceOf(WebAssembly.Module);
+    const cacheKey = Symbol.for('xcad.sdk.wasmModuleCacheV2');
+    const cacheMap = (globalThis as Record<symbol, unknown>)[cacheKey] as Map<
+      string,
+      WebAssembly.Module
+    >;
+    expect(cacheMap).toBeInstanceOf(Map);
+    expect(Array.from(cacheMap.values())).toContain(mod1);
+
+    // Secondary init reuses cached module instantaneously
+    const t0 = performance.now();
+    await ensureCoreInitialized();
+    expect(performance.now() - t0).toBeLessThan(15);
+    expect(getCachedWasmModule()).toBe(mod1);
+
+    const origWorker = (globalThis as unknown as { Worker?: unknown }).Worker;
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+
+    // 1. Happy path: Blob Worker receives initWasmModule and revokes URL on dispose()
+    const posted: unknown[] = [];
+    let terminated = false;
+    const revokedUrls: string[] = [];
+
+    (URL as unknown as { createObjectURL: () => string }).createObjectURL = () => 'blob:xcad-worker-1';
+    (URL as unknown as { revokeObjectURL: (u: string) => void }).revokeObjectURL = (u: string) => {
+      revokedUrls.push(u);
+    };
+    class MockWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      constructor(public url: string) {}
+      postMessage(msg: { id: number; type: string }) {
+        posted.push(msg);
+        if (msg.type === 'initWasmModule') {
+          queueMicrotask(() => {
+            this.onmessage?.({ data: { id: msg.id, ok: true, kind: 'wasmInitialized' } });
+          });
+        }
+      }
+      terminate() {
+        terminated = true;
+      }
+    }
+    (globalThis as unknown as { Worker: unknown }).Worker = MockWorker;
+
+    try {
+      const bridge = new XcfWorkerBridge({ inlineWorkerCode: '/* inline worker */' });
+      const fakeBuf = new ArrayBuffer(8);
+      const p = bridge.indexXcfBuffer(fakeBuf);
+      await new Promise((r) => setTimeout(r, 15));
+      expect(bridge.isUsingWorker()).toBe(true);
+      expect((posted[0] as { type: string; module: unknown })?.type).toBe('initWasmModule');
+      expect((posted[0] as { module: unknown })?.module).toBe(mod1);
+
+      bridge.dispose();
+      await expect(p).rejects.toThrow(/disposed/i);
+      expect(terminated).toBe(true);
+      expect(revokedUrls).toEqual(['blob:xcad-worker-1']);
+
+      // 2. CSP blocks `new Worker(blobUrl)`: revokes blobUrl immediately without leak
+      revokedUrls.length = 0;
+      (URL as unknown as { createObjectURL: () => string }).createObjectURL = () =>
+        'blob:xcad-csp-blocked';
+      class CspThrowingWorker {
+        constructor() {
+          throw new Error('CSP blocked blob worker');
+        }
+      }
+      (globalThis as unknown as { Worker: unknown }).Worker = CspThrowingWorker;
+      const cspBridge = new XcfWorkerBridge({ inlineWorkerCode: '/* csp blocked */' });
+      await expect(cspBridge.indexXcfBuffer(new ArrayBuffer(8))).rejects.toThrow(/Truncated XCF/i);
+      expect(revokedUrls).toEqual(['blob:xcad-csp-blocked']);
+      cspBridge.dispose();
+
+      // 3. Worker initWasmModule failure terminates worker, revokes blobUrl, and falls back without detaching buffer
+      revokedUrls.length = 0;
+      let failWorkerTerminated = false;
+      (URL as unknown as { createObjectURL: () => string }).createObjectURL = () =>
+        'blob:xcad-init-fail';
+      class FailingInitWorker {
+        onmessage: ((ev: { data: unknown }) => void) | null = null;
+        onerror: ((ev: unknown) => void) | null = null;
+        postMessage(msg: { id: number; type: string }) {
+          if (msg.type === 'initWasmModule') {
+            queueMicrotask(() => {
+              this.onmessage?.({ data: { id: msg.id, ok: false, error: 'WASM compile denied' } });
+            });
+          } else {
+            throw new Error('Should not post job after initWasmModule failure');
+          }
+        }
+        terminate() {
+          failWorkerTerminated = true;
+        }
+      }
+      (globalThis as unknown as { Worker: unknown }).Worker = FailingInitWorker;
+      const fallbackBridge = new XcfWorkerBridge({ inlineWorkerCode: '/* fail init */' });
+      const callerBuf = new ArrayBuffer(8);
+      await expect(fallbackBridge.indexXcfBuffer(callerBuf)).rejects.toThrow(/Truncated XCF/i);
+      expect(failWorkerTerminated).toBe(true);
+      expect(revokedUrls).toEqual(['blob:xcad-init-fail']);
+      expect(callerBuf.byteLength).toBe(8); // Buffer was NOT detached into dead worker!
+      fallbackBridge.dispose();
+    } finally {
+      (globalThis as unknown as { Worker?: unknown }).Worker = origWorker;
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
   });
 });

@@ -411,3 +411,181 @@ async fn embed_config_endpoint_is_public_in_bearer_mode_and_exposes_origins_and_
         .unwrap();
     assert_eq!(session_resp.status(), StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn statics_xcad_sdk_serves_open_and_bearer_without_auth_with_cors_etag_head_and_gzip() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let data_dir = TempDir::new().unwrap();
+    let sdk_dir = TempDir::new().unwrap();
+    let sdk_file = sdk_dir.path().join("XCadSDK.js");
+    let mock_bundle = "(function(r){r.XCadSDK=function(){};})(globalThis);\n".repeat(64);
+    fs::write(&sdk_file, mock_bundle.as_bytes()).unwrap();
+
+    for auth_mode in [
+        AuthMode::Open,
+        AuthMode::Bearer {
+            secret: b"statics-sdk-bearer-test-secret-32".to_vec(),
+        },
+    ] {
+        let mut cfg = ServerConfig::new(data_dir.path());
+        cfg.auth_mode = auth_mode.clone();
+        cfg.sdk_umd_path = Some(sdk_file.clone());
+        let app = build_app_router_with_config(cfg).unwrap();
+
+        // 1. OPTIONS preflight -> 204 with CORS *.
+        let opt = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/statics/XCadSDK.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opt.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "*"
+        );
+
+        // 2. GET without Authorization header -> 200 OK even in bearer mode.
+        let get_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/statics/XCadSDK.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            get_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
+        assert_eq!(
+            get_resp
+                .headers()
+                .get("cross-origin-resource-policy")
+                .and_then(|v| v.to_str().ok()),
+            Some("cross-origin")
+        );
+        let etag = get_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag present")
+            .to_string();
+        let raw_body = to_bytes(get_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&raw_body[..], mock_bundle.as_bytes());
+
+        // 3. HEAD -> 200 OK with empty body and matching Content-Length + ETag.
+        let head_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/statics/XCadSDK.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp.headers().get(header::ETAG).unwrap(),
+            etag.as_str()
+        );
+        assert!(to_bytes(head_resp.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 4. Conditional If-None-Match -> 304 Not Modified.
+        let not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/statics/XCadSDK.js")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
+
+        // 5. Accept-Encoding: gzip -> gzip-compressed response with distinct RFC 9110 strong ETag.
+        // Sending the identity ETag with Accept-Encoding: gzip MUST NOT return 304.
+        let gz_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/statics/XCadSDK.js")
+                    .header(header::ACCEPT_ENCODING, "br, gzip, deflate")
+                    .header(header::IF_NONE_MATCH, &etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            gz_resp
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        let gz_etag = gz_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("gzip ETag present")
+            .to_string();
+        assert_ne!(gz_etag, etag);
+        assert!(gz_etag.ends_with("-gzip\""));
+        let gz_bytes = to_bytes(gz_resp.into_body(), 1024 * 1024).await.unwrap();
+        assert!(gz_bytes.len() < mock_bundle.len());
+        let mut decoder = GzDecoder::new(&gz_bytes[..]);
+        let mut decoded = String::new();
+        decoder.read_to_string(&mut decoded).unwrap();
+        assert_eq!(decoded, mock_bundle);
+
+        // 6. Matching gzip ETag with Accept-Encoding: gzip -> 304 Not Modified.
+        let gz_not_mod = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/statics/XCadSDK.js")
+                    .header(header::ACCEPT_ENCODING, "gzip")
+                    .header(header::IF_NONE_MATCH, &gz_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gz_not_mod.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            gz_not_mod.headers().get(header::ETAG).unwrap(),
+            gz_etag.as_str()
+        );
+    }
+}
