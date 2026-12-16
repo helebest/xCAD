@@ -200,4 +200,82 @@ describe('XCadClient markup & bookmark persistence API contract (M4a wire alignm
       patch: { anchor: [17.5, 1.5], entityBboxWcs: [12.5, -3.5, 22.5, 6.5] },
     });
   });
+
+  it('serializes and deserializes photo-pin attachments on createAnnotation and patchAnnotation', async () => {
+    const bodies: Array<{ method: string; body: Record<string, unknown> }> = [];
+    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? 'GET';
+      const parsed = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      bodies.push({ method, body: parsed });
+      return new Response(
+        JSON.stringify({
+          annotationId: 'ann-photo-1',
+          docId: 'doc-9',
+          createdRevId: 'rev-1',
+          anchoredRevId: 'rev-1',
+          layoutName: 'Model',
+          kind: 'photo-pin',
+          anchorMode: 'manual_wcs',
+          entityHandleHex: '0000000000000000',
+          viewportId: 0,
+          entityGeomHash32: 0,
+          entityBboxWcs: null,
+          anchorWcs: [120, 240],
+          geometry: { params: [120, 240, 12] },
+          style: { ...DEFAULT_MARKUP_STYLE },
+          contentText: '现场梁底裂缝',
+          status: 'open',
+          severity: 'major',
+          assignee: '',
+          authorSub: 'rev-1',
+          authorName: '审图员',
+          authorRole: 'reviewer',
+          snapshotHashHex: null,
+          attachments: [
+            { snapshotHashHex: '0123456789abcdef', caption: '正面' },
+            { imageUrl: 'https://example.invalid/site-2.png', caption: '侧面' },
+          ],
+          itemRev: 1,
+          createdAtMs: 100,
+          updatedAtMs: 100,
+        }),
+        { status: method === 'POST' ? 201 : 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }) as unknown as typeof fetch;
+
+    const client = new XCadClient({ baseUrl: 'http://127.0.0.1:8090', fetchImpl: mockFetch });
+    const created = await client.createAnnotation('doc-9', {
+      layoutName: 'Model',
+      kind: 'photo-pin',
+      anchor: {
+        mode: 'manual_wcs',
+        entityHandleHex: '0000000000000000',
+        viewportId: 0,
+        entityGeomHash32: 0,
+        entityBboxWcs: null,
+        anchorWcs: [120, 240],
+      },
+      geometry: { params: [120, 240, 12] },
+      style: { ...DEFAULT_MARKUP_STYLE },
+      contentText: '现场梁底裂缝',
+      attachments: [
+        { snapshotHashHex: '0123456789abcdef', caption: '正面' },
+        { imageUrl: 'https://example.invalid/site-2.png', caption: '侧面' },
+      ],
+    });
+    expect(created.kind).toBe('photo-pin');
+    expect(created.attachments).toEqual([
+      { snapshotHashHex: '0123456789abcdef', caption: '正面' },
+      { imageUrl: 'https://example.invalid/site-2.png', caption: '侧面' },
+    ]);
+    expect(bodies[0]?.body['attachments']).toEqual(created.attachments);
+
+    await client.patchAnnotation('doc-9', 'ann-photo-1', {
+      baseRev: 1,
+      patch: { attachments: [{ snapshotHashHex: '0123456789abcdef', caption: '更新说明' }] },
+    });
+    expect((bodies[1]?.body['patch'] as Record<string, unknown>)['attachments']).toEqual([
+      { snapshotHashHex: '0123456789abcdef', caption: '更新说明' },
+    ]);
+  });
 });

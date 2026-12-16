@@ -1,6 +1,7 @@
 import { ZERO_HANDLE_HEX } from './ent0-table.js';
 import {
   DEFAULT_MARKUP_STYLE,
+  type AnnotationAttachment,
   type AnnotationDriftDiagnostic,
   type AnnotationItem,
   type AnnotationReplyItem,
@@ -109,6 +110,30 @@ export function deserializeAnnotationDto(raw: unknown): AnnotationItem {
     createdAtMs: Number(r['createdAtMs'] ?? 0),
     updatedAtMs: Number(r['updatedAtMs'] ?? 0),
   };
+
+  if (Array.isArray(r['attachments'])) {
+    const atts: AnnotationAttachment[] = [];
+    for (const rawAtt of r['attachments']) {
+      if (!rawAtt || typeof rawAtt !== 'object') continue;
+      const a = rawAtt as Record<string, unknown>;
+      const entry: AnnotationAttachment = {};
+      if (typeof a['snapshotHashHex'] === 'string' && a['snapshotHashHex'].length > 0) {
+        entry.snapshotHashHex = a['snapshotHashHex'];
+      }
+      if (typeof a['imageUrl'] === 'string' && a['imageUrl'].length > 0) {
+        entry.imageUrl = a['imageUrl'];
+      }
+      if (typeof a['caption'] === 'string') {
+        entry.caption = a['caption'];
+      }
+      if (entry.snapshotHashHex || entry.imageUrl) {
+        atts.push(entry);
+      }
+    }
+    if (atts.length > 0) {
+      out.attachments = atts;
+    }
+  }
 
   if (Array.isArray(r['replies'])) {
     out.replies = r['replies'].map((rep) => deserializeAnnotationReplyDto(rep, out.annotationId));

@@ -7,6 +7,7 @@ import {
   RiArrowRightUpLine,
   RiArrowUpSLine,
   RiAwardLine,
+  RiCameraLine,
   RiChatQuoteLine,
   RiCheckboxBlankCircleLine,
   RiCloudLine,
@@ -73,6 +74,7 @@ const EXTRA_TOOLS: readonly ToolDef[] = [
   { id: 'rev-cloud-leader', shortLabel: '云线引注', icon: RiChatQuoteLine },
   { id: 'highlighter', shortLabel: '荧光笔', icon: RiMarkPenLine },
   { id: 'stamp', shortLabel: '图章', icon: RiAwardLine },
+  { id: 'photo-pin', shortLabel: '现场照片', icon: RiCameraLine },
 ];
 
 const COLOR_SWATCH_CLASS: Readonly<Record<MarkupSemanticColor, string>> = {
@@ -155,6 +157,7 @@ const emit = defineEmits<{
   transitionStatus: [payload: { annotationId: string; status: MarkupStatus }];
   reanchorSingle: [annotationId: string];
   reanchorBatchMoved: [];
+  openPhotoLightbox: [payload: { item: AnnotationItem; index: number }];
 }>();
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
@@ -496,6 +499,7 @@ function handleSelectTool(kind: MarkupKind): void {
       @transition-status="emit('transitionStatus', $event)"
       @reanchor-single="emit('reanchorSingle', $event)"
       @reanchor-batch-moved="emit('reanchorBatchMoved')"
+      @open-photo-lightbox="emit('openPhotoLightbox', $event)"
     />
     </ScrollArea>
   </FloatingPanel>

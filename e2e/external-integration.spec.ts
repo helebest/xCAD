@@ -1,11 +1,15 @@
 import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { pathToFileURL } from 'node:url';
+import { deflateSync, gzipSync } from 'node:zlib';
 import { expect, test } from '@playwright/test';
+import { createMockHostSandbox } from './mock-host-sandbox/server.mjs';
 
 const API_PORT = Number(process.env.XCAD_E2E_API_PORT ?? 18090);
+const WEB_PORT = Number(process.env.XCAD_E2E_WEB_PORT ?? 14173);
 const API_ORIGIN = `http://127.0.0.1:${API_PORT}`;
+const WEB_ORIGIN = `http://127.0.0.1:${WEB_PORT}`;
 const repoRoot = path.resolve(import.meta.dirname, '..');
 const umdPath = path.join(repoRoot, 'packages', 'xcad-sdk', 'dist', 'umd', 'XCadSDK.js');
 
@@ -707,5 +711,540 @@ test.describe('Iteration 2 External Integration (XCadSDK.js UMD, 6+2 HUD, 12x 50
     } finally {
       await host.close();
     }
+  });
+});
+
+function align8(n: number): number {
+  return (n + 7) & ~7;
+}
+
+function makeChunk(tag: string, payload: Uint8Array): Uint8Array {
+  const out = new Uint8Array(8 + align8(payload.byteLength));
+  for (let i = 0; i < 4; i += 1) out[i] = tag.charCodeAt(i);
+  new DataView(out.buffer).setUint32(4, payload.byteLength, true);
+  out.set(payload, 8);
+  return out;
+}
+
+async function buildProgressiveArchiveFromCompact(
+  compactBytes: Uint8Array,
+): Promise<Uint8Array> {
+  // Wrap a real server-generated Compact XCF as the Lod0 sub-frame of a Mode-4 ProgressiveArchive
+  // so browser Range 206 / Stream 200 / ArrayBuffer paths all exercise real geometry!
+  const workerModPath = pathToFileURL(
+    path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'dist', 'index.js'),
+  ).href;
+  const workerMod = (await import(workerModPath)) as {
+    computeXcfRawChecksumParts: (hdr: Uint8Array, body: Uint8Array) => Promise<[number, number]>;
+  };
+  const { computeXcfRawChecksumParts } = workerMod;
+  const hdrView = new DataView(compactBytes.buffer, compactBytes.byteOffset, compactBytes.byteLength);
+  const rawLen = hdrView.getUint32(12, true);
+  const lod0Lo = hdrView.getUint32(16, true);
+  const lod0Hi = hdrView.getUint32(20, true);
+
+  // Outer header (32B) + SUBF chunk header (8B) + 1 SUBF entry (48B) + BLOB chunk header (8B) = offset 96
+  const lod0Offset = 32 + 8 + 48 + 8;
+  const subf = new Uint8Array(48);
+  const sdv = new DataView(subf.buffer);
+  sdv.setBigUint64(0, BigInt(lod0Offset), true);
+  sdv.setUint32(8, compactBytes.byteLength, true);
+  sdv.setUint32(12, rawLen, true);
+  sdv.setUint32(16, lod0Lo, true);
+  sdv.setUint32(20, lod0Hi, true);
+  sdv.setFloat32(24, 0, true);
+  sdv.setFloat32(28, 0, true);
+  sdv.setFloat32(32, 200, true);
+  sdv.setFloat32(36, 100, true);
+  sdv.setUint32(40, 0, true);
+  sdv.setUint16(44, 0, true);
+  subf[46] = 0; // Lod0
+  subf[47] = 0;
+
+  // Pad blob with extra zero bytes after Lod0 so Range 206 requests are visibly partial (< full file)
+  const blobPayload = new Uint8Array(align8(compactBytes.byteLength) + 16384);
+  blobPayload.set(compactBytes, 0);
+
+  const subfChunk = makeChunk('SUBF', subf);
+  const blobChunk = makeChunk('BLOB', blobPayload);
+  const body = new Uint8Array(subfChunk.byteLength + blobChunk.byteLength);
+  body.set(subfChunk, 0);
+  body.set(blobChunk, subfChunk.byteLength);
+
+  const outerHdr = new Uint8Array(32);
+  outerHdr.set([0x58, 0x43, 0x46, 0x31], 0);
+  const odv = new DataView(outerHdr.buffer);
+  odv.setUint16(4, 1, true);
+  odv.setUint16(6, 4, true); // XCF_MODE_PROGRESSIVE_ARCHIVE = 4, Raw(0)
+  odv.setUint32(8, 2, true); // 2 chunks: SUBF + BLOB
+  odv.setUint32(12, body.byteLength, true);
+  const [lo, hi] = await computeXcfRawChecksumParts(outerHdr, body);
+  odv.setUint32(16, lo, true);
+  odv.setUint32(20, hi, true);
+
+  const out = new Uint8Array(32 + body.byteLength);
+  out.set(outerHdr, 0);
+  out.set(body, 32);
+  // Sanity-check deflateSync import stays clean
+  void deflateSync;
+  return out;
+}
+
+test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox, Photo-Pin 17th Kind)', () => {
+  test('EI-04..EI-08: Cross-origin Mock Host Sandbox — Float64 geodetic precision, 17 kinds, unknown key passthrough, silent rollback, grip lock, canSelectAnnotation, Delete/Backspace, and 4 approval hook groups', async ({
+    page,
+  }) => {
+    const { job, buffersByGlobalName } = await convertTestDxfAllLayouts();
+    const modelArt = job.artifacts.find((a) => a.layoutGlobalName === '*Model_Space')!;
+    const modelBytes = buffersByGlobalName.get(modelArt.layoutGlobalName)!;
+
+    const sandbox = createMockHostSandbox({ xcadOrigin: API_ORIGIN });
+    const { origin: mockOrigin } = await sandbox.start(0);
+    const pageErrors: string[] = [];
+    const dialogs: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('dialog', (d) => {
+      dialogs.push(`${d.type()}:${d.message()}`);
+      void d.dismiss();
+    });
+
+    try {
+      // Upload converted Model .xcf into Mock Host's own file store
+      const upRes = await fetch(
+        `${mockOrigin}/biz-api/files?key=model.xcf&fileId=BIZ-DOC-1&nickName=Model&globalName=*Model_Space&handle=1F`,
+        { method: 'POST', body: Buffer.from(modelBytes) },
+      );
+      expect(upRes.status).toBe(201);
+
+      await page.goto(mockOrigin);
+      await page.waitForFunction(() => Boolean((window as unknown as { __MOCK_HOST__?: unknown }).__MOCK_HOST__));
+
+      const result = await page.evaluate(async () => {
+        const host = (
+          window as unknown as {
+            __MOCK_HOST__: {
+              getSdk: () => any;
+              getEventLog: () => any[];
+              clearEventLog: () => void;
+              initSdk: (opts?: Record<string, unknown>) => any;
+              renderFileUrl: (url: string, opts?: Record<string, unknown>) => Promise<any>;
+            };
+          }
+        ).__MOCK_HOST__;
+
+        const hasJquery = typeof (window as unknown as { jQuery?: unknown }).jQuery !== 'undefined';
+        await host.renderFileUrl('/biz-api/files/model.xcf', { fileId: 'BIZ-DOC-1' });
+        const sdk = host.getSdk();
+
+        // EI-05: verify all 17 MarkupKind buttons in HUD annotations popover
+        const stage = sdk.getStageElement() as HTMLElement;
+        (stage.querySelector('button[data-xcad-cmd="annotations"]') as HTMLButtonElement).click();
+        const hudToolCount = stage.querySelectorAll('button[data-xcad-ann-tool]').length;
+        const hasPhotoPinBtn = Boolean(stage.querySelector('button[data-xcad-ann-tool="photo-pin"]'));
+
+        // EI-04 + EI-05 + EI-06: silent show() with geodetic [512000, 3450000] & custom host keys
+        host.clearEventLog();
+        const gx = 512000.12345678;
+        const gy = 3450000.98765432;
+        sdk.annotations.show([
+          {
+            localId: 'geo-1',
+            bizAnnotationId: 'BIZ-GEO-1',
+            issueCode: 'ISS-GEO-001',
+            auditStatus: 'LOCKED',
+            layoutGlobalName: '*model_space',
+            content: {
+              kind: 'rect',
+              params: [gx, gy, gx + 40, gy + 30],
+              deptTag: 'Civil',
+            },
+          },
+          {
+            localId: 'open-1',
+            bizAnnotationId: 'BIZ-OPEN-1',
+            issueCode: 'ISS-OPEN-002',
+            auditStatus: 'OPEN',
+            layoutName: 'Model',
+            content: {
+              kind: 'rect',
+              params: [20, 20, 80, 60],
+              deptTag: 'Arch',
+            },
+          },
+        ]);
+        const silentEventsAfterShow = host.getEventLog().length;
+        const roundTrip = sdk.annotations.data[0];
+        const geoErr = Math.max(
+          Math.abs(roundTrip.content.params[0] - gx),
+          Math.abs(roundTrip.content.params[1] - gy),
+        );
+
+        // EI-07: canSelectAnnotation blocks LOCKED item, allows OPEN item + capsule Delete
+        sdk.annotations.canSelectAnnotation = (item: any) => item.auditStatus !== 'LOCKED';
+        const lockedSelectOk = sdk.annotations.select('geo-1');
+        const openSelectOk = sdk.annotations.select('open-1');
+        const capsuleVisible = Boolean(stage.querySelector('[data-xcad-ann-capsule="1"]'));
+
+        // EI-06: allowAnnotationModify=false locks grip dragging (0 coordinate change)
+        const canvas = stage.querySelector('canvas.xcad-sdk-canvas') as HTMLCanvasElement;
+        const rect = canvas.getBoundingClientRect();
+        const gripS = sdk.getViewer().wcsToScreen(80, 40);
+        const dragS = sdk.getViewer().wcsToScreen(120, 40);
+        canvas.dispatchEvent(new PointerEvent('pointerdown', { clientX: rect.left + gripS.x, clientY: rect.top + gripS.y, button: 0, pointerId: 1 }));
+        canvas.dispatchEvent(new PointerEvent('pointermove', { clientX: rect.left + dragS.x, clientY: rect.top + dragS.y, button: 0, pointerId: 1 }));
+        canvas.dispatchEvent(new PointerEvent('pointerup', { clientX: rect.left + dragS.x, clientY: rect.top + dragS.y, button: 0, pointerId: 1 }));
+        const lockedDragParams = sdk.annotations.data.find((x: any) => x.localId === 'open-1')?.content.params;
+
+        // EI-07: Delete inside <input> is ignored; Delete outside removes open-1 preserving bizAnnotationId
+        const tempInput = document.createElement('input');
+        document.body.appendChild(tempInput);
+        tempInput.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+        const stillThereAfterInputDel = sdk.annotations.data.some((x: any) => x.localId === 'open-1');
+        tempInput.remove();
+
+        document.body.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+        const delEv = host.getEventLog().find((e: any) => e.action === 'delete');
+
+        // EI-08: rev-cloud-leader crops live WebGL2 canvas to real PNG DataURL + built-in 6 stamps + photoPin lightbox
+        let reviewPngDataUrl = '';
+        sdk.annotations.reviewHooks.onScreenshot = (dataUrl: string) => {
+          reviewPngDataUrl = dataUrl;
+        };
+        sdk.annotations.reviewHooks.onInputText = (ctx: any) => {
+          ctx.setText('WebGL2审图云线意见');
+        };
+        sdk.annotations.setActiveTool('rev-cloud-leader');
+        const p1 = sdk.getViewer().wcsToScreen(10, 10);
+        const p2 = sdk.getViewer().wcsToScreen(90, 60);
+        const p3 = sdk.getViewer().wcsToScreen(130, 80);
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p1.x, clientY: rect.top + p1.y }));
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p2.x, clientY: rect.top + p2.y }));
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p3.x, clientY: rect.top + p3.y }));
+
+        // Stamp built-in 6-stamp picker
+        sdk.annotations.setActiveTool('stamp');
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p1.x, clientY: rect.top + p1.y }));
+        const stampLabels = Array.from(stage.querySelectorAll('button[data-xcad-stamp-label]')).map((b) =>
+          b.getAttribute('data-xcad-stamp-label'),
+        );
+        (stage.querySelector('button[data-xcad-stamp-label="合格"]') as HTMLButtonElement).click();
+
+        // Photo-pin with built-in lightbox inspection
+        sdk.annotations.photoPinHooks.onSelectPhotos = (ctx: any) => {
+          ctx.setPhotos(
+            [
+              {
+                imageUrl:
+                  'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGP4z8AARAwQCgAf7gP9i18U1AAAAABJRU5ErkJggg==',
+                caption: '现场照片1',
+              },
+            ],
+            '钢柱节点',
+          );
+        };
+        sdk.annotations.setActiveTool('photo-pin');
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p2.x, clientY: rect.top + p2.y }));
+        sdk.annotations.setActiveTool(null);
+        const addedPin = sdk.annotations.data.find((x: any) => x.content.kind === 'photo-pin');
+        sdk.annotations.select(addedPin.localId);
+        (stage.querySelector('button[data-xcad-ann-action="inspect"]') as HTMLButtonElement).click();
+        const lightboxImgSrc =
+          (stage.querySelector('img[data-xcad-lightbox-img="1"]') as HTMLImageElement | null)?.src ?? '';
+        (stage.querySelector('button[data-xcad-lightbox-close="1"]') as HTMLButtonElement | null)?.click();
+
+        // EI-06: simulate failed host save -> rollback via deleteAnnotation() silently!
+        await fetch('/biz-api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ failNextSave: true }),
+        });
+        const countBeforeFail = sdk.annotations.data.length;
+        sdk.annotations.setActiveTool('rect');
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p1.x, clientY: rect.top + p1.y }));
+        canvas.dispatchEvent(new MouseEvent('click', { clientX: rect.left + p2.x, clientY: rect.top + p2.y }));
+        await new Promise((r) => setTimeout(r, 150));
+        const countAfterRollback = sdk.annotations.data.length;
+
+        // EI-06 unlocked grip drag (allowAnnotationModify: true)
+        const sdk2 = host.initSdk({ allowAnnotationModify: true });
+        await host.renderFileUrl('/biz-api/files/model.xcf', { fileId: 'BIZ-DOC-1' });
+        sdk2.annotations.show([
+          {
+            localId: 'drag-1',
+            bizAnnotationId: 'BIZ-DRAG-1',
+            layoutName: 'Model',
+            content: { kind: 'rect', params: [10, 10, 60, 50], customKeep: 'yes' },
+          },
+        ]);
+        sdk2.annotations.select('drag-1');
+        const c2 = sdk2.getStageElement().querySelector('canvas.xcad-sdk-canvas') as HTMLCanvasElement;
+        const r2 = c2.getBoundingClientRect();
+        const g2 = sdk2.getViewer().wcsToScreen(60, 30);
+        const t2 = sdk2.getViewer().wcsToScreen(95, 30);
+        host.clearEventLog();
+        c2.dispatchEvent(new PointerEvent('pointerdown', { clientX: r2.left + g2.x, clientY: r2.top + g2.y, button: 0, pointerId: 2 }));
+        c2.dispatchEvent(new PointerEvent('pointermove', { clientX: r2.left + t2.x, clientY: r2.top + t2.y, button: 0, pointerId: 2 }));
+        c2.dispatchEvent(new PointerEvent('pointerup', { clientX: r2.left + t2.x, clientY: r2.top + t2.y, button: 0, pointerId: 2 }));
+        const modifyEv = host.getEventLog().find((e: any) => e.action === 'modify');
+
+        return {
+          hasJquery,
+          hudToolCount,
+          hasPhotoPinBtn,
+          silentEventsAfterShow,
+          geoErr,
+          roundTripBizId: roundTrip.bizAnnotationId,
+          roundTripDeptTag: roundTrip.content.deptTag,
+          lockedSelectOk,
+          openSelectOk,
+          capsuleVisible,
+          lockedDragParams,
+          stillThereAfterInputDel,
+          delEvBizId: delEv?.data?.bizAnnotationId ?? null,
+          reviewPngDataUrl,
+          stampLabels,
+          lightboxImgSrc,
+          countBeforeFail,
+          countAfterRollback,
+          modifyBizId: modifyEv?.data?.bizAnnotationId ?? null,
+          modifyCustomKeep: modifyEv?.data?.content?.customKeep ?? null,
+          modifyNextX1: modifyEv?.data?.content?.params?.[2] ?? 0,
+        };
+      });
+
+      expect(pageErrors).toEqual([]);
+      expect(dialogs).toEqual([]);
+      expect(result.hasJquery).toBe(false);
+      expect(result.hudToolCount).toBe(17);
+      expect(result.hasPhotoPinBtn).toBe(true);
+      expect(result.silentEventsAfterShow).toBe(0);
+      expect(result.geoErr).toBeLessThan(1e-6);
+      expect(result.roundTripBizId).toBe('BIZ-GEO-1');
+      expect(result.roundTripDeptTag).toBe('Civil');
+      expect(result.lockedSelectOk).toBe(false);
+      expect(result.openSelectOk).toBe(true);
+      expect(result.capsuleVisible).toBe(true);
+      expect(result.lockedDragParams).toEqual([20, 20, 80, 60]);
+      expect(result.stillThereAfterInputDel).toBe(true);
+      expect(result.delEvBizId).toBe('BIZ-OPEN-1');
+      expect(result.reviewPngDataUrl.startsWith('data:image/png;base64,')).toBe(true);
+      expect(result.reviewPngDataUrl.length).toBeGreaterThan(150);
+      expect(result.stampLabels).toEqual(['合格', '修改', '会签', '作废', '竣工', '核定']);
+      expect(result.lightboxImgSrc.startsWith('data:image/png;base64,')).toBe(true);
+      expect(result.countAfterRollback).toBe(result.countBeforeFail);
+      expect(result.modifyBizId).toBe('BIZ-DRAG-1');
+      expect(result.modifyCustomKeep).toBe('yes');
+      expect(result.modifyNextX1).toBeGreaterThan(85);
+    } finally {
+      await sandbox.stop();
+    }
+  });
+
+  test('EI-10 + EI-12 + EI-14: OpenAPI conversion & webhook ingestion, SSRF 400 rejection, and ProgressiveArchive 206 Range / 200 ReadableStream / ArrayBuffer', async ({
+    page,
+  }) => {
+    // 1. EI-12: Verify Tier-1 SSRF guard synchronously rejects cloud metadata, 0.0.0.0, & non-http notifyUrl with HTTP 400 ssrf_blocked
+    for (const blockedUrl of [
+      'http://169.254.169.254/latest/meta-data',
+      'http://0.0.0.0:9999/internal-hook',
+      'file:///etc/passwd',
+    ]) {
+      const ssrfForm = new FormData();
+      ssrfForm.append(
+        'file',
+        new Blob([buildMultiLayoutDxfWithTextAndImage()], { type: 'application/dxf' }),
+        'ssrf-test.dxf',
+      );
+      ssrfForm.append('notifyUrl', blockedUrl);
+      const ssrfResp = await fetch(`${API_ORIGIN}/openapi/v1/conversions`, {
+        method: 'POST',
+        body: ssrfForm,
+      });
+      expect(ssrfResp.status).toBe(400);
+      const ssrfBody = (await ssrfResp.json()) as { error?: string };
+      expect(ssrfBody.error).toBe('ssrf_blocked');
+    }
+
+    // 2. EI-10: Real end-to-end xcad-server -> notifyUrl outbound webhook -> Mock Host Sandbox downloads all layout XCFs
+    const sandbox = createMockHostSandbox({ xcadOrigin: API_ORIGIN });
+    const { origin: mockOrigin } = await sandbox.start(0);
+    try {
+      const extDataStr = JSON.stringify({ bizOrder: 'ORD-2026-88', project: 'Tower-A' });
+      const convForm = new FormData();
+      convForm.append(
+        'file',
+        new Blob([buildMultiLayoutDxfWithTextAndImage()], { type: 'application/dxf' }),
+        'webhook-e2e.dxf',
+      );
+      convForm.append(
+        'images',
+        new Blob([Buffer.from(TINY_PNG_BASE64, 'base64')], { type: 'image/png' }),
+        'tiny.png',
+      );
+      convForm.append('scope', 'all');
+      convForm.append('includeSearch', 'true');
+      convForm.append('notifyUrl', `${mockOrigin}/biz-api/webhook/xcad`);
+      convForm.append('extData', extDataStr);
+
+      const submitRes = await fetch(`${API_ORIGIN}/openapi/v1/conversions`, {
+        method: 'POST',
+        body: convForm,
+      });
+      expect(submitRes.status).toBe(202);
+      const submitted = (await submitRes.json()) as ConversionJobDto;
+
+      // Wait for Mock Host Sandbox to receive real outbound webhook from xcad-server & ingest all layouts
+      let bizState: {
+        drawings: Array<{
+          fileId: string;
+          extData: string | null;
+          layouts: Array<{ globalName: string; fileUrl: string; byteLen: number }>;
+        }>;
+        webhookEvents: Array<{ jobId?: string; extData?: string }>;
+      } = { drawings: [], webhookEvents: [] };
+      const deadline = Date.now() + 20_000;
+      while (Date.now() < deadline && bizState.drawings.length === 0) {
+        await new Promise((r) => setTimeout(r, 100));
+        const r = await fetch(`${mockOrigin}/biz-api/drawings`);
+        bizState = (await r.json()) as typeof bizState;
+      }
+      expect(bizState.drawings.length).toBe(1);
+      expect(bizState.drawings[0]!.fileId).toBe(submitted.jobId);
+      expect(bizState.drawings[0]!.extData).toBe(extDataStr);
+      expect(bizState.drawings[0]!.layouts.length).toBeGreaterThanOrEqual(2);
+      const modelBizLayout = bizState.drawings[0]!.layouts.find(
+        (l) => l.globalName === '*Model_Space',
+      )!;
+      expect(modelBizLayout).toBeTruthy();
+
+      // 3. EI-14: Wrap ingested Model Compact XCF as Mode-4 ProgressiveArchive and render via 206 Range, 200 Stream, & ArrayBuffer
+      const ingestedCompactRes = await fetch(`${mockOrigin}${modelBizLayout.fileUrl}`);
+      expect(ingestedCompactRes.status).toBe(200);
+      const ingestedCompactBytes = new Uint8Array(await ingestedCompactRes.arrayBuffer());
+      const progBytes = await buildProgressiveArchiveFromCompact(ingestedCompactBytes);
+      const progUp = await fetch(
+        `${mockOrigin}/biz-api/files?key=prog.xcf&fileId=PROG-1&nickName=Model&globalName=*Model_Space`,
+        { method: 'POST', body: Buffer.from(progBytes) },
+      );
+      expect(progUp.status).toBe(201);
+
+      const rangeStatuses: number[] = [];
+      const streamStatuses: number[] = [];
+      let trackMode: 'range' | 'stream' | 'none' = 'none';
+      page.on('response', (resp) => {
+        if (!resp.url().includes('/biz-api/files/prog.xcf')) return;
+        if (trackMode === 'range') rangeStatuses.push(resp.status());
+        if (trackMode === 'stream') streamStatuses.push(resp.status());
+      });
+
+      await page.goto(mockOrigin);
+      await page.waitForFunction(() => Boolean((window as unknown as { __MOCK_HOST__?: unknown }).__MOCK_HOST__));
+
+      // 3a. 206 Partial Content Range streaming
+      trackMode = 'range';
+      const rangeInfo = await page.evaluate(async () => {
+        const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
+        await host.renderFileUrl('/biz-api/files/prog.xcf', { fileId: 'PROG-1' });
+        await host.getSdk().waitForBackgroundHydration();
+        const hits = await host.getSdk().searchText('xcad-ei02-beam');
+        return { globalName: host.getSdk().layoutInfo?.globalName, hits: hits.length };
+      });
+      expect(rangeStatuses).toContain(206);
+      expect(rangeInfo.globalName).toBe('*Model_Space');
+      expect(rangeInfo.hits).toBeGreaterThanOrEqual(1);
+
+      // 3b. 200 OK No-Range ReadableStream fallback
+      trackMode = 'stream';
+      const streamInfo = await page.evaluate(async () => {
+        const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
+        await host.renderFileUrl('/biz-api/files/prog.xcf?noRange=1&chunkDelayMs=15', {
+          fileId: 'PROG-1',
+        });
+        return { globalName: host.getSdk().layoutInfo?.globalName };
+      });
+      expect(streamStatuses).toContain(200);
+      expect(streamStatuses).not.toContain(206);
+      expect(streamInfo.globalName).toBe('*Model_Space');
+
+      // 3c. Direct in-memory ArrayBuffer ProgressiveArchive (0 HTTP requests)
+      trackMode = 'none';
+      const progB64 = Buffer.from(progBytes).toString('base64');
+      const memInfo = await page.evaluate(async (b64: string) => {
+        const bin = atob(b64);
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i += 1) u8[i] = bin.charCodeAt(i);
+        const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
+        await host.getSdk().render(u8.buffer);
+        return { globalName: host.getSdk().layoutInfo?.globalName };
+      }, progB64);
+      expect(memInfo.globalName).toBe('*Model_Space');
+    } finally {
+      await sandbox.stop();
+    }
+  });
+
+  test('EI-05 (Standalone @xcad/web) + EI-13: 17th photo-pin upload -> thumbnail -> high-res lightbox & embed config non-regression', async ({
+    page,
+  }) => {
+    // EI-13 non-regression check on /api/v1/embed/config
+    const embedCfgRes = await fetch(`${API_ORIGIN}/api/v1/embed/config`);
+    expect(embedCfgRes.status).toBe(200);
+
+    // Upload DXF drawing to standalone xcad-server
+    const form = new FormData();
+    form.append(
+      'file',
+      new Blob([buildMultiLayoutDxfWithTextAndImage()], { type: 'application/dxf' }),
+      'photo-pin-e2e.dxf',
+    );
+    const upRes = await fetch(`${API_ORIGIN}/api/v1/drawings`, { method: 'POST', body: form });
+    expect(upRes.status).toBe(201);
+    const drawing = (await upRes.json()) as { docId: string };
+    expect(drawing.docId).toBeTruthy();
+
+    await page.goto(`${WEB_ORIGIN}/?docId=${encodeURIComponent(drawing.docId)}`);
+    await page.waitForSelector('[data-testid="tool-markup"]', { timeout: 20_000 });
+
+    // Enter Markup Mode, expand More Tools, select 17th photo-pin tool
+    await page.click('[data-testid="tool-markup"]');
+    await page.waitForSelector('[data-testid="btn-markup-more-tools"]');
+    await page.click('[data-testid="btn-markup-more-tools"]');
+    await page.click('[data-testid="markup-tool-photo-pin"]');
+
+    // Click center of canvas to open non-blocking photo-pin composer
+    const canvas = page.locator('canvas').first();
+    const box = (await canvas.boundingBox())!;
+    await page.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await page.waitForSelector('[data-testid="photo-pin-composer"]');
+
+    // Attach real PNG photo, enter caption, and confirm upload -> /snapshots -> /annotations
+    await page.setInputFiles('[data-testid="photo-pin-file-input"]', {
+      name: 'site-beam.png',
+      mimeType: 'image/png',
+      buffer: Buffer.from(TINY_PNG_BASE64, 'base64'),
+    });
+    await page.fill('[data-testid="photo-pin-caption-input"]', '现场梁底实拍');
+    await page.click('[data-testid="btn-photo-pin-confirm"]');
+    await expect(page.locator('[data-testid="photo-pin-composer"]')).toHaveCount(0);
+
+    // Verify thumbnail renders in MarkupListPanel and opens high-res lightbox on click
+    const thumb = page.locator('[data-testid^="markup-photo-thumb-"]').first();
+    await expect(thumb).toBeVisible({ timeout: 10_000 });
+    await thumb.click();
+    await expect(page.locator('[data-testid="photo-pin-lightbox"]')).toBeVisible();
+    await expect(page.locator('[data-testid="photo-pin-lightbox-img"]')).toBeVisible();
+    await page.click('[data-testid="btn-close-photo-lightbox"]');
+    await expect(page.locator('[data-testid="photo-pin-lightbox"]')).toHaveCount(0);
+
+    // Verify annotation persisted on backend with attachments array
+    const listRes = await fetch(`${API_ORIGIN}/api/v1/drawings/${drawing.docId}/annotations?layoutName=Model`);
+    expect(listRes.status).toBe(200);
+    const items = (await listRes.json()) as Array<{ kind: string; attachments?: Array<{ snapshotHashHex?: string }> }>;
+    const pin = items.find((i) => i.kind === 'photo-pin');
+    expect(pin).toBeTruthy();
+    expect(pin?.attachments?.length).toBe(1);
+    expect(pin?.attachments?.[0]?.snapshotHashHex).toBeTruthy();
   });
 });

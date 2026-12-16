@@ -11,6 +11,7 @@
     "prepare": "node scripts/setup-git-hooks.mjs",
     "build:wasm": "node scripts/build-wasm.mjs",
     "dev": "node scripts/dev.mjs",
+    "dev:mock-host": "node e2e/mock-host-sandbox/server.mjs",
     "verify:test": "node scripts/verify-test.mjs",
     "verify:triggers": "node .verify/triggers.mjs",
     "check:licenses": "node scripts/check-licenses.mjs",

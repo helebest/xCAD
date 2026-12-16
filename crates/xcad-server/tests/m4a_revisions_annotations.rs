@@ -955,3 +955,312 @@ async fn audit_regression_app_json_400_bounds_reply_409_tombstones_and_layout_ch
     .unwrap();
     assert_eq!(tomb_json["deleted"], true);
 }
+
+#[tokio::test]
+async fn photo_pin_17th_kind_attachments_snapshot_auth_and_openapi_schema() {
+    let dir = TempDir::new().unwrap();
+    let app = build_app_router_with_config(ServerConfig::new(dir.path())).unwrap();
+
+    // Seed two drawings so we can test cross-doc snapshot authorization on attachments.
+    let dxf = b"0\r\nSECTION\r\n2\r\nENTITIES\r\n0\r\nLINE\r\n5\r\n100\r\n8\r\n0\r\n10\r\n0.0\r\n20\r\n0.0\r\n11\r\n100.0\r\n21\r\n0.0\r\n0\r\nENDSEC\r\n0\r\nEOF\r\n";
+    let up1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=p1")
+                .body(Body::from(build_dxf_multipart("p1", "site_a.dxf", dxf)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up1.status(), StatusCode::CREATED);
+    let doc1: Value =
+        serde_json::from_slice(&to_bytes(up1.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let doc1_id = doc1["docId"].as_str().unwrap().to_string();
+
+    let up2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=p2")
+                .body(Body::from(build_dxf_multipart("p2", "site_b.dxf", dxf)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2.status(), StatusCode::CREATED);
+    let doc2: Value =
+        serde_json::from_slice(&to_bytes(up2.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let doc2_id = doc2["docId"].as_str().unwrap().to_string();
+
+    // Upload a real PNG snapshot on doc1 (VolumeKind::Snapshot).
+    let png_bytes = make_sample_png(220, 40, 40);
+    let snap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc1_id}/snapshots"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "image/png")
+                .body(Body::from(png_bytes))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(snap_resp.status(), StatusCode::CREATED);
+    let snap_json: Value =
+        serde_json::from_slice(&to_bytes(snap_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let snap_hex = snap_json["snapshotHashHex"].as_str().unwrap().to_string();
+
+    // 1. Reject unsafe javascript: imageUrl in attachments (400).
+    let bad_url = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc1_id}/annotations"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "kind": "photo-pin",
+                        "anchorWcs": [512000.0, 3450000.0],
+                        "geometry": {"params": [512000.0, 3450000.0, 16.0]},
+                        "attachments": [{"imageUrl": "javascript:alert(1)"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_url.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Reject cross-doc snapshot reference on doc2 (400).
+    let cross_doc = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc2_id}/annotations"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "kind": "photo-pin",
+                        "anchorWcs": [10.0, 20.0],
+                        "geometry": {"params": [10.0, 20.0, 12.0]},
+                        "attachments": [{"snapshotHashHex": snap_hex}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_doc.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Create photo-pin annotation on doc1 with both snapshotHashHex (hydrated imageUrl) and external imageUrl.
+    let create_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/v1/drawings/{doc1_id}/annotations"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "kind": "photo-pin",
+                        "anchorWcs": [512000.0, 3450000.0],
+                        "geometry": {"params": [512000.0, 3450000.0, 16.0]},
+                        "contentText": "Site rebar splice check",
+                        "attachments": [
+                            {"snapshotHashHex": snap_hex, "caption": "On-site snapshot"},
+                            {"imageUrl": "https://cdn.example.com/site-photo-2.jpg", "caption": "Wide shot"}
+                        ]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: Value =
+        serde_json::from_slice(&to_bytes(create_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(created["kind"], "photo-pin");
+    let ann_id = created["annotationId"].as_str().unwrap().to_string();
+    let atts = created["attachments"].as_array().unwrap();
+    assert_eq!(atts.len(), 2);
+    assert_eq!(atts[0]["snapshotHashHex"], snap_hex);
+    assert_eq!(
+        atts[0]["imageUrl"],
+        format!("/api/v1/drawings/{doc1_id}/snapshots/{snap_hex}")
+    );
+    assert_eq!(atts[0]["caption"], "On-site snapshot");
+    assert_eq!(
+        atts[1]["imageUrl"],
+        "https://cdn.example.com/site-photo-2.jpg"
+    );
+
+    // 4. PATCH attachments cleanly increments itemRev and persists on GET.
+    let patch_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "baseRev": 1,
+                        "patch": {
+                            "attachments": [
+                                {"snapshotHashHex": snap_hex, "caption": "Verified after fix"}
+                            ]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), StatusCode::OK);
+    let patched: Value =
+        serde_json::from_slice(&to_bytes(patch_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(patched["itemRev"], 2);
+    assert_eq!(patched["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(patched["attachments"][0]["caption"], "Verified after fix");
+    assert_eq!(patched["fieldRevs"]["snapshot"], 2);
+
+    // 4b. GET -> PATCH round-trip with unchanged hydrated attachments MUST be idempotent
+    // (must NOT bump itemRev or fieldRevs.snapshot, including /openapi/v1 derived URL form).
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let fetched: Value =
+        serde_json::from_slice(&to_bytes(get_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        fetched["attachments"][0]["imageUrl"],
+        format!("/api/v1/drawings/{doc1_id}/snapshots/{snap_hex}")
+    );
+
+    let noop_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "baseRev": 2,
+                        "patch": {
+                            "attachments": fetched["attachments"]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(noop_patch.status(), StatusCode::OK);
+    let noop_json: Value =
+        serde_json::from_slice(&to_bytes(noop_patch.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(
+        noop_json["itemRev"], 2,
+        "unchanged GET->PATCH hydrated attachments must not bump itemRev"
+    );
+    assert_eq!(
+        noop_json["fieldRevs"]["snapshot"], 2,
+        "unchanged GET->PATCH hydrated attachments must not bump fieldRevs.snapshot"
+    );
+
+    // Also verify /openapi/v1 derived URL canonicalization does not bump itemRev.
+    let noop_openapi_patch = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/v1/drawings/{doc1_id}/annotations/{ann_id}"))
+                .header("X-XCad-User-Sub", "rev-1")
+                .header("X-XCad-User-Role", "reviewer")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "baseRev": 2,
+                        "patch": {
+                            "attachments": [{
+                                "snapshotHashHex": snap_hex,
+                                "imageUrl": format!("/openapi/v1/drawings/{doc1_id}/snapshots/{snap_hex}"),
+                                "caption": "Verified after fix"
+                            }]
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(noop_openapi_patch.status(), StatusCode::OK);
+    let noop_oa_json: Value = serde_json::from_slice(
+        &to_bytes(noop_openapi_patch.into_body(), 64 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(noop_oa_json["itemRev"], 2);
+    assert_eq!(noop_oa_json["fieldRevs"]["snapshot"], 2);
+
+    // 5. OpenAPI 3.1.0 schema advertises photo-pin and AnnotationAttachment.
+    let oa_resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/openapi/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(oa_resp.status(), StatusCode::OK);
+    let oa: Value =
+        serde_json::from_slice(&to_bytes(oa_resp.into_body(), 512 * 1024).await.unwrap()).unwrap();
+    assert!(oa["components"]["schemas"]["AnnotationAttachment"].is_object());
+    let kinds = oa["components"]["schemas"]["Annotation"]["properties"]["kind"]["enum"]
+        .as_array()
+        .unwrap();
+    assert_eq!(kinds.len(), 17);
+    assert!(kinds.iter().any(|v| v == "photo-pin"));
+    assert_eq!(
+        oa["components"]["schemas"]["Annotation"]["properties"]["attachments"]["items"]["$ref"],
+        "#/components/schemas/AnnotationAttachment"
+    );
+}

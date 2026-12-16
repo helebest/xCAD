@@ -159,6 +159,17 @@ pub struct AnnotationReplyDto {
     pub created_at_ms: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnnotationAttachmentDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_hash_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnnotationDto {
@@ -185,6 +196,7 @@ pub struct AnnotationDto {
     pub author_role: String,
     pub snapshot_hash_hex: Option<String>,
     pub snapshot_url: Option<String>,
+    pub attachments: Vec<AnnotationAttachmentDto>,
     pub item_rev: i64,
     pub field_revs: AnnotationFieldRevsDto,
     pub created_at_ms: i64,
@@ -267,6 +279,8 @@ pub struct CreateAnnotationRequest {
     pub assignee: String,
     #[serde(default)]
     pub snapshot_hash_hex: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<AnnotationAttachmentDto>,
 }
 
 fn default_anchor_mode() -> String {
@@ -308,6 +322,8 @@ pub struct PatchAnnotationFields {
     pub assignee: Option<String>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     pub snapshot_hash_hex: Option<Option<String>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<AnnotationAttachmentDto>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,6 +393,15 @@ pub(crate) fn annotation_record_to_dto(
     let snapshot_url = snapshot_hash_hex
         .as_ref()
         .map(|h| format!("/api/v1/drawings/{}/snapshots/{h}", rec.doc_id));
+    let mut attachments: Vec<AnnotationAttachmentDto> =
+        serde_json::from_str(&rec.attachments_json).unwrap_or_default();
+    for att in &mut attachments {
+        if att.image_url.is_none() {
+            if let Some(ref h) = att.snapshot_hash_hex {
+                att.image_url = Some(format!("/api/v1/drawings/{}/snapshots/{h}", rec.doc_id));
+            }
+        }
+    }
     AnnotationDto {
         annotation_id: rec.annotation_id,
         doc_id: rec.doc_id,
@@ -401,6 +426,7 @@ pub(crate) fn annotation_record_to_dto(
         author_role: rec.author_role,
         snapshot_hash_hex,
         snapshot_url,
+        attachments,
         item_rev: rec.item_rev,
         field_revs: rec.field_revs.into(),
         created_at_ms: rec.created_at_ms,
@@ -435,6 +461,99 @@ fn validate_severity(sev: &str) -> Result<(), ApiError> {
             "unsupported severity '{sev}'"
         )))
     }
+}
+
+const MAX_ANNOTATION_ATTACHMENTS: usize = 32;
+const MAX_ATTACHMENT_CAPTION_LEN: usize = 1024;
+const MAX_ATTACHMENT_URL_LEN: usize = 2 * 1024 * 1024;
+
+/// Validates and normalizes `attachments`, returning `(normalized_json, referenced_snapshot_hashes)`.
+///
+/// When an attachment carries `snapshotHashHex` alongside its canonical derived snapshot URL
+/// (`/api/v1/drawings/{doc_id}/snapshots/{hex}` or `/openapi/v1/drawings/{doc_id}/snapshots/{hex}`),
+/// `imageUrl` is canonicalized back to `None` so `GET -> PATCH` round-trips are 100% idempotent
+/// and never trigger spurious `itemRev` / `field_revs.snapshot` bumps.
+fn validate_and_normalize_attachments(
+    doc_id: &str,
+    attachments: &[AnnotationAttachmentDto],
+) -> Result<(String, Vec<u64>), ApiError> {
+    if attachments.len() > MAX_ANNOTATION_ATTACHMENTS {
+        return Err(ApiError::bad_request(format!(
+            "too many attachments (max {MAX_ANNOTATION_ATTACHMENTS})"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(attachments.len());
+    let mut referenced_hashes = Vec::new();
+    for att in attachments {
+        let snap_hash = match att.snapshot_hash_hex.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let parsed = parse_u64_hex(raw)
+                    .ok_or_else(|| ApiError::bad_request("invalid attachment snapshotHashHex"))?;
+                referenced_hashes.push(parsed);
+                Some(format_u64_hex(parsed))
+            }
+            _ => None,
+        };
+        let mut image_url = match att.image_url.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => {
+                let trimmed = raw.trim();
+                if trimmed.len() > MAX_ATTACHMENT_URL_LEN {
+                    return Err(ApiError::bad_request(
+                        "attachment imageUrl exceeds size cap",
+                    ));
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                let allowed_scheme = lower.starts_with("https://")
+                    || lower.starts_with("http://")
+                    || lower.starts_with('/')
+                    || lower.starts_with("data:image/");
+                if !allowed_scheme {
+                    return Err(ApiError::bad_request(
+                        "attachment imageUrl must use https://, http://, relative /, or data:image/",
+                    ));
+                }
+                Some(trimmed.to_string())
+            }
+            _ => None,
+        };
+        if let (Some(ref h), Some(ref url)) = (&snap_hash, &image_url) {
+            let api_derived = format!("/api/v1/drawings/{doc_id}/snapshots/{h}");
+            let openapi_derived = format!("/openapi/v1/drawings/{doc_id}/snapshots/{h}");
+            if url.eq_ignore_ascii_case(&api_derived) || url.eq_ignore_ascii_case(&openapi_derived)
+            {
+                image_url = None;
+            }
+        }
+        if snap_hash.is_none() && image_url.is_none() {
+            return Err(ApiError::bad_request(
+                "each attachment must provide snapshotHashHex or imageUrl",
+            ));
+        }
+        let caption = match att.caption.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.len() > MAX_ATTACHMENT_CAPTION_LEN {
+                    return Err(ApiError::bad_request(
+                        "attachment caption exceeds 1024 bytes",
+                    ));
+                }
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                }
+            }
+            None => None,
+        };
+        normalized.push(AnnotationAttachmentDto {
+            snapshot_hash_hex: snap_hash,
+            image_url,
+            caption,
+        });
+    }
+    let json_str = serde_json::to_string(&normalized)
+        .map_err(|e| ApiError::bad_request(format!("invalid attachments: {e}")))?;
+    Ok((json_str, referenced_hashes))
 }
 
 fn map_storage_err(err: StorageError, context: &str) -> ApiError {
@@ -1338,6 +1457,9 @@ pub(crate) async fn create_annotation_handler(
         _ => None,
     };
 
+    let (attachments_json, attachment_snap_hashes) =
+        validate_and_normalize_attachments(&doc_id, &body.attachments)?;
+
     let anchor_wcs_json = serde_json::to_string(&body.anchor_wcs)
         .map_err(|e| ApiError::bad_request(format!("invalid anchorWcs: {e}")))?;
     let entity_bbox_wcs_json = body
@@ -1357,6 +1479,17 @@ pub(crate) async fn create_annotation_handler(
     let author_role = identity.role.as_str().to_string();
 
     let created = tokio::task::spawn_blocking(move || -> Result<AnnotationRecord, ApiError> {
+        for snap_hash in &attachment_snap_hashes {
+            let allowed = repo
+                .has_doc_snapshot_access(&doc_c, *snap_hash)
+                .map_err(|e| map_storage_err(e, "failed checking attachment snapshot access"))?;
+            if !allowed {
+                return Err(ApiError::bad_request(format!(
+                    "attachment snapshot '{}' is not authorized for document '{doc_c}'",
+                    format_u64_hex(*snap_hash)
+                )));
+            }
+        }
         let (resolved_rev_id, resolved_layout_name) = if let Some(ref lid) = body.layout_id {
             let lay = repo
                 .get_layout_for_document(&doc_c, lid)
@@ -1438,6 +1571,7 @@ pub(crate) async fn create_annotation_handler(
             author_name,
             author_role,
             snapshot_hash64,
+            attachments_json,
             created_at_ms: now_epoch_ms(),
         };
         repo.create_annotation(&input)
@@ -1494,6 +1628,14 @@ pub(crate) async fn patch_annotation_handler(
         }
     };
 
+    let (attachments_json, attachment_snap_hashes) = match body.patch.attachments.as_deref() {
+        Some(list) => {
+            let (json_str, hashes) = validate_and_normalize_attachments(&doc_id, list)?;
+            (Some(json_str), hashes)
+        }
+        None => (None, Vec::new()),
+    };
+
     let edits_non_status = body.patch.geometry.is_some()
         || body.patch.anchor.is_some()
         || body.patch.entity_bbox_wcs.is_some()
@@ -1501,7 +1643,8 @@ pub(crate) async fn patch_annotation_handler(
         || body.patch.content_text.is_some()
         || body.patch.severity.is_some()
         || body.patch.assignee.is_some()
-        || snapshot_hash64.is_some();
+        || snapshot_hash64.is_some()
+        || attachments_json.is_some();
 
     let patch_input = AnnotationPatchInput {
         geometry_json: body
@@ -1536,6 +1679,7 @@ pub(crate) async fn patch_annotation_handler(
         severity: body.patch.severity,
         assignee: body.patch.assignee,
         snapshot_hash64,
+        attachments_json,
     };
 
     let repo = Arc::clone(&state.repo);
@@ -1546,6 +1690,19 @@ pub(crate) async fn patch_annotation_handler(
 
     let outcome = tokio::task::spawn_blocking(
         move || -> Result<(AnnotationMutationOutcome, Vec<AnnotationReplyRecord>), ApiError> {
+            for snap_hash in &attachment_snap_hashes {
+                let allowed = repo
+                    .has_doc_snapshot_access(&doc_c, *snap_hash)
+                    .map_err(|e| {
+                        map_storage_err(e, "failed checking attachment snapshot access")
+                    })?;
+                if !allowed {
+                    return Err(ApiError::bad_request(format!(
+                        "attachment snapshot '{}' is not authorized for document '{doc_c}'",
+                        format_u64_hex(*snap_hash)
+                    )));
+                }
+            }
             // Inspect raw row (including tombstones) so role/ownership checks are enforced even on tombstones.
             if let Some((existing, _)) = repo
                 .get_annotation_raw(&doc_c, &ann_c)

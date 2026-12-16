@@ -644,6 +644,14 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "insunits": { "type": ["integer", "null"] }
                     }
                 },
+                "AnnotationAttachment": {
+                    "type": "object",
+                    "properties": {
+                        "snapshotHashHex": { "type": ["string", "null"] },
+                        "imageUrl": { "type": ["string", "null"] },
+                        "caption": { "type": ["string", "null"] }
+                    }
+                },
                 "Annotation": {
                     "type": "object",
                     "required": ["annotationId", "docId", "layoutName", "kind", "status", "itemRev"],
@@ -653,9 +661,22 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "createdRevId": { "type": "string" },
                         "anchoredRevId": { "type": "string" },
                         "layoutName": { "type": "string" },
-                        "kind": { "type": "string" },
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "text", "leader-arrow", "leader-ortho",
+                                "rev-cloud-rect", "rev-cloud-poly", "rev-cloud-leader",
+                                "line", "arrow", "polyline",
+                                "rect", "circle", "ellipse", "polygon",
+                                "highlighter", "freehand", "stamp", "photo-pin"
+                            ]
+                        },
                         "entityHandleHex": { "type": "string" },
                         "snapshotHashHex": { "type": ["string", "null"] },
+                        "attachments": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/AnnotationAttachment" }
+                        },
                         "status": { "type": "string", "enum": ["open", "replied", "resolved", "closed", "reopened"] },
                         "itemRev": { "type": "integer" }
                     }
@@ -715,7 +736,16 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "revId": { "type": ["string", "null"] },
                         "layoutId": { "type": ["string", "null"] },
                         "layoutName": { "type": ["string", "null"] },
-                        "kind": { "type": "string" },
+                        "kind": {
+                            "type": "string",
+                            "enum": [
+                                "text", "leader-arrow", "leader-ortho",
+                                "rev-cloud-rect", "rev-cloud-poly", "rev-cloud-leader",
+                                "line", "arrow", "polyline",
+                                "rect", "circle", "ellipse", "polygon",
+                                "highlighter", "freehand", "stamp", "photo-pin"
+                            ]
+                        },
                         "anchorMode": { "type": "string", "enum": ["entity", "manual_wcs"] },
                         "anchorWcs": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
                         "entityHandleHex": { "type": ["string", "null"] },
@@ -727,7 +757,11 @@ pub fn build_openapi_3_1_spec() -> Value {
                         "contentText": { "type": "string" },
                         "severity": { "type": "string" },
                         "assignee": { "type": ["string", "null"] },
-                        "snapshotHashHex": { "type": ["string", "null"] }
+                        "snapshotHashHex": { "type": ["string", "null"] },
+                        "attachments": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/AnnotationAttachment" }
+                        }
                     }
                 },
                 "PatchAnnotationRequest": {
@@ -735,7 +769,15 @@ pub fn build_openapi_3_1_spec() -> Value {
                     "required": ["baseRev", "patch"],
                     "properties": {
                         "baseRev": { "type": "integer", "minimum": 1 },
-                        "patch": { "type": "object" }
+                        "patch": {
+                            "type": "object",
+                            "properties": {
+                                "attachments": {
+                                    "type": "array",
+                                    "items": { "$ref": "#/components/schemas/AnnotationAttachment" }
+                                }
+                            }
+                        }
                     }
                 },
                 "TransitionStatusRequest": {

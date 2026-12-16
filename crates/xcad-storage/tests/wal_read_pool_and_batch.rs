@@ -111,6 +111,7 @@ fn wal_read_pool_serves_concurrent_reads_without_blocking_on_active_write_tx() {
         author_name: "User 1".to_string(),
         author_role: "reviewer".to_string(),
         snapshot_hash64: None,
+        attachments_json: "[]".to_string(),
         created_at_ms: 1_765_100_001_000,
     })
     .expect("seed annotation");

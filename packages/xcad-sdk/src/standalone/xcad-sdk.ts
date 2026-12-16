@@ -6,11 +6,13 @@ import {
 } from 'xcad-wasm-worker';
 import type { ViewerSceneSummary } from '../types.js';
 import { XCadViewer } from '../viewer.js';
+import { XCadAnnotationsEngine } from './annotations-engine.js';
 import { XCadSdkHud } from './hud.js';
 import { getSdkStrings } from './i18n.js';
 import { ensureSdkStylesInjected } from './styles.js';
 import { XCadSdkTips } from './tips.js';
 import type {
+  XCadAnnotationsController,
   XCadBackgroundMode,
   XCadLayerInfo,
   XCadLayoutInfo,
@@ -114,6 +116,7 @@ export class XCadSDK {
   readonly allowAnnotationModify: boolean;
   readonly Tips: XCadTipsApi;
   readonly measures: XCadMeasuresController;
+  readonly annotations: XCadAnnotationsController;
 
   private readonly options: XCadSdkOptions;
   private readonly containerEl: HTMLElement;
@@ -123,6 +126,7 @@ export class XCadSDK {
   private readonly viewer: XCadViewer;
   private readonly hud: XCadSdkHud;
   private readonly tipsImpl: XCadSdkTips;
+  private readonly annotationsEngine: XCadAnnotationsEngine;
   private readonly listeners = new Map<XCadSdkEventName, Set<XCadSdkEventListener<XCadSdkEventName>>>();
 
   private accessToken: string | null = null;
@@ -201,10 +205,33 @@ export class XCadSDK {
       ...(options.disableWorker !== undefined ? { disableWorker: options.disableWorker } : {}),
       onCameraChange: (zoomPercent) => {
         if (this.disposed) return;
+        this.annotationsEngine?.onCameraChanged();
         this.redrawMeasureOverlay();
         this.emit('zoom', { zoom: zoomPercent });
       },
     });
+
+    this.annotationsEngine = new XCadAnnotationsEngine({
+      stageEl: this.stageEl,
+      canvasEl: this.canvasEl,
+      overlayEl: this.overlayEl,
+      viewer: this.viewer,
+      strings,
+      allowAnnotationModify: this.allowAnnotationModify,
+      getActiveLayout: () => this.currentLayoutInfo,
+      getActiveFileId: () => this.currentFileId,
+      onEmitChange: (ev) => this.emit('annotationChange', ev),
+      onRedraw: () => this.redrawMeasureOverlay(),
+      onShowToast: (msg) => this.tipsImpl.showToast(msg),
+      onActiveToolChange: (kind) => {
+        if (kind !== null && this.activeMeasureTool !== null) {
+          this.activeMeasureTool = null;
+          this.measurePoints = [];
+        }
+        this.hud?.syncAnnotationTool(kind);
+      },
+    });
+    this.annotations = this.annotationsEngine;
 
     this.hud = new XCadSdkHud(this.stageEl, {
       strings,
@@ -243,7 +270,17 @@ export class XCadSDK {
         },
         onToggleAnnotationsVisible: () => {
           this.annotationsVisible = !this.annotationsVisible;
+          this.annotationsEngine.setVisible(this.annotationsVisible);
           return this.annotationsVisible;
+        },
+        onSelectAnnotationTool: (kind) => {
+          this.annotationsEngine.setActiveTool(kind);
+        },
+        onSelectAnnotationColor: (color) => {
+          this.annotationsEngine.setColor(color);
+        },
+        onSelectAnnotationLineWidth: (px) => {
+          this.annotationsEngine.setLineWidth(px);
         },
         onScreenshot: () => {
           void this.exportScreenshotPng(strings.savedScreenshot);
@@ -404,11 +441,19 @@ export class XCadSDK {
       throw new Error('Access token is required before render() when requireAuth=true');
     }
 
-    this.currentFileId = options.fileId ?? this.currentFileId;
+    const prevFileId = this.currentFileId;
+    const nextFileId = options.fileId ?? this.currentFileId;
+    const switchedDrawing =
+      options.fileId !== undefined && prevFileId !== null && options.fileId !== prevFileId;
+    this.currentFileId = nextFileId;
     this.bookmarkSeq = 0;
     this.activeMeasureTool = null;
     this.measurePoints = [];
     this.measureOverlayShapes = [];
+    this.annotationsEngine.setActiveTool(null);
+    if (switchedDrawing) {
+      this.annotationsEngine.clear();
+    }
     this.hud.resetSceneState();
 
     let resolvedSource: XCadRenderSource = source;
@@ -439,6 +484,7 @@ export class XCadSDK {
     this.currentLayouts = layouts;
     this.currentLayoutInfo = activeLayout;
     this.hud.setSceneData(this.layers, this.currentLayouts);
+    this.annotationsEngine.onLayoutChanged();
     this.redrawMeasureOverlay();
   }
 
@@ -760,6 +806,7 @@ export class XCadSDK {
     if (this.measurePoints.length > 0) {
       drawPolyline(this.measurePoints, false);
     }
+    this.annotationsEngine?.renderOverlay(ctx);
   }
 
   /**
@@ -774,6 +821,7 @@ export class XCadSDK {
     this.canvasEl.removeEventListener('click', this.onCanvasClickBound);
     this.canvasEl.removeEventListener('dblclick', this.onCanvasDblClickBound, { capture: true });
     this.hud.dispose();
+    this.annotationsEngine.dispose();
     this.tipsImpl.dispose();
     this.viewer.dispose();
     this.stageEl.remove();

@@ -1,4 +1,10 @@
 import type { TextSearchMatch } from 'xcad-wasm-worker';
+import { MARKUP_KINDS, type MarkupKind } from '../markup/types.js';
+import {
+  SDK_ANNOTATION_COLORS,
+  SDK_ANNOTATION_LINE_WIDTHS,
+  isStageActiveForDoc,
+} from './annotations-engine.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type {
   XCadBackgroundMode,
@@ -18,6 +24,9 @@ export interface HudCallbacks {
   onApplyProportion(value: number): number;
   onClearMeasures(): void;
   onToggleAnnotationsVisible(): boolean;
+  onSelectAnnotationTool(kind: MarkupKind | null): void;
+  onSelectAnnotationColor(color: string): void;
+  onSelectAnnotationLineWidth(px: number): void;
   onScreenshot(): void;
   onPrint(): void;
   onSearchText(query: string): Promise<TextSearchMatch[]>;
@@ -106,6 +115,9 @@ export class XCadSdkHud {
   private popoverEl: HTMLDivElement | null = null;
   private activePopover: ActivePopover = null;
   private activeMeasureTool: XCadMeasureToolKind | null = null;
+  private activeAnnotationTool: MarkupKind | null = null;
+  private activeAnnotationColor: string = SDK_ANNOTATION_COLORS[0];
+  private activeAnnotationLineWidth = 2;
   private annotationsVisible = true;
   private bgMode: XCadBackgroundMode = 'dark';
   private layers: XCadLayerInfo[] = [];
@@ -123,7 +135,7 @@ export class XCadSdkHud {
     this.doc = stageEl.ownerDocument ?? document;
     this.cfg = cfg;
     this.onKeyDownBound = (ev: KeyboardEvent) => {
-      if (ev.key === 'Escape') {
+      if (ev.key === 'Escape' && isStageActiveForDoc(this.stageEl, ev.target)) {
         if (this.activePopover !== null) {
           this.closePopover();
         }
@@ -363,8 +375,38 @@ export class XCadSdkHud {
     this.lastSearchMatches = [];
     this.bookmarks = [];
     this.activeMeasureTool = null;
-    if (this.activePopover === 'tools' || this.activePopover === 'measures') {
+    this.activeAnnotationTool = null;
+    if (this.activePopover === 'tools' || this.activePopover === 'measures' || this.activePopover === 'annotations') {
       this.renderPopover(this.activePopover);
+    } else {
+      this.syncActiveButtonStates();
+    }
+  }
+
+  syncAnnotationTool(kind: MarkupKind | null): void {
+    if (this.activeAnnotationTool === kind) return;
+    this.activeAnnotationTool = kind;
+    if (kind !== null && this.activeMeasureTool !== null) {
+      this.activeMeasureTool = null;
+    }
+    if (this.activePopover === 'annotations') {
+      this.renderPopover('annotations');
+    } else if (this.activePopover === 'measures' && kind !== null) {
+      this.renderPopover('measures');
+    } else {
+      this.syncActiveButtonStates();
+    }
+  }
+
+  setActiveAnnotationTool(kind: MarkupKind | null): void {
+    this.activeAnnotationTool = kind;
+    if (kind !== null && this.activeMeasureTool !== null) {
+      this.activeMeasureTool = null;
+      this.cfg.callbacks.onSelectMeasureTool(null);
+    }
+    this.cfg.callbacks.onSelectAnnotationTool(kind);
+    if (this.activePopover === 'annotations') {
+      this.renderPopover('annotations');
     } else {
       this.syncActiveButtonStates();
     }
@@ -372,9 +414,15 @@ export class XCadSdkHud {
 
   setActiveMeasureTool(tool: XCadMeasureToolKind | null): void {
     this.activeMeasureTool = tool;
+    if (tool !== null && this.activeAnnotationTool !== null) {
+      this.activeAnnotationTool = null;
+      this.cfg.callbacks.onSelectAnnotationTool(null);
+    }
     this.cfg.callbacks.onSelectMeasureTool(tool);
     if (this.activePopover === 'measures') {
       this.renderPopover('measures');
+    } else {
+      this.syncActiveButtonStates();
     }
   }
 
@@ -398,7 +446,7 @@ export class XCadSdkHud {
 
   private syncActiveButtonStates(): void {
     this.buttonRefs.get('measures:measures')?.classList.toggle('is-active', this.activePopover === 'measures' || this.activeMeasureTool !== null);
-    this.buttonRefs.get('annotations:annotations')?.classList.toggle('is-active', this.activePopover === 'annotations');
+    this.buttonRefs.get('annotations:annotations')?.classList.toggle('is-active', this.activePopover === 'annotations' || this.activeAnnotationTool !== null);
     this.buttonRefs.get('save:save')?.classList.toggle('is-active', this.activePopover === 'save');
     this.buttonRefs.get('tools:tools')?.classList.toggle('is-active', this.activePopover === 'tools');
     this.buttonRefs.get('layer:capsule')?.classList.toggle('is-active', this.activePopover === 'layer');
@@ -489,6 +537,65 @@ export class XCadSdkHud {
     } else if (kind === 'annotations') {
       title.textContent = s.annotations;
       pop.appendChild(title);
+
+      const toolsBar = this.doc.createElement('div');
+      toolsBar.className = 'xcad-sdk-subbar';
+      for (const mk of MARKUP_KINDS) {
+        if (this.isItemHidden('annotations', mk)) continue;
+        const b = this.doc.createElement('button');
+        b.type = 'button';
+        b.className = `xcad-sdk-btn${this.activeAnnotationTool === mk ? ' is-active' : ''}`;
+        b.setAttribute('data-xcad-cmd', mk);
+        b.setAttribute('data-xcad-ann-tool', mk);
+        b.textContent = s.annKinds[mk] ?? mk;
+        b.addEventListener('click', () => {
+          this.cfg.callbacks.onCommandTrigger('annotations', mk);
+          this.setActiveAnnotationTool(this.activeAnnotationTool === mk ? null : mk);
+        });
+        toolsBar.appendChild(b);
+      }
+      if (toolsBar.childElementCount > 0) {
+        pop.appendChild(toolsBar);
+      }
+
+      if (!this.isItemHidden('annotations', 'color')) {
+        const colorRow = this.doc.createElement('div');
+        colorRow.className = 'xcad-sdk-row';
+        for (const hex of SDK_ANNOTATION_COLORS) {
+          const sw = this.doc.createElement('button');
+          sw.type = 'button';
+          sw.className = `xcad-sdk-swatch-btn${this.activeAnnotationColor === hex ? ' is-active' : ''}`;
+          sw.style.background = hex;
+          sw.setAttribute('data-xcad-ann-color', hex);
+          sw.addEventListener('click', () => {
+            this.activeAnnotationColor = hex;
+            this.cfg.callbacks.onSelectAnnotationColor(hex);
+            this.renderPopover('annotations');
+          });
+          colorRow.appendChild(sw);
+        }
+        pop.appendChild(colorRow);
+      }
+
+      if (!this.isItemHidden('annotations', 'lineWidth')) {
+        const lwRow = this.doc.createElement('div');
+        lwRow.className = 'xcad-sdk-subbar';
+        for (const px of SDK_ANNOTATION_LINE_WIDTHS) {
+          const b = this.doc.createElement('button');
+          b.type = 'button';
+          b.className = `xcad-sdk-btn${this.activeAnnotationLineWidth === px ? ' is-active' : ''}`;
+          b.setAttribute('data-xcad-ann-width', String(px));
+          b.textContent = `${px}px`;
+          b.addEventListener('click', () => {
+            this.activeAnnotationLineWidth = px;
+            this.cfg.callbacks.onSelectAnnotationLineWidth(px);
+            this.renderPopover('annotations');
+          });
+          lwRow.appendChild(b);
+        }
+        pop.appendChild(lwRow);
+      }
+
       if (!this.isItemHidden('annotations', 'toggleVisibility')) {
         const row = this.doc.createElement('label');
         row.className = 'xcad-sdk-row';

@@ -5,6 +5,7 @@ import {
   RiArrowRightLine,
   RiArrowRightUpLine,
   RiAwardLine,
+  RiCameraLine,
   RiChat3Line,
   RiChatQuoteLine,
   RiCheckboxBlankCircleLine,
@@ -70,6 +71,7 @@ const TOOL_GROUPS: readonly (readonly ToolDef[])[] = [
     { id: 'highlighter', icon: RiMarkPenLine, group: 'draw' },
     { id: 'freehand', icon: RiPencilLine, group: 'draw' },
     { id: 'stamp', icon: RiAwardLine, group: 'stamp' },
+    { id: 'photo-pin', icon: RiCameraLine, group: 'stamp' },
   ],
 ];
 

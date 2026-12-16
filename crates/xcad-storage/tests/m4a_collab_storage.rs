@@ -329,19 +329,20 @@ fn sample_annotation_input(id: &str, doc_id: &str, kind: &str, handle: u64) -> N
         author_name: "Reviewer".to_string(),
         author_role: "reviewer".to_string(),
         snapshot_hash64: None,
+        attachments_json: "[]".to_string(),
         created_at_ms: 1_500,
     }
 }
 
 #[test]
-fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
+fn annotations_17_kinds_7field_merge_replies_reanchor_and_soft_delete() {
     let dir = TempDir::new().unwrap();
     let repo = StorageRepo::open(dir.path().join("ann.sqlite3")).unwrap();
     seed_doc_with_two_revs(&repo, "doc-1");
     seed_doc_with_two_revs(&repo, "doc-2");
 
-    // 1. All 16 kinds succeed; invalid kind & entity mode with handle=0 fail CHECK constraints.
-    assert_eq!(ANNOTATION_KINDS.len(), 16);
+    // 1. All 17 kinds succeed; invalid kind & entity mode with handle=0 fail CHECK constraints.
+    assert_eq!(ANNOTATION_KINDS.len(), 17);
     for (i, kind) in ANNOTATION_KINDS.iter().enumerate() {
         let handle = if i == 0 {
             0xCAFE_BABE_DEAD_BEEFu64 // > i64::MAX
@@ -632,11 +633,11 @@ fn annotations_16_kinds_7field_merge_replies_reanchor_and_soft_delete() {
         .unwrap();
     assert!(raw_tombstone.0.deleted_at_ms.is_some());
 
-    // 7. A-09 batch layout soft-delete clears remaining 15 annotations atomically.
+    // 7. A-09 batch layout soft-delete clears remaining 16 annotations atomically.
     let cleared = repo
         .soft_delete_annotations_for_layout("doc-1", "Model", 3_000)
         .unwrap();
-    assert_eq!(cleared, 15);
+    assert_eq!(cleared, ANNOTATION_KINDS.len() - 1);
     assert!(repo
         .list_annotations("doc-1", Some("Model"))
         .unwrap()
@@ -920,4 +921,138 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn pre_existing_16_kind_db_migrates_idempotently_to_17_kinds_and_attachments_json() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("legacy_v2_16kinds.sqlite3");
+
+    // Seed a genuine pre-Iter3 SQLite database with the old 16-kind CHECK and NO attachments_json column.
+    {
+        let repo = StorageRepo::open(&db_path).unwrap();
+        seed_doc_with_two_revs(&repo, "doc-legacy");
+        drop(repo);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE xcad_annotation_replies;
+             DROP TABLE xcad_annotations;
+             CREATE TABLE xcad_annotations (
+                 annotation_id TEXT PRIMARY KEY,
+                 doc_id TEXT NOT NULL REFERENCES xcad_documents(doc_id) ON DELETE CASCADE,
+                 created_rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+                 anchored_rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+                 layout_name TEXT NOT NULL,
+                 kind TEXT NOT NULL CHECK (kind IN (
+                     'text', 'leader-arrow', 'leader-ortho',
+                     'rev-cloud-rect', 'rev-cloud-poly', 'rev-cloud-leader',
+                     'line', 'arrow', 'polyline',
+                     'rect', 'circle', 'ellipse', 'polygon',
+                     'highlighter', 'freehand', 'stamp'
+                 )),
+                 anchor_mode TEXT NOT NULL CHECK (anchor_mode IN ('entity', 'manual_wcs')),
+                 entity_handle INTEGER NOT NULL DEFAULT 0,
+                 viewport_id INTEGER NOT NULL DEFAULT 0,
+                 entity_geom_hash32 INTEGER NOT NULL DEFAULT 0,
+                 entity_bbox_wcs_json TEXT,
+                 anchor_wcs_json TEXT NOT NULL,
+                 geometry_json TEXT NOT NULL,
+                 style_json TEXT NOT NULL,
+                 content_text TEXT NOT NULL DEFAULT '',
+                 status TEXT NOT NULL CHECK (status IN ('open', 'replied', 'resolved', 'closed', 'reopened')),
+                 severity TEXT NOT NULL CHECK (severity IN ('info', 'minor', 'major', 'critical')),
+                 assignee TEXT NOT NULL DEFAULT '',
+                 author_sub TEXT NOT NULL,
+                 author_name TEXT NOT NULL,
+                 author_role TEXT NOT NULL,
+                 snapshot_hash64 INTEGER REFERENCES xcad_review_snapshots(snapshot_hash64),
+                 item_rev INTEGER NOT NULL DEFAULT 1,
+                 field_revs_json TEXT NOT NULL,
+                 deleted_at_ms INTEGER,
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 CHECK (anchor_mode != 'entity' OR entity_handle != 0)
+             );
+             CREATE TABLE xcad_annotation_replies (
+                 reply_id TEXT PRIMARY KEY,
+                 annotation_id TEXT NOT NULL REFERENCES xcad_annotations(annotation_id) ON DELETE CASCADE,
+                 author_sub TEXT NOT NULL,
+                 author_name TEXT NOT NULL,
+                 author_role TEXT NOT NULL,
+                 body TEXT NOT NULL,
+                 status_transition TEXT CHECK (
+                     status_transition IS NULL
+                     OR status_transition IN ('open', 'replied', 'resolved', 'closed', 'reopened')
+                 ),
+                 created_at_ms INTEGER NOT NULL
+             );
+             INSERT INTO xcad_annotations VALUES (
+                 'ann-old-1', 'doc-legacy', 'doc-legacy-r1', 'doc-legacy-r1', 'Model',
+                 'text', 'manual_wcs', 0, 0, 0, NULL, '[1.0,2.0]', '{\"params\":[1,2,10,6,0]}',
+                 '{\"color\":\"red\"}', 'Legacy note', 'open', 'minor', '', 'u1', 'Legacy User',
+                 'reviewer', NULL, 1, '{\"geometry\":1,\"style\":1,\"content_text\":1,\"status\":1,\"severity\":1,\"assignee\":1,\"snapshot\":1}',
+                 NULL, 1000, 1000
+             );
+             INSERT INTO xcad_annotation_replies VALUES (
+                 'rep-old-1', 'ann-old-1', 'u2', 'User 2', 'designer', 'Legacy reply', NULL, 1100
+             );
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    }
+
+    // Re-open with StorageRepo::open -> must idempotently migrate attachments_json + 17-kind CHECK.
+    let repo = StorageRepo::open(&db_path).unwrap();
+    assert_eq!(repo.schema_version().unwrap(), XCAD_SCHEMA_VERSION);
+    let (legacy_ann, legacy_replies) = repo
+        .get_annotation("doc-legacy", "ann-old-1")
+        .unwrap()
+        .expect("legacy annotation preserved");
+    assert_eq!(legacy_ann.content_text, "Legacy note");
+    assert_eq!(legacy_ann.attachments_json, "[]");
+    assert_eq!(legacy_replies.len(), 1);
+    assert_eq!(legacy_replies[0].body, "Legacy reply");
+
+    // Creating a photo-pin annotation with attachments_json succeeds on the migrated DB!
+    let mut photo_in = sample_annotation_input("ann-photo-1", "doc-legacy", "photo-pin", 0);
+    photo_in.anchor_mode = "manual_wcs".to_string();
+    photo_in.geometry_json = r#"{"params":[512000.0,3450000.0,16.0]}"#.to_string();
+    photo_in.attachments_json =
+        r#"[{"imageUrl":"https://cdn.example/site-1.jpg","caption":"Beam joint"}]"#.to_string();
+    let created = repo.create_annotation(&photo_in).unwrap();
+    assert_eq!(created.kind, "photo-pin");
+    assert_eq!(created.attachments_json, photo_in.attachments_json);
+
+    // Patching attachments_json updates item_rev & field_revs.snapshot cleanly.
+    let updated_attachments =
+        r#"[{"imageUrl":"https://cdn.example/site-1.jpg","caption":"Updated"}]"#.to_string();
+    let patched = repo
+        .patch_annotation_optimistic(
+            "doc-legacy",
+            "ann-photo-1",
+            1,
+            &AnnotationPatchInput {
+                attachments_json: Some(updated_attachments.clone()),
+                ..Default::default()
+            },
+            2_000,
+        )
+        .unwrap();
+    let AnnotationMutationOutcome::Updated(ann_after) = patched else {
+        panic!("expected Updated on attachments_json patch");
+    };
+    assert_eq!(ann_after.item_rev, 2);
+    assert_eq!(ann_after.field_revs.snapshot, 2);
+    assert_eq!(ann_after.attachments_json, updated_attachments);
+
+    // Re-opening a second time is 100% idempotent.
+    drop(repo);
+    let repo2 = StorageRepo::open(&db_path).unwrap();
+    let (reloaded, _) = repo2
+        .get_annotation("doc-legacy", "ann-photo-1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.attachments_json, updated_attachments);
 }

@@ -1,3 +1,4 @@
+import type { MarkupKind, StampPresetId } from '../markup/types.js';
 import type { StandaloneXcfSource } from '../types.js';
 
 export type XCadSdkLanguage = 'zh' | 'zh-tw' | 'en';
@@ -125,9 +126,141 @@ export interface XCadCommandTriggerEvent {
   command: string;
 }
 
+export interface XCadAnnotationAttachment {
+  snapshotHashHex?: string;
+  imageUrl?: string;
+  image?: string;
+  caption?: string;
+  [key: string]: unknown;
+}
+
+export interface XCadAnnotationContent {
+  kind?: MarkupKind;
+  params: number[];
+  layoutName?: string;
+  layoutGlobalName?: string;
+  layoutHandle?: string;
+  text?: string;
+  color?: string;
+  lineWidthPx?: number;
+  opacity?: number;
+  fontSizePx?: number;
+  bordered?: boolean;
+  stampPreset?: StampPresetId;
+  stampTitle?: string;
+  stampAuthor?: string;
+  stampDate?: string;
+  attachments?: XCadAnnotationAttachment[];
+  photos?: XCadAnnotationAttachment[];
+  screenshotDataUrl?: string;
+  [key: string]: unknown;
+}
+
+export interface XCadAnnotationEnvelope {
+  localId: string;
+  fileId?: string;
+  kind?: MarkupKind;
+  layoutName?: string;
+  layoutGlobalName?: string;
+  layoutHandle?: string;
+  content: XCadAnnotationContent;
+  [key: string]: unknown;
+}
+
+export interface XCadTextHookContext {
+  localId: string;
+  kind: MarkupKind;
+  worldPos: [number, number];
+  screenPos: [number, number];
+  defaultText: string;
+  setText: (text: string) => void;
+  cancel: () => void;
+}
+
+export interface XCadTextHooks {
+  onInputText?: (ctx: XCadTextHookContext) => void;
+  setText: (text: string) => void;
+}
+
+export interface XCadReviewHookContext extends XCadTextHookContext {
+  screenshotDataUrl: string;
+  bboxWcs: [number, number, number, number];
+}
+
+export interface XCadReviewHooks {
+  onScreenshot?: (dataUrl: string, ctx: XCadReviewHookContext) => void;
+  onInputText?: (ctx: XCadReviewHookContext) => void;
+  setText: (text: string) => void;
+}
+
+export interface XCadStampCatalogItem {
+  id: StampPresetId;
+  label: string;
+  color?: string;
+  author?: string;
+}
+
+export interface XCadStampData {
+  stampPreset?: StampPresetId;
+  stampTitle?: string;
+  stampAuthor?: string;
+  stampDate?: string;
+  color?: string;
+}
+
+export interface XCadStampHookContext {
+  localId: string;
+  worldPos: [number, number];
+  screenPos: [number, number];
+  setStampData: (data: XCadStampData) => void;
+  cancel: () => void;
+}
+
+export interface XCadStampHooks {
+  catalog?: XCadStampCatalogItem[];
+  onStampPlaced?: (ctx: XCadStampHookContext) => void;
+  setStampData: (data: XCadStampData) => void;
+}
+
+export interface XCadPhotoPinHookContext {
+  localId: string;
+  worldPos: [number, number];
+  screenPos: [number, number];
+  setPhotos: (attachments: XCadAnnotationAttachment[], caption?: string) => void;
+  cancel: () => void;
+}
+
+export interface XCadPhotoPinHooks {
+  onSelectPhotos?: (ctx: XCadPhotoPinHookContext) => void;
+  onClickPhotoPin?: (item: XCadAnnotationEnvelope) => void;
+}
+
+export interface XCadAnnotationsController {
+  readonly data: XCadAnnotationEnvelope[];
+  show(list: readonly XCadAnnotationEnvelope[]): void;
+  showIncrement(item: XCadAnnotationEnvelope): void;
+  clear(): void;
+  deleteAnnotation(localId: string): boolean;
+  setVisible(visible: boolean): void;
+  isVisible(): boolean;
+  setActiveTool(kind: MarkupKind | null): void;
+  getActiveTool(): MarkupKind | null;
+  setColor(color: string): void;
+  getColor(): string;
+  setLineWidth(px: number): void;
+  getLineWidth(): number;
+  getSelectedId(): string | null;
+  select(localId: string | null): boolean;
+  canSelectAnnotation?: (item: XCadAnnotationEnvelope) => boolean;
+  readonly textHooks: XCadTextHooks;
+  readonly reviewHooks: XCadReviewHooks;
+  readonly stampHooks: XCadStampHooks;
+  readonly photoPinHooks: XCadPhotoPinHooks;
+}
+
 export interface XCadAnnotationChangeEvent {
-  action: 'add' | 'update' | 'delete';
-  annotation: Record<string, unknown>;
+  action: 'add' | 'modify' | 'delete';
+  data: XCadAnnotationEnvelope;
 }
 
 export interface XCadSdkEventMap {
