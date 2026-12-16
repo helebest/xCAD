@@ -113,12 +113,22 @@ export * from './capture.js';
 export * from './embed-bridge.js';
 export * from './ucs-icon.js';
 export { XCadSDK, STANDALONE_SDK_VERSION } from './standalone/xcad-sdk.js';
+export {
+  XCadAnnotationsEngine,
+  SDK_ANNOTATION_COLORS,
+  SDK_ANNOTATION_LINE_WIDTHS,
+} from './standalone/annotations-engine.js';
+export { XCadAnnotationPopovers, DEFAULT_SDK_STAMP_CATALOG } from './standalone/annotation-popovers.js';
 export { XCAD_SDK_SCOPED_CSS, ensureSdkStylesInjected } from './standalone/styles.js';
 export { XCadSdkHud, isToolbarGroupHidden, isToolbarItemHidden } from './standalone/hud.js';
 export { XCadSdkTips } from './standalone/tips.js';
 export { getSdkStrings, type XCadSdkStrings } from './standalone/i18n.js';
 export type {
+  XCadAnnotationAttachment,
   XCadAnnotationChangeEvent,
+  XCadAnnotationContent,
+  XCadAnnotationEnvelope,
+  XCadAnnotationsController,
   XCadBackgroundMode,
   XCadChangeLayoutEvent,
   XCadCommandTriggerEvent,
@@ -127,14 +137,24 @@ export type {
   XCadMeasureResultEvent,
   XCadMeasureToolKind,
   XCadMeasuresController,
+  XCadPhotoPinHookContext,
+  XCadPhotoPinHooks,
   XCadRenderOptions,
   XCadRenderSource,
+  XCadReviewHookContext,
+  XCadReviewHooks,
   XCadSdkEventListener,
   XCadSdkEventMap,
   XCadSdkEventName,
   XCadSdkLanguage,
   XCadSdkOptions,
+  XCadStampCatalogItem,
+  XCadStampData,
+  XCadStampHookContext,
+  XCadStampHooks,
   XCadSwitchLayerEvent,
+  XCadTextHookContext,
+  XCadTextHooks,
   XCadTipsApi,
   XCadToolbarGroupKey,
   XCadToolbarHideItems,
@@ -800,6 +820,7 @@ export class XCadClient {
     };
     if (payload.revId) wireBody['revId'] = payload.revId;
     if (payload.layoutId) wireBody['layoutId'] = payload.layoutId;
+    if (payload.attachments !== undefined) wireBody['attachments'] = payload.attachments;
     const response = await this.fetchFn(
       this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/annotations`),
       {
@@ -839,6 +860,9 @@ export class XCadClient {
     if (payload.patch.assignee !== undefined) wirePatch['assignee'] = payload.patch.assignee;
     if (payload.patch.snapshotHashHex !== undefined) {
       wirePatch['snapshotHashHex'] = payload.patch.snapshotHashHex;
+    }
+    if (payload.patch.attachments !== undefined) {
+      wirePatch['attachments'] = payload.patch.attachments;
     }
     const response = await this.fetchFn(
       this.resolveUrl(

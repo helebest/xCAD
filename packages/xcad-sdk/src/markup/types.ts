@@ -1,4 +1,4 @@
-/** Strict `1..=16` parametric markup kinds matching `xcad_core::MarkupKind` 1:1. */
+/** Strict `1..=17` parametric markup kinds matching `xcad_core::MarkupKind` 1:1. */
 export type MarkupKind =
   | 'text'
   | 'leader-arrow'
@@ -15,7 +15,8 @@ export type MarkupKind =
   | 'polygon'
   | 'highlighter'
   | 'freehand'
-  | 'stamp';
+  | 'stamp'
+  | 'photo-pin';
 
 export const MARKUP_KINDS: readonly MarkupKind[] = [
   'text',
@@ -34,6 +35,7 @@ export const MARKUP_KINDS: readonly MarkupKind[] = [
   'highlighter',
   'freehand',
   'stamp',
+  'photo-pin',
 ] as const;
 
 export const MARKUP_KIND_CODE: Readonly<Record<MarkupKind, number>> = {
@@ -53,6 +55,7 @@ export const MARKUP_KIND_CODE: Readonly<Record<MarkupKind, number>> = {
   highlighter: 14,
   freehand: 15,
   stamp: 16,
+  'photo-pin': 17,
 };
 
 export const MARKUP_KIND_FROM_CODE: Readonly<Record<number, MarkupKind>> = {
@@ -72,6 +75,7 @@ export const MARKUP_KIND_FROM_CODE: Readonly<Record<number, MarkupKind>> = {
   14: 'highlighter',
   15: 'freehand',
   16: 'stamp',
+  17: 'photo-pin',
 };
 
 /** Semantic markup palette keys mapped to `--color-markup-*` tokens in `foundation.css`. */
@@ -176,6 +180,12 @@ export interface AnnotationDriftDiagnostic {
   currentGeomHash32?: number | null;
 }
 
+export interface AnnotationAttachment {
+  snapshotHashHex?: string;
+  imageUrl?: string;
+  caption?: string;
+}
+
 export interface AnnotationItem {
   annotationId: string;
   docId: string;
@@ -194,6 +204,7 @@ export interface AnnotationItem {
   authorName: string;
   authorRole: ReviewerRole;
   snapshotHashHex: string | null;
+  attachments?: AnnotationAttachment[];
   itemRev: number;
   createdAtMs: number;
   updatedAtMs: number;
@@ -212,6 +223,7 @@ export interface CreateAnnotationPayload {
   contentText?: string;
   severity?: MarkupSeverity;
   assignee?: string;
+  attachments?: AnnotationAttachment[];
 }
 
 export interface PatchAnnotationAnchor {
@@ -230,6 +242,7 @@ export interface PatchAnnotationPayload {
     severity?: MarkupSeverity;
     assignee?: string;
     snapshotHashHex?: string | null;
+    attachments?: AnnotationAttachment[];
   };
 }
 

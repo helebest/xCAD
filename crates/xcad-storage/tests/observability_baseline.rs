@@ -52,6 +52,7 @@ fn make_annotation_input(
         author_name: "Reviewer A".to_string(),
         author_role: "reviewer".to_string(),
         snapshot_hash64: None,
+        attachments_json: "[]".to_string(),
         created_at_ms: 1_765_000_001_000 + idx as i64,
     }
 }

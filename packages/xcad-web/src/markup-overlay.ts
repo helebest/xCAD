@@ -29,6 +29,7 @@ export const MARKUP_KIND_LABELS: Readonly<Record<MarkupKind, string>> = {
   highlighter: '荧光笔',
   freehand: '手绘',
   stamp: '审图章',
+  'photo-pin': '现场照片',
 };
 
 export const MARKUP_COLOR_TOKENS: Readonly<Record<MarkupSemanticColor, string>> = {
@@ -130,6 +131,7 @@ function drawTessellatedGeometry(
   haloColor: string,
   isSelected: boolean,
   isDraft: boolean,
+  attachmentCount = 0,
 ): void {
   const rawOpacity = style.opacity ?? 1;
   const baseAlpha = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 1;
@@ -280,6 +282,52 @@ function drawTessellatedGeometry(
       const metaSize = Math.max(9, Math.min(13, Math.round(radiusPx * 0.16)));
       ctx.font = readCanvasSansFont(400, metaSize);
       ctx.fillText(meta, 0, radiusPx * 0.48, radiusPx * 1.35);
+    }
+    ctx.restore();
+  } else if (kind === 'photo-pin' && params.length >= 3) {
+    const ax = params[0]!;
+    const ay = params[1]!;
+    const pinR = Math.max(1e-4, Math.abs(params[2]!));
+    const headScreen = camera.worldToScreen(ax, ay + 1.55 * pinR);
+    const rPx = Math.max(10, Math.min(34, pinR * camera.scale));
+    ctx.save();
+    ctx.globalAlpha = baseAlpha * (isDraft ? 0.8 : 0.98);
+    // Compact vector camera silhouette centered on the teardrop head
+    const cw = Math.max(8, rPx * 0.9);
+    const ch = Math.max(6, cw * 0.68);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.strokeRect(headScreen[0] - cw * 0.5, headScreen[1] - ch * 0.5, cw, ch);
+    ctx.beginPath();
+    ctx.arc(headScreen[0], headScreen[1], ch * 0.28, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Photo count badge (e.g. "2") when one or more attachments exist
+    if (attachmentCount > 0) {
+      const badgeR = 8;
+      const bx = headScreen[0] + rPx * 0.78;
+      const by = headScreen[1] - rPx * 0.78;
+      ctx.beginPath();
+      ctx.arc(bx, by, badgeR, 0, Math.PI * 2);
+      ctx.fillStyle = color;
+      ctx.fill();
+      ctx.strokeStyle = haloColor;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = haloColor;
+      ctx.font = readCanvasSansFont(500, 10);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(attachmentCount), bx, by + 0.5);
+    }
+
+    const caption = contentText.trim();
+    if (caption) {
+      ctx.font = readCanvasSansFont(500, 12);
+      ctx.fillStyle = color;
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(caption.slice(0, 24), headScreen[0] + rPx + 8, headScreen[1]);
     }
     ctx.restore();
   }
@@ -677,6 +725,7 @@ export function drawMarkupOverlay(
         haloColor,
         isSelected,
         false,
+        item.attachments?.length ?? 0,
       );
 
       if (clipPoly && clipPoly.length >= 3) {

@@ -10,6 +10,7 @@ import {
   RiSendPlane2Line,
 } from '@remixicon/vue';
 import type {
+  AnnotationAttachment,
   AnnotationItem,
   DriftState,
   MarkupSeverity,
@@ -100,6 +101,7 @@ const emit = defineEmits<{
   transitionStatus: [payload: { annotationId: string; status: MarkupStatus }];
   reanchorSingle: [annotationId: string];
   reanchorBatchMoved: [];
+  openPhotoLightbox: [payload: { item: AnnotationItem; index: number }];
 }>();
 
 const localStatusFilter = ref<'all' | MarkupStatus>('all');
@@ -263,15 +265,30 @@ function statusBadgeClass(status: MarkupStatus): string {
   return 'text-status-danger';
 }
 
-async function ensureSnapshotLoaded(item: AnnotationItem): Promise<void> {
-  if (!item.snapshotHashHex || !props.activeDocId) return;
-  if (props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex)) return;
-  await props.snapshotCache.getOrFetch(
-    props.client,
-    item.docId,
-    item.snapshotHashHex,
-  );
-  snapshotTick.value += 1;
+const MAX_PREFETCH_MEDIA_BLOBS = 12;
+
+async function ensureSnapshotLoaded(item: AnnotationItem, maxAttachmentBlobs = 12): Promise<number> {
+  if (!props.activeDocId) return 0;
+  let loaded = 0;
+  if (item.snapshotHashHex && !props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex)) {
+    await props.snapshotCache.getOrFetch(props.client, item.docId, item.snapshotHashHex);
+    loaded += 1;
+  }
+  if (item.attachments && item.attachments.length > 0 && maxAttachmentBlobs > 0) {
+    let attFetched = 0;
+    for (const att of item.attachments) {
+      if (attFetched >= maxAttachmentBlobs) break;
+      if (att.snapshotHashHex && !props.snapshotCache.getCachedUrl(item.docId, att.snapshotHashHex)) {
+        await props.snapshotCache.getOrFetch(props.client, item.docId, att.snapshotHashHex);
+        attFetched += 1;
+        loaded += 1;
+      }
+    }
+  }
+  if (loaded > 0) {
+    snapshotTick.value += 1;
+  }
+  return loaded;
 }
 
 function getSnapshotBlobUrl(item: AnnotationItem): string | null {
@@ -280,24 +297,37 @@ function getSnapshotBlobUrl(item: AnnotationItem): string | null {
   return props.snapshotCache.getCachedUrl(item.docId, item.snapshotHashHex);
 }
 
+function getAttachmentImageSrc(item: AnnotationItem, att: AnnotationAttachment): string | null {
+  void snapshotTick.value;
+  if (att.snapshotHashHex) {
+    return props.snapshotCache.getCachedUrl(item.docId, att.snapshotHashHex);
+  }
+  return att.imageUrl ?? null;
+}
+
 watch(
   () => [props.open, props.selectedId, props.activeDocId, props.items] as const,
   ([isOpen, selId, _docId, items]) => {
     snapshotTick.value += 1;
     if (!isOpen) return;
+    let remainingBudget = MAX_PREFETCH_MEDIA_BLOBS;
     if (selId) {
       const sel = items.find((i) => i.annotationId === selId);
-      if (sel?.snapshotHashHex) {
-        void ensureSnapshotLoaded(sel);
+      if (sel && (sel.snapshotHashHex || (sel.attachments && sel.attachments.length > 0))) {
+        const cap = Math.min(remainingBudget, 8);
+        remainingBudget = Math.max(0, remainingBudget - cap);
+        void ensureSnapshotLoaded(sel, cap);
       }
     }
-    // Prefetch up to first 6 visible thumbnails with snapshotHashHex so thumbnails render smoothly
-    let count = 0;
+    // Bound total prefetched media blobs per pass (<= 12) so the 32-slot LRU cache never evicts active thumbnails
     for (const item of items) {
-      if (item.snapshotHashHex && count < 6) {
-        count += 1;
-        void ensureSnapshotLoaded(item);
-      }
+      if (remainingBudget <= 0) break;
+      if (item.annotationId === selId) continue;
+      const hasMedia = Boolean(item.snapshotHashHex || (item.attachments && item.attachments.length > 0));
+      if (!hasMedia) continue;
+      const perItemCap = Math.min(remainingBudget, 2);
+      remainingBudget -= perItemCap;
+      void ensureSnapshotLoaded(item, perItemCap);
     }
   },
   { immediate: true, deep: true },
@@ -306,7 +336,7 @@ watch(
 function handleRowClick(item: AnnotationItem): void {
   emit('select', item.annotationId);
   emit('focus', item);
-  if (item.snapshotHashHex) {
+  if (item.snapshotHashHex || (item.attachments && item.attachments.length > 0)) {
     void ensureSnapshotLoaded(item);
   }
 }
@@ -517,6 +547,9 @@ function handleSubmitReply(item: AnnotationItem): void {
 
               <div class="flex items-center gap-1.5 flex-wrap text-meta text-text-secondary">
                 <span>{{ MARKUP_KIND_LABELS[item.kind] }}</span>
+                <span v-if="item.attachments && item.attachments.length > 0" class="font-mono text-focus-accent">
+                  {{ item.attachments.length }}张照片
+                </span>
                 <span>{{ SEVERITY_LABELS[item.severity] }}</span>
                 <span>{{ item.authorName }}</span>
                 <span v-if="item.assignee">指派: {{ item.assignee }}</span>
@@ -605,6 +638,36 @@ function handleSubmitReply(item: AnnotationItem): void {
                 :data-testid="`markup-snapshot-img-${item.annotationId}`"
               />
               <span v-else class="text-meta text-text-secondary">快照加载中...</span>
+            </div>
+
+            <!-- Site photo-pin attachments thumbnail grid (clicking opens high-res lightbox) -->
+            <div
+              v-if="item.attachments && item.attachments.length > 0"
+              class="flex flex-col gap-1"
+              :data-testid="`markup-photo-attachments-${item.annotationId}`"
+            >
+              <div class="flex items-center justify-between text-meta text-text-secondary">
+                <span>现场照片 ({{ item.attachments.length }})</span>
+                <span>点击查看大图</span>
+              </div>
+              <div class="grid grid-cols-3 gap-1.5">
+                <button
+                  v-for="(att, attIdx) in item.attachments"
+                  :key="att.snapshotHashHex || att.imageUrl || attIdx"
+                  type="button"
+                  class="relative overflow-hidden rounded-sm border border-border bg-background aspect-square p-0 cursor-pointer hover:border-accent"
+                  :data-testid="`markup-photo-thumb-${item.annotationId}-${attIdx}`"
+                  @click.stop="emit('openPhotoLightbox', { item, index: attIdx })"
+                >
+                  <img
+                    v-if="getAttachmentImageSrc(item, att)"
+                    :src="getAttachmentImageSrc(item, att)!"
+                    :alt="att.caption || `现场照片 ${attIdx + 1}`"
+                    class="w-full h-full object-cover block"
+                  />
+                  <span v-else class="text-meta text-text-secondary">加载中</span>
+                </button>
+              </div>
             </div>
 
             <!-- Role-gated status transition actions -->

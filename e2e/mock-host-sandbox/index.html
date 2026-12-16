@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>xCAD External Business System Sandbox</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #0b0e14;
+      color: #e2e8f0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13px;
+    }
+    #sandbox-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+    #host-header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: #131822;
+      border-bottom: 1px solid #263042;
+      flex-wrap: wrap;
+    }
+    #host-canary-btn {
+      padding: 4px 10px;
+      border-radius: 4px;
+      border: 1px solid #475569;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    #cad-stage {
+      flex: 1;
+      min-height: 360px;
+      position: relative;
+    }
+  </style>
+  <!-- Cross-origin single-file zero-dependency UMD script from xcad-server -->
+  <script src="{{XCAD_SERVER_ORIGIN}}/statics/XCadSDK.js"></script>
+</head>
+<body>
+  <div id="sandbox-shell">
+    <header id="host-header">
+      <strong>Mock ERP / PDM Host</strong>
+      <button id="host-canary-btn" type="button">Host Canary</button>
+      <label>
+        <input id="chk-allow-modify" type="checkbox" />
+        allowAnnotationModify
+      </label>
+      <label>
+        <input id="chk-fail-save" type="checkbox" />
+        Simulate Save 500
+      </label>
+      <select id="sel-layout" aria-label="Layout selector"></select>
+      <button id="btn-rebuild" type="button">Rebuild SDK</button>
+      <span id="host-status">ready</span>
+    </header>
+    <main id="cad-stage"></main>
+  </div>
+
+  <script>
+    (function () {
+      var sdk = null;
+      var activeFileId = '';
+      var eventLog = [];
+      var stageEl = document.getElementById('cad-stage');
+      var statusEl = document.getElementById('host-status');
+      var chkAllowModify = document.getElementById('chk-allow-modify');
+      var chkFailSave = document.getElementById('chk-fail-save');
+      var selLayout = document.getElementById('sel-layout');
+      var btnRebuild = document.getElementById('btn-rebuild');
+
+      function setStatus(msg) {
+        statusEl.textContent = msg;
+      }
+
+      async function syncAnnotationsFromHost() {
+        if (!sdk || !activeFileId) return;
+        var lay = sdk.layoutInfo;
+        var qs = new URLSearchParams({ fileId: activeFileId });
+        if (lay && lay.globalName) qs.set('layoutGlobalName', lay.globalName);
+        var resp = await fetch('/biz-api/annotations?' + qs.toString());
+        if (!resp.ok) return;
+        var json = await resp.json();
+        sdk.annotations.show(Array.isArray(json.items) ? json.items : []);
+      }
+
+      function initSdk(opts) {
+        if (sdk && !sdk.isDisposed()) {
+          sdk.destroy();
+        }
+        var merged = Object.assign(
+          {
+            container: stageEl,
+            apiHost: '',
+            allowAnnotationModify: chkAllowModify.checked,
+          },
+          opts || {},
+        );
+        sdk = new window.XCadSDK(merged);
+        sdk.on('annotationChange', async function (ev) {
+          eventLog.push(ev);
+          if (ev.action === 'add') {
+            var resp = await fetch('/biz-api/annotations', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(Object.assign({}, ev.data, { fileId: activeFileId })),
+            });
+            if (!resp.ok) {
+              // Silent rollback on failed host persistence (EI-06)
+              sdk.annotations.deleteAnnotation(ev.data.localId);
+              setStatus('save-failed-rolled-back');
+              return;
+            }
+            var saved = await resp.json();
+            sdk.annotations.showIncrement(saved);
+            setStatus('saved:' + saved.bizAnnotationId);
+          } else if (ev.action === 'modify') {
+            var bizId = ev.data.bizAnnotationId || ev.data.annotationId;
+            if (bizId) {
+              await fetch('/biz-api/annotations/' + encodeURIComponent(bizId), {
+                method: 'PATCH',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(ev.data),
+              });
+              setStatus('modified:' + bizId);
+            }
+          } else if (ev.action === 'delete') {
+            var delId = ev.data.bizAnnotationId || ev.data.annotationId;
+            if (delId) {
+              await fetch('/biz-api/annotations/' + encodeURIComponent(delId), {
+                method: 'DELETE',
+              });
+              setStatus('deleted:' + delId);
+            }
+          }
+        });
+        sdk.on('changeLayout', function (ev) {
+          eventLog.push({ type: 'changeLayout', ev: ev });
+        });
+        sdk.on('switchLayer', function (ev) {
+          eventLog.push({ type: 'switchLayer', ev: ev });
+        });
+        sdk.on('measureResult', function (ev) {
+          eventLog.push({ type: 'measureResult', ev: ev });
+        });
+        setStatus('sdk-ready');
+        return sdk;
+      }
+
+      async function renderFileUrl(url, options) {
+        if (!sdk || sdk.isDisposed()) initSdk();
+        activeFileId = (options && options.fileId) || activeFileId || 'default-file';
+        await sdk.render(url, options || { fileId: activeFileId });
+        await syncAnnotationsFromHost();
+        setStatus('rendered:' + (sdk.layoutInfo ? sdk.layoutInfo.nickName : 'ok'));
+        return sdk.layoutInfo;
+      }
+
+      chkFailSave.addEventListener('change', function () {
+        fetch('/biz-api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ failNextSave: chkFailSave.checked }),
+        });
+      });
+
+      btnRebuild.addEventListener('click', function () {
+        initSdk();
+      });
+
+      selLayout.addEventListener('change', function () {
+        if (selLayout.value) {
+          renderFileUrl(selLayout.value, { fileId: activeFileId });
+        }
+      });
+
+      window.__MOCK_HOST__ = {
+        getSdk: function () { return sdk; },
+        getEventLog: function () { return eventLog; },
+        clearEventLog: function () { eventLog.length = 0; },
+        initSdk: initSdk,
+        renderFileUrl: renderFileUrl,
+        syncAnnotationsFromHost: syncAnnotationsFromHost,
+        setActiveFileId: function (id) { activeFileId = id; },
+      };
+
+      initSdk();
+    })();
+  </script>
+</body>
+</html>

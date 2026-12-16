@@ -12,7 +12,9 @@ import { makeStubDrawingDetail, openStubDrawingInApp } from './test-workbench-st
 import BookmarkPanel from './components/BookmarkPanel.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
 import MarkupCanvasOverlay from './components/MarkupCanvasOverlay.vue';
+import MarkupListPanel from './components/MarkupListPanel.vue';
 import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
+import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { drawMarkupOverlay } from './markup-overlay';
 
 function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = 'reviewer'): XCadClient {
@@ -49,7 +51,7 @@ function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = '
 }
 
 describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
-  it('renders all 16 MarkupKind tools, unified text bordered toggle, 6 semantic colors, and StampPickerPopover', async () => {
+  it('renders all 17 MarkupKind tools (including photo-pin), unified text bordered toggle, 6 semantic colors, and StampPickerPopover', async () => {
     const wrapper = mount(MarkupSubToolbar, {
       props: {
         activeKind: 'text',
@@ -73,6 +75,8 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     for (const kind of MARKUP_KINDS) {
       expect(wrapper.find(`[data-testid="markup-tool-${kind}"]`).exists()).toBe(true);
     }
+    expect(MARKUP_KINDS.length).toBe(17);
+    expect(wrapper.find('[data-testid="markup-tool-photo-pin"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="markup-text-bordered"]').exists()).toBe(true);
     for (const c of ['red', 'amber', 'emerald', 'cyan', 'blue', 'violet']) {
       expect(wrapper.find(`[data-testid="markup-color-${c}"]`).exists()).toBe(true);
@@ -442,5 +446,83 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
       () => null,
     );
     expect(recordedAlphas).toContain(0);
+  });
+
+  it('renders photo-pin attachment thumbnails in MarkupListPanel and emits openPhotoLightbox on click', async () => {
+    const client = createStubClient('reviewer');
+    const cache = new SnapshotBlobLruCache();
+    const photoItem = createLocalAnnotation({
+      annotationId: 'ann-photo-web-1',
+      docId: 'doc-1',
+      layoutName: 'Model',
+      kind: 'photo-pin',
+      params: [100, 200, 12],
+      contentText: '外墙渗漏点',
+      attachments: [
+        { imageUrl: 'data:image/png;base64,iVBORw0KGgo=', caption: '正面' },
+        { imageUrl: 'data:image/png;base64,iVBORw0KGgo=', caption: '近景' },
+      ],
+    });
+
+    const listWrapper = mount(MarkupListPanel, {
+      props: {
+        open: true,
+        items: [photoItem],
+        selectedId: 'ann-photo-web-1',
+        reviewerRole: 'reviewer',
+        client,
+        snapshotCache: cache,
+        activeDocId: 'doc-1',
+        activeRevNo: 1,
+      },
+    });
+    await nextTick();
+
+    expect(listWrapper.find('[data-testid="markup-photo-attachments-ann-photo-web-1"]').exists()).toBe(true);
+    expect(listWrapper.find('[data-testid="markup-photo-thumb-ann-photo-web-1-0"]').exists()).toBe(true);
+    expect(listWrapper.find('[data-testid="markup-photo-thumb-ann-photo-web-1-1"]').exists()).toBe(true);
+
+    await listWrapper.get('[data-testid="markup-photo-thumb-ann-photo-web-1-1"]').trigger('click');
+    const emitted = listWrapper.emitted('openPhotoLightbox');
+    expect(emitted).toHaveLength(1);
+    expect(emitted?.[0]?.[0]).toMatchObject({ index: 1 });
+    listWrapper.unmount();
+
+    // QA Regression #5(c): prefetch budget across many photo-pin items must stay bounded (<= 12) so 32-slot LRU is never thrashed
+    const fetchSpy = vi.fn(async () => new Blob([new Uint8Array([1, 2, 3])], { type: 'image/png' }));
+    const boundedClient = {
+      ...createStubClient('reviewer'),
+      fetchSnapshotBlob: fetchSpy,
+    } as unknown as XCadClient;
+    const boundedCache = new SnapshotBlobLruCache();
+    const manyPhotoItems = Array.from({ length: 6 }, (_, itemIdx) =>
+      createLocalAnnotation({
+        annotationId: `ann-many-${itemIdx}`,
+        docId: 'doc-1',
+        layoutName: 'Model',
+        kind: 'photo-pin',
+        params: [itemIdx * 10, 0, 8],
+        attachments: Array.from({ length: 10 }, (_, attIdx) => ({
+          snapshotHashHex: `${itemIdx.toString(16).padStart(8, '0')}${attIdx.toString(16).padStart(8, '0')}`,
+          caption: `p-${itemIdx}-${attIdx}`,
+        })),
+      }),
+    );
+    const boundedWrapper = mount(MarkupListPanel, {
+      props: {
+        open: true,
+        items: manyPhotoItems,
+        selectedId: 'ann-many-0',
+        reviewerRole: 'reviewer',
+        client: boundedClient,
+        snapshotCache: boundedCache,
+        activeDocId: 'doc-1',
+        activeRevNo: 1,
+      },
+    });
+    await flushPromises();
+    expect(fetchSpy.mock.calls.length).toBeGreaterThan(0);
+    expect(fetchSpy.mock.calls.length).toBeLessThanOrEqual(12);
+    boundedWrapper.unmount();
   });
 });

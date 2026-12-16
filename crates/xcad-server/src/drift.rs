@@ -655,7 +655,7 @@ pub fn evaluate_annotation_drift_for_layout_versioned(
 
 /// Translates all Layout-World coordinates inside a parametric annotation `geometry_json` by
 /// `delta = [dx, dy]`. Supports both M4b's canonical `{"params": [f64, ...]}` parametric layout
-/// across all 16 `MarkupKind`s and structured coordinate objects/arrays (`points`, `vertices`,
+/// across all 17 `MarkupKind`s and structured coordinate objects/arrays (`points`, `vertices`,
 /// `center`, `bbox`, top-level `[[x, y], ...]`). Returns `Err` if a non-zero delta translates 0
 /// coordinates.
 pub fn translate_geometry_json(
@@ -742,7 +742,7 @@ fn translate_params_array(
         "line" | "rect" => len == 4,
         "polyline" => len >= 4 && len.is_multiple_of(2),
         "polygon" => len >= 6 && len.is_multiple_of(2),
-        "circle" => len == 3,
+        "circle" | "photo-pin" => len == 3,
         "ellipse" => len == 4,
         "stamp" => len == 5,
         other => {
@@ -802,8 +802,8 @@ fn translate_params_array(
         "line" | "rect" | "polyline" | "polygon" => {
             count += translate_param_pairs_from(params, 0, delta);
         }
-        // [cx, cy, r] | [cx, cy, rx, ry] | [cx, cy, r, rot, preset] -> ONLY (0,1)
-        "circle" | "ellipse" | "stamp" => {
+        // [cx, cy, r] | [cx, cy, rx, ry] | [cx, cy, r, rot, preset] | [ax, ay, pin_r] -> ONLY (0,1)
+        "circle" | "ellipse" | "stamp" | "photo-pin" => {
             if translate_param_pair(params, 0, 1, delta) {
                 count += 1;
             }
@@ -893,4 +893,30 @@ fn translate_json_object(obj: &mut serde_json::Map<String, Value>, delta: [f64; 
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn translate_geometry_json_handles_photo_pin_anchor_and_preserves_radius() {
+        let out = translate_geometry_json(
+            "photo-pin",
+            r#"{"params":[512000.0,3450000.0,16.0]}"#,
+            [10.5, -2.25],
+        )
+        .expect("photo-pin translation should succeed");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let params = parsed["params"].as_array().unwrap();
+        assert_eq!(params.len(), 3);
+        assert!((params[0].as_f64().unwrap() - 512010.5).abs() < 1e-9);
+        assert!((params[1].as_f64().unwrap() - 3449997.75).abs() < 1e-9);
+        assert!((params[2].as_f64().unwrap() - 16.0).abs() < 1e-12);
+
+        // Wrong arity is rejected cleanly.
+        assert!(
+            translate_geometry_json("photo-pin", r#"{"params":[1.0,2.0]}"#, [1.0, 0.0]).is_err()
+        );
+    }
 }

@@ -13,7 +13,7 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
     await ensureCoreInitialized();
   });
 
-  it('tessellates, hit-tests, and builds valid params for all 16 MarkupKinds via WasmMarkupEngine', () => {
+  it('tessellates, hit-tests, and builds valid params for all 17 MarkupKinds via WasmMarkupEngine', () => {
     const mgr = new MarkupSessionManager();
     try {
       for (const kind of MARKUP_KINDS) {
@@ -59,7 +59,17 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
         expect(hit!.hitType).toBe('grip');
         expect(hit!.gripId).toBe(g0.id);
       }
-      expect(mgr.list('Model').length).toBe(16);
+      expect(mgr.list('Model').length).toBe(17);
+
+      // Verify photo-pin grip drag moves anchor while preserving pin_radius
+      const pinItem = mgr.get('ann-photo-pin')!;
+      expect(pinItem.geometry.params.length).toBe(3);
+      const origRadius = pinItem.geometry.params[2]!;
+      mgr.select('ann-photo-pin');
+      expect(mgr.beginGripDrag('ann-photo-pin', 0)).toBe(true);
+      const dragged = mgr.updateGripDrag(512000.25, 3450000.75);
+      expect(dragged).toEqual([512000.25, 3450000.75, origRadius]);
+      mgr.cancelGripDrag();
     } finally {
       mgr.dispose();
     }

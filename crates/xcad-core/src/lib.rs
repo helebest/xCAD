@@ -604,7 +604,7 @@ impl WasmMarkupEngine {
         }
     }
 
-    /// Tessellates one of the 16 `MarkupKind` codes (`1..=16`) into internal scratch buffers.
+    /// Tessellates one of the 17 `MarkupKind` codes (`1..=17`) into internal scratch buffers.
     pub fn tessellate(&mut self, kind: u8, params: &[f64]) -> bool {
         let Some(k) = markup::MarkupKind::from_u8(kind) else {
             self.tess.clear();
@@ -654,7 +654,7 @@ impl Default for WasmMarkupEngine {
     }
 }
 
-/// Stateless WASM hit-test for all 16 `MarkupKind` codes (`1..=16`).
+/// Stateless WASM hit-test for all 17 `MarkupKind` codes (`1..=17`).
 /// Returns empty `Vec` on miss, `[1.0, grip_id, dist]` on grip hit, or `[2.0, -1.0, dist]` on body hit.
 #[wasm_bindgen]
 #[must_use]

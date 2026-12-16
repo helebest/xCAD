@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS xcad_annotations (
         'rev-cloud-rect', 'rev-cloud-poly', 'rev-cloud-leader',
         'line', 'arrow', 'polyline',
         'rect', 'circle', 'ellipse', 'polygon',
-        'highlighter', 'freehand', 'stamp'
+        'highlighter', 'freehand', 'stamp', 'photo-pin'
     )),
     anchor_mode TEXT NOT NULL CHECK (anchor_mode IN ('entity', 'manual_wcs')),
     entity_handle INTEGER NOT NULL DEFAULT 0,
@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS xcad_annotations (
     deleted_at_ms INTEGER,
     created_at_ms INTEGER NOT NULL,
     updated_at_ms INTEGER NOT NULL,
+    attachments_json TEXT NOT NULL DEFAULT '[]',
     CHECK (anchor_mode != 'entity' OR entity_handle != 0)
 );
 
@@ -394,8 +395,8 @@ pub struct NewBookmarkInput {
     pub created_at_ms: i64,
 }
 
-/// Strictly 16 canonical parametric annotation kinds supported by xCAD Phase 1-M4.
-pub const ANNOTATION_KINDS: [&str; 16] = [
+/// Strictly 17 canonical parametric annotation kinds supported by xCAD.
+pub const ANNOTATION_KINDS: [&str; 17] = [
     "text",
     "leader-arrow",
     "leader-ortho",
@@ -412,6 +413,7 @@ pub const ANNOTATION_KINDS: [&str; 16] = [
     "highlighter",
     "freehand",
     "stamp",
+    "photo-pin",
 ];
 
 /// Per-field-group revision vector for 7-group optimistic concurrency merging (`P-15`).
@@ -476,6 +478,7 @@ pub struct AnnotationRecord {
     pub author_name: String,
     pub author_role: String,
     pub snapshot_hash64: Option<u64>,
+    pub attachments_json: String,
     pub item_rev: i64,
     pub field_revs: AnnotationFieldRevs,
     pub deleted_at_ms: Option<i64>,
@@ -520,6 +523,7 @@ pub struct NewAnnotationInput {
     pub author_name: String,
     pub author_role: String,
     pub snapshot_hash64: Option<u64>,
+    pub attachments_json: String,
     pub created_at_ms: i64,
 }
 
@@ -535,6 +539,7 @@ pub struct AnnotationPatchInput {
     pub severity: Option<String>,
     pub assignee: Option<String>,
     pub snapshot_hash64: Option<Option<u64>>,
+    pub attachments_json: Option<String>,
 }
 
 /// Input payload for appending a reply (with optional atomic status transition).
@@ -1123,10 +1128,114 @@ fn init_and_migrate_conn(conn: &mut Connection) -> rusqlite::Result<()> {
 
     // Idempotently ensure M4 collaboration tables exist while keeping `XCAD_SCHEMA_VERSION == 2`.
     tx.execute_batch(SCHEMA_M4_COLLAB_TABLES_SQL)?;
+    // Idempotently ensure `attachments_json` exists on pre-existing `xcad_annotations` tables.
+    {
+        let mut has_attachments = false;
+        let mut stmt = tx.prepare("PRAGMA table_info(xcad_annotations)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for col in rows {
+            if col? == "attachments_json" {
+                has_attachments = true;
+                break;
+            }
+        }
+        drop(stmt);
+        if !has_attachments {
+            tx.execute(
+                "ALTER TABLE xcad_annotations ADD COLUMN attachments_json TEXT NOT NULL DEFAULT '[]'",
+                [],
+            )?;
+        }
+    }
     // Idempotently ensure external async conversion job tables exist while keeping `XCAD_SCHEMA_VERSION == 2`.
     tx.execute_batch(SCHEMA_CONVERSIONS_TABLES_SQL)?;
 
     tx.commit()?;
+
+    // Upgrade pre-existing 16-kind `CHECK (kind IN (...))` constraint on `xcad_annotations`
+    // to allow the 17th kind (`photo-pin`) without bumping `XCAD_SCHEMA_VERSION`.
+    let annotations_ddl: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'xcad_annotations'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(ddl) = annotations_ddl {
+        if !ddl.contains("'photo-pin'") {
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            let rebuild_res = (|| -> rusqlite::Result<()> {
+                let rtx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                rtx.execute_batch(
+                    "CREATE TABLE xcad_annotations_v17 (
+                        annotation_id TEXT PRIMARY KEY,
+                        doc_id TEXT NOT NULL REFERENCES xcad_documents(doc_id) ON DELETE CASCADE,
+                        created_rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+                        anchored_rev_id TEXT NOT NULL REFERENCES xcad_revisions(rev_id),
+                        layout_name TEXT NOT NULL,
+                        kind TEXT NOT NULL CHECK (kind IN (
+                            'text', 'leader-arrow', 'leader-ortho',
+                            'rev-cloud-rect', 'rev-cloud-poly', 'rev-cloud-leader',
+                            'line', 'arrow', 'polyline',
+                            'rect', 'circle', 'ellipse', 'polygon',
+                            'highlighter', 'freehand', 'stamp', 'photo-pin'
+                        )),
+                        anchor_mode TEXT NOT NULL CHECK (anchor_mode IN ('entity', 'manual_wcs')),
+                        entity_handle INTEGER NOT NULL DEFAULT 0,
+                        viewport_id INTEGER NOT NULL DEFAULT 0,
+                        entity_geom_hash32 INTEGER NOT NULL DEFAULT 0,
+                        entity_bbox_wcs_json TEXT,
+                        anchor_wcs_json TEXT NOT NULL,
+                        geometry_json TEXT NOT NULL,
+                        style_json TEXT NOT NULL,
+                        content_text TEXT NOT NULL DEFAULT '',
+                        status TEXT NOT NULL CHECK (status IN ('open', 'replied', 'resolved', 'closed', 'reopened')),
+                        severity TEXT NOT NULL CHECK (severity IN ('info', 'minor', 'major', 'critical')),
+                        assignee TEXT NOT NULL DEFAULT '',
+                        author_sub TEXT NOT NULL,
+                        author_name TEXT NOT NULL,
+                        author_role TEXT NOT NULL,
+                        snapshot_hash64 INTEGER REFERENCES xcad_review_snapshots(snapshot_hash64),
+                        item_rev INTEGER NOT NULL DEFAULT 1,
+                        field_revs_json TEXT NOT NULL,
+                        deleted_at_ms INTEGER,
+                        created_at_ms INTEGER NOT NULL,
+                        updated_at_ms INTEGER NOT NULL,
+                        attachments_json TEXT NOT NULL DEFAULT '[]',
+                        CHECK (anchor_mode != 'entity' OR entity_handle != 0)
+                    );
+                    INSERT INTO xcad_annotations_v17 (
+                        annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                        kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                        entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                        content_text, status, severity, assignee,
+                        author_sub, author_name, author_role,
+                        snapshot_hash64, item_rev, field_revs_json,
+                        deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
+                    )
+                    SELECT
+                        annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
+                        kind, anchor_mode, entity_handle, viewport_id, entity_geom_hash32,
+                        entity_bbox_wcs_json, anchor_wcs_json, geometry_json, style_json,
+                        content_text, status, severity, assignee,
+                        author_sub, author_name, author_role,
+                        snapshot_hash64, item_rev, field_revs_json,
+                        deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
+                    FROM xcad_annotations;
+                    DROP TABLE xcad_annotations;
+                    ALTER TABLE xcad_annotations_v17 RENAME TO xcad_annotations;
+                    CREATE INDEX IF NOT EXISTS idx_xcad_annotations_doc_layout
+                        ON xcad_annotations(doc_id, layout_name, deleted_at_ms);
+                    CREATE INDEX IF NOT EXISTS idx_xcad_annotations_doc_created
+                        ON xcad_annotations(doc_id, deleted_at_ms, created_at_ms ASC, annotation_id ASC);",
+                )?;
+                rtx.commit()?;
+                Ok(())
+            })();
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            rebuild_res?;
+        }
+    }
     Ok(())
 }
 
@@ -3166,6 +3275,12 @@ impl StorageRepo {
             ensure_doc_snapshot_access(&tx, &input.doc_id, snap_hash)?;
         }
 
+        let attachments_json = if input.attachments_json.trim().is_empty() {
+            "[]".to_string()
+        } else {
+            input.attachments_json.clone()
+        };
+
         tx.prepare_cached(
             "INSERT INTO xcad_annotations (
                 annotation_id, doc_id, created_rev_id, anchored_rev_id, layout_name,
@@ -3174,7 +3289,7 @@ impl StorageRepo {
                 content_text, status, severity, assignee,
                 author_sub, author_name, author_role,
                 snapshot_hash64, item_rev, field_revs_json,
-                deleted_at_ms, created_at_ms, updated_at_ms
+                deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
                 ?6, ?7, ?8, ?9, ?10,
@@ -3182,7 +3297,7 @@ impl StorageRepo {
                 ?15, ?16, ?17, ?18,
                 ?19, ?20, ?21,
                 ?22, 1, ?23,
-                NULL, ?24, ?24
+                NULL, ?24, ?24, ?25
              )",
         )?
         .execute(params![
@@ -3210,6 +3325,7 @@ impl StorageRepo {
             input.snapshot_hash64.map(u64_to_sql_i64),
             field_revs_json,
             input.created_at_ms,
+            attachments_json,
         ])?;
 
         tx.commit()?;
@@ -3237,6 +3353,7 @@ impl StorageRepo {
             author_name: input.author_name.clone(),
             author_role: input.author_role.clone(),
             snapshot_hash64: input.snapshot_hash64,
+            attachments_json,
             item_rev: 1,
             field_revs,
             deleted_at_ms: None,
@@ -3305,7 +3422,7 @@ impl StorageRepo {
                             content_text, status, severity, assignee,
                             author_sub, author_name, author_role,
                             snapshot_hash64, item_rev, field_revs_json,
-                            deleted_at_ms, created_at_ms, updated_at_ms
+                            deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
                      FROM xcad_annotations
                      WHERE doc_id = ?1 AND layout_name = ?2 AND deleted_at_ms IS NULL
                      ORDER BY created_at_ms ASC, annotation_id ASC",
@@ -3342,7 +3459,7 @@ impl StorageRepo {
                             content_text, status, severity, assignee,
                             author_sub, author_name, author_role,
                             snapshot_hash64, item_rev, field_revs_json,
-                            deleted_at_ms, created_at_ms, updated_at_ms
+                            deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
                      FROM xcad_annotations
                      WHERE doc_id = ?1 AND deleted_at_ms IS NULL
                      ORDER BY created_at_ms ASC, annotation_id ASC",
@@ -3436,6 +3553,10 @@ impl StorageRepo {
         let snapshot_changed = patch
             .snapshot_hash64
             .is_some_and(|v| v != cur.snapshot_hash64);
+        let attachments_changed = patch
+            .attachments_json
+            .as_ref()
+            .is_some_and(|v| v != &cur.attachments_json);
 
         if base_rev > cur.item_rev {
             let mut fields = Vec::new();
@@ -3459,6 +3580,9 @@ impl StorageRepo {
             }
             if snapshot_changed {
                 fields.push("snapshot".to_string());
+            }
+            if attachments_changed {
+                fields.push("attachments".to_string());
             }
             if fields.is_empty() {
                 fields.push("itemRev".to_string());
@@ -3491,6 +3615,9 @@ impl StorageRepo {
         if snapshot_changed && cur.field_revs.snapshot > base_rev {
             conflicting_fields.push("snapshot".to_string());
         }
+        if attachments_changed && cur.field_revs.snapshot > base_rev {
+            conflicting_fields.push("attachments".to_string());
+        }
 
         if !conflicting_fields.is_empty() {
             return Ok(AnnotationMutationOutcome::Conflict {
@@ -3505,7 +3632,8 @@ impl StorageRepo {
             || status_changed
             || severity_changed
             || assignee_changed
-            || snapshot_changed;
+            || snapshot_changed
+            || attachments_changed;
         if !any_change {
             return Ok(AnnotationMutationOutcome::Updated(cur));
         }
@@ -3557,9 +3685,12 @@ impl StorageRepo {
             }
             cur.field_revs.assignee = new_rev;
         }
-        if snapshot_changed {
+        if snapshot_changed || attachments_changed {
             if let Some(sn) = patch.snapshot_hash64 {
                 cur.snapshot_hash64 = sn;
+            }
+            if let Some(ref att) = patch.attachments_json {
+                cur.attachments_json = att.clone();
             }
             cur.field_revs.snapshot = new_rev;
         }
@@ -3575,8 +3706,8 @@ impl StorageRepo {
              SET entity_bbox_wcs_json = ?1, anchor_wcs_json = ?2, geometry_json = ?3,
                  style_json = ?4, content_text = ?5, status = ?6, severity = ?7,
                  assignee = ?8, snapshot_hash64 = ?9, item_rev = ?10,
-                 field_revs_json = ?11, updated_at_ms = ?12
-             WHERE doc_id = ?13 AND annotation_id = ?14 AND deleted_at_ms IS NULL",
+                 field_revs_json = ?11, updated_at_ms = ?12, attachments_json = ?13
+             WHERE doc_id = ?14 AND annotation_id = ?15 AND deleted_at_ms IS NULL",
             params![
                 cur.entity_bbox_wcs_json,
                 cur.anchor_wcs_json,
@@ -3590,6 +3721,7 @@ impl StorageRepo {
                 cur.item_rev,
                 field_revs_json,
                 cur.updated_at_ms,
+                cur.attachments_json,
                 doc_id,
                 annotation_id,
             ],
@@ -3837,7 +3969,7 @@ impl StorageRepo {
                     content_text, status, severity, assignee,
                     author_sub, author_name, author_role,
                     snapshot_hash64, item_rev, field_revs_json,
-                    deleted_at_ms, created_at_ms, updated_at_ms
+                    deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
              FROM xcad_annotations
              WHERE anchored_rev_id = ?1 AND layout_name = ?2
                AND anchor_mode = 'entity' AND entity_handle != 0
@@ -3877,6 +4009,23 @@ impl StorageRepo {
         self.telemetry.record_tx_commit();
         Ok(changed)
     }
+
+    /// Checks whether `doc_id` is authorized to reference `snapshot_hash64`.
+    pub fn has_doc_snapshot_access(
+        &self,
+        doc_id: &str,
+        snapshot_hash64: u64,
+    ) -> Result<bool, StorageError> {
+        let conn = self.lock_read()?;
+        let exists: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM xcad_doc_snapshot_access WHERE doc_id = ?1 AND snapshot_hash64 = ?2",
+                params![doc_id, u64_to_sql_i64(snapshot_hash64)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(exists.is_some())
+    }
 }
 
 fn ensure_doc_snapshot_access(
@@ -3913,7 +4062,7 @@ fn query_annotation_row(
                     content_text, status, severity, assignee,
                     author_sub, author_name, author_role,
                     snapshot_hash64, item_rev, field_revs_json,
-                    deleted_at_ms, created_at_ms, updated_at_ms
+                    deleted_at_ms, created_at_ms, updated_at_ms, attachments_json
              FROM xcad_annotations
              WHERE doc_id = ?1 AND annotation_id = ?2",
         )?
@@ -3969,6 +4118,7 @@ fn map_annotation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AnnotationRec
         author_name: row.get(19)?,
         author_role: row.get(20)?,
         snapshot_hash64: row.get::<_, Option<i64>>(21)?.map(sql_i64_to_u64),
+        attachments_json: row.get(27)?,
         item_rev,
         field_revs,
         deleted_at_ms: row.get(24)?,

@@ -131,8 +131,8 @@ proptest! {
 }
 
 #[test]
-fn wasm_engine_matches_native_across_all_16_kinds() {
-    let samples: [(MarkupKind, Vec<f64>); 16] = [
+fn wasm_engine_matches_native_across_all_17_kinds() {
+    let samples: [(MarkupKind, Vec<f64>); 17] = [
         (MarkupKind::Text, vec![0.0, 0.0, 20.0, 10.0, 1.0]),
         (
             MarkupKind::LeaderArrow,
@@ -164,6 +164,7 @@ fn wasm_engine_matches_native_across_all_16_kinds() {
             vec![0.1, 0.0, 0.0, 5.0, 3.0, 10.0, 1.0, 15.0, 4.0],
         ),
         (MarkupKind::Stamp, vec![10.0, 10.0, 20.0, 0.0, 0.0]),
+        (MarkupKind::PhotoPin, vec![512000.0, 3450000.0, 16.0]),
     ];
 
     let mut engine = WasmMarkupEngine::new();
@@ -189,5 +190,36 @@ fn wasm_engine_matches_native_across_all_16_kinds() {
         assert_eq!(wasm_hit.len(), 3);
         assert_eq!(wasm_hit[0], 1.0);
         assert_eq!(wasm_hit[1], 0.0);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(64))]
+
+    #[test]
+    fn prop_photo_pin_tessellate_hit_and_drag_preserves_radius(
+        ax in -1_000_000.0f64..1_000_000.0,
+        ay in -1_000_000.0f64..1_000_000.0,
+        r in 0.5f64..200.0,
+        dx in -500.0f64..500.0,
+        dy in -500.0f64..500.0,
+    ) {
+        let params = [ax, ay, r];
+        let mut engine = WasmMarkupEngine::new();
+        prop_assert!(engine.tessellate(MarkupKind::PhotoPin as u8, &params));
+        let lines = engine.take_lines();
+        let grips = engine.take_grips();
+        prop_assert_eq!(grips.len(), 4);
+        prop_assert!(lines.iter().all(|v| v.is_finite()));
+        // Head center hits Body
+        let head_hit = xcad_markup_hit_test(MarkupKind::PhotoPin as u8, &params, ax, ay + 1.8 * r, 0.25);
+        prop_assert_eq!(head_hit.len(), 3);
+        prop_assert_eq!(head_hit[0], 2.0);
+        // Dragging grip 0 translates anchor while preserving pin_radius
+        let moved = engine.apply_grip_drag(MarkupKind::PhotoPin as u8, &params, 0, ax + dx, ay + dy);
+        prop_assert_eq!(moved.len(), 3);
+        prop_assert!((moved[0] - (ax + dx)).abs() < 1e-9);
+        prop_assert!((moved[1] - (ay + dy)).abs() < 1e-9);
+        prop_assert!((moved[2] - r).abs() < 1e-12);
     }
 }

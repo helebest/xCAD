@@ -85,6 +85,7 @@ import {
   makeSceneKey,
   resolveSpaceSourceMm,
   serializeMeasurementsCsv,
+  type AnnotationAttachment,
   type AnnotationItem,
   type BackgroundTheme,
   type BookmarkItem,
@@ -604,6 +605,23 @@ const inlineMarkupEditor = ref<{
   worldPos: [number, number];
   value: string;
   placeholder: string;
+} | null>(null);
+const photoPinComposer = ref<{
+  point: [number, number];
+  anchor: MarkupAnchor;
+  style: MarkupStyle;
+  docId: string | null;
+  revId: string | undefined;
+  layoutId: string | undefined;
+  layoutName: string;
+  caption: string;
+  uploading: boolean;
+  files: Array<{ file: File; previewUrl: string; name: string }>;
+} | null>(null);
+const photoPinLightbox = ref<{
+  item: AnnotationItem;
+  index: number;
+  urls: Array<{ src: string | null; caption: string }>;
 } | null>(null);
 const markupSyncInFlight = ref<boolean>(false);
 let componentUnmounted = false;
@@ -1463,6 +1481,7 @@ const markupHintText = computed<string | null>(() => {
   if (inlineMarkupEditor.value) return '输入批注文字后按 Enter 确认，Esc 取消';
   const label = MARKUP_KIND_LABELS[markupKind.value];
   if (markupKind.value === 'stamp') return `${label}：点击图纸位置落章（可拖拽蓝色夹点缩放与旋转）`;
+  if (markupKind.value === 'photo-pin') return `${label}：点击图纸位置放置现场照片图钉并上传照片`;
   if (markupKind.value === 'text') return `${label}：点击画布放置文字批注`;
   if (markupKind.value === 'freehand' || markupKind.value === 'highlighter') {
     return `${label}：按住鼠标左键自由绘制，松手自动平滑保存`;
@@ -1519,9 +1538,175 @@ function cancelInlineMarkupEditor(commitIfOptional = true): void {
   }
 }
 
+const MAX_PHOTO_PIN_ATTACHMENTS = 32;
+const MAX_PHOTO_PIN_LONG_EDGE_PX = 2048;
+const MAX_SNAPSHOT_UPLOAD_BYTES = 8 * 1024 * 1024;
+let photoPinComposerGen = 0;
+
+function closePhotoPinComposer(): void {
+  photoPinComposerGen += 1;
+  const cur = photoPinComposer.value;
+  if (cur) {
+    for (const f of cur.files) {
+      if (f.previewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(f.previewUrl);
+      }
+    }
+    photoPinComposer.value = null;
+  }
+}
+
+async function convertImageFileToPngBlob(file: File): Promise<Blob> {
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+    return file;
+  }
+  const objUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Failed to decode selected photo'));
+      el.src = objUrl;
+    });
+    const natW = Math.max(1, img.naturalWidth || img.width || 1);
+    const natH = Math.max(1, img.naturalHeight || img.height || 1);
+    const longest = Math.max(natW, natH);
+    const needsResize = longest > MAX_PHOTO_PIN_LONG_EDGE_PX;
+    if (file.type === 'image/png' && !needsResize && file.size <= MAX_SNAPSHOT_UPLOAD_BYTES) {
+      return file;
+    }
+    const encodeAtMaxEdge = async (maxEdge: number): Promise<Blob | null> => {
+      const ratio = longest > maxEdge ? maxEdge / longest : 1;
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(natW * ratio));
+      canvas.height = Math.max(1, Math.round(natH * ratio));
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      return new Promise<Blob | null>((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'));
+    };
+    let pngBlob = await encodeAtMaxEdge(MAX_PHOTO_PIN_LONG_EDGE_PX);
+    if (pngBlob && pngBlob.size > MAX_SNAPSHOT_UPLOAD_BYTES) {
+      pngBlob = await encodeAtMaxEdge(1280);
+    }
+    return pngBlob ?? file;
+  } catch {
+    return file;
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+async function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('Failed to read photo file'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function handlePhotoPinFilesChange(ev: Event): void {
+  const input = ev.target as HTMLInputElement | null;
+  const comp = photoPinComposer.value;
+  if (!input?.files || !comp) return;
+  const remaining = Math.max(0, MAX_PHOTO_PIN_ATTACHMENTS - comp.files.length);
+  const selected = Array.from(input.files);
+  if (selected.length > remaining) {
+    errorMessage.value = `单个照片图钉最多支持 ${MAX_PHOTO_PIN_ATTACHMENTS} 张照片`;
+  }
+  const next = [...comp.files];
+  for (const file of selected.slice(0, remaining)) {
+    const previewUrl =
+      typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+        ? URL.createObjectURL(file)
+        : '';
+    next.push({ file, previewUrl, name: file.name });
+  }
+  photoPinComposer.value = { ...comp, files: next };
+  input.value = '';
+}
+
+async function handleConfirmPhotoPinComposer(): Promise<void> {
+  const comp = photoPinComposer.value;
+  if (!comp || comp.uploading) return;
+  const gen = photoPinComposerGen;
+  photoPinComposer.value = { ...comp, uploading: true };
+  const attachments: AnnotationAttachment[] = [];
+  const docId = comp.docId;
+  try {
+    for (const entry of comp.files.slice(0, MAX_PHOTO_PIN_ATTACHMENTS)) {
+      if (componentUnmounted || gen !== photoPinComposerGen) return;
+      if (docId && !client.isDisposed() && typeof client.uploadSnapshot === 'function') {
+        const pngBlob = await convertImageFileToPngBlob(entry.file);
+        if (componentUnmounted || gen !== photoPinComposerGen) return;
+        const uploaded = await client.uploadSnapshot(docId, pngBlob);
+        if (componentUnmounted || gen !== photoPinComposerGen) return;
+        if (uploaded?.snapshotHashHex) {
+          attachments.push({
+            snapshotHashHex: uploaded.snapshotHashHex,
+            caption: entry.name,
+          });
+          continue;
+        }
+      }
+      const dataUrl = await readFileAsDataUrl(entry.file);
+      if (componentUnmounted || gen !== photoPinComposerGen) return;
+      if (dataUrl) {
+        attachments.push({ imageUrl: dataUrl, caption: entry.name });
+      }
+    }
+    if (componentUnmounted || gen !== photoPinComposerGen) return;
+    const caption = comp.caption.trim();
+    finalizeNewMarkup('photo-pin', [comp.point], comp.anchor, caption, {
+      docId: comp.docId,
+      revId: comp.revId,
+      layoutId: comp.layoutId,
+      layoutName: comp.layoutName,
+      style: comp.style,
+      attachments,
+    });
+    if (gen === photoPinComposerGen) {
+      closePhotoPinComposer();
+    }
+  } catch (err) {
+    if (componentUnmounted || gen !== photoPinComposerGen) return;
+    errorMessage.value = err instanceof Error ? err.message : String(err);
+    if (photoPinComposer.value) {
+      photoPinComposer.value = { ...photoPinComposer.value, uploading: false };
+    }
+  }
+}
+
+async function handleOpenPhotoLightbox(payload: { item: AnnotationItem; index: number }): Promise<void> {
+  const { item, index } = payload;
+  const atts = item.attachments ?? [];
+  if (atts.length === 0) return;
+  const safeIdx = Math.max(0, Math.min(atts.length - 1, index));
+  const resolveList = (): Array<{ src: string | null; caption: string }> =>
+    atts.map((att, idx) => ({
+      src: att.snapshotHashHex
+        ? snapshotBlobCache.getCachedUrl(item.docId, att.snapshotHashHex)
+        : (att.imageUrl ?? null),
+      caption: att.caption || item.contentText || `现场照片 ${idx + 1}`,
+    }));
+  photoPinLightbox.value = { item, index: safeIdx, urls: resolveList() };
+  let fetched = false;
+  for (const att of atts) {
+    if (att.snapshotHashHex && !snapshotBlobCache.getCachedUrl(item.docId, att.snapshotHashHex)) {
+      await snapshotBlobCache.getOrFetch(client, item.docId, att.snapshotHashHex);
+      fetched = true;
+    }
+  }
+  if (fetched && photoPinLightbox.value?.item.annotationId === item.annotationId) {
+    photoPinLightbox.value = { ...photoPinLightbox.value, urls: resolveList() };
+  }
+}
+
 function exitMarkupMode(): void {
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
+  closePhotoPinComposer();
   stampPickerOpen.value = false;
   const activeDragExit = markupManager.getActiveGripDrag();
   if (markupManager.cancelGripDrag()) {
@@ -1715,6 +1900,7 @@ interface MarkupOriginOverride {
   layoutName: string;
   style: MarkupStyle;
   params?: number[] | undefined;
+  attachments?: AnnotationAttachment[] | undefined;
 }
 
 function persistCreatedAnnotation(
@@ -1764,6 +1950,9 @@ function persistCreatedAnnotation(
       };
       if (revId) payload.revId = revId;
       if (layoutId) payload.layoutId = layoutId;
+      if (localItem.attachments && localItem.attachments.length > 0) {
+        payload.attachments = localItem.attachments;
+      }
       const saved = await client.createAnnotation(docId, payload);
       if (saved && saved.annotationId) {
         annotationServerIdByLocal.set(localId, saved.annotationId);
@@ -2191,6 +2380,9 @@ function finalizeNewMarkup(
     anchor,
     style,
     contentText,
+    ...(origin?.attachments && origin.attachments.length > 0
+      ? { attachments: origin.attachments }
+      : {}),
     authorSub: reviewerSub.value,
     authorName: reviewerName.value,
     authorRole: reviewerRole.value,
@@ -4880,16 +5072,44 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
     const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
       isPointInViewport: isPointInViewportWcs,
     });
-    if (hit && hit.annotationId !== selectedMarkupId.value) {
-      selectedMarkupId.value = hit.annotationId;
-      markupManager.select(hit.annotationId);
-      markupVersion.value += 1;
-      return;
+    if (hit) {
+      const hitItem = markupManager.get(hit.annotationId);
+      if (hit.annotationId !== selectedMarkupId.value) {
+        selectedMarkupId.value = hit.annotationId;
+        markupManager.select(hit.annotationId);
+        markupVersion.value += 1;
+        if (hitItem?.kind === 'photo-pin' && (hitItem.attachments?.length ?? 0) > 0) {
+          void handleOpenPhotoLightbox({ item: hitItem, index: 0 });
+        }
+        return;
+      }
+      if (hitItem?.kind === 'photo-pin' && (hitItem.attachments?.length ?? 0) > 0) {
+        void handleOpenPhotoLightbox({ item: hitItem, index: 0 });
+        return;
+      }
     }
   }
 
   if (!canWriteMarkup.value) return;
   if (markupKind.value === 'freehand' || markupKind.value === 'highlighter') return;
+
+  if (markupKind.value === 'photo-pin') {
+    closePhotoPinComposer();
+    const anchor = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
+    photoPinComposer.value = {
+      point: pt,
+      anchor,
+      style: buildCurrentMarkupStyle(),
+      docId: activeDrawing.value?.docId ?? null,
+      revId: activeDrawing.value?.revId ?? undefined,
+      layoutId: activeLayout.value?.layoutId ?? undefined,
+      layoutName: activeLayoutName.value,
+      caption: '',
+      uploading: false,
+      files: [],
+    };
+    return;
+  }
 
   if (markupKind.value === 'stamp') {
     const anchor = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
@@ -7208,6 +7428,14 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     ) {
       return;
     }
+    if (photoPinLightbox.value) {
+      photoPinLightbox.value = null;
+      return;
+    }
+    if (photoPinComposer.value) {
+      closePhotoPinComposer();
+      return;
+    }
     if (printCropActive.value) {
       cancelPrintCrop(true);
       return;
@@ -9341,7 +9569,131 @@ onUnmounted(() => {
       @transition-status="handleTransitionAnnotationStatus"
       @reanchor-single="handleReanchorSingle"
       @reanchor-batch-moved="handleReanchorBatchMoved"
+      @open-photo-lightbox="handleOpenPhotoLightbox"
     />
+
+    <!-- Non-blocking Site Photo-Pin Upload Composer (17th MarkupKind) -->
+    <div
+      v-if="photoPinComposer"
+      class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[45] w-[min(360px,calc(100vw-32px))] rounded-md border border-border bg-surface-elevated p-3 shadow-lg flex flex-col gap-2.5"
+      data-testid="photo-pin-composer"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <span class="text-control font-medium text-foreground">现场照片图钉</span>
+        <button
+          type="button"
+          class="border-0 bg-transparent text-text-secondary hover:text-foreground cursor-pointer text-meta"
+          data-testid="btn-photo-pin-cancel"
+          @click="closePhotoPinComposer"
+        >
+          关闭
+        </button>
+      </div>
+      <input
+        type="file"
+        accept="image/*"
+        multiple
+        class="text-meta text-foreground"
+        data-testid="photo-pin-file-input"
+        @change="handlePhotoPinFilesChange"
+      />
+      <div
+        v-if="photoPinComposer.files.length > 0"
+        class="grid grid-cols-4 gap-1.5"
+        data-testid="photo-pin-preview-list"
+      >
+        <div
+          v-for="(entry, idx) in photoPinComposer.files"
+          :key="entry.previewUrl || idx"
+          class="aspect-square rounded-sm border border-border overflow-hidden bg-background"
+        >
+          <img
+            v-if="entry.previewUrl"
+            :src="entry.previewUrl"
+            :alt="entry.name"
+            class="w-full h-full object-cover block"
+          />
+        </div>
+      </div>
+      <input
+        v-model="photoPinComposer.caption"
+        type="text"
+        placeholder="输入现场照片说明（可选）"
+        class="min-h-8 px-2 rounded-sm border border-border bg-surface text-foreground text-control outline-none focus:border-accent"
+        data-testid="photo-pin-caption-input"
+      />
+      <div class="flex items-center justify-end gap-2">
+        <button
+          type="button"
+          class="min-h-7 px-2.5 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+          @click="closePhotoPinComposer"
+        >
+          取消
+        </button>
+        <button
+          type="button"
+          class="min-h-7 px-3 rounded-sm border border-accent bg-accent text-accent-foreground text-meta font-medium cursor-pointer disabled:opacity-50"
+          :disabled="photoPinComposer.uploading"
+          data-testid="btn-photo-pin-confirm"
+          @click="handleConfirmPhotoPinComposer"
+        >
+          {{ photoPinComposer.uploading ? '上传中...' : `保存图钉 (${photoPinComposer.files.length}张)` }}
+        </button>
+      </div>
+    </div>
+
+    <!-- High-Res Photo-Pin Lightbox Modal -->
+    <div
+      v-if="photoPinLightbox"
+      class="fixed inset-0 z-[60] flex items-center justify-center bg-background/80 p-4"
+      data-testid="photo-pin-lightbox"
+      @click.self="photoPinLightbox = null"
+    >
+      <div class="relative max-w-[min(900px,92vw)] max-h-[88vh] flex flex-col gap-2 rounded-md border border-border bg-surface-elevated p-3 shadow-xl">
+        <div class="flex items-center justify-between gap-3">
+          <span class="text-control font-medium text-foreground truncate">
+            {{ photoPinLightbox.urls[photoPinLightbox.index]?.caption || '现场照片' }}
+            ({{ photoPinLightbox.index + 1 }}/{{ photoPinLightbox.urls.length }})
+          </span>
+          <button
+            type="button"
+            class="min-h-7 px-2 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+            data-testid="btn-close-photo-lightbox"
+            @click="photoPinLightbox = null"
+          >
+            关闭
+          </button>
+        </div>
+        <div class="flex items-center justify-center min-h-[200px] max-h-[72vh] overflow-hidden bg-background rounded-sm">
+          <img
+            v-if="photoPinLightbox.urls[photoPinLightbox.index]?.src"
+            :src="photoPinLightbox.urls[photoPinLightbox.index]!.src!"
+            :alt="photoPinLightbox.urls[photoPinLightbox.index]?.caption || '现场照片'"
+            class="max-w-full max-h-[70vh] object-contain block"
+            data-testid="photo-pin-lightbox-img"
+          />
+          <span v-else class="text-meta text-text-secondary">照片加载中...</span>
+        </div>
+        <div v-if="photoPinLightbox.urls.length > 1" class="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            class="min-h-7 px-2.5 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+            data-testid="btn-photo-lightbox-prev"
+            @click="photoPinLightbox = { ...photoPinLightbox, index: (photoPinLightbox.index - 1 + photoPinLightbox.urls.length) % photoPinLightbox.urls.length }"
+          >
+            上一张
+          </button>
+          <button
+            type="button"
+            class="min-h-7 px-2.5 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+            data-testid="btn-photo-lightbox-next"
+            @click="photoPinLightbox = { ...photoPinLightbox, index: (photoPinLightbox.index + 1) % photoPinLightbox.urls.length }"
+          >
+            下一张
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- Floating Viewport Bookmarks Inspector (M4b: A-13) -->
     <BookmarkPanel

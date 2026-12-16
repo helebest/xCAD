@@ -8,7 +8,7 @@ use core::f64::consts::{PI, TAU};
 
 const EPS: f64 = 1.0e-9;
 
-/// Strict `1..=16` parametric markup kinds shared 1:1 across Rust core, WASM, SDK, and server.
+/// Strict `1..=17` parametric markup kinds shared 1:1 across Rust core, WASM, SDK, and server.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MarkupKind {
@@ -28,10 +28,11 @@ pub enum MarkupKind {
     Highlighter = 14,
     Freehand = 15,
     Stamp = 16,
+    PhotoPin = 17,
 }
 
 impl MarkupKind {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Text,
         Self::LeaderArrow,
         Self::LeaderOrtho,
@@ -48,6 +49,7 @@ impl MarkupKind {
         Self::Highlighter,
         Self::Freehand,
         Self::Stamp,
+        Self::PhotoPin,
     ];
 
     #[must_use]
@@ -69,6 +71,7 @@ impl MarkupKind {
             14 => Some(Self::Highlighter),
             15 => Some(Self::Freehand),
             16 => Some(Self::Stamp),
+            17 => Some(Self::PhotoPin),
             _ => None,
         }
     }
@@ -92,6 +95,7 @@ impl MarkupKind {
             Self::Highlighter => "highlighter",
             Self::Freehand => "freehand",
             Self::Stamp => "stamp",
+            Self::PhotoPin => "photo-pin",
         }
     }
 
@@ -114,8 +118,17 @@ impl MarkupKind {
             "highlighter" => Some(Self::Highlighter),
             "freehand" => Some(Self::Freehand),
             "stamp" => Some(Self::Stamp),
+            "photo-pin" => Some(Self::PhotoPin),
             _ => None,
         }
+    }
+}
+
+impl core::str::FromStr for MarkupKind {
+    type Err = ();
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_str(s).ok_or(())
     }
 }
 
@@ -1120,6 +1133,54 @@ pub fn tessellate_markup(kind: MarkupKind, params: &[f64], out: &mut MarkupTesse
             push_engineering_stamp(out, cx, cy, radius, rotation_rad, preset);
             true
         }
+        MarkupKind::PhotoPin => {
+            if params.len() < 3 {
+                return false;
+            }
+            let ax = params[0];
+            let ay = params[1];
+            let r = params[2].abs().max(1.0e-4);
+            let tip = [ax, ay];
+            let head = [ax, ay + 1.8 * r];
+            // Exact tangent angle from tip (0,0) to head circle centered at (0, 1.8r) of radius r:
+            // sin(theta) = -r / (1.8r) = -1 / 1.8.
+            let theta_right = (-1.0_f64 / 1.8).asin();
+            let theta_left = PI - theta_right;
+            const DOME_SEGS: usize = 24;
+            let q_right = [
+                head[0] + r * theta_right.cos(),
+                head[1] + r * theta_right.sin(),
+            ];
+            let q_left = [
+                head[0] + r * theta_left.cos(),
+                head[1] + r * theta_left.sin(),
+            ];
+            let mut prev = q_right;
+            for i in 1..=DOME_SEGS {
+                let frac = (i as f64) / (DOME_SEGS as f64);
+                let ang = theta_right + frac * (theta_left - theta_right);
+                let cur = [head[0] + r * ang.cos(), head[1] + r * ang.sin()];
+                out.push_line(prev, cur);
+                prev = cur;
+            }
+            out.push_line(q_left, tip);
+            out.push_line(tip, q_right);
+            // Inner camera lens circle + small center focus dot.
+            push_ellipse_loop(out, head[0], head[1], 0.42 * r, 0.42 * r, 16);
+            let dot_r = 0.16 * r;
+            const DOT_SEGS: usize = 10;
+            for i in 0..DOT_SEGS {
+                let a0 = TAU * (i as f64) / (DOT_SEGS as f64);
+                let a1 = TAU * ((i + 1) as f64) / (DOT_SEGS as f64);
+                out.push_tri(
+                    head,
+                    [head[0] + dot_r * a0.cos(), head[1] + dot_r * a0.sin()],
+                    [head[0] + dot_r * a1.cos(), head[1] + dot_r * a1.sin()],
+                );
+            }
+            out.push_grip(0, tip, GripKind::Move);
+            true
+        }
     }
 }
 
@@ -1176,6 +1237,34 @@ pub fn hit_test_markup(
                 0.0
             };
             return Some(MarkupHit::Body { dist: dx.hypot(dy) });
+        }
+    }
+
+    // 2b. Check photo-pin teardrop interior (circular head + lower pointer cone).
+    if kind == MarkupKind::PhotoPin && params.len() >= 3 {
+        let ax = params[0];
+        let ay = params[1];
+        let r = params[2].abs().max(1.0e-4);
+        let tip = [ax, ay];
+        let head = [ax, ay + 1.8 * r];
+        let d_head = dist_pt(point, head);
+        if d_head <= r + tol {
+            return Some(MarkupHit::Body {
+                dist: (d_head - r).max(0.0),
+            });
+        }
+        let theta_right = (-1.0_f64 / 1.8).asin();
+        let theta_left = PI - theta_right;
+        let q_right = [
+            head[0] + r * theta_right.cos(),
+            head[1] + r * theta_right.sin(),
+        ];
+        let q_left = [
+            head[0] + r * theta_left.cos(),
+            head[1] + r * theta_left.sin(),
+        ];
+        if point_in_tri(point, q_left, tip, q_right) {
+            return Some(MarkupHit::Body { dist: 0.0 });
         }
     }
 
@@ -1388,6 +1477,10 @@ pub fn apply_grip_drag(
             }
             _ => {}
         },
+        MarkupKind::PhotoPin if out.len() >= 3 && grip_id == 0 => {
+            out[0] = target[0];
+            out[1] = target[1];
+        }
         _ => {}
     }
     out
@@ -1398,16 +1491,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn markup_kind_all_16_roundtrip() {
-        assert_eq!(MarkupKind::ALL.len(), 16);
+    fn markup_kind_all_17_roundtrip() {
+        assert_eq!(MarkupKind::ALL.len(), 17);
         for (i, kind) in MarkupKind::ALL.iter().enumerate() {
             let code = (i + 1) as u8;
             assert_eq!(*kind as u8, code);
             assert_eq!(MarkupKind::from_u8(code), Some(*kind));
             assert_eq!(MarkupKind::parse_str(kind.as_str()), Some(*kind));
+            assert_eq!(kind.as_str().parse::<MarkupKind>(), Ok(*kind));
         }
         assert_eq!(MarkupKind::from_u8(0), None);
-        assert_eq!(MarkupKind::from_u8(17), None);
+        assert_eq!(MarkupKind::from_u8(18), None);
+        assert_eq!(MarkupKind::PhotoPin.as_str(), "photo-pin");
+    }
+
+    #[test]
+    fn photo_pin_tessellate_hit_and_drag() {
+        let params = [100.0, 200.0, 12.0];
+        let mut out = MarkupTessellation::default();
+        assert!(tessellate_markup(MarkupKind::PhotoPin, &params, &mut out));
+        // 24 dome + 2 tangent sides + 16 inner lens segments = 42 segments
+        assert_eq!(out.lines.len(), 42 * 4);
+        assert!(!out.fills.is_empty());
+        assert_eq!(out.grips.len(), 4);
+        assert_eq!(out.grips[0], 100.0);
+        assert_eq!(out.grips[1], 200.0);
+        assert_eq!(out.grips[2], 0.0);
+        assert_eq!(out.grips[3], f64::from(GripKind::Move as u8));
+
+        // Tip hits Grip 0
+        assert!(matches!(
+            hit_test_markup(MarkupKind::PhotoPin, &params, [100.1, 200.0], 0.5),
+            Some(MarkupHit::Grip { grip_id: 0, .. })
+        ));
+        // Center of circular pin head hits Body with dist == 0
+        assert_eq!(
+            hit_test_markup(
+                MarkupKind::PhotoPin,
+                &params,
+                [100.0, 200.0 + 1.8 * 12.0],
+                0.5
+            ),
+            Some(MarkupHit::Body { dist: 0.0 })
+        );
+        // Far away misses
+        assert_eq!(
+            hit_test_markup(MarkupKind::PhotoPin, &params, [500.0, 500.0], 0.5),
+            None
+        );
+
+        // Dragging grip 0 translates anchor while preserving pin_radius
+        let moved = apply_grip_drag(MarkupKind::PhotoPin, &params, 0, [512000.5, 3450000.25]);
+        assert_eq!(moved, vec![512000.5, 3450000.25, 12.0]);
     }
 
     #[test]
