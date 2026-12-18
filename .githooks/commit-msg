@@ -1,0 +1,2 @@
+#!/usr/bin/env sh
+node "$(git rev-parse --show-toplevel)/.verify/git_guard.mjs" commit-msg "$1"

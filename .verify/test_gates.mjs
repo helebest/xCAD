@@ -12,6 +12,7 @@ const VERIFY_FILES = [
   'triggers.mjs',
   'commit_gate.mjs',
   'stop_gate.mjs',
+  'git_guard.mjs',
 ];
 
 function git(cwd, args, extraEnv = {}) {
@@ -74,7 +75,7 @@ function initTempVerifyRepo(name) {
   }
 
   fs.mkdirSync(path.join(tmpDir, '.githooks'), { recursive: true });
-  for (const hook of ['pre-commit', 'pre-push']) {
+  for (const hook of ['pre-commit', 'commit-msg', 'pre-push']) {
     const dest = path.join(tmpDir, '.githooks', hook);
     fs.copyFileSync(path.join(SOURCE_REPO, '.githooks', hook), dest);
     try {
@@ -83,11 +84,6 @@ function initTempVerifyRepo(name) {
       // Ignore on platforms without POSIX chmod
     }
   }
-  fs.mkdirSync(path.join(tmpDir, 'scripts'), { recursive: true });
-  fs.copyFileSync(
-    path.join(SOURCE_REPO, 'scripts', 'git-main-guard.mjs'),
-    path.join(tmpDir, 'scripts', 'git-main-guard.mjs'),
-  );
 
   fs.mkdirSync(path.join(tmpDir, '.agents', 'skills', 'verify'), { recursive: true });
   fs.writeFileSync(path.join(tmpDir, '.agents', 'hooks.json'), '{}\n', 'utf8');
@@ -108,7 +104,7 @@ function initTempVerifyRepo(name) {
 function setGateConfig(repoDir, mode, protectMain = true) {
   fs.writeFileSync(
     path.join(repoDir, '.verify', 'gate.json'),
-    JSON.stringify({ mode, protectMain }, null, 2),
+    `${JSON.stringify({ mode, protectMain }, null, 2)}\n`,
     'utf8',
   );
 }
@@ -824,8 +820,162 @@ function testStopGateModes() {
   }
 }
 
+function testEnforceGitHooks() {
+  const repoDir = initTempVerifyRepo('enforce-git-hooks');
+  const bareRemote = fs.mkdtempSync(path.join(os.tmpdir(), 'xcad-enforce-remote-'));
+  try {
+    git(bareRemote, ['init', '--bare', '-b', 'main']);
+    git(repoDir, ['remote', 'add', 'origin', bareRemote]);
+    git(repoDir, ['push', '-u', 'origin', 'main']);
+    git(repoDir, ['config', 'core.hooksPath', '.githooks']);
+    git(repoDir, ['checkout', '-b', 'feat/enforce-hooks']);
+
+    setGateConfig(repoDir, 'enforce', true);
+
+    // Locked patterns protect .verify/*.mjs, .verify/gate.json, .githooks/**, and scripts/check-*.mjs,
+    // while allowing .verify/proof/** runtime probe scripts.
+    for (const lockedRel of [
+      '.verify/gate.json',
+      '.verify/new_gate.mjs',
+      '.githooks/commit-msg',
+      'scripts/check-licenses.mjs',
+    ]) {
+      const editRes = JSON.parse(
+        runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+          conversationId: 'conv-lock-expanded',
+          toolCall: { name: 'edit_file', input: { Path: path.join(repoDir, lockedRel) } },
+        }).stdout,
+      );
+      assert.equal(editRes.decision, 'deny', `expected PreToolUse deny for ${lockedRel}`);
+    }
+
+    const proofProbeEdit = JSON.parse(
+      runNodeScript(repoDir, '.verify/commit_gate.mjs', [], {
+        conversationId: 'conv-proof-probe',
+        toolCall: {
+          name: 'write_file',
+          input: { Path: path.join(repoDir, '.verify', 'proof', 'run-1', 'probe.mjs') },
+        },
+      }).stdout,
+    );
+    assert.equal(
+      proofProbeEdit.decision,
+      'allow',
+      '.verify/*.mjs must not block .verify/proof/** probe scripts',
+    );
+
+    const libPath = path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs');
+    const evidencePath = path.join(repoDir, '.verify', 'evidence.md');
+    fs.writeFileSync(libPath, 'pub fn enforced_1() {}\n', 'utf8');
+
+    // 1. Missing .verify/evidence.md is blocked by .githooks/commit-msg
+    const missingEv = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'feat: missing evidence\n\nVerified-by: unit',
+    ]);
+    assert.notEqual(missingEv.status, 0, 'commit-msg must reject missing .verify/evidence.md');
+    assert.match(missingEv.stderr, /missing \.verify\/evidence\.md/);
+
+    // 2. Explicit waiver Verified-by: none - <reason> passes without .verify/evidence.md
+    const waiverCommit = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'docs: waiver commit\n\nVerified-by: none - docs only',
+    ]);
+    assert.equal(waiverCommit.status, 0, `waiver commit should pass: ${waiverCommit.stderr}`);
+
+    // 3. Stale .verify/evidence.md is blocked by .githooks/commit-msg
+    fs.writeFileSync(
+      evidencePath,
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    const pastTime = new Date(Date.now() - 5000);
+    fs.utimesSync(evidencePath, pastTime, pastTime);
+    fs.writeFileSync(libPath, 'pub fn enforced_2() {}\n', 'utf8');
+
+    const staleEv = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'feat: stale evidence\n\nVerified-by: unit',
+    ]);
+    assert.notEqual(staleEv.status, 0, 'commit-msg must reject stale .verify/evidence.md');
+    assert.match(staleEv.stderr, /stale/);
+
+    // 4. Fresh PASS evidence without Verified-by: trailer in commit message is blocked
+    fs.writeFileSync(
+      evidencePath,
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    const missingTrailer = tryGit(repoDir, ['commit', '-am', 'feat: forgot trailer']);
+    assert.notEqual(missingTrailer.status, 0, 'commit-msg must reject missing Verified-by trailer');
+    assert.match(missingTrailer.stderr, /Verified-by:/);
+
+    // 5. Fresh PASS evidence + valid Verified-by: trailer succeeds and pushes cleanly
+    const validCommit = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'feat: verified topic commit\n\nVerified-by: unit',
+    ]);
+    assert.equal(validCommit.status, 0, `valid commit should pass: ${validCommit.stderr}`);
+
+    const validPush = tryGit(repoDir, ['push', '-u', 'origin', 'feat/enforce-hooks']);
+    assert.equal(validPush.status, 0, `valid push should pass: ${validPush.stderr}`);
+
+    // 6. Staged locked file without Locked-files-authorized: trailer is blocked by commit-msg,
+    //    and allowed when Locked-files-authorized: trailer is supplied.
+    fs.appendFileSync(path.join(repoDir, '.verify', 'checks.json'), '\n', 'utf8');
+    fs.writeFileSync(
+      evidencePath,
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+
+    const unauthorizedLocked = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'chore: tamper checks\n\nVerified-by: unit',
+    ]);
+    assert.notEqual(
+      unauthorizedLocked.status,
+      0,
+      'commit-msg must block locked file edit without Locked-files-authorized trailer',
+    );
+    assert.match(unauthorizedLocked.stderr, /Locked-files-authorized/);
+
+    const authorizedLocked = tryGit(repoDir, [
+      'commit',
+      '-am',
+      'chore: update checks\n\nLocked-files-authorized: gate self-test\nVerified-by: unit',
+    ]);
+    assert.equal(
+      authorizedLocked.status,
+      0,
+      `authorized locked file commit should pass: ${authorizedLocked.stderr}`,
+    );
+    assert.equal(tryGit(repoDir, ['push', 'origin', 'feat/enforce-hooks']).status, 0);
+
+    // 7. A commit created with --no-verify (missing Verified-by:) is caught locally by .githooks/pre-push
+    fs.writeFileSync(libPath, 'pub fn bypassed() {}\n', 'utf8');
+    git(repoDir, ['commit', '--no-verify', '-am', 'feat: bypassed commit-msg']);
+    const bypassedPush = tryGit(repoDir, ['push', 'origin', 'feat/enforce-hooks']);
+    assert.notEqual(
+      bypassedPush.status,
+      0,
+      '.githooks/pre-push must block --no-verify commits missing Verified-by trailer',
+    );
+    assert.match(bypassedPush.stderr, /missing a valid Verified-by: trailer/);
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(bareRemote, { recursive: true, force: true });
+  }
+}
+
 testTriggersAndStaleMain();
 testCommitGateModes();
 testMainProtectionAndGitHooks();
+testEnforceGitHooks();
 testStopGateModes();
 console.log('ALL VERIFY GATE TESTS PASSED (triggers, commit_gate, protect_main, git_hooks, stop_gate)');

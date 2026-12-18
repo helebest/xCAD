@@ -16,7 +16,7 @@ if (fs.existsSync(path.join(repoRoot, '.git'))) {
   }
 }
 
-for (const hook of ['pre-commit', 'pre-push']) {
+for (const hook of ['pre-commit', 'commit-msg', 'pre-push']) {
   const hookPath = path.join(repoRoot, '.githooks', hook);
   if (fs.existsSync(hookPath)) {
     try {

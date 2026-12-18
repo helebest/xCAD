@@ -13,7 +13,7 @@
 - **Build All Packages**: `pnpm -r build`
 - **Run Dev App**: `pnpm dev` (starts `xcad-server` on `http://127.0.0.1:8090` and `@xcad/web` on `http://127.0.0.1:5173`)
 - **Triggered Checks**: `pnpm verify:triggers` (`node .verify/triggers.mjs`)
-- **Gate Self-Tests**: `pnpm test:gates` (`node scripts/test-gates.mjs`)
+- **Gate Self-Tests**: `pnpm test:gates` (`node .verify/test_gates.mjs`)
 
 ## 2. Definition of Done (Verification Mandate)
 
@@ -28,4 +28,13 @@
 
 - **Never commit directly on `main` and never `git push` directly to `main` (or use `--no-verify`)**. Both Antigravity's `PreToolUse` gate (`.verify/commit_gate.mjs`) and Git's local hooks (`.githooks/` via `core.hooksPath`) enforce this policy.
 - Always work on a dedicated topic branch (`feat/*`, `fix/*`, `docs/*`, `chore/*`), push that branch to `origin`, open a Pull Request (`gh pr create`), wait for GitHub Actions CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) to pass, and merge via PR (`gh pr merge`).
+
+## 4. Scoped Engineering Rules (`.agents/rules/`)
+
+Read and follow the matching domain rule files before modifying files in their scope:
+
+- **Always On**: `.agents/rules/clean_room_guides.md` (100% original implementation, `xCAD` namespace, permissive asset/dependency licensing).
+- **Rust (`*.rs`, `Cargo.toml`)**: `.agents/rules/rust_guidelines.md` (zero-warning clippy, no production `unwrap`/`expect`, native + `wasm32` compatibility, `XCF1` 8-byte alignment).
+- **Frontend & SDK (`*.ts`, `*.tsx`, `*.vue`, `package.json`)**: `.agents/rules/frontend_sdk_guidelines.md` (framework-free `@xcad/sdk`, explicit WebGL2 `dispose()`, `Float64` CPU coordinate math, zero skipped tests).
+- **UI Design (`*.vue`, `*.css`, `*.html`, `packages/xcad-web/**`)**: `.agents/rules/ui_design_rules.md` (semantic CSS token whitelist, typography/radius rules, Remix Icons, floating capsule workbench topology).
 
