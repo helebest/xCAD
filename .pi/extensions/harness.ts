@@ -49,7 +49,7 @@ interface ParsedWorkspaceRule {
 export function canonicalizeTargetOrAncestor(targetPath: string): string {
   const resolved = path.resolve(targetPath);
   try {
-    return fs.realpathSync(resolved);
+    return fs.realpathSync.native(resolved);
   } catch {
     // Walk up until an existing ancestor is found, canonicalize it, then re-append tail segments
   }
@@ -64,7 +64,7 @@ export function canonicalizeTargetOrAncestor(targetPath: string): string {
     tailSegments.push(path.basename(current));
     current = parent;
     try {
-      const realAncestor = fs.realpathSync(current);
+      const realAncestor = fs.realpathSync.native(current);
       tailSegments.reverse();
       return path.join(realAncestor, ...tailSegments);
     } catch {
@@ -218,7 +218,7 @@ function collectRuleFiles(
     const fullPath = path.join(currentDir, entry.name);
     let realTarget = "";
     try {
-      realTarget = fs.realpathSync(fullPath);
+      realTarget = fs.realpathSync.native(fullPath);
     } catch {
       continue;
     }
@@ -249,13 +249,17 @@ function collectRuleFiles(
 }
 
 export function buildWorkspaceRulesSection(repoRoot: string): string | null {
-  const rulesDir = path.join(repoRoot, ".agents", "rules");
+  const canonicalRepo = canonicalizeTargetOrAncestor(repoRoot);
+  const rulesDir = path.join(canonicalRepo, ".agents", "rules");
   if (!fs.existsSync(rulesDir)) return null;
 
   let rulesRootReal = "";
   try {
-    rulesRootReal = fs.realpathSync(rulesDir);
+    rulesRootReal = fs.realpathSync.native(rulesDir);
   } catch {
+    return null;
+  }
+  if (!isWithinDirectory(canonicalRepo, rulesRootReal)) {
     return null;
   }
 
@@ -428,11 +432,7 @@ export function createXcadPiHarness(repoRoot: string = DEFAULT_REPO_ROOT) {
         if (event.outcome !== "completed") {
           return undefined;
         }
-        if (
-          !event.context.canContinue ||
-          event.continue ||
-          event.context.pendingMessages.length > 0
-        ) {
+        if (event.continue || event.context.pendingMessages.length > 0) {
           return undefined;
         }
 

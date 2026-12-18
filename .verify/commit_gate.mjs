@@ -101,20 +101,56 @@ function writeTries(triesPath, data) {
 
 function appendNeedsHuman(repoRoot, conversationId, reasons) {
   const needsHumanPath = path.join(repoRoot, '.verify', 'NEEDS-HUMAN.md');
+  const reasonLine = `- Reasons: ${reasons.join('; ')}`;
+  const convLine = `- Conversation: \`${conversationId}\``;
+  if (fs.existsSync(needsHumanPath)) {
+    try {
+      const existing = fs.readFileSync(needsHumanPath, 'utf8').trimEnd();
+      const sections = existing.split(/\r?\n(?=## )/);
+      const tail = sections[sections.length - 1] ?? '';
+      if (tail.includes('## Commit Gate Escalation') && tail.includes(convLine) && tail.includes(reasonLine)) {
+        return;
+      }
+    } catch {
+      // Proceed to append
+    }
+  }
   const block = [
     `## Commit Gate Escalation (${new Date().toISOString()})`,
-    `- Conversation: \`${conversationId}\``,
-    `- Reasons: ${reasons.join('; ')}`,
+    convLine,
+    reasonLine,
     '- Action: Review `.verify/evidence.md` and `.verify/gate.log` before finalizing commit.',
     '',
   ].join('\n');
   fs.appendFileSync(needsHumanPath, block, 'utf8');
 }
 
+export function getNearestExistingAncestorMtimeMs(repoRoot, targetAbsPath) {
+  const normRoot = normalizeForCompare(repoRoot);
+  let current = path.dirname(path.resolve(targetAbsPath));
+  while (true) {
+    if (fs.existsSync(current)) {
+      try {
+        return fs.statSync(current).mtimeMs;
+      } catch {
+        return 0;
+      }
+    }
+    if (normalizeForCompare(current) === normRoot) {
+      return 0;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return 0;
+    }
+    current = parent;
+  }
+}
+
 function getLatestDirtyMtimeMs(repoRoot, excludedAbsPaths = new Set()) {
   let out = '';
   try {
-    out = execFileSync('git', ['status', '--porcelain', '-z'], {
+    out = execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '-z'], {
       cwd: repoRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -146,6 +182,11 @@ function getLatestDirtyMtimeMs(repoRoot, excludedAbsPaths = new Set()) {
         }
       } catch {
         // Ignore transient stat error
+      }
+    } else if (status.includes('D')) {
+      const ancestorMtime = getNearestExistingAncestorMtimeMs(repoRoot, abs);
+      if (ancestorMtime > latest) {
+        latest = ancestorMtime;
       }
     }
   }
@@ -1104,9 +1145,9 @@ export function evaluateCommitGate(payload, repoRoot) {
   const nextTry = (Number(tries[conversationId]) || 0) + 1;
 
   if (nextTry >= 3) {
+    appendNeedsHuman(repoRoot, conversationId, reasons);
     delete tries[conversationId];
     writeTries(triesPath, tries);
-    appendNeedsHuman(repoRoot, conversationId, reasons);
     appendGateLog(
       repoRoot,
       mode,

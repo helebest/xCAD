@@ -12,7 +12,7 @@
 - **Run All Verification Tests**: `pnpm verify:test` (runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run --workspace`, `pnpm -r test`, and `pnpm -r typecheck`)
 - **Build All Packages**: `pnpm -r build`
 - **Run Dev App**: `pnpm dev` (starts `xcad-server` on `http://127.0.0.1:8090` and `@xcad/web` on `http://127.0.0.1:5173`)
-- **Triggered Checks**: `pnpm verify:triggers` (`node .verify/triggers.mjs`)
+- **Triggered Checks**: `pnpm verify:triggers` (`node .verify/triggers.mjs`; for explicitly human-authorized harness/locked-file changes, run `node .verify/triggers.mjs --allow-locked` and include `Locked-files-authorized: <reason>` in the commit message)
 - **Gate Self-Tests**: `pnpm test:gates` (`node .verify/test_gates.mjs`)
 
 ## 2. Definition of Done (Verification Mandate)
