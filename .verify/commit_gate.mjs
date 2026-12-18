@@ -17,12 +17,17 @@ function readStdin() {
   }
 }
 
-function getShellDialect() {
-  const override = process.env.XCAD_SHELL_DIALECT?.trim().toLowerCase();
-  if (override === 'powershell' || override === 'posix') {
-    return override;
-  }
-  return process.platform === 'win32' ? 'powershell' : 'posix';
+function normalizeDialect(value) {
+  const lower = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  return lower === 'powershell' || lower === 'posix' ? lower : null;
+}
+
+function getShellDialect(overrideDialect) {
+  return (
+    normalizeDialect(overrideDialect) ??
+    normalizeDialect(process.env.XCAD_SHELL_DIALECT) ??
+    (process.platform === 'win32' ? 'powershell' : 'posix')
+  );
 }
 
 export function normalizeForCompare(p) {
@@ -962,7 +967,7 @@ export function evaluateCommitGate(payload, repoRoot) {
     return { decision: 'allow' };
   }
 
-  const dialect = getShellDialect();
+  const dialect = getShellDialect(payload?.shellDialect ?? payload?.shell_dialect);
   const initialDir = cwd ? path.resolve(cwd) : repoRoot;
   const parsed = parseGitInvocations(commandLine, initialDir, repoRoot, dialect);
   const repoCommits = parsed.commits.filter((c) => c.targetsRepo);
