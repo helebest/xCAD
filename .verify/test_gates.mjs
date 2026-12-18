@@ -2,8 +2,10 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import * as nodeModule from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const SOURCE_REPO = path.resolve(import.meta.dirname, '..');
 const VERIFY_FILES = [
@@ -1175,9 +1177,415 @@ function testEnforceGitHooks() {
   }
 }
 
+async function loadPiHarnessModule({ forceTranspile = false } = {}) {
+  const harnessPath = path.join(SOURCE_REPO, '.pi', 'extensions', 'harness.ts');
+  if (!forceTranspile) {
+    try {
+      return await import(pathToFileURL(harnessPath).href);
+    } catch (err) {
+      if (err?.code !== 'ERR_UNKNOWN_FILE_EXTENSION') {
+        throw err;
+      }
+    }
+  }
+
+  const tsSource = fs.readFileSync(harnessPath, 'utf8');
+  let jsCode = null;
+  try {
+    const tsPkg = await import('typescript');
+    const ts = tsPkg.default ?? tsPkg;
+    jsCode = ts.transpileModule(tsSource, {
+      compilerOptions: {
+        module: ts.ModuleKind.ES2022,
+        target: ts.ScriptTarget.ES2022,
+      },
+    }).outputText;
+  } catch (tsErr) {
+    if (typeof nodeModule.stripTypeScriptTypes === 'function') {
+      jsCode = nodeModule.stripTypeScriptTypes(tsSource);
+    } else {
+      throw tsErr;
+    }
+  }
+
+  const verifyUrlPrefix = `${pathToFileURL(path.join(SOURCE_REPO, '.verify')).href}/`;
+  const rewritten = jsCode.replace(/(['"])\.\.\/\.\.\/\.verify\//g, `$1${verifyUrlPrefix}`);
+  const tmpMjs = path.join(
+    os.tmpdir(),
+    `xcad-pi-harness-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.mjs`,
+  );
+  fs.writeFileSync(tmpMjs, rewritten, 'utf8');
+  try {
+    return await import(pathToFileURL(tmpMjs).href);
+  } finally {
+    fs.rmSync(tmpMjs, { force: true });
+  }
+}
+
+async function testPiHarnessExtension() {
+  const repoDir = initTempVerifyRepo('pi-harness');
+  const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xcad-pi-outside-'));
+  try {
+    setGateConfig(repoDir, 'enforce', true);
+
+    // Seed .agents/rules with an always_on rule, a glob rule, and an outside symlink (must be ignored)
+    const rulesDir = path.join(repoDir, '.agents', 'rules');
+    fs.mkdirSync(rulesDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(rulesDir, 'clean_room.md'),
+      [
+        '---',
+        'trigger: always_on',
+        'description: "Original IP rules"',
+        '---',
+        '100% original implementation required.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(rulesDir, 'rust_rules.md'),
+      [
+        '---',
+        'trigger: glob',
+        'description: "Rust coding rules"',
+        'globs: "*.rs, Cargo.toml"',
+        '---',
+        'No production unwrap.',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const secretOutside = path.join(outsideDir, 'outside.md');
+    fs.writeFileSync(secretOutside, 'OUTSIDE_SECRET_CONTENT\n', 'utf8');
+    try {
+      fs.symlinkSync(secretOutside, path.join(rulesDir, 'escaped.md'));
+      fs.symlinkSync(rulesDir, path.join(rulesDir, 'loop_dir'));
+    } catch {
+      // Symlinks may require elevated privileges on non-dev Windows runners
+    }
+
+    const piExtDir = path.join(repoDir, '.pi', 'extensions');
+    fs.mkdirSync(piExtDir, { recursive: true });
+    fs.writeFileSync(path.join(piExtDir, 'harness.ts'), '// placeholder\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, [
+      'commit',
+      '-m',
+      'chore: add rules and pi harness fixture\n\nLocked-files-authorized: test fixture\nVerified-by: none - test fixture',
+    ]);
+
+    const { createXcadPiHarness } = await loadPiHarnessModule();
+    // Also exercise the Node 22.0..22.17 transpilation fallback explicitly
+    const transpiledMod = await loadPiHarnessModule({ forceTranspile: true });
+    assert.equal(typeof transpiledMod.createXcadPiHarness, 'function');
+    const handlers = new Map();
+    const fakePi = {
+      on(eventName, handler) {
+        handlers.set(eventName, handler);
+      },
+    };
+    createXcadPiHarness(repoDir)(fakePi);
+
+    const beforeStart = handlers.get('before_agent_start');
+    const onToolCall = handlers.get('tool_call');
+    const beforeSettle = handlers.get('agent_before_settle');
+    assert.ok(beforeStart && onToolCall && beforeSettle, 'all 3 Pi lifecycle handlers must register');
+
+    const notifications = [];
+    const makeCtx = (sessionId, overrides = {}) => ({
+      cwd: repoDir,
+      hasUI: true,
+      isProjectTrusted: () => true,
+      sessionManager: { getSessionId: () => sessionId },
+      ui: {
+        notify(msg, level) {
+          notifications.push({ msg, level });
+        },
+      },
+      ...overrides,
+    });
+
+    // 1. before_agent_start injects always_on body + glob index, ignores escaped symlinks, and respects trust/cwd
+    const untrustedSections = {};
+    await beforeStart(
+      { systemPrompt: 'base', systemPromptOptions: { sections: untrustedSections } },
+      makeCtx('pi-s1', { isProjectTrusted: () => false }),
+    );
+    assert.equal(untrustedSections.xcad_rules, undefined, 'untrusted project must not load workspace rules');
+
+    const outsideSections = {};
+    await beforeStart(
+      { systemPrompt: 'base', systemPromptOptions: { sections: outsideSections } },
+      makeCtx('pi-s1', { cwd: outsideDir }),
+    );
+    assert.equal(outsideSections.xcad_rules, undefined, 'outside cwd must not load xCAD rules');
+
+    const trustedSections = {};
+    await beforeStart(
+      { systemPrompt: 'base', systemPromptOptions: { sections: trustedSections } },
+      makeCtx('pi-s1'),
+    );
+    assert.match(trustedSections.xcad_rules, /100% original implementation required\./);
+    assert.match(trustedSections.xcad_rules, /\.agents\/rules\/rust_rules\.md/);
+    assert.match(trustedSections.xcad_rules, /\*\.rs, Cargo\.toml/);
+    assert.doesNotMatch(trustedSections.xcad_rules, /OUTSIDE_SECRET_CONTENT/);
+
+    // 2. tool_call blocks self-edits to .pi/extensions/harness.ts and @-prefixed / file:// locked paths
+    const selfEditBlock = await onToolCall(
+      { toolName: 'edit', input: { path: '.pi/extensions/harness.ts', edits: [] } },
+      makeCtx('pi-lock'),
+    );
+    assert.equal(selfEditBlock?.block, true, '.pi/extensions/harness.ts must self-lock against edit');
+
+    const atPrefixBlock = await onToolCall(
+      { toolName: 'write', input: { path: '@.verify/checks.json', content: '{}' } },
+      makeCtx('pi-lock'),
+    );
+    assert.equal(atPrefixBlock?.block, true, '@-prefixed locked path must be normalized and blocked');
+
+    const fileUrlTarget = pathToFileURL(path.join(repoDir, '.verify', 'gate.json')).href;
+    const fileUrlBlock = await onToolCall(
+      { toolName: 'edit', input: { path: fileUrlTarget, edits: [] } },
+      makeCtx('pi-lock'),
+    );
+    assert.equal(fileUrlBlock?.block, true, 'file:// locked path must be normalized and blocked');
+
+    // Commit on main is blocked via bash tool
+    const mainCommitBlock = await onToolCall(
+      { toolName: 'bash', input: { command: 'git commit -m "feat: direct on main"' } },
+      makeCtx('pi-main'),
+    );
+    assert.equal(mainCommitBlock?.block, true, 'bash commit on main must be blocked');
+
+    // Topic branch unverified commit is blocked, PowerShell backtick waiver commit is allowed
+    git(repoDir, ['checkout', '-b', 'feat/pi-topic']);
+    fs.writeFileSync(path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs'), 'pub fn pi() {}\n', 'utf8');
+
+    const unverifiedBashCommit = await onToolCall(
+      { toolName: 'bash', input: { command: 'git commit -am "feat: wip"' } },
+      makeCtx('pi-topic-1'),
+    );
+    assert.equal(unverifiedBashCommit?.block, true, 'unverified bash commit on topic branch must be blocked');
+
+    const unverifiedPsCommit = await onToolCall(
+      { toolName: 'powershell', input: { command: 'git commit -am "feat: ps-unverified"' } },
+      makeCtx('pi-topic-ps-deny'),
+    );
+    assert.equal(unverifiedPsCommit?.block, true, 'unverified powershell commit must reach commit gate and block');
+
+    const psWaiverCommit = await onToolCall(
+      {
+        toolName: 'powershell',
+        input: { command: 'git commit -am "docs: ps`n`nVerified-by: none - docs"' },
+      },
+      makeCtx('pi-topic-ps'),
+    );
+    assert.equal(psWaiverCommit, undefined, 'powershell tool must use powershell dialect for `n newlines');
+    assert.match(
+      fs.readFileSync(path.join(repoDir, '.verify', 'gate.log'), 'utf8'),
+      /waiver-allow pi-topic-ps: docs/,
+      'powershell waiver commit must log waiver-allow in gate.log',
+    );
+
+    // Reject .agents/rules directory symlink pointing outside workspace
+    const externalRulesRepo = initTempVerifyRepo('pi-ext-rules-escape');
+    try {
+      fs.mkdirSync(path.join(externalRulesRepo, '.agents'), { recursive: true });
+      const extRulesTarget = path.join(outsideDir, 'ext-rules');
+      fs.mkdirSync(extRulesTarget, { recursive: true });
+      fs.writeFileSync(path.join(extRulesTarget, 'leak.md'), 'LEAKED_RULE_BODY\n', 'utf8');
+      let linkedRulesDir = false;
+      try {
+        fs.symlinkSync(
+          extRulesTarget,
+          path.join(externalRulesRepo, '.agents', 'rules'),
+          process.platform === 'win32' ? 'junction' : 'dir',
+        );
+        linkedRulesDir = true;
+      } catch {
+        linkedRulesDir = false;
+      }
+      if (linkedRulesDir) {
+        assert.equal(
+          transpiledMod.buildWorkspaceRulesSection(externalRulesRepo),
+          null,
+          'rules root symlink outside workspace must be rejected',
+        );
+      }
+    } finally {
+      fs.rmSync(externalRulesRepo, { recursive: true, force: true });
+    }
+
+    // 3. agent_before_settle skips aborted / non-idle runs, enforces 3 continuations on normal completed
+    //    turns (where Pi passes canContinue: false before custom_message draft is committed), and stops on PASS
+    const abortedSettle = await beforeSettle(
+      {
+        outcome: 'aborted',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-stop'),
+    );
+    assert.equal(abortedSettle, undefined, 'aborted run must not be forced to continue');
+
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const cont = await beforeSettle(
+        {
+          outcome: 'completed',
+          entries: [],
+          continue: false,
+          context: { canContinue: false, pendingMessages: [] },
+        },
+        makeCtx('pi-stop'),
+      );
+      assert.equal(cont?.continue, true, `dirty workspace attempt ${attempt} must request continuation`);
+      assert.equal(cont?.entries?.length, 1);
+      assert.equal(cont?.entries?.[0]?.customType, 'xcad-verify-stop-gate');
+    }
+
+    const fourthSettle = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-stop'),
+    );
+    assert.equal(fourthSettle, undefined, '4th settle after 3 blocks must escalate to NEEDS-HUMAN.md and settle');
+    assert.ok(fs.existsSync(path.join(repoDir, '.verify', 'NEEDS-HUMAN.md')));
+
+    fs.writeFileSync(
+      path.join(repoDir, '.verify', 'evidence.md'),
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    const passSettle = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-stop-pass'),
+    );
+    assert.equal(passSettle, undefined, 'fresh VERDICT: PASS evidence must allow Pi to settle cleanly');
+
+    // 4. Untracked file inside a newly added directory invalidates earlier PASS evidence
+    const oldTime = new Date(Date.now() - 5000);
+    fs.utimesSync(path.join(repoDir, '.verify', 'evidence.md'), oldTime, oldTime);
+    fs.mkdirSync(path.join(repoDir, 'src-extra'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'src-extra', 'new_untracked.rs'), 'pub fn u() {}\n', 'utf8');
+    const untrackedDirCont = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-untracked-subdir'),
+    );
+    assert.equal(
+      untrackedDirCont?.continue,
+      true,
+      'untracked file in newly created directory must mark earlier PASS evidence stale',
+    );
+    fs.rmSync(path.join(repoDir, 'src-extra'), { recursive: true, force: true });
+
+    // 5. Clean-workspace settle clears prior retry counter so a subsequent dirty task starts fresh
+    git(repoDir, ['checkout', '--', 'crates/xcad-core/src/lib.rs']);
+    fs.rmSync(path.join(repoDir, '.verify', 'evidence.md'), { force: true });
+    fs.writeFileSync(
+      path.join(repoDir, '.verify', '.tries'),
+      `${JSON.stringify({ 'pi-clean-reset': 3 }, null, 2)}\n`,
+      'utf8',
+    );
+    const cleanSettle = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-clean-reset'),
+    );
+    assert.equal(cleanSettle, undefined);
+    fs.writeFileSync(path.join(repoDir, 'crates', 'xcad-core', 'src', 'lib.rs'), 'pub fn after_clean() {}\n', 'utf8');
+    const afterCleanCont = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-clean-reset'),
+    );
+    assert.equal(
+      afterCleanCont?.continue,
+      true,
+      'clean settle must reset session retry count so subsequent dirty work gets a fresh budget',
+    );
+
+    // 6. Pre-verification file deletion passes, while post-verification deletion-only diff invalidates PASS evidence
+    git(repoDir, ['checkout', '--', 'crates/xcad-core/src/lib.rs']);
+    const delFileA = path.join(repoDir, 'crates', 'xcad-core', 'src', 'to_delete_a.rs');
+    const delFileB = path.join(repoDir, 'crates', 'xcad-core', 'src', 'to_delete_b.rs');
+    fs.writeFileSync(delFileA, 'pub fn a() {}\n', 'utf8');
+    fs.writeFileSync(delFileB, 'pub fn b() {}\n', 'utf8');
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-m', 'chore: seed deletable files\n\nVerified-by: none - fixture']);
+
+    fs.unlinkSync(delFileA);
+    const afterDelTime = new Date(Date.now() + 2000);
+    fs.writeFileSync(
+      path.join(repoDir, '.verify', 'evidence.md'),
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    fs.utimesSync(path.join(repoDir, '.verify', 'evidence.md'), afterDelTime, afterDelTime);
+    const verifiedDeletionSettle = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-del-check'),
+    );
+    assert.equal(verifiedDeletionSettle, undefined, 'already-verified file deletion must be accepted');
+
+    // Now make evidence older than the next deletion (both disk unlink and index-only git rm --cached)
+    const beforeSecondDel = new Date(Date.now() - 5000);
+    fs.utimesSync(path.join(repoDir, '.verify', 'evidence.md'), beforeSecondDel, beforeSecondDel);
+    fs.unlinkSync(delFileB);
+    const unverifiedDelCont = await beforeSettle(
+      {
+        outcome: 'completed',
+        entries: [],
+        continue: false,
+        context: { canContinue: false, pendingMessages: [] },
+      },
+      makeCtx('pi-del-check'),
+    );
+    assert.equal(
+      unverifiedDelCont?.continue,
+      true,
+      'deletion performed after PASS evidence must invalidate earlier PASS evidence',
+    );
+
+    assert.ok(notifications.length > 0, 'UI warnings should be emitted when hasUI is true');
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
+  }
+}
+
 testTriggersAndStaleMain();
 testCommitGateModes();
 testMainProtectionAndGitHooks();
 testEnforceGitHooks();
 testStopGateModes();
-console.log('ALL VERIFY GATE TESTS PASSED (triggers, commit_gate, protect_main, git_hooks, stop_gate)');
+await testPiHarnessExtension();
+console.log('ALL VERIFY GATE TESTS PASSED (triggers, commit_gate, protect_main, git_hooks, stop_gate, pi_harness)');

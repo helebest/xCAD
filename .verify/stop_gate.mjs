@@ -2,6 +2,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { getNearestExistingAncestorMtimeMs } from './commit_gate.mjs';
 import { isVerifyRuntimeArtifact, toPosixPath } from './triggers.mjs';
 
 function readStdin() {
@@ -43,22 +44,45 @@ function writeTries(triesPath, data) {
   fs.writeFileSync(triesPath, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
 }
 
+function clearTriesForConversation(triesPath, conversationId) {
+  if (!fs.existsSync(triesPath)) return;
+  const tries = readTries(triesPath);
+  if (conversationId in tries) {
+    delete tries[conversationId];
+    writeTries(triesPath, tries);
+  }
+}
+
 function appendNeedsHuman(repoRoot, conversationId, reasons) {
   const needsHumanPath = path.join(repoRoot, '.verify', 'NEEDS-HUMAN.md');
+  const convLine = `- Conversation: \`${conversationId}\``;
+  const reasonLine = `- Reasons: ${reasons.join('; ')}`;
+  if (fs.existsSync(needsHumanPath)) {
+    try {
+      const existing = fs.readFileSync(needsHumanPath, 'utf8').trimEnd();
+      const sections = existing.split(/\r?\n(?=## )/);
+      const tail = sections[sections.length - 1] ?? '';
+      if (tail.includes('## Stop Gate Escalation') && tail.includes(convLine) && tail.includes(reasonLine)) {
+        return;
+      }
+    } catch {
+      // Proceed to append
+    }
+  }
   const block = [
     `## Stop Gate Escalation (${new Date().toISOString()})`,
-    `- Conversation: \`${conversationId}\``,
-    `- Reasons: ${reasons.join('; ')}`,
+    convLine,
+    reasonLine,
     '- Action: Verification failed 3 times. Inspect `.verify/evidence.md` and `.verify/gate.log`.',
     '',
   ].join('\n');
   fs.appendFileSync(needsHumanPath, block, 'utf8');
 }
 
-function getDirtyNonRuntimeFiles(repoRoot) {
+function getDirtyNonRuntimeEntries(repoRoot) {
   let out = '';
   try {
-    out = execFileSync('git', ['status', '--porcelain', '-z'], {
+    out = execFileSync('git', ['status', '--porcelain', '--untracked-files=all', '-z'], {
       cwd: repoRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -78,10 +102,36 @@ function getDirtyNonRuntimeFiles(repoRoot) {
     }
     const norm = toPosixPath(filePath);
     if (norm && !isVerifyRuntimeArtifact(norm)) {
-      dirty.push(norm);
+      dirty.push({ rel: norm, isDeleted: status.includes('D') });
     }
   }
   return dirty;
+}
+
+function checkAndRecordEvidenceSnapshot(repoRoot, evMtimeMs, dirtyEntries) {
+  const snapshotPath = path.join(repoRoot, '.verify', '.tries-evidence');
+  const currentMap = {};
+  for (const item of dirtyEntries) {
+    currentMap[item.rel] = item.isDeleted ? 'deleted' : 'present';
+  }
+
+  const roundedMtime = Math.round(evMtimeMs);
+  if (fs.existsSync(snapshotPath)) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(snapshotPath, 'utf8'));
+      if (saved && saved.evMtimeMs === roundedMtime && saved.entries && typeof saved.entries === 'object') {
+        for (const [rel, state] of Object.entries(currentMap)) {
+          if (saved.entries[rel] !== state) {
+            return false;
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed snapshot cache
+    }
+  }
+
+  return { snapshotPath, payload: { evMtimeMs: roundedMtime, entries: currentMap } };
 }
 
 export function evaluateStopGate(payload, repoRoot) {
@@ -96,23 +146,26 @@ export function evaluateStopGate(payload, repoRoot) {
     return { decision: 'stop' };
   }
 
-  const dirtyFiles = getDirtyNonRuntimeFiles(repoRoot);
-  if (dirtyFiles.length === 0) {
+  const conversationId =
+    payload?.conversationId ?? payload?.conversation_id ?? payload?.sessionId ?? 'default';
+  const triesPath = path.join(repoRoot, '.verify', '.tries');
+
+  const dirtyEntries = getDirtyNonRuntimeEntries(repoRoot);
+  if (dirtyEntries.length === 0) {
+    clearTriesForConversation(triesPath, conversationId);
     return { decision: 'stop' };
   }
 
-  const conversationId =
-    payload?.conversationId ?? payload?.conversation_id ?? payload?.sessionId ?? 'default';
-
   const reasons = [];
+  let pendingSnapshot = null;
   const evidencePath = path.join(repoRoot, '.verify', 'evidence.md');
   if (!fs.existsSync(evidencePath)) {
     reasons.push('missing .verify/evidence.md');
   } else {
     const evStat = fs.statSync(evidencePath);
     let latestDirty = 0;
-    for (const rel of dirtyFiles) {
-      const abs = path.join(repoRoot, rel);
+    for (const item of dirtyEntries) {
+      const abs = path.join(repoRoot, item.rel);
       if (fs.existsSync(abs)) {
         try {
           const stat = fs.statSync(abs);
@@ -122,10 +175,18 @@ export function evaluateStopGate(payload, repoRoot) {
         } catch {
           // Ignore transient stat error
         }
+      } else if (item.isDeleted) {
+        const ancestorMtime = getNearestExistingAncestorMtimeMs(repoRoot, abs);
+        if (ancestorMtime > latestDirty) {
+          latestDirty = ancestorMtime;
+        }
       }
     }
-    if (latestDirty > evStat.mtimeMs + 10) {
+    const snapshotCheck = checkAndRecordEvidenceSnapshot(repoRoot, evStat.mtimeMs, dirtyEntries);
+    if (latestDirty > evStat.mtimeMs + 10 || snapshotCheck === false) {
       reasons.push('.verify/evidence.md is stale (older than modified files)');
+    } else {
+      pendingSnapshot = snapshotCheck;
     }
     const evText = fs.readFileSync(evidencePath, 'utf8');
     if (!/^VERDICT:\s*PASS\b/m.test(evText)) {
@@ -140,16 +201,19 @@ export function evaluateStopGate(payload, repoRoot) {
     }
   }
 
-  const triesPath = path.join(repoRoot, '.verify', '.tries');
-
   if (reasons.length === 0) {
-    if (fs.existsSync(triesPath)) {
-      const tries = readTries(triesPath);
-      if (conversationId in tries) {
-        delete tries[conversationId];
-        writeTries(triesPath, tries);
+    if (pendingSnapshot) {
+      try {
+        fs.writeFileSync(
+          pendingSnapshot.snapshotPath,
+          `${JSON.stringify(pendingSnapshot.payload, null, 2)}\n`,
+          'utf8',
+        );
+      } catch {
+        // Non-fatal runtime snapshot cache write
       }
     }
+    clearTriesForConversation(triesPath, conversationId);
     return { decision: 'stop' };
   }
 
@@ -162,9 +226,9 @@ export function evaluateStopGate(payload, repoRoot) {
   const tries = readTries(triesPath);
   const current = Number(tries[conversationId]) || 0;
   if (current >= 3) {
+    appendNeedsHuman(repoRoot, conversationId, reasons);
     delete tries[conversationId];
     writeTries(triesPath, tries);
-    appendNeedsHuman(repoRoot, conversationId, reasons);
     appendGateLog(
       repoRoot,
       mode,

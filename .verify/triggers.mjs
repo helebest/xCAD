@@ -12,6 +12,7 @@ export const LOCKED_PATTERNS = [
   '.githooks/**',
   '.agents/hooks.json',
   '.agents/skills/verify/**',
+  '.pi/extensions/**',
   'scripts/check-*.mjs',
 ];
 
