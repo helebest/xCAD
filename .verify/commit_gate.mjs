@@ -25,7 +25,7 @@ function getShellDialect() {
   return process.platform === 'win32' ? 'powershell' : 'posix';
 }
 
-function normalizeForCompare(p) {
+export function normalizeForCompare(p) {
   const resolved = path.resolve(p);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 }
@@ -46,7 +46,7 @@ function relPosixInRepo(repoRoot, targetPath, baseCwd) {
   return toPosixPath(path.relative(repoRoot, resolved));
 }
 
-function readGateConfig(repoRoot) {
+export function readGateConfig(repoRoot) {
   const gatePath = path.join(repoRoot, '.verify', 'gate.json');
   if (!fs.existsSync(gatePath)) {
     return { mode: 'observe', protectMain: true };
@@ -62,7 +62,7 @@ function readGateConfig(repoRoot) {
   }
 }
 
-function getActiveBranch(cwd) {
+export function getActiveBranch(cwd) {
   try {
     return execFileSync('git', ['symbolic-ref', '--short', '-q', 'HEAD'], {
       cwd,
@@ -74,7 +74,7 @@ function getActiveBranch(cwd) {
   }
 }
 
-function appendGateLog(repoRoot, mode, kind, conversationId, detail) {
+export function appendGateLog(repoRoot, mode, kind, conversationId, detail) {
   const logPath = path.join(repoRoot, '.verify', 'gate.log');
   const line = `${new Date().toISOString()} ${mode} ${kind} ${conversationId}: ${detail}\n`;
   fs.appendFileSync(logPath, line, 'utf8');
@@ -858,12 +858,53 @@ function parseVerifiedByLines(text) {
   return results;
 }
 
-function hasValidWaiver(text) {
+export function hasValidWaiver(text) {
   return parseVerifiedByLines(text).find((r) => r.valid && r.waiverReason)?.waiverReason ?? null;
 }
 
-function hasValidRegularTrailer(text) {
+export function hasValidRegularTrailer(text) {
   return parseVerifiedByLines(text).some((r) => r.valid && !r.waiverReason);
+}
+
+export function hasLockedFilesAuthorization(text) {
+  for (const line of text.split(/\r?\n/)) {
+    const m = line.match(/^\s*Locked-files-authorized:[ \t]*(.*)$/);
+    if (!m) continue;
+    const reason = m[1].trim();
+    if (reason && !/^<.*>$/.test(reason)) {
+      return reason;
+    }
+  }
+  return null;
+}
+
+export function validateEvidenceFile(repoRoot, excludedAbsPaths = new Set()) {
+  const reasons = [];
+  const evidencePath = path.join(repoRoot, '.verify', 'evidence.md');
+  if (!fs.existsSync(evidencePath)) {
+    reasons.push('missing .verify/evidence.md');
+  } else {
+    const evStat = fs.statSync(evidencePath);
+    const latestDirty = getLatestDirtyMtimeMs(repoRoot, excludedAbsPaths);
+    if (latestDirty > evStat.mtimeMs + 10) {
+      reasons.push('.verify/evidence.md is stale (older than modified files)');
+    }
+    const evText = fs.readFileSync(evidencePath, 'utf8');
+    if (!/^VERDICT:\s*PASS\b/m.test(evText)) {
+      reasons.push('.verify/evidence.md does not contain VERDICT: PASS');
+    }
+    const skipMatches = [...evText.matchAll(/(\d+)\s+skipped/gi)];
+    for (const m of skipMatches) {
+      if (Number(m[1]) > 0) {
+        reasons.push(`skipped tests must be 0 (found ${m[0]})`);
+        break;
+      }
+    }
+    if (!hasValidRegularTrailer(evText)) {
+      reasons.push('.verify/evidence.md is missing a valid Verified-by: trailer');
+    }
+  }
+  return reasons;
 }
 
 export function evaluateCommitGate(payload, repoRoot) {
@@ -1008,7 +1049,6 @@ export function evaluateCommitGate(payload, repoRoot) {
     return { decision: 'allow' };
   }
 
-  const reasons = [];
   const allWaived = repoCommits.every((c) => hasValidWaiver(c.messageText) !== null);
   if (allWaived) {
     const waiverSummary = repoCommits
@@ -1026,30 +1066,7 @@ export function evaluateCommitGate(payload, repoRoot) {
     }
   }
 
-  const evidencePath = path.join(repoRoot, '.verify', 'evidence.md');
-  if (!fs.existsSync(evidencePath)) {
-    reasons.push('missing .verify/evidence.md');
-  } else {
-    const evStat = fs.statSync(evidencePath);
-    const latestDirty = getLatestDirtyMtimeMs(repoRoot, excludedMessageFiles);
-    if (latestDirty > evStat.mtimeMs + 10) {
-      reasons.push('.verify/evidence.md is stale (older than modified files)');
-    }
-    const evText = fs.readFileSync(evidencePath, 'utf8');
-    if (!/^VERDICT:\s*PASS\b/m.test(evText)) {
-      reasons.push('.verify/evidence.md does not contain VERDICT: PASS');
-    }
-    const skipMatches = [...evText.matchAll(/(\d+)\s+skipped/gi)];
-    for (const m of skipMatches) {
-      if (Number(m[1]) > 0) {
-        reasons.push(`skipped tests must be 0 (found ${m[0]})`);
-        break;
-      }
-    }
-    if (!hasValidRegularTrailer(evText)) {
-      reasons.push('.verify/evidence.md is missing a valid Verified-by: trailer');
-    }
-  }
+  const reasons = validateEvidenceFile(repoRoot, excludedMessageFiles);
 
   for (const commit of repoCommits) {
     if (!hasValidRegularTrailer(commit.messageText) && !hasValidWaiver(commit.messageText)) {

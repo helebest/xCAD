@@ -123,7 +123,7 @@ jobs:
             export XCAD_VERIFY_BASE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"
             node .verify/triggers.mjs --allow-locked
           fi
-          node scripts/test-gates.mjs
+          node .verify/test_gates.mjs
 
   build-and-test:
     name: Build & Test (${{ matrix.os }})

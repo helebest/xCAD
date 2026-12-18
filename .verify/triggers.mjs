@@ -6,12 +6,13 @@ import path from 'node:path';
 export const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 export const LOCKED_PATTERNS = [
+  '.verify/*.mjs',
   '.verify/checks.json',
-  '.verify/triggers.mjs',
-  '.verify/stop_gate.mjs',
-  '.verify/commit_gate.mjs',
+  '.verify/gate.json',
+  '.githooks/**',
   '.agents/hooks.json',
   '.agents/skills/verify/**',
+  'scripts/check-*.mjs',
 ];
 
 const SECRET_RULES = [
