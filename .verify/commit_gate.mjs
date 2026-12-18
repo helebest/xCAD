@@ -878,30 +878,37 @@ export function hasLockedFilesAuthorization(text) {
   return null;
 }
 
-export function validateEvidenceFile(repoRoot, excludedAbsPaths = new Set()) {
+export function validateEvidenceContent(repoRoot) {
   const reasons = [];
   const evidencePath = path.join(repoRoot, '.verify', 'evidence.md');
   if (!fs.existsSync(evidencePath)) {
     reasons.push('missing .verify/evidence.md');
-  } else {
-    const evStat = fs.statSync(evidencePath);
+    return { reasons, evStat: null };
+  }
+  const evStat = fs.statSync(evidencePath);
+  const evText = fs.readFileSync(evidencePath, 'utf8');
+  if (!/^VERDICT:\s*PASS\b/m.test(evText)) {
+    reasons.push('.verify/evidence.md does not contain VERDICT: PASS');
+  }
+  const skipMatches = [...evText.matchAll(/(\d+)\s+skipped/gi)];
+  for (const m of skipMatches) {
+    if (Number(m[1]) > 0) {
+      reasons.push(`skipped tests must be 0 (found ${m[0]})`);
+      break;
+    }
+  }
+  if (!hasValidRegularTrailer(evText)) {
+    reasons.push('.verify/evidence.md is missing a valid Verified-by: trailer');
+  }
+  return { reasons, evStat };
+}
+
+export function validateEvidenceFile(repoRoot, excludedAbsPaths = new Set()) {
+  const { reasons, evStat } = validateEvidenceContent(repoRoot);
+  if (evStat) {
     const latestDirty = getLatestDirtyMtimeMs(repoRoot, excludedAbsPaths);
     if (latestDirty > evStat.mtimeMs + 10) {
-      reasons.push('.verify/evidence.md is stale (older than modified files)');
-    }
-    const evText = fs.readFileSync(evidencePath, 'utf8');
-    if (!/^VERDICT:\s*PASS\b/m.test(evText)) {
-      reasons.push('.verify/evidence.md does not contain VERDICT: PASS');
-    }
-    const skipMatches = [...evText.matchAll(/(\d+)\s+skipped/gi)];
-    for (const m of skipMatches) {
-      if (Number(m[1]) > 0) {
-        reasons.push(`skipped tests must be 0 (found ${m[0]})`);
-        break;
-      }
-    }
-    if (!hasValidRegularTrailer(evText)) {
-      reasons.push('.verify/evidence.md is missing a valid Verified-by: trailer');
+      reasons.unshift('.verify/evidence.md is stale (older than modified files)');
     }
   }
   return reasons;

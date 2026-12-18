@@ -967,6 +967,208 @@ function testEnforceGitHooks() {
       '.githooks/pre-push must block --no-verify commits missing Verified-by trailer',
     );
     assert.match(bypassedPush.stderr, /missing a valid Verified-by: trailer/);
+
+    // 8. A --no-verify commit WITH Verified-by: trailer is still blocked by pre-push when
+    //    .verify/evidence.md is missing or FAIL (while pure waiver branches pass without evidence.md).
+    git(repoDir, ['checkout', '-b', 'feat/waiver-push', 'origin/main']);
+    fs.rmSync(evidencePath, { force: true });
+    fs.writeFileSync(libPath, 'pub fn doc_only() {}\n', 'utf8');
+    assert.equal(
+      tryGit(repoDir, ['commit', '-am', 'docs: waiver branch\n\nVerified-by: none - docs']).status,
+      0,
+    );
+    assert.equal(
+      tryGit(repoDir, ['push', '-u', 'origin', 'feat/waiver-push']).status,
+      0,
+      'pure waiver branch push should succeed without .verify/evidence.md',
+    );
+
+    git(repoDir, ['checkout', '-b', 'feat/missing-ev-push', 'origin/main']);
+    fs.rmSync(evidencePath, { force: true });
+    fs.writeFileSync(libPath, 'pub fn forged_trailer() {}\n', 'utf8');
+    git(repoDir, ['commit', '--no-verify', '-am', 'feat: forged trailer\n\nVerified-by: unit']);
+    const missingEvPush = tryGit(repoDir, ['push', '-u', 'origin', 'feat/missing-ev-push']);
+    assert.notEqual(
+      missingEvPush.status,
+      0,
+      'pre-push must block non-waived push when .verify/evidence.md is missing',
+    );
+    assert.match(missingEvPush.stderr, /missing \.verify\/evidence\.md/);
+
+    fs.writeFileSync(
+      evidencePath,
+      'VERDICT: FAIL\nTESTS: rust(0 passed, 1 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    const failEvPush = tryGit(repoDir, ['push', '-u', 'origin', 'feat/missing-ev-push']);
+    assert.notEqual(
+      failEvPush.status,
+      0,
+      'pre-push must block non-waived push when .verify/evidence.md is FAIL',
+    );
+    assert.match(failEvPush.stderr, /does not contain VERDICT: PASS/);
+
+    // 9. Merge commit modifying a locked file only inside merge resolution (--no-verify)
+    //    is blocked by pre-push without Locked-files-authorized:, and allowed when authorized.
+    git(repoDir, ['checkout', '-b', 'feat/merge-side', 'origin/main']);
+    fs.writeFileSync(path.join(repoDir, 'side.txt'), 'side\n', 'utf8');
+    git(repoDir, ['add', 'side.txt']);
+    git(repoDir, [
+      'commit',
+      '--no-verify',
+      '-m',
+      'feat: side commit\n\nLocked-files-authorized: merge test\nVerified-by: unit',
+    ]);
+
+    git(repoDir, ['checkout', '-b', 'feat/merge-mainline', 'origin/main']);
+    fs.writeFileSync(path.join(repoDir, 'mainline.txt'), 'mainline\n', 'utf8');
+    git(repoDir, ['add', 'mainline.txt']);
+    git(repoDir, [
+      'commit',
+      '--no-verify',
+      '-m',
+      'feat: mainline commit\n\nLocked-files-authorized: merge test\nVerified-by: unit',
+    ]);
+
+    git(repoDir, ['merge', '--no-commit', '--no-ff', 'feat/merge-side']);
+    fs.appendFileSync(path.join(repoDir, '.verify', 'checks.json'), '\n', 'utf8');
+    git(repoDir, ['add', '.verify/checks.json']);
+    git(repoDir, ['commit', '--no-verify', '-m', 'chore: evil merge\n\nVerified-by: unit']);
+
+    fs.writeFileSync(
+      evidencePath,
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    const evilMergePush = tryGit(repoDir, ['push', '-u', 'origin', 'feat/merge-mainline']);
+    assert.notEqual(
+      evilMergePush.status,
+      0,
+      'pre-push must block merge commit editing locked file without Locked-files-authorized',
+    );
+    assert.match(evilMergePush.stderr, /Locked-files-authorized/);
+
+    git(repoDir, [
+      'commit',
+      '--amend',
+      '--no-verify',
+      '-m',
+      'chore: authorized merge\n\nLocked-files-authorized: merge test\nVerified-by: unit',
+    ]);
+    assert.equal(
+      tryGit(repoDir, ['push', '-u', 'origin', 'feat/merge-mainline']).status,
+      0,
+      'authorized merge commit should pass pre-push',
+    );
+
+    // 10. Clean `git merge origin/main` (taking upstream locked-file update) passes without false positive,
+    //     while `git merge -s ours origin/main` (reverting upstream locked-file update) is blocked.
+    git(repoDir, ['checkout', '-b', 'feat/clean-sync', 'origin/main']);
+    fs.writeFileSync(libPath, 'pub fn before_upstream() {}\n', 'utf8');
+    fs.writeFileSync(
+      evidencePath,
+      'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+      'utf8',
+    );
+    assert.equal(
+      tryGit(repoDir, ['commit', '-am', 'feat: before upstream\n\nVerified-by: unit']).status,
+      0,
+    );
+    git(repoDir, ['branch', 'feat/ours-revert', 'feat/clean-sync']);
+
+    const otherClone = fs.mkdtempSync(path.join(os.tmpdir(), 'xcad-other-clone-'));
+    try {
+      git(otherClone, ['clone', '-b', 'main', bareRemote, '.']);
+      git(otherClone, ['config', 'user.name', 'Upstream']);
+      git(otherClone, ['config', 'user.email', 'upstream@example.com']);
+      const upstreamChecksPath = path.join(otherClone, '.verify', 'checks.json');
+      const checksObj = JSON.parse(fs.readFileSync(upstreamChecksPath, 'utf8'));
+      checksObj.checks.push({
+        id: 'upstream-lock-sync-test',
+        when: ['never/**'],
+        check: 'noop',
+        why: 'test upstream locked file sync',
+      });
+      fs.writeFileSync(upstreamChecksPath, `${JSON.stringify(checksObj, null, 2)}\n`, 'utf8');
+      git(otherClone, ['add', '.verify/checks.json']);
+      git(otherClone, [
+        'commit',
+        '-m',
+        'chore: upstream checks update\n\nLocked-files-authorized: upstream\nVerified-by: none - fixture',
+      ]);
+      git(otherClone, ['push', 'origin', 'main']);
+
+      git(repoDir, ['fetch', 'origin']);
+
+      // 10a. Clean sync merge with origin/main passes without Locked-files-authorized
+      git(repoDir, ['checkout', 'feat/clean-sync']);
+      git(repoDir, [
+        'merge',
+        '--no-ff',
+        '--no-verify',
+        'origin/main',
+        '-m',
+        'chore: sync origin/main\n\nVerified-by: unit',
+      ]);
+      fs.writeFileSync(
+        evidencePath,
+        'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+        'utf8',
+      );
+      const cleanSyncPush = tryGit(repoDir, ['push', '-u', 'origin', 'feat/clean-sync']);
+      assert.equal(
+        cleanSyncPush.status,
+        0,
+        `clean merge of origin/main should not false-flag upstream locked file: ${cleanSyncPush.stderr}`,
+      );
+
+      // 10b. `-s ours` merge reverting origin/main's locked-file update is blocked
+      git(repoDir, ['checkout', 'feat/ours-revert']);
+      git(repoDir, [
+        'merge',
+        '-s',
+        'ours',
+        '--no-ff',
+        '--no-verify',
+        'origin/main',
+        '-m',
+        'chore: revert upstream checks via ours\n\nVerified-by: unit',
+      ]);
+      fs.writeFileSync(
+        evidencePath,
+        'VERDICT: PASS\nTESTS: rust(1 passed, 0 failed, 0 skipped); web(1 passed, 0 failed, 0 skipped)\nVerified-by: unit\n',
+        'utf8',
+      );
+      const oursRevertPush = tryGit(repoDir, ['push', '-u', 'origin', 'feat/ours-revert']);
+      assert.notEqual(
+        oursRevertPush.status,
+        0,
+        'pre-push must block -s ours merge that reverts upstream locked-file change',
+      );
+      assert.match(oursRevertPush.stderr, /Locked-files-authorized/);
+
+      // 11. Force-push when remote branch moved to an unfetched SHA fails closed instead of returning []
+      git(otherClone, ['fetch', 'origin']);
+      git(otherClone, ['checkout', '-b', 'feat/clean-sync', 'origin/feat/clean-sync']);
+      fs.writeFileSync(path.join(otherClone, 'remote-advance.txt'), 'remote\n', 'utf8');
+      git(otherClone, ['add', 'remote-advance.txt']);
+      git(otherClone, ['commit', '-m', 'feat: remote advance\n\nVerified-by: unit']);
+      git(otherClone, ['push', 'origin', 'feat/clean-sync']);
+
+      // Back in repoDir (WITHOUT fetching otherClone's commit!), create an unverified commit and force-push
+      git(repoDir, ['checkout', 'feat/clean-sync']);
+      fs.writeFileSync(libPath, 'pub fn force_unverified() {}\n', 'utf8');
+      git(repoDir, ['commit', '--no-verify', '-am', 'feat: unverified force push']);
+      const unfetchedForcePush = tryGit(repoDir, ['push', '--force', 'origin', 'feat/clean-sync']);
+      assert.notEqual(
+        unfetchedForcePush.status,
+        0,
+        'pre-push must fail closed when remoteSha is absent locally during force-push',
+      );
+      assert.match(unfetchedForcePush.stderr, /unable to enumerate outgoing commits/);
+    } finally {
+      fs.rmSync(otherClone, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(bareRemote, { recursive: true, force: true });
