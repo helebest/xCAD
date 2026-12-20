@@ -55,6 +55,11 @@ export interface MarkupDraftOverlay {
   params: number[];
   style: MarkupStyle;
   contentText: string;
+  /** Optional open freehand rev-cloud draft path tessellated via WASM `tessellate_rev_cloud_draft(..., closed=false)`. */
+  openCloudDraft?: {
+    chordLen: number;
+    points: readonly (readonly [number, number])[];
+  };
 }
 
 export interface RemoteCursorState {
@@ -199,6 +204,7 @@ function drawTessellatedGeometry(
   // 3. Text & callout labels
   if (kind === 'text' && params.length >= 4) {
     const label = contentText.trim() || (isDraft ? '输入批注文字...' : '批注文字');
+    const isBordered = (params[4] ?? 0) !== 0;
     const minX = Math.min(params[0]!, params[2]!);
     const maxX = Math.max(params[0]!, params[2]!);
     const minY = Math.min(params[1]!, params[3]!);
@@ -209,17 +215,22 @@ function drawTessellatedGeometry(
     const boxTop = Math.min(topLeft[1], bottomRight[1]);
     const boxW = Math.max(24, Math.abs(bottomRight[0] - topLeft[0]));
     const boxH = Math.max(16, Math.abs(bottomRight[1] - topLeft[1]));
-    const fittedFontPx = Math.min(style.fontSizePx || 14, Math.max(10, Math.floor(boxH * 0.68)));
     ctx.save();
-    ctx.beginPath();
-    ctx.rect(boxLeft, boxTop, boxW, boxH);
-    ctx.clip();
-    ctx.font = readCanvasSansFont(500, fittedFontPx);
     ctx.fillStyle = color;
     ctx.globalAlpha = baseAlpha;
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.fillText(label, boxLeft + 6, boxTop + boxH * 0.5, Math.max(12, boxW - 12));
+    if (isBordered) {
+      const fittedFontPx = Math.min(style.fontSizePx || 14, Math.max(10, Math.floor(boxH * 0.68)));
+      ctx.beginPath();
+      ctx.rect(boxLeft, boxTop, boxW, boxH);
+      ctx.clip();
+      ctx.font = readCanvasSansFont(500, fittedFontPx);
+      ctx.fillText(label, boxLeft + 6, boxTop + boxH * 0.5, Math.max(12, boxW - 12));
+    } else {
+      ctx.font = readCanvasSansFont(500, style.fontSizePx || 14);
+      ctx.fillText(label, boxLeft + 4, boxTop + boxH * 0.5);
+    }
     ctx.restore();
   } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6) {
     const label = contentText.trim();
@@ -242,9 +253,24 @@ function drawTessellatedGeometry(
   } else if (kind === 'rev-cloud-leader' && params.length >= 9) {
     const label = contentText.trim();
     if (label) {
-      const cx = 0.5 * (params[3]! + params[5]!);
-      const landX = params[7]!;
-      const landY = params[8]!;
+      let cx: number;
+      let landX: number;
+      let landY: number;
+      if (params.length >= 11) {
+        landX = params[3]!;
+        landY = params[4]!;
+        let sumX = 0;
+        let cnt = 0;
+        for (let i = 5; i + 1 < params.length; i += 2) {
+          sumX += params[i]!;
+          cnt += 1;
+        }
+        cx = cnt > 0 ? sumX / cnt : landX;
+      } else {
+        cx = 0.5 * (params[3]! + params[5]!);
+        landX = params[7]!;
+        landY = params[8]!;
+      }
       const dirX = landX >= cx ? 1 : -1;
       const land = camera.worldToScreen(landX, landY);
       ctx.save();
@@ -751,23 +777,53 @@ export function drawMarkupOverlay(
   }
 
   if (draft) {
-    const tess = manager.tessellateRaw(draft.kind, draft.params);
-    if (tess) {
-      const color = resolveMarkupColor(draft.style.color);
-      drawTessellatedGeometry(
-        ctx,
-        camera,
-        draft.kind,
-        tess.lines,
-        tess.fills,
-        draft.params,
-        draft.style,
-        draft.contentText,
-        color,
-        haloColor,
-        false,
-        true,
-      );
+    if (draft.openCloudDraft && draft.openCloudDraft.points.length >= 2) {
+      const pts = draft.openCloudDraft.points;
+      const flat = new Float64Array(pts.length * 2);
+      for (let i = 0; i < pts.length; i += 1) {
+        flat[i * 2] = pts[i]![0];
+        flat[i * 2 + 1] = pts[i]![1];
+      }
+      const lines = manager.tessellateRevCloudDraft(draft.openCloudDraft.chordLen, flat, false);
+      if (lines && lines.length >= 4) {
+        const color = resolveMarkupColor(draft.style.color);
+        const rawOpacity = draft.style.opacity ?? 1;
+        const baseAlpha = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 1;
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.lineWidth = Math.max(1, Math.min(10, draft.style.lineWidthPx || 2));
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.globalAlpha = baseAlpha * 0.88;
+        ctx.beginPath();
+        for (let i = 0; i + 3 < lines.length; i += 4) {
+          const a = camera.worldToScreen(lines[i]!, lines[i + 1]!);
+          const b = camera.worldToScreen(lines[i + 2]!, lines[i + 3]!);
+          ctx.moveTo(a[0], a[1]);
+          ctx.lineTo(b[0], b[1]);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    } else {
+      const tess = manager.tessellateRaw(draft.kind, draft.params);
+      if (tess) {
+        const color = resolveMarkupColor(draft.style.color);
+        drawTessellatedGeometry(
+          ctx,
+          camera,
+          draft.kind,
+          tess.lines,
+          tess.fills,
+          draft.params,
+          draft.style,
+          draft.contentText,
+          color,
+          haloColor,
+          false,
+          true,
+        );
+      }
     }
   }
 

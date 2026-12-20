@@ -5,6 +5,7 @@ import {
   MarkupSessionManager,
   buildMarkupParams,
   createLocalAnnotation,
+  deriveDefaultAnchorWcs,
 } from './manager.js';
 import { MARKUP_KINDS, type AnnotationItem } from './types.js';
 
@@ -316,5 +317,37 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
     } finally {
       mgr.dispose();
     }
+  });
+
+  it('packs 9-param rect rev-cloud-leader (<=3 pts) and >=11-param freehand rev-cloud-leader (>=4 pts) with valid anchor', () => {
+    const rectParams = buildMarkupParams(
+      'rev-cloud-leader',
+      [
+        [10, 20],
+        [60, 50],
+        [90, 70],
+      ],
+      { worldUnitScale: 2 },
+    );
+    expect(rectParams.length).toBe(9);
+    expect(rectParams.slice(3)).toEqual([10, 20, 60, 50, 90, 70]);
+    expect(deriveDefaultAnchorWcs('rev-cloud-leader', rectParams)).toEqual([10, 20]);
+
+    const freeParams = buildMarkupParams(
+      'rev-cloud-leader',
+      [
+        [100, 200],
+        [160, 200],
+        [160, 250],
+        [100, 250],
+        [210, 270],
+      ],
+      { worldUnitScale: 2 },
+    );
+    expect(freeParams.length).toBe(13);
+    expect(freeParams[3]).toBe(210);
+    expect(freeParams[4]).toBe(270);
+    expect(freeParams.slice(5)).toEqual([100, 200, 160, 200, 160, 250, 100, 250]);
+    expect(deriveDefaultAnchorWcs('rev-cloud-leader', freeParams)).toEqual([100, 200]);
   });
 });

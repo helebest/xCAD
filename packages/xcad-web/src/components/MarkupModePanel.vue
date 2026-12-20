@@ -24,7 +24,6 @@ import {
   RiRectangleLine,
   RiRouteLine,
   RiShape2Line,
-  RiSquareLine,
   RiSubtractLine,
   RiText,
 } from '@remixicon/vue';
@@ -91,7 +90,7 @@ const props = withDefaults(
     open: boolean;
     activeKind: MarkupKind;
     activeColor: MarkupSemanticColor;
-    textBordered: boolean;
+    textBordered?: boolean;
     stampPickerOpen: boolean;
     stampPreset: StampPresetId;
     stampCustomTitle: string;
@@ -284,19 +283,6 @@ function handleSelectTool(kind: MarkupKind): void {
             @click="showMoreShapes = !showMoreShapes"
           >
             {{ showMoreShapes ? '收起扩展图形与图章' : '更多图形 / 云线 / 图章' }}
-          </Button>
-
-          <Button
-            v-if="activeKind === 'text'"
-            variant="outline"
-            size="sm"
-            :pressed="textBordered"
-            class="min-h-6 px-1.5 gap-1 text-meta"
-            data-testid="markup-text-bordered"
-            @click="emit('update:textBordered', !textBordered)"
-          >
-            <RiSquareLine class="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-            <span>带框</span>
           </Button>
         </div>
 

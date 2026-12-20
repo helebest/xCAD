@@ -223,3 +223,453 @@ proptest! {
         prop_assert!((moved[2] - r).abs() < 1e-12);
     }
 }
+
+#[test]
+fn rev_cloud_draft_open_cw_and_ccw_both_bulge_outward_and_resample_freehand() {
+    let mut engine = WasmMarkupEngine::new();
+
+    // Dense 3-sided open box drawn CCW vs CW at geodetic coordinates [512000, 3450000]:
+    // Box is [ox, ox+40] x [oy, oy+30]
+    // CCW open path: (ox, oy) -> (ox+40, oy) -> (ox+40, oy+30) -> (ox, oy+30)
+    // CW  open path: (ox, oy) -> (ox, oy+30) -> (ox+40, oy+30) -> (ox+40, oy)
+    let ox = 512_000.0;
+    let oy = 3_450_000.0;
+    let chord = 8.0;
+
+    let mut ccw_dense = Vec::new();
+    for i in 0..=20 {
+        ccw_dense.push(ox + (i as f64) * 2.0);
+        ccw_dense.push(oy);
+    }
+    for i in 1..=15 {
+        ccw_dense.push(ox + 40.0);
+        ccw_dense.push(oy + (i as f64) * 2.0);
+    }
+    for i in 1..=20 {
+        ccw_dense.push(ox + 40.0 - (i as f64) * 2.0);
+        ccw_dense.push(oy + 30.0);
+    }
+
+    let mut cw_dense = Vec::new();
+    for i in 0..=15 {
+        cw_dense.push(ox);
+        cw_dense.push(oy + (i as f64) * 2.0);
+    }
+    for i in 1..=20 {
+        cw_dense.push(ox + (i as f64) * 2.0);
+        cw_dense.push(oy + 30.0);
+    }
+    for i in 1..=15 {
+        cw_dense.push(ox + 40.0);
+        cw_dense.push(oy + 30.0 - (i as f64) * 2.0);
+    }
+
+    let ccw_lines = engine.tessellate_rev_cloud_draft(chord, &ccw_dense, false);
+    let cw_lines = engine.tessellate_rev_cloud_draft(chord, &cw_dense, false);
+
+    assert!(!ccw_lines.is_empty());
+    assert!(!cw_lines.is_empty());
+    assert!(ccw_lines.iter().all(|v| v.is_finite()));
+    assert!(cw_lines.iter().all(|v| v.is_finite()));
+
+    // Dense 56-point input (~110 units total length) with chord=8.0 should resample to ~14 lobes
+    // (~14 * 8 = 112 segments), NOT 55 spiky micro-lobes (~440 segments).
+    let ccw_segs = ccw_lines.len() / 4;
+    let cw_segs = cw_lines.len() / 4;
+    assert!(
+        (80..=180).contains(&ccw_segs),
+        "expected resampled CCW draft segments in 80..=180, got {ccw_segs}"
+    );
+    assert!(
+        (70..=170).contains(&cw_segs),
+        "expected resampled CW draft segments in 70..=170, got {cw_segs}"
+    );
+
+    // CCW open path (bottom + right + top) must bulge OUTWARD below oy, right of ox+40, above oy+30.
+    let mut ccw_min_y = f64::INFINITY;
+    let mut ccw_max_x = f64::NEG_INFINITY;
+    let mut ccw_max_y = f64::NEG_INFINITY;
+    for seg in ccw_lines.as_chunks::<4>().0 {
+        ccw_min_y = ccw_min_y.min(seg[1]).min(seg[3]);
+        ccw_max_x = ccw_max_x.max(seg[0]).max(seg[2]);
+        ccw_max_y = ccw_max_y.max(seg[1]).max(seg[3]);
+    }
+    assert!(
+        ccw_min_y < oy - 0.8,
+        "CCW bottom must bulge outward: {ccw_min_y}"
+    );
+    assert!(
+        ccw_max_x > ox + 40.8,
+        "CCW right must bulge outward: {ccw_max_x}"
+    );
+    assert!(
+        ccw_max_y > oy + 30.8,
+        "CCW top must bulge outward: {ccw_max_y}"
+    );
+
+    // CW open path (left + top + right) must ALSO bulge OUTWARD left of ox, above oy+30, right of ox+40.
+    let mut cw_min_x = f64::INFINITY;
+    let mut cw_max_x = f64::NEG_INFINITY;
+    let mut cw_max_y = f64::NEG_INFINITY;
+    for seg in cw_lines.as_chunks::<4>().0 {
+        cw_min_x = cw_min_x.min(seg[0]).min(seg[2]);
+        cw_max_x = cw_max_x.max(seg[0]).max(seg[2]);
+        cw_max_y = cw_max_y.max(seg[1]).max(seg[3]);
+    }
+    assert!(
+        cw_min_x < ox - 0.8,
+        "CW left must bulge outward: {cw_min_x}"
+    );
+    assert!(
+        cw_max_x > ox + 40.8,
+        "CW right must bulge outward: {cw_max_x}"
+    );
+    assert!(
+        cw_max_y > oy + 30.8,
+        "CW top must bulge outward: {cw_max_y}"
+    );
+
+    // 2-point and collinear open drafts must work gracefully without NaN or panic.
+    let two_pt = engine.tessellate_rev_cloud_draft(5.0, &[0.0, 0.0, 20.0, 0.0], false);
+    assert!(!two_pt.is_empty());
+    assert!(two_pt.iter().all(|v| v.is_finite()));
+
+    let collinear =
+        engine.tessellate_rev_cloud_draft(5.0, &[0.0, 0.0, 10.0, 0.0, 20.0, 0.0], false);
+    assert!(!collinear.is_empty());
+    assert!(collinear.iter().all(|v| v.is_finite()));
+
+    // Closed draft with < 3 points returns empty gracefully.
+    assert!(engine
+        .tessellate_rev_cloud_draft(5.0, &[0.0, 0.0, 10.0, 0.0], true)
+        .is_empty());
+}
+
+#[test]
+fn rev_cloud_leader_polygonal_cw_ccw_hit_test_and_grip_drag() {
+    let land_right = [30.0, 15.0];
+    let ccw_params = [
+        4.0,
+        2.0,
+        5.0,
+        land_right[0],
+        land_right[1],
+        0.0,
+        0.0,
+        20.0,
+        0.0,
+        20.0,
+        12.0,
+        0.0,
+        12.0,
+    ];
+    let cw_params = [
+        4.0,
+        2.0,
+        5.0,
+        land_right[0],
+        land_right[1],
+        0.0,
+        0.0,
+        0.0,
+        12.0,
+        20.0,
+        12.0,
+        20.0,
+        0.0,
+    ];
+
+    let mut t_ccw = MarkupTessellation::default();
+    let mut t_cw = MarkupTessellation::default();
+    assert!(tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &ccw_params,
+        &mut t_ccw
+    ));
+    assert!(tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &cw_params,
+        &mut t_cw
+    ));
+    assert_eq!(t_ccw.lines.len(), t_cw.lines.len());
+    assert_eq!(t_ccw.fills.len(), 6);
+    assert_eq!(t_cw.fills.len(), 6);
+    // 4 cloud vertices + 1 move grip + 1 landing grip = 6 grips
+    assert_eq!(t_ccw.grips.len(), 6 * 4);
+    assert_eq!(t_cw.grips.len(), 6 * 4);
+
+    // Both CW and CCW clouds must bulge outward beyond [0, 20] x [0, 12]
+    let min_x_cw = t_cw
+        .lines
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|s| s[0].min(s[2]))
+        .fold(f64::INFINITY, f64::min);
+    let min_y_cw = t_cw
+        .lines
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|s| s[1].min(s[3]))
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_x_cw < -0.5,
+        "CW polygonal cloud-leader must bulge left: {min_x_cw}"
+    );
+    assert!(
+        min_y_cw < -0.5,
+        "CW polygonal cloud-leader must bulge down: {min_y_cw}"
+    );
+
+    // Shoulder extends +X when land_x >= centroid_x (30 >= 10)
+    let n = t_ccw.lines.len();
+    assert_eq!(&t_ccw.lines[n - 4..n], &[30.0, 15.0, 35.0, 15.0]);
+
+    // Shoulder flips to -X when land_x < centroid_x (-10 < 10)
+    let mut left_params = ccw_params;
+    left_params[3] = -10.0;
+    left_params[4] = 6.0;
+    let mut t_left = MarkupTessellation::default();
+    assert!(tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &left_params,
+        &mut t_left
+    ));
+    let nl = t_left.lines.len();
+    assert_eq!(&t_left.lines[nl - 4..nl], &[-10.0, 6.0, -15.0, 6.0]);
+
+    // Hit-test vertex grip 0, move grip 4 (centroid 10, 6), and landing grip 5 (30, 15)
+    assert!(matches!(
+        hit_test_markup(MarkupKind::RevCloudLeader, &ccw_params, [0.0, 0.0], 0.5),
+        Some(MarkupHit::Grip { grip_id: 0, .. })
+    ));
+    assert!(matches!(
+        hit_test_markup(MarkupKind::RevCloudLeader, &ccw_params, [10.0, 6.0], 0.5),
+        Some(MarkupHit::Grip { grip_id: 4, .. })
+    ));
+    assert!(matches!(
+        hit_test_markup(MarkupKind::RevCloudLeader, &ccw_params, [30.0, 15.0], 0.5),
+        Some(MarkupHit::Grip { grip_id: 5, .. })
+    ));
+    // Hit-test leader line body midway between (20, 12) and (30, 15)
+    assert!(matches!(
+        hit_test_markup(MarkupKind::RevCloudLeader, &ccw_params, [25.0, 13.5], 0.5),
+        Some(MarkupHit::Body { .. })
+    ));
+
+    // Grip drag 0 moves vertex 0 only
+    let dragged_v0 = apply_grip_drag(MarkupKind::RevCloudLeader, &ccw_params, 0, [-2.0, -3.0]);
+    assert_eq!(dragged_v0[5], -2.0);
+    assert_eq!(dragged_v0[6], -3.0);
+    assert_eq!(dragged_v0[3], 30.0);
+    assert_eq!(dragged_v0[4], 15.0);
+
+    // Grip drag 4 (Move) translates both cloud vertices and landing point by (+5, +7)
+    let moved_all = apply_grip_drag(MarkupKind::RevCloudLeader, &ccw_params, 4, [15.0, 13.0]);
+    assert!((moved_all[3] - 35.0).abs() < 1e-9);
+    assert!((moved_all[4] - 22.0).abs() < 1e-9);
+    assert!((moved_all[5] - 5.0).abs() < 1e-9);
+    assert!((moved_all[6] - 7.0).abs() < 1e-9);
+    assert!((moved_all[7] - 25.0).abs() < 1e-9);
+    assert!((moved_all[8] - 7.0).abs() < 1e-9);
+
+    // Grip drag 5 (Landing) moves landing point only
+    let moved_land = apply_grip_drag(MarkupKind::RevCloudLeader, &ccw_params, 5, [42.0, 25.0]);
+    assert_eq!(moved_land[3], 42.0);
+    assert_eq!(moved_land[4], 25.0);
+    assert_eq!(moved_land[5], 0.0);
+    assert_eq!(moved_land[6], 0.0);
+
+    // Invalid arity (len == 10 or len == 12) is rejected cleanly.
+    assert!(!tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &[4.0, 2.0, 5.0, 0.0, 0.0, 10.0, 0.0, 10.0, 10.0, 0.0],
+        &mut t_ccw
+    ));
+}
+
+#[test]
+fn rev_cloud_rejects_degenerate_zero_line_inputs_and_attaches_leader_to_resampled_perimeter() {
+    let mut out = MarkupTessellation::default();
+
+    // Zero-width and zero-height RevCloudRect must return false with 0 lines and 0 grips.
+    assert!(!tessellate_markup(
+        MarkupKind::RevCloudRect,
+        &[4.0, 10.0, 0.0, 10.0, 20.0],
+        &mut out
+    ));
+    assert!(out.lines.is_empty() && out.grips.is_empty());
+    assert!(!tessellate_markup(
+        MarkupKind::RevCloudRect,
+        &[4.0, 0.0, 5.0, 20.0, 5.0],
+        &mut out
+    ));
+    assert!(out.lines.is_empty() && out.grips.is_empty());
+
+    // Collapsed 2-unique-point RevCloudPoly must return false with 0 lines and 0 grips.
+    assert!(!tessellate_markup(
+        MarkupKind::RevCloudPoly,
+        &[4.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0],
+        &mut out
+    ));
+    assert!(out.lines.is_empty() && out.grips.is_empty());
+
+    // Collapsed 9-param zero-width RevCloudLeader and 11-param collapsed RevCloudLeader return false.
+    assert!(!tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &[4.0, 2.0, 5.0, 10.0, 0.0, 10.0, 20.0, 30.0, 15.0],
+        &mut out
+    ));
+    assert!(out.lines.is_empty() && out.grips.is_empty());
+    assert!(!tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &[4.0, 2.0, 5.0, 30.0, 15.0, 0.0, 0.0, 10.0, 0.0, 10.0, 0.0],
+        &mut out
+    ));
+    assert!(out.lines.is_empty() && out.grips.is_empty());
+
+    // Dense freehand RevCloudLeader: leader attachment must lie on the resampled cloud perimeter
+    // (tested via a dense loop with a tiny narrow spike removed by arc-length resampling:
+    // the leader attaches to the resampled chord instead of floating at the discarded spike tip).
+    let mut dense = vec![12.0, 2.0, 5.0, 60.0, 10.0];
+    // 20-point dense square [0, 20] x [0, 20] with a tiny 1-unit spike at (25, 10) whose
+    // two legs are < 2 units each so resampling smooths across it.
+    let loop_pts = [
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [8.0, 0.0],
+        [12.0, 0.0],
+        [16.0, 0.0],
+        [20.0, 0.0],
+        [20.0, 4.0],
+        [20.0, 8.0],
+        [20.0, 9.5],
+        [23.0, 10.0],
+        [20.0, 10.5],
+        [20.0, 12.0],
+        [20.0, 16.0],
+        [20.0, 20.0],
+        [16.0, 20.0],
+        [12.0, 20.0],
+        [8.0, 20.0],
+        [4.0, 20.0],
+        [0.0, 20.0],
+        [0.0, 15.0],
+        [0.0, 10.0],
+        [0.0, 5.0],
+    ];
+    for p in loop_pts {
+        dense.push(p[0]);
+        dense.push(p[1]);
+    }
+    assert!(tessellate_markup(
+        MarkupKind::RevCloudLeader,
+        &dense,
+        &mut out
+    ));
+    // Second-to-last segment is leader (attach -> land), last segment is shoulder (land -> land+dx).
+    let n = out.lines.len();
+    assert!(n >= 8);
+    let attach = [out.lines[n - 8], out.lines[n - 7]];
+    let land = [out.lines[n - 6], out.lines[n - 5]];
+    assert!((land[0] - 60.0).abs() < 1e-9 && (land[1] - 10.0).abs() < 1e-9);
+    // The discarded spike tip at x=23.0 was smoothed out by resampling; attach.x must be < 22.0
+    // (on the rendered resampled perimeter, not floating out at x=23.0).
+    assert!(
+        attach[0] < 22.0,
+        "leader attach should meet resampled cloud perimeter (not discarded spike x=23.0), got attach={attach:?}"
+    );
+}
+
+#[test]
+fn plain_text_borderless_emits_zero_lines_and_fills_while_preserving_hit_and_grips() {
+    let params = [512_000.0, 3_450_000.0, 512_040.0, 3_450_016.0, 0.0];
+    let mut out = MarkupTessellation::default();
+    assert!(tessellate_markup(MarkupKind::Text, &params, &mut out));
+    assert_eq!(
+        out.lines.len(),
+        0,
+        "borderless text must emit 0 border lines"
+    );
+    assert_eq!(
+        out.fills.len(),
+        0,
+        "borderless text must emit 0 fill triangles"
+    );
+    assert_eq!(out.grips.len(), 3 * 4, "borderless text must keep 3 grips");
+
+    // WASM engine matches native
+    let mut engine = WasmMarkupEngine::new();
+    assert!(engine.tessellate(MarkupKind::Text as u8, &params));
+    assert!(engine.take_lines().is_empty());
+    assert!(engine.take_fills().is_empty());
+    assert_eq!(engine.take_grips().len(), 3 * 4);
+
+    // Interior box hit-test works even with 0 lines and 0 fills
+    assert_eq!(
+        hit_test_markup(MarkupKind::Text, &params, [512_010.0, 3_450_008.0], 0.5),
+        Some(MarkupHit::Body { dist: 0.0 })
+    );
+    // Corner & move grips hit cleanly
+    assert!(matches!(
+        hit_test_markup(MarkupKind::Text, &params, [512_000.0, 3_450_000.0], 0.5),
+        Some(MarkupHit::Grip { grip_id: 0, .. })
+    ));
+    assert!(matches!(
+        hit_test_markup(MarkupKind::Text, &params, [512_020.0, 3_450_008.0], 0.5),
+        Some(MarkupHit::Grip { grip_id: 2, .. })
+    ));
+    // Grip drag preserves params[4] == 0.0
+    let moved = apply_grip_drag(MarkupKind::Text, &params, 2, [512_030.0, 3_450_018.0]);
+    assert_eq!(moved[4], 0.0);
+    assert!((moved[0] - 512_010.0).abs() < 1e-9);
+    assert!((moved[1] - 3_450_010.0).abs() < 1e-9);
+
+    // Historical bordered text (params[4] != 0.0) stays backward-compatible
+    let bordered = [0.0, 0.0, 20.0, 10.0, 1.0];
+    assert!(tessellate_markup(MarkupKind::Text, &bordered, &mut out));
+    assert_eq!(out.lines.len(), 4 * 4);
+    assert_eq!(out.fills.len(), 2 * 6);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn prop_dense_freehand_closed_cloud_cw_ccw_bulge_outward_equivalently(
+        cx in -500.0f64..500.0,
+        cy in -500.0f64..500.0,
+        r in 20.0f64..120.0,
+        chord in 6.0f64..20.0,
+    ) {
+        let count = 36usize;
+        let mut ccw = Vec::with_capacity(1 + count * 2);
+        let mut cw = Vec::with_capacity(1 + count * 2);
+        ccw.push(chord);
+        cw.push(chord);
+        for i in 0..count {
+            let ang = core::f64::consts::TAU * (i as f64) / (count as f64);
+            ccw.push(cx + r * ang.cos());
+            ccw.push(cy + r * ang.sin());
+        }
+        for i in (0..count).rev() {
+            let ang = core::f64::consts::TAU * (i as f64) / (count as f64);
+            cw.push(cx + r * ang.cos());
+            cw.push(cy + r * ang.sin());
+        }
+        let mut t_ccw = MarkupTessellation::default();
+        let mut t_cw = MarkupTessellation::default();
+        prop_assert!(tessellate_markup(MarkupKind::RevCloudPoly, &ccw, &mut t_ccw));
+        prop_assert!(tessellate_markup(MarkupKind::RevCloudPoly, &cw, &mut t_cw));
+        prop_assert_eq!(t_ccw.lines.len(), t_cw.lines.len());
+        let max_x_cw = t_cw.lines.as_chunks::<4>().0.iter().map(|s| s[0].max(s[2])).fold(f64::NEG_INFINITY, f64::max);
+        let min_x_cw = t_cw.lines.as_chunks::<4>().0.iter().map(|s| s[0].min(s[2])).fold(f64::INFINITY, f64::min);
+        let max_y_cw = t_cw.lines.as_chunks::<4>().0.iter().map(|s| s[1].max(s[3])).fold(f64::NEG_INFINITY, f64::max);
+        let min_y_cw = t_cw.lines.as_chunks::<4>().0.iter().map(|s| s[1].min(s[3])).fold(f64::INFINITY, f64::min);
+        prop_assert!(max_x_cw > cx + r);
+        prop_assert!(min_x_cw < cx - r);
+        prop_assert!(max_y_cw > cy + r);
+        prop_assert!(min_y_cw < cy - r);
+    }
+}

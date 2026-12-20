@@ -10,12 +10,14 @@ import {
   XCF_LYR0_RECORD_BYTES,
   XCF_MAX_DRAW_ORDER,
   XCF_MODE_COMPACT,
+  WasmMarkupEngine,
   computeXcfRawChecksumParts,
   ensureCoreInitialized,
 } from 'xcad-wasm-worker';
 import {
   MARKUP_KINDS,
   XCadSDK,
+  buildMarkupParams,
   type XCadAnnotationChangeEvent,
   type XCadAnnotationEnvelope,
 } from '../index.js';
@@ -953,6 +955,239 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       } finally {
         sdk2.destroy();
       }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('creates borderless plain text annotations (params[4]=0, 0 border lines, 0 fills) while preserving historical bordered deserialization', async () => {
+    const forcedBorderless = buildMarkupParams('text', [[10, 20]], {
+      worldUnitScale: 2,
+      bordered: true,
+    });
+    expect(forcedBorderless[4]).toBe(0);
+
+    const env = await setupSdk({ allowAnnotationModify: false, originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (ev) => events.push(ev));
+      env.sdk.annotations.textHooks.onInputText = (ctx) => {
+        ctx.setText('无框纯文字');
+      };
+      env.sdk.annotations.setActiveTool('text');
+      const p1 = env.sdk.getViewer().wcsToScreen(30, 40);
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+
+      expect(events.length).toBe(1);
+      const added = events[0]!.data;
+      expect(added.content.kind).toBe('text');
+      expect(added.content.params[4]).toBe(0);
+
+      const eng = new WasmMarkupEngine();
+      try {
+        // Newly created plain text must have 0 border lines and 0 fill triangles
+        expect(eng.tessellate(1, new Float64Array(added.content.params))).toBe(true);
+        expect(eng.take_lines().length).toBe(0);
+        expect(eng.take_fills().length).toBe(0);
+        expect(eng.take_grips().length).toBeGreaterThan(0);
+
+        // Historical bordered text (params[4] = 1) still tessellates compatibly
+        const histParams = [...added.content.params];
+        histParams[4] = 1;
+        expect(eng.tessellate(1, new Float64Array(histParams))).toBe(true);
+        expect(eng.take_lines().length).toBeGreaterThan(0);
+        expect(eng.take_fills().length).toBeGreaterThan(0);
+      } finally {
+        eng.free();
+      }
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('supports CW & CCW freehand rev-cloud-poly and rev-cloud-leader drag with outward bulge parity and preserves click-by-click modes', async () => {
+    // 1. Direct WASM open draft outward-bulge parity for CW vs CCW C-shaped drag strokes
+    const eng = new WasmMarkupEngine();
+    try {
+      const ccwOpen = new Float64Array([0, 0, 100, 0, 100, 80, 0, 80]);
+      const cwOpen = new Float64Array([0, 80, 100, 80, 100, 0, 0, 0]);
+      const ccwLines = eng.tessellate_rev_cloud_draft(14, ccwOpen, false);
+      const cwLines = eng.tessellate_rev_cloud_draft(14, cwOpen, false);
+      expect(ccwLines.length).toBeGreaterThan(20);
+      expect(cwLines.length).toBeGreaterThan(20);
+      const boundsOf = (seg: Float64Array) => {
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (let i = 0; i + 1 < seg.length; i += 2) {
+          if (seg[i]! < minX) minX = seg[i]!;
+          if (seg[i]! > maxX) maxX = seg[i]!;
+          if (seg[i + 1]! < minY) minY = seg[i + 1]!;
+          if (seg[i + 1]! > maxY) maxY = seg[i + 1]!;
+        }
+        return { minX, maxX, minY, maxY };
+      };
+      const bCcw = boundsOf(ccwLines);
+      const bCw = boundsOf(cwLines);
+      // Both open strokes must bulge strictly outward past y=0, x=100, y=80 (zero inward spikes!)
+      expect(bCcw.minY).toBeLessThan(-1);
+      expect(bCcw.maxX).toBeGreaterThan(101);
+      expect(bCcw.maxY).toBeGreaterThan(81);
+      expect(bCw.minY).toBeLessThan(-1);
+      expect(bCw.maxX).toBeGreaterThan(101);
+      expect(bCw.maxY).toBeGreaterThan(81);
+    } finally {
+      eng.free();
+    }
+
+    // 2. End-to-end XCadSDK freehand press-and-drag for CW & CCW rev-cloud-poly and rev-cloud-leader
+    const env = await setupSdk({ allowAnnotationModify: false, originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (ev) => events.push(ev));
+
+      const dragWorldLoop = (pts: Array<[number, number]>, pointerId: number) => {
+        const screens = pts.map(([x, y]) => env.sdk.getViewer().wcsToScreen(x, y));
+        env.canvas.dispatchEvent('pointerdown', {
+          clientX: screens[0]!.x,
+          clientY: screens[0]!.y,
+          pointerId,
+        });
+        for (let i = 1; i < screens.length; i += 1) {
+          env.canvas.dispatchEvent('pointermove', {
+            clientX: screens[i]!.x,
+            clientY: screens[i]!.y,
+            pointerId,
+          });
+        }
+        const last = screens[screens.length - 1]!;
+        env.canvas.dispatchEvent('pointerup', { clientX: last.x, clientY: last.y, pointerId });
+      };
+
+      const ccwLoop: Array<[number, number]> = [
+        [10, 10],
+        [45, 10],
+        [80, 10],
+        [80, 40],
+        [80, 70],
+        [45, 70],
+        [10, 70],
+        [10, 40],
+      ];
+      const cwLoop: Array<[number, number]> = [...ccwLoop].reverse();
+
+      env.sdk.annotations.setActiveTool('rev-cloud-poly');
+      dragWorldLoop(ccwLoop, 21);
+      dragWorldLoop(cwLoop, 22);
+      expect(events.length).toBe(2);
+      expect(events[0]!.data.content.kind).toBe('rev-cloud-poly');
+      expect(events[1]!.data.content.kind).toBe('rev-cloud-poly');
+
+      // Verify both CW and CCW closed clouds bulge outward beyond [10..80] x [10..70]
+      const checkEng = new WasmMarkupEngine();
+      try {
+        for (const ev of events) {
+          expect(checkEng.tessellate(5, new Float64Array(ev.data.content.params))).toBe(true);
+          const segs = checkEng.take_lines();
+          let minX = Infinity;
+          let maxX = -Infinity;
+          let minY = Infinity;
+          let maxY = -Infinity;
+          for (let i = 0; i + 1 < segs.length; i += 2) {
+            if (segs[i]! < minX) minX = segs[i]!;
+            if (segs[i]! > maxX) maxX = segs[i]!;
+            if (segs[i + 1]! < minY) minY = segs[i + 1]!;
+            if (segs[i + 1]! > maxY) maxY = segs[i + 1]!;
+          }
+          expect(minX).toBeLessThan(9.5);
+          expect(maxX).toBeGreaterThan(80.5);
+          expect(minY).toBeLessThan(9.5);
+          expect(maxY).toBeGreaterThan(70.5);
+        }
+      } finally {
+        checkEng.free();
+      }
+
+      // Freehand rev-cloud-leader: Stage 1 drag locks loop (0 emit), Escape cancels cleanly
+      env.sdk.annotations.reviewHooks.onInputText = (ctx) => ctx.setText('自由云线审图意见');
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      dragWorldLoop(cwLoop, 23);
+      expect(events.length).toBe(2);
+      env.doc.dispatchKey('Escape');
+      const landScr = env.sdk.getViewer().wcsToScreen(95, 85);
+      // After Escape, clicking should start a fresh 3-click rect instead of committing the cancelled loop
+      env.canvas.dispatchEvent('click', { clientX: landScr.x, clientY: landScr.y });
+      expect(events.length).toBe(2);
+
+      // Re-select tool & complete Stage 1 freehand CW drag + Stage 2 landing click -> params.length >= 11
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      dragWorldLoop(cwLoop, 24);
+      expect(events.length).toBe(2);
+      // Trailing browser click after drag must be suppressed; subsequent real click sets landing point
+      env.canvas.dispatchEvent('click', { clientX: landScr.x, clientY: landScr.y });
+      expect(events.length).toBe(2);
+      env.canvas.dispatchEvent('click', { clientX: landScr.x, clientY: landScr.y });
+      expect(events.length).toBe(3);
+      const leaderEv = events[2]!.data;
+      expect(leaderEv.content.kind).toBe('rev-cloud-leader');
+      expect(leaderEv.content.params.length).toBeGreaterThanOrEqual(11);
+      expect(leaderEv.content.text).toBe('自由云线审图意见');
+      expect(Math.abs(leaderEv.content.params[3]! - 95)).toBeLessThan(1.5);
+      expect(Math.abs(leaderEv.content.params[4]! - 85)).toBeLessThan(1.5);
+
+      // Escape during an active freehand cloudDrag suppresses the trailing click cleanly
+      env.sdk.annotations.setActiveTool('rev-cloud-poly');
+      const s0 = env.sdk.getViewer().wcsToScreen(15, 15);
+      const s1 = env.sdk.getViewer().wcsToScreen(60, 15);
+      const s2 = env.sdk.getViewer().wcsToScreen(60, 55);
+      env.canvas.dispatchEvent('pointerdown', { clientX: s0.x, clientY: s0.y, pointerId: 25 });
+      env.canvas.dispatchEvent('pointermove', { clientX: s1.x, clientY: s1.y, pointerId: 25 });
+      env.canvas.dispatchEvent('pointermove', { clientX: s2.x, clientY: s2.y, pointerId: 25 });
+      env.doc.dispatchKey('Escape');
+      env.canvas.dispatchEvent('pointerup', { clientX: s2.x, clientY: s2.y, pointerId: 25 });
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      expect(events.length).toBe(3);
+
+      // Left-shoulder vs right-shoulder rev-cloud-leader text alignment in renderOverlay
+      const overlayCanvas = env.stage.findAll((el) => el.className.includes('xcad-sdk-overlay'))[0]!;
+      const drawnLabels: Array<{ text: string; x: number; align: string }> = [];
+      const origGetCtx = overlayCanvas.getContext.bind(overlayCanvas);
+      overlayCanvas.getContext = (type: string) => {
+        const base = origGetCtx(type) as Record<string, unknown>;
+        if (type === '2d') {
+          base['fillText'] = (text: string, x: number) => {
+            drawnLabels.push({ text, x, align: String(base['textAlign'] ?? 'left') });
+          };
+        }
+        return base;
+      };
+      env.sdk.annotations.show([
+        {
+          localId: 'left-leader',
+          content: {
+            kind: 'rev-cloud-leader',
+            params: [14, 10, 24, 5, 40, 40, 20, 80, 20, 80, 60, 40, 60],
+            text: '左侧引出',
+          },
+        },
+        {
+          localId: 'right-leader',
+          content: {
+            kind: 'rev-cloud-leader',
+            params: [14, 10, 24, 95, 40, 40, 20, 80, 20, 80, 60, 40, 60],
+            text: '右侧引出',
+          },
+        },
+      ]);
+      const leftLbl = drawnLabels.find((l) => l.text === '左侧引出');
+      const rightLbl = drawnLabels.find((l) => l.text === '右侧引出');
+      const leftLandS = env.sdk.getViewer().wcsToScreen(5, 40);
+      const rightLandS = env.sdk.getViewer().wcsToScreen(95, 40);
+      expect(leftLbl?.align).toBe('right');
+      expect(leftLbl?.x).toBeCloseTo(leftLandS.x - 6, 3);
+      expect(rightLbl?.align).toBe('left');
+      expect(rightLbl?.x).toBeCloseTo(rightLandS.x + 6, 3);
     } finally {
       env.cleanup();
     }

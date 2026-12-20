@@ -139,7 +139,7 @@ function matchesActiveScene(
 }
 
 function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number, number, number, number] {
-  if (kind === 'rev-cloud-leader' && params.length >= 7) {
+  if (kind === 'rev-cloud-leader' && params.length >= 7 && params.length < 11) {
     return [
       Math.min(params[3]!, params[5]!),
       Math.min(params[4]!, params[6]!),
@@ -166,7 +166,7 @@ function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number
   } else if (kind === 'leader-arrow' || kind === 'leader-ortho') {
     skip = 2;
   } else if (kind === 'rev-cloud-leader') {
-    skip = 3;
+    skip = params.length >= 11 ? 5 : 3;
   }
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
@@ -234,6 +234,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private draftPoints: Array<[number, number]> = [];
   private draftCursor: [number, number] | null = null;
   private freehandPointerId: number | null = null;
+  private cloudDrag: { id: number; sx: number; sy: number; on: boolean; pts: Array<[number, number]> } | null = null;
+  private pendingCloudLoop: Array<[number, number]> | null = null;
   private gripPointerId: number | null = null;
   private suppressNextClick = false;
   private disposed = false;
@@ -291,6 +293,14 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this.getWasmEngine();
       this.deps.onRedraw();
     });
+  }
+
+  private resetDraft(): void {
+    this.draftPoints = [];
+    this.draftCursor = null;
+    this.freehandPointerId = null;
+    this.cloudDrag = null;
+    this.pendingCloudLoop = null;
   }
 
   private invalidatePendingFlows(): void {
@@ -366,8 +376,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this.byId.clear();
     this.selectedId = null;
     this.dragState = null;
-    this.draftPoints = [];
-    this.draftCursor = null;
+    this.resetDraft();
     this.popovers.hideCapsule();
     this.invalidatePendingFlows();
     this.deps.onRedraw();
@@ -406,9 +415,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   setActiveTool(kind: MarkupKind | null): void {
     if (kind !== null) markActiveSdkStage(this.deps.stageEl);
     this.activeTool = kind;
-    this.draftPoints = [];
-    this.draftCursor = null;
-    this.freehandPointerId = null;
+    this.suppressNextClick = false;
+    this.resetDraft();
     this.invalidatePendingFlows();
     this.deps.onActiveToolChange?.(kind);
     this.deps.onRedraw();
@@ -465,8 +473,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   }
 
   onLayoutChanged(): void {
-    this.draftPoints = [];
-    this.draftCursor = null;
+    this.resetDraft();
     this.selectedId = null;
     this.dragState = null;
     this.popovers.hideCapsule();
@@ -682,7 +689,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private handlePointerDown(ev: PointerEvent): void {
     if (this.disposed || ev.button !== 0) return;
-    const { world } = this.screenToWcs(ev);
+    this.suppressNextClick = false;
+    const { world, screen } = this.screenToWcs(ev);
 
     if (this.activeTool === 'freehand' || this.activeTool === 'highlighter') {
       ev.stopImmediatePropagation?.();
@@ -691,6 +699,17 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this.draftPoints = [world];
       this.draftCursor = world;
       this.deps.onRedraw();
+      return;
+    }
+
+    if (
+      (this.activeTool === 'rev-cloud-poly' ||
+        (this.activeTool === 'rev-cloud-leader' && !this.pendingCloudLoop)) &&
+      this.draftPoints.length === 0
+    ) {
+      ev.stopImmediatePropagation?.();
+      this.capturePointerSafe(ev.pointerId);
+      this.cloudDrag = { id: ev.pointerId, sx: screen[0], sy: screen[1], on: false, pts: [world] };
       return;
     }
 
@@ -717,7 +736,22 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private handlePointerMove(ev: PointerEvent): void {
     if (this.disposed) return;
-    const { world } = this.screenToWcs(ev);
+    const { world, screen } = this.screenToWcs(ev);
+
+    if (this.cloudDrag && ev.pointerId === this.cloudDrag.id) {
+      ev.stopImmediatePropagation?.();
+      const cd = this.cloudDrag;
+      if (!cd.on && Math.hypot(screen[0] - cd.sx, screen[1] - cd.sy) >= 5) cd.on = true;
+      if (cd.on) {
+        const last = cd.pts[cd.pts.length - 1];
+        if (!last || Math.hypot(world[0] - last[0], world[1] - last[1]) >= this.currentWorldScale() * 0.25) {
+          cd.pts.push(world);
+        }
+        this.draftCursor = world;
+        this.deps.onRedraw();
+      }
+      return;
+    }
 
     if (this.freehandPointerId !== null && ev.pointerId === this.freehandPointerId) {
       ev.stopImmediatePropagation?.();
@@ -748,7 +782,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
 
-    if (this.activeTool && this.draftPoints.length > 0) {
+    if (this.activeTool && (this.draftPoints.length > 0 || this.pendingCloudLoop)) {
       this.draftCursor = world;
       this.deps.onRedraw();
     }
@@ -756,6 +790,37 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private handlePointerUp(ev: PointerEvent): void {
     if (this.disposed) return;
+
+    if (this.cloudDrag && ev.pointerId === this.cloudDrag.id) {
+      ev.stopImmediatePropagation?.();
+      this.releasePointerSafe(ev.pointerId);
+      const cd = this.cloudDrag;
+      this.cloudDrag = null;
+      if (!cd.on) return;
+      this.suppressNextClick = true;
+      const { world } = this.screenToWcs(ev);
+      const last = cd.pts[cd.pts.length - 1];
+      if (!last || Math.hypot(world[0] - last[0], world[1] - last[1]) > 1e-6) cd.pts.push(world);
+      if (cd.pts.length >= 3) {
+        if (this.activeTool === 'rev-cloud-poly') {
+          this.draftCursor = null;
+          this.createEnvelopeAndEmit(
+            'rev-cloud-poly',
+            buildMarkupParams('rev-cloud-poly', cd.pts, { worldUnitScale: this.currentWorldScale() }),
+          );
+          return;
+        }
+        if (this.activeTool === 'rev-cloud-leader') {
+          this.pendingCloudLoop = cd.pts;
+          this.draftCursor = world;
+          this.deps.onRedraw();
+          return;
+        }
+      }
+      this.draftCursor = null;
+      this.deps.onRedraw();
+      return;
+    }
 
     if (this.freehandPointerId !== null && ev.pointerId === this.freehandPointerId) {
       ev.stopImmediatePropagation?.();
@@ -799,6 +864,14 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private handlePointerCancel(ev: PointerEvent): void {
     if (this.disposed) return;
+    if (this.cloudDrag && ev.pointerId === this.cloudDrag.id) {
+      ev.stopImmediatePropagation?.();
+      this.releasePointerSafe(ev.pointerId);
+      this.cloudDrag = null;
+      this.draftCursor = null;
+      this.deps.onRedraw();
+      return;
+    }
     if (this.freehandPointerId !== null && ev.pointerId === this.freehandPointerId) {
       ev.stopImmediatePropagation?.();
       this.releasePointerSafe(ev.pointerId);
@@ -861,6 +934,18 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     }
     if (kind === 'photo-pin') {
       this.triggerPhotoPinFlow(world, screen);
+      return;
+    }
+    if (kind === 'rev-cloud-leader' && this.pendingCloudLoop) {
+      const loop = this.pendingCloudLoop;
+      this.pendingCloudLoop = null;
+      this.draftCursor = null;
+      this.deps.onRedraw();
+      this.triggerReviewFlow(
+        buildMarkupParams('rev-cloud-leader', [...loop, world], { worldUnitScale: this.currentWorldScale() }),
+        world,
+        screen,
+      );
       return;
     }
 
@@ -928,9 +1013,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this.invalidatePendingFlows();
         return;
       }
-      if (this.draftPoints.length > 0) {
-        this.draftPoints = [];
-        this.draftCursor = null;
+      if (this.draftPoints.length > 0 || this.pendingCloudLoop || this.cloudDrag) {
+        if (this.cloudDrag) {
+          this.releasePointerSafe(this.cloudDrag.id);
+          if (this.cloudDrag.on) this.suppressNextClick = true;
+        }
+        this.resetDraft();
         this.deps.onRedraw();
         return;
       }
@@ -1145,6 +1233,48 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     });
   }
 
+  private strokeSegs(
+    ctx: CanvasRenderingContext2D,
+    segs: Float64Array,
+    color: string,
+    lw: number,
+    dashed: boolean,
+    alpha = 1,
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = alpha;
+    if (dashed) ctx.setLineDash([6, 4]);
+    ctx.beginPath();
+    for (let i = 0; i + 3 < segs.length; i += 4) {
+      const a = this.deps.viewer.wcsToScreen(segs[i]!, segs[i + 1]!);
+      const b = this.deps.viewer.wcsToScreen(segs[i + 2]!, segs[i + 3]!);
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawLabel(
+    ctx: CanvasRenderingContext2D,
+    color: string,
+    text: string,
+    x: number,
+    y: number,
+    align: CanvasTextAlign = 'left',
+  ): void {
+    ctx.save();
+    ctx.font = '500 13px sans-serif';
+    ctx.fillStyle = color;
+    ctx.textAlign = align;
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
+
   renderOverlay(ctx: CanvasRenderingContext2D): void {
     if (this.disposed) return;
     const active = this.deps.getActiveLayout();
@@ -1174,7 +1304,37 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       }
     }
 
-    if (this.activeTool && this.draftPoints.length > 0) {
+    if (this.cloudDrag?.on && this.cloudDrag.pts.length >= 2) {
+      const pts = this.draftCursor ? [...this.cloudDrag.pts, this.draftCursor] : this.cloudDrag.pts;
+      const flat = new Float64Array(pts.length * 2);
+      for (let i = 0; i < pts.length; i += 1) {
+        flat[i * 2] = pts[i]![0];
+        flat[i * 2 + 1] = pts[i]![1];
+      }
+      const lines = this.getWasmEngine()?.tessellate_rev_cloud_draft(this.currentWorldScale() * 1.4, flat, false);
+      if (lines && lines.length >= 4) {
+        this.strokeSegs(
+          ctx,
+          lines,
+          resolveColorHex(this.activeColor),
+          Math.max(1, Math.min(10, this.activeLineWidth)),
+          false,
+          0.88,
+        );
+      }
+    } else if (this.activeTool === 'rev-cloud-leader' && this.pendingCloudLoop) {
+      const k: MarkupKind = this.draftCursor ? 'rev-cloud-leader' : 'rev-cloud-poly';
+      const pts = this.draftCursor ? [...this.pendingCloudLoop, this.draftCursor] : this.pendingCloudLoop;
+      const params = buildMarkupParams(k, pts, { worldUnitScale: this.currentWorldScale() });
+      this.drawOne(ctx, k, params, this.tessellate(k, params), {
+        color: resolveColorHex(this.activeColor),
+        lineWidthPx: this.activeLineWidth,
+        text: '',
+        attachmentCount: 0,
+        isSelected: false,
+        isDraft: true,
+      });
+    } else if (this.activeTool && this.draftPoints.length > 0) {
       const pts = this.draftCursor ? [...this.draftPoints, this.draftCursor] : [...this.draftPoints];
       if (pts.length >= 2) {
         const params = buildMarkupParams(this.activeTool, pts, {
@@ -1242,45 +1402,38 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         ctx.restore();
       }
       if (tess.lines.length >= 4 && kind !== 'highlighter') {
-        ctx.save();
-        ctx.strokeStyle = opts.color;
-        ctx.lineWidth = lw;
-        ctx.lineJoin = 'round';
-        ctx.lineCap = 'round';
-        if (opts.isDraft) ctx.setLineDash([6, 4]);
-        ctx.beginPath();
-        for (let i = 0; i + 3 < tess.lines.length; i += 4) {
-          const a = this.deps.viewer.wcsToScreen(tess.lines[i]!, tess.lines[i + 1]!);
-          const b = this.deps.viewer.wcsToScreen(tess.lines[i + 2]!, tess.lines[i + 3]!);
-          ctx.moveTo(a.x, a.y);
-          ctx.lineTo(b.x, b.y);
-        }
-        ctx.stroke();
-        ctx.restore();
+        this.strokeSegs(ctx, tess.lines, opts.color, lw, opts.isDraft);
       }
     }
 
     if (kind === 'text' && params.length >= 4) {
       const tl = this.deps.viewer.wcsToScreen(Math.min(params[0]!, params[2]!), Math.max(params[1]!, params[3]!));
-      ctx.save();
-      ctx.font = '500 13px sans-serif';
-      ctx.fillStyle = opts.color;
-      ctx.fillText(opts.text || 'Text', tl.x + 4, tl.y + 14);
-      ctx.restore();
+      this.drawLabel(ctx, opts.color, opts.text || 'Text', tl.x + 4, tl.y + 14);
     } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6 && opts.text) {
       const land = this.deps.viewer.wcsToScreen(params[params.length - 2]!, params[params.length - 1]!);
-      ctx.save();
-      ctx.font = '500 13px sans-serif';
-      ctx.fillStyle = opts.color;
-      ctx.fillText(opts.text, land.x + 6, land.y - 4);
-      ctx.restore();
+      this.drawLabel(ctx, opts.color, opts.text, land.x + 6, land.y - 4);
     } else if (kind === 'rev-cloud-leader' && params.length >= 9 && opts.text) {
-      const land = this.deps.viewer.wcsToScreen(params[7]!, params[8]!);
-      ctx.save();
-      ctx.font = '500 13px sans-serif';
-      ctx.fillStyle = opts.color;
-      ctx.fillText(opts.text, land.x + 6, land.y - 4);
-      ctx.restore();
+      let cx: number;
+      let lx: number;
+      let ly: number;
+      if (params.length >= 11) {
+        lx = params[3]!;
+        ly = params[4]!;
+        let sumX = 0;
+        let n = 0;
+        for (let i = 5; i + 1 < params.length; i += 2) {
+          sumX += params[i]!;
+          n += 1;
+        }
+        cx = n > 0 ? sumX / n : lx;
+      } else {
+        cx = 0.5 * (params[3]! + params[5]!);
+        lx = params[7]!;
+        ly = params[8]!;
+      }
+      const dirX = lx >= cx ? 1 : -1;
+      const land = this.deps.viewer.wcsToScreen(lx, ly);
+      this.drawLabel(ctx, opts.color, opts.text, land.x + dirX * 6, land.y - 4, dirX >= 0 ? 'left' : 'right');
     } else if (kind === 'stamp' && params.length >= 5) {
       const c = this.deps.viewer.wcsToScreen(params[0]!, params[1]!);
       const title =

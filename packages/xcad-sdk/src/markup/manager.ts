@@ -499,6 +499,16 @@ export class MarkupSessionManager {
     return { lines, fills, grips, bboxWcs };
   }
 
+  /** Tessellates an open or closed freehand rev-cloud draft path via WASM outward-normalized geometry. */
+  tessellateRevCloudDraft(
+    chordLen: number,
+    flatPts: Float64Array,
+    closed: boolean,
+  ): Float64Array | null {
+    const eng = this.tryEnsureEngine();
+    return eng ? eng.tessellate_rev_cloud_draft(chordLen, flatPts, closed) : null;
+  }
+
   /**
    * Hit-tests all visible annotations in `layoutName`.
    * Checks the currently selected annotation's Grips first, and honors optional `isPointInViewport`
