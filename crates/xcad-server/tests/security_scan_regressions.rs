@@ -442,14 +442,14 @@ async fn finding3_conversion_webhook_https_uses_tls13_only_and_x25519mlkem768_an
         "expected TLS 1.3 only (0x0304), got {versions:?}"
     );
     assert_eq!(
-        groups.first().copied(),
-        Some(0x11ec),
-        "expected X25519MLKEM768 (0x11ec) first in supported_groups, got {groups:?}"
+        groups,
+        vec![0x11ec, 0x001d, 0x0017, 0x0018],
+        "expected [X25519MLKEM768, X25519, secp256r1, secp384r1], got {groups:?}"
     );
     assert_eq!(
-        key_shares.first().copied(),
-        Some((0x11ec, 1216)),
-        "expected X25519MLKEM768 (0x11ec, 1216 B) first in key_share, got {key_shares:?}"
+        key_shares,
+        vec![(0x11ec, 1216), (0x001d, 32)],
+        "expected X25519MLKEM768 (1216 B) + reused X25519 (32 B) key shares, got {key_shares:?}"
     );
 
     // 2. Simulated TLS 1.2 ServerHello downgrade attempt MUST be rejected by webhook client.
@@ -491,4 +491,640 @@ async fn finding3_conversion_webhook_https_uses_tls13_only_and_x25519mlkem768_an
         "expected TLS handshake rejection for TLS 1.2 ServerHello, got {err:?}"
     );
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn carbon1_dns_rebinding_host_header_validation_blocks_attacker_host_in_open_and_loopback_mode(
+) {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Open;
+    cfg.listen_addr = Some("127.0.0.1:8090".parse().unwrap());
+    cfg.cors_allowed_origins = vec!["http://127.0.0.1:5173".to_string()];
+    cfg.allowed_hosts = vec!["cad-dev.internal:8090".to_string()];
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    // 1. DNS rebinding read (GET) with attacker Host + Origin MUST be rejected with 403 forbidden_host.
+    let rebind_get = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "rebind.attacker.example:8090")
+                .header(header::ORIGIN, "http://rebind.attacker.example:8090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebind_get.status(), StatusCode::FORBIDDEN);
+    let err: Value =
+        serde_json::from_slice(&to_bytes(rebind_get.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(err["error"], "forbidden_host");
+
+    // 2. DNS rebinding mutation (POST) with attacker Host == Origin MUST be rejected with 403.
+    let bnd = "rebind_post";
+    let mp = build_multipart_conversion(bnd, "");
+    let rebind_post = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "rebind.attacker.example:8090")
+                .header(header::ORIGIN, "http://rebind.attacker.example:8090")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebind_post.status(), StatusCode::FORBIDDEN);
+
+    // 3. DNS rebinding WebSocket upgrade MUST be rejected with 403.
+    let rebind_ws = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/ws/v1/collab")
+                .header(header::HOST, "rebind.attacker.example:8090")
+                .header(header::ORIGIN, "http://rebind.attacker.example:8090")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rebind_ws.status(), StatusCode::FORBIDDEN);
+
+    // 4. Loopback host with wrong port or spoofed suffix (localhost.attacker.example) MUST be rejected.
+    for bad_host in ["127.0.0.1:9999", "localhost.attacker.example:8090"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings")
+                    .header(header::HOST, bad_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Host '{bad_host}' must be rejected"
+        );
+    }
+
+    // 5. Valid loopback hosts on bound port, allowlisted origin authority, and XCAD_ALLOWED_HOSTS succeed.
+    for ok_host in [
+        "127.0.0.1:8090",
+        "localhost:8090",
+        "[::1]:8090",
+        "127.0.0.1:5173",
+        "cad-dev.internal:8090",
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings")
+                    .header(header::HOST, ok_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "Host '{ok_host}' must be allowed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn carbon2_scheme_aware_same_origin_blocks_http_to_https_bypass_and_sec_fetch_site() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Open;
+    cfg.public_origin = Some("https://cad.example.com".to_string());
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    let bnd = "scheme_bnd";
+    let mp = build_multipart_conversion(bnd, "");
+
+    // 1. Cross-scheme Origin http://cad.example.com against https://cad.example.com (via X-Forwarded-Proto)
+    //    MUST be rejected with 403 forbidden_origin.
+    let cross_scheme_xfp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.example.com")
+                .header("X-Forwarded-Proto", "https")
+                .header(header::ORIGIN, "http://cad.example.com")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_scheme_xfp.status(), StatusCode::FORBIDDEN);
+
+    // 2. Even without X-Forwarded-Proto, public_origin=https://cad.example.com rejects http:// Origin.
+    let cross_scheme_pub = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.example.com")
+                .header(header::ORIGIN, "http://cad.example.com")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_scheme_pub.status(), StatusCode::FORBIDDEN);
+
+    // 3. Sec-Fetch-Site: same-site (non-same-origin) rejects even matching host/scheme if not in allowlist.
+    let same_site_rejected = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.example.com")
+                .header("X-Forwarded-Proto", "https")
+                .header("Sec-Fetch-Site", "same-site")
+                .header(header::ORIGIN, "https://cad.example.com")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same_site_rejected.status(), StatusCode::FORBIDDEN);
+
+    // 4. Legitimate same-origin HTTPS request (Origin https://cad.example.com + Host + Sec-Fetch-Site: same-origin) succeeds!
+    let valid_https = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.example.com")
+                .header("X-Forwarded-Proto", "https")
+                .header("Sec-Fetch-Site", "same-origin")
+                .header(header::ORIGIN, "https://cad.example.com")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(valid_https.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn carbon3_ssrf_blocks_ipv6_translation_tunnels_special_ranges_and_cloud_imds_in_tier1() {
+    let tmp = TempDir::new().unwrap();
+    // 1. Default policy rejects IPv6 translation/tunnel/doc ranges and IPv4 special ranges.
+    let app_default = build_app_router_with_config(ServerConfig::new(tmp.path())).unwrap();
+    for url in [
+        "http://[64:ff9b:1::10.0.0.1]/hook",
+        "http://[::ffff:0:127.0.0.1]/hook",
+        "http://[2002:7f00:0001::1]/hook",
+        "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/hook",
+        "http://[2001:db8::1]/hook",
+        "http://[3fff::1]/hook",
+        "http://198.18.0.1/hook",
+        "http://192.0.0.1/hook",
+    ] {
+        let bnd = "c3_def";
+        let body = build_multipart_conversion(bnd, url);
+        let resp = app_default
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/openapi/v1/conversions")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={bnd}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{url}");
+        let err: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(err["error"], "ssrf_blocked", "{url}");
+    }
+
+    // 2. Even with allow_private_notify=true, Tier 1 cloud IMDS (fd00:ec2::254 & 100.100.100.200)
+    //    MUST remain permanently blocked!
+    let mut cfg_opt_in = ServerConfig::new(tmp.path());
+    cfg_opt_in.ssrf_policy = SsrfPolicy::from_env_values(Some("1"), None);
+    let app_opt_in = build_app_router_with_config(cfg_opt_in).unwrap();
+    for imds_url in [
+        "http://[fd00:ec2::254]/latest/meta-data/",
+        "http://100.100.100.200/latest/meta-data/",
+        "http://[::ffff:0:169.254.169.254]/latest/meta-data/",
+        "http://[2002:a9fe:a9fe::1]/latest/meta-data/",
+    ] {
+        let bnd = "c3_imds";
+        let body = build_multipart_conversion(bnd, imds_url);
+        let resp = app_opt_in
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/openapi/v1/conversions")
+                    .header(
+                        header::CONTENT_TYPE,
+                        format!("multipart/form-data; boundary={bnd}"),
+                    )
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{imds_url}");
+        let err: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        assert_eq!(err["error"], "ssrf_blocked", "{imds_url}");
+    }
+}
+
+#[tokio::test]
+async fn carbon4_head_on_openapi_and_signed_artifacts_and_scoped_wildcard_cors() {
+    let tmp = TempDir::new().unwrap();
+    let secret = b"carbon4-bearer-secret-32-bytes-ok".to_vec();
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    // 1. HEAD /openapi/v1/openapi.json without Authorization MUST succeed (200 OK).
+    let head_spec = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri("/openapi/v1/openapi.json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_spec.status(), StatusCode::OK);
+
+    // 2. Submit a conversion job and wait for signed artifact URL.
+    let reviewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "u-rev".to_string(),
+            display_name: "Reviewer".to_string(),
+            role: UserRole::Reviewer,
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        now_unix_secs() + 3600,
+    )
+    .unwrap();
+    let bnd = "c4_conv";
+    let body = build_multipart_conversion(bnd, "");
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/conversions")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::ACCEPTED);
+    let created_json: Value =
+        serde_json::from_slice(&to_bytes(created.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let job_id = created_json["jobId"].as_str().unwrap().to_string();
+
+    let mut signed_url = String::new();
+    for _ in 0..100 {
+        let poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/openapi/v1/conversions/{job_id}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let j: Value =
+            serde_json::from_slice(&to_bytes(poll.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        if j["status"] == "succeeded" {
+            signed_url = j["artifacts"][0]["xcfUrl"].as_str().unwrap().to_string();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(signed_url.contains("?exp=") && signed_url.contains("&sig="));
+    let unsigned_url = signed_url.split('?').next().unwrap();
+
+    // 3. Unsigned HEAD without Authorization MUST return 401 and MUST NOT emit wildcard ACAO: *.
+    let head_unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(unsigned_url)
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_unauth.status(), StatusCode::UNAUTHORIZED);
+    assert!(head_unauth
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 4. Unsigned GET with Bearer header from disallowed origin MUST NOT emit wildcard ACAO: *.
+    let get_unsigned_evil = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(unsigned_url)
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_unsigned_evil.status(), StatusCode::OK);
+    assert!(get_unsigned_evil
+        .headers()
+        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .is_none());
+
+    // 5. Capability-signed HEAD MUST succeed (200 OK) and emit wildcard ACAO: * + Accept-Ranges: bytes.
+    let head_signed = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::HEAD)
+                .uri(&signed_url)
+                .header(header::ORIGIN, "https://any-host.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(head_signed.status(), StatusCode::OK);
+    assert_eq!(
+        head_signed
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok()),
+        Some("*")
+    );
+    assert_eq!(
+        head_signed
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+}
+
+#[test]
+fn carbon5_sanitize_embed_allowed_origins_handles_uppercase_scheme_and_canonicalizes() {
+    let sanitized = xcad_server::static_host::sanitize_embed_allowed_origins(&[
+        "HTTPS://Portal.Example.COM:443/".to_string(),
+        "https://portal.example.com".to_string(),
+        "HTTP://LocalHost:80".to_string(),
+        "HTTP://[::1]:5173".to_string(),
+    ]);
+    assert_eq!(
+        sanitized,
+        vec![
+            "https://portal.example.com".to_string(),
+            "http://localhost".to_string(),
+            "http://[::1]:5173".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn carbon6_webhook_does_not_replay_post_on_303_and_blocks_https_downgrade() {
+    // 1. 303 See Other must NOT follow and replay JSON POST body to the Location target.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = target_listener.local_addr().unwrap();
+
+    let server_task = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = sock.read(&mut buf).await;
+        let resp = format!(
+            "HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:{}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            target_addr.port()
+        );
+        let _ = sock.write_all(resp.as_bytes()).await;
+    });
+
+    let policy = SsrfPolicy {
+        allowed_hosts: vec!["127.0.0.1".to_string()],
+        timeout: Duration::from_secs(3),
+        ..SsrfPolicy::default()
+    };
+    let status = post_json_webhook(
+        &format!("http://127.0.0.1:{}/hook", addr.port()),
+        b"{\"secretUrl\":\"?exp=1&sig=abc\"}",
+        &policy,
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, 303);
+    // Target listener must NOT receive any connection.
+    let leaked = tokio::time::timeout(Duration::from_millis(150), target_listener.accept()).await;
+    assert!(leaked.is_err(), "303 See Other must not replay POST body");
+    let _ = server_task.await;
+
+    // 2. HTTPS -> HTTP redirect downgrade is permanently blocked.
+    let https_url = xcad_server::ssrf::ParsedHttpUrl::parse("https://hook.example.com/v1").unwrap();
+    assert!(matches!(
+        https_url.resolve_redirect("http://hook.example.com/v2"),
+        Err(SsrfError::Blocked(_))
+    ));
+}
+
+#[tokio::test]
+async fn carbon7_allowed_hosts_host_port_pinning_restricts_ports_on_conversion_webhook() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.ssrf_policy = SsrfPolicy::from_env_values(None, Some("127.0.0.1:8095"));
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    // Non-allowlisted port 6379 on 127.0.0.1 MUST be blocked.
+    let bnd = "c7_port";
+    let blocked_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/conversions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(build_multipart_conversion(
+                    bnd,
+                    "http://127.0.0.1:6379/hook",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(blocked_resp.status(), StatusCode::BAD_REQUEST);
+    let err: Value =
+        serde_json::from_slice(&to_bytes(blocked_resp.into_body(), 64 * 1024).await.unwrap())
+            .unwrap();
+    assert_eq!(err["error"], "ssrf_blocked");
+
+    // Allowlisted port 8095 on 127.0.0.1 is accepted.
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/openapi/v1/conversions")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(build_multipart_conversion(
+                    bnd,
+                    "http://127.0.0.1:8095/hook",
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), StatusCode::ACCEPTED);
+}
+
+#[tokio::test]
+async fn carbon9_timing_allow_origin_scoped_on_cross_origin_and_cross_site_requests() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.cors_allowed_origins = vec!["https://trusted-app.example.com".to_string()];
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    // Upload a drawing to obtain an XCF route that emits Server-Timing.
+    let bnd = "c9_tao";
+    let up = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(build_multipart_conversion(bnd, "")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let detail: Value =
+        serde_json::from_slice(&to_bytes(up.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    let xcf_url = detail["layouts"][0]["xcfUrl"].as_str().unwrap().to_string();
+
+    // 1. Disallowed cross-origin fetch MUST NOT receive Timing-Allow-Origin.
+    let evil_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&xcf_url)
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_resp.status(), StatusCode::OK);
+    assert!(evil_resp.headers().get("server-timing").is_some());
+    assert!(evil_resp.headers().get("timing-allow-origin").is_none());
+
+    // 2. Cross-site no-cors fetch (Sec-Fetch-Site: cross-site without Origin) MUST NOT receive Timing-Allow-Origin.
+    let nocors_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&xcf_url)
+                .header("Sec-Fetch-Site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(nocors_resp.status(), StatusCode::OK);
+    assert!(nocors_resp.headers().get("timing-allow-origin").is_none());
+
+    // 3. Allowlisted origin receives exact reflected Timing-Allow-Origin.
+    let trusted_resp = app
+        .oneshot(
+            Request::builder()
+                .uri(&xcf_url)
+                .header(header::ORIGIN, "https://trusted-app.example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(trusted_resp.status(), StatusCode::OK);
+    assert_eq!(
+        trusted_resp
+            .headers()
+            .get("timing-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://trusted-app.example.com")
+    );
 }

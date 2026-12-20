@@ -124,6 +124,13 @@ pub struct ServerConfig {
     /// Explicit web origins permitted to make cross-origin API/WebSocket requests (`XCAD_CORS_ALLOWED_ORIGINS`).
     /// Merged with `embed_allowed_origins`. Empty by default (denies cross-origin API reads/mutations).
     pub cors_allowed_origins: Vec<String>,
+    /// Optional explicit `Host` header allowlist (`XCAD_ALLOWED_HOSTS`, comma-separated `host` or `host:port`).
+    pub allowed_hosts: Vec<String>,
+    /// Optional canonical public origin (`XCAD_PUBLIC_ORIGIN`, e.g. `https://cad.example.com`)
+    /// used for reverse-proxy scheme matching and `Host` validation.
+    pub public_origin: Option<String>,
+    /// Bound local listener socket address (populated by `main.rs` after `TcpListener::bind`).
+    pub listen_addr: Option<std::net::SocketAddr>,
     /// Optional static frontend bundle directory (`XCAD_STATIC_DIR` or `./web-dist`, `S-01`).
     pub static_dir: Option<PathBuf>,
     /// Optional explicit path to single-file standalone `XCadSDK.js` UMD bundle (`XCAD_SDK_UMD_PATH`).
@@ -148,6 +155,9 @@ impl ServerConfig {
             watermark_force: false,
             embed_allowed_origins: Vec::new(),
             cors_allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+            public_origin: None,
+            listen_addr: None,
             static_dir: None,
             sdk_umd_path: None,
             ssrf_policy: ssrf::SsrfPolicy::default(),
@@ -268,6 +278,9 @@ pub struct AppState {
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
     pub cors_allowed_origins: Arc<Vec<String>>,
+    pub allowed_hosts: Arc<Vec<String>>,
+    pub public_origin: Option<Arc<String>>,
+    pub listen_addr: Option<std::net::SocketAddr>,
     pub static_root: Option<Arc<PathBuf>>,
     pub sdk_umd_path: Option<Arc<PathBuf>>,
     pub ssrf_policy: Arc<ssrf::SsrfPolicy>,
@@ -296,6 +309,21 @@ impl AppState {
         combined_cors_origins.extend(embed_allowed_origins.iter().cloned());
         let cors_allowed_origins =
             static_host::sanitize_embed_allowed_origins(&combined_cors_origins);
+        let allowed_hosts: Vec<String> = config
+            .allowed_hosts
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| parse_host_header_strict(h).is_some())
+            .collect();
+        let public_origin = config
+            .public_origin
+            .as_ref()
+            .and_then(|o| {
+                static_host::sanitize_embed_allowed_origins(std::slice::from_ref(o))
+                    .into_iter()
+                    .next()
+            })
+            .map(Arc::new);
         let static_root = match config.static_dir {
             Some(dir) if dir.is_dir() => std::fs::canonicalize(&dir).ok().map(Arc::new),
             _ => None,
@@ -316,6 +344,9 @@ impl AppState {
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(embed_allowed_origins),
             cors_allowed_origins: Arc::new(cors_allowed_origins),
+            allowed_hosts: Arc::new(allowed_hosts),
+            public_origin,
+            listen_addr: config.listen_addr,
             static_root,
             sdk_umd_path,
             ssrf_policy: Arc::new(config.ssrf_policy),
@@ -1238,15 +1269,18 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
     }
 
     // Strictly scope auth interception to `/api/v1/*` (exempt `/api/v1/health` and `/api/v1/embed/config`)
-    // and `/openapi/v1/*` (exempt `GET /openapi/v1/openapi.json` and `GET /openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`,
-    // which performs dual Bearer-header / `?exp=&sig=` HMAC verification inside its handler).
+    // and `/openapi/v1/*` (exempt `GET`/`HEAD` `/openapi/v1/openapi.json` and `GET`/`HEAD`
+    // `/openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`, which performs dual Bearer-header /
+    // `?exp=&sig=` HMAC verification inside its handler).
     // `/ws/v1/collab`, `/healthz`, and static routes pass through untouched.
     let requires_api_auth = (path.starts_with("/api/v1/")
         && path != "/api/v1/health"
         && path != "/api/v1/embed/config")
         || (path.starts_with("/openapi/v1/")
-            && !(method == Method::GET && path == "/openapi/v1/openapi.json")
-            && !(method == Method::GET && conversions::is_conversion_artifact_download_path(path)));
+            && !(matches!(*method, Method::GET | Method::HEAD)
+                && path == "/openapi/v1/openapi.json")
+            && !(matches!(*method, Method::GET | Method::HEAD)
+                && conversions::is_conversion_artifact_download_path(path)));
     if !requires_api_auth {
         return next.run(req).await;
     }
@@ -1265,14 +1299,16 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
     next.run(req).await
 }
 
-fn parse_origin_authority(origin: &str) -> Option<(&str, &str, u16)> {
+fn parse_origin_authority(origin: &str) -> Option<(&'static str, &str, u16)> {
     let trimmed = origin.trim().trim_end_matches('/');
-    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-        ("https", 443u16, r)
-    } else {
-        let r = trimmed.strip_prefix("http://")?;
-        ("http", 80u16, r)
-    };
+    let (scheme, default_port, rest) =
+        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+            ("https", 443u16, &trimmed[8..])
+        } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            ("http", 80u16, &trimmed[7..])
+        } else {
+            return None;
+        };
     if rest.is_empty()
         || rest.contains('/')
         || rest.contains('?')
@@ -1282,30 +1318,38 @@ fn parse_origin_authority(origin: &str) -> Option<(&str, &str, u16)> {
     {
         return None;
     }
-    let (host, port) = parse_host_and_port(rest, default_port)?;
-    Some((scheme, host, port))
+    let (host, port_opt) = parse_host_header_strict(rest)?;
+    Some((scheme, host, port_opt.unwrap_or(default_port)))
 }
 
-fn parse_host_and_port(authority: &str, default_port: u16) -> Option<(&str, u16)> {
+fn parse_host_header_strict(authority: &str) -> Option<(&str, Option<u16>)> {
     let trimmed = authority.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b';' | b',')
+        })
+    {
         return None;
     }
     if let Some(after_open) = trimmed.strip_prefix('[') {
         let (ipv6_host, rest) = after_open.split_once(']')?;
-        if ipv6_host.is_empty() {
+        if ipv6_host.is_empty()
+            || !ipv6_host
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        {
             return None;
         }
-        let port = if rest.is_empty() {
-            default_port
+        let port_opt = if rest.is_empty() {
+            None
         } else {
             let p = rest.strip_prefix(':')?.parse::<u16>().ok()?;
             if p == 0 {
                 return None;
             }
-            p
+            Some(p)
         };
-        return Some((ipv6_host, port));
+        return Some((ipv6_host, port_opt));
     }
     if let Some((h, p_str)) = trimmed.rsplit_once(':') {
         if h.is_empty() || h.contains(':') {
@@ -1315,21 +1359,165 @@ fn parse_host_and_port(authority: &str, default_port: u16) -> Option<(&str, u16)
         if p == 0 {
             return None;
         }
-        Some((h, p))
+        Some((h, Some(p)))
     } else {
-        Some((trimmed, default_port))
+        Some((trimmed, None))
     }
 }
 
-fn is_origin_same_as_host(origin: &str, host_header: &str) -> bool {
-    let Some((scheme, orig_host, orig_port)) = parse_origin_authority(origin) else {
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim_end_matches('.');
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn should_enforce_host_validation(state: &AppState) -> bool {
+    state.auth_mode == AuthMode::Open
+        || state.listen_addr.is_some_and(|a| a.ip().is_loopback())
+        || !state.allowed_hosts.is_empty()
+}
+
+fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
+    let Some((req_host, req_port_opt)) = parse_host_header_strict(host_header) else {
         return false;
     };
-    let default_port = if scheme == "https" { 443 } else { 80 };
-    let Some((req_host, req_port)) = parse_host_and_port(host_header, default_port) else {
+
+    // 1. Loopback authorities (localhost, 127.0.0.0/8, [::1]), pinned to bound port when known.
+    if is_loopback_host(req_host) {
+        if let Some(bound) = state.listen_addr {
+            if bound.port() == 0
+                || req_port_opt == Some(bound.port())
+                || (req_port_opt.is_none() && matches!(bound.port(), 80 | 443))
+            {
+                return true;
+            }
+        } else {
+            return true;
+        }
+    }
+
+    // 2. Exact bound non-loopback listener IP + port (e.g. LAN interface).
+    if let Some(bound) = state.listen_addr {
+        if !bound.ip().is_loopback()
+            && !bound.ip().is_unspecified()
+            && req_host.parse::<std::net::IpAddr>().ok() == Some(bound.ip())
+            && (bound.port() == 0
+                || req_port_opt == Some(bound.port())
+                || (req_port_opt.is_none() && matches!(bound.port(), 80 | 443)))
+        {
+            return true;
+        }
+    }
+
+    // 3. Authorities from configured CORS/embed origins and optional XCAD_PUBLIC_ORIGIN.
+    let origin_iter = state
+        .cors_allowed_origins
+        .iter()
+        .map(String::as_str)
+        .chain(state.public_origin.as_deref().map(String::as_str));
+    for origin in origin_iter {
+        if let Some((scheme, orig_host, orig_port)) = parse_origin_authority(origin) {
+            let default_port = if scheme == "https" { 443 } else { 80 };
+            if req_host.eq_ignore_ascii_case(orig_host)
+                && req_port_opt.unwrap_or(default_port) == orig_port
+            {
+                return true;
+            }
+        }
+    }
+
+    // 4. Explicit XCAD_ALLOWED_HOSTS entries (`host` or `host:port`).
+    for entry in state.allowed_hosts.iter() {
+        if let Some((entry_host, entry_port_opt)) = parse_host_header_strict(entry) {
+            if req_host.eq_ignore_ascii_case(entry_host)
+                && entry_port_opt.is_none_or(|p| req_port_opt == Some(p))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn effective_request_scheme(headers: &HeaderMap, state: &AppState) -> &'static str {
+    if let Some(proto_raw) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(first) = proto_raw.split(',').next() {
+            let norm = first.trim();
+            if norm.eq_ignore_ascii_case("https") {
+                return "https";
+            }
+            if norm.eq_ignore_ascii_case("http") {
+                return "http";
+            }
+        }
+    }
+    if let Some(fwd_raw) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
+        if let Some(first_elem) = fwd_raw.split(',').next() {
+            for param in first_elem.split(';') {
+                if let Some((k, v)) = param.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("proto") {
+                        let val = v.trim().trim_matches('"');
+                        if val.eq_ignore_ascii_case("https") {
+                            return "https";
+                        }
+                        if val.eq_ignore_ascii_case("http") {
+                            return "http";
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref pub_origin) = state.public_origin {
+        if let Some((scheme, _, _)) = parse_origin_authority(pub_origin) {
+            return scheme;
+        }
+    }
+    "http"
+}
+
+fn is_sec_fetch_site_cross_origin(headers: &HeaderMap) -> bool {
+    headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| {
+            let norm = raw.trim().to_ascii_lowercase();
+            norm != "same-origin" && norm != "none"
+        })
+}
+
+fn is_origin_same_as_request(headers: &HeaderMap, state: &AppState) -> bool {
+    let Some(origin_str) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    orig_host.eq_ignore_ascii_case(req_host) && orig_port == req_port
+    if is_sec_fetch_site_cross_origin(headers) {
+        return false;
+    }
+    let Some(host_header) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    if should_enforce_host_validation(state) && !is_host_header_allowed(host_header, state) {
+        return false;
+    }
+    let Some((orig_scheme, orig_host, orig_port)) = parse_origin_authority(origin_str) else {
+        return false;
+    };
+    let req_scheme = effective_request_scheme(headers, state);
+    if orig_scheme != req_scheme {
+        return false;
+    }
+    let req_default_port = if req_scheme == "https" { 443 } else { 80 };
+    let Some((req_host, req_port_opt)) = parse_host_header_strict(host_header) else {
+        return false;
+    };
+    orig_host.eq_ignore_ascii_case(req_host)
+        && orig_port == req_port_opt.unwrap_or(req_default_port)
 }
 
 fn find_allowed_cors_origin<'a>(
@@ -1351,30 +1539,69 @@ fn find_allowed_cors_origin<'a>(
     }
 }
 
-/// Returns `true` if the request has no `Origin` header, or if `Origin` is either same-origin
-/// with the `Host` header or explicitly listed in `allowed_origins`.
-pub(crate) fn is_request_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
-    let Some(origin_val) = headers.get(header::ORIGIN) else {
-        return true;
-    };
-    let Ok(origin_str) = origin_val.to_str() else {
-        return false;
-    };
-    if find_allowed_cors_origin(headers, allowed_origins).is_some() {
+/// Returns `true` if the request has no `Origin` header, or if `Origin` is either explicitly
+/// allowlisted or strictly same-origin (matching scheme, validated `Host`, port, and `Sec-Fetch-Site`).
+pub(crate) fn is_request_origin_allowed(headers: &HeaderMap, state: &AppState) -> bool {
+    if !headers.contains_key(header::ORIGIN) {
         return true;
     }
-    headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|host| is_origin_same_as_host(origin_str, host))
+    if find_allowed_cors_origin(headers, &state.cors_allowed_origins).is_some() {
+        return true;
+    }
+    is_origin_same_as_request(headers, state)
 }
 
-fn is_public_wildcard_cors_route(method: &Method, path: &str) -> bool {
+fn is_capability_signed_artifact_request(
+    state: &AppState,
+    path: &str,
+    query: Option<&str>,
+) -> bool {
+    let AuthMode::Bearer { ref secret } = state.auth_mode else {
+        return false;
+    };
+    let Some((job_id, artifact_id)) = conversions::parse_conversion_artifact_download_path(path)
+    else {
+        return false;
+    };
+    let Some(raw_query) = query else {
+        return false;
+    };
+    let mut exp_opt: Option<u64> = None;
+    let mut sig_opt: Option<&str> = None;
+    for pair in raw_query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "exp" {
+                exp_opt = v.parse::<u64>().ok();
+            } else if k == "sig" && !v.is_empty() {
+                sig_opt = Some(v);
+            }
+        }
+    }
+    let (Some(exp), Some(sig)) = (exp_opt, sig_opt) else {
+        return false;
+    };
+    crate::auth::verify_artifact_download_sig(
+        secret,
+        job_id,
+        artifact_id,
+        exp,
+        sig,
+        state.current_unix_secs(),
+    )
+    .is_ok()
+}
+
+fn is_public_wildcard_cors_route(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+) -> bool {
     matches!(
         path,
         "/healthz" | "/api/v1/health" | "/statics/XCadSDK.js" | "/openapi/v1/openapi.json"
     ) || (matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
-        && conversions::is_conversion_artifact_download_path(path))
+        && is_capability_signed_artifact_request(state, path, query))
 }
 
 fn append_vary_origin(headers: &mut HeaderMap) {
@@ -1410,18 +1637,44 @@ async fn public_health_cors_layer(req: Request, next: Next) -> Response {
 }
 
 async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    // 1. DNS rebinding protection: validate the Host header (when present) in open mode,
+    //    when bound to a loopback interface, or whenever XCAD_ALLOWED_HOSTS is configured.
+    if should_enforce_host_validation(&state) {
+        let host_opt = req
+            .headers()
+            .get(header::HOST)
+            .map(|v| v.to_str().ok())
+            .or_else(|| req.uri().authority().map(|a| Some(a.as_str())));
+        if let Some(host_res) = host_opt {
+            let allowed = host_res.is_some_and(|h| is_host_header_allowed(h, &state));
+            if !allowed {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": "forbidden_host",
+                        "message": "Request Host header is not permitted"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
     let method = req.method().clone();
     let is_layout_route = path.contains("/layouts/");
     let is_conversion_route = path.starts_with("/openapi/v1/conversions");
-    let is_public_wildcard = is_public_wildcard_cors_route(&method, &path);
+    let is_public_wildcard =
+        is_public_wildcard_cors_route(&state, &method, &path, query.as_deref());
     let has_origin_header = req.headers().contains_key(header::ORIGIN);
+    let is_cross_site_fetch = is_sec_fetch_site_cross_origin(req.headers());
     let has_cors_allowlist = !state.cors_allowed_origins.is_empty();
     let matched_allowlist_origin =
         find_allowed_cors_origin(req.headers(), &state.cors_allowed_origins).map(str::to_string);
 
-    // Block cross-origin browser CSRF mutations (e.g. simple multipart POSTs without preflight)
-    // and cross-site WebSocket upgrades from disallowed origins before reaching any route handler.
+    // 2. Block cross-origin browser CSRF mutations (e.g. simple multipart POSTs without preflight)
+    //    and cross-site WebSocket upgrades from disallowed origins before reaching any route handler.
     let is_state_changing = matches!(
         method,
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
@@ -1430,7 +1683,7 @@ async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> 
     let is_ws_route = path.starts_with("/ws/");
     if ((is_state_changing && is_api_route) || is_ws_route)
         && has_origin_header
-        && !is_request_origin_allowed(req.headers(), &state.cors_allowed_origins)
+        && !is_request_origin_allowed(req.headers(), &state)
     {
         let mut resp = (
             StatusCode::FORBIDDEN,
@@ -1458,7 +1711,15 @@ async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> 
     let has_server_timing = response.headers().contains_key("server-timing");
     let headers = response.headers_mut();
     if has_server_timing {
-        headers.insert("timing-allow-origin", HeaderValue::from_static("*"));
+        if is_public_wildcard {
+            headers.insert("timing-allow-origin", HeaderValue::from_static("*"));
+        } else if let Some(ref origin) = matched_allowlist_origin {
+            if let Ok(val) = HeaderValue::from_str(origin) {
+                headers.insert("timing-allow-origin", val);
+            }
+        } else if !has_origin_header && !is_cross_site_fetch {
+            headers.insert("timing-allow-origin", HeaderValue::from_static("*"));
+        }
     }
     if is_public_wildcard {
         headers.insert(

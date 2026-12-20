@@ -58,9 +58,45 @@ impl Default for SsrfPolicy {
     }
 }
 
+fn parse_allowed_host_entry(entry: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (ipv6_host, rest) = after_open.split_once(']')?;
+        if ipv6_host.is_empty() {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some((ipv6_host, None));
+        }
+        let port = rest.strip_prefix(':')?.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((ipv6_host, Some(port)));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        // Unbracketed IPv6 literal (e.g. "::1") contains more than one ':'.
+        if host.contains(':') {
+            return Some((trimmed, None));
+        }
+        if host.is_empty() {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    Some((trimmed, None))
+}
+
 impl SsrfPolicy {
     /// Constructs policy from `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY` (defaults to `false`) and
-    /// `XCAD_OPENAPI_ALLOWED_HOSTS`.
+    /// `XCAD_OPENAPI_ALLOWED_HOSTS` (comma-separated `host` or `host:port` entries).
     #[must_use]
     pub fn from_env() -> Self {
         let allow_private = std::env::var("XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY").ok();
@@ -94,10 +130,22 @@ impl SsrfPolicy {
     #[must_use]
     pub fn is_host_allowed(&self, host: &str) -> bool {
         let normalized = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
-        self.allowed_hosts.iter().any(|h| {
-            h.trim()
-                .trim_matches(['[', ']'])
-                .eq_ignore_ascii_case(&normalized)
+        self.allowed_hosts.iter().any(|entry| {
+            parse_allowed_host_entry(entry).is_some_and(|(h, port_opt)| {
+                port_opt.is_none() && h.eq_ignore_ascii_case(&normalized)
+            })
+        })
+    }
+
+    /// Returns `true` when `(host, port)` matches either a host-only entry (`host`) or an
+    /// explicit `host:port` / `[ipv6]:port` entry in `allowed_hosts`.
+    #[must_use]
+    pub fn is_host_port_allowed(&self, host: &str, port: u16) -> bool {
+        let normalized = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        self.allowed_hosts.iter().any(|entry| {
+            parse_allowed_host_entry(entry).is_some_and(|(h, port_opt)| {
+                h.eq_ignore_ascii_case(&normalized) && port_opt.is_none_or(|p| p == port)
+            })
         })
     }
 }
@@ -280,6 +328,7 @@ impl ParsedHttpUrl {
     }
 
     /// Resolves a `Location` redirect header against the current URL.
+    /// Permanently blocks `https://` -> `http://` scheme downgrades.
     pub fn resolve_redirect(&self, location: &str) -> Result<Self, SsrfError> {
         let loc = location.trim();
         if loc.is_empty() {
@@ -288,7 +337,13 @@ impl ParsedHttpUrl {
         if strip_ascii_prefix_ignore_case(loc, "http://").is_some()
             || strip_ascii_prefix_ignore_case(loc, "https://").is_some()
         {
-            return Self::parse(loc);
+            let next = Self::parse(loc)?;
+            if self.scheme == HttpScheme::Https && next.scheme == HttpScheme::Http {
+                return Err(SsrfError::Blocked(
+                    "HTTPS to HTTP redirect downgrade is forbidden".to_string(),
+                ));
+            }
+            return Ok(next);
         }
         if loc.starts_with("//") {
             let prefix = match self.scheme {
@@ -358,8 +413,10 @@ fn parse_optional_port(rest: &str, default_port: u16) -> Result<u16, SsrfError> 
 }
 
 /// Classifies an IP address into the 3-tier xCAD SSRF security matrix.
-/// IPv4-mapped (`::ffff:a.b.c.d`), deprecated IPv4-compatible (`::a.b.c.d`), and NAT64
-/// well-known (`64:ff9b::a.b.c.d`) IPv6 addresses are unwrapped and classified identically to IPv4.
+/// Unwraps IPv4-mapped (`::ffff:a.b.c.d`), SIIT (`::ffff:0:a.b.c.d`), deprecated IPv4-compatible
+/// (`::a.b.c.d`), well-known NAT64 (`64:ff9b::/96`), local NAT64 (`64:ff9b:1::/48`), 6to4
+/// (`2002::/16`), and Teredo (`2001:0000::/32`) addresses, permanently blocks cloud IMDS endpoints
+/// (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`), and default-denies non-global ranges.
 #[must_use]
 pub fn classify_ip(ip: IpAddr) -> IpTier {
     match ip {
@@ -368,17 +425,32 @@ pub fn classify_ip(ip: IpAddr) -> IpTier {
             if v6.is_unspecified() || v6.is_multicast() {
                 return IpTier::Tier1AlwaysForbidden;
             }
+            let segs = v6.segments();
+            // AWS IPv6 IMDS (fd00:ec2::254) — permanently forbidden cloud metadata endpoint.
+            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return IpTier::Tier1AlwaysForbidden;
+            }
+            // Discard prefix 100::/64 (RFC 6666) and link-local fe80::/10.
+            if (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || (segs[0] & 0xFFC0) == 0xFE80
+            {
+                return IpTier::Tier1AlwaysForbidden;
+            }
             if v6.is_loopback() {
                 return IpTier::Tier2PrivateOrLoopback;
             }
             if let Some(mapped_v4) = v6.to_ipv4_mapped() {
                 return classify_ipv4(mapped_v4);
             }
+            // RFC 2765 / RFC 6052 SIIT IPv4-translated (::ffff:0:0/96 -> [0,0,0,0,0xffff,0,hi,lo]).
+            if segs[0..4] == [0, 0, 0, 0] && segs[4] == 0xffff && segs[5] == 0 {
+                let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+                return classify_ipv4(embedded);
+            }
             if let Some(compat_v4) = v6.to_ipv4() {
                 return classify_ipv4(compat_v4);
             }
-            let segs = v6.segments();
-            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052).
             if segs[0] == 0x0064
                 && segs[1] == 0xff9b
                 && segs[2] == 0
@@ -389,14 +461,52 @@ pub fn classify_ip(ip: IpAddr) -> IpTier {
                 let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
                 return classify_ipv4(embedded);
             }
-            // Discard prefix 100::/64 (RFC 6666) and link-local fe80::/10
-            if (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
-                || (segs[0] & 0xFFC0) == 0xFE80
-            {
-                return IpTier::Tier1AlwaysForbidden;
+            // RFC 8215 local-use NAT64 64:ff9b:1::/48 (never globally routable).
+            if segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001 {
+                let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+                return match classify_ipv4(embedded) {
+                    IpTier::Tier1AlwaysForbidden => IpTier::Tier1AlwaysForbidden,
+                    _ => IpTier::Tier2PrivateOrLoopback,
+                };
             }
-            // fc00::/7 unique local (ULA) or deprecated fec0::/10 site-local
-            if (segs[0] & 0xFE00) == 0xFC00 || (segs[0] & 0xFFC0) == 0xFEC0 {
+            // RFC 3056 6to4 2002::/16 (embeds IPv4 in segs[1..=2]; deprecated tunnel range).
+            if segs[0] == 0x2002 {
+                let embedded = Ipv4Addr::from((u32::from(segs[1]) << 16) | u32::from(segs[2]));
+                return match classify_ipv4(embedded) {
+                    IpTier::Tier1AlwaysForbidden => IpTier::Tier1AlwaysForbidden,
+                    _ => IpTier::Tier2PrivateOrLoopback,
+                };
+            }
+            // RFC 4380 Teredo 2001:0000::/32 (server IPv4 in segs[2..=3], inverted client IPv4 in segs[6..=7]).
+            if segs[0] == 0x2001 && segs[1] == 0x0000 {
+                let server = Ipv4Addr::from((u32::from(segs[2]) << 16) | u32::from(segs[3]));
+                let client = Ipv4Addr::from((u32::from(!segs[6]) << 16) | u32::from(!segs[7]));
+                if matches!(classify_ipv4(server), IpTier::Tier1AlwaysForbidden)
+                    || matches!(classify_ipv4(client), IpTier::Tier1AlwaysForbidden)
+                {
+                    return IpTier::Tier1AlwaysForbidden;
+                }
+                return IpTier::Tier2PrivateOrLoopback;
+            }
+            // Non-global IETF special ranges inside 2000::/3:
+            // - 2001:db8::/32 (RFC 3849 documentation)
+            // - 3fff::/20 (RFC 9637 documentation)
+            // - 2001:2::/48 (RFC 5180 benchmarking)
+            // - 2001:10::/28 & 2001:20::/28 (ORCHID / ORCHIDv2)
+            let is_doc_or_special_global = (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                || (segs[0] == 0x3fff && (segs[1] & 0xf000) == 0)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0)
+                || (segs[0] == 0x2001
+                    && ((segs[1] & 0xfff0) == 0x0010 || (segs[1] & 0xfff0) == 0x0020));
+            if is_doc_or_special_global {
+                return IpTier::Tier2PrivateOrLoopback;
+            }
+            // fc00::/7 unique local (ULA), deprecated fec0::/10 site-local, and default-deny
+            // any IPv6 address outside IANA Global Unicast 2000::/3.
+            if (segs[0] & 0xFE00) == 0xFC00
+                || (segs[0] & 0xFFC0) == 0xFEC0
+                || (segs[0] & 0xE000) != 0x2000
+            {
                 return IpTier::Tier2PrivateOrLoopback;
             }
             IpTier::Tier3Public
@@ -407,20 +517,34 @@ pub fn classify_ip(ip: IpAddr) -> IpTier {
 #[must_use]
 fn classify_ipv4(v4: Ipv4Addr) -> IpTier {
     let oct = v4.octets();
-    // Tier 1: link-local / cloud metadata (169.254.0.0/16), unspecified (0.0.0.0/8),
-    // multicast (224.0.0.0/4), reserved / broadcast (240.0.0.0/4).
-    if v4.is_link_local() || oct[0] == 0 || v4.is_multicast() || oct[0] >= 240 {
+    // Tier 1: link-local / cloud metadata (169.254.0.0/16), Alibaba Cloud IMDS (100.100.100.200),
+    // unspecified (0.0.0.0/8), multicast (224.0.0.0/4), reserved / broadcast (240.0.0.0/4).
+    let is_alibaba_imds = oct == [100, 100, 100, 200];
+    if v4.is_link_local() || is_alibaba_imds || oct[0] == 0 || v4.is_multicast() || oct[0] >= 240 {
         return IpTier::Tier1AlwaysForbidden;
     }
-    // Tier 2: loopback (127.0.0.0/8), RFC 1918 private, CGNAT (100.64.0.0/10).
+    // Tier 2: loopback (127.0.0.0/8), RFC 1918 private, CGNAT (100.64.0.0/10),
+    // IETF protocol assignments (192.0.0.0/24), RFC 2544 benchmarking / fake-IP (198.18.0.0/15),
+    // and RFC 5737 TEST-NET-1/2/3 documentation ranges.
     let is_cgnat = oct[0] == 100 && (oct[1] & 0xC0) == 64;
-    if v4.is_loopback() || v4.is_private() || is_cgnat {
+    let is_ietf_protocol = oct[0] == 192 && oct[1] == 0 && oct[2] == 0;
+    let is_benchmarking = oct[0] == 198 && (oct[1] & 0xFE) == 18;
+    let is_doc = (oct[0] == 192 && oct[1] == 0 && oct[2] == 2)
+        || (oct[0] == 198 && oct[1] == 51 && oct[2] == 100)
+        || (oct[0] == 203 && oct[1] == 0 && oct[2] == 113);
+    if v4.is_loopback()
+        || v4.is_private()
+        || is_cgnat
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_doc
+    {
         return IpTier::Tier2PrivateOrLoopback;
     }
     IpTier::Tier3Public
 }
 
-/// Evaluates whether `ip` (resolved for `host`) is permitted under `policy`.
+/// Evaluates whether `ip` (resolved for `host`) is permitted under `policy` (host-only matching).
 pub fn check_ip_allowed(host: &str, ip: IpAddr, policy: &SsrfPolicy) -> Result<(), SsrfError> {
     match classify_ip(ip) {
         IpTier::Tier1AlwaysForbidden => Err(SsrfError::Blocked(format!(
@@ -432,6 +556,31 @@ pub fn check_ip_allowed(host: &str, ip: IpAddr, policy: &SsrfPolicy) -> Result<(
             } else {
                 Err(SsrfError::Blocked(format!(
                     "private/loopback target address {ip} is blocked by policy"
+                )))
+            }
+        }
+        IpTier::Tier3Public => Ok(()),
+    }
+}
+
+/// Evaluates whether `(host, port, ip)` is permitted under `policy`, honoring optional
+/// `host:port` entries in `XCAD_OPENAPI_ALLOWED_HOSTS`.
+pub fn check_target_allowed(
+    host: &str,
+    port: u16,
+    ip: IpAddr,
+    policy: &SsrfPolicy,
+) -> Result<(), SsrfError> {
+    match classify_ip(ip) {
+        IpTier::Tier1AlwaysForbidden => Err(SsrfError::Blocked(format!(
+            "target address {ip} is in a permanently forbidden range"
+        ))),
+        IpTier::Tier2PrivateOrLoopback => {
+            if policy.allow_private_notify || policy.is_host_port_allowed(host, port) {
+                Ok(())
+            } else {
+                Err(SsrfError::Blocked(format!(
+                    "private/loopback target address {ip}:{port} is blocked by policy"
                 )))
             }
         }
@@ -451,7 +600,7 @@ where
     Fut: Future<Output = Result<Vec<SocketAddr>, String>>,
 {
     if let Ok(ip) = parsed.host.parse::<IpAddr>() {
-        check_ip_allowed(&parsed.host, ip, policy)?;
+        check_target_allowed(&parsed.host, parsed.port, ip, policy)?;
         return Ok(vec![SocketAddr::new(ip, parsed.port)]);
     }
 
@@ -467,7 +616,7 @@ where
         )));
     }
     for addr in &addrs {
-        check_ip_allowed(&parsed.host, addr.ip(), policy)?;
+        check_target_allowed(&parsed.host, parsed.port, addr.ip(), policy)?;
     }
     Ok(addrs)
 }
@@ -505,9 +654,9 @@ pub fn build_webhook_tls_config_with_roots(
     let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
     provider.kx_groups = vec![
         tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
-        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
         tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519,
         tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
     ];
     let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
@@ -575,7 +724,7 @@ where
         let addrs = resolve_and_validate_with(&current, policy, resolver).await?;
         let pinned_addr = addrs[0];
         let (status, location) = send_single_http_post(&current, pinned_addr, json_body).await?;
-        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+        if matches!(status, 301 | 302 | 307 | 308) {
             if hop >= policy.max_redirects {
                 return Err(SsrfError::Blocked(format!(
                     "webhook exceeded maximum redirect hops ({})",
@@ -1030,18 +1179,19 @@ mod tests {
             "outbound webhook TLS must offer TLS 1.3 only, got {:?}",
             parsed.supported_versions
         );
-        // Hybrid post-quantum X25519MLKEM768 (0x11ec) MUST be preferred first in both
-        // supported_groups and key_share (1184-byte ML-KEM-768 ek + 32-byte X25519 pk = 1216 B).
+        // Hybrid post-quantum X25519MLKEM768 (0x11ec) MUST be preferred first, followed by
+        // X25519 (0x001d), secp256r1 (0x0017), secp384r1 (0x0018) so rustls reuses the X25519
+        // hybrid component share (32 B) instead of computing a 97 B P-384 key share.
         assert_eq!(
-            parsed.supported_groups.first().copied(),
-            Some(0x11ec),
-            "X25519MLKEM768 (0x11ec) must be first supported group, got {:?}",
+            parsed.supported_groups,
+            vec![0x11ec, 0x001d, 0x0017, 0x0018],
+            "expected [X25519MLKEM768, X25519, secp256r1, secp384r1], got {:?}",
             parsed.supported_groups
         );
         assert_eq!(
-            parsed.key_share_groups.first().copied(),
-            Some((0x11ec, 1216)),
-            "X25519MLKEM768 (0x11ec, 1216 bytes) must be first key_share, got {:?}",
+            parsed.key_share_groups,
+            vec![(0x11ec, 1216), (0x001d, 32)],
+            "expected X25519MLKEM768 (1216 B) + reused X25519 (32 B) key shares, got {:?}",
             parsed.key_share_groups
         );
 
@@ -1063,5 +1213,120 @@ mod tests {
             server_kx.secret.secret_bytes(),
             "X25519MLKEM768 client/server shared secrets must match"
         );
+    }
+
+    #[test]
+    fn ssrf_classifier_covers_ipv6_translation_tunnels_special_ranges_and_cloud_imds_tier1() {
+        let opt_in = SsrfPolicy::from_env_values(Some("1"), None);
+        let default_policy = SsrfPolicy::default();
+
+        // Cloud IMDS endpoints MUST be Tier 1 (permanently blocked even with allow_private_notify=true).
+        for tier1_str in [
+            "fd00:ec2::254",
+            "100.100.100.200",
+            "::ffff:0:169.254.169.254",
+            "64:ff9b:1::169.254.169.254",
+            "2002:a9fe:a9fe::1",
+            // Teredo client = 169.254.169.254 => inverted = !0xa9fe = 0x5601
+            "2001:0000:4136:e378:8000:63bf:5601:5601",
+            "::ffff:100.100.100.200",
+        ] {
+            let ip: IpAddr = tier1_str.parse().unwrap();
+            assert_eq!(classify_ip(ip), IpTier::Tier1AlwaysForbidden, "{tier1_str}");
+            assert!(matches!(
+                check_ip_allowed("any.host", ip, &opt_in),
+                Err(SsrfError::Blocked(_))
+            ));
+        }
+
+        // Translation/tunnel/documentation/benchmarking ranges MUST NOT classify as Tier3Public.
+        for tier2_str in [
+            "64:ff9b:1::10.0.0.1",
+            "64:ff9b:1::93.184.216.34",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:10.0.0.5",
+            "2002:7f00:0001::1",
+            "2002:0a00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "2001:db8::1",
+            "3fff::1",
+            "2001:2::1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+        ] {
+            let ip: IpAddr = tier2_str.parse().unwrap();
+            assert_eq!(
+                classify_ip(ip),
+                IpTier::Tier2PrivateOrLoopback,
+                "{tier2_str} must be Tier 2 (non-public)"
+            );
+            assert!(matches!(
+                check_ip_allowed("any.host", ip, &default_policy),
+                Err(SsrfError::Blocked(_))
+            ));
+        }
+
+        // Real global unicast IPv6 remains Tier3Public.
+        let pub_v6: IpAddr = "2606:2800:220:1:248:1893:25c8:1946".parse().unwrap();
+        assert_eq!(classify_ip(pub_v6), IpTier::Tier3Public);
+        assert!(check_ip_allowed("example.com", pub_v6, &default_policy).is_ok());
+    }
+
+    #[test]
+    fn resolve_redirect_blocks_https_to_http_downgrade_and_allows_https_or_upgrade() {
+        let https_src = ParsedHttpUrl::parse("https://hooks.example.com/v1/cb").unwrap();
+        assert!(matches!(
+            https_src.resolve_redirect("http://hooks.example.com/v1/cb"),
+            Err(SsrfError::Blocked(ref m)) if m.contains("downgrade")
+        ));
+        assert!(matches!(
+            https_src.resolve_redirect("HTTP://other.example.com/cb"),
+            Err(SsrfError::Blocked(_))
+        ));
+        // HTTPS -> HTTPS and protocol-relative redirects preserve HTTPS.
+        assert!(https_src
+            .resolve_redirect("https://hooks.example.com/v2/cb")
+            .is_ok());
+        assert!(https_src
+            .resolve_redirect("//hooks.example.com/v2/cb")
+            .is_ok());
+        // HTTP -> HTTPS upgrade is permitted.
+        let http_src = ParsedHttpUrl::parse("http://hooks.example.com/v1/cb").unwrap();
+        assert!(http_src
+            .resolve_redirect("https://hooks.example.com/v1/cb")
+            .is_ok());
+    }
+
+    #[test]
+    fn allowed_hosts_supports_optional_host_port_pinning() {
+        let policy = SsrfPolicy::from_env_values(
+            None,
+            Some("127.0.0.1:8095, [::1]:8443, webhook.corp.local:9000, anyport.corp.local"),
+        );
+        let lo4: IpAddr = "127.0.0.1".parse().unwrap();
+        let lo6: IpAddr = "::1".parse().unwrap();
+        let priv4: IpAddr = "10.0.0.5".parse().unwrap();
+
+        assert!(check_target_allowed("127.0.0.1", 8095, lo4, &policy).is_ok());
+        assert!(matches!(
+            check_target_allowed("127.0.0.1", 6379, lo4, &policy),
+            Err(SsrfError::Blocked(_))
+        ));
+        assert!(check_target_allowed("::1", 8443, lo6, &policy).is_ok());
+        assert!(matches!(
+            check_target_allowed("::1", 9000, lo6, &policy),
+            Err(SsrfError::Blocked(_))
+        ));
+        assert!(check_target_allowed("webhook.corp.local", 9000, priv4, &policy).is_ok());
+        assert!(matches!(
+            check_target_allowed("webhook.corp.local", 80, priv4, &policy),
+            Err(SsrfError::Blocked(_))
+        ));
+        // Host-only entries continue to allow any port on that host.
+        assert!(check_target_allowed("anyport.corp.local", 8080, priv4, &policy).is_ok());
     }
 }

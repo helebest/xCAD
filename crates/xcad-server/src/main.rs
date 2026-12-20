@@ -80,6 +80,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect()
         })
         .unwrap_or_default();
+    config.allowed_hosts = std::env::var("XCAD_ALLOWED_HOSTS")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    config.public_origin = std::env::var("XCAD_PUBLIC_ORIGIN")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let explicit_static = std::env::var("XCAD_STATIC_DIR").ok();
     config.static_dir =
@@ -91,9 +103,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from);
     config.ssrf_policy = xcad_server::ssrf::SsrfPolicy::from_env();
 
-    let app = build_app_router_with_config(config)?;
     let listener = TcpListener::bind(addr).await?;
-    println!("xcad-server listening on http://{addr}");
+    let bound_addr = listener.local_addr()?;
+    config.listen_addr = Some(bound_addr);
+    let app = build_app_router_with_config(config)?;
+    println!("xcad-server listening on http://{bound_addr}");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
