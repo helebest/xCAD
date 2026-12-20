@@ -359,14 +359,14 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     await nextTick();
     expect(document.activeElement).toBe(snapSettingsBtn.element);
 
-    // 3. Open MarkupModePanel -> open bottom OSnap popover -> MarkupModePanel MUST remain open!
+    // 3. Open MarkupToolSubPanel -> open bottom OSnap popover -> MarkupToolSubPanel MUST remain open!
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
-    expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
     await snapSettingsBtn.trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
     });
-    expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
 
     // 4. Switching to 图纸库 closes osnap-popover cleanly
     await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
@@ -1561,7 +1561,8 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(drawOrder.indexOf('text:基准')).toBeGreaterThan(drawOrder.indexOf('perp-dash'));
 
     expect(appSrc).toContain(':suppress-open-focus="restoringDisplacedSearchFocusSuppress"');
-    expect(appSrc).toContain(':preserve-collapsed-on-open="restoringDisplacedModePanel"');
+    expect(appSrc).toContain('mobileDisplacedMeasureSubPanel');
+    expect(appSrc).toContain('mobileDisplacedMarkupSubPanel');
     const measureLedgerSrc = fs.readFileSync(
       path.resolve(import.meta.dirname, 'components', 'MeasureLedgerPanel.vue'),
       'utf8',

@@ -79,15 +79,51 @@ export const MARKUP_KIND_FROM_CODE: Readonly<Record<number, MarkupKind>> = {
 };
 
 /** Semantic markup palette keys mapped to `--color-markup-*` tokens in `foundation.css`. */
-export type MarkupSemanticColor = 'red' | 'amber' | 'emerald' | 'cyan' | 'blue' | 'violet';
+export type MarkupSemanticColor =
+  | 'red'
+  | 'amber'
+  | 'yellow'
+  | 'emerald'
+  | 'cyan'
+  | 'blue'
+  | 'violet'
+  | 'contrast';
 
 export const MARKUP_SEMANTIC_COLORS: readonly MarkupSemanticColor[] = [
   'red',
   'amber',
+  'yellow',
   'emerald',
   'cyan',
   'blue',
   'violet',
+  'contrast',
+] as const;
+
+export const MARKUP_STROKE_WIDTHS = [1, 2, 3, 5] as const;
+export type MarkupStrokeWidth = (typeof MARKUP_STROKE_WIDTHS)[number];
+
+export type MarkupReviewRegionShape =
+  | 'rect-cloud'
+  | 'freehand-cloud'
+  | 'rect'
+  | 'ellipse'
+  | 'circle';
+
+export const MARKUP_REVIEW_REGION_SHAPES: readonly MarkupReviewRegionShape[] = [
+  'rect-cloud',
+  'freehand-cloud',
+  'rect',
+  'ellipse',
+  'circle',
+] as const;
+
+export type MarkupTextBorderStyle = 'all-border' | 'bottom-border' | 'no-border';
+
+export const MARKUP_TEXT_BORDER_STYLES: readonly MarkupTextBorderStyle[] = [
+  'all-border',
+  'bottom-border',
+  'no-border',
 ] as const;
 
 export type StampPresetId = 'approved' | 'revise' | 'urgent' | 'void' | 'countersign' | 'custom';
@@ -100,12 +136,12 @@ export interface StampPresetDescriptor {
 }
 
 export const STAMP_PRESETS: readonly StampPresetDescriptor[] = [
-  { id: 'approved', code: 0, label: '已审通过', defaultColor: 'emerald' },
-  { id: 'revise', code: 1, label: '修改后复审', defaultColor: 'amber' },
-  { id: 'urgent', code: 2, label: '急件', defaultColor: 'red' },
+  { id: 'urgent', code: 2, label: '已审', defaultColor: 'red' },
+  { id: 'approved', code: 0, label: '合格', defaultColor: 'emerald' },
+  { id: 'revise', code: 1, label: '修改', defaultColor: 'amber' },
   { id: 'void', code: 3, label: '作废', defaultColor: 'violet' },
   { id: 'countersign', code: 4, label: '会签', defaultColor: 'blue' },
-  { id: 'custom', code: 5, label: '自定义', defaultColor: 'cyan' },
+  { id: 'custom', code: 5, label: '旗帜', defaultColor: 'cyan' },
 ] as const;
 
 export const STAMP_PRESET_CODE: Readonly<Record<StampPresetId, number>> = {
@@ -128,6 +164,16 @@ export interface MarkupStyle {
   stampTitle?: string;
   stampAuthor?: string;
   stampDate?: string;
+  /** Review (`rev-cloud-leader`) region boundary shape (`rect-cloud` default). */
+  regionShape?: MarkupReviewRegionShape;
+  /** Callout text box border presentation (`all-border` | `bottom-border` | `no-border`). */
+  borderStyle?: MarkupTextBorderStyle;
+  /** Dedicated callout text semantic color (defaults to polarity-adaptive `'contrast'`). */
+  textColor?: MarkupSemanticColor;
+  /** Freehand revision cloud open/closed state (`true` = closed loop, `false` = open outward chain). */
+  closed?: boolean;
+  /** Dynamic WCS text height (`targetPx / max(1e-6, camera.scale)`) locked at creation to prevent reload drift. */
+  worldTextHeight?: number;
 }
 
 export const DEFAULT_MARKUP_STYLE: Readonly<MarkupStyle> = {

@@ -3,7 +3,7 @@ import {
   ensureCoreInitialized,
   xcad_markup_hit_test,
 } from 'xcad-wasm-worker';
-import { buildMarkupParams } from '../markup/params.js';
+import { buildMarkupParams, isReviewLeaderV2Params } from '../markup/params.js';
 import {
   MARKUP_KIND_CODE,
   STAMP_PRESETS,
@@ -139,6 +139,33 @@ function matchesActiveScene(
 }
 
 function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number, number, number, number] {
+  if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
+    let minX = Math.min(params[4]!, params[6]!);
+    let minY = Math.min(params[5]!, params[7]!);
+    let maxX = Math.max(params[4]!, params[6]!);
+    let maxY = Math.max(params[5]!, params[7]!);
+    const shapeCode = Math.round(params[2] ?? 1);
+    if ((shapeCode === 5 || shapeCode === 6) && params.length === 12) {
+      const cx = params[8]!;
+      const cy = params[9]!;
+      const rx = Math.abs(params[10]!);
+      const ry = Math.abs(params[11]!);
+      minX = Math.min(minX, cx - rx);
+      maxX = Math.max(maxX, cx + rx);
+      minY = Math.min(minY, cy - ry);
+      maxY = Math.max(maxY, cy + ry);
+    } else {
+      for (let i = 8; i + 1 < params.length; i += 2) {
+        const x = params[i]!;
+        const y = params[i + 1]!;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      }
+    }
+    return [minX, minY, maxX, maxY];
+  }
   if (kind === 'rev-cloud-leader' && params.length >= 7 && params.length < 11) {
     return [
       Math.min(params[3]!, params[5]!),
@@ -1412,6 +1439,14 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6 && opts.text) {
       const land = this.deps.viewer.wcsToScreen(params[params.length - 2]!, params[params.length - 1]!);
       this.drawLabel(ctx, opts.color, opts.text, land.x + 6, land.y - 4);
+    } else if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params) && opts.text) {
+      const tbMinX = Math.min(params[4]!, params[6]!);
+      const tbMaxX = Math.max(params[4]!, params[6]!);
+      const tbMinY = Math.min(params[5]!, params[7]!);
+      const tbMaxY = Math.max(params[5]!, params[7]!);
+      const tl = this.deps.viewer.wcsToScreen(tbMinX, tbMaxY);
+      const br = this.deps.viewer.wcsToScreen(tbMaxX, tbMinY);
+      this.drawLabel(ctx, opts.color, opts.text, (tl.x + br.x) * 0.5, (tl.y + br.y) * 0.5, 'center');
     } else if (kind === 'rev-cloud-leader' && params.length >= 9 && opts.text) {
       let cx: number;
       let lx: number;

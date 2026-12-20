@@ -255,6 +255,45 @@ pub fn classify_annotation_drift(
     )
 }
 
+fn lookup_entity_candidates(
+    index: &EntityIndex,
+    viewport_id: u8,
+    entity_handle: u64,
+) -> Vec<EntitySnapshot> {
+    if let Some(exact) = index.get(&(viewport_id, entity_handle)) {
+        if !exact.is_empty() {
+            return exact.clone();
+        }
+    }
+    // Paper Space unified sheet anchors normalize `viewport_id = 0` while `ENT0` stores the
+    // originating model-through-viewport id (`>= 1`). Fall back across `viewport_id >= 1` for
+    // matching handles so drift evaluation and encoder migration never falsely report MissingEntity.
+    if viewport_id == 0 {
+        let mut fallback = Vec::new();
+        for (&(vp, handle), cands) in index {
+            if vp >= 1 && handle == entity_handle {
+                fallback.extend_from_slice(cands);
+            }
+        }
+        return fallback;
+    }
+    Vec::new()
+}
+
+fn is_curve_entity_for_anchor(
+    curve_entities: &HashSet<(u8, u64)>,
+    viewport_id: u8,
+    entity_handle: u64,
+) -> bool {
+    if curve_entities.contains(&(viewport_id, entity_handle)) {
+        return true;
+    }
+    viewport_id == 0
+        && curve_entities
+            .iter()
+            .any(|&(vp, handle)| vp >= 1 && handle == entity_handle)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_annotation_drift_inner(
     anchor_mode: &str,
@@ -278,16 +317,7 @@ fn classify_annotation_drift_inner(
         };
     }
 
-    let Some(candidates) = index.get(&(viewport_id, entity_handle)) else {
-        return DriftDiagnostic {
-            state: DriftState::MissingEntity,
-            target_rev_id: target_rev_id.to_string(),
-            drift_pending: false,
-            suggested_delta_wcs: None,
-            current_bbox_wcs: None,
-            current_geom_hash32: None,
-        };
-    };
+    let candidates = lookup_entity_candidates(index, viewport_id, entity_handle);
     if candidates.is_empty() {
         return DriftDiagnostic {
             state: DriftState::MissingEntity,
@@ -320,7 +350,7 @@ fn classify_annotation_drift_inner(
     let mut best_hash_match = false;
     let mut best_size_diff = f64::INFINITY;
 
-    for &cand in candidates {
+    for &cand in &candidates {
         let (c_cand, w_cand, h_cand) = bbox_center_size(cand.bbox_wcs);
         let dist = (c_cand[0] - c_prev[0]).hypot(c_cand[1] - c_prev[1]);
         let hash_match = cand.geom_hash32 == prev_geom_hash32;
@@ -500,7 +530,7 @@ pub fn match_upgraded_entity_migration(
         .entity_bbox_wcs_json
         .as_deref()
         .and_then(|s| serde_json::from_str::<[f64; 4]>(s).ok())?;
-    let candidates = index.get(&(ann.viewport_id, ann.entity_handle))?;
+    let candidates = lookup_entity_candidates(index, ann.viewport_id, ann.entity_handle);
     if candidates.is_empty() {
         return None;
     }
@@ -508,7 +538,7 @@ pub fn match_upgraded_entity_migration(
     let mut best = candidates[0];
     let mut best_dist = f64::INFINITY;
     let mut best_size_diff = f64::INFINITY;
-    for &cand in candidates {
+    for &cand in &candidates {
         let (c_cand, w_cand, h_cand) = bbox_center_size(cand.bbox_wcs);
         let dist = (c_cand[0] - c_prev[0]).hypot(c_cand[1] - c_prev[1]);
         let size_diff = (w_cand - w_prev).abs() + (h_cand - h_prev).abs();
@@ -536,7 +566,7 @@ pub fn match_upgraded_entity_migration(
         .max(best.max_rte_abs.abs());
     let mut eps_pos = (2e-3f64).max(1e-5 * m);
     let mut eps_size = (4e-3f64).max(2e-5 * m);
-    if curve_entities.contains(&(ann.viewport_id, ann.entity_handle)) {
+    if is_curve_entity_for_anchor(curve_entities, ann.viewport_id, ann.entity_handle) {
         let curve_tol = 0.1f64.max(2.0e-2 * w_prev.max(h_prev));
         eps_pos = eps_pos.max(curve_tol);
         eps_size = eps_size.max(curve_tol);
@@ -637,7 +667,7 @@ pub fn evaluate_annotation_drift_for_layout_versioned(
             });
             let allow_curve_hash_mismatch = anchored_encoder_version
                 .is_some_and(|v| v != *encoder_version)
-                && curve_entities.contains(&(ann.viewport_id, ann.entity_handle));
+                && is_curve_entity_for_anchor(curve_entities, ann.viewport_id, ann.entity_handle);
             Ok(classify_annotation_drift_inner(
                 &ann.anchor_mode,
                 ann.entity_handle,
@@ -736,9 +766,20 @@ fn translate_params_array(
         "leader-arrow" => len >= 6 && len.is_multiple_of(2),
         "leader-ortho" => len == 6,
         "rev-cloud-rect" | "arrow" => len == 5,
-        "rev-cloud-poly" => len >= 7 && len % 2 == 1,
+        "rev-cloud-poly" => {
+            let is_open = params
+                .first()
+                .and_then(Value::as_f64)
+                .is_some_and(|c| c < 0.0);
+            let min_len = if is_open { 5 } else { 7 };
+            len >= min_len && len % 2 == 1
+        }
         "highlighter" | "freehand" => len >= 5 && len % 2 == 1,
-        "rev-cloud-leader" => len == 9 || (len >= 11 && (len - 5).is_multiple_of(2)),
+        "rev-cloud-leader" => {
+            len == 9
+                || (len >= 11 && (len - 5).is_multiple_of(2))
+                || (len >= 12 && len.is_multiple_of(2))
+        }
         "line" | "rect" => len == 4,
         "polyline" => len >= 4 && len.is_multiple_of(2),
         "polygon" => len >= 6 && len.is_multiple_of(2),
@@ -794,11 +835,30 @@ fn translate_params_array(
         "rev-cloud-poly" | "highlighter" | "freehand" => {
             count += translate_param_pairs_from(params, 1, delta);
         }
-        // 9-param rect: [chord_len, arrow_size, shoulder_len, x0, y0, x1, y1, lx, ly]
-        // >=11-param poly: [chord_len, arrow_size, shoulder_len, lx, ly, v0x, v0y, ...]
-        // Both store coordinate pairs contiguously starting from index 3.
+        // Legacy 9-param rect: [chord_len, arrow_size, shoulder_len, x0, y0, x1, y1, lx, ly]
+        // Legacy >=11-param odd poly: [chord_len, arrow_size, shoulder_len, lx, ly, v0x, v0y, ...]
+        // V2 >=12-param even: [chord_len, arrow_size, shape_code, border_code, tb_x0, tb_y0, tb_x1, tb_y1, ...region]
+        //   shape_code: 1=rect-cloud, 2=freehand-cloud(closed), 3=freehand-cloud(open), 4=rect, 5=ellipse, 6=circle
         "rev-cloud-leader" => {
-            count += translate_param_pairs_from(params, 3, delta);
+            if len >= 12 && len.is_multiple_of(2) {
+                if translate_param_pair(params, 4, 5, delta) {
+                    count += 1;
+                }
+                if translate_param_pair(params, 6, 7, delta) {
+                    count += 1;
+                }
+                let shape_code = params[2].as_f64().unwrap_or(1.0).round() as i64;
+                if (shape_code == 5 || shape_code == 6) && len == 12 {
+                    // Ellipse/Circle region stores [cx, cy, rx, ry] — translate center (8,9) ONLY.
+                    if translate_param_pair(params, 8, 9, delta) {
+                        count += 1;
+                    }
+                } else {
+                    count += translate_param_pairs_from(params, 8, delta);
+                }
+            } else {
+                count += translate_param_pairs_from(params, 3, delta);
+            }
         }
         // [x0, y0, ...] -> pairs from index 0
         "line" | "rect" | "polyline" | "polygon" => {
@@ -954,5 +1014,107 @@ mod tests {
             [1.0, 1.0],
         )
         .is_err());
+    }
+
+    #[test]
+    fn translate_geometry_json_handles_open_rev_cloud_poly_and_v2_rev_cloud_leader_shapes() {
+        // 2-point open rev-cloud-poly (len == 5, negative chordLen)
+        let open_cloud = translate_geometry_json(
+            "rev-cloud-poly",
+            r#"{"params":[-6.0,10.0,20.0,40.0,50.0]}"#,
+            [5.0, -3.0],
+        )
+        .expect("2-pt open rev-cloud-poly translation should succeed");
+        let parsed_open: Value = serde_json::from_str(&open_cloud).unwrap();
+        let p = parsed_open["params"].as_array().unwrap();
+        assert_eq!(p.len(), 5);
+        assert!((p[0].as_f64().unwrap() - (-6.0)).abs() < 1e-12);
+        assert!((p[1].as_f64().unwrap() - 15.0).abs() < 1e-9);
+        assert!((p[2].as_f64().unwrap() - 17.0).abs() < 1e-9);
+        assert!((p[3].as_f64().unwrap() - 45.0).abs() < 1e-9);
+        assert!((p[4].as_f64().unwrap() - 47.0).abs() < 1e-9);
+
+        // V2 ellipse (shape_code=5, len=12): translate tb (4..8) + center (8,9), preserve radii (10,11)!
+        let v2_ellipse = translate_geometry_json(
+            "rev-cloud-leader",
+            r#"{"params":[6.0,2.5,5.0,0.0,100.0,20.0,140.0,40.0,50.0,60.0,18.0,9.0]}"#,
+            [10.0, -4.0],
+        )
+        .expect("v2 ellipse rev-cloud-leader translation should succeed");
+        let pe: Value = serde_json::from_str(&v2_ellipse).unwrap();
+        let ep = pe["params"].as_array().unwrap();
+        assert!((ep[2].as_f64().unwrap() - 5.0).abs() < 1e-12);
+        assert!((ep[4].as_f64().unwrap() - 110.0).abs() < 1e-9);
+        assert!((ep[5].as_f64().unwrap() - 16.0).abs() < 1e-9);
+        assert!((ep[6].as_f64().unwrap() - 150.0).abs() < 1e-9);
+        assert!((ep[7].as_f64().unwrap() - 36.0).abs() < 1e-9);
+        assert!((ep[8].as_f64().unwrap() - 60.0).abs() < 1e-9);
+        assert!((ep[9].as_f64().unwrap() - 56.0).abs() < 1e-9);
+        // Radii (10, 11) MUST NOT change!
+        assert!((ep[10].as_f64().unwrap() - 18.0).abs() < 1e-12);
+        assert!((ep[11].as_f64().unwrap() - 9.0).abs() < 1e-12);
+
+        // V2 circle (shape_code=6, len=12): radii (10, 11) preserved
+        let v2_circle = translate_geometry_json(
+            "rev-cloud-leader",
+            r#"{"params":[6.0,2.5,6.0,1.0,100.0,20.0,140.0,40.0,50.0,60.0,15.0,15.0]}"#,
+            [-8.0, 12.0],
+        )
+        .expect("v2 circle rev-cloud-leader translation should succeed");
+        let pc: Value = serde_json::from_str(&v2_circle).unwrap();
+        let cp = pc["params"].as_array().unwrap();
+        assert!((cp[8].as_f64().unwrap() - 42.0).abs() < 1e-9);
+        assert!((cp[9].as_f64().unwrap() - 72.0).abs() < 1e-9);
+        assert!((cp[10].as_f64().unwrap() - 15.0).abs() < 1e-12);
+        assert!((cp[11].as_f64().unwrap() - 15.0).abs() < 1e-12);
+
+        // V2 rect-cloud (shape_code=1, len=12): translates both corners (8,9) & (10,11)
+        let v2_rect = translate_geometry_json(
+            "rev-cloud-leader",
+            r#"{"params":[6.0,2.5,1.0,0.0,100.0,20.0,140.0,40.0,10.0,10.0,50.0,40.0]}"#,
+            [3.0, 7.0],
+        )
+        .expect("v2 rect-cloud rev-cloud-leader translation should succeed");
+        let pr: Value = serde_json::from_str(&v2_rect).unwrap();
+        let rp = pr["params"].as_array().unwrap();
+        assert!((rp[8].as_f64().unwrap() - 13.0).abs() < 1e-9);
+        assert!((rp[9].as_f64().unwrap() - 17.0).abs() < 1e-9);
+        assert!((rp[10].as_f64().unwrap() - 53.0).abs() < 1e-9);
+        assert!((rp[11].as_f64().unwrap() - 47.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn paper_space_viewport0_anchor_falls_back_to_viewport_entities_and_curves() {
+        let mut index: EntityIndex = HashMap::new();
+        index.insert(
+            (2, 0xABCD),
+            vec![EntitySnapshot {
+                handle: 0xABCD,
+                viewport_id: 2,
+                bbox_wcs: [20.0, 30.0, 40.0, 50.0],
+                geom_hash32: 0x11223344,
+                max_rte_abs: 50.0,
+            }],
+        );
+        let mut curve_entities = HashSet::new();
+        curve_entities.insert((2, 0xABCD));
+
+        assert!(is_curve_entity_for_anchor(&curve_entities, 0, 0xABCD));
+        // Exact same bbox shifted by (+10, +5) -> Moved (NOT MissingEntity!)
+        let diag = classify_annotation_drift_inner(
+            "entity",
+            0xABCD,
+            0,
+            0x11223344,
+            Some([10.0, 25.0, 30.0, 45.0]),
+            50.0,
+            &index,
+            "rev-2",
+            true,
+        );
+        assert_eq!(diag.state, DriftState::Moved);
+        let delta = diag.suggested_delta_wcs.expect("suggested delta");
+        assert!((delta[0] - 10.0).abs() < 1e-6);
+        assert!((delta[1] - 5.0).abs() < 1e-6);
     }
 }

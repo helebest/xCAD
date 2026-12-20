@@ -76,6 +76,8 @@ import {
   buildMarkupParams,
   captureAnnotationProblemSnapshot,
   composeAlignmentWorld,
+  computeDynamicCloudChordLen,
+  computeDynamicWorldTextHeight,
   computeUnionExtentsWcs,
   createIdentityAlignment,
   createLocalAnnotation,
@@ -83,6 +85,7 @@ import {
   evaluateThreePointArcDraft,
   invertAlignmentTransform,
   invertAlignmentWorld,
+  isReviewLeaderV2Params,
   makeMeasureSpaceKey,
   makeSceneKey,
   resolveSpaceSourceMm,
@@ -111,9 +114,12 @@ import {
   type LayoutDto,
   type MarkupAnchor,
   type MarkupKind,
+  type MarkupReviewRegionShape,
   type MarkupSemanticColor,
   type MarkupStatus,
+  type MarkupStrokeWidth,
   type MarkupStyle,
+  type MarkupTextBorderStyle,
   type MeasureDisplayUnit,
   type MeasureSceneUnitMeta,
   type MeasureSpaceDescriptor,
@@ -155,8 +161,12 @@ import LayerPanel from './components/LayerPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
 } from './components/MarkupCanvasOverlay.vue';
-import type { MarkupListFilterState } from './components/MarkupListPanel.vue';
-import MarkupModePanel from './components/MarkupModePanel.vue';
+import MarkupContextBottomBar, {
+  type MarkupContextBarMode,
+} from './components/MarkupContextBottomBar.vue';
+import MarkupListPanel, { type MarkupListFilterState } from './components/MarkupListPanel.vue';
+import MarkupSelectionCapsule from './components/MarkupSelectionCapsule.vue';
+import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
 import MeasureArcBottomBar from './components/MeasureArcBottomBar.vue';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
@@ -203,6 +213,7 @@ import {
 } from './measure-overlay';
 import {
   MARKUP_KIND_LABELS,
+  computeMarkupTextBoxWcs,
   drawMarkupOverlay,
   pickPeerColorKey,
   type MarkupDraftOverlay,
@@ -374,7 +385,7 @@ function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
           activeWorkbenchPanel.value =
             measureActive.value && measureLedgerPreferredOpen.value
               ? 'measure'
-              : markupActive.value
+              : markupActive.value && markupLedgerPreferredOpen.value
                 ? 'markup'
                 : null;
         } else {
@@ -532,11 +543,17 @@ const bookmarkManager = new BookmarkManager();
 const markupVersion = ref<number>(0);
 const bookmarkVersion = ref<number>(0);
 const markupActive = ref<boolean>(false);
-const markupKind = ref<MarkupKind>('rev-cloud-rect');
+const markupSubPanelOpen = ref<boolean>(false);
+const markupLedgerPreferredOpen = ref<boolean>(false);
+const markupKind = ref<MarkupKind>('rev-cloud-poly');
 const markupColor = ref<MarkupSemanticColor>('red');
+const markupLineWidth = ref<MarkupStrokeWidth>(2);
+const markupReviewShape = ref<MarkupReviewRegionShape>('rect-cloud');
+const markupReviewBorderStyle = ref<MarkupTextBorderStyle>('all-border');
+const markupReviewTextColor = ref<MarkupSemanticColor>('contrast');
 const markupTextBordered = false;
 const stampPickerOpen = ref<boolean>(false);
-const stampPreset = ref<StampPresetId>('approved');
+const stampPreset = ref<StampPresetId>('urgent');
 const stampCustomTitle = ref<string>('审图复核');
 const stampCustomAuthor = ref<string>('审图员');
 const stampCustomDate = ref<string>(new Date().toISOString().slice(0, 10));
@@ -598,11 +615,36 @@ interface ConflictBannerState {
 }
 
 const conflictBanner = ref<ConflictBannerState | null>(null);
+interface PendingReviewRegionState {
+  shape: MarkupReviewRegionShape;
+  points: Array<[number, number]>;
+  chordLen: number;
+  worldUnitScale: number;
+  closed: boolean;
+  colorKey: MarkupSemanticColor;
+  anchor: MarkupAnchor;
+  style: MarkupStyle;
+}
+
+const STITCH_MARKUP_UI_KINDS = new Set<MarkupKind>([
+  'freehand',
+  'arrow',
+  'text',
+  'rev-cloud-poly',
+  'photo-pin',
+  'leader-arrow',
+  'line',
+  'rect',
+  'ellipse',
+  'rev-cloud-leader',
+  'stamp',
+]);
+
 const markupDraftPointsWcs = ref<Array<[number, number]>>([]);
 const markupDraftAnchor = ref<MarkupAnchor | null>(null);
 const markupCursorWorld = ref<[number, number] | null>(null);
 const markupCloudDragPointsWcs = ref<Array<[number, number]>>([]);
-const markupPendingCloudLeaderLoop = ref<Array<[number, number]> | null>(null);
+const markupPendingReviewRegion = ref<PendingReviewRegionState | null>(null);
 const inlineMarkupEditor = ref<{
   kind: MarkupKind;
   points: Array<[number, number]>;
@@ -617,6 +659,7 @@ const inlineMarkupEditor = ref<{
   worldPos: [number, number];
   value: string;
   placeholder: string;
+  reviewRegion?: PendingReviewRegionState;
 } | null>(null);
 const photoPinComposer = ref<{
   point: [number, number];
@@ -641,6 +684,23 @@ let markupFreehandPointerId: number | null = null;
 let markupCloudDragPointerId: number | null = null;
 let markupCloudDragStartScreen: { x: number; y: number } | null = null;
 let markupCloudDragActive = false;
+let markupCloudDragLeftStart = false;
+let markupCloudDragChordLen = 1;
+let markupReviewShapeDragPointerId: number | null = null;
+let markupReviewShapeDragStartScreen: { x: number; y: number } | null = null;
+let markupReviewShapeDragActive = false;
+const TWO_POINT_DRAG_KINDS = new Set<MarkupKind>([
+  'line',
+  'rect',
+  'ellipse',
+  'arrow',
+  'circle',
+  'rev-cloud-rect',
+]);
+let markupShapeDragPointerId: number | null = null;
+let markupShapeDragStartScreen: { x: number; y: number } | null = null;
+let markupShapeDragActive = false;
+const locallyDeletedAnnotationIds = new Set<string>();
 let markupGripPointerId: number | null = null;
 let localMarkupSeq = 1;
 let localBookmarkSeq = 1;
@@ -1620,6 +1680,9 @@ function handleToggleMeasureMode(): void {
     viewer?.setTool('pan');
   }
   activeView.value = 'workbench';
+  selectedMarkupId.value = null;
+  markupManager.select(null);
+  markupVersion.value += 1;
   measureActive.value = true;
   measureSubPanelOpen.value = true;
   measureScaleDrawerOpen.value = false;
@@ -1698,7 +1761,7 @@ const hasMarkupDraft = computed<boolean>(
   () =>
     markupDraftPointsWcs.value.length > 0 ||
     markupCloudDragPointsWcs.value.length > 0 ||
-    markupPendingCloudLeaderLoop.value !== null,
+    markupPendingReviewRegion.value !== null,
 );
 
 const markupCanUndo = computed<boolean>(() => {
@@ -1717,20 +1780,161 @@ function currentMarkupWorldScale(): number {
   return Math.max(1e-4, 12 / cam.scale);
 }
 
+function currentMarkupCameraScale(): number {
+  const cam = viewer && !viewer.isDisposed() ? viewer.getCamera() : null;
+  if (!cam || !Number.isFinite(cam.scale) || cam.scale <= 0) return 1;
+  return Math.max(1e-9, cam.scale);
+}
+
+function currentMarkupWorldTextHeight(targetPx = 18): number {
+  return computeDynamicWorldTextHeight(currentMarkupCameraScale(), targetPx);
+}
+
+function currentMarkupCloudChordLen(chordPx = 28): number {
+  return computeDynamicCloudChordLen(currentMarkupCameraScale(), chordPx);
+}
+
 function buildCurrentMarkupStyle(): MarkupStyle {
   const presetDesc = STAMP_PRESETS.find((p) => p.id === stampPreset.value) ?? STAMP_PRESETS[0]!;
-  return {
+  const base: MarkupStyle = {
     color: markupColor.value,
-    lineWidthPx: 2,
+    lineWidthPx: markupLineWidth.value,
     opacity: 1,
     fontSizePx: 14,
     bordered: markupTextBordered,
+    worldTextHeight: currentMarkupWorldTextHeight(18),
     stampPreset: stampPreset.value,
     stampTitle: stampPreset.value === 'custom' ? stampCustomTitle.value : presetDesc.label,
     stampAuthor: stampCustomAuthor.value || reviewerName.value,
     stampDate: stampCustomDate.value,
   };
+  if (markupKind.value === 'rev-cloud-leader') {
+    base.regionShape = markupReviewShape.value;
+    base.borderStyle = markupReviewBorderStyle.value;
+    base.textColor = markupReviewTextColor.value;
+  } else if (markupKind.value === 'leader-arrow') {
+    base.borderStyle = 'all-border';
+    base.textColor = 'contrast';
+  } else if (markupKind.value === 'text') {
+    base.bordered = false;
+    base.borderStyle = 'no-border';
+  }
+  return base;
 }
+
+const markupContextBottomBarMode = computed<MarkupContextBarMode | null>(() => {
+  if (
+    activeView.value !== 'workbench' ||
+    !markupActive.value ||
+    Boolean(registrationWizard.value?.active)
+  ) {
+    return null;
+  }
+  if (markupKind.value === 'rev-cloud-poly') return 'cloud';
+  if (markupKind.value === 'rev-cloud-leader') {
+    return markupPendingReviewRegion.value ? 'review-stage-2' : 'review-stage-1';
+  }
+  if (markupKind.value === 'leader-arrow') return 'leader';
+  return null;
+});
+
+const markupContextBottomBarOpen = computed<boolean>(
+  () => markupContextBottomBarMode.value !== null,
+);
+
+const isReviewStage2 = computed<boolean>(
+  () => markupKind.value === 'rev-cloud-leader' && markupPendingReviewRegion.value !== null,
+);
+
+const selectedMarkupItem = computed<AnnotationItem | null>(() => {
+  void markupVersion.value;
+  if (!selectedMarkupId.value) return null;
+  return markupManager.get(selectedMarkupId.value) ?? null;
+});
+
+const markupSelectionCapsule = computed<{
+  open: boolean;
+  item: AnnotationItem | null;
+  leftPx: number;
+  topPx: number;
+  canDelete: boolean;
+}>(() => {
+  void cameraVersion.value;
+  void markupVersion.value;
+  const item = selectedMarkupItem.value;
+  if (
+    activeView.value !== 'workbench' ||
+    !hasActiveDrawing.value ||
+    !markupsVisible.value ||
+    !item ||
+    markupActive.value ||
+    hasMarkupDraft.value ||
+    Boolean(inlineMarkupEditor.value) ||
+    Boolean(photoPinComposer.value) ||
+    Boolean(markupManager.getActiveGripDrag()) ||
+    measureActive.value ||
+    printCropActive.value ||
+    activeTool.value === 'zoom-window' ||
+    !viewer ||
+    viewer.isDisposed() ||
+    !canvasRef.value
+  ) {
+    return { open: false, item: null, leftPx: 0, topPx: 0, canDelete: false };
+  }
+  const tess = markupManager.tessellate(item);
+  if (!tess) {
+    return { open: false, item: null, leftPx: 0, topPx: 0, canDelete: false };
+  }
+  let [minX, minY, maxX, maxY] = tess.bboxWcs;
+  if (item.kind === 'rev-cloud-leader' && isReviewLeaderV2Params(item.geometry.params)) {
+    const p = item.geometry.params;
+    minX = Math.min(minX, p[4]!, p[6]!);
+    maxX = Math.max(maxX, p[4]!, p[6]!);
+    minY = Math.min(minY, p[5]!, p[7]!);
+    maxY = Math.max(maxY, p[5]!, p[7]!);
+  } else if (item.kind === 'text' && item.geometry.params.length >= 4) {
+    const p = item.geometry.params;
+    minX = Math.min(minX, p[0]!, p[2]!);
+    maxX = Math.max(maxX, p[0]!, p[2]!);
+    minY = Math.min(minY, p[1]!, p[3]!);
+    maxY = Math.max(maxY, p[1]!, p[3]!);
+  }
+  const cam = viewer.getCamera();
+  const rect = canvasRef.value.getBoundingClientRect();
+  const tl = cam.worldToScreen(minX, maxY);
+  const br = cam.worldToScreen(maxX, minY);
+  const screenLeft = rect.left + Math.min(tl[0], br[0]);
+  const screenRight = rect.left + Math.max(tl[0], br[0]);
+  const screenTop = rect.top + Math.min(tl[1], br[1]);
+  const screenBottom = rect.top + Math.max(tl[1], br[1]);
+  const vw = typeof window !== 'undefined' ? window.innerWidth : Math.max(640, rect.width);
+  const vh = typeof window !== 'undefined' ? window.innerHeight : Math.max(480, rect.height);
+  const halfW = 104;
+  const centerX = 0.5 * (screenLeft + screenRight);
+  const leftPx = Math.max(halfW + 12, Math.min(vw - halfW - 12, centerX));
+  let topbarOffsetPx = 60;
+  if (typeof document !== 'undefined' && typeof getComputedStyle === 'function') {
+    const rawOffset = getComputedStyle(document.documentElement).getPropertyValue('--xcad-topbar-offset');
+    const parsedOffset = Number.parseFloat(rawOffset);
+    if (Number.isFinite(parsedOffset) && parsedOffset > 0) {
+      topbarOffsetPx = parsedOffset;
+    }
+  }
+  const minTop = Math.round(topbarOffsetPx) + 8;
+  const maxTop = Math.max(minTop, vh - 112);
+  let topPx = screenTop - 42;
+  if (topPx < minTop) {
+    topPx = screenBottom + 10;
+  }
+  topPx = Math.max(minTop, Math.min(maxTop, topPx));
+  return {
+    open: true,
+    item,
+    leftPx,
+    topPx,
+    canDelete: canEditOrDeleteMarkup(item),
+  };
+});
 
 const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
   if (!markupActive.value) return null;
@@ -1747,29 +1951,90 @@ const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
       params: [],
       style: buildCurrentMarkupStyle(),
       contentText: '',
+      solidPreview: true,
       openCloudDraft: {
-        chordLen: currentMarkupWorldScale() * 1.4,
+        chordLen: markupCloudDragChordLen,
         points: dragPts,
       },
     };
   }
-  if (markupKind.value === 'rev-cloud-leader' && markupPendingCloudLeaderLoop.value) {
-    const loop = markupPendingCloudLeaderLoop.value;
-    const previewKind: MarkupKind = markupCursorWorld.value ? 'rev-cloud-leader' : 'rev-cloud-poly';
-    const pts: Array<[number, number]> = markupCursorWorld.value
-      ? [...loop, markupCursorWorld.value]
-      : [...loop];
-    const params = buildMarkupParams(previewKind, pts, {
-      worldUnitScale: currentMarkupWorldScale(),
-      bordered: markupTextBordered,
-      stampPreset: stampPreset.value,
-    });
-    return {
-      kind: previewKind,
-      params,
-      style: buildCurrentMarkupStyle(),
-      contentText: '',
+  if (markupKind.value === 'rev-cloud-leader' && markupPendingReviewRegion.value) {
+    const pending = markupPendingReviewRegion.value;
+    const style: MarkupStyle = {
+      ...pending.style,
+      color: pending.colorKey,
+      lineWidthPx: markupLineWidth.value,
+      regionShape: pending.shape,
+      borderStyle: markupReviewBorderStyle.value,
+      textColor: markupReviewTextColor.value,
+      closed: pending.closed,
     };
+    const ed = inlineMarkupEditor.value;
+    if (ed) {
+      return {
+        kind: ed.kind,
+        params: ed.params,
+        style: ed.style,
+        contentText: ed.value,
+        solidPreview: true,
+      };
+    }
+    const cursor = markupCursorWorld.value;
+    if (cursor) {
+      const tbWcs = computeMarkupTextBoxWcs(
+        '审图意见',
+        cursor,
+        currentMarkupCameraScale(),
+        style.worldTextHeight ?? currentMarkupWorldTextHeight(18),
+      );
+      const params = buildMarkupParams('rev-cloud-leader', pending.points, {
+        worldUnitScale: pending.worldUnitScale,
+        chordLen: pending.chordLen,
+        closed: pending.closed,
+        regionShape: pending.shape,
+        borderStyle: markupReviewBorderStyle.value,
+        textBoxWcs: tbWcs,
+      });
+      return {
+        kind: 'rev-cloud-leader',
+        params,
+        style,
+        contentText: '',
+        solidPreview: true,
+      };
+    }
+    // Render completed Stage-1 region solidly before pointer moves in Stage 2
+    if (pending.shape === 'freehand-cloud') {
+      const params = buildMarkupParams('rev-cloud-poly', pending.points, {
+        worldUnitScale: pending.worldUnitScale,
+        chordLen: pending.chordLen,
+        closed: pending.closed,
+      });
+      return { kind: 'rev-cloud-poly', params, style, contentText: '', solidPreview: true };
+    }
+    const stage1Kind: MarkupKind =
+      pending.shape === 'rect-cloud'
+        ? 'rev-cloud-rect'
+        : pending.shape === 'rect'
+          ? 'rect'
+          : pending.shape === 'ellipse'
+            ? 'ellipse'
+            : 'circle';
+    const stage1Pts: Array<readonly [number, number]> =
+      pending.shape === 'ellipse' && pending.points.length >= 2
+        ? [
+            [
+              0.5 * (pending.points[0]![0] + pending.points[1]![0]),
+              0.5 * (pending.points[0]![1] + pending.points[1]![1]),
+            ],
+            pending.points[1]!,
+          ]
+        : pending.points;
+    const params = buildMarkupParams(stage1Kind, stage1Pts, {
+      worldUnitScale: pending.worldUnitScale,
+      chordLen: pending.chordLen,
+    });
+    return { kind: stage1Kind, params, style, contentText: '', solidPreview: true };
   }
   if (markupDraftPointsWcs.value.length === 0) {
     const ed = inlineMarkupEditor.value;
@@ -1779,6 +2044,7 @@ const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
       params: ed.params,
       style: ed.style,
       contentText: ed.value,
+      solidPreview: ed.kind === 'rev-cloud-leader',
     };
   }
   const pts: Array<[number, number]> = [...markupDraftPointsWcs.value];
@@ -1788,53 +2054,73 @@ const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
   if (pts.length < 2 && markupKind.value !== 'stamp' && markupKind.value !== 'text') {
     return null;
   }
+  // Stage-1 live solid region preview for 5-shape review tool
+  if (markupKind.value === 'rev-cloud-leader') {
+    const shape = markupReviewShape.value;
+    const style = buildCurrentMarkupStyle();
+    if (shape === 'rect-cloud') {
+      const params = buildMarkupParams('rev-cloud-rect', pts, {
+        worldUnitScale: currentMarkupWorldScale(),
+        chordLen: currentMarkupCloudChordLen(32),
+      });
+      return { kind: 'rev-cloud-rect', params, style, contentText: '', solidPreview: true };
+    }
+    if (shape === 'rect') {
+      const params = buildMarkupParams('rect', pts, { worldUnitScale: currentMarkupWorldScale() });
+      return { kind: 'rect', params, style, contentText: '', solidPreview: true };
+    }
+    if (shape === 'ellipse' && pts.length >= 2) {
+      const cx = 0.5 * (pts[0]![0] + pts[1]![0]);
+      const cy = 0.5 * (pts[0]![1] + pts[1]![1]);
+      const params = buildMarkupParams('ellipse', [[cx, cy], pts[1]!], {
+        worldUnitScale: currentMarkupWorldScale(),
+      });
+      return { kind: 'ellipse', params, style, contentText: '', solidPreview: true };
+    }
+    if (shape === 'circle') {
+      const params = buildMarkupParams('circle', pts, { worldUnitScale: currentMarkupWorldScale() });
+      return { kind: 'circle', params, style, contentText: '', solidPreview: true };
+    }
+  }
+  const optChordLen =
+    markupKind.value === 'rev-cloud-rect'
+      ? currentMarkupCloudChordLen(32)
+      : markupKind.value === 'rev-cloud-poly'
+        ? currentMarkupCloudChordLen(28)
+        : undefined;
   const params = buildMarkupParams(markupKind.value, pts, {
     worldUnitScale: currentMarkupWorldScale(),
     bordered: markupTextBordered,
     stampPreset: stampPreset.value,
+    ...(optChordLen !== undefined ? { chordLen: optChordLen } : {}),
   });
   return {
     kind: markupKind.value,
     params,
     style: buildCurrentMarkupStyle(),
     contentText: '',
+    solidPreview: markupKind.value === 'rev-cloud-poly' || markupKind.value === 'rev-cloud-rect',
   };
 });
 
-const markupHintText = computed<string | null>(() => {
-  if (!markupActive.value) return null;
-  if (!canWriteMarkup.value) return '只读模式：仅可浏览批注，无法新增或编辑';
-  if (inlineMarkupEditor.value) return '输入批注文字后按 Enter 确认，Esc 取消';
-  const label = MARKUP_KIND_LABELS[markupKind.value];
-  if (markupKind.value === 'stamp') return `${label}：点击图纸位置落章（可拖拽蓝色夹点缩放与旋转）`;
-  if (markupKind.value === 'photo-pin') return `${label}：点击图纸位置放置现场照片图钉并上传照片`;
-  if (markupKind.value === 'text') return `${label}：点击画布放置文字批注`;
-  if (markupKind.value === 'freehand' || markupKind.value === 'highlighter') {
-    return `${label}：按住鼠标左键自由绘制，松手自动平滑保存`;
-  }
-  if (markupKind.value === 'rev-cloud-leader') {
-    if (markupPendingCloudLeaderLoop.value) {
-      return `${label}：点击指定引线落点完成审图云线，Esc 取消`;
-    }
-    const n = markupDraftPointsWcs.value.length;
-    if (n === 0) return `${label}：按住左键自由画云线，或依次点击角点绘制矩形云线`;
-    if (n === 1) return `${label}：第 2/3 点 — 指定云线对角点`;
-    return `${label}：第 3/3 点 — 指定引线落点`;
-  }
-  if (markupKind.value === 'rev-cloud-poly') {
-    return markupDraftPointsWcs.value.length === 0
-      ? `${label}：按住左键自由画云线，或依次点击顶点（双击/Enter 完成）`
-      : `${label}：继续点击顶点，双击 / Enter / 右键完成，Esc 取消`;
-  }
-  if (markupKind.value === 'polyline' || markupKind.value === 'polygon') {
-    return markupDraftPointsWcs.value.length === 0
-      ? `${label}：依次点击顶点，双击或按 Enter 完成`
-      : `${label}：继续点击顶点，双击 / Enter / 右键完成，Esc 取消`;
-  }
-  return markupDraftPointsWcs.value.length === 0
-    ? `${label}：点击起点（自动吸附实体锚点）`
-    : `${label}：点击终点完成绘制，Esc 取消`;
-});
+function clearMarkupDraft(): void {
+  markupDraftPointsWcs.value = [];
+  markupDraftAnchor.value = null;
+  markupCursorWorld.value = null;
+  markupFreehandPointerId = null;
+  markupCloudDragPointsWcs.value = [];
+  markupPendingReviewRegion.value = null;
+  markupCloudDragPointerId = null;
+  markupCloudDragStartScreen = null;
+  markupCloudDragActive = false;
+  markupCloudDragLeftStart = false;
+  markupReviewShapeDragPointerId = null;
+  markupReviewShapeDragStartScreen = null;
+  markupReviewShapeDragActive = false;
+  markupShapeDragPointerId = null;
+  markupShapeDragStartScreen = null;
+  markupShapeDragActive = false;
+}
 
 const inlineMarkupOverlayProp = computed<InlineMarkupTextEditorState | null>(() => {
   if (!inlineMarkupEditor.value) return null;
@@ -1845,21 +2131,13 @@ const inlineMarkupOverlayProp = computed<InlineMarkupTextEditorState | null>(() 
   };
 });
 
-function clearMarkupDraft(): void {
-  markupDraftPointsWcs.value = [];
-  markupDraftAnchor.value = null;
-  markupCursorWorld.value = null;
-  markupFreehandPointerId = null;
-  markupCloudDragPointsWcs.value = [];
-  markupPendingCloudLeaderLoop.value = null;
-  markupCloudDragPointerId = null;
-  markupCloudDragStartScreen = null;
-  markupCloudDragActive = false;
-}
-
 function cancelInlineMarkupEditor(commitIfOptional = true): void {
   const ed = inlineMarkupEditor.value;
   if (!ed) return;
+  if (commitIfOptional && ed.value.trim().length > 0) {
+    handleCommitInlineMarkupText();
+    return;
+  }
   inlineMarkupEditor.value = null;
   if (commitIfOptional && ed.persistEmptyOnCancel) {
     finalizeNewMarkup(ed.kind, ed.points, ed.anchor, '', {
@@ -2038,8 +2316,15 @@ async function handleOpenPhotoLightbox(payload: { item: AnnotationItem; index: n
   }
 }
 
+function handleMarkupContextDone(): void {
+  if (markupActive.value && markupDraftPointsWcs.value.length >= 2) {
+    commitMultiVertexMarkupDraft();
+  }
+  exitMarkupMode();
+}
+
 function exitMarkupMode(): void {
-  const wasMarkupActive = markupActive.value || markupListOpen.value;
+  const wasMarkupActive = markupActive.value || markupSubPanelOpen.value || markupListOpen.value;
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
   closePhotoPinComposer();
@@ -2057,8 +2342,15 @@ function exitMarkupMode(): void {
   }
   markupGripPointerId = null;
   clearMobileDisplacedIf('markup');
+  mobileDisplacedMarkupSubPanel.value = false;
   markupActive.value = false;
+  markupSubPanelOpen.value = false;
   markupListOpen.value = false;
+  activeTool.value = 'pan';
+  windowZoomRect.value = null;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setTool('pan');
+  }
   if (wasMarkupActive) {
     blurExitedRailFocus('markup');
   }
@@ -2066,11 +2358,21 @@ function exitMarkupMode(): void {
 
 function handleToggleMarkupMode(): void {
   if (markupActive.value) {
-    if (activeWorkbenchPanel.value === 'markup') {
-      exitMarkupMode();
-    } else {
-      activeView.value = 'workbench';
-      markupListOpen.value = true;
+    activeView.value = 'workbench';
+    if (activeWorkbenchPanel.value !== null && activeWorkbenchPanel.value !== 'markup') {
+      activeWorkbenchPanel.value =
+        markupLedgerPreferredOpen.value && !isNarrowMobile.value ? 'markup' : null;
+      markupSubPanelOpen.value = true;
+      return;
+    }
+    if (isNarrowMobile.value && activeWorkbenchPanel.value === 'markup') {
+      activeWorkbenchPanel.value = null;
+      markupSubPanelOpen.value = true;
+      return;
+    }
+    markupSubPanelOpen.value = !markupSubPanelOpen.value;
+    if (!markupSubPanelOpen.value) {
+      stampPickerOpen.value = false;
     }
     return;
   }
@@ -2093,18 +2395,117 @@ function handleToggleMarkupMode(): void {
   }
   activeView.value = 'workbench';
   markupActive.value = true;
-  markupListOpen.value = true;
+  markupSubPanelOpen.value = true;
+  activeWorkbenchPanel.value =
+    markupLedgerPreferredOpen.value && !isNarrowMobile.value ? 'markup' : null;
+}
+
+function handleCollapseMarkupSubPanel(): void {
+  markupSubPanelOpen.value = false;
+  stampPickerOpen.value = false;
+}
+
+function handleSetMarkupLedgerOpen(open: boolean): void {
+  markupLedgerPreferredOpen.value = open;
+  markupListOpen.value = open;
+}
+
+function handleCloseMarkupLedger(): void {
+  markupLedgerPreferredOpen.value = false;
+  markupListOpen.value = false;
 }
 
 function handleSetMarkupKind(kind: MarkupKind): void {
   clearMarkupDraft();
   cancelInlineMarkupEditor();
-  markupKind.value = kind;
+  markupKind.value = STITCH_MARKUP_UI_KINDS.has(kind) ? kind : 'rev-cloud-poly';
+}
+
+function handleSetMarkupColor(color: MarkupSemanticColor): void {
+  if (isReviewStage2.value) {
+    markupReviewTextColor.value = color;
+    return;
+  }
+  markupColor.value = color;
+}
+
+function handleSetMarkupReviewShape(shape: MarkupReviewRegionShape): void {
+  clearMarkupDraft();
+  cancelInlineMarkupEditor();
+  markupReviewShape.value = shape;
+}
+
+function markAnnotationLocallyDeleted(annotationId: string): void {
+  locallyDeletedAnnotationIds.add(annotationId);
+  const serverId = resolveAnnotationServerId(annotationId);
+  if (serverId) locallyDeletedAnnotationIds.add(serverId);
+  const root = getAnnotationChainRoot(annotationId);
+  if (root) locallyDeletedAnnotationIds.add(root);
+}
+
+function unmarkAnnotationLocallyDeleted(annotationId: string): void {
+  locallyDeletedAnnotationIds.delete(annotationId);
+  const serverId = resolveAnnotationServerId(annotationId);
+  if (serverId) locallyDeletedAnnotationIds.delete(serverId);
+  const root = getAnnotationChainRoot(annotationId);
+  if (root) locallyDeletedAnnotationIds.delete(root);
+}
+
+function handleDeleteMarkupById(annotationId: string): void {
+  const item = markupManager.get(annotationId);
+  if (!canEditOrDeleteMarkup(item)) return;
+  markAnnotationLocallyDeleted(annotationId);
+  markupManager.remove(annotationId, true);
+  if (selectedMarkupId.value === annotationId) {
+    selectedMarkupId.value = null;
+  }
+  markupVersion.value += 1;
+  persistDeletedAnnotation(annotationId);
+}
+
+function handleSelectionCapsuleDetail(item: AnnotationItem): void {
+  if (item.kind === 'photo-pin' && (item.attachments?.length ?? 0) > 0) {
+    void handleOpenPhotoLightbox({ item, index: 0 });
+    return;
+  }
+  // Ensure any active ledger filter that would hide the selected item is widened cleanly.
+  const isResolvedStatus = item.status === 'resolved' || item.status === 'closed';
+  if (
+    (markupQuickFilter.value === 'open' && isResolvedStatus) ||
+    (markupQuickFilter.value === 'resolved' && !isResolvedStatus)
+  ) {
+    markupQuickFilter.value = 'all';
+  }
+  const f = markupListFilters.value;
+  const itemDrift = item.drift?.state ?? (item.anchor.mode === 'entity' ? 'intact' : 'manual_wcs');
+  const assigneeNeedle = f.assignee.trim().toLowerCase();
+  const matchesAssignee =
+    !assigneeNeedle || `${item.assignee} ${item.authorName}`.toLowerCase().includes(assigneeNeedle);
+  if (
+    (f.status !== 'all' && f.status !== item.status) ||
+    (f.severity !== 'all' && f.severity !== item.severity) ||
+    (f.drift !== 'all' && f.drift !== itemDrift) ||
+    !matchesAssignee
+  ) {
+    markupListFilters.value = {
+      status: f.status !== 'all' && f.status !== item.status ? 'all' : f.status,
+      severity: f.severity !== 'all' && f.severity !== item.severity ? 'all' : f.severity,
+      drift: f.drift !== 'all' && f.drift !== itemDrift ? 'all' : f.drift,
+      assignee: matchesAssignee ? f.assignee : '',
+    };
+  }
+  selectedMarkupId.value = item.annotationId;
+  markupManager.select(item.annotationId);
+  markupLedgerPreferredOpen.value = true;
+  markupListOpen.value = true;
+  markupVersion.value += 1;
 }
 
 function handleToggleMarkupsVisible(): void {
   const nextVisible = !markupsVisible.value;
   if (!nextVisible) {
+    selectedMarkupId.value = null;
+    markupManager.select(null);
     const activeDrag = markupManager.getActiveGripDrag();
     if (markupManager.cancelGripDrag()) {
       markupGripPointerId = null;
@@ -2264,6 +2665,7 @@ function persistCreatedAnnotation(
   // without ever deadlocking pre-clear chains that the barrier itself is awaiting.
   const preClearBarrier = clearBarrierByLayout.get(layoutKey) ?? null;
   const localId = localItem.annotationId;
+  unmarkAnnotationLocallyDeleted(localId);
   const root = getAnnotationChainRoot(localId);
   annotationChainRootById.set(localId, root);
   annotationChainLayoutKey.set(root, layoutKey);
@@ -2297,6 +2699,9 @@ function persistCreatedAnnotation(
         annotationServerIdByLocal.set(localId, saved.annotationId);
         annotationChainRootById.set(saved.annotationId, root);
         annotationLastLocalAckedRev.set(saved.annotationId, saved.itemRev);
+        if (locallyDeletedAnnotationIds.has(localId) || locallyDeletedAnnotationIds.has(root)) {
+          locallyDeletedAnnotationIds.add(saved.annotationId);
+        }
         // Always rebind history scopes for open docs (rebindAnnotationId never mutates items when absent).
         if (!closedDocIds.has(docId)) {
           const didRebind = markupManager.rebindAnnotationId(localId, saved);
@@ -2304,7 +2709,7 @@ function persistCreatedAnnotation(
             selectedMarkupId.value = markupManager.getSelectedId();
             markupVersion.value += 1;
           }
-          if (didRebind) {
+          if (didRebind && !locallyDeletedAnnotationIds.has(saved.annotationId)) {
             void scheduleProblemSnapshotUpload(docId, saved);
           }
         }
@@ -2569,9 +2974,17 @@ async function scheduleProblemSnapshotUpload(docId: string, saved: AnnotationIte
           annotationLastLocalAckedRev.get(saved.annotationId) ?? 1,
           saved.itemRev,
         ),
-      isCancelled: () => closedDocIds.has(docId) || client.isDisposed(),
+      isCancelled: () =>
+        closedDocIds.has(docId) ||
+        client.isDisposed() ||
+        locallyDeletedAnnotationIds.has(saved.annotationId),
     });
-    if (result && !closedDocIds.has(docId)) {
+    if (
+      result &&
+      !closedDocIds.has(docId) &&
+      !locallyDeletedAnnotationIds.has(saved.annotationId) &&
+      !locallyDeletedAnnotationIds.has(result.annotation.annotationId)
+    ) {
       // Do NOT advance annotationLastLocalAckedRev from background snapshot PATCH:
       // snapshot is an independent field group and advancing ackedRev would mask mid-drag geometry 409s.
       if (
@@ -2666,6 +3079,7 @@ function persistPatchedAnnotation(
 }
 
 function persistDeletedAnnotation(annotationId: string): void {
+  markAnnotationLocallyDeleted(annotationId);
   const docId = activeDrawing.value?.docId;
   if (!docId || client.isDisposed()) return;
   const layoutName = activeLayoutName.value;
@@ -2684,6 +3098,8 @@ function persistDeletedAnnotation(annotationId: string): void {
     try {
       await client.deleteAnnotation(docId, serverId);
     } catch (err) {
+      unmarkAnnotationLocallyDeleted(annotationId);
+      locallyDeletedAnnotationIds.delete(serverId);
       surfaceMarkupApiError(err, docId, layoutName);
     }
   });
@@ -2701,12 +3117,19 @@ function finalizeNewMarkup(
   const targetLayoutId = origin ? origin.layoutId : (activeLayout.value?.layoutId ?? undefined);
   const targetLayoutName = origin ? origin.layoutName : activeLayoutName.value;
   const style = origin ? origin.style : buildCurrentMarkupStyle();
+  const optChordLen =
+    kind === 'rev-cloud-rect'
+      ? currentMarkupCloudChordLen(32)
+      : kind === 'rev-cloud-poly'
+        ? currentMarkupCloudChordLen(28)
+        : undefined;
   const params =
     origin?.params ??
     buildMarkupParams(kind, points, {
       worldUnitScale: currentMarkupWorldScale(),
       bordered: markupTextBordered,
       stampPreset: stampPreset.value,
+      ...(optChordLen !== undefined ? { chordLen: optChordLen } : {}),
     });
   const item = createLocalAnnotation({
     annotationId: `local-ann-${Date.now()}-${localMarkupSeq++}`,
@@ -2749,16 +3172,37 @@ function openInlineTextDraft(
   anchor: MarkupAnchor,
   worldPos: [number, number],
   persistEmptyOnCancel: boolean,
+  reviewRegion?: PendingReviewRegionState,
 ): void {
   // Flush any prior optional leader draft before opening a new editor; pure text drafts cancel cleanly.
   cancelInlineMarkupEditor(true);
   const copiedPts = points.map((p) => [p[0], p[1]] as [number, number]);
-  const style = buildCurrentMarkupStyle();
-  const params = buildMarkupParams(kind, copiedPts, {
-    worldUnitScale: currentMarkupWorldScale(),
-    bordered: markupTextBordered,
-    stampPreset: stampPreset.value,
-  });
+  const style: MarkupStyle = reviewRegion
+    ? {
+        ...reviewRegion.style,
+        color: reviewRegion.colorKey,
+        lineWidthPx: markupLineWidth.value,
+        regionShape: reviewRegion.shape,
+        borderStyle: markupReviewBorderStyle.value,
+        textColor: markupReviewTextColor.value,
+        closed: reviewRegion.closed,
+      }
+    : buildCurrentMarkupStyle();
+  const worldTextH = style.worldTextHeight ?? currentMarkupWorldTextHeight(18);
+  const params = reviewRegion
+    ? buildMarkupParams('rev-cloud-leader', reviewRegion.points, {
+        worldUnitScale: reviewRegion.worldUnitScale,
+        chordLen: reviewRegion.chordLen,
+        closed: reviewRegion.closed,
+        regionShape: reviewRegion.shape,
+        borderStyle: markupReviewBorderStyle.value,
+        textBoxWcs: computeMarkupTextBoxWcs('审图意见', worldPos, currentMarkupCameraScale(), worldTextH),
+      })
+    : buildMarkupParams(kind, copiedPts, {
+        worldUnitScale: currentMarkupWorldScale(),
+        bordered: markupTextBordered,
+        stampPreset: stampPreset.value,
+      });
   inlineMarkupEditor.value = {
     kind,
     points: copiedPts,
@@ -2772,7 +3216,13 @@ function openInlineTextDraft(
     persistEmptyOnCancel,
     worldPos,
     value: '',
-    placeholder: kind === 'text' ? '输入批注文字' : '输入引线说明（可选）',
+    placeholder:
+      kind === 'text'
+        ? '输入批注文字'
+        : kind === 'rev-cloud-leader'
+          ? '输入审图意见'
+          : '输入引线说明（可选）',
+    ...(reviewRegion ? { reviewRegion } : {}),
   };
 }
 
@@ -2782,19 +3232,47 @@ function handleCommitInlineMarkupText(): void {
   inlineMarkupEditor.value = null;
   const text = ed.value.trim();
   const finalText = text || (ed.kind === 'text' ? '批注文字' : '');
+  const worldTextH = ed.style.worldTextHeight ?? currentMarkupWorldTextHeight(18);
+  let finalParams = ed.params;
+  if (ed.kind === 'text') {
+    const tightBox = computeMarkupTextBoxWcs(
+      finalText,
+      ed.worldPos,
+      currentMarkupCameraScale(),
+      worldTextH,
+      { padded: false, anchorMode: 'top-left' },
+    );
+    finalParams = [tightBox[0], tightBox[1], tightBox[2], tightBox[3], 0];
+  } else if (ed.kind === 'rev-cloud-leader' && ed.reviewRegion) {
+    const tbWcs = computeMarkupTextBoxWcs(
+      finalText || '审图意见',
+      ed.worldPos,
+      currentMarkupCameraScale(),
+      worldTextH,
+    );
+    finalParams = buildMarkupParams('rev-cloud-leader', ed.reviewRegion.points, {
+      worldUnitScale: ed.reviewRegion.worldUnitScale,
+      chordLen: ed.reviewRegion.chordLen,
+      closed: ed.reviewRegion.closed,
+      regionShape: ed.reviewRegion.shape,
+      borderStyle: ed.style.borderStyle ?? markupReviewBorderStyle.value,
+      textBoxWcs: tbWcs,
+    });
+  }
   finalizeNewMarkup(ed.kind, ed.points, ed.anchor, finalText, {
     docId: ed.docId,
     revId: ed.revId,
     layoutId: ed.layoutId,
     layoutName: ed.layoutName,
     style: ed.style,
-    params: ed.params,
+    params: finalParams,
   });
 }
 
 function handleDeleteSelectedMarkup(): void {
   if (!selectedMarkupId.value || !canDeleteSelectedMarkup.value) return;
   const id = selectedMarkupId.value;
+  markAnnotationLocallyDeleted(id);
   markupManager.remove(id, true);
   selectedMarkupId.value = null;
   markupVersion.value += 1;
@@ -2805,6 +3283,7 @@ function handleConfirmClearAllMarkups(): void {
   clearMarkupsDialogOpen.value = false;
   if (reviewerRole.value !== 'reviewer' && reviewerRole.value !== 'admin') return;
   const layoutName = activeLayoutName.value;
+  locallyDeletedAnnotationIds.clear();
   markupManager.clearLayout(layoutName);
   selectedMarkupId.value = null;
   markupVersion.value += 1;
@@ -3395,6 +3874,7 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
     // Replay WS annotation events received while GET was in-flight in arrival order (zero livelock).
     const mergedById = new Map<string, AnnotationItem>();
     for (const a of anns) {
+      if (locallyDeletedAnnotationIds.has(a.annotationId)) continue;
       mergedById.set(a.annotationId, a);
     }
     const normLayout = layoutName.normalize('NFC').trim();
@@ -3406,6 +3886,7 @@ async function syncMarkupsAndBookmarksForActiveLayout(): Promise<void> {
         ev.type === 'annotation.replied'
       ) {
         const ann = ev.annotation;
+        if (locallyDeletedAnnotationIds.has(ann.annotationId)) continue;
         if (ann.docId !== docId || ann.layoutName.normalize('NFC').trim() !== normLayout) continue;
         const prev = mergedById.get(ann.annotationId);
         if (prev && ann.itemRev < prev.itemRev) continue;
@@ -5226,24 +5707,28 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     }
     return;
   }
-  if (!markupActive.value) return;
   const rect = canvasRef.value.getBoundingClientRect();
   const cam = viewer.getCamera();
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const tolWorld = Math.max(1e-4, 10 / Math.max(1e-6, cam.scale));
 
-  // 1. Blue Control Grip drag ONLY on the currently selected & editable markup (yield to Alt+Click base-point anchor)
-  if (
+  // 1. Blue Control Grip drag ONLY on the currently selected & editable markup (works in BOTH Markup & Pan modes)
+  const canTryGripDrag =
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
-    selectedMarkupId.value &&
+    selectedMarkupId.value !== null &&
     markupsVisible.value &&
+    !measureActive.value &&
+    !twoPointCalActive.value &&
+    !registrationWizard.value?.active &&
+    (markupActive.value || activeTool.value === 'pan') &&
     markupDraftPointsWcs.value.length === 0 &&
-    !markupPendingCloudLeaderLoop.value
-  ) {
+    !markupPendingReviewRegion.value;
+  if (canTryGripDrag && selectedMarkupId.value) {
     const selectedItem = markupManager.get(selectedMarkupId.value);
     if (canEditOrDeleteMarkup(selectedItem)) {
       const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
         isPointInViewport: isPointInViewportWcs,
+        cameraScale: cam.scale,
       });
       if (hit && hit.hitType === 'grip' && hit.annotationId === selectedMarkupId.value) {
         suppressNextCanvasClick = true;
@@ -5261,6 +5746,8 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
       }
     }
   }
+
+  if (!markupActive.value) return;
 
   // 2. Freehand / Highlighter continuous stroke drawing suppresses canvas pan (yield to Alt+Click base-point anchor)
   if (
@@ -5285,13 +5772,17 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     return;
   }
 
-  // 3. Press-and-drag freehand cloud on rev-cloud-poly & Stage-1 of rev-cloud-leader (preserving click-by-click mode)
+  // 3. Press-and-drag 28px-step freehand cloud on rev-cloud-poly & Stage-1 freehand-cloud of rev-cloud-leader
+  const isFreehandCloudDragMode =
+    markupKind.value === 'rev-cloud-poly' ||
+    (markupKind.value === 'rev-cloud-leader' &&
+      !markupPendingReviewRegion.value &&
+      markupReviewShape.value === 'freehand-cloud');
   if (
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
     canWriteMarkup.value &&
     markupDraftPointsWcs.value.length === 0 &&
-    (markupKind.value === 'rev-cloud-poly' ||
-      (markupKind.value === 'rev-cloud-leader' && !markupPendingCloudLeaderLoop.value))
+    isFreehandCloudDragMode
   ) {
     dismissNarrowSnapPopoverOnCapture();
     ev.stopImmediatePropagation();
@@ -5301,12 +5792,66 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     } catch {
       // Ignore synthetic PointerEvent capture errors.
     }
-    const pt: [number, number] = [rawW.x, rawW.y];
+    const pt: [number, number] = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
     markupDraftAnchor.value = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
     markupCloudDragPointerId = ev.pointerId;
     markupCloudDragStartScreen = { x: ev.clientX, y: ev.clientY };
     markupCloudDragActive = false;
+    markupCloudDragLeftStart = false;
+    markupCloudDragChordLen = currentMarkupCloudChordLen(28);
     markupCloudDragPointsWcs.value = [pt];
+    markupCursorWorld.value = pt;
+    return;
+  }
+
+  // 4. Press-and-drag Stage-1 geometric review region (rect-cloud | rect | ellipse | circle)
+  if (
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
+    canWriteMarkup.value &&
+    markupDraftPointsWcs.value.length === 0 &&
+    markupKind.value === 'rev-cloud-leader' &&
+    !markupPendingReviewRegion.value &&
+    markupReviewShape.value !== 'freehand-cloud'
+  ) {
+    dismissNarrowSnapPopoverOnCapture();
+    ev.stopImmediatePropagation();
+    ev.stopPropagation();
+    try {
+      canvasRef.value.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Ignore synthetic PointerEvent capture errors.
+    }
+    const pt: [number, number] = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+    markupDraftAnchor.value = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
+    markupReviewShapeDragPointerId = ev.pointerId;
+    markupReviewShapeDragStartScreen = { x: ev.clientX, y: ev.clientY };
+    markupReviewShapeDragActive = false;
+    markupDraftPointsWcs.value = [pt];
+    markupCursorWorld.value = pt;
+    return;
+  }
+
+  // 5. Press-and-drag 2-point geometric markup shapes (line | rect | ellipse | arrow | circle | rev-cloud-rect)
+  if (
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
+    canWriteMarkup.value &&
+    markupDraftPointsWcs.value.length === 0 &&
+    TWO_POINT_DRAG_KINDS.has(markupKind.value)
+  ) {
+    dismissNarrowSnapPopoverOnCapture();
+    ev.stopImmediatePropagation();
+    ev.stopPropagation();
+    try {
+      canvasRef.value.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Ignore synthetic PointerEvent capture errors.
+    }
+    const pt: [number, number] = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+    markupDraftAnchor.value = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
+    markupShapeDragPointerId = ev.pointerId;
+    markupShapeDragStartScreen = { x: ev.clientX, y: ev.clientY };
+    markupShapeDragActive = false;
+    markupDraftPointsWcs.value = [pt];
     markupCursorWorld.value = pt;
   }
 }
@@ -5359,26 +5904,123 @@ function handleCanvasPointerMove(ev: PointerEvent): void {
 
   if (markupCloudDragPointerId === ev.pointerId) {
     const pt: [number, number] = [rawW.x, rawW.y];
-    if (
-      !markupCloudDragActive &&
-      markupCloudDragStartScreen &&
-      Math.hypot(ev.clientX - markupCloudDragStartScreen.x, ev.clientY - markupCloudDragStartScreen.y) >= 5
-    ) {
+    const startScr = markupCloudDragStartScreen;
+    const distFromStartPx = startScr
+      ? Math.hypot(ev.clientX - startScr.x, ev.clientY - startScr.y)
+      : 0;
+    if (!markupCloudDragActive && distFromStartPx >= 5) {
       markupCloudDragActive = true;
     }
     if (markupCloudDragActive) {
-      const pts = markupCloudDragPointsWcs.value;
-      const prev = pts[pts.length - 1];
-      const minDist = Math.max(1e-5, currentMarkupWorldScale() * 0.25);
-      if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= minDist) {
-        markupCloudDragPointsWcs.value = [...pts, pt];
+      if (distFromStartPx >= 28) {
+        markupCloudDragLeftStart = true;
       }
+      const pts = [...markupCloudDragPointsWcs.value];
+      const prev = pts[pts.length - 1];
+      const stepWorld = Math.max(1e-5, markupCloudDragChordLen);
+      if (prev) {
+        const segDist = Math.hypot(pt[0] - prev[0], pt[1] - prev[1]);
+        if (segDist >= stepWorld) {
+          const steps = Math.min(32, Math.floor(segDist / stepWorld));
+          for (let k = 1; k <= steps; k += 1) {
+            const frac = (k * stepWorld) / segDist;
+            pts.push([prev[0] + (pt[0] - prev[0]) * frac, prev[1] + (pt[1] - prev[1]) * frac]);
+          }
+          markupCloudDragPointsWcs.value = pts;
+        }
+      }
+      markupCursorWorld.value = pt;
+
+      // Auto-close when returning within < 28 CSS px of start point after >= 3 vertices
+      if (markupCloudDragLeftStart && pts.length >= 3 && distFromStartPx < 28) {
+        const first = pts[0]!;
+        const last = pts[pts.length - 1]!;
+        const closeDist = Math.hypot(first[0] - last[0], first[1] - last[1]);
+        if (closeDist > stepWorld * 1.3) {
+          const closeSteps = Math.min(16, Math.floor(closeDist / stepWorld));
+          for (let k = 1; k <= closeSteps; k += 1) {
+            const frac = (k * stepWorld) / closeDist;
+            pts.push([last[0] + (first[0] - last[0]) * frac, last[1] + (first[1] - last[1]) * frac]);
+          }
+        }
+        const anchor = markupDraftAnchor.value;
+        const chordLen = markupCloudDragChordLen;
+        releaseCanvasPointerCaptureSafe(ev.pointerId);
+        markupCloudDragPointerId = null;
+        markupCloudDragStartScreen = null;
+        markupCloudDragActive = false;
+        markupCloudDragLeftStart = false;
+        markupCloudDragPointsWcs.value = [];
+        suppressNextCanvasClick = true;
+
+        if (anchor && markupKind.value === 'rev-cloud-poly') {
+          const style: MarkupStyle = { ...buildCurrentMarkupStyle(), closed: true };
+          const params = buildMarkupParams('rev-cloud-poly', pts, {
+            worldUnitScale: currentMarkupWorldScale(),
+            chordLen,
+            closed: true,
+          });
+          finalizeNewMarkup('rev-cloud-poly', pts, anchor, '', {
+            docId: activeDrawing.value?.docId ?? null,
+            revId: activeDrawing.value?.revId ?? undefined,
+            layoutId: activeLayout.value?.layoutId ?? undefined,
+            layoutName: activeLayoutName.value,
+            style,
+            params,
+          });
+          clearMarkupDraft();
+        } else if (anchor && markupKind.value === 'rev-cloud-leader') {
+          markupReviewTextColor.value = 'contrast';
+          markupPendingReviewRegion.value = {
+            shape: 'freehand-cloud',
+            points: pts,
+            chordLen,
+            worldUnitScale: currentMarkupWorldScale(),
+            closed: true,
+            colorKey: markupColor.value,
+            anchor,
+            style: { ...buildCurrentMarkupStyle(), regionShape: 'freehand-cloud', closed: true },
+          };
+          markupCursorWorld.value = pt;
+        }
+      }
+    }
+    return;
+  }
+
+  if (markupReviewShapeDragPointerId === ev.pointerId) {
+    const pt: [number, number] = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+    const startScr = markupReviewShapeDragStartScreen;
+    if (
+      !markupReviewShapeDragActive &&
+      startScr &&
+      Math.hypot(ev.clientX - startScr.x, ev.clientY - startScr.y) >= 5
+    ) {
+      markupReviewShapeDragActive = true;
+    }
+    if (markupReviewShapeDragActive) {
       markupCursorWorld.value = pt;
     }
     return;
   }
 
-  if (markupActive.value && (markupDraftPointsWcs.value.length > 0 || markupPendingCloudLeaderLoop.value !== null)) {
+  if (markupShapeDragPointerId === ev.pointerId) {
+    const pt: [number, number] = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+    const startScr = markupShapeDragStartScreen;
+    if (
+      !markupShapeDragActive &&
+      startScr &&
+      Math.hypot(ev.clientX - startScr.x, ev.clientY - startScr.y) >= 5
+    ) {
+      markupShapeDragActive = true;
+    }
+    if (markupShapeDragActive) {
+      markupCursorWorld.value = pt;
+    }
+    return;
+  }
+
+  if (markupActive.value && (markupDraftPointsWcs.value.length > 0 || markupPendingReviewRegion.value !== null)) {
     markupCursorWorld.value = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
   }
 }
@@ -5449,11 +6091,15 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
   if (markupCloudDragPointerId === ev.pointerId) {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     const wasDragging = markupCloudDragActive;
+    const leftStart = markupCloudDragLeftStart;
+    const startScr = markupCloudDragStartScreen;
+    const chordLen = markupCloudDragChordLen;
     const pts = [...markupCloudDragPointsWcs.value];
     const anchor = markupDraftAnchor.value;
     markupCloudDragPointerId = null;
     markupCloudDragStartScreen = null;
     markupCloudDragActive = false;
+    markupCloudDragLeftStart = false;
     markupCloudDragPointsWcs.value = [];
 
     if (!wasDragging) {
@@ -5464,26 +6110,149 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
     }
 
     suppressNextCanvasClick = true;
+    let endPt: [number, number] | null = null;
     if (viewer && !viewer.isDisposed() && canvasRef.value) {
       const rect = canvasRef.value.getBoundingClientRect();
       const rawW = viewer.getCamera().screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
-      const endPt: [number, number] = [rawW.x, rawW.y];
+      endPt = [rawW.x, rawW.y];
       const prev = pts[pts.length - 1];
       if (!prev || Math.hypot(endPt[0] - prev[0], endPt[1] - prev[1]) > 1e-6) {
         pts.push(endPt);
       }
     }
-    if (pts.length >= 3 && anchor) {
+    const distFromStartPx = startScr
+      ? Math.hypot(ev.clientX - startScr.x, ev.clientY - startScr.y)
+      : Infinity;
+    const shouldClose = leftStart && pts.length >= 3 && distFromStartPx < 28;
+    if (pts.length >= 2 && anchor) {
       if (markupKind.value === 'rev-cloud-poly') {
-        finalizeNewMarkup('rev-cloud-poly', pts, anchor);
+        const style: MarkupStyle = { ...buildCurrentMarkupStyle(), closed: shouldClose };
+        const params = buildMarkupParams('rev-cloud-poly', pts, {
+          worldUnitScale: currentMarkupWorldScale(),
+          chordLen,
+          closed: shouldClose,
+        });
+        finalizeNewMarkup('rev-cloud-poly', pts, anchor, '', {
+          docId: activeDrawing.value?.docId ?? null,
+          revId: activeDrawing.value?.revId ?? undefined,
+          layoutId: activeLayout.value?.layoutId ?? undefined,
+          layoutName: activeLayoutName.value,
+          style,
+          params,
+        });
         clearMarkupDraft();
         return;
       }
       if (markupKind.value === 'rev-cloud-leader') {
-        markupPendingCloudLeaderLoop.value = pts;
-        markupDraftAnchor.value = anchor;
-        markupCursorWorld.value = pts[pts.length - 1] ?? null;
+        markupReviewTextColor.value = 'contrast';
+        markupPendingReviewRegion.value = {
+          shape: 'freehand-cloud',
+          points: pts,
+          chordLen,
+          worldUnitScale: currentMarkupWorldScale(),
+          closed: shouldClose,
+          colorKey: markupColor.value,
+          anchor,
+          style: { ...buildCurrentMarkupStyle(), regionShape: 'freehand-cloud', closed: shouldClose },
+        };
+        markupCursorWorld.value = endPt ?? pts[pts.length - 1] ?? null;
         return;
+      }
+    }
+    clearMarkupDraft();
+    return;
+  }
+
+  if (markupReviewShapeDragPointerId === ev.pointerId) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    const wasDragging = markupReviewShapeDragActive;
+    const p0 = markupDraftPointsWcs.value[0];
+    const anchor = markupDraftAnchor.value;
+    markupReviewShapeDragPointerId = null;
+    markupReviewShapeDragStartScreen = null;
+    markupReviewShapeDragActive = false;
+
+    if (!wasDragging) {
+      // Preserve click-click fallback when pointer did not drag >= 5px
+      markupDraftPointsWcs.value = [];
+      markupDraftAnchor.value = null;
+      markupCursorWorld.value = null;
+      suppressNextCanvasClick = false;
+      return;
+    }
+
+    suppressNextCanvasClick = true;
+    let p1: [number, number] | null = markupCursorWorld.value;
+    if (viewer && !viewer.isDisposed() && canvasRef.value) {
+      const rect = canvasRef.value.getBoundingClientRect();
+      const rawW = viewer.getCamera().screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      p1 = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+    }
+    markupDraftPointsWcs.value = [];
+    if (p0 && p1 && anchor) {
+      const shape = markupReviewShape.value;
+      const dx = Math.abs(p1[0] - p0[0]);
+      const dy = Math.abs(p1[1] - p0[1]);
+      const isValidRegion =
+        shape === 'rect' || shape === 'rect-cloud'
+          ? dx > 1e-6 && dy > 1e-6
+          : Math.hypot(dx, dy) > 1e-6;
+      if (isValidRegion) {
+        const chordLen = currentMarkupCloudChordLen(32);
+        markupReviewTextColor.value = 'contrast';
+        markupPendingReviewRegion.value = {
+          shape,
+          points: [p0, p1],
+          chordLen,
+          worldUnitScale: currentMarkupWorldScale(),
+          closed: true,
+          colorKey: markupColor.value,
+          anchor,
+          style: { ...buildCurrentMarkupStyle(), regionShape: shape, closed: true },
+        };
+        markupCursorWorld.value = p1;
+        return;
+      }
+    }
+    clearMarkupDraft();
+    return;
+  }
+
+  if (markupShapeDragPointerId === ev.pointerId) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    const wasDragging = markupShapeDragActive;
+    const p0 = markupDraftPointsWcs.value[0];
+    const anchor = markupDraftAnchor.value;
+    markupShapeDragPointerId = null;
+    markupShapeDragStartScreen = null;
+    markupShapeDragActive = false;
+
+    if (!wasDragging) {
+      // Preserve click-click fallback & idle hit selection when pointer did not drag >= 5px
+      markupDraftPointsWcs.value = [];
+      markupDraftAnchor.value = null;
+      markupCursorWorld.value = null;
+      suppressNextCanvasClick = false;
+      return;
+    }
+
+    suppressNextCanvasClick = true;
+    let p1: [number, number] | null = markupCursorWorld.value;
+    if (viewer && !viewer.isDisposed() && canvasRef.value) {
+      const rect = canvasRef.value.getBoundingClientRect();
+      const rawW = viewer.getCamera().screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      p1 = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+    }
+    if (p0 && p1 && anchor) {
+      const kind = markupKind.value;
+      const dx = Math.abs(p1[0] - p0[0]);
+      const dy = Math.abs(p1[1] - p0[1]);
+      const isValidShape =
+        kind === 'rect' || kind === 'rev-cloud-rect'
+          ? dx > 1e-6 && dy > 1e-6
+          : Math.hypot(dx, dy) > 1e-6;
+      if (isValidShape) {
+        finalizeNewMarkup(kind, [p0, p1], anchor);
       }
     }
     clearMarkupDraft();
@@ -5522,7 +6291,32 @@ function handleCanvasPointerCancel(ev: PointerEvent): void {
     } else {
       markupCloudDragPointerId = null;
       markupCloudDragStartScreen = null;
+      markupCloudDragLeftStart = false;
       markupCloudDragPointsWcs.value = [];
+      markupDraftAnchor.value = null;
+      markupCursorWorld.value = null;
+    }
+  }
+  if (markupReviewShapeDragPointerId === ev.pointerId) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    if (markupReviewShapeDragActive) {
+      clearMarkupDraft();
+    } else {
+      markupReviewShapeDragPointerId = null;
+      markupReviewShapeDragStartScreen = null;
+      markupDraftPointsWcs.value = [];
+      markupDraftAnchor.value = null;
+      markupCursorWorld.value = null;
+    }
+  }
+  if (markupShapeDragPointerId === ev.pointerId) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    if (markupShapeDragActive) {
+      clearMarkupDraft();
+    } else {
+      markupShapeDragPointerId = null;
+      markupShapeDragStartScreen = null;
+      markupDraftPointsWcs.value = [];
       markupDraftAnchor.value = null;
       markupCursorWorld.value = null;
     }
@@ -5543,11 +6337,12 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
   // If no draft is in progress, allow clicking an existing markup body to select & expose blue Grips.
   if (
     markupDraftPointsWcs.value.length === 0 &&
-    !markupPendingCloudLeaderLoop.value &&
+    !markupPendingReviewRegion.value &&
     markupsVisible.value
   ) {
     const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
       isPointInViewport: isPointInViewportWcs,
+      cameraScale: cam.scale,
     });
     if (hit) {
       const hitItem = markupManager.get(hit.annotationId);
@@ -5600,10 +6395,10 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
     return;
   }
 
-  if (markupKind.value === 'rev-cloud-leader' && markupPendingCloudLeaderLoop.value) {
-    const loop = markupPendingCloudLeaderLoop.value;
-    const anchor = markupDraftAnchor.value ?? viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
-    openInlineTextDraft('rev-cloud-leader', [...loop, pt], anchor, pt, true);
+  // Review Stage 2 click: anchor text box at clicked point and open non-blocking review text composer
+  if (markupKind.value === 'rev-cloud-leader' && markupPendingReviewRegion.value) {
+    const region = markupPendingReviewRegion.value;
+    openInlineTextDraft('rev-cloud-leader', [...region.points, pt], region.anchor, pt, true, region);
     clearMarkupDraft();
     return;
   }
@@ -5638,15 +6433,33 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
   const nextPts: Array<[number, number]> = [...markupDraftPointsWcs.value, pt];
   const anchor = markupDraftAnchor.value ?? viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
 
-  // 3-point compound rev-cloud-leader
+  // Review Stage 1 click-click fallback: 2nd click finishes region and transitions to Stage 2
   if (markupKind.value === 'rev-cloud-leader') {
-    if (nextPts.length < 3) {
-      markupDraftPointsWcs.value = nextPts;
-      markupCursorWorld.value = pt;
+    const shape = markupReviewShape.value;
+    const p0 = nextPts[0];
+    const p1 = nextPts[1];
+    if (
+      p0 &&
+      p1 &&
+      (shape === 'rect' || shape === 'rect-cloud') &&
+      (Math.abs(p1[0] - p0[0]) <= 1e-6 || Math.abs(p1[1] - p0[1]) <= 1e-6)
+    ) {
       return;
     }
-    openInlineTextDraft('rev-cloud-leader', nextPts, anchor, pt, true);
-    clearMarkupDraft();
+    const chordLen = currentMarkupCloudChordLen(shape === 'freehand-cloud' ? 28 : 32);
+    markupReviewTextColor.value = 'contrast';
+    markupPendingReviewRegion.value = {
+      shape,
+      points: nextPts,
+      chordLen,
+      worldUnitScale: currentMarkupWorldScale(),
+      closed: true,
+      colorKey: markupColor.value,
+      anchor,
+      style: { ...buildCurrentMarkupStyle(), regionShape: shape, closed: true },
+    };
+    markupDraftPointsWcs.value = [];
+    markupCursorWorld.value = pt;
     return;
   }
 
@@ -5755,6 +6568,40 @@ function handleCanvasClick(ev: MouseEvent): void {
       return;
     }
     handleMarkupPickAtClick(ev);
+    return;
+  }
+
+  // Pan-mode annotation selection: click existing markup to expose blue Grips & MarkupSelectionCapsule
+  if (
+    !measureActive.value &&
+    !twoPointCalActive.value &&
+    activeTool.value === 'pan' &&
+    markupsVisible.value
+  ) {
+    if (
+      canvasPointerDownPos &&
+      (canvasPointerDownPos.button !== 0 ||
+        Math.hypot(ev.clientX - canvasPointerDownPos.x, ev.clientY - canvasPointerDownPos.y) > 5)
+    ) {
+      return;
+    }
+    const rect = canvas.getBoundingClientRect();
+    const cam = viewer.getCamera();
+    const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+    const tolWorld = Math.max(1e-4, 9 / Math.max(1e-6, cam.scale));
+    const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
+      isPointInViewport: isPointInViewportWcs,
+      cameraScale: cam.scale,
+    });
+    if (hit) {
+      selectedMarkupId.value = hit.annotationId;
+      markupManager.select(hit.annotationId);
+      markupVersion.value += 1;
+    } else if (selectedMarkupId.value !== null) {
+      selectedMarkupId.value = null;
+      markupManager.select(null);
+      markupVersion.value += 1;
+    }
     return;
   }
 
@@ -7334,6 +8181,7 @@ function handleSelectPanMode(): void {
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
 const mobileDisplacedMeasureSubPanel = ref<boolean>(false);
+const mobileDisplacedMarkupSubPanel = ref<boolean>(false);
 const restoringDisplacedSearchFocusSuppress = ref<boolean>(false);
 const restoringDisplacedModePanel = ref<boolean>(false);
 let isOutsidePointerDown = false;
@@ -7482,6 +8330,11 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
       mobileDisplacedMeasureSubPanel.value = true;
       measureSubPanelOpen.value = false;
     }
+    if (markupSubPanelOpen.value) {
+      mobileDisplacedMarkupSubPanel.value = true;
+      markupSubPanelOpen.value = false;
+      stampPickerOpen.value = false;
+    }
     snapPopoverOpen.value = true;
     return;
   }
@@ -7490,6 +8343,12 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
     mobileDisplacedMeasureSubPanel.value = false;
     if (measureActive.value && activeView.value === 'workbench') {
       measureSubPanelOpen.value = true;
+    }
+  }
+  if (!next && mobileDisplacedMarkupSubPanel.value) {
+    mobileDisplacedMarkupSubPanel.value = false;
+    if (markupActive.value && activeView.value === 'workbench') {
+      markupSubPanelOpen.value = true;
     }
   }
   if (!next && mobileDisplacedPanel.value !== null) {
@@ -7801,10 +8660,15 @@ function handleCanvasContextMenu(ev: MouseEvent): void {
     }
     return;
   }
-  if (markupActive.value && hasMarkupDraft.value) {
-    if (!commitMultiVertexMarkupDraft()) {
-      clearMarkupDraft();
+  if (markupActive.value) {
+    if (hasMarkupDraft.value) {
+      if (!commitMultiVertexMarkupDraft()) {
+        clearMarkupDraft();
+      }
+      return;
     }
+    // Exit Path 4: right-click on idle canvas exits continuous markup back to 平移
+    exitMarkupMode();
     return;
   }
   if (measureActive.value) {
@@ -7952,7 +8816,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       closeContextMenu();
       return;
     }
-    if (stampPickerOpen.value && markupListOpen.value) {
+    if (stampPickerOpen.value && markupSubPanelOpen.value) {
       stampPickerOpen.value = false;
       return;
     }
@@ -7992,7 +8856,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (inlineMarkupEditor.value) {
-      cancelInlineMarkupEditor();
+      cancelInlineMarkupEditor(false);
       return;
     }
     if (registrationWizard.value?.active) {
@@ -8125,7 +8989,19 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
     return;
   }
 
-  if (ev.key === 'Delete' && markupActive.value && selectedMarkupId.value) {
+  if (
+    (ev.key === 'Delete' || ev.key === 'Backspace') &&
+    selectedMarkupId.value &&
+    markupsVisible.value &&
+    !measureActive.value &&
+    !comparePanelOpen.value &&
+    !printCropActive.value &&
+    activeTool.value !== 'zoom-window' &&
+    !hasMarkupDraft.value &&
+    !hasMeasureDraft.value &&
+    !registrationWizard.value?.active &&
+    canDeleteSelectedMarkup.value
+  ) {
     ev.preventDefault();
     handleDeleteSelectedMarkup();
     return;
@@ -8780,6 +9656,7 @@ function handleCollabAnnotationEvent(ev: CollabAnnotationEvent): void {
 
   if (ev.type === 'annotation.created' || ev.type === 'annotation.updated' || ev.type === 'annotation.replied') {
     const ann = ev.annotation;
+    if (locallyDeletedAnnotationIds.has(ann.annotationId)) return;
     if (ev.type === 'annotation.created' && ann.docId === curDocId && activeView.value === 'library') {
       void refreshDocumentAnnotationCount(curDocId);
     }
@@ -9211,6 +10088,7 @@ watch(
       }
     }
     stashedRemoteDuringDrag.clear();
+    locallyDeletedAnnotationIds.clear();
     deferredSyncAfterDrag = false;
     cancelDriftPendingPoll();
     driftPollAttempts = 0;
@@ -9408,7 +10286,7 @@ onUnmounted(() => {
         :collab-version="collabVersion"
         @update:inline-text="inlineMarkupEditor && (inlineMarkupEditor.value = $event)"
         @commit-inline-text="handleCommitInlineMarkupText"
-        @cancel-inline-text="cancelInlineMarkupEditor"
+        @cancel-inline-text="cancelInlineMarkupEditor(false)"
       />
 
       <!-- Oriented CHR0 Search Highlight 2D Overlay Canvas -->
@@ -9809,7 +10687,8 @@ onUnmounted(() => {
         showMinimap &&
         Boolean(activeDrawing) &&
         !(snapPopoverOpen && isNarrowMobile) &&
-        !(measureArcBottomBarOpen && isCompactViewportForArcBar)
+        !(measureArcBottomBarOpen && isCompactViewportForArcBar) &&
+        !(markupContextBottomBarOpen && isCompactViewportForArcBar)
       "
       :thumbnail-url="activeThumbnailUrl"
       :scene-extents="sceneExtents"
@@ -10067,58 +10946,97 @@ onUnmounted(() => {
       @update:source-unit-override="handleSetMeasureSourceUnitOverride"
     />
 
-    <!-- Floating Unified Collaborative Markup Mode & Workflow Inspector (M4b / M4c / v2.0.0) -->
-    <MarkupModePanel
-      :open="activeView === 'workbench' && markupListOpen && !registrationWizard?.active"
-      :preserve-collapsed-on-open="restoringDisplacedModePanel"
+    <!-- Left Compact 3x4 Markup Tool Sub-Panel (PR 2 Stitch UX) -->
+    <MarkupToolSubPanel
+      :open="
+        activeView === 'workbench' &&
+        markupActive &&
+        markupSubPanelOpen &&
+        !searchPanelOpen &&
+        !(isNarrowMobile && activeWorkbenchPanel !== null) &&
+        !registrationWizard?.active
+      "
       :active-kind="markupKind"
-      :active-color="markupColor"
-      :text-bordered="markupTextBordered"
+      :active-color="isReviewStage2 ? markupReviewTextColor : markupColor"
+      :active-line-width="markupLineWidth"
+      :markups-visible="markupsVisible"
+      :ledger-open="markupListOpen"
+      :item-count="activeMarkupItems.length"
+      :can-undo="markupCanUndo"
+      :can-redo="markupCanRedo"
+      :reviewer-role="reviewerRole"
       :stamp-picker-open="stampPickerOpen"
       :stamp-preset="stampPreset"
       :stamp-custom-title="stampCustomTitle"
       :stamp-custom-author="stampCustomAuthor"
       :stamp-custom-date="stampCustomDate"
-      :markups-visible="markupsVisible"
-      :has-selection="Boolean(selectedMarkupId)"
-      :can-delete-selected="canDeleteSelectedMarkup"
-      :can-undo="markupCanUndo"
-      :can-redo="markupCanRedo"
-      :items="activeMarkupItems"
-      :selected-id="selectedMarkupId"
-      :reviewer-role="reviewerRole"
-      :reviewer-sub="reviewerSub"
-      :submitting-reply-ids="submittingReplyIds"
-      :quick-filter="markupQuickFilter"
-      :list-filters="markupListFilters"
-      :reply-drafts="markupReplyDrafts"
-      :client="client"
-      :snapshot-cache="snapshotBlobCache"
-      :active-doc-id="activeDocId"
-      :active-rev-no="activeDrawing?.revNo ?? null"
-      :hint-text="markupHintText"
-      @close="exitMarkupMode"
-      @update:quick-filter="markupQuickFilter = $event"
-      @update:list-filters="markupListFilters = $event"
-      @update:reply-draft="handleUpdateMarkupReplyDraft"
+      :context-bottom-bar-open="markupContextBottomBarOpen"
+      @collapse="handleCollapseMarkupSubPanel"
       @update:active-kind="handleSetMarkupKind"
-      @update:active-color="markupColor = $event"
+      @update:active-color="handleSetMarkupColor"
+      @update:active-line-width="markupLineWidth = $event"
+      @update:ledger-open="handleSetMarkupLedgerOpen"
+      @toggle-visible="handleToggleMarkupsVisible"
+      @undo="handleMarkupUndo"
+      @redo="handleMarkupRedo"
       @update:stamp-picker-open="stampPickerOpen = $event"
       @update:stamp-preset="stampPreset = $event"
       @update:stamp-custom-title="stampCustomTitle = $event"
       @update:stamp-custom-author="stampCustomAuthor = $event"
       @update:stamp-custom-date="stampCustomDate = $event"
-      @toggle-visible="handleToggleMarkupsVisible"
-      @undo="handleMarkupUndo"
-      @redo="handleMarkupRedo"
-      @delete-selected="handleDeleteSelectedMarkup"
-      @request-clear-all="clearMarkupsDialogOpen = true"
+    />
+
+    <!-- Bottom Contextual Markup Bar (Cloud / 2-Stage Review / Leader) -->
+    <MarkupContextBottomBar
+      :open="markupContextBottomBarOpen"
+      :mode="markupContextBottomBarMode ?? 'cloud'"
+      :region-shape="markupReviewShape"
+      :border-style="markupReviewBorderStyle"
+      :leader-has-start="markupKind === 'leader-arrow' && markupDraftPointsWcs.length > 0"
+      @update:region-shape="handleSetMarkupReviewShape"
+      @update:border-style="markupReviewBorderStyle = $event"
+      @done="handleMarkupContextDone"
+    />
+
+    <!-- Viewport-Clamped Selection Action Capsule above selected annotation -->
+    <MarkupSelectionCapsule
+      :open="markupSelectionCapsule.open"
+      :item="markupSelectionCapsule.item"
+      :left-px="markupSelectionCapsule.leftPx"
+      :top-px="markupSelectionCapsule.topPx"
+      :can-delete="markupSelectionCapsule.canDelete"
+      @detail="handleSelectionCapsuleDetail"
+      @delete="handleDeleteMarkupById"
+    />
+
+    <!-- Independent Right-Hand Markup Ledger Drawer (PR 2 Stitch UX) -->
+    <MarkupListPanel
+      :open="activeView === 'workbench' && markupListOpen && !registrationWizard?.active"
+      :quick-status-group="markupQuickFilter"
+      :filters="markupListFilters"
+      :reply-drafts="markupReplyDrafts"
+      :items="activeMarkupItems"
+      :selected-id="selectedMarkupId"
+      :reviewer-role="reviewerRole"
+      :reviewer-sub="reviewerSub"
+      :submitting-reply-ids="submittingReplyIds"
+      :client="client"
+      :snapshot-cache="snapshotBlobCache"
+      :active-doc-id="activeDocId"
+      :active-rev-no="activeDrawing?.revNo ?? null"
+      :context-bottom-bar-open="markupContextBottomBarOpen"
+      @close="handleCloseMarkupLedger"
+      @update:quick-status-group="markupQuickFilter = $event"
+      @update:filters="markupListFilters = $event"
+      @update:reply-draft="handleUpdateMarkupReplyDraft"
       @focus="handleFocusAnnotation"
       @select="
         selectedMarkupId = $event;
         markupManager.select($event);
         markupVersion += 1;
       "
+      @delete-item="handleDeleteMarkupById"
+      @request-clear-all="clearMarkupsDialogOpen = true"
       @add-reply="handleAddAnnotationReply"
       @transition-status="handleTransitionAnnotationStatus"
       @reanchor-single="handleReanchorSingle"

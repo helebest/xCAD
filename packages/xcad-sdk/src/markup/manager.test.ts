@@ -4,10 +4,20 @@ import {
   BookmarkManager,
   MarkupSessionManager,
   buildMarkupParams,
+  computeDynamicCloudChordLen,
+  computeDynamicWorldTextHeight,
   createLocalAnnotation,
   deriveDefaultAnchorWcs,
+  isReviewLeaderV2Params,
 } from './manager.js';
-import { MARKUP_KINDS, type AnnotationItem } from './types.js';
+import {
+  MARKUP_KINDS,
+  MARKUP_REVIEW_REGION_SHAPES,
+  MARKUP_SEMANTIC_COLORS,
+  MARKUP_STROKE_WIDTHS,
+  STAMP_PRESETS,
+  type AnnotationItem,
+} from './types.js';
 
 describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
   beforeAll(async () => {
@@ -349,5 +359,106 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
     expect(freeParams[4]).toBe(270);
     expect(freeParams.slice(5)).toEqual([100, 200, 160, 200, 160, 250, 100, 250]);
     expect(deriveDefaultAnchorWcs('rev-cloud-leader', freeParams)).toEqual([100, 200]);
+  });
+
+  it('supports 8-color palette, 4 stroke widths, aligned 6 stamps, open clouds, v2 5-shape review regions & dynamic WCS scaling', () => {
+    expect(MARKUP_SEMANTIC_COLORS).toEqual([
+      'red',
+      'amber',
+      'yellow',
+      'emerald',
+      'cyan',
+      'blue',
+      'violet',
+      'contrast',
+    ]);
+    expect(MARKUP_STROKE_WIDTHS).toEqual([1, 2, 3, 5]);
+    expect(STAMP_PRESETS.map((s) => `${s.id}:${s.label}`)).toEqual([
+      'urgent:已审',
+      'approved:合格',
+      'revise:修改',
+      'void:作废',
+      'countersign:会签',
+      'custom:旗帜',
+    ]);
+
+    // Dynamic WCS scaling across mm-scale (scale=0.02) vs m-scale (scale=50) drawings
+    expect(computeDynamicWorldTextHeight(0.02, 18)).toBeCloseTo(900, 6);
+    expect(computeDynamicWorldTextHeight(50, 18)).toBeCloseTo(0.36, 6);
+    expect(computeDynamicCloudChordLen(0.02, 28)).toBeCloseTo(1400, 6);
+    expect(computeDynamicCloudChordLen(50, 32)).toBeCloseTo(0.64, 6);
+
+    const mgr = new MarkupSessionManager();
+    try {
+      // Open freehand cloud encodes negative chordLen and tessellates cleanly via real WASM
+      const openCloudParams = buildMarkupParams(
+        'rev-cloud-poly',
+        [
+          [0, 0],
+          [10, 10],
+          [20, 0],
+        ],
+        { worldUnitScale: 1, chordLen: 4, closed: false },
+      );
+      expect(openCloudParams[0]).toBe(-4);
+      const openTess = mgr.tessellateRaw('rev-cloud-poly', openCloudParams);
+      expect(openTess).not.toBeNull();
+      expect(openTess!.lines.length).toBeGreaterThan(8 * 4);
+
+      // All 5 v2 review region shapes tessellate with single-segment nearest-boundary arrow leader
+      for (const shape of MARKUP_REVIEW_REGION_SHAPES) {
+        const pts: Array<[number, number]> =
+          shape === 'freehand-cloud'
+            ? [
+                [0, 0],
+                [10, 12],
+                [20, 0],
+              ]
+            : [
+                [0, 0],
+                [20, 16],
+              ];
+        const params = buildMarkupParams('rev-cloud-leader', pts, {
+          worldUnitScale: 1,
+          chordLen: 4,
+          regionShape: shape,
+          borderStyle: shape === 'ellipse' ? 'bottom-border' : 'all-border',
+          closed: shape === 'freehand-cloud' ? false : true,
+          textBoxWcs: [30, 4, 46, 12],
+        });
+        expect(isReviewLeaderV2Params(params)).toBe(true);
+        expect(deriveDefaultAnchorWcs('rev-cloud-leader', params)).toEqual(
+          shape === 'ellipse' ? [10, 8] : [0, 0],
+        );
+        const tess = mgr.tessellateRaw('rev-cloud-leader', params);
+        expect(tess).not.toBeNull();
+        expect(tess!.fills.length).toBe(6);
+        const lastIdx = tess!.lines.length - 4;
+        expect(tess!.lines[lastIdx]).toBeCloseTo(30, 5);
+        // P1-5: bboxWcs must include full v2 text box corners [30, 4, 46, 12]
+        expect(tess!.bboxWcs[2]).toBeGreaterThanOrEqual(46 - 1e-6);
+        expect(tess!.bboxWcs[3]).toBeGreaterThanOrEqual(12 - 1e-6);
+      }
+
+      // P1-5: leader-arrow text box interior hit-test selects body cleanly
+      const leaderAnn = createLocalAnnotation({
+        annotationId: 'ann-leader-box-hit',
+        docId: 'doc-p15',
+        layoutName: 'Model',
+        kind: 'leader-arrow',
+        params: [2, 6, 0, 0, 20, 10],
+        contentText: '梁截面复核',
+        style: { color: 'red', lineWidthPx: 2, fontSizePx: 14, worldTextHeight: 14, borderStyle: 'all-border' },
+      });
+      mgr.upsert(leaderAnn, false);
+      // Click well inside the callout text box to the right of landing (20, 10) at scale = 1
+      const boxHit = mgr.hitTest(55, 10, 2, 'Model', { cameraScale: 1 });
+      expect(boxHit).not.toBeNull();
+      expect(boxHit!.annotationId).toBe('ann-leader-box-hit');
+      expect(boxHit!.hitType).toBe('body');
+      expect(boxHit!.dist).toBe(0);
+    } finally {
+      mgr.dispose();
+    }
   });
 });

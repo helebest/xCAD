@@ -70,32 +70,36 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(page.getByTestId('layout-switcher')).toBeVisible();
     await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
-    // Activate Markup mode via shortcut 'a'
+    // Activate Markup mode via shortcut 'a' -> left-docked MarkupToolSubPanel opens, 批注台账 defaults closed
     await page.keyboard.press('a');
-    await expect(page.getByTestId('markup-sub-toolbar')).toBeVisible();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+    await expect(page.getByTestId('markup-list-panel')).toHaveCount(0);
     await expect(page.getByTestId('tool-markup')).toHaveAttribute('aria-pressed', 'true');
 
-    // Expand extra shapes/stamps tray and verify all 16 MarkupKind tools are mounted
-    await page.getByTestId('btn-markup-more-tools').click();
-    const all16 = [
-      'text',
-      'leader-arrow',
-      'leader-ortho',
-      'rev-cloud-rect',
-      'rev-cloud-poly',
-      'rev-cloud-leader',
-      'line',
-      'arrow',
-      'polyline',
-      'rect',
-      'circle',
-      'ellipse',
-      'polygon',
-      'highlighter',
+    // Verify 8 semantic colors & 4 stroke widths (1/2/3/5px)
+    for (const color of ['red', 'amber', 'yellow', 'emerald', 'cyan', 'blue', 'violet', 'contrast']) {
+      await expect(page.getByTestId(`markup-color-${color}`)).toBeVisible();
+    }
+    for (const w of [1, 2, 3, 5]) {
+      await expect(page.getByTestId(`markup-width-${w}`)).toBeVisible();
+    }
+
+    // Verify ONLY the 11 canonical Stitch grid tools + Hide/Show are mounted (zero 更多图形 drawer)
+    await expect(page.getByTestId('btn-markup-more-tools')).toHaveCount(0);
+    const stitch11 = [
       'freehand',
+      'arrow',
+      'text',
+      'rev-cloud-poly',
+      'photo-pin',
+      'leader-arrow',
+      'line',
+      'rect',
+      'ellipse',
+      'rev-cloud-leader',
       'stamp',
     ];
-    for (const kind of all16) {
+    for (const kind of stitch11) {
       await expect(page.getByTestId(`markup-tool-${kind}`)).toBeVisible();
     }
 
@@ -104,11 +108,11 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     const cx = box.x + box.width * 0.5;
     const cy = box.y + box.height * 0.5;
 
-    // 1. Create a Revision Cloud Rect starting on the center midline (entity anchor!)
+    // 1. Create a Rectangle starting on the center midline (entity anchor!)
     const postCloud = page.waitForResponse(
       (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
     );
-    await page.getByTestId('markup-tool-rev-cloud-rect').click();
+    await page.getByTestId('markup-tool-rect').click();
     await page.mouse.move(cx, cy);
     await page.mouse.click(cx, cy);
     await page.mouse.move(cx + 90, cy - 60);
@@ -158,8 +162,8 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(page.getByTestId('markup-inline-text-input')).toHaveCount(0);
     await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '1');
 
-    // 3b. Double-clicking after only 2 clicks on Polygon must NOT create a degenerate 2-vertex polygon
-    await page.getByTestId('markup-tool-polygon').click();
+    // 3b. Double-clicking after only 2 clicks on click-mode RevCloudPoly must NOT create a degenerate 2-vertex closed cloud
+    await page.getByTestId('markup-tool-rev-cloud-poly').click();
     await page.mouse.click(cx - 80, cy - 40);
     await page.mouse.dblclick(cx - 20, cy - 40);
     await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '1');
@@ -300,9 +304,11 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
       expect(coordHud).toMatch(/200\d{3}/);
     }).toPass({ timeout: 5000 });
 
-    // 9. Re-open MarkupModePanel (mutually exclusive with BookmarkPanel) & Clear all (A-09)
+    // 9. Re-open MarkupToolSubPanel & decoupled 批注台账 (mutually exclusive with BookmarkPanel) & Clear all (A-09)
     await page.getByTestId('tool-markup').click();
-    await expect(page.getByTestId('markup-mode-panel')).toBeVisible();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+    await page.getByTestId('toggle-markup-ledger').click();
+    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
     await page.getByTestId('btn-markup-clear-all').click();
     await expect(page.getByTestId('clear-markups-dialog')).toBeVisible();
     await expect(page.getByTestId('btn-cancel-clear-markups')).toBeFocused();
@@ -361,5 +367,197 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     expect(shortMetrics.top).toBeGreaterThanOrEqual(0);
     expect(shortMetrics.bottom).toBeLessThanOrEqual(480);
     expect(['auto', 'scroll']).toContain(shortMetrics.overflowY);
+  });
+
+  test('PR 2 Stitch UX: open/closed cloud drag, 2-stage 5-shape review + Escape, pan-mode selection capsule, and narrow-viewport HUD anti-collision', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto('/');
+    const docId = await uploadFixture(page, 'm4b_stitch_ux.dxf', buildM4bModelAndPaperDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+
+    // Enter Markup mode
+    await page.getByTestId('tool-markup').click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+    await expect(page.getByTestId('markup-list-panel')).toHaveCount(0);
+
+    const canvas = page.getByTestId('cad-canvas');
+    const box = (await canvas.boundingBox())!;
+    const cx = box.x + box.width * 0.5;
+    const cy = box.y + box.height * 0.5;
+
+    // 1. Open freehand cloud drag (>= 28px release commits open cloud chain with negative chordLen)
+    // Issue 2: bottom context bar has ZERO duplicate color swatches or stroke-width controls
+    await page.getByTestId('markup-tool-rev-cloud-poly').click();
+    await expect(page.getByTestId('markup-context-bottom-bar')).toBeVisible();
+    await expect(page.getByTestId('markup-context-bottom-bar')).toContainText('按下拖动绘制云线');
+    await expect(page.locator('[data-testid^="markup-ctx-color-"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid^="markup-ctx-text-color-"]')).toHaveCount(0);
+    await expect(page.locator('[data-testid^="markup-ctx-width-"]')).toHaveCount(0);
+    const postOpenCloud = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
+    );
+    await page.mouse.move(cx - 100, cy - 50);
+    await page.mouse.down();
+    await page.mouse.move(cx - 40, cy - 80, { steps: 6 });
+    await page.mouse.move(cx + 30, cy - 50, { steps: 6 });
+    await page.mouse.up();
+    const openCloudResp = await postOpenCloud;
+    expect(openCloudResp.status()).toBe(201);
+    const openCloudDto = (await openCloudResp.json()) as {
+      geometry: { params: number[] };
+      style: { closed?: boolean };
+    };
+    expect(openCloudDto.geometry.params[0]!).toBeLessThan(0);
+    expect(openCloudDto.style.closed).toBe(false);
+
+    // 2. 2-Stage Review (审图): choose circle region -> Stage 2 -> Escape back to Stage 1 -> drag rect-cloud -> Stage 2 bottom-border -> commit
+    await page.getByTestId('markup-tool-rev-cloud-leader').click();
+    await expect(page.getByTestId('markup-context-bottom-bar')).toBeVisible();
+    await page.getByTestId('review-shape-circle').click();
+    await page.mouse.move(cx + 80, cy + 40);
+    await page.mouse.down();
+    await page.mouse.move(cx + 140, cy + 90, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.getByTestId('markup-context-bottom-bar')).toContainText('点击确定文本框位置');
+    // Escape returns to Stage 1 without exiting markup mode!
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('review-shape-rect-cloud')).toBeVisible();
+    await expect(page.getByTestId('tool-markup')).toHaveAttribute('aria-pressed', 'true');
+
+    // Now draw rect-cloud region (red) and complete Stage 2 with bottom-border + Stage-2 text color (yellow) via MarkupToolSubPanel
+    await page.getByTestId('markup-color-red').click();
+    await page.getByTestId('review-shape-rect-cloud').click();
+    await expect(page.locator('[data-testid^="markup-ctx-color-"]')).toHaveCount(0);
+    await page.mouse.move(cx - 60, cy + 20);
+    await page.mouse.down();
+    await page.mouse.move(cx + 20, cy + 75, { steps: 5 });
+    await page.mouse.up();
+    await expect(page.getByTestId('review-border-bottom-border')).toBeVisible();
+    await expect(page.locator('[data-testid^="markup-ctx-text-color-"]')).toHaveCount(0);
+    await page.getByTestId('review-border-bottom-border').click();
+    await page.getByTestId('markup-color-yellow').click();
+    await page.mouse.click(cx + 110, cy + 15);
+    await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
+    const postReview = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
+    );
+    await page.getByTestId('markup-inline-text-input').fill('柱脚焊缝复核');
+    await page.keyboard.press('Enter');
+    const reviewResp = await postReview;
+    expect(reviewResp.status()).toBe(201);
+    const reviewDto = (await reviewResp.json()) as {
+      annotationId: string;
+      geometry: { params: number[] };
+      style: { color?: string; textColor?: string; regionShape?: string; borderStyle?: string };
+    };
+    expect(reviewDto.geometry.params.length % 2).toBe(0);
+    expect(reviewDto.geometry.params.length).toBeGreaterThanOrEqual(12);
+    expect(reviewDto.style.color).toBe('red');
+    expect(reviewDto.style.textColor).toBe('yellow');
+    expect(reviewDto.style.regionShape).toBe('rect-cloud');
+    expect(reviewDto.style.borderStyle).toBe('bottom-border');
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '2');
+
+    // 3. P1-6: Press-drag-release 2-pt rect commits directly without panning; active mode keeps SelectionCapsule hidden
+    await page.getByTestId('markup-tool-rect').click();
+    const postRect = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
+    );
+    await page.mouse.move(cx - 120, cy + 95);
+    await page.mouse.down();
+    await page.mouse.move(cx - 50, cy + 135, { steps: 5 });
+    await page.mouse.up();
+    expect((await postRect).status()).toBe(201);
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '3');
+    // P2-1: MarkupSelectionCapsule must NOT float during active continuous markup drawing
+    await expect(page.getByTestId('markup-selection-capsule')).toHaveCount(0);
+
+    // 4. P1-4: Typed inline leader text is committed (not wiped to "") when exiting via 平移
+    await page.getByTestId('markup-tool-leader-arrow').click();
+    await page.mouse.click(cx + 30, cy - 20);
+    await page.mouse.click(cx + 80, cy - 60);
+    await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
+    await page.getByTestId('markup-inline-text-input').fill('退出前保留的引线意见');
+    const postLeader = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
+    );
+    await page.getByTestId('tool-pan').click();
+    const leaderResp = await postLeader;
+    expect(leaderResp.status()).toBe(201);
+    const leaderDto = (await leaderResp.json()) as { contentText: string };
+    expect(leaderDto.contentText).toBe('退出前保留的引线意见');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('markup-context-bottom-bar')).toHaveCount(0);
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '4');
+
+    // 5. In 平移 mode, click the review annotation text box -> MarkupSelectionCapsule appears -> verify P1-3 Measure Backspace guard -> then delete!
+    await page.mouse.click(cx + 125, cy + 15);
+    await expect(page.getByTestId('markup-selection-capsule')).toBeVisible({ timeout: 3000 });
+    // P1-3: Entering Measure mode clears markup selection so Backspace never deletes markups
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await page.keyboard.press('Backspace');
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '4');
+    await page.getByTestId('tool-pan').click();
+
+    await page.mouse.click(cx + 125, cy + 15);
+    await expect(page.getByTestId('markup-selection-capsule')).toBeVisible({ timeout: 3000 });
+    const delSelected = page.waitForResponse(
+      (r) =>
+        r.url().includes(`/api/v1/drawings/${docId}/annotations/${reviewDto.annotationId}`) &&
+        r.request().method() === 'DELETE',
+    );
+    await page.getByTestId('btn-selection-capsule-delete').click();
+    expect((await delSelected).ok()).toBe(true);
+    await expect(page.getByTestId('markup-selection-capsule')).toHaveCount(0);
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '3');
+
+    // 6. Narrow viewport (<776px) anti-collision: opening 批注台账 displaces MarkupToolSubPanel cleanly
+    await page.setViewportSize({ width: 640, height: 800 });
+    await page.getByTestId('tool-markup').click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+    await page.getByTestId('toggle-markup-ledger').click();
+    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    await expect(page.getByTestId('markup-tool-subpanel')).toHaveCount(0);
+    // Closing 批注台账 restores MarkupToolSubPanel!
+    await page.getByTestId('btn-close-markup-list').click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+
+    // 7. Issue 3: Clicking or keyboard-focusing tool-markup then pressing Escape returns to 平移
+    // with ZERO lingering :focus-visible white outline ring on the left rail button.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByTestId('tool-pan').click();
+    const markupBtn = page.getByTestId('tool-markup');
+    await markupBtn.click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('markup-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    const afterPointerEsc = await markupBtn.evaluate((el) => ({
+      isActiveElement: document.activeElement === el,
+      outlineStyle: window.getComputedStyle(el).outlineStyle,
+    }));
+    expect(afterPointerEsc.isActiveElement).toBe(false);
+    expect(afterPointerEsc.outlineStyle).toBe('none');
+
+    await markupBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('markup-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    const afterKeyboardEsc = await markupBtn.evaluate((el) => ({
+      isActiveElement: document.activeElement === el,
+      outlineStyle: window.getComputedStyle(el).outlineStyle,
+    }));
+    expect(afterKeyboardEsc.isActiveElement).toBe(false);
+    expect(afterKeyboardEsc.outlineStyle).toBe('none');
+
+    expect(pageErrors).toEqual([]);
   });
 });

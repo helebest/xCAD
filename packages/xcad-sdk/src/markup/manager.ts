@@ -5,8 +5,13 @@ import {
 } from 'xcad-wasm-worker';
 import { ZERO_HANDLE_HEX } from './ent0-table.js';
 import {
+  REVIEW_REGION_SHAPE_CODE,
+  TEXT_BORDER_STYLE_CODE,
   buildMarkupParams,
+  computeDynamicCloudChordLen,
+  computeDynamicWorldTextHeight,
   deriveDefaultAnchorWcs,
+  isReviewLeaderV2Params,
   type BuildMarkupParamsOptions,
 } from './params.js';
 import {
@@ -25,7 +30,16 @@ import {
   type ReviewerRole,
 } from './types.js';
 
-export { buildMarkupParams, deriveDefaultAnchorWcs, type BuildMarkupParamsOptions };
+export {
+  REVIEW_REGION_SHAPE_CODE,
+  TEXT_BORDER_STYLE_CODE,
+  buildMarkupParams,
+  computeDynamicCloudChordLen,
+  computeDynamicWorldTextHeight,
+  deriveDefaultAnchorWcs,
+  isReviewLeaderV2Params,
+  type BuildMarkupParamsOptions,
+};
 
 export interface CreateLocalAnnotationInput {
   annotationId: string;
@@ -121,6 +135,8 @@ export type UndoRedoOperation =
 export interface MarkupHitTestOptions {
   /** Optional paper-space viewport clip predicate: returns `false` if `(worldX, worldY)` lies outside `viewportId`. */
   isPointInViewport?: (viewportId: number, worldX: number, worldY: number) => boolean;
+  /** Optional camera scale (CSS px per world unit) used for exact screen-space callout box hit-testing. */
+  cameraScale?: number;
 }
 
 interface HistoryRecord {
@@ -169,7 +185,12 @@ function stylesEqual(a: MarkupStyle, b: MarkupStyle): boolean {
     a.stampPreset === b.stampPreset &&
     a.stampTitle === b.stampTitle &&
     a.stampAuthor === b.stampAuthor &&
-    a.stampDate === b.stampDate
+    a.stampDate === b.stampDate &&
+    a.regionShape === b.regionShape &&
+    a.borderStyle === b.borderStyle &&
+    a.textColor === b.textColor &&
+    a.closed === b.closed &&
+    a.worldTextHeight === b.worldTextHeight
   );
 }
 
@@ -495,7 +516,7 @@ export class MarkupSessionManager {
         kind: Math.round(rawGrips[i + 3]!) as MarkupGripKind,
       });
     }
-    const bboxWcs = computeBboxFromBuffers(lines, fills, grips);
+    const bboxWcs = computeBboxFromBuffers(lines, fills, grips, kind, params);
     return { lines, fills, grips, bboxWcs };
   }
 
@@ -566,10 +587,31 @@ export class MarkupSessionManager {
       const item = list[i]!;
       if (!passesViewport(item)) continue;
       const res = runHitTest(item);
-      if (!res || res.length < 3) continue;
-      const hitType = res[0] === 1 ? 'grip' : 'body';
-      const gripId = hitType === 'grip' ? Math.round(res[1]!) : -1;
-      const dist = res[2]!;
+      let hitType: 'grip' | 'body' | null = null;
+      let gripId = -1;
+      let dist = Number.POSITIVE_INFINITY;
+      if (res && res.length >= 3) {
+        hitType = res[0] === 1 ? 'grip' : 'body';
+        gripId = hitType === 'grip' ? Math.round(res[1]!) : -1;
+        dist = res[2]!;
+      }
+      // Include leader callout text box interior in hit-testing so clicking anywhere inside
+      // a `leader-arrow` / `leader-ortho` text box selects the annotation cleanly.
+      const calloutBox = computeLeaderCalloutBoxWcs(item, tolWorld, options.cameraScale);
+      if (
+        calloutBox &&
+        worldX >= calloutBox[0] - tolWorld &&
+        worldX <= calloutBox[2] + tolWorld &&
+        worldY >= calloutBox[1] - tolWorld &&
+        worldY <= calloutBox[3] + tolWorld
+      ) {
+        if (hitType !== 'grip') {
+          hitType = 'body';
+          gripId = -1;
+          dist = 0;
+        }
+      }
+      if (!hitType) continue;
       if (
         best === null ||
         (hitType === 'grip' && best.hitType !== 'grip') ||
@@ -916,37 +958,97 @@ export class BookmarkManager {
   }
 }
 
+function computeLeaderCalloutBoxWcs(
+  item: AnnotationItem,
+  tolWorld: number,
+  cameraScale?: number,
+): [number, number, number, number] | null {
+  if (item.kind !== 'leader-arrow' && item.kind !== 'leader-ortho') return null;
+  const label = item.contentText.trim();
+  const params = item.geometry.params;
+  if (!label || params.length < 6) return null;
+  const n = params.length;
+  const lastX = params[n - 2]!;
+  const lastY = params[n - 1]!;
+  const prevX = params[n - 4]!;
+  const dirX = lastX >= prevX ? 1 : -1;
+  const lines = label.split(/\r?\n/);
+
+  let scale = cameraScale && Number.isFinite(cameraScale) && cameraScale > 1e-9 ? cameraScale : 0;
+  let fontPx = item.style.fontSizePx || 14;
+  if (scale > 0) {
+    if (
+      typeof item.style.worldTextHeight === 'number' &&
+      Number.isFinite(item.style.worldTextHeight) &&
+      item.style.worldTextHeight > 0
+    ) {
+      fontPx = Math.max(10, Math.min(48, Math.round(item.style.worldTextHeight * scale)));
+    }
+  } else {
+    const worldH =
+      typeof item.style.worldTextHeight === 'number' &&
+      Number.isFinite(item.style.worldTextHeight) &&
+      item.style.worldTextHeight > 0
+        ? item.style.worldTextHeight
+        : Math.max(1e-4, tolWorld * 1.6);
+    scale = fontPx / Math.max(1e-6, worldH);
+  }
+
+  let maxW = 0;
+  for (const line of lines) {
+    let est = 0;
+    for (const ch of line) {
+      est += ch.charCodeAt(0) > 0x7f ? fontPx * 1.02 : fontPx * 0.62;
+    }
+    if (est > maxW) maxW = est;
+  }
+  const lineHeightPx = Math.max(14, Math.round(fontPx * 1.32));
+  const widthPx = Math.max(fontPx * 2, Math.ceil(maxW)) + 16;
+  const heightPx = Math.max(lineHeightPx, lines.length * lineHeightPx) + 10;
+  const gapWcs = 4 / scale;
+  const boxW = widthPx / scale;
+  const boxH = heightPx / scale;
+  const minX = dirX >= 0 ? lastX + gapWcs : lastX - gapWcs - boxW;
+  const maxX = dirX >= 0 ? lastX + gapWcs + boxW : lastX - gapWcs;
+  const minY = lastY - boxH * 0.5;
+  const maxY = lastY + boxH * 0.5;
+  return [minX, minY, maxX, maxY];
+}
+
 function computeBboxFromBuffers(
   lines: Float64Array,
   fills: Float64Array,
   grips: readonly MarkupGripHandle[],
+  kind?: MarkupKind,
+  params?: readonly number[],
 ): [number, number, number, number] {
   let minX = Number.POSITIVE_INFINITY;
   let minY = Number.POSITIVE_INFINITY;
   let maxX = Number.NEGATIVE_INFINITY;
   let maxY = Number.NEGATIVE_INFINITY;
 
-  for (let i = 0; i + 1 < lines.length; i += 2) {
-    const x = lines[i]!;
-    const y = lines[i + 1]!;
+  const includePt = (x: number, y: number): void => {
     if (x < minX) minX = x;
     if (x > maxX) maxX = x;
     if (y < minY) minY = y;
     if (y > maxY) maxY = y;
+  };
+
+  for (let i = 0; i + 1 < lines.length; i += 2) {
+    includePt(lines[i]!, lines[i + 1]!);
   }
   for (let i = 0; i + 1 < fills.length; i += 2) {
-    const x = fills[i]!;
-    const y = fills[i + 1]!;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
+    includePt(fills[i]!, fills[i + 1]!);
   }
   for (const g of grips) {
-    if (g.x < minX) minX = g.x;
-    if (g.x > maxX) maxX = g.x;
-    if (g.y < minY) minY = g.y;
-    if (g.y > maxY) maxY = g.y;
+    includePt(g.x, g.y);
+  }
+  if (kind === 'rev-cloud-leader' && params && isReviewLeaderV2Params(params)) {
+    includePt(params[4]!, params[5]!);
+    includePt(params[6]!, params[7]!);
+  } else if (kind === 'text' && params && params.length >= 4) {
+    includePt(params[0]!, params[1]!);
+    includePt(params[2]!, params[3]!);
   }
   if (!Number.isFinite(minX)) {
     return [0, 0, 0, 0];
