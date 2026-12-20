@@ -137,6 +137,8 @@ export interface MarkupHitTestOptions {
   isPointInViewport?: (viewportId: number, worldX: number, worldY: number) => boolean;
   /** Optional camera scale (CSS px per world unit) used for exact screen-space callout box hit-testing. */
   cameraScale?: number;
+  /** Optional camera view rotation in radians (matching `CadCamera.rotationRad`) for rotated callout box hit-testing. */
+  cameraRotationRad?: number;
 }
 
 interface HistoryRecord {
@@ -595,15 +597,17 @@ export class MarkupSessionManager {
         gripId = hitType === 'grip' ? Math.round(res[1]!) : -1;
         dist = res[2]!;
       }
-      // Include leader callout text box interior in hit-testing so clicking anywhere inside
-      // a `leader-arrow` / `leader-ortho` text box selects the annotation cleanly.
-      const calloutBox = computeLeaderCalloutBoxWcs(item, tolWorld, options.cameraScale);
+      // Include leader callout text box interior in hit-testing (rotation-aware) so clicking
+      // anywhere inside a `leader-arrow` / `leader-ortho` text box selects the annotation cleanly.
       if (
-        calloutBox &&
-        worldX >= calloutBox[0] - tolWorld &&
-        worldX <= calloutBox[2] + tolWorld &&
-        worldY >= calloutBox[1] - tolWorld &&
-        worldY <= calloutBox[3] + tolWorld
+        hitTestLeaderCalloutBox(
+          item,
+          worldX,
+          worldY,
+          tolWorld,
+          options.cameraScale,
+          options.cameraRotationRad ?? 0,
+        )
       ) {
         if (hitType !== 'grip') {
           hitType = 'body';
@@ -958,15 +962,18 @@ export class BookmarkManager {
   }
 }
 
-function computeLeaderCalloutBoxWcs(
+function hitTestLeaderCalloutBox(
   item: AnnotationItem,
+  worldX: number,
+  worldY: number,
   tolWorld: number,
   cameraScale?: number,
-): [number, number, number, number] | null {
-  if (item.kind !== 'leader-arrow' && item.kind !== 'leader-ortho') return null;
+  cameraRotationRad = 0,
+): boolean {
+  if (item.kind !== 'leader-arrow' && item.kind !== 'leader-ortho') return false;
   const label = item.contentText.trim();
   const params = item.geometry.params;
-  if (!label || params.length < 6) return null;
+  if (!label || params.length < 6) return false;
   const n = params.length;
   const lastX = params[n - 2]!;
   const lastY = params[n - 1]!;
@@ -1008,11 +1015,27 @@ function computeLeaderCalloutBoxWcs(
   const gapWcs = 4 / scale;
   const boxW = widthPx / scale;
   const boxH = heightPx / scale;
-  const minX = dirX >= 0 ? lastX + gapWcs : lastX - gapWcs - boxW;
-  const maxX = dirX >= 0 ? lastX + gapWcs + boxW : lastX - gapWcs;
-  const minY = lastY - boxH * 0.5;
-  const maxY = lastY + boxH * 0.5;
-  return [minX, minY, maxX, maxY];
+
+  // Transform cursor offset relative to landing point into camera-rotated view axes
+  // matching CadCamera.worldToScreen: vx = dx*cos - dy*sin, vy = dx*sin + dy*cos.
+  const dx = worldX - lastX;
+  const dy = worldY - lastY;
+  let vx = dx;
+  let vy = dy;
+  if (Number.isFinite(cameraRotationRad) && Math.abs(cameraRotationRad) >= 1e-12) {
+    const c = Math.cos(cameraRotationRad);
+    const s = Math.sin(cameraRotationRad);
+    vx = dx * c - dy * s;
+    vy = dx * s + dy * c;
+  }
+  const minVx = dirX >= 0 ? gapWcs : -(gapWcs + boxW);
+  const maxVx = dirX >= 0 ? gapWcs + boxW : -gapWcs;
+  return (
+    vx >= minVx - tolWorld &&
+    vx <= maxVx + tolWorld &&
+    vy >= -boxH * 0.5 - tolWorld &&
+    vy <= boxH * 0.5 + tolWorld
+  );
 }
 
 function computeBboxFromBuffers(

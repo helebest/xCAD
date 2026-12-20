@@ -118,8 +118,8 @@ export function prefersReducedMotion(): boolean {
  * Reads the computed `--font-sans` stack from `:root` so Canvas 2D text never embeds raw font names
  * and strictly uses `400` or `500` weight per `ui_design_rules.md`.
  */
-export function readCanvasSansFont(weight: 400 | 500, sizePx: number): string {
-  const clamped = Math.max(10, Math.min(48, Math.round(sizePx)));
+export function readCanvasSansFont(weight: 400 | 500, sizePx: number, minPx = 10): string {
+  const clamped = Math.max(minPx, Math.min(48, Math.round(sizePx)));
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return `${weight} ${clamped}px`;
   }
@@ -167,12 +167,13 @@ function measureMultilineTextPx(
   lines: readonly string[],
   fontPx: number,
   ctx?: CanvasRenderingContext2D | null,
+  minPx = 10,
 ): { widthPx: number; heightPx: number; lineHeightPx: number } {
-  const lineHeightPx = Math.max(14, Math.round(fontPx * 1.32));
+  const lineHeightPx = Math.max(minPx >= 10 ? 14 : Math.round(minPx * 1.25), Math.round(fontPx * 1.32));
   let maxW = 0;
   if (ctx) {
     ctx.save();
-    ctx.font = readCanvasSansFont(500, fontPx);
+    ctx.font = readCanvasSansFont(500, fontPx, minPx);
     for (const line of lines) {
       maxW = Math.max(maxW, Math.ceil(ctx.measureText(line).width));
     }
@@ -263,7 +264,8 @@ function drawCalloutBoxAndText(
   let padX = fitToBox ? Math.min(basePadX, boxW * 0.12) : basePadX;
   let padY = fitToBox ? Math.min(basePadY, boxH * 0.14) : basePadY;
   let effectiveFontPx = fontPx;
-  let metrics = measureMultilineTextPx(lines, effectiveFontPx, ctx);
+  const minFontPx = fitToBox ? 5 : 10;
+  let metrics = measureMultilineTextPx(lines, effectiveFontPx, ctx, minFontPx);
   let drawW = fitToBox ? boxW : Math.max(boxW, metrics.widthPx + padX * 2);
   let drawH = fitToBox ? boxH : Math.max(boxH, metrics.heightPx + padY * 2);
   const cx = boxLeft + boxW * 0.5;
@@ -279,7 +281,7 @@ function drawCalloutBoxAndText(
     const scaleRatio = Math.min(1, ratioW, ratioH);
     if (scaleRatio < 0.999) {
       effectiveFontPx = Math.max(4, Math.floor(fontPx * scaleRatio));
-      metrics = measureMultilineTextPx(lines, effectiveFontPx, ctx);
+      metrics = measureMultilineTextPx(lines, effectiveFontPx, ctx, minFontPx);
       padX = Math.max(1, Math.min(padX, (drawW - metrics.widthPx) * 0.5));
       padY = Math.max(1, Math.min(padY, (drawH - metrics.heightPx) * 0.5));
     }
@@ -312,7 +314,7 @@ function drawCalloutBoxAndText(
     }
     ctx.globalAlpha = alpha;
     ctx.fillStyle = textColor;
-    ctx.font = readCanvasSansFont(500, effectiveFontPx);
+    ctx.font = readCanvasSansFont(500, effectiveFontPx, minFontPx);
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
     const lineStep = fitToBox
@@ -501,12 +503,16 @@ function drawTessellatedGeometry(
     const tbMaxX = Math.max(params[4]!, params[6]!);
     const tbMinY = Math.min(params[5]!, params[7]!);
     const tbMaxY = Math.max(params[5]!, params[7]!);
-    const topLeft = camera.worldToScreen(tbMinX, tbMaxY);
-    const bottomRight = camera.worldToScreen(tbMaxX, tbMinY);
-    const boxLeft = Math.min(topLeft[0], bottomRight[0]);
-    const boxTop = Math.min(topLeft[1], bottomRight[1]);
-    const boxW = Math.max(2, Math.abs(bottomRight[0] - topLeft[0]));
-    const boxH = Math.max(2, Math.abs(bottomRight[1] - topLeft[1]));
+    const c00 = camera.worldToScreen(tbMinX, tbMinY);
+    const c10 = camera.worldToScreen(tbMaxX, tbMinY);
+    const c11 = camera.worldToScreen(tbMaxX, tbMaxY);
+    const c01 = camera.worldToScreen(tbMinX, tbMaxY);
+    const boxLeft = Math.min(c00[0], c10[0], c11[0], c01[0]);
+    const boxRight = Math.max(c00[0], c10[0], c11[0], c01[0]);
+    const boxTop = Math.min(c00[1], c10[1], c11[1], c01[1]);
+    const boxBottom = Math.max(c00[1], c10[1], c11[1], c01[1]);
+    const boxW = Math.max(2, boxRight - boxLeft);
+    const boxH = Math.max(2, boxBottom - boxTop);
     const borderStyle = decodeReviewBorderStyle(style, params);
     const fontPx = resolveEffectiveFontPx(camera, style, 14);
     const textColor = resolveMarkupColor(style.textColor ?? 'contrast', paperLight);

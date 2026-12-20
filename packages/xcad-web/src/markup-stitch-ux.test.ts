@@ -19,7 +19,12 @@ import MarkupListPanel from './components/MarkupListPanel.vue';
 import MarkupSelectionCapsule from './components/MarkupSelectionCapsule.vue';
 import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
 import StampPickerPopover from './components/StampPickerPopover.vue';
-import { computeMarkupTextBoxWcs, drawMarkupOverlay, resolveMarkupColor } from './markup-overlay';
+import {
+  computeMarkupTextBoxWcs,
+  drawMarkupOverlay,
+  readCanvasSansFont,
+  resolveMarkupColor,
+} from './markup-overlay';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 
@@ -209,6 +214,12 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       },
     });
     expect(STAMP_PRESETS.map((p) => p.label)).toEqual(['已审', '合格', '修改', '作废', '会签', '旗帜']);
+    // Short-viewport scrollability constraints on StampPickerPopover
+    const stampAside = stampWrapper.get('[data-testid="stamp-picker-popover"]');
+    expect(stampAside.attributes('class')).toContain(
+      'max-h-[calc(100dvh-var(--xcad-topbar-offset,60px)-24px)]',
+    );
+    expect(stampAside.find('.overflow-y-auto').exists()).toBe(true);
     for (const preset of STAMP_PRESETS) {
       const btn = stampWrapper.get(`[data-testid="stamp-preset-${preset.id}"]`);
       expect(btn.find('svg').exists()).toBe(true);
@@ -603,6 +614,28 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       expect(ry).toBeCloseTo(292, 5);
       expect(rw).toBeCloseTo(15, 5);
       expect(rh).toBeCloseTo(6, 5);
+
+      // readCanvasSansFont respects default 10px floor while allowing fitToBox minPx=5
+      expect(readCanvasSansFont(500, 7)).toContain('10px');
+      expect(readCanvasSansFont(500, 7, 5)).toContain('7px');
+
+      // 4-corner rotated projection at 45 deg never collapses box height to 2px
+      strokeRects.length = 0;
+      const cos45 = Math.SQRT1_2;
+      const sin45 = Math.SQRT1_2;
+      const rotCam = {
+        viewportWidth: 800,
+        viewportHeight: 600,
+        scale: 2,
+        worldToScreen: (wx: number, wy: number): [number, number] => [
+          400 + (wx * cos45 - wy * sin45) * 2,
+          300 - (wx * sin45 + wy * cos45) * 2,
+        ],
+      } as unknown as CadCamera;
+      drawMarkupOverlay(canvas, rotCam, mgr, [ann], null, true, null);
+      expect(strokeRects.length).toBe(1);
+      expect(strokeRects[0]![2]).toBeGreaterThan(40);
+      expect(strokeRects[0]![3]).toBeGreaterThan(40);
     } finally {
       mgr.dispose();
     }

@@ -457,6 +457,20 @@ describe('MarkupSessionManager & BookmarkManager (real WASM)', () => {
       expect(boxHit!.annotationId).toBe('ann-leader-box-hit');
       expect(boxHit!.hitType).toBe('body');
       expect(boxHit!.dist).toBe(0);
+
+      // Rotated view (180 deg = Math.PI): screen-right callout box lies in negative WCS X from (20, 10)
+      const rotatedHit = mgr.hitTest(-15, 10, 2, 'Model', {
+        cameraScale: 1,
+        cameraRotationRad: Math.PI,
+      });
+      expect(rotatedHit).not.toBeNull();
+      expect(rotatedHit!.annotationId).toBe('ann-leader-box-hit');
+      expect(rotatedHit!.hitType).toBe('body');
+      expect(rotatedHit!.dist).toBe(0);
+      // Unrotated positive-X side misses when view is rotated 180 deg
+      expect(
+        mgr.hitTest(55, 10, 2, 'Model', { cameraScale: 1, cameraRotationRad: Math.PI }),
+      ).toBeNull();
     } finally {
       mgr.dispose();
     }

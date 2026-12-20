@@ -1439,14 +1439,43 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6 && opts.text) {
       const land = this.deps.viewer.wcsToScreen(params[params.length - 2]!, params[params.length - 1]!);
       this.drawLabel(ctx, opts.color, opts.text, land.x + 6, land.y - 4);
-    } else if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params) && opts.text) {
+    } else if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
       const tbMinX = Math.min(params[4]!, params[6]!);
       const tbMaxX = Math.max(params[4]!, params[6]!);
       const tbMinY = Math.min(params[5]!, params[7]!);
       const tbMaxY = Math.max(params[5]!, params[7]!);
-      const tl = this.deps.viewer.wcsToScreen(tbMinX, tbMaxY);
-      const br = this.deps.viewer.wcsToScreen(tbMaxX, tbMinY);
-      this.drawLabel(ctx, opts.color, opts.text, (tl.x + br.x) * 0.5, (tl.y + br.y) * 0.5, 'center');
+      const borderCode = Math.round(params[3] ?? 0);
+      const c00 = this.deps.viewer.wcsToScreen(tbMinX, tbMinY);
+      const c10 = this.deps.viewer.wcsToScreen(tbMaxX, tbMinY);
+      const c11 = this.deps.viewer.wcsToScreen(tbMaxX, tbMaxY);
+      const c01 = this.deps.viewer.wcsToScreen(tbMinX, tbMaxY);
+      if (borderCode === 0 || borderCode === 1) {
+        ctx.save();
+        ctx.strokeStyle = opts.color;
+        ctx.lineWidth = lw;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(c00.x, c00.y);
+        ctx.lineTo(c10.x, c10.y);
+        if (borderCode === 0) {
+          ctx.lineTo(c11.x, c11.y);
+          ctx.lineTo(c01.x, c01.y);
+          ctx.closePath();
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (opts.text) {
+        this.drawLabel(
+          ctx,
+          opts.color,
+          opts.text,
+          (c00.x + c10.x + c11.x + c01.x) * 0.25,
+          (c00.y + c10.y + c11.y + c01.y) * 0.25,
+          'center',
+        );
+      }
     } else if (kind === 'rev-cloud-leader' && params.length >= 9 && opts.text) {
       let cx: number;
       let lx: number;

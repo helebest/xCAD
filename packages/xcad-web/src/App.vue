@@ -1901,12 +1901,14 @@ const markupSelectionCapsule = computed<{
   }
   const cam = viewer.getCamera();
   const rect = canvasRef.value.getBoundingClientRect();
-  const tl = cam.worldToScreen(minX, maxY);
-  const br = cam.worldToScreen(maxX, minY);
-  const screenLeft = rect.left + Math.min(tl[0], br[0]);
-  const screenRight = rect.left + Math.max(tl[0], br[0]);
-  const screenTop = rect.top + Math.min(tl[1], br[1]);
-  const screenBottom = rect.top + Math.max(tl[1], br[1]);
+  const c00 = cam.worldToScreen(minX, minY);
+  const c10 = cam.worldToScreen(maxX, minY);
+  const c11 = cam.worldToScreen(maxX, maxY);
+  const c01 = cam.worldToScreen(minX, maxY);
+  const screenLeft = rect.left + Math.min(c00[0], c10[0], c11[0], c01[0]);
+  const screenRight = rect.left + Math.max(c00[0], c10[0], c11[0], c01[0]);
+  const screenTop = rect.top + Math.min(c00[1], c10[1], c11[1], c01[1]);
+  const screenBottom = rect.top + Math.max(c00[1], c10[1], c11[1], c01[1]);
   const vw = typeof window !== 'undefined' ? window.innerWidth : Math.max(640, rect.width);
   const vh = typeof window !== 'undefined' ? window.innerHeight : Math.max(480, rect.height);
   const halfW = 104;
@@ -5729,6 +5731,7 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
       const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
         isPointInViewport: isPointInViewportWcs,
         cameraScale: cam.scale,
+        cameraRotationRad: cam.rotationRad,
       });
       if (hit && hit.hitType === 'grip' && hit.annotationId === selectedMarkupId.value) {
         suppressNextCanvasClick = true;
@@ -6343,6 +6346,7 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
     const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
       isPointInViewport: isPointInViewportWcs,
       cameraScale: cam.scale,
+      cameraRotationRad: cam.rotationRad,
     });
     if (hit) {
       const hitItem = markupManager.get(hit.annotationId);
@@ -6447,16 +6451,17 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
       return;
     }
     const chordLen = currentMarkupCloudChordLen(shape === 'freehand-cloud' ? 28 : 32);
+    const closed = shape === 'freehand-cloud' ? nextPts.length >= 3 : true;
     markupReviewTextColor.value = 'contrast';
     markupPendingReviewRegion.value = {
       shape,
       points: nextPts,
       chordLen,
       worldUnitScale: currentMarkupWorldScale(),
-      closed: true,
+      closed,
       colorKey: markupColor.value,
       anchor,
-      style: { ...buildCurrentMarkupStyle(), regionShape: shape, closed: true },
+      style: { ...buildCurrentMarkupStyle(), regionShape: shape, closed },
     };
     markupDraftPointsWcs.value = [];
     markupCursorWorld.value = pt;
@@ -6592,6 +6597,7 @@ function handleCanvasClick(ev: MouseEvent): void {
     const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
       isPointInViewport: isPointInViewportWcs,
       cameraScale: cam.scale,
+      cameraRotationRad: cam.rotationRad,
     });
     if (hit) {
       selectedMarkupId.value = hit.annotationId;

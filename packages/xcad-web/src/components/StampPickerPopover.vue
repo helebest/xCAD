@@ -43,10 +43,10 @@ function handlePresetSelect(preset: StampPresetId): void {
   <section
     v-if="open"
     aria-label="工程审图章选择"
-    class="fixed left-[320px] top-[max(calc(var(--xcad-topbar-offset,60px)+16px),calc(50%-180px))] z-[27] pointer-events-auto w-[min(288px,calc(100vw-336px))] max-w-full bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window text-foreground text-control overflow-hidden max-[640px]:left-[72px] max-[640px]:w-[min(288px,calc(100vw-84px))]"
+    class="fixed left-[320px] top-[max(calc(var(--xcad-topbar-offset,60px)+16px),calc(50%-180px))] z-[27] pointer-events-auto w-[min(288px,calc(100vw-336px))] max-w-full max-h-[calc(100dvh-var(--xcad-topbar-offset,60px)-24px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window text-foreground text-control max-[640px]:left-[72px] max-[640px]:w-[min(288px,calc(100vw-84px))]"
     data-testid="stamp-picker-popover"
   >
-    <div class="flex items-center justify-between px-3 py-2 border-b border-border">
+    <div class="flex items-center justify-between px-3 py-2 border-b border-border shrink-0">
       <div class="flex items-center gap-1.5">
         <RiAwardLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
         <span class="text-section font-medium text-foreground">审图章样式</span>
@@ -56,7 +56,8 @@ function handlePresetSelect(preset: StampPresetId): void {
       </IconButton>
     </div>
 
-    <!-- 3x2 6-Stamp Vector Card Grid -->
+    <div class="flex-1 min-h-0 overflow-y-auto xcad-scroller">
+      <!-- 3x2 6-Stamp Vector Card Grid -->
     <div class="grid grid-cols-3 gap-1.5 p-2.5 border-b border-border">
       <button
         v-for="preset in STAMP_PRESETS"
@@ -140,6 +141,7 @@ function handlePresetSelect(preset: StampPresetId): void {
           应用自定义章
         </Button>
       </div>
+    </div>
     </div>
   </section>
 </template>
