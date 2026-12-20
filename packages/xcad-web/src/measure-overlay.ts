@@ -1,6 +1,7 @@
 import type {
   CadCamera,
   EvaluatedMeasurement,
+  MeasureDisplayUnit,
   MeasureSpaceDescriptor,
   MeasureToolKind,
   MeasurementRecord,
@@ -16,6 +17,25 @@ export const MEASURE_TOOL_LABELS: Record<MeasureToolKind, string> = {
   arc: '弧长',
 };
 
+export interface MeasureArcDraftGeometry {
+  isCollinear: boolean;
+  centerRte: [number, number];
+  radiusRte: number;
+  startAngleRad: number;
+  sweepAngleRad: number;
+  midPointRte: [number, number];
+  arcLengthText: string;
+}
+
+export interface TwoPointScalePopoverState {
+  referenceId: number;
+  anchorRte: [number, number];
+  rawLength: number;
+  currentDisplayLengthText: string;
+  defaultUnit: MeasureDisplayUnit;
+  spaceBadge: string;
+}
+
 export interface MeasureDraftOverlayState {
   tool: MeasureToolKind;
   areaMode: 'ring' | 'polygon';
@@ -26,6 +46,7 @@ export interface MeasureDraftOverlayState {
   livePreviewText: string | null;
   twoPointCalActive: boolean;
   twoPointCalPointsRte: readonly [number, number][];
+  arcDraft?: MeasureArcDraftGeometry | null;
 }
 
 export function formatViewportScaleRatio(viewportScale: number): string {
@@ -139,6 +160,11 @@ export function computeMeasurementAnchorRte(record: MeasurementRecord): [number,
     case 'coordinate':
       return record.pointRte;
     case 'arc': {
+      if (Math.abs(record.sweepAngleRad) < 1e-9 && record.pointsRte.length >= 2) {
+        const a = record.pointsRte[0]!;
+        const b = record.pointsRte[1]!;
+        return [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+      }
       const r = getArcRadiusRte(record);
       const midAng = record.startAngleRad + record.sweepAngleRad * 0.5;
       return [
@@ -478,6 +504,31 @@ function drawCommittedRecord(
     }
 
     case 'arc': {
+      const isCollinear = Math.abs(record.sweepAngleRad) < 1e-9 || record.rawRadius <= 1e-12;
+      if (isCollinear && record.pointsRte.length >= 2) {
+        const p0 = rteToScreen(camera, record.pointsRte[0]!);
+        const p1 = rteToScreen(camera, record.pointsRte[1]!);
+        strokeWithHalo(
+          ctx,
+          () => {
+            ctx.beginPath();
+            ctx.moveTo(p0[0], p0[1]);
+            ctx.lineTo(p1[0], p1[1]);
+          },
+          strokeColor,
+          haloColor,
+          lineWidth + 0.25,
+        );
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.3;
+        ctx.globalAlpha = 0.9;
+        for (const pt of record.pointsRte) {
+          const sp = rteToScreen(camera, pt);
+          drawCrosshair(ctx, sp[0], sp[1], 5);
+        }
+        break;
+      }
+
       const c = rteToScreen(camera, record.centerRte);
       const rRte = getArcRadiusRte(record);
       const radiusPx = Math.max(1, rRte * camera.scale);
@@ -485,25 +536,74 @@ function drawCommittedRecord(
       const startScreen = -(record.startAngleRad + (camera.rotationRad ?? 0));
       const endScreen = startScreen - record.sweepAngleRad;
 
-      strokeWithHalo(
-        ctx,
-        () => {
-          ctx.beginPath();
-          if (isFull) {
-            ctx.arc(c[0], c[1], radiusPx, 0, Math.PI * 2);
-          } else {
-            ctx.arc(c[0], c[1], radiusPx, startScreen, endScreen, record.sweepAngleRad > 0);
-          }
-        },
-        strokeColor,
-        haloColor,
-        lineWidth + 0.25,
-      );
+      if (record.mode === 'three-point' && !isFull) {
+        const steps = Math.max(
+          64,
+          Math.ceil((Math.abs(record.sweepAngleRad) / (Math.PI * 2)) * 96),
+        );
+        strokeWithHalo(
+          ctx,
+          () => {
+            ctx.beginPath();
+            for (let i = 0; i <= steps; i += 1) {
+              const ang = record.startAngleRad + (record.sweepAngleRad * i) / steps;
+              const pt = rteToScreen(camera, [
+                record.centerRte[0] + Math.cos(ang) * rRte,
+                record.centerRte[1] + Math.sin(ang) * rRte,
+              ]);
+              if (i === 0) ctx.moveTo(pt[0], pt[1]);
+              else ctx.lineTo(pt[0], pt[1]);
+            }
+          },
+          strokeColor,
+          haloColor,
+          lineWidth + 0.25,
+        );
+      } else {
+        strokeWithHalo(
+          ctx,
+          () => {
+            ctx.beginPath();
+            if (isFull) {
+              ctx.arc(c[0], c[1], radiusPx, 0, Math.PI * 2);
+            } else {
+              ctx.arc(c[0], c[1], radiusPx, startScreen, endScreen, record.sweepAngleRad > 0);
+            }
+          },
+          strokeColor,
+          haloColor,
+          lineWidth + 0.25,
+        );
+      }
+
+      // Draw dashed chord P_start -> P_end for 3-point arcs (and non-full arcs with endpoints)
+      if (!isFull && record.pointsRte.length >= 2) {
+        const chordA = rteToScreen(camera, record.pointsRte[0]!);
+        const chordB = rteToScreen(camera, record.pointsRte[1]!);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = strokeColor;
+        ctx.lineWidth = 1.25;
+        ctx.globalAlpha = 0.72;
+        ctx.beginPath();
+        ctx.moveTo(chordA[0], chordA[1]);
+        ctx.lineTo(chordB[0], chordB[1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.restore();
+      }
 
       ctx.strokeStyle = strokeColor;
       ctx.lineWidth = 1.3;
-      ctx.globalAlpha = 0.85;
-      drawCrosshair(ctx, c[0], c[1], 4.5);
+      ctx.globalAlpha = 0.9;
+      if (record.mode === 'three-point' && record.pointsRte.length >= 3) {
+        for (const pt of record.pointsRte) {
+          const sp = rteToScreen(camera, pt);
+          drawCrosshair(ctx, sp[0], sp[1], 5);
+        }
+      } else {
+        drawCrosshair(ctx, c[0], c[1], 4.5);
+      }
       break;
     }
   }
@@ -521,6 +621,7 @@ function drawDraftGeometry(
   camera: CadCamera,
   draft: MeasureDraftOverlayState,
   draftColor: string,
+  areaColor: string,
   haloColor: string,
 ): void {
   const pts = draft.twoPointCalActive ? draft.twoPointCalPointsRte : draft.pointsRte;
@@ -553,6 +654,114 @@ function drawDraftGeometry(
 
   const screenPts = pts.map((p) => rteToScreen(camera, p));
   const cursorScreen = cursor ? rteToScreen(camera, cursor) : null;
+
+  // Dedicated 3-point directed arc preview (step-2 dashed chord -> step-3 >=64-segment arc + dashed chord + 3 crosshairs)
+  if (!draft.twoPointCalActive && draft.tool === 'arc') {
+    if (screenPts.length === 1) {
+      if (cursorScreen) {
+        ctx.setLineDash([6, 4]);
+        ctx.strokeStyle = draftColor;
+        ctx.lineWidth = 1.6;
+        ctx.globalAlpha = 0.92;
+        ctx.beginPath();
+        ctx.moveTo(screenPts[0]![0], screenPts[0]![1]);
+        ctx.lineTo(cursorScreen[0], cursorScreen[1]);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      ctx.strokeStyle = draftColor;
+      ctx.lineWidth = 1.4;
+      ctx.globalAlpha = 1;
+      drawCrosshair(ctx, screenPts[0]![0], screenPts[0]![1], 5.5);
+      ctx.restore();
+      return;
+    }
+
+    if (screenPts.length >= 2) {
+      const sStart = screenPts[0]!;
+      const sEnd = screenPts[1]!;
+
+      // Dashed chord P_start -> P_end
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = draftColor;
+      ctx.lineWidth = 1.35;
+      ctx.globalAlpha = 0.78;
+      ctx.beginPath();
+      ctx.moveTo(sStart[0], sStart[1]);
+      ctx.lineTo(sEnd[0], sEnd[1]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      const arcDraft = draft.arcDraft;
+      if (arcDraft && !arcDraft.isCollinear && Math.abs(arcDraft.sweepAngleRad) > 1e-9) {
+        const steps = Math.max(64, Math.ceil((Math.abs(arcDraft.sweepAngleRad) / (Math.PI * 2)) * 96));
+        strokeWithHalo(
+          ctx,
+          () => {
+            ctx.beginPath();
+            for (let i = 0; i <= steps; i += 1) {
+              const ang = arcDraft.startAngleRad + (arcDraft.sweepAngleRad * i) / steps;
+              const pt = rteToScreen(camera, [
+                arcDraft.centerRte[0] + Math.cos(ang) * arcDraft.radiusRte,
+                arcDraft.centerRte[1] + Math.sin(ang) * arcDraft.radiusRte,
+              ]);
+              if (i === 0) ctx.moveTo(pt[0], pt[1]);
+              else ctx.lineTo(pt[0], pt[1]);
+            }
+          },
+          draftColor,
+          haloColor,
+          2.0,
+        );
+      } else {
+        // Collinear fallback: solid chord segment
+        strokeWithHalo(
+          ctx,
+          () => {
+            ctx.beginPath();
+            ctx.moveTo(sStart[0], sStart[1]);
+            ctx.lineTo(sEnd[0], sEnd[1]);
+          },
+          draftColor,
+          haloColor,
+          1.8,
+        );
+      }
+
+      // 3 crosshairs (P_start, P_end, cursor P_on)
+      ctx.strokeStyle = draftColor;
+      ctx.lineWidth = 1.4;
+      ctx.globalAlpha = 1;
+      drawCrosshair(ctx, sStart[0], sStart[1], 5.5);
+      drawCrosshair(ctx, sEnd[0], sEnd[1], 5.5);
+      if (cursorScreen) {
+        drawCrosshair(ctx, cursorScreen[0], cursorScreen[1], 5.5);
+      }
+      ctx.restore();
+      return;
+    }
+  }
+
+  if (
+    !draft.twoPointCalActive &&
+    draft.tool === 'area' &&
+    draft.areaMode === 'polygon' &&
+    screenPts.length >= 2 &&
+    cursorScreen
+  ) {
+    ctx.save();
+    ctx.fillStyle = areaColor;
+    ctx.globalAlpha = 0.14;
+    ctx.beginPath();
+    ctx.moveTo(screenPts[0]![0], screenPts[0]![1]);
+    for (let i = 1; i < screenPts.length; i += 1) {
+      ctx.lineTo(screenPts[i]![0], screenPts[i]![1]);
+    }
+    ctx.lineTo(cursorScreen[0], cursorScreen[1]);
+    ctx.closePath();
+    ctx.fill('evenodd');
+    ctx.restore();
+  }
 
   if (screenPts.length >= 2) {
     strokeWithHalo(
@@ -808,7 +1017,7 @@ export function drawMeasurementOverlay(
   }
 
   if (draft && hasDraft) {
-    drawDraftGeometry(ctx, camera, draft, selectedColor, haloColor);
+    drawDraftGeometry(ctx, camera, draft, selectedColor, areaColor, haloColor);
   }
 
   ctx.restore();

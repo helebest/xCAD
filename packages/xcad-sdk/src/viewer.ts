@@ -54,6 +54,7 @@ import type { MarkupAnchor } from './markup/types.js';
 import {
   MeasurementSessionStore,
   makeMeasureSpaceKey,
+  solveThreePointDirectedArc,
   type AngleMeasurementRecord,
   type ArcMeasurementRecord,
   type AreaMeasurementRecord,
@@ -1800,6 +1801,54 @@ export class XCadViewer {
       startAngleRad: rteRaw.length >= 9 ? rteRaw[7]! : raw[7]!,
       sweepAngleRad: rteRaw.length >= 9 ? rteRaw[8]! : raw[8]!,
       pointsRte: [r1, rm, r2],
+    };
+  }
+
+  /**
+   * `M-06` (3-point directed circumcircle arc: `P_start -> P_end -> P_on`):
+   * Unambiguously solves both minor (`< 180°`) and major (`> 180°`) arcs in `Float64`,
+   * degrading gracefully to chord segment when points are collinear.
+   */
+  measureDirectedArcFrom3PointsWorld(
+    pStartWorld: { x: number; y: number },
+    pEndWorld: { x: number; y: number },
+    pOnWorld: { x: number; y: number },
+    space?: MeasureSpaceDescriptor,
+    sceneKey = this.activeSceneKey,
+  ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
+    this.assertActive();
+    const record = this.sceneRecords.get(sceneKey);
+    const resolvedSpace =
+      space ?? this.resolveMeasureSpaceAtWorld(pStartWorld.x, pStartWorld.y, null, sceneKey);
+    const ox = record?.camera.originX ?? 0;
+    const oy = record?.camera.originY ?? 0;
+    const unproj = (p: { x: number; y: number }): [number, number] =>
+      record
+        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        : [p.x, p.y];
+    const tStart = unproj(pStartWorld);
+    const tEnd = unproj(pEndWorld);
+    const tOn = unproj(pOnWorld);
+    const trueSol = solveThreePointDirectedArc(tStart, tEnd, tOn);
+
+    const rStart: [number, number] = [pStartWorld.x - ox, pStartWorld.y - oy];
+    const rEnd: [number, number] = [pEndWorld.x - ox, pEndWorld.y - oy];
+    const rOn: [number, number] = [pOnWorld.x - ox, pOnWorld.y - oy];
+    const rteSol = solveThreePointDirectedArc(rStart, rEnd, rOn);
+
+    return {
+      kind: 'arc',
+      mode: 'three-point',
+      space: resolvedSpace,
+      spaceKey: makeMeasureSpaceKey(resolvedSpace),
+      rawArcLength: trueSol.arcLength,
+      rawRadius: trueSol.radius,
+      rawChordLength: trueSol.chordLength,
+      centralAngleDeg: trueSol.totalAngleDeg,
+      centerRte: rteSol.center,
+      startAngleRad: rteSol.startAngleRad,
+      sweepAngleRad: rteSol.sweepAngleRad,
+      pointsRte: [rStart, rEnd, rOn],
     };
   }
 

@@ -195,7 +195,11 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     // Enter Measure mode (`M`) to activate precision OSnap picking for all 7 modes
     await page.keyboard.press('m');
-    await expect(page.getByTestId('measure-mode-panel')).toBeVisible();
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
+    // Collapse left sub-panel (keeps Measure mode + OSnap picking active while clearing left-side axes)
+    await page.getByTestId('btn-measure-subpanel-collapse').click();
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
 
     const hoverAndExpectSnap = async (
@@ -307,7 +311,7 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     // Activate Measure mode (`M`) so precision snapping is awake during interactive verification
     await page.keyboard.press('m');
-    await expect(page.getByTestId('measure-mode-panel')).toBeVisible();
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
 
     // Confirm HIDDEN_SNAP endpoint (110, 105) snaps while visible

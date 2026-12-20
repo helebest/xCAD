@@ -62,6 +62,7 @@ import {
   AnnotationConflictError,
   BookmarkManager,
   CollabRoomClient,
+  DISPLAY_UNIT_MM,
   MAX_OVERLAY_SHEETS,
   MarkupSessionManager,
   MeasurementSessionStore,
@@ -79,6 +80,7 @@ import {
   createIdentityAlignment,
   createLocalAnnotation,
   cropCanvasesForBboxToPng,
+  evaluateThreePointArcDraft,
   invertAlignmentTransform,
   invertAlignmentWorld,
   makeMeasureSpaceKey,
@@ -155,9 +157,11 @@ import MarkupCanvasOverlay, {
 } from './components/MarkupCanvasOverlay.vue';
 import type { MarkupListFilterState } from './components/MarkupListPanel.vue';
 import MarkupModePanel from './components/MarkupModePanel.vue';
+import MeasureArcBottomBar from './components/MeasureArcBottomBar.vue';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
-import MeasureModePanel from './components/MeasureModePanel.vue';
+import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
+import MeasureToolSubPanel from './components/MeasureToolSubPanel.vue';
 import MinimapOverlay from './components/MinimapOverlay.vue';
 import PrintExportDialog, {
   type PrintExportPreviewResult,
@@ -193,7 +197,9 @@ import {
   drawMeasurementOverlay,
   formatEvaluatedPrimary,
   formatMeasureSpaceBadge,
+  type MeasureArcDraftGeometry,
   type MeasureDraftOverlayState,
+  type TwoPointScalePopoverState,
 } from './measure-overlay';
 import {
   MARKUP_KIND_LABELS,
@@ -365,11 +371,12 @@ function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
         activeWorkbenchPanel.value = panel;
       } else if (activeWorkbenchPanel.value === panel) {
         if (NON_MODE_WORKBENCH_PANELS.has(panel)) {
-          activeWorkbenchPanel.value = measureActive.value
-            ? 'measure'
-            : markupActive.value
-              ? 'markup'
-              : null;
+          activeWorkbenchPanel.value =
+            measureActive.value && measureLedgerPreferredOpen.value
+              ? 'measure'
+              : markupActive.value
+                ? 'markup'
+                : null;
         } else {
           activeWorkbenchPanel.value = null;
         }
@@ -384,6 +391,9 @@ const searchPanelOpen = makePanelFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
   typeof window !== 'undefined' ? window.innerWidth < 776 : false,
+);
+const isCompactViewportForArcBar = ref<boolean>(
+  typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
 );
 const bookmarkPanelOpen = makePanelFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
@@ -727,11 +737,15 @@ const bookmarkServerIdByLocal = new Map<string, string>();
 const measureVersion = ref<number>(0);
 const cameraVersion = ref<number>(0);
 const measureActive = ref<boolean>(false);
+const measureSubPanelOpen = ref<boolean>(false);
+const measureScaleDrawerOpen = ref<boolean>(false);
+const measureLedgerPreferredOpen = ref<boolean>(false);
 const measureMode = ref<MeasureToolKind>('length');
-const measureAreaMode = ref<'ring' | 'polygon'>('ring');
-const measureAngleMode = ref<'two-line' | 'three-point'>('two-line');
+const measureAreaMode = ref<'ring' | 'polygon'>('polygon');
+const measureAngleMode = ref<'two-line' | 'three-point'>('three-point');
 const measureCalibrationOpen = ref<boolean>(false);
 const selectedMeasureId = ref<string | null>(null);
+const lastArcMeasureId = ref<string | null>(null);
 const measureNotice = ref<string | null>(null);
 const draftPointsWorld = ref<WorldCoords[]>([]);
 const draftFirstLineWorld = ref<[WorldCoords, WorldCoords] | null>(null);
@@ -740,13 +754,17 @@ const draftSpace = ref<MeasureSpaceDescriptor | null>(null);
 const lockedViewportId = ref<number | null>(null);
 const hoverMeasureSpace = ref<MeasureSpaceDescriptor | null>(null);
 const twoPointCalActive = ref<boolean>(false);
+const twoPointCalSource = ref<'subpanel' | 'dialog'>('subpanel');
 const twoPointCalPointsWorld = ref<WorldCoords[]>([]);
 const twoPointCalSpace = ref<MeasureSpaceDescriptor | null>(null);
 const twoPointPending = ref<{
+  referenceId: number;
   sessionKey: string;
   space: MeasureSpaceDescriptor;
   rawLength: number;
 } | null>(null);
+let nextTwoPointReferenceId = 1;
+const twoPointPopoverAnchorWorld = ref<WorldCoords | null>(null);
 const calibrationTargetSpace = ref<MeasureSpaceDescriptor | null>(null);
 let canvasPointerDownPos: { x: number; y: number; button: number } | null = null;
 let suppressNextCanvasClick = false;
@@ -992,7 +1010,10 @@ const availableMeasureSpaces = computed<MeasureSpaceDescriptor[]>(() => {
 
 const activeMeasureSpace = computed<MeasureSpaceDescriptor>(() => {
   void measureVersion.value;
-  if ((measureCalibrationOpen.value || twoPointCalActive.value) && calibrationTargetSpace.value) {
+  if (
+    (measureCalibrationOpen.value || measureScaleDrawerOpen.value || twoPointCalActive.value) &&
+    calibrationTargetSpace.value
+  ) {
     return calibrationTargetSpace.value;
   }
   if (draftSpace.value) return draftSpace.value;
@@ -1058,6 +1079,177 @@ const hasMeasureDraft = computed<boolean>(
     twoPointCalPointsWorld.value.length > 0,
 );
 
+const twoPointScalePopoverProp = computed<TwoPointScalePopoverState | null>(() => {
+  void cameraVersion.value;
+  void measureVersion.value;
+  const pending = twoPointPending.value;
+  const anchorWorld = twoPointPopoverAnchorWorld.value;
+  if (
+    !pending ||
+    !anchorWorld ||
+    pending.sessionKey !== activeSceneKey.value ||
+    !viewer ||
+    viewer.isDisposed()
+  ) {
+    return null;
+  }
+  const cam = viewer.getCamera();
+  const unit = measureDisplayUnit.value;
+  const precision = measurePrecision.value;
+  const cal = measureStore.getCalibration(pending.sessionKey, makeMeasureSpaceKey(pending.space));
+  const srcMm = resolveSpaceSourceMm(
+    pending.space,
+    activeMeasureUnitMeta.value,
+    measureSourceUnitOverride.value,
+  );
+  const currentScaled = (pending.rawLength * cal.factor * srcMm) / DISPLAY_UNIT_MM[unit];
+  return {
+    referenceId: pending.referenceId,
+    anchorRte: [anchorWorld.x - cam.originX, anchorWorld.y - cam.originY],
+    rawLength: pending.rawLength,
+    currentDisplayLengthText: `${currentScaled.toFixed(precision)} ${unit}`,
+    defaultUnit: unit,
+    spaceBadge: formatMeasureSpaceBadge(pending.space),
+  };
+});
+
+const measureArcLiveDraft = computed<{
+  radius: number;
+  totalAngleDeg: number;
+  arcLength: number;
+  chordLength: number;
+  arcDraft: MeasureArcDraftGeometry | null;
+} | null>(() => {
+  void cameraVersion.value;
+  void measureVersion.value;
+  if (
+    !measureActive.value ||
+    measureMode.value !== 'arc' ||
+    twoPointCalActive.value ||
+    !wasmReady.value ||
+    !activeSceneKey.value ||
+    !viewer ||
+    viewer.isDisposed()
+  ) {
+    return null;
+  }
+  const cursorWorld = displayedPointerWorld.value;
+  if (!cursorWorld || draftPointsWorld.value.length === 0) return null;
+
+  const cam = viewer.getCamera();
+  const ox = cam.originX;
+  const oy = cam.originY;
+  const sp = draftSpace.value ?? activeMeasureSpace.value;
+  const unit = measureDisplayUnit.value;
+  const precision = measurePrecision.value;
+  const cal = measureStore.getCalibration(activeSceneKey.value, makeMeasureSpaceKey(sp));
+  const meta = activeMeasureUnitMeta.value;
+  const override = measureSourceUnitOverride.value;
+
+  if (draftPointsWorld.value.length === 1) {
+    const p0 = draftPointsWorld.value[0]!;
+    try {
+      const seg = viewer.measureLengthBetweenWorld(p0, cursorWorld, sp);
+      const srcMm = resolveSpaceSourceMm(sp, meta, override);
+      const chordLength = (seg.rawLength * cal.factor * srcMm) / DISPLAY_UNIT_MM[unit];
+      return {
+        radius: 0,
+        totalAngleDeg: 0,
+        arcLength: 0,
+        chordLength,
+        arcDraft: null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (draftPointsWorld.value.length >= 2) {
+    const pStart = draftPointsWorld.value[0]!;
+    const pEnd = draftPointsWorld.value[1]!;
+    const rStart: [number, number] = [pStart.x - ox, pStart.y - oy];
+    const rEnd: [number, number] = [pEnd.x - ox, pEnd.y - oy];
+    const rOn: [number, number] = [cursorWorld.x - ox, cursorWorld.y - oy];
+    try {
+      const evaluated = evaluateThreePointArcDraft(rStart, rEnd, rOn, sp, {
+        displayUnit: unit,
+        precision,
+        calibrationFactor: cal.factor,
+        meta,
+        sourceUnitOverride: override,
+      });
+      const rRte = Math.hypot(rStart[0] - evaluated.centerRte[0], rStart[1] - evaluated.centerRte[1]);
+      const midPointRte: [number, number] = evaluated.isCollinear
+        ? [(rStart[0] + rEnd[0]) * 0.5, (rStart[1] + rEnd[1]) * 0.5]
+        : [
+            evaluated.centerRte[0] +
+              Math.cos(evaluated.startAngleRad + evaluated.sweepAngleRad * 0.5) * rRte,
+            evaluated.centerRte[1] +
+              Math.sin(evaluated.startAngleRad + evaluated.sweepAngleRad * 0.5) * rRte,
+          ];
+      return {
+        radius: evaluated.radius,
+        totalAngleDeg: evaluated.totalAngleDeg,
+        arcLength: evaluated.arcLength,
+        chordLength: evaluated.chordLength,
+        arcDraft: {
+          isCollinear: evaluated.isCollinear,
+          centerRte: evaluated.centerRte,
+          radiusRte: rRte,
+          startAngleRad: evaluated.startAngleRad,
+          sweepAngleRad: evaluated.sweepAngleRad,
+          midPointRte,
+          arcLengthText: `${evaluated.arcLength.toFixed(precision)} ${unit}`,
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+});
+
+const measureArcBottomBarMetrics = computed<{
+  radius: number;
+  totalAngleDeg: number;
+  arcLength: number;
+  chordLength: number;
+}>(() => {
+  const live = measureArcLiveDraft.value;
+  if (live) {
+    return {
+      radius: live.radius,
+      totalAngleDeg: live.totalAngleDeg,
+      arcLength: live.arcLength,
+      chordLength: live.chordLength,
+    };
+  }
+  if (draftPointsWorld.value.length === 0 && lastArcMeasureId.value) {
+    const match = activeMeasureItems.value.find(
+      (item) => item.record.id === lastArcMeasureId.value && item.record.kind === 'arc',
+    );
+    if (match) {
+      return {
+        radius: match.values.radius ?? 0,
+        totalAngleDeg: match.values.centralAngleDeg ?? 0,
+        arcLength: match.values.arcLength ?? 0,
+        chordLength: match.values.chordLength ?? 0,
+      };
+    }
+  }
+  return { radius: 0, totalAngleDeg: 0, arcLength: 0, chordLength: 0 };
+});
+
+const measureArcBottomBarOpen = computed<boolean>(
+  () =>
+    activeView.value === 'workbench' &&
+    measureActive.value &&
+    measureMode.value === 'arc' &&
+    !twoPointCalActive.value &&
+    !registrationWizard.value?.active,
+);
+
 const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
   void cameraVersion.value;
   void measureVersion.value;
@@ -1121,7 +1313,8 @@ const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
             createdAtMs: 0,
           };
           const ev = measureStore.evaluateItem(tempRec, activeMeasureUnitMeta.value);
-          livePreviewText = ev.primaryFormatted;
+          const perim = ev.values.perimeter ?? 0;
+          livePreviewText = `面积 ${ev.primaryFormatted} · 周长 ${perim.toFixed(ev.precision)} ${ev.unit}`;
         }
       } else if (
         !twoPointCalActive.value &&
@@ -1133,6 +1326,15 @@ const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
         const a = draftPointsWorld.value[1]!;
         const recInput = viewer.measureAngleFromPointsWorld(v, a, cursorWorld, draftSpace.value ?? undefined);
         livePreviewText = `${recInput.angleDeg.toFixed(measurePrecision.value)}°`;
+      } else if (
+        !twoPointCalActive.value &&
+        measureMode.value === 'arc' &&
+        measureArcLiveDraft.value
+      ) {
+        livePreviewText =
+          draftPointsWorld.value.length === 1
+            ? `弦长 ${measureArcLiveDraft.value.chordLength.toFixed(measurePrecision.value)} ${measureDisplayUnit.value}`
+            : `${measureArcLiveDraft.value.arcLength.toFixed(measurePrecision.value)} ${measureDisplayUnit.value}`;
       }
     } catch {
       livePreviewText = null;
@@ -1151,6 +1353,7 @@ const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
     livePreviewText,
     twoPointCalActive: twoPointCalActive.value,
     twoPointCalPointsRte: twoPointCalPointsWorld.value.map(toRte),
+    arcDraft: measureArcLiveDraft.value?.arcDraft ?? null,
   };
 });
 
@@ -1161,39 +1364,44 @@ const measureHintText = computed<string | null>(() => {
       : '两点校准：请拾取已知基准线段第 2 点（Backspace 撤销，Esc 取消）';
   }
   if (!measureActive.value) return null;
+  if (measureScaleDrawerOpen.value) {
+    return '输入图纸比例（默认 1:1），或使用两点拾取校准';
+  }
   switch (measureMode.value) {
     case 'length':
       return draftPointsWorld.value.length === 0
-        ? '长度：拾取起点与终点（支持对象捕捉）'
-        : '长度：请拾取终点（Backspace 撤销，Esc 取消）';
+        ? '点击图纸两点，测量直线段净距'
+        : '请拾取终点（Backspace 撤销，Esc 取消）';
     case 'polyline':
       return draftPointsWorld.value.length === 0
-        ? '连续测量：依次拾取顶点，Enter / 双击 / 右键结束'
-        : `连续测量：已拾取 ${draftPointsWorld.value.length} 点 · Enter/双击/右键完成 · Backspace 撤销`;
+        ? '依次拾取顶点，Enter / 双击 / 右键结束'
+        : `已拾取 ${draftPointsWorld.value.length} 点 · Enter/双击/右键完成 · Backspace 撤销`;
     case 'area':
       return measureAreaMode.value === 'ring'
-        ? '面积（闭合区）：单击闭合多边形或填充区域内部'
-        : draftPointsWorld.value.length < 3
-          ? `面积（手动多边形）：已拾取 ${draftPointsWorld.value.length} 点，至少拾取 3 点`
-          : `面积（手动多边形）：已拾取 ${draftPointsWorld.value.length} 点 · Enter/双击/右键闭合`;
+        ? '单击闭合图元或填充区域内部，自动计算净面积'
+        : draftPointsWorld.value.length === 0
+          ? '依次拾取多边形顶点，双击或右键闭合计算面积'
+          : draftPointsWorld.value.length < 3
+            ? `已拾取 ${draftPointsWorld.value.length} 点，至少拾取 3 点`
+            : `已拾取 ${draftPointsWorld.value.length} 点 · Enter / 双击 / 右键闭合`;
     case 'angle':
       return measureAngleMode.value === 'two-line'
         ? draftFirstLineWorld.value
-          ? '角度（两线）：请拾取第 2 条直线段'
-          : '角度（两线）：请依次拾取两条直线段'
-        : `角度（三点）：${
-            draftPointsWorld.value.length === 0
-              ? '请拾取角顶点'
-              : draftPointsWorld.value.length === 1
-                ? '请拾取第 1 条射线端点'
-                : '请拾取第 2 条射线端点'
-          }`;
+          ? '请拾取第 2 条直线段'
+          : '依次选择两条相交直线，测量夹角'
+        : draftPointsWorld.value.length === 0
+          ? '依次拾取角顶点与两边方向点，测量夹角'
+          : draftPointsWorld.value.length === 1
+            ? '请拾取第 1 条边方向点'
+            : '请拾取第 2 条边方向点';
     case 'coordinate':
-      return '坐标标注：单击画布放置真实坐标系标注';
+      return '捕捉任意端点或交点，读取世界坐标系 (X, Y)';
     case 'arc':
       return draftPointsWorld.value.length === 0
-        ? '弧长：单击圆弧图元（未命中时自动切换三点定弧）'
-        : `三点定弧：已拾取 ${draftPointsWorld.value.length}/3 点（Backspace 撤销）`;
+        ? '单击圆弧图元，或依次拾取起点、端点、弧上一点'
+        : draftPointsWorld.value.length === 1
+          ? '指定圆弧端点（确定弦段，Backspace 撤销）'
+          : '指定圆弧上一点（实时预览劣弧/优弧，Backspace 撤销）';
   }
 });
 
@@ -1319,39 +1527,81 @@ function addCommittedMeasurement(input: MeasurementRecordInput): MeasurementReco
   return created;
 }
 
+function clearTwoPointPendingState(): void {
+  twoPointPending.value = null;
+  twoPointPopoverAnchorWorld.value = null;
+}
+
 function exitMeasureModeForCompare(): void {
   if (
     measureActive.value ||
+    measureSubPanelOpen.value ||
     twoPointCalActive.value ||
     hasMeasureDraft.value ||
-    measureLedgerOpen.value
+    measureLedgerOpen.value ||
+    twoPointPopoverAnchorWorld.value !== null
   ) {
     clearMeasureDraft();
     clearTwoPointCalState();
+    clearTwoPointPendingState();
     clearMeasureNotice();
+    mobileDisplacedMeasureSubPanel.value = false;
     measureActive.value = false;
+    measureSubPanelOpen.value = false;
+    measureScaleDrawerOpen.value = false;
     measureLedgerOpen.value = false;
+    lastArcMeasureId.value = null;
   }
   exitMarkupMode();
 }
 
+function blurExitedRailFocus(mode: 'measure' | 'markup' | 'zoom-window'): void {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (!(active instanceof HTMLElement)) return;
+  const selector =
+    mode === 'measure'
+      ? '[data-testid="tool-measure"], [data-testid="measure-tool-subpanel"]'
+      : mode === 'markup'
+        ? '[data-testid="tool-markup"], [data-testid="markup-tool-subpanel"]'
+        : '[data-testid="tool-zoom-window"]';
+  if (active.closest(selector)) {
+    active.blur();
+  }
+}
+
 function exitMeasureMode(): void {
+  const wasMeasureActive = measureActive.value || measureSubPanelOpen.value;
   clearMeasureDraft();
   clearTwoPointCalState();
+  clearTwoPointPendingState();
   clearMeasureNotice();
   clearMobileDisplacedIf('measure');
+  mobileDisplacedMeasureSubPanel.value = false;
   measureActive.value = false;
+  measureSubPanelOpen.value = false;
+  measureScaleDrawerOpen.value = false;
   measureLedgerOpen.value = false;
+  lastArcMeasureId.value = null;
+  activeTool.value = 'pan';
+  windowZoomRect.value = null;
+  if (viewer && !viewer.isDisposed()) {
+    viewer.setTool('pan');
+  }
+  if (wasMeasureActive) {
+    blurExitedRailFocus('measure');
+  }
 }
 
 function handleToggleMeasureMode(): void {
   if (measureActive.value) {
-    if (activeWorkbenchPanel.value === 'measure') {
-      exitMeasureMode();
-    } else {
-      activeView.value = 'workbench';
-      measureLedgerOpen.value = true;
+    activeView.value = 'workbench';
+    if (searchPanelOpen.value || (isNarrowMobile.value && activeWorkbenchPanel.value !== null)) {
+      activeWorkbenchPanel.value = null;
+      measureSubPanelOpen.value = true;
+      return;
     }
+    measureSubPanelOpen.value = !measureSubPanelOpen.value;
     return;
   }
   exitMarkupMode();
@@ -1371,13 +1621,42 @@ function handleToggleMeasureMode(): void {
   }
   activeView.value = 'workbench';
   measureActive.value = true;
-  measureLedgerOpen.value = true;
+  measureSubPanelOpen.value = true;
+  measureScaleDrawerOpen.value = false;
+  activeWorkbenchPanel.value =
+    measureLedgerPreferredOpen.value && !isNarrowMobile.value ? 'measure' : null;
+}
+
+function handleCollapseMeasureSubPanel(): void {
+  measureSubPanelOpen.value = false;
+}
+
+function handleSetMeasureLedgerOpen(open: boolean): void {
+  measureLedgerPreferredOpen.value = open;
+  measureLedgerOpen.value = open;
+}
+
+function handleCloseMeasureLedger(): void {
+  measureLedgerPreferredOpen.value = false;
+  measureLedgerOpen.value = false;
 }
 
 function handleSetMeasureMode(mode: MeasureToolKind): void {
   clearMeasureDraft();
+  clearTwoPointCalState();
+  clearTwoPointPendingState();
   clearMeasureNotice();
+  measureScaleDrawerOpen.value = false;
+  lastArcMeasureId.value = null;
   measureMode.value = mode;
+}
+
+function handleSetMeasureScaleDrawerOpen(open: boolean): void {
+  if (open) {
+    // Pin explicit target space while drawer is open so hovering/selecting never retargets 1:N unexpectedly.
+    calibrationTargetSpace.value = activeMeasureSpace.value;
+  }
+  measureScaleDrawerOpen.value = open;
 }
 
 function handleSetMeasureAreaMode(mode: 'ring' | 'polygon'): void {
@@ -1760,6 +2039,7 @@ async function handleOpenPhotoLightbox(payload: { item: AnnotationItem; index: n
 }
 
 function exitMarkupMode(): void {
+  const wasMarkupActive = markupActive.value || markupListOpen.value;
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
   closePhotoPinComposer();
@@ -1779,6 +2059,9 @@ function exitMarkupMode(): void {
   clearMobileDisplacedIf('markup');
   markupActive.value = false;
   markupListOpen.value = false;
+  if (wasMarkupActive) {
+    blurExitedRailFocus('markup');
+  }
 }
 
 function handleToggleMarkupMode(): void {
@@ -4032,19 +4315,7 @@ function getViewportClipPolygonRte(viewportId: number): readonly [number, number
 }
 
 function handleOpenMeasureCalibration(): void {
-  const selectedRec =
-    activeSceneKey.value && selectedMeasureId.value
-      ? measureStore.getItem(activeSceneKey.value, selectedMeasureId.value)
-      : null;
-  const sceneItems = activeSceneKey.value ? measureStore.getItems(activeSceneKey.value) : [];
-  const lastSceneRec = sceneItems.length > 0 ? sceneItems[sceneItems.length - 1] : null;
-  calibrationTargetSpace.value =
-    draftSpace.value ??
-    selectedRec?.space ??
-    hoverMeasureSpace.value ??
-    lastSceneRec?.space ??
-    calibrationTargetSpace.value ??
-    defaultLayoutMeasureSpace.value;
+  calibrationTargetSpace.value = activeMeasureSpace.value;
   measureCalibrationOpen.value = true;
 }
 
@@ -4060,29 +4331,52 @@ function handleApplyCalibrationPreset(presetKey: string): void {
 
 function handleApplyCalibrationFactor(factor: number): void {
   if (!activeSceneKey.value) return;
-  measureStore.setCalibrationFactor(activeSceneKey.value, activeMeasureSpaceKey.value, factor);
+  if (!Number.isFinite(factor) || factor <= 0) return;
+  const rounded = Math.round(factor);
+  const presetLabel =
+    Math.abs(factor - 1) < 1e-6
+      ? '1:1'
+      : factor >= 1 && Math.abs(factor - rounded) < 1e-4
+        ? `1:${rounded}`
+        : null;
+  measureStore.setCalibrationFactor(
+    activeSceneKey.value,
+    activeMeasureSpaceKey.value,
+    factor,
+    presetLabel,
+  );
   measureVersion.value += 1;
 }
 
 function handleResetCalibration(): void {
   if (!activeSceneKey.value) return;
   measureStore.resetCalibration(activeSceneKey.value, activeMeasureSpaceKey.value);
-  twoPointPending.value = null;
+  clearTwoPointPendingState();
   measureVersion.value += 1;
 }
 
-function handleStartTwoPointCalibrationPick(): void {
+function handleStartTwoPointCalibrationPick(source: 'subpanel' | 'dialog' = 'dialog'): void {
+  twoPointCalSource.value = source;
   clearMeasureDraft();
+  clearTwoPointPendingState();
   clearMeasureNotice();
   measureCalibrationOpen.value = false;
   measureActive.value = true;
   twoPointCalActive.value = true;
   twoPointCalPointsWorld.value = [];
-  const chosenSpace = calibrationTargetSpace.value;
-  twoPointCalSpace.value = chosenSpace;
-  lockedViewportId.value =
-    chosenSpace && chosenSpace.kind === 'viewport' ? chosenSpace.viewportId : null;
-  twoPointPending.value = null;
+  if (source === 'dialog') {
+    const chosenSpace = calibrationTargetSpace.value;
+    twoPointCalSpace.value = chosenSpace;
+    lockedViewportId.value =
+      chosenSpace && chosenSpace.kind === 'viewport' ? chosenSpace.viewportId : null;
+  } else {
+    twoPointCalSpace.value = null;
+    lockedViewportId.value = null;
+  }
+}
+
+function handleCancelTwoPointScalePopover(): void {
+  clearTwoPointPendingState();
 }
 
 function handleApplyTwoPointCalibration(
@@ -4106,7 +4400,8 @@ function handleApplyTwoPointCalibration(
     knownUnit,
     srcMm,
   );
-  twoPointPending.value = null;
+  calibrationTargetSpace.value = targetSpace;
+  clearTwoPointPendingState();
   measureVersion.value += 1;
   measureCalibrationOpen.value = false;
   showMeasureNotice(`已完成 ${formatMeasureSpaceBadge(targetSpace)} 两点参考比例校准`);
@@ -4367,13 +4662,18 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       return;
     }
     twoPointPending.value = {
+      referenceId: nextTwoPointReferenceId++,
       sessionKey: activeSceneKey.value,
       space: sp,
       rawLength: measured.rawLength,
     };
     calibrationTargetSpace.value = sp;
     clearTwoPointCalState();
-    measureCalibrationOpen.value = true;
+    if (twoPointCalSource.value === 'subpanel') {
+      twoPointPopoverAnchorWorld.value = snappedWorld;
+    } else {
+      measureCalibrationOpen.value = true;
+    }
     return;
   }
 
@@ -4548,7 +4848,8 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
       if (draftPointsWorld.value.length === 0) {
         const analyticRec = viewer.pickAndMeasureArcAtWorld(rawWorld.x, rawWorld.y);
         if (analyticRec) {
-          addCommittedMeasurement(analyticRec);
+          const created = addCommittedMeasurement(analyticRec);
+          lastArcMeasureId.value = created?.id ?? null;
           clearMeasureNotice();
           return;
         }
@@ -4556,27 +4857,39 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
         draftSpace.value = sp;
         lockedViewportId.value = sp.kind === 'viewport' ? sp.viewportId : null;
         draftPointsWorld.value = [snappedWorld];
-        showMeasureNotice('未命中圆弧图元，已切换三点定弧：请继续拾取第 2、3 点');
+        setSnapBase(snappedWorld, draftSpace.value);
+        refreshActiveSnap();
         return;
       }
       if (!verifyLockedViewport(snappedWorld)) return;
       if (draftPointsWorld.value.length === 1) {
+        const pStart = draftPointsWorld.value[0]!;
+        if (Math.hypot(snappedWorld.x - pStart.x, snappedWorld.y - pStart.y) < 1e-6) {
+          showMeasureNotice('起点与端点重合，请拾取不同的圆弧端点');
+          return;
+        }
         draftPointsWorld.value = [...draftPointsWorld.value, snappedWorld];
+        setSnapBase(snappedWorld, draftSpace.value);
+        refreshActiveSnap();
         return;
       }
-      const p1 = draftPointsWorld.value[0]!;
-      const pMid = draftPointsWorld.value[1]!;
-      const arc3 = viewer.measureArcFrom3PointsWorld(
-        p1,
-        pMid,
+      const pStart = draftPointsWorld.value[0]!;
+      const pEnd = draftPointsWorld.value[1]!;
+      if (
+        Math.hypot(snappedWorld.x - pStart.x, snappedWorld.y - pStart.y) <= 1e-6 ||
+        Math.hypot(snappedWorld.x - pEnd.x, snappedWorld.y - pEnd.y) <= 1e-6
+      ) {
+        showMeasureNotice('弧上点不可与起点或端点重合，请拾取不同的圆弧上一点');
+        return;
+      }
+      const arc3 = viewer.measureDirectedArcFrom3PointsWorld(
+        pStart,
+        pEnd,
         snappedWorld,
         draftSpace.value ?? undefined,
       );
-      if (!arc3) {
-        showMeasureNotice('三点共线，无法拟合圆弧，请重新拾取第 3 点');
-        return;
-      }
-      addCommittedMeasurement(arc3);
+      const created = addCommittedMeasurement(arc3);
+      lastArcMeasureId.value = created?.id ?? null;
       clearMeasureDraft();
       clearMeasureNotice();
       return;
@@ -5918,7 +6231,8 @@ function resetSearchForSceneChange(): void {
   setSnapBase(null);
   clearMeasureDraft();
   clearTwoPointCalState();
-  twoPointPending.value = null;
+  clearTwoPointPendingState();
+  measureScaleDrawerOpen.value = false;
   calibrationTargetSpace.value = null;
   hoverMeasureSpace.value = null;
   selectedMeasureId.value = null;
@@ -7019,6 +7333,7 @@ function handleSelectPanMode(): void {
 }
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
+const mobileDisplacedMeasureSubPanel = ref<boolean>(false);
 const restoringDisplacedSearchFocusSuppress = ref<boolean>(false);
 const restoringDisplacedModePanel = ref<boolean>(false);
 let isOutsidePointerDown = false;
@@ -7163,10 +7478,20 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
     }
+    if (measureSubPanelOpen.value) {
+      mobileDisplacedMeasureSubPanel.value = true;
+      measureSubPanelOpen.value = false;
+    }
     snapPopoverOpen.value = true;
     return;
   }
   snapPopoverOpen.value = next;
+  if (!next && mobileDisplacedMeasureSubPanel.value) {
+    mobileDisplacedMeasureSubPanel.value = false;
+    if (measureActive.value && activeView.value === 'workbench') {
+      measureSubPanelOpen.value = true;
+    }
+  }
   if (!next && mobileDisplacedPanel.value !== null) {
     const restore = mobileDisplacedPanel.value;
     mobileDisplacedPanel.value = null;
@@ -7465,9 +7790,15 @@ function handleCanvasContextMenu(ev: MouseEvent): void {
   if (activeView.value !== 'workbench' || !hasActiveDrawing.value) {
     return;
   }
+  if (twoPointPopoverAnchorWorld.value) {
+    handleCancelTwoPointScalePopover();
+    return;
+  }
   if (twoPointCalActive.value) {
     clearTwoPointCalState();
-    measureCalibrationOpen.value = true;
+    if (twoPointCalSource.value === 'dialog') {
+      measureCalibrationOpen.value = true;
+    }
     return;
   }
   if (markupActive.value && hasMarkupDraft.value) {
@@ -7476,10 +7807,15 @@ function handleCanvasContextMenu(ev: MouseEvent): void {
     }
     return;
   }
-  if (measureActive.value && hasMeasureDraft.value) {
-    if (!commitMultiVertexMeasureDraft()) {
-      clearMeasureDraft();
+  if (measureActive.value) {
+    if (hasMeasureDraft.value) {
+      if (!commitMultiVertexMeasureDraft()) {
+        clearMeasureDraft();
+      }
+      return;
     }
+    // Exit Path 4: right-click on idle canvas exits continuous measurement back to 平移
+    exitMeasureMode();
     return;
   }
   contextMenu.value = { open: true, x: ev.clientX, y: ev.clientY };
@@ -7663,9 +7999,15 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       cancelRegistrationWizard();
       return;
     }
+    if (twoPointPopoverAnchorWorld.value) {
+      handleCancelTwoPointScalePopover();
+      return;
+    }
     if (twoPointCalActive.value) {
       clearTwoPointCalState();
-      measureCalibrationOpen.value = true;
+      if (twoPointCalSource.value === 'dialog') {
+        measureCalibrationOpen.value = true;
+      }
       return;
     }
     if (comparePanelOpen.value) {
@@ -7700,6 +8042,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       activeTool.value = 'pan';
       windowZoomRect.value = null;
       viewer?.setTool('pan');
+      blurExitedRailFocus('zoom-window');
       return;
     }
     if (markupListOpen.value) {
@@ -7856,6 +8199,7 @@ function handleFullscreenChange(): void {
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
     isNarrowMobile.value = window.innerWidth < 776;
+    isCompactViewportForArcBar.value = window.innerWidth < 1024;
   }
   syncCameraSnapshot();
   syncWatermarkOverlay();
@@ -9031,16 +9375,19 @@ onUnmounted(() => {
         @dblclick="handleCanvasDoubleClick"
       ></canvas>
 
-      <!-- Precision Measurement Geometry & Draggable Callout Overlay (M3c) -->
+      <!-- Precision Measurement Geometry, Draggable Callout & Anchored 2-Point Scale Popover (M3c / PR 1) -->
       <MeasureCanvasOverlay
         :camera="viewer && !viewer.isDisposed() ? viewer.getCamera() : null"
         :camera-version="cameraVersion"
         :items="activeMeasureItems"
         :selected-id="selectedMeasureId"
         :draft="measureDraftOverlay"
+        :two-point-popover="activeView === 'workbench' ? twoPointScalePopoverProp : null"
         :get-viewport-clip-polygon="getViewportClipPolygonRte"
         @select="handleSelectMeasurement"
         @update:callout-offset="handleUpdateCalloutOffset"
+        @confirm-two-point-scale="handleApplyTwoPointCalibration"
+        @cancel-two-point-scale="handleCancelTwoPointScalePopover"
       />
 
       <!-- Parametric 16-Kind Vector Markup, Blue Grips & Real-Time Collab Overlay (M4b/M4c) -->
@@ -9461,7 +9808,8 @@ onUnmounted(() => {
         activeView === 'workbench' &&
         showMinimap &&
         Boolean(activeDrawing) &&
-        !(snapPopoverOpen && isNarrowMobile)
+        !(snapPopoverOpen && isNarrowMobile) &&
+        !(measureArcBottomBarOpen && isCompactViewportForArcBar)
       "
       :thumbnail-url="activeThumbnailUrl"
       :scene-extents="sceneExtents"
@@ -9633,27 +9981,62 @@ onUnmounted(() => {
       @request-window-crop="handleRequestPrintWindowCrop"
     />
 
-    <!-- Floating Unified Precision Measurement Mode & Ledger Inspector (M3c / v2.0.0) -->
-    <MeasureModePanel
-      :open="activeView === 'workbench' && measureLedgerOpen && !registrationWizard?.active"
+    <!-- Left Compact Measurement Tool Sub-Panel (PR 1 Stitch UX) -->
+    <MeasureToolSubPanel
+      :open="
+        activeView === 'workbench' &&
+        measureActive &&
+        measureSubPanelOpen &&
+        !searchPanelOpen &&
+        !(isNarrowMobile && activeWorkbenchPanel !== null) &&
+        !registrationWizard?.active
+      "
       :active-mode="measureMode"
+      :scale-drawer-open="measureScaleDrawerOpen"
       :area-mode="measureAreaMode"
       :angle-mode="measureAngleMode"
-      :display-unit="measureDisplayUnit"
       :calibration-factor="activeCalibrationFactor"
-      :calibration-preset-label="activeCalibrationState.presetLabel"
-      :precision="measurePrecision"
-      :items="activeMeasureItems"
-      :selected-id="selectedMeasureId"
+      :active-space-badge="formatMeasureSpaceBadge(activeMeasureSpace)"
+      :ledger-open="measureLedgerOpen"
+      :item-count="activeMeasureItems.length"
+      :two-point-cal-active="twoPointCalActive"
       :hint-text="measureHintText"
-      :preserve-collapsed-on-open="restoringDisplacedModePanel"
-      @close="exitMeasureMode"
+      @collapse="handleCollapseMeasureSubPanel"
       @update:active-mode="handleSetMeasureMode"
+      @update:scale-drawer-open="handleSetMeasureScaleDrawerOpen"
       @update:area-mode="handleSetMeasureAreaMode"
       @update:angle-mode="handleSetMeasureAngleMode"
+      @update:calibration-factor="handleApplyCalibrationFactor"
+      @update:ledger-open="handleSetMeasureLedgerOpen"
+      @start-two-point-pick="handleStartTwoPointCalibrationPick('subpanel')"
+    />
+
+    <!-- Bottom Floating 3-Point Arc Live Metrics Bar (PR 1 Stitch UX) -->
+    <MeasureArcBottomBar
+      :open="measureArcBottomBarOpen"
+      :picked-count="draftPointsWorld.length"
+      :display-unit="measureDisplayUnit"
+      :precision="measurePrecision"
+      :radius="measureArcBottomBarMetrics.radius"
+      :total-angle-deg="measureArcBottomBarMetrics.totalAngleDeg"
+      :arc-length="measureArcBottomBarMetrics.arcLength"
+      :chord-length="measureArcBottomBarMetrics.chordLength"
+      @done="exitMeasureMode"
+    />
+
+    <!-- Independent Right-Hand Measurement Ledger Drawer (PR 1 Stitch UX) -->
+    <MeasureLedgerPanel
+      :open="activeView === 'workbench' && measureLedgerOpen && !registrationWizard?.active"
+      :items="activeMeasureItems"
+      :selected-id="selectedMeasureId"
+      :display-unit="measureDisplayUnit"
+      :precision="measurePrecision"
+      :calibration-factor="activeCalibrationFactor"
+      :calibration-preset-label="activeCalibrationState.presetLabel"
+      :arc-bottom-bar-open="measureArcBottomBarOpen"
+      @close="handleCloseMeasureLedger"
       @update:display-unit="handleSetMeasureDisplayUnit"
       @update:precision="handleSetMeasurePrecision"
-      @apply-scale-preset="handleApplyCalibrationPreset"
       @open-calibration="handleOpenMeasureCalibration"
       @focus="handleFocusMeasurement"
       @copy="handleCopyMeasurement"
@@ -9678,7 +10061,7 @@ onUnmounted(() => {
       @apply-preset="handleApplyCalibrationPreset"
       @apply-factor="handleApplyCalibrationFactor"
       @reset-calibration="handleResetCalibration"
-      @start-two-point-pick="handleStartTwoPointCalibrationPick"
+      @start-two-point-pick="handleStartTwoPointCalibrationPick('dialog')"
       @apply-two-point-calibration="handleApplyTwoPointCalibration"
       @update:precision="handleSetMeasurePrecision"
       @update:source-unit-override="handleSetMeasureSourceUnitOverride"

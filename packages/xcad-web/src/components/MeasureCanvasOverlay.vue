@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { CadCamera, EvaluatedMeasurement } from '@xcad/sdk';
+import type { CadCamera, EvaluatedMeasurement, MeasureDisplayUnit } from '@xcad/sdk';
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
 import {
   MEASURE_TOOL_LABELS,
@@ -9,23 +9,105 @@ import {
   formatEvaluatedSecondary,
   rteToScreen,
   type MeasureDraftOverlayState,
+  type TwoPointScalePopoverState,
 } from '../measure-overlay';
+import { Button } from './ui/button';
 
-const props = defineProps<{
-  camera: CadCamera | null;
-  cameraVersion: number;
-  items: readonly EvaluatedMeasurement[];
-  selectedId: string | null;
-  draft: MeasureDraftOverlayState | null;
-  getViewportClipPolygon?: ((viewportId: number) => readonly [number, number][] | null) | undefined;
-}>();
+const UNIT_OPTIONS: readonly MeasureDisplayUnit[] = ['mm', 'cm', 'm', 'in', 'ft'];
+
+const props = withDefaults(
+  defineProps<{
+    camera: CadCamera | null;
+    cameraVersion: number;
+    items: readonly EvaluatedMeasurement[];
+    selectedId: string | null;
+    draft: MeasureDraftOverlayState | null;
+    twoPointPopover?: TwoPointScalePopoverState | null;
+    getViewportClipPolygon?: ((viewportId: number) => readonly [number, number][] | null) | undefined;
+  }>(),
+  {
+    twoPointPopover: null,
+  },
+);
 
 const emit = defineEmits<{
   select: [id: string];
   'update:calloutOffset': [id: string, offsetPx: [number, number]];
+  confirmTwoPointScale: [realLength: number, unit: MeasureDisplayUnit];
+  cancelTwoPointScale: [];
 }>();
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
+const twoPointInputRef = ref<HTMLInputElement | null>(null);
+const twoPointLengthText = ref<string>('');
+const twoPointUnit = ref<MeasureDisplayUnit>('mm');
+
+watch(
+  () => props.twoPointPopover?.referenceId ?? null,
+  async (refId) => {
+    if (refId === null || !props.twoPointPopover) return;
+    twoPointLengthText.value = '';
+    twoPointUnit.value = props.twoPointPopover.defaultUnit;
+    await nextTick();
+    twoPointInputRef.value?.focus();
+  },
+  { immediate: true },
+);
+
+function resolveTopbarOffsetPx(): number {
+  if (typeof document === 'undefined') return 60;
+  const inlineRaw = document.documentElement.style.getPropertyValue('--xcad-topbar-offset').trim();
+  const raw =
+    inlineRaw ||
+    (typeof window !== 'undefined'
+      ? window.getComputedStyle(document.documentElement).getPropertyValue('--xcad-topbar-offset').trim()
+      : '');
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.ceil(parsed) : 60;
+}
+
+const twoPointPopoverPos = computed<{ leftPx: number; topPx: number } | null>(() => {
+  void props.cameraVersion;
+  const cam = props.camera;
+  const pop = props.twoPointPopover;
+  if (!cam || !pop) return null;
+  const [sx, sy] = rteToScreen(cam, pop.anchorRte);
+  const popW = 280;
+  const popH = 148;
+  const minTop = resolveTopbarOffsetPx();
+  const maxLeft = Math.max(12, cam.viewportWidth - popW - 12);
+  const maxTop = Math.max(minTop, cam.viewportHeight - popH - 64);
+  return {
+    leftPx: Math.min(Math.max(12, Math.round(sx + 14)), maxLeft),
+    topPx: Math.min(Math.max(minTop, Math.round(sy - 20)), maxTop),
+  };
+});
+
+function handleTwoPointUnitChange(ev: Event): void {
+  const val = (ev.target as HTMLSelectElement).value;
+  if (val === 'mm' || val === 'cm' || val === 'm' || val === 'in' || val === 'ft') {
+    twoPointUnit.value = val;
+  }
+}
+
+function handleConfirmTwoPointScale(): void {
+  const val = Number(twoPointLengthText.value);
+  if (Number.isFinite(val) && val > 0) {
+    emit('confirmTwoPointScale', val, twoPointUnit.value);
+  }
+}
+
+function handleTwoPointKeydown(ev: KeyboardEvent): void {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    handleConfirmTwoPointScale();
+  } else if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    emit('cancelTwoPointScale');
+  }
+}
 
 interface PositionedCallout {
   item: EvaluatedMeasurement;
@@ -66,7 +148,16 @@ const draftReadoutPosition = computed<{ leftPx: number; topPx: number; text: str
   void props.cameraVersion;
   const cam = props.camera;
   const draft = props.draft;
-  if (!cam || !draft || !draft.cursorRte || !draft.livePreviewText) return null;
+  if (!cam || !draft) return null;
+  if (!draft.twoPointCalActive && draft.tool === 'arc' && draft.arcDraft) {
+    const [mx, my] = rteToScreen(cam, draft.arcDraft.midPointRte);
+    return {
+      leftPx: Math.min(Math.max(16, mx + 8), Math.max(80, cam.viewportWidth - 180)),
+      topPx: Math.min(Math.max(60, my - 24), Math.max(80, cam.viewportHeight - 60)),
+      text: draft.arcDraft.arcLengthText,
+    };
+  }
+  if (!draft.cursorRte || !draft.livePreviewText) return null;
   const [sx, sy] = rteToScreen(cam, draft.cursorRte);
   return {
     leftPx: Math.min(Math.max(16, sx + 14), Math.max(80, cam.viewportWidth - 180)),
@@ -226,7 +317,7 @@ defineExpose({ redraw });
         </div>
       </div>
 
-      <!-- Live rubber-band readout preview near cursor -->
+      <!-- Live rubber-band / arc midpoint readout preview -->
       <div
         v-if="draftReadoutPosition"
         class="pointer-events-none absolute px-2 py-0.5 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-mono text-meta text-foreground tabular-nums whitespace-nowrap"
@@ -237,6 +328,73 @@ defineExpose({ redraw });
         data-testid="measure-draft-readout"
       >
         {{ draftReadoutPosition.text }}
+      </div>
+    </div>
+
+    <!-- Anchored non-blocking TwoPointScalePopover -->
+    <div
+      v-if="twoPointPopover && twoPointPopoverPos"
+      role="dialog"
+      aria-label="两点参考比例校准"
+      class="pointer-events-auto absolute z-[34] w-[280px] flex flex-col gap-2.5 p-3 bg-surface-elevated backdrop-blur-md border border-border rounded-md shadow-window"
+      :style="{
+        left: `${twoPointPopoverPos.leftPx}px`,
+        top: `max(var(--xcad-topbar-offset, 60px), ${twoPointPopoverPos.topPx}px)`,
+      }"
+      data-testid="two-point-scale-popover"
+      @pointerdown.stop
+      @click.stop
+    >
+      <div class="flex flex-col gap-0.5">
+        <span class="text-control font-medium text-foreground">输入两点实际长度</span>
+        <span class="font-mono text-meta text-text-secondary tabular-nums">
+          当前图面距离 {{ twoPointPopover.currentDisplayLengthText }}（{{ twoPointPopover.spaceBadge }}）
+        </span>
+      </div>
+
+      <div class="flex items-center gap-1.5">
+        <input
+          ref="twoPointInputRef"
+          v-model="twoPointLengthText"
+          type="number"
+          step="any"
+          min="0.0001"
+          placeholder="输入实际长度"
+          aria-label="两点实际长度"
+          class="flex-1 min-w-0 h-8 px-2 rounded-sm border border-border bg-surface-container font-mono text-control text-foreground tabular-nums focus:outline-none focus:border-focus-accent-border"
+          data-testid="two-point-scale-input"
+          @keydown="handleTwoPointKeydown"
+        />
+        <select
+          :value="twoPointUnit"
+          aria-label="实际长度单位"
+          class="h-8 px-1.5 rounded-sm border border-border bg-surface font-mono text-control text-foreground tabular-nums cursor-pointer"
+          data-testid="two-point-scale-unit"
+          @change="handleTwoPointUnitChange"
+          @keydown="handleTwoPointKeydown"
+        >
+          <option v-for="u in UNIT_OPTIONS" :key="u" :value="u">{{ u }}</option>
+        </select>
+      </div>
+
+      <div class="flex items-center justify-end gap-1.5">
+        <Button
+          variant="ghost"
+          size="sm"
+          data-testid="btn-two-point-scale-cancel"
+          @click="emit('cancelTwoPointScale')"
+        >
+          取消
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
+          :disabled="!Number.isFinite(Number(twoPointLengthText)) || Number(twoPointLengthText) <= 0"
+          data-testid="btn-two-point-scale-confirm"
+          @click="handleConfirmTwoPointScale"
+        >
+          确定
+        </Button>
       </div>
     </div>
   </div>

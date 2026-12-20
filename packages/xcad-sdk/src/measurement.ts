@@ -694,6 +694,204 @@ export class MeasurementSessionStore {
   evaluateSession(sessionKey: string, meta: MeasureSceneUnitMeta): EvaluatedMeasurement[] {
     return this.getItems(sessionKey).map((item) => this.evaluateItem(item, meta));
   }
+
+  /** Re-evaluates all committed measurements in `sessionKey` (e.g. immediately after scale changes). */
+  evaluateAll(sessionKey: string, meta: MeasureSceneUnitMeta): EvaluatedMeasurement[] {
+    return this.evaluateSession(sessionKey, meta);
+  }
+}
+
+export interface ThreePointDirectedArcSolution {
+  isCollinear: boolean;
+  center: [number, number];
+  radius: number;
+  chordLength: number;
+  arcLength: number;
+  startAngleRad: number;
+  sweepAngleRad: number;
+  totalAngleDeg: number;
+  direction: 1 | -1 | 0;
+}
+
+export interface ThreePointArcDraftSettings {
+  displayUnit: MeasureDisplayUnit;
+  precision?: number;
+  calibrationFactor?: number;
+  meta?: MeasureSceneUnitMeta;
+  sourceUnitOverride?: number | null;
+  /** Optional unprojected true-space 3 points `[pStart, pEnd, pOn]` for tilted 3D viewports. */
+  truePoints?: readonly [
+    readonly [number, number],
+    readonly [number, number],
+    readonly [number, number],
+  ];
+}
+
+export interface ThreePointArcDraftEvaluation {
+  isCollinear: boolean;
+  unit: MeasureDisplayUnit;
+  precision: number;
+  radius: number;
+  totalAngleDeg: number;
+  arcLength: number;
+  chordLength: number;
+  rawRadius: number;
+  rawArcLength: number;
+  rawChordLength: number;
+  centerRte: [number, number];
+  startAngleRad: number;
+  sweepAngleRad: number;
+}
+
+const TAU = Math.PI * 2;
+
+function normalizeAnglePositive(rad: number): number {
+  const m = rad % TAU;
+  return m < 0 ? m + TAU : m;
+}
+
+/**
+ * IEEE-754 `Float64` 3-point directed circumcircle arc (`P_start -> P_end -> P_on`).
+ * Distinguishes minor (`< 180°`) and major (`> 180°`) arcs unambiguously via CCW normalized
+ * polar angle deltas relative to `P_start`, with collinear fallback to chord segment.
+ */
+export function solveThreePointDirectedArc(
+  pStart: readonly [number, number],
+  pEnd: readonly [number, number],
+  pOn: readonly [number, number],
+): ThreePointDirectedArcSolution {
+  const ax = pEnd[0] - pStart[0];
+  const ay = pEnd[1] - pStart[1];
+  const bx = pOn[0] - pStart[0];
+  const by = pOn[1] - pStart[1];
+
+  const chordLength = Math.hypot(ax, ay);
+  const startToOn = Math.hypot(bx, by);
+  const endToOn = Math.hypot(pOn[0] - pEnd[0], pOn[1] - pEnd[1]);
+  const midX = pStart[0] + ax * 0.5;
+  const midY = pStart[1] + ay * 0.5;
+  const chordAngle = chordLength > 1e-12 ? Math.atan2(ay, ax) : 0;
+
+  const collinearFallback = (): ThreePointDirectedArcSolution => ({
+    isCollinear: true,
+    center: [midX, midY],
+    radius: 0,
+    chordLength,
+    arcLength: chordLength,
+    startAngleRad: chordAngle,
+    sweepAngleRad: 0,
+    totalAngleDeg: 0,
+    direction: 0,
+  });
+
+  if (chordLength <= 1e-12 || startToOn <= 1e-12 || endToOn <= 1e-12) {
+    return collinearFallback();
+  }
+
+  const a2 = ax * ax + ay * ay;
+  const b2 = bx * bx + by * by;
+  const d = 2 * (ax * by - ay * bx);
+  const scaleRef = Math.sqrt(a2 * b2);
+  if (!Number.isFinite(d) || Math.abs(d) <= 1e-9 * scaleRef) {
+    return collinearFallback();
+  }
+
+  const ux = (by * a2 - ay * b2) / d;
+  const uy = (ax * b2 - bx * a2) / d;
+  const radius = Math.hypot(ux, uy);
+  if (!Number.isFinite(radius) || radius <= 1e-12 || radius > 1e12 * Math.max(1, chordLength)) {
+    return collinearFallback();
+  }
+
+  const cx = pStart[0] + ux;
+  const cy = pStart[1] + uy;
+  // Compute arc angles strictly from local offsets (pStart = 0) to prevent
+  // catastrophic cancellation when absolute coordinates are geodetic (~1e8).
+  const alphaStart = Math.atan2(-uy, -ux);
+  const alphaEnd = Math.atan2(ay - uy, ax - ux);
+  const alphaOn = Math.atan2(by - uy, bx - ux);
+
+  const deltaEnd = normalizeAnglePositive(alphaEnd - alphaStart);
+  const deltaOn = normalizeAnglePositive(alphaOn - alphaStart);
+
+  let direction: 1 | -1;
+  let theta: number;
+  if (deltaOn <= deltaEnd) {
+    direction = 1;
+    theta = deltaEnd;
+  } else {
+    direction = -1;
+    theta = TAU - deltaEnd;
+  }
+
+  const sweepAngleRad = direction * theta;
+  const totalAngleDeg = (theta * 180) / Math.PI;
+  const arcLength = radius * theta;
+
+  return {
+    isCollinear: false,
+    center: [cx, cy],
+    radius,
+    chordLength,
+    arcLength,
+    startAngleRad: alphaStart,
+    sweepAngleRad,
+    totalAngleDeg,
+    direction,
+  };
+}
+
+/**
+ * Evaluates a live 3-point directed arc draft (`P_start -> P_end -> P_on`) in `space`,
+ * returning display-unit-scaled `{ radius, totalAngleDeg, arcLength, chordLength }`
+ * alongside RTE circumcircle parameters for smooth `>= 64`-segment preview rendering.
+ */
+export function evaluateThreePointArcDraft(
+  pStart: readonly [number, number],
+  pEnd: readonly [number, number],
+  pOn: readonly [number, number],
+  space: MeasureSpaceDescriptor,
+  settings: ThreePointArcDraftSettings,
+): ThreePointArcDraftEvaluation {
+  const rteSol = solveThreePointDirectedArc(pStart, pEnd, pOn);
+  const metricSol = settings.truePoints
+    ? solveThreePointDirectedArc(
+        settings.truePoints[0],
+        settings.truePoints[1],
+        settings.truePoints[2],
+      )
+    : rteSol;
+
+  const linearScale = settings.truePoints ? 1.0 : Math.max(1e-12, space.linearScale);
+  const rawRadius = metricSol.radius * linearScale;
+  const rawArcLength = metricSol.arcLength * linearScale;
+  const rawChordLength = metricSol.chordLength * linearScale;
+
+  const meta = settings.meta ?? { insUnits: 4, measurement: 1 };
+  const sourceMmPerUnit = resolveSpaceSourceMm(space, meta, settings.sourceUnitOverride ?? null);
+  const kCal =
+    settings.calibrationFactor !== undefined &&
+    Number.isFinite(settings.calibrationFactor) &&
+    settings.calibrationFactor > 0
+      ? settings.calibrationFactor
+      : 1.0;
+  const linScale = (kCal * sourceMmPerUnit) / DISPLAY_UNIT_MM[settings.displayUnit];
+
+  return {
+    isCollinear: rteSol.isCollinear || metricSol.isCollinear,
+    unit: settings.displayUnit,
+    precision: clampPrecision(settings.precision ?? 2),
+    radius: rawRadius * linScale,
+    totalAngleDeg: metricSol.totalAngleDeg,
+    arcLength: rawArcLength * linScale,
+    chordLength: rawChordLength * linScale,
+    rawRadius,
+    rawArcLength,
+    rawChordLength,
+    centerRte: rteSol.center,
+    startAngleRad: rteSol.startAngleRad,
+    sweepAngleRad: rteSol.sweepAngleRad,
+  };
 }
 
 function escapeCsvField(value: string): string {

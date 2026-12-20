@@ -219,6 +219,7 @@ describe('App.vue M4d Workbench Integration (8-item rail, Ctrl+P, enforced water
     expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(false);
 
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
     await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
     await flushPromises();
 

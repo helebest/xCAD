@@ -338,24 +338,24 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('data-standby')).toBeUndefined();
     expect(wrapper.find('[data-testid="tool-snap"]').exists()).toBe(false);
 
-    // 1. Open MeasureModePanel -> open bottom OSnap popover -> MeasureModePanel MUST remain open!
+    // 1. Open MeasureToolSubPanel -> open bottom OSnap popover -> MeasureToolSubPanel MUST remain open!
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
-    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
     const snapSettingsBtn = wrapper.get('[data-testid="btn-osnap-settings"]');
     await snapSettingsBtn.trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
     });
-    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(true);
 
-    // 2. Escape closes ONLY osnap-popover, leaving MeasureModePanel open and returning focus to btn-osnap-settings
+    // 2. Escape closes ONLY osnap-popover, leaving MeasureToolSubPanel open and returning focus to btn-osnap-settings
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await vi.waitFor(() => {
       expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
     });
-    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
     await nextTick();
     expect(document.activeElement).toBe(snapSettingsBtn.element);
 
@@ -935,25 +935,25 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     // Live region announces F3 changes
     expect(wrapper.get('[data-testid="osnap-live-announcer"]').text()).toContain('对象捕捉已开启');
 
-    // Mobile <=640px: opening osnap-popover displaces MeasureModePanel, closing restores MeasureModePanel
+    // Mobile <=640px: opening osnap-popover displaces MeasureToolSubPanel, closing restores MeasureToolSubPanel
     const origWidth = window.innerWidth;
     try {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 });
       window.dispatchEvent(new Event('resize'));
       await nextTick();
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
       await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(true);
       });
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
       await wrapper.get('[data-testid="snap-settings-close"]').trigger('click');
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="osnap-popover"]').exists()).toBe(false);
-        expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
       });
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
@@ -1263,7 +1263,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     epInPopover.focus();
     epInPopover.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', bubbles: true, cancelable: true }));
     await nextTick();
-    expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+    expect(appWrap.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
     // Close popover, then verify <760px mobile restoration captures ONLY the actually-open panel
     await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
@@ -1291,23 +1291,23 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       await appWrap.get('[data-testid="layers-close"]').trigger('click');
       expect(appWrap.find('[data-testid="layer-panel"]').exists()).toBe(false);
 
-      // Case B: Measure active with MeasureModePanel open -> OSnap displaces -> close restores MeasureModePanel
+      // Case B: Measure active with MeasureToolSubPanel open -> OSnap displaces -> close restores MeasureToolSubPanel
       await appWrap.get('[data-testid="tool-measure"]').trigger('click');
-      expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(appWrap.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
       await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
       await vi.waitFor(() => {
         expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
-        expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+        expect(appWrap.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
       });
       await appWrap.get('[data-testid="snap-settings-close"]').trigger('click');
       await vi.waitFor(() => {
         expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
-        expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+        expect(appWrap.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
       });
 
-      // Case C: No workbench panel open (user exited/dismissed MeasureModePanel) -> OSnap opens/closes -> stays null!
-      await appWrap.get('[data-testid="btn-measure-exit"]').trigger('click');
-      expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      // Case C: No workbench panel open (user exited measure mode via 平移) -> OSnap opens/closes -> stays null!
+      await appWrap.get('[data-testid="tool-pan"]').trigger('click');
+      expect(appWrap.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
       await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
       await vi.waitFor(() => {
         expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(true);
@@ -1316,7 +1316,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       await vi.waitFor(() => {
         expect(appWrap.find('[data-testid="osnap-popover"]').exists()).toBe(false);
       });
-      expect(appWrap.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(appWrap.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
       // Case D: 680px narrow tablet (<760px) closes the 641-899px collision gap by displacing LayerPanel cleanly
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 680 });
@@ -1562,11 +1562,11 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
 
     expect(appSrc).toContain(':suppress-open-focus="restoringDisplacedSearchFocusSuppress"');
     expect(appSrc).toContain(':preserve-collapsed-on-open="restoringDisplacedModePanel"');
-    const measurePanelSrc = fs.readFileSync(
-      path.resolve(import.meta.dirname, 'components', 'MeasureModePanel.vue'),
+    const measureLedgerSrc = fs.readFileSync(
+      path.resolve(import.meta.dirname, 'components', 'MeasureLedgerPanel.vue'),
       'utf8',
     );
-    expect(measurePanelSrc).toContain(
+    expect(measureLedgerSrc).toContain(
       'min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))]',
     );
     const searchPanelSrc = fs.readFileSync(

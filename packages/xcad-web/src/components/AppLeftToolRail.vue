@@ -54,6 +54,48 @@ const isPanActive = computed<boolean>(
     !props.markupActive &&
     !props.captureModeActive,
 );
+
+type RailEmitEvent =
+  | 'toggle-fullscreen'
+  | 'fit-extents'
+  | 'toggle-zoom-window'
+  | 'select-pan'
+  | 'toggle-measure'
+  | 'toggle-markup'
+  | 'toggle-search'
+  | 'toggle-bookmarks';
+
+function handleRailClick(ev: MouseEvent, eventName: RailEmitEvent): void {
+  if (ev.detail > 0 && ev.currentTarget instanceof HTMLElement) {
+    ev.currentTarget.blur();
+  }
+  switch (eventName) {
+    case 'toggle-fullscreen':
+      emit('toggle-fullscreen');
+      break;
+    case 'fit-extents':
+      emit('fit-extents');
+      break;
+    case 'toggle-zoom-window':
+      emit('toggle-zoom-window');
+      break;
+    case 'select-pan':
+      emit('select-pan');
+      break;
+    case 'toggle-measure':
+      emit('toggle-measure');
+      break;
+    case 'toggle-markup':
+      emit('toggle-markup');
+      break;
+    case 'toggle-search':
+      emit('toggle-search');
+      break;
+    case 'toggle-bookmarks':
+      emit('toggle-bookmarks');
+      break;
+  }
+}
 </script>
 
 <template>
@@ -71,7 +113,7 @@ const isPanActive = computed<boolean>(
       :pressed="isFullscreen"
       :aria-label="isFullscreen ? '退出全屏' : '全屏'"
       data-testid="tool-fullscreen"
-      @click="emit('toggle-fullscreen')"
+      @click="handleRailClick($event, 'toggle-fullscreen')"
     >
       <RiFullscreenExitLine v-if="isFullscreen" class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <RiFullscreenLine v-else class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
@@ -84,7 +126,7 @@ const isPanActive = computed<boolean>(
       active-tone="focus"
       aria-label="全图"
       data-testid="tool-fit"
-      @click="emit('fit-extents')"
+      @click="handleRailClick($event, 'fit-extents')"
     >
       <RiAspectRatioLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">全图</span>
@@ -97,7 +139,7 @@ const isPanActive = computed<boolean>(
       :pressed="activeTool === 'zoom-window'"
       aria-label="放大"
       data-testid="tool-zoom-window"
-      @click="emit('toggle-zoom-window')"
+      @click="handleRailClick($event, 'toggle-zoom-window')"
     >
       <RiZoomInLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">放大</span>
@@ -113,7 +155,7 @@ const isPanActive = computed<boolean>(
       :pressed="isPanActive"
       aria-label="平移"
       data-testid="tool-pan"
-      @click="emit('select-pan')"
+      @click="handleRailClick($event, 'select-pan')"
     >
       <RiHand class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">平移</span>
@@ -126,7 +168,7 @@ const isPanActive = computed<boolean>(
       :pressed="measureActive"
       aria-label="测量"
       data-testid="tool-measure"
-      @click="emit('toggle-measure')"
+      @click="handleRailClick($event, 'toggle-measure')"
     >
       <RiRulerLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">测量</span>
@@ -139,7 +181,7 @@ const isPanActive = computed<boolean>(
       :pressed="markupActive"
       aria-label="批注"
       data-testid="tool-markup"
-      @click="emit('toggle-markup')"
+      @click="handleRailClick($event, 'toggle-markup')"
     >
       <RiChat3Line class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">批注</span>
@@ -155,7 +197,7 @@ const isPanActive = computed<boolean>(
       :pressed="searchPanelOpen"
       aria-label="查找"
       data-testid="tool-search"
-      @click="emit('toggle-search')"
+      @click="handleRailClick($event, 'toggle-search')"
     >
       <RiSearchLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">查找</span>
@@ -168,7 +210,7 @@ const isPanActive = computed<boolean>(
       :pressed="bookmarkPanelOpen"
       aria-label="书签"
       data-testid="tool-bookmarks"
-      @click="emit('toggle-bookmarks')"
+      @click="handleRailClick($event, 'toggle-bookmarks')"
     >
       <RiBookmarkLine class="w-[18px] h-[18px] shrink-0" aria-hidden="true" />
       <span class="rail-label whitespace-nowrap leading-tight">书签</span>
