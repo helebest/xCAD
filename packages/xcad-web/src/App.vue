@@ -1555,6 +1555,21 @@ function exitMeasureModeForCompare(): void {
   exitMarkupMode();
 }
 
+let suppressNextRailBlur = false;
+
+function blurExitedRailFocus(): void {
+  if (suppressNextRailBlur || typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (
+    active instanceof HTMLElement &&
+    active.closest(
+      '[data-testid="left-tool-rail"], [data-testid="measure-tool-subpanel"], [data-testid="markup-tool-subpanel"]',
+    )
+  ) {
+    active.blur();
+  }
+}
+
 function exitMeasureMode(): void {
   clearMeasureDraft();
   clearTwoPointCalState();
@@ -1572,6 +1587,7 @@ function exitMeasureMode(): void {
   if (viewer && !viewer.isDisposed()) {
     viewer.setTool('pan');
   }
+  blurExitedRailFocus();
 }
 
 function handleToggleMeasureMode(): void {
@@ -1585,7 +1601,9 @@ function handleToggleMeasureMode(): void {
     measureSubPanelOpen.value = !measureSubPanelOpen.value;
     return;
   }
+  suppressNextRailBlur = true;
   exitMarkupMode();
+  suppressNextRailBlur = false;
   compareRequestSeq += 1;
   compareUploadIntentSeq += 1;
   pendingCompareFileOpen = false;
@@ -2039,6 +2057,7 @@ function exitMarkupMode(): void {
   clearMobileDisplacedIf('markup');
   markupActive.value = false;
   markupListOpen.value = false;
+  blurExitedRailFocus();
 }
 
 function handleToggleMarkupMode(): void {
@@ -2052,7 +2071,9 @@ function handleToggleMarkupMode(): void {
     return;
   }
   if (measureActive.value) {
+    suppressNextRailBlur = true;
     exitMeasureMode();
+    suppressNextRailBlur = false;
   }
   compareRequestSeq += 1;
   compareUploadIntentSeq += 1;
@@ -7297,7 +7318,9 @@ function handleSelectPanMode(): void {
     cancelRegistrationWizard();
   }
   if (measureActive.value) {
+    suppressNextRailBlur = true;
     exitMeasureMode();
+    suppressNextRailBlur = false;
   }
   if (markupActive.value) {
     exitMarkupMode();
@@ -7307,6 +7330,7 @@ function handleSelectPanMode(): void {
   if (viewer && !viewer.isDisposed()) {
     viewer.setTool('pan');
   }
+  blurExitedRailFocus();
 }
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
@@ -8019,6 +8043,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       activeTool.value = 'pan';
       windowZoomRect.value = null;
       viewer?.setTool('pan');
+      blurExitedRailFocus();
       return;
     }
     if (markupListOpen.value) {

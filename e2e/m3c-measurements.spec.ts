@@ -578,6 +578,36 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
     }
 
+    // Issue 3: Clicking or keyboard-focusing tool-measure then pressing Escape returns to 平移
+    // with ZERO lingering :focus-visible white outline ring on the left rail button.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const measureBtn = page.getByTestId('tool-measure');
+    await measureBtn.click();
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    const afterPointerEsc = await measureBtn.evaluate((el) => ({
+      isActiveElement: document.activeElement === el,
+      outlineStyle: window.getComputedStyle(el).outlineStyle,
+    }));
+    expect(afterPointerEsc.isActiveElement).toBe(false);
+    expect(afterPointerEsc.outlineStyle).toBe('none');
+
+    // Also verify keyboard-focused entry -> Escape clears focus cleanly
+    await measureBtn.focus();
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    const afterKeyboardEsc = await measureBtn.evaluate((el) => ({
+      isActiveElement: document.activeElement === el,
+      outlineStyle: window.getComputedStyle(el).outlineStyle,
+    }));
+    expect(afterKeyboardEsc.isActiveElement).toBe(false);
+    expect(afterKeyboardEsc.outlineStyle).toBe('none');
+
     expect(pageErrors).toEqual([]);
   });
 });

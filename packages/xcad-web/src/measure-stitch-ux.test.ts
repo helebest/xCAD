@@ -607,6 +607,33 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
       await nextTick();
       expect((scaleInput.element as HTMLInputElement).value).toBe('1');
 
+      // Issue 3: Pointer click blurs left-rail button (preserving keyboard detail===0 focus),
+      // and Escape from keyboard-focused Measure mode clears focus ring off tool-measure cleanly.
+      await wrapper.get('[data-testid="tool-pan"]').trigger('click');
+      await nextTick();
+      const measureBtn = wrapper.get('[data-testid="tool-measure"]').element as HTMLButtonElement;
+      measureBtn.focus();
+      expect(document.activeElement).toBe(measureBtn);
+      // Pointer click (detail > 0) blurs the rail button immediately
+      measureBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+      await nextTick();
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+      expect(document.activeElement).not.toBe(measureBtn);
+
+      // Keyboard-focused activation (detail === 0) retains focus until Escape exits back to 平移
+      await wrapper.get('[data-testid="tool-pan"]').trigger('click');
+      await nextTick();
+      measureBtn.focus();
+      measureBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+      await nextTick();
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+      expect(document.activeElement).toBe(measureBtn);
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await nextTick();
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+      expect(document.activeElement).not.toBe(measureBtn);
+
       wrapper.unmount();
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
