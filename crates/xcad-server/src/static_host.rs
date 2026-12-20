@@ -250,8 +250,10 @@ pub fn resolve_static_dir(explicit_env: Option<&str>, base_dir: &Path) -> Option
     }
 }
 
-/// Validates and normalizes `XCAD_EMBED_ALLOWED_ORIGINS` entries for both `GET /api/v1/session`
-/// and `Content-Security-Policy: frame-ancestors ...` headers (`S-02`).
+/// Validates and normalizes `XCAD_EMBED_ALLOWED_ORIGINS` / `XCAD_CORS_ALLOWED_ORIGINS` entries
+/// for `GET /api/v1/session`, CORS allowlisting, and `Content-Security-Policy: frame-ancestors` (`S-02`).
+/// Accepts schemes case-insensitively (`http://`, `https://`), lowercases scheme and host, and
+/// strips explicit default ports (`:80` for `http`, `:443` for `https`).
 #[must_use]
 pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
     let mut out = Vec::new();
@@ -260,7 +262,6 @@ pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        let has_valid_scheme = trimmed.starts_with("https://") || trimmed.starts_with("http://");
         let has_unsafe_char = trimmed.bytes().any(|b| {
             b <= 0x20
                 || b == 0x7f
@@ -269,18 +270,27 @@ pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
                     b';' | b',' | b'\'' | b'"' | b'\\' | b'<' | b'>' | b'*' | b'@' | b'?' | b'#'
                 )
         });
-        if !has_valid_scheme || has_unsafe_char {
+        if has_unsafe_char {
             continue;
         }
+        let (scheme, default_port, after_scheme) = if trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            ("https", 443u16, &trimmed[8..])
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            ("http", 80u16, &trimmed[7..])
+        } else {
+            continue;
+        };
         // Must have a host after the scheme with no path/wildcard/userinfo/query/fragment.
-        let after_scheme = trimmed
-            .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or("");
         if after_scheme.is_empty() || after_scheme.contains('/') {
             continue;
         }
-        let (host_part, port_opt) = if let Some(rest) = after_scheme.strip_prefix('[') {
+        let (host_part, is_ipv6, port_opt) = if let Some(rest) = after_scheme.strip_prefix('[') {
             let Some((ipv6_host, after_bracket)) = rest.split_once(']') else {
                 continue;
             };
@@ -292,30 +302,47 @@ pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
                 continue;
             }
             if after_bracket.is_empty() {
-                (ipv6_host, None)
+                (ipv6_host, true, None)
             } else if let Some(port_str) = after_bracket.strip_prefix(':') {
-                (ipv6_host, Some(port_str))
+                (ipv6_host, true, Some(port_str))
             } else {
                 continue;
             }
         } else if let Some((h, p)) = after_scheme.split_once(':') {
-            (h, Some(p))
+            (h, false, Some(p))
         } else {
-            (after_scheme, None)
+            (after_scheme, false, None)
         };
         if host_part.is_empty() {
             continue;
         }
-        if let Some(port_str) = port_opt {
+        let parsed_port = if let Some(port_str) = port_opt {
             if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
-            if port_str.parse::<u16>().map_or(true, |p| p == 0) {
+            let Ok(p) = port_str.parse::<u16>() else {
+                continue;
+            };
+            if p == 0 {
                 continue;
             }
-        }
-        if !out.iter().any(|existing| existing == trimmed) {
-            out.push(trimmed.to_string());
+            if p == default_port {
+                None
+            } else {
+                Some(p)
+            }
+        } else {
+            None
+        };
+        let lower_host = host_part.to_ascii_lowercase();
+        let canonical = match (is_ipv6, parsed_port) {
+            (true, Some(p)) => format!("{scheme}://[{lower_host}]:{p}"),
+            (true, None) => format!("{scheme}://[{lower_host}]"),
+            (false, Some(p)) => format!("{scheme}://{lower_host}:{p}"),
+            (false, None) => format!("{scheme}://{lower_host}"),
+        };
+        if !out.iter().any(|existing| existing == &canonical) {
+            out.push(canonical);
         }
     }
     out

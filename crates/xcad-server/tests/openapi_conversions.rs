@@ -85,7 +85,9 @@ async fn read_json(resp: axum::response::Response) -> Value {
 #[tokio::test]
 async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
     let tmp = TempDir::new().unwrap();
-    let cfg = ServerConfig::new(tmp.path());
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.ssrf_policy.allowed_hosts = vec!["127.0.0.1".to_string()];
+    cfg.cors_allowed_origins = vec!["https://host.example.com".to_string()];
     let state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
     let app = build_app_router_with_state(state);
@@ -202,7 +204,8 @@ async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
     assert_eq!(polled["status"], "succeeded");
     assert_eq!(polled["artifacts"].as_array().unwrap().len(), 2);
 
-    // OPTIONS CORS preflight includes Range & Content-Range.
+    // OPTIONS CORS preflight includes Range & Content-Range and reflects only allowlisted origins
+    // on unsigned open-mode artifact URLs (wildcard * is reserved for capability-signed URLs).
     let xcf_url = artifacts[0]["xcfUrl"].as_str().unwrap();
     let opt_resp = app
         .clone()
@@ -210,6 +213,7 @@ async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
             Request::builder()
                 .method(Method::OPTIONS)
                 .uri(xcf_url)
+                .header(header::ORIGIN, "https://host.example.com")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -221,7 +225,7 @@ async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .unwrap(),
-        "*"
+        "https://host.example.com"
     );
     assert!(opt_resp
         .headers()
@@ -708,6 +712,7 @@ async fn startup_reconciles_incomplete_jobs_and_slow_webhook_never_starves_sched
 
     let mut cfg = ServerConfig::new(tmp.path());
     cfg.max_concurrent_conversions = 1;
+    cfg.ssrf_policy.allowed_hosts = vec!["127.0.0.1".to_string()];
     let state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
     let app = build_app_router_with_state(state);

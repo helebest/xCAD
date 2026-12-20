@@ -233,24 +233,27 @@ fn xcf_mode_label(mode: XcfMode) -> &'static str {
     }
 }
 
-/// Checks if a request path matches `GET /openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`
+/// Extracts `(job_id, artifact_id)` from `/openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`.
+#[must_use]
+pub(crate) fn parse_conversion_artifact_download_path(path: &str) -> Option<(&str, &str)> {
+    let rest = path.strip_prefix("/openapi/v1/conversions/")?;
+    let mut parts = rest.split('/');
+    let job_id = parts.next()?;
+    let lit = parts.next()?;
+    let artifact_id = parts.next()?;
+    if parts.next().is_none() && !job_id.is_empty() && lit == "artifacts" && !artifact_id.is_empty()
+    {
+        Some((job_id, artifact_id))
+    } else {
+        None
+    }
+}
+
+/// Checks if a request path matches `GET`/`HEAD` `/openapi/v1/conversions/{job_id}/artifacts/{artifact_id}`
 /// so `auth_middleware` lets the artifact handler verify either Bearer header or `?exp=&sig=`.
 #[must_use]
 pub(crate) fn is_conversion_artifact_download_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/openapi/v1/conversions/") else {
-        return false;
-    };
-    let mut parts = rest.split('/');
-    let Some(job_id) = parts.next() else {
-        return false;
-    };
-    let Some(lit) = parts.next() else {
-        return false;
-    };
-    let Some(artifact_id) = parts.next() else {
-        return false;
-    };
-    parts.next().is_none() && !job_id.is_empty() && lit == "artifacts" && !artifact_id.is_empty()
+    parse_conversion_artifact_download_path(path).is_some()
 }
 
 /// `POST /openapi/v1/conversions`

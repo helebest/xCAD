@@ -9,6 +9,13 @@ const envPath = process.env.PATH ?? process.env.Path ?? '';
 const enrichedEnv = {
   ...process.env,
   PATH: `${cargoBin}${path.delimiter}${envPath}`,
+  // Local dev ergonomics only: bare `xcad-server` defaults to XCAD_AUTH_MODE=bearer,
+  // empty CORS allowlist, and private/loopback webhook SSRF blocked.
+  XCAD_AUTH_MODE: process.env.XCAD_AUTH_MODE ?? 'open',
+  XCAD_CORS_ALLOWED_ORIGINS:
+    process.env.XCAD_CORS_ALLOWED_ORIGINS ??
+    'http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:8095,http://localhost:8095',
+  XCAD_OPENAPI_ALLOWED_HOSTS: process.env.XCAD_OPENAPI_ALLOWED_HOSTS ?? '127.0.0.1,localhost',
 };
 
 const children = [];

@@ -14,12 +14,17 @@ const addr = process.env.XCAD_ADDR ?? '127.0.0.1:18090';
 const cargoBin = path.join(os.homedir(), '.cargo', 'bin');
 const envPath = process.env.PATH ?? process.env.Path ?? '';
 
+const webPort = process.env.XCAD_E2E_WEB_PORT ?? '14173';
 const env = {
   ...process.env,
   PATH: `${cargoBin}${path.delimiter}${envPath}`,
   XCAD_ADDR: addr,
   XCAD_DATA_DIR: dataDir,
-  XCAD_AUTH_MODE: 'open',
+  XCAD_AUTH_MODE: process.env.XCAD_AUTH_MODE ?? 'open',
+  XCAD_CORS_ALLOWED_ORIGINS:
+    process.env.XCAD_CORS_ALLOWED_ORIGINS ??
+    `http://127.0.0.1:${webPort},http://localhost:${webPort}`,
+  XCAD_OPENAPI_ALLOWED_HOSTS: process.env.XCAD_OPENAPI_ALLOWED_HOSTS ?? '127.0.0.1',
 };
 
 const exeSuffix = process.platform === 'win32' ? '.exe' : '';
