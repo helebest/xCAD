@@ -13,7 +13,8 @@ import App from './App.vue';
 import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
 import MarkupModePanel from './components/MarkupModePanel.vue';
-import MeasureModePanel from './components/MeasureModePanel.vue';
+import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
+import MeasureToolSubPanel from './components/MeasureToolSubPanel.vue';
 import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
 import TextSearchPanel from './components/TextSearchPanel.vue';
 import { computeMeasureUnitEquivalents } from './lib/measure-equivalents';
@@ -279,42 +280,43 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
     });
   });
 
-  describe('MeasureModePanel.vue', () => {
-    it('integrates 6 measure tools, settings, real-time multi-unit equivalent readout, and measurement ledger', async () => {
+  describe('MeasureToolSubPanel.vue & MeasureLedgerPanel.vue', () => {
+    it('decouples 2x3 measure tool sub-panel from independent right-hand measurement ledger with calibration trigger', async () => {
       const item = makeLengthMeasurement(1500);
-      const wrapper = mount(MeasureModePanel, {
+      const subPanel = mount(MeasureToolSubPanel, {
         props: {
           open: true,
           activeMode: 'length',
-          areaMode: 'ring',
-          angleMode: 'two-line',
+          scaleDrawerOpen: false,
+          areaMode: 'polygon',
+          angleMode: 'three-point',
+          calibrationFactor: 1,
+          ledgerOpen: true,
+          itemCount: 1,
+          hintText: '点击起点开始测量',
+        },
+      });
+
+      expect(subPanel.get('[data-testid="measure-tool-subpanel"]').element.tagName).toBe('ASIDE');
+      for (const mode of ['length', 'area', 'coordinate', 'arc', 'angle', 'scale']) {
+        expect(subPanel.find(`[data-testid="measure-mode-${mode}"]`).exists()).toBe(true);
+      }
+      subPanel.unmount();
+
+      const ledger = mount(MeasureLedgerPanel, {
+        props: {
+          open: true,
           displayUnit: 'mm',
           calibrationFactor: 1,
           precision: 2,
           items: [item],
           selectedId: 'm-1',
-          hintText: '点击起点开始测量',
         },
       });
-
-      expect(wrapper.get('[data-testid="measure-mode-panel"]').element.tagName).toBe('ASIDE');
-      for (const mode of ['length', 'polyline', 'area', 'angle', 'coordinate', 'arc']) {
-        expect(wrapper.find(`[data-testid="measure-mode-${mode}"]`).exists()).toBe(true);
-      }
-
-      // Live multi-unit equivalents show 1500.00 mm / 150.00 cm / 1.50 m
-      const eqBox = wrapper.get('[data-testid="measure-unit-equivalents"]');
-      expect(eqBox.text()).toContain('1500.00');
-      expect(eqBox.text()).toContain('150.00');
-      expect(eqBox.text()).toContain('1.50');
-
-      // Ledger item is integrated
-      expect(wrapper.find('[data-testid="measure-ledger-item-m-1"]').exists()).toBe(true);
-
-      await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
-      expect(wrapper.emitted('openCalibration')).toHaveLength(1);
-
-      wrapper.unmount();
+      expect(ledger.find('[data-testid="measure-ledger-item-m-1"]').exists()).toBe(true);
+      await ledger.get('[data-testid="btn-measure-calibration"]').trigger('click');
+      expect(ledger.emitted('openCalibration')).toHaveLength(1);
+      ledger.unmount();
     });
   });
 
@@ -508,15 +510,15 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
 
-      // 5. Open MeasureModePanel -> closes TextSearchPanel
+      // 5. Enter Measure mode -> opens left MeasureToolSubPanel, closes TextSearchPanel
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
 
-      // 6. Open MarkupModePanel -> closes MeasureModePanel
+      // 6. Open MarkupModePanel -> exits Measure cleanly
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
       expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
       // Escape closes active panel cleanly
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
@@ -533,7 +535,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       client.dispose();
     });
 
-    it('renders coordinate/angle semantic labels, tilted 3D & self-intersecting warnings, and 0..6 precision options in MeasureModePanel', async () => {
+    it('renders tilted 3D & self-intersecting warnings, narrow-screen clearance, and 0..6 precision options in MeasureLedgerPanel', async () => {
       const coordItem: EvaluatedMeasurement = {
         record: {
           id: 'm-coord',
@@ -611,12 +613,9 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         values: { area: 5000, perimeter: 482.84 },
       };
 
-      const wrapper = mount(MeasureModePanel, {
+      const wrapper = mount(MeasureLedgerPanel, {
         props: {
           open: true,
-          activeMode: 'coordinate',
-          areaMode: 'ring',
-          angleMode: 'two-line',
           displayUnit: 'mm',
           calibrationFactor: 1,
           precision: 5,
@@ -625,9 +624,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         },
       });
 
-      const eqCard = wrapper.get('[data-testid="measure-unit-equivalents"]').text();
-      expect(eqCard).toContain('X 坐标 (mm)');
-      expect(eqCard).toContain('Y 坐标 (mm)');
       expect(wrapper.find('[data-testid="measure-warning-tilted-3d"]').text()).toContain(
         '三维斜视口（投影尺寸）',
       );
@@ -647,21 +643,13 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       ]);
       expect(precisionSelect.value).toBe('5');
 
-      // Narrow-screen rail clearance, responsive 2x2 unit/scale/precision row, & collapsible header
-      expect(wrapper.get('[data-testid="measure-mode-panel"]').classes().join(' ')).toContain(
+      // Narrow-screen rail clearance & min-w-0 select overflow protection
+      expect(wrapper.get('[data-testid="measure-ledger-panel"]').classes().join(' ')).toContain(
         'max-[640px]:max-w-[calc(100vw-88px)]',
       );
       expect(wrapper.get('[data-testid="measure-unit-select"]').classes().join(' ')).toContain(
         'min-w-0',
       );
-      expect(
-        wrapper.get('[data-testid="measure-unit-select"]').element.parentElement?.className ?? '',
-      ).toContain('max-[420px]:grid-cols-2');
-      const measureCollapseBtn = wrapper.get('[data-testid="btn-measure-collapse"]');
-      expect(measureCollapseBtn.attributes('aria-expanded')).toBe('true');
-      await measureCollapseBtn.trigger('click');
-      expect(measureCollapseBtn.attributes('aria-expanded')).toBe('false');
-      expect(wrapper.emitted('close')).toBeUndefined();
       wrapper.unmount();
     });
 
@@ -832,7 +820,7 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       client.dispose();
     });
 
-    it('unwinds temporary inspector before active drawing mode on Escape, restores mode panel on close, and exits MeasureModePanel on zoom-window', async () => {
+    it('unwinds temporary inspector before active drawing mode on Escape, restores ledger on close, and exits Measure on zoom-window', async () => {
       const client = createStubClient();
       const wrapper = mount(App, {
         props: { client, initialView: 'workbench' },
@@ -840,24 +828,27 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       });
       await openStubDrawingInApp(wrapper);
 
-      // Enter Measure mode -> open LayerPanel on top
+      // Enter Measure mode -> toggle right ledger ON -> open LayerPanel on top
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
+      expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
       await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
 
-      // 1st Escape closes LayerPanel AND restores MeasureModePanel (still in measure mode)
+      // 1st Escape closes LayerPanel AND restores MeasureLedgerPanel (still in measure mode)
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
       await wrapper.vm.$nextTick();
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
       expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
 
-      // Pressing 'z' (zoom-window) cleanly exits MeasureModePanel
+      // Pressing 'z' (zoom-window) cleanly exits Measure mode
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', cancelable: true }));
       await wrapper.vm.$nextTick();
-      expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
       expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('false');
       expect(wrapper.get('[data-testid="tool-zoom-window"]').attributes('aria-pressed')).toBe(
         'true',

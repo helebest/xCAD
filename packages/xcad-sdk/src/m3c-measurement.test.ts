@@ -16,8 +16,10 @@ import {
 import { XCadViewer } from './index.js';
 import {
   MeasurementSessionStore,
+  evaluateThreePointArcDraft,
   resolveInsunitsToMm,
   serializeMeasurementsCsv,
+  solveThreePointDirectedArc,
   type MeasureSpaceDescriptor,
 } from './measurement.js';
 
@@ -680,5 +682,153 @@ describe('M3c XCadViewer End-to-End WASM Measurement APIs (Cycle 11)', () => {
     store.disposeSession(sB);
     expect(store.getItems(sB)).toHaveLength(0);
     expect(store.getCalibration(sB, 'model').factor).toBe(1.0);
+  });
+
+  it('solves Float64 3-point directed arcs (minor < 180°, major > 180°, CW/CCW, geodetic coords, collinear fallback) and rescales all canvas measurements on calibration change', () => {
+    // 1. Minor CCW arc: center (0,0), R=100, P_start=(100,0), P_end=(0,100), P_on=(100*cos45, 100*sin45) -> 90°
+    const minorCcw = solveThreePointDirectedArc(
+      [100, 0],
+      [0, 100],
+      [100 * Math.SQRT1_2, 100 * Math.SQRT1_2],
+    );
+    expect(minorCcw.isCollinear).toBe(false);
+    expect(minorCcw.center[0]).toBeCloseTo(0, 9);
+    expect(minorCcw.center[1]).toBeCloseTo(0, 9);
+    expect(minorCcw.radius).toBeCloseTo(100, 9);
+    expect(minorCcw.totalAngleDeg).toBeCloseTo(90, 9);
+    expect(minorCcw.sweepAngleRad).toBeCloseTo(Math.PI / 2, 9);
+    expect(minorCcw.arcLength).toBeCloseTo(50 * Math.PI, 9);
+    expect(minorCcw.chordLength).toBeCloseTo(100 * Math.SQRT2, 9);
+
+    // 2. Major CW arc through same P_start=(100,0) -> P_end=(0,100) with P_on=(-100,0) -> 270° CW
+    const majorCw = solveThreePointDirectedArc([100, 0], [0, 100], [-100, 0]);
+    expect(majorCw.isCollinear).toBe(false);
+    expect(majorCw.radius).toBeCloseTo(100, 9);
+    expect(majorCw.totalAngleDeg).toBeCloseTo(270, 9);
+    expect(majorCw.sweepAngleRad).toBeCloseTo(-1.5 * Math.PI, 9);
+    expect(majorCw.arcLength).toBeCloseTo(150 * Math.PI, 9);
+    expect(majorCw.chordLength).toBeCloseTo(100 * Math.SQRT2, 9);
+
+    // 3. Major CCW arc: P_start=(0,100), P_end=(100,0), P_on=(-100,0) -> 270° CCW
+    const majorCcw = solveThreePointDirectedArc([0, 100], [100, 0], [-100, 0]);
+    expect(majorCcw.totalAngleDeg).toBeCloseTo(270, 9);
+    expect(majorCcw.sweepAngleRad).toBeCloseTo(1.5 * Math.PI, 9);
+
+    // 4. Geodetic large coordinates (10^7) retain Float64 sub-micrometer precision
+    const gx = 5_000_000;
+    const gy = 34_000_000;
+    const geoArc = solveThreePointDirectedArc(
+      [gx + 50, gy],
+      [gx, gy + 50],
+      [gx - 50, gy],
+    );
+    expect(geoArc.isCollinear).toBe(false);
+    expect(geoArc.radius).toBeCloseTo(50, 6);
+    expect(geoArc.totalAngleDeg).toBeCloseTo(270, 6);
+
+    // 5. Collinear points degrade gracefully to chord segment without throwing
+    const col = solveThreePointDirectedArc([0, 0], [100, 0], [50, 0]);
+    expect(col.isCollinear).toBe(true);
+    expect(col.radius).toBe(0);
+    expect(col.totalAngleDeg).toBe(0);
+    expect(col.chordLength).toBeCloseTo(100, 9);
+    expect(col.arcLength).toBeCloseTo(100, 9);
+    expect(col.sweepAngleRad).toBe(0);
+
+    // 6. evaluateThreePointArcDraft scales radius/arcLength/chordLength by calibrationFactor and unit
+    const draft = evaluateThreePointArcDraft([100, 0], [0, 100], [-100, 0], MODEL_SPACE, {
+      displayUnit: 'm',
+      precision: 3,
+      calibrationFactor: 10,
+      meta: { insUnits: 4, measurement: 1 },
+    });
+    expect(draft.isCollinear).toBe(false);
+    expect(draft.radius).toBeCloseTo(1.0, 9); // 100mm * 10 / 1000 = 1.0 m
+    expect(draft.totalAngleDeg).toBeCloseTo(270, 9);
+    expect(draft.arcLength).toBeCloseTo(1.5 * Math.PI, 9);
+    expect(draft.chordLength).toBeCloseTo(Math.SQRT2, 9);
+    expect(draft.centerRte[0]).toBeCloseTo(0, 9);
+    expect(draft.centerRte[1]).toBeCloseTo(0, 9);
+
+    // 7. Changing calibration factor immediately re-evaluates length (p), area (p^2), and arc (p)
+    const store = new MeasurementSessionStore();
+    const sKey = 'doc-scale:model';
+    const meta = { insUnits: 4, measurement: 1 };
+    store.addItem(sKey, {
+      kind: 'length',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawLength: 100,
+      rawDx: 100,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 0],
+      p1Rte: [100, 0],
+      p0True: [0, 0],
+      p1True: [100, 0],
+    });
+    store.addItem(sKey, {
+      kind: 'area',
+      mode: 'polygon',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArea: 500,
+      rawPerimeter: 90,
+      isSelfIntersecting: false,
+      pointsRte: [
+        [0, 0],
+        [25, 0],
+        [25, 20],
+        [0, 20],
+      ],
+      ringLoopsRte: [],
+      centroidRte: [12.5, 10],
+      bboxRte: [0, 0, 25, 20],
+    });
+    store.addItem(sKey, {
+      kind: 'arc',
+      mode: 'three-point',
+      space: MODEL_SPACE,
+      spaceKey: 'model',
+      rawArcLength: 150 * Math.PI,
+      rawRadius: 100,
+      rawChordLength: 100 * Math.SQRT2,
+      centralAngleDeg: 270,
+      centerRte: [0, 0],
+      startAngleRad: 0,
+      sweepAngleRad: -1.5 * Math.PI,
+      pointsRte: [
+        [100, 0],
+        [0, 100],
+        [-100, 0],
+      ],
+    });
+
+    store.setCalibrationFactor(sKey, 'model', 3, '1:3');
+    const scaled = store.evaluateAll(sKey, meta);
+    expect(scaled).toHaveLength(3);
+    expect(scaled[0]!.values.length).toBeCloseTo(300, 9);
+    expect(scaled[1]!.values.area).toBeCloseTo(500 * 9, 9);
+    expect(scaled[1]!.values.perimeter).toBeCloseTo(90 * 3, 9);
+    expect(scaled[2]!.values.arcLength).toBeCloseTo(450 * Math.PI, 9);
+    expect(scaled[2]!.values.radius).toBeCloseTo(300, 9);
+    expect(scaled[2]!.values.chordLength).toBeCloseTo(300 * Math.SQRT2, 9);
+    expect(scaled[2]!.values.centralAngleDeg).toBeCloseTo(270, 9);
+
+    // 8. P1-g: Local-offset angle calculation is strictly translation-invariant at geodetic ~1e8
+    const h = 2 ** -26;
+    const baseArc = solveThreePointDirectedArc([0, 0], [1000 * h, 0], [500 * h, 400 * h]);
+    const shiftedArc = solveThreePointDirectedArc(
+      [1e8, 1e8],
+      [1e8 + 1000 * h, 1e8],
+      [1e8 + 500 * h, 1e8 + 400 * h],
+    );
+    expect(baseArc.isCollinear).toBe(false);
+    expect(shiftedArc.isCollinear).toBe(false);
+    expect(shiftedArc.totalAngleDeg).toBeCloseTo(baseArc.totalAngleDeg, 9);
+    expect(shiftedArc.radius).toBeCloseTo(baseArc.radius, 9);
+    expect(shiftedArc.arcLength).toBeCloseTo(baseArc.arcLength, 9);
+    expect(shiftedArc.startAngleRad).toBeCloseTo(baseArc.startAngleRad, 9);
+    expect(shiftedArc.sweepAngleRad).toBeCloseTo(baseArc.sweepAngleRad, 9);
   });
 });

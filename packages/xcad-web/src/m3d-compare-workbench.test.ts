@@ -317,18 +317,18 @@ describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
     // Measurement <-> Compare mutual exclusion (#1)
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
     // Opening Compare exits measurement mode cleanly
     await compareBtn.trigger('click');
     await flushPromises();
     expect(wrapper.find('[data-testid="compare-overlay-panel"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
     // Re-entering Measurement closes Compare cleanly
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
     await flushPromises();
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="compare-overlay-panel"]').exists()).toBe(false);
 
     wrapper.unmount();

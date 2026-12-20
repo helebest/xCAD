@@ -239,12 +239,12 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
     // Shortcut 'a' again switches cleanly from measure back to markup
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', cancelable: true }));
     await nextTick();
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(true);
 
     // Shortcut 'b' opens BookmarkPanel and mutually excludes LayerPanel

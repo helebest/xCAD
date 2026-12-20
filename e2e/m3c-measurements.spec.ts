@@ -237,10 +237,18 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
 
     let toScreen = await calibrateWorldToScreen(page);
 
-    // Activate Measure tool via shortcut `M`
+    // Activate Measure tool via shortcut `M` -> left sub-panel opens, right ledger defaults CLOSED
     await page.keyboard.press('m');
-    await expect(page.getByTestId('measure-sub-toolbar')).toBeVisible();
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await expect(page.getByTestId('measure-ledger-panel')).toHaveCount(0);
     await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'true');
+
+    // Collapse sub-panel via X keeps measurement mode active; re-clicking 测量 rail button re-expands
+    await page.getByTestId('btn-measure-subpanel-collapse').click();
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'true');
+    await page.getByTestId('tool-measure').click();
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
 
     const clickWorld = async (wx: number, wy: number) => {
       const { sx, sy } = toScreen(wx, wy);
@@ -254,11 +262,11 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(1);
     await expect(page.locator('[data-measure-kind="length"]').first()).toContainText('120.00 mm');
 
-    // M-02: Continuous Polyline with Backspace undo + Enter finish: (0,0) -> (120,0) -> (120,60) = 180.00 mm
+    // M-02: Continuous Polyline via 长度 -> 连续 sub-toggle with Backspace undo + Enter finish: (0,0) -> (120,0) -> (120,60) = 180.00 mm
     await page.getByTestId('measure-mode-polyline').click();
     await clickWorld(0, 0);
     await clickWorld(120, 0);
-    await clickWorld(60, 30); // deliberate wrong vertex
+    await clickWorld(80, 30); // deliberate wrong vertex (clear of left sub-panel)
     await page.keyboard.press('Backspace'); // undo wrong vertex
     await clickWorld(120, 60);
     await page.keyboard.press('Enter');
@@ -276,10 +284,10 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
 
     // M-03 Mode B: Manual self-intersecting bowtie polygon -> net area + 自交净面积 badge
     await page.getByTestId('measure-area-mode-polygon').click();
-    await clickWorld(10, 10);
-    await clickWorld(70, 50);
-    await clickWorld(70, 10);
-    await clickWorld(10, 50);
+    await clickWorld(45, 10);
+    await clickWorld(105, 50);
+    await clickWorld(105, 10);
+    await clickWorld(45, 50);
     await page.keyboard.press('Enter');
     await expect(page.locator('[data-measure-kind="area"]')).toHaveCount(2);
     await expect(page.locator('[data-measure-kind="area"]').nth(1)).toContainText('自交净面积');
@@ -287,33 +295,51 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     // M-04: Two-line 45° angle + Parallel guard 0.00°（平行）
     await page.getByTestId('measure-mode-angle').click();
     await page.getByTestId('measure-angle-mode-two-line').click();
-    await clickWorld(40, 90);
-    await clickWorld(15, 105); // unambiguously on 45-deg line (0,90)-(60,150), below y=120 and clear of top toolbar
+    await clickWorld(65, 90);
+    await clickWorld(50, 140); // unambiguously on 45-deg line (0,90)-(60,150), clear of left sub-panel
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(1);
     await expect(
       page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-primary'),
     ).toHaveText('45.00°');
 
     // Parallel lines: (0,90)-(80,90) and (0,120)-(80,120)
-    await clickWorld(40, 90);
-    await clickWorld(40, 120);
+    await clickWorld(65, 90);
+    await clickWorld(65, 120);
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(2);
     await expect(page.locator('[data-measure-kind="angle"]').nth(1)).toContainText('0.00°（平行）');
 
-    // Pan canvas left so the right-side ARC0 clears the right-docked MeasureModePanel
-    const canvasBox = (await page.getByTestId('cad-canvas').boundingBox())!;
-    const panY = canvasBox.y + canvasBox.height * 0.5;
-    await page.mouse.move(canvasBox.x + 560, panY);
-    await page.mouse.down({ button: 'middle' });
-    await page.mouse.move(canvasBox.x + 280, panY, { steps: 6 });
-    await page.mouse.up({ button: 'middle' });
-    toScreen = await calibrateWorldToScreen(page);
-
-    // M-06: Analytic 1-click ARC0 arc length (center 180,115, R=30, 90 deg -> 47.12 mm)
+    // M-06: Arc tool -> verify MeasureArcBottomBar sits cleanly above status-capsule (zero occlusion)
     await page.getByTestId('measure-mode-arc').click();
+    const arcBar = page.getByTestId('measure-arc-bottom-bar');
+    await expect(arcBar).toBeVisible();
+    await expect(page.getByTestId('measure-arc-step-prompt')).toHaveText('指定圆弧起点');
+    const arcBarBox = (await arcBar.boundingBox())!;
+    const telemetryBox = (await page.getByTestId('status-capsule').boundingBox())!;
+    expect(arcBarBox.y + arcBarBox.height).toBeLessThanOrEqual(telemetryBox.y + 1);
+
+    // Analytic 1-click ARC0 arc length (center 180,115, R=30, 90 deg -> 47.12 mm)
     await clickWorld(180 + 30 * Math.SQRT1_2, 115 + 30 * Math.SQRT1_2);
     await expect(page.locator('[data-measure-kind="arc"]')).toHaveCount(1);
     await expect(page.locator('[data-measure-kind="arc"]').first()).toContainText('47.12 mm');
+
+    // 3-point directed major arc (> 180°): center (140, 130), R=20, P_start=(160,130), P_end=(140,150), P_on=(120,130) -> ~270°
+    await clickWorld(160, 130);
+    await expect(page.getByTestId('measure-arc-step-prompt')).toHaveText('指定圆弧端点');
+    await clickWorld(140, 150);
+    await expect(page.getByTestId('measure-arc-step-prompt')).toHaveText('指定圆弧上一点');
+    const pOnScreen = toScreen(120, 130);
+    await page.mouse.move(pOnScreen.sx, pOnScreen.sy);
+    const liveAngleText = (await page.getByTestId('measure-arc-angle').textContent()) ?? '';
+    const liveAngleDeg = Number.parseFloat(liveAngleText);
+    expect(liveAngleDeg).toBeGreaterThan(265);
+    expect(liveAngleDeg).toBeLessThan(275);
+    await page.mouse.click(pOnScreen.sx, pOnScreen.sy);
+    await expect(page.locator('[data-measure-kind="arc"]')).toHaveCount(2);
+    const committedArcText = (await page.locator('[data-measure-kind="arc"]').nth(1).textContent()) ?? '';
+    const angleMatch = committedArcText.match(/(\d+(?:\.\d+)?)°/);
+    expect(angleMatch).not.toBeNull();
+    expect(Number(angleMatch![1])).toBeGreaterThan(265);
+    expect(Number(angleMatch![1])).toBeLessThan(275);
 
     // Re-enable OSnap for M-05 exact endpoint coordinate callout at (120, 60)
     await page.keyboard.press('F3');
@@ -324,9 +350,10 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       'X 120.00, Y 60.00 mm',
     );
 
-    // Verify integrated Measurement Ledger panel shows all 8 committed records
+    // Open right-hand Measurement Ledger panel via sub-panel switch and verify all 9 committed records
+    await page.getByTestId('toggle-measure-ledger').check();
     await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
-    await expect(page.getByTestId('measure-ledger-count')).toHaveText('8');
+    await expect(page.getByTestId('measure-ledger-count')).toHaveText('9');
 
     // Drag first callout pill by (+40, -25) px and confirm offset updates without occluding
     const firstCallout = page.locator('[data-measure-kind="length"]').first();
@@ -371,6 +398,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     const csvText = await fs.readFile(dlPath!, 'utf8');
     expect(csvText).toContain('ID,Type,Label,Space,PrimaryValue,Unit');
     expect(csvText).toContain('m-1,length,,Model,120.00,mm');
+    expect(csvText).toContain('m-2,polyline,,Model,180.00,mm');
     expect(csvText).toContain('m-3,area,,Model,3900.00,mm²');
     expect(csvText).toContain('m-7,arc,,Model,47.12,mm');
 
@@ -397,7 +425,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     const toScreen = await calibrateWorldToScreen(page);
 
     await page.keyboard.press('m');
-    await expect(page.getByTestId('measure-sub-toolbar')).toBeVisible();
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
 
     const clickWorld = async (wx: number, wy: number) => {
       const { sx, sy } = toScreen(wx, wy);
@@ -417,35 +445,40 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     const paperCallout = page.locator('[data-measure-kind="length"]').nth(1);
     await expect(paperCallout).toContainText('100.00 mm');
 
-    // 3. Space-isolated 2-point reference calibration on PaperSheet (100 mm raw -> 200 mm real = 2.0x)
-    await page.getByTestId('btn-measure-calibration').click();
-    await expect(page.getByTestId('measure-calibration-dialog')).toBeVisible();
-    // On Paper layouts, dialog must resolve a Paper Space target (never Model Space) and expose space selector
-    await expect(page.getByTestId('cal-active-space')).not.toContainText('模型空间');
-    await expect(page.getByTestId('cal-space-select')).toBeVisible();
-    await page.getByTestId('btn-cal-pick-two-points').click();
-    await expect(page.getByTestId('measure-calibration-dialog')).not.toBeVisible();
+    // 3. Space-isolated 2-point reference calibration on PaperSheet (even while VP #1 item is selected!) -> non-blocking TwoPointScalePopover (100 mm raw -> 200 mm real = 2.0x)
+    await vpCallout.click();
+    await page.getByTestId('measure-mode-scale').click();
+    await expect(page.getByTestId('measure-scale-drawer')).toBeVisible();
+    await page.getByTestId('btn-measure-two-point-cal').click();
 
     // Pick 2 reference points along PaperSheet bar (20,20) -> (120,20)
     await clickWorld(20, 20);
     await clickWorld(120, 20);
 
-    await expect(page.getByTestId('measure-calibration-dialog')).toBeVisible();
-    await expect(page.getByTestId('cal-active-space')).toContainText('图纸空间 1:1');
-    await expect(page.getByTestId('cal-raw-distance')).toContainText('100.');
+    const popover = page.getByTestId('two-point-scale-popover');
+    await expect(popover).toBeVisible();
+    await expect(popover).toContainText('输入两点实际长度');
+    await expect(popover).toContainText('当前图面距离 100.00 mm');
 
-    await page.getByTestId('cal-real-length-input').fill('200');
-    await page.getByTestId('cal-real-unit-select').selectOption('mm');
-    await page.getByTestId('btn-cal-apply-two-point').click();
+    await page.getByTestId('two-point-scale-input').fill('200');
+    await page.getByTestId('two-point-scale-unit').selectOption('mm');
+    await page.getByTestId('btn-two-point-scale-confirm').click();
+    await expect(popover).toHaveCount(0);
 
-    // PaperSheet callout updates to 200.00 mm while VP #1 (1:100) stays strictly isolated at 5000.00 mm!
+    // PaperSheet callout immediately updates to 200.00 mm while VP #1 (1:100) stays strictly isolated at 5000.00 mm!
     await expect(paperCallout).toContainText('200.00 mm');
     await expect(vpCallout).toContainText('5000.00 mm');
 
-    // 4. Precision 0..6 live update
-    await page.getByTestId('btn-measure-calibration').click();
-    await page.getByTestId('cal-precision-select').selectOption('4');
-    await page.getByTestId('measure-calibration-close').click();
+    // 3b. Inline 1 : N input keeps the picked PaperSheet space as target (never retargets selected VP #1)
+    await expect(page.getByTestId('measure-scale-space-badge')).toContainText('图纸空间 1:1');
+    await page.getByTestId('measure-scale-input').fill('3');
+    await expect(paperCallout).toContainText('300.00 mm');
+    await expect(vpCallout).toContainText('5000.00 mm');
+
+    // 4. Precision 0..6 live update via right-hand MeasureLedgerPanel
+    await page.getByTestId('toggle-measure-ledger').check();
+    await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
+    await page.getByTestId('measure-precision-select').selectOption('4');
     await expect(vpCallout).toContainText('5000.0000 mm');
 
     // 5. Switch to Model layout and back to Paper layout -> session ledger persists!
@@ -455,6 +488,95 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await paperBtn.click();
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(2);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('3. Verifies zero HUD collisions across desktop search & narrow viewports (640×900, 600×800, 390×844) incl. populated ledger vs Arc bar', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.goto('/');
+    await uploadBuffer(page, 'm3c_narrow_hud.dxf', buildM3cModelDxf());
+    await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
+    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+
+    // P1-e: At 1440×900, Ctrl+F search panel displaces MeasureToolSubPanel and Escape restores it
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await page.keyboard.press('Control+f');
+    await expect(page.getByTestId('text-search-panel')).toBeVisible();
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('text-search-panel')).toHaveCount(0);
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+
+    // Populate 8 coordinate measurements so MeasureLedgerPanel overflows & scrolls on narrow viewports (P1-f)
+    await page.getByTestId('measure-mode-coordinate').click();
+    const canvas = page.getByTestId('cad-canvas');
+    const cbox = (await canvas.boundingBox())!;
+    for (let i = 0; i < 8; i += 1) {
+      const col = i % 4;
+      const row = Math.floor(i / 4);
+      await page.mouse.click(
+        cbox.x + cbox.width * (0.34 + col * 0.16),
+        cbox.y + cbox.height * (0.28 + row * 0.34),
+      );
+    }
+    await expect(page.getByTestId('measure-subpanel-ledger-count')).toHaveText('8');
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+
+    for (const vp of [
+      { width: 640, height: 900 },
+      { width: 600, height: 800 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.keyboard.press('m');
+      await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+
+      // Switch to 测量弧长 -> arc bottom bar sits cleanly above telemetry & snap capsule, minimap yields
+      await page.getByTestId('measure-mode-arc').click();
+      const arcBar = page.getByTestId('measure-arc-bottom-bar');
+      await expect(arcBar).toBeVisible();
+      await expect(page.getByTestId('minimap-overlay')).toHaveCount(0);
+
+      const arcBox = (await arcBar.boundingBox())!;
+      const statusBox = (await page.getByTestId('status-capsule').boundingBox())!;
+      const snapBox = (await page.getByTestId('snap-control-capsule').boundingBox())!;
+      expect(arcBox.y + arcBox.height).toBeLessThanOrEqual(statusBox.y + 1);
+      expect(arcBox.y + arcBox.height).toBeLessThanOrEqual(snapBox.y + 1);
+      expect(arcBox.x).toBeGreaterThanOrEqual(0);
+      expect(arcBox.x + arcBox.width).toBeLessThanOrEqual(vp.width + 1);
+
+      // Toggle populated 测量台账 (8 records) ON -> sub-panel displaces AND ledger clears Arc bottom bar (P1-f)!
+      await page.getByTestId('toggle-measure-ledger').click();
+      const ledgerPanel = page.getByTestId('measure-ledger-panel');
+      await expect(ledgerPanel).toBeVisible();
+      await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+      const ledgerBox = (await ledgerPanel.boundingBox())!;
+      expect(ledgerBox.y + ledgerBox.height).toBeLessThanOrEqual(arcBox.y + 1);
+
+      // Closing ledger restores sub-panel
+      await page.getByTestId('measure-ledger-close').click();
+      await expect(ledgerPanel).toHaveCount(0);
+      await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+
+      // P1-h: Opening Layer panel (L) at narrow viewport displaces sub-panel; Escape restores sub-panel
+      await page.keyboard.press('l');
+      await expect(page.getByTestId('layer-panel')).toBeVisible();
+      await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('layer-panel')).toHaveCount(0);
+      await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    }
 
     expect(pageErrors).toEqual([]);
   });

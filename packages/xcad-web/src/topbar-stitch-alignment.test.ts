@@ -7,7 +7,7 @@ import CompareSubToolbar from './components/CompareSubToolbar.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import GridOverviewPanel from './components/GridOverviewPanel.vue';
 import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
-import MeasureSubToolbar from './components/MeasureSubToolbar.vue';
+import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
 import ReviewerIdentityCapsule from './components/ReviewerIdentityCapsule.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
 import { Button } from './components/ui/button';
@@ -728,18 +728,17 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       );
       markup.unmount();
 
-      const measure = mount(MeasureSubToolbar, {
+      const measure = mount(MeasureLedgerPanel, {
         props: {
-          activeMode: 'length',
-          areaMode: 'ring',
-          angleMode: 'two-line',
+          open: true,
+          items: [],
+          selectedId: null,
           displayUnit: 'mm',
+          precision: 2,
           calibrationFactor: 1,
-          ledgerOpen: false,
-          itemCount: 0,
         },
       });
-      expect(measure.get('[data-testid="measure-sub-toolbar-wrapper"]').classes()).toContain(
+      expect(measure.get('[data-testid="measure-ledger-panel"]').classes()).toContain(
         'top-[var(--xcad-topbar-offset,60px)]',
       );
       measure.unmount();

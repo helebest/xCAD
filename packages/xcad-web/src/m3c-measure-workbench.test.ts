@@ -13,7 +13,7 @@ import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-s
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
-import MeasureSubToolbar from './components/MeasureSubToolbar.vue';
+import MeasureToolSubPanel from './components/MeasureToolSubPanel.vue';
 import {
   computeMeasurementAnchorRte,
   computeMeasurementFocusRteBbox,
@@ -236,21 +236,22 @@ describe('M3c MeasureOverlay & MeasureCanvasOverlay (TDD Cycle 1)', () => {
   });
 });
 
-describe('M3c MeasureSubToolbar & MeasureCalibrationDialog (TDD Cycle 2)', () => {
-  it('switches all 6 measurement modes, area/angle sub-modes, live display units, and ledger/calibration triggers', async () => {
-    const wrapper = mount(MeasureSubToolbar, {
+describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () => {
+  it('switches Stitch 2x3 measurement modes, area/angle sub-modes, scale drawer, collapse, and ledger switch', async () => {
+    const wrapper = mount(MeasureToolSubPanel, {
       props: {
+        open: true,
         activeMode: 'length',
-        areaMode: 'ring',
-        angleMode: 'two-line',
-        displayUnit: 'mm',
+        scaleDrawerOpen: false,
+        areaMode: 'polygon',
+        angleMode: 'three-point',
         calibrationFactor: 1,
         ledgerOpen: false,
         itemCount: 3,
       },
     });
 
-    for (const mode of ['length', 'polyline', 'area', 'angle', 'coordinate', 'arc'] as const) {
+    for (const mode of ['length', 'area', 'coordinate', 'arc', 'angle', 'scale'] as const) {
       expect(wrapper.find(`[data-testid="measure-mode-${mode}"]`).exists()).toBe(true);
     }
 
@@ -258,25 +259,22 @@ describe('M3c MeasureSubToolbar & MeasureCalibrationDialog (TDD Cycle 2)', () =>
     expect(wrapper.emitted('update:activeMode')?.[0]).toEqual(['area']);
 
     await wrapper.setProps({ activeMode: 'area' });
-    await wrapper.get('[data-testid="measure-area-mode-polygon"]').trigger('click');
-    expect(wrapper.emitted('update:areaMode')?.[0]).toEqual(['polygon']);
+    await wrapper.get('[data-testid="measure-area-mode-ring"]').trigger('click');
+    expect(wrapper.emitted('update:areaMode')?.[0]).toEqual(['ring']);
 
     await wrapper.setProps({ activeMode: 'angle' });
-    await wrapper.get('[data-testid="measure-angle-mode-three-point"]').trigger('click');
-    expect(wrapper.emitted('update:angleMode')?.[0]).toEqual(['three-point']);
+    await wrapper.get('[data-testid="measure-angle-mode-two-line"]').trigger('click');
+    expect(wrapper.emitted('update:angleMode')?.[0]).toEqual(['two-line']);
 
-    await wrapper.get('[data-testid="measure-unit-select"]').setValue('ft');
-    expect(wrapper.emitted('update:displayUnit')?.[0]).toEqual(['ft']);
+    await wrapper.get('[data-testid="measure-mode-scale"]').trigger('click');
+    expect(wrapper.emitted('update:scaleDrawerOpen')?.[0]).toEqual([true]);
 
-    await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
-    expect(wrapper.emitted('openCalibration')).toBeTruthy();
+    await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
+    expect(wrapper.emitted('update:ledgerOpen')?.[0]).toEqual([true]);
+    expect(wrapper.get('[data-testid="measure-subpanel-ledger-count"]').text()).toBe('3');
 
-    await wrapper.get('[data-testid="btn-measure-ledger"]').trigger('click');
-    expect(wrapper.emitted('toggleLedger')).toBeTruthy();
-    expect(wrapper.get('[data-testid="btn-measure-ledger"]').text()).toContain('3');
-
-    await wrapper.get('[data-testid="btn-measure-exit"]').trigger('click');
-    expect(wrapper.emitted('exit')).toBeTruthy();
+    await wrapper.get('[data-testid="btn-measure-subpanel-collapse"]').trigger('click');
+    expect(wrapper.emitted('collapse')).toBeTruthy();
   });
 
   it('supports space-scoped preset/custom calibration, 2-point reference calibration, precision 0..6, and INSUNITS override', async () => {
@@ -396,15 +394,16 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     expect(wrapper.findAll('[data-testid="left-tool-rail"] button')).toHaveLength(8);
     const measureBtn = wrapper.get('[data-testid="tool-measure"]');
     expect(measureBtn.attributes('aria-pressed')).toBe('false');
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
-    // Pressing M toggles measurement mode ON
+    // Pressing M toggles measurement mode ON (sub-panel opens, right ledger defaults closed)
     const mOn = new KeyboardEvent('keydown', { key: 'm', cancelable: true });
     window.dispatchEvent(mOn);
     await nextTick();
     expect(mOn.defaultPrevented).toBe(true);
     expect(measureBtn.attributes('aria-pressed')).toBe('true');
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="measure-overlay-canvas"]').exists()).toBe(true);
 
     // Repeated M keydown is ignored
@@ -412,7 +411,10 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     await nextTick();
     expect(measureBtn.attributes('aria-pressed')).toBe('true');
 
-    // Open calibration dialog -> M shortcut must be shielded while modal dialog is open
+    // Toggle ledger ON -> open calibration dialog -> M shortcut must be shielded while modal dialog is open
+    await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
+    await nextTick();
+    expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
     await wrapper.get('[data-testid="btn-measure-calibration"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="measure-calibration-dialog"]').exists()).toBe(true);
@@ -425,14 +427,14 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     await wrapper.get('[data-testid="measure-calibration-close"]').trigger('click');
     await nextTick();
 
-    // Opening LayerPanel replaces MeasureModePanel, and re-selecting Measure restores MeasureModePanel with integrated ledger
+    // Opening LayerPanel replaces right MeasureLedgerPanel while keeping left MeasureToolSubPanel; closing LayerPanel restores MeasureLedgerPanel
     await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="layers-close"]').trigger('click');
     await nextTick();
-    expect(wrapper.find('[data-testid="measure-mode-panel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
 
@@ -451,7 +453,8 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(measureBtn.attributes('aria-pressed')).toBe('false');
-    expect(wrapper.find('[data-testid="measure-sub-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
 
     wrapper.unmount();
     client.dispose();
@@ -537,6 +540,8 @@ describe('M3c App.vue Workbench Integration (TDD Cycle 4)', () => {
     });
     await openStubDrawingInApp(app);
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
+    await nextTick();
+    await app.get('[data-testid="toggle-measure-ledger"]').setValue(true);
     await nextTick();
     await app.get('[data-testid="btn-measure-calibration"]').trigger('click');
     await nextTick();
