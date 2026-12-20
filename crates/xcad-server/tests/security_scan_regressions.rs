@@ -1128,3 +1128,272 @@ async fn carbon9_timing_allow_origin_scoped_on_cross_origin_and_cross_site_reque
         Some("https://trusted-app.example.com")
     );
 }
+
+#[tokio::test]
+async fn carbon_r2_bearer_loopback_behind_tls_reverse_proxy_works_with_and_without_xfp() {
+    let dir = TempDir::new().unwrap();
+    let secret = b"r2-prod-bearer-secret-32-bytes-ok".to_vec();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Bearer {
+        secret: secret.clone(),
+    };
+    // Default production listener on 127.0.0.1:8090 behind Nginx/Caddy with NO extra Host/Origin env vars.
+    cfg.listen_addr = Some("127.0.0.1:8090".parse().unwrap());
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    let reviewer_tok = issue_bearer_token_v2(
+        &secret,
+        &BearerV2Claims {
+            sub: "u-rev".to_string(),
+            display_name: "Reviewer".to_string(),
+            role: UserRole::Reviewer,
+            watermark_enforced: false,
+            doc_scope: None,
+        },
+        now_unix_secs() + 3600,
+    )
+    .unwrap();
+
+    // 1. GET /healthz with forwarded Host: cad.company.com -> 200 OK (not 403 forbidden_host).
+    let health = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/healthz")
+                .header(header::HOST, "cad.company.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    // 2. Bearer-authenticated GET /api/v1/drawings with Host: cad.company.com -> 200 OK.
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.company.com")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+
+    // 3. Same-origin HTTPS POST without X-Forwarded-Proto (default Nginx proxy_pass) -> 201 CREATED.
+    let bnd = "r2_proxy_bnd";
+    let mp = build_multipart_conversion(bnd, "");
+    let post_no_xfp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.company.com")
+                .header(header::ORIGIN, "https://cad.company.com")
+                .header("Sec-Fetch-Site", "same-origin")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_no_xfp.status(), StatusCode::CREATED);
+
+    // 4. Same-origin HTTPS POST with X-Forwarded-Proto: https -> 201 CREATED.
+    let post_with_xfp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.company.com")
+                .header("X-Forwarded-Proto", "https")
+                .header(header::ORIGIN, "https://cad.company.com")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(post_with_xfp.status(), StatusCode::CREATED);
+
+    // 5. Cross-scheme HTTP Origin against HTTPS proxy (with X-Forwarded-Proto: https OR Sec-Fetch-Site: same-site) -> 403.
+    let cross_scheme_xfp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.company.com")
+                .header("X-Forwarded-Proto", "https")
+                .header(header::ORIGIN, "http://cad.company.com")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_scheme_xfp.status(), StatusCode::FORBIDDEN);
+
+    let cross_scheme_sfs = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.company.com")
+                .header("Sec-Fetch-Site", "same-site")
+                .header(header::ORIGIN, "http://cad.company.com")
+                .header(header::AUTHORIZATION, format!("Bearer {reviewer_tok}"))
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cross_scheme_sfs.status(), StatusCode::FORBIDDEN);
+
+    // 6. Same-origin WebSocket upgrade origin check (both without and with X-Forwarded-Proto: https)
+    //    passes the Origin gate (reaches WebSocketUpgrade extractor -> 426 in oneshot, never 403).
+    for xfp in [None, Some("https")] {
+        let mut builder = Request::builder()
+            .uri("/ws/v1/collab")
+            .header(header::HOST, "cad.company.com")
+            .header(header::ORIGIN, "https://cad.company.com")
+            .header("Sec-Fetch-Site", "same-origin");
+        if let Some(proto) = xfp {
+            builder = builder.header("X-Forwarded-Proto", proto);
+        }
+        let ws_resp = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_resp.status(),
+            StatusCode::FORBIDDEN,
+            "same-origin WS behind TLS proxy (xfp={xfp:?}) must not be rejected with 403"
+        );
+    }
+
+    // Disallowed cross-origin WS upgrade still returns 403.
+    let evil_ws = app
+        .oneshot(
+            Request::builder()
+                .uri("/ws/v1/collab")
+                .header(header::HOST, "cad.company.com")
+                .header(header::ORIGIN, "https://evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_ws.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn carbon_r2_public_origin_precedence_missing_host_rejection_and_h2_authority() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::new(dir.path());
+    cfg.auth_mode = AuthMode::Open;
+    cfg.listen_addr = Some("127.0.0.1:8090".parse().unwrap());
+    cfg.public_origin = Some("https://cad.company.com".to_string());
+    cfg.allowed_hosts = vec!["cad.company.com:443".to_string()];
+    let app = build_app_router_with_config(cfg).unwrap();
+
+    // 1. Missing Host header (raw HTTP/1.0) on a bound Open-mode listener MUST be rejected with 403 forbidden_host.
+    let no_host = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/drawings")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(no_host.status(), StatusCode::FORBIDDEN);
+    let no_host_json: Value =
+        serde_json::from_slice(&to_bytes(no_host.into_body(), 64 * 1024).await.unwrap()).unwrap();
+    assert_eq!(no_host_json["error"], "forbidden_host");
+
+    // 2. XCAD_ALLOWED_HOSTS=cad.company.com:443 matches Host without default port and trailing dot.
+    for ok_host in ["cad.company.com", "cad.company.com.", "cad.company.com:443"] {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/drawings")
+                    .header(header::HOST, ok_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "Host '{ok_host}' must match cad.company.com:443"
+        );
+    }
+
+    // 3. XCAD_PUBLIC_ORIGIN=https://cad.company.com takes priority over client-spoofed X-Forwarded-Proto: http.
+    let bnd = "r2_prio";
+    let mp = build_multipart_conversion(bnd, "");
+    let spoofed_xfp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/v1/drawings")
+                .header(header::HOST, "cad.company.com")
+                .header("X-Forwarded-Proto", "http")
+                .header(header::ORIGIN, "http://cad.company.com")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(spoofed_xfp.status(), StatusCode::FORBIDDEN);
+
+    // 4. HTTP/2 :authority without Host header is honored consistently in both Host check and same-origin check.
+    let h2_post = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("https://cad.company.com/api/v1/drawings")
+                .header(header::ORIGIN, "https://cad.company.com")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={bnd}"),
+                )
+                .body(Body::from(mp))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(h2_post.status(), StatusCode::CREATED);
+}

@@ -1374,15 +1374,29 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 fn should_enforce_host_validation(state: &AppState) -> bool {
-    state.auth_mode == AuthMode::Open
-        || state.listen_addr.is_some_and(|a| a.ip().is_loopback())
-        || !state.allowed_hosts.is_empty()
+    state.auth_mode == AuthMode::Open || !state.allowed_hosts.is_empty()
+}
+
+/// Extracts the request's `Host` header (HTTP/1.1) or URI `:authority` (HTTP/2).
+/// Returns `None` when neither is present, `Some(Err(()))` on non-UTF-8 `Host`, or `Some(Ok(authority))`.
+fn extract_request_host<'a>(
+    headers: &'a HeaderMap,
+    uri: &'a axum::http::Uri,
+) -> Option<Result<&'a str, ()>> {
+    if let Some(val) = headers.get(header::HOST) {
+        return Some(val.to_str().map_err(|_| ()));
+    }
+    uri.authority().map(|a| Ok(a.as_str()))
 }
 
 fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
-    let Some((req_host, req_port_opt)) = parse_host_header_strict(host_header) else {
+    let Some((raw_req_host, req_port_opt)) = parse_host_header_strict(host_header) else {
         return false;
     };
+    let req_host = raw_req_host.trim_end_matches('.');
+    if req_host.is_empty() {
+        return false;
+    }
 
     // 1. Loopback authorities (localhost, 127.0.0.0/8, [::1]), pinned to bound port when known.
     if is_loopback_host(req_host) {
@@ -1420,7 +1434,7 @@ fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
     for origin in origin_iter {
         if let Some((scheme, orig_host, orig_port)) = parse_origin_authority(origin) {
             let default_port = if scheme == "https" { 443 } else { 80 };
-            if req_host.eq_ignore_ascii_case(orig_host)
+            if req_host.eq_ignore_ascii_case(orig_host.trim_end_matches('.'))
                 && req_port_opt.unwrap_or(default_port) == orig_port
             {
                 return true;
@@ -1428,12 +1442,16 @@ fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
         }
     }
 
-    // 4. Explicit XCAD_ALLOWED_HOSTS entries (`host` or `host:port`).
+    // 4. Explicit XCAD_ALLOWED_HOSTS entries (`host` or `host:port`, allowing omitted default ports 80/443).
     for entry in state.allowed_hosts.iter() {
         if let Some((entry_host, entry_port_opt)) = parse_host_header_strict(entry) {
-            if req_host.eq_ignore_ascii_case(entry_host)
-                && entry_port_opt.is_none_or(|p| req_port_opt == Some(p))
-            {
+            let port_matches = match (entry_port_opt, req_port_opt) {
+                (None, _) => true,
+                (Some(ep), Some(rp)) => ep == rp,
+                (Some(80 | 443), None) => true,
+                (Some(_), None) => false,
+            };
+            if req_host.eq_ignore_ascii_case(entry_host.trim_end_matches('.')) && port_matches {
                 return true;
             }
         }
@@ -1442,44 +1460,48 @@ fn is_host_header_allowed(host_header: &str, state: &AppState) -> bool {
     false
 }
 
-fn effective_request_scheme(headers: &HeaderMap, state: &AppState) -> &'static str {
+/// Resolves the known external request scheme in strict priority order:
+/// 1. Configured `XCAD_PUBLIC_ORIGIN` (unforgeable operator setting, highest priority)
+/// 2. Rightmost proxy-appended `X-Forwarded-Proto` or RFC 7239 `Forwarded` `proto=` parameter
+/// 3. `None` when neither is present (unknown — e.g. TLS proxy omitting `X-Forwarded-Proto`).
+fn known_request_scheme(headers: &HeaderMap, state: &AppState) -> Option<&'static str> {
+    if let Some(ref pub_origin) = state.public_origin {
+        if let Some((scheme, _, _)) = parse_origin_authority(pub_origin) {
+            return Some(scheme);
+        }
+    }
     if let Some(proto_raw) = headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
     {
-        if let Some(first) = proto_raw.split(',').next() {
-            let norm = first.trim();
+        if let Some(last) = proto_raw.rsplit(',').next() {
+            let norm = last.trim();
             if norm.eq_ignore_ascii_case("https") {
-                return "https";
+                return Some("https");
             }
             if norm.eq_ignore_ascii_case("http") {
-                return "http";
+                return Some("http");
             }
         }
     }
     if let Some(fwd_raw) = headers.get("forwarded").and_then(|v| v.to_str().ok()) {
-        if let Some(first_elem) = fwd_raw.split(',').next() {
-            for param in first_elem.split(';') {
+        if let Some(last_elem) = fwd_raw.rsplit(',').next() {
+            for param in last_elem.split(';') {
                 if let Some((k, v)) = param.split_once('=') {
                     if k.trim().eq_ignore_ascii_case("proto") {
                         let val = v.trim().trim_matches('"');
                         if val.eq_ignore_ascii_case("https") {
-                            return "https";
+                            return Some("https");
                         }
                         if val.eq_ignore_ascii_case("http") {
-                            return "http";
+                            return Some("http");
                         }
                     }
                 }
             }
         }
     }
-    if let Some(ref pub_origin) = state.public_origin {
-        if let Some((scheme, _, _)) = parse_origin_authority(pub_origin) {
-            return scheme;
-        }
-    }
-    "http"
+    None
 }
 
 fn is_sec_fetch_site_cross_origin(headers: &HeaderMap) -> bool {
@@ -1492,14 +1514,14 @@ fn is_sec_fetch_site_cross_origin(headers: &HeaderMap) -> bool {
         })
 }
 
-fn is_origin_same_as_request(headers: &HeaderMap, state: &AppState) -> bool {
+fn is_origin_same_as_request(headers: &HeaderMap, uri: &axum::http::Uri, state: &AppState) -> bool {
     let Some(origin_str) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) else {
         return false;
     };
     if is_sec_fetch_site_cross_origin(headers) {
         return false;
     }
-    let Some(host_header) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
+    let Some(Ok(host_header)) = extract_request_host(headers, uri) else {
         return false;
     };
     if should_enforce_host_validation(state) && !is_host_header_allowed(host_header, state) {
@@ -1508,16 +1530,32 @@ fn is_origin_same_as_request(headers: &HeaderMap, state: &AppState) -> bool {
     let Some((orig_scheme, orig_host, orig_port)) = parse_origin_authority(origin_str) else {
         return false;
     };
-    let req_scheme = effective_request_scheme(headers, state);
-    if orig_scheme != req_scheme {
-        return false;
-    }
-    let req_default_port = if req_scheme == "https" { 443 } else { 80 };
     let Some((req_host, req_port_opt)) = parse_host_header_strict(host_header) else {
         return false;
     };
-    orig_host.eq_ignore_ascii_case(req_host)
-        && orig_port == req_port_opt.unwrap_or(req_default_port)
+    if !orig_host
+        .trim_end_matches('.')
+        .eq_ignore_ascii_case(req_host.trim_end_matches('.'))
+    {
+        return false;
+    }
+
+    match known_request_scheme(headers, state) {
+        Some(req_scheme) => {
+            if orig_scheme != req_scheme {
+                return false;
+            }
+            let req_default_port = if req_scheme == "https" { 443 } else { 80 };
+            orig_port == req_port_opt.unwrap_or(req_default_port)
+        }
+        None => {
+            // Effective scheme is unknown (e.g. TLS proxy omitting X-Forwarded-Proto and no
+            // XCAD_PUBLIC_ORIGIN). Sec-Fetch-Site was already checked above (rejecting same-site
+            // cross-scheme browser requests); verify port consistency against Origin's scheme.
+            let default_port = if orig_scheme == "https" { 443 } else { 80 };
+            orig_port == req_port_opt.unwrap_or(default_port)
+        }
+    }
 }
 
 fn find_allowed_cors_origin<'a>(
@@ -1529,7 +1567,10 @@ fn find_allowed_cors_origin<'a>(
     let (req_scheme, req_host, req_port) = parse_origin_authority(norm_origin)?;
     let is_allowed = allowed_origins.iter().any(|allowed| {
         parse_origin_authority(allowed).is_some_and(|(s, h, p)| {
-            s == req_scheme && h.eq_ignore_ascii_case(req_host) && p == req_port
+            s == req_scheme
+                && h.trim_end_matches('.')
+                    .eq_ignore_ascii_case(req_host.trim_end_matches('.'))
+                && p == req_port
         })
     });
     if is_allowed {
@@ -1540,15 +1581,19 @@ fn find_allowed_cors_origin<'a>(
 }
 
 /// Returns `true` if the request has no `Origin` header, or if `Origin` is either explicitly
-/// allowlisted or strictly same-origin (matching scheme, validated `Host`, port, and `Sec-Fetch-Site`).
-pub(crate) fn is_request_origin_allowed(headers: &HeaderMap, state: &AppState) -> bool {
+/// allowlisted or strictly same-origin (matching scheme, validated `Host`/`:authority`, port, and `Sec-Fetch-Site`).
+pub(crate) fn is_request_origin_allowed(
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    state: &AppState,
+) -> bool {
     if !headers.contains_key(header::ORIGIN) {
         return true;
     }
     if find_allowed_cors_origin(headers, &state.cors_allowed_origins).is_some() {
         return true;
     }
-    is_origin_same_as_request(headers, state)
+    is_origin_same_as_request(headers, uri, state)
 }
 
 fn is_capability_signed_artifact_request(
@@ -1637,26 +1682,25 @@ async fn public_health_cors_layer(req: Request, next: Next) -> Response {
 }
 
 async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
-    // 1. DNS rebinding protection: validate the Host header (when present) in open mode,
-    //    when bound to a loopback interface, or whenever XCAD_ALLOWED_HOSTS is configured.
+    // 1. DNS rebinding protection: validate the Host / HTTP/2 :authority header in open mode
+    //    or whenever XCAD_ALLOWED_HOSTS is explicitly configured. Reject missing Host headers on
+    //    bound listeners (e.g. raw HTTP/1.0) or when XCAD_ALLOWED_HOSTS is explicitly configured.
     if should_enforce_host_validation(&state) {
-        let host_opt = req
-            .headers()
-            .get(header::HOST)
-            .map(|v| v.to_str().ok())
-            .or_else(|| req.uri().authority().map(|a| Some(a.as_str())));
-        if let Some(host_res) = host_opt {
-            let allowed = host_res.is_some_and(|h| is_host_header_allowed(h, &state));
-            if !allowed {
-                return (
-                    StatusCode::FORBIDDEN,
-                    Json(serde_json::json!({
-                        "error": "forbidden_host",
-                        "message": "Request Host header is not permitted"
-                    })),
-                )
-                    .into_response();
-            }
+        let host_opt = extract_request_host(req.headers(), req.uri());
+        let reject_host = match host_opt {
+            Some(Ok(h)) => !is_host_header_allowed(h, &state),
+            Some(Err(())) => true,
+            None => state.listen_addr.is_some() || !state.allowed_hosts.is_empty(),
+        };
+        if reject_host {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "forbidden_host",
+                    "message": "Request Host header is missing or not permitted"
+                })),
+            )
+                .into_response();
         }
     }
 
@@ -1683,7 +1727,7 @@ async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> 
     let is_ws_route = path.starts_with("/ws/");
     if ((is_state_changing && is_api_route) || is_ws_route)
         && has_origin_header
-        && !is_request_origin_allowed(req.headers(), &state)
+        && !is_request_origin_allowed(req.headers(), req.uri(), &state)
     {
         let mut resp = (
             StatusCode::FORBIDDEN,

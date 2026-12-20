@@ -306,7 +306,7 @@ pub(crate) async fn ws_collab_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    if headers.contains_key(header::ORIGIN) && !is_request_origin_allowed(&headers, &state) {
+    if headers.contains_key(header::ORIGIN) && !is_request_origin_allowed(&headers, &uri, &state) {
         return (
             StatusCode::FORBIDDEN,
             axum::Json(json!({

@@ -45,12 +45,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if auth_mode == AuthMode::Open {
         if !addr.ip().is_loopback() && !allow_insecure_open {
             return Err(std::io::Error::other(format!(
-                "refusing to start with XCAD_AUTH_MODE=open on non-loopback address {addr}; configure XCAD_AUTH_MODE=bearer + XCAD_AUTH_SECRET (>= 16 bytes), bind XCAD_ADDR to 127.0.0.1, or set XCAD_ALLOW_INSECURE_OPEN=1 to override"
+                "refusing to start with XCAD_AUTH_MODE=open on non-loopback address {addr}; configure XCAD_AUTH_MODE=bearer + XCAD_AUTH_SECRET (>= 16 bytes), bind XCAD_ADDR to 127.0.0.1, or set XCAD_ALLOW_INSECURE_OPEN=1 (and XCAD_ALLOWED_HOSTS=<host:port,...> for LAN Host headers) to override"
             ))
             .into());
         }
         eprintln!(
-            "WARNING: xcad-server starting with XCAD_AUTH_MODE=open on http://{addr} (local development only; admin role headers are disabled and API CORS is restricted to configured allowlists)"
+            "WARNING: xcad-server starting with XCAD_AUTH_MODE=open on http://{addr} (local development only; admin role headers are disabled, API CORS is restricted to configured allowlists, and Host validation allows loopback + XCAD_ALLOWED_HOSTS)"
         );
     }
     let max_concurrency = std::env::var("XCAD_MAX_CONCURRENCY")
