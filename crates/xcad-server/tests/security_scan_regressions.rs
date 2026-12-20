@@ -88,7 +88,7 @@ async fn finding1_cors_denies_arbitrary_origins_blocks_csrf_and_prevents_admin_s
     let mut cfg = ServerConfig::new(dir.path());
     cfg.auth_mode = AuthMode::Open;
     cfg.cors_allowed_origins = vec!["https://trusted-app.example.com".to_string()];
-    cfg.embed_allowed_origins = vec!["https://portal.example.com".to_string()];
+    cfg.embed_allowed_origins = vec!["https://Portal.Example.com:443".to_string()];
     let app = build_app_router_with_config(cfg).unwrap();
 
     // 1. Disallowed origin MUST NOT receive Access-Control-Allow-Origin on OPTIONS or GET /api/v1/*.

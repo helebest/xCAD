@@ -1333,20 +1333,22 @@ fn is_origin_same_as_host(origin: &str, host_header: &str) -> bool {
 }
 
 fn find_allowed_cors_origin<'a>(
-    headers: &HeaderMap,
-    allowed_origins: &'a [String],
+    headers: &'a HeaderMap,
+    allowed_origins: &[String],
 ) -> Option<&'a str> {
     let raw_origin = headers.get(header::ORIGIN)?.to_str().ok()?;
     let norm_origin = raw_origin.trim().trim_end_matches('/');
     let (req_scheme, req_host, req_port) = parse_origin_authority(norm_origin)?;
-    allowed_origins
-        .iter()
-        .find(|allowed| {
-            parse_origin_authority(allowed).is_some_and(|(s, h, p)| {
-                s == req_scheme && h.eq_ignore_ascii_case(req_host) && p == req_port
-            })
+    let is_allowed = allowed_origins.iter().any(|allowed| {
+        parse_origin_authority(allowed).is_some_and(|(s, h, p)| {
+            s == req_scheme && h.eq_ignore_ascii_case(req_host) && p == req_port
         })
-        .map(String::as_str)
+    });
+    if is_allowed {
+        Some(norm_origin)
+    } else {
+        None
+    }
 }
 
 /// Returns `true` if the request has no `Origin` header, or if `Origin` is either same-origin
