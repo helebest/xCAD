@@ -121,6 +121,9 @@ pub struct ServerConfig {
     pub watermark_force: bool,
     /// Explicit parent origins permitted to embed xCAD via `iframe` (`XCAD_EMBED_ALLOWED_ORIGINS`).
     pub embed_allowed_origins: Vec<String>,
+    /// Explicit web origins permitted to make cross-origin API/WebSocket requests (`XCAD_CORS_ALLOWED_ORIGINS`).
+    /// Merged with `embed_allowed_origins`. Empty by default (denies cross-origin API reads/mutations).
+    pub cors_allowed_origins: Vec<String>,
     /// Optional static frontend bundle directory (`XCAD_STATIC_DIR` or `./web-dist`, `S-01`).
     pub static_dir: Option<PathBuf>,
     /// Optional explicit path to single-file standalone `XCadSDK.js` UMD bundle (`XCAD_SDK_UMD_PATH`).
@@ -130,6 +133,9 @@ pub struct ServerConfig {
 }
 
 impl ServerConfig {
+    /// Constructs a low-level `ServerConfig` (used by unit/integration tests and as the base
+    /// builder in `main.rs`, where the server binary applies `AuthMode::from_env()` defaulting
+    /// to `Bearer` and `SsrfPolicy::from_env()` defaulting to private-network blocked).
     #[must_use]
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -141,6 +147,7 @@ impl ServerConfig {
             tile_stall_flush_delay: BG_TILE_STALL_FLUSH_DELAY,
             watermark_force: false,
             embed_allowed_origins: Vec::new(),
+            cors_allowed_origins: Vec::new(),
             static_dir: None,
             sdk_umd_path: None,
             ssrf_policy: ssrf::SsrfPolicy::default(),
@@ -260,6 +267,7 @@ pub struct AppState {
     pub tile_stall_flush_delay: Duration,
     pub watermark_force: bool,
     pub embed_allowed_origins: Arc<Vec<String>>,
+    pub cors_allowed_origins: Arc<Vec<String>>,
     pub static_root: Option<Arc<PathBuf>>,
     pub sdk_umd_path: Option<Arc<PathBuf>>,
     pub ssrf_policy: Arc<ssrf::SsrfPolicy>,
@@ -284,6 +292,10 @@ impl AppState {
         let collab = Arc::new(CollabHub::new());
         let embed_allowed_origins =
             static_host::sanitize_embed_allowed_origins(&config.embed_allowed_origins);
+        let mut combined_cors_origins = config.cors_allowed_origins.clone();
+        combined_cors_origins.extend(embed_allowed_origins.iter().cloned());
+        let cors_allowed_origins =
+            static_host::sanitize_embed_allowed_origins(&combined_cors_origins);
         let static_root = match config.static_dir {
             Some(dir) if dir.is_dir() => std::fs::canonicalize(&dir).ok().map(Arc::new),
             _ => None,
@@ -303,6 +315,7 @@ impl AppState {
             tile_stall_flush_delay: config.tile_stall_flush_delay,
             watermark_force: config.watermark_force,
             embed_allowed_origins: Arc::new(embed_allowed_origins),
+            cors_allowed_origins: Arc::new(cors_allowed_origins),
             static_root,
             sdk_umd_path,
             ssrf_policy: Arc::new(config.ssrf_policy),
@@ -1252,10 +1265,188 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
     next.run(req).await
 }
 
-async fn cors_layer(req: Request, next: Next) -> Response {
-    let is_layout_route = req.uri().path().contains("/layouts/");
-    let is_conversion_route = req.uri().path().starts_with("/openapi/v1/conversions");
+fn parse_origin_authority(origin: &str) -> Option<(&str, &str, u16)> {
+    let trimmed = origin.trim().trim_end_matches('/');
+    let (scheme, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", 443u16, r)
+    } else {
+        let r = trimmed.strip_prefix("http://")?;
+        ("http", 80u16, r)
+    };
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+        || rest.bytes().any(|b| b <= 0x20 || b == 0x7f)
+    {
+        return None;
+    }
+    let (host, port) = parse_host_and_port(rest, default_port)?;
+    Some((scheme, host, port))
+}
+
+fn parse_host_and_port(authority: &str, default_port: u16) -> Option<(&str, u16)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (ipv6_host, rest) = after_open.split_once(']')?;
+        if ipv6_host.is_empty() {
+            return None;
+        }
+        let port = if rest.is_empty() {
+            default_port
+        } else {
+            let p = rest.strip_prefix(':')?.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            p
+        };
+        return Some((ipv6_host, port));
+    }
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        let p = p_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        Some((h, p))
+    } else {
+        Some((trimmed, default_port))
+    }
+}
+
+fn is_origin_same_as_host(origin: &str, host_header: &str) -> bool {
+    let Some((scheme, orig_host, orig_port)) = parse_origin_authority(origin) else {
+        return false;
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let Some((req_host, req_port)) = parse_host_and_port(host_header, default_port) else {
+        return false;
+    };
+    orig_host.eq_ignore_ascii_case(req_host) && orig_port == req_port
+}
+
+fn find_allowed_cors_origin<'a>(
+    headers: &HeaderMap,
+    allowed_origins: &'a [String],
+) -> Option<&'a str> {
+    let raw_origin = headers.get(header::ORIGIN)?.to_str().ok()?;
+    let norm_origin = raw_origin.trim().trim_end_matches('/');
+    let (req_scheme, req_host, req_port) = parse_origin_authority(norm_origin)?;
+    allowed_origins
+        .iter()
+        .find(|allowed| {
+            parse_origin_authority(allowed).is_some_and(|(s, h, p)| {
+                s == req_scheme && h.eq_ignore_ascii_case(req_host) && p == req_port
+            })
+        })
+        .map(String::as_str)
+}
+
+/// Returns `true` if the request has no `Origin` header, or if `Origin` is either same-origin
+/// with the `Host` header or explicitly listed in `allowed_origins`.
+pub(crate) fn is_request_origin_allowed(headers: &HeaderMap, allowed_origins: &[String]) -> bool {
+    let Some(origin_val) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin_str) = origin_val.to_str() else {
+        return false;
+    };
+    if find_allowed_cors_origin(headers, allowed_origins).is_some() {
+        return true;
+    }
+    headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| is_origin_same_as_host(origin_str, host))
+}
+
+fn is_public_wildcard_cors_route(method: &Method, path: &str) -> bool {
+    matches!(
+        path,
+        "/healthz" | "/api/v1/health" | "/statics/XCadSDK.js" | "/openapi/v1/openapi.json"
+    ) || (matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS)
+        && conversions::is_conversion_artifact_download_path(path))
+}
+
+fn append_vary_origin(headers: &mut HeaderMap) {
+    match headers.get(header::VARY).and_then(|v| v.to_str().ok()) {
+        None => {
+            headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+        }
+        Some(existing) => {
+            let already = existing
+                .split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("origin"));
+            if !already {
+                let merged = format!("{existing}, Origin");
+                if let Ok(val) = HeaderValue::from_str(&merged) {
+                    headers.insert(header::VARY, val);
+                }
+            }
+        }
+    }
+}
+
+async fn public_health_cors_layer(req: Request, next: Next) -> Response {
     let mut response = if req.method() == Method::OPTIONS {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    response.headers_mut().insert(
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        HeaderValue::from_static("*"),
+    );
+    response
+}
+
+async fn cors_layer(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let is_layout_route = path.contains("/layouts/");
+    let is_conversion_route = path.starts_with("/openapi/v1/conversions");
+    let is_public_wildcard = is_public_wildcard_cors_route(&method, &path);
+    let has_origin_header = req.headers().contains_key(header::ORIGIN);
+    let has_cors_allowlist = !state.cors_allowed_origins.is_empty();
+    let matched_allowlist_origin =
+        find_allowed_cors_origin(req.headers(), &state.cors_allowed_origins).map(str::to_string);
+
+    // Block cross-origin browser CSRF mutations (e.g. simple multipart POSTs without preflight)
+    // and cross-site WebSocket upgrades from disallowed origins before reaching any route handler.
+    let is_state_changing = matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    let is_api_route = path.starts_with("/api/v1/") || path.starts_with("/openapi/v1/");
+    let is_ws_route = path.starts_with("/ws/");
+    if ((is_state_changing && is_api_route) || is_ws_route)
+        && has_origin_header
+        && !is_request_origin_allowed(req.headers(), &state.cors_allowed_origins)
+    {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "forbidden_origin",
+                "message": if is_ws_route {
+                    "WebSocket upgrade from disallowed Origin"
+                } else {
+                    "Cross-origin state-changing request from disallowed Origin"
+                }
+            })),
+        )
+            .into_response();
+        append_vary_origin(resp.headers_mut());
+        return resp;
+    }
+
+    let mut response = if method == Method::OPTIONS {
         StatusCode::NO_CONTENT.into_response()
     } else {
         next.run(req).await
@@ -1267,10 +1458,21 @@ async fn cors_layer(req: Request, next: Next) -> Response {
     if has_server_timing {
         headers.insert("timing-allow-origin", HeaderValue::from_static("*"));
     }
-    headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    if is_public_wildcard {
+        headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    } else {
+        if has_cors_allowlist || has_origin_header {
+            append_vary_origin(headers);
+        }
+        if let Some(ref origin) = matched_allowlist_origin {
+            if let Ok(val) = HeaderValue::from_str(origin) {
+                headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, val);
+            }
+        }
+    }
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
@@ -3902,7 +4104,7 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
             state.clone(),
             auth_middleware,
         ))
-        .layer(middleware::from_fn(cors_layer))
+        .layer(middleware::from_fn_with_state(state.clone(), cors_layer))
         .with_state(state)
 }
 
@@ -3918,7 +4120,7 @@ pub fn build_app_router() -> Router {
         return Router::new()
             .route("/healthz", get(health_handler))
             .route("/api/v1/health", get(health_handler))
-            .layer(middleware::from_fn(cors_layer));
+            .layer(middleware::from_fn(public_health_cors_layer));
     };
     let config = ServerConfig::new(tmp_dir.path());
     match AppState::from_config(config, Arc::new(SandboxVectorizerConverter::default())) {
@@ -3929,7 +4131,7 @@ pub fn build_app_router() -> Router {
         Err(_) => Router::new()
             .route("/healthz", get(health_handler))
             .route("/api/v1/health", get(health_handler))
-            .layer(middleware::from_fn(cors_layer)),
+            .layer(middleware::from_fn(public_health_cors_layer)),
     }
 }
 

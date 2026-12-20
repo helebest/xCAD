@@ -85,7 +85,8 @@ async fn read_json(resp: axum::response::Response) -> Value {
 #[tokio::test]
 async fn open_mode_async_conversion_webhook_etag_range_and_cors_e2e() {
     let tmp = TempDir::new().unwrap();
-    let cfg = ServerConfig::new(tmp.path());
+    let mut cfg = ServerConfig::new(tmp.path());
+    cfg.ssrf_policy.allowed_hosts = vec!["127.0.0.1".to_string()];
     let state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
     let app = build_app_router_with_state(state);
@@ -708,6 +709,7 @@ async fn startup_reconciles_incomplete_jobs_and_slow_webhook_never_starves_sched
 
     let mut cfg = ServerConfig::new(tmp.path());
     cfg.max_concurrent_conversions = 1;
+    cfg.ssrf_policy.allowed_hosts = vec!["127.0.0.1".to_string()];
     let state =
         AppState::from_config(cfg, Arc::new(SandboxVectorizerConverter::default())).unwrap();
     let app = build_app_router_with_state(state);

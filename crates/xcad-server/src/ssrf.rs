@@ -1,17 +1,21 @@
 //! Outbound HTTP/HTTPS webhook delivery with 3-tier SSRF protection and DNS-rebinding defense.
 //!
 //! - **Tier 1 (Always Blocked)**: Link-local / cloud metadata (`169.254.0.0/16`,
-//!   `::ffff:169.254.0.0/112`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast
-//!   (`224.0.0.0/4`, `ff00::/8`), reserved/broadcast (`240.0.0.0/4`), non-`http`/`https` schemes,
-//!   embedded credentials, and control/whitespace characters. Cannot be bypassed by any env var.
-//! - **Tier 2 (Private / Loopback)**: RFC 1918, `127.0.0.0/8`, `::1`, `fc00::/7`, CGNAT
-//!   `100.64.0.0/10`, and their IPv4-mapped IPv6 equivalents. Allowed by default for enterprise
-//!   intranet webhooks (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=1`), blocked when set to `0` unless
-//!   explicitly listed in `XCAD_OPENAPI_ALLOWED_HOSTS`.
+//!   `::ffff:169.254.0.0/112`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), discard (`100::/64`),
+//!   multicast (`224.0.0.0/4`, `ff00::/8`), reserved/broadcast (`240.0.0.0/4`), non-`http`/`https`
+//!   schemes, embedded credentials, and control/whitespace characters. Cannot be bypassed by any env var.
+//! - **Tier 2 (Private / Loopback)**: RFC 1918, `127.0.0.0/8`, `::1`, `fc00::/7`, `fec0::/10`,
+//!   CGNAT `100.64.0.0/10`, and their IPv4-mapped / IPv4-compatible / NAT64 (`64:ff9b::/96`) IPv6
+//!   equivalents. **Blocked by default** (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=0`) unless explicitly
+//!   listed in `XCAD_OPENAPI_ALLOWED_HOSTS` (recommended) or opted in via
+//!   `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=1`.
 //! - **Tier 3 (Public Internet)**: Globally routable unicast addresses.
 //! - **DNS Rebinding & Redirect Pinning**: Every hop (initial + up to `5` redirects) resolves DNS,
 //!   validates all returned IPs, and connects TCP directly to the validated `SocketAddr` (while
 //!   preserving original hostname for HTTP `Host` and TLS SNI).
+//! - **Post-Quantum Hybrid TLS 1.3**: Outbound HTTPS webhooks use `tokio-rustls` backed by
+//!   `aws-lc-rs`, enforce TLS 1.3 only (TLS 1.2 disabled), and prefer hybrid `X25519MLKEM768`
+//!   key exchange.
 
 use rustls_pki_types::ServerName;
 use std::fmt;
@@ -46,7 +50,7 @@ pub struct SsrfPolicy {
 impl Default for SsrfPolicy {
     fn default() -> Self {
         Self {
-            allow_private_notify: true,
+            allow_private_notify: false,
             allowed_hosts: Vec::new(),
             timeout: DEFAULT_WEBHOOK_TIMEOUT,
             max_redirects: MAX_WEBHOOK_REDIRECTS,
@@ -55,13 +59,23 @@ impl Default for SsrfPolicy {
 }
 
 impl SsrfPolicy {
-    /// Constructs policy from `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY` and `XCAD_OPENAPI_ALLOWED_HOSTS`.
+    /// Constructs policy from `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY` (defaults to `false`) and
+    /// `XCAD_OPENAPI_ALLOWED_HOSTS`.
     #[must_use]
     pub fn from_env() -> Self {
-        let allow_private_notify = std::env::var("XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY")
-            .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-            .unwrap_or(true);
-        let allowed_hosts = std::env::var("XCAD_OPENAPI_ALLOWED_HOSTS")
+        let allow_private = std::env::var("XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY").ok();
+        let allowed_hosts = std::env::var("XCAD_OPENAPI_ALLOWED_HOSTS").ok();
+        Self::from_env_values(allow_private.as_deref(), allowed_hosts.as_deref())
+    }
+
+    /// Deterministic parser for SSRF environment variables (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY`
+    /// defaults to `false`; only `"1"`, `"true"`, or `"yes"` enables blanket private targets).
+    #[must_use]
+    pub fn from_env_values(allow_private: Option<&str>, allowed_hosts_raw: Option<&str>) -> Self {
+        let allow_private_notify = allow_private
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let allowed_hosts = allowed_hosts_raw
             .map(|raw| {
                 raw.split(',')
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -344,26 +358,45 @@ fn parse_optional_port(rest: &str, default_port: u16) -> Result<u16, SsrfError> 
 }
 
 /// Classifies an IP address into the 3-tier xCAD SSRF security matrix.
-/// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are unwrapped and classified identically to IPv4.
+/// IPv4-mapped (`::ffff:a.b.c.d`), deprecated IPv4-compatible (`::a.b.c.d`), and NAT64
+/// well-known (`64:ff9b::a.b.c.d`) IPv6 addresses are unwrapped and classified identically to IPv4.
 #[must_use]
 pub fn classify_ip(ip: IpAddr) -> IpTier {
     match ip {
         IpAddr::V4(v4) => classify_ipv4(v4),
         IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return classify_ipv4(mapped_v4);
-            }
-            let segs = v6.segments();
-            // Also catch IPv4-compatible legacy ::a.b.c.d except :: and ::1.
             if v6.is_unspecified() || v6.is_multicast() {
                 return IpTier::Tier1AlwaysForbidden;
             }
-            // fe80::/10 link-local
-            if (segs[0] & 0xFFC0) == 0xFE80 {
+            if v6.is_loopback() {
+                return IpTier::Tier2PrivateOrLoopback;
+            }
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return classify_ipv4(mapped_v4);
+            }
+            if let Some(compat_v4) = v6.to_ipv4() {
+                return classify_ipv4(compat_v4);
+            }
+            let segs = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052)
+            if segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0
+            {
+                let embedded = Ipv4Addr::from((u32::from(segs[6]) << 16) | u32::from(segs[7]));
+                return classify_ipv4(embedded);
+            }
+            // Discard prefix 100::/64 (RFC 6666) and link-local fe80::/10
+            if (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                || (segs[0] & 0xFFC0) == 0xFE80
+            {
                 return IpTier::Tier1AlwaysForbidden;
             }
-            // ::1 loopback or fc00::/7 unique local (ULA)
-            if v6.is_loopback() || (segs[0] & 0xFE00) == 0xFC00 {
+            // fc00::/7 unique local (ULA) or deprecated fec0::/10 site-local
+            if (segs[0] & 0xFE00) == 0xFC00 || (segs[0] & 0xFFC0) == 0xFEC0 {
                 return IpTier::Tier2PrivateOrLoopback;
             }
             IpTier::Tier3Public
@@ -464,20 +497,37 @@ pub async fn validate_notify_url(
     Ok((parsed, addrs))
 }
 
-fn shared_tls_connector() -> &'static TlsConnector {
-    static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
-    CONNECTOR.get_or_init(|| {
+/// Builds the outbound webhook rustls `ClientConfig` using `aws-lc-rs`, restricted strictly to
+/// TLS 1.3 (TLS 1.2 disabled) with hybrid post-quantum `X25519MLKEM768` preferred first.
+pub fn build_webhook_tls_config_with_roots(
+    roots: RootCertStore,
+) -> Result<ClientConfig, SsrfError> {
+    let mut provider = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![
+        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP384R1,
+        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519,
+        tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::SECP256R1,
+    ];
+    let cfg = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .map_err(|e| SsrfError::DeliveryFailed(format!("failed configuring TLS 1.3 client: {e}")))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(cfg)
+}
+
+fn shared_tls_connector() -> Result<&'static TlsConnector, SsrfError> {
+    static CONNECTOR: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    let res = CONNECTOR.get_or_init(|| {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        #[allow(deprecated)]
-        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-        let cfg = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("rustls safe default TLS versions")
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        TlsConnector::from(Arc::new(cfg))
-    })
+        build_webhook_tls_config_with_roots(roots)
+            .map(|cfg| TlsConnector::from(Arc::new(cfg)))
+            .map_err(|e| e.to_string())
+    });
+    res.as_ref()
+        .map_err(|e| SsrfError::DeliveryFailed(e.clone()))
 }
 
 /// Posts a JSON webhook payload to `notify_url`, following up to `policy.max_redirects` redirects
@@ -562,7 +612,7 @@ async fn send_single_http_post(
             let server_name = ServerName::try_from(url.host.clone()).map_err(|_| {
                 SsrfError::InvalidUrl(format!("invalid TLS SNI server name '{}'", url.host))
             })?;
-            let tls = shared_tls_connector()
+            let tls = shared_tls_connector()?
                 .connect(server_name, tcp)
                 .await
                 .map_err(|e| {
@@ -688,13 +738,19 @@ mod tests {
     }
 
     #[test]
-    fn tier2_private_loopback_respects_policy_and_allowlist() {
+    fn tier2_private_loopback_blocked_by_default_and_respects_allowlist() {
         let default_policy = SsrfPolicy::default();
-        let strict_policy = SsrfPolicy {
-            allow_private_notify: false,
-            allowed_hosts: vec!["webhook.corp.local".to_string()],
-            ..SsrfPolicy::default()
-        };
+        assert!(!default_policy.allow_private_notify);
+        assert!(!SsrfPolicy::from_env_values(None, None).allow_private_notify);
+        assert!(!SsrfPolicy::from_env_values(Some(""), None).allow_private_notify);
+        assert!(!SsrfPolicy::from_env_values(Some("0"), None).allow_private_notify);
+        assert!(SsrfPolicy::from_env_values(Some("1"), None).allow_private_notify);
+        assert!(SsrfPolicy::from_env_values(Some("true"), None).allow_private_notify);
+
+        let allowlist_policy =
+            SsrfPolicy::from_env_values(None, Some("webhook.corp.local, 10.0.0.5"));
+        let opt_in_policy = SsrfPolicy::from_env_values(Some("1"), None);
+
         let priv_ips = [
             "127.0.0.1",
             "10.0.0.5",
@@ -703,24 +759,45 @@ mod tests {
             "100.64.0.1",
             "::1",
             "fc00::1",
+            "fec0::1",
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::10.0.0.1",
         ];
         for ip_str in priv_ips {
             let ip: IpAddr = ip_str.parse().unwrap();
             assert_eq!(classify_ip(ip), IpTier::Tier2PrivateOrLoopback, "{ip_str}");
-            assert!(check_ip_allowed("any.local", ip, &default_policy).is_ok());
-            assert!(matches!(
-                check_ip_allowed("any.local", ip, &strict_policy),
-                Err(SsrfError::Blocked(_))
-            ));
-            assert!(check_ip_allowed("webhook.corp.local", ip, &strict_policy).is_ok());
+            assert!(
+                matches!(
+                    check_ip_allowed("any.local", ip, &default_policy),
+                    Err(SsrfError::Blocked(_))
+                ),
+                "default policy must block Tier 2 IP {ip_str}"
+            );
+            assert!(check_ip_allowed("webhook.corp.local", ip, &allowlist_policy).is_ok());
+            assert!(check_ip_allowed("any.local", ip, &opt_in_policy).is_ok());
         }
 
-        // Public IPv4 passes under both policies.
+        // NAT64 and IPv4-compatible wrappers around cloud metadata stay Tier 1 always blocked.
+        for meta_ip_str in ["64:ff9b::169.254.169.254", "::169.254.169.254", "100::1"] {
+            let ip: IpAddr = meta_ip_str.parse().unwrap();
+            assert_eq!(
+                classify_ip(ip),
+                IpTier::Tier1AlwaysForbidden,
+                "{meta_ip_str}"
+            );
+            assert!(matches!(
+                check_ip_allowed("webhook.corp.local", ip, &opt_in_policy),
+                Err(SsrfError::Blocked(_))
+            ));
+        }
+
+        // Public IPv4 passes under default policy.
         let pub_ip: IpAddr = "93.184.216.34".parse().unwrap();
         assert_eq!(classify_ip(pub_ip), IpTier::Tier3Public);
-        assert!(check_ip_allowed("example.com", pub_ip, &strict_policy).is_ok());
+        assert!(check_ip_allowed("example.com", pub_ip, &default_policy).is_ok());
     }
 
     #[test]
@@ -778,7 +855,10 @@ mod tests {
             }
         };
 
-        let policy = SsrfPolicy::default();
+        let policy = SsrfPolicy {
+            allowed_hosts: vec!["rebind.test".to_string()],
+            ..SsrfPolicy::default()
+        };
         let url = format!("http://rebind.test:{}/step1", addr.port());
         let res = post_json_webhook_with_resolver(&url, b"{\"ok\":true}", &policy, &resolver).await;
         assert!(
@@ -789,9 +869,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webhook_delivers_json_payload_to_local_http_endpoint() {
+    async fn webhook_delivers_json_payload_to_allowlisted_local_http_endpoint_and_blocks_default() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let url = format!("http://127.0.0.1:{}/webhook", addr.port());
+
+        // Default policy MUST block loopback webhook delivery before connecting.
+        let blocked = post_json_webhook(&url, b"{\"job\":\"123\"}", &SsrfPolicy::default()).await;
+        assert!(
+            matches!(blocked, Err(SsrfError::Blocked(_))),
+            "default SsrfPolicy must block loopback webhook, got {blocked:?}"
+        );
+
         let server_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut req = Vec::new();
@@ -814,13 +903,165 @@ mod tests {
             String::from_utf8_lossy(&req).to_string()
         });
 
-        let url = format!("http://127.0.0.1:{}/webhook", addr.port());
-        let status = post_json_webhook(&url, b"{\"job\":\"123\"}", &SsrfPolicy::default())
+        let allowlist_policy = SsrfPolicy {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            ..SsrfPolicy::default()
+        };
+        let status = post_json_webhook(&url, b"{\"job\":\"123\"}", &allowlist_policy)
             .await
-            .expect("webhook POST ok");
+            .expect("allowlisted local webhook POST ok");
         assert_eq!(status, 200);
         let received = server_task.await.unwrap();
         assert!(received.starts_with("POST /webhook HTTP/1.1"));
         assert!(received.ends_with("{\"job\":\"123\"}"));
+    }
+
+    #[derive(Debug)]
+    struct ParsedClientHello {
+        supported_versions: Vec<u16>,
+        supported_groups: Vec<u16>,
+        key_share_groups: Vec<(u16, usize)>,
+    }
+
+    fn parse_tls_client_hello(record: &[u8]) -> ParsedClientHello {
+        assert!(record.len() > 9, "truncated TLS record");
+        assert_eq!(record[0], 0x16, "expected TLS Handshake record");
+        let rec_len = u16::from_be_bytes([record[3], record[4]]) as usize;
+        let hs = &record[5..5 + rec_len];
+        assert_eq!(hs[0], 0x01, "expected ClientHello handshake message");
+        let mut pos = 4; // type(1) + len(3)
+        pos += 2 + 32; // legacy_version(2) + random(32)
+        let sid_len = hs[pos] as usize;
+        pos += 1 + sid_len;
+        let cs_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
+        pos += 2 + cs_len;
+        let comp_len = hs[pos] as usize;
+        pos += 1 + comp_len;
+        let ext_len = u16::from_be_bytes([hs[pos], hs[pos + 1]]) as usize;
+        pos += 2;
+        let ext_end = pos + ext_len;
+
+        let mut supported_versions = Vec::new();
+        let mut supported_groups = Vec::new();
+        let mut key_share_groups = Vec::new();
+
+        while pos + 4 <= ext_end {
+            let ext_type = u16::from_be_bytes([hs[pos], hs[pos + 1]]);
+            let elen = u16::from_be_bytes([hs[pos + 2], hs[pos + 3]]) as usize;
+            pos += 4;
+            let body = &hs[pos..pos + elen];
+            pos += elen;
+            match ext_type {
+                0x002b => {
+                    // supported_versions
+                    let vlen = body[0] as usize;
+                    for &chunk in body[1..1 + vlen].as_chunks::<2>().0 {
+                        supported_versions.push(u16::from_be_bytes(chunk));
+                    }
+                }
+                0x000a => {
+                    // supported_groups
+                    let glen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    for &chunk in body[2..2 + glen].as_chunks::<2>().0 {
+                        supported_groups.push(u16::from_be_bytes(chunk));
+                    }
+                }
+                0x0033 => {
+                    // key_share
+                    let klen = u16::from_be_bytes([body[0], body[1]]) as usize;
+                    let mut p = 2;
+                    while p + 4 <= 2 + klen {
+                        let group = u16::from_be_bytes([body[p], body[p + 1]]);
+                        let share_len = u16::from_be_bytes([body[p + 2], body[p + 3]]) as usize;
+                        key_share_groups.push((group, share_len));
+                        p += 4 + share_len;
+                    }
+                }
+                _ => {}
+            }
+        }
+        ParsedClientHello {
+            supported_versions,
+            supported_groups,
+            key_share_groups,
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_tls_client_hello_offers_tls13_only_and_prefers_x25519mlkem768() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let capture_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            // Read the complete first TLS record (ClientHello).
+            loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() >= 5 {
+                    let rec_len = u16::from_be_bytes([buf[3], buf[4]]) as usize;
+                    if buf.len() >= 5 + rec_len {
+                        break;
+                    }
+                }
+            }
+            buf
+        });
+
+        let policy = SsrfPolicy {
+            allowed_hosts: vec!["127.0.0.1".to_string()],
+            timeout: Duration::from_secs(3),
+            ..SsrfPolicy::default()
+        };
+        let url = format!("https://127.0.0.1:{}/tls-hook", addr.port());
+        let _ = post_json_webhook(&url, b"{}", &policy).await;
+
+        let raw_hello = capture_task.await.unwrap();
+        let parsed = parse_tls_client_hello(&raw_hello);
+
+        // Strictly TLS 1.3 (0x0304); TLS 1.2 (0x0303) MUST NOT be offered.
+        assert_eq!(
+            parsed.supported_versions,
+            vec![0x0304],
+            "outbound webhook TLS must offer TLS 1.3 only, got {:?}",
+            parsed.supported_versions
+        );
+        // Hybrid post-quantum X25519MLKEM768 (0x11ec) MUST be preferred first in both
+        // supported_groups and key_share (1184-byte ML-KEM-768 ek + 32-byte X25519 pk = 1216 B).
+        assert_eq!(
+            parsed.supported_groups.first().copied(),
+            Some(0x11ec),
+            "X25519MLKEM768 (0x11ec) must be first supported group, got {:?}",
+            parsed.supported_groups
+        );
+        assert_eq!(
+            parsed.key_share_groups.first().copied(),
+            Some((0x11ec, 1216)),
+            "X25519MLKEM768 (0x11ec, 1216 bytes) must be first key_share, got {:?}",
+            parsed.key_share_groups
+        );
+
+        // Also prove X25519MLKEM768 hybrid KEX completes cleanly end-to-end under aws-lc-rs.
+        let group = tokio_rustls::rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768;
+        assert_eq!(
+            group.name(),
+            tokio_rustls::rustls::NamedGroup::X25519MLKEM768
+        );
+        let client_kx = group.start().expect("start X25519MLKEM768 client kx");
+        let server_kx = group
+            .start_and_complete(client_kx.pub_key())
+            .expect("server encapsulate X25519MLKEM768");
+        let client_secret = client_kx
+            .complete(&server_kx.pub_key)
+            .expect("client decapsulate X25519MLKEM768");
+        assert_eq!(
+            client_secret.secret_bytes(),
+            server_kx.secret.secret_bytes(),
+            "X25519MLKEM768 client/server shared secrets must match"
+        );
     }
 }

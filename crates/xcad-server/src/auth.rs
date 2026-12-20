@@ -16,7 +16,7 @@ pub const MAX_DISPLAY_NAME_CHARS: usize = 64;
 /// Maximum decoded UTF-8 byte count for `X-XCad-User-Name` / display names.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 128;
 
-/// Authentication mode configured via `XCAD_AUTH_MODE=open|bearer`.
+/// Authentication mode configured via `XCAD_AUTH_MODE=bearer|open` (defaults to `bearer`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthMode {
     Open,
@@ -24,24 +24,34 @@ pub enum AuthMode {
 }
 
 impl AuthMode {
-    /// Parses `XCAD_AUTH_MODE` (`open` or `bearer`) and `XCAD_AUTH_SECRET` from environment.
+    /// Parses `XCAD_AUTH_MODE` (`bearer` or `open`; defaults to `bearer`) and `XCAD_AUTH_SECRET`
+    /// from environment variables. Fails closed if `XCAD_AUTH_MODE` is unset/bearer and
+    /// `XCAD_AUTH_SECRET` is missing or shorter than 16 bytes.
     pub fn from_env() -> Result<Self, String> {
-        let mode = std::env::var("XCAD_AUTH_MODE").unwrap_or_else(|_| "open".to_string());
-        match mode.trim().to_ascii_lowercase().as_str() {
-            "" | "open" => Ok(Self::Open),
-            "bearer" => {
-                let secret = std::env::var("XCAD_AUTH_SECRET").unwrap_or_default();
-                if secret.len() < 16 {
+        let mode = std::env::var("XCAD_AUTH_MODE").ok();
+        let secret = std::env::var("XCAD_AUTH_SECRET").ok();
+        Self::from_env_values(mode.as_deref(), secret.as_deref())
+    }
+
+    /// Deterministic parser for `XCAD_AUTH_MODE` and `XCAD_AUTH_SECRET` values.
+    pub fn from_env_values(mode: Option<&str>, secret: Option<&str>) -> Result<Self, String> {
+        let normalized = mode.unwrap_or("bearer").trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "bearer" => {
+                let raw_secret = secret.unwrap_or_default();
+                if raw_secret.len() < 16 {
                     return Err(
-                        "XCAD_AUTH_MODE=bearer requires XCAD_AUTH_SECRET (>= 16 bytes)".to_string(),
+                        "XCAD_AUTH_MODE defaults to 'bearer' and requires XCAD_AUTH_SECRET (>= 16 bytes). For local development only, set XCAD_AUTH_MODE=open explicitly."
+                            .to_string(),
                     );
                 }
                 Ok(Self::Bearer {
-                    secret: secret.into_bytes(),
+                    secret: raw_secret.as_bytes().to_vec(),
                 })
             }
+            "open" => Ok(Self::Open),
             other => Err(format!(
-                "unsupported XCAD_AUTH_MODE '{other}' (expected 'open' or 'bearer')"
+                "unsupported XCAD_AUTH_MODE '{other}' (expected 'bearer' or 'open')"
             )),
         }
     }
@@ -76,6 +86,17 @@ impl UserRole {
             "reviewer" => Some(Self::Reviewer),
             "admin" => Some(Self::Admin),
             _ => None,
+        }
+    }
+
+    /// Parses a client-supplied role hint in explicit `XCAD_AUTH_MODE=open` local-dev mode.
+    /// `Admin` is NEVER granted from untrusted client headers or WebSocket `hello` frames;
+    /// any `"admin"` hint is clamped down to `Reviewer`.
+    #[must_use]
+    pub fn parse_open_mode_role(raw: &str) -> Option<Self> {
+        match Self::parse_loose(raw)? {
+            Self::Admin => Some(Self::Reviewer),
+            other => Some(other),
         }
     }
 }
@@ -559,6 +580,7 @@ pub fn authorize_header(
 }
 
 /// Resolves an `AuthMode::Open` identity from optional `X-XCad-User-*` headers.
+/// Never grants `UserRole::Admin` from untrusted client headers (clamped to `Reviewer`).
 #[must_use]
 pub fn resolve_open_identity(headers: &HeaderMap, watermark_force: bool) -> SessionIdentity {
     let sub = headers
@@ -576,7 +598,7 @@ pub fn resolve_open_identity(headers: &HeaderMap, watermark_force: bool) -> Sess
     let role = headers
         .get("x-xcad-user-role")
         .and_then(|v| v.to_str().ok())
-        .and_then(UserRole::parse_loose)
+        .and_then(UserRole::parse_open_mode_role)
         .unwrap_or(UserRole::Reviewer);
 
     SessionIdentity {
@@ -654,5 +676,84 @@ mod tests {
             verify_bearer_claims(secret, &prefixed, now).unwrap_err(),
             AuthError::InvalidSignature
         );
+    }
+
+    #[test]
+    fn auth_mode_defaults_to_bearer_and_fails_closed_without_secret() {
+        // Unset or empty XCAD_AUTH_MODE defaults to bearer and fails closed when secret is missing/short.
+        assert!(AuthMode::from_env_values(None, None).is_err());
+        assert!(AuthMode::from_env_values(Some(""), None).is_err());
+        assert!(AuthMode::from_env_values(None, Some("too-short")).is_err());
+        assert!(AuthMode::from_env_values(Some("bearer"), Some("short")).is_err());
+
+        // Valid secret with unset XCAD_AUTH_MODE selects Bearer mode.
+        let secret = "0123456789abcdef-strong-secret";
+        assert_eq!(
+            AuthMode::from_env_values(None, Some(secret)),
+            Ok(AuthMode::Bearer {
+                secret: secret.as_bytes().to_vec()
+            })
+        );
+        assert_eq!(
+            AuthMode::from_env_values(Some("bearer"), Some(secret)),
+            Ok(AuthMode::Bearer {
+                secret: secret.as_bytes().to_vec()
+            })
+        );
+
+        // Open mode requires explicit opt-in.
+        assert_eq!(
+            AuthMode::from_env_values(Some("open"), None),
+            Ok(AuthMode::Open)
+        );
+        assert!(AuthMode::from_env_values(Some("unknown"), Some(secret)).is_err());
+    }
+
+    #[test]
+    fn open_mode_never_grants_admin_and_bearer_ignores_user_role_header() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-xcad-user-role",
+            axum::http::HeaderValue::from_static("admin"),
+        );
+        headers.insert(
+            "x-xcad-user-sub",
+            axum::http::HeaderValue::from_static("spoofed"),
+        );
+
+        // Open mode clamps client-supplied "admin" down to Reviewer.
+        let open_id = resolve_open_identity(&headers, false);
+        assert_eq!(open_id.role, UserRole::Reviewer);
+
+        // Bearer mode ignores X-XCad-User-* headers completely.
+        let secret = b"0123456789abcdef-bearer-test-key";
+        let now = 1_750_000_000u64;
+        let viewer_tok = issue_bearer_token_v2(
+            secret,
+            &BearerV2Claims {
+                sub: "real-viewer".to_string(),
+                display_name: "Real Viewer".to_string(),
+                role: UserRole::Viewer,
+                watermark_enforced: false,
+                doc_scope: None,
+            },
+            now + 3600,
+        )
+        .unwrap();
+        headers.insert(
+            header::AUTHORIZATION,
+            axum::http::HeaderValue::from_str(&format!("Bearer {viewer_tok}")).unwrap(),
+        );
+        let bearer_id = authorize_request_identity(
+            &AuthMode::Bearer {
+                secret: secret.to_vec(),
+            },
+            &headers,
+            false,
+            now,
+        )
+        .unwrap();
+        assert_eq!(bearer_id.sub, "real-viewer");
+        assert_eq!(bearer_id.role, UserRole::Viewer);
     }
 }

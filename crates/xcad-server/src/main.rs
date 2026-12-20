@@ -39,6 +39,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
     let auth_mode = AuthMode::from_env().map_err(std::io::Error::other)?;
+    let allow_insecure_open = std::env::var("XCAD_ALLOW_INSECURE_OPEN")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if auth_mode == AuthMode::Open {
+        if !addr.ip().is_loopback() && !allow_insecure_open {
+            return Err(std::io::Error::other(format!(
+                "refusing to start with XCAD_AUTH_MODE=open on non-loopback address {addr}; configure XCAD_AUTH_MODE=bearer + XCAD_AUTH_SECRET (>= 16 bytes), bind XCAD_ADDR to 127.0.0.1, or set XCAD_ALLOW_INSECURE_OPEN=1 to override"
+            ))
+            .into());
+        }
+        eprintln!(
+            "WARNING: xcad-server starting with XCAD_AUTH_MODE=open on http://{addr} (local development only; admin role headers are disabled and API CORS is restricted to configured allowlists)"
+        );
+    }
     let max_concurrency = std::env::var("XCAD_MAX_CONCURRENCY")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -51,6 +65,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false);
     config.embed_allowed_origins = std::env::var("XCAD_EMBED_ALLOWED_ORIGINS")
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    config.cors_allowed_origins = std::env::var("XCAD_CORS_ALLOWED_ORIGINS")
         .map(|raw| {
             raw.split(',')
                 .map(|s| s.trim().to_string())

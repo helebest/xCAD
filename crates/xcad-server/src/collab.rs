@@ -2,14 +2,14 @@ use crate::auth::{
     extract_bearer_token, resolve_open_identity, sanitize_display_name, verify_bearer_claims,
     AuthMode, SessionIdentity, UserRole,
 };
-use crate::{now_epoch_ms, AppState};
+use crate::{is_request_origin_allowed, now_epoch_ms, AppState};
 use axum::{
     extract::{
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
         State,
     },
-    http::{header, HeaderMap, Uri},
-    response::Response,
+    http::{header, HeaderMap, StatusCode, Uri},
+    response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -296,7 +296,8 @@ fn uri_contains_forbidden_token_query(uri: &Uri) -> bool {
 }
 
 /// WebSocket upgrade endpoint for `GET /ws/v1/collab`.
-/// Strictly enforces 64 KiB frame/message caps, rejects any URI carrying `token=` or
+/// Strictly enforces 64 KiB frame/message caps, blocks cross-site WebSocket upgrades from
+/// disallowed browser `Origin` headers with `403 Forbidden`, rejects any URI carrying `token=` or
 /// `access_token=` in the query string with `4401`, and delegates auth to HTTP `Authorization`
 /// or first-frame `hello` inside the upgraded session.
 pub(crate) async fn ws_collab_handler(
@@ -305,6 +306,18 @@ pub(crate) async fn ws_collab_handler(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
+    if headers.contains_key(header::ORIGIN)
+        && !is_request_origin_allowed(&headers, &state.cors_allowed_origins)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            axum::Json(json!({
+                "error": "forbidden_origin",
+                "message": "WebSocket upgrade from disallowed Origin"
+            })),
+        )
+            .into_response();
+    }
     let query_has_secret = uri_contains_forbidden_token_query(&uri);
     ws.max_message_size(WS_MAX_FRAME_BYTES)
         .max_frame_size(WS_MAX_FRAME_BYTES)
@@ -425,7 +438,7 @@ fn authenticate_ws_hello(
                     }
                 }
                 if let Some(ref r) = u.role {
-                    if let Some(parsed_role) = UserRole::parse_loose(r) {
+                    if let Some(parsed_role) = UserRole::parse_open_mode_role(r) {
                         id.role = parsed_role;
                     }
                 }

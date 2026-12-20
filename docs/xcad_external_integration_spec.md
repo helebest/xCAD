@@ -39,10 +39,10 @@ All routes mounted under `/openapi/v1/*` follow a single uniform REST contract a
      ```json
      { "error": "<snake_case_code>", "message": "<human_readable_detail>" }
      ```
-4. **Authentication & Signed Artifact Downloads**:
-   - `XCAD_AUTH_MODE=open`: anonymous submission, status polling, and artifact downloads.
-   - `XCAD_AUTH_MODE=bearer`: `POST /openapi/v1/conversions` and `GET /openapi/v1/conversions/{jobId}` require a valid `Authorization: Bearer <token>` header. Artifact downloads accept either a valid Bearer header or a server-issued time-bounded HMAC-SHA256 query signature (`?exp=<unixSecs>&sig=<hex>`) embedded in `artifacts[].xcfUrl` so external backends can stream artifacts directly after webhook notification.
-   - CORS headers allow cross-origin `Range` requests (`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers` includes `Range`, `Access-Control-Expose-Headers` includes `ETag, Accept-Ranges, Content-Range, Content-Length`) and handle `OPTIONS` preflight with `204 No Content`.
+4. **Authentication, CORS Allowlist & Signed Artifact Downloads**:
+   - `XCAD_AUTH_MODE=bearer` (**default**): `xcad-server` fails closed at startup unless `XCAD_AUTH_SECRET` (`>= 16` bytes) is configured. `/api/v1/*`, `/openapi/v1/conversions`, and `GET /openapi/v1/conversions/{jobId}` require a valid `Authorization: Bearer <token>` header, and untrusted `X-XCad-User-*` headers are ignored. Artifact downloads accept either a valid Bearer header or a server-issued time-bounded HMAC-SHA256 query signature (`?exp=<unixSecs>&sig=<hex>`) embedded in `artifacts[].xcfUrl` so external backends can stream artifacts directly after webhook notification.
+   - `XCAD_AUTH_MODE=open` (explicit local-development opt-in only): refused on non-loopback `XCAD_ADDR` unless `XCAD_ALLOW_INSECURE_OPEN=1` is also set; `X-XCad-User-Role: admin` (and WebSocket `hello.user.role: "admin"`) is never granted and is clamped down to `reviewer`.
+   - **CORS & Cross-Origin Protection**: API routes (`/api/v1/*`, `/openapi/v1/*`) never emit `Access-Control-Allow-Origin: *`. Cross-origin API access requires the requesting `Origin` to be explicitly allowlisted via `XCAD_CORS_ALLOWED_ORIGINS` or `XCAD_EMBED_ALLOWED_ORIGINS` (exact origin reflection with `Vary: Origin`). State-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) and `/ws/v1/collab` WebSocket upgrades from disallowed browser origins are rejected with `403 Forbidden`. Wildcard `Access-Control-Allow-Origin: *` is restricted strictly to public read-only endpoints (`/healthz`, `/api/v1/health`, `/statics/XCadSDK.js`, `/openapi/v1/openapi.json`) and capability-signed `GET`/`HEAD`/`OPTIONS` conversion artifact downloads (`/openapi/v1/conversions/{jobId}/artifacts/{artifactId}`, supporting `Range` and `ETag`/`Accept-Ranges`/`Content-Range`).
 
 ---
 
@@ -131,12 +131,13 @@ When `POST /openapi/v1/conversions` supplies a `notifyUrl`, `xcad-server` valida
 
 | Tier | IP Range / Target | Default Policy | Configuration Override |
 | :--- | :--- | :--- | :--- |
-| **Tier 1 (Hard-Blocked)** | Link-local & cloud metadata (`169.254.0.0/16`, `::ffff:169.254.0.0/112`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255`), non-`http`/`https` schemes, embedded credentials | **Always Blocked** (cannot be bypassed by any env var or allow-list) | None (permanent invariant) |
-| **Tier 2 (Private / Loopback)** | RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`, `::1`), IPv6 ULA (`fc00::/7`), carrier-grade NAT (`100.64.0.0/10`), and their IPv4-mapped IPv6 equivalents (`::ffff:*`) | **Allowed by default** for intranet enterprise webhooks | Set `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=0` to block private/loopback targets unless explicitly allow-listed in `XCAD_OPENAPI_ALLOWED_HOSTS` (comma-separated hostnames/IPs) |
+| **Tier 1 (Hard-Blocked)** | Link-local & cloud metadata (`169.254.0.0/16`, `::ffff:169.254.0.0/112`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), discard (`100::/64`), multicast (`224.0.0.0/4`, `ff00::/8`), broadcast (`255.255.255.255`), non-`http`/`https` schemes, embedded credentials | **Always Blocked** (cannot be bypassed by any env var or allow-list) | None (permanent invariant) |
+| **Tier 2 (Private / Loopback)** | RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), loopback (`127.0.0.0/8`, `::1`), IPv6 ULA (`fc00::/7`), deprecated site-local (`fec0::/10`), carrier-grade NAT (`100.64.0.0/10`), and their IPv4-mapped (`::ffff:*`), IPv4-compatible (`::a.b.c.d`), and NAT64 (`64:ff9b::/96`) equivalents | **Blocked by default** (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=0`) | Allowlist specific internal webhook hosts via `XCAD_OPENAPI_ALLOWED_HOSTS` (comma-separated hostnames/IPs, recommended), or set `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=1` to permit all Tier 2 addresses |
 | **Tier 3 (Public Internet)** | Globally routable IPv4/IPv6 unicast addresses | **Allowed** | Optional restriction when `XCAD_OPENAPI_ALLOWED_HOSTS` is configured |
 
-**DNS Rebinding & Redirect Protection**:
-- Every request hop (initial URL plus up to `5` HTTP `3xx` redirects) performs DNS resolution via Tokio resolver, validates **all** resolved IP addresses against the policy matrix, and opens the TCP connection directly to the validated `SocketAddr` (preserving the original hostname for `Host` header and TLS SNI via `tokio-rustls` + `webpki-roots`).
+**DNS Rebinding, Redirect & Post-Quantum Hybrid TLS 1.3 Protection**:
+- Every request hop (initial URL plus up to `5` HTTP `3xx` redirects) performs DNS resolution via Tokio resolver, validates **all** resolved IP addresses against the policy matrix, and opens the TCP connection directly to the validated `SocketAddr` (preserving the original hostname for `Host` header and TLS SNI).
+- Outbound HTTPS webhooks use `tokio-rustls` backed by `aws-lc-rs` + `webpki-roots`, enforce **TLS 1.3 only** (TLS 1.2 is disabled), and prefer hybrid post-quantum **`X25519MLKEM768`** key exchange (`0x11ec`) with classical TLS 1.3 fallback (`SECP384R1`/`X25519`/`SECP256R1`).
 - Total per-webhook delivery timeout is `5,000 ms`, with strict response byte cap (`64 KiB`).
 
 ---

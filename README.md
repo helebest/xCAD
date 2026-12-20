@@ -41,6 +41,14 @@ pnpm verify:test
 pnpm test:gates
 ```
 
+### Security Defaults & Server Environment Variables
+
+`xcad-server` fails closed by default for production deployments:
+
+- **Authentication (`XCAD_AUTH_MODE`, `XCAD_AUTH_SECRET`)**: Defaults to `bearer` and refuses to start unless `XCAD_AUTH_SECRET` (`>= 16` bytes) is provided. For local development, `pnpm dev` automatically passes `XCAD_AUTH_MODE=open` on loopback `127.0.0.1:8090`; bare `xcad-server` refuses `XCAD_AUTH_MODE=open` on non-loopback addresses unless `XCAD_ALLOW_INSECURE_OPEN=1` is also set. Even in `open` mode, `X-XCad-User-Role: admin` (and WebSocket `hello.user.role: "admin"`) is never granted and is clamped to `reviewer`.
+- **CORS & Cross-Origin Protection (`XCAD_CORS_ALLOWED_ORIGINS`, `XCAD_EMBED_ALLOWED_ORIGINS`)**: API endpoints (`/api/v1/*`, `/openapi/v1/*`) never emit `Access-Control-Allow-Origin: *`. Configure explicit trusted origins via `XCAD_CORS_ALLOWED_ORIGINS` (or `XCAD_EMBED_ALLOWED_ORIGINS`); cross-origin state-changing requests (`POST`/`PUT`/`PATCH`/`DELETE`) and `/ws/v1/collab` WebSocket upgrades from disallowed origins are rejected with `403 Forbidden`. Wildcard CORS is limited to public read-only endpoints (`/healthz`, `/api/v1/health`, `/statics/XCadSDK.js`, `/openapi/v1/openapi.json`) and capability-signed conversion artifact downloads.
+- **Outbound Webhook SSRF & TLS (`XCAD_OPENAPI_ALLOWED_HOSTS`, `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY`)**: Private/loopback webhook targets (RFC 1918, loopback, ULA, CGNAT, NAT64) are **blocked by default** (`XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=0`). Allow specific internal webhook hosts via `XCAD_OPENAPI_ALLOWED_HOSTS=webhook.internal,10.0.0.5` (preferred) or opt in with `XCAD_OPENAPI_ALLOW_PRIVATE_NOTIFY=1`. Link-local/metadata ranges are permanently blocked. Outbound HTTPS webhooks require **TLS 1.3** (TLS 1.2 disabled) via `aws-lc-rs` and prefer hybrid post-quantum **`X25519MLKEM768`** key exchange.
+
 ### 分支与 Pull Request 规范
 
 本仓库已通过 `.githooks/`（`pnpm install` 自动配置 `git config core.hooksPath .githooks`）与 `.verify/commit_gate.mjs` 启用 `main` 分支强保护：禁止直接在 `main` 分支提交或直接推送至 `main`。所有修改请在独立特性分支（如 `feat/*`、`fix/*`）完成并提交 Pull Request，经 GitHub Actions 跨平台 CI 全绿后合并。
