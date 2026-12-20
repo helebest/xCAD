@@ -3,6 +3,9 @@ import {
   RiAlertLine,
   RiChat3Line,
   RiCheckDoubleLine,
+  RiDeleteBin2Line,
+  RiDeleteBinLine,
+  RiFilter3Line,
   RiFocus3Line,
   RiImage2Line,
   RiLinksLine,
@@ -73,12 +76,13 @@ const props = withDefaults(
     snapshotCache: SnapshotBlobLruCache;
     activeDocId: string | null;
     activeRevNo: number | null;
+    contextBottomBarOpen?: boolean;
   }>(),
   {
     embedded: false,
-    quickStatusGroup: 'all',
     reviewerSub: '',
     submittingReplyIds: () => [],
+    contextBottomBarOpen: false,
   },
 );
 
@@ -86,6 +90,8 @@ const emit = defineEmits<{
   close: [];
   focus: [item: AnnotationItem];
   select: [annotationId: string];
+  deleteItem: [annotationId: string];
+  requestClearAll: [];
   'update:quickStatusGroup': [group: 'all' | 'open' | 'resolved'];
   'update:filters': [next: MarkupListFilterState];
   'update:replyDraft': [payload: { annotationId: string; value: string }];
@@ -108,6 +114,16 @@ const localStatusFilter = ref<'all' | MarkupStatus>('all');
 const localSeverityFilter = ref<'all' | MarkupSeverity>('all');
 const localDriftFilter = ref<'all' | DriftState>('all');
 const localAssigneeFilter = ref('');
+const localQuickGroup = ref<'all' | 'open' | 'resolved'>('all');
+const filtersExpanded = ref<boolean>(false);
+
+const activeQuickGroup = computed<'all' | 'open' | 'resolved'>({
+  get: () => props.quickStatusGroup ?? localQuickGroup.value,
+  set: (group) => {
+    localQuickGroup.value = group;
+    emit('update:quickStatusGroup', group);
+  },
+});
 
 function updateFilterField<K extends keyof MarkupListFilterState>(
   key: K,
@@ -139,6 +155,15 @@ const assigneeFilter = computed<string>({
   get: () => props.filters?.assignee ?? localAssigneeFilter.value,
   set: (value) => updateFilterField('assignee', value),
 });
+
+const hasActiveAdvancedFilters = computed<boolean>(
+  () =>
+    statusFilter.value !== 'all' ||
+    severityFilter.value !== 'all' ||
+    driftFilter.value !== 'all' ||
+    assigneeFilter.value.trim().length > 0,
+);
+
 const localReplyDrafts = ref<Record<string, string>>({});
 const submittingReplyIds = ref<Set<string>>(new Set());
 const snapshotTick = ref(0);
@@ -149,7 +174,7 @@ const RESOLVED_GROUP_STATUSES = new Set<MarkupStatus>(['resolved', 'closed']);
 let syncingStatusFilter = false;
 
 watch(
-  () => props.quickStatusGroup,
+  () => activeQuickGroup.value,
   (group) => {
     if (statusFilter.value === 'all') return;
     if (
@@ -168,21 +193,21 @@ watch(statusFilter, (nextStatus) => {
     syncingStatusFilter = false;
     return;
   }
-  if (!props.embedded) return;
   if (nextStatus === 'all') {
-    if (props.quickStatusGroup !== 'all') {
-      emit('update:quickStatusGroup', 'all');
+    if (activeQuickGroup.value !== 'all') {
+      activeQuickGroup.value = 'all';
     }
     return;
   }
-  if (OPEN_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'open') {
-    emit('update:quickStatusGroup', 'open');
-  } else if (RESOLVED_GROUP_STATUSES.has(nextStatus) && props.quickStatusGroup !== 'resolved') {
-    emit('update:quickStatusGroup', 'resolved');
+  if (OPEN_GROUP_STATUSES.has(nextStatus) && activeQuickGroup.value !== 'open') {
+    activeQuickGroup.value = 'open';
+  } else if (RESOLVED_GROUP_STATUSES.has(nextStatus) && activeQuickGroup.value !== 'resolved') {
+    activeQuickGroup.value = 'resolved';
   }
 });
 
 const canWrite = computed(() => props.reviewerRole !== 'viewer');
+const canClearAll = computed(() => props.reviewerRole !== 'viewer');
 const canCloseOrReopen = computed(
   () => props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin',
 );
@@ -193,7 +218,7 @@ const canResolve = computed(
     props.reviewerRole === 'admin',
 );
 
-function canReanchorItem(item: AnnotationItem): boolean {
+function canEditOrDeleteItem(item: AnnotationItem): boolean {
   if (props.reviewerRole === 'reviewer' || props.reviewerRole === 'admin') {
     return true;
   }
@@ -212,17 +237,17 @@ const movedAnnotations = computed(() =>
 );
 
 const reanchorableMovedAnnotations = computed(() =>
-  movedAnnotations.value.filter((a) => canReanchorItem(a)),
+  movedAnnotations.value.filter((a) => canEditOrDeleteItem(a)),
 );
 
 const filteredItems = computed(() => {
   const assigneeNeedle = assigneeFilter.value.trim().toLowerCase();
   return props.items.filter((item) => {
-    if (props.quickStatusGroup === 'open') {
+    if (activeQuickGroup.value === 'open') {
       if (item.status !== 'open' && item.status !== 'replied' && item.status !== 'reopened') {
         return false;
       }
-    } else if (props.quickStatusGroup === 'resolved') {
+    } else if (activeQuickGroup.value === 'resolved') {
       if (item.status !== 'resolved' && item.status !== 'closed') {
         return false;
       }
@@ -239,6 +264,15 @@ const filteredItems = computed(() => {
     }
     return true;
   });
+});
+
+const panelClass = computed<string>(() => {
+  const base =
+    'max-w-[328px] w-[min(328px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(328px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)]';
+  const narrowMaxH = props.contextBottomBarOpen
+    ? 'max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-220px)] max-[640px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-228px)]'
+    : 'max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]';
+  return `${base} ${narrowMaxH}`;
 });
 
 function driftBadgeClass(item: AnnotationItem): string {
@@ -262,7 +296,7 @@ function statusBadgeClass(status: MarkupStatus): string {
   if (status === 'closed') return 'text-status-success';
   if (status === 'resolved' || status === 'replied') return 'text-foreground';
   if (status === 'reopened') return 'text-status-warning';
-  return 'text-status-danger';
+  return 'text-focus-accent';
 }
 
 const MAX_PREFETCH_MEDIA_BLOBS = 12;
@@ -319,7 +353,6 @@ watch(
         void ensureSnapshotLoaded(sel, cap);
       }
     }
-    // Bound total prefetched media blobs per pass (<= 12) so the 32-slot LRU cache never evicts active thumbnails
     for (const item of items) {
       if (remainingBudget <= 0) break;
       if (item.annotationId === selId) continue;
@@ -408,26 +441,107 @@ function handleSubmitReply(item: AnnotationItem): void {
           }
         : {
             open,
-            title: '批注列表',
+            title: '批注台账',
             titleId: 'markup-list-panel-title',
-            closeLabel: '关闭批注列表',
+            closeLabel: '关闭批注台账',
             closeTestId: 'btn-close-markup-list',
             placement: 'top-right',
-            class: 'max-h-[min(560px,calc(100vh-124px))]',
+            class: panelClass,
             'data-testid': 'markup-list-panel',
           }
     "
     @close="emit('close')"
   >
     <template v-if="!embedded" #icon>
-      <RiChat3Line class="w-[15px] h-[15px] text-text-secondary shrink-0" aria-hidden="true" />
+      <RiChat3Line class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
     </template>
     <template v-if="!embedded" #title-meta>
-      <Badge mono data-testid="markup-list-count">{{ filteredItems.length }}/{{ items.length }}</Badge>
+      <Badge mono data-testid="markup-list-count">{{ items.length }}</Badge>
     </template>
 
-    <!-- Multi-dimensional filters (compact, 1px hairline dividers, zero nested cards) -->
-    <div class="flex flex-col gap-1.5 px-3 py-2 border-b border-border shrink-0">
+    <!-- Streamlined Stitch Top Row: 全部 / 待处理 / 已解决 + 筛选 toggle + 清空 -->
+    <div
+      class="flex items-center justify-between gap-1.5 px-3 py-2 border-b border-border bg-surface-dim shrink-0"
+    >
+      <div class="inline-flex items-center gap-1" role="group" aria-label="批注状态筛选">
+        <button
+          type="button"
+          class="min-h-6 px-2 rounded-sm border text-meta font-medium cursor-pointer transition-colors duration-150 ease-out"
+          :class="
+            activeQuickGroup === 'all'
+              ? 'bg-surface-container border-outline text-foreground'
+              : 'bg-transparent border-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground'
+          "
+          :aria-pressed="activeQuickGroup === 'all'"
+          data-testid="markup-quick-filter-all"
+          @click="activeQuickGroup = 'all'"
+        >
+          全部
+        </button>
+        <button
+          type="button"
+          class="min-h-6 px-2 rounded-sm border text-meta font-medium cursor-pointer transition-colors duration-150 ease-out"
+          :class="
+            activeQuickGroup === 'open'
+              ? 'bg-surface-container border-outline text-foreground'
+              : 'bg-transparent border-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground'
+          "
+          :aria-pressed="activeQuickGroup === 'open'"
+          data-testid="markup-quick-filter-open"
+          @click="activeQuickGroup = 'open'"
+        >
+          待处理
+        </button>
+        <button
+          type="button"
+          class="min-h-6 px-2 rounded-sm border text-meta font-medium cursor-pointer transition-colors duration-150 ease-out"
+          :class="
+            activeQuickGroup === 'resolved'
+              ? 'bg-surface-container border-outline text-foreground'
+              : 'bg-transparent border-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground'
+          "
+          :aria-pressed="activeQuickGroup === 'resolved'"
+          data-testid="markup-quick-filter-resolved"
+          @click="activeQuickGroup = 'resolved'"
+        >
+          已解决
+        </button>
+      </div>
+
+      <div class="inline-flex items-center gap-1 shrink-0">
+        <IconButton
+          label="展开或收起高级筛选"
+          :pressed="filtersExpanded || hasActiveAdvancedFilters"
+          :aria-expanded="filtersExpanded"
+          class="min-w-6 min-h-6"
+          data-testid="btn-markup-toggle-filters"
+          @click="filtersExpanded = !filtersExpanded"
+        >
+          <RiFilter3Line class="w-3.5 h-3.5" aria-hidden="true" />
+        </IconButton>
+
+        <Button
+          variant="subtle"
+          size="sm"
+          class="min-h-6 px-2 gap-1 text-meta text-text-secondary hover:text-status-danger"
+          :disabled="items.length === 0 || !canClearAll"
+          aria-label="清空全部批注"
+          data-testid="btn-markup-clear-all"
+          @click="emit('requestClearAll')"
+        >
+          <RiDeleteBin2Line class="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          <span>清空</span>
+        </Button>
+      </div>
+    </div>
+
+    <!-- Collapsible Multi-Dimensional Advanced Filters (hidden by default for clean Stitch view) -->
+    <div
+      v-show="filtersExpanded"
+      :data-expanded="filtersExpanded ? 'true' : 'false'"
+      class="flex flex-col gap-1.5 px-3 py-2 border-b border-border shrink-0"
+      data-testid="markup-advanced-filters"
+    >
       <div class="grid grid-cols-3 gap-1">
         <select
           v-model="statusFilter"
@@ -515,12 +629,12 @@ function handleSubmitReply(item: AnnotationItem): void {
         class="px-3 py-6 text-center text-control text-text-secondary"
         data-testid="markup-list-empty"
       >
-        暂无符合条件的批注记录。
+        暂无批注记录，可在左侧选择批注类型绘制
       </div>
 
       <ul v-else class="m-0 p-0 list-none divide-y divide-border" data-testid="markup-list-items">
         <li
-          v-for="item in filteredItems"
+          v-for="(item, idx) in filteredItems"
           :key="item.annotationId"
           class="flex flex-col transition-colors duration-150 ease-out"
           :class="selectedId === item.annotationId ? 'bg-surface-hover' : 'hover:bg-surface-hover'"
@@ -528,7 +642,7 @@ function handleSubmitReply(item: AnnotationItem): void {
           :data-drift-state="item.drift?.state ?? (item.anchor.mode === 'entity' ? 'intact' : 'manual_wcs')"
           :data-status="item.status"
         >
-          <!-- Summary row -->
+          <!-- Flat summary row (zero nested bordered cards) -->
           <div class="flex items-start justify-between gap-2 px-3 py-2">
             <button
               type="button"
@@ -536,11 +650,18 @@ function handleSubmitReply(item: AnnotationItem): void {
               :data-testid="`markup-row-focus-${item.annotationId}`"
               @click="handleRowClick(item)"
             >
-              <div class="flex items-center gap-1.5 flex-wrap w-full">
+              <div class="flex items-center gap-1.5 w-full min-w-0">
+                <span class="font-mono text-meta text-focus-accent tabular-nums shrink-0">
+                  #{{ idx + 1 }}
+                </span>
                 <span class="text-control font-medium text-foreground truncate">
                   {{ item.contentText || MARKUP_KIND_LABELS[item.kind] }}
                 </span>
-                <span class="text-meta shrink-0" :class="statusBadgeClass(item.status)" data-testid="markup-row-status">
+                <span
+                  class="text-meta shrink-0 ml-auto"
+                  :class="statusBadgeClass(item.status)"
+                  data-testid="markup-row-status"
+                >
                   {{ STATUS_LABELS[item.status] }}
                 </span>
               </div>
@@ -552,6 +673,9 @@ function handleSubmitReply(item: AnnotationItem): void {
                 </span>
                 <span>{{ SEVERITY_LABELS[item.severity] }}</span>
                 <span>{{ item.authorName }}</span>
+                <span v-if="item.replies && item.replies.length > 0" class="font-mono text-foreground">
+                  {{ item.replies.length }}条回复
+                </span>
                 <span v-if="item.assignee">指派: {{ item.assignee }}</span>
                 <span
                   class="font-mono"
@@ -563,13 +687,23 @@ function handleSubmitReply(item: AnnotationItem): void {
               </div>
             </button>
 
-            <div class="flex items-center gap-1 shrink-0">
+            <div class="flex items-center gap-0.5 shrink-0">
               <IconButton
                 label="飞行聚焦至该批注"
+                class="min-w-6 min-h-6"
                 :data-testid="`btn-focus-markup-${item.annotationId}`"
                 @click="handleRowClick(item)"
               >
                 <RiFocus3Line class="w-3.5 h-3.5" aria-hidden="true" />
+              </IconButton>
+              <IconButton
+                v-if="canEditOrDeleteItem(item)"
+                label="删除该批注"
+                class="min-w-6 min-h-6 text-text-secondary hover:text-status-danger"
+                :data-testid="`btn-delete-markup-${item.annotationId}`"
+                @click.stop="emit('deleteItem', item.annotationId)"
+              >
+                <RiDeleteBinLine class="w-3.5 h-3.5" aria-hidden="true" />
               </IconButton>
             </div>
           </div>
@@ -590,7 +724,7 @@ function handleSubmitReply(item: AnnotationItem): void {
             </span>
 
             <Button
-              v-if="item.drift.state === 'moved' && canReanchorItem(item)"
+              v-if="item.drift.state === 'moved' && canEditOrDeleteItem(item)"
               variant="outline"
               size="sm"
               class="shrink-0"
@@ -623,7 +757,6 @@ function handleSubmitReply(item: AnnotationItem): void {
             class="flex flex-col gap-2 px-3 pb-2.5 pt-1.5 border-t border-border"
             :data-testid="`markup-detail-${item.annotationId}`"
           >
-            <!-- Authenticated vol=3 problem snapshot thumbnail (Blob URL ONLY, never raw img src) -->
             <div v-if="item.snapshotHashHex" class="flex flex-col gap-1">
               <div class="flex items-center justify-between text-meta text-text-secondary">
                 <span>问题局部快照</span>
@@ -640,7 +773,6 @@ function handleSubmitReply(item: AnnotationItem): void {
               <span v-else class="text-meta text-text-secondary">快照加载中...</span>
             </div>
 
-            <!-- Site photo-pin attachments thumbnail grid (clicking opens high-res lightbox) -->
             <div
               v-if="item.attachments && item.attachments.length > 0"
               class="flex flex-col gap-1"
@@ -670,7 +802,6 @@ function handleSubmitReply(item: AnnotationItem): void {
               </div>
             </div>
 
-            <!-- Role-gated status transition actions -->
             <div v-if="canWrite" class="flex items-center gap-1 flex-wrap">
               <Button
                 v-if="canResolve && item.status !== 'resolved' && item.status !== 'closed'"
@@ -702,7 +833,6 @@ function handleSubmitReply(item: AnnotationItem): void {
               </Button>
             </div>
 
-            <!-- Replies thread -->
             <div
               v-if="item.replies && item.replies.length > 0"
               class="flex flex-col divide-y divide-border border-t border-border pt-1"
@@ -721,7 +851,6 @@ function handleSubmitReply(item: AnnotationItem): void {
               </div>
             </div>
 
-            <!-- Reply composer -->
             <div v-if="canWrite" class="flex items-center gap-1 pt-0.5">
               <Input
                 :model-value="getReplyDraft(item.annotationId)"

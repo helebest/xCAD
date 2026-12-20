@@ -707,10 +707,32 @@ fn push_rev_cloud_path(
             }
         }
         1.0
-    } else if signed_polygon_area(&clean) < -EPS {
-        -1.0
     } else {
-        1.0
+        let area = signed_polygon_area(&clean);
+        if area < -EPS {
+            -1.0
+        } else if area > EPS {
+            1.0
+        } else {
+            // Nearly collinear open stroke: fall back to cumulative signed turn angle.
+            let mut turn_sum = 0.0;
+            for w in clean.windows(3) {
+                let d1x = w[1][0] - w[0][0];
+                let d1y = w[1][1] - w[0][1];
+                let d2x = w[2][0] - w[1][0];
+                let d2y = w[2][1] - w[1][1];
+                let cross = d1x * d2y - d1y * d2x;
+                let dot = d1x * d2x + d1y * d2y;
+                if cross.abs() > EPS || dot.abs() > EPS {
+                    turn_sum += cross.atan2(dot);
+                }
+            }
+            if turn_sum < -EPS {
+                -1.0
+            } else {
+                1.0
+            }
+        }
     };
 
     let target_chord = chord_len.abs().max(1.0e-4);
@@ -850,6 +872,96 @@ pub fn tessellate_rev_cloud_draft(
         return false;
     }
     push_rev_cloud_path(out, pts, chord_len, closed, None).0
+}
+
+fn closest_points_seg_seg(
+    p0: [f64; 2],
+    p1: [f64; 2],
+    q0: [f64; 2],
+    q1: [f64; 2],
+) -> ([f64; 2], [f64; 2], f64) {
+    let d1 = [p1[0] - p0[0], p1[1] - p0[1]];
+    let d2 = [q1[0] - q0[0], q1[1] - q0[1]];
+    let r = [p0[0] - q0[0], p0[1] - q0[1]];
+    let a = d1[0] * d1[0] + d1[1] * d1[1];
+    let e = d2[0] * d2[0] + d2[1] * d2[1];
+    let f = d2[0] * r[0] + d2[1] * r[1];
+
+    let (s, t) = if a <= EPS * EPS && e <= EPS * EPS {
+        (0.0, 0.0)
+    } else if a <= EPS * EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1[0] * r[0] + d1[1] * r[1];
+        if e <= EPS * EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1[0] * d2[0] + d1[1] * d2[1];
+            let denom = a * e - b * b;
+            let mut s_val = if denom.abs() > EPS * EPS * a * e {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                // Parallel segments: project midpoint of Q onto P and clamp to overlap interval,
+                // biasing toward midpoint s = 0.5 of P (text box edge center) for crisp centered leaders.
+                let s_q0 = ((q0[0] - p0[0]) * d1[0] + (q0[1] - p0[1]) * d1[1]) / a;
+                let s_q1 = ((q1[0] - p0[0]) * d1[0] + (q1[1] - p0[1]) * d1[1]) / a;
+                let lo = s_q0.min(s_q1).clamp(0.0, 1.0);
+                let hi = s_q0.max(s_q1).clamp(0.0, 1.0);
+                0.5_f64.max(lo).min(hi)
+            };
+            let mut t_val = (b * s_val + f) / e;
+            if t_val < 0.0 {
+                t_val = 0.0;
+                s_val = (-c / a).clamp(0.0, 1.0);
+            } else if t_val > 1.0 {
+                t_val = 1.0;
+                s_val = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s_val, t_val)
+        }
+    };
+
+    let cp = [p0[0] + d1[0] * s, p0[1] + d1[1] * s];
+    let cq = [q0[0] + d2[0] * t, q0[1] + d2[1] * t];
+    (cp, cq, dist_pt(cp, cq))
+}
+
+fn closest_box_edge_to_lines(
+    min_x: f64,
+    min_y: f64,
+    max_x: f64,
+    max_y: f64,
+    lines: &[f64],
+) -> Option<([f64; 2], [f64; 2], f64)> {
+    if lines.len() < 4 {
+        return None;
+    }
+    let edges = [
+        ([min_x, min_y], [max_x, min_y]), // bottom
+        ([max_x, min_y], [max_x, max_y]), // right
+        ([max_x, max_y], [min_x, max_y]), // top
+        ([min_x, max_y], [min_x, min_y]), // left
+    ];
+    let tb_center = [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)];
+    let mut best: Option<([f64; 2], [f64; 2], f64, f64)> = None;
+    for &(e0, e1) in &edges {
+        for seg in lines.as_chunks::<4>().0 {
+            let q0 = [seg[0], seg[1]];
+            let q1 = [seg[2], seg[3]];
+            let (cp, cq, d) = closest_points_seg_seg(e0, e1, q0, q1);
+            let tie_d = dist_pt(cp, tb_center);
+            let replace = match best {
+                None => true,
+                Some((_, _, bd, btie)) => {
+                    d + 1.0e-6 < bd || ((d - bd).abs() <= 1.0e-6 && tie_d < btie)
+                }
+            };
+            if replace {
+                best = Some((cp, cq, d, tie_d));
+            }
+        }
+    }
+    best.map(|(cp, cq, d, _)| (cp, cq, d))
 }
 
 fn closest_point_on_polygon_perimeter(pts: &[[f64; 2]], target: [f64; 2]) -> [f64; 2] {
@@ -1057,22 +1169,161 @@ pub fn tessellate_markup(kind: MarkupKind, params: &[f64], out: &mut MarkupTesse
             true
         }
         MarkupKind::RevCloudPoly => {
-            if params.len() < 7 {
+            if params.len() < 5 {
                 return false;
             }
+            let closed = params[0] >= 0.0;
             let chord_len = params[0].abs();
             let pts = read_points_from(params, 1);
-            if pts.len() < 3 {
+            if (closed && pts.len() < 3) || (!closed && pts.len() < 2) {
                 return false;
             }
-            if !push_rev_cloud_path(out, &pts, chord_len, true, None).0 {
+            if !push_rev_cloud_path(out, &pts, chord_len, closed, None).0 {
                 out.clear();
                 return false;
             }
-            push_vertex_grips_with_move(out, &pts);
+            if pts.len() <= 12 {
+                push_vertex_grips_with_move(out, &pts);
+            } else {
+                push_bbox_move_grips(out, &pts);
+            }
             true
         }
         MarkupKind::RevCloudLeader => {
+            // Extended v2 even-length layout (>= 12):
+            // [chord_len, arrow_size, shape_code, border_code, tb_x0, tb_y0, tb_x1, tb_y1, ...region]
+            // shape_code: 1=rect-cloud, 2=freehand-cloud(closed), 3=freehand-cloud(open), 4=rect, 5=ellipse, 6=circle
+            if params.len() >= 12 && params.len().is_multiple_of(2) {
+                let chord_len = params[0].abs();
+                let arrow_size = params[1].abs();
+                let shape_code = params[2].round() as i32;
+                let tb_min_x = params[4].min(params[6]);
+                let tb_min_y = params[5].min(params[7]);
+                let tb_max_x = params[4].max(params[6]);
+                let tb_max_y = params[5].max(params[7]);
+                let tb_cx = 0.5 * (tb_min_x + tb_max_x);
+                let tb_cy = 0.5 * (tb_min_y + tb_max_y);
+
+                let region_ok = match shape_code {
+                    1 | 4 => {
+                        if params.len() < 12 {
+                            false
+                        } else {
+                            let min_x = params[8].min(params[10]);
+                            let min_y = params[9].min(params[11]);
+                            let max_x = params[8].max(params[10]);
+                            let max_y = params[9].max(params[11]);
+                            if (max_x - min_x) <= EPS || (max_y - min_y) <= EPS {
+                                false
+                            } else if shape_code == 1 {
+                                let corners = [
+                                    [min_x, min_y],
+                                    [max_x, min_y],
+                                    [max_x, max_y],
+                                    [min_x, max_y],
+                                ];
+                                push_rev_cloud_path(out, &corners, chord_len, true, None).0
+                            } else {
+                                push_rect_edges(out, min_x, min_y, max_x, max_y);
+                                true
+                            }
+                        }
+                    }
+                    2 | 3 => {
+                        let closed = shape_code == 2;
+                        let pts = read_points_from(params, 8);
+                        if (closed && pts.len() < 3) || (!closed && pts.len() < 2) {
+                            false
+                        } else {
+                            push_rev_cloud_path(out, &pts, chord_len, closed, None).0
+                        }
+                    }
+                    5 | 6 => {
+                        if params.len() < 12 {
+                            false
+                        } else {
+                            let cx = params[8];
+                            let cy = params[9];
+                            let rx = params[10].abs();
+                            let ry = if shape_code == 6 {
+                                rx
+                            } else {
+                                params[11].abs()
+                            };
+                            if rx <= EPS || ry <= EPS {
+                                false
+                            } else {
+                                push_ellipse_loop(out, cx, cy, rx, ry, 48);
+                                true
+                            }
+                        }
+                    }
+                    _ => false,
+                };
+                if !region_ok {
+                    out.clear();
+                    return false;
+                }
+
+                // Single-segment straight arrow leader from nearest point on the 4 edges of the
+                // text box rectangle to the nearest point on the rendered region boundary curve.
+                if let Some((p_box, p_region, d)) =
+                    closest_box_edge_to_lines(tb_min_x, tb_min_y, tb_max_x, tb_max_y, &out.lines)
+                {
+                    if d > EPS {
+                        out.push_line(p_box, p_region);
+                        push_arrowhead(out, p_region, p_box, arrow_size);
+                    }
+                }
+
+                // Grips by shape_code; last grip is always text box center Move/Vertex handle.
+                match shape_code {
+                    1 | 4 => {
+                        let min_x = params[8].min(params[10]);
+                        let min_y = params[9].min(params[11]);
+                        let max_x = params[8].max(params[10]);
+                        let max_y = params[9].max(params[11]);
+                        out.push_grip(0, [min_x, min_y], GripKind::CornerResize);
+                        out.push_grip(1, [max_x, min_y], GripKind::CornerResize);
+                        out.push_grip(2, [max_x, max_y], GripKind::CornerResize);
+                        out.push_grip(3, [min_x, max_y], GripKind::CornerResize);
+                        out.push_grip(
+                            4,
+                            [0.5 * (min_x + max_x), 0.5 * (min_y + max_y)],
+                            GripKind::Move,
+                        );
+                        out.push_grip(5, [tb_cx, tb_cy], GripKind::Vertex);
+                    }
+                    5 | 6 => {
+                        let cx = params[8];
+                        let cy = params[9];
+                        let rx = params[10].abs();
+                        let ry = if shape_code == 6 {
+                            rx
+                        } else {
+                            params[11].abs()
+                        };
+                        out.push_grip(0, [cx, cy], GripKind::Move);
+                        out.push_grip(1, [cx + rx, cy], GripKind::Radius);
+                        out.push_grip(2, [cx, cy + ry], GripKind::Radius);
+                        out.push_grip(3, [cx - rx, cy], GripKind::Radius);
+                        out.push_grip(4, [cx, cy - ry], GripKind::Radius);
+                        out.push_grip(5, [tb_cx, tb_cy], GripKind::Vertex);
+                    }
+                    _ => {
+                        let pts = read_points_from(params, 8);
+                        if pts.len() <= 12 {
+                            push_vertex_grips_with_move(out, &pts);
+                            out.push_grip((pts.len() + 1) as u32, [tb_cx, tb_cy], GripKind::Vertex);
+                        } else {
+                            push_bbox_move_grips(out, &pts);
+                            out.push_grip(5, [tb_cx, tb_cy], GripKind::Vertex);
+                        }
+                    }
+                }
+                return true;
+            }
+
             let is_rect = params.len() == 9;
             let is_poly = params.len() >= 11 && (params.len() - 5).is_multiple_of(2);
             if !is_rect && !is_poly {
@@ -1393,6 +1644,37 @@ pub fn hit_test_markup(
         }
     }
 
+    // 2a. Check v2 RevCloudLeader text box interior so users can click the review text box directly.
+    if kind == MarkupKind::RevCloudLeader && params.len() >= 12 && params.len().is_multiple_of(2) {
+        let bx0 = params[4].min(params[6]);
+        let bx1 = params[4].max(params[6]);
+        let by0 = params[5].min(params[7]);
+        let by1 = params[5].max(params[7]);
+        if (bx1 - bx0) > EPS
+            && (by1 - by0) > EPS
+            && point[0] >= bx0 - tol
+            && point[0] <= bx1 + tol
+            && point[1] >= by0 - tol
+            && point[1] <= by1 + tol
+        {
+            let dx = if point[0] < bx0 {
+                bx0 - point[0]
+            } else if point[0] > bx1 {
+                point[0] - bx1
+            } else {
+                0.0
+            };
+            let dy = if point[1] < by0 {
+                by0 - point[1]
+            } else if point[1] > by1 {
+                point[1] - by1
+            } else {
+                0.0
+            };
+            return Some(MarkupHit::Body { dist: dx.hypot(dy) });
+        }
+    }
+
     // 2b. Check photo-pin teardrop interior (circular head + lower pointer cone).
     if kind == MarkupKind::PhotoPin && params.len() >= 3 {
         let ax = params[0];
@@ -1526,8 +1808,138 @@ pub fn apply_grip_drag(
             out[3] = r[2];
             out[4] = r[3];
         }
-        MarkupKind::RevCloudPoly if out.len() >= 7 => {
-            apply_poly_vertex_drag(&mut out, 1, grip_id, target);
+        MarkupKind::RevCloudPoly if out.len() >= 5 => {
+            let n = (out.len() - 1) / 2;
+            if n <= 12 {
+                apply_poly_vertex_drag(&mut out, 1, grip_id, target);
+            } else {
+                apply_stroke_bbox_drag(&mut out, 1, grip_id, target);
+            }
+        }
+        MarkupKind::RevCloudLeader if out.len() >= 12 && out.len().is_multiple_of(2) => {
+            let shape_code = out[2].round() as i32;
+            let shift_tb = |buf: &mut [f64], dx: f64, dy: f64| {
+                buf[4] += dx;
+                buf[5] += dy;
+                buf[6] += dx;
+                buf[7] += dy;
+            };
+            let move_tb_center = |buf: &mut [f64], tgt: [f64; 2]| {
+                let dx = tgt[0] - 0.5 * (buf[4] + buf[6]);
+                let dy = tgt[1] - 0.5 * (buf[5] + buf[7]);
+                shift_tb(buf, dx, dy);
+            };
+            match shape_code {
+                1 | 4 => {
+                    let min_x = out[8].min(out[10]);
+                    let min_y = out[9].min(out[11]);
+                    let max_x = out[8].max(out[10]);
+                    let max_y = out[9].max(out[11]);
+                    match grip_id {
+                        0..=3 => {
+                            let r =
+                                apply_rect_8way_drag(min_x, min_y, max_x, max_y, grip_id, target);
+                            out[8] = r[0];
+                            out[9] = r[1];
+                            out[10] = r[2];
+                            out[11] = r[3];
+                        }
+                        4 => {
+                            let dx = target[0] - 0.5 * (min_x + max_x);
+                            let dy = target[1] - 0.5 * (min_y + max_y);
+                            out[8] += dx;
+                            out[9] += dy;
+                            out[10] += dx;
+                            out[11] += dy;
+                            shift_tb(&mut out, dx, dy);
+                        }
+                        5 => move_tb_center(&mut out, target),
+                        _ => {}
+                    }
+                }
+                5 | 6 => match grip_id {
+                    0 => {
+                        let dx = target[0] - out[8];
+                        let dy = target[1] - out[9];
+                        out[8] = target[0];
+                        out[9] = target[1];
+                        shift_tb(&mut out, dx, dy);
+                    }
+                    1 | 3 => {
+                        let r = if shape_code == 6 {
+                            dist_pt([out[8], out[9]], target).max(1.0e-6)
+                        } else {
+                            (target[0] - out[8]).abs().max(1.0e-6)
+                        };
+                        out[10] = r;
+                        if shape_code == 6 {
+                            out[11] = r;
+                        }
+                    }
+                    2 | 4 => {
+                        let r = if shape_code == 6 {
+                            dist_pt([out[8], out[9]], target).max(1.0e-6)
+                        } else {
+                            (target[1] - out[9]).abs().max(1.0e-6)
+                        };
+                        if shape_code == 6 {
+                            out[10] = r;
+                        }
+                        out[11] = r;
+                    }
+                    5 => move_tb_center(&mut out, target),
+                    _ => {}
+                },
+                2 | 3 => {
+                    let n = (out.len() - 8) / 2;
+                    let gid = grip_id as usize;
+                    if n <= 12 {
+                        if gid < n {
+                            out[8 + gid * 2] = target[0];
+                            out[8 + gid * 2 + 1] = target[1];
+                        } else if gid == n && n > 0 {
+                            let mut sx = 0.0;
+                            let mut sy = 0.0;
+                            for i in 0..n {
+                                sx += out[8 + i * 2];
+                                sy += out[8 + i * 2 + 1];
+                            }
+                            let dx = target[0] - sx / (n as f64);
+                            let dy = target[1] - sy / (n as f64);
+                            for i in 0..n {
+                                out[8 + i * 2] += dx;
+                                out[8 + i * 2 + 1] += dy;
+                            }
+                            shift_tb(&mut out, dx, dy);
+                        } else if gid == n + 1 {
+                            move_tb_center(&mut out, target);
+                        }
+                    } else if gid == 5 {
+                        move_tb_center(&mut out, target);
+                    } else if gid == 4 && n > 0 {
+                        let mut min_x = f64::INFINITY;
+                        let mut min_y = f64::INFINITY;
+                        let mut max_x = f64::NEG_INFINITY;
+                        let mut max_y = f64::NEG_INFINITY;
+                        for i in 0..n {
+                            min_x = min_x.min(out[8 + i * 2]);
+                            min_y = min_y.min(out[8 + i * 2 + 1]);
+                            max_x = max_x.max(out[8 + i * 2]);
+                            max_y = max_y.max(out[8 + i * 2 + 1]);
+                        }
+                        let dx = target[0] - 0.5 * (min_x + max_x);
+                        let dy = target[1] - 0.5 * (min_y + max_y);
+                        for i in 0..n {
+                            out[8 + i * 2] += dx;
+                            out[8 + i * 2 + 1] += dy;
+                        }
+                        shift_tb(&mut out, dx, dy);
+                    } else {
+                        apply_stroke_bbox_drag(&mut out, 8, grip_id, target);
+                    }
+                }
+                _ => {}
+            }
         }
         MarkupKind::RevCloudLeader if out.len() == 9 => {
             let min_x = out[3].min(out[5]);
@@ -2081,6 +2493,227 @@ mod tests {
         assert!(
             min_y_cw < oy - 0.001,
             "CW geodetic cloud must normalize CCW and bulge outward (min_y={min_y_cw}, oy={oy})"
+        );
+    }
+
+    #[test]
+    fn open_rev_cloud_poly_bulges_outward_cw_and_ccw_without_closing_chord() {
+        // CW arch: (0,0) -> (10,10) -> (20,0) and CCW reverse: (20,0) -> (10,10) -> (0,0)
+        // Both open clouds (params[0] = -4.0) must bulge OUTWARD (above the arch, max_y > 10.5)
+        // and must NOT emit a closing edge along y = 0 between (0,0) and (20,0).
+        let cw_open = [-4.0, 0.0, 0.0, 10.0, 10.0, 20.0, 0.0];
+        let ccw_open = [-4.0, 20.0, 0.0, 10.0, 10.0, 0.0, 0.0];
+        let mut t_cw = MarkupTessellation::default();
+        let mut t_ccw = MarkupTessellation::default();
+        assert!(tessellate_markup(
+            MarkupKind::RevCloudPoly,
+            &cw_open,
+            &mut t_cw
+        ));
+        assert!(tessellate_markup(
+            MarkupKind::RevCloudPoly,
+            &ccw_open,
+            &mut t_ccw
+        ));
+
+        let min_y_cw = t_cw
+            .lines
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|s| s[1].min(s[3]))
+            .fold(f64::INFINITY, f64::min);
+        let min_y_ccw = t_ccw
+            .lines
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|s| s[1].min(s[3]))
+            .fold(f64::INFINITY, f64::min);
+        let outward_clearance = |tess: &MarkupTessellation| -> f64 {
+            tess.lines
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|s| [[s[0], s[1]], [s[2], s[3]]])
+                .filter(|p| p[0] >= 1.0 && p[0] <= 9.0)
+                .map(|p| p[1] - p[0])
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let cw_out = outward_clearance(&t_cw);
+        let ccw_out = outward_clearance(&t_ccw);
+        assert!(
+            cw_out > 0.4,
+            "CW open cloud must bulge outward above left leg y=x, got max(y-x)={cw_out}"
+        );
+        assert!(
+            ccw_out > 0.4,
+            "CCW open cloud must bulge outward above left leg y=x, got max(y-x)={ccw_out}"
+        );
+        // No closing chord below y=0 (at y=0 midpoint x=10, hit-test must miss)
+        assert!(
+            min_y_cw >= -0.05,
+            "Open cloud must not close back along bottom chord, got min_y={min_y_cw}"
+        );
+        assert!(
+            min_y_ccw >= -0.05,
+            "Open cloud must not close back along bottom chord, got min_y={min_y_ccw}"
+        );
+        assert_eq!(
+            hit_test_markup(MarkupKind::RevCloudPoly, &cw_open, [10.0, 0.0], 0.5),
+            None,
+            "Open cloud must not hit on unclosed bottom chord"
+        );
+
+        // 2-vertex open cloud (params.len() == 5) is valid, hit-testable, and draggable while keeping negative chord_len
+        let two_pt = [-4.0, 0.0, 0.0, 20.0, 0.0];
+        let mut t2 = MarkupTessellation::default();
+        assert!(tessellate_markup(
+            MarkupKind::RevCloudPoly,
+            &two_pt,
+            &mut t2
+        ));
+        assert!(!t2.lines.is_empty());
+        assert_eq!(t2.grips.len(), 3 * 4); // 2 vertices + 1 move grip
+        assert!(matches!(
+            hit_test_markup(MarkupKind::RevCloudPoly, &two_pt, [0.1, 0.0], 0.5),
+            Some(MarkupHit::Grip { grip_id: 0, .. })
+        ));
+        let dragged = apply_grip_drag(MarkupKind::RevCloudPoly, &two_pt, 1, [30.0, 5.0]);
+        assert_eq!(dragged, vec![-4.0, 0.0, 0.0, 30.0, 5.0]);
+    }
+
+    #[test]
+    fn rev_cloud_leader_v2_supports_all_5_shapes_and_4_edge_nearest_boundary_leader() {
+        // v2 even-length header: [chord_len, arrow_size, shape_code, border_code, tb_x0, tb_y0, tb_x1, tb_y1, ...region]
+        // shape_code: 1=rect-cloud, 2=freehand-cloud(closed), 3=freehand-cloud(open), 4=rect, 5=ellipse, 6=circle
+        let shapes: Vec<(&str, Vec<f64>)> = vec![
+            (
+                "rect-cloud",
+                vec![
+                    4.0, 2.0, 1.0, 0.0, 30.0, 4.0, 46.0, 12.0, 0.0, 0.0, 20.0, 16.0,
+                ],
+            ),
+            (
+                "freehand-cloud-closed",
+                vec![
+                    4.0, 2.0, 2.0, 0.0, 30.0, 4.0, 46.0, 12.0, 0.0, 0.0, 20.0, 0.0, 20.0, 16.0,
+                    0.0, 16.0,
+                ],
+            ),
+            (
+                "freehand-cloud-open",
+                vec![
+                    4.0, 2.0, 3.0, 1.0, 30.0, 4.0, 46.0, 12.0, 0.0, 0.0, 10.0, 14.0, 20.0, 0.0,
+                ],
+            ),
+            (
+                "rect",
+                vec![
+                    4.0, 2.0, 4.0, 0.0, 30.0, 4.0, 46.0, 12.0, 0.0, 0.0, 20.0, 16.0,
+                ],
+            ),
+            (
+                "ellipse",
+                vec![
+                    4.0, 2.0, 5.0, 2.0, 30.0, 4.0, 46.0, 12.0, 10.0, 8.0, 10.0, 8.0,
+                ],
+            ),
+            (
+                "circle",
+                vec![
+                    4.0, 2.0, 6.0, 0.0, 30.0, 4.0, 46.0, 12.0, 10.0, 8.0, 8.0, 8.0,
+                ],
+            ),
+        ];
+
+        for (label, params) in &shapes {
+            let mut out = MarkupTessellation::default();
+            assert!(
+                tessellate_markup(MarkupKind::RevCloudLeader, params, &mut out),
+                "Failed to tessellate v2 RevCloudLeader shape {label}"
+            );
+            assert!(
+                out.lines.len() >= 5 * 4,
+                "Shape {label} must emit region + leader"
+            );
+            assert_eq!(
+                out.fills.len(),
+                6,
+                "Shape {label} must emit single arrowhead"
+            );
+            assert!(
+                out.grips.len() >= 5 * 4,
+                "Shape {label} must emit region + text box grips"
+            );
+
+            // Last emitted line segment is the single-segment leader: [p_box_x, p_box_y, p_region_x, p_region_y]
+            let n = out.lines.len();
+            let leader = &out.lines[n - 4..n];
+            let p_box = [leader[0], leader[1]];
+            let p_region = [leader[2], leader[3]];
+            // Text box is [30, 4]..[46, 12] to the RIGHT of region [0..20, 0..16], so p_box must lie on its LEFT edge x == 30!
+            assert!(
+                (p_box[0] - 30.0).abs() < 1e-6 && p_box[1] >= 4.0 - 1e-6 && p_box[1] <= 12.0 + 1e-6,
+                "Shape {label}: expected p_box on LEFT edge x=30 of text box, got {p_box:?}"
+            );
+            assert!(
+                p_region[0] < 24.0 && p_region[0] > 15.0,
+                "Shape {label}: expected p_region near right boundary of region, got {p_region:?}"
+            );
+
+            // Off-center text box interior hits Body; text box center hits last grip
+            assert_eq!(
+                hit_test_markup(MarkupKind::RevCloudLeader, params, [33.0, 6.0], 0.5),
+                Some(MarkupHit::Body { dist: 0.0 }),
+                "Shape {label}: text box interior must hit Body"
+            );
+            assert!(
+                matches!(
+                    hit_test_markup(MarkupKind::RevCloudLeader, params, [38.0, 8.0], 0.5),
+                    Some(MarkupHit::Grip { .. })
+                ),
+                "Shape {label}: text box center must hit move/vertex grip"
+            );
+        }
+
+        // Verify all 4 cardinal positions (TOP, BOTTOM, LEFT, RIGHT) around rect [0..20, 0..16]
+        let cardinal_cases = [
+            // (name, tb_x0, tb_y0, tb_x1, tb_y1, expected_box_edge_x_opt, expected_box_edge_y_opt)
+            ("top", 4.0, 26.0, 16.0, 32.0, None, Some(26.0)), // bottom edge of text box y=26
+            ("bottom", 4.0, -16.0, 16.0, -10.0, None, Some(-10.0)), // top edge of text box y=-10
+            ("left", -24.0, 4.0, -10.0, 12.0, Some(-10.0), None), // right edge of text box x=-10
+            ("right", 30.0, 4.0, 44.0, 12.0, Some(30.0), None), // left edge of text box x=30
+        ];
+        for (dir, bx0, by0, bx1, by1, exp_x, exp_y) in cardinal_cases {
+            let p = [4.0, 2.0, 4.0, 0.0, bx0, by0, bx1, by1, 0.0, 0.0, 20.0, 16.0];
+            let mut out = MarkupTessellation::default();
+            assert!(tessellate_markup(MarkupKind::RevCloudLeader, &p, &mut out));
+            let n = out.lines.len();
+            let p_box = [out.lines[n - 4], out.lines[n - 3]];
+            if let Some(ex) = exp_x {
+                assert!(
+                    (p_box[0] - ex).abs() < 1e-6,
+                    "Direction {dir}: expected p_box.x == {ex}, got {p_box:?}"
+                );
+            }
+            if let Some(ey) = exp_y {
+                assert!(
+                    (p_box[1] - ey).abs() < 1e-6,
+                    "Direction {dir}: expected p_box.y == {ey}, got {p_box:?}"
+                );
+            }
+        }
+
+        // Grip drag on text box center (last grip) translates ONLY text box; center move grip translates both.
+        let rect_v2 = [
+            4.0, 2.0, 4.0, 0.0, 30.0, 4.0, 46.0, 12.0, 0.0, 0.0, 20.0, 16.0,
+        ];
+        let moved_tb = apply_grip_drag(MarkupKind::RevCloudLeader, &rect_v2, 5, [50.0, 20.0]);
+        // Center shifted from (38, 8) to (50, 20) -> dx=+12, dy=+12; region unchanged [0,0,20,16]
+        assert_eq!(
+            &moved_tb[4..12],
+            &[42.0, 16.0, 58.0, 24.0, 0.0, 0.0, 20.0, 16.0]
         );
     }
 }

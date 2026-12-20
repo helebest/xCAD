@@ -12,7 +12,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
 import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
-import MarkupModePanel from './components/MarkupModePanel.vue';
+import MarkupListPanel from './components/MarkupListPanel.vue';
+import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
 import MeasureToolSubPanel from './components/MeasureToolSubPanel.vue';
 import SnapSettingsPanel from './components/SnapSettingsPanel.vue';
@@ -320,26 +321,44 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
     });
   });
 
-  describe('MarkupModePanel.vue', () => {
-    it('integrates markup tools, 6 >=24px semantic color swatches, hide/clear, and workflow list with 全部/待处理/已解决 filter', async () => {
+  describe('MarkupToolSubPanel.vue & MarkupListPanel.vue', () => {
+    it('renders 8 semantic color swatches, 4 stroke widths, 3x4 grid, hide/show toggle, and streamlined MarkupListPanel with 全部/待处理/已解决 filter', async () => {
       const client = createStubClient();
       const cache = new SnapshotBlobLruCache(4);
-      const wrapper = mount(MarkupModePanel, {
+      const subWrapper = mount(MarkupToolSubPanel, {
         props: {
           open: true,
           activeKind: 'rect',
           activeColor: 'red',
-          textBordered: false,
+          activeLineWidth: 2,
           stampPickerOpen: false,
           stampPreset: 'approved',
           stampCustomTitle: '',
           stampCustomAuthor: '',
           stampCustomDate: '',
           markupsVisible: true,
-          hasSelection: false,
-          canDeleteSelected: false,
+          ledgerOpen: false,
+          itemCount: 0,
           canUndo: false,
           canRedo: false,
+          reviewerRole: 'reviewer',
+        },
+      });
+
+      expect(subWrapper.get('[data-testid="markup-tool-subpanel"]').element.tagName).toBe('ASIDE');
+      for (const c of ['red', 'amber', 'yellow', 'emerald', 'cyan', 'blue', 'violet', 'contrast']) {
+        const swatch = subWrapper.get(`[data-testid="markup-color-${c}"]`);
+        expect(swatch.classes().join(' ')).toContain('w-6');
+        expect(swatch.classes().join(' ')).toContain('h-6');
+      }
+
+      await subWrapper.get('[data-testid="btn-markup-toggle-visible"]').trigger('click');
+      expect(subWrapper.emitted('toggleVisible')).toHaveLength(1);
+      subWrapper.unmount();
+
+      const listWrapper = mount(MarkupListPanel, {
+        props: {
+          open: true,
           items: [],
           selectedId: null,
           reviewerRole: 'reviewer',
@@ -350,22 +369,11 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           activeRevNo: 1,
         },
       });
+      expect(listWrapper.find('[data-testid="markup-quick-filter-all"]').exists()).toBe(true);
+      expect(listWrapper.find('[data-testid="markup-quick-filter-open"]').exists()).toBe(true);
+      expect(listWrapper.find('[data-testid="markup-quick-filter-resolved"]').exists()).toBe(true);
 
-      expect(wrapper.get('[data-testid="markup-mode-panel"]').element.tagName).toBe('ASIDE');
-      for (const c of ['red', 'amber', 'emerald', 'cyan', 'blue', 'violet']) {
-        const swatch = wrapper.get(`[data-testid="markup-color-${c}"]`);
-        expect(swatch.classes().join(' ')).toContain('min-w-6');
-        expect(swatch.classes().join(' ')).toContain('min-h-6');
-      }
-
-      expect(wrapper.find('[data-testid="markup-quick-filter-all"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="markup-quick-filter-open"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="markup-quick-filter-resolved"]').exists()).toBe(true);
-
-      await wrapper.get('[data-testid="btn-markup-toggle-visible"]').trigger('click');
-      expect(wrapper.emitted('toggleVisible')).toHaveLength(1);
-
-      wrapper.unmount();
+      listWrapper.unmount();
       cache.dispose();
       client.dispose();
     });
@@ -515,15 +523,15 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
 
-      // 6. Open MarkupModePanel -> exits Measure cleanly
+      // 6. Open MarkupToolSubPanel -> exits Measure cleanly
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
-      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
 
-      // Escape closes active panel cleanly
+      // Escape exits Markup mode cleanly
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
       await wrapper.vm.$nextTick();
-      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
 
       // Switching to 图纸库 hides active panel
       await wrapper.get('[data-testid="btn-display-settings"]').trigger('click');
@@ -705,21 +713,43 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         status: 'closed' as const,
       };
 
-      const wrapper = mount(MarkupModePanel, {
+      const subWrapper = mount(MarkupToolSubPanel, {
         props: {
           open: true,
-          activeKind: 'circle',
+          activeKind: 'rect',
           activeColor: 'red',
-          textBordered: false,
+          activeLineWidth: 2,
           stampPickerOpen: false,
           stampPreset: 'approved',
           stampCustomTitle: '审图复核',
           stampCustomAuthor: '审图员',
           stampCustomDate: '2026-12-13',
           markupsVisible: true,
-          hasSelection: false,
+          ledgerOpen: false,
+          itemCount: 2,
           canUndo: false,
           canRedo: false,
+          reviewerRole: 'viewer',
+        },
+      });
+
+      // Shielded 更多图形 drawer is omitted from Stitch 3x4 sub-panel
+      expect(subWrapper.find('[data-testid="btn-markup-more-tools"]').exists()).toBe(false);
+
+      // Collapse button emits collapse without closing markup mode; hiding sub-panel closes stampPickerOpen
+      await subWrapper.setProps({ stampPickerOpen: true });
+      expect(subWrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
+        'max-w-full',
+      );
+      await subWrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
+      expect(subWrapper.emitted('collapse')).toHaveLength(1);
+      await subWrapper.setProps({ open: false, stampPickerOpen: true });
+      expect(subWrapper.emitted('update:stampPickerOpen')?.at(-1)).toEqual([false]);
+      subWrapper.unmount();
+
+      const wrapper = mount(MarkupListPanel, {
+        props: {
+          open: true,
           items: [openItem, closedItem],
           selectedId: 'ann-open-1',
           reviewerRole: 'viewer',
@@ -736,16 +766,8 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         (wrapper.get('[data-testid="btn-markup-clear-all"]').element as HTMLButtonElement).disabled,
       ).toBe(true);
 
-      // Extra-tools tray starts open for activeKind='circle' and CAN be manually collapsed
-      expect(wrapper.get('[data-testid="btn-markup-more-tools"]').attributes('aria-pressed')).toBe(
-        'true',
-      );
-      await wrapper.get('[data-testid="btn-markup-more-tools"]').trigger('click');
-      expect(wrapper.get('[data-testid="btn-markup-more-tools"]').attributes('aria-pressed')).toBe(
-        'false',
-      );
-
-      // Sync stacked status filters: select 'closed' -> quick filter syncs to 'resolved'; click '全部' -> resets 'closed' to 'all'
+      // Advanced filter drawer toggles open cleanly & syncs with 全部 / 待处理 / 已解决
+      await wrapper.get('[data-testid="btn-markup-toggle-filters"]').trigger('click');
       await wrapper.get('[data-testid="markup-filter-status"]').setValue('closed');
       await wrapper.vm.$nextTick();
       expect(
@@ -784,27 +806,10 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(wrapper.find('[data-testid="markup-list-row-ann-open-1"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="markup-list-row-ann-closed-1"]').exists()).toBe(false);
 
-      // Collapse button hides body without emitting close, closes stampPickerOpen, and clamps width on <=640px screens
-      expect(wrapper.get('[data-testid="markup-mode-panel"]').classes().join(' ')).toContain(
+      // Narrow-screen width clamp preserved on MarkupListPanel
+      expect(wrapper.get('[data-testid="markup-list-panel"]').classes().join(' ')).toContain(
         'max-[640px]:max-w-[calc(100vw-88px)]',
       );
-      await wrapper.setProps({ stampPickerOpen: true });
-      expect(wrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
-        'max-w-full',
-      );
-      const collapseBtn = wrapper.get('[data-testid="btn-markup-collapse"]');
-      expect(collapseBtn.attributes('aria-expanded')).toBe('true');
-      await collapseBtn.trigger('click');
-      expect(collapseBtn.attributes('aria-expanded')).toBe('false');
-      expect(wrapper.emitted('close')).toBeUndefined();
-      expect(wrapper.emitted('update:stampPickerOpen')?.[0]).toEqual([false]);
-      await collapseBtn.trigger('click');
-      expect(collapseBtn.attributes('aria-expanded')).toBe('true');
-
-      // Hiding MarkupModePanel also closes stampPickerOpen
-      await wrapper.setProps({ open: false, stampPickerOpen: true });
-      expect(wrapper.emitted('update:stampPickerOpen')?.at(-1)).toEqual([false]);
-      await wrapper.setProps({ open: true, stampPickerOpen: false });
 
       // Hoisted replyDrafts value is rendered and edits emit update:replyDraft
       await wrapper.setProps({ reviewerRole: 'reviewer' });
@@ -854,18 +859,21 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         'true',
       );
 
-      // Enter Markup mode -> set detailed filters -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupModePanel restores with filters intact
+      // Enter Markup mode -> toggle right ledger ON -> set detailed filters -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupListPanel restores with filters intact
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
-      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
+      await wrapper.get('[data-testid="btn-markup-toggle-filters"]').trigger('click');
       await wrapper.get('[data-testid="markup-filter-severity"]').setValue('critical');
       await wrapper.get('[data-testid="markup-filter-assignee"]').setValue('张工');
       await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
       await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
       await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
       expect(
         (wrapper.get('[data-testid="markup-filter-severity"]').element as HTMLSelectElement).value,
       ).toBe('critical');

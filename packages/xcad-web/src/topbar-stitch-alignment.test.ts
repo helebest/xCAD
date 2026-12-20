@@ -6,10 +6,12 @@ import AppTopbar from './components/AppTopbar.vue';
 import CompareSubToolbar from './components/CompareSubToolbar.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import GridOverviewPanel from './components/GridOverviewPanel.vue';
-import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
+import MarkupListPanel from './components/MarkupListPanel.vue';
+import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
 import ReviewerIdentityCapsule from './components/ReviewerIdentityCapsule.vue';
 import RevisionHistoryPopover from './components/RevisionHistoryPopover.vue';
+import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { Button } from './components/ui/button';
 
 const baseIdentityProps = {
@@ -705,28 +707,47 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       );
       compare.unmount();
 
-      const markup = mount(MarkupSubToolbar, {
+      const markupSub = mount(MarkupToolSubPanel, {
         props: {
+          open: true,
           activeKind: 'text',
           activeColor: 'red',
-          textBordered: false,
+          activeLineWidth: 2,
           stampPickerOpen: false,
           stampPreset: 'approved',
           stampCustomTitle: '',
           stampCustomAuthor: '',
           stampCustomDate: '',
           markupsVisible: true,
-          hasSelection: false,
           canUndo: false,
           canRedo: false,
-          markupCount: 0,
+          itemCount: 0,
+          ledgerOpen: false,
           reviewerRole: 'reviewer',
         },
       });
-      expect(markup.get('[data-testid="markup-sub-toolbar-wrapper"]').classes()).toContain(
+      expect(markupSub.get('[data-testid="markup-tool-subpanel"]').attributes('class')).toContain(
+        'var(--xcad-topbar-offset,60px)',
+      );
+      markupSub.unmount();
+
+      const markupLedger = mount(MarkupListPanel, {
+        props: {
+          open: true,
+          items: [],
+          selectedId: null,
+          reviewerRole: 'reviewer',
+          reviewerSub: 'user-zhang',
+          client: new XCadClient({ baseUrl: 'http://localhost:8090' }),
+          snapshotCache: new SnapshotBlobLruCache(4),
+          activeDocId: 'doc-1',
+          activeRevNo: 1,
+        },
+      });
+      expect(markupLedger.get('[data-testid="markup-list-panel"]').classes()).toContain(
         'top-[var(--xcad-topbar-offset,60px)]',
       );
-      markup.unmount();
+      markupLedger.unmount();
 
       const measure = mount(MeasureLedgerPanel, {
         props: {

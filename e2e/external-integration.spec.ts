@@ -1348,12 +1348,11 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
     await page.goto(`${WEB_ORIGIN}/?docId=${encodeURIComponent(drawing.docId)}`);
     await page.waitForSelector('[data-testid="tool-markup"]', { timeout: 20_000 });
 
-    // Enter Markup Mode, verify plain text has NO bordered toggle button, then select 17th photo-pin tool
+    // Enter Markup Mode, verify plain text has NO bordered toggle button, then select photo-pin directly from 3x4 grid
     await page.click('[data-testid="tool-markup"]');
     await page.click('[data-testid="markup-tool-text"]');
     await expect(page.locator('[data-testid="markup-text-bordered"]')).toHaveCount(0);
-    await page.waitForSelector('[data-testid="btn-markup-more-tools"]');
-    await page.click('[data-testid="btn-markup-more-tools"]');
+    await expect(page.locator('[data-testid="btn-markup-more-tools"]')).toHaveCount(0);
     await page.click('[data-testid="markup-tool-photo-pin"]');
 
     // Click center of canvas to open non-blocking photo-pin composer
@@ -1372,7 +1371,10 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
     await page.click('[data-testid="btn-photo-pin-confirm"]');
     await expect(page.locator('[data-testid="photo-pin-composer"]')).toHaveCount(0);
 
-    // Verify thumbnail renders in MarkupListPanel and opens high-res lightbox on click
+    // Open decoupled 批注台账 and verify thumbnail renders in MarkupListPanel and opens high-res lightbox on click
+    if (!(await page.locator('[data-testid="markup-list-panel"]').isVisible())) {
+      await page.click('[data-testid="toggle-markup-ledger"]');
+    }
     const thumb = page.locator('[data-testid^="markup-photo-thumb-"]').first();
     await expect(thumb).toBeVisible({ timeout: 10_000 });
     await thumb.click();

@@ -227,9 +227,9 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
         { timeout: 5000 },
       );
 
-      // 2. Reviewer creates a revision cloud markup -> triggers POST /annotations + async vol=3 snapshot upload & PATCH
+      // 2. Reviewer creates a rectangle markup -> triggers POST /annotations + async vol=3 snapshot upload & PATCH
       await pageReviewer.keyboard.press('a');
-      await pageReviewer.getByTestId('markup-tool-rev-cloud-rect').click();
+      await pageReviewer.getByTestId('markup-tool-rect').click();
       const postAnnPromise = pageReviewer.waitForResponse(
         (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
       );
@@ -284,9 +284,12 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
         { timeout: 5000 },
       );
 
-      // 4. Designer opens MarkupListPanel via left-rail 批注 tool -> views authenticated vol=3 Blob snapshot, replies, and marks resolved
+      // 4. Designer opens MarkupListPanel (批注台账) via left-rail 批注 tool + toggle -> views authenticated vol=3 Blob snapshot, replies, and marks resolved
       if (!(await pageDesigner.getByTestId('markup-list-panel').isVisible())) {
-        await pageDesigner.getByTestId('tool-markup').click();
+        if (!(await pageDesigner.getByTestId('markup-tool-subpanel').isVisible())) {
+          await pageDesigner.getByTestId('tool-markup').click();
+        }
+        await pageDesigner.getByTestId('toggle-markup-ledger').click();
       }
       await expect(pageDesigner.getByTestId('markup-list-panel')).toBeVisible();
       await pageDesigner.getByTestId(`markup-row-focus-${createdAnn.annotationId}`).click();
@@ -320,9 +323,12 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
         'resolved',
       );
 
-      // Reviewer opens MarkupListPanel -> sees live reply & resolved status -> closes & reopens
+      // Reviewer opens MarkupListPanel (批注台账) -> sees live reply & resolved status -> closes & reopens
       if (!(await pageReviewer.getByTestId('markup-list-panel').isVisible())) {
-        await pageReviewer.getByTestId('tool-markup').click();
+        if (!(await pageReviewer.getByTestId('markup-tool-subpanel').isVisible())) {
+          await pageReviewer.getByTestId('tool-markup').click();
+        }
+        await pageReviewer.getByTestId('toggle-markup-ledger').click();
       }
       await pageReviewer.getByTestId(`markup-row-focus-${createdAnn.annotationId}`).click();
       await expect(pageReviewer.getByTestId(`markup-replies-${createdAnn.annotationId}`)).toContainText(
@@ -527,9 +533,12 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
 
     await expect(page.getByTestId('active-revision-badge')).toContainText('V2');
 
-    // Open MarkupListPanel -> verify moved, reshaped, missing_entity & multi-INSERT moved drift states
+    // Open MarkupListPanel (批注台账) -> verify moved, reshaped, missing_entity & multi-INSERT moved drift states
     if (!(await page.getByTestId('markup-list-panel').isVisible())) {
-      await page.getByTestId('tool-markup').click();
+      if (!(await page.getByTestId('markup-tool-subpanel').isVisible())) {
+        await page.getByTestId('tool-markup').click();
+      }
+      await page.getByTestId('toggle-markup-ledger').click();
     }
     await expect(page.getByTestId('markup-list-panel')).toBeVisible();
     await expect(page.getByTestId(`markup-drift-badge-${movedAnn.annotationId}`)).toContainText('已平移');

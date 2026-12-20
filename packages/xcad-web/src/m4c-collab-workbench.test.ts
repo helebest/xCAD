@@ -545,8 +545,10 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     // Left tool rail holds the complete 8 entries (OSnap lives exclusively in bottom capsule)
     expect(wrapper.findAll('[data-testid="left-tool-rail"] button').length).toBe(8);
 
-    // Open MarkupListPanel via left rail 批注 tool & select the annotation
+    // Open MarkupToolSubPanel via left rail 批注 tool, open decoupled 批注台账 & select the annotation
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
     await flushPromises();
     await wrapper.get('[data-testid="markup-row-focus-ann-conflict"]').trigger('click');
     await flushPromises();
@@ -671,6 +673,8 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     await flushPromises();
 
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
     await flushPromises();
     await wrapper.get('[data-testid="markup-row-focus-ann-reply-409"]').trigger('click');
     await flushPromises();
@@ -881,8 +885,10 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
     const initialListCalls = listAnnotations.mock.calls.length;
     expect(initialListCalls).toBeGreaterThanOrEqual(1);
 
-    // Open MarkupListPanel via left rail 批注 tool -> confirm annotation is loaded
+    // Open MarkupToolSubPanel via left rail 批注 tool & toggle decoupled 批注台账 -> confirm annotation is loaded
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    await flushPromises();
+    await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
     await flushPromises();
     expect(wrapper.find('[data-testid="markup-list-row-ann-keep-on-refresh"]').exists()).toBe(true);
 
@@ -1000,6 +1006,8 @@ describe('App.vue M4c workbench integration (left rail count 7, 409 conflict rec
       const wrapper = mount(App, { props: { client: stubClient } });
       await flushPromises();
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      await flushPromises();
+      await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
       await flushPromises();
       expect(wrapper.find('[data-testid="markup-list-row-ann-pre-clear"]').exists()).toBe(true);
 

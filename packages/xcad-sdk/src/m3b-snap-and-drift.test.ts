@@ -533,4 +533,62 @@ describe('M3b XCadViewer WasmSnapScene lifecycle & TileStreamer drift auto-reloa
       viewer.dispose();
     }
   });
+
+  it('enforces Paper Space unified sheet anchoring (viewportId = 0) while preserving entity handle OSnap across viewports', async () => {
+    const head = makeHead(0, 0);
+    head[55] = 1; // layoutKind = 1 (Paper Space)
+
+    // Layer 0 visible
+    const strBytes = new TextEncoder().encode('0');
+    const lyr0 = new Uint8Array(24);
+    const ldv = new DataView(lyr0.buffer);
+    ldv.setUint32(0, 0, true);
+    ldv.setUint32(4, 1, true);
+    ldv.setUint16(16, 0, true);
+    ldv.setUint16(18, LAYER_FLAG_VISIBLE, true);
+
+    // SEG0: segment from (10, 20) to (60, 20), entityIdx = 0, layer = 0
+    const seg0 = new Uint8Array(24);
+    const sdv = new DataView(seg0.buffer);
+    sdv.setFloat32(0, 10, true);
+    sdv.setFloat32(4, 20, true);
+    sdv.setFloat32(8, 60, true);
+    sdv.setFloat32(12, 20, true);
+    sdv.setUint32(16, 0, true); // entityIdx = 0
+    sdv.setUint16(20, 0, true); // layer 0
+
+    // ENT0: 32-byte record with non-zero handle 0x000000000000abcd and viewportId = 2
+    const ent0 = new Uint8Array(32);
+    const edv = new DataView(ent0.buffer);
+    edv.setBigUint64(0, 0xabcdn, true);
+    edv.setFloat32(8, 10, true);
+    edv.setFloat32(12, 20, true);
+    edv.setFloat32(16, 60, true);
+    edv.setFloat32(20, 20, true);
+    edv.setUint32(24, 0x12345678, true);
+    edv.setUint16(28, 0, true);
+    edv.setUint8(30, 1);
+    edv.setUint8(31, 2); // model-through-viewport id = 2
+
+    const { buffer } = await buildXcf(XCF_MODE_COMPACT, [
+      { tag: 'HEAD', payload: head },
+      { tag: 'STR0', payload: strBytes },
+      { tag: 'LYR0', payload: lyr0 },
+      { tag: 'SEG0', payload: seg0 },
+      { tag: 'ENT0', payload: ent0 },
+    ]);
+
+    const viewer = new XCadViewer(makeMockCanvas(), { disableWorker: true });
+    try {
+      await viewer.loadSceneBuffer('doc-paper:lay-paper', buffer);
+      const anchor = viewer.resolveMarkupAnchorAtWorld(10.2, 20.1, { radiusWorld: 2 });
+      expect(anchor.mode).toBe('entity');
+      expect(anchor.entityHandleHex).toBe('000000000000abcd');
+      expect(anchor.viewportId).toBe(0);
+      expect(anchor.anchorWcs[0]).toBeCloseTo(10, 5);
+      expect(anchor.anchorWcs[1]).toBeCloseTo(20, 5);
+    } finally {
+      viewer.dispose();
+    }
+  });
 });

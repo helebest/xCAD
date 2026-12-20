@@ -13,8 +13,8 @@ import BookmarkPanel from './components/BookmarkPanel.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
 import MarkupCanvasOverlay from './components/MarkupCanvasOverlay.vue';
 import MarkupListPanel from './components/MarkupListPanel.vue';
-import MarkupModePanel from './components/MarkupModePanel.vue';
-import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
+import MarkupSelectionCapsule from './components/MarkupSelectionCapsule.vue';
+import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { drawMarkupOverlay } from './markup-overlay';
 
@@ -52,35 +52,62 @@ function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = '
 }
 
 describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
-  it('renders all 17 MarkupKind tools (including photo-pin), omits text bordered toggle, 6 semantic colors, and StampPickerPopover', async () => {
-    const wrapper = mount(MarkupSubToolbar, {
+  it('renders the 11 canonical Stitch MarkupKind tools (including photo-pin) without 更多图形 drawer, omits text bordered toggle, 8 semantic colors, 4 stroke widths, and StampPickerPopover', async () => {
+    const wrapper = mount(MarkupToolSubPanel, {
       props: {
+        open: true,
         activeKind: 'text',
         activeColor: 'red',
-        textBordered: false,
+        activeLineWidth: 2,
         stampPickerOpen: false,
         stampPreset: 'approved',
         stampCustomTitle: '自定义审图',
         stampCustomAuthor: '审图员',
         stampCustomDate: '2026-12-01',
         markupsVisible: true,
-        hasSelection: false,
+        ledgerOpen: false,
+        itemCount: 0,
         canUndo: false,
         canRedo: false,
-        markupCount: 0,
         reviewerRole: 'reviewer',
-        hintText: '文字：点击画布放置文字批注',
       },
     });
 
-    for (const kind of MARKUP_KINDS) {
+    // Backend/SDK preserves all 17 MarkupKinds, while MarkupToolSubPanel exposes ONLY the 11 Stitch grid tools + Hide/Show (no 更多图形 drawer)
+    expect(MARKUP_KINDS.length).toBe(17);
+    expect(wrapper.find('[data-testid="btn-markup-more-tools"]').exists()).toBe(false);
+    for (const kind of [
+      'freehand',
+      'arrow',
+      'text',
+      'rev-cloud-poly',
+      'photo-pin',
+      'leader-arrow',
+      'line',
+      'rect',
+      'ellipse',
+      'rev-cloud-leader',
+      'stamp',
+    ]) {
       expect(wrapper.find(`[data-testid="markup-tool-${kind}"]`).exists()).toBe(true);
     }
-    expect(MARKUP_KINDS.length).toBe(17);
+    for (const hiddenKind of [
+      'rev-cloud-rect',
+      'circle',
+      'polygon',
+      'polyline',
+      'leader-ortho',
+      'highlighter',
+    ]) {
+      expect(wrapper.find(`[data-testid="markup-tool-${hiddenKind}"]`).exists()).toBe(false);
+    }
     expect(wrapper.find('[data-testid="markup-tool-photo-pin"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="markup-text-bordered"]').exists()).toBe(false);
-    for (const c of ['red', 'amber', 'emerald', 'cyan', 'blue', 'violet']) {
+    for (const c of ['red', 'amber', 'yellow', 'emerald', 'cyan', 'blue', 'violet', 'contrast']) {
       expect(wrapper.find(`[data-testid="markup-color-${c}"]`).exists()).toBe(true);
+    }
+    for (const w of [1, 2, 3, 5]) {
+      expect(wrapper.find(`[data-testid="markup-width-${w}"]`).exists()).toBe(true);
     }
 
     await wrapper.setProps({ activeKind: 'stamp', stampPickerOpen: true });
@@ -93,39 +120,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(wrapper.find('[data-testid="stamp-custom-title"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="stamp-custom-author"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="stamp-custom-date"]').exists()).toBe(true);
-
-    // MarkupModePanel must also omit the text bordered toggle when activeKind === 'text'
-    const modeWrapper = mount(MarkupModePanel, {
-      props: {
-        open: true,
-        activeKind: 'text',
-        activeColor: 'red',
-        textBordered: false,
-        stampPickerOpen: false,
-        stampPreset: 'approved',
-        stampCustomTitle: '',
-        stampCustomAuthor: '',
-        stampCustomDate: '',
-        markupsVisible: true,
-        hasSelection: false,
-        canUndo: false,
-        canRedo: false,
-        items: [],
-        selectedId: null,
-        reviewerRole: 'reviewer',
-        reviewerSub: 'u-test',
-        submittingReplyIds: [],
-        quickFilter: 'all',
-        replyDrafts: {},
-        client: createStubClient('reviewer'),
-        snapshotCache: new SnapshotBlobLruCache(),
-        activeDocId: 'doc-1',
-        activeRevNo: 1,
-        hintText: null,
-      },
-    });
-    expect(modeWrapper.find('[data-testid="markup-text-bordered"]').exists()).toBe(false);
-    modeWrapper.unmount();
+    wrapper.unmount();
   });
 
   it('enforces native <dialog> default Cancel focus and role-based disabling in ClearMarkupsConfirmDialog', async () => {
@@ -233,19 +228,19 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     // Shortcut 'a' activates markup mode; 'm' mutually excludes markup and activates measure
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', cancelable: true }));
     await nextTick();
-    expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="tool-markup"]').attributes('aria-pressed')).toBe('true');
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'm', cancelable: true }));
     await nextTick();
-    expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
     // Shortcut 'a' again switches cleanly from measure back to markup
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
 
     // Shortcut 'b' opens BookmarkPanel and mutually excludes LayerPanel
     await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
@@ -267,23 +262,22 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     bmInput.dispatchEvent(inputUndo);
     expect(inputUndo.defaultPrevented).toBe(false);
 
-    // Deterministic Escape unwind: stamp popover -> markup mode; then bookmark panel separately
-    await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+    // Deterministic Escape unwind: bookmark panel -> stamp popover -> markup mode
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="markup-mode-panel"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="btn-markup-more-tools"]').trigger('click');
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
     await wrapper.get('[data-testid="markup-tool-stamp"]').trigger('click');
     expect(wrapper.find('[data-testid="stamp-picker-popover"]').exists()).toBe(true);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
     expect(wrapper.find('[data-testid="stamp-picker-popover"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
 
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', cancelable: true }));
     await nextTick();
-    expect(wrapper.find('[data-testid="markup-sub-toolbar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
 
     // Re-open BookmarkPanel and verify Escape closes it cleanly
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'b', cancelable: true }));
@@ -366,31 +360,25 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(overlayWrapper.emitted('commitInlineText')).toHaveLength(1);
     overlayWrapper.unmount();
 
-    // Designer ownership gate: selected markup owned by another user disables delete button
-    const toolbarWrapper = mount(MarkupSubToolbar, {
+    // Designer ownership gate: selected markup owned by another user hides delete button in MarkupSelectionCapsule
+    const capsuleWrapper = mount(MarkupSelectionCapsule, {
       props: {
-        activeKind: 'text',
-        activeColor: 'red',
-        textBordered: false,
-        stampPickerOpen: false,
-        stampPreset: 'approved',
-        stampCustomTitle: '自定义审图',
-        stampCustomAuthor: '审图员',
-        stampCustomDate: '2026-12-01',
-        markupsVisible: true,
-        hasSelection: true,
-        canDeleteSelected: false,
-        canUndo: false,
-        canRedo: false,
-        markupCount: 1,
-        reviewerRole: 'designer',
-        hintText: null,
+        open: true,
+        item: createLocalAnnotation({
+          annotationId: 'ann-other',
+          docId: 'doc-1',
+          layoutName: 'Model',
+          kind: 'rect',
+          params: [0, 0, 10, 10],
+          authorSub: 'other-user',
+        }),
+        leftPx: 200,
+        topPx: 140,
+        canDelete: false,
       },
     });
-    const delBtn = toolbarWrapper.get('[data-testid="btn-markup-delete-selected"]')
-      .element as HTMLButtonElement;
-    expect(delBtn.disabled).toBe(true);
-    toolbarWrapper.unmount();
+    expect(capsuleWrapper.find('[data-testid="btn-selection-capsule-delete"]').exists()).toBe(false);
+    capsuleWrapper.unmount();
 
     // Opacity 0 must be respected (not coerced to 1 via `|| 1`)
     const recordedAlphas: number[] = [];

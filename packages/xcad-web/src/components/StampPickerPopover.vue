@@ -1,8 +1,19 @@
 <script setup lang="ts">
 import { RiAwardLine, RiCloseLine } from '@remixicon/vue';
-import { STAMP_PRESETS, type StampPresetId } from '@xcad/sdk';
+import { STAMP_PRESETS, type MarkupSemanticColor, type StampPresetId } from '@xcad/sdk';
 import { Button, IconButton } from './ui/button';
 import { Input } from './ui/input';
+
+const STAMP_COLOR_CLASS: Readonly<Record<MarkupSemanticColor, string>> = {
+  red: 'text-markup-red',
+  amber: 'text-markup-amber',
+  yellow: 'text-markup-yellow',
+  emerald: 'text-markup-emerald',
+  cyan: 'text-markup-cyan',
+  blue: 'text-markup-blue',
+  violet: 'text-markup-violet',
+  contrast: 'text-markup-contrast',
+};
 
 defineProps<{
   open: boolean;
@@ -32,12 +43,12 @@ function handlePresetSelect(preset: StampPresetId): void {
   <section
     v-if="open"
     aria-label="工程审图章选择"
-    class="pointer-events-auto w-[min(288px,100%,calc(100vw-24px))] max-w-full bg-surface-elevated backdrop-blur-lg border border-border rounded-md shadow-window text-foreground text-control overflow-hidden"
+    class="fixed left-[320px] top-[max(calc(var(--xcad-topbar-offset,60px)+16px),calc(50%-180px))] z-[27] pointer-events-auto w-[min(288px,calc(100vw-336px))] max-w-full max-h-[calc(100dvh-var(--xcad-topbar-offset,60px)-24px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window text-foreground text-control max-[640px]:left-[72px] max-[640px]:w-[min(288px,calc(100vw-84px))]"
     data-testid="stamp-picker-popover"
   >
-    <div class="flex items-center justify-between px-3 py-2 border-b border-border">
+    <div class="flex items-center justify-between px-3 py-2 border-b border-border shrink-0">
       <div class="flex items-center gap-1.5">
-        <RiAwardLine class="w-[15px] h-[15px] text-text-secondary shrink-0" aria-hidden="true" />
+        <RiAwardLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
         <span class="text-section font-medium text-foreground">审图章样式</span>
       </div>
       <IconButton label="关闭审图章选择" data-testid="btn-close-stamp-picker" @click="emit('close')">
@@ -45,19 +56,52 @@ function handlePresetSelect(preset: StampPresetId): void {
       </IconButton>
     </div>
 
-    <div class="grid grid-cols-2 gap-1.5 p-2.5 border-b border-border">
-      <Button
+    <div class="flex-1 min-h-0 overflow-y-auto xcad-scroller">
+      <!-- 3x2 6-Stamp Vector Card Grid -->
+    <div class="grid grid-cols-3 gap-1.5 p-2.5 border-b border-border">
+      <button
         v-for="preset in STAMP_PRESETS"
         :key="preset.id"
-        variant="ghost"
-        size="sm"
-        :pressed="selectedPreset === preset.id"
-        class="justify-start px-2 py-1.5 border border-border"
+        type="button"
+        :aria-pressed="selectedPreset === preset.id ? 'true' : 'false'"
         :data-testid="`stamp-preset-${preset.id}`"
+        class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+        :class="
+          selectedPreset === preset.id
+            ? 'border-focus-accent-border bg-focus-accent-surface text-foreground font-medium'
+            : 'border-border bg-surface-dim text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground'
+        "
         @click="handlePresetSelect(preset.id)"
       >
-        <span class="truncate">{{ preset.label }}</span>
-      </Button>
+        <svg
+          viewBox="0 0 40 40"
+          class="w-8 h-8 shrink-0"
+          :class="STAMP_COLOR_CLASS[preset.defaultColor]"
+          fill="none"
+          aria-hidden="true"
+        >
+          <circle cx="20" cy="20" r="17" stroke="currentColor" stroke-width="1.6" />
+          <circle cx="20" cy="20" r="14" stroke="currentColor" stroke-width="1" />
+          <line x1="7" y1="15" x2="33" y2="15" stroke="currentColor" stroke-width="1" />
+          <line x1="7" y1="25" x2="33" y2="25" stroke="currentColor" stroke-width="1" />
+          <polygon
+            v-if="preset.id === 'custom'"
+            points="20,7 23,10 20,13 17,10"
+            fill="currentColor"
+          />
+          <circle v-else cx="20" cy="10" r="2" fill="currentColor" />
+          <text
+            x="20"
+            y="22.5"
+            text-anchor="middle"
+            font-size="8"
+            fill="currentColor"
+          >
+            {{ preset.label }}
+          </text>
+        </svg>
+        <span class="text-meta truncate">{{ preset.label }}</span>
+      </button>
     </div>
 
     <div v-if="selectedPreset === 'custom'" class="flex flex-col gap-2 p-2.5">
@@ -97,6 +141,7 @@ function handlePresetSelect(preset: StampPresetId): void {
           应用自定义章
         </Button>
       </div>
+    </div>
     </div>
   </section>
 </template>

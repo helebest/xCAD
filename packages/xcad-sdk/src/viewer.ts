@@ -719,6 +719,10 @@ export class XCadViewer {
         anchorWcs: [worldX, worldY],
       };
     }
+    const isPaper = this.isPaperRecord(record);
+    const normalizePaperAnchor = (anchor: MarkupAnchor): MarkupAnchor =>
+      isPaper ? { ...anchor, viewportId: 0 } : anchor;
+
     const snapOpts: SnapQueryOptions = { sceneKey: key };
     if (options.radiusWorld !== undefined) snapOpts.radiusWorld = options.radiusWorld;
     if (options.lockedViewportId !== undefined) snapOpts.lockedViewportId = options.lockedViewportId;
@@ -729,7 +733,7 @@ export class XCadViewer {
         [snapHit.x, snapHit.y],
       );
       if (anchor.mode === 'entity') {
-        return anchor;
+        return normalizePaperAnchor(anchor);
       }
     }
     const pickOpts: PickPrimitiveOptions = { sceneKey: key };
@@ -737,12 +741,14 @@ export class XCadViewer {
     if (options.lockedViewportId !== undefined) pickOpts.lockedViewportId = options.lockedViewportId;
     const pick = this.queryPickPrimitiveAtWorld(worldX, worldY, pickOpts);
     if (pick) {
-      return record.ent0Table.resolveAnchorFromHit(
-        { slotId: pick.slotId, entityIdx: pick.entityIdx, viewportId: pick.viewportId },
-        [worldX, worldY],
+      return normalizePaperAnchor(
+        record.ent0Table.resolveAnchorFromHit(
+          { slotId: pick.slotId, entityIdx: pick.entityIdx, viewportId: pick.viewportId },
+          [worldX, worldY],
+        ),
       );
     }
-    return record.ent0Table.resolveAnchorFromHit(null, [worldX, worldY]);
+    return normalizePaperAnchor(record.ent0Table.resolveAnchorFromHit(null, [worldX, worldY]));
   }
 
   /** Returns the current camera's visible Layout World bounding box `[minX, minY, maxX, maxY]`. */

@@ -1,6 +1,7 @@
 import {
   MARKUP_SEMANTIC_COLORS,
   STAMP_PRESETS,
+  isReviewLeaderV2Params,
   type AnnotationItem,
   type CadCamera,
   type MarkupGripHandle,
@@ -8,17 +9,18 @@ import {
   type MarkupSemanticColor,
   type MarkupSessionManager,
   type MarkupStyle,
+  type MarkupTextBorderStyle,
   type ReviewerRole,
 } from '@xcad/sdk';
 import { readSemanticTokenColor } from './search-highlight';
 
 export const MARKUP_KIND_LABELS: Readonly<Record<MarkupKind, string>> = {
   text: '文字',
-  'leader-arrow': '引线标注',
+  'leader-arrow': '引线',
   'leader-ortho': '正交引线',
   'rev-cloud-rect': '矩形云线',
-  'rev-cloud-poly': '多边云线',
-  'rev-cloud-leader': '云线引出',
+  'rev-cloud-poly': '云线',
+  'rev-cloud-leader': '审图批注',
   line: '直线',
   arrow: '箭头',
   polyline: '多段线',
@@ -27,27 +29,31 @@ export const MARKUP_KIND_LABELS: Readonly<Record<MarkupKind, string>> = {
   ellipse: '椭圆',
   polygon: '多边形',
   highlighter: '荧光笔',
-  freehand: '手绘',
-  stamp: '审图章',
-  'photo-pin': '现场照片',
+  freehand: '手绘线',
+  stamp: '图章',
+  'photo-pin': '图片',
 };
 
 export const MARKUP_COLOR_TOKENS: Readonly<Record<MarkupSemanticColor, string>> = {
   red: '--color-markup-red',
   amber: '--color-markup-amber',
+  yellow: '--color-markup-yellow',
   emerald: '--color-markup-emerald',
   cyan: '--color-markup-cyan',
   blue: '--color-markup-blue',
   violet: '--color-markup-violet',
+  contrast: '--color-markup-contrast',
 };
 
 export const MARKUP_COLOR_LABELS: Readonly<Record<MarkupSemanticColor, string>> = {
-  red: '工程红',
-  amber: '警示琥珀',
-  emerald: '通过翠绿',
-  cyan: '审图青',
-  blue: '工程蓝',
-  violet: '批注紫',
+  red: '警示红',
+  amber: '琥珀黄',
+  yellow: '明黄色',
+  emerald: '翠绿色',
+  cyan: '青蓝色',
+  blue: '信息蓝',
+  violet: '紫罗兰',
+  contrast: '自适应对比色',
 };
 
 export interface MarkupDraftOverlay {
@@ -55,6 +61,8 @@ export interface MarkupDraftOverlay {
   params: number[];
   style: MarkupStyle;
   contentText: string;
+  /** When true, renders the draft at 100% solid opacity with no dashed ghost stroke (clouds & review stages). */
+  solidPreview?: boolean;
   /** Optional open freehand rev-cloud draft path tessellated via WASM `tessellate_rev_cloud_draft(..., closed=false)`. */
   openCloudDraft?: {
     chordLen: number;
@@ -110,8 +118,8 @@ export function prefersReducedMotion(): boolean {
  * Reads the computed `--font-sans` stack from `:root` so Canvas 2D text never embeds raw font names
  * and strictly uses `400` or `500` weight per `ui_design_rules.md`.
  */
-export function readCanvasSansFont(weight: 400 | 500, sizePx: number): string {
-  const clamped = Math.max(10, Math.min(48, Math.round(sizePx)));
+export function readCanvasSansFont(weight: 400 | 500, sizePx: number, minPx = 10): string {
+  const clamped = Math.max(minPx, Math.min(48, Math.round(sizePx)));
   if (typeof window === 'undefined' || typeof document === 'undefined') {
     return `${weight} ${clamped}px`;
   }
@@ -119,8 +127,206 @@ export function readCanvasSansFont(weight: 400 | 500, sizePx: number): string {
   return family ? `${weight} ${clamped}px ${family}` : `${weight} ${clamped}px`;
 }
 
-export function resolveMarkupColor(color: MarkupSemanticColor): string {
+export function resolveMarkupColor(color: MarkupSemanticColor, paperLight = false): string {
+  if (paperLight && color === 'contrast') {
+    return 'black';
+  }
   return readSemanticTokenColor(MARKUP_COLOR_TOKENS[color] ?? '--color-markup-red');
+}
+
+function resolveEffectiveFontPx(
+  camera: CadCamera,
+  style: MarkupStyle,
+  fallbackPx = 14,
+): number {
+  if (
+    typeof style.worldTextHeight === 'number' &&
+    Number.isFinite(style.worldTextHeight) &&
+    style.worldTextHeight > 0
+  ) {
+    return Math.max(10, Math.min(48, Math.round(style.worldTextHeight * camera.scale)));
+  }
+  return Math.max(10, Math.min(48, Math.round(style.fontSizePx || fallbackPx)));
+}
+
+function decodeReviewBorderStyle(
+  style: MarkupStyle,
+  params: readonly number[],
+): MarkupTextBorderStyle {
+  if (style.borderStyle) return style.borderStyle;
+  if (isReviewLeaderV2Params(params)) {
+    const code = Math.round(params[3] ?? 0);
+    if (code === 1) return 'bottom-border';
+    if (code === 2) return 'no-border';
+    return 'all-border';
+  }
+  return 'all-border';
+}
+
+function measureMultilineTextPx(
+  lines: readonly string[],
+  fontPx: number,
+  ctx?: CanvasRenderingContext2D | null,
+  minPx = 10,
+): { widthPx: number; heightPx: number; lineHeightPx: number } {
+  const lineHeightPx = Math.max(minPx >= 10 ? 14 : Math.round(minPx * 1.25), Math.round(fontPx * 1.32));
+  let maxW = 0;
+  if (ctx) {
+    ctx.save();
+    ctx.font = readCanvasSansFont(500, fontPx, minPx);
+    for (const line of lines) {
+      maxW = Math.max(maxW, Math.ceil(ctx.measureText(line).width));
+    }
+    ctx.restore();
+  } else {
+    for (const line of lines) {
+      let est = 0;
+      for (const ch of line) {
+        est += ch.charCodeAt(0) > 0x7f ? fontPx * 1.02 : fontPx * 0.62;
+      }
+      maxW = Math.max(maxW, Math.ceil(est));
+    }
+  }
+  return {
+    widthPx: Math.max(fontPx * 2, maxW),
+    heightPx: Math.max(lineHeightPx, lines.length * lineHeightPx),
+    lineHeightPx,
+  };
+}
+
+let measureScratchCtx: CanvasRenderingContext2D | null = null;
+
+function getMeasureScratchCtx(): CanvasRenderingContext2D | null {
+  if (measureScratchCtx) return measureScratchCtx;
+  if (typeof document === 'undefined') return null;
+  try {
+    const canvas = document.createElement('canvas');
+    measureScratchCtx = canvas.getContext('2d');
+  } catch {
+    measureScratchCtx = null;
+  }
+  return measureScratchCtx;
+}
+
+/**
+ * Computes exact WCS box `[minX, minY, maxX, maxY]` around `centerWcs` (or anchored top-left when
+ * `anchorMode === 'top-left'`) matching the overlay renderer's dynamic WCS text metrics.
+ */
+export function computeMarkupTextBoxWcs(
+  text: string,
+  centerOrOriginWcs: readonly [number, number],
+  cameraScale: number,
+  worldTextHeight: number,
+  options: { padded?: boolean; anchorMode?: 'center' | 'top-left' } = {},
+): [number, number, number, number] {
+  const safeScale = Math.max(1e-6, Number.isFinite(cameraScale) ? cameraScale : 1);
+  const fontPx = Math.max(10, Math.min(48, Math.round(worldTextHeight * safeScale)));
+  const rawLines = (text.trim() || '审图意见').split(/\r?\n/);
+  const { widthPx, heightPx } = measureMultilineTextPx(rawLines, fontPx, getMeasureScratchCtx());
+  const padX = options.padded === false ? 4 : 10;
+  const padY = options.padded === false ? 2 : 6;
+  const boxW = (widthPx + padX * 2) / safeScale;
+  const boxH = (heightPx + padY * 2) / safeScale;
+  if (options.anchorMode === 'top-left') {
+    return [
+      centerOrOriginWcs[0],
+      centerOrOriginWcs[1] - boxH,
+      centerOrOriginWcs[0] + boxW,
+      centerOrOriginWcs[1],
+    ];
+  }
+  return [
+    centerOrOriginWcs[0] - boxW * 0.5,
+    centerOrOriginWcs[1] - boxH * 0.5,
+    centerOrOriginWcs[0] + boxW * 0.5,
+    centerOrOriginWcs[1] + boxH * 0.5,
+  ];
+}
+
+function drawCalloutBoxAndText(
+  ctx: CanvasRenderingContext2D,
+  boxLeft: number,
+  boxTop: number,
+  boxW: number,
+  boxH: number,
+  lines: readonly string[],
+  fontPx: number,
+  borderStyle: MarkupTextBorderStyle,
+  borderColor: string,
+  textColor: string,
+  surfaceColor: string,
+  lineWidth: number,
+  alpha: number,
+  fitToBox = false,
+): void {
+  const basePadX = borderStyle === 'no-border' ? 4 : 8;
+  const basePadY = borderStyle === 'no-border' ? 2 : 5;
+  let padX = fitToBox ? Math.min(basePadX, boxW * 0.12) : basePadX;
+  let padY = fitToBox ? Math.min(basePadY, boxH * 0.14) : basePadY;
+  let effectiveFontPx = fontPx;
+  const minFontPx = fitToBox ? 5 : 10;
+  let metrics = measureMultilineTextPx(lines, effectiveFontPx, ctx, minFontPx);
+  let drawW = fitToBox ? boxW : Math.max(boxW, metrics.widthPx + padX * 2);
+  let drawH = fitToBox ? boxH : Math.max(boxH, metrics.heightPx + padY * 2);
+  const cx = boxLeft + boxW * 0.5;
+  const cy = boxTop + boxH * 0.5;
+  const left = fitToBox ? boxLeft : cx - drawW * 0.5;
+  const top = fitToBox ? boxTop : cy - drawH * 0.5;
+
+  if (fitToBox) {
+    const availW = Math.max(1, drawW - padX * 2);
+    const availH = Math.max(1, drawH - padY * 2);
+    const ratioW = availW / Math.max(1, metrics.widthPx);
+    const ratioH = availH / Math.max(1, metrics.heightPx);
+    const scaleRatio = Math.min(1, ratioW, ratioH);
+    if (scaleRatio < 0.999) {
+      effectiveFontPx = Math.max(4, Math.floor(fontPx * scaleRatio));
+      metrics = measureMultilineTextPx(lines, effectiveFontPx, ctx, minFontPx);
+      padX = Math.max(1, Math.min(padX, (drawW - metrics.widthPx) * 0.5));
+      padY = Math.max(1, Math.min(padY, (drawH - metrics.heightPx) * 0.5));
+    }
+  }
+
+  ctx.save();
+  if (borderStyle === 'all-border') {
+    ctx.globalAlpha = alpha * 0.88;
+    ctx.fillStyle = surfaceColor;
+    ctx.fillRect(left, top, drawW, drawH);
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = Math.max(1, Math.min(4, lineWidth));
+    ctx.strokeRect(left, top, drawW, drawH);
+  } else if (borderStyle === 'bottom-border') {
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = borderColor;
+    ctx.lineWidth = Math.max(1.2, Math.min(4, lineWidth));
+    ctx.beginPath();
+    ctx.moveTo(left, top + drawH);
+    ctx.lineTo(left + drawW, top + drawH);
+    ctx.stroke();
+  }
+
+  if (!fitToBox || (effectiveFontPx >= 5 && drawH >= 6 && drawW >= 8)) {
+    if (fitToBox) {
+      ctx.beginPath();
+      ctx.rect(left, top, drawW, drawH);
+      ctx.clip();
+    }
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = textColor;
+    ctx.font = readCanvasSansFont(500, effectiveFontPx, minFontPx);
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    const lineStep = fitToBox
+      ? Math.min(metrics.lineHeightPx, Math.max(effectiveFontPx * 1.15, (drawH - padY * 2) / Math.max(1, lines.length)))
+      : metrics.lineHeightPx;
+    const startY = cy - ((lines.length - 1) * lineStep) * 0.5;
+    const maxTextW = Math.max(1, drawW - padX * 2);
+    for (let i = 0; i < lines.length; i += 1) {
+      ctx.fillText(lines[i]!, left + padX, startY + i * lineStep, fitToBox ? maxTextW : undefined);
+    }
+  }
+  ctx.restore();
 }
 
 function drawTessellatedGeometry(
@@ -134,8 +340,11 @@ function drawTessellatedGeometry(
   contentText: string,
   color: string,
   haloColor: string,
+  surfaceColor: string,
+  paperLight: boolean,
   isSelected: boolean,
   isDraft: boolean,
+  solidDraft = false,
   attachmentCount = 0,
 ): void {
   const rawOpacity = style.opacity ?? 1;
@@ -151,7 +360,7 @@ function drawTessellatedGeometry(
     } else if (kind === 'text') {
       ctx.globalAlpha = baseAlpha * 0.14;
     } else {
-      ctx.globalAlpha = baseAlpha * (isDraft ? 0.72 : 0.94);
+      ctx.globalAlpha = baseAlpha * (isDraft && !solidDraft ? 0.72 : 0.96);
     }
     ctx.beginPath();
     for (let i = 0; i + 5 < fills.length; i += 6) {
@@ -172,7 +381,7 @@ function drawTessellatedGeometry(
     ctx.save();
     ctx.lineJoin = 'round';
     ctx.lineCap = 'round';
-    if (isDraft) {
+    if (isDraft && !solidDraft) {
       ctx.setLineDash([6, 4]);
     }
     const traceLines = () => {
@@ -195,7 +404,7 @@ function drawTessellatedGeometry(
 
     ctx.strokeStyle = color;
     ctx.lineWidth = lineWidth;
-    ctx.globalAlpha = baseAlpha * (isDraft ? 0.85 : 0.96);
+    ctx.globalAlpha = baseAlpha * (isDraft && !solidDraft ? 0.85 : 1);
     traceLines();
     ctx.stroke();
     ctx.restore();
@@ -213,23 +422,29 @@ function drawTessellatedGeometry(
     const bottomRight = camera.worldToScreen(maxX, minY);
     const boxLeft = Math.min(topLeft[0], bottomRight[0]);
     const boxTop = Math.min(topLeft[1], bottomRight[1]);
-    const boxW = Math.max(24, Math.abs(bottomRight[0] - topLeft[0]));
+    const boxW = Math.max(20, Math.abs(bottomRight[0] - topLeft[0]));
     const boxH = Math.max(16, Math.abs(bottomRight[1] - topLeft[1]));
+    const fontPx = resolveEffectiveFontPx(camera, style, 14);
+    const textLines = label.split(/\r?\n/);
+    const lineHeightPx = Math.max(14, Math.round(fontPx * 1.3));
     ctx.save();
     ctx.fillStyle = color;
     ctx.globalAlpha = baseAlpha;
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
     if (isBordered) {
-      const fittedFontPx = Math.min(style.fontSizePx || 14, Math.max(10, Math.floor(boxH * 0.68)));
+      const fittedFontPx = Math.min(fontPx, Math.max(10, Math.floor(boxH * 0.68)));
       ctx.beginPath();
       ctx.rect(boxLeft, boxTop, boxW, boxH);
       ctx.clip();
       ctx.font = readCanvasSansFont(500, fittedFontPx);
       ctx.fillText(label, boxLeft + 6, boxTop + boxH * 0.5, Math.max(12, boxW - 12));
     } else {
-      ctx.font = readCanvasSansFont(500, style.fontSizePx || 14);
-      ctx.fillText(label, boxLeft + 4, boxTop + boxH * 0.5);
+      ctx.font = readCanvasSansFont(500, fontPx);
+      const startY = boxTop + boxH * 0.5 - ((textLines.length - 1) * lineHeightPx) * 0.5;
+      for (let i = 0; i < textLines.length; i += 1) {
+        ctx.fillText(textLines[i]!, boxLeft + 2, startY + i * lineHeightPx);
+      }
     }
     ctx.restore();
   } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6) {
@@ -241,14 +456,84 @@ function drawTessellatedGeometry(
       const prevX = params[n - 4]!;
       const dirX = lastX >= prevX ? 1 : -1;
       const land = camera.worldToScreen(lastX, lastY);
-      ctx.save();
-      ctx.font = readCanvasSansFont(500, style.fontSizePx || 13);
-      ctx.fillStyle = color;
-      ctx.globalAlpha = baseAlpha;
-      ctx.textBaseline = 'bottom';
-      ctx.textAlign = dirX >= 0 ? 'left' : 'right';
-      ctx.fillText(label, land[0] + dirX * 6, land[1] - 4);
-      ctx.restore();
+      const fontPx = resolveEffectiveFontPx(camera, style, 14);
+      const textLines = label.split(/\r?\n/);
+      const borderStyle: MarkupTextBorderStyle =
+        style.borderStyle ?? (kind === 'leader-arrow' ? 'all-border' : 'no-border');
+      const textColor = style.textColor
+        ? resolveMarkupColor(style.textColor, paperLight)
+        : kind === 'leader-arrow' && style.borderStyle
+          ? resolveMarkupColor('contrast', paperLight)
+          : color;
+      if (borderStyle === 'no-border') {
+        ctx.save();
+        ctx.font = readCanvasSansFont(500, fontPx);
+        ctx.fillStyle = textColor;
+        ctx.globalAlpha = baseAlpha;
+        ctx.textBaseline = 'bottom';
+        ctx.textAlign = dirX >= 0 ? 'left' : 'right';
+        ctx.fillText(label, land[0] + dirX * 6, land[1] - 4);
+        ctx.restore();
+      } else {
+        const metrics = measureMultilineTextPx(textLines, fontPx, ctx);
+        const boxW = metrics.widthPx + 16;
+        const boxH = metrics.heightPx + 10;
+        const boxLeft = dirX >= 0 ? land[0] + 4 : land[0] - 4 - boxW;
+        const boxTop = land[1] - boxH * 0.5;
+        drawCalloutBoxAndText(
+          ctx,
+          boxLeft,
+          boxTop,
+          boxW,
+          boxH,
+          textLines,
+          fontPx,
+          borderStyle,
+          color,
+          textColor,
+          surfaceColor,
+          lineWidth,
+          baseAlpha,
+        );
+      }
+    }
+  } else if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
+    const label = contentText.trim() || (isDraft ? '审图意见' : '');
+    const tbMinX = Math.min(params[4]!, params[6]!);
+    const tbMaxX = Math.max(params[4]!, params[6]!);
+    const tbMinY = Math.min(params[5]!, params[7]!);
+    const tbMaxY = Math.max(params[5]!, params[7]!);
+    const c00 = camera.worldToScreen(tbMinX, tbMinY);
+    const c10 = camera.worldToScreen(tbMaxX, tbMinY);
+    const c11 = camera.worldToScreen(tbMaxX, tbMaxY);
+    const c01 = camera.worldToScreen(tbMinX, tbMaxY);
+    const boxLeft = Math.min(c00[0], c10[0], c11[0], c01[0]);
+    const boxRight = Math.max(c00[0], c10[0], c11[0], c01[0]);
+    const boxTop = Math.min(c00[1], c10[1], c11[1], c01[1]);
+    const boxBottom = Math.max(c00[1], c10[1], c11[1], c01[1]);
+    const boxW = Math.max(2, boxRight - boxLeft);
+    const boxH = Math.max(2, boxBottom - boxTop);
+    const borderStyle = decodeReviewBorderStyle(style, params);
+    const fontPx = resolveEffectiveFontPx(camera, style, 14);
+    const textColor = resolveMarkupColor(style.textColor ?? 'contrast', paperLight);
+    if (label || borderStyle !== 'no-border') {
+      const textLines = label ? label.split(/\r?\n/) : [''];
+      drawCalloutBoxAndText(
+        ctx,
+        boxLeft,
+        boxTop,
+        boxW,
+        boxH,
+        textLines,
+        fontPx,
+        borderStyle,
+        color,
+        textColor,
+        surfaceColor,
+        lineWidth,
+        isDraft && !contentText.trim() ? baseAlpha * 0.85 : baseAlpha,
+        true,
+      );
     }
   } else if (kind === 'rev-cloud-leader' && params.length >= 9) {
     const label = contentText.trim();
@@ -544,8 +829,11 @@ function drawRemoteGripGhosts(
         '',
         color,
         haloColor,
+        surfaceColor,
+        false,
         false,
         true,
+        false,
       );
 
       const [minX, , , maxY] = tess.bboxWcs;
@@ -715,7 +1003,7 @@ export function drawMarkupOverlay(
       const tess = manager.tessellate(item);
       if (!tess) continue;
       const isSelected = item.annotationId === selectedId;
-      const color = resolveMarkupColor(item.style.color);
+      const color = resolveMarkupColor(item.style.color, paperLight);
 
       const clipPoly = resolveClip ? resolveClip(item.anchor.viewportId) : null;
 
@@ -749,7 +1037,10 @@ export function drawMarkupOverlay(
         item.contentText,
         color,
         haloColor,
+        surfaceColor,
+        paperLight,
         isSelected,
+        false,
         false,
         item.attachments?.length ?? 0,
       );
@@ -786,7 +1077,7 @@ export function drawMarkupOverlay(
       }
       const lines = manager.tessellateRevCloudDraft(draft.openCloudDraft.chordLen, flat, false);
       if (lines && lines.length >= 4) {
-        const color = resolveMarkupColor(draft.style.color);
+        const color = resolveMarkupColor(draft.style.color, paperLight);
         const rawOpacity = draft.style.opacity ?? 1;
         const baseAlpha = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 1;
         ctx.save();
@@ -794,7 +1085,7 @@ export function drawMarkupOverlay(
         ctx.lineWidth = Math.max(1, Math.min(10, draft.style.lineWidthPx || 2));
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
-        ctx.globalAlpha = baseAlpha * 0.88;
+        ctx.globalAlpha = baseAlpha;
         ctx.beginPath();
         for (let i = 0; i + 3 < lines.length; i += 4) {
           const a = camera.worldToScreen(lines[i]!, lines[i + 1]!);
@@ -808,7 +1099,7 @@ export function drawMarkupOverlay(
     } else {
       const tess = manager.tessellateRaw(draft.kind, draft.params);
       if (tess) {
-        const color = resolveMarkupColor(draft.style.color);
+        const color = resolveMarkupColor(draft.style.color, paperLight);
         drawTessellatedGeometry(
           ctx,
           camera,
@@ -820,8 +1111,11 @@ export function drawMarkupOverlay(
           draft.contentText,
           color,
           haloColor,
+          surfaceColor,
+          paperLight,
           false,
           true,
+          Boolean(draft.solidPreview),
         );
       }
     }
