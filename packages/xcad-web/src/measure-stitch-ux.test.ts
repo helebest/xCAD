@@ -168,6 +168,8 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
     cam.fitExtents([-120, -120, 120, 120]);
 
     const calls: Array<{ method: string; args: unknown[] }> = [];
+    const strokedPathLineToCounts: number[] = [];
+    let currentPathLineTos = 0;
     const ctx = {
       strokeStyle: '',
       fillStyle: '',
@@ -180,12 +182,21 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
       setTransform: vi.fn(),
       scale: vi.fn(),
       clearRect: vi.fn(),
-      beginPath: vi.fn(() => calls.push({ method: 'beginPath', args: [] })),
+      beginPath: vi.fn(() => {
+        currentPathLineTos = 0;
+        calls.push({ method: 'beginPath', args: [] });
+      }),
       closePath: vi.fn(),
       moveTo: vi.fn((...args: unknown[]) => calls.push({ method: 'moveTo', args })),
-      lineTo: vi.fn((...args: unknown[]) => calls.push({ method: 'lineTo', args })),
+      lineTo: vi.fn((...args: unknown[]) => {
+        currentPathLineTos += 1;
+        calls.push({ method: 'lineTo', args });
+      }),
       arc: vi.fn((...args: unknown[]) => calls.push({ method: 'arc', args })),
-      stroke: vi.fn(() => calls.push({ method: 'stroke', args: [] })),
+      stroke: vi.fn(() => {
+        strokedPathLineToCounts.push(currentPathLineTos);
+        calls.push({ method: 'stroke', args: [] });
+      }),
       fill: vi.fn(),
       clip: vi.fn(),
       setLineDash: vi.fn((...args: unknown[]) => calls.push({ method: 'setLineDash', args })),
@@ -220,9 +231,9 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
       },
     });
 
-    // >= 64 lineTo segments for smooth directed arc (halo + main stroke => >= 128 lineTo calls)
-    const lineToCount = calls.filter((c) => c.method === 'lineTo').length;
-    expect(lineToCount).toBeGreaterThanOrEqual(64);
+    // Single arc stroke pass itself must have >= 64 lineTo segments (not just sum across halo + main + chord + crosshairs)
+    const maxSinglePassLineTos = Math.max(0, ...strokedPathLineToCounts);
+    expect(maxSinglePassLineTos).toBeGreaterThanOrEqual(64);
     // Dashed chord between P_start and P_end
     expect(
       calls.some((c) => c.method === 'setLineDash' && Array.isArray(c.args[0]) && c.args[0].length > 0),
@@ -634,11 +645,57 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
       expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
       expect(document.activeElement).not.toBe(measureBtn);
 
+      // Keyboard activation (detail === 0) of tool-pan & tool-zoom-window preserves focus on the activated button
+      const panBtn = wrapper.get('[data-testid="tool-pan"]').element as HTMLButtonElement;
+      panBtn.focus();
+      panBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+      await nextTick();
+      expect(document.activeElement).toBe(panBtn);
+
+      const zoomBtn = wrapper.get('[data-testid="tool-zoom-window"]').element as HTMLButtonElement;
+      zoomBtn.focus();
+      zoomBtn.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 0 }));
+      await nextTick();
+      expect(document.activeElement).toBe(zoomBtn);
+      // Exiting zoom-window via Escape clears focus off tool-zoom-window
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await nextTick();
+      expect(document.activeElement).not.toBe(zoomBtn);
+
       wrapper.unmount();
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origWidth });
       window.dispatchEvent(new Event('resize'));
       client.dispose();
     }
+  });
+
+  it('formats small positive calibration factors without rounding to 0 and reacts to small relative updates (1e-6 -> 1.9e-6)', async () => {
+    const wrapper = mount(MeasureToolSubPanel, {
+      props: {
+        open: true,
+        activeMode: 'length',
+        scaleDrawerOpen: true,
+        areaMode: 'polygon',
+        angleMode: 'three-point',
+        calibrationFactor: 1e-7,
+        ledgerOpen: false,
+        itemCount: 0,
+        twoPointCalActive: false,
+      },
+    });
+
+    const input = wrapper.get('[data-testid="measure-scale-input"]').element as HTMLInputElement;
+    expect(input.value).not.toBe('0');
+    expect(Number(input.value)).toBeCloseTo(1e-7, 12);
+
+    await wrapper.setProps({ calibrationFactor: 1e-6 });
+    await nextTick();
+    expect(Number(input.value)).toBeCloseTo(1e-6, 12);
+
+    await wrapper.setProps({ calibrationFactor: 1.9e-6 });
+    await nextTick();
+    expect(Number(input.value)).toBeCloseTo(1.9e-6, 12);
+    wrapper.unmount();
   });
 });

@@ -1555,22 +1555,23 @@ function exitMeasureModeForCompare(): void {
   exitMarkupMode();
 }
 
-let suppressNextRailBlur = false;
-
-function blurExitedRailFocus(): void {
-  if (suppressNextRailBlur || typeof document === 'undefined') return;
+function blurExitedRailFocus(mode: 'measure' | 'markup' | 'zoom-window'): void {
+  if (typeof document === 'undefined') return;
   const active = document.activeElement;
-  if (
-    active instanceof HTMLElement &&
-    active.closest(
-      '[data-testid="left-tool-rail"], [data-testid="measure-tool-subpanel"], [data-testid="markup-tool-subpanel"]',
-    )
-  ) {
+  if (!(active instanceof HTMLElement)) return;
+  const selector =
+    mode === 'measure'
+      ? '[data-testid="tool-measure"], [data-testid="measure-tool-subpanel"]'
+      : mode === 'markup'
+        ? '[data-testid="tool-markup"], [data-testid="markup-tool-subpanel"]'
+        : '[data-testid="tool-zoom-window"]';
+  if (active.closest(selector)) {
     active.blur();
   }
 }
 
 function exitMeasureMode(): void {
+  const wasMeasureActive = measureActive.value || measureSubPanelOpen.value;
   clearMeasureDraft();
   clearTwoPointCalState();
   clearTwoPointPendingState();
@@ -1587,7 +1588,9 @@ function exitMeasureMode(): void {
   if (viewer && !viewer.isDisposed()) {
     viewer.setTool('pan');
   }
-  blurExitedRailFocus();
+  if (wasMeasureActive) {
+    blurExitedRailFocus('measure');
+  }
 }
 
 function handleToggleMeasureMode(): void {
@@ -1601,9 +1604,7 @@ function handleToggleMeasureMode(): void {
     measureSubPanelOpen.value = !measureSubPanelOpen.value;
     return;
   }
-  suppressNextRailBlur = true;
   exitMarkupMode();
-  suppressNextRailBlur = false;
   compareRequestSeq += 1;
   compareUploadIntentSeq += 1;
   pendingCompareFileOpen = false;
@@ -2038,6 +2039,7 @@ async function handleOpenPhotoLightbox(payload: { item: AnnotationItem; index: n
 }
 
 function exitMarkupMode(): void {
+  const wasMarkupActive = markupActive.value || markupListOpen.value;
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
   closePhotoPinComposer();
@@ -2057,7 +2059,9 @@ function exitMarkupMode(): void {
   clearMobileDisplacedIf('markup');
   markupActive.value = false;
   markupListOpen.value = false;
-  blurExitedRailFocus();
+  if (wasMarkupActive) {
+    blurExitedRailFocus('markup');
+  }
 }
 
 function handleToggleMarkupMode(): void {
@@ -2071,9 +2075,7 @@ function handleToggleMarkupMode(): void {
     return;
   }
   if (measureActive.value) {
-    suppressNextRailBlur = true;
     exitMeasureMode();
-    suppressNextRailBlur = false;
   }
   compareRequestSeq += 1;
   compareUploadIntentSeq += 1;
@@ -7318,9 +7320,7 @@ function handleSelectPanMode(): void {
     cancelRegistrationWizard();
   }
   if (measureActive.value) {
-    suppressNextRailBlur = true;
     exitMeasureMode();
-    suppressNextRailBlur = false;
   }
   if (markupActive.value) {
     exitMarkupMode();
@@ -7330,7 +7330,6 @@ function handleSelectPanMode(): void {
   if (viewer && !viewer.isDisposed()) {
     viewer.setTool('pan');
   }
-  blurExitedRailFocus();
 }
 
 const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
@@ -8043,7 +8042,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       activeTool.value = 'pan';
       windowZoomRect.value = null;
       viewer?.setTool('pan');
-      blurExitedRailFocus();
+      blurExitedRailFocus('zoom-window');
       return;
     }
     if (markupListOpen.value) {

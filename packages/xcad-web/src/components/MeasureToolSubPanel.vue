@@ -69,7 +69,10 @@ const emit = defineEmits<{
 
 function formatScaleFactorInput(factor: number): string {
   if (!Number.isFinite(factor) || factor <= 0) return '1';
-  return String(Number(factor.toFixed(6)));
+  if (factor < 1e-4) {
+    return Number(factor.toPrecision(4)).toString();
+  }
+  return Number(factor.toFixed(6)).toString();
 }
 
 const scaleInputText = ref<string>(formatScaleFactorInput(props.calibrationFactor));
@@ -79,7 +82,10 @@ watch(
   () => props.calibrationFactor,
   (nextFactor) => {
     const parsedCurrent = Number(scaleInputText.value);
-    if (!Number.isFinite(parsedCurrent) || Math.abs(parsedCurrent - nextFactor) > 1e-6) {
+    if (
+      !Number.isFinite(parsedCurrent) ||
+      Math.abs(parsedCurrent - nextFactor) > 1e-12 * Math.max(1, Math.abs(nextFactor))
+    ) {
       scaleInputText.value = formatScaleFactorInput(nextFactor);
     }
     scaleInputDirty.value = false;
