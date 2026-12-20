@@ -1301,14 +1301,19 @@ async fn auth_middleware(State(state): State<AppState>, mut req: Request, next: 
 
 fn parse_origin_authority(origin: &str) -> Option<(&'static str, &str, u16)> {
     let trimmed = origin.trim().trim_end_matches('/');
-    let (scheme, default_port, rest) =
-        if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-            ("https", 443u16, &trimmed[8..])
-        } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-            ("http", 80u16, &trimmed[7..])
-        } else {
-            return None;
-        };
+    let (scheme, default_port, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        ("https", 443u16, &trimmed[8..])
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+    {
+        ("http", 80u16, &trimmed[7..])
+    } else {
+        return None;
+    };
     if rest.is_empty()
         || rest.contains('/')
         || rest.contains('?')

@@ -273,14 +273,19 @@ pub fn sanitize_embed_allowed_origins(origins: &[String]) -> Vec<String> {
         if has_unsafe_char {
             continue;
         }
-        let (scheme, default_port, after_scheme) =
-            if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-                ("https", 443u16, &trimmed[8..])
-            } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-                ("http", 80u16, &trimmed[7..])
-            } else {
-                continue;
-            };
+        let (scheme, default_port, after_scheme) = if trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        {
+            ("https", 443u16, &trimmed[8..])
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        {
+            ("http", 80u16, &trimmed[7..])
+        } else {
+            continue;
+        };
         // Must have a host after the scheme with no path/wildcard/userinfo/query/fragment.
         if after_scheme.is_empty() || after_scheme.contains('/') {
             continue;

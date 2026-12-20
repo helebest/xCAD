@@ -387,8 +387,10 @@ impl ParsedHttpUrl {
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    if s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    {
+        s.get(prefix.len()..)
     } else {
         None
     }
@@ -616,7 +618,7 @@ where
         )));
     }
     for addr in &addrs {
-        check_target_allowed(&parsed.host, parsed.port, addr.ip(), policy)?;
+        check_target_allowed(&parsed.host, addr.port(), addr.ip(), policy)?;
     }
     Ok(addrs)
 }
@@ -978,13 +980,45 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let server_task = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
+            // Drain complete HTTP request (headers + Content-Length body) before writing the
+            // 307 response and shutting down, preventing BSD/macOS TCP RST (os error 54) on
+            // unread receive-buffer bytes.
+            let mut req = Vec::new();
             let mut buf = [0u8; 2048];
-            let _ = sock.read(&mut buf).await;
+            let mut expected_total: Option<usize> = None;
+            loop {
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if expected_total.is_none() {
+                    if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&req[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                }
+                if expected_total.is_some_and(|tot| req.len() >= tot) {
+                    break;
+                }
+            }
             let resp = format!(
                 "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://rebind.test:{}/step2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 addr.port()
             );
             let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
         });
 
         let calls = Arc::new(AtomicUsize::new(0));

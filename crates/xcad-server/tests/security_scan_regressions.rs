@@ -938,6 +938,7 @@ fn carbon5_sanitize_embed_allowed_origins_handles_uppercase_scheme_and_canonical
         "https://portal.example.com".to_string(),
         "HTTP://LocalHost:80".to_string(),
         "HTTP://[::1]:5173".to_string(),
+        "https:/é".to_string(),
     ]);
     assert_eq!(
         sanitized,
@@ -959,13 +960,42 @@ async fn carbon6_webhook_does_not_replay_post_on_303_and_blocks_https_downgrade(
 
     let server_task = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req = Vec::new();
         let mut buf = [0u8; 2048];
-        let _ = sock.read(&mut buf).await;
+        let mut expected_total: Option<usize> = None;
+        loop {
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&buf[..n]);
+            if expected_total.is_none() {
+                if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&req[..pos]);
+                    let cl = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + cl);
+                }
+            }
+            if expected_total.is_some_and(|tot| req.len() >= tot) {
+                break;
+            }
+        }
         let resp = format!(
             "HTTP/1.1 303 See Other\r\nLocation: http://127.0.0.1:{}/leaked\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             target_addr.port()
         );
         let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
     });
 
     let policy = SsrfPolicy {
