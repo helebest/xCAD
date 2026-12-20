@@ -661,23 +661,131 @@ fn signed_polygon_area(pts: &[[f64; 2]]) -> f64 {
     0.5 * sum
 }
 
-fn push_rev_cloud_loop(out: &mut MarkupTessellation, pts: &[[f64; 2]], chord_len: f64) {
-    if pts.len() < 3 {
-        return;
+fn push_rev_cloud_path(
+    out: &mut MarkupTessellation,
+    pts: &[[f64; 2]],
+    chord_len: f64,
+    closed: bool,
+    leader_target: Option<[f64; 2]>,
+) -> (bool, Option<[f64; 2]>) {
+    let mut clean: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        if clean.last().is_none_or(|&prev| dist_pt(prev, p) > EPS) {
+            clean.push(p);
+        }
     }
-    // Ensure CCW winding so right-hand normal (dy/L, -dx/L) always points outward.
-    let mut ccw: Vec<[f64; 2]> = pts.to_vec();
-    if signed_polygon_area(&ccw) < 0.0 {
-        ccw.reverse();
+    if closed {
+        while clean.len() > 1
+            && clean
+                .last()
+                .is_some_and(|&last| dist_pt(clean[0], last) <= EPS)
+        {
+            clean.pop();
+        }
+        if clean.len() < 3 {
+            return (false, None);
+        }
+    } else if clean.len() < 2 {
+        return (false, None);
     }
+
+    let mut start_idx = 0usize;
+    let normal_sign = if closed {
+        // Ensure CCW winding so right-hand normal (uy, -ux) always points outward.
+        if signed_polygon_area(&clean) < 0.0 {
+            clean.reverse();
+        }
+        // Canonical start index (min x, then min y) without slice::rotate codegen.
+        for i in 1..clean.len() {
+            let a = clean[i];
+            let b = clean[start_idx];
+            if a[0] < b[0] || (a[0] == b[0] && a[1] < b[1]) {
+                start_idx = i;
+            }
+        }
+        1.0
+    } else if signed_polygon_area(&clean) < -EPS {
+        -1.0
+    } else {
+        1.0
+    };
+
     let target_chord = chord_len.abs().max(1.0e-4);
+    let n = clean.len();
+    let edge_cnt = if closed { n } else { n - 1 };
+    let mut needs_resample = false;
+    let mut total_len = 0.0;
+    let edge_threshold = 0.75 * target_chord;
+    for i in 0..edge_cnt {
+        let a = clean[(start_idx + i) % n];
+        let b = clean[(start_idx + i + 1) % n];
+        let d = dist_pt(a, b);
+        total_len += d;
+        if d < edge_threshold {
+            needs_resample = true;
+        }
+    }
+    if (closed && n <= 6) || (!closed && n <= 2) {
+        needs_resample = false;
+    }
+
+    let mut sampled: Vec<[f64; 2]> = Vec::new();
+    let (work, offset): (&[[f64; 2]], usize) = if needs_resample && total_len > EPS {
+        let (step, tail_guard, max_pts) = if closed {
+            let m = ((total_len / target_chord).round() as usize).clamp(3, 512);
+            (total_len / (m as f64), 0.0, m)
+        } else {
+            (target_chord, 0.35 * target_chord, 512)
+        };
+        sampled.push(clean[start_idx]);
+        let mut rem = step;
+        let mut traversed = 0.0;
+        for i in 0..edge_cnt {
+            let mut cur = clean[(start_idx + i) % n];
+            let end = clean[(start_idx + i + 1) % n];
+            let mut seg = dist_pt(cur, end);
+            while seg >= rem
+                && sampled.len() < max_pts
+                && (closed || total_len - (traversed + rem) >= tail_guard)
+            {
+                let t = rem / seg;
+                cur = [
+                    cur[0] + (end[0] - cur[0]) * t,
+                    cur[1] + (end[1] - cur[1]) * t,
+                ];
+                sampled.push(cur);
+                traversed += rem;
+                seg -= rem;
+                rem = step;
+            }
+            traversed += seg;
+            rem -= seg;
+        }
+        if !closed {
+            sampled.push(clean[n - 1]);
+        }
+        (&sampled, 0)
+    } else {
+        (&clean, start_idx)
+    };
+
+    let wn = work.len();
+    if (closed && wn < 3) || (!closed && wn < 2) {
+        return (false, None);
+    }
+
+    let lines_before = out.lines.len();
     const BULGE: f64 = 0.45;
     const ARC_STEPS: usize = 8;
     let half_angle = 2.0 * BULGE.atan();
+    let seg_count = if closed { wn } else { wn - 1 };
 
-    for i in 0..ccw.len() {
-        let a = ccw[i];
-        let b = ccw[(i + 1) % ccw.len()];
+    for i in 0..seg_count {
+        let a = work[(offset + i) % wn];
+        let b = work[(offset + i + 1) % wn];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let edge_len = dx.hypot(dy);
@@ -686,9 +794,8 @@ fn push_rev_cloud_loop(out: &mut MarkupTessellation, pts: &[[f64; 2]], chord_len
         }
         let ux = dx / edge_len;
         let uy = dy / edge_len;
-        // Outward normal for CCW polygon edge.
-        let nx = uy;
-        let ny = -ux;
+        let nx = uy * normal_sign;
+        let ny = -ux * normal_sign;
 
         let lobe_count = ((edge_len / target_chord).round() as usize).clamp(1, 256);
         let c = edge_len / (lobe_count as f64);
@@ -720,24 +827,40 @@ fn push_rev_cloud_loop(out: &mut MarkupTessellation, pts: &[[f64; 2]], chord_len
             }
         }
     }
+    if out.lines.len() == lines_before {
+        return (false, None);
+    }
+    let attach = leader_target.map(|t| closest_point_on_polygon_perimeter(work, t));
+    (true, attach)
 }
 
-fn closest_point_on_rect_perimeter(
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-    target: [f64; 2],
-) -> [f64; 2] {
-    let edges = [
-        ([min_x, min_y], [max_x, min_y]),
-        ([max_x, min_y], [max_x, max_y]),
-        ([max_x, max_y], [min_x, max_y]),
-        ([min_x, max_y], [min_x, min_y]),
-    ];
-    let mut best_pt = [max_x, 0.5 * (min_y + max_y)];
+/// Tessellates an open or closed revision cloud draft path into `out.lines`
+/// (`[x0, y0, x1, y1, ...]`), normalizing both CW and CCW paths to bulge outward.
+pub fn tessellate_rev_cloud_draft(
+    chord_len: f64,
+    pts: &[[f64; 2]],
+    closed: bool,
+    out: &mut MarkupTessellation,
+) -> bool {
+    out.clear();
+    if !chord_len.is_finite() || pts.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+        return false;
+    }
+    if (closed && pts.len() < 3) || (!closed && pts.len() < 2) {
+        return false;
+    }
+    push_rev_cloud_path(out, pts, chord_len, closed, None).0
+}
+
+fn closest_point_on_polygon_perimeter(pts: &[[f64; 2]], target: [f64; 2]) -> [f64; 2] {
+    if pts.is_empty() {
+        return target;
+    }
+    let mut best_pt = pts[0];
     let mut best_d = f64::INFINITY;
-    for (a, b) in edges {
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
         let len2 = dx * dx + dy * dy;
@@ -917,7 +1040,7 @@ pub fn tessellate_markup(kind: MarkupKind, params: &[f64], out: &mut MarkupTesse
             let min_y = params[2].min(params[4]);
             let max_x = params[1].max(params[3]);
             let max_y = params[2].max(params[4]);
-            if (max_x - min_x) <= EPS && (max_y - min_y) <= EPS {
+            if (max_x - min_x) <= EPS || (max_y - min_y) <= EPS {
                 return false;
             }
             let corners = [
@@ -926,7 +1049,10 @@ pub fn tessellate_markup(kind: MarkupKind, params: &[f64], out: &mut MarkupTesse
                 [max_x, max_y],
                 [min_x, max_y],
             ];
-            push_rev_cloud_loop(out, &corners, chord_len);
+            if !push_rev_cloud_path(out, &corners, chord_len, true, None).0 {
+                out.clear();
+                return false;
+            }
             push_rect_grips_8way(out, min_x, min_y, max_x, max_y);
             true
         }
@@ -939,44 +1065,71 @@ pub fn tessellate_markup(kind: MarkupKind, params: &[f64], out: &mut MarkupTesse
             if pts.len() < 3 {
                 return false;
             }
-            push_rev_cloud_loop(out, &pts, chord_len);
+            if !push_rev_cloud_path(out, &pts, chord_len, true, None).0 {
+                out.clear();
+                return false;
+            }
             push_vertex_grips_with_move(out, &pts);
             true
         }
         MarkupKind::RevCloudLeader => {
-            if params.len() < 9 {
+            let is_rect = params.len() == 9;
+            let is_poly = params.len() >= 11 && (params.len() - 5).is_multiple_of(2);
+            if !is_rect && !is_poly {
                 return false;
             }
             let chord_len = params[0].abs();
             let arrow_size = params[1].abs();
             let shoulder_len = params[2].abs();
-            let min_x = params[3].min(params[5]);
-            let min_y = params[4].min(params[6]);
-            let max_x = params[3].max(params[5]);
-            let max_y = params[4].max(params[6]);
-            let land = [params[7], params[8]];
-            let corners = [
-                [min_x, min_y],
-                [max_x, min_y],
-                [max_x, max_y],
-                [min_x, max_y],
-            ];
-            push_rev_cloud_loop(out, &corners, chord_len);
-            let attach = closest_point_on_rect_perimeter(min_x, min_y, max_x, max_y, land);
+            let (land, cloud_pts) = if is_rect {
+                let min_x = params[3].min(params[5]);
+                let min_y = params[4].min(params[6]);
+                let max_x = params[3].max(params[5]);
+                let max_y = params[4].max(params[6]);
+                if (max_x - min_x) <= EPS || (max_y - min_y) <= EPS {
+                    return false;
+                }
+                (
+                    [params[7], params[8]],
+                    vec![
+                        [min_x, min_y],
+                        [max_x, min_y],
+                        [max_x, max_y],
+                        [min_x, max_y],
+                    ],
+                )
+            } else {
+                ([params[3], params[4]], read_points_from(params, 5))
+            };
+            let (emitted, Some(attach)) =
+                push_rev_cloud_path(out, &cloud_pts, chord_len, true, Some(land))
+            else {
+                out.clear();
+                return false;
+            };
+            if !emitted {
+                out.clear();
+                return false;
+            }
             out.push_line(attach, land);
             push_arrowhead(out, attach, land, arrow_size);
-            let cx = 0.5 * (min_x + max_x);
-            let cy = 0.5 * (min_y + max_y);
+            let inv_n = 1.0 / (cloud_pts.len() as f64);
+            let cx = cloud_pts.iter().map(|p| p[0]).sum::<f64>() * inv_n;
+            let cy = cloud_pts.iter().map(|p| p[1]).sum::<f64>() * inv_n;
             let dir_x = if land[0] >= cx { 1.0 } else { -1.0 };
             if shoulder_len > EPS {
                 out.push_line(land, [land[0] + dir_x * shoulder_len, land[1]]);
             }
-            out.push_grip(0, [min_x, min_y], GripKind::CornerResize);
-            out.push_grip(1, [max_x, min_y], GripKind::CornerResize);
-            out.push_grip(2, [max_x, max_y], GripKind::CornerResize);
-            out.push_grip(3, [min_x, max_y], GripKind::CornerResize);
-            out.push_grip(4, [cx, cy], GripKind::Move);
-            out.push_grip(5, land, GripKind::Vertex);
+            if is_rect {
+                for (i, &c) in cloud_pts.iter().enumerate() {
+                    out.push_grip(i as u32, c, GripKind::CornerResize);
+                }
+                out.push_grip(4, [cx, cy], GripKind::Move);
+                out.push_grip(5, land, GripKind::Vertex);
+            } else {
+                push_vertex_grips_with_move(out, &cloud_pts);
+                out.push_grip((cloud_pts.len() + 1) as u32, land, GripKind::Vertex);
+            }
             true
         }
         MarkupKind::Line => {
@@ -1376,7 +1529,7 @@ pub fn apply_grip_drag(
         MarkupKind::RevCloudPoly if out.len() >= 7 => {
             apply_poly_vertex_drag(&mut out, 1, grip_id, target);
         }
-        MarkupKind::RevCloudLeader if out.len() >= 9 => {
+        MarkupKind::RevCloudLeader if out.len() == 9 => {
             let min_x = out[3].min(out[5]);
             let min_y = out[4].min(out[6]);
             let max_x = out[3].max(out[5]);
@@ -1404,6 +1557,32 @@ pub fn apply_grip_drag(
                     out[8] = target[1];
                 }
                 _ => {}
+            }
+        }
+        MarkupKind::RevCloudLeader if out.len() >= 11 && (out.len() - 5).is_multiple_of(2) => {
+            let n = (out.len() - 5) / 2;
+            let gid = grip_id as usize;
+            if gid < n {
+                out[5 + gid * 2] = target[0];
+                out[5 + gid * 2 + 1] = target[1];
+            } else if gid == n && n > 0 {
+                let mut sx = 0.0;
+                let mut sy = 0.0;
+                for i in 0..n {
+                    sx += out[5 + i * 2];
+                    sy += out[5 + i * 2 + 1];
+                }
+                let dx = target[0] - sx / (n as f64);
+                let dy = target[1] - sy / (n as f64);
+                out[3] += dx;
+                out[4] += dy;
+                for i in 0..n {
+                    out[5 + i * 2] += dx;
+                    out[5 + i * 2 + 1] += dy;
+                }
+            } else if gid == n + 1 {
+                out[3] = target[0];
+                out[4] = target[1];
             }
         }
         MarkupKind::Polyline | MarkupKind::Polygon if out.len() >= 4 => {

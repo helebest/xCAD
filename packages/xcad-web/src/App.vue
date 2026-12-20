@@ -524,7 +524,7 @@ const bookmarkVersion = ref<number>(0);
 const markupActive = ref<boolean>(false);
 const markupKind = ref<MarkupKind>('rev-cloud-rect');
 const markupColor = ref<MarkupSemanticColor>('red');
-const markupTextBordered = ref<boolean>(false);
+const markupTextBordered = false;
 const stampPickerOpen = ref<boolean>(false);
 const stampPreset = ref<StampPresetId>('approved');
 const stampCustomTitle = ref<string>('审图复核');
@@ -591,6 +591,8 @@ const conflictBanner = ref<ConflictBannerState | null>(null);
 const markupDraftPointsWcs = ref<Array<[number, number]>>([]);
 const markupDraftAnchor = ref<MarkupAnchor | null>(null);
 const markupCursorWorld = ref<[number, number] | null>(null);
+const markupCloudDragPointsWcs = ref<Array<[number, number]>>([]);
+const markupPendingCloudLeaderLoop = ref<Array<[number, number]> | null>(null);
 const inlineMarkupEditor = ref<{
   kind: MarkupKind;
   points: Array<[number, number]>;
@@ -626,6 +628,9 @@ const photoPinLightbox = ref<{
 const markupSyncInFlight = ref<boolean>(false);
 let componentUnmounted = false;
 let markupFreehandPointerId: number | null = null;
+let markupCloudDragPointerId: number | null = null;
+let markupCloudDragStartScreen: { x: number; y: number } | null = null;
+let markupCloudDragActive = false;
 let markupGripPointerId: number | null = null;
 let localMarkupSeq = 1;
 let localBookmarkSeq = 1;
@@ -1410,7 +1415,12 @@ const activeBookmarks = computed<BookmarkItem[]>(() => {
   return bookmarkManager.list();
 });
 
-const hasMarkupDraft = computed<boolean>(() => markupDraftPointsWcs.value.length > 0);
+const hasMarkupDraft = computed<boolean>(
+  () =>
+    markupDraftPointsWcs.value.length > 0 ||
+    markupCloudDragPointsWcs.value.length > 0 ||
+    markupPendingCloudLeaderLoop.value !== null,
+);
 
 const markupCanUndo = computed<boolean>(() => {
   void markupVersion.value;
@@ -1435,7 +1445,7 @@ function buildCurrentMarkupStyle(): MarkupStyle {
     lineWidthPx: 2,
     opacity: 1,
     fontSizePx: 14,
-    bordered: markupTextBordered.value,
+    bordered: markupTextBordered,
     stampPreset: stampPreset.value,
     stampTitle: stampPreset.value === 'custom' ? stampCustomTitle.value : presetDesc.label,
     stampAuthor: stampCustomAuthor.value || reviewerName.value,
@@ -1445,6 +1455,43 @@ function buildCurrentMarkupStyle(): MarkupStyle {
 
 const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
   if (!markupActive.value) return null;
+  if (markupCloudDragPointsWcs.value.length >= 2) {
+    const dragPts: Array<[number, number]> = [...markupCloudDragPointsWcs.value];
+    if (markupCursorWorld.value) {
+      const last = dragPts[dragPts.length - 1];
+      if (!last || Math.hypot(markupCursorWorld.value[0] - last[0], markupCursorWorld.value[1] - last[1]) > 1e-6) {
+        dragPts.push(markupCursorWorld.value);
+      }
+    }
+    return {
+      kind: markupKind.value,
+      params: [],
+      style: buildCurrentMarkupStyle(),
+      contentText: '',
+      openCloudDraft: {
+        chordLen: currentMarkupWorldScale() * 1.4,
+        points: dragPts,
+      },
+    };
+  }
+  if (markupKind.value === 'rev-cloud-leader' && markupPendingCloudLeaderLoop.value) {
+    const loop = markupPendingCloudLeaderLoop.value;
+    const previewKind: MarkupKind = markupCursorWorld.value ? 'rev-cloud-leader' : 'rev-cloud-poly';
+    const pts: Array<[number, number]> = markupCursorWorld.value
+      ? [...loop, markupCursorWorld.value]
+      : [...loop];
+    const params = buildMarkupParams(previewKind, pts, {
+      worldUnitScale: currentMarkupWorldScale(),
+      bordered: markupTextBordered,
+      stampPreset: stampPreset.value,
+    });
+    return {
+      kind: previewKind,
+      params,
+      style: buildCurrentMarkupStyle(),
+      contentText: '',
+    };
+  }
   if (markupDraftPointsWcs.value.length === 0) {
     const ed = inlineMarkupEditor.value;
     if (!ed) return null;
@@ -1464,7 +1511,7 @@ const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
   }
   const params = buildMarkupParams(markupKind.value, pts, {
     worldUnitScale: currentMarkupWorldScale(),
-    bordered: markupTextBordered.value,
+    bordered: markupTextBordered,
     stampPreset: stampPreset.value,
   });
   return {
@@ -1487,16 +1534,20 @@ const markupHintText = computed<string | null>(() => {
     return `${label}：按住鼠标左键自由绘制，松手自动平滑保存`;
   }
   if (markupKind.value === 'rev-cloud-leader') {
+    if (markupPendingCloudLeaderLoop.value) {
+      return `${label}：点击指定引线落点完成审图云线，Esc 取消`;
+    }
     const n = markupDraftPointsWcs.value.length;
-    if (n === 0) return `${label}：第 1/3 点 — 指定云线角点`;
+    if (n === 0) return `${label}：按住左键自由画云线，或依次点击角点绘制矩形云线`;
     if (n === 1) return `${label}：第 2/3 点 — 指定云线对角点`;
     return `${label}：第 3/3 点 — 指定引线落点`;
   }
-  if (
-    markupKind.value === 'polyline' ||
-    markupKind.value === 'polygon' ||
-    markupKind.value === 'rev-cloud-poly'
-  ) {
+  if (markupKind.value === 'rev-cloud-poly') {
+    return markupDraftPointsWcs.value.length === 0
+      ? `${label}：按住左键自由画云线，或依次点击顶点（双击/Enter 完成）`
+      : `${label}：继续点击顶点，双击 / Enter / 右键完成，Esc 取消`;
+  }
+  if (markupKind.value === 'polyline' || markupKind.value === 'polygon') {
     return markupDraftPointsWcs.value.length === 0
       ? `${label}：依次点击顶点，双击或按 Enter 完成`
       : `${label}：继续点击顶点，双击 / Enter / 右键完成，Esc 取消`;
@@ -1520,6 +1571,11 @@ function clearMarkupDraft(): void {
   markupDraftAnchor.value = null;
   markupCursorWorld.value = null;
   markupFreehandPointerId = null;
+  markupCloudDragPointsWcs.value = [];
+  markupPendingCloudLeaderLoop.value = null;
+  markupCloudDragPointerId = null;
+  markupCloudDragStartScreen = null;
+  markupCloudDragActive = false;
 }
 
 function cancelInlineMarkupEditor(commitIfOptional = true): void {
@@ -2366,7 +2422,7 @@ function finalizeNewMarkup(
     origin?.params ??
     buildMarkupParams(kind, points, {
       worldUnitScale: currentMarkupWorldScale(),
-      bordered: markupTextBordered.value,
+      bordered: markupTextBordered,
       stampPreset: stampPreset.value,
     });
   const item = createLocalAnnotation({
@@ -2417,7 +2473,7 @@ function openInlineTextDraft(
   const style = buildCurrentMarkupStyle();
   const params = buildMarkupParams(kind, copiedPts, {
     worldUnitScale: currentMarkupWorldScale(),
-    bordered: markupTextBordered.value,
+    bordered: markupTextBordered,
     stampPreset: stampPreset.value,
   });
   inlineMarkupEditor.value = {
@@ -4868,7 +4924,8 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
     selectedMarkupId.value &&
     markupsVisible.value &&
-    markupDraftPointsWcs.value.length === 0
+    markupDraftPointsWcs.value.length === 0 &&
+    !markupPendingCloudLeaderLoop.value
   ) {
     const selectedItem = markupManager.get(selectedMarkupId.value);
     if (canEditOrDeleteMarkup(selectedItem)) {
@@ -4912,6 +4969,32 @@ function handleCanvasPointerDownCapture(ev: PointerEvent): void {
     markupCursorWorld.value = pt;
     markupFreehandPointerId = ev.pointerId;
     markupVersion.value += 1;
+    return;
+  }
+
+  // 3. Press-and-drag freehand cloud on rev-cloud-poly & Stage-1 of rev-cloud-leader (preserving click-by-click mode)
+  if (
+    !(ev.altKey && snapEnabled.value && !twoPointCalActive.value) &&
+    canWriteMarkup.value &&
+    markupDraftPointsWcs.value.length === 0 &&
+    (markupKind.value === 'rev-cloud-poly' ||
+      (markupKind.value === 'rev-cloud-leader' && !markupPendingCloudLeaderLoop.value))
+  ) {
+    dismissNarrowSnapPopoverOnCapture();
+    ev.stopImmediatePropagation();
+    ev.stopPropagation();
+    try {
+      canvasRef.value.setPointerCapture?.(ev.pointerId);
+    } catch {
+      // Ignore synthetic PointerEvent capture errors.
+    }
+    const pt: [number, number] = [rawW.x, rawW.y];
+    markupDraftAnchor.value = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
+    markupCloudDragPointerId = ev.pointerId;
+    markupCloudDragStartScreen = { x: ev.clientX, y: ev.clientY };
+    markupCloudDragActive = false;
+    markupCloudDragPointsWcs.value = [pt];
+    markupCursorWorld.value = pt;
   }
 }
 
@@ -4961,7 +5044,28 @@ function handleCanvasPointerMove(ev: PointerEvent): void {
     return;
   }
 
-  if (markupActive.value && markupDraftPointsWcs.value.length > 0) {
+  if (markupCloudDragPointerId === ev.pointerId) {
+    const pt: [number, number] = [rawW.x, rawW.y];
+    if (
+      !markupCloudDragActive &&
+      markupCloudDragStartScreen &&
+      Math.hypot(ev.clientX - markupCloudDragStartScreen.x, ev.clientY - markupCloudDragStartScreen.y) >= 5
+    ) {
+      markupCloudDragActive = true;
+    }
+    if (markupCloudDragActive) {
+      const pts = markupCloudDragPointsWcs.value;
+      const prev = pts[pts.length - 1];
+      const minDist = Math.max(1e-5, currentMarkupWorldScale() * 0.25);
+      if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) >= minDist) {
+        markupCloudDragPointsWcs.value = [...pts, pt];
+      }
+      markupCursorWorld.value = pt;
+    }
+    return;
+  }
+
+  if (markupActive.value && (markupDraftPointsWcs.value.length > 0 || markupPendingCloudLeaderLoop.value !== null)) {
     markupCursorWorld.value = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
   }
 }
@@ -5026,6 +5130,50 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
       suppressNextCanvasClick = false;
     }
     clearMarkupDraft();
+    return;
+  }
+
+  if (markupCloudDragPointerId === ev.pointerId) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    const wasDragging = markupCloudDragActive;
+    const pts = [...markupCloudDragPointsWcs.value];
+    const anchor = markupDraftAnchor.value;
+    markupCloudDragPointerId = null;
+    markupCloudDragStartScreen = null;
+    markupCloudDragActive = false;
+    markupCloudDragPointsWcs.value = [];
+
+    if (!wasDragging) {
+      markupDraftAnchor.value = null;
+      markupCursorWorld.value = null;
+      suppressNextCanvasClick = false;
+      return;
+    }
+
+    suppressNextCanvasClick = true;
+    if (viewer && !viewer.isDisposed() && canvasRef.value) {
+      const rect = canvasRef.value.getBoundingClientRect();
+      const rawW = viewer.getCamera().screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
+      const endPt: [number, number] = [rawW.x, rawW.y];
+      const prev = pts[pts.length - 1];
+      if (!prev || Math.hypot(endPt[0] - prev[0], endPt[1] - prev[1]) > 1e-6) {
+        pts.push(endPt);
+      }
+    }
+    if (pts.length >= 3 && anchor) {
+      if (markupKind.value === 'rev-cloud-poly') {
+        finalizeNewMarkup('rev-cloud-poly', pts, anchor);
+        clearMarkupDraft();
+        return;
+      }
+      if (markupKind.value === 'rev-cloud-leader') {
+        markupPendingCloudLeaderLoop.value = pts;
+        markupDraftAnchor.value = anchor;
+        markupCursorWorld.value = pts[pts.length - 1] ?? null;
+        return;
+      }
+    }
+    clearMarkupDraft();
   }
 }
 
@@ -5054,6 +5202,18 @@ function handleCanvasPointerCancel(ev: PointerEvent): void {
     releaseCanvasPointerCaptureSafe(ev.pointerId);
     clearMarkupDraft();
   }
+  if (markupCloudDragPointerId === ev.pointerId) {
+    releaseCanvasPointerCaptureSafe(ev.pointerId);
+    if (markupCloudDragActive) {
+      clearMarkupDraft();
+    } else {
+      markupCloudDragPointerId = null;
+      markupCloudDragStartScreen = null;
+      markupCloudDragPointsWcs.value = [];
+      markupDraftAnchor.value = null;
+      markupCursorWorld.value = null;
+    }
+  }
 }
 
 function handleMarkupPickAtClick(ev: MouseEvent): void {
@@ -5068,7 +5228,11 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
   const tolWorld = Math.max(1e-4, 9 / Math.max(1e-6, cam.scale));
 
   // If no draft is in progress, allow clicking an existing markup body to select & expose blue Grips.
-  if (markupDraftPointsWcs.value.length === 0 && markupsVisible.value) {
+  if (
+    markupDraftPointsWcs.value.length === 0 &&
+    !markupPendingCloudLeaderLoop.value &&
+    markupsVisible.value
+  ) {
     const hit = markupManager.hitTest(rawW.x, rawW.y, tolWorld, activeLayoutName.value, {
       isPointInViewport: isPointInViewportWcs,
     });
@@ -5120,6 +5284,14 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
   if (markupKind.value === 'text') {
     const anchor = viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
     openInlineTextDraft('text', [pt], anchor, pt, false);
+    return;
+  }
+
+  if (markupKind.value === 'rev-cloud-leader' && markupPendingCloudLeaderLoop.value) {
+    const loop = markupPendingCloudLeaderLoop.value;
+    const anchor = markupDraftAnchor.value ?? viewer.resolveMarkupAnchorAtWorld(pt[0], pt[1]);
+    openInlineTextDraft('rev-cloud-leader', [...loop, pt], anchor, pt, true);
+    clearMarkupDraft();
     return;
   }
 
@@ -9548,7 +9720,6 @@ onUnmounted(() => {
       @update:reply-draft="handleUpdateMarkupReplyDraft"
       @update:active-kind="handleSetMarkupKind"
       @update:active-color="markupColor = $event"
-      @update:text-bordered="markupTextBordered = $event"
       @update:stamp-picker-open="stampPickerOpen = $event"
       @update:stamp-preset="stampPreset = $event"
       @update:stamp-custom-title="stampCustomTitle = $event"

@@ -738,7 +738,7 @@ fn translate_params_array(
         "rev-cloud-rect" | "arrow" => len == 5,
         "rev-cloud-poly" => len >= 7 && len % 2 == 1,
         "highlighter" | "freehand" => len >= 5 && len % 2 == 1,
-        "rev-cloud-leader" => len == 9,
+        "rev-cloud-leader" => len == 9 || (len >= 11 && (len - 5).is_multiple_of(2)),
         "line" | "rect" => len == 4,
         "polyline" => len >= 4 && len.is_multiple_of(2),
         "polygon" => len >= 6 && len.is_multiple_of(2),
@@ -794,7 +794,9 @@ fn translate_params_array(
         "rev-cloud-poly" | "highlighter" | "freehand" => {
             count += translate_param_pairs_from(params, 1, delta);
         }
-        // [chord_len, arrow_size, shoulder_len, x0, y0, x1, y1, lx, ly] -> pairs from index 3
+        // 9-param rect: [chord_len, arrow_size, shoulder_len, x0, y0, x1, y1, lx, ly]
+        // >=11-param poly: [chord_len, arrow_size, shoulder_len, lx, ly, v0x, v0y, ...]
+        // Both store coordinate pairs contiguously starting from index 3.
         "rev-cloud-leader" => {
             count += translate_param_pairs_from(params, 3, delta);
         }
@@ -918,5 +920,39 @@ mod tests {
         assert!(
             translate_geometry_json("photo-pin", r#"{"params":[1.0,2.0]}"#, [1.0, 0.0]).is_err()
         );
+    }
+
+    #[test]
+    fn translate_geometry_json_handles_polygonal_rev_cloud_leader() {
+        let out = translate_geometry_json(
+            "rev-cloud-leader",
+            r#"{"params":[4.0,2.0,5.0,30.0,15.0,0.0,0.0,20.0,0.0,10.0,12.0]}"#,
+            [10.0, -5.0],
+        )
+        .expect("polygonal rev-cloud-leader translation should succeed");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        let params = parsed["params"].as_array().unwrap();
+        assert_eq!(params.len(), 11);
+        // Scalars [chord, arrow, shoulder] remain untouched
+        assert!((params[0].as_f64().unwrap() - 4.0).abs() < 1e-12);
+        assert!((params[1].as_f64().unwrap() - 2.0).abs() < 1e-12);
+        assert!((params[2].as_f64().unwrap() - 5.0).abs() < 1e-12);
+        // Landing point and all cloud vertices shift by (+10, -5)
+        assert!((params[3].as_f64().unwrap() - 40.0).abs() < 1e-9);
+        assert!((params[4].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((params[5].as_f64().unwrap() - 10.0).abs() < 1e-9);
+        assert!((params[6].as_f64().unwrap() - (-5.0)).abs() < 1e-9);
+        assert!((params[7].as_f64().unwrap() - 30.0).abs() < 1e-9);
+        assert!((params[8].as_f64().unwrap() - (-5.0)).abs() < 1e-9);
+        assert!((params[9].as_f64().unwrap() - 20.0).abs() < 1e-9);
+        assert!((params[10].as_f64().unwrap() - 7.0).abs() < 1e-9);
+
+        // Even-length 10-param payload is rejected cleanly
+        assert!(translate_geometry_json(
+            "rev-cloud-leader",
+            r#"{"params":[4.0,2.0,5.0,0.0,0.0,10.0,0.0,10.0,10.0,0.0]}"#,
+            [1.0, 1.0],
+        )
+        .is_err());
     }
 }

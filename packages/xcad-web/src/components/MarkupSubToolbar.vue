@@ -23,7 +23,6 @@ import {
   RiRectangleLine,
   RiRouteLine,
   RiShape2Line,
-  RiSquareLine,
   RiSubtractLine,
   RiText,
 } from '@remixicon/vue';
@@ -87,7 +86,7 @@ const COLOR_SWATCH_CLASS: Readonly<Record<MarkupSemanticColor, string>> = {
 const props = defineProps<{
   activeKind: MarkupKind;
   activeColor: MarkupSemanticColor;
-  textBordered: boolean;
+  textBordered?: boolean;
   stampPickerOpen: boolean;
   stampPreset: StampPresetId;
   stampCustomTitle: string;
@@ -164,21 +163,6 @@ function handleSelectTool(kind: MarkupKind): void {
             <component :is="tool.icon" class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
           </Button>
         </div>
-      </template>
-
-      <template v-if="activeKind === 'text'">
-        <ToolbarSeparator />
-        <Button
-          variant="ghost"
-          size="sm"
-          :pressed="textBordered"
-          class="min-h-7 px-1.5 py-0.5 gap-1 whitespace-nowrap shrink-0"
-          data-testid="markup-text-bordered"
-          @click="emit('update:textBordered', !textBordered)"
-        >
-          <RiSquareLine class="w-[14px] h-[14px] shrink-0" aria-hidden="true" />
-          <span>带框</span>
-        </Button>
       </template>
 
       <ToolbarSeparator />

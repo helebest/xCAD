@@ -30,7 +30,9 @@
       border-bottom: 1px solid #263042;
       flex-wrap: wrap;
     }
-    #host-canary-btn {
+    #host-canary-btn,
+    #btn-upload-cad,
+    #btn-rebuild {
       padding: 4px 10px;
       border-radius: 4px;
       border: 1px solid #475569;
@@ -38,6 +40,19 @@
       color: #f8fafc;
       font-size: 12px;
       cursor: pointer;
+    }
+    #btn-upload-cad {
+      border-color: #3b82f6;
+      background: #1d4ed8;
+    }
+    #sel-drawing {
+      max-width: 260px;
+      padding: 4px 8px;
+      border-radius: 4px;
+      border: 1px solid #475569;
+      background: #1e293b;
+      color: #f8fafc;
+      font-size: 12px;
     }
     #cad-stage {
       flex: 1;
@@ -53,6 +68,9 @@
     <header id="host-header">
       <strong>Mock ERP / PDM Host</strong>
       <button id="host-canary-btn" type="button">Host Canary</button>
+      <button id="btn-upload-cad" type="button">上传 CAD (.dwg/.dxf)</button>
+      <input id="inp-upload-cad" type="file" accept=".dwg,.dxf" hidden />
+      <select id="sel-drawing" aria-label="Drawing selector"></select>
       <label>
         <input id="chk-allow-modify" type="checkbox" />
         allowAnnotationModify
@@ -61,7 +79,6 @@
         <input id="chk-fail-save" type="checkbox" />
         Simulate Save 500
       </label>
-      <select id="sel-layout" aria-label="Layout selector"></select>
       <button id="btn-rebuild" type="button">Rebuild SDK</button>
       <span id="host-status">ready</span>
     </header>
@@ -70,18 +87,79 @@
 
   <script>
     (function () {
+      var XCAD_ORIGIN = '{{XCAD_SERVER_ORIGIN}}';
+      var AUTO_RENDER_LATEST = {{AUTO_RENDER_LATEST}};
       var sdk = null;
       var activeFileId = '';
+      var activeLayoutUrl = '';
+      var drawingsList = [];
       var eventLog = [];
       var stageEl = document.getElementById('cad-stage');
       var statusEl = document.getElementById('host-status');
       var chkAllowModify = document.getElementById('chk-allow-modify');
       var chkFailSave = document.getElementById('chk-fail-save');
-      var selLayout = document.getElementById('sel-layout');
+      var btnUploadCad = document.getElementById('btn-upload-cad');
+      var inpUploadCad = document.getElementById('inp-upload-cad');
+      var selDrawing = document.getElementById('sel-drawing');
       var btnRebuild = document.getElementById('btn-rebuild');
 
       function setStatus(msg) {
         statusEl.textContent = msg;
+      }
+
+      function findDrawingById(fileId) {
+        for (var i = 0; i < drawingsList.length; i += 1) {
+          if (drawingsList[i].fileId === fileId) return drawingsList[i];
+        }
+        return null;
+      }
+
+      function populateDrawingSelect() {
+        var prev = selDrawing.value || activeFileId;
+        selDrawing.innerHTML = '';
+        if (drawingsList.length === 0) {
+          var emptyOpt = document.createElement('option');
+          emptyOpt.value = '';
+          emptyOpt.textContent = '暂无图纸';
+          selDrawing.appendChild(emptyOpt);
+          return;
+        }
+        for (var i = 0; i < drawingsList.length; i += 1) {
+          var d = drawingsList[i];
+          var opt = document.createElement('option');
+          opt.value = d.fileId;
+          // Pure filename only (no "[N 布局]" suffix)
+          opt.textContent = d.fileName;
+          selDrawing.appendChild(opt);
+        }
+        if (prev && findDrawingById(prev)) {
+          selDrawing.value = prev;
+        }
+      }
+
+      async function refreshDrawings() {
+        try {
+          var resp = await fetch('/biz-api/drawings');
+          if (!resp.ok) return drawingsList;
+          var json = await resp.json();
+          drawingsList = Array.isArray(json.drawings) ? json.drawings : [];
+          populateDrawingSelect();
+        } catch (err) {
+          setStatus('drawings-fetch-error');
+        }
+        return drawingsList;
+      }
+
+      function pickDefaultLayout(drawing) {
+        if (!drawing || !Array.isArray(drawing.layouts) || drawing.layouts.length === 0) {
+          return null;
+        }
+        for (var i = 0; i < drawing.layouts.length; i += 1) {
+          if (String(drawing.layouts[i].globalName || '').toLowerCase() === '*model_space') {
+            return drawing.layouts[i];
+          }
+        }
+        return drawing.layouts[0];
       }
 
       async function syncAnnotationsFromHost() {
@@ -145,8 +223,30 @@
             }
           }
         });
-        sdk.on('changeLayout', function (ev) {
+        sdk.on('changeLayout', async function (ev) {
           eventLog.push({ type: 'changeLayout', ev: ev });
+          var drawing = findDrawingById(activeFileId);
+          if (!drawing) {
+            await refreshDrawings();
+            drawing = findDrawingById(activeFileId);
+          }
+          if (!drawing || !Array.isArray(drawing.layouts) || drawing.layouts.length === 0) return;
+          var targetGlobal = String((ev && ev.globalName) || '').toLowerCase();
+          var targetNick = String((ev && ev.nickName) || '');
+          var cand = null;
+          for (var i = 0; i < drawing.layouts.length; i += 1) {
+            var lay = drawing.layouts[i];
+            if (targetGlobal && String(lay.globalName || '').toLowerCase() === targetGlobal) {
+              cand = lay;
+              break;
+            }
+            if (targetNick && String(lay.nickName || '') === targetNick) {
+              cand = lay;
+            }
+          }
+          if (cand && cand.fileUrl && cand.fileUrl !== activeLayoutUrl) {
+            await renderFileUrl(cand.fileUrl, { fileId: drawing.fileId });
+          }
         });
         sdk.on('switchLayer', function (ev) {
           eventLog.push({ type: 'switchLayer', ev: ev });
@@ -161,11 +261,79 @@
       async function renderFileUrl(url, options) {
         if (!sdk || sdk.isDisposed()) initSdk();
         activeFileId = (options && options.fileId) || activeFileId || 'default-file';
+        activeLayoutUrl = url;
+        if (findDrawingById(activeFileId)) {
+          selDrawing.value = activeFileId;
+        }
         await sdk.render(url, options || { fileId: activeFileId });
         await syncAnnotationsFromHost();
         setStatus('rendered:' + (sdk.layoutInfo ? sdk.layoutInfo.nickName : 'ok'));
         return sdk.layoutInfo;
       }
+
+      async function uploadCadFile(file) {
+        if (!file) return;
+        setStatus('uploading:' + file.name);
+        var form = new FormData();
+        form.append('file', file, file.name);
+        form.append('scope', 'all');
+        form.append('includeSearch', 'true');
+        form.append('notifyUrl', window.location.origin + '/biz-api/webhook/xcad');
+        var resp = await fetch(XCAD_ORIGIN + '/openapi/v1/conversions', {
+          method: 'POST',
+          body: form,
+        });
+        if (!resp.ok) {
+          setStatus('upload-failed:' + resp.status);
+          return;
+        }
+        var submitted = await resp.json();
+        var jobId = submitted && submitted.jobId;
+        if (!jobId) {
+          setStatus('upload-no-job-id');
+          return;
+        }
+        setStatus('converting:' + file.name);
+        var deadline = Date.now() + 60000;
+        while (Date.now() < deadline) {
+          await refreshDrawings();
+          var ready = findDrawingById(jobId);
+          if (ready && ready.status === 'failed') {
+            setStatus('convert-failed:' + file.name);
+            return;
+          }
+          if (ready && ready.layouts && ready.layouts.length > 0) {
+            selDrawing.value = ready.fileId;
+            var defLay = pickDefaultLayout(ready);
+            if (defLay) {
+              await renderFileUrl(defLay.fileUrl, { fileId: ready.fileId });
+            }
+            return;
+          }
+          await new Promise(function (r) { setTimeout(r, 250); });
+        }
+        setStatus('convert-timeout:' + file.name);
+      }
+
+      btnUploadCad.addEventListener('click', function () {
+        inpUploadCad.value = '';
+        inpUploadCad.click();
+      });
+
+      inpUploadCad.addEventListener('change', function () {
+        var file = inpUploadCad.files && inpUploadCad.files[0];
+        if (file) {
+          void uploadCadFile(file);
+        }
+      });
+
+      selDrawing.addEventListener('change', function () {
+        var drawing = findDrawingById(selDrawing.value);
+        var defLay = pickDefaultLayout(drawing);
+        if (drawing && defLay) {
+          void renderFileUrl(defLay.fileUrl, { fileId: drawing.fileId });
+        }
+      });
 
       chkFailSave.addEventListener('change', function () {
         fetch('/biz-api/config', {
@@ -177,11 +345,8 @@
 
       btnRebuild.addEventListener('click', function () {
         initSdk();
-      });
-
-      selLayout.addEventListener('change', function () {
-        if (selLayout.value) {
-          renderFileUrl(selLayout.value, { fileId: activeFileId });
+        if (activeLayoutUrl && activeFileId) {
+          void renderFileUrl(activeLayoutUrl, { fileId: activeFileId });
         }
       });
 
@@ -192,10 +357,22 @@
         initSdk: initSdk,
         renderFileUrl: renderFileUrl,
         syncAnnotationsFromHost: syncAnnotationsFromHost,
+        refreshDrawings: refreshDrawings,
+        getActiveLayoutUrl: function () { return activeLayoutUrl; },
         setActiveFileId: function (id) { activeFileId = id; },
       };
 
       initSdk();
+      void refreshDrawings().then(function (list) {
+        if (AUTO_RENDER_LATEST && list.length > 0) {
+          var latest = list[list.length - 1];
+          var defLay = pickDefaultLayout(latest);
+          if (defLay) {
+            selDrawing.value = latest.fileId;
+            void renderFileUrl(defLay.fileUrl, { fileId: latest.fileId });
+          }
+        }
+      });
     })();
   </script>
 </body>

@@ -14,7 +14,8 @@ pub use aci::{
 };
 pub use markup::{
     apply_grip_drag, centripetal_catmull_rom, hit_test_markup, rdp_simplify, tessellate_markup,
-    GripKind, MarkupGrip, MarkupHit, MarkupKind, MarkupTessellation, StampPreset,
+    tessellate_rev_cloud_draft, GripKind, MarkupGrip, MarkupHit, MarkupKind, MarkupTessellation,
+    StampPreset,
 };
 pub use math::{
     arbitrary_axis_basis, compute_rte_origin, rte_to_wcs, solve_similarity_2pt, wcs_to_rte, Mat3d,
@@ -66,11 +67,7 @@ use wasm_bindgen::prelude::*;
 #[wasm_bindgen]
 #[must_use]
 pub fn xcad_core_handshake() -> String {
-    format!(
-        "{}:v{}",
-        core::str::from_utf8(&XCF_MAGIC).unwrap_or("XCF1"),
-        XCF_PROTOCOL_VERSION
-    )
+    "XCF1:v1".to_string()
 }
 
 /// Validates an XCF v1 binary frame (header, checksum, chunk alignment, and deflate if present).
@@ -98,7 +95,7 @@ pub fn xcf_compute_raw_checksum_parts(
 /// Validates and decompresses a `Deflate(1)` (or `Raw(0)`) XCF v1 frame into a canonical `Raw(0)` frame.
 #[wasm_bindgen]
 pub fn xcf_decompress_to_raw(bytes: &[u8]) -> Result<Vec<u8>, JsValue> {
-    decompress_frame_to_raw(bytes).map_err(|e| JsValue::from_str(&e.to_string()))
+    decompress_frame_to_raw(bytes).map_err(|e| JsValue::from_str(e.as_static_str()))
 }
 
 /// Streaming O(1)-memory XCF v1 validator and chunk/range indexer exposed to `xcad-wasm-worker`.
@@ -125,7 +122,7 @@ impl WasmXcfStreamValidator {
             .ok_or_else(|| JsValue::from_str("validator already finalized"))?;
         inner
             .push(chunk)
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+            .map_err(|e| JsValue::from_str(e.as_static_str()))
     }
 
     /// Finalizes validation and returns a compact flat `u32` chunk directory + range index table.
@@ -137,7 +134,7 @@ impl WasmXcfStreamValidator {
         inner
             .finish()
             .map(|idx| idx.to_flat_u32())
-            .map_err(|e| JsValue::from_str(&e.to_string()))
+            .map_err(|e| JsValue::from_str(e.as_static_str()))
     }
 }
 
@@ -611,6 +608,31 @@ impl WasmMarkupEngine {
             return false;
         };
         markup::tessellate_markup(k, params, &mut self.tess)
+    }
+
+    /// Tessellates an open or closed revision cloud draft path (`flat_pts = [x0, y0, x1, y1, ...]`)
+    /// into flat line segments `[x0, y0, x1, y1, ...]`, normalizing both CW and CCW paths outward.
+    #[must_use]
+    pub fn tessellate_rev_cloud_draft(
+        &mut self,
+        chord_len: f64,
+        flat_pts: &[f64],
+        closed: bool,
+    ) -> Vec<f64> {
+        self.tess.clear();
+        if !chord_len.is_finite() || !flat_pts.iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
+        let n = flat_pts.len() / 2;
+        if n < 2 || (closed && n < 3) {
+            return Vec::new();
+        }
+        let mut pts = Vec::with_capacity(n);
+        for i in 0..n {
+            pts.push([flat_pts[i * 2], flat_pts[i * 2 + 1]]);
+        }
+        markup::tessellate_rev_cloud_draft(chord_len, &pts, closed, &mut self.tess);
+        self.tess.lines.clone()
     }
 
     /// Returns the flat line segments buffer `[x0, y0, x1, y1, ...]` from the last `tessellate`.

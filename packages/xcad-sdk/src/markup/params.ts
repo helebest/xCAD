@@ -34,7 +34,7 @@ export function deriveDefaultAnchorWcs(
       offset = 2;
       break;
     case 'rev-cloud-leader':
-      offset = 3;
+      offset = params.length >= 11 ? 5 : 3;
       break;
     default:
       offset = 0;
@@ -64,7 +64,7 @@ export function buildMarkupParams(
     case 'text': {
       const x1 = points.length >= 2 ? p1[0] : p0[0] + s * 8;
       const y1 = points.length >= 2 ? p1[1] : p0[1] + s * 3;
-      return [p0[0], p0[1], x1, y1, options.bordered ? 1 : 0];
+      return [p0[0], p0[1], x1, y1, 0];
     }
     case 'leader-arrow': {
       const arrowSize = s * 1.1;
@@ -97,6 +97,12 @@ export function buildMarkupParams(
       const chordLen = s * 1.4;
       const arrowSize = s * 1.1;
       const shoulderLen = s * 3.2;
+      if (points.length >= 4) {
+        const land = points[points.length - 1]!;
+        const flat: number[] = [chordLen, arrowSize, shoulderLen, land[0], land[1]];
+        for (let i = 0; i < points.length - 1; i += 1) flat.push(points[i]![0], points[i]![1]);
+        return flat;
+      }
       const land: readonly [number, number] =
         points[2] ?? [Math.max(p0[0], p1[0]) + s * 4, Math.max(p0[1], p1[1]) + s * 2.5];
       return [chordLen, arrowSize, shoulderLen, p0[0], p0[1], p1[0], p1[1], land[0], land[1]];

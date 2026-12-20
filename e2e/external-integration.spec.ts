@@ -1112,6 +1112,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       }
       expect(bizState.drawings.length).toBe(1);
       expect(bizState.drawings[0]!.fileId).toBe(submitted.jobId);
+      expect((bizState.drawings[0] as { fileName?: string }).fileName).toBe('webhook-e2e.dxf');
       expect(bizState.drawings[0]!.extData).toBe(extDataStr);
       expect(bizState.drawings[0]!.layouts.length).toBeGreaterThanOrEqual(2);
       const modelBizLayout = bizState.drawings[0]!.layouts.find(
@@ -1141,6 +1142,146 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
 
       await page.goto(mockOrigin);
       await page.waitForFunction(() => Boolean((window as unknown as { __MOCK_HOST__?: unknown }).__MOCK_HOST__));
+      await page.waitForFunction(() => {
+        const sel = document.getElementById('sel-drawing') as HTMLSelectElement | null;
+        return Boolean(sel && sel.options.length >= 1 && sel.options[0]?.value);
+      });
+
+      // Mock Host Sandbox cleanup assertions:
+      // 1) Pure filename in #sel-drawing (NO "[2 布局]" suffix)
+      // 2) No duplicate #sel-layout dropdown in #host-header
+      // 3) Top-right XCadSDK 布局 capsule drives layout switching
+      const mockHeaderCheck = await page.evaluate(async (webhookJobId: string) => {
+        const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
+        const hasDupLayoutSel = document.getElementById('sel-layout') !== null;
+        const hasUploadBtn = document.getElementById('btn-upload-cad') !== null;
+        const selDrawing = document.getElementById('sel-drawing') as HTMLSelectElement;
+        const drawingOptionLabels = Array.from(selDrawing.options).map((o) => o.textContent || '');
+
+        // Render webhook-ingested Model layout, then switch to Paper via top-right 布局 capsule
+        const drawings = await host.refreshDrawings();
+        const target = drawings.find((d: any) => d.fileId === webhookJobId);
+        const modelLay = target.layouts.find((l: any) => l.globalName === '*Model_Space');
+        await host.renderFileUrl(modelLay.fileUrl, { fileId: target.fileId });
+        const initialGlobal = host.getSdk().layoutInfo?.globalName ?? '';
+
+        const stage = host.getSdk().getStageElement() as HTMLElement;
+        (stage.querySelector('[data-xcad-capsule="layout"]') as HTMLButtonElement).click();
+        const paperBtn = stage.querySelector(
+          '[data-xcad-layout-global]:not([data-xcad-layout-global="*Model_Space"])',
+        ) as HTMLElement | null;
+        paperBtn?.click();
+        const deadline = Date.now() + 8000;
+        while (Date.now() < deadline && host.getSdk().layoutInfo?.globalName === initialGlobal) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        const switchedGlobal = host.getSdk().layoutInfo?.globalName ?? '';
+        const switchedIsModel = Boolean(host.getSdk().layoutInfo?.isModel);
+
+        // Switch back to Model to test CW/CCW freehand rev-cloud-poly, freehand rev-cloud-leader & borderless text
+        await host.renderFileUrl(modelLay.fileUrl, { fileId: target.fileId });
+        const sdk = host.getSdk();
+        const canvas = stage.querySelector('canvas.xcad-sdk-canvas') as HTMLCanvasElement;
+        const rect = canvas.getBoundingClientRect();
+        const dragWorldLoop = (pts: Array<[number, number]>, pointerId: number) => {
+          const screens = pts.map(([x, y]) => sdk.getViewer().wcsToScreen(x, y));
+          canvas.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              clientX: rect.left + screens[0]!.x,
+              clientY: rect.top + screens[0]!.y,
+              button: 0,
+              pointerId,
+            }),
+          );
+          for (let i = 1; i < screens.length; i += 1) {
+            canvas.dispatchEvent(
+              new PointerEvent('pointermove', {
+                clientX: rect.left + screens[i]!.x,
+                clientY: rect.top + screens[i]!.y,
+                button: 0,
+                pointerId,
+              }),
+            );
+          }
+          const last = screens[screens.length - 1]!;
+          canvas.dispatchEvent(
+            new PointerEvent('pointerup', {
+              clientX: rect.left + last.x,
+              clientY: rect.top + last.y,
+              button: 0,
+              pointerId,
+            }),
+          );
+        };
+
+        const ccwLoop: Array<[number, number]> = [
+          [10, 10],
+          [70, 10],
+          [70, 60],
+          [10, 60],
+        ];
+        const cwLoop: Array<[number, number]> = [...ccwLoop].reverse();
+        sdk.annotations.setActiveTool('rev-cloud-poly');
+        dragWorldLoop(ccwLoop, 31);
+        dragWorldLoop(cwLoop, 32);
+
+        let freeLeaderPng = '';
+        sdk.annotations.reviewHooks.onScreenshot = (d: string) => {
+          freeLeaderPng = d;
+        };
+        sdk.annotations.reviewHooks.onInputText = (ctx: any) => ctx.setText('E2E自由云线引出');
+        sdk.annotations.setActiveTool('rev-cloud-leader');
+        dragWorldLoop(cwLoop, 33);
+        const landS = sdk.getViewer().wcsToScreen(130, 80);
+        // Trailing click from drag is suppressed; next click places landing point
+        canvas.dispatchEvent(
+          new MouseEvent('click', { clientX: rect.left + landS.x, clientY: rect.top + landS.y }),
+        );
+        canvas.dispatchEvent(
+          new MouseEvent('click', { clientX: rect.left + landS.x, clientY: rect.top + landS.y }),
+        );
+
+        sdk.annotations.textHooks.onInputText = (ctx: any) => ctx.setText('E2E无框纯文字');
+        sdk.annotations.setActiveTool('text');
+        const txtS = sdk.getViewer().wcsToScreen(25, 25);
+        canvas.dispatchEvent(
+          new MouseEvent('click', { clientX: rect.left + txtS.x, clientY: rect.top + txtS.y }),
+        );
+
+        const anns = sdk.annotations.data;
+        const polyAnns = anns.filter((a: any) => a.content.kind === 'rev-cloud-poly');
+        const leaderAnn = anns.find((a: any) => a.content.kind === 'rev-cloud-leader');
+        const textAnn = anns.find((a: any) => a.content.kind === 'text');
+
+        return {
+          hasDupLayoutSel,
+          hasUploadBtn,
+          drawingOptionLabels,
+          initialGlobal,
+          switchedGlobal,
+          switchedIsModel,
+          polyCount: polyAnns.length,
+          leaderParamsLen: leaderAnn?.content?.params?.length ?? 0,
+          leaderText: leaderAnn?.content?.text ?? '',
+          freeLeaderPngPrefix: freeLeaderPng.slice(0, 22),
+          textBorderFlag: textAnn?.content?.params?.[4] ?? -1,
+        };
+      }, submitted.jobId);
+
+      expect(mockHeaderCheck.hasDupLayoutSel).toBe(false);
+      expect(mockHeaderCheck.hasUploadBtn).toBe(true);
+      expect(mockHeaderCheck.drawingOptionLabels).toContain('webhook-e2e.dxf');
+      for (const lbl of mockHeaderCheck.drawingOptionLabels) {
+        expect(lbl).not.toMatch(/\[\d+\s*布局\]/);
+      }
+      expect(mockHeaderCheck.initialGlobal).toBe('*Model_Space');
+      expect(mockHeaderCheck.switchedGlobal).not.toBe('*Model_Space');
+      expect(mockHeaderCheck.switchedIsModel).toBe(false);
+      expect(mockHeaderCheck.polyCount).toBe(2);
+      expect(mockHeaderCheck.leaderParamsLen).toBeGreaterThanOrEqual(11);
+      expect(mockHeaderCheck.leaderText).toBe('E2E自由云线引出');
+      expect(mockHeaderCheck.freeLeaderPngPrefix).toBe('data:image/png;base64,');
+      expect(mockHeaderCheck.textBorderFlag).toBe(0);
 
       // 3a. 206 Partial Content Range streaming
       trackMode = 'range';
@@ -1207,8 +1348,10 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
     await page.goto(`${WEB_ORIGIN}/?docId=${encodeURIComponent(drawing.docId)}`);
     await page.waitForSelector('[data-testid="tool-markup"]', { timeout: 20_000 });
 
-    // Enter Markup Mode, expand More Tools, select 17th photo-pin tool
+    // Enter Markup Mode, verify plain text has NO bordered toggle button, then select 17th photo-pin tool
     await page.click('[data-testid="tool-markup"]');
+    await page.click('[data-testid="markup-tool-text"]');
+    await expect(page.locator('[data-testid="markup-text-bordered"]')).toHaveCount(0);
     await page.waitForSelector('[data-testid="btn-markup-more-tools"]');
     await page.click('[data-testid="btn-markup-more-tools"]');
     await page.click('[data-testid="markup-tool-photo-pin"]');

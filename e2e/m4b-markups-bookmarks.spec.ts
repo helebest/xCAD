@@ -165,21 +165,26 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '1');
     await page.keyboard.press('Escape');
 
-    // 3. Create a Bordered Text markup on blank canvas below the fitted 200x120 rect (manual_wcs anchor!)
+    // 3. Create a Borderless Plain Text markup on blank canvas below the fitted 200x120 rect (manual_wcs anchor!)
     const postText = page.waitForResponse(
       (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
     );
     await page.getByTestId('markup-tool-text').click();
-    await page.getByTestId('markup-text-bordered').click();
+    await expect(page.getByTestId('markup-text-bordered')).toHaveCount(0);
     await page.mouse.click(box.x + 200, box.y + box.height - 25);
     await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
     await page.getByTestId('markup-inline-text-input').fill('核对梁截面配筋');
     await page.keyboard.press('Enter');
     const textResp = await postText;
     expect(textResp.status()).toBe(201);
-    const textDto = (await textResp.json()) as { anchorMode: string; contentText: string };
+    const textDto = (await textResp.json()) as {
+      anchorMode: string;
+      contentText: string;
+      geometry: { params: number[] };
+    };
     expect(textDto.anchorMode).toBe('manual_wcs');
     expect(textDto.contentText).toBe('核对梁截面配筋');
+    expect(textDto.geometry.params[4]).toBe(0);
     await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '2');
 
     // 4. Create an Engineering Stamp via StampPickerPopover

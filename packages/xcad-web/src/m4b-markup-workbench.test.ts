@@ -13,6 +13,7 @@ import BookmarkPanel from './components/BookmarkPanel.vue';
 import ClearMarkupsConfirmDialog from './components/ClearMarkupsConfirmDialog.vue';
 import MarkupCanvasOverlay from './components/MarkupCanvasOverlay.vue';
 import MarkupListPanel from './components/MarkupListPanel.vue';
+import MarkupModePanel from './components/MarkupModePanel.vue';
 import MarkupSubToolbar from './components/MarkupSubToolbar.vue';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { drawMarkupOverlay } from './markup-overlay';
@@ -51,7 +52,7 @@ function createStubClient(role: 'admin' | 'reviewer' | 'designer' | 'viewer' = '
 }
 
 describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
-  it('renders all 17 MarkupKind tools (including photo-pin), unified text bordered toggle, 6 semantic colors, and StampPickerPopover', async () => {
+  it('renders all 17 MarkupKind tools (including photo-pin), omits text bordered toggle, 6 semantic colors, and StampPickerPopover', async () => {
     const wrapper = mount(MarkupSubToolbar, {
       props: {
         activeKind: 'text',
@@ -77,7 +78,7 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     }
     expect(MARKUP_KINDS.length).toBe(17);
     expect(wrapper.find('[data-testid="markup-tool-photo-pin"]').exists()).toBe(true);
-    expect(wrapper.find('[data-testid="markup-text-bordered"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-text-bordered"]').exists()).toBe(false);
     for (const c of ['red', 'amber', 'emerald', 'cyan', 'blue', 'violet']) {
       expect(wrapper.find(`[data-testid="markup-color-${c}"]`).exists()).toBe(true);
     }
@@ -92,6 +93,39 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(wrapper.find('[data-testid="stamp-custom-title"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="stamp-custom-author"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="stamp-custom-date"]').exists()).toBe(true);
+
+    // MarkupModePanel must also omit the text bordered toggle when activeKind === 'text'
+    const modeWrapper = mount(MarkupModePanel, {
+      props: {
+        open: true,
+        activeKind: 'text',
+        activeColor: 'red',
+        textBordered: false,
+        stampPickerOpen: false,
+        stampPreset: 'approved',
+        stampCustomTitle: '',
+        stampCustomAuthor: '',
+        stampCustomDate: '',
+        markupsVisible: true,
+        hasSelection: false,
+        canUndo: false,
+        canRedo: false,
+        items: [],
+        selectedId: null,
+        reviewerRole: 'reviewer',
+        reviewerSub: 'u-test',
+        submittingReplyIds: [],
+        quickFilter: 'all',
+        replyDrafts: {},
+        client: createStubClient('reviewer'),
+        snapshotCache: new SnapshotBlobLruCache(),
+        activeDocId: 'doc-1',
+        activeRevNo: 1,
+        hintText: null,
+      },
+    });
+    expect(modeWrapper.find('[data-testid="markup-text-bordered"]').exists()).toBe(false);
+    modeWrapper.unmount();
   });
 
   it('enforces native <dialog> default Cancel focus and role-based disabling in ClearMarkupsConfirmDialog', async () => {
@@ -524,5 +558,190 @@ describe('M4b Markup, Grips, Stamps & Bookmarks Workbench UI', () => {
     expect(fetchSpy.mock.calls.length).toBeGreaterThan(0);
     expect(fetchSpy.mock.calls.length).toBeLessThanOrEqual(12);
     boundedWrapper.unmount();
+  });
+
+  it('renders open CW/CCW freehand rev-cloud drafts and >=11-param freehand rev-cloud-leader labels in drawMarkupOverlay', async () => {
+    const manager = new MarkupSessionManager();
+    await manager.ensureReady();
+    try {
+      const filledTexts: Array<{ text: string; x: number; y: number; align: string }> = [];
+      let strokeCount = 0;
+      const moveTos: Array<[number, number]> = [];
+      const mockCtx = {
+        setTransform: vi.fn(),
+        scale: vi.fn(),
+        translate: vi.fn(),
+        clearRect: vi.fn(),
+        save: vi.fn(),
+        restore: vi.fn(),
+        beginPath: vi.fn(),
+        moveTo: vi.fn((x: number, y: number) => moveTos.push([x, y])),
+        lineTo: vi.fn(),
+        closePath: vi.fn(),
+        stroke: vi.fn(() => {
+          strokeCount += 1;
+        }),
+        fill: vi.fn(),
+        clip: vi.fn(),
+        rect: vi.fn(),
+        fillRect: vi.fn(),
+        strokeRect: vi.fn(),
+        fillText: vi.fn((text: string, x: number, y: number) => {
+          filledTexts.push({ text, x, y, align: mockCtx.textAlign });
+        }),
+        arc: vi.fn(),
+        rotate: vi.fn(),
+        setLineDash: vi.fn(),
+        measureText: vi.fn(() => ({ width: 40 })),
+        strokeStyle: '',
+        fillStyle: '',
+        lineWidth: 1,
+        lineJoin: 'round',
+        lineCap: 'round',
+        globalAlpha: 1,
+        font: '',
+        textAlign: 'left',
+        textBaseline: 'alphabetic',
+      };
+      const canvas = {
+        width: 400,
+        height: 300,
+        getContext: () => mockCtx,
+      } as unknown as HTMLCanvasElement;
+      const camera = {
+        viewportWidth: 400,
+        viewportHeight: 300,
+        scale: 1,
+        worldToScreen: (wx: number, wy: number): [number, number] => [wx, 300 - wy],
+      } as unknown as Parameters<typeof drawMarkupOverlay>[1];
+
+      // 1. Open CW & CCW freehand rev-cloud drafts both stroke outward-bulging segments
+      const ccwDraftPts: Array<[number, number]> = [
+        [50, 50],
+        [150, 50],
+        [150, 130],
+        [50, 130],
+      ];
+      const cwDraftPts: Array<[number, number]> = [...ccwDraftPts].reverse();
+      for (const pts of [ccwDraftPts, cwDraftPts]) {
+        strokeCount = 0;
+        moveTos.length = 0;
+        drawMarkupOverlay(
+          canvas,
+          camera,
+          manager,
+          [],
+          null,
+          true,
+          {
+            kind: 'rev-cloud-poly',
+            params: [],
+            style: {
+              color: 'red',
+              lineWidthPx: 2,
+              opacity: 1,
+              fontSizePx: 14,
+              bordered: false,
+            },
+            contentText: '',
+            openCloudDraft: { chordLen: 14, points: pts },
+          },
+          undefined,
+          undefined,
+          { dprOverride: 1 },
+        );
+        expect(strokeCount).toBe(1);
+        expect(moveTos.length).toBeGreaterThan(10);
+        expect(Math.max(...moveTos.map((p) => p[0]))).toBeGreaterThan(151);
+      }
+
+      // 2. >=11-param freehand rev-cloud-leader renders label at (params[3], params[4]) with left/right alignment
+      const freeLeaderRight = createLocalAnnotation({
+        annotationId: 'ann-free-leader-right',
+        docId: 'doc-1',
+        layoutName: 'Model',
+        kind: 'rev-cloud-leader',
+        params: [14, 10, 24, 200, 120, 50, 50, 120, 50, 120, 110, 50, 110],
+        contentText: '右侧自由云线意见',
+      });
+      const freeLeaderLeft = createLocalAnnotation({
+        annotationId: 'ann-free-leader-left',
+        docId: 'doc-1',
+        layoutName: 'Model',
+        kind: 'rev-cloud-leader',
+        params: [14, 10, 24, 10, 120, 50, 50, 120, 50, 120, 110, 50, 110],
+        contentText: '左侧自由云线意见',
+      });
+      drawMarkupOverlay(
+        canvas,
+        camera,
+        manager,
+        [freeLeaderRight, freeLeaderLeft],
+        null,
+        true,
+        null,
+        undefined,
+        undefined,
+        { dprOverride: 1 },
+      );
+      const rightLabel = filledTexts.find((t) => t.text === '右侧自由云线意见');
+      const leftLabel = filledTexts.find((t) => t.text === '左侧自由云线意见');
+      expect(rightLabel).toBeDefined();
+      expect(rightLabel!.align).toBe('left');
+      expect(rightLabel!.x).toBe(206);
+      expect(leftLabel).toBeDefined();
+      expect(leftLabel!.align).toBe('right');
+      expect(leftLabel!.x).toBe(4);
+
+      // 3. Borderless plain text (params[4]=0) must NOT clip or pass maxWidth to fillText;
+      //    historical bordered text (params[4]=1) keeps clip + maxWidth box containment.
+      const fillTextArgs: Array<unknown[]> = [];
+      mockCtx.fillText = vi.fn((...args: unknown[]) => {
+        fillTextArgs.push(args);
+      });
+      mockCtx.clip.mockClear();
+      const plainText = createLocalAnnotation({
+        annotationId: 'ann-plain-text-noclip',
+        docId: 'doc-1',
+        layoutName: 'Model',
+        kind: 'text',
+        params: [10, 10, 76, 31, 0],
+        contentText: '核对暖通风管净高尺寸',
+      });
+      drawMarkupOverlay(canvas, camera, manager, [plainText], null, true, null, undefined, undefined, {
+        dprOverride: 1,
+      });
+      expect(mockCtx.clip).not.toHaveBeenCalled();
+      expect(fillTextArgs.length).toBe(1);
+      expect(fillTextArgs[0]!.length).toBe(3); // (label, x, y) — NO maxWidth squishing!
+
+      fillTextArgs.length = 0;
+      mockCtx.clip.mockClear();
+      const histBorderedText = createLocalAnnotation({
+        annotationId: 'ann-hist-bordered-text',
+        docId: 'doc-1',
+        layoutName: 'Model',
+        kind: 'text',
+        params: [10, 10, 76, 31, 1],
+        contentText: '历史带框文字',
+      });
+      drawMarkupOverlay(
+        canvas,
+        camera,
+        manager,
+        [histBorderedText],
+        null,
+        true,
+        null,
+        undefined,
+        undefined,
+        { dprOverride: 1 },
+      );
+      expect(mockCtx.clip).toHaveBeenCalledTimes(1);
+      expect(fillTextArgs.length).toBe(1);
+      expect(fillTextArgs[0]!.length).toBe(4); // (label, x, y, maxWidth)
+    } finally {
+      manager.dispose();
+    }
   });
 });

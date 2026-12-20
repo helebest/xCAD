@@ -57,6 +57,7 @@ function sendJson(res, status, data) {
  */
 export function createMockHostSandbox(options = {}) {
   const xcadOrigin = String(options.xcadOrigin || 'http://127.0.0.1:8090').replace(/\/+$/, '');
+  const autoRenderLatest = Boolean(options.autoRenderLatest);
   const indexTemplate = fs.readFileSync(INDEX_HTML_PATH, 'utf8');
 
   const drawings = new Map();
@@ -84,7 +85,9 @@ export function createMockHostSandbox(options = {}) {
       }
 
       if (method === 'GET' && pathname === '/') {
-        const html = indexTemplate.replaceAll('{{XCAD_SERVER_ORIGIN}}', xcadOrigin);
+        const html = indexTemplate
+          .replaceAll('{{XCAD_SERVER_ORIGIN}}', xcadOrigin)
+          .replaceAll('{{AUTO_RENDER_LATEST}}', autoRenderLatest ? 'true' : 'false');
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
@@ -166,7 +169,7 @@ export function createMockHostSandbox(options = {}) {
 
         drawings.set(jobId, {
           fileId: jobId,
-          fileName: String(payload.fileName || `${jobId}.dwg`),
+          fileName: String(payload.sourceFilename || payload.fileName || `${jobId}.dwg`),
           status: String(payload.status || 'succeeded'),
           extData: payload.extData ?? null,
           layouts: layoutsOut,
@@ -382,7 +385,7 @@ export function createMockHostSandbox(options = {}) {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
   const { port, xcadOrigin } = parseCliArgs(process.argv.slice(2));
-  const sandbox = createMockHostSandbox({ xcadOrigin });
+  const sandbox = createMockHostSandbox({ xcadOrigin, autoRenderLatest: true });
   sandbox
     .start(port)
     .then(({ origin }) => {

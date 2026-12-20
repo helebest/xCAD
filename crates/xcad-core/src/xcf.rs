@@ -340,6 +340,47 @@ pub enum XcfError {
     LengthOverflow,
 }
 
+impl XcfError {
+    /// Returns a compact, allocation-free static description suitable for WASM error boundaries.
+    #[must_use]
+    pub const fn as_static_str(&self) -> &'static str {
+        match self {
+            Self::TruncatedHeader => "TruncatedHeader",
+            Self::InvalidMagic(_) => "InvalidMagic",
+            Self::UnsupportedVersion(_) => "UnsupportedVersion",
+            Self::NonZeroHeaderReserved(_) => "NonZeroHeaderReserved",
+            Self::InvalidModeFlags(_) => "InvalidModeFlags",
+            Self::UnsupportedMode(_) => "UnsupportedMode",
+            Self::UnsupportedCompression(_) => "UnsupportedCompression",
+            Self::UnalignedRawByteLen(_) => "UnalignedRawByteLen",
+            Self::RawByteLenExceedsLimit(_) => "RawByteLenExceedsLimit",
+            Self::PayloadLengthMismatch { .. } => "PayloadLengthMismatch",
+            Self::DecompressionFailed => "DecompressionFailed",
+            Self::ChecksumMismatch { .. } => "ChecksumMismatch",
+            Self::TruncatedChunkHeader { .. } => "TruncatedChunkHeader",
+            Self::TruncatedChunkPayload { .. } => "TruncatedChunkPayload",
+            Self::NonZeroChunkPadding { .. } => "NonZeroChunkPadding",
+            Self::ChunkCountMismatch { .. } => "ChunkCountMismatch",
+            Self::InvalidChunkRecordSize { .. } => "InvalidChunkRecordSize",
+            Self::MissingHeadChunk => "MissingHeadChunk",
+            Self::DuplicateSingletonChunk(_) => "DuplicateSingletonChunk",
+            Self::InvalidStringSlice { .. } => "InvalidStringSlice",
+            Self::InvalidUtf8String => "Invalid UTF-8 string in STR0",
+            Self::InvalidClipVertexRange { .. } => "InvalidClipVertexRange",
+            Self::InvalidCharBoxRange { .. } => "InvalidCharBoxRange",
+            Self::InvalidRingLoopRange { .. } => "InvalidRingLoopRange",
+            Self::InvalidRingVertexRange { .. } => "InvalidRingVertexRange",
+            Self::InvalidAnalyticRecord(msg)
+            | Self::InvalidInlineRaster(msg)
+            | Self::InvalidSubframeEntry(msg)
+            | Self::NonZeroReservedField(msg) => msg,
+            Self::SearchCharCountMismatch { .. } => "SearchCharCountMismatch",
+            Self::DisallowedChunkForMode { .. } => "DisallowedChunkForMode",
+            Self::LengthOverflow => "LengthOverflow",
+        }
+    }
+}
+
 impl fmt::Display for XcfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
