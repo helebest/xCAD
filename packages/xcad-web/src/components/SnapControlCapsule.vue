@@ -164,7 +164,7 @@ const popoverCollisionPadding = computed(() => {
 
 const desktopIgnoreOutsideSelector = computed<string | undefined>(() =>
   viewportWidth.value >= 776
-    ? '[data-testid="cad-canvas"], [data-testid="snap-reticle-canvas"], [data-testid="measure-tool-subpanel"], [data-testid="measure-ledger-panel"], [data-testid="measure-arc-bottom-bar"], [data-testid="markup-tool-subpanel"], [data-testid="markup-list-panel"], [data-testid="markup-context-bottom-bar"], [data-testid="stamp-picker-popover"], [data-testid="snap-control-capsule"]'
+    ? '[data-testid="cad-canvas"], [data-testid="snap-reticle-canvas"], [data-testid="measure-tool-subpanel"], [data-testid="measure-ledger-panel"], [data-testid="measure-arc-bottom-bar"], [data-testid="markup-tool-subpanel"], [data-testid="markup-list-panel"], [data-testid="stamp-picker-popover"], [data-testid="snap-control-capsule"]'
     : undefined,
 );
 

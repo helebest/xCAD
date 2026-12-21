@@ -76,13 +76,11 @@ const props = withDefaults(
     snapshotCache: SnapshotBlobLruCache;
     activeDocId: string | null;
     activeRevNo: number | null;
-    contextBottomBarOpen?: boolean;
   }>(),
   {
     embedded: false,
     reviewerSub: '',
     submittingReplyIds: () => [],
-    contextBottomBarOpen: false,
   },
 );
 
@@ -267,12 +265,7 @@ const filteredItems = computed(() => {
 });
 
 const panelClass = computed<string>(() => {
-  const base =
-    'max-w-[328px] w-[min(328px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(328px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)]';
-  const narrowMaxH = props.contextBottomBarOpen
-    ? 'max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-220px)] max-[640px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-228px)]'
-    : 'max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]';
-  return `${base} ${narrowMaxH}`;
+  return 'max-w-[328px] w-[min(328px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(328px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)] max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-64px)]';
 });
 
 function driftBadgeClass(item: AnnotationItem): string {
@@ -546,7 +539,7 @@ function handleSubmitReply(item: AnnotationItem): void {
         <select
           v-model="statusFilter"
           aria-label="按流转状态筛选"
-          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:border-accent"
+          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:outline-none focus:border-focus-accent-border"
           data-testid="markup-filter-status"
         >
           <option value="all">全部状态</option>
@@ -560,7 +553,7 @@ function handleSubmitReply(item: AnnotationItem): void {
         <select
           v-model="severityFilter"
           aria-label="按严重度筛选"
-          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:border-accent"
+          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:outline-none focus:border-focus-accent-border"
           data-testid="markup-filter-severity"
         >
           <option value="all">全部等级</option>
@@ -573,7 +566,7 @@ function handleSubmitReply(item: AnnotationItem): void {
         <select
           v-model="driftFilter"
           aria-label="按五态漂移筛选"
-          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:border-accent"
+          class="min-h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground text-meta outline-none focus:outline-none focus:border-focus-accent-border"
           data-testid="markup-filter-drift"
         >
           <option value="all">全部漂移</option>

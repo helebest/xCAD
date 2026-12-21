@@ -161,9 +161,6 @@ import LayerPanel from './components/LayerPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
 } from './components/MarkupCanvasOverlay.vue';
-import MarkupContextBottomBar, {
-  type MarkupContextBarMode,
-} from './components/MarkupContextBottomBar.vue';
 import MarkupListPanel, { type MarkupListFilterState } from './components/MarkupListPanel.vue';
 import MarkupSelectionCapsule from './components/MarkupSelectionCapsule.vue';
 import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
@@ -185,6 +182,8 @@ import UploadDrawingDialog, {
 } from './components/UploadDrawingDialog.vue';
 import XCadLogo from './components/XCadLogo.vue';
 import { Button, IconButton } from './components/ui/button';
+import { Dialog } from './components/ui/dialog';
+import { Input } from './components/ui/input';
 import {
   drawRegistrationAnchors,
   resolveSheetTintRgba,
@@ -212,6 +211,7 @@ import {
   type TwoPointScalePopoverState,
 } from './measure-overlay';
 import {
+  MARKUP_COLOR_TOKENS,
   MARKUP_KIND_LABELS,
   computeMarkupTextBoxWcs,
   drawMarkupOverlay,
@@ -360,18 +360,17 @@ type ActiveWorkbenchPanel =
   | 'measure'
   | 'display'
   | 'layers'
-  | 'search'
-  | 'bookmarks'
   | 'compare'
   | null;
 
+type ActiveLeftOverlay = 'search' | 'bookmarks' | null;
+
 const activeWorkbenchPanel = ref<ActiveWorkbenchPanel>(null);
+const activeLeftOverlay = ref<ActiveLeftOverlay>(null);
 
 const NON_MODE_WORKBENCH_PANELS = new Set<Exclude<ActiveWorkbenchPanel, null>>([
   'layers',
   'display',
-  'search',
-  'bookmarks',
 ]);
 
 function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
@@ -380,6 +379,9 @@ function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
     set: (open: boolean) => {
       if (open) {
         activeWorkbenchPanel.value = panel;
+        if (isNarrowMobile.value) {
+          activeLeftOverlay.value = null;
+        }
       } else if (activeWorkbenchPanel.value === panel) {
         if (NON_MODE_WORKBENCH_PANELS.has(panel)) {
           activeWorkbenchPanel.value =
@@ -396,9 +398,25 @@ function makePanelFlag(panel: Exclude<ActiveWorkbenchPanel, null>) {
   });
 }
 
+function makeLeftOverlayFlag(overlay: Exclude<ActiveLeftOverlay, null>) {
+  return computed<boolean>({
+    get: () => activeLeftOverlay.value === overlay,
+    set: (open: boolean) => {
+      if (open) {
+        activeLeftOverlay.value = overlay;
+        if (isNarrowMobile.value && activeWorkbenchPanel.value !== null) {
+          activeWorkbenchPanel.value = null;
+        }
+      } else if (activeLeftOverlay.value === overlay) {
+        activeLeftOverlay.value = null;
+      }
+    },
+  });
+}
+
 const layerPanelOpen = makePanelFlag('layers');
 const settingsOpen = makePanelFlag('display');
-const searchPanelOpen = makePanelFlag('search');
+const searchPanelOpen = makeLeftOverlayFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
   typeof window !== 'undefined' ? window.innerWidth < 776 : false,
@@ -406,7 +424,7 @@ const isNarrowMobile = ref<boolean>(
 const isCompactViewportForArcBar = ref<boolean>(
   typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
 );
-const bookmarkPanelOpen = makePanelFlag('bookmarks');
+const bookmarkPanelOpen = makeLeftOverlayFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
 const measureLedgerOpen = makePanelFlag('measure');
 const comparePanelOpen = makePanelFlag('compare');
@@ -1656,8 +1674,14 @@ function exitMeasureMode(): void {
 function handleToggleMeasureMode(): void {
   if (measureActive.value) {
     activeView.value = 'workbench';
-    if (searchPanelOpen.value || (isNarrowMobile.value && activeWorkbenchPanel.value !== null)) {
-      activeWorkbenchPanel.value = null;
+    if (
+      activeLeftOverlay.value !== null ||
+      (isNarrowMobile.value && activeWorkbenchPanel.value !== null)
+    ) {
+      activeLeftOverlay.value = null;
+      if (isNarrowMobile.value) {
+        activeWorkbenchPanel.value = null;
+      }
       measureSubPanelOpen.value = true;
       return;
     }
@@ -1680,6 +1704,7 @@ function handleToggleMeasureMode(): void {
     viewer?.setTool('pan');
   }
   activeView.value = 'workbench';
+  activeLeftOverlay.value = null;
   selectedMarkupId.value = null;
   markupManager.select(null);
   markupVersion.value += 1;
@@ -1822,28 +1847,47 @@ function buildCurrentMarkupStyle(): MarkupStyle {
   return base;
 }
 
-const markupContextBottomBarMode = computed<MarkupContextBarMode | null>(() => {
-  if (
-    activeView.value !== 'workbench' ||
-    !markupActive.value ||
-    Boolean(registrationWizard.value?.active)
-  ) {
-    return null;
+const markupReviewStage = computed<1 | 2 | 3>(() => {
+  if (inlineMarkupEditor.value?.kind === 'rev-cloud-leader') return 3;
+  if (markupKind.value === 'rev-cloud-leader' && markupPendingReviewRegion.value !== null) {
+    return 2;
   }
-  if (markupKind.value === 'rev-cloud-poly') return 'cloud';
-  if (markupKind.value === 'rev-cloud-leader') {
-    return markupPendingReviewRegion.value ? 'review-stage-2' : 'review-stage-1';
-  }
-  if (markupKind.value === 'leader-arrow') return 'leader';
-  return null;
+  return 1;
 });
 
-const markupContextBottomBarOpen = computed<boolean>(
-  () => markupContextBottomBarMode.value !== null,
-);
+const markupLeaderStage = computed<1 | 2 | 3>(() => {
+  if (inlineMarkupEditor.value?.kind === 'leader-arrow') return 3;
+  if (markupKind.value === 'leader-arrow' && markupDraftPointsWcs.value.length > 0) {
+    return 2;
+  }
+  return 1;
+});
+
+const markupTransientHint = ref<string | null>(null);
+let markupTransientHintTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearMarkupTransientHint(): void {
+  if (markupTransientHintTimer !== null) {
+    clearTimeout(markupTransientHintTimer);
+    markupTransientHintTimer = null;
+  }
+  markupTransientHint.value = null;
+}
+
+function flashMarkupTransientHint(message: string, durationMs = 2500): void {
+  clearMarkupTransientHint();
+  markupTransientHint.value = message;
+  markupTransientHintTimer = setTimeout(() => {
+    markupTransientHintTimer = null;
+    markupTransientHint.value = null;
+  }, durationMs);
+}
 
 const isReviewStage2 = computed<boolean>(
-  () => markupKind.value === 'rev-cloud-leader' && markupPendingReviewRegion.value !== null,
+  () =>
+    markupKind.value === 'rev-cloud-leader' &&
+    (markupPendingReviewRegion.value !== null ||
+      inlineMarkupEditor.value?.kind === 'rev-cloud-leader'),
 );
 
 const selectedMarkupItem = computed<AnnotationItem | null>(() => {
@@ -2106,6 +2150,7 @@ const markupDraftOverlay = computed<MarkupDraftOverlay | null>(() => {
 });
 
 function clearMarkupDraft(): void {
+  clearMarkupTransientHint();
   markupDraftPointsWcs.value = [];
   markupDraftAnchor.value = null;
   markupCursorWorld.value = null;
@@ -2125,15 +2170,104 @@ function clearMarkupDraft(): void {
 }
 
 const inlineMarkupOverlayProp = computed<InlineMarkupTextEditorState | null>(() => {
-  if (!inlineMarkupEditor.value) return null;
+  void cameraVersion.value;
+  const ed = inlineMarkupEditor.value;
+  if (!ed) return null;
+  const borderStyle: MarkupTextBorderStyle =
+    ed.style.borderStyle ?? (ed.kind === 'text' ? 'no-border' : 'all-border');
+  const strokeToken = MARKUP_COLOR_TOKENS[ed.style.color] ?? '--color-markup-red';
+  const textColorKey = ed.style.textColor ?? (ed.kind === 'text' ? ed.style.color : 'contrast');
+  const textToken = MARKUP_COLOR_TOKENS[textColorKey] ?? '--color-markup-contrast';
+  const worldTextH = ed.style.worldTextHeight;
+  const fontPx =
+    typeof worldTextH === 'number' && Number.isFinite(worldTextH) && worldTextH > 0
+      ? Math.max(12, Math.min(28, Math.round(worldTextH * currentMarkupCameraScale())))
+      : Math.max(12, Math.min(28, Math.round(ed.style.fontSizePx || 14)));
+  let anchorAlign: 'center' | 'left' | 'right' | 'top-left' = 'top-left';
+  if (ed.kind === 'rev-cloud-leader') {
+    anchorAlign = 'center';
+  } else if ((ed.kind === 'leader-arrow' || ed.kind === 'leader-ortho') && ed.params.length >= 4) {
+    const n = ed.params.length;
+    const lastX = ed.params[n - 2]!;
+    const prevX = ed.params[n - 4]!;
+    anchorAlign = lastX >= prevX ? 'left' : 'right';
+  }
   return {
-    worldPos: inlineMarkupEditor.value.worldPos,
-    value: inlineMarkupEditor.value.value,
-    placeholder: inlineMarkupEditor.value.placeholder,
+    kind: ed.kind,
+    worldPos: ed.worldPos,
+    value: ed.value,
+    placeholder: ed.placeholder,
+    borderStyle,
+    strokeCssColor: `var(${strokeToken})`,
+    textCssColor: `var(${textToken})`,
+    fontPx,
+    anchorAlign,
   };
 });
 
-function cancelInlineMarkupEditor(commitIfOptional = true): void {
+function syncInlineReviewEditorGeometry(): void {
+  const ed = inlineMarkupEditor.value;
+  if (!ed || ed.kind !== 'rev-cloud-leader' || !ed.reviewRegion) return;
+  const nextStyle: MarkupStyle = {
+    ...ed.style,
+    lineWidthPx: markupLineWidth.value,
+    borderStyle: markupReviewBorderStyle.value,
+    textColor: markupReviewTextColor.value,
+  };
+  const worldTextH = nextStyle.worldTextHeight ?? currentMarkupWorldTextHeight(18);
+  const tbWcs = computeMarkupTextBoxWcs(
+    ed.value.trim().length > 0 ? ed.value : ed.placeholder,
+    ed.worldPos,
+    currentMarkupCameraScale(),
+    worldTextH,
+  );
+  const nextParams = buildMarkupParams('rev-cloud-leader', ed.reviewRegion.points, {
+    worldUnitScale: ed.reviewRegion.worldUnitScale,
+    chordLen: ed.reviewRegion.chordLen,
+    closed: ed.reviewRegion.closed,
+    regionShape: ed.reviewRegion.shape,
+    borderStyle: markupReviewBorderStyle.value,
+    textBoxWcs: tbWcs,
+  });
+  inlineMarkupEditor.value = {
+    ...ed,
+    style: nextStyle,
+    params: nextParams,
+  };
+}
+
+function handleUpdateInlineMarkupText(nextValue: string): void {
+  const ed = inlineMarkupEditor.value;
+  if (!ed) return;
+  ed.value = nextValue;
+  if (ed.kind === 'rev-cloud-leader') {
+    syncInlineReviewEditorGeometry();
+  }
+}
+
+function handleSetMarkupReviewBorderStyle(style: MarkupTextBorderStyle): void {
+  markupReviewBorderStyle.value = style;
+  if (inlineMarkupEditor.value?.kind === 'rev-cloud-leader') {
+    syncInlineReviewEditorGeometry();
+    void nextTick(() => {
+      markupOverlayRef.value?.focusInlineInput();
+    });
+  }
+}
+
+watch(
+  [cameraVersion, markupLineWidth],
+  () => {
+    if (inlineMarkupEditor.value?.kind === 'rev-cloud-leader') {
+      syncInlineReviewEditorGeometry();
+    }
+  },
+);
+
+function cancelInlineMarkupEditor(
+  commitIfOptional = true,
+  options?: { restoreReviewStage2?: boolean },
+): void {
   const ed = inlineMarkupEditor.value;
   if (!ed) return;
   if (commitIfOptional && ed.value.trim().length > 0) {
@@ -2141,7 +2275,16 @@ function cancelInlineMarkupEditor(commitIfOptional = true): void {
     return;
   }
   inlineMarkupEditor.value = null;
-  if (commitIfOptional && ed.persistEmptyOnCancel) {
+  if (options?.restoreReviewStage2 && ed.kind === 'rev-cloud-leader' && ed.reviewRegion) {
+    markupPendingReviewRegion.value = ed.reviewRegion;
+    return;
+  }
+  if (
+    commitIfOptional &&
+    ed.persistEmptyOnCancel &&
+    ed.kind !== 'rev-cloud-leader' &&
+    ed.kind !== 'text'
+  ) {
     finalizeNewMarkup(ed.kind, ed.points, ed.anchor, '', {
       docId: ed.docId,
       revId: ed.revId,
@@ -2361,13 +2504,12 @@ function exitMarkupMode(): void {
 function handleToggleMarkupMode(): void {
   if (markupActive.value) {
     activeView.value = 'workbench';
-    if (activeWorkbenchPanel.value !== null && activeWorkbenchPanel.value !== 'markup') {
-      activeWorkbenchPanel.value =
-        markupLedgerPreferredOpen.value && !isNarrowMobile.value ? 'markup' : null;
+    if (activeLeftOverlay.value !== null) {
+      activeLeftOverlay.value = null;
       markupSubPanelOpen.value = true;
       return;
     }
-    if (isNarrowMobile.value && activeWorkbenchPanel.value === 'markup') {
+    if (isNarrowMobile.value && activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
       markupSubPanelOpen.value = true;
       return;
@@ -2396,6 +2538,7 @@ function handleToggleMarkupMode(): void {
     viewer?.setTool('pan');
   }
   activeView.value = 'workbench';
+  activeLeftOverlay.value = null;
   markupActive.value = true;
   markupSubPanelOpen.value = true;
   activeWorkbenchPanel.value =
@@ -2426,15 +2569,36 @@ function handleSetMarkupKind(kind: MarkupKind): void {
 function handleSetMarkupColor(color: MarkupSemanticColor): void {
   if (isReviewStage2.value) {
     markupReviewTextColor.value = color;
+    if (inlineMarkupEditor.value?.kind === 'rev-cloud-leader') {
+      syncInlineReviewEditorGeometry();
+      void nextTick(() => {
+        markupOverlayRef.value?.focusInlineInput();
+      });
+    }
     return;
   }
   markupColor.value = color;
 }
 
 function handleSetMarkupReviewShape(shape: MarkupReviewRegionShape): void {
-  clearMarkupDraft();
-  cancelInlineMarkupEditor();
+  if (shape === markupReviewShape.value) {
+    if (inlineMarkupEditor.value?.kind === 'rev-cloud-leader') {
+      void nextTick(() => {
+        markupOverlayRef.value?.focusInlineInput();
+      });
+    }
+    return;
+  }
   markupReviewShape.value = shape;
+  // P1-2: During Stage-3 text editing, apply new shape to the NEXT review region without committing or discarding active text.
+  if (inlineMarkupEditor.value?.kind === 'rev-cloud-leader') {
+    void nextTick(() => {
+      markupOverlayRef.value?.focusInlineInput();
+    });
+    return;
+  }
+  clearMarkupDraft();
+  cancelInlineMarkupEditor(false);
 }
 
 function markAnnotationLocallyDeleted(annotationId: string): void {
@@ -3231,9 +3395,22 @@ function openInlineTextDraft(
 function handleCommitInlineMarkupText(): void {
   const ed = inlineMarkupEditor.value;
   if (!ed) return;
-  inlineMarkupEditor.value = null;
   const text = ed.value.trim();
-  const finalText = text || (ed.kind === 'text' ? '批注文字' : '');
+  // F14: never commit dummy '批注文字' or empty review callout box
+  if (ed.kind === 'text' && text.length === 0) {
+    inlineMarkupEditor.value = null;
+    return;
+  }
+  if (ed.kind === 'rev-cloud-leader' && text.length === 0) {
+    inlineMarkupEditor.value = null;
+    if (ed.reviewRegion) {
+      markupPendingReviewRegion.value = ed.reviewRegion;
+    }
+    flashMarkupTransientHint('请输入审图意见后再按 Enter 确认');
+    return;
+  }
+  inlineMarkupEditor.value = null;
+  const finalText = text;
   const worldTextH = ed.style.worldTextHeight ?? currentMarkupWorldTextHeight(18);
   let finalParams = ed.params;
   if (ed.kind === 'text') {
@@ -3247,7 +3424,7 @@ function handleCommitInlineMarkupText(): void {
     finalParams = [tightBox[0], tightBox[1], tightBox[2], tightBox[3], 0];
   } else if (ed.kind === 'rev-cloud-leader' && ed.reviewRegion) {
     const tbWcs = computeMarkupTextBoxWcs(
-      finalText || '审图意见',
+      finalText,
       ed.worldPos,
       currentMarkupCameraScale(),
       worldTextH,
@@ -6216,6 +6393,11 @@ function handleCanvasPointerUp(ev: PointerEvent): void {
         markupCursorWorld.value = p1;
         return;
       }
+      clearMarkupDraft();
+      if (shape === 'rect' || shape === 'rect-cloud') {
+        flashMarkupTransientHint('请拖动或在对角位置点击两点，避免水平或垂直共线');
+      }
+      return;
     }
     clearMarkupDraft();
     return;
@@ -6328,13 +6510,30 @@ function handleCanvasPointerCancel(ev: PointerEvent): void {
 
 function handleMarkupPickAtClick(ev: MouseEvent): void {
   if (!viewer || viewer.isDisposed() || !canvasRef.value) return;
-  if (inlineMarkupEditor.value) {
-    cancelInlineMarkupEditor(true);
-  }
   const rect = canvasRef.value.getBoundingClientRect();
   const cam = viewer.getCamera();
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const pt = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+  if (inlineMarkupEditor.value) {
+    const activeEd = inlineMarkupEditor.value;
+    if (activeEd.value.trim().length > 0) {
+      handleCommitInlineMarkupText();
+      return;
+    }
+    if (activeEd.kind === 'rev-cloud-leader' && activeEd.reviewRegion) {
+      // Reposition empty Stage-3 callout box cleanly to the newly clicked location
+      const region = activeEd.reviewRegion;
+      inlineMarkupEditor.value = null;
+      openInlineTextDraft('rev-cloud-leader', [...region.points, pt], region.anchor, pt, false, region);
+      return;
+    }
+    if (activeEd.kind === 'text') {
+      inlineMarkupEditor.value = null;
+      return;
+    }
+    cancelInlineMarkupEditor(true);
+    return;
+  }
   const tolWorld = Math.max(1e-4, 9 / Math.max(1e-6, cam.scale));
 
   // If no draft is in progress, allow clicking an existing markup body to select & expose blue Grips.
@@ -6402,7 +6601,7 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
   // Review Stage 2 click: anchor text box at clicked point and open non-blocking review text composer
   if (markupKind.value === 'rev-cloud-leader' && markupPendingReviewRegion.value) {
     const region = markupPendingReviewRegion.value;
-    openInlineTextDraft('rev-cloud-leader', [...region.points, pt], region.anchor, pt, true, region);
+    openInlineTextDraft('rev-cloud-leader', [...region.points, pt], region.anchor, pt, false, region);
     clearMarkupDraft();
     return;
   }
@@ -6448,6 +6647,7 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
       (shape === 'rect' || shape === 'rect-cloud') &&
       (Math.abs(p1[0] - p0[0]) <= 1e-6 || Math.abs(p1[1] - p0[1]) <= 1e-6)
     ) {
+      flashMarkupTransientHint('请拖动或在对角位置点击两点，避免水平或垂直共线');
       return;
     }
     const chordLen = currentMarkupCloudChordLen(shape === 'freehand-cloud' ? 28 : 32);
@@ -7679,6 +7879,7 @@ async function closeDrawing(docId: string): Promise<void> {
       handleExitCompareOverlay();
     }
     activeWorkbenchPanel.value = null;
+    activeLeftOverlay.value = null;
     activeTool.value = 'pan';
     if (viewer && !viewer.isDisposed()) {
       viewer.setTool('pan');
@@ -8185,14 +8386,19 @@ function handleSelectPanMode(): void {
   }
 }
 
-const mobileDisplacedPanel = ref<ActiveWorkbenchPanel>(null);
+type MobileDisplacedPanel =
+  | Exclude<ActiveWorkbenchPanel, null>
+  | Exclude<ActiveLeftOverlay, null>
+  | null;
+
+const mobileDisplacedPanel = ref<MobileDisplacedPanel>(null);
 const mobileDisplacedMeasureSubPanel = ref<boolean>(false);
 const mobileDisplacedMarkupSubPanel = ref<boolean>(false);
 const restoringDisplacedSearchFocusSuppress = ref<boolean>(false);
 const restoringDisplacedModePanel = ref<boolean>(false);
 let isOutsidePointerDown = false;
 let recentOutsidePointerGesture = false;
-let pendingDeferredRestorePanel: ActiveWorkbenchPanel = null;
+let pendingDeferredRestorePanel: MobileDisplacedPanel = null;
 let deferredDisplacedRestoreTimer: ReturnType<typeof setTimeout> | null = null;
 let deferredDisplacedPointerEndHandler: (() => void) | null = null;
 
@@ -8224,7 +8430,7 @@ function queueDeferredDisplacedFlush(): void {
   }, 0);
 }
 
-function clearMobileDisplacedIf(panel: Exclude<ActiveWorkbenchPanel, null>): void {
+function clearMobileDisplacedIf(panel: Exclude<MobileDisplacedPanel, null>): void {
   if (mobileDisplacedPanel.value === panel) {
     mobileDisplacedPanel.value = null;
   }
@@ -8233,11 +8439,12 @@ function clearMobileDisplacedIf(panel: Exclude<ActiveWorkbenchPanel, null>): voi
   }
 }
 
-function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null>): void {
+function restoreMobileDisplacedPanel(restore: Exclude<MobileDisplacedPanel, null>): void {
   if (
     componentUnmounted ||
     activeView.value !== 'workbench' ||
     activeWorkbenchPanel.value !== null ||
+    activeLeftOverlay.value !== null ||
     snapPopoverOpen.value
   ) {
     return;
@@ -8271,25 +8478,25 @@ function restoreMobileDisplacedPanel(restore: Exclude<ActiveWorkbenchPanel, null
         restoringDisplacedModePanel.value = false;
       });
     }
-  } else {
-    if (restore === 'search') {
-      restoringDisplacedSearchFocusSuppress.value = true;
-      activeWorkbenchPanel.value = 'search';
-      void nextTick(() => {
-        restoringDisplacedSearchFocusSuppress.value = false;
-      });
-      const q = searchQuery.value.trim();
-      const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
-      if (
-        q &&
-        (lastCompletedSearchKey !== currentSearchKey ||
-          !searchIndexLoadedKeys.has(activeSceneKey.value ?? ''))
-      ) {
-        void ensureSearchIndexAndRun();
-      }
-    } else {
-      activeWorkbenchPanel.value = restore;
+  } else if (restore === 'search') {
+    restoringDisplacedSearchFocusSuppress.value = true;
+    activeLeftOverlay.value = 'search';
+    void nextTick(() => {
+      restoringDisplacedSearchFocusSuppress.value = false;
+    });
+    const q = searchQuery.value.trim();
+    const currentSearchKey = `${activeSceneKey.value ?? ''}\0${q}\0${searchCaseSensitive.value ? '1' : '0'}`;
+    if (
+      q &&
+      (lastCompletedSearchKey !== currentSearchKey ||
+        !searchIndexLoadedKeys.has(activeSceneKey.value ?? ''))
+    ) {
+      void ensureSearchIndexAndRun();
     }
+  } else if (restore === 'bookmarks') {
+    activeLeftOverlay.value = 'bookmarks';
+  } else {
+    activeWorkbenchPanel.value = restore;
   }
 }
 
@@ -8328,9 +8535,12 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
       compareUploadIntentSeq += 1;
     }
     // Capture ONLY the panel actually open at the moment OSnap opens; never force-reopen a dismissed panel.
-    mobileDisplacedPanel.value = activeWorkbenchPanel.value;
+    mobileDisplacedPanel.value = activeWorkbenchPanel.value ?? activeLeftOverlay.value;
     if (activeWorkbenchPanel.value !== null) {
       activeWorkbenchPanel.value = null;
+    }
+    if (activeLeftOverlay.value !== null) {
+      activeLeftOverlay.value = null;
     }
     if (measureSubPanelOpen.value) {
       mobileDisplacedMeasureSubPanel.value = true;
@@ -8373,15 +8583,19 @@ function handleSnapSettingsOpenUpdate(next: boolean): void {
   }
 }
 
-watch([activeWorkbenchPanel, activeView], ([panel, view]) => {
-  if (panel !== null || view !== 'workbench') {
+watch([activeWorkbenchPanel, activeLeftOverlay, activeView], ([panel, leftOverlay, view]) => {
+  if (panel !== null || leftOverlay !== null || view !== 'workbench') {
     cancelDeferredDisplacedRestore();
     mobileDisplacedPanel.value = null;
   }
 });
 
-watch([activeWorkbenchPanel, isNarrowMobile], ([panel, narrow]) => {
-  if (panel !== null && narrow && snapPopoverOpen.value) {
+watch([activeWorkbenchPanel, activeLeftOverlay, isNarrowMobile], ([panel, leftOverlay, narrow]) => {
+  if (narrow && panel !== null && leftOverlay !== null) {
+    // Prevent left/right overlap when resizing from desktop to narrow viewport
+    activeLeftOverlay.value = null;
+  }
+  if ((panel !== null || leftOverlay !== null) && narrow && snapPopoverOpen.value) {
     cancelDeferredDisplacedRestore();
     mobileDisplacedPanel.value = null;
     snapPopoverOpen.value = false;
@@ -8862,7 +9076,7 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       return;
     }
     if (inlineMarkupEditor.value) {
-      cancelInlineMarkupEditor(false);
+      cancelInlineMarkupEditor(false, { restoreReviewStage2: true });
       return;
     }
     if (registrationWizard.value?.active) {
@@ -10160,6 +10374,7 @@ onUnmounted(() => {
   annotationCountPendingByDocId.clear();
   annotationCountActiveSeqByDocId.clear();
   clearMeasureNotice();
+  clearMarkupTransientHint();
   cancelDeferredDisplacedRestore();
   cancelDriftPendingPoll();
   embedBridge?.dispose();
@@ -10290,9 +10505,9 @@ onUnmounted(() => {
         :remote-cursors="remoteCursorsList"
         :remote-grip-ghosts="remoteGripGhostsList"
         :collab-version="collabVersion"
-        @update:inline-text="inlineMarkupEditor && (inlineMarkupEditor.value = $event)"
+        @update:inline-text="handleUpdateInlineMarkupText"
         @commit-inline-text="handleCommitInlineMarkupText"
-        @cancel-inline-text="cancelInlineMarkupEditor(false)"
+        @cancel-inline-text="cancelInlineMarkupEditor(false, { restoreReviewStage2: true })"
       />
 
       <!-- Oriented CHR0 Search Highlight 2D Overlay Canvas -->
@@ -10693,8 +10908,7 @@ onUnmounted(() => {
         showMinimap &&
         Boolean(activeDrawing) &&
         !(snapPopoverOpen && isNarrowMobile) &&
-        !(measureArcBottomBarOpen && isCompactViewportForArcBar) &&
-        !(markupContextBottomBarOpen && isCompactViewportForArcBar)
+        !(measureArcBottomBarOpen && isCompactViewportForArcBar)
       "
       :thumbnail-url="activeThumbnailUrl"
       :scene-extents="sceneExtents"
@@ -10726,7 +10940,7 @@ onUnmounted(() => {
       :has-active-drawing="Boolean(activeDrawing)"
       :minimap-visible="showMinimap && Boolean(activeDrawing)"
       :snap-picking-active="isSnapPickingContextActive"
-      :has-right-panel-open="Boolean(activeWorkbenchPanel && activeWorkbenchPanel !== 'search')"
+      :has-right-panel-open="Boolean(activeWorkbenchPanel)"
       :snap-pre-solo-mask="snapPreSoloMask"
       :snap-settings-open="snapPopoverOpen"
       @toggle-snap="setSnapEnabled"
@@ -10872,7 +11086,7 @@ onUnmounted(() => {
         activeView === 'workbench' &&
         measureActive &&
         measureSubPanelOpen &&
-        !searchPanelOpen &&
+        activeLeftOverlay === null &&
         !(isNarrowMobile && activeWorkbenchPanel !== null) &&
         !registrationWizard?.active
       "
@@ -10958,7 +11172,7 @@ onUnmounted(() => {
         activeView === 'workbench' &&
         markupActive &&
         markupSubPanelOpen &&
-        !searchPanelOpen &&
+        activeLeftOverlay === null &&
         !(isNarrowMobile && activeWorkbenchPanel !== null) &&
         !registrationWizard?.active
       "
@@ -10976,32 +11190,29 @@ onUnmounted(() => {
       :stamp-custom-title="stampCustomTitle"
       :stamp-custom-author="stampCustomAuthor"
       :stamp-custom-date="stampCustomDate"
-      :context-bottom-bar-open="markupContextBottomBarOpen"
+      :review-shape="markupReviewShape"
+      :review-border-style="markupReviewBorderStyle"
+      :review-stage="markupReviewStage"
+      :leader-stage="markupLeaderStage"
+      :cloud-has-draft="markupKind === 'rev-cloud-poly' && markupDraftPointsWcs.length > 0"
+      :text-editing="inlineMarkupEditor?.kind === 'text'"
+      :transient-hint="markupTransientHint"
       @collapse="handleCollapseMarkupSubPanel"
       @update:active-kind="handleSetMarkupKind"
       @update:active-color="handleSetMarkupColor"
       @update:active-line-width="markupLineWidth = $event"
       @update:ledger-open="handleSetMarkupLedgerOpen"
+      @update:review-shape="handleSetMarkupReviewShape"
+      @update:review-border-style="handleSetMarkupReviewBorderStyle"
       @toggle-visible="handleToggleMarkupsVisible"
       @undo="handleMarkupUndo"
       @redo="handleMarkupRedo"
+      @done="handleMarkupContextDone"
       @update:stamp-picker-open="stampPickerOpen = $event"
       @update:stamp-preset="stampPreset = $event"
       @update:stamp-custom-title="stampCustomTitle = $event"
       @update:stamp-custom-author="stampCustomAuthor = $event"
       @update:stamp-custom-date="stampCustomDate = $event"
-    />
-
-    <!-- Bottom Contextual Markup Bar (Cloud / 2-Stage Review / Leader) -->
-    <MarkupContextBottomBar
-      :open="markupContextBottomBarOpen"
-      :mode="markupContextBottomBarMode ?? 'cloud'"
-      :region-shape="markupReviewShape"
-      :border-style="markupReviewBorderStyle"
-      :leader-has-start="markupKind === 'leader-arrow' && markupDraftPointsWcs.length > 0"
-      @update:region-shape="handleSetMarkupReviewShape"
-      @update:border-style="markupReviewBorderStyle = $event"
-      @done="handleMarkupContextDone"
     />
 
     <!-- Viewport-Clamped Selection Action Capsule above selected annotation -->
@@ -11030,7 +11241,6 @@ onUnmounted(() => {
       :snapshot-cache="snapshotBlobCache"
       :active-doc-id="activeDocId"
       :active-rev-no="activeDrawing?.revNo ?? null"
-      :context-bottom-bar-open="markupContextBottomBarOpen"
       @close="handleCloseMarkupLedger"
       @update:quick-status-group="markupQuickFilter = $event"
       @update:filters="markupListFilters = $event"
@@ -11053,28 +11263,35 @@ onUnmounted(() => {
     <!-- Non-blocking Site Photo-Pin Upload Composer (17th MarkupKind) -->
     <div
       v-if="photoPinComposer"
-      class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[45] w-[min(360px,calc(100vw-32px))] rounded-md border border-border bg-surface-elevated p-3 shadow-lg flex flex-col gap-2.5"
+      role="region"
+      aria-label="现场照片图钉上传"
+      class="fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[45] w-[min(360px,calc(100vw-32px))] rounded-lg border border-border bg-surface-elevated backdrop-blur-lg p-3 shadow-window flex flex-col gap-2.5"
       data-testid="photo-pin-composer"
     >
-      <div class="flex items-center justify-between gap-2">
-        <span class="text-control font-medium text-foreground">现场照片图钉</span>
-        <button
-          type="button"
-          class="border-0 bg-transparent text-text-secondary hover:text-foreground cursor-pointer text-meta"
+      <div class="flex items-center justify-between gap-2 border-b border-border pb-2">
+        <h2 class="m-0 text-section font-medium text-foreground">现场照片图钉</h2>
+        <IconButton
+          label="关闭现场照片图钉"
           data-testid="btn-photo-pin-cancel"
           @click="closePhotoPinComposer"
         >
-          关闭
-        </button>
+          <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        </IconButton>
       </div>
-      <input
-        type="file"
-        accept="image/*"
-        multiple
-        class="text-meta text-foreground"
-        data-testid="photo-pin-file-input"
-        @change="handlePhotoPinFilesChange"
-      />
+      <label
+        class="flex items-center justify-center gap-1.5 min-h-9 px-3 py-2 rounded-sm border border-dashed border-border bg-surface-dim text-control text-text-secondary hover:border-outline hover:text-foreground cursor-pointer transition-colors duration-150 ease-out"
+      >
+        <RiImageAddLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
+        <span>选择现场照片（支持多选）</span>
+        <input
+          type="file"
+          accept="image/*"
+          multiple
+          class="visually-hidden"
+          data-testid="photo-pin-file-input"
+          @change="handlePhotoPinFilesChange"
+        />
+      </label>
       <div
         v-if="photoPinComposer.files.length > 0"
         class="grid grid-cols-4 gap-1.5"
@@ -11093,85 +11310,76 @@ onUnmounted(() => {
           />
         </div>
       </div>
-      <input
+      <Input
         v-model="photoPinComposer.caption"
         type="text"
         placeholder="输入现场照片说明（可选）"
-        class="min-h-8 px-2 rounded-sm border border-border bg-surface text-foreground text-control outline-none focus:border-accent"
+        aria-label="现场照片说明"
         data-testid="photo-pin-caption-input"
       />
       <div class="flex items-center justify-end gap-2">
-        <button
-          type="button"
-          class="min-h-7 px-2.5 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+        <Button
+          variant="outline"
+          size="sm"
           @click="closePhotoPinComposer"
         >
           取消
-        </button>
-        <button
-          type="button"
-          class="min-h-7 px-3 rounded-sm border border-accent bg-accent text-accent-foreground text-meta font-medium cursor-pointer disabled:opacity-50"
+        </Button>
+        <Button
+          variant="primary"
+          size="sm"
           :disabled="photoPinComposer.uploading"
           data-testid="btn-photo-pin-confirm"
           @click="handleConfirmPhotoPinComposer"
         >
           {{ photoPinComposer.uploading ? '上传中...' : `保存图钉 (${photoPinComposer.files.length}张)` }}
-        </button>
+        </Button>
       </div>
     </div>
 
-    <!-- High-Res Photo-Pin Lightbox Modal -->
-    <div
+    <!-- High-Res Photo-Pin Lightbox Modal (Native <dialog> focus trap, unmounted when closed) -->
+    <Dialog
       v-if="photoPinLightbox"
-      class="fixed inset-0 z-[60] flex items-center justify-center bg-background/80 p-4"
+      :open="true"
+      :title="`${photoPinLightbox.urls[photoPinLightbox.index]?.caption || '现场照片'} (${photoPinLightbox.index + 1}/${photoPinLightbox.urls.length})`"
+      title-id="photo-pin-lightbox-title"
+      close-label="关闭照片灯箱"
+      close-test-id="btn-close-photo-lightbox"
+      class="w-[min(900px,92vw)] max-h-[88vh]"
       data-testid="photo-pin-lightbox"
-      @click.self="photoPinLightbox = null"
+      @close="photoPinLightbox = null"
     >
-      <div class="relative max-w-[min(900px,92vw)] max-h-[88vh] flex flex-col gap-2 rounded-md border border-border bg-surface-elevated p-3 shadow-xl">
-        <div class="flex items-center justify-between gap-3">
-          <span class="text-control font-medium text-foreground truncate">
-            {{ photoPinLightbox.urls[photoPinLightbox.index]?.caption || '现场照片' }}
-            ({{ photoPinLightbox.index + 1 }}/{{ photoPinLightbox.urls.length }})
-          </span>
-          <button
-            type="button"
-            class="min-h-7 px-2 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
-            data-testid="btn-close-photo-lightbox"
-            @click="photoPinLightbox = null"
-          >
-            关闭
-          </button>
-        </div>
-        <div class="flex items-center justify-center min-h-[200px] max-h-[72vh] overflow-hidden bg-background rounded-sm">
+      <div class="flex flex-col gap-2.5 p-3">
+        <div class="flex items-center justify-center min-h-[200px] max-h-[70vh] overflow-hidden bg-background rounded-sm">
           <img
             v-if="photoPinLightbox.urls[photoPinLightbox.index]?.src"
             :src="photoPinLightbox.urls[photoPinLightbox.index]!.src!"
             :alt="photoPinLightbox.urls[photoPinLightbox.index]?.caption || '现场照片'"
-            class="max-w-full max-h-[70vh] object-contain block"
+            class="max-w-full max-h-[68vh] object-contain block"
             data-testid="photo-pin-lightbox-img"
           />
           <span v-else class="text-meta text-text-secondary">照片加载中...</span>
         </div>
         <div v-if="photoPinLightbox.urls.length > 1" class="flex items-center justify-between gap-2">
-          <button
-            type="button"
-            class="min-h-7 px-2.5 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+          <Button
+            variant="outline"
+            size="sm"
             data-testid="btn-photo-lightbox-prev"
             @click="photoPinLightbox = { ...photoPinLightbox, index: (photoPinLightbox.index - 1 + photoPinLightbox.urls.length) % photoPinLightbox.urls.length }"
           >
             上一张
-          </button>
-          <button
-            type="button"
-            class="min-h-7 px-2.5 rounded-sm border border-border bg-surface text-foreground text-meta cursor-pointer"
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
             data-testid="btn-photo-lightbox-next"
             @click="photoPinLightbox = { ...photoPinLightbox, index: (photoPinLightbox.index + 1) % photoPinLightbox.urls.length }"
           >
             下一张
-          </button>
+          </Button>
         </div>
       </div>
-    </div>
+    </Dialog>
 
     <!-- Floating Viewport Bookmarks Inspector (M4b: A-13) -->
     <BookmarkPanel

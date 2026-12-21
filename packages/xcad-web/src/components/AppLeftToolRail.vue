@@ -11,7 +11,7 @@ import {
   RiZoomInLine,
 } from '@remixicon/vue';
 import type { ViewerTool } from '@xcad/sdk';
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { Button } from './ui/button';
 import { FloatingToolbar, ToolbarSeparator } from './ui/toolbar';
 
@@ -96,10 +96,50 @@ function handleRailClick(ev: MouseEvent, eventName: RailEmitEvent): void {
       break;
   }
 }
+const railToolbarRef = ref<InstanceType<typeof FloatingToolbar> | null>(null);
+let railResizeObserver: ResizeObserver | null = null;
+
+function publishLeftRailTop(): void {
+  if (typeof document === 'undefined') return;
+  const el =
+    railToolbarRef.value?.el ??
+    (railToolbarRef.value?.$el instanceof HTMLElement ? railToolbarRef.value.$el : null);
+  if (!el) return;
+  const topPx = Math.max(0, Math.round(el.getBoundingClientRect().top));
+  document.documentElement.style.setProperty('--xcad-left-rail-top', `${topPx}px`);
+}
+
+onMounted(() => {
+  publishLeftRailTop();
+  const el =
+    railToolbarRef.value?.el ??
+    (railToolbarRef.value?.$el instanceof HTMLElement ? railToolbarRef.value.$el : null);
+  if (el && typeof ResizeObserver !== 'undefined') {
+    railResizeObserver = new ResizeObserver(() => {
+      publishLeftRailTop();
+    });
+    railResizeObserver.observe(el);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('resize', publishLeftRailTop, { passive: true });
+  }
+});
+
+onBeforeUnmount(() => {
+  railResizeObserver?.disconnect();
+  railResizeObserver = null;
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('resize', publishLeftRailTop);
+  }
+  if (typeof document !== 'undefined') {
+    document.documentElement.style.removeProperty('--xcad-left-rail-top');
+  }
+});
 </script>
 
 <template>
   <FloatingToolbar
+    ref="railToolbarRef"
     orientation="vertical"
     label="画布工具栏"
     class="fixed left-3 top-1/2 -translate-y-1/2 z-20 max-h-[calc(100dvh-136px)] overflow-y-auto xcad-rail-scroller max-[640px]:left-2 max-[640px]:p-0.5"

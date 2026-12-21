@@ -34,7 +34,9 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
     const panel = wrapper.get('[data-testid="measure-tool-subpanel"]');
     expect(panel.element.tagName).toBe('ASIDE');
     expect(panel.classes().join(' ')).toContain('w-[208px]');
-    expect(panel.classes().join(' ')).toContain('left-[84px]');
+    expect(panel.classes().join(' ')).toContain('left-[90px]');
+    expect(panel.classes().join(' ')).toContain('var(--xcad-left-rail-top');
+    expect(panel.get('h2').text().trim()).toBe('测量');
 
     // 2x3 radiogroup with exact 6 Stitch options
     const radioGroup = wrapper.get('[role="radiogroup"]');

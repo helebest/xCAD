@@ -521,9 +521,28 @@
     font-weight: var(--weight-regular);
   }
 
-  :where(button, input, select, textarea, a, summary, [tabindex]):focus-visible {
-    outline: 2px solid var(--color-accent);
+  :where(button, a, summary, [tabindex]):focus-visible {
+    outline: 2px solid var(--color-focus-accent-border);
     outline-offset: 2px;
+  }
+
+  :where(
+    input[type='checkbox'],
+    input[type='radio'],
+    input[type='range'],
+    input[type='file']
+  ):focus-visible {
+    outline: 2px solid var(--color-focus-accent-border);
+    outline-offset: 2px;
+  }
+
+  :where(
+    input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+    textarea,
+    select
+  ):focus-visible {
+    outline: none;
+    border-color: var(--color-focus-accent-border);
   }
 
   /* Native modal scroll containment per modern-web-guidance `dialog` */

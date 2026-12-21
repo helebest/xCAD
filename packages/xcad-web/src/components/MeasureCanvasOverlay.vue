@@ -368,7 +368,7 @@ defineExpose({ redraw });
         <select
           :value="twoPointUnit"
           aria-label="实际长度单位"
-          class="h-8 px-1.5 rounded-sm border border-border bg-surface font-mono text-control text-foreground tabular-nums cursor-pointer"
+          class="h-8 px-1.5 rounded-sm border border-border bg-surface font-mono text-control text-foreground tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
           data-testid="two-point-scale-unit"
           @change="handleTwoPointUnitChange"
           @keydown="handleTwoPointKeydown"

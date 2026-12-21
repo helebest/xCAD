@@ -84,8 +84,7 @@ function swatchColor(layer: ViewerLayerState): string {
       </Button>
     </template>
 
-    <ScrollArea class="flex-1 flex flex-col">
-    <!-- Layers | Xrefs Tabs -->
+    <!-- Pinned Layers | Xrefs Tabs -->
     <div
       class="flex items-center gap-1 px-3 py-1.5 border-b border-border-subtle bg-surface-dim shrink-0"
       role="tablist"
@@ -123,24 +122,29 @@ function swatchColor(layer: ViewerLayerState): string {
       </button>
     </div>
 
-    <template v-if="activeTab === 'layers'">
-      <div v-if="layers.length > 0" class="px-3 py-2 border-b border-border-subtle shrink-0">
-        <div class="relative flex items-center">
-          <RiSearchLine
-            class="w-[14px] h-[14px] text-text-muted absolute left-2 pointer-events-none"
-            aria-hidden="true"
-          />
-          <input
-            v-model="filterKeyword"
-            type="search"
-            placeholder="筛选图层名称…"
-            aria-label="筛选图层名称"
-            class="w-full h-7 pl-7 pr-2 bg-surface border border-border rounded-sm text-meta text-foreground placeholder:text-text-muted outline-none focus:border-outline"
-            data-testid="layer-filter-input"
-          />
-        </div>
+    <!-- Pinned Layer Filter Input -->
+    <div
+      v-if="activeTab === 'layers' && layers.length > 0"
+      class="px-3 py-2 border-b border-border-subtle shrink-0"
+    >
+      <div class="relative flex items-center">
+        <RiSearchLine
+          class="w-[14px] h-[14px] text-text-muted absolute left-2 pointer-events-none"
+          aria-hidden="true"
+        />
+        <input
+          v-model="filterKeyword"
+          type="search"
+          placeholder="筛选图层名称…"
+          aria-label="筛选图层名称"
+          class="w-full h-7 pl-7 pr-2 bg-surface border border-border rounded-sm text-meta text-foreground placeholder:text-text-muted outline-none focus:outline-none focus:border-focus-accent-border"
+          data-testid="layer-filter-input"
+        />
       </div>
+    </div>
 
+    <ScrollArea class="flex-1 min-h-0 flex flex-col">
+    <template v-if="activeTab === 'layers'">
       <div v-if="layers.length === 0" class="px-3 py-5 text-center text-body text-text-secondary">
         尚未加载图纸图层
       </div>

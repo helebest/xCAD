@@ -67,7 +67,7 @@ function commitRename(bookmarkId: string): void {
     title-id="bookmark-panel-title"
     close-label="关闭书签面板"
     close-test-id="btn-close-bookmarks"
-    placement="top-right"
+    placement="left-rail"
     data-testid="bookmark-panel"
     @close="emit('close')"
   >

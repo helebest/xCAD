@@ -129,8 +129,7 @@ watch(
     title-id="search-panel-title"
     close-label="关闭搜索面板"
     close-test-id="search-close"
-    placement="top-left"
-    class="max-h-[min(420px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]"
+    placement="left-rail"
     data-testid="text-search-panel"
     @close="emit('close')"
   >
@@ -168,7 +167,6 @@ watch(
       </IconButton>
     </template>
 
-    <ScrollArea class="flex-1 flex flex-col">
     <div class="flex items-center gap-1.5 px-3 py-2 border-b border-border shrink-0">
       <Input
         ref="inputCompRef"
@@ -194,6 +192,8 @@ watch(
         Aa
       </Button>
     </div>
+
+    <ScrollArea class="flex-1 min-h-0 flex flex-col">
 
     <div v-if="!hasActiveDrawing" class="px-3 py-4 text-center text-meta text-text-secondary">
       请先打开图纸后再搜索文字

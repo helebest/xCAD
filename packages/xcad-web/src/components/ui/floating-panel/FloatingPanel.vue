@@ -13,7 +13,7 @@ const props = withDefaults(
     titleId: string;
     closeLabel?: string;
     closeTestId?: string | undefined;
-    placement?: 'top-right' | 'top-left';
+    placement?: 'top-right' | 'top-left' | 'left-rail';
     class?: string | undefined;
   }>(),
   {
@@ -41,12 +41,14 @@ const forwardedAttrs = computed(() => {
     :aria-labelledby="titleId"
     :class="
       cn(
-        'fixed top-[var(--xcad-topbar-offset,60px)] max-[860px]:top-[var(--xcad-topbar-offset,104px)] max-[640px]:top-[var(--xcad-topbar-offset,148px)] z-30 flex flex-col overflow-hidden',
-        'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-h-[min(440px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]',
+        'fixed z-30 flex flex-col overflow-hidden',
+        'max-w-[300px] w-[min(300px,calc(100vw-24px))]',
         'bg-surface-elevated backdrop-blur-md border border-border rounded-lg shadow-window',
-        placement === 'top-right'
-          ? 'right-3 max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))]'
-          : 'left-[84px] max-[640px]:left-[76px] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))]',
+        placement === 'left-rail'
+          ? 'left-[90px] top-[max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,calc(50dvh-218px)))] max-h-[min(440px,calc(100dvh-max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,160px))-72px))] max-[640px]:left-[78px] max-[640px]:top-[var(--xcad-topbar-offset,148px)] max-[640px]:max-w-[calc(100vw-90px)] max-[640px]:w-[min(300px,calc(100vw-90px))] max-[640px]:max-h-[calc(100dvh-var(--xcad-topbar-offset,148px)-76px)]'
+          : placement === 'top-right'
+            ? 'top-[var(--xcad-topbar-offset,60px)] max-[860px]:top-[var(--xcad-topbar-offset,104px)] max-[640px]:top-[var(--xcad-topbar-offset,148px)] max-h-[min(440px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))] right-3 max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))]'
+            : 'top-[var(--xcad-topbar-offset,60px)] max-[860px]:top-[var(--xcad-topbar-offset,104px)] max-[640px]:top-[var(--xcad-topbar-offset,148px)] max-h-[min(440px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))] left-[90px] max-[640px]:left-[78px] max-[640px]:max-w-[calc(100vw-90px)] max-[640px]:w-[min(300px,calc(100vw-90px))]',
         props.class,
         attrs.class as string | undefined,
       )

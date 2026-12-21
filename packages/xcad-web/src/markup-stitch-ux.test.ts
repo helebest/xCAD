@@ -14,7 +14,6 @@ import { flushPromises, mount } from '@vue/test-utils';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { nextTick } from 'vue';
 import App from './App.vue';
-import MarkupContextBottomBar from './components/MarkupContextBottomBar.vue';
 import MarkupListPanel from './components/MarkupListPanel.vue';
 import MarkupSelectionCapsule from './components/MarkupSelectionCapsule.vue';
 import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
@@ -101,7 +100,9 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
 
     const aside = wrapper.get('[data-testid="markup-tool-subpanel"]');
     expect(aside.classes()).toContain('w-[228px]');
-    expect(aside.classes()).toContain('left-[84px]');
+    expect(aside.classes()).toContain('left-[90px]');
+    expect(aside.classes().join(' ')).toContain('var(--xcad-left-rail-top');
+    expect(aside.get('h2').text().trim()).toBe('批注');
 
     // 8 semantic colors & 4 stroke widths
     expect(MARKUP_SEMANTIC_COLORS).toHaveLength(8);
@@ -138,6 +139,18 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       'btn-markup-toggle-visible',
     ]);
     expect(gridButtons[11]!.text()).toContain('隐藏');
+    // F12: labeled grid tool buttons carry zero redundant native title attributes
+    for (const toolBtn of gridButtons.slice(0, 11)) {
+      expect(toolBtn.attributes('title')).toBeUndefined();
+    }
+
+    // Dynamic hint & explicit sticky Done exit button pinned outside scroller (P2-c)
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('拖动绘制云线');
+    const scrollerEl = wrapper.get('.xcad-scroller').element;
+    expect(scrollerEl.contains(wrapper.get('[data-testid="btn-markup-done"]').element)).toBe(false);
+    expect(scrollerEl.contains(wrapper.get('[data-testid="toggle-markup-ledger"]').element)).toBe(false);
+    await wrapper.get('[data-testid="btn-markup-done"]').trigger('click');
+    expect(wrapper.emitted('done')).toHaveLength(1);
 
     // Toggle Hide/Show label flips to 显示 when markupsVisible === false
     await wrapper.setProps({ markupsVisible: false });
@@ -155,51 +168,82 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     wrapper.unmount();
   });
 
-  it('renders MarkupContextBottomBar across cloud, leader, review Stage 1 (5 shapes), and review Stage 2 (3 borders) with ZERO duplicate color/width controls', async () => {
-    const wrapper = mount(MarkupContextBottomBar, {
+  it('inlines 审图 5-shape & 3-border selectors across Stage 1/2/3, dynamic hints for all 11 tools, and viewer read-only guard in MarkupToolSubPanel (F2, F3, F7, F13)', async () => {
+    const wrapper = mount(MarkupToolSubPanel, {
       props: {
         open: true,
-        mode: 'cloud',
-        regionShape: 'rect-cloud',
-        borderStyle: 'all-border',
+        activeKind: 'rev-cloud-leader',
+        activeColor: 'red',
+        activeLineWidth: 2,
+        markupsVisible: true,
+        ledgerOpen: false,
+        itemCount: 1,
+        canUndo: false,
+        canRedo: false,
+        reviewerRole: 'reviewer',
+        stampPickerOpen: false,
+        stampPreset: 'urgent',
+        stampCustomTitle: '审图复核',
+        stampCustomAuthor: '张工',
+        stampCustomDate: '2026-12-20',
+        reviewShape: 'rect-cloud',
+        reviewBorderStyle: 'all-border',
+        reviewStage: 1,
+        leaderStage: 1,
+        cloudHasDraft: false,
+        textEditing: false,
+        transientHint: null,
       },
     });
 
-    expect(wrapper.get('[data-testid="markup-context-prompt"]').text()).toBe('按下拖动绘制云线');
-    expect(wrapper.find('[data-testid^="markup-ctx-color-"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid^="markup-ctx-text-color-"]').exists()).toBe(false);
-    expect(wrapper.find('[data-testid^="markup-ctx-width-"]').exists()).toBe(false);
-
-    // Leader mode prompt switches on leaderHasStart with zero duplicate controls
-    await wrapper.setProps({ mode: 'leader', leaderHasStart: false });
-    expect(wrapper.get('[data-testid="markup-context-prompt"]').text()).toBe('点击确定引线起点');
-    await wrapper.setProps({ leaderHasStart: true });
-    expect(wrapper.get('[data-testid="markup-context-prompt"]').text()).toBe('点击确定文本框位置');
-    expect(wrapper.find('[data-testid^="markup-ctx-color-"]').exists()).toBe(false);
-
-    // Stage 1: 5 region shapes, zero duplicate swatches/widths
-    await wrapper.setProps({ mode: 'review-stage-1' });
-    expect(wrapper.get('[data-testid="markup-context-prompt"]').text()).toBe('按下拖动绘制矩形云线');
+    // Zero MarkupContextBottomBar anywhere; both 5 shapes and 3 borders live inline across Stage 1, 2, AND 3
+    expect(wrapper.find('[data-testid="markup-context-bottom-bar"]').exists()).toBe(false);
     for (const s of MARKUP_REVIEW_REGION_SHAPES) {
       expect(wrapper.find(`[data-testid="review-shape-${s}"]`).exists()).toBe(true);
     }
-    expect(wrapper.find('[data-testid^="markup-ctx-color-"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="review-shape-ellipse"]').trigger('click');
-    expect(wrapper.emitted('update:regionShape')?.[0]).toEqual(['ellipse']);
-
-    // Stage 2: 3 border styles, zero duplicate text color swatches
-    await wrapper.setProps({ mode: 'review-stage-2' });
-    expect(wrapper.get('[data-testid="markup-context-prompt"]').text()).toBe('点击确定文本框位置');
     for (const b of MARKUP_TEXT_BORDER_STYLES) {
       expect(wrapper.find(`[data-testid="review-border-${b}"]`).exists()).toBe(true);
     }
-    expect(wrapper.find('[data-testid^="markup-ctx-text-color-"]').exists()).toBe(false);
-    await wrapper.get('[data-testid="review-border-bottom-border"]').trigger('click');
-    expect(wrapper.emitted('update:borderStyle')?.[0]).toEqual(['bottom-border']);
+    await wrapper.get('[data-testid="review-shape-ellipse"]').trigger('click');
+    expect(wrapper.emitted('update:reviewShape')?.[0]).toEqual(['ellipse']);
 
-    // Done button emits done
-    await wrapper.get('[data-testid="btn-markup-context-done"]').trigger('click');
-    expect(wrapper.emitted('done')).toHaveLength(1);
+    // Stage 2 & Stage 3 keep both shape & border selectors mounted and update dynamic hint
+    await wrapper.setProps({ reviewStage: 2 });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('意见框位置');
+    await wrapper.setProps({ reviewStage: 3 });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('Shift+Enter');
+    expect(wrapper.find('[data-testid="review-border-bottom-border"]').exists()).toBe(true);
+    await wrapper.get('[data-testid="review-border-bottom-border"]').trigger('click');
+    expect(wrapper.emitted('update:reviewBorderStyle')?.[0]).toEqual(['bottom-border']);
+
+    // Transient hint (F13 collinear pick guidance) takes precedence over default tool hint
+    await wrapper.setProps({ reviewStage: 1, transientHint: '请拖动或在对角位置点击两点，避免水平或垂直共线' });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('对角位置');
+
+    // Leader 3-step hints & cloud multi-point hint
+    await wrapper.setProps({ transientHint: null, activeKind: 'leader-arrow', leaderStage: 1 });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('箭头起点');
+    await wrapper.setProps({ leaderStage: 2 });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('文字位置');
+    await wrapper.setProps({ leaderStage: 3 });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('Shift+Enter');
+
+    await wrapper.setProps({ activeKind: 'rev-cloud-poly', cloudHasDraft: true });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('完成批注');
+
+    // F7: viewer read-only disables 8 colors, 4 widths, and 11 drawing tools while keeping 隐藏/显示 & 批注台账 enabled
+    await wrapper.setProps({ reviewerRole: 'viewer' });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('只读权限');
+    for (const c of MARKUP_SEMANTIC_COLORS) {
+      expect((wrapper.get(`[data-testid="markup-color-${c}"]`).element as HTMLButtonElement).disabled).toBe(true);
+    }
+    for (const w of MARKUP_STROKE_WIDTHS) {
+      expect((wrapper.get(`[data-testid="markup-width-${w}"]`).element as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect((wrapper.get('[data-testid="markup-tool-rect"]').element as HTMLButtonElement).disabled).toBe(true);
+    expect((wrapper.get('[data-testid="btn-markup-toggle-visible"]').element as HTMLButtonElement).disabled).toBe(false);
+    expect((wrapper.get('[data-testid="toggle-markup-ledger"]').element as HTMLInputElement).disabled).toBe(false);
+
     wrapper.unmount();
   });
 
@@ -214,11 +258,14 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       },
     });
     expect(STAMP_PRESETS.map((p) => p.label)).toEqual(['已审', '合格', '修改', '作废', '会签', '旗帜']);
-    // Short-viewport scrollability constraints on StampPickerPopover
+    // Unified 3-column datum alignment & short-viewport scrollability on StampPickerPopover (F4, P2-d)
     const stampAside = stampWrapper.get('[data-testid="stamp-picker-popover"]');
+    expect(stampAside.attributes('class')).toContain('left-[326px]');
+    expect(stampAside.attributes('class')).toContain('var(--xcad-left-rail-top');
     expect(stampAside.attributes('class')).toContain(
-      'max-h-[calc(100dvh-var(--xcad-topbar-offset,60px)-24px)]',
+      'max-h-[calc(100dvh-max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,160px))-72px)]',
     );
+    expect(stampAside.get('h2').text().trim()).toBe('审图章样式');
     expect(stampAside.find('.overflow-y-auto').exists()).toBe(true);
     for (const preset of STAMP_PRESETS) {
       const btn = stampWrapper.get(`[data-testid="stamp-preset-${preset.id}"]`);
@@ -417,20 +464,27 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     await flushPromises();
     await openStubDrawingInApp(wrapper);
 
-    // 1. Entering Markup opens left MarkupToolSubPanel with right ledger DEFAULT CLOSED
+    // 1. Entering Markup opens left MarkupToolSubPanel with right ledger DEFAULT CLOSED and ZERO bottom context bar
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
-    // Default tool is rev-cloud-poly -> bottom context bar is open
-    expect(wrapper.find('[data-testid="markup-context-bottom-bar"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="markup-context-bottom-bar"]').exists()).toBe(false);
+    // Switching across rev-cloud-poly, leader-arrow, and rev-cloud-leader NEVER mounts a bottom context bar
+    await wrapper.get('[data-testid="markup-tool-leader-arrow"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="markup-context-bottom-bar"]').exists()).toBe(false);
+    await wrapper.get('[data-testid="markup-tool-rev-cloud-leader"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="markup-context-bottom-bar"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="review-shape-rect-cloud"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="review-border-all-border"]').exists()).toBe(true);
 
-    // 2. Collapse sub-panel via X keeps continuous markup active + bottom context bar alive
+    // 2. Collapse sub-panel via ‹ keeps continuous markup active
     await wrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.get('[data-testid="tool-markup"]').attributes('aria-pressed')).toBe('true');
-    expect(wrapper.find('[data-testid="markup-context-bottom-bar"]').exists()).toBe(true);
 
     // Clicking active 批注 rail button re-expands sub-panel
     await wrapper.get('[data-testid="tool-markup"]').trigger('click');
@@ -442,8 +496,8 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     await nextTick();
     expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
 
-    // Exit Path 2: bottom bar ✓ exits cleanly back to 平移
-    await wrapper.get('[data-testid="btn-markup-context-done"]').trigger('click');
+    // Exit Path 2: inline ✓ 完成批注 exits cleanly back to 平移
+    await wrapper.get('[data-testid="btn-markup-done"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
@@ -516,12 +570,12 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       await nextTick();
       expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
-      // P1-7: narrow-viewport clearance reserves 220px/228px when context bottom bar is open
+      // Unified narrow-viewport alignment (no context bottom bar reservation needed)
       expect(wrapper.get('[data-testid="markup-tool-subpanel"]').attributes('class')).toContain(
-        'max-[640px]:max-h-[calc(100dvh-var(--xcad-topbar-offset,148px)-220px)]',
+        'max-[640px]:left-[78px]',
       );
       expect(wrapper.get('[data-testid="markup-tool-subpanel"]').attributes('class')).toContain(
-        'max-[640px]:top-[var(--xcad-topbar-offset,60px)]',
+        'max-[640px]:top-[var(--xcad-topbar-offset,148px)]',
       );
     } finally {
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: origInnerWidth });
@@ -636,6 +690,55 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       expect(strokeRects.length).toBe(1);
       expect(strokeRects[0]![2]).toBeGreaterThan(40);
       expect(strokeRects[0]![3]).toBeGreaterThan(40);
+
+      // F1: suppressDraftTextBox skips duplicate Canvas callout box & fillText while keeping region+leader strokes
+      strokeRects.length = 0;
+      (mockCtx.fillText as ReturnType<typeof vi.fn>).mockClear();
+      (mockCtx.stroke as ReturnType<typeof vi.fn>).mockClear();
+      drawMarkupOverlay(
+        canvas,
+        cam,
+        mgr,
+        [],
+        null,
+        true,
+        {
+          kind: 'rev-cloud-leader',
+          params: reviewParams,
+          style: ann.style,
+          contentText: '正在输入审图意见',
+          solidPreview: true,
+        },
+        undefined,
+        undefined,
+        { suppressDraftTextBox: true },
+      );
+      expect(mockCtx.stroke).toHaveBeenCalled();
+      expect(strokeRects.length).toBe(0);
+      expect(mockCtx.fillText).not.toHaveBeenCalled();
+
+      // Draft plain text is fully suppressed while DOM WYSIWYG editor is active
+      (mockCtx.fillText as ReturnType<typeof vi.fn>).mockClear();
+      (mockCtx.stroke as ReturnType<typeof vi.fn>).mockClear();
+      drawMarkupOverlay(
+        canvas,
+        cam,
+        mgr,
+        [],
+        null,
+        true,
+        {
+          kind: 'text',
+          params: [10, 10, 50, 26, 0],
+          style: { color: 'red', lineWidthPx: 2, opacity: 1, fontSizePx: 14, bordered: false },
+          contentText: '草稿文字',
+        },
+        undefined,
+        undefined,
+        { suppressDraftTextBox: true },
+      );
+      expect(mockCtx.fillText).not.toHaveBeenCalled();
+      expect(mockCtx.stroke).not.toHaveBeenCalled();
     } finally {
       mgr.dispose();
     }
@@ -743,6 +846,40 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     } finally {
       window.history.replaceState({}, '', '/');
       wrapper.unmount();
+    }
+  });
+
+  it('F11/P1-1: keeps photo-pin-lightbox unmounted until opened and disables drawing tools in viewer role inside App.vue (F7)', async () => {
+    const client = createStubClient('viewer');
+    const wrapper = mount(App, {
+      props: { client, initialView: 'workbench' },
+      attachTo: document.body,
+    });
+    try {
+      await flushPromises();
+      await openStubDrawingInApp(wrapper);
+
+      // P1-1: photo-pin-lightbox MUST NOT remain mounted in DOM when closed (EI-13 contract)
+      expect(wrapper.find('[data-testid="photo-pin-lightbox"]').exists()).toBe(false);
+
+      // F7: viewer role entering Markup sees disabled brushes & explicit read-only hint, while ledger switch stays enabled
+      await wrapper.get('[data-testid="tool-markup"]').trigger('click');
+      await nextTick();
+      expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('只读权限');
+      expect(
+        (wrapper.get('[data-testid="markup-tool-rev-cloud-leader"]').element as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+      expect(
+        (wrapper.get('[data-testid="markup-color-red"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+      expect(
+        (wrapper.get('[data-testid="btn-markup-toggle-visible"]').element as HTMLButtonElement)
+          .disabled,
+      ).toBe(false);
+    } finally {
+      wrapper.unmount();
+      client.dispose();
     }
   });
 });

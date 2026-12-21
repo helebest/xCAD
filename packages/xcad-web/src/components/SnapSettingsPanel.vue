@@ -422,7 +422,7 @@ function tileSoloClasses(bit: number): string {
             closeTestId: 'snap-settings-close',
             placement: 'top-left',
             class:
-              'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(300px,calc(100vw-88px))] max-h-[min(640px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]',
+              'max-w-[300px] w-[min(300px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-90px)] max-[640px]:w-[min(300px,calc(100vw-90px))] max-h-[min(640px,calc(100vh-var(--xcad-topbar-offset,60px)-72px))]',
             'data-testid': 'snap-settings-panel',
           }
     "

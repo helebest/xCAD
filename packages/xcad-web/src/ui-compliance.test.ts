@@ -107,4 +107,24 @@ describe('@xcad/web ui_design_rules.md static compliance', () => {
     }
     expect(violations).toEqual([]);
   });
+
+  it('decouples :focus-visible keyboard outlines from 1px precision amber text-input focus borders (F5)', () => {
+    const foundationCss = fs.readFileSync(path.join(srcRoot, 'styles', 'foundation.css'), 'utf8');
+    expect(foundationCss).toMatch(
+      /:where\(button,\s*a,\s*summary,\s*\[tabindex\]\):focus-visible\s*\{[^}]*outline:\s*2px solid var\(--color-focus-accent-border\)/,
+    );
+    expect(foundationCss).toMatch(
+      /:where\(\s*input:not\(\[type='checkbox'\]\):not\(\[type='radio'\]\):not\(\[type='range'\]\):not\(\[type='file'\]\),\s*textarea,\s*select\s*\):focus-visible\s*\{[^}]*outline:\s*none;[^}]*border-color:\s*var\(--color-focus-accent-border\)/,
+    );
+    expect(foundationCss).not.toMatch(
+      /:where\(button,\s*input,\s*select,\s*textarea,\s*a,\s*summary,\s*\[tabindex\]\):focus-visible/,
+    );
+
+    const inputVue = fs.readFileSync(
+      path.join(srcRoot, 'components', 'ui', 'input', 'Input.vue'),
+      'utf8',
+    );
+    expect(inputVue).toContain('focus:outline-none');
+    expect(inputVue).toContain('focus:border-focus-accent-border');
+  });
 });
