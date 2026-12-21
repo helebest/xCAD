@@ -221,7 +221,7 @@ export function computeMarkupTextBoxWcs(
 ): [number, number, number, number] {
   const safeScale = Math.max(1e-6, Number.isFinite(cameraScale) ? cameraScale : 1);
   const fontPx = Math.max(10, Math.min(48, Math.round(worldTextHeight * safeScale)));
-  const rawLines = (text.trim() || '审图意见').split(/\r?\n/);
+  const rawLines = (text.trim().length > 0 ? text : '审图意见').split(/\r?\n/);
   const { widthPx, heightPx } = measureMultilineTextPx(rawLines, fontPx, getMeasureScratchCtx());
   const padX = options.padded === false ? 4 : 10;
   const padY = options.padded === false ? 2 : 6;
@@ -346,6 +346,7 @@ function drawTessellatedGeometry(
   isDraft: boolean,
   solidDraft = false,
   attachmentCount = 0,
+  suppressTextBox = false,
 ): void {
   const rawOpacity = style.opacity ?? 1;
   const baseAlpha = Number.isFinite(rawOpacity) ? Math.max(0, Math.min(1, rawOpacity)) : 1;
@@ -411,6 +412,9 @@ function drawTessellatedGeometry(
   }
 
   // 3. Text & callout labels
+  if (isDraft && suppressTextBox && (kind === 'text' || kind === 'leader-arrow' || kind === 'leader-ortho' || kind === 'rev-cloud-leader')) {
+    return;
+  }
   if (kind === 'text' && params.length >= 4) {
     const label = contentText.trim() || (isDraft ? '输入批注文字...' : '批注文字');
     const isBordered = (params[4] ?? 0) !== 0;
@@ -930,6 +934,8 @@ export interface DrawMarkupOverlayOptions {
   dprOverride?: number;
   /** Use crisp light-paper halo (`white`) & dark text (`black`) when compositing onto white print paper. */
   paperLight?: boolean;
+  /** When true, skips Canvas draft callout box & text rendering so the WYSIWYG DOM textarea renders with zero overlap. */
+  suppressDraftTextBox?: boolean;
 }
 
 export function drawMarkupOverlay(
@@ -1067,7 +1073,7 @@ export function drawMarkupOverlay(
     );
   }
 
-  if (draft) {
+  if (draft && !(draft.kind === 'text' && options?.suppressDraftTextBox)) {
     if (draft.openCloudDraft && draft.openCloudDraft.points.length >= 2) {
       const pts = draft.openCloudDraft.points;
       const flat = new Float64Array(pts.length * 2);
@@ -1116,6 +1122,8 @@ export function drawMarkupOverlay(
           false,
           true,
           Boolean(draft.solidPreview),
+          0,
+          Boolean(options?.suppressDraftTextBox),
         );
       }
     }

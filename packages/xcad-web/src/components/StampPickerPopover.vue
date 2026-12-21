@@ -43,13 +43,13 @@ function handlePresetSelect(preset: StampPresetId): void {
   <section
     v-if="open"
     aria-label="工程审图章选择"
-    class="fixed left-[320px] top-[max(calc(var(--xcad-topbar-offset,60px)+16px),calc(50%-180px))] z-[27] pointer-events-auto w-[min(288px,calc(100vw-336px))] max-w-full max-h-[calc(100dvh-var(--xcad-topbar-offset,60px)-24px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window text-foreground text-control max-[640px]:left-[72px] max-[640px]:w-[min(288px,calc(100vw-84px))]"
+    class="fixed left-[326px] top-[max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,calc(50dvh-218px)))] z-[27] pointer-events-auto w-[min(288px,calc(100vw-338px))] max-w-full max-h-[calc(100dvh-max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,160px))-72px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window text-foreground text-control max-[640px]:left-[78px] max-[640px]:top-[var(--xcad-topbar-offset,148px)] max-[640px]:w-[min(288px,calc(100vw-90px))] max-[640px]:max-h-[calc(100dvh-var(--xcad-topbar-offset,148px)-76px)]"
     data-testid="stamp-picker-popover"
   >
     <div class="flex items-center justify-between px-3 py-2 border-b border-border shrink-0">
       <div class="flex items-center gap-1.5">
         <RiAwardLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
-        <span class="text-section font-medium text-foreground">审图章样式</span>
+        <h2 class="m-0 text-section font-medium text-foreground">审图章样式</h2>
       </div>
       <IconButton label="关闭审图章选择" data-testid="btn-close-stamp-picker" @click="emit('close')">
         <RiCloseLine class="w-[14px] h-[14px]" aria-hidden="true" />
@@ -65,7 +65,7 @@ function handlePresetSelect(preset: StampPresetId): void {
         type="button"
         :aria-pressed="selectedPreset === preset.id ? 'true' : 'false'"
         :data-testid="`stamp-preset-${preset.id}`"
-        class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent"
+        class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
         :class="
           selectedPreset === preset.id
             ? 'border-focus-accent-border bg-focus-accent-surface text-foreground font-medium'

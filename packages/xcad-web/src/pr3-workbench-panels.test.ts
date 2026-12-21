@@ -10,6 +10,8 @@ import {
 } from '@xcad/sdk';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from './App.vue';
+import AppLeftToolRail from './components/AppLeftToolRail.vue';
+import BookmarkPanel from './components/BookmarkPanel.vue';
 import DisplaySettingsPanel from './components/DisplaySettingsPanel.vue';
 import LayerPanel from './components/LayerPanel.vue';
 import MarkupListPanel from './components/MarkupListPanel.vue';
@@ -241,10 +243,10 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
 
       expect(wrapper.get('[data-testid="snap-settings-panel"]').element.tagName).toBe('ASIDE');
       expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
-        'max-[640px]:left-[76px]',
+        'max-[640px]:left-[78px]',
       );
       expect(wrapper.get('[data-testid="snap-settings-panel"]').classes().join(' ')).toContain(
-        'max-[640px]:max-w-[calc(100vw-88px)]',
+        'max-[640px]:max-w-[calc(100vw-90px)]',
       );
       expect(wrapper.get('[data-testid="osnap-active-count"]').text()).toBe('7/7');
 
@@ -417,6 +419,13 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: { open: true, layers, theme: 'dark' },
       });
       expect(layerWrap.get('[data-testid="layer-visible-ratio"]').text()).toBe('1/2');
+      // F9: Tabs & filter input pinned outside ScrollArea so they never scroll out of view
+      const layerScroller = layerWrap.get('.xcad-scroller').element;
+      expect(layerScroller.contains(layerWrap.get('[data-testid="layer-tab-layers"]').element)).toBe(false);
+      expect(layerScroller.contains(layerWrap.get('[data-testid="layer-filter-input"]').element)).toBe(false);
+      expect(layerWrap.get('[data-testid="layer-filter-input"]').classes().join(' ')).toContain(
+        'focus:border-focus-accent-border',
+      );
       await layerWrap.get('[data-testid="layer-filter-input"]').setValue('WALL');
       expect(layerWrap.find('[data-testid="layer-row-A-WALL"]').exists()).toBe(true);
       expect(layerWrap.find('[data-testid="layer-row-A-DOOR"]').exists()).toBe(false);
@@ -466,9 +475,13 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           layerNamesById: { 0: 'A-TEXT' },
         },
       });
-      expect(searchWrap.get('[data-testid="text-search-panel"]').classes().join(' ')).toContain(
-        'max-[640px]:left-[76px]',
-      );
+      const searchClasses = searchWrap.get('[data-testid="text-search-panel"]').classes().join(' ');
+      expect(searchClasses).toContain('left-[90px]');
+      expect(searchClasses).toContain('var(--xcad-left-rail-top');
+      expect(searchClasses).toContain('max-[640px]:left-[78px]');
+      // F9: Search input bar pinned outside ScrollArea
+      const searchScroller = searchWrap.get('.xcad-scroller').element;
+      expect(searchScroller.contains(searchWrap.get('[data-testid="search-input"]').element)).toBe(false);
       const row = searchWrap.get('[data-testid="search-result-0"]');
       expect(row.text()).toContain('模型空间');
       expect(row.text()).toContain('A-TEXT');
@@ -513,14 +526,23 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         expect(wrapper.find('[data-testid="snap-settings-panel"]').exists()).toBe(false);
       });
 
-      // 4. Open TextSearchPanel -> closes LayerPanel
+      // 4. Open TextSearchPanel on desktop -> left slot coexists with right-hand LayerPanel!
       await wrapper.get('[data-testid="tool-search"]').trigger('click');
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
 
-      // 5. Enter Measure mode -> opens left MeasureToolSubPanel, closes TextSearchPanel
+      // 4b. Open BookmarkPanel on desktop -> switches left slot from search to bookmarks while keeping LayerPanel open!
+      await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.get('[data-testid="bookmark-panel"]').classes().join(' ')).toContain('left-[90px]');
+      expect(wrapper.get('[data-testid="bookmark-panel"]').classes().join(' ')).toContain('var(--xcad-left-rail-top');
+
+      // 5. Enter Measure mode -> opens left MeasureToolSubPanel, closes left overlay (BookmarkPanel)
       await wrapper.get('[data-testid="tool-measure"]').trigger('click');
       expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="text-search-panel"]').exists()).toBe(false);
 
       // 6. Open MarkupToolSubPanel -> exits Measure cleanly
@@ -736,8 +758,10 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       // Shielded 更多图形 drawer is omitted from Stitch 3x4 sub-panel
       expect(subWrapper.find('[data-testid="btn-markup-more-tools"]').exists()).toBe(false);
 
-      // Collapse button emits collapse without closing markup mode; hiding sub-panel closes stampPickerOpen
+      // F7: viewer role keeps StampPickerPopover closed even if stampPickerOpen is passed; reviewer mounts it cleanly
       await subWrapper.setProps({ stampPickerOpen: true });
+      expect(subWrapper.find('[data-testid="stamp-picker-popover"]').exists()).toBe(false);
+      await subWrapper.setProps({ reviewerRole: 'reviewer', stampPickerOpen: true });
       expect(subWrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
         'max-w-full',
       );
@@ -859,7 +883,8 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         'true',
       );
 
-      // Enter Markup mode -> toggle right ledger ON -> set detailed filters -> open BookmarkPanel -> close BookmarkPanel via X -> MarkupListPanel restores with filters intact
+      // Enter Markup mode -> toggle right ledger ON -> set detailed filters -> open BookmarkPanel on LEFT
+      // Desktop coexistence: BookmarkPanel hides left MarkupToolSubPanel while keeping right MarkupListPanel OPEN!
       await wrapper.get('[data-testid="tool-markup"]').trigger('click');
       expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
       await wrapper.get('[data-testid="toggle-markup-ledger"]').setValue(true);
@@ -870,9 +895,19 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await wrapper.get('[data-testid="markup-quick-filter-open"]').trigger('click');
       await wrapper.get('[data-testid="tool-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
       await wrapper.get('[data-testid="btn-close-bookmarks"]').trigger('click');
       expect(wrapper.find('[data-testid="bookmark-panel"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="markup-tool-subpanel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
+
+      // Right-hand LayerPanel displaces MarkupListPanel and restores it with filters intact on close
+      await wrapper.get('[data-testid="btn-layer-manager"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(false);
+      await wrapper.get('[data-testid="layers-close"]').trigger('click');
+      expect(wrapper.find('[data-testid="layer-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="markup-list-panel"]').exists()).toBe(true);
       expect(
         (wrapper.get('[data-testid="markup-filter-severity"]').element as HTMLSelectElement).value,
@@ -886,6 +921,35 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
 
       wrapper.unmount();
       client.dispose();
+    });
+
+    it('publishes --xcad-left-rail-top from AppLeftToolRail and anchors BookmarkPanel to left-rail', async () => {
+      const railWrap = mount(AppLeftToolRail, { attachTo: document.body });
+      const railEl = railWrap.get('[data-testid="left-tool-rail"]').element as HTMLElement;
+      vi.spyOn(railEl, 'getBoundingClientRect').mockReturnValue({
+        x: 12,
+        y: 234,
+        top: 234,
+        left: 12,
+        right: 82,
+        bottom: 660,
+        width: 70,
+        height: 426,
+        toJSON: () => ({}),
+      });
+      window.dispatchEvent(new Event('resize'));
+      expect(document.documentElement.style.getPropertyValue('--xcad-left-rail-top')).toBe('234px');
+      railWrap.unmount();
+      expect(document.documentElement.style.getPropertyValue('--xcad-left-rail-top')).toBe('');
+
+      const bmWrap = mount(BookmarkPanel, {
+        props: { open: true, bookmarks: [], activeLayoutName: 'Model', canWrite: true },
+      });
+      const bmClasses = bmWrap.get('[data-testid="bookmark-panel"]').classes().join(' ');
+      expect(bmClasses).toContain('left-[90px]');
+      expect(bmClasses).toContain('var(--xcad-left-rail-top');
+      expect(bmClasses).toContain('max-[640px]:left-[78px]');
+      bmWrap.unmount();
     });
   });
 });

@@ -49,7 +49,7 @@ function handleChange(ev: Event): void {
       cn(
         'min-h-[30px] px-2 py-1 border border-border rounded-sm',
         'bg-background text-foreground text-control cursor-pointer',
-        'transition-colors duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed',
+        'transition-colors duration-150 ease-out focus:outline-none focus:border-focus-accent-border disabled:opacity-50 disabled:cursor-not-allowed',
         numeric && 'font-mono tabular-nums',
         props.class,
         attrs.class as string | undefined,

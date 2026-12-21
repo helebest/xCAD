@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import {
   RiArrowLeftRightLine,
-  RiCloseLine,
+  RiArrowLeftSLine,
   RiCompasses2Line,
   RiCrosshair2Line,
   RiInformationLine,
@@ -206,21 +206,21 @@ function handleAngleModeChange(val: string): void {
   <aside
     v-if="open"
     aria-label="测量工具子面板"
-    class="fixed left-[84px] top-[max(calc(var(--xcad-topbar-offset,60px)+16px),calc(50%-220px))] z-[26] w-[208px] max-h-[calc(100dvh-var(--xcad-topbar-offset,60px)-148px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window max-[640px]:left-[72px] max-[640px]:w-[min(208px,calc(100vw-84px))]"
+    class="fixed left-[90px] top-[max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,calc(50dvh-218px)))] z-[26] w-[208px] max-h-[calc(100dvh-max(var(--xcad-topbar-offset,60px),var(--xcad-left-rail-top,160px))-72px)] flex flex-col overflow-hidden bg-surface-elevated backdrop-blur-lg border border-border rounded-lg shadow-window max-[640px]:left-[78px] max-[640px]:top-[var(--xcad-topbar-offset,148px)] max-[640px]:w-[min(208px,calc(100vw-90px))] max-[640px]:max-h-[calc(100dvh-var(--xcad-topbar-offset,148px)-76px)]"
     data-testid="measure-tool-subpanel"
   >
     <!-- Header -->
     <div class="flex items-center justify-between gap-2 px-3 py-2 border-b border-border shrink-0">
       <div class="flex items-center gap-1.5 min-w-0">
         <RiRulerLine class="w-[15px] h-[15px] text-focus-accent shrink-0" aria-hidden="true" />
-        <span class="text-section font-medium text-foreground truncate">测量</span>
+        <h2 class="m-0 text-section font-medium text-foreground truncate">测量</h2>
       </div>
       <IconButton
         label="收起测量子面板"
         data-testid="btn-measure-subpanel-collapse"
         @click="emit('collapse')"
       >
-        <RiCloseLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+        <RiArrowLeftSLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
       </IconButton>
     </div>
 
@@ -234,7 +234,7 @@ function handleAngleModeChange(val: string): void {
           role="radio"
           :aria-checked="activeGridId === item.id ? 'true' : 'false'"
           :data-testid="`measure-mode-${item.id}`"
-          class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent"
+          class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1.5 py-2 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus-accent-border"
           :class="
             activeGridId === item.id
               ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'

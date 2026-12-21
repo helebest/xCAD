@@ -838,6 +838,12 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await page.getByTestId('search-input').fill('beam-b12');
     await expect(page.getByTestId('search-count')).toHaveText('1/1');
 
+    // F4: TextSearchPanel anchors at left=90px aligned to left-tool-rail top edge on desktop
+    const railBox = (await page.getByTestId('left-tool-rail').boundingBox())!;
+    const searchBox = (await page.getByTestId('text-search-panel').boundingBox())!;
+    expect(Math.round(searchBox.x)).toBe(90);
+    expect(Math.abs(Math.round(searchBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('text-search-panel')).toHaveCount(0);
 

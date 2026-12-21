@@ -198,7 +198,7 @@ onUnmounted(() => {
       <select
         :value="displayUnit"
         aria-label="测量显示单位"
-        class="min-w-0 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
+        class="min-w-0 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
         data-testid="measure-unit-select"
         @change="handleUnitChange"
       >
@@ -208,7 +208,7 @@ onUnmounted(() => {
       <select
         :value="precision"
         aria-label="测量小数精度"
-        class="min-w-0 flex-1 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer"
+        class="min-w-0 flex-1 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
         data-testid="measure-precision-select"
         @change="handlePrecisionChange"
       >

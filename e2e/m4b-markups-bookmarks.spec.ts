@@ -154,8 +154,14 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     const gripDto = (await gripResp.json()) as { itemRev: number; geometry: { params: number[] } };
     expect(gripDto.itemRev).toBeGreaterThan(cloudDto.itemRev);
 
-    // 3a. Pressing Escape on inline Text editor cancels cleanly without creating an orphan annotation
+    // 3a. Pressing Escape OR empty Enter on inline Text editor cancels cleanly without creating '批注文字' (F14)
     await page.getByTestId('markup-tool-text').click();
+    await page.mouse.click(box.x + 160, box.y + box.height - 40);
+    await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
+    await expect(page.getByTestId('btn-commit-inline-markup-text')).toHaveCount(0);
+    await page.keyboard.press('Enter');
+    await expect(page.getByTestId('markup-inline-text-input')).toHaveCount(0);
+    await expect(page.getByTestId('markup-overlay-canvas')).toHaveAttribute('data-markup-count', '1');
     await page.mouse.click(box.x + 160, box.y + box.height - 40);
     await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
     await page.keyboard.press('Escape');
@@ -391,13 +397,10 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     const cy = box.y + box.height * 0.5;
 
     // 1. Open freehand cloud drag (>= 28px release commits open cloud chain with negative chordLen)
-    // Issue 2: bottom context bar has ZERO duplicate color swatches or stroke-width controls
+    // F3: ZERO bottom context bar for 云线 / 引线 / 审图 — hints & Done live inline in MarkupToolSubPanel!
     await page.getByTestId('markup-tool-rev-cloud-poly').click();
-    await expect(page.getByTestId('markup-context-bottom-bar')).toBeVisible();
-    await expect(page.getByTestId('markup-context-bottom-bar')).toContainText('按下拖动绘制云线');
-    await expect(page.locator('[data-testid^="markup-ctx-color-"]')).toHaveCount(0);
-    await expect(page.locator('[data-testid^="markup-ctx-text-color-"]')).toHaveCount(0);
-    await expect(page.locator('[data-testid^="markup-ctx-width-"]')).toHaveCount(0);
+    await expect(page.getByTestId('markup-context-bottom-bar')).toHaveCount(0);
+    await expect(page.getByTestId('markup-step-hint')).toContainText('拖动绘制云线');
     const postOpenCloud = page.waitForResponse(
       (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
     );
@@ -415,46 +418,86 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     expect(openCloudDto.geometry.params[0]!).toBeLessThan(0);
     expect(openCloudDto.style.closed).toBe(false);
 
-    // 2. 2-Stage Review (审图): choose circle region -> Stage 2 -> Escape back to Stage 1 -> drag rect-cloud -> Stage 2 bottom-border -> commit
+    // 2. 2-Stage + Stage-3 WYSIWYG Review (审图): inline shapes/borders, Esc Stage 3->2 preserving region, Shift+Enter multiline, live border/color switch!
     await page.getByTestId('markup-tool-rev-cloud-leader').click();
-    await expect(page.getByTestId('markup-context-bottom-bar')).toBeVisible();
+    await expect(page.getByTestId('markup-context-bottom-bar')).toHaveCount(0);
+    await expect(page.getByTestId('review-shape-circle')).toBeVisible();
+    await expect(page.getByTestId('review-border-all-border')).toBeVisible();
     await page.getByTestId('review-shape-circle').click();
     await page.mouse.move(cx + 80, cy + 40);
     await page.mouse.down();
     await page.mouse.move(cx + 140, cy + 90, { steps: 5 });
     await page.mouse.up();
-    await expect(page.getByTestId('markup-context-bottom-bar')).toContainText('点击确定文本框位置');
-    // Escape returns to Stage 1 without exiting markup mode!
+    await expect(page.getByTestId('markup-step-hint')).toContainText('意见框位置');
+    // Escape in Stage 2 returns to Stage 1 without exiting markup mode!
     await page.keyboard.press('Escape');
-    await expect(page.getByTestId('review-shape-rect-cloud')).toBeVisible();
+    await expect(page.getByTestId('markup-step-hint')).toContainText('按下拖动框选审图区域');
     await expect(page.getByTestId('tool-markup')).toHaveAttribute('aria-pressed', 'true');
 
-    // Now draw rect-cloud region (red) and complete Stage 2 with bottom-border + Stage-2 text color (yellow) via MarkupToolSubPanel
+    // Draw rect-cloud region (red) -> Stage 2 click -> Stage 3 WYSIWYG <textarea> -> Esc steps back to Stage 2 preserving region!
     await page.getByTestId('markup-color-red').click();
     await page.getByTestId('review-shape-rect-cloud').click();
-    await expect(page.locator('[data-testid^="markup-ctx-color-"]')).toHaveCount(0);
     await page.mouse.move(cx - 60, cy + 20);
     await page.mouse.down();
     await page.mouse.move(cx + 20, cy + 75, { steps: 5 });
     await page.mouse.up();
-    await expect(page.getByTestId('review-border-bottom-border')).toBeVisible();
-    await expect(page.locator('[data-testid^="markup-ctx-text-color-"]')).toHaveCount(0);
+    await expect(page.getByTestId('markup-step-hint')).toContainText('意见框位置');
+
+    await page.mouse.click(cx + 110, cy + 45);
+    const editorTextarea = page.getByTestId('markup-inline-text-input');
+    await expect(editorTextarea).toBeVisible();
+    await expect(page.getByTestId('btn-commit-inline-markup-text')).toHaveCount(0);
+    expect(await editorTextarea.evaluate((el) => el.tagName)).toBe('TEXTAREA');
+
+    // F6: Escape in Stage 3 steps back to Stage 2 (preserving Stage-1 cloud region!)
+    await page.keyboard.press('Escape');
+    await expect(editorTextarea).toHaveCount(0);
+    await expect(page.getByTestId('markup-step-hint')).toContainText('意见框位置');
+
+    // Re-pick callout location at (cx + 110, cy + 15) -> type multiline (Shift+Enter) -> live switch border & text color DURING Stage 3 -> Enter commit!
+    await page.mouse.click(cx + 110, cy + 15);
+    await expect(editorTextarea).toBeVisible();
+    await editorTextarea.fill('柱脚焊缝复核');
+    await editorTextarea.press('Shift+Enter');
+    await editorTextarea.type('第二行补充说明');
+    // Border & color controls stay visible during Stage 3 and update live (and refocus textarea)!
     await page.getByTestId('review-border-bottom-border').click();
     await page.getByTestId('markup-color-yellow').click();
-    await page.mouse.click(cx + 110, cy + 15);
-    await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
+    await expect(page.getByTestId('markup-inline-text-editor')).toHaveAttribute(
+      'data-border-style',
+      'bottom-border',
+    );
+    await expect(editorTextarea).toBeFocused();
+
+    // P1-2: Clicking a review-shape button during Stage 3 must NOT commit or discard the active draft!
+    await page.getByTestId('review-shape-rect-cloud').click();
+    await expect(editorTextarea).toBeVisible();
+    await expect(editorTextarea).toHaveValue('柱脚焊缝复核\n第二行补充说明');
+    await expect(editorTextarea).toBeFocused();
+
+    // P1-3: Opening Bookmarks, focusing its input, and pressing Escape closes Bookmarks WITHOUT wiping the open inline draft!
+    await page.getByTestId('tool-bookmarks').click();
+    await expect(page.getByTestId('bookmark-panel')).toBeVisible();
+    await page.getByTestId('bookmark-title-input').focus();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('bookmark-panel')).toHaveCount(0);
+    await expect(editorTextarea).toBeVisible();
+    await expect(editorTextarea).toHaveValue('柱脚焊缝复核\n第二行补充说明');
+
+    await editorTextarea.focus();
     const postReview = page.waitForResponse(
       (r) => r.url().includes(`/api/v1/drawings/${docId}/annotations`) && r.request().method() === 'POST',
     );
-    await page.getByTestId('markup-inline-text-input').fill('柱脚焊缝复核');
     await page.keyboard.press('Enter');
     const reviewResp = await postReview;
     expect(reviewResp.status()).toBe(201);
     const reviewDto = (await reviewResp.json()) as {
       annotationId: string;
+      contentText: string;
       geometry: { params: number[] };
       style: { color?: string; textColor?: string; regionShape?: string; borderStyle?: string };
     };
+    expect(reviewDto.contentText).toBe('柱脚焊缝复核\n第二行补充说明');
     expect(reviewDto.geometry.params.length % 2).toBe(0);
     expect(reviewDto.geometry.params.length).toBeGreaterThanOrEqual(12);
     expect(reviewDto.style.color).toBe('red');
@@ -479,8 +522,8 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
 
     // 4. P1-4: Typed inline leader text is committed (not wiped to "") when exiting via 平移
     await page.getByTestId('markup-tool-leader-arrow').click();
-    await page.mouse.click(cx + 30, cy - 20);
-    await page.mouse.click(cx + 80, cy - 60);
+    await page.mouse.click(cx + 10, cy - 90);
+    await page.mouse.click(cx + 90, cy - 130);
     await expect(page.getByTestId('markup-inline-text-input')).toBeVisible();
     await page.getByTestId('markup-inline-text-input').fill('退出前保留的引线意见');
     const postLeader = page.waitForResponse(
@@ -528,10 +571,75 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await page.getByTestId('btn-close-markup-list').click();
     await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
 
-    // 7. Issue 3: Clicking or keyboard-focusing tool-markup then pressing Escape returns to 平移
-    // with ZERO lingering :focus-visible white outline ring on the left rail button.
-    await page.setViewportSize({ width: 1280, height: 800 });
+    // 7. F4 Unified Left-Rail Datum (8px gap + 0px top delta across all 5 panels) & Desktop Left/Right Coexistence!
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.getByTestId('tool-pan').click();
+    const railBox = (await page.getByTestId('left-tool-rail').boundingBox())!;
+    expect(Math.round(railBox.x + railBox.width)).toBe(82);
+
+    // 7a. Measure panel: left=90px, top===rail.top
+    await page.getByTestId('tool-measure').click();
+    const measureBox = (await page.getByTestId('measure-tool-subpanel').boundingBox())!;
+    expect(Math.round(measureBox.x)).toBe(90);
+    expect(Math.abs(Math.round(measureBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+
+    // 7b. Markup panel + Stamp 2nd-tier panel: left=90px & left=326px, both top===rail.top
+    await page.getByTestId('tool-markup').click();
+    const markupBox = (await page.getByTestId('markup-tool-subpanel').boundingBox())!;
+    expect(Math.round(markupBox.x)).toBe(90);
+    expect(Math.abs(Math.round(markupBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+    // At 1440x900 even in 审图 mode (tallest panel state), scroller fits without clipping markup-step-hint
+    await page.getByTestId('markup-tool-rev-cloud-leader').click();
+    await expect(page.getByTestId('markup-review-options')).toBeVisible();
+    const reviewFit = await page.getByTestId('markup-tool-subpanel').evaluate((panel) => {
+      const scroller = panel.querySelector<HTMLElement>('.xcad-scroller')!;
+      const hint = panel.querySelector<HTMLElement>('[data-testid="markup-step-hint"]')!;
+      const sr = scroller.getBoundingClientRect();
+      const hr = hint.getBoundingClientRect();
+      return {
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        hintBottom: hr.bottom,
+        scrollerBottom: sr.bottom,
+      };
+    });
+    expect(reviewFit.scrollHeight).toBeLessThanOrEqual(reviewFit.clientHeight + 1);
+    expect(reviewFit.hintBottom).toBeLessThanOrEqual(reviewFit.scrollerBottom + 1);
+    await page.getByTestId('markup-tool-stamp').click();
+    const stampBox = (await page.getByTestId('stamp-picker-popover').boundingBox())!;
+    expect(Math.round(stampBox.x)).toBe(326);
+    expect(Math.abs(Math.round(stampBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+    await page.getByTestId('btn-close-stamp-picker').click();
+
+    // 7c. Open right-hand 批注台账, then open left-rail 查找 & 书签 -> both anchor at left=90px, top===rail.top, AND keep 批注台账 open!
+    await page.getByTestId('toggle-markup-ledger').click();
+    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    await page.getByTestId('tool-search').click();
+    const searchBox = (await page.getByTestId('text-search-panel').boundingBox())!;
+    expect(Math.round(searchBox.x)).toBe(90);
+    expect(Math.abs(Math.round(searchBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    // F5: Focused search input uses 1px amber border with outlineStyle === 'none' (no white ring)
+    await page.getByTestId('search-input').focus();
+    const searchFocusStyles = await page.getByTestId('search-input').evaluate((el) => {
+      const cs = window.getComputedStyle(el);
+      return { outlineStyle: cs.outlineStyle, borderColor: cs.borderColor };
+    });
+    expect(searchFocusStyles.outlineStyle).toBe('none');
+
+    await page.getByTestId('tool-bookmarks').click();
+    const bookmarkBox = (await page.getByTestId('bookmark-panel').boundingBox())!;
+    expect(Math.round(bookmarkBox.x)).toBe(90);
+    expect(Math.abs(Math.round(bookmarkBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+    await expect(page.getByTestId('markup-list-panel')).toBeVisible();
+    await page.getByTestId('btn-close-bookmarks').click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
+
+    // 8. Issue 3: Clicking or keyboard-focusing tool-markup then pressing Escape returns to 平移
+    // with ZERO lingering :focus-visible outline ring on the left rail button.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.getByTestId('btn-markup-done').click();
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
     const markupBtn = page.getByTestId('tool-markup');
     await markupBtn.click();
     await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();

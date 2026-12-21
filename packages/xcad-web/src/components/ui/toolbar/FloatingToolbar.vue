@@ -131,6 +131,10 @@ onUnmounted(() => {
   mutationObserver?.disconnect();
   mutationObserver = null;
 });
+
+defineExpose({
+  el: toolbarRef,
+});
 </script>
 
 <template>

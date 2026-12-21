@@ -55,7 +55,7 @@ defineExpose({
       cn(
         'flex-1 min-w-0 min-h-[30px] px-2 py-1 border border-border rounded-sm',
         'bg-background text-foreground text-control placeholder:text-text-secondary',
-        'transition-colors duration-150 ease-out disabled:opacity-50 disabled:cursor-not-allowed',
+        'transition-colors duration-150 ease-out focus:outline-none focus:border-focus-accent-border disabled:opacity-50 disabled:cursor-not-allowed',
         numeric && 'font-mono tabular-nums',
         props.class,
         attrs.class as string | undefined,
