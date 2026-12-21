@@ -142,7 +142,7 @@ function createStripWasmImportMetaPlugin() {
       build.onLoad(
         {
           filter:
-            /[\\/]xcad-sdk[\\/]src[\\/](?:viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader|measurement|compare-overlay|camera|ucs-icon|resource-pool|watermark|embed-bridge|markup[\\/]manager|collab[\\/]collab-client|standalone[\\/](?:hud|annotation-popovers|annotations-engine|xcad-sdk|tips))\.ts$/,
+            /[\\/](?:xcad-sdk|xcad-wasm-worker)[\\/]src[\\/](?:index|worker|search-index|viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader|measurement|compare-overlay|camera|ucs-icon|resource-pool|watermark|embed-bridge|markup[\\/]manager|collab[\\/]collab-client|standalone[\\/](?:hud|annotation-popovers|annotations-engine|xcad-sdk|tips))\.ts$/,
         },
         async (args) => {
           const raw = await fs.promises.readFile(args.path, 'utf8');
@@ -159,9 +159,16 @@ function createStripWasmImportMetaPlugin() {
       });
       build.onLoad({ filter: /[\\/]shaders\.ts$/ }, async (args) => {
         const raw = await fs.promises.readFile(args.path, 'utf8');
-        const patched = raw.replace(/`([^`]*)`/g, (match, body) =>
-          body.includes('#version') ? `\`${minifyGlslLiteral(body)}\`` : match,
-        );
+        const patched = raw.replace(/`([^`]*)`/g, (match, body) => {
+          if (body.includes('#version')) {
+            return `\`${minifyGlslLiteral(body)}\``;
+          }
+          if (body.startsWith('${COMMON_HEADER}')) {
+            const rest = body.slice('${COMMON_HEADER}'.length);
+            return `\`\${COMMON_HEADER}\n${minifyGlslLiteral(rest)}\``;
+          }
+          return match;
+        });
         return { contents: patched, loader: 'ts' };
       });
       build.onLoad({ filter: /[\\/]standalone[\\/]styles\.ts$/ }, async (args) => {
@@ -173,9 +180,12 @@ function createStripWasmImportMetaPlugin() {
         );
         if (!rules.length) return { contents: raw, loader: 'ts' };
         const css = rules.join('\n');
+        const expr = !css.includes('$')
+          ? `${JSON.stringify(css.replaceAll('.xcad-sdk-stage .xcad-sdk-', '$'))}.replaceAll('$','.xcad-sdk-stage .xcad-sdk-')`
+          : JSON.stringify(css);
         const patched = raw.replace(
           /export const XCAD_SDK_SCOPED_CSS = \[[\s\S]*?\]\.join\('\\n'\);/,
-          () => `export const XCAD_SDK_SCOPED_CSS = ${JSON.stringify(css)};`,
+          () => `export const XCAD_SDK_SCOPED_CSS = ${expr};`,
         );
         return { contents: patched, loader: 'ts' };
       });
@@ -371,6 +381,9 @@ export async function buildStandaloneSdk() {
     target: 'es2020',
     platform: 'browser',
     legalComments: 'none',
+    alias: {
+      'xcad-wasm-worker': path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'src', 'index.ts'),
+    },
     plugins: [stripPlugin],
     define: {
       __XCAD_UMD_STANDALONE__: 'true',
