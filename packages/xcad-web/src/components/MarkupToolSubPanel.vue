@@ -186,7 +186,7 @@ const effectiveStepHint = computed<string>(() => {
     case 'text':
       return props.textEditing
         ? '输入批注文字（Enter 确认 · Shift+Enter 换行 · Esc 取消）'
-        : '点击画布输入文字（Enter 确认 · Shift+Enter 换行）';
+        : '点击画布输入文字';
     case 'freehand':
       return '按住拖动自由绘制手绘线';
     case 'arrow':
@@ -267,9 +267,53 @@ function handleSelectTool(kind: MarkupKind): void {
       </div>
     </div>
 
-    <div class="flex-1 min-h-0 flex flex-col gap-2.5 p-2.5 overflow-y-auto xcad-scroller">
-      <!-- 1. 8-Color Palette + 4 Stroke Widths -->
-      <div class="flex flex-col gap-2 border-b border-border pb-2.5">
+    <div class="flex-1 min-h-0 flex flex-col gap-2 px-2.5 py-2 overflow-y-auto xcad-scroller">
+      <!-- 1. 3x4 12-Item Stitch Markup Grid -->
+      <div class="grid grid-cols-3 gap-1" role="radiogroup" aria-label="批注类型选择">
+        <button
+          v-for="tool in GRID_TOOLS"
+          :key="tool.id"
+          type="button"
+          role="radio"
+          :disabled="!canWrite"
+          :aria-checked="activeKind === tool.id ? 'true' : 'false'"
+          :aria-label="tool.label"
+          :data-testid="`markup-tool-${tool.id}`"
+          class="flex flex-col items-center justify-center gap-0.5 rounded-sm border px-1 py-1.5 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
+          :class="
+            activeKind === tool.id
+              ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
+              : 'border-border bg-surface-dim text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground'
+          "
+          @click="handleSelectTool(tool.id)"
+        >
+          <component
+            :is="tool.icon"
+            class="w-[16px] h-[16px] shrink-0"
+            :class="tool.iconClass"
+            aria-hidden="true"
+          />
+          <span class="whitespace-nowrap leading-tight text-meta">{{ tool.label }}</span>
+        </button>
+
+        <!-- 12th slot: Hide / Show All Markups (always enabled for viewer) -->
+        <button
+          type="button"
+          :aria-label="markupsVisible ? '隐藏全部批注' : '显示全部批注'"
+          data-testid="btn-markup-toggle-visible"
+          class="flex flex-col items-center justify-center gap-0.5 rounded-sm border border-border bg-surface-dim px-1 py-1.5 text-control text-text-secondary transition-colors duration-150 ease-out cursor-pointer hover:border-outline hover:bg-surface-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
+          @click="emit('toggleVisible')"
+        >
+          <RiEyeOffLine v-if="markupsVisible" class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
+          <RiEyeLine v-else class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
+          <span class="whitespace-nowrap leading-tight text-meta">
+            {{ markupsVisible ? '隐藏' : '显示' }}
+          </span>
+        </button>
+      </div>
+
+      <!-- 2. 8-Color Palette + 4 Stroke Widths -->
+      <div class="flex flex-col gap-1.5 border-t border-border pt-2">
         <div
           class="flex items-center justify-between gap-1"
           role="radiogroup"
@@ -322,63 +366,13 @@ function handleSelectTool(kind: MarkupKind): void {
         </div>
       </div>
 
-      <!-- 2. 3x4 12-Item Stitch Markup Grid -->
-      <div class="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label="批注类型选择">
-        <button
-          v-for="tool in GRID_TOOLS"
-          :key="tool.id"
-          type="button"
-          role="radio"
-          :disabled="!canWrite"
-          :aria-checked="activeKind === tool.id ? 'true' : 'false'"
-          :aria-label="tool.label"
-          :data-testid="`markup-tool-${tool.id}`"
-          class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1 py-2 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
-          :class="
-            activeKind === tool.id
-              ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
-              : 'border-border bg-surface-dim text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground'
-          "
-          @click="handleSelectTool(tool.id)"
-        >
-          <component
-            :is="tool.icon"
-            class="w-[16px] h-[16px] shrink-0"
-            :class="tool.iconClass"
-            aria-hidden="true"
-          />
-          <span class="whitespace-nowrap leading-tight text-meta">{{ tool.label }}</span>
-        </button>
-
-        <!-- 12th slot: Hide / Show All Markups (always enabled for viewer) -->
-        <button
-          type="button"
-          :aria-pressed="!markupsVisible ? 'true' : 'false'"
-          :aria-label="markupsVisible ? '隐藏全部批注' : '显示全部批注'"
-          data-testid="btn-markup-toggle-visible"
-          class="flex flex-col items-center justify-center gap-1 rounded-sm border px-1 py-2 text-control transition-colors duration-150 ease-out cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border"
-          :class="
-            !markupsVisible
-              ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
-              : 'border-border bg-surface-dim text-text-secondary hover:border-outline hover:bg-surface-hover hover:text-foreground'
-          "
-          @click="emit('toggleVisible')"
-        >
-          <RiEyeOffLine v-if="markupsVisible" class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
-          <RiEyeLine v-else class="w-[16px] h-[16px] shrink-0" aria-hidden="true" />
-          <span class="whitespace-nowrap leading-tight text-meta">
-            {{ markupsVisible ? '隐藏' : '显示' }}
-          </span>
-        </button>
-      </div>
-
       <!-- 3. Inline 审图 Secondary Parameters (persistent across Stage 1, Stage 2, and Stage 3!) -->
       <div
         v-if="activeKind === 'rev-cloud-leader'"
-        class="flex flex-col gap-2 border-t border-border pt-2"
+        class="flex flex-col gap-1.5 border-t border-border pt-1.5"
         data-testid="markup-review-options"
       >
-        <div class="flex flex-col gap-1">
+        <div class="flex flex-col gap-0.5">
           <span class="text-meta text-text-secondary">区域框型</span>
           <div class="grid grid-cols-3 gap-1" role="radiogroup" aria-label="审图区域框型">
             <button
@@ -389,7 +383,7 @@ function handleSelectTool(kind: MarkupKind): void {
               :disabled="!canWrite"
               :aria-checked="reviewShape === opt.id ? 'true' : 'false'"
               :data-testid="`review-shape-${opt.id}`"
-              class="inline-flex items-center justify-center gap-1 rounded-sm border px-1 py-1 text-meta whitespace-nowrap cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
+              class="inline-flex items-center justify-center gap-1 rounded-sm border px-1 py-0.5 text-meta whitespace-nowrap cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
               :class="
                 reviewShape === opt.id
                   ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
@@ -408,7 +402,7 @@ function handleSelectTool(kind: MarkupKind): void {
           </div>
         </div>
 
-        <div class="flex flex-col gap-1">
+        <div class="flex flex-col gap-0.5">
           <span class="text-meta text-text-secondary">文字边框</span>
           <div class="grid grid-cols-3 gap-1" role="radiogroup" aria-label="审图文本框边框样式">
             <button
@@ -419,7 +413,7 @@ function handleSelectTool(kind: MarkupKind): void {
               :disabled="!canWrite"
               :aria-checked="reviewBorderStyle === opt.id ? 'true' : 'false'"
               :data-testid="`review-border-${opt.id}`"
-              class="rounded-sm border px-1 py-1 text-meta whitespace-nowrap cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
+              class="rounded-sm border px-1 py-0.5 text-meta whitespace-nowrap cursor-pointer transition-colors duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-focus-accent-border disabled:opacity-45 disabled:cursor-not-allowed"
               :class="
                 reviewBorderStyle === opt.id
                   ? 'border-focus-accent-border bg-focus-accent-surface text-focus-accent font-medium'
@@ -434,13 +428,13 @@ function handleSelectTool(kind: MarkupKind): void {
       </div>
 
       <!-- 4. Dynamic Amber Operation Hint Strip (All 11 Tools + Read-Only + Collinear Guidance) -->
-      <div class="flex items-start gap-1.5 rounded-sm bg-surface-dim px-2 py-1.5">
+      <div class="flex items-start gap-1.5 rounded-sm bg-surface-dim px-2 py-1">
         <RiInformationLine
           class="w-[13px] h-[13px] text-focus-accent shrink-0 mt-0.5"
           aria-hidden="true"
         />
         <p
-          class="m-0 text-meta leading-relaxed text-text-secondary"
+          class="m-0 text-meta leading-snug text-text-secondary"
           data-testid="markup-step-hint"
         >
           {{ effectiveStepHint }}
@@ -449,7 +443,7 @@ function handleSelectTool(kind: MarkupKind): void {
     </div>
 
     <!-- 5. Sticky Footer: Explicit Done Exit + Markup Ledger Switch (always visible above fold) -->
-    <div class="shrink-0 flex flex-col gap-2 border-t border-border px-2.5 py-2">
+    <div class="shrink-0 flex flex-col gap-1.5 border-t border-border px-2.5 py-1.5">
       <Button
         variant="outline"
         size="sm"

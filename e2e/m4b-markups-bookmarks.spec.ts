@@ -588,6 +588,23 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     const markupBox = (await page.getByTestId('markup-tool-subpanel').boundingBox())!;
     expect(Math.round(markupBox.x)).toBe(90);
     expect(Math.abs(Math.round(markupBox.y) - Math.round(railBox.y))).toBeLessThanOrEqual(1);
+    // At 1440x900 even in 审图 mode (tallest panel state), scroller fits without clipping markup-step-hint
+    await page.getByTestId('markup-tool-rev-cloud-leader').click();
+    await expect(page.getByTestId('markup-review-options')).toBeVisible();
+    const reviewFit = await page.getByTestId('markup-tool-subpanel').evaluate((panel) => {
+      const scroller = panel.querySelector<HTMLElement>('.xcad-scroller')!;
+      const hint = panel.querySelector<HTMLElement>('[data-testid="markup-step-hint"]')!;
+      const sr = scroller.getBoundingClientRect();
+      const hr = hint.getBoundingClientRect();
+      return {
+        scrollHeight: scroller.scrollHeight,
+        clientHeight: scroller.clientHeight,
+        hintBottom: hr.bottom,
+        scrollerBottom: sr.bottom,
+      };
+    });
+    expect(reviewFit.scrollHeight).toBeLessThanOrEqual(reviewFit.clientHeight + 1);
+    expect(reviewFit.hintBottom).toBeLessThanOrEqual(reviewFit.scrollerBottom + 1);
     await page.getByTestId('markup-tool-stamp').click();
     const stampBox = (await page.getByTestId('stamp-picker-popover').boundingBox())!;
     expect(Math.round(stampBox.x)).toBe(326);

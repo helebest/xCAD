@@ -152,9 +152,25 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     await wrapper.get('[data-testid="btn-markup-done"]').trigger('click');
     expect(wrapper.emitted('done')).toHaveLength(1);
 
-    // Toggle Hide/Show label flips to 显示 when markupsVisible === false
-    await wrapper.setProps({ markupsVisible: false });
-    expect(wrapper.get('[data-testid="btn-markup-toggle-visible"]').text()).toContain('显示');
+    // Toggle Hide/Show label flips between 隐藏 and 显示 as a neutral action button (no aria-pressed, no amber selected state)
+    const toggleVisibleBtn = wrapper.get('[data-testid="btn-markup-toggle-visible"]');
+    for (const [visible, expectedText, expectedAriaLabel] of [
+      [true, '隐藏', '隐藏全部批注'],
+      [false, '显示', '显示全部批注'],
+    ] as const) {
+      await wrapper.setProps({ markupsVisible: visible });
+      expect(toggleVisibleBtn.text().trim()).toBe(expectedText);
+      expect(toggleVisibleBtn.attributes('aria-label')).toBe(expectedAriaLabel);
+      expect(toggleVisibleBtn.attributes('aria-pressed')).toBeUndefined();
+      const classes = toggleVisibleBtn.classes();
+      expect(classes).toContain('border-border');
+      expect(classes).toContain('bg-surface-dim');
+      expect(classes).toContain('text-text-secondary');
+      expect(classes).not.toContain('border-focus-accent-border');
+      expect(classes).not.toContain('bg-focus-accent-surface');
+      expect(classes).not.toContain('text-focus-accent');
+      expect(classes).not.toContain('font-medium');
+    }
 
     // Bottom ledger switch shows count badge and emits update:ledgerOpen
     expect(wrapper.get('[data-testid="markup-subpanel-ledger-count"]').text()).toBe('3');
@@ -164,6 +180,59 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
     // Collapse emits collapse cleanly without closing mode
     await wrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
     expect(wrapper.emitted('collapse')).toHaveLength(1);
+
+    wrapper.unmount();
+  });
+
+  it('orders MarkupToolSubPanel scroller sections top-to-bottom: 3x4 grid -> colors & widths -> 审图 options -> step hint', async () => {
+    const wrapper = mount(MarkupToolSubPanel, {
+      props: {
+        open: true,
+        activeKind: 'rev-cloud-leader',
+        activeColor: 'red',
+        activeLineWidth: 2,
+        markupsVisible: true,
+        ledgerOpen: false,
+        itemCount: 2,
+        canUndo: false,
+        canRedo: false,
+        reviewerRole: 'reviewer',
+        stampPickerOpen: false,
+        stampPreset: 'urgent',
+        stampCustomTitle: '审图复核',
+        stampCustomAuthor: '张工',
+        stampCustomDate: '2026-12-20',
+      },
+    });
+
+    const scrollerEl = wrapper.get('.xcad-scroller').element;
+    const toolGridEl = wrapper.get('[role="radiogroup"][aria-label="批注类型选择"]').element;
+    const colorGroupEl = wrapper.get('[role="radiogroup"][aria-label="批注颜色"]').element;
+    const widthGroupEl = wrapper.get('[role="radiogroup"][aria-label="批注线宽"]').element;
+    const reviewOptionsEl = wrapper.get('[data-testid="markup-review-options"]').element;
+    const stepHintEl = wrapper.get('[data-testid="markup-step-hint"]').element;
+
+    for (const el of [toolGridEl, colorGroupEl, widthGroupEl, reviewOptionsEl, stepHintEl]) {
+      expect(scrollerEl.contains(el)).toBe(true);
+    }
+
+    const isBefore = (a: Element, b: Element): boolean =>
+      Boolean(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+    expect(isBefore(toolGridEl, colorGroupEl)).toBe(true);
+    expect(isBefore(colorGroupEl, widthGroupEl)).toBe(true);
+    expect(isBefore(widthGroupEl, reviewOptionsEl)).toBe(true);
+    expect(isBefore(reviewOptionsEl, stepHintEl)).toBe(true);
+
+    // Sticky footer remains outside scroller
+    expect(scrollerEl.contains(wrapper.get('[data-testid="btn-markup-done"]').element)).toBe(false);
+    expect(scrollerEl.contains(wrapper.get('[data-testid="toggle-markup-ledger"]').element)).toBe(false);
+
+    // Non-review tool omits markup-review-options while keeping grid -> colors -> widths -> step hint
+    await wrapper.setProps({ activeKind: 'rect' });
+    expect(wrapper.find('[data-testid="markup-review-options"]').exists()).toBe(false);
+    expect(isBefore(toolGridEl, colorGroupEl)).toBe(true);
+    expect(isBefore(widthGroupEl, stepHintEl)).toBe(true);
 
     wrapper.unmount();
   });
@@ -230,6 +299,17 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
 
     await wrapper.setProps({ activeKind: 'rev-cloud-poly', cloudHasDraft: true });
     expect(wrapper.get('[data-testid="markup-step-hint"]').text()).toContain('完成批注');
+
+    // Text tool idle hint omits parenthetical shortcuts; active textEditing keeps full keyboard hint
+    await wrapper.setProps({ activeKind: 'text', textEditing: false });
+    const idleTextHint = wrapper.get('[data-testid="markup-step-hint"]').text().trim();
+    expect(idleTextHint).toBe('点击画布输入文字');
+    expect(idleTextHint).not.toMatch(/[()（）]/);
+    await wrapper.setProps({ textEditing: true });
+    expect(wrapper.get('[data-testid="markup-step-hint"]').text().trim()).toBe(
+      '输入批注文字（Enter 确认 · Shift+Enter 换行 · Esc 取消）',
+    );
+    await wrapper.setProps({ textEditing: false });
 
     // F7: viewer read-only disables 8 colors, 4 widths, and 11 drawing tools while keeping 隐藏/显示 & 批注台账 enabled
     await wrapper.setProps({ reviewerRole: 'viewer' });
