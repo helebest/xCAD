@@ -29,7 +29,20 @@ function isActiveLayout(layout: LayoutDto, idx: number): boolean {
 
 watch(
   [() => props.open, () => props.activeLayoutId, () => props.layouts],
-  () => {
+  ([isOpen], prev) => {
+    if (
+      prev &&
+      prev[0] === isOpen &&
+      typeof document !== 'undefined' &&
+      listboxRef.value?.contains(document.activeElement)
+    ) {
+      const options = Array.from(listboxRef.value.querySelectorAll<HTMLElement>('[role="option"]'));
+      const currentFocusedIdx = options.indexOf(document.activeElement as HTMLElement);
+      if (currentFocusedIdx >= 0) {
+        focusedIndex.value = currentFocusedIdx;
+        return;
+      }
+    }
     const activeIdx = props.layouts.findIndex((l, i) => isActiveLayout(l, i));
     focusedIndex.value = activeIdx >= 0 ? activeIdx : 0;
   },

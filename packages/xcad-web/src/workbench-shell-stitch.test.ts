@@ -175,6 +175,13 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       await opt2.trigger('keydown', { key: ' ' });
       expect(wrapper.emitted('selectLayout')?.[1]).toEqual([layouts[2]]);
 
+      // When activeLayoutId finishes changing asynchronously while DOM focus remains on opt2,
+      // roving tabindex="0" stays on the focused option rather than jumping away
+      await wrapper.setProps({ activeLayoutId: layouts[1]!.layoutId });
+      expect(document.activeElement).toBe(opt2.element);
+      expect(opt2.attributes('tabindex')).toBe('0');
+      expect(opt1.attributes('tabindex')).toBe('-1');
+
       wrapper.unmount();
     });
 
@@ -573,6 +580,11 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
         wrapper.get('[data-testid="tile-progress-readout"]').element.parentElement?.className,
       ).toContain('max-[1380px]:hidden');
       expect(wrapper.find('[data-testid="measure-space-badge"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="coord-x-readout"]').attributes('title')).toBe('1234.23 mm');
+      expect(wrapper.get('[data-testid="coord-y-readout"]').attributes('title')).toBe('8230.11 mm');
+      expect(wrapper.get('[data-testid="coord-readout"]').attributes('aria-label')).toBe(
+        '坐标（单位：mm）',
+      );
       expect(wrapper.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="coord-unit-readout"]').exists()).toBe(false);
 
@@ -580,6 +592,7 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       await wrapper.setProps({
         coordXText: '-1234567.89',
         coordYText: '123456.123456',
+        coordUnit: null,
         zoomPercent: 12500,
         primitiveCount: 1234567,
         tileMounted: 123,

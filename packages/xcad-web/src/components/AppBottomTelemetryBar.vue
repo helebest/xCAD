@@ -78,6 +78,18 @@ const isSnapPopoverOpen = computed<boolean>(() =>
   props.snapSettingsOpen !== null ? props.snapSettingsOpen : internalSnapOpen.value,
 );
 
+const coordXTitle = computed<string>(() =>
+  props.coordUnit && parsedCoord.value.x !== '--'
+    ? `${parsedCoord.value.x} ${props.coordUnit}`
+    : parsedCoord.value.x,
+);
+
+const coordYTitle = computed<string>(() =>
+  props.coordUnit && parsedCoord.value.y !== '--'
+    ? `${parsedCoord.value.y} ${props.coordUnit}`
+    : parsedCoord.value.y,
+);
+
 const parsedCoord = computed<{ x: string; y: string }>(() => {
   if (props.coordXText !== null && props.coordYText !== null) {
     return {
@@ -192,15 +204,16 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         <span class="font-sans text-control text-text-secondary shrink-0 max-[860px]:hidden">坐标</span>
         <span
           class="inline-flex items-center gap-1 font-sans text-control text-foreground whitespace-nowrap tabular-nums min-w-0 shrink-0"
+          :aria-label="coordUnit ? `坐标（单位：${coordUnit}）` : undefined"
           data-testid="coord-readout"
         >
           <span class="text-text-muted shrink-0">X</span>{{ ' ' }}<span
             class="inline-block w-[12.5ch] max-[480px]:w-auto max-[480px]:max-w-[10.5ch] shrink-0 text-right font-sans text-control text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
-            :title="parsedCoord.x"
+            :title="coordXTitle"
             data-testid="coord-x-readout"
           >{{ parsedCoord.x }}</span>{{ ' ' }}<span class="text-text-muted shrink-0">·</span>{{ ' ' }}<span class="text-text-muted shrink-0">Y</span>{{ ' ' }}<span
             class="inline-block w-[12.5ch] max-[480px]:w-auto max-[480px]:max-w-[10.5ch] shrink-0 text-right font-sans text-control text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
-            :title="parsedCoord.y"
+            :title="coordYTitle"
             data-testid="coord-y-readout"
           >{{ parsedCoord.y }}</span>
         </span>

@@ -297,6 +297,55 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
 
     wrapper.unmount();
   });
+
+  it('clamps wide 2-line arc draft readout near the right viewport edge using its full width so trailing metrics are never clipped', async () => {
+    const cam = new CadCamera();
+    cam.setViewport(800, 600, 1);
+    cam.fitExtents([0, 0, 200, 100]);
+
+    const wrapper = mount(MeasureCanvasOverlay, {
+      props: {
+        camera: cam,
+        cameraVersion: 1,
+        items: [],
+        selectedId: null,
+        draft: {
+          tool: 'arc',
+          areaMode: 'polygon',
+          angleMode: 'three-point',
+          pointsRte: [
+            [180, 20],
+            [195, 80],
+          ],
+          firstLineRte: null,
+          cursorRte: [198, 50],
+          livePreviewText: '弧长 27285902.790000 mm',
+          twoPointCalActive: false,
+          twoPointCalPointsRte: [],
+          arcDraft: {
+            isCollinear: false,
+            centerRte: [180, 50],
+            radiusRte: 30,
+            startAngleRad: -1.2,
+            sweepAngleRad: 2.4,
+            midPointRte: [199, 50],
+            arcLengthText: '弧长 27285902.790000 mm',
+            secondaryText: 'R 7706449.980000 · 弦 15107097.650000 mm · 270.000000°',
+          },
+        },
+      },
+    });
+
+    const draftBox = wrapper.get('[data-testid="measure-draft-readout"]');
+    expect(draftBox.classes()).toContain('max-w-[calc(100vw-24px)]');
+    expect(draftBox.classes()).toContain('whitespace-normal');
+    const leftMatch = (draftBox.attributes('style') ?? '').match(/left:\s*(\d+)px/);
+    expect(leftMatch).not.toBeNull();
+    // Must reserve well over 320px from the 800px right edge rather than a fixed 220px
+    expect(Number(leftMatch![1])).toBeLessThanOrEqual(800 - 320);
+
+    wrapper.unmount();
+  });
 });
 
 describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () => {
