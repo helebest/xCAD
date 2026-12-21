@@ -171,7 +171,7 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await page.goto('/');
     await uploadBuffer(page, 'm3b_osnap_fixture.dxf', buildM3bOsnapDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
     await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
     const toScreen = await calibrateWorldToScreen(page);

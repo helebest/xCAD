@@ -269,7 +269,7 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
       },
     ]);
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
     // 2. Left tool rail exposes all 8 buttons (tool-fullscreen first) and 导出打印 is in the topbar.
     const railButtons = page.getByTestId('left-tool-rail').locator('button');
@@ -435,7 +435,7 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
       { name: 'arch-template.dwt', mimeType: 'application/octet-stream', buffer: dwgBytes },
     ]);
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
     await expect(page.getByTestId('active-drawing-title')).toContainText('arch-template.dwt');
     await page.getByTestId('nav-tab-library').click();
     const libraryList = page.getByTestId('library-drawing-list');
@@ -707,7 +707,7 @@ test.describe('xCAD M4d Print/Export, B-17 Watermark, .dws/.dwt, Single-Port Hos
       expect(initReply.ok).toBe(true);
 
       const viewerFrame = page.frameLocator('#xcad-frame');
-      await expect(viewerFrame.getByTestId('layout-switcher')).toBeVisible({ timeout: 15_000 });
+      await expect(viewerFrame.getByTestId('btn-layout-switcher')).toBeVisible({ timeout: 15_000 });
 
       // 2. Verify enforced B-17 watermark is drawn on iframe overlay canvas and LOCKED in DisplaySettingsDialog!
       const iframeWmPixels = await viewerFrame.getByTestId('watermark-overlay-canvas').evaluate((el) => {

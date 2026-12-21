@@ -468,7 +468,7 @@ test.describe('DWG golden baseline visual parity', () => {
 
       await waitForLayoutRenderStable(page, getInFlightTileRequests);
       await expect(page.getByTestId('error-banner')).toHaveCount(0);
-      await expect(page.getByTestId('layout-switcher')).toBeVisible({ timeout: 30_000 });
+      await expect(page.getByTestId('btn-layout-switcher')).toBeVisible({ timeout: 30_000 });
 
       const baselineEntry = baselineManifest?.drawings.find((d) => d.key === target.key) ?? null;
       const drawingComparison: ParityDrawingComparison | null = recordMode
@@ -525,11 +525,16 @@ test.describe('DWG golden baseline visual parity', () => {
         const lay = apiLayouts[li]!;
         const currentReadout = ((await page.getByTestId('layout-readout').textContent()) ?? '').trim();
         if (currentReadout !== lay.name) {
-          const btn = page.getByTestId(`layout-btn-${lay.name}`);
-          await expect(btn.first(), `Missing layout button for ${lay.name}`).toBeVisible({
+          if ((await page.getByTestId('layout-panel').count()) === 0) {
+            await page.getByTestId('btn-layout-switcher').click();
+            await expect(page.getByTestId('layout-panel')).toBeVisible({ timeout: 10_000 });
+          }
+          const btn = page.getByTestId(`layout-option-${lay.name}`);
+          await expect(btn.first(), `Missing layout option for ${lay.name}`).toBeVisible({
             timeout: 30_000,
           });
           await btn.first().click();
+          await page.keyboard.press('Escape');
           await expect(page.getByTestId('layout-readout')).toHaveText(lay.name, {
             timeout: 30_000,
           });

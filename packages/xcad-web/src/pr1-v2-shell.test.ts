@@ -141,17 +141,14 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       },
     ];
 
-    it('renders workbench mode with XCadLogo, 图纸库|审阅台 tabs, single drawing filename + V# mono badge, layout switcher, and right actions (no DrawingTabStrip)', async () => {
+    it('renders workbench mode with XCadLogo, 图纸库|审阅台 tabs, static filename [vN], and 4 two-char right actions (布局/图层/导出/设置)', async () => {
       const wrapper = mount(AppTopbar, {
         props: {
           ...baseIdentityProps,
           activeView: 'workbench',
           activeDrawingTitle: 'floorplan-main.dwg',
           activeDrawingRevNo: 3,
-          layouts: sampleLayouts,
-          activeLayoutId: 'lay-model',
-          visibleLayerCount: 8,
-          totalLayerCount: 10,
+          layoutPanelOpen: false,
         },
       });
 
@@ -160,28 +157,28 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.get('[data-testid="nav-tab-workbench"]').text()).toContain('审阅台');
       expect(wrapper.get('[data-testid="nav-tab-workbench"]').attributes('aria-pressed')).toBe('true');
 
-      // Strictly single-drawing topbar (no horizontal tab strip)
+      // Strictly single-drawing topbar (no horizontal tab strip or layout tablist)
       expect(wrapper.find('[data-testid="drawing-tab-strip"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(false);
       expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe(
         'floorplan-main.dwg',
       );
       const revBadge = wrapper.get('[data-testid="active-drawing-version"]');
-      expect(revBadge.text()).toBe('V3');
-      expect(revBadge.classes().join(' ')).toContain('font-mono');
+      expect(revBadge.text().trim()).toBe('[v3]');
+      expect(revBadge.classes()).toContain('tabular-nums');
 
-      // Center layout switcher
-      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(true);
-      await wrapper.get('[data-testid="layout-btn-首层平面"]').trigger('click');
-      expect(wrapper.emitted('selectLayout')?.[0]?.[0]).toEqual(sampleLayouts[1]);
-
-      // Right-side workbench actions
-      expect(wrapper.get('[data-testid="btn-layer-manager"]').text()).toContain('图层');
-      expect(wrapper.get('[data-testid="layer-count-badge"]').text()).toBe('8/10');
-      expect(wrapper.get('[data-testid="btn-compare-drawings"]').text()).toContain('版本对比');
-      expect(wrapper.get('[data-testid="btn-export-print"]').text()).toContain('导出打印');
-      expect(wrapper.get('[data-testid="btn-display-settings"]').text()).toContain('显示设置');
+      // Right-side workbench actions (4 equal-spaced 2-char buttons)
+      expect(wrapper.get('[data-testid="btn-layout-switcher"]').text().trim()).toBe('布局');
+      expect(wrapper.get('[data-testid="btn-layer-manager"]').text().trim()).toBe('图层');
+      expect(wrapper.find('[data-testid="layer-count-badge"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-compare-drawings"]').exists()).toBe(false);
+      expect(wrapper.get('[data-testid="btn-export-print"]').text().trim()).toBe('导出');
+      expect(wrapper.get('[data-testid="btn-display-settings"]').text().trim()).toBe('设置');
       expect(wrapper.find('[data-testid="reviewer-identity-capsule"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="btn-add-drawing"]').exists()).toBe(false);
+
+      await wrapper.get('[data-testid="btn-layout-switcher"]').trigger('click');
+      expect(wrapper.emitted('toggleLayouts')).toHaveLength(1);
 
       await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
       expect(wrapper.emitted('update:activeView')?.[0]).toEqual(['library']);
@@ -192,15 +189,13 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       wrapper.unmount();
     });
 
-    it('renders library mode with 添加图纸 CTA and ReviewerIdentityCapsule while hiding workbench-only controls', async () => {
+    it('renders library mode with 添加图纸 CTA and unified 设置 button while hiding workbench-only controls', async () => {
       const wrapper = mount(AppTopbar, {
         props: {
           ...baseIdentityProps,
           activeView: 'library',
           activeDrawingTitle: 'floorplan-main.dwg',
           activeDrawingRevNo: 3,
-          layouts: sampleLayouts,
-          activeLayoutId: 'lay-model',
         },
       });
 
@@ -208,14 +203,14 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.get('[data-testid="btn-add-drawing"]').text()).toContain('添加图纸');
       expect(wrapper.find('[data-testid="reviewer-identity-capsule"]').exists()).toBe(true);
 
-      // Library mode shows 添加图纸 + 显示设置 + ReviewerIdentityCapsule, while hiding workbench-only controls
+      // Library mode shows 添加图纸 + 设置 + ReviewerIdentityCapsule, while hiding workbench-only controls
       expect(wrapper.find('[data-testid="active-drawing-info"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="btn-layout-switcher"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-layer-manager"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-compare-drawings"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-export-print"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="btn-display-settings"]').exists()).toBe(true);
-      expect(wrapper.get('[data-testid="btn-display-settings"]').text()).toContain('显示设置');
+      expect(wrapper.get('[data-testid="btn-display-settings"]').text().trim()).toBe('设置');
 
       await wrapper.get('[data-testid="btn-add-drawing"]').trigger('click');
       expect(wrapper.emitted('addDrawing')).toHaveLength(1);
@@ -309,19 +304,20 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(zoom.classes()).toContain('tabular-nums');
 
       const prims = wrapper.get('[data-testid="prim-readout"]');
-      expect(prims.text()).toContain('14820');
+      expect(prims.text().trim()).toBe('14,820');
       expect(prims.classes()).toContain('font-mono');
       expect(prims.classes()).toContain('tabular-nums');
 
       const tiles = wrapper.get('[data-testid="tile-progress-readout"]');
-      expect(tiles.text()).toContain('12/36');
+      expect(tiles.text().trim()).toBe('12/36');
       expect(tiles.classes()).toContain('font-mono');
       expect(tiles.classes()).toContain('tabular-nums');
 
-      // OSnap status text + F3 toggle + settings open emit
-      expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('2');
+      // Simplified OSnap toggle button (pure 捕捉 label, status & F3 preserved in aria-label) + settings open emit
       const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
-      expect(toggleBtn.text()).toContain('F3');
+      expect(toggleBtn.text().trim()).toBe('捕捉');
+      expect(toggleBtn.attributes('aria-label')).toContain('F3');
+      expect(toggleBtn.attributes('aria-label')).toContain('2');
       await toggleBtn.trigger('click');
       expect(wrapper.emitted('toggle-snap')).toEqual([[false]]);
 
@@ -329,7 +325,7 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
       expect(wrapper.emitted('open-snap-settings')).toHaveLength(1);
 
       await wrapper.setProps({ snapEnabled: false, snapMask: SNAP_MASK_ALL });
-      expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('已关闭');
+      expect(toggleBtn.attributes('aria-label')).toContain('已关闭');
 
       wrapper.unmount();
     });

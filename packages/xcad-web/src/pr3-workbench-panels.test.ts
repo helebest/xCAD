@@ -257,23 +257,11 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await wrapper.get('[data-testid="osnap-mode-nearest"]').setValue(false);
       expect(wrapper.emitted('update:mask')?.[1]?.[0]).toBe(SNAP_MASK_ALL & ~SNAP_MASK_NEAREST);
 
-      // Upcoming capabilities live inside collapsed-by-default <details> with static 待实现 badges
-      const disclosure = wrapper.get('[data-testid="osnap-upcoming-disclosure"]');
-      expect(disclosure.element.tagName).toBe('DETAILS');
-      expect((disclosure.element as HTMLDetailsElement).open).toBe(false);
-
-      const tangentBadge = wrapper.get('[data-testid="osnap-mode-tangent-disabled"]');
-      expect(tangentBadge.text()).toContain('待实现');
-      expect(tangentBadge.attributes('title')).toContain('待实现');
-
-      const polarBadge = wrapper.get('[data-testid="snap-polar-tracking-disabled"]');
-      expect(polarBadge.text()).toContain('待实现');
-      expect(polarBadge.attributes('title')).toContain('待实现');
-      for (const deg of [15, 30, 45, 90]) {
-        const angleChip = wrapper.get(`[data-testid="snap-polar-angle-${deg}"]`);
-        expect(angleChip.text()).toContain(`${deg}°`);
-        expect(angleChip.attributes('title')).toContain('待实现');
-      }
+      // Upcoming/unbuilt 待实现 disclosure is completely removed
+      expect(wrapper.find('[data-testid="osnap-upcoming-disclosure"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(false);
+      expect(wrapper.text()).not.toContain('待实现');
 
       // Snap tooltip switch emits update:showTooltip
       await wrapper.get('[data-testid="snap-tooltip-switch"]').setValue(false);
@@ -419,9 +407,11 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
         props: { open: true, layers, theme: 'dark' },
       });
       expect(layerWrap.get('[data-testid="layer-visible-ratio"]').text()).toBe('1/2');
-      // F9: Tabs & filter input pinned outside ScrollArea so they never scroll out of view
+      // F9: Filter input pinned outside ScrollArea; Xref empty placeholder tab removed
       const layerScroller = layerWrap.get('.xcad-scroller').element;
-      expect(layerScroller.contains(layerWrap.get('[data-testid="layer-tab-layers"]').element)).toBe(false);
+      expect(layerWrap.find('[data-testid="layer-tab-layers"]').exists()).toBe(false);
+      expect(layerWrap.find('[data-testid="layer-tab-xrefs"]').exists()).toBe(false);
+      expect(layerWrap.find('[data-testid="layer-xref-empty"]').exists()).toBe(false);
       expect(layerScroller.contains(layerWrap.get('[data-testid="layer-filter-input"]').element)).toBe(false);
       expect(layerWrap.get('[data-testid="layer-filter-input"]').classes().join(' ')).toContain(
         'focus:border-focus-accent-border',
@@ -429,10 +419,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       await layerWrap.get('[data-testid="layer-filter-input"]').setValue('WALL');
       expect(layerWrap.find('[data-testid="layer-row-A-WALL"]').exists()).toBe(true);
       expect(layerWrap.find('[data-testid="layer-row-A-DOOR"]').exists()).toBe(false);
-      await layerWrap.get('[data-testid="layer-tab-xrefs"]').trigger('click');
-      const xrefEmpty = layerWrap.get('[data-testid="layer-xref-empty"]');
-      expect(xrefEmpty.text()).toContain('待实现');
-      expect(xrefEmpty.text()).not.toContain('当前图纸无外部参照');
       layerWrap.unmount();
 
       const matches: TextSearchMatch[] = [

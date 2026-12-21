@@ -46,6 +46,25 @@ export function resolveInitialActiveView(
 
   return 'library';
 }
+
+export interface LegacyTopbarFeatures {
+  compare: boolean;
+  revisions: boolean;
+}
+
+export function resolveLegacyTopbarFeatures(search?: string): LegacyTopbarFeatures {
+  const rawSearch =
+    search ?? (typeof window !== 'undefined' ? (window.location?.search ?? '') : '');
+  const params = new URLSearchParams(rawSearch);
+  const tokens = (params.get('features') ?? '')
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+  return {
+    compare: tokens.includes('compare'),
+    revisions: tokens.includes('revisions'),
+  };
+}
 </script>
 
 <script setup lang="ts">
@@ -158,6 +177,7 @@ import CompareSubToolbar from './components/CompareSubToolbar.vue';
 import DisplaySettingsPanel, { type ThemePreference } from './components/DisplaySettingsPanel.vue';
 import DrawingLibraryView from './components/DrawingLibraryView.vue';
 import LayerPanel from './components/LayerPanel.vue';
+import LayoutPanel from './components/LayoutPanel.vue';
 import MarkupCanvasOverlay, {
   type InlineMarkupTextEditorState,
 } from './components/MarkupCanvasOverlay.vue';
@@ -359,6 +379,7 @@ type ActiveWorkbenchPanel =
   | 'markup'
   | 'measure'
   | 'display'
+  | 'layouts'
   | 'layers'
   | 'compare'
   | null;
@@ -369,6 +390,7 @@ const activeWorkbenchPanel = ref<ActiveWorkbenchPanel>(null);
 const activeLeftOverlay = ref<ActiveLeftOverlay>(null);
 
 const NON_MODE_WORKBENCH_PANELS = new Set<Exclude<ActiveWorkbenchPanel, null>>([
+  'layouts',
   'layers',
   'display',
 ]);
@@ -414,8 +436,10 @@ function makeLeftOverlayFlag(overlay: Exclude<ActiveLeftOverlay, null>) {
   });
 }
 
+const layoutPanelOpen = makePanelFlag('layouts');
 const layerPanelOpen = makePanelFlag('layers');
 const settingsOpen = makePanelFlag('display');
+const legacyTopbarFeatures = resolveLegacyTopbarFeatures();
 const searchPanelOpen = makeLeftOverlayFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
@@ -981,16 +1005,9 @@ const activeSnapLabel = computed<string | null>(() =>
   activeSnapResult.value ? SNAP_KIND_LABELS[activeSnapResult.value.kind] : null,
 );
 
-// Color scheme state (persists explicit 'dark' | 'light' | 'gray' | 'system' in localStorage)
-const systemPrefersDark = ref<boolean>(readSystemPrefersDark());
+// Color scheme state (persists explicit 'dark' | 'light' | 'gray' in localStorage)
 const themePreference = ref<ThemePreference>(readSavedThemePreference());
-const resolvedTheme = computed<BackgroundTheme>(() =>
-  themePreference.value === 'system'
-    ? systemPrefersDark.value
-      ? 'dark'
-      : 'light'
-    : themePreference.value,
-);
+const resolvedTheme = computed<BackgroundTheme>(() => themePreference.value);
 
 const activeDrawing = computed<DrawingDetailDto | null>(
   () => drawings.value.find((d) => d.docId === activeDocId.value) ?? null,
@@ -1483,10 +1500,10 @@ const measureHintText = computed<string | null>(() => {
   }
 });
 
-const statusCoordText = computed<string>(() => {
+const statusCoordParts = computed<{ x: string; y: string; unit: string | null }>(() => {
   void measureVersion.value;
   const pt = displayedPointerWorld.value;
-  if (!pt) return 'X -- · Y --';
+  if (!pt) return { x: '--', y: '--', unit: null };
   if (
     viewer &&
     !viewer.isDisposed() &&
@@ -1513,12 +1530,21 @@ const statusCoordText = computed<string>(() => {
       );
       const x = ev.values.x ?? pt.x;
       const y = ev.values.y ?? pt.y;
-      return `X ${x.toFixed(ev.precision)} · Y ${y.toFixed(ev.precision)} ${ev.unit}`;
+      return {
+        x: x.toFixed(ev.precision),
+        y: y.toFixed(ev.precision),
+        unit: ev.unit,
+      };
     } catch {
       // Fallback to raw world coordinates below.
     }
   }
-  return `X ${pt.x.toFixed(2)} · Y ${pt.y.toFixed(2)}`;
+  return { x: pt.x.toFixed(2), y: pt.y.toFixed(2), unit: null };
+});
+
+const statusCoordText = computed<string>(() => {
+  const { x, y, unit } = statusCoordParts.value;
+  return unit ? `X ${x} · Y ${y} ${unit}` : `X ${x} · Y ${y}`;
 });
 
 const snapBasePointText = computed<string | null>(() => {
@@ -1762,6 +1788,10 @@ function handleSetMeasureAngleMode(mode: 'two-line' | 'three-point'): void {
 function handleSetMeasureDisplayUnit(unit: MeasureDisplayUnit): void {
   measureStore.setDisplayUnit(unit);
   measureVersion.value += 1;
+}
+
+function handleToggleLayoutPanel(): void {
+  layoutPanelOpen.value = !layoutPanelOpen.value;
 }
 
 function handleToggleLayerPanel(): void {
@@ -5557,17 +5587,10 @@ function handleMeasurePickAtScreen(offsetX: number, offsetY: number, isDoubleCli
   }
 }
 
-function readSystemPrefersDark(): boolean {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
-    return true;
-  }
-  return window.matchMedia('(prefers-color-scheme: dark)').matches;
-}
-
 function readSavedThemePreference(): ThemePreference {
   try {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'dark' || saved === 'light' || saved === 'gray' || saved === 'system') {
+    if (saved === 'dark' || saved === 'light' || saved === 'gray') {
       return saved;
     }
   } catch {
@@ -5579,10 +5602,7 @@ function readSavedThemePreference(): ThemePreference {
 function applyThemeToDocument(): void {
   if (typeof document !== 'undefined') {
     const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
-    if (themePreference.value === 'system') {
-      meta?.setAttribute('content', 'light dark');
-      document.documentElement.removeAttribute('data-theme');
-    } else if (themePreference.value === 'gray') {
+    if (themePreference.value === 'gray') {
       // Never write 'gray' into <meta name="color-scheme">; native UI stays dark.
       meta?.setAttribute('content', 'dark');
       document.documentElement.setAttribute('data-theme', 'gray');
@@ -9071,6 +9091,10 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       bookmarkPanelOpen.value = false;
       return;
     }
+    if (layoutPanelOpen.value) {
+      layoutPanelOpen.value = false;
+      return;
+    }
     if (layerPanelOpen.value) {
       layerPanelOpen.value = false;
       return;
@@ -9750,21 +9774,10 @@ function initOrUpdateEmbedBridge(): void {
   embedBridge.start();
 }
 
-let colorSchemeQuery: MediaQueryList | null = null;
-function handleSystemSchemeChange(ev: MediaQueryListEvent): void {
-  systemPrefersDark.value = ev.matches;
-  if (themePreference.value === 'system') {
-    applyThemeToDocument();
-  }
-}
-
 function handleStorageSync(ev: StorageEvent): void {
   if (ev.key !== THEME_STORAGE_KEY) return;
   themePreference.value =
-    ev.newValue === 'dark' ||
-    ev.newValue === 'light' ||
-    ev.newValue === 'gray' ||
-    ev.newValue === 'system'
+    ev.newValue === 'dark' || ev.newValue === 'light' || ev.newValue === 'gray'
       ? ev.newValue
       : 'dark';
   applyThemeToDocument();
@@ -10207,11 +10220,6 @@ onMounted(() => {
   window.addEventListener('resize', handleWindowResize);
   document.addEventListener('fullscreenchange', handleFullscreenChange);
 
-  if (typeof window.matchMedia === 'function') {
-    colorSchemeQuery = window.matchMedia('(prefers-color-scheme: dark)');
-    colorSchemeQuery.addEventListener?.('change', handleSystemSchemeChange);
-  }
-
   void markupManager
     .ensureReady()
     .then(() => {
@@ -10391,7 +10399,6 @@ onUnmounted(() => {
   window.removeEventListener('storage', handleStorageSync);
   window.removeEventListener('resize', handleWindowResize);
   document.removeEventListener('fullscreenchange', handleFullscreenChange);
-  colorSchemeQuery?.removeEventListener?.('change', handleSystemSchemeChange);
 
   viewer?.dispose();
   viewer = null;
@@ -10664,16 +10671,15 @@ onUnmounted(() => {
       :active-view="activeView"
       :active-drawing-title="activeDrawing?.title ?? null"
       :active-drawing-rev-no="activeDrawing?.revNo ?? null"
-      :layouts="activeDrawing?.layouts ?? []"
-      :active-layout-id="activeLayoutId"
-      :visible-layer-count="visibleLayerCount"
-      :total-layer-count="layers.length"
+      :layout-panel-open="layoutPanelOpen"
       :layer-panel-open="layerPanelOpen"
       :compare-active="comparePanelOpen || compareMode !== 'none'"
       :compare-panel-open="comparePanelOpen"
       :print-active="printDialogOpen || printCropActive"
       :settings-open="settingsOpen"
       :show-workbench-tools="hasActiveDrawing"
+      :enable-legacy-compare="legacyTopbarFeatures.compare"
+      :enable-legacy-revision-menu="legacyTopbarFeatures.revisions"
       :auth-mode="authMode"
       :user-name="reviewerName"
       :user-role="reviewerRole"
@@ -10681,7 +10687,7 @@ onUnmounted(() => {
       :peer-count="collabPeers.length"
       :connection-state="collabConnectionState"
       @update:active-view="handleSetActiveView"
-      @select-layout="loadLayout"
+      @toggle-layouts="handleToggleLayoutPanel"
       @toggle-layers="handleToggleLayerPanel"
       @toggle-compare="handleToggleComparePanel"
       @open-print="handleOpenPrintDialog"
@@ -10689,7 +10695,7 @@ onUnmounted(() => {
       @add-drawing="handleOpenUploadDialog"
       @update-identity="handleUpdateReviewerIdentity"
     >
-      <template #revision-badge>
+      <template v-if="legacyTopbarFeatures.revisions" #revision-badge>
         <RevisionHistoryPopover
           v-if="activeDrawing"
           compact
@@ -10921,6 +10927,9 @@ onUnmounted(() => {
     <AppBottomTelemetryBar
       v-if="activeView === 'workbench' && hasActiveDrawing"
       :coord-text="statusCoordText"
+      :coord-x-text="statusCoordParts.x"
+      :coord-y-text="statusCoordParts.y"
+      :coord-unit="statusCoordParts.unit"
       :space-badge="statusSpaceBadge"
       :active-snap-label="activeSnapLabel"
       :active-snap-kind="activeSnapResult?.kind ?? null"
@@ -10974,6 +10983,15 @@ onUnmounted(() => {
       @select-result="handleSelectSearchResult"
       @prev-result="handleStepSearchResult(-1)"
       @next-result="handleStepSearchResult(1)"
+    />
+
+    <!-- Floating Layout Switcher Inspector -->
+    <LayoutPanel
+      :open="activeView === 'workbench' && hasActiveDrawing && layoutPanelOpen"
+      :layouts="activeDrawing?.layouts ?? []"
+      :active-layout-id="activeLayoutId"
+      @close="layoutPanelOpen = false"
+      @select-layout="loadLayout"
     />
 
     <!-- Floating Layer Manager Inspector -->

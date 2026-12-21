@@ -449,11 +449,12 @@ describe('M3b App.vue OSnap integration & F3 shortcut guard', () => {
     await wrapper.get('[data-testid="file-input"]').trigger('change');
 
     await vi.waitFor(() => {
-      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="btn-layout-switcher"]').exists()).toBe(true);
     });
-    const switcherClasses = wrapper.get('[data-testid="layout-switcher"]').classes();
-    expect(switcherClasses).toContain('min-w-0');
-    expect(switcherClasses).toContain('shrink');
+    await wrapper.get('[data-testid="btn-layout-switcher"]').trigger('click');
+    expect(wrapper.find('[data-testid="layout-panel"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="layout-option-Model"]').exists()).toBe(true);
+    expect(wrapper.find('[data-testid="layout-option-Layout1"]').exists()).toBe(true);
 
     wrapper.unmount();
     client.dispose();

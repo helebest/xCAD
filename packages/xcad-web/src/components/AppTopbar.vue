@@ -1,19 +1,17 @@
 <script setup lang="ts">
 import {
   RiAddLine,
-  RiArrowLeftSLine,
-  RiArrowRightSLine,
   RiEqualizerLine,
+  RiLayoutGridLine,
   RiPrinterLine,
   RiSplitCellsHorizontal,
   RiStackLine,
 } from '@remixicon/vue';
-import type { CollabConnectionState, LayoutDto, ReviewerRole } from '@xcad/sdk';
+import type { CollabConnectionState, ReviewerRole } from '@xcad/sdk';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import MiddleEllipsisText from './MiddleEllipsisText.vue';
 import ReviewerIdentityCapsule from './ReviewerIdentityCapsule.vue';
 import XCadLogo from './XCadLogo.vue';
-import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { FloatingToolbar, ToolbarSeparator } from './ui/toolbar';
 
@@ -24,16 +22,15 @@ const props = withDefaults(
     activeView: ActiveAppView;
     activeDrawingTitle?: string | null;
     activeDrawingRevNo?: number | null;
-    layouts?: readonly LayoutDto[];
-    activeLayoutId?: string | null;
-    visibleLayerCount?: number;
-    totalLayerCount?: number;
+    layoutPanelOpen?: boolean;
     layerPanelOpen?: boolean;
     compareActive?: boolean;
     comparePanelOpen?: boolean;
     printActive?: boolean;
     settingsOpen?: boolean;
     showWorkbenchTools?: boolean;
+    enableLegacyCompare?: boolean;
+    enableLegacyRevisionMenu?: boolean;
     authMode: 'open' | 'bearer' | string;
     userName: string;
     userRole: ReviewerRole;
@@ -44,22 +41,21 @@ const props = withDefaults(
   {
     activeDrawingTitle: null,
     activeDrawingRevNo: null,
-    layouts: () => [],
-    activeLayoutId: null,
-    visibleLayerCount: 0,
-    totalLayerCount: 0,
+    layoutPanelOpen: false,
     layerPanelOpen: false,
     compareActive: false,
     comparePanelOpen: false,
     printActive: false,
     settingsOpen: false,
     showWorkbenchTools: true,
+    enableLegacyCompare: false,
+    enableLegacyRevisionMenu: false,
   },
 );
 
 const emit = defineEmits<{
   'update:activeView': [view: ActiveAppView];
-  selectLayout: [layout: LayoutDto];
+  toggleLayouts: [];
   toggleLayers: [];
   toggleCompare: [];
   openPrint: [];
@@ -70,13 +66,8 @@ const emit = defineEmits<{
 
 const topbarRef = ref<HTMLElement | null>(null);
 const navRef = ref<HTMLElement | null>(null);
-const layoutTablistRef = ref<HTMLElement | null>(null);
-const layoutOverflow = ref(false);
-const canScrollLayoutPrev = ref(false);
-const canScrollLayoutNext = ref(false);
 
 let topbarResizeObserver: ResizeObserver | null = null;
-let layoutResizeObserver: ResizeObserver | null = null;
 
 const hasBackgroundDrawing = computed(
   () => props.activeView === 'library' && Boolean(props.activeDrawingTitle),
@@ -89,17 +80,8 @@ const workbenchNavAriaLabel = computed(() =>
 );
 
 const hasWorkbenchCenter = computed(
-  () =>
-    props.activeView === 'workbench' &&
-    (Boolean(props.activeDrawingTitle) || (props.layouts?.length ?? 0) > 0),
+  () => props.activeView === 'workbench' && Boolean(props.activeDrawingTitle),
 );
-
-function isActiveLayoutTab(layout: LayoutDto, idx: number): boolean {
-  if (props.activeLayoutId && props.layouts.some((l) => l.layoutId === props.activeLayoutId)) {
-    return layout.layoutId === props.activeLayoutId;
-  }
-  return idx === 0;
-}
 
 function syncTopbarOffset(): void {
   if (typeof document === 'undefined' || !topbarRef.value) return;
@@ -110,51 +92,6 @@ function syncTopbarOffset(): void {
       `${Math.ceil(rect.bottom + 12)}px`,
     );
   }
-}
-
-function syncLayoutOverflow(): void {
-  const el = layoutTablistRef.value;
-  if (!el) {
-    layoutOverflow.value = false;
-    canScrollLayoutPrev.value = false;
-    canScrollLayoutNext.value = false;
-    return;
-  }
-  const hasOverflow = el.scrollWidth - el.clientWidth > 1;
-  layoutOverflow.value = hasOverflow;
-  canScrollLayoutPrev.value = hasOverflow && el.scrollLeft > 1;
-  canScrollLayoutNext.value = hasOverflow && el.scrollLeft + el.clientWidth < el.scrollWidth - 1;
-}
-
-function scrollLayouts(delta: number): void {
-  const el = layoutTablistRef.value;
-  if (!el) return;
-  if (typeof el.scrollBy === 'function') {
-    el.scrollBy({ left: delta, behavior: 'smooth' });
-  } else {
-    el.scrollLeft += delta;
-  }
-  syncLayoutOverflow();
-}
-
-function handleLayoutWheel(ev: WheelEvent): void {
-  const el = layoutTablistRef.value;
-  if (!el || ev.defaultPrevented || ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  const maxScroll = el.scrollWidth - el.clientWidth;
-  if (maxScroll <= 1) return;
-  if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
-
-  let deltaPx = ev.deltaY;
-  if (ev.deltaMode === 1) {
-    deltaPx *= 16;
-  } else if (ev.deltaMode === 2) {
-    deltaPx *= el.clientWidth > 0 ? el.clientWidth : 240;
-  }
-  if (!Number.isFinite(deltaPx) || deltaPx === 0) return;
-
-  ev.preventDefault();
-  el.scrollLeft = Math.max(0, Math.min(maxScroll, el.scrollLeft + deltaPx));
-  syncLayoutOverflow();
 }
 
 function handleNavKeyDown(ev: KeyboardEvent): void {
@@ -184,65 +121,14 @@ function handleNavKeyDown(ev: KeyboardEvent): void {
   items[nextIdx]?.focus({ preventScroll: true });
 }
 
-function handleLayoutKeyDown(ev: KeyboardEvent): void {
-  if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.defaultPrevented) return;
-  const list = props.layouts;
-  if (!list || list.length === 0) return;
-
-  const container = layoutTablistRef.value;
-  const tabs = container ? Array.from(container.querySelectorAll<HTMLElement>('[role="tab"]')) : [];
-  const target = ev.target as HTMLElement | null;
-  let currentIdx = target ? tabs.indexOf(target) : -1;
-  if (currentIdx < 0) {
-    currentIdx = list.findIndex((l, i) => isActiveLayoutTab(l, i));
-  }
-  if (currentIdx < 0) currentIdx = 0;
-
-  let nextIdx: number | null = null;
-  if (ev.key === 'ArrowRight') {
-    nextIdx = (currentIdx + 1) % list.length;
-  } else if (ev.key === 'ArrowLeft') {
-    nextIdx = (currentIdx - 1 + list.length) % list.length;
-  } else if (ev.key === 'Home') {
-    nextIdx = 0;
-  } else if (ev.key === 'End') {
-    nextIdx = list.length - 1;
-  }
-
-  if (nextIdx === null) return;
-  ev.preventDefault();
-  const nextLayout = list[nextIdx];
-  if (!nextLayout) return;
-  emit('selectLayout', nextLayout);
-  const nextTab = tabs[nextIdx];
-  if (nextTab) {
-    nextTab.focus({ preventScroll: true });
-    nextTab.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
-  }
-}
-
-function observeLayoutTablist(): void {
-  layoutResizeObserver?.disconnect();
-  layoutResizeObserver = null;
-  if (typeof ResizeObserver !== 'undefined' && layoutTablistRef.value) {
-    layoutResizeObserver = new ResizeObserver(() => {
-      syncLayoutOverflow();
-    });
-    layoutResizeObserver.observe(layoutTablistRef.value);
-  }
-  syncLayoutOverflow();
-}
-
 function handleWindowResize(): void {
   syncTopbarOffset();
-  syncLayoutOverflow();
 }
 
 watch(
-  () => [props.activeView, props.layouts.length, layoutTablistRef.value],
+  () => [props.activeView, props.activeDrawingTitle],
   () => {
     void nextTick(() => {
-      observeLayoutTablist();
       syncTopbarOffset();
     });
   },
@@ -250,7 +136,6 @@ watch(
 
 onMounted(() => {
   syncTopbarOffset();
-  observeLayoutTablist();
   if (typeof ResizeObserver !== 'undefined' && topbarRef.value) {
     topbarResizeObserver = new ResizeObserver(() => {
       syncTopbarOffset();
@@ -265,8 +150,6 @@ onMounted(() => {
 onUnmounted(() => {
   topbarResizeObserver?.disconnect();
   topbarResizeObserver = null;
-  layoutResizeObserver?.disconnect();
-  layoutResizeObserver = null;
   if (typeof window !== 'undefined') {
     window.removeEventListener('resize', handleWindowResize);
   }
@@ -337,93 +220,34 @@ onUnmounted(() => {
       </nav>
     </div>
 
-    <!-- Center Zone: Active Drawing Context + Model/Layout Tablist (Workbench only) -->
+    <!-- Center Zone: Static Read-Only Active Drawing Filename [vN] (Workbench only) -->
     <div
       v-if="hasWorkbenchCenter"
-      class="flex-1 min-w-0 flex items-center justify-center gap-2.5 max-[860px]:order-3 max-[860px]:basis-full max-[860px]:justify-between"
+      class="flex-1 min-w-0 flex items-center justify-center max-[860px]:order-3 max-[860px]:basis-full"
     >
       <div
         v-if="activeDrawingTitle"
-        class="inline-flex items-center gap-2 h-8 min-w-[72px] xl:min-w-[120px] max-w-[240px] lg:max-w-[340px] xl:max-w-[460px] 2xl:max-w-[580px] max-[860px]:max-w-full shrink"
+        class="inline-flex items-center gap-1.5 h-8 min-w-[72px] max-w-[320px] lg:max-w-[460px] xl:max-w-[580px] 2xl:max-w-[680px] max-[860px]:max-w-full shrink"
         data-testid="active-drawing-info"
       >
         <MiddleEllipsisText
           :text="activeDrawingTitle"
           :focusable="true"
-          class="text-control leading-none font-medium text-foreground cursor-default rounded-sm"
+          class="text-control leading-[20px] font-medium text-foreground cursor-default rounded-sm"
           data-testid="active-drawing-title"
         />
-        <span class="shrink-0 inline-flex items-center">
-          <slot name="revision-badge">
-            <Badge
-              mono
-              class="text-control leading-none"
-              data-testid="active-drawing-version"
-            >
-              V{{ activeDrawingRevNo ?? 1 }}
-            </Badge>
-          </slot>
+        <slot v-if="enableLegacyRevisionMenu" name="revision-badge" />
+        <span
+          v-else
+          class="font-sans text-control leading-[20px] font-medium text-foreground tabular-nums select-none pointer-events-none shrink-0"
+          data-testid="active-drawing-version"
+        >
+          [v{{ activeDrawingRevNo ?? 1 }}]
         </span>
-      </div>
-
-      <div
-        v-if="(layouts?.length ?? 0) > 0"
-        class="inline-flex items-center h-8 px-0.5 min-w-0 shrink rounded-md border border-border bg-surface-dim max-w-[min(360px,calc(100vw-160px))] max-[860px]:max-w-full"
-        data-testid="layout-switcher"
-      >
-        <button
-          v-if="layoutOverflow"
-          type="button"
-          class="inline-flex items-center justify-center w-6 h-7 shrink-0 rounded-sm border-0 bg-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors duration-150 ease-out"
-          aria-label="向左滚动布局"
-          :disabled="!canScrollLayoutPrev"
-          data-testid="layout-scroll-prev"
-          @click="scrollLayouts(-120)"
-        >
-          <RiArrowLeftSLine class="w-3.5 h-3.5" aria-hidden="true" />
-        </button>
-
-        <div
-          ref="layoutTablistRef"
-          role="tablist"
-          aria-label="模型与布局切换"
-          class="layout-capsule inline-flex items-center gap-0.5 h-full min-w-[84px] max-[480px]:min-w-0 px-0.5 overflow-x-auto"
-          @scroll="syncLayoutOverflow"
-          @wheel="handleLayoutWheel"
-          @keydown="handleLayoutKeyDown"
-        >
-          <Button
-            v-for="(lay, idx) in layouts"
-            :key="lay.layoutId"
-            variant="ghost"
-            active-tone="neutral"
-            size="sm"
-            role="tab"
-            :aria-selected="lay.layoutId === activeLayoutId ? 'true' : 'false'"
-            :tabindex="isActiveLayoutTab(lay, idx) ? 0 : -1"
-            :data-testid="`layout-btn-${lay.name}`"
-            class="h-[26px] min-h-0 px-2.5 py-0 text-control leading-none shrink-0"
-            @click="emit('selectLayout', lay)"
-          >
-            {{ lay.name }}
-          </Button>
-        </div>
-
-        <button
-          v-if="layoutOverflow"
-          type="button"
-          class="inline-flex items-center justify-center w-6 h-7 shrink-0 rounded-sm border-0 bg-transparent text-text-secondary hover:bg-surface-hover hover:text-foreground disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer transition-colors duration-150 ease-out"
-          aria-label="向右滚动布局"
-          :disabled="!canScrollLayoutNext"
-          data-testid="layout-scroll-next"
-          @click="scrollLayouts(120)"
-        >
-          <RiArrowRightSLine class="w-3.5 h-3.5" aria-hidden="true" />
-        </button>
       </div>
     </div>
 
-    <!-- Right Zone: Contextual Actions + Reviewer Identity -->
+    <!-- Right Zone: 2-Char Pure-Neutral Actions + Circular Reviewer Avatar -->
     <div class="flex items-center gap-2 shrink-0 max-[640px]:gap-1.5">
       <template v-if="activeView === 'workbench'">
         <FloatingToolbar :capsule="false" label="审阅台顶栏工具" class="gap-1.5">
@@ -432,8 +256,23 @@ onUnmounted(() => {
               variant="outline"
               active-tone="neutral"
               size="md"
+              :pressed="layoutPanelOpen"
+              aria-label="布局"
+              :aria-expanded="layoutPanelOpen"
+              class="h-8 min-h-8 px-2.5 py-0 leading-none"
+              data-testid="btn-layout-switcher"
+              @click="emit('toggleLayouts')"
+            >
+              <RiLayoutGridLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
+              <span class="max-[1200px]:hidden leading-none">布局</span>
+            </Button>
+
+            <Button
+              variant="outline"
+              active-tone="neutral"
+              size="md"
               :pressed="layerPanelOpen"
-              aria-label="图层管理"
+              aria-label="图层"
               :aria-expanded="layerPanelOpen"
               class="h-8 min-h-8 px-2.5 py-0 leading-none"
               data-testid="btn-layer-manager"
@@ -441,15 +280,10 @@ onUnmounted(() => {
             >
               <RiStackLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
               <span class="max-[1200px]:hidden leading-none">图层</span>
-              <span
-                class="font-mono text-control leading-none tabular-nums text-current opacity-80"
-                data-testid="layer-count-badge"
-              >
-                {{ visibleLayerCount }}/{{ totalLayerCount }}
-              </span>
             </Button>
 
             <Button
+              v-if="enableLegacyCompare"
               variant="outline"
               active-tone="neutral"
               size="md"
@@ -464,20 +298,18 @@ onUnmounted(() => {
               <span class="max-[1200px]:hidden leading-none">版本对比</span>
             </Button>
 
-            <ToolbarSeparator />
-
             <Button
               variant="outline"
               active-tone="neutral"
               size="md"
               :pressed="printActive"
-              aria-label="导出打印"
+              aria-label="导出"
               class="h-8 min-h-8 px-2.5 py-0 leading-none"
               data-testid="btn-export-print"
               @click="emit('openPrint')"
             >
               <RiPrinterLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-              <span class="max-[1200px]:hidden leading-none">导出打印</span>
+              <span class="max-[1200px]:hidden leading-none">导出</span>
             </Button>
           </template>
 
@@ -486,14 +318,14 @@ onUnmounted(() => {
             active-tone="neutral"
             size="md"
             :pressed="settingsOpen"
-            aria-label="显示设置"
+            aria-label="设置"
             :aria-expanded="settingsOpen"
             class="h-8 min-h-8 px-2.5 py-0 leading-none"
             data-testid="btn-display-settings"
             @click="emit('openSettings')"
           >
             <RiEqualizerLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-            <span class="max-[1200px]:hidden leading-none">显示设置</span>
+            <span class="max-[1200px]:hidden leading-none">设置</span>
           </Button>
         </FloatingToolbar>
       </template>
@@ -515,14 +347,14 @@ onUnmounted(() => {
           active-tone="neutral"
           size="md"
           :pressed="settingsOpen"
-          aria-label="显示设置"
+          aria-label="设置"
           :aria-expanded="settingsOpen"
           class="h-8 min-h-8 px-2.5 py-0 leading-none"
           data-testid="btn-display-settings"
           @click="emit('openSettings')"
         >
           <RiEqualizerLine class="w-[15px] h-[15px] shrink-0" aria-hidden="true" />
-          <span class="max-[1200px]:hidden leading-none">显示设置</span>
+          <span class="max-[1200px]:hidden leading-none">设置</span>
         </Button>
       </template>
 
@@ -538,13 +370,3 @@ onUnmounted(() => {
     </div>
   </header>
 </template>
-
-<style scoped>
-.layout-capsule {
-  scrollbar-width: none;
-}
-
-.layout-capsule::-webkit-scrollbar {
-  display: none;
-}
-</style>

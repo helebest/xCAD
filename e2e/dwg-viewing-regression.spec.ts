@@ -824,7 +824,7 @@ async function waitForDrawingSettled(
   expectedLayoutName?: string,
 ): Promise<void> {
   await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-  await expect(page.getByTestId('layout-switcher')).toBeVisible();
+  await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
   if (expectedTitle) {
     await expect(page.getByTestId('active-drawing-title')).toContainText(expectedTitle);
   }
@@ -2520,10 +2520,13 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await uploadBuffer(page, 'r07_paper_viewports.dxf', buildR07PaperMultiViewportDxf());
     await waitForDrawingSettled(page, 'r07_paper_viewports.dxf');
 
-    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const paperBtn = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
     await expect(paperBtn).toBeVisible();
     const paperName = (await paperBtn.textContent())?.trim() ?? 'Layout1';
     await paperBtn.click();
+    await page.keyboard.press('Escape');
     await waitForDrawingSettled(page, 'r07_paper_viewports.dxf', paperName);
 
     const insideRectVp = await sampleCanvasRegion(page, { x: 0.22, y: 0.45, w: 0.06, h: 0.1 });
@@ -2978,9 +2981,12 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await waitForDrawingSettled(page, 'r14_incremental_ac1024.dwg');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
 
-    // Verify both Model and Paper Space layout tabs are present.
-    const layoutBtns = page.locator('[data-testid="layout-switcher"] button');
+    // Verify both Model and Paper Space layouts are present in LayoutPanel.
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const layoutBtns = page.locator('[data-testid="layout-panel"] [role="option"]');
     await expect(layoutBtns).toHaveCount(2);
+    await page.keyboard.press('Escape');
 
     // Verify unchanged blue outer frame renders, interior region crossed ONLY by handle 0x30
     // shows replacement red diagonal (`l0New`) with zero stale green pixels, AND top-left interior
@@ -2996,11 +3002,14 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     expect(staleOnlyRegion.nonBgCount).toBe(0);
     expect(staleOnlyRegion.greenCount).toBe(0);
 
-    // Switch to synthesized Paper Space tab and confirm projected overwritten red diagonal renders
+    // Switch to synthesized Paper Space layout via LayoutPanel and confirm projected overwritten red diagonal renders
     // with zero stale green pixels.
-    const paperBtn = layoutBtns.nth(1);
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const paperBtn = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
     const paperName = (await paperBtn.textContent())?.trim() ?? '*Paper_Space';
     await paperBtn.click();
+    await page.keyboard.press('Escape');
     await waitForDrawingSettled(page, 'r14_incremental_ac1024.dwg', paperName);
     const paperCanvas = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
     expect(paperCanvas.redCount).toBeGreaterThan(30);
@@ -3080,11 +3089,14 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await assertSearchHit(page, 'R15_DIM_OK');
     await page.keyboard.press('Escape');
 
-    // R16: Switch to uninitialized Paper Space layout "AutoSheet" and verify centered Model geometry renders!
-    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    // R16: Switch to uninitialized Paper Space layout "AutoSheet" via LayoutPanel and verify centered Model geometry renders!
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const paperBtn = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
     await expect(paperBtn).toBeVisible();
     const paperName = (await paperBtn.textContent())?.trim() ?? 'AutoSheet';
     await paperBtn.click();
+    await page.keyboard.press('Escape');
     await waitForDrawingSettled(page, 'r15_r16_dim_and_paper_vp.dxf', paperName);
 
     const paperCenter = await sampleCanvasRegion(page, { x: 0.45, y: 0.45, w: 0.1, h: 0.1 });
@@ -3584,12 +3596,15 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     const xTipY90 = Number(await ucsOverlay.getAttribute('data-x-tip-y'));
     expect(xTipY90).toBeLessThan(originY90 - 30);
 
-    // 4. Switch directly to Paper Space layout while rotated 90 deg -> HUD & camera both stay at 90 deg
+    // 4. Switch directly to Paper Space layout via LayoutPanel while rotated 90 deg -> HUD & camera both stay at 90 deg
     //    and HUD renders blue 30-60-90 double set-square (--color-markup-blue).
-    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const paperBtn = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
     await expect(paperBtn).toBeVisible();
     const paperName = (await paperBtn.textContent())?.trim() ?? 'Sheet1';
     await paperBtn.click();
+    await page.keyboard.press('Escape');
     await waitForDrawingSettled(page, 'r19_hatch_and_ucsicon.dxf', paperName);
 
     await expect(ucsOverlay).toHaveAttribute('data-space', 'paper');
@@ -4227,7 +4242,9 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await uploadBuffer(page, 'r22_relocated_295mb.dwg', dwg295);
     await waitForDrawingSettled(page, 'r22_relocated_295mb.dwg');
     await expect(page.getByTestId('error-banner')).toHaveCount(0);
-    await expect(page.locator('[data-testid="layout-switcher"] button')).toHaveCount(2);
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.locator('[data-testid="layout-panel"] [role="option"]')).toHaveCount(2);
+    await page.keyboard.press('Escape');
     const modelRegion = await sampleCanvasRegion(page, { x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
     expect(modelRegion.redCount).toBeGreaterThan(80);
 
@@ -5103,37 +5120,34 @@ test.describe('xCAD DWG/DXF Viewing Parity Regression Suite (R01-R12)', () => {
     await assertSearchHit(page, '世界单位悬挂缩进');
     await page.keyboard.press('Escape');
 
-    // 3. Verify 18-layout AppTopbar renders overflow controls and scrolls horizontally via mouse wheel.
-    const tablist = page.locator('[data-testid="layout-switcher"] [role="tablist"]');
-    await expect(tablist.locator('[role="tab"]')).toHaveCount(18);
-    const prevBtn = page.getByTestId('layout-scroll-prev');
-    const nextBtn = page.getByTestId('layout-scroll-next');
-    await expect(prevBtn).toBeVisible();
-    await expect(nextBtn).toBeVisible();
-    await expect(prevBtn).toBeDisabled();
-    await expect(nextBtn).toBeEnabled();
+    // 3. Verify 18-layout LayoutPanel renders all 18 options inside ScrollArea and scrolls vertically via mouse wheel.
+    await page.getByTestId('btn-layout-switcher').click();
+    const layoutPanel = page.getByTestId('layout-panel');
+    await expect(layoutPanel).toBeVisible();
+    await expect(page.getByTestId('layout-total-count')).toHaveText('18');
+    const listbox = layoutPanel.locator('[role="listbox"]');
+    await expect(listbox.locator('[role="option"]')).toHaveCount(18);
+    const scroller = layoutPanel.locator('.xcad-scroller');
+    const initialScrollTop = await scroller.evaluate((el) => el.scrollTop);
+    expect(initialScrollTop).toBe(0);
 
-    const initialScrollLeft = await tablist.evaluate((el) => el.scrollLeft);
-    expect(initialScrollLeft).toBe(0);
-
-    const tablistBox = await tablist.boundingBox();
-    expect(tablistBox).not.toBeNull();
+    const scrollerBox = await scroller.boundingBox();
+    expect(scrollerBox).not.toBeNull();
     await page.mouse.move(
-      tablistBox!.x + tablistBox!.width / 2,
-      tablistBox!.y + tablistBox!.height / 2,
+      scrollerBox!.x + scrollerBox!.width / 2,
+      scrollerBox!.y + scrollerBox!.height / 2,
     );
     await page.mouse.wheel(0, 240);
 
     await expect
-      .poll(async () => tablist.evaluate((el) => el.scrollLeft))
+      .poll(async () => scroller.evaluate((el) => el.scrollTop))
       .toBeGreaterThan(0);
-    await expect(prevBtn).toBeEnabled();
 
     await page.mouse.wheel(0, -480);
     await expect
-      .poll(async () => tablist.evaluate((el) => el.scrollLeft))
+      .poll(async () => scroller.evaluate((el) => el.scrollTop))
       .toBe(0);
-    await expect(prevBtn).toBeDisabled();
+    await page.keyboard.press('Escape');
 
     expect(pageErrors).toEqual([]);
     expect(consoleErrors).toEqual([]);

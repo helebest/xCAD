@@ -265,7 +265,7 @@ test.describe('External CAD sample corpus', () => {
           }
 
           if (entry.httpStatus === 201 && !entry.errorBanner) {
-            await expect(page.getByTestId('layout-switcher')).toBeVisible({ timeout: 30_000 });
+            await expect(page.getByTestId('btn-layout-switcher')).toBeVisible({ timeout: 30_000 });
             entry.modelLayoutName =
               (await page.getByTestId('layout-readout').textContent())?.trim() ?? null;
             entry.modelPrimReadout =
@@ -292,17 +292,20 @@ test.describe('External CAD sample corpus', () => {
               entry.modelScreenshot = pngName;
             }
 
-            // Switch to first Paper Space layout if present.
+            // Switch to first Paper Space layout if present via LayoutPanel.
             const firstPaper = entry.layouts.find((l) => l.isPaper);
             if (firstPaper) {
-              const paperBtn = page.getByTestId(`layout-btn-${firstPaper.name}`);
+              await page.getByTestId('btn-layout-switcher').click();
+              await expect(page.getByTestId('layout-panel')).toBeVisible({ timeout: 10_000 });
+              const paperBtn = page.getByTestId(`layout-option-${firstPaper.name}`);
               if ((await paperBtn.count()) === 0) {
                 entry.failures.push(
-                  `Paper layout "${firstPaper.name}" returned by API but layout button is missing`,
+                  `Paper layout "${firstPaper.name}" returned by API but layout option is missing`,
                 );
               } else {
                 const paperStart = Date.now();
                 await paperBtn.first().click();
+                await page.keyboard.press('Escape');
                 await expect(page.getByTestId('loading-indicator')).toHaveCount(0, {
                   timeout: 60_000,
                 });

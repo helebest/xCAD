@@ -3,20 +3,20 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="color-scheme" content="light dark" />
+    <meta name="color-scheme" content="dark" />
     <script>
       try {
         var savedScheme = localStorage.getItem('xcad-color-scheme');
         var meta = document.querySelector('meta[name="color-scheme"]');
-        if (savedScheme === 'dark' || savedScheme === 'light') {
-          if (meta) meta.setAttribute('content', savedScheme);
-          document.documentElement.setAttribute('data-theme', savedScheme);
+        if (savedScheme === 'light') {
+          if (meta) meta.setAttribute('content', 'light');
+          document.documentElement.setAttribute('data-theme', 'light');
         } else if (savedScheme === 'gray') {
           if (meta) meta.setAttribute('content', 'dark');
           document.documentElement.setAttribute('data-theme', 'gray');
-        } else if (savedScheme === 'system') {
-          if (meta) meta.setAttribute('content', 'light dark');
-          document.documentElement.removeAttribute('data-theme');
+        } else {
+          if (meta) meta.setAttribute('content', 'dark');
+          document.documentElement.setAttribute('data-theme', 'dark');
         }
       } catch (e) {}
     </script>

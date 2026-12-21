@@ -712,8 +712,9 @@ describe('PR 2 — Drawing Library Workspace (drawing-library-store, DrawingLibr
       await new Promise((r) => setTimeout(r, 25));
       expect(wrapper.get('[data-testid="active-drawing-title"]').text()).toBe('fast-plan-b.dwg');
 
-      // Switch to empty Paper layout (Layout1) -> return to 图纸库 -> document-wide count stays 3 (not 0!)
-      await wrapper.get('[data-testid="layout-btn-Layout1"]').trigger('click');
+      // Switch to empty Paper layout (Layout1) via LayoutPanel -> return to 图纸库 -> document-wide count stays 3 (not 0!)
+      await wrapper.get('[data-testid="btn-layout-switcher"]').trigger('click');
+      await wrapper.get('[data-testid="layout-option-Layout1"]').trigger('click');
       await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
       await vi.waitFor(() => {
         expect(wrapper.get('[data-testid="library-row-doc-20"]').text()).toContain('3 批注');

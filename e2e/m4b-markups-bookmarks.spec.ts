@@ -67,7 +67,7 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await page.goto('/');
     const docId = await uploadFixture(page, 'm4b_review_fixture.dxf', buildM4bModelAndPaperDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
     await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
     // Activate Markup mode via shortcut 'a' -> left-docked MarkupToolSubPanel opens, 批注台账 defaults closed

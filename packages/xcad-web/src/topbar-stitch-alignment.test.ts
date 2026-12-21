@@ -111,10 +111,6 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           activeView: 'workbench',
           activeDrawingTitle: 'floorplan-main.dwg',
           activeDrawingRevNo: 2,
-          layouts: makeLayouts(['Model', '首层平面']),
-          activeLayoutId: 'lay-0',
-          visibleLayerCount: 6,
-          totalLayerCount: 10,
           layerPanelOpen: true,
         },
         attachTo: document.body,
@@ -164,10 +160,10 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       await wbTab.trigger('keydown', { key: 'Home' });
       expect(document.activeElement).toBe(libTab.element);
 
-      // Right zone: FloatingToolbar (capsule=false) with pure neutral outline actions + Tooltip
+      // Right zone: FloatingToolbar (capsule=false) with 4 pure-neutral 2-char actions and zero separators
       const rightToolbar = wrapper.get('[role="toolbar"][aria-label="审阅台顶栏工具"]');
       expect(rightToolbar.classes()).not.toContain('shadow-capsule');
-      expect(rightToolbar.find('[role="separator"]').exists()).toBe(true);
+      expect(rightToolbar.find('[role="separator"]').exists()).toBe(false);
 
       const layerBtn = rightToolbar.get('[data-testid="btn-layer-manager"]');
       const layerBtnClasses = layerBtn.classes().join(' ');
@@ -175,17 +171,12 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(layerBtnClasses).toContain('aria-[pressed=true]:border-outline');
       expect(layerBtnClasses).not.toContain('bg-accent');
       expect(layerBtnClasses).not.toContain('shadow-capsule');
-
-      const countBadge = layerBtn.get('[data-testid="layer-count-badge"]');
-      expect(countBadge.classes()).toContain('text-control');
-      expect(countBadge.classes()).toContain('leading-none');
-      expect(countBadge.classes()).toContain('text-current');
-      expect(countBadge.classes()).toContain('opacity-80');
+      expect(layerBtn.find('[data-testid="layer-count-badge"]').exists()).toBe(false);
 
       // Right zone: NO visual <Tooltip> or native title attributes (keep aria-label for screen readers)
       for (const id of [
+        'btn-layout-switcher',
         'btn-layer-manager',
-        'btn-compare-drawings',
         'btn-export-print',
         'btn-display-settings',
       ]) {
@@ -219,227 +210,24 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       wrapper.unmount();
     });
 
-    it('renders layout switcher as ARIA tablist with roving tabindex, keyboard navigation, and conditional overflow scroll buttons', async () => {
-      const layouts = makeLayouts(['Model', '首层平面', '二层平面', '屋顶平面']);
+    it('omits horizontal layout tablist from topbar center and emits toggleLayouts from right-hand 布局 trigger', async () => {
       const wrapper = mount(AppTopbar, {
         props: {
           ...baseIdentityProps,
           activeView: 'workbench',
           activeDrawingTitle: 'multi-sheet.dwg',
           activeDrawingRevNo: 1,
-          layouts,
-          activeLayoutId: 'lay-0',
+          layoutPanelOpen: false,
         },
         attachTo: document.body,
       });
 
-      const switcher = wrapper.get('[data-testid="layout-switcher"]');
-      expect(switcher.classes()).toContain('min-w-0');
-      expect(switcher.classes()).toContain('shrink');
-      expect(switcher.classes()).toContain('bg-surface-dim');
-      expect(switcher.classes()).toContain('border-border');
-      expect(switcher.classes()).toContain('rounded-md');
-
-      const tablist = switcher.get('[role="tablist"][aria-label="模型与布局切换"]');
-      const tabs = tablist.findAll('[role="tab"]');
-      expect(tabs).toHaveLength(4);
-      expect(tabs[0]!.attributes('aria-selected')).toBe('true');
-      expect(tabs[0]!.attributes('tabindex')).toBe('0');
-      expect(tabs[1]!.attributes('aria-selected')).toBe('false');
-      expect(tabs[1]!.attributes('tabindex')).toBe('-1');
-      expect(tabs[0]!.classes().join(' ')).not.toContain('bg-accent');
-
-      // Keyboard navigation: ArrowRight -> lay-1, End -> lay-3, Home -> lay-0, ArrowLeft -> lay-3
-      await tabs[0]!.trigger('keydown', { key: 'ArrowRight' });
-      expect(wrapper.emitted('selectLayout')?.[0]?.[0]).toEqual(layouts[1]);
-
-      await tabs[0]!.trigger('keydown', { key: 'End' });
-      expect(wrapper.emitted('selectLayout')?.[1]?.[0]).toEqual(layouts[3]);
-
-      await tabs[3]!.trigger('keydown', { key: 'Home' });
-      expect(wrapper.emitted('selectLayout')?.[2]?.[0]).toEqual(layouts[0]);
-
-      await tabs[0]!.trigger('keydown', { key: 'ArrowLeft' });
-      expect(wrapper.emitted('selectLayout')?.[3]?.[0]).toEqual(layouts[3]);
-
-      // Without overflow, scroll buttons are hidden
-      expect(wrapper.find('[data-testid="layout-scroll-prev"]').exists()).toBe(false);
-      expect(wrapper.find('[data-testid="layout-scroll-next"]').exists()).toBe(false);
-
-      // Simulate horizontal overflow -> scroll buttons appear and scroll the tablist
-      const tablistEl = tablist.element as HTMLElement;
-      Object.defineProperty(tablistEl, 'clientWidth', { value: 180, configurable: true });
-      Object.defineProperty(tablistEl, 'scrollWidth', { value: 420, configurable: true });
-      Object.defineProperty(tablistEl, 'scrollLeft', { value: 0, writable: true, configurable: true });
-      const scrollBySpy = vi.fn(({ left }: { left?: number }) => {
-        tablistEl.scrollLeft += left ?? 0;
-        tablistEl.dispatchEvent(new Event('scroll'));
-      });
-      tablistEl.scrollBy = scrollBySpy as unknown as HTMLElement['scrollBy'];
-
-      window.dispatchEvent(new Event('resize'));
-      await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="layout-scroll-prev"]').exists()).toBe(true);
-        expect(wrapper.find('[data-testid="layout-scroll-next"]').exists()).toBe(true);
-      });
-
-      const prevBtn = wrapper.get('[data-testid="layout-scroll-prev"]');
-      const nextBtn = wrapper.get('[data-testid="layout-scroll-next"]');
-      expect(prevBtn.attributes('disabled')).toBeDefined();
-      expect(nextBtn.attributes('disabled')).toBeUndefined();
-
-      await nextBtn.trigger('click');
-      expect(scrollBySpy).toHaveBeenCalled();
-      expect(tablistEl.scrollLeft).toBeGreaterThan(0);
-
-      wrapper.unmount();
-    });
-
-    it('translates vertical mouse wheel into horizontal scroll on overflowing layout tablist, normalizes deltaMode, updates overflow buttons, and skips non-overflowing or horizontal-dominant wheel events', async () => {
-      const layouts = makeLayouts(
-        Array.from({ length: 18 }, (_, i) => (i === 0 ? 'Model' : `Sheet-${String(i).padStart(2, '0')}`)),
-      );
-      const wrapper = mount(AppTopbar, {
-        props: {
-          ...baseIdentityProps,
-          activeView: 'workbench',
-          activeDrawingTitle: 'many-layouts.dxf',
-          activeDrawingRevNo: 1,
-          layouts,
-          activeLayoutId: 'lay-0',
-        },
-        attachTo: document.body,
-      });
-
-      const tablist = wrapper.get('[data-testid="layout-switcher"] [role="tablist"]');
-      const tablistEl = tablist.element as HTMLElement;
-
-      // 1. Non-overflowing tablist MUST NOT intercept vertical wheel events.
-      Object.defineProperty(tablistEl, 'clientWidth', { value: 400, configurable: true });
-      Object.defineProperty(tablistEl, 'scrollWidth', { value: 300, configurable: true });
-      Object.defineProperty(tablistEl, 'scrollLeft', { value: 0, writable: true, configurable: true });
-      window.dispatchEvent(new Event('resize'));
-      await flushPromises();
-
-      const nonOverflowEv = new WheelEvent('wheel', {
-        deltaY: 120,
-        deltaX: 0,
-        deltaMode: 0,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(nonOverflowEv);
-      expect(nonOverflowEv.defaultPrevented).toBe(false);
-      expect(tablistEl.scrollLeft).toBe(0);
-
-      // 2. Overflowing tablist: pixel / line / page vertical wheel scrolls horizontally & updates prev/next buttons.
-      Object.defineProperty(tablistEl, 'clientWidth', { value: 180, configurable: true });
-      Object.defineProperty(tablistEl, 'scrollWidth', { value: 900, configurable: true });
-      window.dispatchEvent(new Event('resize'));
-      await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="layout-scroll-prev"]').exists()).toBe(true);
-        expect(wrapper.find('[data-testid="layout-scroll-next"]').exists()).toBe(true);
-      });
-
-      const prevBtn = wrapper.get('[data-testid="layout-scroll-prev"]');
-      const nextBtn = wrapper.get('[data-testid="layout-scroll-next"]');
-      expect(prevBtn.attributes('disabled')).toBeDefined();
-      expect(nextBtn.attributes('disabled')).toBeUndefined();
-
-      // Pixel mode (deltaMode = 0)
-      const pixelWheel = new WheelEvent('wheel', {
-        deltaY: 120,
-        deltaX: 0,
-        deltaMode: 0,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(pixelWheel);
-      await flushPromises();
-      expect(pixelWheel.defaultPrevented).toBe(true);
-      expect(tablistEl.scrollLeft).toBe(120);
-      expect(prevBtn.attributes('disabled')).toBeUndefined();
-      expect(nextBtn.attributes('disabled')).toBeUndefined();
-
-      // Horizontal-dominant wheel (|deltaX| >= |deltaY|) MUST NOT be intercepted.
-      const horizWheel = new WheelEvent('wheel', {
-        deltaY: 12,
-        deltaX: 60,
-        deltaMode: 0,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(horizWheel);
-      expect(horizWheel.defaultPrevented).toBe(false);
-      expect(tablistEl.scrollLeft).toBe(120);
-
-      // Modifier-held wheel (Ctrl/Meta pinch zoom, Alt) MUST NOT be intercepted.
-      for (const modKey of ['ctrlKey', 'metaKey', 'altKey'] as const) {
-        const modWheel = new WheelEvent('wheel', {
-          deltaY: 120,
-          deltaX: 0,
-          deltaMode: 0,
-          cancelable: true,
-          [modKey]: true,
-        });
-        // happy-dom WheelEvent omits MouseEventInit modifier fields unless defined on the instance.
-        if (!modWheel[modKey]) {
-          Object.defineProperty(modWheel, modKey, { value: true, configurable: true });
-        }
-        expect(modWheel[modKey]).toBe(true);
-        tablistEl.dispatchEvent(modWheel);
-        expect(modWheel.defaultPrevented).toBe(false);
-        expect(tablistEl.scrollLeft).toBe(120);
-      }
-
-      // Line mode (deltaMode = 1 -> 16px per line)
-      const lineWheel = new WheelEvent('wheel', {
-        deltaY: 3,
-        deltaX: 0,
-        deltaMode: 1,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(lineWheel);
-      await flushPromises();
-      expect(lineWheel.defaultPrevented).toBe(true);
-      expect(tablistEl.scrollLeft).toBe(168);
-
-      // Page mode (deltaMode = 2 -> clientWidth per page)
-      const pageWheel = new WheelEvent('wheel', {
-        deltaY: 1,
-        deltaX: 0,
-        deltaMode: 2,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(pageWheel);
-      await flushPromises();
-      expect(pageWheel.defaultPrevented).toBe(true);
-      expect(tablistEl.scrollLeft).toBe(348);
-
-      // Clamp to right edge -> disables next button
-      const endWheel = new WheelEvent('wheel', {
-        deltaY: 1000,
-        deltaX: 0,
-        deltaMode: 0,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(endWheel);
-      await flushPromises();
-      expect(endWheel.defaultPrevented).toBe(true);
-      expect(tablistEl.scrollLeft).toBe(720);
-      expect(prevBtn.attributes('disabled')).toBeUndefined();
-      expect(nextBtn.attributes('disabled')).toBeDefined();
-
-      // Clamp back to start -> disables prev button & re-enables next button
-      const startWheel = new WheelEvent('wheel', {
-        deltaY: -1000,
-        deltaX: 0,
-        deltaMode: 0,
-        cancelable: true,
-      });
-      tablistEl.dispatchEvent(startWheel);
-      await flushPromises();
-      expect(startWheel.defaultPrevented).toBe(true);
-      expect(tablistEl.scrollLeft).toBe(0);
-      expect(prevBtn.attributes('disabled')).toBeDefined();
-      expect(nextBtn.attributes('disabled')).toBeUndefined();
+      expect(wrapper.find('[data-testid="layout-switcher"]').exists()).toBe(false);
+      const layoutBtn = wrapper.get('[data-testid="btn-layout-switcher"]');
+      expect(layoutBtn.text().trim()).toBe('布局');
+      expect(layoutBtn.attributes('aria-expanded')).toBe('false');
+      await layoutBtn.trigger('click');
+      expect(wrapper.emitted('toggleLayouts')).toHaveLength(1);
 
       wrapper.unmount();
     });
@@ -462,20 +250,19 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       const info = wrapper.get('[data-testid="active-drawing-info"]');
       const infoClasses = info.classes();
-      expect(infoClasses).toContain('gap-2');
+      expect(infoClasses).toContain('gap-1.5');
       expect(infoClasses).toContain('min-w-[72px]');
-      expect(infoClasses).toContain('xl:min-w-[120px]');
-      expect(infoClasses).toContain('max-w-[240px]');
-      expect(infoClasses).toContain('lg:max-w-[340px]');
-      expect(infoClasses).toContain('xl:max-w-[460px]');
-      expect(infoClasses).toContain('2xl:max-w-[580px]');
+      expect(infoClasses).toContain('max-w-[320px]');
+      expect(infoClasses).toContain('lg:max-w-[460px]');
+      expect(infoClasses).toContain('xl:max-w-[580px]');
+      expect(infoClasses).toContain('2xl:max-w-[680px]');
 
       const titleEl = wrapper.get('[data-testid="active-drawing-title"]');
       // Exact DOM textContent preserved with zero extra whitespace and NO native title (prevents dual tooltip)
       expect(titleEl.text()).toBe(longTitle);
       expect(titleEl.attributes('title')).toBeUndefined();
       expect(titleEl.classes()).toContain('text-control');
-      expect(titleEl.classes()).toContain('leading-none');
+      expect(titleEl.classes()).toContain('leading-[20px]');
 
       const spans = titleEl.findAll('span');
       expect(spans).toHaveLength(2);
@@ -593,19 +380,14 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       });
 
       const trigger = openWrap.get('[data-testid="btn-reviewer-identity"]');
-      expect(trigger.classes()).toContain('min-h-8');
-      expect(trigger.classes()).toContain('h-8');
+      expect(trigger.classes()).toContain('w-7');
+      expect(trigger.classes()).toContain('h-7');
+      expect(trigger.classes()).toContain('rounded-full');
       expect(trigger.classes()).not.toContain('min-h-[38px]');
       expect(trigger.classes()).not.toContain('shadow-capsule');
       expect(trigger.attributes('aria-label')).toContain('未连接');
       expect(trigger.attributes('title')).toBeUndefined();
-      const openRoleBadge = trigger.get('[data-testid="reviewer-identity-role"]');
-      expect(openRoleBadge.classes()).toContain('max-[640px]:hidden');
-      expect(openRoleBadge.classes()).toContain('text-control');
-      expect(openRoleBadge.classes()).toContain('leading-none');
-      const openName = trigger.get('[data-testid="reviewer-identity-name"]');
-      expect(openName.classes()).toContain('leading-[20px]');
-      expect(openName.classes()).toContain('pr-px');
+      expect(trigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('王');
 
       // Open popover: simplified title, honest offline badge, muted short session id, radiogroup arrow roving
       await trigger.trigger('click');
@@ -647,7 +429,7 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
 
       openWrap.unmount();
 
-      // 2. Bearer mode: flat trigger (no shadow-capsule), status dot present, connection state in title & aria-label
+      // 2. Bearer mode: 28x28 circular avatar trigger + read-only locked popover on click
       const bearerWrap = mount(ReviewerIdentityCapsule, {
         props: {
           authMode: 'bearer',
@@ -657,24 +439,28 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           peerCount: 1,
           connectionState: 'reconnecting',
         },
+        attachTo: document.body,
       });
 
       const locked = bearerWrap.get('[data-testid="reviewer-identity-locked"]');
-      expect(locked.classes()).toContain('min-h-8');
-      expect(locked.classes()).toContain('h-8');
+      expect(locked.classes()).toContain('w-7');
+      expect(locked.classes()).toContain('h-7');
+      expect(locked.classes()).toContain('rounded-full');
       expect(locked.classes()).not.toContain('min-h-[38px]');
       expect(locked.classes()).not.toContain('shadow-capsule');
       expect(locked.find('[data-testid="reviewer-connection-dot"]').exists()).toBe(true);
       expect(locked.attributes('title')).toBeUndefined();
       expect(locked.attributes('aria-label')).toContain('重连中…');
-      expect(locked.get('[data-testid="collab-peer-count"]').attributes('title')).toBeUndefined();
-      expect(locked.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
-        'max-[640px]:hidden',
-      );
-      expect(locked.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
+      expect(locked.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
+
+      await locked.trigger('click');
+      await flushPromises();
+      const lockedPop = bearerWrap.get('[data-testid="reviewer-identity-popover"]');
+      expect(lockedPop.get('[data-testid="collab-peer-count"]').attributes('title')).toBeUndefined();
+      expect(lockedPop.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
         'text-control',
       );
-      expect(locked.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
+      expect(lockedPop.get('[data-testid="reviewer-identity-role"]').classes()).toContain(
         'leading-none',
       );
 
@@ -772,8 +558,8 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
     });
   });
 
-  describe('P1 Fixes — 1200px Right-Toolbar Collapse, Tablist Floor & Layout Tablist Async Race', () => {
-    it('uses max-[1200px]:hidden on right-toolbar labels, preserves tablist min-width & focus-ring padding, guards active-drawing-title & tail overflow, and hides Bearer name on <=640px', () => {
+  describe('P1 Fixes — 1200px Right-Toolbar Collapse & LayoutPanel Async Race', () => {
+    it('uses max-[1200px]:hidden on right-toolbar labels, guards active-drawing-title & tail overflow, and renders circular Bearer avatar', () => {
       const longTitle = '示例园区一号楼北翼首层总图校审参考文件_复核版_A-102.dwg';
       const wrapper = mount(AppTopbar, {
         props: {
@@ -783,16 +569,12 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
           activeView: 'workbench',
           activeDrawingTitle: longTitle,
           activeDrawingRevNo: 1,
-          layouts: makeLayouts(['Model', '首层平面']),
-          activeLayoutId: 'lay-0',
-          visibleLayerCount: 4,
-          totalLayerCount: 8,
         },
       });
 
       const rightBtnIds = [
+        'btn-layout-switcher',
         'btn-layer-manager',
-        'btn-compare-drawings',
         'btn-export-print',
         'btn-display-settings',
       ];
@@ -805,20 +587,6 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
         expect(labelSpan!.classes()).not.toContain('max-[1025px]:hidden');
       }
 
-      const switcher = wrapper.get('[data-testid="layout-switcher"]');
-      expect(switcher.classes()).toContain('min-w-0');
-      expect(switcher.classes()).toContain('shrink');
-      expect(switcher.classes()).toContain('h-8');
-      expect(switcher.classes()).not.toContain('p-0.5');
-      const tablist = switcher.get('[role="tablist"]');
-      expect(tablist.classes()).toContain('min-w-[84px]');
-      expect(tablist.classes()).toContain('max-[480px]:min-w-0');
-      expect(tablist.classes()).toContain('px-0.5');
-      expect(tablist.classes()).not.toContain('p-0.5');
-      const firstTab = tablist.get('[role="tab"]');
-      expect(firstTab.classes()).toContain('h-[26px]');
-      expect(firstTab.classes()).toContain('leading-none');
-
       const titleEl = wrapper.get('[data-testid="active-drawing-title"]');
       expect(titleEl.classes()).toContain('overflow-hidden');
       const spans = titleEl.findAll('span');
@@ -827,17 +595,15 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       expect(spans[1]!.classes()).toContain('max-w-full');
       expect(spans[1]!.classes()).toContain('truncate');
 
-      const bearerName = wrapper.get(
-        '[data-testid="reviewer-identity-locked"] [data-testid="reviewer-identity-name"]',
-      );
-      expect(bearerName.classes()).toContain('max-[640px]:hidden');
-      expect(bearerName.classes()).toContain('leading-[20px]');
-      expect(bearerName.classes()).toContain('pr-px');
+      const lockedAvatar = wrapper.get('[data-testid="reviewer-identity-locked"]');
+      expect(lockedAvatar.classes()).toContain('w-7');
+      expect(lockedAvatar.classes()).toContain('h-7');
+      expect(lockedAvatar.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
 
       wrapper.unmount();
     });
 
-    it('cancels an in-flight slow layout fetch when arrowing back to the already-active layout in App.vue', async () => {
+    it('cancels an in-flight slow layout fetch when switching back to the already-active layout in LayoutPanel', async () => {
       let resolveSlowLayout!: (res: Response) => void;
       const slowLayoutPromise = new Promise<Response>((resolve) => {
         resolveSlowLayout = resolve;
@@ -911,29 +677,30 @@ describe('Topbar Stitch Alignment & Impeccable Critique Fixes', () => {
       await wrapper.get('[data-testid="file-input"]').trigger('change');
 
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="layout-btn-Model"]').attributes('aria-selected')).toBe(
-          'true',
-        );
+        expect(wrapper.find('[data-testid="btn-layout-switcher"]').exists()).toBe(true);
       });
+      await wrapper.get('[data-testid="btn-layout-switcher"]').trigger('click');
+      expect(wrapper.get('[data-testid="layout-option-Model"]').attributes('aria-selected')).toBe(
+        'true',
+      );
 
-      const modelTab = wrapper.get('[data-testid="layout-btn-Model"]');
-      const slowTab = wrapper.get('[data-testid="layout-btn-SlowLayout"]');
+      const modelOpt = wrapper.get('[data-testid="layout-option-Model"]');
+      const slowOpt = wrapper.get('[data-testid="layout-option-SlowLayout"]');
 
-      // ArrowRight starts slow fetch for SlowLayout (lay-b)
-      await modelTab.trigger('keydown', { key: 'ArrowRight' });
-      // Immediately ArrowLeft back to already-active Model (lay-a) before SlowLayout resolves
-      await slowTab.trigger('keydown', { key: 'ArrowLeft' });
+      // Click SlowLayout (lay-b) to start slow fetch, then click Model (lay-a) before it resolves
+      await slowOpt.trigger('click');
+      await modelOpt.trigger('click');
 
       // Now SlowLayout resolves late -> must be discarded so Model stays active
       resolveSlowLayout(new Response(new Uint8Array(64), { status: 200 }));
       await flushPromises();
 
-      expect(wrapper.get('[data-testid="layout-btn-Model"]').attributes('aria-selected')).toBe(
+      expect(wrapper.get('[data-testid="layout-option-Model"]').attributes('aria-selected')).toBe(
         'true',
       );
-      expect(wrapper.get('[data-testid="layout-btn-SlowLayout"]').attributes('aria-selected')).toBe(
-        'false',
-      );
+      expect(
+        wrapper.get('[data-testid="layout-option-SlowLayout"]').attributes('aria-selected'),
+      ).toBe('false');
 
       wrapper.unmount();
       client.dispose();

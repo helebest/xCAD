@@ -7,7 +7,7 @@ import { Slider } from './ui/slider';
 import { Switch } from './ui/switch';
 import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
 
-export type ThemePreference = 'system' | BackgroundTheme;
+export type ThemePreference = BackgroundTheme;
 
 const props = withDefaults(
   defineProps<{
@@ -62,7 +62,7 @@ const emit = defineEmits<{
 }>();
 
 function handleThemeChange(val: string): void {
-  if (val === 'dark' || val === 'light' || val === 'gray' || val === 'system') {
+  if (val === 'dark' || val === 'light' || val === 'gray') {
     emit('update:themePreference', val);
   }
 }
@@ -83,9 +83,9 @@ function handleWatermarkToggle(val: boolean): void {
 <template>
   <FloatingPanel
     :open="props.open"
-    title="显示设置"
+    title="设置"
     title-id="display-settings-title"
-    close-label="关闭显示设置"
+    close-label="关闭设置"
     close-test-id="display-settings-close"
     placement="top-right"
     class="z-[35] max-w-[336px] w-[min(336px,calc(100vw-24px))] max-[640px]:max-w-[calc(100vw-88px)] max-[640px]:w-[min(336px,calc(100vw-88px))] max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-168px))] min-[860px]:max-[1280px]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-214px))] min-[860px]:max-[1280px]:[@media(pointer:coarse)]:max-h-[min(560px,calc(100vh-var(--xcad-topbar-offset,60px)-222px))] min-[640px]:max-[860px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-190px)] min-[640px]:max-[860px]:[@media(pointer:coarse)]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-198px)] max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,104px)-64px)]"
@@ -115,9 +115,6 @@ function handleWatermarkToggle(val: boolean): void {
             </ToggleGroupItem>
             <ToggleGroupItem value="gray" class="flex-1 justify-center" data-testid="theme-option-gray">
               护眼灰
-            </ToggleGroupItem>
-            <ToggleGroupItem value="system" class="flex-1 justify-center" data-testid="theme-option-system">
-              系统 ({{ props.resolvedTheme === 'light' ? '浅' : '深' }})
             </ToggleGroupItem>
           </ToggleGroup>
         </div>

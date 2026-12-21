@@ -232,7 +232,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.goto('/');
     await uploadBuffer(page, 'm3c_model_fixture.dxf', buildM3cModelDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
     await expect(page.getByTestId('left-tool-rail').locator('button')).toHaveCount(8);
 
     let toScreen = await calibrateWorldToScreen(page);
@@ -414,12 +414,16 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.goto('/');
     await uploadBuffer(page, 'm3c_paper_vp_1_100.dxf', buildM3cPaperViewportDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
-    // Switch to Paper Space layout
-    const layoutButtons = page.getByTestId('layout-switcher').locator('button');
-    const paperBtn = layoutButtons.filter({ hasNotText: /^Model$/i }).first();
-    await paperBtn.click();
+    // Switch to Paper Space layout via LayoutPanel
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const layoutOptions = page.locator('[data-testid="layout-panel"] [role="option"]');
+    const paperOpt = layoutOptions.filter({ hasNotText: /^Model$/i }).first();
+    const paperName = ((await paperOpt.textContent()) ?? '').trim();
+    await paperOpt.click();
+    await page.keyboard.press('Escape');
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
 
     const toScreen = await calibrateWorldToScreen(page);
@@ -481,11 +485,14 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.getByTestId('measure-precision-select').selectOption('4');
     await expect(vpCallout).toContainText('5000.0000 mm');
 
-    // 5. Switch to Model layout and back to Paper layout -> session ledger persists!
-    await page.getByTestId('layout-btn-Model').click();
+    // 5. Switch to Model layout and back to Paper layout via LayoutPanel -> session ledger persists!
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    await page.getByTestId('layout-option-Model').click();
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(0);
-    await paperBtn.click();
+    await page.getByTestId(`layout-option-${paperName}`).click();
+    await page.keyboard.press('Escape');
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(2);
 
@@ -501,7 +508,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.goto('/');
     await uploadBuffer(page, 'm3c_narrow_hud.dxf', buildM3cModelDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
     // P1-e: At 1440×900, Ctrl+F search panel displaces MeasureToolSubPanel and Escape restores it
     await page.setViewportSize({ width: 1440, height: 900 });

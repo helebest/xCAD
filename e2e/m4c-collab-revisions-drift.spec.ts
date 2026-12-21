@@ -196,22 +196,39 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
       await pageReviewer.getByTestId('identity-name-input').fill('王校审');
       await pageReviewer.getByTestId('identity-role-reviewer').click();
       await pageReviewer.getByTestId('btn-apply-identity').click();
-      await expect(pageReviewer.getByTestId('reviewer-identity-name')).toContainText('王校审');
+      await expect(pageReviewer.getByTestId('reviewer-avatar-initial')).toHaveText('王');
+      await expect(pageReviewer.getByTestId('btn-reviewer-identity')).toHaveAttribute(
+        'aria-label',
+        /王校审/,
+      );
 
       // Designer opens the same drawing in second isolated BrowserContext
       await pageDesigner.goto(`/?docId=${encodeURIComponent(docId)}`);
       await expect(pageDesigner.getByTestId('loading-indicator')).toHaveCount(0);
-      await expect(pageDesigner.getByTestId('layout-switcher')).toBeVisible();
+      await expect(pageDesigner.getByTestId('btn-layout-switcher')).toBeVisible();
 
       await pageDesigner.getByTestId('btn-reviewer-identity').click();
       await pageDesigner.getByTestId('identity-name-input').fill('李设计');
       await pageDesigner.getByTestId('identity-role-designer').click();
       await pageDesigner.getByTestId('btn-apply-identity').click();
-      await expect(pageDesigner.getByTestId('reviewer-identity-name')).toContainText('李设计');
+      await expect(pageDesigner.getByTestId('reviewer-avatar-initial')).toHaveText('李');
+      await expect(pageDesigner.getByTestId('btn-reviewer-identity')).toHaveAttribute(
+        'aria-label',
+        /李设计/,
+      );
 
-      // Both contexts see 2 online collaborators in the room
-      await expect(pageReviewer.getByTestId('collab-peer-count')).toContainText('2', { timeout: 5000 });
-      await expect(pageDesigner.getByTestId('collab-peer-count')).toContainText('2', { timeout: 5000 });
+      // Both contexts see 2 online collaborators in the room via the identity popover badge
+      await pageReviewer.getByTestId('btn-reviewer-identity').click();
+      await expect(pageReviewer.getByTestId('reviewer-connection-badge')).toContainText('2 在线', {
+        timeout: 5000,
+      });
+      await pageReviewer.keyboard.press('Escape');
+
+      await pageDesigner.getByTestId('btn-reviewer-identity').click();
+      await expect(pageDesigner.getByTestId('reviewer-connection-badge')).toContainText('2 在线', {
+        timeout: 5000,
+      });
+      await pageDesigner.keyboard.press('Escape');
 
       const revCanvas = pageReviewer.getByTestId('cad-canvas');
       const box = (await revCanvas.boundingBox())!;
@@ -418,7 +435,7 @@ test.describe('Phase 1-M4c: Real-Time Collab, Review Workflow, Vol=3 Snapshots, 
     page.on('pageerror', (e) => pageErrors.push(e.message));
 
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.goto('/');
+    await page.goto('/?features=compare,revisions');
     const { docId, revId: v1RevId } = await uploadDrawing(page, 'm4c_rev_plan.dxf', buildRevisionV1Dxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await expect(page.getByTestId('active-revision-badge')).toContainText('V1');

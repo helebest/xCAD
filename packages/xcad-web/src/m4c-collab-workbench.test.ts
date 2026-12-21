@@ -155,11 +155,12 @@ describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
       },
     });
 
-    expect(wrapper.find('[data-testid="reviewer-identity-name"]').text()).toContain('王校审');
-    expect(wrapper.find('[data-testid="collab-peer-count"]').text()).toContain('2');
+    expect(wrapper.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('王');
+    expect(wrapper.get('[data-testid="btn-reviewer-identity"]').attributes('aria-label')).toContain('王校审');
 
     await wrapper.get('[data-testid="btn-reviewer-identity"]').trigger('click');
     await flushPromises();
+    expect(wrapper.get('[data-testid="reviewer-connection-badge"]').text()).toContain('2');
     await wrapper.get('[data-testid="identity-name-input"]').setValue('李设计');
     await wrapper.get('[data-testid="identity-role-designer"]').trigger('click');
     await wrapper.get('[data-testid="btn-apply-identity"]').trigger('click');
@@ -170,7 +171,7 @@ describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
     wrapper.unmount();
   });
 
-  it('displays locked read-only identity badge in Bearer mode with no editable controls', () => {
+  it('displays locked read-only identity avatar & popover in Bearer mode with no editable controls', async () => {
     const wrapper = mount(ReviewerIdentityCapsule, {
       props: {
         authMode: 'bearer',
@@ -180,10 +181,16 @@ describe('ReviewerIdentityCapsule.vue (Open vs Bearer dual-mode)', () => {
         peerCount: 0,
         connectionState: 'connected',
       },
+      attachTo: document.body,
     });
 
-    expect(wrapper.find('[data-testid="reviewer-identity-locked"]').exists()).toBe(true);
+    const lockedTrigger = wrapper.get('[data-testid="reviewer-identity-locked"]');
     expect(wrapper.find('[data-testid="btn-reviewer-identity"]').exists()).toBe(false);
+    expect(lockedTrigger.get('[data-testid="reviewer-avatar-initial"]').text()).toBe('张');
+
+    await lockedTrigger.trigger('click');
+    await flushPromises();
+    expect(wrapper.find('[data-testid="identity-name-input"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="reviewer-identity-name"]').text()).toContain('张总工');
     expect(wrapper.find('[data-testid="reviewer-identity-role"]').text()).toContain('管理员');
     wrapper.unmount();
