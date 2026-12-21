@@ -364,10 +364,10 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await page.goto('/');
+    await page.goto('/?features=compare,revisions');
     await uploadBuffer(page, 'plan_v1.dxf', buildCompareVersionDxf('v1'));
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
     await uploadBuffer(page, 'plan_v2.dxf', buildCompareVersionDxf('v2'));
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
@@ -479,7 +479,7 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
     const transformV2 = makeSimilarityTransform(1.2, 30, 60, 35);
-    await page.goto('/');
+    await page.goto('/?features=compare,revisions');
     await uploadBuffer(page, 'reg_base_v1.dxf', buildCompareVersionDxf('v1'));
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
 
@@ -555,7 +555,7 @@ test.describe('xCAD M3d Dual-Channel Drawing Compare & 4-Sheet Multi-Overlay E2E
     const pageErrors: string[] = [];
     page.on('pageerror', (err) => pageErrors.push(err.message));
 
-    await page.goto('/');
+    await page.goto('/?features=compare,revisions');
     await uploadBuffer(page, 'ov_arch_v1.dxf', buildCompareVersionDxf('v1'));
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
     await uploadBuffer(page, 'ov_arch_v2.dxf', buildCompareVersionDxf('v2'));

@@ -297,6 +297,55 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
 
     wrapper.unmount();
   });
+
+  it('clamps wide 2-line arc draft readout near the right viewport edge using its full width so trailing metrics are never clipped', async () => {
+    const cam = new CadCamera();
+    cam.setViewport(800, 600, 1);
+    cam.fitExtents([0, 0, 200, 100]);
+
+    const wrapper = mount(MeasureCanvasOverlay, {
+      props: {
+        camera: cam,
+        cameraVersion: 1,
+        items: [],
+        selectedId: null,
+        draft: {
+          tool: 'arc',
+          areaMode: 'polygon',
+          angleMode: 'three-point',
+          pointsRte: [
+            [180, 20],
+            [195, 80],
+          ],
+          firstLineRte: null,
+          cursorRte: [198, 50],
+          livePreviewText: '弧长 27285902.790000 mm',
+          twoPointCalActive: false,
+          twoPointCalPointsRte: [],
+          arcDraft: {
+            isCollinear: false,
+            centerRte: [180, 50],
+            radiusRte: 30,
+            startAngleRad: -1.2,
+            sweepAngleRad: 2.4,
+            midPointRte: [199, 50],
+            arcLengthText: '弧长 27285902.790000 mm',
+            secondaryText: 'R 7706449.980000 · 弦 15107097.650000 mm · 270.000000°',
+          },
+        },
+      },
+    });
+
+    const draftBox = wrapper.get('[data-testid="measure-draft-readout"]');
+    expect(draftBox.classes()).toContain('max-w-[calc(100vw-24px)]');
+    expect(draftBox.classes()).toContain('whitespace-normal');
+    const leftMatch = (draftBox.attributes('style') ?? '').match(/left:\s*(\d+)px/);
+    expect(leftMatch).not.toBeNull();
+    // Must reserve well over 320px from the 800px right edge rather than a fixed 220px
+    expect(Number(leftMatch![1])).toBeLessThanOrEqual(800 - 320);
+
+    wrapper.unmount();
+  });
 });
 
 describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () => {
@@ -441,14 +490,14 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
     await nextTick();
     expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
 
-    // 6. Exit Path 2: Switch to 测量弧长 -> shows MeasureArcBottomBar -> click ✓ exits to 平移
+    // 6. Switch to 测量弧长 -> never mounts bottom arc bar (step prompt lives in subpanel hint, metrics in canvas callout); clicking 平移 exits
     await wrapper.get('[data-testid="measure-mode-arc"]').trigger('click');
     await nextTick();
-    expect(wrapper.find('[data-testid="measure-arc-bottom-bar"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="btn-measure-arc-done"]').trigger('click');
+    expect(wrapper.find('[data-testid="measure-arc-bottom-bar"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toContain('单击圆弧图元');
+    await wrapper.get('[data-testid="tool-pan"]').trigger('click');
     await nextTick();
     expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
-    expect(wrapper.find('[data-testid="measure-arc-bottom-bar"]').exists()).toBe(false);
 
     // Re-enter -> ledger stays closed (remembered false)
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
@@ -558,23 +607,15 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
       expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
 
-      // Switch to 测量弧长 at 390px -> minimap yields while arc bottom bar is open, and ledger reserves arc-bar height
+      // Switch to 测量弧长 at 390px -> no bottom arc bar is mounted, so minimap remains visible
       expect(wrapper.find('[data-testid="minimap-overlay"]').exists()).toBe(true);
       await wrapper.get('[data-testid="measure-mode-arc"]').trigger('click');
       await nextTick();
-      expect(wrapper.find('[data-testid="measure-arc-bottom-bar"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="minimap-overlay"]').exists()).toBe(false);
-
-      await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
-      await nextTick();
-      const arcLedgerClasses = wrapper.get('[data-testid="measure-ledger-panel"]').classes().join(' ');
-      expect(arcLedgerClasses).toContain('max-[640px]:max-h-[calc(100vh-var(--xcad-topbar-offset,148px)-164px)]');
-      await wrapper.get('[data-testid="measure-ledger-close"]').trigger('click');
-      await nextTick();
+      expect(wrapper.find('[data-testid="measure-arc-bottom-bar"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="minimap-overlay"]').exists()).toBe(true);
 
       await wrapper.get('[data-testid="measure-mode-length"]').trigger('click');
       await nextTick();
-      expect(wrapper.find('[data-testid="measure-arc-bottom-bar"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="minimap-overlay"]').exists()).toBe(true);
 
       // P1-e: Ctrl+F search panel displaces MeasureToolSubPanel so they never overlap, and Escape restores it

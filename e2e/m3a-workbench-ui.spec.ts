@@ -41,7 +41,7 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     // Load a drawing -> 8-item left rail & workbench chrome appear cleanly
     await uploadBuffer(page, 'm3a_ui_rail_nav.dxf', buildMultiLayerDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
     const rail = page.getByTestId('left-tool-rail');
     await expect(rail).toHaveAttribute('role', 'toolbar');
@@ -86,7 +86,7 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await page.goto('/');
     await uploadBuffer(page, 'm3a_ui_multi_layer.dxf', buildMultiLayerDxf());
     await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
 
     // Single-key 'l' on canvas opens LayerPanel (<= 300px wide, >= 12px right inset)
     await page.getByTestId('cad-canvas').click({ position: { x: 420, y: 360 } });
@@ -163,12 +163,13 @@ test.describe('xCAD M3a Semantic Workbench UI E2E', () => {
     await page.keyboard.press('Escape');
     await expect(page.getByTestId('print-export-dialog')).toBeHidden();
 
-    // Non-blocking Display Settings floating panel exposes all 4 themes with semantic tokens
+    // Non-blocking Display Settings floating panel exposes all 3 Stitch themes (no system) with semantic tokens
     await page.getByTestId('btn-display-settings').click();
     const panel = page.getByTestId('display-settings-panel');
     await expect(panel).toBeVisible();
+    await expect(page.getByTestId('theme-option-system')).toHaveCount(0);
 
-    for (const theme of ['light', 'gray', 'dark', 'system'] as const) {
+    for (const theme of ['light', 'gray', 'dark'] as const) {
       await page.getByTestId(`theme-option-${theme}`).click();
       const tokenCheck = await page.evaluate(() => {
         const cs = getComputedStyle(document.documentElement);

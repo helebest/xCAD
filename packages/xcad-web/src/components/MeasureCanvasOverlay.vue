@@ -38,6 +38,9 @@ const emit = defineEmits<{
 }>();
 
 const canvasRef = ref<HTMLCanvasElement | null>(null);
+const draftReadoutRef = ref<HTMLElement | null>(null);
+const draftMeasuredSize = ref<{ width: number; height: number }>({ width: 0, height: 0 });
+let draftResizeObserver: ResizeObserver | null = null;
 const twoPointInputRef = ref<HTMLInputElement | null>(null);
 const twoPointLengthText = ref<string>('');
 const twoPointUnit = ref<MeasureDisplayUnit>('mm');
@@ -144,27 +147,115 @@ const positionedCallouts = computed<PositionedCallout[]>(() => {
   });
 });
 
-const draftReadoutPosition = computed<{ leftPx: number; topPx: number; text: string } | null>(() => {
+function estimateTextPx(str: string, charPx: number): number {
+  let cols = 0;
+  for (const ch of str) {
+    cols += ch.charCodeAt(0) > 0x7f ? 1.85 : 1;
+  }
+  return Math.ceil(cols * charPx);
+}
+
+function syncDraftMeasuredSize(): void {
+  const el = draftReadoutRef.value;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  const w = Math.ceil(rect.width || el.offsetWidth || 0);
+  const h = Math.ceil(rect.height || el.offsetHeight || 0);
+  if (
+    w > 0 &&
+    h > 0 &&
+    (w !== draftMeasuredSize.value.width || h !== draftMeasuredSize.value.height)
+  ) {
+    draftMeasuredSize.value = { width: w, height: h };
+  }
+}
+
+watch(
+  draftReadoutRef,
+  (el) => {
+    draftResizeObserver?.disconnect();
+    draftResizeObserver = null;
+    if (!el) {
+      draftMeasuredSize.value = { width: 0, height: 0 };
+      return;
+    }
+    syncDraftMeasuredSize();
+    if (typeof ResizeObserver !== 'undefined') {
+      draftResizeObserver = new ResizeObserver(() => syncDraftMeasuredSize());
+      draftResizeObserver.observe(el);
+    }
+  },
+  { flush: 'post' },
+);
+
+const draftReadoutPosition = computed<{
+  leftPx: number;
+  topPx: number;
+  text: string;
+  secondaryText: string | null;
+} | null>(() => {
   void props.cameraVersion;
   const cam = props.camera;
   const draft = props.draft;
   if (!cam || !draft) return null;
+
+  const clampReadoutBox = (
+    rawLeft: number,
+    rawTop: number,
+    text: string,
+    secondaryText: string | null,
+  ) => {
+    const gutter = 12;
+    const maxAvailW = Math.max(80, cam.viewportWidth - gutter * 2);
+    const estW = Math.min(
+      maxAvailW,
+      Math.max(
+        estimateTextPx(text, 7.6),
+        secondaryText ? estimateTextPx(secondaryText, 6.9) : 0,
+      ) + 20,
+    );
+    const boxW =
+      draftMeasuredSize.value.width > 0
+        ? Math.min(maxAvailW, draftMeasuredSize.value.width)
+        : estW;
+    const estH = secondaryText ? 48 : 30;
+    const boxH = draftMeasuredSize.value.height > 0 ? draftMeasuredSize.value.height : estH;
+    const maxLeft = Math.max(gutter, cam.viewportWidth - boxW - gutter);
+    const minTop = Math.min(60, Math.max(gutter, cam.viewportHeight - boxH - gutter));
+    const maxTop = Math.max(minTop, cam.viewportHeight - boxH - 24);
+    return {
+      leftPx: Math.min(Math.max(gutter, Math.round(rawLeft)), maxLeft),
+      topPx: Math.min(Math.max(minTop, Math.round(rawTop)), maxTop),
+      text,
+      secondaryText,
+    };
+  };
+
   if (!draft.twoPointCalActive && draft.tool === 'arc' && draft.arcDraft) {
     const [mx, my] = rteToScreen(cam, draft.arcDraft.midPointRte);
-    return {
-      leftPx: Math.min(Math.max(16, mx + 8), Math.max(80, cam.viewportWidth - 180)),
-      topPx: Math.min(Math.max(60, my - 24), Math.max(80, cam.viewportHeight - 60)),
-      text: draft.arcDraft.arcLengthText,
-    };
+    return clampReadoutBox(
+      mx + 8,
+      my - 30,
+      draft.arcDraft.arcLengthText,
+      draft.arcDraft.secondaryText ?? null,
+    );
   }
   if (!draft.cursorRte || !draft.livePreviewText) return null;
   const [sx, sy] = rteToScreen(cam, draft.cursorRte);
-  return {
-    leftPx: Math.min(Math.max(16, sx + 14), Math.max(80, cam.viewportWidth - 180)),
-    topPx: Math.min(Math.max(60, sy - 28), Math.max(80, cam.viewportHeight - 60)),
-    text: draft.livePreviewText,
-  };
+  return clampReadoutBox(sx + 14, sy - 28, draft.livePreviewText, null);
 });
+
+watch(
+  () => [
+    props.draft?.arcDraft?.arcLengthText ?? null,
+    props.draft?.arcDraft?.secondaryText ?? null,
+    props.draft?.livePreviewText ?? null,
+  ],
+  async () => {
+    await nextTick();
+    syncDraftMeasuredSize();
+  },
+);
 
 function redraw(): void {
   const canvas = canvasRef.value;
@@ -246,6 +337,8 @@ function handleCalloutPointerDown(ev: PointerEvent, item: EvaluatedMeasurement):
 
 onUnmounted(() => {
   stopDragging();
+  draftResizeObserver?.disconnect();
+  draftResizeObserver = null;
 });
 
 defineExpose({ redraw });
@@ -266,7 +359,7 @@ defineExpose({ redraw });
       <div
         v-for="callout in positionedCallouts"
         :key="callout.item.record.id"
-        class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border shadow-capsule cursor-move select-none max-w-[260px]"
+        class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border shadow-capsule cursor-move select-none max-w-[min(360px,calc(100vw-32px))]"
         :class="callout.isSelected ? 'border-status-warning' : 'border-border'"
         :style="{
           left: `${callout.leftPx}px`,
@@ -317,17 +410,25 @@ defineExpose({ redraw });
         </div>
       </div>
 
-      <!-- Live rubber-band / arc midpoint readout preview -->
+      <!-- Live rubber-band / arc midpoint readout preview (in-canvas measurement box) -->
       <div
         v-if="draftReadoutPosition"
-        class="pointer-events-none absolute px-2 py-0.5 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-mono text-meta text-foreground tabular-nums whitespace-nowrap"
+        ref="draftReadoutRef"
+        class="pointer-events-none absolute flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-mono tabular-nums max-w-[calc(100vw-24px)] whitespace-normal break-words"
         :style="{
           left: `${draftReadoutPosition.leftPx}px`,
           top: `${draftReadoutPosition.topPx}px`,
         }"
         data-testid="measure-draft-readout"
       >
-        {{ draftReadoutPosition.text }}
+        <span class="text-control font-medium text-foreground">{{ draftReadoutPosition.text }}</span>
+        <span
+          v-if="draftReadoutPosition.secondaryText"
+          class="text-meta text-text-secondary"
+          data-testid="measure-draft-secondary"
+        >
+          {{ draftReadoutPosition.secondaryText }}
+        </span>
       </div>
     </div>
 

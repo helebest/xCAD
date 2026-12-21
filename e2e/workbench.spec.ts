@@ -44,7 +44,7 @@ async function waitForDrawingSettled(
   expectedLayoutName?: string,
 ): Promise<void> {
   await expect(page.getByTestId('loading-indicator')).toHaveCount(0);
-  await expect(page.getByTestId('layout-switcher')).toBeVisible();
+  await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
   if (expectedTitle) {
     await expect(page.getByTestId('active-drawing-title')).toContainText(expectedTitle);
   }
@@ -179,14 +179,14 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     });
     expect(fontLoaded).toBe(true);
 
-    // Switch to empty 审阅台 (no active drawing) -> 显示设置 MUST match 图纸库 theme-only panel.
+    // Switch to empty 审阅台 (no active drawing) -> 设置 MUST match 图纸库 theme-only panel (strictly 3 themes, no system).
     await page.getByTestId('nav-tab-workbench').click();
     await page.getByTestId('btn-display-settings').click();
     await expect(page.getByTestId('display-settings-panel')).toBeVisible();
     await expect(page.getByTestId('theme-option-dark')).toBeVisible();
     await expect(page.getByTestId('theme-option-light')).toBeVisible();
     await expect(page.getByTestId('theme-option-gray')).toBeVisible();
-    await expect(page.getByTestId('theme-option-system')).toBeVisible();
+    await expect(page.getByTestId('theme-option-system')).toHaveCount(0);
     await expect(page.getByTestId('toggle-lineweight')).toHaveCount(0);
     await expect(page.getByTestId('toggle-show-text')).toHaveCount(0);
     await expect(page.getByTestId('toggle-show-minimap')).toHaveCount(0);
@@ -212,7 +212,7 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     expect(fs.existsSync(r2000Cp936Dwg)).toBe(true);
     await page.getByTestId('file-input').setInputFiles(r2000Cp936Dwg);
     await waitForDrawingSettled(page, 'sample_r2000_cp936.dwg');
-    await expect(page.getByTestId('prim-readout')).not.toHaveText('0 图元');
+    await expect(page.getByTestId('prim-readout')).not.toHaveText('0');
 
     // With an active drawing loaded in 审阅台, 显示设置 opens in full mode with live WASM + xcad-server + WebGL2 diagnostics.
     await page.getByTestId('btn-display-settings').click();
@@ -233,7 +233,7 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     // 2B. Real ASCII DXF fixture with CJK TEXT strictly above solid geometry
     await uploadBuffer(page, 'sample_cjk.dxf', buildAci7AndCjkDxf());
     await waitForDrawingSettled(page, 'sample_cjk.dxf');
-    await expect(page.getByTestId('prim-readout')).not.toHaveText('0 图元');
+    await expect(page.getByTestId('prim-readout')).not.toHaveText('0');
 
     // Assert non-background pixels specifically on the CJK-text-only band (y=0.08..0.24, strictly above solid y>=0.42).
     const cjkOnlyBand = await sampleCanvasRegion(page, { x: 0.25, y: 0.08, w: 0.5, h: 0.18 });
@@ -332,10 +332,13 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
     await uploadBuffer(page, 'paper_viewport_clip.dxf', buildPaperViewportClipDxf());
     await waitForDrawingSettled(page, 'paper_viewport_clip.dxf');
 
-    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const paperBtn = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
     await expect(paperBtn).toBeVisible();
     const paperName = (await paperBtn.textContent())?.trim() ?? 'Layout1';
     await paperBtn.click();
+    await page.keyboard.press('Escape');
     await waitForDrawingSettled(page, 'paper_viewport_clip.dxf', paperName);
 
     const insideRectVp = await sampleCanvasRegion(page, { x: 0.22, y: 0.45, w: 0.06, h: 0.1 });
@@ -426,9 +429,10 @@ test.describe('xCAD M1c Real-Browser WebGL2 Workbench E2E', () => {
       expect(lbl.height).toBeLessThan(22);
     }
 
-    await expect(page.getByRole('button', { name: '图层管理' })).toBeVisible();
-    await expect(page.getByRole('button', { name: '显示设置' })).toBeVisible();
-    await expect(page.getByTestId('layout-switcher')).toBeVisible();
+    await expect(page.getByRole('button', { name: '布局', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '图层', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '设置', exact: true })).toBeVisible();
+    await expect(page.getByTestId('btn-layout-switcher')).toBeVisible();
     await expect(page.getByTestId('tool-fit')).toBeVisible();
     await expect(page.getByTestId('status-capsule')).toBeVisible();
   });
@@ -578,6 +582,7 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
       }
     });
 
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/');
     await uploadBuffer(page, 'progressive_320k.dxf', buildProgressiveTiledDxf());
     await waitForDrawingSettled(page, 'progressive_320k.dxf', 'Model');
@@ -605,12 +610,15 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     expect(fullView.blueCount).toBeGreaterThan(200);
     expect(fullView.greenCount).toBeGreaterThan(50);
 
-    // Switch to Paper Space (Layout1) -> Paper-Space Pass-2 translucent Red MUST blend ON TOP of
+    // Switch to Paper Space (Layout1) via LayoutPanel -> Paper-Space Pass-2 translucent Red MUST blend ON TOP of
     // Model-Space Pass-2 translucent Green over Blue across viewports!
-    const paperBtn = page.locator('[data-testid="layout-switcher"] button').nth(1);
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    const paperBtn = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
     await expect(paperBtn).toBeVisible();
     const paperName = (await paperBtn.textContent())?.trim() ?? 'Layout1';
     await paperBtn.click();
+    await page.keyboard.press('Escape');
     await waitForDrawingSettled(page, 'progressive_320k.dxf', paperName);
 
     const centerPaper = await sampleCanvasRegion(page, { x: 0.47, y: 0.47, w: 0.06, h: 0.06 });
@@ -910,6 +918,187 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
         { timeout: 15_000 },
       )
       .toBeGreaterThan(500);
+
+    expect(pageErrors).toEqual([]);
+  });
+
+  test('15. Stitch workbench shell alignment: static filename [v1], LayoutPanel, 3-theme 设置, simplified 捕捉, circular avatar & 0px bottom telemetry width jitter', async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/');
+    await uploadBuffer(page, 'stitch_shell_check.dxf', buildPaperViewportClipDxf());
+    await waitForDrawingSettled(page, 'stitch_shell_check.dxf', 'Model');
+
+    // 1. Center topbar: pure static filename [v1], zero horizontal layout tablist or legacy triggers
+    await expect(page.getByTestId('layout-switcher')).toHaveCount(0);
+    await expect(page.getByTestId('btn-compare-drawings')).toHaveCount(0);
+    await expect(page.getByTestId('btn-revision-history')).toHaveCount(0);
+    await expect(page.getByTestId('active-drawing-version')).toHaveText('[v1]');
+
+    // 2. Right topbar: 4 equal-spaced 2-char buttons + circular 28x28 avatar
+    await expect(page.getByTestId('btn-layout-switcher')).toHaveText('布局');
+    await expect(page.getByTestId('btn-layer-manager')).toHaveText('图层');
+    await expect(page.getByTestId('layer-count-badge')).toHaveCount(0);
+    await expect(page.getByTestId('btn-export-print')).toHaveText('导出');
+    await expect(page.getByTestId('btn-display-settings')).toHaveText('设置');
+
+    const avatarBox = await page.getByTestId('btn-reviewer-identity').boundingBox();
+    expect(avatarBox).not.toBeNull();
+    expect(Math.round(avatarBox!.width)).toBe(28);
+    expect(Math.round(avatarBox!.height)).toBe(28);
+
+    // 3. Simplified OSnap capsule & zero 待实现 inside SnapSettingsPanel
+    const shotsDir = process.env.XCAD_PR1_SHOTS_DIR?.trim() ?? '';
+    if (shotsDir) {
+      fs.mkdirSync(shotsDir, { recursive: true });
+    }
+    await page.mouse.move(620, 440);
+    await page.waitForTimeout(80);
+
+    await expect(page.getByTestId('btn-osnap-toggle')).toHaveText('捕捉');
+    await expect(page.getByTestId('osnap-status-text')).toHaveCount(0);
+    await page.getByTestId('btn-osnap-settings').click();
+    await expect(page.getByTestId('snap-settings-panel')).toBeVisible();
+    await expect(page.getByTestId('osnap-upcoming-disclosure')).toHaveCount(0);
+    if (shotsDir) {
+      await page.screenshot({
+        path: path.join(shotsDir, 'pr1_osnap_telemetry_dark.png'),
+        fullPage: false,
+      });
+    }
+    await page.keyboard.press('Escape');
+
+    // 4. Bottom telemetry bar: 0 px width jitter while sweeping pointer across canvas and switching layouts
+    const measureCapsuleWidth = async () => {
+      const box = await page.getByTestId('status-capsule').boundingBox();
+      expect(box).not.toBeNull();
+      return box!.width;
+    };
+    const wInitial = await measureCapsuleWidth();
+    for (const [x, y] of [
+      [300, 300],
+      [620, 440],
+      [980, 260],
+      [1100, 620],
+    ] as const) {
+      await page.mouse.move(x, y);
+      await page.waitForTimeout(30);
+      const wNow = await measureCapsuleWidth();
+      expect(Math.abs(wNow - wInitial)).toBeLessThanOrEqual(0.5);
+    }
+
+    // 5. Open LayoutPanel -> switch to second layout -> width stays identical (0 px jitter)
+    await page.getByTestId('btn-layout-switcher').click();
+    await expect(page.getByTestId('layout-panel')).toBeVisible();
+    await expect(page.locator('#layout-panel-title')).toHaveText('布局列表');
+    if (shotsDir) {
+      await page.screenshot({
+        path: path.join(shotsDir, 'pr1_layout_panel_dark.png'),
+        fullPage: false,
+      });
+    }
+    const paperOpt = page.locator('[data-testid="layout-panel"] [role="option"]').nth(1);
+    const paperName = ((await paperOpt.textContent()) ?? '').trim();
+    await paperOpt.click();
+    await waitForDrawingSettled(page, 'stitch_shell_check.dxf', paperName);
+    const wAfterLayoutSwitch = await measureCapsuleWidth();
+    expect(Math.abs(wAfterLayoutSwitch - wInitial)).toBeLessThanOrEqual(0.5);
+
+    // 5b. Layout readout keeps flex middle-ellipsis (not block) and collapses cleanly across 360..1920 with zero clipped readouts
+    const layoutDisplay = await page.getByTestId('layout-readout').evaluate((el) => {
+      return window.getComputedStyle(el).display;
+    });
+    expect(layoutDisplay).toBe('flex');
+
+    const sweepWidths = [1920, 1440, 1366, 1280, 1024, 860, 640, 390, 360];
+    for (const width of sweepWidths) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(40);
+      const metrics = await page.evaluate(() => {
+        const footer = document.querySelector<HTMLElement>('[data-testid="status-capsule"]');
+        if (!footer) return null;
+        const fRect = footer.getBoundingClientRect();
+        const readouts = Array.from(
+          footer.querySelectorAll<HTMLElement>('[data-testid$="-readout"]'),
+        );
+        const clipped: string[] = [];
+        const visibleIds: string[] = [];
+        for (const el of readouts) {
+          const style = window.getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          if (style.display === 'none' || style.visibility === 'hidden' || rect.width === 0) {
+            continue;
+          }
+          const id = el.getAttribute('data-testid') ?? 'unknown';
+          visibleIds.push(id);
+          if (rect.left < fRect.left - 0.5 || rect.right > fRect.right + 0.5) {
+            clipped.push(
+              `${id}(${Math.round(rect.left)}-${Math.round(rect.right)} vs ${Math.round(fRect.left)}-${Math.round(fRect.right)})`,
+            );
+          }
+        }
+        return {
+          scrollW: footer.scrollWidth,
+          clientW: footer.clientWidth,
+          clipped,
+          visibleIds,
+        };
+      });
+      expect(metrics, `status-capsule missing at ${width}px`).not.toBeNull();
+      expect(
+        metrics!.scrollW,
+        `footer overflow at ${width}px: scrollW=${metrics!.scrollW} > clientW=${metrics!.clientW}`,
+      ).toBeLessThanOrEqual(metrics!.clientW);
+      expect(metrics!.clipped, `clipped readouts at ${width}px`).toEqual([]);
+      expect(metrics!.visibleIds, `X/Y coords missing at ${width}px`).toEqual(
+        expect.arrayContaining(['coord-x-readout', 'coord-y-readout']),
+      );
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(60);
+
+    // 6. LayerPanel renamed to 图层列表 with zero Xref tab
+    await page.getByTestId('btn-layer-manager').click();
+    await expect(page.getByTestId('layer-panel')).toBeVisible();
+    await expect(page.locator('#layer-panel-title')).toHaveText('图层列表');
+    await expect(page.getByTestId('layer-tab-xrefs')).toHaveCount(0);
+    if (shotsDir) {
+      await page.screenshot({
+        path: path.join(shotsDir, 'pr1_layer_panel_dark.png'),
+        fullPage: false,
+      });
+    }
+
+    // 7. DisplaySettingsPanel renamed to 设置 with strictly 3 themes
+    await page.getByTestId('btn-display-settings').click();
+    await expect(page.getByTestId('display-settings-panel')).toBeVisible();
+    await expect(page.locator('#display-settings-title')).toHaveText('设置');
+    await expect(page.getByTestId('theme-option-system')).toHaveCount(0);
+    if (shotsDir) {
+      await page.getByTestId('theme-option-dark').click();
+      await page.waitForTimeout(120);
+      await page.screenshot({
+        path: path.join(shotsDir, 'pr1_settings_dark.png'),
+        fullPage: false,
+      });
+      await page.getByTestId('theme-option-light').click();
+      await page.waitForTimeout(120);
+      await page.screenshot({
+        path: path.join(shotsDir, 'pr1_settings_light.png'),
+        fullPage: false,
+      });
+      await page.getByTestId('theme-option-gray').click();
+      await page.waitForTimeout(120);
+      await page.screenshot({
+        path: path.join(shotsDir, 'pr1_settings_gray.png'),
+        fullPage: false,
+      });
+      await page.getByTestId('theme-option-dark').click();
+    }
 
     expect(pageErrors).toEqual([]);
   });

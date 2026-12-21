@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { RiArrowDownSLine, RiCheckLine, RiCloseLine, RiCrosshair2Line } from '@remixicon/vue';
+import { RiCheckLine, RiCloseLine, RiCrosshair2Line } from '@remixicon/vue';
 import { SNAP_MASK_ALL, SNAP_MASK_PERPENDICULAR, type SnapKindName, type WorldCoords } from '@xcad/sdk';
 import { computed, nextTick, ref } from 'vue';
 import {
@@ -16,7 +16,6 @@ import { ScrollArea } from './ui/scroll-area';
 import { Slider } from './ui/slider';
 import { Switch } from './ui/switch';
 
-const POLAR_ANGLE_PRESETS = [15, 30, 45, 90] as const;
 const DEFAULT_MODE_HINT = '方向键移动，点击「仅」或按 S 独享';
 
 const TWO_COL_DOWN_MAP: Record<SnapKindName, SnapKindName> = {
@@ -347,14 +346,6 @@ function handleEnablePerp(): void {
       (root.querySelector('[data-testid="btn-osnap-clear-base"]') as HTMLElement | null) ??
       (root.querySelector('[data-testid="osnap-mode-perpendicular"]') as HTMLElement | null);
     nextFocus?.focus();
-  });
-}
-
-function handleUpcomingToggle(ev: Event): void {
-  const detailsEl = ev.target as HTMLDetailsElement | null;
-  if (!detailsEl || !detailsEl.open) return;
-  void nextTick(() => {
-    detailsEl.scrollIntoView({ block: 'nearest' });
   });
 }
 
@@ -847,67 +838,6 @@ function tileSoloClasses(bit: number): string {
             </div>
           </div>
         </div>
-
-        <!-- Upcoming Capabilities (Collapsed by default, zero developer jargon, plain text angles) -->
-        <details
-          class="group border-t border-border-subtle px-3 py-1"
-          data-testid="osnap-upcoming-disclosure"
-          @toggle="handleUpcomingToggle"
-        >
-          <summary
-            class="flex items-center justify-between gap-2 min-h-7 text-meta text-text-secondary cursor-pointer select-none list-none"
-          >
-            <span class="inline-flex items-center gap-1.5">
-              <RiArrowDownSLine
-                class="w-3.5 h-3.5 shrink-0 transition-transform duration-100 ease-out motion-reduce:transition-none group-open:rotate-180"
-                aria-hidden="true"
-              />
-              <span>更多规划能力</span>
-            </span>
-            <Badge>待实现</Badge>
-          </summary>
-
-          <div class="flex flex-col gap-2 pt-2 pb-1">
-            <div class="flex items-center justify-between gap-2">
-              <span class="inline-flex items-center gap-1.5 min-w-0">
-                <SnapReticleIcon kind="tangent" class="text-text-muted" />
-                <span class="text-control text-text-muted truncate">切点</span>
-              </span>
-              <Badge
-                title="规划能力：切点捕捉（待实现）"
-                data-testid="osnap-mode-tangent-disabled"
-              >
-                待实现
-              </Badge>
-            </div>
-
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex flex-col gap-0.5 min-w-0">
-                <span class="text-control text-text-muted">极轴追踪</span>
-                <span
-                  class="inline-flex items-center gap-1 font-mono text-meta text-text-muted tabular-nums"
-                  aria-label="极轴增量角度（待实现）"
-                >
-                  <template v-for="(deg, idx) in POLAR_ANGLE_PRESETS" :key="deg">
-                    <span v-if="idx > 0" aria-hidden="true">·</span>
-                    <span
-                      title="规划能力：极轴增量角度（待实现）"
-                      :data-testid="`snap-polar-angle-${deg}`"
-                    >
-                      {{ deg }}°
-                    </span>
-                  </template>
-                </span>
-              </div>
-              <Badge
-                title="规划能力：极轴追踪（待实现）"
-                data-testid="snap-polar-tracking-disabled"
-              >
-                待实现
-              </Badge>
-            </div>
-          </div>
-        </details>
         </div>
       </ScrollArea>
     </div>

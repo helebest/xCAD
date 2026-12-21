@@ -286,12 +286,15 @@ function createStubClient(): XCadClient {
 }
 
 describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
-  it('mounts btn-compare-drawings in the top toolbar while preserving the exact 5-button left-tool-rail', async () => {
+  it('mounts btn-compare-drawings in the top toolbar when ?features=compare is enabled while preserving the 8-button left-tool-rail', async () => {
+    const prevSearch = window.location.search;
+    window.history.replaceState({}, '', '/?features=compare');
     const client = createStubClient();
     const wrapper = mount(App, {
       props: { client, initialView: 'workbench' },
       attachTo: document.body,
     });
+    try {
     await flushPromises();
     await openStubDrawingInApp(wrapper);
 
@@ -330,9 +333,11 @@ describe('M3d App.vue Workbench Integration (TDD Cycle 3)', () => {
     await flushPromises();
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="compare-overlay-panel"]').exists()).toBe(false);
-
-    wrapper.unmount();
-    client.dispose();
+    } finally {
+      wrapper.unmount();
+      client.dispose();
+      window.history.replaceState({}, '', `/${prevSearch}`);
+    }
   });
 
   it('positions CompareCurtainHandle with sub-percent fractional precision matching GPU u_curtainX (#12)', () => {

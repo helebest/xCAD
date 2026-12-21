@@ -109,9 +109,10 @@ describe('@xcad/web Workbench App', () => {
     // Coordinate readout displays placeholder before pointer enters canvas.
     expect(wrapper.get('[data-testid="coord-readout"]').text().trim()).toBe('X -- · Y --');
 
-    // Explicit accessible names exist even when responsive labels collapse at < 640px.
-    expect(wrapper.get('[data-testid="btn-layer-manager"]').attributes('aria-label')).toBe('图层管理');
-    expect(wrapper.get('[data-testid="btn-display-settings"]').attributes('aria-label')).toBe('显示设置');
+    // Explicit accessible names exist even when responsive labels collapse at < 1200px.
+    expect(wrapper.get('[data-testid="btn-layout-switcher"]').attributes('aria-label')).toBe('布局');
+    expect(wrapper.get('[data-testid="btn-layer-manager"]').attributes('aria-label')).toBe('图层');
+    expect(wrapper.get('[data-testid="btn-display-settings"]').attributes('aria-label')).toBe('设置');
 
     await vi.waitFor(() => {
       expect(healthCalls).toBeGreaterThanOrEqual(1);
@@ -129,18 +130,19 @@ describe('@xcad/web Workbench App', () => {
       expect(wrapper.get('[data-testid="diag-webgl"]').text().length).toBeGreaterThan(0);
     });
 
-    // Switch theme across light / system / dark and verify explicit persistence in localStorage.
+    // Switch theme across light / gray / dark and verify explicit persistence in localStorage (no system option).
     await wrapper.get('[data-testid="theme-option-light"]').trigger('click');
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     expect(localStorage.getItem('xcad-color-scheme')).toBe('light');
 
-    await wrapper.get('[data-testid="theme-option-system"]').trigger('click');
-    expect(document.documentElement.getAttribute('data-theme')).toBeNull();
-    expect(localStorage.getItem('xcad-color-scheme')).toBe('system');
+    await wrapper.get('[data-testid="theme-option-gray"]').trigger('click');
+    expect(document.documentElement.getAttribute('data-theme')).toBe('gray');
+    expect(localStorage.getItem('xcad-color-scheme')).toBe('gray');
 
     await wrapper.get('[data-testid="theme-option-dark"]').trigger('click');
     expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
     expect(localStorage.getItem('xcad-color-scheme')).toBe('dark');
+    expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(false);
 
     wrapper.unmount();
     client.dispose();
@@ -238,8 +240,9 @@ describe('@xcad/web Workbench App', () => {
       expect(wrapper.get('[data-testid="layout-readout"]').text()).toBe('Model');
     });
 
-    // Click BrokenLayout (HTTP 500) -> error banner shows, active layout MUST remain Model!
-    await wrapper.get('[data-testid="layout-btn-BrokenLayout"]').trigger('click');
+    // Open LayoutPanel and click BrokenLayout (HTTP 500) -> error banner shows, active layout MUST remain Model!
+    await wrapper.get('[data-testid="btn-layout-switcher"]').trigger('click');
+    await wrapper.get('[data-testid="layout-option-BrokenLayout"]').trigger('click');
     await vi.waitFor(() => {
       expect(wrapper.get('[data-testid="error-banner"]').text()).toContain('XCF stream unavailable');
     });
@@ -247,7 +250,7 @@ describe('@xcad/web Workbench App', () => {
 
     // Trigger slow SlowLayout, then immediately upload doc-2 (fast).
     // Even after SlowLayout finally resolves, doc-2's Model MUST stay active!
-    await wrapper.get('[data-testid="layout-btn-SlowLayout"]').trigger('click');
+    await wrapper.get('[data-testid="layout-option-SlowLayout"]').trigger('click');
     Object.defineProperty(inputEl, 'files', {
       value: [new File(['0\nEOF\n'], 'plan-2.dxf')],
       configurable: true,

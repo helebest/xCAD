@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { RiEyeLine, RiEyeOffLine, RiSearchLine, RiStackLine } from '@remixicon/vue';
+import {
+  RiCloseCircleLine,
+  RiEyeLine,
+  RiEyeOffLine,
+  RiSearchLine,
+  RiStackLine,
+} from '@remixicon/vue';
 import type { BackgroundTheme, ViewerLayerState } from '@xcad/sdk';
 import { computed, ref } from 'vue';
 import { Badge } from './ui/badge';
@@ -20,7 +26,6 @@ const emit = defineEmits<{
   hideAll: [];
 }>();
 
-const activeTab = ref<'layers' | 'xrefs'>('layers');
 const filterKeyword = ref<string>('');
 
 const visibleCount = computed(() => props.layers.filter((l) => l.runtimeVisible).length);
@@ -43,9 +48,9 @@ function swatchColor(layer: ViewerLayerState): string {
 <template>
   <FloatingPanel
     :open="open"
-    title="图层管理"
+    title="图层列表"
     title-id="layer-panel-title"
-    close-label="关闭图层管理"
+    close-label="关闭图层列表"
     close-test-id="layers-close"
     placement="top-right"
     data-testid="layer-panel"
@@ -63,7 +68,6 @@ function swatchColor(layer: ViewerLayerState): string {
 
     <template #actions>
       <Button
-        v-if="activeTab === 'layers'"
         variant="subtle"
         size="sm"
         class="px-1.5 min-w-0 min-h-6"
@@ -73,7 +77,6 @@ function swatchColor(layer: ViewerLayerState): string {
         全显
       </Button>
       <Button
-        v-if="activeTab === 'layers'"
         variant="subtle"
         size="sm"
         class="px-1.5 min-w-0 min-h-6"
@@ -84,47 +87,9 @@ function swatchColor(layer: ViewerLayerState): string {
       </Button>
     </template>
 
-    <!-- Pinned Layers | Xrefs Tabs -->
-    <div
-      class="flex items-center gap-1 px-3 py-1.5 border-b border-border-subtle bg-surface-dim shrink-0"
-      role="tablist"
-      aria-label="图层与外部参照切换"
-    >
-      <button
-        type="button"
-        role="tab"
-        :aria-selected="activeTab === 'layers'"
-        class="flex-1 min-h-6 px-2 rounded-sm border text-meta font-medium cursor-pointer transition-colors duration-150 ease-out"
-        :class="
-          activeTab === 'layers'
-            ? 'bg-focus-accent-surface border-focus-accent-border text-focus-accent'
-            : 'bg-transparent border-transparent text-text-secondary hover:text-foreground'
-        "
-        data-testid="layer-tab-layers"
-        @click="activeTab = 'layers'"
-      >
-        图层 ({{ layers.length }})
-      </button>
-      <button
-        type="button"
-        role="tab"
-        :aria-selected="activeTab === 'xrefs'"
-        class="flex-1 min-h-6 px-2 rounded-sm border text-meta font-medium cursor-pointer transition-colors duration-150 ease-out"
-        :class="
-          activeTab === 'xrefs'
-            ? 'bg-focus-accent-surface border-focus-accent-border text-focus-accent'
-            : 'bg-transparent border-transparent text-text-secondary hover:text-foreground'
-        "
-        data-testid="layer-tab-xrefs"
-        @click="activeTab = 'xrefs'"
-      >
-        外部参照
-      </button>
-    </div>
-
     <!-- Pinned Layer Filter Input -->
     <div
-      v-if="activeTab === 'layers' && layers.length > 0"
+      v-if="layers.length > 0"
       class="px-3 py-2 border-b border-border-subtle shrink-0"
     >
       <div class="relative flex items-center">
@@ -134,17 +99,26 @@ function swatchColor(layer: ViewerLayerState): string {
         />
         <input
           v-model="filterKeyword"
-          type="search"
+          type="text"
           placeholder="筛选图层名称…"
           aria-label="筛选图层名称"
-          class="w-full h-7 pl-7 pr-2 bg-surface border border-border rounded-sm text-meta text-foreground placeholder:text-text-muted outline-none focus:outline-none focus:border-focus-accent-border"
+          class="w-full h-7 pl-7 pr-7 bg-surface border border-border rounded-sm text-meta text-foreground placeholder:text-text-muted outline-none focus:outline-none focus:border-focus-accent-border"
           data-testid="layer-filter-input"
         />
+        <button
+          v-if="filterKeyword.length > 0"
+          type="button"
+          aria-label="清除搜索"
+          class="inline-flex items-center justify-center absolute right-1.5 w-5 h-5 rounded-sm border-0 bg-transparent text-text-muted hover:text-foreground cursor-pointer transition-colors duration-150 ease-out"
+          data-testid="layer-filter-clear"
+          @click="filterKeyword = ''"
+        >
+          <RiCloseCircleLine class="w-[14px] h-[14px]" aria-hidden="true" />
+        </button>
       </div>
     </div>
 
     <ScrollArea class="flex-1 min-h-0 flex flex-col">
-    <template v-if="activeTab === 'layers'">
       <div v-if="layers.length === 0" class="px-3 py-5 text-center text-body text-text-secondary">
         尚未加载图纸图层
       </div>
@@ -191,16 +165,6 @@ function swatchColor(layer: ViewerLayerState): string {
           </li>
         </ul>
       </div>
-    </template>
-
-    <div
-      v-else
-      class="px-4 py-8 text-center flex flex-col items-center gap-1.5"
-      data-testid="layer-xref-empty"
-    >
-      <p class="m-0 text-control font-medium text-foreground">外部参照解析与管理待实现</p>
-      <p class="m-0 text-meta text-text-secondary">需后端 Xref 依赖图与挂载协议支持，当前仅展示主图图层</p>
-    </div>
     </ScrollArea>
   </FloatingPanel>
 </template>

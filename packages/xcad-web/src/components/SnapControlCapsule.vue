@@ -128,15 +128,6 @@ const fullStatusText = computed(() => {
   return `已开启 ${activeModeCount.value} 项`;
 });
 
-const compactStatusText = computed(() => {
-  if (!props.enabled) return '关';
-  if (!hasSelectedModes.value) return '0/7';
-  if (isStandby.value) return '待机';
-  if (soloModeLabel.value) return `仅·${soloModeLabel.value}`;
-  if (isArmedCalm.value) return `就绪 ${activeModeCount.value}/7`;
-  return `${activeModeCount.value}/7`;
-});
-
 const popoverCollisionPadding = computed(() => {
   if (isStandby.value && viewportWidth.value >= 1200) {
     if (props.hasRightPanelOpen) {
@@ -241,27 +232,7 @@ watch(
           aria-hidden="true"
           data-testid="osnap-armed-dot"
         />
-        <span class="max-[819px]:hidden">捕捉</span>
-        <span
-          class="font-mono text-meta tabular-nums max-[1025px]:hidden min-[1025px]:min-w-[8.5ch] text-center"
-          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
-          data-testid="osnap-status-text"
-        >
-          {{ fullStatusText }}
-        </span>
-        <span
-          class="hidden max-[1025px]:inline font-mono text-meta tabular-nums"
-          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
-          data-testid="osnap-status-compact"
-        >
-          {{ compactStatusText }}
-        </span>
-        <span
-          class="font-mono text-meta tabular-nums"
-          :class="showAmberActive ? 'text-focus-accent' : 'text-text-secondary'"
-        >
-          F3
-        </span>
+        <span>捕捉</span>
       </Button>
 
       <template v-if="hasBasePoint">

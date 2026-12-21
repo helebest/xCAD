@@ -145,8 +145,8 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
       'max-h-[min(640px,calc(100dvh-var(--xcad-topbar-offset,60px)-64px))]',
     );
     expect(popover.find('[data-testid="snap-tooltip-switch"]').exists()).toBe(true);
-    expect(popover.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
-    expect(popover.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(true);
+    expect(popover.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(false);
+    expect(popover.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(false);
 
     // Switch ARIA & Slider aria-valuetext
     const endpointSwitch = popover.get('[data-testid="osnap-mode-endpoint"]');
@@ -199,28 +199,24 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
       },
     });
 
-    // Active drawing: compact status uses <=1024px breakpoint (max-[1025px]:) and shows 7/7; full shows 已开启 7 项
+    // Active drawing: simplified 捕捉 button keeps focus tone and exposes live status in aria-label
     const toggleBtn = wrapper.get('[data-testid="btn-osnap-toggle"]');
     expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
-    const fullStatus = wrapper.get('[data-testid="osnap-status-text"]');
-    const compactStatus = wrapper.get('[data-testid="osnap-status-compact"]');
-    expect(fullStatus.text()).toBe('已开启 7 项');
-    expect(fullStatus.classes()).toContain('max-[1025px]:hidden');
-    expect(compactStatus.text()).toBe('7/7');
-    expect(compactStatus.classes()).toContain('max-[1025px]:inline');
+    expect(toggleBtn.text().trim()).toBe('捕捉');
+    expect(toggleBtn.find('[data-testid="osnap-status-text"]').exists()).toBe(false);
+    expect(toggleBtn.find('[data-testid="osnap-status-compact"]').exists()).toBe(false);
+    expect(toggleBtn.attributes('aria-label')).toContain('已开启 7 项');
 
-    // Disabled with active drawing: compact shows 关
+    // Disabled with active drawing
     await wrapper.setProps({ enabled: false });
-    expect(fullStatus.text()).toBe('已关闭');
-    expect(compactStatus.text()).toBe('关');
+    expect(toggleBtn.attributes('aria-label')).toContain('已关闭');
 
     // Empty canvas (!hasActiveDrawing): quiet standby with zero amber focus-accent tone, still pre-toggleable
     await wrapper.setProps({ enabled: true, hasActiveDrawing: false });
     expect(toggleBtn.attributes('data-standby')).toBe('true');
     expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
     expect(toggleBtn.attributes('aria-pressed')).toBe('true');
-    expect(fullStatus.text()).toBe('待机');
-    expect(compactStatus.text()).toBe('待机');
+    expect(toggleBtn.attributes('aria-label')).toContain('待机');
 
     // Opening popover in empty-canvas standby uses full usable viewport height (zero <1200px 236px mail-slot clamp)
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -235,12 +231,11 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(standbyPanel.classes().join(' ')).not.toContain('max-[1199px]:max-h-');
     expect(standbyPanel.find('[data-testid="osnap-standby-hint"]').exists()).toBe(true);
 
-    // Pre-toggling off in standby confirms 已关闭 / 关 visibly while remaining non-amber
+    // Pre-toggling off in standby confirms 已关闭 in aria-label while remaining non-amber
     await wrapper.setProps({ enabled: false, hasActiveDrawing: false });
     expect(toggleBtn.attributes('data-standby')).toBe('true');
     expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
-    expect(fullStatus.text()).toBe('已关闭');
-    expect(compactStatus.text()).toBe('关');
+    expect(toggleBtn.attributes('aria-label')).toContain('已关闭');
 
     await toggleBtn.trigger('click');
     expect(wrapper.emitted('update:enabled')?.[0]).toEqual([true]);
@@ -265,9 +260,10 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(statusCapsule.classes()).toContain('overflow-hidden');
     expect(statusCapsule.classes()).toContain('min-h-[38px]');
     expect(statusCapsule.classes()).toContain('max-[640px]:min-h-[34px]');
-    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('truncate');
+    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="coord-y-readout"]').classes()).toContain('w-[12.5ch]');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
-    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[900px]:hidden');
+    expect(bar.find('[data-testid="snap-kind-slot"]').exists()).toBe(false);
     const barRoot = bar.get('[data-testid="bottom-status-row"]');
     expect(barRoot.classes()).toContain('z-20');
     await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -596,8 +592,7 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(toggleBtn.attributes('data-empty-mask')).toBe('true');
     expect(toggleBtn.attributes('aria-label')).toBe('对象捕捉 (F3)：未选模式');
     expect(capsule.find('[data-testid="osnap-empty-warning-dot"]').exists()).toBe(true);
-    expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('未选模式');
-    expect(capsule.get('[data-testid="osnap-status-compact"]').text()).toBe('0/7');
+    expect(toggleBtn.text().trim()).toBe('捕捉');
     capsule.unmount();
 
     // 1b. Enabled with 0 modes inside SnapSettingsPanel -> shows warning diagnostic + inline 推荐 action + subordinates slider/tooltip
@@ -696,14 +691,11 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     // Zero WASM jargon in visible text or title tooltips
     expect(panel.html()).not.toMatch(/WASM/i);
 
-    // Upcoming capabilities live inside collapsed-by-default <details> with static badges (no opacity-60 double-muting)
-    const disclosure = panel.get('[data-testid="osnap-upcoming-disclosure"]');
-    expect(disclosure.element.tagName).toBe('DETAILS');
-    expect((disclosure.element as HTMLDetailsElement).open).toBe(false);
-    expect(disclosure.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(true);
-    expect(disclosure.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(true);
-    expect(disclosure.html()).not.toContain('opacity-60');
-    expect(disclosure.html()).not.toContain('opacity-65');
+    // Upcoming/unbuilt 待实现 disclosure is completely removed
+    expect(panel.find('[data-testid="osnap-upcoming-disclosure"]').exists()).toBe(false);
+    expect(panel.find('[data-testid="osnap-mode-tangent-disabled"]').exists()).toBe(false);
+    expect(panel.find('[data-testid="snap-polar-tracking-disabled"]').exists()).toBe(false);
+    expect(panel.text()).not.toContain('待实现');
 
     // Standby header & tile icons remain 100% monochrome (zero text-focus-accent amber)
     expect(panel.html()).not.toContain('text-focus-accent');
@@ -909,12 +901,12 @@ describe('OSnap Impeccable Optimization — PR 2 (F4, F5, F6, F7, F8, F12, F14, 
     expect(document.activeElement).toBe(wrapper.get('[data-testid="osnap-mode-midpoint"]').element);
     await wrapper.get('[data-testid="osnap-mode-midpoint"]').trigger('keydown', { key: 's' });
     await nextTick();
-    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('仅·中点');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('仅·中点');
 
     // Switch to 图纸库 and back -> preSoloMask survives in App.vue!
     await wrapper.get('[data-testid="nav-tab-library"]').trigger('click');
     await wrapper.get('[data-testid="nav-tab-workbench"]').trigger('click');
-    expect(wrapper.get('[data-testid="osnap-status-text"]').text()).toContain('仅·中点');
+    expect(wrapper.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('仅·中点');
 
     // Open popover -> 恢复先前 restores 5/7; 清空 -> 撤销清空 restores 5/7
     await wrapper.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -1025,17 +1017,14 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       },
     });
 
-    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[960px]:min-w-[23ch]');
-    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[1180px]:min-w-[25ch]');
-    expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('min-w-[4.5ch]');
-    const slot = bar.get('[data-testid="snap-kind-slot"]');
-    expect(slot.classes()).toContain('min-w-[54px]');
-    expect(slot.text().trim()).toBe('');
+    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="coord-y-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('w-[8.5ch]');
+    expect(bar.find('[data-testid="snap-kind-slot"]').exists()).toBe(false);
     expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
 
     await bar.setProps({ activeSnapLabel: '象限点', activeSnapKind: 'quadrant' });
-    expect(bar.get('[data-testid="snap-kind-badge"]').text()).toBe('象限点');
-    expect(slot.find('svg').exists()).toBe(true);
+    expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
 
     // Base point set/clear announces via polite live region, while F3 OFF takes priority when clearing base simultaneously
     await bar.setProps({ hasSnapBasePoint: true });
@@ -1120,13 +1109,13 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(toggleBtn.attributes('data-armed-calm')).toBe('true');
     expect(toggleBtn.attributes('data-active-tone')).toBeUndefined();
     expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(true);
-    expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('已就绪 5 项');
+    expect(toggleBtn.attributes('aria-label')).toContain('已就绪 5 项');
 
     await capsule.setProps({ pickingActive: true });
     expect(toggleBtn.attributes('data-armed-calm')).toBeUndefined();
     expect(toggleBtn.attributes('data-active-tone')).toBe('focus');
     expect(capsule.find('[data-testid="osnap-armed-dot"]').exists()).toBe(false);
-    expect(capsule.get('[data-testid="osnap-status-text"]').text()).toBe('已开启 5 项');
+    expect(toggleBtn.attributes('aria-label')).toContain('已开启 5 项');
 
     const basePill = capsule.get('[data-testid="btn-osnap-clear-base-pill"]');
     expect(basePill.classes()).toContain('min-h-7');
@@ -1253,7 +1242,7 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       attachTo: document.body,
     });
     await openStubDrawingInApp(appWrap);
-    expect(appWrap.get('[data-testid="osnap-status-text"]').text()).toContain('仅·圆心');
+    expect(appWrap.get('[data-testid="btn-osnap-toggle"]').attributes('aria-label')).toContain('仅·圆心');
 
     await appWrap.get('[data-testid="btn-osnap-settings"]').trigger('click');
     await vi.waitFor(() => {
@@ -1452,19 +1441,18 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
     expect(bar.get('[data-testid="bottom-status-row"]').classes()).toContain(
       'min-[1280px]:max-w-[calc(100vw-432px)]',
     );
-    expect(bar.get('[data-testid="prim-readout"]').classes()).toContain('max-[1400px]:hidden');
-    expect(bar.get('[data-testid="tile-progress-readout"]').classes()).toContain(
-      'max-[1400px]:hidden',
+    expect(bar.get('[data-testid="prim-readout"]').element.parentElement?.className).toContain(
+      'max-[1220px]:hidden',
     );
-    expect(bar.get('[data-testid="coord-readout"]').classes()).toContain('min-[640px]:min-w-[14ch]');
-    expect(bar.get('[data-testid="layout-readout"]').classes()).toContain('max-[1024px]:hidden');
-    // Reserved fixed-width compact snap icon slot on 480-900px (0px jitter when snap hits)
-    const mobileSlot = bar.get('[data-testid="snap-kind-mobile-slot"]');
-    expect(mobileSlot.classes()).toContain('min-[480px]:max-[900px]:inline-flex');
-    expect(mobileSlot.classes()).toContain('w-3.5');
-    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(false);
+    expect(
+      bar.get('[data-testid="tile-progress-readout"]').element.parentElement?.className,
+    ).toContain('max-[1380px]:hidden');
+    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="layout-slot"]').html()).toContain('w-[76px]');
+    expect(bar.find('[data-testid="snap-kind-mobile-slot"]').exists()).toBe(false);
+    expect(bar.find('[data-testid="measure-space-badge"]').exists()).toBe(false);
     await bar.setProps({ activeSnapKind: 'endpoint', activeSnapLabel: '端点' });
-    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(true);
+    expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
     bar.unmount();
 
     // 2b. SnapSettingsPanel single-column grid matches window.innerWidth < 360 (max-[360px]) and renders formatted basePointText

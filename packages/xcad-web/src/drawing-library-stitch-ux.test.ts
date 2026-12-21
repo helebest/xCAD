@@ -252,7 +252,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(themeOnlyWrap.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
       expect(themeOnlyWrap.find('[data-testid="theme-option-light"]').exists()).toBe(true);
       expect(themeOnlyWrap.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
-      expect(themeOnlyWrap.find('[data-testid="theme-option-system"]').exists()).toBe(true);
+      expect(themeOnlyWrap.find('[data-testid="theme-option-system"]').exists()).toBe(false);
       expect(themeOnlyWrap.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
       expect(themeOnlyWrap.find('[data-testid="toggle-watermark"]').exists()).toBe(false);
       expect(themeOnlyWrap.find('[data-testid="diagnostics-disclosure"]').exists()).toBe(false);
@@ -321,21 +321,21 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         });
         const healthCallsAfterMount = healthCalls;
 
-        // Topbar right zone renders btn-add-drawing, btn-display-settings, reviewer-identity-capsule in order
+        // Topbar right zone renders btn-add-drawing, btn-display-settings (设置), reviewer-identity-capsule in order
         const settingsBtn = wrapper.get('[data-testid="btn-display-settings"]');
-        expect(settingsBtn.text()).toContain('显示设置');
+        expect(settingsBtn.text()).toContain('设置');
         expect(settingsBtn.attributes('title')).toBeUndefined();
-        expect(settingsBtn.attributes('aria-label')).toBe('显示设置');
+        expect(settingsBtn.attributes('aria-label')).toBe('设置');
         expect(settingsBtn.attributes('aria-expanded')).toBe('false');
 
-        // Click 显示设置 in library -> opens theme-only panel without calling refreshDiagnostics
+        // Click 设置 in library -> opens theme-only panel without calling refreshDiagnostics
         await settingsBtn.trigger('click');
         expect(settingsBtn.attributes('aria-expanded')).toBe('true');
         expect(wrapper.find('[data-testid="display-settings-panel"]').exists()).toBe(true);
         expect(wrapper.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
         expect(wrapper.find('[data-testid="theme-option-light"]').exists()).toBe(true);
         expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
-        expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(false);
@@ -363,7 +363,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
         expect(wrapper.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
         expect(wrapper.find('[data-testid="theme-option-light"]').exists()).toBe(true);
         expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
-        expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(false);
         expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(false);
@@ -932,7 +932,7 @@ describe('Phase 2 — Drawing Library Stitch v2.0.0 UX & Default Entry Routing',
       expect(wrapper.find('[data-testid="theme-option-dark"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="theme-option-light"]').exists()).toBe(true);
       expect(wrapper.find('[data-testid="theme-option-gray"]').exists()).toBe(true);
-      expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(true);
+      expect(wrapper.find('[data-testid="theme-option-system"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="toggle-lineweight"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="toggle-show-text"]').exists()).toBe(false);
       expect(wrapper.find('[data-testid="toggle-show-minimap"]').exists()).toBe(false);
