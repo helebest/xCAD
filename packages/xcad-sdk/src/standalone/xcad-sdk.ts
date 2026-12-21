@@ -10,7 +10,7 @@ import { XCadViewer } from '../viewer.js';
 import {
   XCadAnnotationsEngine,
   applyMarkupThemeVars,
-  isStageActiveForDoc,
+  hasSdkKeyboardOwnership,
 } from './annotations-engine.js';
 import { XCadSdkHud } from './hud.js';
 import { getSdkStrings, type XCadSdkStrings } from './i18n.js';
@@ -432,7 +432,12 @@ export class XCadSDK {
       }
     };
     this._handleKeyDown = (ev) => {
-      if (this._disposed || ev.key !== 'F3' || ev.repeat || !isStageActiveForDoc(stageEl, ev.target)) {
+      if (
+        this._disposed ||
+        ev.key !== 'F3' ||
+        ev.repeat ||
+        !hasSdkKeyboardOwnership(stageEl, ev.target)
+      ) {
         return;
       }
       const target = ev.target as { tagName?: string; type?: string; isContentEditable?: boolean } | null;
@@ -675,14 +680,13 @@ export class XCadSDK {
 
   private _measureTitles() {
     const s = this._strings;
-    const en = this._options.language === 'en';
     return {
-      len: en ? s.measureLength : '长度',
-      area: en ? s.measureArea : '面积',
-      perim: en ? 'P' : '周长',
-      coord: en ? s.measureCoord : '坐标',
-      ang: en ? s.measureAngle : '角度',
-      supp: en ? 'Supp' : '补角',
+      len: s.mTitleLen,
+      area: s.mTitleArea,
+      perim: s.mTitlePerim,
+      coord: s.mTitleCoord,
+      ang: s.mTitleAngle,
+      supp: s.mTitleSupp,
       arc: s.measureArcLength,
       chord: s.measureArcChord,
     };
@@ -733,6 +737,7 @@ export class XCadSDK {
         ...(subLabel ? { subLabel } : {}),
         ...(arcCurve ? { arcCurve } : {}),
       });
+      this._redrawOverlay();
       this._emitMeasureResult({ kind, value, formatted, unit, detail });
     };
 
@@ -749,7 +754,6 @@ export class XCadSDK {
         undefined,
         [pt],
       );
-      this._redrawOverlay();
       return;
     }
 
@@ -801,26 +805,29 @@ export class XCadSDK {
             '',
             arcCurve,
           );
-          this._redrawOverlay();
           return;
         }
       }
       this._measurePoints.push(pt);
       if (this._measurePoints.length < 3) {
         this._hud.setMeasureArcStep(this._measurePoints.length);
+        this._redrawOverlay();
       } else {
-        const [p0, p1, p2] = this._measurePoints as [
+        const completedPts = [...this._measurePoints] as [
           { x: number; y: number },
           { x: number; y: number },
           { x: number; y: number },
         ];
+        this._measurePoints = [];
+        this._measureCursor = null;
+        this._hud.setMeasureArcStep(0);
+        const [p0, p1, p2] = completedPts;
         // Measure via viewer.measureDirectedArcFrom3PointsWorld so scaled paper viewports report true lengths.
         const measured = this._viewer.measureDirectedArcFrom3PointsWorld(p0, p1, p2);
         const arcLen = measured.rawArcLength * scale;
         const radius = measured.rawRadius * scale;
         const chord = measured.rawChordLength * scale;
         const isCollinear = !Number.isFinite(radius) || radius === 0;
-        this._hud.setMeasureArcStep(0);
         recordMeasure(
           'arc',
           arcLen,
@@ -835,24 +842,24 @@ export class XCadSDK {
           isCollinear
             ? `${t.chord} ${fmt(chord)} · ${fmt(measured.centralAngleDeg)}°`
             : `R ${fmt(radius)} · ${t.chord} ${fmt(chord)} · ${fmt(measured.centralAngleDeg)}°`,
-          [...this._measurePoints],
+          completedPts,
           '',
           sampleLayoutArcCurve(p0, p1, p2),
         );
-        this._measurePoints = [];
-        this._measureCursor = null;
       }
-      this._redrawOverlay();
       return;
     }
 
     if (this._measureTool === 'length') {
       this._measurePoints.push(pt);
       if (this._measurePoints.length === 2) {
-        const res = this._viewer.measureLengthBetweenWorld(
-          this._measurePoints[0]!,
-          this._measurePoints[1]!,
-        );
+        const completedPts = [...this._measurePoints] as [
+          { x: number; y: number },
+          { x: number; y: number },
+        ];
+        this._measurePoints = [];
+        this._measureCursor = null;
+        const res = this._viewer.measureLengthBetweenWorld(completedPts[0], completedPts[1]);
         const val = res.rawLength * scale;
         const dx = res.rawDx * scale;
         const dy = res.rawDy * scale;
@@ -863,9 +870,9 @@ export class XCadSDK {
           { dx, dy, angleDeg: res.angleDeg },
           `${t.len} ${fmt(val)}`,
           `ΔX ${fmt(dx)} · ΔY ${fmt(dy)} · ${fmt(res.angleDeg)}°`,
+          completedPts,
         );
-        this._measurePoints = [];
-        this._measureCursor = null;
+        return;
       }
       this._redrawOverlay();
       return;
@@ -874,10 +881,17 @@ export class XCadSDK {
     if (this._measureTool === 'angle') {
       this._measurePoints.push(pt);
       if (this._measurePoints.length === 3) {
+        const completedPts = [...this._measurePoints] as [
+          { x: number; y: number },
+          { x: number; y: number },
+          { x: number; y: number },
+        ];
+        this._measurePoints = [];
+        this._measureCursor = null;
         const res = this._viewer.measureAngleFromPointsWorld(
-          this._measurePoints[0]!,
-          this._measurePoints[1]!,
-          this._measurePoints[2]!,
+          completedPts[0],
+          completedPts[1],
+          completedPts[2],
         );
         recordMeasure(
           'angle',
@@ -886,11 +900,10 @@ export class XCadSDK {
           { supplementaryDeg: res.supplementaryDeg },
           `${t.ang} ${fmt(res.angleDeg)}°`,
           `${t.supp} ${fmt(res.supplementaryDeg)}°`,
-          [...this._measurePoints],
+          completedPts,
           '°',
         );
-        this._measurePoints = [];
-        this._measureCursor = null;
+        return;
       }
       this._redrawOverlay();
       return;
@@ -906,7 +919,10 @@ export class XCadSDK {
     if (this._disposed || this._measureTool !== 'area' || this._measurePoints.length < 3) return;
     ev.preventDefault();
     ev.stopImmediatePropagation?.();
-    const res = this._viewer.measurePolygonAreaWorld(this._measurePoints);
+    const completedPts = [...this._measurePoints];
+    this._measurePoints = [];
+    this._measureCursor = null;
+    const res = this._viewer.measurePolygonAreaWorld(completedPts);
     if (res) {
       const t = this._measureTitles();
       const scale = this._measureProportion;
@@ -915,11 +931,12 @@ export class XCadSDK {
       const perimVal = res.rawPerimeter * scale;
       const formatted = `A=${fmt(areaVal)}`;
       this._measureShapes.push({
-        points: [...this._measurePoints],
+        points: completedPts,
         label: `${t.area} ${fmt(areaVal)}`,
         subLabel: `${t.perim} ${fmt(perimVal)}`,
         closed: true,
       });
+      this._redrawOverlay();
       this._emitMeasureResult({
         kind: 'area',
         value: areaVal,
@@ -927,9 +944,8 @@ export class XCadSDK {
         unit: '',
         detail: { perimeter: perimVal },
       });
+      return;
     }
-    this._measurePoints = [];
-    this._measureCursor = null;
     this._redrawOverlay();
   }
 

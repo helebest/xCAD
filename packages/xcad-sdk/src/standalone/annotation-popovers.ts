@@ -80,7 +80,10 @@ function measureInlineTextMetrics(
     if (lineWidth > maxWidth) maxWidth = Math.ceil(lineWidth);
   }
   const padX = borderStyle === 'no-border' ? 28 : 34;
-  const widthPx = Math.min(Math.max(220, stageWidth - 120), Math.max(120, maxWidth + padX));
+  const availW = Math.max(40, stageWidth - 24);
+  const maxEditorW = Math.min(availW, Math.max(Math.min(220, availW), stageWidth - 120));
+  const minEditorW = Math.min(120, maxEditorW);
+  const widthPx = Math.min(maxEditorW, Math.max(minEditorW, maxWidth + padX));
   const lineCount = Math.max(1, lines.length);
   const heightPx = lineCount * Math.max(18, Math.round(fontPx * 1.35)) + 12;
   return { widthPx, heightPx, lineCount };
@@ -177,6 +180,13 @@ export function buildStampGrid(
   return grid;
 }
 
+export interface InlineEditorLayout {
+  widthPx: number;
+  heightPx: number;
+  leftPx: number;
+  topPx: number;
+}
+
 export interface InlineTextEditorOptions {
   kind: 'text' | 'leader' | 'review';
   anchorPx: [number, number];
@@ -186,8 +196,8 @@ export interface InlineTextEditorOptions {
   colorHex: string;
   borderStyle: MarkupTextBorderStyle;
   fontPx?: number;
-  onChange?: (text: string, boxPx: { widthPx: number; heightPx: number }) => void;
-  onConfirm: (text: string, boxPx: { widthPx: number; heightPx: number }) => void;
+  onChange?: (text: string, boxPx: InlineEditorLayout) => void;
+  onConfirm: (text: string, boxPx: InlineEditorLayout) => void;
   onCancel: () => void;
 }
 
@@ -196,10 +206,10 @@ function layoutInlineEditor(
   wrapEl: HTMLDivElement,
   textareaEl: HTMLTextAreaElement,
   opts: InlineTextEditorOptions,
-): { widthPx: number; heightPx: number } {
+): InlineEditorLayout {
   const fontPx = Math.max(12, Math.min(28, Math.round(opts.fontPx ?? 14)));
-  const stageW = Math.max(320, stageEl.clientWidth || 800);
-  const stageH = Math.max(240, stageEl.clientHeight || 600);
+  const stageW = stageEl.clientWidth > 0 ? stageEl.clientWidth : 800;
+  const stageH = stageEl.clientHeight > 0 ? stageEl.clientHeight : 600;
   const metrics = measureInlineTextMetrics(
     textareaEl.value,
     opts.placeholder,
@@ -207,6 +217,8 @@ function layoutInlineEditor(
     opts.borderStyle,
     stageW,
   );
+  const availH = Math.max(24, stageH - 24);
+  const effHeightPx = Math.min(availH, metrics.heightPx);
   wrapEl.setAttribute('data-border-style', opts.borderStyle);
   textareaEl.setAttribute('data-border-style', opts.borderStyle);
   textareaEl.setAttribute('rows', String(metrics.lineCount));
@@ -221,26 +233,30 @@ function layoutInlineEditor(
   }
   if (typeof textareaEl.scrollHeight === 'number' && textareaEl.scrollHeight > 0) {
     textareaEl.style.height = 'auto';
-    textareaEl.style.height = `${Math.max(metrics.heightPx, textareaEl.scrollHeight)}px`;
+    textareaEl.style.height = `${Math.min(availH, Math.max(effHeightPx, textareaEl.scrollHeight))}px`;
   } else {
-    textareaEl.style.height = `${metrics.heightPx}px`;
+    textareaEl.style.height = `${effHeightPx}px`;
   }
   const [anchorX, anchorY] = opts.anchorPx;
+  const padX = Math.min(12, Math.max(2, Math.floor((stageW - metrics.widthPx) * 0.5)));
+  const padY = Math.min(12, Math.max(2, Math.floor((stageH - effHeightPx) * 0.5)));
   const halfW = metrics.widthPx * 0.5;
-  const halfH = metrics.heightPx * 0.5;
+  const halfH = effHeightPx * 0.5;
   const align = opts.align;
   const leftPx =
     align === 'center'
-      ? clamp(anchorX, 12 + halfW, stageW - 12 - halfW)
+      ? clamp(anchorX, padX + halfW, stageW - padX - halfW)
       : align === 'right'
-        ? clamp(anchorX - 4, 12 + metrics.widthPx, stageW - 12)
-        : clamp(align === 'left' ? anchorX + 4 : anchorX, 12, stageW - 12 - metrics.widthPx);
+        ? clamp(anchorX - 4, padX + metrics.widthPx, stageW - padX)
+        : clamp(align === 'left' ? anchorX + 4 : anchorX, padX, stageW - padX - metrics.widthPx);
   const topPx =
     align === 'top-left'
-      ? clamp(anchorY, 12, stageH - 12 - metrics.heightPx)
-      : clamp(anchorY, 12 + halfH, stageH - 12 - halfH);
-  wrapEl.style.left = `${Math.round(leftPx)}px`;
-  wrapEl.style.top = `${Math.round(topPx)}px`;
+      ? clamp(anchorY, padY, stageH - padY - effHeightPx)
+      : clamp(anchorY, padY + halfH, stageH - padY - halfH);
+  const roundedLeft = Math.round(leftPx);
+  const roundedTop = Math.round(topPx);
+  wrapEl.style.left = `${roundedLeft}px`;
+  wrapEl.style.top = `${roundedTop}px`;
   wrapEl.style.transform =
     align === 'center'
       ? 'translate(-50%,-50%)'
@@ -249,7 +265,12 @@ function layoutInlineEditor(
         : align === 'right'
           ? 'translate(-100%,-50%)'
           : 'none';
-  return { widthPx: metrics.widthPx, heightPx: metrics.heightPx };
+  return {
+    widthPx: metrics.widthPx,
+    heightPx: effHeightPx,
+    leftPx: roundedLeft,
+    topPx: roundedTop,
+  };
 }
 
 /** Manages in-place frameless text editors, stamp/photo pickers, selection capsules, and photo lightbox. */
@@ -261,6 +282,7 @@ export class XCadAnnotationPopovers {
   private _inlineWrapEl: HTMLDivElement | null = null;
   private _inlineTextareaEl: HTMLTextAreaElement | null = null;
   private _inlineOpts: InlineTextEditorOptions | null = null;
+  private _activeCancel: (() => void) | null = null;
   private _capsuleEl: HTMLDivElement | null = null;
   private _lightboxEl: HTMLDivElement | null = null;
 
@@ -289,6 +311,15 @@ export class XCadAnnotationPopovers {
     this._inlineWrapEl = null;
     this._inlineTextareaEl = null;
     this._inlineOpts = null;
+    this._activeCancel = null;
+  }
+
+  cancelOpenCard(): boolean {
+    const cancelFn = this._activeCancel;
+    if (!cancelFn) return false;
+    this.closeCard();
+    cancelFn();
+    return true;
   }
 
   hideCapsule(): void {
@@ -360,7 +391,7 @@ export class XCadAnnotationPopovers {
     this._capsuleEl = capsule;
   }
 
-  openInlineTextEditor(opts: InlineTextEditorOptions): { widthPx: number; heightPx: number } {
+  openInlineTextEditor(opts: InlineTextEditorOptions): InlineEditorLayout {
     this.closeCard();
     const wrap = createEl(this._doc, 'div', 'xcad-sdk-inline-editor', undefined, {
       'data-xcad-inline-editor': opts.kind,
@@ -401,6 +432,7 @@ export class XCadAnnotationPopovers {
     this._inlineWrapEl = wrap;
     this._inlineTextareaEl = textarea;
     this._inlineOpts = opts;
+    this._activeCancel = opts.onCancel;
     this._stageEl.appendChild(wrap);
     const initialBox = syncLayout();
     textarea.focus?.();
@@ -411,7 +443,7 @@ export class XCadAnnotationPopovers {
     anchorPx?: [number, number];
     colorHex?: string;
     borderStyle?: MarkupTextBorderStyle;
-  }): { widthPx: number; heightPx: number } | null {
+  }): InlineEditorLayout | null {
     if (!this._inlineWrapEl || !this._inlineTextareaEl || !this._inlineOpts) return null;
     if (update.anchorPx) this._inlineOpts.anchorPx = update.anchorPx;
     if (update.colorHex) this._inlineOpts.colorHex = update.colorHex;
@@ -472,6 +504,7 @@ export class XCadAnnotationPopovers {
     );
     this._stageEl.appendChild(card);
     this._cardEl = card;
+    this._activeCancel = opts.onCancel;
   }
 
   openPhotoPinPicker(opts: {
@@ -482,6 +515,7 @@ export class XCadAnnotationPopovers {
     const doc = this._doc;
     const s = this._strings;
     const card = this._openCard('photo-pin', opts.anchorPx, 220, s.annPhotoTitle);
+    this._activeCancel = opts.onCancel;
     const picked: XCadAnnotationAttachment[] = [];
     const thumbGrid = createEl(doc, 'div', 'xcad-sdk-photo-grid');
     let pendingReads = 0;

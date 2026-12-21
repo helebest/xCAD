@@ -21,7 +21,6 @@ export interface XCadSdkStrings {
   measureAngle: string;
   measureProportion: string;
   measureProportionApply: string;
-  measureClear: string;
   measureHints: Readonly<{
     length: string;
     area: string;
@@ -30,14 +29,10 @@ export interface XCadSdkStrings {
     angle: string;
     setProportion: string;
   }>;
-  measureArcStep0: string;
   measureArcStep1: string;
   measureArcStep2: string;
-  measureArcRadius: string;
-  measureArcAngle: string;
   measureArcLength: string;
   measureArcChord: string;
-  measureArcDone: string;
   annotationsToggle: string;
   annHide: string;
   annShow: string;
@@ -86,6 +81,12 @@ export interface XCadSdkStrings {
   savedScreenshot: string;
   snapOn: string;
   snapOff: string;
+  mTitleLen: string;
+  mTitleArea: string;
+  mTitlePerim: string;
+  mTitleCoord: string;
+  mTitleAngle: string;
+  mTitleSupp: string;
   snapKinds: Readonly<Record<string, string>>;
 }
 
@@ -113,15 +114,10 @@ const FLAT_STRINGS: Readonly<Record<string, BilingualPair>> = {
   measureAngle: ['Angle', '测量角度'],
   measureProportion: ['Scale', '设置比例'],
   measureProportionApply: ['Apply', '应用'],
-  measureClear: ['Clear', '清空'],
-  measureArcStep0: ['Pick arc start', '指定圆弧起点'],
   measureArcStep1: ['Pick arc end', '指定圆弧端点'],
   measureArcStep2: ['Pick point on arc', '指定圆弧上一点'],
-  measureArcRadius: ['Radius', '半径'],
-  measureArcAngle: ['Angle', '总角度'],
   measureArcLength: ['Arc', '弧长'],
   measureArcChord: ['Chord', '弦长'],
-  measureArcDone: ['Done', '完成'],
   annotationsToggle: ['Show markups', '显隐批注'],
   annHide: ['Hide', '隐藏'],
   annShow: ['Show', '显示'],
@@ -165,6 +161,12 @@ const FLAT_STRINGS: Readonly<Record<string, BilingualPair>> = {
   savedScreenshot: ['Exported PNG', '已导出 PNG'],
   snapOn: ['Object snap ON (F3)', '对象捕捉已开启 (F3)'],
   snapOff: ['Object snap OFF (F3)', '对象捕捉已关闭 (F3)'],
+  mTitleLen: ['Length', '长度'],
+  mTitleArea: ['Area', '面积'],
+  mTitlePerim: ['P', '周长'],
+  mTitleCoord: ['Coord', '坐标'],
+  mTitleAngle: ['Angle', '角度'],
+  mTitleSupp: ['Supp', '补角'],
 };
 
 const NESTED_STRINGS: Readonly<Record<string, Readonly<Record<string, BilingualPair>>>> = {
@@ -248,14 +250,17 @@ const NESTED_STRINGS: Readonly<Record<string, Readonly<Record<string, BilingualP
   },
 };
 
-const SIMPLIFIED_CHARS = '图测注观浅护关闭长积标设应圆点显隐确删详输审见线说区边样现场选宽颜导纸无书暂层筛两顶双读云椭绿蓝对绘头画继连';
-const TRADITIONAL_CHARS = '圖測註觀淺護關閉長積標設應圓點顯隱確刪詳輸審見線說區邊樣現場選寬顏導紙無書暫層篩兩頂雙讀雲橢綠藍對繪頭畫繼連';
+const SIMPLIFIED_CHARS =
+  '图测注观浅护关闭长积标设应圆点显隐确删详输审见线说区边样现场选宽颜导纸无书暂层筛两顶双读云椭绿蓝对绘头画继连换径总结签视称载开启补击坐与划红黄动制认续钉后择荧笔';
+const TRADITIONAL_CHARS =
+  '圖測註觀淺護關閉長積標設應圓點顯隱確刪詳輸審見線說區邊樣現場選寬顏導紙無書暫層篩兩頂雙讀雲橢綠藍對繪頭畫繼連換徑總結籤視稱載開啟補擊座與劃紅黃動製認續釘後擇螢筆';
 const ZH_TW_OVERRIDES: Readonly<Record<string, string>> = {
   fullscreen: '全螢幕',
   layerListTitle: '圖層清單',
   layout: '配置',
   layoutListTitle: '配置清單',
   layoutEmpty: '尚無配置',
+  loading: '正在載入圖紙…',
   print: '列印',
 };
 

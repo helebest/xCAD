@@ -104,57 +104,6 @@ function minifyCssRuleLine(body) {
     .trim();
 }
 
-/**
- * Fast O(N) lossless build-time repeated-substring packer for large static text blobs (CSS / SVG paths)
- * inside the single-file UMD bundle so source files stay 100% human-readable.
- */
-function buildTimePackExpression(plainText, maxTokens, keyList) {
-  let packed = plainText;
-  const dict = [];
-  const keys = [];
-  const candidateLens = [32, 26, 22, 18, 15, 14, 12, 10, 8, 6, 5, 4];
-  for (const key of keyList) {
-    if (dict.length >= maxTokens) break;
-    if (packed.includes(key)) continue;
-    let bestSub = '';
-    let bestSave = 0;
-    const keyLen = key.length;
-    for (const len of candidateLens) {
-      if (len <= keyLen + 1 || len > packed.length) continue;
-      const counts = new Map();
-      for (let i = 0; i + len <= packed.length; i += 1) {
-        const sub = packed.slice(i, i + len);
-        if (sub.includes('\t') || sub.includes('\n') || sub.includes('|')) continue;
-        counts.set(sub, (counts.get(sub) ?? 0) + 1);
-      }
-      for (const [sub, approxCount] of counts) {
-        if (approxCount < 3) continue;
-        const maxPossibleSave = approxCount * (len - keyLen) - (len + keyLen + 3);
-        if (maxPossibleSave <= bestSave) continue;
-        // Exact non-overlapping count
-        let count = 0;
-        let pos = 0;
-        while ((pos = packed.indexOf(sub, pos)) !== -1) {
-          count += 1;
-          pos += len;
-        }
-        const save = count * (len - keyLen) - (len + keyLen + 3);
-        if (save > bestSave && save >= 16) {
-          bestSave = save;
-          bestSub = sub;
-        }
-      }
-    }
-    if (!bestSub) break;
-    packed = packed.split(bestSub).join(key);
-    dict.push(bestSub);
-    keys.push(key);
-  }
-  const singleOnly = keys.every((k) => k.length === 1);
-  const kInit = singleOnly ? JSON.stringify(keys.join('')) : `${JSON.stringify(keys.join('\t'))}.split('\\t')`;
-  return `(() => { let s = ${JSON.stringify(packed)}; const d = ${JSON.stringify(dict.join('\t'))}.split('\\t'); const k = ${kInit}; for (let i = d.length - 1; i >= 0; i -= 1) s = s.split(k[i]).join(d[i]); return s; })()`;
-}
-
 function prefixSafePrivateMembers(tsSource) {
   const privateNames = new Set();
   const declRe = /^\s*private\s+(?:readonly\s+|async\s+)*([a-z][A-Za-z0-9_]*)\b/gm;
@@ -191,7 +140,10 @@ function createStripWasmImportMetaPlugin() {
     name: 'xcad-strip-wasm-import-meta',
     setup(build) {
       build.onLoad(
-        { filter: /[\\/]xcad-sdk[\\/]src[\\/](?:viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader)\.ts$/ },
+        {
+          filter:
+            /[\\/]xcad-sdk[\\/]src[\\/](?:viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader|measurement|compare-overlay|camera|ucs-icon|resource-pool|watermark|embed-bridge|markup[\\/]manager|collab[\\/]collab-client|standalone[\\/](?:hud|annotation-popovers|annotations-engine|xcad-sdk|tips))\.ts$/,
+        },
         async (args) => {
           const raw = await fs.promises.readFile(args.path, 'utf8');
           return { contents: prefixSafePrivateMembers(raw), loader: 'ts' };
@@ -221,14 +173,9 @@ function createStripWasmImportMetaPlugin() {
         );
         if (!rules.length) return { contents: raw, loader: 'ts' };
         const css = rules.join('\n');
-        const cssKeys = [
-          ...'!#%+/<>?@ABDEFGHIJKLMOQRSTUVWXYZ^_`'.split(''),
-          ...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJ'.split('').map((c) => `~${c}`),
-        ];
-        const expr = buildTimePackExpression(css, 64, cssKeys);
         const patched = raw.replace(
           /export const XCAD_SDK_SCOPED_CSS = \[[\s\S]*?\]\.join\('\\n'\);/,
-          () => `export const XCAD_SDK_SCOPED_CSS = ${expr};`,
+          () => `export const XCAD_SDK_SCOPED_CSS = ${JSON.stringify(css)};`,
         );
         return { contents: patched, loader: 'ts' };
       });
@@ -243,12 +190,7 @@ function createStripWasmImportMetaPlugin() {
           paths.push(JSON.parse(m[2]));
         }
         if (!names.length) return { contents: raw, loader: 'ts' };
-        const expr = buildTimePackExpression(
-          paths.join('|'),
-          24,
-          '!#%*+/:;<=>?ABDFGIJKNOPQRTUWXYZ[]^_bdefgijknopq'.split(''),
-        );
-        const replacement = `export const REMIX_ICON_PATHS = (() => { const ks = ${JSON.stringify(names.join('|'))}.split('|'); const vs = (${expr}).split('|'); const out: Record<string, string> = {}; for (let i = 0; i < ks.length; i += 1) out[ks[i]!] = vs[i]!; return out as Readonly<Record<string, string>>; })();`;
+        const replacement = `export const REMIX_ICON_PATHS = (() => { const ks = ${JSON.stringify(names.join('|'))}.split('|'); const vs = ${JSON.stringify(paths.join('|'))}.split('|'); const out: Record<string, string> = {}; for (let i = 0; i < ks.length; i += 1) out[ks[i]!] = vs[i]!; return out as Readonly<Record<string, string>>; })();`;
         const patched = raw
           .replace(/export const REMIX_ICON_PATHS = \{[\s\S]*?\} as const;/, () => replacement)
           .replace(/export type RemixIconName = keyof typeof REMIX_ICON_PATHS;/, () => 'export type RemixIconName = string;');

@@ -95,7 +95,7 @@ export const XCAD_SDK_SCOPED_CSS = [
   `${P}done-btn { display:inline-flex; align-items:center; justify-content:center; gap:5px; width:100%; height:30px; padding:0 10px; border-radius:6px; border:1px solid var(--bd); background:var(--sd); color:var(--ok); font-size:12px; font-weight:500; cursor:pointer }`,
   `${P}done-btn:hover { background:var(--sh); border-color:var(--ol) }`,
   `${P}done-btn svg { width:14px; height:14px; fill:currentColor }`,
-  `${P}stamp-popover { left:322px; z-index:27; width:260px; max-width:calc(100% - 338px) }`,
+  `${P}stamp-popover { left:min(322px,max(12px,calc(100% - 272px))); z-index:29; width:260px; max-width:calc(100% - 24px) }`,
   `${P}stamp-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; padding:10px }`,
   `${P}stamp-card { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:4px; padding:8px 4px; font-size:11px }`,
   `${P}stamp-card.is-active { background:var(--fs); border-color:var(--fb); color:var(--fg); font-weight:500 }`,

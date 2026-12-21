@@ -351,10 +351,7 @@
       });
 
       function rebuildActiveSdk() {
-        if (AUTO_RENDER_LATEST) {
-        chkAllowModify.checked = true;
-      }
-      initSdk();
+        initSdk();
         if (activeLayoutUrl && activeFileId) {
           void renderFileUrl(activeLayoutUrl, { fileId: activeFileId });
         }

@@ -1547,6 +1547,22 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       expect(fillTextYs).toHaveLength(5);
       expect(fillTextYs[0]).toBeCloseTo(tlScreen.y + 14, 2);
       expect(fillTextYs[4]).toBeCloseTo(tlScreen.y + 14 + 4 * 17, 2);
+
+      // 3. Document-level Escape while Stage 3 review editor is open (even after focus moved outside textarea)
+      // routes through the active flow's cancel callback -> steps back to Stage 2 preserving region!
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      env.canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 92, clientX: s0.x, clientY: s0.y });
+      env.canvas.dispatchEvent('pointermove', { pointerId: 92, clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 92, clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('click', { clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).not.toBeNull();
+      // Dispatch Escape at document level (simulating focus on color swatch button outside textarea)
+      env.doc.dispatchKey('Escape', env.stage);
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).toBeNull();
+      // Next single click immediately re-enters Stage 3 because Stage 1 region was preserved in Stage 2!
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).not.toBeNull();
     } finally {
       env.cleanup();
     }

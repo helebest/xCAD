@@ -13,7 +13,11 @@ import {
   type StampPresetId,
 } from '../markup/types.js';
 import type { XCadViewer } from '../viewer.js';
-import { DEFAULT_SDK_STAMP_CATALOG, XCadAnnotationPopovers } from './annotation-popovers.js';
+import {
+  DEFAULT_SDK_STAMP_CATALOG,
+  XCadAnnotationPopovers,
+  type InlineEditorLayout,
+} from './annotation-popovers.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type {
   XCadAnnotationAttachment,
@@ -57,9 +61,51 @@ export function applyMarkupThemeVars(stageEl: HTMLElement, mode: XCadBackgroundM
   }
 }
 
+function isTargetInsideNode(root: unknown, target: unknown): boolean {
+  let cur: unknown = target;
+  while (cur && typeof cur === 'object') {
+    if (cur === root) return true;
+    cur = (cur as { parentNode?: unknown }).parentNode;
+  }
+  return false;
+}
+
 export function markActiveSdkStage(stageEl: HTMLElement): void {
   const doc = getOwnerDoc(stageEl);
   if (doc) activeStageByDoc.set(doc, stageEl);
+}
+
+export function releaseSdkStageIfOutside(stageEl: HTMLElement, evTarget?: EventTarget | null): void {
+  if (!evTarget || isTargetInsideNode(stageEl, evTarget)) return;
+  const doc = getOwnerDoc(stageEl);
+  if (doc && activeStageByDoc.get(doc) === stageEl) {
+    activeStageByDoc.delete(doc);
+  }
+}
+
+export function hasSdkKeyboardOwnership(stageEl: HTMLElement, evTarget?: EventTarget | null): boolean {
+  if (evTarget && isTargetInsideNode(stageEl, evTarget)) return true;
+  const doc = getOwnerDoc(stageEl);
+  if (!doc || activeStageByDoc.get(doc) !== stageEl) return false;
+  const activeEl = (doc as { activeElement?: unknown }).activeElement;
+  if (
+    activeEl &&
+    activeEl !== (doc as { body?: unknown }).body &&
+    activeEl !== (doc as { documentElement?: unknown }).documentElement &&
+    !isTargetInsideNode(stageEl, activeEl)
+  ) {
+    return false;
+  }
+  if (
+    evTarget &&
+    evTarget !== doc &&
+    evTarget !== (doc as { body?: unknown }).body &&
+    evTarget !== (doc as { documentElement?: unknown }).documentElement &&
+    !isTargetInsideNode(stageEl, evTarget)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 export function isStageActiveForDoc(stageEl: HTMLElement, evTarget?: EventTarget | null): boolean {
@@ -578,6 +624,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private readonly _canvasEvents: ReadonlyArray<[string, EventListener]>;
   private readonly _handleActivateStage: () => void;
+  private readonly _handleDocInteract: (ev: Event) => void;
   private readonly _handleKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(deps: AnnotationsEngineDeps) {
@@ -589,6 +636,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this.photoPinHooks = {};
 
     this._handleActivateStage = () => markActiveSdkStage(deps._stageEl);
+    this._handleDocInteract = (ev) => releaseSdkStageIfOutside(deps._stageEl, ev.target);
     this._handleKeyDown = (ev) => this._onKeyDown(ev);
     this._canvasEvents = [
       ['pointerdown', (e) => this._onPointerDown(e as PointerEvent)],
@@ -616,7 +664,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     for (const [eventName, handler] of this._canvasEvents) {
       canvasEl[method](eventName, handler, captureOpts);
     }
-    (stageEl.ownerDocument ?? document)[method]('keydown', this._handleKeyDown as EventListener);
+    const doc = stageEl.ownerDocument ?? document;
+    doc[method]('pointerdown', this._handleDocInteract, captureOpts);
+    doc[method]('focusin', this._handleDocInteract, captureOpts);
+    doc[method]('keydown', this._handleKeyDown as EventListener);
   }
 
   private _currentWorldScale(): number {
@@ -1479,7 +1530,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         return;
       }
       if (this._popovers.hasOpenCard()) {
-        this._cancelPendingFlows();
+        if (!this._popovers.cancelOpenCard()) {
+          this._cancelPendingFlows();
+          this._redraw();
+        }
         return;
       }
       if (this._draftPoints.length > 0 || this._pendingCloudLoop || this._cloudDrag) {
@@ -1592,7 +1646,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       onChange: () => this._redraw(),
       onConfirm: (value, box) => {
         if (kind === 'text') {
-          curParams = this._textBoxWcsTopLeft(worldPos, box);
+          const eff = this._deps._viewer.screenToWcs(box.leftPx, box.topPx);
+          curParams = this._textBoxWcsTopLeft([eff.x, eff.y], box);
         }
         confirm(value);
       },
@@ -1679,12 +1734,13 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
 
-    const rebuildReviewParams = (box: { widthPx: number; heightPx: number }) => {
+    const rebuildReviewParams = (box: InlineEditorLayout) => {
       if (!meta) return;
+      const effCenter = this._deps._viewer.screenToWcs(box.leftPx, box.topPx);
       curParams = this._buildParams('rev-cloud-leader', meta.regionPts, {
         regionShape: meta.regionShape,
         borderStyle: this._reviewBorder,
-        textBoxWcs: this._textBoxWcsAround(worldPos, box),
+        textBoxWcs: this._textBoxWcsAround([effCenter.x, effCenter.y], box),
       });
       if (this._inlineDraft) this._inlineDraft.params = curParams;
     };

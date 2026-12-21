@@ -12,6 +12,7 @@ import {
   XCF_MODE_COMPACT,
   computeXcfRawChecksumParts,
 } from 'xcad-wasm-worker';
+import { getSdkStrings } from './i18n.js';
 import {
   SharedGpuContext,
   XCAD_SDK_SCOPED_CSS,
@@ -1156,6 +1157,52 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     });
     expect(viewer.getSnapSettings().enabled).toBe(true);
     expect(stage.getAttribute('data-xcad-snap')).toBe('1');
+
+    // Clicking/focusing a host control outside .xcad-sdk-stage releases F3 ownership
+    const hostBtn = doc.createElement('button');
+    doc.body.appendChild(hostBtn);
+    doc.dispatch('pointerdown', { target: hostBtn });
+    let hostF3Prevented = false;
+    doc.dispatch('keydown', {
+      key: 'F3',
+      repeat: false,
+      target: hostBtn,
+      preventDefault: () => {
+        hostF3Prevented = true;
+      },
+    });
+    expect(hostF3Prevented).toBe(false);
+    expect(viewer.getSnapSettings().enabled).toBe(true);
+
+    // Traditional Chinese locale completeness + throwing listener resilience
+    const tw = getSdkStrings('zh-tw');
+    expect(tw.bookmarks).toBe('書籤');
+    expect(tw.loading).toBe('正在載入圖紙…');
+    expect(tw.annKinds.highlighter).toBe('螢光筆');
+    expect(tw.mTitleLen).toBe('長度');
+    expect(tw.mTitleCoord).toBe('座標');
+    expect(tw.mTitleSupp).toBe('補角');
+
+    let throwOnce = true;
+    const lenCompleted: number[] = [];
+    sdk.on('measureResult', (ev) => {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error('host listener failure');
+      }
+      lenCompleted.push(ev.value);
+    });
+    expect(() => {
+      canvasEl.dispatch('click', { clientX: 20, clientY: 20 });
+      canvasEl.dispatch('click', { clientX: 120, clientY: 20 });
+    }).toThrow('host listener failure');
+    // Draft points were cleared BEFORE emitting, so the next 2 clicks complete cleanly!
+    canvasEl.dispatch('click', { clientX: 20, clientY: 40 });
+    canvasEl.dispatch('click', { clientX: 120, clientY: 40 });
+    expect(lenCompleted).toHaveLength(1);
+
+    // Re-activate stage before annotation check
+    stage.dispatch('pointerdown', { button: 0, target: stage });
 
     // 6. Switching to 批注 keeps crosshair cursor and snaps geometric annotation clicks to OSnap vertex
     const annEvents: Array<{ content: { params: number[] } }> = [];
