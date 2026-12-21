@@ -313,9 +313,10 @@ function drawMultilineLabel(
   x: number,
   y: number,
   align: CanvasTextAlign = 'left',
+  verticalCenter = true,
 ): void {
   const lines = text.split(/\r?\n/);
-  const startY = lines.length > 1 ? y - (lines.length - 1) * 8.5 : y;
+  const startY = verticalCenter && lines.length > 1 ? y - (lines.length - 1) * 8.5 : y;
   withSavedCtx(ctx, () => {
     ctx.font = '500 13px sans-serif';
     ctx.fillStyle = color;
@@ -374,7 +375,7 @@ function drawMarkupEntity(
 
   if (kind === 'text' && params.length >= 4) {
     const tl = viewer.wcsToScreen(Math.min(params[0]!, params[2]!), Math.max(params[1]!, params[3]!));
-    drawMultilineLabel(ctx, color, text || 'Text', tl.x + 4, tl.y + 14);
+    drawMultilineLabel(ctx, color, text || 'Text', tl.x + 4, tl.y + 14, 'left', false);
   } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6 && text) {
     const landX = params[params.length - 2]!;
     const landY = params[params.length - 1]!;
@@ -1097,6 +1098,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     }
   }
 
+  private _useReviewV2(): boolean {
+    return this._reviewOptionsExplicit || typeof this.reviewHooks.onInputText !== 'function';
+  }
+
   private _onPointerDown(ev: PointerEvent): void {
     if (this._disposed || ev.button !== 0) return;
     this._suppressNextClick = false;
@@ -1106,7 +1111,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const isFreehandCloud =
       this._activeTool === 'rev-cloud-poly' ||
       this._reviewShape === 'freehand-cloud' ||
-      !this._reviewOptionsExplicit;
+      !this._useReviewV2();
     const { world, screen } = this._eventToWorldAndScreen(
       ev,
       isReviewOrCloudDrag && !this._draftPoints.length && !isFreehandCloud,
@@ -1368,8 +1373,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
 
-    const useReviewV2 = () =>
-      this._reviewOptionsExplicit || typeof this.reviewHooks.onInputText !== 'function';
+    const useReviewV2 = () => this._useReviewV2();
 
     if (kind === 'rev-cloud-leader' && this._pendingCloudLoop) {
       const loop = this._pendingCloudLoop;
@@ -1971,7 +1975,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       const pts = this._draftCursor ? [...this._draftPoints, this._draftCursor] : [...this._draftPoints];
       if (pts.length >= 2) {
         const params =
-          this._activeTool === 'rev-cloud-leader' && this._reviewOptionsExplicit
+          this._activeTool === 'rev-cloud-leader' && this._useReviewV2()
             ? this._buildParams('rev-cloud-leader', pts.slice(0, 2), {
                 regionShape: this._reviewShape,
                 borderStyle: this._reviewBorder,

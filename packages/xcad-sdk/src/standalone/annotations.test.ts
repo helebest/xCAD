@@ -1482,4 +1482,73 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       env.cleanup();
     }
   });
+
+  it('honors default rect-cloud review shape on first diagonal drag without explicit selection and keeps multiline text top-aligned inside its hit-test box', async () => {
+    const env = await setupSdk({ allowAnnotationModify: true, originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (e) => events.push(e));
+
+      // 1. Fresh instance without host reviewHooks: first 2-point diagonal drag on rev-cloud-leader MUST produce rect-cloud (shapeCode=0)
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      const s0 = env.sdk.getViewer().wcsToScreen(15, 15);
+      const s1 = env.sdk.getViewer().wcsToScreen(55, 45);
+      const s2 = env.sdk.getViewer().wcsToScreen(80, 60);
+      env.canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 91, clientX: s0.x, clientY: s0.y });
+      env.canvas.dispatchEvent('pointermove', { pointerId: 91, clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 91, clientX: s1.x, clientY: s1.y });
+      // Trailing synthetic click suppressed; next click anchors Stage 2 -> Stage 3
+      env.canvas.dispatchEvent('click', { clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      const revTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(revTa).not.toBeNull();
+      revTa.value = '默认矩形云线审图';
+      revTa.dispatchEvent('input');
+      revTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events).toHaveLength(1);
+      expect(events[0]!.data.content.kind).toBe('rev-cloud-leader');
+      expect(events[0]!.data.content.params[2]).toBe(1); // rect-cloud shapeCode = 1
+
+      // 2. Multiline plain text (5 lines) draws top-aligned inside [tl.y, br.y] rather than shifting lines above tl.y
+      env.sdk.annotations.setActiveTool('text');
+      const tPos = env.sdk.getViewer().wcsToScreen(30, 70);
+      env.canvas.dispatchEvent('click', { clientX: tPos.x, clientY: tPos.y });
+      const txtTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      txtTa.value = 'L1\nL2\nL3\nL4\nL5';
+      txtTa.dispatchEvent('input');
+      txtTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events).toHaveLength(2);
+      const textItem = events[1]!.data;
+      const tlScreen = env.sdk
+        .getViewer()
+        .wcsToScreen(
+          Math.min(textItem.content.params[0]!, textItem.content.params[2]!),
+          Math.max(textItem.content.params[1]!, textItem.content.params[3]!),
+        );
+      const fillTextYs: number[] = [];
+      const nop = () => {};
+      const mockCtx = {
+        save: nop,
+        restore: nop,
+        beginPath: nop,
+        closePath: nop,
+        moveTo: nop,
+        lineTo: nop,
+        stroke: nop,
+        fill: nop,
+        setLineDash: nop,
+        fillRect: nop,
+        strokeRect: nop,
+        fillText: (txt: string, _x: number, y: number) => {
+          if (txt.startsWith('L')) fillTextYs.push(y);
+        },
+      } as unknown as CanvasRenderingContext2D;
+      env.sdk.annotations.renderOverlay(mockCtx);
+      expect(fillTextYs).toHaveLength(5);
+      expect(fillTextYs[0]).toBeCloseTo(tlScreen.y + 14, 2);
+      expect(fillTextYs[4]).toBeCloseTo(tlScreen.y + 14 + 4 * 17, 2);
+    } finally {
+      env.cleanup();
+    }
+  });
 });
