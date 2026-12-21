@@ -385,6 +385,8 @@ class MiniEl {
   readonly attrs = new Map<string, string>();
   readonly listeners = new Map<string, Array<{ fn: (ev: unknown) => void; capture: boolean }>>();
   readonly ownerDocument: MiniDoc;
+  readonly drawnTexts: string[] = [];
+  private _ctx2d: Record<string, unknown> | null = null;
   readonly classList: {
     add: (...c: string[]) => void;
     remove: (...c: string[]) => void;
@@ -443,6 +445,10 @@ class MiniEl {
     return this.attrs.get(k) ?? null;
   }
 
+  removeAttribute(k: string): void {
+    this.attrs.delete(k);
+  }
+
   addEventListener(type: string, fn: (ev: unknown) => void, opts?: boolean | { capture?: boolean }): void {
     const capture = typeof opts === 'boolean' ? opts : Boolean(opts?.capture);
     let list = this.listeners.get(type);
@@ -496,6 +502,40 @@ class MiniEl {
 
   getContext(id: string) {
     if (id === 'webgl2' && this.glFactory) return this.glFactory();
+    if (id === '2d') {
+      if (!this._ctx2d) {
+        const nop = () => {};
+        this._ctx2d = {
+          save: nop,
+          restore: nop,
+          beginPath: nop,
+          closePath: nop,
+          moveTo: nop,
+          lineTo: nop,
+          arc: nop,
+          ellipse: nop,
+          rect: nop,
+          roundRect: nop,
+          stroke: nop,
+          fill: nop,
+          fillRect: nop,
+          strokeRect: nop,
+          setLineDash: nop,
+          translate: nop,
+          rotate: nop,
+          scale: nop,
+          clearRect: () => {
+            this.drawnTexts.length = 0;
+          },
+          measureText: (txt: string) => ({ width: txt.length * 7 }),
+          fillText: (txt: string) => {
+            this.drawnTexts.push(txt);
+          },
+          strokeText: nop,
+        };
+      }
+      return this._ctx2d;
+    }
     return null;
   }
 
@@ -563,6 +603,14 @@ class MiniDoc {
     this.listeners.get(type)?.delete(fn);
   }
 
+  dispatch(type: string, ev: Record<string, unknown> = {}): void {
+    const set = this.listeners.get(type);
+    if (!set) return;
+    for (const fn of [...set]) {
+      fn(ev);
+    }
+  }
+
   querySelector(sel: string): MiniEl | null {
     return this.head.querySelector(sel) ?? this.body.querySelector(sel);
   }
@@ -598,6 +646,11 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     }
     expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-capsule svg');
     expect(XCAD_SDK_SCOPED_CSS).toContain('white-space: nowrap;');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage[data-xcad-theme="light"]');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage[data-xcad-theme="gray"]');
+    expect(XCAD_SDK_SCOPED_CSS).not.toContain('xcad-sdk-monochrome');
+    expect(XCAD_SDK_SCOPED_CSS).not.toContain('rgba(59,130,246');
+    expect(XCAD_SDK_SCOPED_CSS).not.toContain('background:#2563eb');
   });
 
   it('enforces toolbarHideItems empty-array whole-group hiding and exact 6+2 DOM truth table (EI-03)', () => {
@@ -625,18 +678,32 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
 
     const leftEntries = stage.queryAll((el) => el.getAttribute('data-xcad-entry') !== null);
     expect(leftEntries.map((el) => el.getAttribute('data-xcad-entry'))).toEqual([
+      'fullscreen',
       'fit',
       'zoomWindow',
-      'fullscreen',
-      'bgColor',
+      'pan',
       'measures',
       'annotations',
+      'bgColor',
     ]);
+    // Pan is active by default; clicking 外观 cycles dark -> light -> gray without stealing pan active state
+    const panBtn = leftEntries.find((el) => el.getAttribute('data-xcad-entry') === 'pan')!;
+    const bgBtn = leftEntries.find((el) => el.getAttribute('data-xcad-entry') === 'bgColor')!;
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    bgBtn.click();
+    expect(stage.getAttribute('data-xcad-theme')).toBe('light');
+    expect(bgBtn.getAttribute('data-xcad-bg-mode')).toBe('light');
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    expect(bgBtn.classList.contains('is-active')).toBe(false);
+    bgBtn.click();
+    expect(stage.getAttribute('data-xcad-theme')).toBe('gray');
+    bgBtn.click();
+    expect(stage.getAttribute('data-xcad-theme')).toBe('dark');
 
     const capsules = stage.queryAll((el) => el.getAttribute('data-xcad-capsule') !== null);
     expect(capsules.map((el) => el.getAttribute('data-xcad-capsule'))).toEqual([
-      'layer',
       'layout',
+      'layer',
     ]);
 
     sdk.destroy();
@@ -705,15 +772,33 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
       { id: 0, nickName: 'Model', globalName: '*Model_Space', handle: '1F' },
     ]);
 
-    // Clicking layer capsule & toggling Select-All emits switchLayer
+    // Clicking layer capsule -> verify instant filter, Show/Hide all & [data-xcad-layer-all="1"]
     const layerEvents: unknown[] = [];
     authSdk.on('switchLayer', (ev) => layerEvents.push(ev));
     stage.queryAll((el) => el.getAttribute('data-xcad-capsule') === 'layer')[0]!.click();
+    const filterInput = stage.queryAll((el) => el.getAttribute('data-xcad-layer-filter') === '1')[0]!;
+    expect(filterInput).toBeTruthy();
+    filterInput.value = 'WALL';
+    filterInput.dispatch('input');
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-layer-id') !== null)).toHaveLength(1);
+    filterInput.value = '';
+    filterInput.dispatch('input');
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-layer-id') !== null)).toHaveLength(2);
     const allCb = stage.queryAll((el) => el.getAttribute('data-xcad-layer-all') === '1')[0]!;
     allCb.checked = false;
     allCb.dispatch('change');
     expect(layerEvents).toEqual([{ all: true, status: false }]);
     expect(authSdk.layers.every((l) => l.status === false)).toBe(true);
+
+    // Measure sub-panel: 2x3 grid, zero ledger switch, zero header trash button, and zero bottom arc bar
+    stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'measures')[0]!.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(1);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') !== null)).toHaveLength(6);
+    expect(stage.queryAll((el) => el.textContent.includes('测量台账'))).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'clearMeasures')).toHaveLength(0);
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'arc')[0]!.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-arc-bar') === '1')).toHaveLength(0);
+    expect(stage.getAttribute('data-xcad-arc-bar')).toBeNull();
 
     // Same-instance hot-swap render(modelBuf) reuses the exact same WebGL2 context!
     const glCountBeforeHotSwap = glCreatedCount;
@@ -842,6 +927,253 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     )[0]!;
     expect(searchInputAfter.value).toBe('');
     expect(stage.queryAll((el) => el.textContent.startsWith('#1'))).toHaveLength(0);
+
+    sdk.destroy();
+  });
+
+  it('QA regressions A1/A6/B: 3-point arc uses viewer true-scale API, suppresses toast over arc bar, resets bar on clear, and preserves unique paper fallback globalNames', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    // A1 + B: Spy on viewer.measureDirectedArcFrom3PointsWorld to simulate scaled paper viewport (10x true scale)
+    const viewer = sdk.getViewer();
+    const arcSpy = vi.spyOn(viewer, 'measureDirectedArcFrom3PointsWorld').mockReturnValue({
+      kind: 'arc',
+      mode: 'three-point',
+      space: {
+        kind: 'viewport',
+        spaceCode: 1,
+        viewportId: 1,
+        viewportScale: 0.1,
+        linearScale: 10,
+      },
+      spaceKey: 'vp:1',
+      rawArcLength: 1570.8,
+      rawRadius: 500,
+      rawChordLength: 1000,
+      centralAngleDeg: 180,
+      centerRte: [0, 0],
+      startAngleRad: 0,
+      sweepAngleRad: Math.PI,
+      pointsRte: [
+        [-50, 0],
+        [50, 0],
+        [0, 50],
+      ],
+    });
+    const measureEvents: Array<{ kind: string; value: number; detail: Record<string, number> }> = [];
+    sdk.on('measureResult', (ev) => measureEvents.push(ev));
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'arc')[0]!.click();
+
+    expect(stage.getAttribute('data-xcad-arc-bar')).toBeNull();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-arc-bar') === '1')).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'clearMeasures')).toHaveLength(0);
+    const hintTextEl = stage.queryAll((el) => el.getAttribute('data-xcad-measure-hint-text') === '1')[0]!;
+    expect(hintTextEl.textContent).toBe('选圆弧或依次点三点');
+    canvasEl.dispatch('click', { clientX: 100, clientY: 200 });
+    expect(hintTextEl.textContent).toBe('指定圆弧端点');
+    canvasEl.dispatch('click', { clientX: 200, clientY: 200 });
+    expect(hintTextEl.textContent).toBe('指定圆弧上一点');
+    canvasEl.dispatch('pointermove', { clientX: 150, clientY: 150 });
+    expect(arcSpy).toHaveBeenCalledTimes(1);
+    const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
+    expect(overlayEl.drawnTexts).toContain('弧长 1570.80');
+    expect(overlayEl.drawnTexts).toContain('R 500.00 · 弦长 1000.00 · 180.00°');
+    canvasEl.dispatch('click', { clientX: 150, clientY: 150 });
+    expect(arcSpy).toHaveBeenCalledTimes(2);
+    expect(hintTextEl.textContent).toBe('选圆弧或依次点三点');
+    expect(overlayEl.drawnTexts).toContain('弧长 1570.80');
+    expect(overlayEl.drawnTexts).toContain('R 500.00 · 弦长 1000.00 · 180.00°');
+    expect(measureEvents).toHaveLength(1);
+    expect(measureEvents[0]!.kind).toBe('arc');
+    expect(measureEvents[0]!.value).toBeCloseTo(1570.8, 2);
+    expect(measureEvents[0]!.detail.radius).toBeCloseTo(500, 2);
+    expect(measureEvents[0]!.detail.chordLength).toBeCloseTo(1000, 2);
+
+    // B: Zero bottom measurement bar or bottom toast across all measurement tools (arc, length, coordinate)
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'length')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 100, clientY: 100 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 100 });
+    expect(measureEvents).toHaveLength(2);
+    expect(overlayEl.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
+    expect(overlayEl.drawnTexts.some((t) => t.startsWith('ΔX '))).toBe(true);
+    const toasts = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'toast');
+    expect(toasts).toHaveLength(1);
+    expect(toasts.every((t) => !t.classList.contains('is-open'))).toBe(true);
+
+    // A6: Paper layout fallback ordinal increments for EVERY paper layout even when earlier ones carry globalName
+    vi.spyOn(viewer, 'loadStandaloneXcf').mockResolvedValueOnce({
+      head: {
+        magic: 0,
+        version: 1,
+        layoutKind: 0,
+        encoderVersion: 2,
+      },
+      layouts: [
+        { layoutId: 0, name: 'Model', isPaper: false, isActive: true, globalName: '*Model_Space', handleHex: '1F' },
+        { layoutId: 1, name: 'Layout1', isPaper: true, isActive: false, globalName: '*Paper_Space', handleHex: '2A' },
+        { layoutId: 2, name: 'Layout2', isPaper: true, isActive: false, globalName: '', handleHex: '2B' },
+        { layoutId: 3, name: 'Layout3', isPaper: true, isActive: false, globalName: '', handleHex: '2C' },
+      ],
+    } as never);
+    await sdk.render(new ArrayBuffer(8));
+    expect(sdk.layouts.map((l) => l.globalName)).toEqual([
+      '*Model_Space',
+      '*Paper_Space',
+      '*Paper_Space0',
+      '*Paper_Space1',
+    ]);
+
+    // #207 Required #2 & #3: Tips.showProgress(msg, percent), persistent showToast(msg, 0), and hide() dismissing both
+    vi.useFakeTimers();
+    try {
+      const progressEl = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'progress')[0]!;
+      const toastEl = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'toast')[0]!;
+      sdk.Tips.showProgress('加载中', 42.6);
+      expect(progressEl.classList.contains('is-open')).toBe(true);
+      expect(progressEl.queryAll((el) => el.textContent === '加载中 (43%)')).toHaveLength(1);
+      sdk.Tips.showProgress('超界', 180);
+      expect(progressEl.queryAll((el) => el.textContent === '超界 (100%)')).toHaveLength(1);
+
+      sdk.Tips.showToast('持久提示', 0);
+      expect(toastEl.classList.contains('is-open')).toBe(true);
+      vi.advanceTimersByTime(10000);
+      expect(toastEl.classList.contains('is-open')).toBe(true);
+
+      sdk.Tips.hide();
+      expect(progressEl.classList.contains('is-open')).toBe(false);
+      expect(toastEl.classList.contains('is-open')).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // #207 Recommended: HUD Pan/Zoom highlight syncs when viewer auto-returns to pan after zoom-window
+    const zoomBtn = stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'zoomWindow')[0]!;
+    const panBtn = stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!;
+    zoomBtn.click();
+    expect(zoomBtn.classList.contains('is-active')).toBe(true);
+    expect(panBtn.classList.contains('is-active')).toBe(false);
+    viewer.setTool('pan');
+    expect(zoomBtn.classList.contains('is-active')).toBe(false);
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+
+    sdk.destroy();
+  });
+
+  it('aligns embedded cursor states (grab/grabbing/crosshair) with standalone mode, enables 5-mode OSnap by default with hover reticle, and toggles OSnap via F3', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    const viewer = sdk.getViewer();
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+
+    // 1. Scoped CSS exposes grab/grabbing for Pan and crosshair for Zoom/Measure/Markup
+    expect(XCAD_SDK_SCOPED_CSS).toContain('cursor:grab');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('cursor:grabbing');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('[data-xcad-cursor="crosshair"]');
+
+    // 2. Default Pan mode: cursor=grab, pointerdown sets data-xcad-panning="1", pointerup clears
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
+    canvasEl.dispatch('pointerdown', { button: 0, clientX: 50, clientY: 50 });
+    expect(stage.getAttribute('data-xcad-panning')).toBe('1');
+    canvasEl.dispatch('pointerup', { button: 0, clientX: 60, clientY: 60 });
+    expect(stage.getAttribute('data-xcad-panning')).toBeNull();
+
+    // 3. Default OSnap enabled with 5 precision modes (endpoint|midpoint|intersection|perpendicular|center = 29, no nearest)
+    expect(stage.getAttribute('data-xcad-snap')).toBe('1');
+    expect(viewer.getSnapSettings().enabled).toBe(true);
+    expect(viewer.getSnapSettings().mask & (1 | 2 | 4 | 16 | 32)).toBe(1 | 2 | 4 | 16 | 32);
+    expect(viewer.getSnapSettings().mask & 64).toBe(0);
+
+    // 4. Clicking 测量 auto-selects length and switches cursor to crosshair; hovering probes OSnap immediately
+    vi.spyOn(viewer, 'querySnapAtWorld').mockImplementation(() =>
+      viewer.getSnapSettings().enabled
+        ? {
+            kind: 'intersection',
+            kindCode: 16,
+            x: 10,
+            y: 20,
+            rteX: 10,
+            rteY: 20,
+            slotId: 0,
+            entityIdx: 0,
+            layerId: 0,
+            viewportId: 0,
+            distRte: 0.1,
+          }
+        : null,
+    );
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
+    expect(
+      stage
+        .queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'length')[0]!
+        .classList.contains('is-active'),
+    ).toBe(true);
+    canvasEl.dispatch('pointermove', { clientX: 80, clientY: 80 });
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBe('intersection');
+
+    // 5. F3 toggles OSnap OFF -> clears snap hit & sets data-xcad-snap="0"; second F3 re-enables OSnap
+    stage.dispatch('pointerdown', { button: 0 });
+    doc.dispatch('keydown', {
+      key: 'F3',
+      repeat: false,
+      target: stage,
+      preventDefault: () => {},
+    });
+    expect(viewer.getSnapSettings().enabled).toBe(false);
+    expect(stage.getAttribute('data-xcad-snap')).toBe('0');
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+
+    doc.dispatch('keydown', {
+      key: 'F3',
+      repeat: false,
+      target: stage,
+      preventDefault: () => {},
+    });
+    expect(viewer.getSnapSettings().enabled).toBe(true);
+    expect(stage.getAttribute('data-xcad-snap')).toBe('1');
+
+    // 6. Switching to 批注 keeps crosshair cursor and snaps geometric annotation clicks to OSnap vertex
+    const annEvents: Array<{ content: { params: number[] } }> = [];
+    sdk.on('annotationChange', (ev) => {
+      if (ev.action === 'add') annEvents.push(ev.data);
+    });
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'annotations')[0]!.click();
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
+    stage.queryAll((el) => el.getAttribute('data-xcad-ann-tool') === 'line')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 40, clientY: 40 });
+    canvasEl.dispatch('click', { clientX: 120, clientY: 120 });
+    expect(annEvents).toHaveLength(1);
+    expect(annEvents[0]!.content.params.slice(0, 2)).toEqual([10, 20]);
+
+    // 7. Clicking 平移 returns cursor to grab and clears active hover snap marker
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.click();
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
+    expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
 
     sdk.destroy();
   });
