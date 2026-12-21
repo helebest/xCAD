@@ -72,6 +72,10 @@
       <input id="inp-upload-cad" type="file" accept=".dwg,.dxf" hidden />
       <select id="sel-drawing" aria-label="Drawing selector"></select>
       <label>
+        <input id="chk-stitch-rail" type="checkbox" checked />
+        Stitch 标准7项左栏
+      </label>
+      <label>
         <input id="chk-allow-modify" type="checkbox" />
         allowAnnotationModify
       </label>
@@ -96,6 +100,7 @@
       var eventLog = [];
       var stageEl = document.getElementById('cad-stage');
       var statusEl = document.getElementById('host-status');
+      var chkStitchRail = document.getElementById('chk-stitch-rail');
       var chkAllowModify = document.getElementById('chk-allow-modify');
       var chkFailSave = document.getElementById('chk-fail-save');
       var btnUploadCad = document.getElementById('btn-upload-cad');
@@ -177,14 +182,16 @@
         if (sdk && !sdk.isDisposed()) {
           sdk.destroy();
         }
-        var merged = Object.assign(
-          {
-            container: stageEl,
-            apiHost: '',
-            allowAnnotationModify: chkAllowModify.checked,
-          },
-          opts || {},
-        );
+        var baseOpts = {
+          container: stageEl,
+          apiHost: '',
+          allowAnnotationModify: chkAllowModify.checked,
+        };
+        if (chkStitchRail && chkStitchRail.checked) {
+          baseOpts.toolbarHideItems = { save: [] };
+          baseOpts.isHideMarks = true;
+        }
+        var merged = Object.assign(baseOpts, opts || {});
         sdk = new window.XCadSDK(merged);
         sdk.on('annotationChange', async function (ev) {
           eventLog.push(ev);
@@ -343,12 +350,16 @@
         });
       });
 
-      btnRebuild.addEventListener('click', function () {
+      function rebuildActiveSdk() {
         initSdk();
         if (activeLayoutUrl && activeFileId) {
           void renderFileUrl(activeLayoutUrl, { fileId: activeFileId });
         }
-      });
+      }
+
+      chkStitchRail.addEventListener('change', rebuildActiveSdk);
+      chkAllowModify.addEventListener('change', rebuildActiveSdk);
+      btnRebuild.addEventListener('click', rebuildActiveSdk);
 
       window.__MOCK_HOST__ = {
         getSdk: function () { return sdk; },
@@ -362,6 +373,9 @@
         setActiveFileId: function (id) { activeFileId = id; },
       };
 
+      if (AUTO_RENDER_LATEST) {
+        chkAllowModify.checked = true;
+      }
       initSdk();
       void refreshDrawings().then(function (list) {
         if (AUTO_RENDER_LATEST && list.length > 0) {

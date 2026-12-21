@@ -543,12 +543,48 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       const events: XCadAnnotationChangeEvent[] = [];
       env.sdk.on('annotationChange', (e) => events.push(e));
 
-      // Verify HUD exposes all 17 MarkupKind tools
+      // Verify HUD exposes exact 3x4 12-item grid (11 core MarkupKinds + neutral Hide/Show toggle, 0 extended shapes, 0 ledger switch)
       const annBtn = env.stage.querySelector('button[data-xcad-cmd="annotations"]')!;
       annBtn.click();
-      for (const kind of MARKUP_KINDS) {
+      const core11 = [
+        'freehand',
+        'arrow',
+        'text',
+        'rev-cloud-poly',
+        'photo-pin',
+        'leader-arrow',
+        'line',
+        'rect',
+        'ellipse',
+        'rev-cloud-leader',
+        'stamp',
+      ] as const;
+      const extended6 = [
+        'leader-ortho',
+        'rev-cloud-rect',
+        'polyline',
+        'circle',
+        'polygon',
+        'highlighter',
+      ] as const;
+      for (const kind of core11) {
         expect(env.stage.querySelector(`button[data-xcad-ann-tool="${kind}"]`)).not.toBeNull();
       }
+      for (const kind of extended6) {
+        expect(env.stage.querySelector(`button[data-xcad-ann-tool="${kind}"]`)).toBeNull();
+      }
+      const toggleVisBtn = env.stage.querySelector('button[data-xcad-cmd="toggleVisibility"]')!;
+      expect(toggleVisBtn).not.toBeNull();
+      expect(toggleVisBtn.classList.contains('is-active')).toBe(false);
+      expect(env.stage.findAll((el) => el.getAttribute('data-xcad-ann-color') !== null)).toHaveLength(8);
+      expect(
+        env.stage
+          .findAll((el) => el.getAttribute('data-xcad-ann-width') !== null)
+          .map((el) => el.getAttribute('data-xcad-ann-width')),
+      ).toEqual(['1', '2', '3', '5']);
+      expect(env.stage.findAll((el) => el.textContent.includes('批注台账'))).toHaveLength(0);
+      expect(env.stage.querySelector('button[data-xcad-ann-done="1"]')).not.toBeNull();
+      // Programmatic show() still accepts all 17 MarkupKinds
       expect(MARKUP_KINDS.length).toBe(17);
 
       const x0 = 512000.12345678;
@@ -767,14 +803,30 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       expect(events[0]!.data.content.kind).toBe('text');
       expect(events[0]!.data.content.text).toBe('结构复核通过');
 
-      // Built-in text popover (when hook unset)
+      // Built-in frameless inline multiline <textarea> editor (when hook unset)
       delete env.sdk.annotations.textHooks.onInputText;
       env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
-      const textInput = env.stage.querySelector('input[data-xcad-ann-text-input="1"]')!;
+      const textInput = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
       expect(textInput).not.toBeNull();
-      textInput.value = '内置弹窗文字';
-      env.stage.querySelector('button[data-xcad-ann-confirm="1"]')!.click();
-      expect(events[1]!.data.content.text).toBe('内置弹窗文字');
+      // Frameless: zero outer .xcad-sdk-ann-card confirm/cancel popup chrome
+      expect(env.stage.querySelector('button[data-xcad-ann-confirm="1"]')).toBeNull();
+      // Shift+Enter keeps editor open for multiline; Enter commits
+      textInput.value = '第一行\n第二行';
+      textInput.dispatchEvent('input');
+      textInput.dispatchEvent('keydown', { key: 'Enter', shiftKey: true, isComposing: false });
+      expect(events.length).toBe(1);
+      textInput.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events.length).toBe(2);
+      expect(events[1]!.data.content.text).toBe('第一行\n第二行');
+
+      // Empty text auto-cancels cleanly on Enter without emitting annotationChange
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      const emptyInput = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(emptyInput).not.toBeNull();
+      emptyInput.value = '   ';
+      emptyInput.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events.length).toBe(2);
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).toBeNull();
 
       // 2. reviewHooks for rev-cloud-leader (PNG DataURL screenshot + setText)
       let capturedScreenshot = '';
@@ -1188,6 +1240,329 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       expect(leftLbl?.x).toBeCloseTo(leftLandS.x - 6, 3);
       expect(rightLbl?.align).toBe('left');
       expect(rightLbl?.x).toBeCloseTo(rightLandS.x + 6, 3);
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('PR2 Stitch 16: inline 审图 5-shape & 3-border options, Stage 3->2 Esc step-back, and collinear 3rd-column stamp picker', async () => {
+    const env = await setupSdk({ allowAnnotationModify: false, originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (ev) => events.push(ev));
+
+      // Open 批注 sub-panel and select 审图 -> 5 shapes & 3 borders render inline
+      env.stage.querySelector('button[data-xcad-cmd="annotations"]')!.click();
+      env.stage.querySelector('button[data-xcad-ann-tool="rev-cloud-leader"]')!.click();
+      expect(env.stage.findAll((el) => el.getAttribute('data-xcad-review-shape') !== null)).toHaveLength(5);
+      expect(env.stage.findAll((el) => el.getAttribute('data-xcad-review-border') !== null)).toHaveLength(3);
+
+      // Pick 'ellipse' shape and 'bottom-border' style
+      env.stage.querySelector('button[data-xcad-review-shape="ellipse"]')!.click();
+      env.stage.querySelector('button[data-xcad-review-border="bottom-border"]')!.click();
+
+      // Stage 1: 2 clicks define ellipse region; Stage 2: 3rd click opens Stage 3 frameless textarea
+      const p1 = env.sdk.getViewer().wcsToScreen(15, 15);
+      const p2 = env.sdk.getViewer().wcsToScreen(55, 45);
+      const p3 = env.sdk.getViewer().wcsToScreen(80, 70);
+      const p4 = env.sdk.getViewer().wcsToScreen(85, 30);
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      env.canvas.dispatchEvent('click', { clientX: p3.x, clientY: p3.y });
+
+      const reviewTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(reviewTa).not.toBeNull();
+      expect(reviewTa.getAttribute('data-border-style')).toBe('bottom-border');
+
+      // Press Esc in Stage 3 -> steps back to Stage 2 preserving Stage-1 region!
+      reviewTa.dispatchEvent('keydown', { key: 'Escape', isComposing: false });
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).toBeNull();
+      expect(events.length).toBe(0);
+
+      // Re-click new Stage 2 landing point p4 -> immediately re-opens Stage 3 without redrawing Stage 1!
+      env.canvas.dispatchEvent('click', { clientX: p4.x, clientY: p4.y });
+      const reviewTa2 = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(reviewTa2).not.toBeNull();
+      reviewTa2.value = '椭圆区域下划线意见';
+      reviewTa2.dispatchEvent('input');
+      reviewTa2.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events.length).toBe(1);
+      const revData = events[0]!.data;
+      expect(revData.content.kind).toBe('rev-cloud-leader');
+      expect(revData.content.text).toBe('椭圆区域下划线意见');
+      // v2 encoding: params[2] = 5 (ellipse), params[3] = 1 (bottom-border)
+      expect(revData.content.params[2]).toBe(5);
+      expect(revData.content.params[3]).toBe(1);
+
+      // Select 图章 -> opens collinear 3rd-column stamp picker immediately; picking a preset enables continuous stamping
+      env.stage.querySelector('button[data-xcad-ann-tool="stamp"]')!.click();
+      expect(env.stage.querySelector('div[data-xcad-stamp-popover="1"]')).not.toBeNull();
+      env.stage.querySelector('button[data-xcad-stamp-label="修改"]')!.click();
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      expect(events.length).toBe(3);
+      expect(events[1]!.data.content.stampTitle).toBe('修改');
+      expect(events[2]!.data.content.stampTitle).toBe('修改');
+
+      // Clicking ✓ 完成批注 exits annotation mode cleanly
+      env.stage.querySelector('button[data-xcad-ann-done="1"]')!.click();
+      expect(env.sdk.annotations.getActiveTool()).toBeNull();
+      expect(env.stage.querySelector('div[data-xcad-popover="annotations"]')).toBeNull();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('QA regressions A2/A3/A4/A5/A7: zero-based stamp code lookup, stale host cancel guard, stamp host-hook-first contract, Proxy-safe atomic show(), and host empty leader text', async () => {
+    const env = await setupSdk({ allowAnnotationModify: false, originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (ev) => events.push(ev));
+
+      // A2: Restored stamps without stampTitle decode zero-based STAMP_PRESET_CODE (1=修改, 3=作废)
+      const overlayCanvas = env.stage.findAll((el) => el.className.includes('xcad-sdk-overlay'))[0]!;
+      const drawnTexts: string[] = [];
+      const origGetCtx = overlayCanvas.getContext.bind(overlayCanvas);
+      overlayCanvas.getContext = (type: string) => {
+        const base = origGetCtx(type) as Record<string, unknown>;
+        if (type === '2d') {
+          base['fillText'] = (text: string) => {
+            drawnTexts.push(text);
+          };
+        }
+        return base;
+      };
+      env.sdk.annotations.show([
+        { localId: 'stamp-revise', content: { kind: 'stamp', params: [20, 20, 10, 0, 1] } },
+        { localId: 'stamp-void', content: { kind: 'stamp', params: [40, 20, 10, 0, 3] } },
+      ]);
+      expect(drawnTexts).toContain('修改');
+      expect(drawnTexts).toContain('作废');
+      expect(drawnTexts).not.toContain('合格');
+      expect(drawnTexts).not.toContain('会签');
+
+      // A5: Proxy/Vue-reactive envelope clones cleanly without DataCloneError, AND failing envelope does NOT wipe prior store
+      const reactiveEnvelope = new Proxy(
+        { localId: 'proxy-rect', content: { kind: 'rect' as const, params: [1, 2, 10, 20], color: 'amber' } },
+        {},
+      );
+      env.sdk.annotations.show([reactiveEnvelope]);
+      expect(env.sdk.annotations.data).toHaveLength(1);
+      expect(env.sdk.annotations.data[0]!.localId).toBe('proxy-rect');
+
+      const throwingEnvelope = {
+        localId: 'bad',
+        get content(): never {
+          throw new Error('simulated reactive getter throw');
+        },
+      };
+      expect(() => env.sdk.annotations.show([throwingEnvelope as never])).toThrow();
+      expect(env.sdk.annotations.data).toHaveLength(1);
+      expect(env.sdk.annotations.data[0]!.localId).toBe('proxy-rect');
+
+      // A4: While stampHooks.onStampPlaced is pending, clicking a HUD stamp preset must NOT hijack/resolve the host hook
+      let capturedStampCtx: { setStampData: (d: { stampPreset?: 'approved' | 'revise'; stampTitle?: string }) => void; cancel: () => void } | null = null;
+      env.sdk.annotations.stampHooks.onStampPlaced = (ctx) => {
+        capturedStampCtx = ctx;
+      };
+      const p1 = env.sdk.getViewer().wcsToScreen(25, 25);
+      const p2 = env.sdk.getViewer().wcsToScreen(60, 45);
+      env.stage.querySelector('button[data-xcad-cmd="annotations"]')!.click();
+      env.stage.querySelector('button[data-xcad-ann-tool="stamp"]')!.click();
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      expect(capturedStampCtx).not.toBeNull();
+      // Clicking HUD preset updates selection without bypassing host callback
+      env.stage.querySelector('button[data-xcad-stamp-label="作废"]')!.click();
+      expect(events).toHaveLength(0);
+      // Host resolves with its own approval payload
+      capturedStampCtx!.setStampData({ stampPreset: 'approved', stampTitle: '主机批准' });
+      expect(events).toHaveLength(1);
+      expect(events[0]!.data.content.stampTitle).toBe('主机批准');
+      env.sdk.annotations.stampHooks.onStampPlaced = undefined;
+
+      // A3 + A7: Stale host cancel() must not clobber a newer flow; empty host setText('') commits leader-arrow but drops text
+      const textContexts: Array<{ kind: string; setText: (t: string) => void; cancel: () => void }> = [];
+      env.sdk.annotations.textHooks.onInputText = (ctx) => {
+        textContexts.push(ctx);
+      };
+      env.sdk.annotations.setActiveTool('leader-arrow');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      expect(textContexts).toHaveLength(1);
+      const staleLeaderCtx = textContexts[0]!;
+
+      // Switch to a fresh text flow -> staleLeaderCtx.cancel() MUST be ignored
+      env.sdk.annotations.setActiveTool('text');
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      expect(textContexts).toHaveLength(2);
+      staleLeaderCtx.cancel();
+      expect(env.sdk.annotations.getActiveTool()).toBe('text');
+      // Empty setText('') on kind='text' drops the annotation
+      textContexts[1]!.setText('');
+      expect(events).toHaveLength(1);
+
+      // Empty setText('') on kind='leader-arrow' via host hook still commits the leader
+      env.sdk.annotations.setActiveTool('leader-arrow');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      expect(textContexts).toHaveLength(3);
+      textContexts[2]!.setText('');
+      expect(events).toHaveLength(2);
+      expect(events[1]!.data.content.kind).toBe('leader-arrow');
+      expect(events[1]!.data.content.text).toBe('');
+
+      // #207 Recommended: superseded same-tool flow cancel() must not restore stale draft points
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      const firstSameToolCtx = textContexts[3]!;
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      const secondSameToolCtx = textContexts[4]!;
+      firstSameToolCtx.cancel();
+      secondSameToolCtx.setText('newer-leader');
+      expect(events).toHaveLength(3);
+      expect(events[2]!.data.content.text).toBe('newer-leader');
+      env.sdk.annotations.textHooks.onInputText = undefined;
+
+      // #207 Required #1 (P1): Inline-created text has >=5 params (borderFlag=0) and is WASM hit-testable & selectable
+      env.sdk.annotations.setActiveTool('text');
+      const textAnchor = env.sdk.getViewer().wcsToScreen(35, 35);
+      env.canvas.dispatchEvent('click', { clientX: textAnchor.x, clientY: textAnchor.y });
+      const inlineTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(inlineTa).not.toBeNull();
+      inlineTa.value = '可选文字批注';
+      inlineTa.dispatchEvent('input');
+      inlineTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events).toHaveLength(4);
+      const createdText = events[3]!.data;
+      expect(createdText.content.kind).toBe('text');
+      expect(createdText.content.params.length).toBeGreaterThanOrEqual(5);
+      expect(createdText.content.params[4]).toBe(0);
+      // Exit tool to pan and click inside the text box -> WASM hit-test selects it!
+      env.sdk.annotations.setActiveTool(null);
+      const midX = (createdText.content.params[0]! + createdText.content.params[2]!) * 0.5;
+      const midY = (createdText.content.params[1]! + createdText.content.params[3]!) * 0.5;
+      const midScreen = env.sdk.getViewer().wcsToScreen(midX, midY);
+      env.canvas.dispatchEvent('click', { clientX: midScreen.x, clientY: midScreen.y });
+      expect(env.sdk.annotations.getSelectedId()).toBe(createdText.localId);
+
+      // #207 Required #4: Non-freehand 审图 shape drag (rect + bottom-border) is captured and builds Stage 1 -> Stage 2 -> Stage 3
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      env.sdk.annotations.setReviewShape('rect');
+      env.sdk.annotations.setReviewBorderStyle('bottom-border');
+      const rStart = env.sdk.getViewer().wcsToScreen(10, 10);
+      const rEnd = env.sdk.getViewer().wcsToScreen(50, 40);
+      const rText = env.sdk.getViewer().wcsToScreen(75, 55);
+      let pdStopped = false;
+      env.canvas.dispatchEvent('pointerdown', {
+        button: 0,
+        pointerId: 77,
+        clientX: rStart.x,
+        clientY: rStart.y,
+        stopImmediatePropagation: () => {
+          pdStopped = true;
+        },
+      });
+      expect(pdStopped).toBe(true);
+      env.canvas.dispatchEvent('pointermove', { pointerId: 77, clientX: rEnd.x, clientY: rEnd.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 77, clientX: rEnd.x, clientY: rEnd.y });
+      // Synthetic click right after drag is suppressed; next click sets Stage 2 text box anchor
+      env.canvas.dispatchEvent('click', { clientX: rEnd.x, clientY: rEnd.y });
+      env.canvas.dispatchEvent('click', { clientX: rText.x, clientY: rText.y });
+      const revTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(revTa).not.toBeNull();
+      revTa.value = '拖拽矩形审图';
+      revTa.dispatchEvent('input');
+      revTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events).toHaveLength(5);
+      expect(events[4]!.data.content.kind).toBe('rev-cloud-leader');
+      expect(events[4]!.data.content.params[2]).toBe(4); // rect shape code
+      expect(events[4]!.data.content.params[3]).toBe(1); // bottom-border code
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('honors default rect-cloud review shape on first diagonal drag without explicit selection and keeps multiline text top-aligned inside its hit-test box', async () => {
+    const env = await setupSdk({ allowAnnotationModify: true, originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (e) => events.push(e));
+
+      // 1. Fresh instance without host reviewHooks: first 2-point diagonal drag on rev-cloud-leader MUST produce rect-cloud (shapeCode=0)
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      const s0 = env.sdk.getViewer().wcsToScreen(15, 15);
+      const s1 = env.sdk.getViewer().wcsToScreen(55, 45);
+      const s2 = env.sdk.getViewer().wcsToScreen(80, 60);
+      env.canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 91, clientX: s0.x, clientY: s0.y });
+      env.canvas.dispatchEvent('pointermove', { pointerId: 91, clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 91, clientX: s1.x, clientY: s1.y });
+      // Trailing synthetic click suppressed; next click anchors Stage 2 -> Stage 3
+      env.canvas.dispatchEvent('click', { clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      const revTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(revTa).not.toBeNull();
+      revTa.value = '默认矩形云线审图';
+      revTa.dispatchEvent('input');
+      revTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events).toHaveLength(1);
+      expect(events[0]!.data.content.kind).toBe('rev-cloud-leader');
+      expect(events[0]!.data.content.params[2]).toBe(1); // rect-cloud shapeCode = 1
+
+      // 2. Multiline plain text (5 lines) draws top-aligned inside [tl.y, br.y] rather than shifting lines above tl.y
+      env.sdk.annotations.setActiveTool('text');
+      const tPos = env.sdk.getViewer().wcsToScreen(30, 70);
+      env.canvas.dispatchEvent('click', { clientX: tPos.x, clientY: tPos.y });
+      const txtTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      txtTa.value = 'L1\nL2\nL3\nL4\nL5';
+      txtTa.dispatchEvent('input');
+      txtTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+      expect(events).toHaveLength(2);
+      const textItem = events[1]!.data;
+      const tlScreen = env.sdk
+        .getViewer()
+        .wcsToScreen(
+          Math.min(textItem.content.params[0]!, textItem.content.params[2]!),
+          Math.max(textItem.content.params[1]!, textItem.content.params[3]!),
+        );
+      const fillTextYs: number[] = [];
+      const nop = () => {};
+      const mockCtx = {
+        save: nop,
+        restore: nop,
+        beginPath: nop,
+        closePath: nop,
+        moveTo: nop,
+        lineTo: nop,
+        stroke: nop,
+        fill: nop,
+        setLineDash: nop,
+        fillRect: nop,
+        strokeRect: nop,
+        fillText: (txt: string, _x: number, y: number) => {
+          if (txt.startsWith('L')) fillTextYs.push(y);
+        },
+      } as unknown as CanvasRenderingContext2D;
+      env.sdk.annotations.renderOverlay(mockCtx);
+      expect(fillTextYs).toHaveLength(5);
+      expect(fillTextYs[0]).toBeCloseTo(tlScreen.y + 14, 2);
+      expect(fillTextYs[4]).toBeCloseTo(tlScreen.y + 14 + 4 * 17, 2);
+
+      // 3. Document-level Escape while Stage 3 review editor is open (even after focus moved outside textarea)
+      // routes through the active flow's cancel callback -> steps back to Stage 2 preserving region!
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      env.canvas.dispatchEvent('pointerdown', { button: 0, pointerId: 92, clientX: s0.x, clientY: s0.y });
+      env.canvas.dispatchEvent('pointermove', { pointerId: 92, clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('pointerup', { pointerId: 92, clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('click', { clientX: s1.x, clientY: s1.y });
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).not.toBeNull();
+      // Dispatch Escape at document level (simulating focus on color swatch button outside textarea)
+      env.doc.dispatchKey('Escape', env.stage);
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).toBeNull();
+      // Next single click immediately re-enters Stage 3 because Stage 1 region was preserved in Stage 2!
+      env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
+      expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).not.toBeNull();
     } finally {
       env.cleanup();
     }

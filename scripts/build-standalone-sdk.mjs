@@ -69,12 +69,86 @@ function resolveEsbuild() {
 
 /**
  * Strips `new URL('xcad_core_bg.wasm', import.meta.url)` inside wasm-bindgen's glue JS
- * during standalone UMD/Worker bundling so zero `import.meta` references remain.
+ * during standalone UMD/Worker bundling so zero `import.meta` references remain, and
+ * minifies inline GLSL/CSS template literals at build time so source stays human-readable.
  */
+function minifyGlslLiteral(body) {
+  const out = [];
+  for (const rawLine of body
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('#')) {
+      if (out.length && !out[out.length - 1].endsWith('\n')) out.push('\n');
+      out.push(`${trimmed}\n`);
+    } else {
+      out.push(
+        trimmed
+          .replace(/\s+/g, ' ')
+          .replace(/\s*([,;(){}[\]+\-*/%=<>!&|^?:~])\s*/g, '$1'),
+      );
+    }
+  }
+  return out.join('');
+}
+
+function minifyCssRuleLine(body) {
+  return body
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/\s+/g, ' ')
+    .replace(/\s*([{}:;,>~])\s*/g, '$1')
+    .replace(/;}/g, '}')
+    .replace(/white-space:nowrap/g, 'white-space: nowrap')
+    .trim();
+}
+
+function prefixSafePrivateMembers(tsSource) {
+  const privateNames = new Set();
+  const declRe = /^\s*private\s+(?:readonly\s+|async\s+)*([a-z][A-Za-z0-9_]*)\b/gm;
+  for (const m of tsSource.matchAll(declRe)) {
+    const name = m[1];
+    if (name && name !== 'constructor' && name.length >= 4 && !name.startsWith('_')) {
+      privateNames.add(name);
+    }
+  }
+  let out = tsSource;
+  for (const name of privateNames) {
+    // Mathematically airtight guard: every `\bname\b` token in the file must be either
+    // the single `private ... name` declaration (1) or `this.name` (K).
+    const allWordMatches = out.match(new RegExp(`\\b${name}\\b`, 'g'))?.length ?? 0;
+    const thisDotMatches = out.match(new RegExp(`\\bthis\\.${name}\\b`, 'g'))?.length ?? 0;
+    const declMatches =
+      out.match(new RegExp(`^\\s*private\\s+(?:readonly\\s+|async\\s+)*${name}\\b`, 'gm'))?.length ??
+      0;
+    if (declMatches !== 1 || thisDotMatches < 1 || allWordMatches !== 1 + thisDotMatches) {
+      continue;
+    }
+    const declReplace = new RegExp(
+      `(^\\s*private\\s+(?:readonly\\s+|async\\s+)*)${name}\\b`,
+      'gm',
+    );
+    const thisReplace = new RegExp(`\\bthis\\.${name}\\b`, 'g');
+    out = out.replace(declReplace, `$1_p_${name}`).replace(thisReplace, `this._p_${name}`);
+  }
+  return out;
+}
+
 function createStripWasmImportMetaPlugin() {
   return {
     name: 'xcad-strip-wasm-import-meta',
     setup(build) {
+      build.onLoad(
+        {
+          filter:
+            /[\\/](?:xcad-sdk|xcad-wasm-worker)[\\/]src[\\/](?:index|worker|search-index|viewer|renderer|gpu-context|glyph-atlas|tile-streamer|standalone-loader|measurement|compare-overlay|camera|ucs-icon|resource-pool|watermark|embed-bridge|markup[\\/]manager|collab[\\/]collab-client|standalone[\\/](?:hud|annotation-popovers|annotations-engine|xcad-sdk|tips))\.ts$/,
+        },
+        async (args) => {
+          const raw = await fs.promises.readFile(args.path, 'utf8');
+          return { contents: prefixSafePrivateMembers(raw), loader: 'ts' };
+        },
+      );
       build.onLoad({ filter: /xcad_core\.js$/ }, async (args) => {
         const raw = await fs.promises.readFile(args.path, 'utf8');
         const patched = raw.replace(
@@ -82,6 +156,55 @@ function createStripWasmImportMetaPlugin() {
           'undefined',
         );
         return { contents: patched, loader: 'js' };
+      });
+      build.onLoad({ filter: /[\\/]shaders\.ts$/ }, async (args) => {
+        const raw = await fs.promises.readFile(args.path, 'utf8');
+        const patched = raw.replace(/`([^`]*)`/g, (match, body) => {
+          if (body.includes('#version')) {
+            return `\`${minifyGlslLiteral(body)}\``;
+          }
+          if (body.startsWith('${COMMON_HEADER}')) {
+            const rest = body.slice('${COMMON_HEADER}'.length);
+            return `\`\${COMMON_HEADER}\n${minifyGlslLiteral(rest)}\``;
+          }
+          return match;
+        });
+        return { contents: patched, loader: 'ts' };
+      });
+      build.onLoad({ filter: /[\\/]standalone[\\/]styles\.ts$/ }, async (args) => {
+        const raw = await fs.promises.readFile(args.path, 'utf8');
+        const rules = [...raw.matchAll(/^\s*`([^`]*)`,\s*$/gm)].map((m) =>
+          minifyCssRuleLine(
+            m[1].replaceAll('${P}', '.xcad-sdk-stage .xcad-sdk-').replaceAll('${S}', '.xcad-sdk-stage'),
+          ),
+        );
+        if (!rules.length) return { contents: raw, loader: 'ts' };
+        const css = rules.join('\n');
+        const expr = !css.includes('$')
+          ? `${JSON.stringify(css.replaceAll('.xcad-sdk-stage .xcad-sdk-', '$'))}.replaceAll('$','.xcad-sdk-stage .xcad-sdk-')`
+          : JSON.stringify(css);
+        const patched = raw.replace(
+          /export const XCAD_SDK_SCOPED_CSS = \[[\s\S]*?\]\.join\('\\n'\);/,
+          () => `export const XCAD_SDK_SCOPED_CSS = ${expr};`,
+        );
+        return { contents: patched, loader: 'ts' };
+      });
+      build.onLoad({ filter: /[\\/]standalone[\\/]icons\.ts$/ }, async (args) => {
+        const raw = await fs.promises.readFile(args.path, 'utf8');
+        const blockMatch = raw.match(/export const REMIX_ICON_PATHS = \{([\s\S]*?)\} as const;/);
+        if (!blockMatch) return { contents: raw, loader: 'ts' };
+        const names = [];
+        const paths = [];
+        for (const m of blockMatch[1].matchAll(/^\s*(\w+):\s*("(?:[^"\\]|\\.)+"),\s*$/gm)) {
+          names.push(m[1]);
+          paths.push(JSON.parse(m[2]));
+        }
+        if (!names.length) return { contents: raw, loader: 'ts' };
+        const replacement = `export const REMIX_ICON_PATHS = (() => { const ks = ${JSON.stringify(names.join('|'))}.split('|'); const vs = ${JSON.stringify(paths.join('|'))}.split('|'); const out: Record<string, string> = {}; for (let i = 0; i < ks.length; i += 1) out[ks[i]!] = vs[i]!; return out as Readonly<Record<string, string>>; })();`;
+        const patched = raw
+          .replace(/export const REMIX_ICON_PATHS = \{[\s\S]*?\} as const;/, () => replacement)
+          .replace(/export type RemixIconName = keyof typeof REMIX_ICON_PATHS;/, () => 'export type RemixIconName = string;');
+        return { contents: patched, loader: 'ts' };
       });
     },
   };
@@ -189,18 +312,18 @@ export function verifyStandaloneUmdBundle(umdCode) {
   }
 
   const rawBuf = Buffer.from(umdCode, 'utf8');
-  const gzBuf = zlib.gzipSync(rawBuf, { level: 9 });
+  const gzBuf6 = zlib.gzipSync(rawBuf, { level: 6 });
   if (rawBuf.length >= MAX_RAW_BYTES) {
     throw new Error(
       `[build-standalone-sdk] FAIL: raw size ${rawBuf.length} B (${(rawBuf.length / 1024).toFixed(2)} KiB) exceeds ${MAX_RAW_BYTES} B (650 KiB) gate`,
     );
   }
-  if (gzBuf.length >= MAX_GZIP_BYTES) {
+  if (gzBuf6.length >= MAX_GZIP_BYTES) {
     throw new Error(
-      `[build-standalone-sdk] FAIL: gzip size ${gzBuf.length} B (${(gzBuf.length / 1024).toFixed(2)} KiB) exceeds ${MAX_GZIP_BYTES} B (220 KiB) gate`,
+      `[build-standalone-sdk] FAIL: gzip(6) size ${gzBuf6.length} B (${(gzBuf6.length / 1024).toFixed(2)} KiB) exceeds ${MAX_GZIP_BYTES} B (220 KiB) gate`,
     );
   }
-  return { rawBytes: rawBuf.length, gzipBytes: gzBuf.length };
+  return { rawBytes: rawBuf.length, gzipBytes: gzBuf6.length };
 }
 
 export async function buildStandaloneSdk() {
@@ -228,6 +351,8 @@ export async function buildStandaloneSdk() {
     write: false,
     format: 'iife',
     minify: true,
+    charset: 'utf8',
+    mangleProps: /^_[a-z]/,
     target: 'es2020',
     platform: 'browser',
     legalComments: 'none',
@@ -251,9 +376,14 @@ export async function buildStandaloneSdk() {
     format: 'iife',
     globalName: '__XCAD_UMD_MOD__',
     minify: true,
+    charset: 'utf8',
+    mangleProps: /^_[a-z]/,
     target: 'es2020',
     platform: 'browser',
     legalComments: 'none',
+    alias: {
+      'xcad-wasm-worker': path.join(repoRoot, 'packages', 'xcad-wasm-worker', 'src', 'index.ts'),
+    },
     plugins: [stripPlugin],
     define: {
       __XCAD_UMD_STANDALONE__: 'true',

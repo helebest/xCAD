@@ -3,7 +3,7 @@ import type { StandaloneXcfSource } from '../types.js';
 
 export type XCadSdkLanguage = 'zh' | 'zh-tw' | 'en';
 
-export type XCadBackgroundMode = 'dark' | 'light' | 'monochrome';
+export type XCadBackgroundMode = 'dark' | 'light' | 'gray';
 
 export type XCadToolbarGroupKey =
   | 'viewport'

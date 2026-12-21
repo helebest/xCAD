@@ -553,18 +553,19 @@ test.describe('Iteration 2 External Integration (XCadSDK.js UMD, 6+2 HUD, 12x 50
       expect(offline404s).toEqual([]);
       expect(pageErrors).toEqual([]);
 
-      // EI-03 assertions
+      // EI-03 assertions (Stitch Screen #16: 7-item left rail + unified top-right 布局 | 图层 capsule)
       expect(offlineResult.saveCount).toBe(0);
       expect(offlineResult.toolsCount).toBe(0);
       expect(offlineResult.leftEntries).toEqual([
+        'fullscreen',
         'fit',
         'zoomWindow',
-        'fullscreen',
-        'bgColor',
+        'pan',
         'measures',
         'annotations',
+        'bgColor',
       ]);
-      expect(offlineResult.capsules).toEqual(['layer', 'layout']);
+      expect(offlineResult.capsules).toEqual(['layout', 'layer']);
       for (const cm of offlineResult.capsuleMetrics) {
         expect(cm.svgWidth).toBe(16);
         expect(cm.svgHeight).toBe(16);
@@ -836,11 +837,26 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         await host.renderFileUrl('/biz-api/files/model.xcf', { fileId: 'BIZ-DOC-1' });
         const sdk = host.getSdk();
 
-        // EI-05: verify all 17 MarkupKind buttons in HUD annotations popover
+        // EI-05: verify Stitch 3x4 12-item HUD markup panel (11 core tools + neutral Hide/Show, 8 colors, 4 widths, 0 ledger switch)
+        // while sdk.annotations.show() still supports all 17 MarkupKinds!
         const stage = sdk.getStageElement() as HTMLElement;
         (stage.querySelector('button[data-xcad-cmd="annotations"]') as HTMLButtonElement).click();
         const hudToolCount = stage.querySelectorAll('button[data-xcad-ann-tool]').length;
         const hasPhotoPinBtn = Boolean(stage.querySelector('button[data-xcad-ann-tool="photo-pin"]'));
+        const hasToggleVisBtn = Boolean(stage.querySelector('button[data-xcad-cmd="toggleVisibility"]'));
+        const hudColorCount = stage.querySelectorAll('button[data-xcad-ann-color]').length;
+        const hudWidthValues = Array.from(stage.querySelectorAll('button[data-xcad-ann-width]')).map((b) =>
+          b.getAttribute('data-xcad-ann-width'),
+        );
+
+        // Verify 1-click 外观 theme cycling (dark -> light -> gray -> dark)
+        const bgBtn = stage.querySelector('button[data-xcad-entry="bgColor"]') as HTMLButtonElement;
+        bgBtn.click();
+        const themeAfter1 = stage.getAttribute('data-xcad-theme');
+        bgBtn.click();
+        const themeAfter2 = stage.getAttribute('data-xcad-theme');
+        bgBtn.click();
+        const themeAfter3 = stage.getAttribute('data-xcad-theme');
 
         // EI-04 + EI-05 + EI-06: silent show() with geodetic [512000, 3450000] & custom host keys
         host.clearEventLog();
@@ -993,6 +1009,10 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
           hasJquery,
           hudToolCount,
           hasPhotoPinBtn,
+          hasToggleVisBtn,
+          hudColorCount,
+          hudWidthValues,
+          themeCycle: [themeAfter1, themeAfter2, themeAfter3],
           silentEventsAfterShow,
           geoErr,
           roundTripBizId: roundTrip.bizAnnotationId,
@@ -1017,8 +1037,12 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       expect(pageErrors).toEqual([]);
       expect(dialogs).toEqual([]);
       expect(result.hasJquery).toBe(false);
-      expect(result.hudToolCount).toBe(17);
+      expect(result.hudToolCount).toBe(11);
       expect(result.hasPhotoPinBtn).toBe(true);
+      expect(result.hasToggleVisBtn).toBe(true);
+      expect(result.hudColorCount).toBe(8);
+      expect(result.hudWidthValues).toEqual(['1', '2', '3', '5']);
+      expect(result.themeCycle).toEqual(['light', 'gray', 'dark']);
       expect(result.silentEventsAfterShow).toBe(0);
       expect(result.geoErr).toBeLessThan(1e-6);
       expect(result.roundTripBizId).toBe('BIZ-GEO-1');
