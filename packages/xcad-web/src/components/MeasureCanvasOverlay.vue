@@ -144,7 +144,12 @@ const positionedCallouts = computed<PositionedCallout[]>(() => {
   });
 });
 
-const draftReadoutPosition = computed<{ leftPx: number; topPx: number; text: string } | null>(() => {
+const draftReadoutPosition = computed<{
+  leftPx: number;
+  topPx: number;
+  text: string;
+  secondaryText: string | null;
+} | null>(() => {
   void props.cameraVersion;
   const cam = props.camera;
   const draft = props.draft;
@@ -152,9 +157,10 @@ const draftReadoutPosition = computed<{ leftPx: number; topPx: number; text: str
   if (!draft.twoPointCalActive && draft.tool === 'arc' && draft.arcDraft) {
     const [mx, my] = rteToScreen(cam, draft.arcDraft.midPointRte);
     return {
-      leftPx: Math.min(Math.max(16, mx + 8), Math.max(80, cam.viewportWidth - 180)),
-      topPx: Math.min(Math.max(60, my - 24), Math.max(80, cam.viewportHeight - 60)),
+      leftPx: Math.min(Math.max(16, mx + 8), Math.max(80, cam.viewportWidth - 220)),
+      topPx: Math.min(Math.max(60, my - 30), Math.max(80, cam.viewportHeight - 72)),
       text: draft.arcDraft.arcLengthText,
+      secondaryText: draft.arcDraft.secondaryText ?? null,
     };
   }
   if (!draft.cursorRte || !draft.livePreviewText) return null;
@@ -163,6 +169,7 @@ const draftReadoutPosition = computed<{ leftPx: number; topPx: number; text: str
     leftPx: Math.min(Math.max(16, sx + 14), Math.max(80, cam.viewportWidth - 180)),
     topPx: Math.min(Math.max(60, sy - 28), Math.max(80, cam.viewportHeight - 60)),
     text: draft.livePreviewText,
+    secondaryText: null,
   };
 });
 
@@ -266,7 +273,7 @@ defineExpose({ redraw });
       <div
         v-for="callout in positionedCallouts"
         :key="callout.item.record.id"
-        class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border shadow-capsule cursor-move select-none max-w-[260px]"
+        class="pointer-events-auto absolute -translate-x-1/2 -translate-y-1/2 flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border shadow-capsule cursor-move select-none max-w-[min(360px,calc(100vw-32px))]"
         :class="callout.isSelected ? 'border-status-warning' : 'border-border'"
         :style="{
           left: `${callout.leftPx}px`,
@@ -317,17 +324,24 @@ defineExpose({ redraw });
         </div>
       </div>
 
-      <!-- Live rubber-band / arc midpoint readout preview -->
+      <!-- Live rubber-band / arc midpoint readout preview (in-canvas measurement box) -->
       <div
         v-if="draftReadoutPosition"
-        class="pointer-events-none absolute px-2 py-0.5 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-mono text-meta text-foreground tabular-nums whitespace-nowrap"
+        class="pointer-events-none absolute flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-mono tabular-nums whitespace-nowrap"
         :style="{
           left: `${draftReadoutPosition.leftPx}px`,
           top: `${draftReadoutPosition.topPx}px`,
         }"
         data-testid="measure-draft-readout"
       >
-        {{ draftReadoutPosition.text }}
+        <span class="text-control font-medium text-foreground">{{ draftReadoutPosition.text }}</span>
+        <span
+          v-if="draftReadoutPosition.secondaryText"
+          class="text-meta text-text-secondary"
+          data-testid="measure-draft-secondary"
+        >
+          {{ draftReadoutPosition.secondaryText }}
+        </span>
       </div>
     </div>
 

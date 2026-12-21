@@ -308,14 +308,10 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(2);
     await expect(page.locator('[data-measure-kind="angle"]').nth(1)).toContainText('0.00°（平行）');
 
-    // M-06: Arc tool -> verify MeasureArcBottomBar sits cleanly above status-capsule (zero occlusion)
+    // M-06: Arc tool -> no bottom arc bar; step prompts live in MeasureToolSubPanel and live/committed metrics in on-canvas callout box
     await page.getByTestId('measure-mode-arc').click();
-    const arcBar = page.getByTestId('measure-arc-bottom-bar');
-    await expect(arcBar).toBeVisible();
-    await expect(page.getByTestId('measure-arc-step-prompt')).toHaveText('指定圆弧起点');
-    const arcBarBox = (await arcBar.boundingBox())!;
-    const telemetryBox = (await page.getByTestId('status-capsule').boundingBox())!;
-    expect(arcBarBox.y + arcBarBox.height).toBeLessThanOrEqual(telemetryBox.y + 1);
+    await expect(page.getByTestId('measure-arc-bottom-bar')).toHaveCount(0);
+    await expect(page.getByTestId('measure-hint-text')).toContainText('单击圆弧图元');
 
     // Analytic 1-click ARC0 arc length (center 180,115, R=30, 90 deg -> 47.12 mm)
     await clickWorld(180 + 30 * Math.SQRT1_2, 115 + 30 * Math.SQRT1_2);
@@ -324,15 +320,17 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
 
     // 3-point directed major arc (> 180°): center (140, 130), R=20, P_start=(160,130), P_end=(140,150), P_on=(120,130) -> ~270°
     await clickWorld(160, 130);
-    await expect(page.getByTestId('measure-arc-step-prompt')).toHaveText('指定圆弧端点');
+    await expect(page.getByTestId('measure-hint-text')).toContainText('指定圆弧端点');
     await clickWorld(140, 150);
-    await expect(page.getByTestId('measure-arc-step-prompt')).toHaveText('指定圆弧上一点');
+    await expect(page.getByTestId('measure-hint-text')).toContainText('指定圆弧上一点');
     const pOnScreen = toScreen(120, 130);
     await page.mouse.move(pOnScreen.sx, pOnScreen.sy);
-    const liveAngleText = (await page.getByTestId('measure-arc-angle').textContent()) ?? '';
-    const liveAngleDeg = Number.parseFloat(liveAngleText);
-    expect(liveAngleDeg).toBeGreaterThan(265);
-    expect(liveAngleDeg).toBeLessThan(275);
+    await expect(page.getByTestId('measure-draft-readout')).toBeVisible();
+    const liveSecondaryText = (await page.getByTestId('measure-draft-secondary').textContent()) ?? '';
+    const liveAngleMatch = liveSecondaryText.match(/(\d+(?:\.\d+)?)°/);
+    expect(liveAngleMatch).not.toBeNull();
+    expect(Number(liveAngleMatch![1])).toBeGreaterThan(265);
+    expect(Number(liveAngleMatch![1])).toBeLessThan(275);
     await page.mouse.click(pOnScreen.sx, pOnScreen.sy);
     await expect(page.locator('[data-measure-kind="arc"]')).toHaveCount(2);
     const committedArcText = (await page.locator('[data-measure-kind="arc"]').nth(1).textContent()) ?? '';
@@ -546,27 +544,18 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       await page.keyboard.press('m');
       await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
 
-      // Switch to 测量弧长 -> arc bottom bar sits cleanly above telemetry & snap capsule, minimap yields
+      // Switch to 测量弧长 -> no bottom arc bar is mounted, telemetry & snap capsule stay unobstructed
       await page.getByTestId('measure-mode-arc').click();
-      const arcBar = page.getByTestId('measure-arc-bottom-bar');
-      await expect(arcBar).toBeVisible();
-      await expect(page.getByTestId('minimap-overlay')).toHaveCount(0);
-
-      const arcBox = (await arcBar.boundingBox())!;
+      await expect(page.getByTestId('measure-arc-bottom-bar')).toHaveCount(0);
       const statusBox = (await page.getByTestId('status-capsule').boundingBox())!;
-      const snapBox = (await page.getByTestId('snap-control-capsule').boundingBox())!;
-      expect(arcBox.y + arcBox.height).toBeLessThanOrEqual(statusBox.y + 1);
-      expect(arcBox.y + arcBox.height).toBeLessThanOrEqual(snapBox.y + 1);
-      expect(arcBox.x).toBeGreaterThanOrEqual(0);
-      expect(arcBox.x + arcBox.width).toBeLessThanOrEqual(vp.width + 1);
 
-      // Toggle populated 测量台账 (8 records) ON -> sub-panel displaces AND ledger clears Arc bottom bar (P1-f)!
+      // Toggle populated 测量台账 (8 records) ON -> sub-panel displaces and ledger clears bottom telemetry capsule!
       await page.getByTestId('toggle-measure-ledger').click();
       const ledgerPanel = page.getByTestId('measure-ledger-panel');
       await expect(ledgerPanel).toBeVisible();
       await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
       const ledgerBox = (await ledgerPanel.boundingBox())!;
-      expect(ledgerBox.y + ledgerBox.height).toBeLessThanOrEqual(arcBox.y + 1);
+      expect(ledgerBox.y + ledgerBox.height).toBeLessThanOrEqual(statusBox.y + 1);
 
       // Closing ledger restores sub-panel
       await page.getByTestId('measure-ledger-close').click();

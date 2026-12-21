@@ -260,10 +260,10 @@ describe('OSnap Impeccable Optimization — PR 1 (F1, F2, F3, F13, F15, F18, F19
     expect(statusCapsule.classes()).toContain('overflow-hidden');
     expect(statusCapsule.classes()).toContain('min-h-[38px]');
     expect(statusCapsule.classes()).toContain('max-[640px]:min-h-[34px]');
-    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[9.5ch]');
-    expect(bar.get('[data-testid="coord-y-readout"]').classes()).toContain('w-[9.5ch]');
+    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="coord-y-readout"]').classes()).toContain('w-[12.5ch]');
     expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('shrink-0');
-    expect(bar.get('[data-testid="snap-kind-slot"]').classes()).toContain('max-[900px]:hidden');
+    expect(bar.find('[data-testid="snap-kind-slot"]').exists()).toBe(false);
     const barRoot = bar.get('[data-testid="bottom-status-row"]');
     expect(barRoot.classes()).toContain('z-20');
     await bar.get('[data-testid="btn-osnap-settings"]').trigger('click');
@@ -1017,17 +1017,14 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       },
     });
 
-    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[9.5ch]');
-    expect(bar.get('[data-testid="coord-y-readout"]').classes()).toContain('w-[9.5ch]');
-    expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('w-[4.5ch]');
-    const slot = bar.get('[data-testid="snap-kind-slot"]');
-    expect(slot.classes()).toContain('min-w-[54px]');
-    expect(slot.text().trim()).toBe('');
+    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="coord-y-readout"]').classes()).toContain('w-[12.5ch]');
+    expect(bar.get('[data-testid="zoom-readout"]').classes()).toContain('w-[8.5ch]');
+    expect(bar.find('[data-testid="snap-kind-slot"]').exists()).toBe(false);
     expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
 
     await bar.setProps({ activeSnapLabel: '象限点', activeSnapKind: 'quadrant' });
-    expect(bar.get('[data-testid="snap-kind-badge"]').text()).toBe('象限点');
-    expect(slot.find('svg').exists()).toBe(true);
+    expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
 
     // Base point set/clear announces via polite live region, while F3 OFF takes priority when clearing base simultaneously
     await bar.setProps({ hasSnapBasePoint: true });
@@ -1445,20 +1442,17 @@ describe('OSnap Impeccable Optimization — PR 3 (F9, F10, F11, F17, F20 + #162 
       'min-[1280px]:max-w-[calc(100vw-432px)]',
     );
     expect(bar.get('[data-testid="prim-readout"]').element.parentElement?.className).toContain(
-      'max-[1400px]:hidden',
+      'max-[1220px]:hidden',
     );
     expect(
       bar.get('[data-testid="tile-progress-readout"]').element.parentElement?.className,
-    ).toContain('max-[1400px]:hidden');
-    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[9.5ch]');
+    ).toContain('max-[1380px]:hidden');
+    expect(bar.get('[data-testid="coord-x-readout"]').classes()).toContain('w-[12.5ch]');
     expect(bar.get('[data-testid="layout-slot"]').html()).toContain('w-[76px]');
-    // Reserved fixed-width compact snap icon slot on 480-900px (0px jitter when snap hits)
-    const mobileSlot = bar.get('[data-testid="snap-kind-mobile-slot"]');
-    expect(mobileSlot.classes()).toContain('min-[480px]:max-[900px]:inline-flex');
-    expect(mobileSlot.classes()).toContain('w-3.5');
-    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(false);
+    expect(bar.find('[data-testid="snap-kind-mobile-slot"]').exists()).toBe(false);
+    expect(bar.find('[data-testid="measure-space-badge"]').exists()).toBe(false);
     await bar.setProps({ activeSnapKind: 'endpoint', activeSnapLabel: '端点' });
-    expect(mobileSlot.find('[data-testid="snap-kind-mobile-icon"]').exists()).toBe(true);
+    expect(bar.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
     bar.unmount();
 
     // 2b. SnapSettingsPanel single-column grid matches window.innerWidth < 360 (max-[360px]) and renders formatted basePointText

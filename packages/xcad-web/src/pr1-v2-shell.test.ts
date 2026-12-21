@@ -295,22 +295,26 @@ describe('PR 1 — xCAD Web v2.0.0 Brand & Dual-View Shell', () => {
 
       const coord = wrapper.get('[data-testid="coord-readout"]');
       expect(coord.text().trim()).toBe('X 1234.50 · Y 880.25');
-      expect(coord.classes()).toContain('font-mono');
+      expect(coord.classes()).toContain('font-sans');
+      expect(coord.classes()).toContain('text-control');
       expect(coord.classes()).toContain('tabular-nums');
 
       const zoom = wrapper.get('[data-testid="zoom-readout"]');
       expect(zoom.text().trim()).toBe('125%');
-      expect(zoom.classes()).toContain('font-mono');
+      expect(zoom.classes()).toContain('font-sans');
+      expect(zoom.classes()).toContain('text-control');
       expect(zoom.classes()).toContain('tabular-nums');
 
       const prims = wrapper.get('[data-testid="prim-readout"]');
       expect(prims.text().trim()).toBe('14,820');
-      expect(prims.classes()).toContain('font-mono');
+      expect(prims.classes()).toContain('font-sans');
+      expect(prims.classes()).toContain('text-control');
       expect(prims.classes()).toContain('tabular-nums');
 
       const tiles = wrapper.get('[data-testid="tile-progress-readout"]');
       expect(tiles.text().trim()).toBe('12/36');
-      expect(tiles.classes()).toContain('font-mono');
+      expect(tiles.classes()).toContain('font-sans');
+      expect(tiles.classes()).toContain('text-control');
       expect(tiles.classes()).toContain('tabular-nums');
 
       // Simplified OSnap toggle button (pure 捕捉 label, status & F3 preserved in aria-label) + settings open emit

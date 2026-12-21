@@ -220,13 +220,12 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
       expect(await countNonZeroCanvasPixels(page, 'snap-reticle-canvas')).toBeGreaterThan(20);
     };
 
-    // 1. Endpoint on baseline (0, 0)
+    // 1. Endpoint on baseline (0, 0) (reticle + badge drawn on canvas; bottom bar stays clean)
     await hoverAndExpectSnap(0.4, 0.3, 'endpoint', 0, 0);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('端点');
+    await expect(page.getByTestId('snap-kind-badge')).toHaveCount(0);
 
     // 2. Midpoint on baseline (100, 0)
     await hoverAndExpectSnap(100.2, 0.2, 'midpoint', 100, 0);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('中点');
 
     // 3. Wide LWPOLYLINE (const_width=6.0) SEG0 centerline endpoint (10,105) & midpoint (50,105)
     await hoverAndExpectSnap(10.2, 105.2, 'endpoint', 10, 105);
@@ -234,11 +233,9 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     // 4. Patterned DASHED crossing axes -> SEG0 logical intersection at (34, 60)
     await hoverAndExpectSnap(34.2, 60.2, 'intersection', 34, 60);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('交点');
 
     // 5. Mirrored INSERT (sx=-1, sy=1) ARC0: center (150,60), mirrored endpoint (126,60), mirrored midpoint (~133.0294, 76.9706)
     await hoverAndExpectSnap(150.2, 60.2, 'center', 150, 60);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('圆心');
     await hoverAndExpectSnap(126.2, 60.2, 'endpoint', 126, 60);
     const mirrorMidX = 150 - 24 * Math.SQRT1_2;
     const mirrorMidY = 60 + 24 * Math.SQRT1_2;
@@ -254,13 +251,11 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
 
     // 6. Full CIRCLE quadrants at (170, 25) and (155, 40) + center (155, 25)
     await hoverAndExpectSnap(170.2, 25.1, 'quadrant', 170, 25);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('象限点');
     await hoverAndExpectSnap(155.1, 40.2, 'quadrant', 155, 40);
     await hoverAndExpectSnap(155.1, 25.1, 'center', 155, 25);
 
     // 7. Nearest on baseline at (25, 0) away from endpoints/midpoint
     await hoverAndExpectSnap(25, 0.3, 'nearest', 25, 0, 0.6);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('最近点');
 
     // 8. Perpendicular foot via Alt+Click inside Measure mode: sets reference base point at (60, 35) WITHOUT dropping a measurement vertex
     const refPt = toScreen(60, 35);
@@ -272,7 +267,6 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await expect(page.getByTestId('btn-osnap-clear-base-pill')).toBeVisible();
 
     await hoverAndExpectSnap(60.2, 0.2, 'perpendicular', 60, 0, 0.6);
-    await expect(page.getByTestId('snap-kind-badge')).toHaveText('垂足');
     await expect(page.getByTestId('measure-draft-readout')).toHaveCount(0);
     await expect(page.getByTestId('measure-callout-primary')).toHaveCount(0);
 

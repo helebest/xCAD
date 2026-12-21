@@ -25,6 +25,7 @@ export interface MeasureArcDraftGeometry {
   sweepAngleRad: number;
   midPointRte: [number, number];
   arcLengthText: string;
+  secondaryText?: string;
 }
 
 export interface TwoPointScalePopoverState {

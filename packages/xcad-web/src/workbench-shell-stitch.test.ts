@@ -484,6 +484,8 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(layoutSlot.classes()).toContain('max-[640px]:hidden');
       const layoutReadout = wrapper.get('[data-testid="layout-readout"]');
       expect(layoutReadout.text()).toBe('建筑首层平面施工图_A-102_复核布局');
+      expect(layoutReadout.classes()).toContain('font-sans');
+      expect(layoutReadout.classes()).toContain('text-control');
       expect(layoutReadout.classes()).toContain('flex');
       expect(layoutReadout.classes()).not.toContain('block');
       const layoutParts = layoutReadout.findAll('span');
@@ -492,22 +494,32 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(layoutSlot.html()).toContain('w-[76px]');
       expect(layoutSlot.html()).toContain('xl:w-[92px]');
 
-      // Explicit Chinese labels + fixed right-aligned numeric slots with overflow clipping & title tooltip
+      // Explicit Chinese labels + harmonious 12px font-sans tabular-nums numeric slots without extra Measure/OSnap clutter
       expect(footer.text()).toContain('坐标');
       expect(footer.text()).toContain('缩放比例');
       expect(footer.text()).toContain('图元数量');
       expect(footer.text()).toContain('瓦片数量');
+      expect(wrapper.find('[data-testid="measure-space-badge"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="snap-kind-slot"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="snap-kind-mobile-slot"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="coord-unit-readout"]').exists()).toBe(false);
 
       const coordX = wrapper.get('[data-testid="coord-x-readout"]');
       const coordY = wrapper.get('[data-testid="coord-y-readout"]');
       expect(coordX.text().trim()).toBe('1234.23');
-      expect(coordX.classes()).toContain('w-[9.5ch]');
+      expect(coordX.classes()).toContain('w-[12.5ch]');
+      expect(coordX.classes()).toContain('font-sans');
+      expect(coordX.classes()).toContain('text-control');
+      expect(coordX.classes()).toContain('tabular-nums');
       expect(coordX.classes()).toContain('text-right');
       expect(coordX.classes()).toContain('overflow-hidden');
       expect(coordX.classes()).toContain('text-ellipsis');
       expect(coordX.attributes('title')).toBe('1234.23');
       expect(coordY.text().trim()).toBe('8230.11');
-      expect(coordY.classes()).toContain('w-[9.5ch]');
+      expect(coordY.classes()).toContain('w-[12.5ch]');
+      expect(coordY.classes()).toContain('font-sans');
+      expect(coordY.classes()).toContain('text-control');
+      expect(coordY.classes()).toContain('tabular-nums');
       expect(coordY.classes()).toContain('text-right');
       expect(coordY.classes()).toContain('overflow-hidden');
       expect(coordY.classes()).toContain('text-ellipsis');
@@ -515,7 +527,10 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
 
       const zoom = wrapper.get('[data-testid="zoom-readout"]');
       expect(zoom.text().trim()).toBe('125%');
-      expect(zoom.classes()).toContain('w-[4.5ch]');
+      expect(zoom.classes()).toContain('w-[8.5ch]');
+      expect(zoom.classes()).toContain('font-sans');
+      expect(zoom.classes()).toContain('text-control');
+      expect(zoom.classes()).toContain('tabular-nums');
       expect(zoom.classes()).toContain('text-right');
       expect(zoom.classes()).toContain('overflow-hidden');
       expect(zoom.classes()).toContain('text-ellipsis');
@@ -524,7 +539,10 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
 
       const prim = wrapper.get('[data-testid="prim-readout"]');
       expect(prim.text().trim()).toBe('14,820');
-      expect(prim.classes()).toContain('w-[7ch]');
+      expect(prim.classes()).toContain('w-[9.5ch]');
+      expect(prim.classes()).toContain('font-sans');
+      expect(prim.classes()).toContain('text-control');
+      expect(prim.classes()).toContain('tabular-nums');
       expect(prim.classes()).toContain('text-right');
       expect(prim.classes()).toContain('overflow-hidden');
       expect(prim.classes()).toContain('text-ellipsis');
@@ -532,18 +550,31 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
 
       const tiles = wrapper.get('[data-testid="tile-progress-readout"]');
       expect(tiles.text().trim()).toBe('36/36');
-      expect(tiles.classes()).toContain('w-[5.5ch]');
+      expect(tiles.classes()).toContain('w-[7ch]');
+      expect(tiles.classes()).toContain('font-sans');
+      expect(tiles.classes()).toContain('text-control');
+      expect(tiles.classes()).toContain('tabular-nums');
       expect(tiles.classes()).toContain('text-right');
       expect(tiles.classes()).toContain('overflow-hidden');
       expect(tiles.classes()).toContain('text-ellipsis');
       expect(tiles.attributes('title')).toBe('36/36');
-      expect(tiles.element.parentElement?.className).toContain('max-[1340px]:hidden');
+      expect(tiles.element.parentElement?.className).toContain('max-[1380px]:hidden');
 
-      // Tile visibility breakpoint stays identical during streaming (0 px streaming width jitter)
-      await wrapper.setProps({ tileMounted: 4, tileTotal: 36 });
+      // Tile visibility breakpoint stays identical during streaming & measure/snap props (0 px width jitter)
+      await wrapper.setProps({
+        tileMounted: 4,
+        tileTotal: 36,
+        spaceBadge: '模型空间',
+        coordUnit: 'mm',
+        activeSnapLabel: '交点',
+        activeSnapKind: 'intersection',
+      });
       expect(
         wrapper.get('[data-testid="tile-progress-readout"]').element.parentElement?.className,
-      ).toContain('max-[1340px]:hidden');
+      ).toContain('max-[1380px]:hidden');
+      expect(wrapper.find('[data-testid="measure-space-badge"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="snap-kind-badge"]').exists()).toBe(false);
+      expect(wrapper.find('[data-testid="coord-unit-readout"]').exists()).toBe(false);
 
       // Extreme survey coordinates, zoom >= 10000%, prim >= 1,000,000 keep full title while clipped
       await wrapper.setProps({
@@ -560,11 +591,21 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(wrapper.get('[data-testid="coord-y-readout"]').attributes('title')).toBe(
         '123456.123456',
       );
+      expect(wrapper.get('[data-testid="zoom-readout"]').text().trim()).toBe('1.25e4%');
       expect(wrapper.get('[data-testid="zoom-readout"]').attributes('title')).toBe('12500%');
       expect(wrapper.get('[data-testid="prim-readout"]').attributes('title')).toBe('1,234,567');
       expect(wrapper.get('[data-testid="tile-progress-readout"]').attributes('title')).toBe(
         '123/456',
       );
+
+      await wrapper.setProps({ zoomPercent: 9999 });
+      expect(wrapper.get('[data-testid="zoom-readout"]').text().trim()).toBe('9999%');
+      await wrapper.setProps({ zoomPercent: 71254 });
+      expect(wrapper.get('[data-testid="zoom-readout"]').text().trim()).toBe('7.13e4%');
+      expect(wrapper.get('[data-testid="zoom-readout"]').attributes('title')).toBe('71254%');
+      await wrapper.setProps({ zoomPercent: 99996 });
+      expect(wrapper.get('[data-testid="zoom-readout"]').text().trim()).toBe('1.00e5%');
+      expect(wrapper.get('[data-testid="zoom-readout"]').attributes('title')).toBe('99996%');
 
       // Simplified SnapControlCapsule: pure icon + dot + 捕捉, no status text or F3 text
       const osnapToggle = wrapper.get('[data-testid="btn-osnap-toggle"]');

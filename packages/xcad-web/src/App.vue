@@ -184,7 +184,6 @@ import MarkupCanvasOverlay, {
 import MarkupListPanel, { type MarkupListFilterState } from './components/MarkupListPanel.vue';
 import MarkupSelectionCapsule from './components/MarkupSelectionCapsule.vue';
 import MarkupToolSubPanel from './components/MarkupToolSubPanel.vue';
-import MeasureArcBottomBar from './components/MeasureArcBottomBar.vue';
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
@@ -444,9 +443,6 @@ const searchPanelOpen = makeLeftOverlayFlag('search');
 const snapPopoverOpen = ref<boolean>(false);
 const isNarrowMobile = ref<boolean>(
   typeof window !== 'undefined' ? window.innerWidth < 776 : false,
-);
-const isCompactViewportForArcBar = ref<boolean>(
-  typeof window !== 'undefined' ? window.innerWidth < 1024 : false,
 );
 const bookmarkPanelOpen = makeLeftOverlayFlag('bookmarks');
 const markupListOpen = makePanelFlag('markup');
@@ -1294,7 +1290,10 @@ const measureArcLiveDraft = computed<{
           startAngleRad: evaluated.startAngleRad,
           sweepAngleRad: evaluated.sweepAngleRad,
           midPointRte,
-          arcLengthText: `${evaluated.arcLength.toFixed(precision)} ${unit}`,
+          arcLengthText: `弧长 ${evaluated.arcLength.toFixed(precision)} ${unit}`,
+          secondaryText: evaluated.isCollinear
+            ? `弦 ${evaluated.chordLength.toFixed(precision)} ${unit} · ${evaluated.totalAngleDeg.toFixed(precision)}°`
+            : `R ${evaluated.radius.toFixed(precision)} · 弦 ${evaluated.chordLength.toFixed(precision)} ${unit} · ${evaluated.totalAngleDeg.toFixed(precision)}°`,
         },
       };
     } catch {
@@ -1304,46 +1303,6 @@ const measureArcLiveDraft = computed<{
 
   return null;
 });
-
-const measureArcBottomBarMetrics = computed<{
-  radius: number;
-  totalAngleDeg: number;
-  arcLength: number;
-  chordLength: number;
-}>(() => {
-  const live = measureArcLiveDraft.value;
-  if (live) {
-    return {
-      radius: live.radius,
-      totalAngleDeg: live.totalAngleDeg,
-      arcLength: live.arcLength,
-      chordLength: live.chordLength,
-    };
-  }
-  if (draftPointsWorld.value.length === 0 && lastArcMeasureId.value) {
-    const match = activeMeasureItems.value.find(
-      (item) => item.record.id === lastArcMeasureId.value && item.record.kind === 'arc',
-    );
-    if (match) {
-      return {
-        radius: match.values.radius ?? 0,
-        totalAngleDeg: match.values.centralAngleDeg ?? 0,
-        arcLength: match.values.arcLength ?? 0,
-        chordLength: match.values.chordLength ?? 0,
-      };
-    }
-  }
-  return { radius: 0, totalAngleDeg: 0, arcLength: 0, chordLength: 0 };
-});
-
-const measureArcBottomBarOpen = computed<boolean>(
-  () =>
-    activeView.value === 'workbench' &&
-    measureActive.value &&
-    measureMode.value === 'arc' &&
-    !twoPointCalActive.value &&
-    !registrationWizard.value?.active,
-);
 
 const measureDraftOverlay = computed<MeasureDraftOverlayState | null>(() => {
   void cameraVersion.value;
@@ -9319,7 +9278,6 @@ function handleFullscreenChange(): void {
 function handleWindowResize(): void {
   if (typeof window !== 'undefined') {
     isNarrowMobile.value = window.innerWidth < 776;
-    isCompactViewportForArcBar.value = window.innerWidth < 1024;
   }
   syncCameraSnapshot();
   syncWatermarkOverlay();
@@ -10913,8 +10871,7 @@ onUnmounted(() => {
         activeView === 'workbench' &&
         showMinimap &&
         Boolean(activeDrawing) &&
-        !(snapPopoverOpen && isNarrowMobile) &&
-        !(measureArcBottomBarOpen && isCompactViewportForArcBar)
+        !(snapPopoverOpen && isNarrowMobile)
       "
       :thumbnail-url="activeThumbnailUrl"
       :scene-extents="sceneExtents"
@@ -11128,19 +11085,6 @@ onUnmounted(() => {
       @start-two-point-pick="handleStartTwoPointCalibrationPick('subpanel')"
     />
 
-    <!-- Bottom Floating 3-Point Arc Live Metrics Bar (PR 1 Stitch UX) -->
-    <MeasureArcBottomBar
-      :open="measureArcBottomBarOpen"
-      :picked-count="draftPointsWorld.length"
-      :display-unit="measureDisplayUnit"
-      :precision="measurePrecision"
-      :radius="measureArcBottomBarMetrics.radius"
-      :total-angle-deg="measureArcBottomBarMetrics.totalAngleDeg"
-      :arc-length="measureArcBottomBarMetrics.arcLength"
-      :chord-length="measureArcBottomBarMetrics.chordLength"
-      @done="exitMeasureMode"
-    />
-
     <!-- Independent Right-Hand Measurement Ledger Drawer (PR 1 Stitch UX) -->
     <MeasureLedgerPanel
       :open="activeView === 'workbench' && measureLedgerOpen && !registrationWizard?.active"
@@ -11150,7 +11094,6 @@ onUnmounted(() => {
       :precision="measurePrecision"
       :calibration-factor="activeCalibrationFactor"
       :calibration-preset-label="activeCalibrationState.presetLabel"
-      :arc-bottom-bar-open="measureArcBottomBarOpen"
       @close="handleCloseMeasureLedger"
       @update:display-unit="handleSetMeasureDisplayUnit"
       @update:precision="handleSetMeasurePrecision"

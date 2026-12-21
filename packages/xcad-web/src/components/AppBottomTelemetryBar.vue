@@ -4,7 +4,6 @@ import { computed, ref, watch } from 'vue';
 import { SNAP_MODE_DESCRIPTORS } from '../snap-overlay';
 import MiddleEllipsisText from './MiddleEllipsisText.vue';
 import SnapControlCapsule from './SnapControlCapsule.vue';
-import SnapReticleIcon from './SnapReticleIcon.vue';
 import { ToolbarSeparator } from './ui/toolbar';
 
 const props = withDefaults(
@@ -79,36 +78,46 @@ const isSnapPopoverOpen = computed<boolean>(() =>
   props.snapSettingsOpen !== null ? props.snapSettingsOpen : internalSnapOpen.value,
 );
 
-const parsedCoord = computed<{ x: string; y: string; unit: string | null }>(() => {
+const parsedCoord = computed<{ x: string; y: string }>(() => {
   if (props.coordXText !== null && props.coordYText !== null) {
     return {
       x: props.coordXText,
       y: props.coordYText,
-      unit: props.coordUnit ?? null,
     };
   }
-  const m = props.coordText.match(/X\s*(\S+)\s*·\s*Y\s*(\S+)(?:\s+(\S+))?/);
+  const m = props.coordText.match(/X\s*(\S+)\s*·\s*Y\s*(\S+)/);
   if (m) {
     return {
       x: m[1] ?? '--',
       y: m[2] ?? '--',
-      unit: props.coordUnit ?? m[3] ?? null,
     };
   }
-  return { x: '--', y: '--', unit: props.coordUnit ?? null };
+  return { x: '--', y: '--' };
 });
 
 const tileDisplayText = computed<string>(() =>
   (props.tileTotal ?? 0) > 0 ? `${props.tileMounted ?? 0}/${props.tileTotal ?? 0}` : '0',
 );
 
-const primVisibilityClass = computed<string>(() =>
-  props.spaceBadge ? 'max-[1400px]:hidden' : 'max-[1180px]:hidden',
-);
+const zoomFullTitleText = computed<string>(() => {
+  const rounded = Number.isFinite(props.zoomPercent) ? Math.max(0, Math.round(props.zoomPercent)) : 100;
+  return `${rounded}%`;
+});
 
-const tileVisibilityClass = computed<string>(() =>
-  props.spaceBadge ? 'max-[1400px]:hidden' : 'max-[1340px]:hidden',
-);
+const zoomDisplayText = computed<string>(() => {
+  const rounded = Number.isFinite(props.zoomPercent) ? Math.max(0, Math.round(props.zoomPercent)) : 100;
+  if (rounded < 10_000) return `${rounded}%`;
+  let exp = Math.floor(Math.log10(rounded));
+  let fixed = (rounded / 10 ** exp).toFixed(2);
+  if (Number(fixed) >= 10) {
+    exp += 1;
+    fixed = '1.00';
+  }
+  return `${fixed}e${exp}%`;
+});
+
+const primVisibilityClass = 'max-[1220px]:hidden';
+const tileVisibilityClass = 'max-[1380px]:hidden';
 
 const snapLiveAnnouncement = ref<string>('');
 watch(
@@ -153,7 +162,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
     data-testid="bottom-status-row"
   >
     <footer
-      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 min-h-[38px] overflow-hidden px-3 py-1.5 bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule whitespace-nowrap max-[640px]:min-h-[34px] max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1 max-[480px]:gap-1.5 max-[480px]:px-2"
+      class="pointer-events-auto inline-flex items-center gap-2.5 min-w-0 min-h-[38px] overflow-hidden px-3.5 py-1.5 font-sans text-control bg-surface backdrop-blur-md border border-border rounded-md shadow-capsule whitespace-nowrap max-[640px]:min-h-[34px] max-[640px]:gap-2 max-[640px]:px-2.5 max-[640px]:py-1 max-[480px]:gap-1.5 max-[480px]:px-2"
       data-testid="status-capsule"
     >
       <!-- Leftmost Fixed-Width Truncated Layout Slot (< 640px hidden so coords keep priority) -->
@@ -162,7 +171,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
           class="inline-flex items-center gap-1.5 shrink-0 max-[640px]:hidden"
           data-testid="layout-slot"
         >
-          <span class="text-meta text-text-secondary shrink-0">布局</span>
+          <span class="font-sans text-control text-text-secondary shrink-0">布局</span>
           <div class="w-[76px] xl:w-[92px] shrink-0 text-left">
             <MiddleEllipsisText
               :text="layoutName"
@@ -170,7 +179,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
               :tail-length="4"
               tooltip-side="top"
               :focusable="true"
-              class="font-sans text-meta font-medium text-foreground flex w-full"
+              class="font-sans text-control text-foreground flex w-full"
               data-testid="layout-readout"
             />
           </div>
@@ -180,84 +189,44 @@ function handleSnapOpenChange(nextOpen: boolean): void {
 
       <!-- Fixed-Width Right-Aligned Coordinate Slot -->
       <span class="inline-flex items-center gap-1.5 min-w-0 shrink-0">
-        <span class="text-meta text-text-secondary shrink-0 max-[860px]:hidden">坐标</span>
+        <span class="font-sans text-control text-text-secondary shrink-0 max-[860px]:hidden">坐标</span>
         <span
-          class="inline-flex items-center gap-1 font-mono text-meta font-medium text-foreground whitespace-nowrap tabular-nums min-w-0 shrink-0"
+          class="inline-flex items-center gap-1 font-sans text-control text-foreground whitespace-nowrap tabular-nums min-w-0 shrink-0"
           data-testid="coord-readout"
         >
           <span class="text-text-muted shrink-0">X</span>{{ ' ' }}<span
-            class="inline-block w-[9.5ch] max-[480px]:w-auto max-[480px]:max-w-[8.5ch] shrink-0 text-right font-mono text-meta font-medium text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
+            class="inline-block w-[12.5ch] max-[480px]:w-auto max-[480px]:max-w-[10.5ch] shrink-0 text-right font-sans text-control text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
             :title="parsedCoord.x"
             data-testid="coord-x-readout"
           >{{ parsedCoord.x }}</span>{{ ' ' }}<span class="text-text-muted shrink-0">·</span>{{ ' ' }}<span class="text-text-muted shrink-0">Y</span>{{ ' ' }}<span
-            class="inline-block w-[9.5ch] max-[480px]:w-auto max-[480px]:max-w-[8.5ch] shrink-0 text-right font-mono text-meta font-medium text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
+            class="inline-block w-[12.5ch] max-[480px]:w-auto max-[480px]:max-w-[10.5ch] shrink-0 text-right font-sans text-control text-foreground tabular-nums whitespace-nowrap overflow-hidden text-ellipsis"
             :title="parsedCoord.y"
             data-testid="coord-y-readout"
-          >{{ parsedCoord.y }}</span><template v-if="parsedCoord.unit">{{ ' ' }}<span
-            class="text-text-secondary shrink-0"
-            data-testid="coord-unit-readout"
-          >{{ parsedCoord.unit }}</span></template>
+          >{{ parsedCoord.y }}</span>
         </span>
-      </span>
-
-      <span
-        v-if="spaceBadge"
-        class="font-mono text-meta text-text-secondary whitespace-nowrap shrink-0 max-[640px]:hidden"
-        data-testid="measure-space-badge"
-      >
-        {{ spaceBadge }}
-      </span>
-      <span
-        class="hidden min-[480px]:max-[900px]:inline-flex items-center justify-center w-3.5 h-3.5 shrink-0"
-        data-testid="snap-kind-mobile-slot"
-      >
-        <SnapReticleIcon
-          v-if="activeSnapKind"
-          :kind="activeSnapKind"
-          class="w-3.5 h-3.5 text-focus-accent shrink-0"
-          data-testid="snap-kind-mobile-icon"
-        />
-      </span>
-      <span
-        class="inline-flex items-center justify-center gap-1 min-w-[54px] w-[54px] shrink-0 max-[900px]:hidden"
-        data-testid="snap-kind-slot"
-      >
-        <template v-if="activeSnapLabel">
-          <SnapReticleIcon
-            v-if="activeSnapKind"
-            :kind="activeSnapKind"
-            class="w-3 h-3 text-focus-accent shrink-0"
-          />
-          <span
-            class="font-mono text-meta text-focus-accent whitespace-nowrap"
-            data-testid="snap-kind-badge"
-          >
-            {{ activeSnapLabel }}
-          </span>
-        </template>
       </span>
 
       <ToolbarSeparator class="shrink-0 max-[480px]:hidden" />
 
       <!-- Fixed-Width Right-Aligned Zoom Scale Slot (< 480px hidden so X/Y never clips on mobile) -->
       <span class="inline-flex items-center gap-1.5 shrink-0 max-[480px]:hidden">
-        <span class="text-meta text-text-secondary shrink-0 max-[960px]:hidden">缩放比例</span>
+        <span class="font-sans text-control text-text-secondary shrink-0 max-[960px]:hidden">缩放比例</span>
         <span
-          class="inline-block w-[4.5ch] text-right font-mono text-meta font-medium text-foreground whitespace-nowrap tabular-nums overflow-hidden text-ellipsis shrink-0"
-          :title="`${Math.round(zoomPercent)}%`"
+          class="inline-block w-[8.5ch] text-right font-sans text-control text-foreground whitespace-nowrap tabular-nums overflow-hidden text-ellipsis shrink-0"
+          :title="zoomFullTitleText"
           data-testid="zoom-readout"
         >
-          {{ Math.round(zoomPercent) }}%
+          {{ zoomDisplayText }}
         </span>
       </span>
 
-      <!-- Fixed-Width Right-Aligned Primitive Count Slot (< 1180px hidden) -->
+      <!-- Fixed-Width Right-Aligned Primitive Count Slot (< 1220px hidden) -->
       <template v-if="layoutName">
         <ToolbarSeparator class="shrink-0" :class="primVisibilityClass" />
         <span class="inline-flex items-center gap-1.5 shrink-0" :class="primVisibilityClass">
-          <span class="text-meta text-text-secondary shrink-0">图元数量</span>
+          <span class="font-sans text-control text-text-secondary shrink-0">图元数量</span>
           <span
-            class="inline-block w-[7ch] text-right font-mono text-meta font-medium text-foreground whitespace-nowrap tabular-nums overflow-hidden text-ellipsis shrink-0"
+            class="inline-block w-[9.5ch] text-right font-sans text-control text-foreground whitespace-nowrap tabular-nums overflow-hidden text-ellipsis shrink-0"
             :title="(props.primitiveCount ?? 0).toLocaleString('en-US')"
             data-testid="prim-readout"
           >
@@ -266,13 +235,13 @@ function handleSnapOpenChange(nextOpen: boolean): void {
         </span>
       </template>
 
-      <!-- Fixed-Width Right-Aligned Tile Count Slot (< 1340px hidden, stable breakpoint during streaming) -->
+      <!-- Fixed-Width Right-Aligned Tile Count Slot (< 1380px hidden, stable breakpoint during streaming) -->
       <template v-if="(props.tileTotal ?? 0) > 0 || props.layoutName">
         <ToolbarSeparator class="shrink-0" :class="tileVisibilityClass" />
         <span class="inline-flex items-center gap-1.5 shrink-0" :class="tileVisibilityClass">
-          <span class="text-meta text-text-secondary shrink-0">瓦片数量</span>
+          <span class="font-sans text-control text-text-secondary shrink-0">瓦片数量</span>
           <span
-            class="inline-block w-[5.5ch] text-right font-mono text-meta font-medium text-foreground whitespace-nowrap tabular-nums overflow-hidden text-ellipsis shrink-0"
+            class="inline-block w-[7ch] text-right font-sans text-control text-foreground whitespace-nowrap tabular-nums overflow-hidden text-ellipsis shrink-0"
             :title="tileDisplayText"
             data-testid="tile-progress-readout"
           >
@@ -283,7 +252,7 @@ function handleSnapOpenChange(nextOpen: boolean): void {
 
       <span
         v-if="isLoading"
-        class="text-meta text-text-secondary whitespace-nowrap shrink-0"
+        class="font-sans text-control text-text-secondary whitespace-nowrap shrink-0"
         data-testid="loading-indicator"
       >
         加载中...
