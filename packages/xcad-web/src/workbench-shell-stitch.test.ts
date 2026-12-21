@@ -158,15 +158,20 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       await opt2.trigger('keydown', { key: 'Home' });
       expect(document.activeElement).toBe(opt0.element);
 
-      // ArrowDown then Enter selects opt1
+      // ArrowDown updates roving tabindex & moves focus, then Enter selects opt1
+      expect(opt0.attributes('tabindex')).toBe('0');
+      expect(opt1.attributes('tabindex')).toBe('-1');
       await opt0.trigger('keydown', { key: 'ArrowDown' });
       expect(document.activeElement).toBe(opt1.element);
+      expect(opt0.attributes('tabindex')).toBe('-1');
+      expect(opt1.attributes('tabindex')).toBe('0');
       await opt1.trigger('keydown', { key: 'Enter' });
       expect(wrapper.emitted('selectLayout')?.[0]).toEqual([layouts[1]]);
 
       // ArrowDown then Space selects opt2
       await opt1.trigger('keydown', { key: 'ArrowDown' });
       expect(document.activeElement).toBe(opt2.element);
+      expect(opt2.attributes('tabindex')).toBe('0');
       await opt2.trigger('keydown', { key: ' ' });
       expect(wrapper.emitted('selectLayout')?.[1]).toEqual([layouts[2]]);
 
@@ -473,16 +478,21 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(zoomIdx).toBeLessThan(primIdx);
       expect(primIdx).toBeLessThan(tileIdx);
 
-      // Fixed-width truncated layout slot
+      // Fixed-width truncated layout slot preserves flex middle-ellipsis (not block!) and collapses < 640px
       const layoutSlot = wrapper.get('[data-testid="layout-slot"]');
       expect(layoutSlot.text()).toContain('布局');
-      expect(wrapper.get('[data-testid="layout-readout"]').text()).toBe(
-        '建筑首层平面施工图_A-102_复核布局',
-      );
+      expect(layoutSlot.classes()).toContain('max-[640px]:hidden');
+      const layoutReadout = wrapper.get('[data-testid="layout-readout"]');
+      expect(layoutReadout.text()).toBe('建筑首层平面施工图_A-102_复核布局');
+      expect(layoutReadout.classes()).toContain('flex');
+      expect(layoutReadout.classes()).not.toContain('block');
+      const layoutParts = layoutReadout.findAll('span');
+      expect(layoutParts).toHaveLength(2);
+      expect(layoutParts[1]?.text()).toBe('复核布局');
       expect(layoutSlot.html()).toContain('w-[76px]');
       expect(layoutSlot.html()).toContain('xl:w-[92px]');
 
-      // Explicit Chinese labels + fixed right-aligned numeric slots
+      // Explicit Chinese labels + fixed right-aligned numeric slots with overflow clipping & title tooltip
       expect(footer.text()).toContain('坐标');
       expect(footer.text()).toContain('缩放比例');
       expect(footer.text()).toContain('图元数量');
@@ -493,24 +503,68 @@ describe('PR 1 — Stitch Workbench Shell Alignment', () => {
       expect(coordX.text().trim()).toBe('1234.23');
       expect(coordX.classes()).toContain('w-[9.5ch]');
       expect(coordX.classes()).toContain('text-right');
+      expect(coordX.classes()).toContain('overflow-hidden');
+      expect(coordX.classes()).toContain('text-ellipsis');
+      expect(coordX.attributes('title')).toBe('1234.23');
       expect(coordY.text().trim()).toBe('8230.11');
       expect(coordY.classes()).toContain('w-[9.5ch]');
       expect(coordY.classes()).toContain('text-right');
+      expect(coordY.classes()).toContain('overflow-hidden');
+      expect(coordY.classes()).toContain('text-ellipsis');
+      expect(coordY.attributes('title')).toBe('8230.11');
 
       const zoom = wrapper.get('[data-testid="zoom-readout"]');
       expect(zoom.text().trim()).toBe('125%');
       expect(zoom.classes()).toContain('w-[4.5ch]');
       expect(zoom.classes()).toContain('text-right');
+      expect(zoom.classes()).toContain('overflow-hidden');
+      expect(zoom.classes()).toContain('text-ellipsis');
+      expect(zoom.attributes('title')).toBe('125%');
+      expect(zoom.element.parentElement?.className).toContain('max-[480px]:hidden');
 
       const prim = wrapper.get('[data-testid="prim-readout"]');
       expect(prim.text().trim()).toBe('14,820');
       expect(prim.classes()).toContain('w-[7ch]');
       expect(prim.classes()).toContain('text-right');
+      expect(prim.classes()).toContain('overflow-hidden');
+      expect(prim.classes()).toContain('text-ellipsis');
+      expect(prim.attributes('title')).toBe('14,820');
 
       const tiles = wrapper.get('[data-testid="tile-progress-readout"]');
       expect(tiles.text().trim()).toBe('36/36');
       expect(tiles.classes()).toContain('w-[5.5ch]');
       expect(tiles.classes()).toContain('text-right');
+      expect(tiles.classes()).toContain('overflow-hidden');
+      expect(tiles.classes()).toContain('text-ellipsis');
+      expect(tiles.attributes('title')).toBe('36/36');
+      expect(tiles.element.parentElement?.className).toContain('max-[1340px]:hidden');
+
+      // Tile visibility breakpoint stays identical during streaming (0 px streaming width jitter)
+      await wrapper.setProps({ tileMounted: 4, tileTotal: 36 });
+      expect(
+        wrapper.get('[data-testid="tile-progress-readout"]').element.parentElement?.className,
+      ).toContain('max-[1340px]:hidden');
+
+      // Extreme survey coordinates, zoom >= 10000%, prim >= 1,000,000 keep full title while clipped
+      await wrapper.setProps({
+        coordXText: '-1234567.89',
+        coordYText: '123456.123456',
+        zoomPercent: 12500,
+        primitiveCount: 1234567,
+        tileMounted: 123,
+        tileTotal: 456,
+      });
+      expect(wrapper.get('[data-testid="coord-x-readout"]').attributes('title')).toBe(
+        '-1234567.89',
+      );
+      expect(wrapper.get('[data-testid="coord-y-readout"]').attributes('title')).toBe(
+        '123456.123456',
+      );
+      expect(wrapper.get('[data-testid="zoom-readout"]').attributes('title')).toBe('12500%');
+      expect(wrapper.get('[data-testid="prim-readout"]').attributes('title')).toBe('1,234,567');
+      expect(wrapper.get('[data-testid="tile-progress-readout"]').attributes('title')).toBe(
+        '123/456',
+      );
 
       // Simplified SnapControlCapsule: pure icon + dot + 捕捉, no status text or F3 text
       const osnapToggle = wrapper.get('[data-testid="btn-osnap-toggle"]');

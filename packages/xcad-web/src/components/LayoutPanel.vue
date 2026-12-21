@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { RiCheckLine, RiLayoutGridLine } from '@remixicon/vue';
 import type { LayoutDto } from '@xcad/sdk';
-import { ref } from 'vue';
+import { ref, watch } from 'vue';
 import { Badge } from './ui/badge';
 import { FloatingPanel } from './ui/floating-panel';
 import { ScrollArea } from './ui/scroll-area';
@@ -18,6 +18,7 @@ const emit = defineEmits<{
 }>();
 
 const listboxRef = ref<HTMLElement | null>(null);
+const focusedIndex = ref<number>(0);
 
 function isActiveLayout(layout: LayoutDto, idx: number): boolean {
   if (props.activeLayoutId && props.layouts.some((l) => l.layoutId === props.activeLayoutId)) {
@@ -25,6 +26,15 @@ function isActiveLayout(layout: LayoutDto, idx: number): boolean {
   }
   return idx === 0;
 }
+
+watch(
+  [() => props.open, () => props.activeLayoutId, () => props.layouts],
+  () => {
+    const activeIdx = props.layouts.findIndex((l, i) => isActiveLayout(l, i));
+    focusedIndex.value = activeIdx >= 0 ? activeIdx : 0;
+  },
+  { immediate: true },
+);
 
 function handleListboxKeyDown(ev: KeyboardEvent): void {
   if (ev.altKey || ev.ctrlKey || ev.metaKey || ev.defaultPrevented) return;
@@ -63,6 +73,7 @@ function handleListboxKeyDown(ev: KeyboardEvent): void {
 
   if (nextIdx === null) return;
   ev.preventDefault();
+  focusedIndex.value = nextIdx;
   const nextOption = options[nextIdx];
   if (nextOption) {
     nextOption.focus({ preventScroll: true });
@@ -109,7 +120,7 @@ function handleListboxKeyDown(ev: KeyboardEvent): void {
           type="button"
           role="option"
           :aria-selected="isActiveLayout(lay, idx) ? 'true' : 'false'"
-          :tabindex="isActiveLayout(lay, idx) ? 0 : -1"
+          :tabindex="focusedIndex === idx ? 0 : -1"
           :data-testid="`layout-option-${lay.name}`"
           class="flex items-center justify-between gap-2 w-full px-3 py-2 rounded-md border text-left text-control cursor-pointer transition-colors duration-150 ease-out"
           :class="
@@ -117,6 +128,7 @@ function handleListboxKeyDown(ev: KeyboardEvent): void {
               ? 'bg-surface-container border-outline text-foreground font-medium'
               : 'bg-surface-dim border-border-subtle text-text-secondary hover:border-outline hover:text-foreground'
           "
+          @focus="focusedIndex = idx"
           @click="emit('selectLayout', lay)"
         >
           <span class="truncate min-w-0" :title="lay.name">{{ lay.name }}</span>

@@ -582,6 +582,7 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
       }
     });
 
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto('/');
     await uploadBuffer(page, 'progressive_320k.dxf', buildProgressiveTiledDxf());
     await waitForDrawingSettled(page, 'progressive_320k.dxf', 'Model');
@@ -1006,6 +1007,59 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await waitForDrawingSettled(page, 'stitch_shell_check.dxf', paperName);
     const wAfterLayoutSwitch = await measureCapsuleWidth();
     expect(Math.abs(wAfterLayoutSwitch - wInitial)).toBeLessThanOrEqual(0.5);
+
+    // 5b. Layout readout keeps flex middle-ellipsis (not block) and collapses cleanly across 360..1920 with zero clipped readouts
+    const layoutDisplay = await page.getByTestId('layout-readout').evaluate((el) => {
+      return window.getComputedStyle(el).display;
+    });
+    expect(layoutDisplay).toBe('flex');
+
+    const sweepWidths = [1920, 1440, 1366, 1280, 1024, 860, 640, 390, 360];
+    for (const width of sweepWidths) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.waitForTimeout(40);
+      const metrics = await page.evaluate(() => {
+        const footer = document.querySelector<HTMLElement>('[data-testid="status-capsule"]');
+        if (!footer) return null;
+        const fRect = footer.getBoundingClientRect();
+        const readouts = Array.from(
+          footer.querySelectorAll<HTMLElement>('[data-testid$="-readout"]'),
+        );
+        const clipped: string[] = [];
+        const visibleIds: string[] = [];
+        for (const el of readouts) {
+          const style = window.getComputedStyle(el);
+          const rect = el.getBoundingClientRect();
+          if (style.display === 'none' || style.visibility === 'hidden' || rect.width === 0) {
+            continue;
+          }
+          const id = el.getAttribute('data-testid') ?? 'unknown';
+          visibleIds.push(id);
+          if (rect.left < fRect.left - 0.5 || rect.right > fRect.right + 0.5) {
+            clipped.push(
+              `${id}(${Math.round(rect.left)}-${Math.round(rect.right)} vs ${Math.round(fRect.left)}-${Math.round(fRect.right)})`,
+            );
+          }
+        }
+        return {
+          scrollW: footer.scrollWidth,
+          clientW: footer.clientWidth,
+          clipped,
+          visibleIds,
+        };
+      });
+      expect(metrics, `status-capsule missing at ${width}px`).not.toBeNull();
+      expect(
+        metrics!.scrollW,
+        `footer overflow at ${width}px: scrollW=${metrics!.scrollW} > clientW=${metrics!.clientW}`,
+      ).toBeLessThanOrEqual(metrics!.clientW);
+      expect(metrics!.clipped, `clipped readouts at ${width}px`).toEqual([]);
+      expect(metrics!.visibleIds, `X/Y coords missing at ${width}px`).toEqual(
+        expect.arrayContaining(['coord-x-readout', 'coord-y-readout']),
+      );
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.waitForTimeout(60);
 
     // 6. LayerPanel renamed to 图层列表 with zero Xref tab
     await page.getByTestId('btn-layer-manager').click();
