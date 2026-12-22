@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import {
-  RiCheckLine,
+  RiAddLine,
   RiCloseLine,
-  RiErrorWarningLine,
   RiFileTextLine,
   RiImageAddLine,
   RiUploadCloud2Line,
@@ -13,24 +12,48 @@ import {
   MAX_CAD_UPLOAD_BYTES,
   MAX_COMPANION_RASTER_BYTES,
   hasCadMagicSignature,
-  isDwfExtension,
   isSupportedCadExtension,
   partitionUploadFilesWithSniff,
 } from '../file-grouping';
-import { Badge } from './ui/badge';
-import { Button, IconButton } from './ui/button';
+import { Button } from './ui/button';
 import { Dialog } from './ui/dialog';
 
-type UploadQueueStatus = 'queued' | 'invalid' | 'uploading' | 'done' | 'error';
+type UploadQueueStatus =
+  | 'queued'
+  | 'uploading'
+  | 'parsing'
+  | 'thumbnail'
+  | 'done'
+  | 'invalid'
+  | 'error';
 
 interface UploadQueueEntry {
   id: string;
   file: File;
   kind: 'cad' | 'raster';
   status: UploadQueueStatus;
+  progress: number;
   invalidReason: 'size' | 'format' | 'duplicate' | null;
   errorText: string | null;
   detail: DrawingDetailDto | null;
+  thumbnailDataUrl: string | null;
+  batchId: number;
+}
+
+interface CadBatchTracker {
+  batchId: number;
+  cadIds: Set<string>;
+  settledCadIds: Set<string>;
+  rasterIds: Set<string>;
+  rasterFiles: File[];
+  anyCadFailed: boolean;
+  completedDetails: DrawingDetailDto[];
+  failedRasterReasons: Map<File, string>;
+}
+
+export interface UploadFileProgressOptions {
+  signal: AbortSignal;
+  onUploadProgress: (loadedBytes: number, totalBytes: number) => void;
 }
 
 export interface UploadFileOutcome {
@@ -41,10 +64,31 @@ export interface UploadFileOutcome {
 
 export type UploadFileHandlerResult = DrawingDetailDto | UploadFileOutcome;
 
+export interface ConfirmedUploadedDrawing {
+  detail: DrawingDetailDto;
+  thumbnailDataUrl: string | null;
+}
+
 const props = withDefaults(
   defineProps<{
     open: boolean;
-    uploadFile: (file: File, companionRasters: File[]) => Promise<UploadFileHandlerResult>;
+    uploadFile: (
+      file: File,
+      companionRasters: File[],
+      options?: UploadFileProgressOptions,
+    ) => Promise<UploadFileHandlerResult>;
+    uploadCompanionImages?: (
+      docId: string,
+      companionRasters: File[],
+      revId?: string,
+      signal?: AbortSignal,
+    ) => Promise<UploadFileHandlerResult>;
+    generateThumbnail?: (
+      detail: DrawingDetailDto,
+      signal: AbortSignal,
+      onProgress?: (percent: number) => void,
+    ) => Promise<string | null>;
+    discardStagedDrawing?: (docId: string) => Promise<void>;
     initialFiles?: readonly File[];
     sourceView?: 'library' | 'workbench';
   }>(),
@@ -55,49 +99,285 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   close: [];
-  uploaded: [details: DrawingDetailDto[]];
-  openUploaded: [detail: DrawingDetailDto];
-  cancelUpload: [];
+  confirm: [outcomes: ConfirmedUploadedDrawing[]];
   consumedInitialFiles: [];
-  goLibrary: [];
 }>();
 
+const MAX_CONCURRENT_UPLOADS = 2;
+
 let entrySeq = 0;
+let batchSeq = 0;
 let dialogSessionGen = 0;
-let activeUploadRunSeq = 0;
-let activeBatchCompleted: DrawingDetailDto[] = [];
+let sessionClosedHandled = false;
+let activeUploadWorkers = 0;
+let isPumpingCompanionAttachments = false;
+
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const queue = ref<UploadQueueEntry[]>([]);
 const isDragging = ref<boolean>(false);
-const isUploading = ref<boolean>(false);
 const pendingInspectCount = ref<number>(0);
+const pendingAttachmentVersion = ref<number>(0);
 
-const validCadEntries = computed(() =>
-  queue.value.filter((item) => item.kind === 'cad' && item.status === 'queued'),
+const entryControllers = new Map<string, AbortController>();
+const stagedDocIds = new Set<string>();
+const pendingRollbackDocIds = new Set<string>();
+const discardedDocIds = new Set<string>();
+const retryDiscardRequestedDocIds = new Set<string>();
+const inFlightDiscardByDocId = new Map<string, Promise<void>>();
+const batchTrackers = new Map<number, CadBatchTracker>();
+const pendingCadWorkIds: string[] = [];
+const pendingTargetCadIdsByRasterId = new Map<string, Set<string>>();
+const rasterAttachedCadCountById = new Map<string, number>();
+const rasterExplicitBindingById = new Map<
+  string,
+  { allExplicit: boolean; boundBasenames: Set<string> }
+>();
+const rasterFailedReasonById = new Map<string, string>();
+
+const cadQueueCount = computed(() => queue.value.filter((item) => item.kind === 'cad').length);
+
+const doneCadEntries = computed(() =>
+  queue.value.filter((item) => item.kind === 'cad' && item.status === 'done' && item.detail !== null),
 );
 
-const uploadedDetails = computed<DrawingDetailDto[]>(() =>
-  queue.value
-    .filter((item) => item.kind === 'cad' && item.status === 'done' && item.detail !== null)
-    .map((item) => item.detail as DrawingDetailDto),
+const inFlightCount = computed(() => {
+  void pendingAttachmentVersion.value;
+  return queue.value.filter(
+    (item) =>
+      (item.kind === 'cad' &&
+        (item.status === 'queued' ||
+          item.status === 'uploading' ||
+          item.status === 'parsing' ||
+          item.status === 'thumbnail')) ||
+      (item.kind === 'raster' &&
+        (item.status === 'uploading' ||
+          item.status === 'parsing' ||
+          item.status === 'thumbnail' ||
+          pendingTargetCadIdsByRasterId.has(item.id))),
+  ).length;
+});
+
+const canConfirm = computed(
+  () =>
+    doneCadEntries.value.length >= 1 &&
+    inFlightCount.value === 0 &&
+    pendingInspectCount.value === 0,
 );
 
-const canStartUpload = computed(
-  () => !isUploading.value && pendingInspectCount.value === 0 && validCadEntries.value.length > 0,
-);
+function normalizeRasterBasename(name: string): string {
+  return name.replace(/^.*[/\\]/, '').normalize('NFC').trim().toLowerCase();
+}
 
-const doneCount = computed(() => uploadedDetails.value.length);
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function isEntryInProgress(entry: UploadQueueEntry): boolean {
+  if (entry.kind === 'raster' && entry.status === 'queued') {
+    return false;
+  }
+  return (
+    entry.status === 'queued' ||
+    entry.status === 'uploading' ||
+    entry.status === 'parsing' ||
+    entry.status === 'thumbnail'
+  );
+}
+
+function formatProgressLabel(entry: UploadQueueEntry): string {
+  if (entry.kind === 'raster') {
+    if (entry.status === 'queued') return '关联配图 · 待随图纸上传';
+    if (entry.status === 'uploading') return `正在上传配图... ${entry.progress}%`;
+    if (entry.status === 'parsing') return `正在绑定配图... ${entry.progress}%`;
+    if (entry.status === 'thumbnail') return `正在刷新缩略图... ${entry.progress}%`;
+  }
+  if (entry.status === 'queued') return '正在上传图纸... 0%';
+  if (entry.status === 'uploading') return `正在上传图纸... ${entry.progress}%`;
+  if (entry.status === 'parsing') return `正在解析图纸... ${entry.progress}%`;
+  if (entry.status === 'thumbnail') return `正在生成缩略图... ${entry.progress}%`;
+  return '';
+}
+
+function findEntry(id: string): UploadQueueEntry | undefined {
+  return queue.value.find((item) => item.id === id);
+}
+
+function bumpPendingAttachmentVersion(): void {
+  pendingAttachmentVersion.value += 1;
+}
+
+function clearPendingCompanionAttachmentState(): void {
+  pendingTargetCadIdsByRasterId.clear();
+  rasterAttachedCadCountById.clear();
+  rasterExplicitBindingById.clear();
+  rasterFailedReasonById.clear();
+  bumpPendingAttachmentVersion();
+}
+
+function finalizePendingRasterEntry(rasterEntry: UploadQueueEntry): void {
+  const rasterId = rasterEntry.id;
+  const failReason = rasterFailedReasonById.get(rasterId);
+  const attachedCount = rasterAttachedCadCountById.get(rasterId) ?? 0;
+  const bindingState = rasterExplicitBindingById.get(rasterId);
+
+  pendingTargetCadIdsByRasterId.delete(rasterId);
+  rasterAttachedCadCountById.delete(rasterId);
+  rasterExplicitBindingById.delete(rasterId);
+  rasterFailedReasonById.delete(rasterId);
+  bumpPendingAttachmentVersion();
+
+  if (failReason) {
+    rasterEntry.status = 'error';
+    rasterEntry.progress = 0;
+    rasterEntry.errorText = failReason;
+  } else if (attachedCount > 0) {
+    const normName = normalizeRasterBasename(rasterEntry.file.name);
+    rasterEntry.status = 'done';
+    rasterEntry.progress = 100;
+    rasterEntry.errorText =
+      bindingState?.allExplicit && !bindingState.boundBasenames.has(normName)
+        ? '未被当前图纸引用（服务端已忽略）'
+        : null;
+  } else {
+    rasterEntry.status = 'queued';
+    rasterEntry.progress = 0;
+    rasterEntry.errorText = null;
+  }
+}
+
+function dropCadFromPendingRasters(cadId: string): void {
+  let mutated = false;
+  for (const [rasterId, targetCads] of [...pendingTargetCadIdsByRasterId.entries()]) {
+    if (!targetCads.delete(cadId)) continue;
+    mutated = true;
+    if (targetCads.size === 0) {
+      const liveR = findEntry(rasterId);
+      if (liveR) {
+        finalizePendingRasterEntry(liveR);
+      } else {
+        pendingTargetCadIdsByRasterId.delete(rasterId);
+        rasterAttachedCadCountById.delete(rasterId);
+        rasterExplicitBindingById.delete(rasterId);
+        rasterFailedReasonById.delete(rasterId);
+      }
+    }
+  }
+  if (mutated) {
+    bumpPendingAttachmentVersion();
+  }
+}
+
+function discardStagedDocId(docId: string): Promise<void> {
+  if (!docId || discardedDocIds.has(docId)) {
+    return Promise.resolve();
+  }
+  const existing = inFlightDiscardByDocId.get(docId);
+  if (existing) {
+    retryDiscardRequestedDocIds.add(docId);
+    return existing;
+  }
+  pendingRollbackDocIds.add(docId);
+  if (!props.discardStagedDrawing) {
+    stagedDocIds.delete(docId);
+    pendingRollbackDocIds.delete(docId);
+    discardedDocIds.add(docId);
+    return Promise.resolve();
+  }
+  let rawPromise: Promise<void>;
+  try {
+    rawPromise = Promise.resolve(props.discardStagedDrawing(docId));
+  } catch (syncErr) {
+    rawPromise = Promise.reject(syncErr);
+  }
+  const task: Promise<void> = rawPromise.then(
+    () => {
+      if (inFlightDiscardByDocId.get(docId) === task) {
+        inFlightDiscardByDocId.delete(docId);
+      }
+      retryDiscardRequestedDocIds.delete(docId);
+      stagedDocIds.delete(docId);
+      pendingRollbackDocIds.delete(docId);
+      discardedDocIds.add(docId);
+    },
+    () => {
+      if (inFlightDiscardByDocId.get(docId) === task) {
+        inFlightDiscardByDocId.delete(docId);
+      }
+      // Keep docId in pendingRollbackDocIds (and out of discardedDocIds) so subsequent
+      // cancel / session close retries DELETE instead of dropping rollback ownership.
+      if (retryDiscardRequestedDocIds.delete(docId)) {
+        return discardStagedDocId(docId);
+      }
+      return undefined;
+    },
+  );
+  inFlightDiscardByDocId.set(docId, task);
+  return task;
+}
+
+function retryPendingRollbacks(): void {
+  for (const docId of [...pendingRollbackDocIds]) {
+    void discardStagedDocId(docId);
+  }
+}
+
+function abortAndRollbackSession(): void {
+  dialogSessionGen += 1;
+  pendingCadWorkIds.length = 0;
+  for (const controller of entryControllers.values()) {
+    controller.abort();
+  }
+  entryControllers.clear();
+
+  const docsToDiscard = new Set<string>([...stagedDocIds, ...pendingRollbackDocIds]);
+  for (const entry of queue.value) {
+    if (entry.detail?.docId) {
+      docsToDiscard.add(entry.detail.docId);
+    }
+  }
+  for (const docId of docsToDiscard) {
+    void discardStagedDocId(docId);
+  }
+  batchTrackers.clear();
+  clearPendingCompanionAttachmentState();
+  queue.value = [];
+  isDragging.value = false;
+  pendingInspectCount.value = 0;
+  if (fileInputRef.value) {
+    fileInputRef.value.value = '';
+  }
+}
 
 watch(
   () => props.open,
   (isOpen) => {
-    if (!isOpen) {
+    if (isOpen) {
+      sessionClosedHandled = false;
+      discardedDocIds.clear();
+      retryPendingRollbacks();
+      return;
+    }
+    if (!sessionClosedHandled) {
+      sessionClosedHandled = true;
+      abortAndRollbackSession();
+    } else {
       dialogSessionGen += 1;
-      activeUploadRunSeq += 1;
-      activeBatchCompleted = [];
+      pendingCadWorkIds.length = 0;
+      for (const controller of entryControllers.values()) {
+        controller.abort();
+      }
+      entryControllers.clear();
+      retryPendingRollbacks();
+      batchTrackers.clear();
+      clearPendingCompanionAttachmentState();
       queue.value = [];
       isDragging.value = false;
-      isUploading.value = false;
       pendingInspectCount.value = 0;
       if (fileInputRef.value) {
         fileInputRef.value.value = '';
@@ -118,18 +398,384 @@ watch(
 );
 
 onUnmounted(() => {
-  dialogSessionGen += 1;
-  activeUploadRunSeq += 1;
+  if (props.open && !sessionClosedHandled) {
+    sessionClosedHandled = true;
+    abortAndRollbackSession();
+  } else {
+    dialogSessionGen += 1;
+    for (const controller of entryControllers.values()) {
+      controller.abort();
+    }
+    entryControllers.clear();
+  }
 });
 
-function normalizeRasterBasename(name: string): string {
-  return name.replace(/^.*[/\\]/, '').normalize('NFC').trim().toLowerCase();
+function finalizeBatchIfReady(batchId: number, gen: number): void {
+  if (gen !== dialogSessionGen) return;
+  const tracker = batchTrackers.get(batchId);
+  if (!tracker) return;
+  if (tracker.settledCadIds.size < tracker.cadIds.size) return;
+
+  batchTrackers.delete(batchId);
+  if (tracker.rasterIds.size === 0) return;
+
+  const hasExplicitBindings =
+    !tracker.anyCadFailed &&
+    tracker.completedDetails.length > 0 &&
+    tracker.completedDetails.every((detail) => detail.rasterBindings !== undefined);
+  const boundRasterBasenames = new Set<string>();
+  if (hasExplicitBindings) {
+    for (const detail of tracker.completedDetails) {
+      for (const key of Object.keys(detail.rasterBindings ?? {})) {
+        boundRasterBasenames.add(key.normalize('NFC').trim().toLowerCase());
+      }
+    }
+  }
+
+  for (const rasterId of tracker.rasterIds) {
+    const rasterEntry = findEntry(rasterId);
+    if (!rasterEntry) continue;
+    const failReason = tracker.failedRasterReasons.get(rasterEntry.file);
+    if (failReason) {
+      rasterEntry.status = 'error';
+      rasterEntry.progress = 0;
+      rasterEntry.errorText = failReason;
+    } else if (!tracker.anyCadFailed && tracker.completedDetails.length > 0) {
+      const normName = normalizeRasterBasename(rasterEntry.file.name);
+      rasterEntry.status = 'done';
+      rasterEntry.progress = 100;
+      rasterEntry.errorText =
+        hasExplicitBindings && !boundRasterBasenames.has(normName)
+          ? '未被当前图纸引用（服务端已忽略）'
+          : null;
+    } else {
+      // Keep non-errored rasters queued when any CAD in the batch failed so retry/replacement still includes them
+      rasterEntry.status = 'queued';
+      rasterEntry.progress = 0;
+      rasterEntry.errorText = null;
+    }
+  }
 }
 
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+async function processSingleCadEntry(entryId: string, gen: number): Promise<void> {
+  const entry = findEntry(entryId);
+  if (!entry || entry.kind !== 'cad' || entry.status !== 'queued' || gen !== dialogSessionGen) {
+    return;
+  }
+
+  const tracker = batchTrackers.get(entry.batchId);
+  const companions = tracker ? [...tracker.rasterFiles] : [];
+  const controller = new AbortController();
+  entryControllers.set(entry.id, controller);
+
+  entry.status = 'uploading';
+  entry.progress = 5;
+  entry.errorText = null;
+
+  let committedDocId: string | null = null;
+
+  try {
+    const rawResult = await props.uploadFile(entry.file, companions, {
+      signal: controller.signal,
+      onUploadProgress: (loadedBytes, totalBytes) => {
+        if (controller.signal.aborted || gen !== dialogSessionGen) return;
+        const live = findEntry(entryId);
+        if (!live) return;
+        if (totalBytes > 0) {
+          const ratio = Math.max(0, Math.min(1, loadedBytes / totalBytes));
+          if (ratio >= 1) {
+            live.status = 'parsing';
+            live.progress = Math.max(live.progress, 72);
+          } else {
+            const pct = Math.round(5 + ratio * 60);
+            live.status = 'uploading';
+            live.progress = Math.max(live.progress, pct);
+          }
+        }
+      },
+    });
+
+    const outcome: UploadFileOutcome =
+      'detail' in rawResult ? rawResult : { detail: rawResult };
+    committedDocId = outcome.detail.docId;
+
+    const liveAfterUpload = findEntry(entryId);
+    if (controller.signal.aborted || gen !== dialogSessionGen || !liveAfterUpload) {
+      // Guard abort race: server already created this staged doc -> roll it back immediately!
+      discardStagedDocId(committedDocId);
+      return;
+    }
+
+    stagedDocIds.add(committedDocId);
+    liveAfterUpload.detail = outcome.detail;
+    liveAfterUpload.errorText = outcome.companionWarning ?? null;
+
+    if (tracker && outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
+      const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
+      for (const failedFile of outcome.failedCompanionFiles) {
+        tracker.failedRasterReasons.set(failedFile, reason);
+      }
+    }
+
+    // Stage C: Thumbnail generation & server persistence (75..99%)
+    let thumbnailDataUrl: string | null = null;
+    if (props.generateThumbnail) {
+      liveAfterUpload.status = 'thumbnail';
+      liveAfterUpload.progress = Math.max(liveAfterUpload.progress, 78);
+      try {
+        thumbnailDataUrl = await props.generateThumbnail(
+          outcome.detail,
+          controller.signal,
+          (stepPercent) => {
+            if (controller.signal.aborted || gen !== dialogSessionGen) return;
+            const liveThumb = findEntry(entryId);
+            if (!liveThumb || liveThumb.status !== 'thumbnail') return;
+            const clamped = Math.max(0, Math.min(100, stepPercent));
+            const mapped = Math.round(75 + (clamped / 100) * 24);
+            liveThumb.progress = Math.max(liveThumb.progress, Math.min(99, mapped));
+          },
+        );
+      } catch (thumbErr) {
+        if (controller.signal.aborted || gen !== dialogSessionGen || isAbortError(thumbErr)) {
+          discardStagedDocId(committedDocId);
+          return;
+        }
+        // Degrade gracefully without failing the upload when WebGL/bitmap encoding is unavailable
+        thumbnailDataUrl = null;
+      }
+    }
+
+    const liveAfterThumb = findEntry(entryId);
+    if (controller.signal.aborted || gen !== dialogSessionGen || !liveAfterThumb) {
+      discardStagedDocId(committedDocId);
+      return;
+    }
+
+    liveAfterThumb.thumbnailDataUrl = thumbnailDataUrl;
+    liveAfterThumb.status = 'done';
+    liveAfterThumb.progress = 100;
+    tracker?.completedDetails.push(outcome.detail);
+  } catch (err) {
+    if (committedDocId && (controller.signal.aborted || gen !== dialogSessionGen || !findEntry(entryId))) {
+      discardStagedDocId(committedDocId);
+    }
+    if (controller.signal.aborted || gen !== dialogSessionGen || isAbortError(err)) {
+      return;
+    }
+    const live = findEntry(entryId);
+    if (!live) return;
+    if (tracker) {
+      tracker.anyCadFailed = true;
+    }
+    live.status = 'error';
+    live.progress = 0;
+    live.errorText = err instanceof Error ? err.message : String(err);
+    dropCadFromPendingRasters(entryId);
+  } finally {
+    if (entryControllers.get(entryId) === controller) {
+      entryControllers.delete(entryId);
+    }
+    if (tracker) {
+      tracker.settledCadIds.add(entryId);
+      finalizeBatchIfReady(tracker.batchId, gen);
+    }
+    if (gen === dialogSessionGen && props.open) {
+      void pumpCompanionAttachments(gen);
+    }
+  }
+}
+
+function pumpUploadQueue(gen: number): void {
+  if (gen !== dialogSessionGen || !props.open) return;
+  while (activeUploadWorkers < MAX_CONCURRENT_UPLOADS && pendingCadWorkIds.length > 0) {
+    const nextId = pendingCadWorkIds.shift()!;
+    const entry = findEntry(nextId);
+    if (!entry || entry.status !== 'queued') continue;
+    activeUploadWorkers += 1;
+    void processSingleCadEntry(nextId, gen).finally(() => {
+      activeUploadWorkers = Math.max(0, activeUploadWorkers - 1);
+      pumpUploadQueue(dialogSessionGen);
+    });
+  }
+}
+
+async function pumpCompanionAttachments(gen: number): Promise<void> {
+  if (isPumpingCompanionAttachments || !props.uploadCompanionImages || gen !== dialogSessionGen || !props.open) {
+    return;
+  }
+  isPumpingCompanionAttachments = true;
+  try {
+    while (gen === dialogSessionGen && props.open && props.uploadCompanionImages) {
+      let nextCad: UploadQueueEntry | undefined;
+      let activeRasters: UploadQueueEntry[] = [];
+      for (const cad of doneCadEntries.value) {
+        const waiting = queue.value.filter(
+          (item) =>
+            item.kind === 'raster' &&
+            pendingTargetCadIdsByRasterId.get(item.id)?.has(cad.id) === true,
+        );
+        if (waiting.length > 0) {
+          nextCad = cad;
+          activeRasters = waiting;
+          break;
+        }
+      }
+      if (!nextCad || !nextCad.detail || activeRasters.length === 0) {
+        break;
+      }
+
+      const groupController = new AbortController();
+      const itemControllers = new Map<string, AbortController>();
+      for (const r of activeRasters) {
+        const itemController = new AbortController();
+        itemController.signal.addEventListener(
+          'abort',
+          () => {
+            groupController.abort();
+          },
+          { once: true },
+        );
+        itemControllers.set(r.id, itemController);
+        entryControllers.set(r.id, itemController);
+        r.status = 'uploading';
+        r.progress = 35;
+        r.errorText = null;
+      }
+
+      const files = activeRasters.map((r) => r.file);
+      let updatedDetail: DrawingDetailDto | null = null;
+      const failedReasonsByFile = new Map<File, string>();
+      let abortedGroup = false;
+
+      try {
+        const raw = await props.uploadCompanionImages(
+          nextCad.detail.docId,
+          files,
+          nextCad.detail.revId ?? undefined,
+          groupController.signal,
+        );
+        if (groupController.signal.aborted || gen !== dialogSessionGen) {
+          abortedGroup = true;
+        } else {
+          const outcome: UploadFileOutcome = 'detail' in raw ? raw : { detail: raw };
+          nextCad.detail = outcome.detail;
+          updatedDetail = outcome.detail;
+          if (outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
+            const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
+            for (const f of outcome.failedCompanionFiles) {
+              failedReasonsByFile.set(f, reason);
+            }
+          }
+          if (props.generateThumbnail) {
+            for (const r of activeRasters) {
+              const liveR = findEntry(r.id);
+              if (liveR) {
+                liveR.status = 'thumbnail';
+                liveR.progress = 85;
+              }
+            }
+            try {
+              const nextThumb = await props.generateThumbnail(outcome.detail, groupController.signal);
+              if (!groupController.signal.aborted && gen === dialogSessionGen && nextThumb) {
+                nextCad.thumbnailDataUrl = nextThumb;
+              }
+            } catch {
+              // Keep prior thumbnail on failure
+            }
+            if (groupController.signal.aborted || gen !== dialogSessionGen) {
+              abortedGroup = true;
+            }
+          }
+        }
+      } catch (err) {
+        if (groupController.signal.aborted || gen !== dialogSessionGen || isAbortError(err)) {
+          abortedGroup = true;
+        } else {
+          const reason = err instanceof Error ? err.message : String(err);
+          for (const f of files) {
+            failedReasonsByFile.set(f, reason);
+          }
+        }
+      } finally {
+        for (const [rId, itemController] of itemControllers.entries()) {
+          if (entryControllers.get(rId) === itemController) {
+            entryControllers.delete(rId);
+          }
+        }
+      }
+
+      if (gen !== dialogSessionGen || !props.open) {
+        break;
+      }
+
+      if (abortedGroup) {
+        // An individual raster row (or target CAD) was removed mid-flight: reset surviving rows
+        // back to queued/uploading so the next loop iteration immediately reschedules them!
+        for (const r of activeRasters) {
+          const liveR = findEntry(r.id);
+          if (!liveR) continue;
+          const remainingTargets = pendingTargetCadIdsByRasterId.get(liveR.id);
+          if (!remainingTargets || remainingTargets.size === 0) {
+            finalizePendingRasterEntry(liveR);
+          } else {
+            liveR.status = 'queued';
+            liveR.progress = 0;
+            liveR.errorText = null;
+          }
+        }
+        bumpPendingAttachmentVersion();
+        continue;
+      }
+
+      const detailHasExplicitBindings =
+        updatedDetail !== null && updatedDetail.rasterBindings !== undefined;
+      const detailBoundNames = new Set<string>();
+      if (detailHasExplicitBindings && updatedDetail) {
+        for (const key of Object.keys(updatedDetail.rasterBindings ?? {})) {
+          detailBoundNames.add(key.normalize('NFC').trim().toLowerCase());
+        }
+      }
+
+      for (const r of activeRasters) {
+        const liveR = findEntry(r.id);
+        if (!liveR) {
+          pendingTargetCadIdsByRasterId.delete(r.id);
+          continue;
+        }
+        const failReason = failedReasonsByFile.get(liveR.file);
+        if (failReason) {
+          rasterFailedReasonById.set(liveR.id, failReason);
+        } else if (updatedDetail) {
+          rasterAttachedCadCountById.set(
+            liveR.id,
+            (rasterAttachedCadCountById.get(liveR.id) ?? 0) + 1,
+          );
+          const prevBinding = rasterExplicitBindingById.get(liveR.id) ?? {
+            allExplicit: true,
+            boundBasenames: new Set<string>(),
+          };
+          prevBinding.allExplicit = prevBinding.allExplicit && detailHasExplicitBindings;
+          for (const bn of detailBoundNames) {
+            prevBinding.boundBasenames.add(bn);
+          }
+          rasterExplicitBindingById.set(liveR.id, prevBinding);
+        }
+
+        const targets = pendingTargetCadIdsByRasterId.get(liveR.id);
+        targets?.delete(nextCad.id);
+        if (!targets || targets.size === 0) {
+          finalizePendingRasterEntry(liveR);
+        } else {
+          // Still waiting on another in-flight CAD in the queue
+          liveR.status = 'queued';
+          liveR.progress = 0;
+          bumpPendingAttachmentVersion();
+        }
+      }
+    }
+  } finally {
+    isPumpingCompanionAttachments = false;
+  }
 }
 
 async function appendFiles(files: File[]): Promise<void> {
@@ -140,7 +786,11 @@ async function appendFiles(files: File[]): Promise<void> {
     const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
     if (gen !== dialogSessionGen || !props.open) return;
 
+    const currentBatchId = ++batchSeq;
     const nextEntries: UploadQueueEntry[] = [];
+    const newValidCadEntries: UploadQueueEntry[] = [];
+    const newValidRasterEntries: UploadQueueEntry[] = [];
+
     for (const file of cadFiles) {
       let supportedCad = isSupportedCadExtension(file);
       if (!supportedCad) {
@@ -159,26 +809,35 @@ async function appendFiles(files: File[]): Promise<void> {
           file,
           kind: 'cad',
           status: 'invalid',
+          progress: 0,
           invalidReason: 'format',
-          errorText: isDwfExtension(file)
-            ? 'DWF 格式待实现，请上传 DWG / DXF / DWS / DWT'
-            : '不支持的文件格式',
+          errorText: '不支持的文件格式',
           detail: null,
+          thumbnailDataUrl: null,
+          batchId: currentBatchId,
         });
         continue;
       }
 
       const oversized = file.size > MAX_CAD_UPLOAD_BYTES;
-      nextEntries.push({
+      const entry: UploadQueueEntry = {
         id: `upload-${++entrySeq}`,
         file,
         kind: 'cad',
         status: oversized ? 'invalid' : 'queued',
+        progress: 0,
         invalidReason: oversized ? 'size' : null,
         errorText: oversized ? '超过 100 MB 大小限制' : null,
         detail: null,
-      });
+        thumbnailDataUrl: null,
+        batchId: currentBatchId,
+      };
+      nextEntries.push(entry);
+      if (!oversized) {
+        newValidCadEntries.push(entry);
+      }
     }
+
     const existingQueuedBasenames = new Set(
       queue.value
         .filter((item) => item.kind === 'raster' && item.status === 'queued')
@@ -192,9 +851,12 @@ async function appendFiles(files: File[]): Promise<void> {
           file,
           kind: 'raster',
           status: 'invalid',
+          progress: 0,
           invalidReason: 'size',
           errorText: '超过 32 MB 配图大小限制',
           detail: null,
+          thumbnailDataUrl: null,
+          batchId: currentBatchId,
         });
         continue;
       }
@@ -205,25 +867,85 @@ async function appendFiles(files: File[]): Promise<void> {
           file,
           kind: 'raster',
           status: 'invalid',
+          progress: 0,
           invalidReason: 'duplicate',
           errorText: '存在同名配图冲突，请仅保留一份',
           detail: null,
+          thumbnailDataUrl: null,
+          batchId: currentBatchId,
         });
         continue;
       }
       existingQueuedBasenames.add(normName);
-      nextEntries.push({
+      const entry: UploadQueueEntry = {
         id: `upload-${++entrySeq}`,
         file,
         kind: 'raster',
         status: 'queued',
+        progress: 0,
         invalidReason: null,
         errorText: null,
         detail: null,
-      });
+        thumbnailDataUrl: null,
+        batchId: currentBatchId,
+      };
+      nextEntries.push(entry);
+      newValidRasterEntries.push(entry);
     }
 
+    // Snapshot any previously queued (unconsumed) rasters BEFORE appending if we have new valid CADs
+    const priorQueuedRasters =
+      newValidCadEntries.length > 0
+        ? queue.value.filter(
+            (item) =>
+              item.kind === 'raster' &&
+              item.status === 'queued' &&
+              !pendingTargetCadIdsByRasterId.has(item.id),
+          )
+        : [];
+
+    const existingActiveOrDoneCads =
+      newValidCadEntries.length === 0
+        ? queue.value.filter(
+            (item) => item.kind === 'cad' && item.status !== 'invalid' && item.status !== 'error',
+          )
+        : [];
+
     queue.value = [...queue.value, ...nextEntries];
+
+    if (newValidCadEntries.length > 0) {
+      const batchRasters = [...priorQueuedRasters, ...newValidRasterEntries];
+      const tracker: CadBatchTracker = {
+        batchId: currentBatchId,
+        cadIds: new Set(newValidCadEntries.map((e) => e.id)),
+        settledCadIds: new Set(),
+        rasterIds: new Set(batchRasters.map((r) => r.id)),
+        rasterFiles: batchRasters.map((r) => r.file),
+        anyCadFailed: false,
+        completedDetails: [],
+        failedRasterReasons: new Map(),
+      };
+      batchTrackers.set(currentBatchId, tracker);
+      for (const r of batchRasters) {
+        r.status = 'uploading';
+        r.progress = 15;
+      }
+      for (const cad of newValidCadEntries) {
+        pendingCadWorkIds.push(cad.id);
+      }
+      pumpUploadQueue(gen);
+    } else if (
+      newValidRasterEntries.length > 0 &&
+      existingActiveOrDoneCads.length > 0 &&
+      props.uploadCompanionImages
+    ) {
+      const targetCadIds = existingActiveOrDoneCads.map((c) => c.id);
+      for (const r of newValidRasterEntries) {
+        pendingTargetCadIdsByRasterId.set(r.id, new Set(targetCadIds));
+      }
+      bumpPendingAttachmentVersion();
+      void pumpCompanionAttachments(gen);
+    }
   } finally {
     if (gen === dialogSessionGen) {
       pendingInspectCount.value = Math.max(0, pendingInspectCount.value - 1);
@@ -232,7 +954,6 @@ async function appendFiles(files: File[]): Promise<void> {
 }
 
 function handleBrowseClick(): void {
-  if (isUploading.value) return;
   fileInputRef.value?.click();
 }
 
@@ -248,9 +969,7 @@ function handleFileInputChange(event: Event): void {
 function handleDropzoneDragOver(event: DragEvent): void {
   event.preventDefault();
   event.stopPropagation();
-  if (!isUploading.value) {
-    isDragging.value = true;
-  }
+  isDragging.value = true;
 }
 
 function handleDropzoneDragLeave(event: DragEvent): void {
@@ -262,7 +981,6 @@ function handleDropzoneDrop(event: DragEvent): void {
   event.preventDefault();
   event.stopPropagation();
   isDragging.value = false;
-  if (isUploading.value) return;
   const files = event.dataTransfer?.files ? Array.from(event.dataTransfer.files) : [];
   if (files.length > 0) {
     void appendFiles(files);
@@ -270,10 +988,33 @@ function handleDropzoneDrop(event: DragEvent): void {
 }
 
 function removeEntry(id: string): void {
-  if (isUploading.value) return;
-  const removed = queue.value.find((item) => item.id === id);
+  const removed = findEntry(id);
+  if (!removed) return;
+
+  const controller = entryControllers.get(id);
+  if (controller) {
+    controller.abort();
+    entryControllers.delete(id);
+  }
+
+  const pendingIdx = pendingCadWorkIds.indexOf(id);
+  if (pendingIdx >= 0) {
+    pendingCadWorkIds.splice(pendingIdx, 1);
+  }
+
+  if (removed.detail?.docId) {
+    discardStagedDocId(removed.detail.docId);
+  }
+
   const remaining = queue.value.filter((item) => item.id !== id);
-  if (removed && removed.kind === 'raster' && removed.status === 'queued') {
+  if (removed.kind === 'raster') {
+    pendingTargetCadIdsByRasterId.delete(id);
+    rasterAttachedCadCountById.delete(id);
+    rasterExplicitBindingById.delete(id);
+    rasterFailedReasonById.delete(id);
+    bumpPendingAttachmentVersion();
+  }
+  if (removed.kind === 'raster' && removed.status === 'queued') {
     const removedNorm = normalizeRasterBasename(removed.file.name);
     const nextCandidate = remaining.find(
       (item) =>
@@ -289,159 +1030,55 @@ function removeEntry(id: string): void {
     }
   }
   queue.value = remaining;
-}
 
-function handleCancelActiveUpload(): void {
-  if (!isUploading.value) return;
-  activeUploadRunSeq += 1;
-  for (const entry of queue.value) {
-    if (entry.status === 'uploading') {
-      entry.status = 'error';
-      entry.errorText = '已取消上传';
-    }
+  if (removed.kind === 'cad') {
+    dropCadFromPendingRasters(id);
   }
-  if (activeBatchCompleted.length > 0) {
-    const partial = [...activeBatchCompleted];
-    activeBatchCompleted = [];
-    emit('uploaded', partial);
-  }
-  isUploading.value = false;
-  emit('cancelUpload');
-}
 
-async function handleStartUpload(): Promise<void> {
-  if (!canStartUpload.value) return;
-  const gen = dialogSessionGen;
-  const runSeq = ++activeUploadRunSeq;
-  isUploading.value = true;
-  const submittedCadEntries = queue.value.filter(
-    (item) => item.kind === 'cad' && item.status === 'queued',
-  );
-  // Only newly queued rasters belong to this submission; completed rasters from prior batches are never resubmitted.
-  const submittedRasterEntries = queue.value.filter(
-    (item) => item.kind === 'raster' && item.status === 'queued',
-  );
-  const submittedRasterIds = new Set(submittedRasterEntries.map((item) => item.id));
-  const companions = submittedRasterEntries.map((item) => item.file);
-  const completed: DrawingDetailDto[] = [];
-  activeBatchCompleted = completed;
-  const failedRasterReasons = new Map<File, string>();
-  let anyCadFailed = false;
-
-  try {
-    for (const entry of submittedCadEntries) {
-      if (gen !== dialogSessionGen || runSeq !== activeUploadRunSeq) break;
-      entry.status = 'uploading';
-      entry.errorText = null;
-      try {
-        const rawResult = await props.uploadFile(entry.file, companions);
-        if (gen !== dialogSessionGen) break;
-        const outcome: UploadFileOutcome =
-          'detail' in rawResult ? rawResult : { detail: rawResult };
-        entry.status = 'done';
-        entry.detail = outcome.detail;
-        entry.errorText = outcome.companionWarning ?? null;
-        if (runSeq !== activeUploadRunSeq) {
-          // Reconcile an already-committed server drawing without starting any remaining queued
-          // entries. Only retire/error shared rasters when every CAD in this batch completed;
-          // otherwise leave rasters queued so submitting remaining CADs still includes them.
-          const allBatchCadDone = submittedCadEntries.every((c) => c.status === 'done');
-          if (allBatchCadDone) {
-            const skippedFiles = new Set<File>(outcome.failedCompanionFiles ?? []);
-            const hasExplicitBindings = outcome.detail.rasterBindings !== undefined;
-            const boundNames = new Set(
-              Object.keys(outcome.detail.rasterBindings ?? {}).map((k) =>
-                k.normalize('NFC').trim().toLowerCase(),
-              ),
-            );
-            for (const qItem of queue.value) {
-              if (!submittedRasterIds.has(qItem.id) || qItem.status !== 'queued') continue;
-              if (skippedFiles.has(qItem.file)) {
-                qItem.status = 'error';
-                qItem.errorText = outcome.companionWarning ?? '关联配图上传已取消';
-                continue;
-              }
-              const normName = normalizeRasterBasename(qItem.file.name);
-              qItem.status = 'done';
-              qItem.errorText =
-                hasExplicitBindings && !boundNames.has(normName)
-                  ? '未被当前图纸引用（服务端已忽略）'
-                  : null;
-            }
-          }
-          emit('uploaded', [outcome.detail]);
-          break;
-        }
-        completed.push(outcome.detail);
-        if (outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
-          const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
-          for (const failedFile of outcome.failedCompanionFiles) {
-            failedRasterReasons.set(failedFile, reason);
-          }
-        }
-      } catch (err) {
-        if (gen !== dialogSessionGen || runSeq !== activeUploadRunSeq) break;
-        anyCadFailed = true;
-        entry.status = 'error';
-        entry.errorText = err instanceof Error ? err.message : String(err);
-      }
-    }
-
-    if (gen === dialogSessionGen && runSeq === activeUploadRunSeq && completed.length > 0) {
-      const hasExplicitRasterBindings =
-        !anyCadFailed && completed.every((detail) => detail.rasterBindings !== undefined);
-      const boundRasterBasenames = new Set<string>();
-      if (hasExplicitRasterBindings) {
-        for (const detail of completed) {
-          for (const key of Object.keys(detail.rasterBindings ?? {})) {
-            boundRasterBasenames.add(key.normalize('NFC').trim().toLowerCase());
-          }
-        }
-      }
-
-      for (const entry of queue.value) {
-        if (!submittedRasterIds.has(entry.id) || entry.status !== 'queued') continue;
-        const failReason = failedRasterReasons.get(entry.file);
-        if (failReason) {
-          entry.status = 'error';
-          entry.errorText = failReason;
-        } else if (!anyCadFailed) {
-          // Only retire rasters as done when every CAD file in the batch succeeded;
-          // if any CAD file failed, keep non-errored rasters queued for retry/replacement.
-          const normName = normalizeRasterBasename(entry.file.name);
-          entry.status = 'done';
-          entry.errorText =
-            hasExplicitRasterBindings && !boundRasterBasenames.has(normName)
-              ? '未被当前图纸引用（服务端已忽略）'
-              : null;
-        }
-      }
-      activeBatchCompleted = [];
-      emit('uploaded', completed);
-    }
-  } finally {
-    if (gen === dialogSessionGen && runSeq === activeUploadRunSeq) {
-      activeBatchCompleted = [];
-      isUploading.value = false;
+  const tracker = batchTrackers.get(removed.batchId);
+  if (tracker) {
+    if (removed.kind === 'cad') {
+      tracker.settledCadIds.add(id);
+      finalizeBatchIfReady(removed.batchId, dialogSessionGen);
+    } else {
+      tracker.rasterIds.delete(id);
     }
   }
 }
 
-function handleRequestClose(): void {
-  if (isUploading.value) return;
+function handleCancelDialog(): void {
+  if (sessionClosedHandled) return;
+  sessionClosedHandled = true;
+  abortAndRollbackSession();
   emit('close');
 }
 
-function handleOpenFirstUploaded(): void {
-  const first = uploadedDetails.value[0];
-  if (!first) return;
-  emit('openUploaded', first);
-  emit('close');
-}
-
-function handleGoLibrary(): void {
-  if (isUploading.value) return;
-  emit('goLibrary');
+function handleConfirmUpload(): void {
+  if (!canConfirm.value) return;
+  sessionClosedHandled = true;
+  const outcomes: ConfirmedUploadedDrawing[] = doneCadEntries.value.map((entry) => ({
+    detail: entry.detail as DrawingDetailDto,
+    thumbnailDataUrl: entry.thumbnailDataUrl,
+  }));
+  for (const outcome of outcomes) {
+    stagedDocIds.delete(outcome.detail.docId);
+  }
+  retryPendingRollbacks();
+  dialogSessionGen += 1;
+  pendingCadWorkIds.length = 0;
+  for (const controller of entryControllers.values()) {
+    controller.abort();
+  }
+  entryControllers.clear();
+  batchTrackers.clear();
+  clearPendingCompanionAttachmentState();
+  queue.value = [];
+  isDragging.value = false;
+  pendingInspectCount.value = 0;
+  if (fileInputRef.value) {
+    fileInputRef.value.value = '';
+  }
+  emit('confirm', outcomes);
   emit('close');
 }
 </script>
@@ -453,13 +1090,21 @@ function handleGoLibrary(): void {
     title-id="upload-drawing-dialog-title"
     close-label="关闭添加图纸对话框"
     close-test-id="btn-close-upload-dialog"
-    :close-disabled="isUploading"
-    :closed-by="isUploading ? 'none' : 'any'"
-    class="w-[min(560px,calc(100vw-24px))]"
+    :close-disabled="false"
+    closed-by="any"
+    header-class="px-5 py-4"
+    class="w-[min(576px,calc(100vw-24px))] max-h-[calc(100dvh-28px)] overflow-hidden"
     data-testid="upload-drawing-dialog"
-    @close="handleRequestClose"
+    @close="handleCancelDialog"
   >
-    <div class="flex flex-col gap-4 p-4">
+    <template #title-icon>
+      <RiAddLine class="w-5 h-5 text-foreground shrink-0" aria-hidden="true" />
+    </template>
+
+    <div
+      class="p-5 flex flex-col gap-4 overflow-y-auto min-h-0 flex-1 xcad-scroller"
+      data-testid="upload-dialog-body"
+    >
       <!-- Hidden file picker (matches server-supported CAD + companion raster formats) -->
       <input
         ref="fileInputRef"
@@ -473,15 +1118,15 @@ function handleGoLibrary(): void {
 
       <!-- Drag & drop upload zone -->
       <div
-        class="flex flex-col items-center justify-center gap-2 px-4 py-6 border border-dashed rounded-md text-center transition-colors duration-150 ease-out cursor-pointer"
+        class="flex flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed px-6 py-8 text-center transition-colors duration-150 ease-out cursor-pointer"
         :class="
           isDragging
-            ? 'bg-focus-accent-surface border-focus-accent-border'
-            : 'bg-surface-dim border-border hover:border-outline'
+            ? 'border-focus-accent-border bg-focus-accent-surface'
+            : 'border-border bg-surface-dim hover:border-focus-accent-border'
         "
         role="button"
         tabindex="0"
-        aria-label="点击选择或拖入 CAD 图纸文件"
+        aria-label="拖拽图纸到此处，或点击上传"
         data-testid="upload-dropzone"
         @click="handleBrowseClick"
         @keydown.enter.prevent="handleBrowseClick"
@@ -490,205 +1135,141 @@ function handleGoLibrary(): void {
         @dragleave="handleDropzoneDragLeave"
         @drop="handleDropzoneDrop"
       >
-        <RiUploadCloud2Line class="w-7 h-7 text-text-secondary" aria-hidden="true" />
-        <p class="m-0 text-body font-medium text-foreground">
-          点击选择或将 CAD 图纸拖拽至此区域
-        </p>
-        <p class="m-0 text-meta text-text-secondary">
-          支持 DWG、DXF、DWS、DWT（DWF 待实现）及关联光栅配图（PNG/JPG/BMP/GIF），单图纸上限 100 MB、单配图上限 32 MB
-        </p>
+        <div
+          class="flex h-11 w-11 items-center justify-center rounded-full bg-surface-container text-focus-accent"
+        >
+          <RiUploadCloud2Line class="w-6 h-6" aria-hidden="true" />
+        </div>
+        <p class="m-0 text-body font-medium text-foreground">拖拽图纸到此处，或点击上传</p>
+        <p class="m-0 text-control text-text-secondary">支持 DWG / DXF，最大 100 MB</p>
       </div>
 
-      <!-- Disabled unimplemented review workflow metadata fields -->
-      <div class="grid grid-cols-2 gap-3 max-[480px]:grid-cols-1">
-        <label class="flex flex-col gap-1">
-          <span class="text-meta text-text-secondary">初始审核状态</span>
-          <select
-            disabled
-            title="待实现：需后端审阅任务元数据接口支持"
-            class="h-8 px-2.5 bg-surface-dim border border-border-subtle rounded-sm text-control text-text-muted opacity-60 cursor-not-allowed"
-            data-testid="upload-initial-status-select"
-          >
-            <option value="">待实现</option>
-          </select>
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-meta text-text-secondary">指派审核人</span>
-          <select
-            disabled
-            title="待实现：需后端审阅任务元数据接口支持"
-            class="h-8 px-2.5 bg-surface-dim border border-border-subtle rounded-sm text-control text-text-muted opacity-60 cursor-not-allowed"
-            data-testid="upload-assignee-select"
-          >
-            <option value="">待实现</option>
-          </select>
-        </label>
-      </div>
-
-      <!-- File queue -->
+      <!-- Auto-upload & segmented progress queue -->
       <div
         v-if="queue.length > 0"
-        class="flex flex-col border border-border rounded-md bg-surface overflow-hidden max-h-[220px] overflow-y-auto xcad-scroller divide-y divide-border-subtle"
+        class="flex flex-col gap-2.5"
         data-testid="upload-file-queue"
       >
-        <div
-          v-for="entry in queue"
-          :key="entry.id"
-          class="flex items-center justify-between gap-2 px-3 py-2"
+        <span
+          class="text-control font-medium text-text-secondary tabular-nums"
+          data-testid="upload-queue-heading"
         >
-          <div class="flex items-center gap-2 min-w-0 flex-1">
-            <RiImageAddLine
-              v-if="entry.kind === 'raster'"
-              class="w-4 h-4 text-text-secondary shrink-0"
-              aria-hidden="true"
-            />
-            <RiFileTextLine
-              v-else
-              class="w-4 h-4 text-text-secondary shrink-0"
-              aria-hidden="true"
-            />
-            <div class="flex flex-col min-w-0 flex-1">
-              <span class="text-control text-foreground truncate" :title="entry.file.name">
-                {{ entry.file.name }}
-              </span>
-              <span class="text-meta font-mono tabular-nums text-text-muted">
-                {{ formatFileSize(entry.file.size) }}
-                <template v-if="entry.kind === 'raster'"> · 关联配图</template>
-                <template v-if="entry.errorText">
-                  ·
-                  <span
-                    :class="entry.status === 'done' ? 'text-status-warning' : 'text-status-danger'"
-                  >
-                    {{ entry.errorText }}
-                  </span>
-                </template>
-              </span>
-            </div>
-          </div>
-
-          <div class="flex items-center gap-1.5 shrink-0">
-            <Badge v-if="entry.status === 'queued'">待上传</Badge>
-            <Badge v-else-if="entry.status === 'uploading'" variant="accent">上传中…</Badge>
-            <span
-              v-else-if="entry.status === 'done'"
-              class="inline-flex items-center gap-1 text-meta text-status-success"
-            >
-              <RiCheckLine class="w-[14px] h-[14px]" aria-hidden="true" />
-              <span>已完成</span>
-            </span>
-            <span
-              v-else
-              class="inline-flex items-center gap-1 text-meta text-status-danger"
-            >
-              <RiErrorWarningLine class="w-[14px] h-[14px]" aria-hidden="true" />
-              <span>
-                {{
-                  entry.status === 'invalid'
-                    ? entry.invalidReason === 'duplicate'
-                      ? '冲突'
-                      : entry.invalidReason === 'format'
-                        ? '不支持'
-                        : '超限'
-                    : '失败'
-                }}
-              </span>
-            </span>
-
-            <IconButton
-              v-if="!isUploading && entry.status !== 'done'"
-              :label="`移除 ${entry.file.name}`"
-              class="min-w-6 min-h-6"
-              @click="removeEntry(entry.id)"
-            >
-              <RiCloseLine class="w-[14px] h-[14px]" aria-hidden="true" />
-            </IconButton>
-          </div>
-        </div>
-      </div>
-
-      <!-- Footer actions -->
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-border-subtle">
-        <span class="text-meta text-text-secondary font-mono tabular-nums">
-          <template v-if="pendingInspectCount > 0">正在校验文件格式…</template>
-          <template v-else-if="validCadEntries.length > 0 && doneCount > 0">
-            已完成 {{ doneCount }} 份，另有 {{ validCadEntries.length }} 份待上传
-          </template>
-          <template v-else-if="doneCount > 0">已完成 {{ doneCount }} 份图纸上传</template>
-          <template v-else-if="validCadEntries.length > 0">
-            已就绪 {{ validCadEntries.length }} 份图纸
-          </template>
-          <template v-else>请选择至少 1 份有效 CAD 图纸</template>
+          待添加图纸：{{ cadQueueCount }}
         </span>
 
-        <div class="flex flex-wrap items-center gap-2">
-          <template v-if="doneCount > 0 && !isUploading && validCadEntries.length === 0">
-            <Button
-              v-if="sourceView === 'workbench'"
-              variant="outline"
-              size="md"
-              data-testid="btn-go-library"
-              @click="handleGoLibrary"
+        <div class="flex flex-col gap-2.5 max-h-[240px] overflow-y-auto xcad-scroller">
+          <div
+            v-for="entry in queue"
+            :key="entry.id"
+            class="flex flex-col gap-2 rounded-md border border-border bg-surface-dim px-3.5 py-2.5"
+            :data-testid="`upload-queue-item-${entry.id}`"
+            :data-upload-status="entry.status"
+          >
+            <div class="flex items-center justify-between gap-3">
+              <div class="flex items-center gap-3 min-w-0 flex-1">
+                <RiImageAddLine
+                  v-if="entry.kind === 'raster'"
+                  class="w-5 h-5 text-focus-accent shrink-0"
+                  aria-hidden="true"
+                />
+                <RiFileTextLine
+                  v-else
+                  class="w-5 h-5 text-focus-accent shrink-0"
+                  aria-hidden="true"
+                />
+                <div class="min-w-0 flex-1">
+                  <p
+                    class="m-0 text-body font-medium text-foreground truncate"
+                    :title="entry.file.name"
+                  >
+                    {{ entry.file.name }}
+                  </p>
+                  <div
+                    class="flex items-center gap-1.5 text-control text-text-secondary tabular-nums min-w-0"
+                  >
+                    <span class="shrink-0">{{ formatFileSize(entry.file.size) }}</span>
+                    <span class="shrink-0" aria-hidden="true">·</span>
+                    <template v-if="entry.status === 'done'">
+                      <span class="text-status-success shrink-0">解析完成</span>
+                      <span
+                        v-if="entry.errorText"
+                        class="text-status-warning truncate"
+                        :title="entry.errorText"
+                      >
+                        · {{ entry.errorText }}
+                      </span>
+                    </template>
+                    <span
+                      v-else-if="isEntryInProgress(entry) || (entry.kind === 'raster' && entry.status === 'queued')"
+                      class="text-focus-accent truncate"
+                    >
+                      {{ formatProgressLabel(entry) }}
+                    </span>
+                    <span
+                      v-else
+                      class="text-status-danger truncate"
+                      :title="entry.errorText || '上传失败'"
+                    >
+                      {{ entry.errorText || '上传失败' }}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                class="inline-flex items-center justify-center rounded-sm p-1 text-text-muted cursor-pointer transition-colors duration-150 ease-out hover:bg-surface-container hover:text-status-danger shrink-0"
+                :aria-label="`移除 ${entry.file.name}`"
+                :data-testid="`upload-remove-${entry.id}`"
+                @click="removeEntry(entry.id)"
+              >
+                <RiCloseLine class="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div
+              v-if="isEntryInProgress(entry)"
+              class="h-1.5 w-full overflow-hidden rounded-full bg-surface-container"
+              role="progressbar"
+              :aria-valuenow="entry.progress"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              :aria-label="`${entry.file.name} 处理进度`"
             >
-              前往图纸库
-            </Button>
-            <Button
-              v-else
-              variant="outline"
-              size="md"
-              data-testid="btn-stay-in-library"
-              @click="handleRequestClose"
-            >
-              留在图纸库
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              data-testid="btn-open-first-uploaded"
-              @click="handleOpenFirstUploaded"
-            >
-              {{ sourceView === 'workbench' ? '立即打开审阅' : '打开首张图纸进入审阅台' }}
-            </Button>
-          </template>
-          <template v-else>
-            <Button
-              v-if="doneCount > 0 && !isUploading && sourceView === 'workbench'"
-              variant="outline"
-              size="md"
-              data-testid="btn-go-library"
-              @click="handleGoLibrary"
-            >
-              前往图纸库
-            </Button>
-            <Button
-              v-else-if="doneCount > 0 && !isUploading"
-              variant="outline"
-              size="md"
-              data-testid="btn-stay-in-library"
-              @click="handleRequestClose"
-            >
-              留在图纸库
-            </Button>
-            <Button
-              v-else
-              variant="outline"
-              size="md"
-              data-testid="btn-cancel-upload"
-              @click="isUploading ? handleCancelActiveUpload() : handleRequestClose()"
-            >
-              {{ isUploading ? '取消上传' : '取消' }}
-            </Button>
-            <Button
-              variant="primary"
-              size="md"
-              :disabled="!canStartUpload"
-              data-testid="btn-confirm-upload"
-              @click="handleStartUpload"
-            >
-              {{ isUploading ? '上传解析中…' : '开始上传' }}
-            </Button>
-          </template>
+              <div
+                class="h-full rounded-full bg-accent transition-[width] duration-150 ease-out"
+                :style="{ width: `${entry.progress}%` }"
+              />
+            </div>
+          </div>
         </div>
       </div>
+    </div>
+
+    <!-- Modal footer -->
+    <div
+      class="flex items-center justify-end gap-2.5 border-t border-border bg-surface-dim px-5 py-3.5 shrink-0"
+      data-testid="upload-dialog-footer"
+    >
+      <Button
+        variant="outline"
+        size="md"
+        class="border border-border bg-surface-container px-3.5 py-1.5 text-foreground hover:bg-surface"
+        data-testid="btn-cancel-upload"
+        @click="handleCancelDialog"
+      >
+        取消
+      </Button>
+      <Button
+        variant="primary"
+        size="md"
+        class="px-4 py-1.5"
+        :disabled="!canConfirm"
+        data-testid="btn-confirm-upload"
+        @click="handleConfirmUpload"
+      >
+        确认
+      </Button>
     </div>
   </Dialog>
 </template>

@@ -46,6 +46,7 @@ export interface DrawingSummaryDto {
   latestRevId: string | null;
   createdAtMs: number;
   updatedAtMs: number;
+  thumbnailUrl?: string | null;
 }
 
 export interface DrawingDetailDto {
@@ -60,6 +61,7 @@ export interface DrawingDetailDto {
   layouts: LayoutDto[];
   missingImages?: string[];
   rasterBindings?: Record<string, string>;
+  thumbnailUrl?: string | null;
 }
 
 export interface RevisionSummaryDto {
@@ -109,6 +111,17 @@ export interface LayoutTilesManifestDto {
 export interface CompanionImageUpload {
   file: Blob;
   filename: string;
+}
+
+export interface UploadDrawingOptions {
+  signal?: AbortSignal;
+  onUploadProgress?: (loadedBytes: number, totalBytes: number) => void;
+}
+
+export interface DrawingThumbnailUploadDto {
+  docId: string;
+  thumbnailHashHex: string;
+  thumbnailUrl: string;
 }
 
 export type StandaloneXcfSource = ArrayBuffer | Uint8Array | string;

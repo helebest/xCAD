@@ -1,4 +1,4 @@
-import type { DrawingDetailDto, DrawingSummaryDto } from '@xcad/sdk';
+import type { DrawingDetailDto, DrawingSummaryDto, LayoutDto } from '@xcad/sdk';
 
 export type LibraryViewMode = 'grid' | 'list';
 
@@ -185,6 +185,24 @@ export function paginateLibraryDrawings(
     startIndex,
     endIndex,
   };
+}
+
+export function pickPreferredThumbnailLayout(layouts: readonly LayoutDto[]): LayoutDto | null {
+  if (!layouts || layouts.length === 0) return null;
+  return (
+    layouts.find((l) => !l.isPaper && l.name.toLowerCase() === 'model') ??
+    layouts.find((l) => !l.isPaper) ??
+    layouts[0] ??
+    null
+  );
+}
+
+export function resolveLibraryThumbnailSrc(
+  docId: string,
+  sessionThumbnail: string | null,
+  persistedThumbnails: Readonly<Record<string, string>>,
+): string | null {
+  return sessionThumbnail ?? persistedThumbnails[docId] ?? null;
 }
 
 export function formatRelativeTimeZh(timestampMs: number, nowMs = Date.now()): string {

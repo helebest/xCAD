@@ -210,12 +210,16 @@ async fn openapi_list_drawings_handler(
     let items = page
         .items
         .into_iter()
-        .map(|d| DrawingSummaryDto {
-            doc_id: d.doc_id,
-            title: d.title,
-            latest_rev_id: d.latest_rev_id,
-            created_at_ms: d.created_at_ms,
-            updated_at_ms: d.updated_at_ms,
+        .map(|d| {
+            let thumbnail_url = crate::format_thumbnail_url(&d.doc_id, d.thumbnail_hash64);
+            DrawingSummaryDto {
+                doc_id: d.doc_id,
+                title: d.title,
+                latest_rev_id: d.latest_rev_id,
+                created_at_ms: d.created_at_ms,
+                updated_at_ms: d.updated_at_ms,
+                thumbnail_url,
+            }
         })
         .collect();
 

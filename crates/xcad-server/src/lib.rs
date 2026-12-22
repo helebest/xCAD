@@ -33,10 +33,11 @@ use axum::{
     Json, Router,
 };
 use flate2::{write::GzEncoder, Compression};
+use image::{GenericImageView, ImageFormat, ImageReader, Limits};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
@@ -57,6 +58,12 @@ use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
 pub const MAX_MULTIPART_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum allowed uploaded drawing file size (100 MiB).
 pub const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum allowed uploaded drawing thumbnail size (2 MiB).
+const MAX_THUMBNAIL_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum allowed drawing thumbnail width/height in pixels.
+const MAX_THUMBNAIL_DIM: u32 = 2_048;
+/// Maximum memory allocation allowed when decoding a thumbnail PNG.
+const MAX_THUMBNAIL_ALLOC: u64 = 32 * 1024 * 1024;
 /// Default concurrency limit for drawing conversion tasks.
 pub const DEFAULT_MAX_CONCURRENCY: usize = 4;
 /// Maximum interactive boost wait budget before returning `202 Accepted`.
@@ -905,6 +912,8 @@ pub struct DrawingSummaryDto {
     pub latest_rev_id: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -939,6 +948,16 @@ pub struct DrawingDetailDto {
     pub layouts: Vec<LayoutDto>,
     pub missing_images: Vec<String>,
     pub raster_bindings: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DrawingThumbnailUploadDto {
+    pub doc_id: String,
+    pub thumbnail_hash_hex: String,
+    pub thumbnail_url: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1101,6 +1120,10 @@ fn format_hash64_hex(hash64: u64) -> String {
     format!("{hash64:016x}")
 }
 
+pub(crate) fn format_thumbnail_url(doc_id: &str, thumbnail_hash64: Option<u64>) -> Option<String> {
+    thumbnail_hash64.map(|hash| format!("/api/v1/drawings/{doc_id}/thumbnail?v={hash:016x}"))
+}
+
 fn format_raster_bindings(bindings: &BTreeMap<String, u64>) -> BTreeMap<String, String> {
     bindings
         .iter()
@@ -1162,6 +1185,8 @@ fn build_drawing_detail_dto(
         .map(|l| layout_record_to_dto(&detail.document.doc_id, l))
         .collect();
 
+    let thumbnail_url =
+        format_thumbnail_url(&detail.document.doc_id, detail.document.thumbnail_hash64);
     Ok(DrawingDetailDto {
         doc_id: detail.document.doc_id,
         title: detail.document.title,
@@ -1174,6 +1199,7 @@ fn build_drawing_detail_dto(
         layouts,
         missing_images,
         raster_bindings,
+        thumbnail_url,
     })
 }
 
@@ -2242,6 +2268,8 @@ async fn ingest_drawing_multipart(
                     .as_ref()
                     .map(|d| d.created_at_ms)
                     .unwrap_or(now_ms);
+                let existing_thumbnail_hash64 =
+                    existing_doc_meta.as_ref().and_then(|d| d.thumbnail_hash64);
                 let rev_id = Uuid::new_v4().to_string();
                 let async_progressive_enabled = progressive_threshold < usize::MAX;
 
@@ -2398,6 +2426,8 @@ async fn ingest_drawing_multipart(
                                 vec_us as f64 / 1000.0,
                                 pack_us as f64 / 1000.0
                             );
+                            let thumbnail_url =
+                                format_thumbnail_url(&doc_id, existing_thumbnail_hash64);
                             return Ok(UploadCommitResult {
                                 server_timing: st_hdr,
                                 detail: DrawingDetailDto {
@@ -2412,6 +2442,7 @@ async fn ingest_drawing_multipart(
                                     layouts: layout_dtos,
                                     missing_images,
                                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
+                                    thumbnail_url,
                                 },
                                 bg_tiles,
                                 bg_search,
@@ -2812,6 +2843,7 @@ async fn ingest_drawing_multipart(
 
                 let missing_images =
                     compute_missing_images(&expected_rasters, &raster_bindings_u64);
+                let thumbnail_url = format_thumbnail_url(&doc_id, existing_thumbnail_hash64);
                 let detail = DrawingDetailDto {
                     doc_id,
                     title: doc_title,
@@ -2824,6 +2856,7 @@ async fn ingest_drawing_multipart(
                     layouts: layout_dtos,
                     missing_images,
                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
+                    thumbnail_url,
                 };
 
                 let st_hdr = format!(
@@ -3669,15 +3702,227 @@ async fn list_drawings_handler(
 
     let dtos = items
         .into_iter()
-        .map(|d| DrawingSummaryDto {
-            doc_id: d.doc_id,
-            title: d.title,
-            latest_rev_id: d.latest_rev_id,
-            created_at_ms: d.created_at_ms,
-            updated_at_ms: d.updated_at_ms,
+        .map(|d| {
+            let thumbnail_url = format_thumbnail_url(&d.doc_id, d.thumbnail_hash64);
+            DrawingSummaryDto {
+                doc_id: d.doc_id,
+                title: d.title,
+                latest_rev_id: d.latest_rev_id,
+                created_at_ms: d.created_at_ms,
+                updated_at_ms: d.updated_at_ms,
+                thumbnail_url,
+            }
         })
         .collect();
     Ok(Json(dtos))
+}
+
+async fn delete_drawing_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath(doc_id): AxumPath<String>,
+) -> Result<Response, ApiError> {
+    identity.check_doc_scope(&doc_id)?;
+    if !identity.can_write() {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+    if identity.doc_scope.is_some() {
+        return Err(AuthError::ForbiddenScope.into());
+    }
+    let repo = Arc::clone(&state.repo);
+    let doc_c = doc_id.clone();
+    let deleted = tokio::task::spawn_blocking(move || repo.delete_document(&doc_c))
+        .await
+        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+        .map_err(|e| ApiError::internal(format!("failed deleting drawing: {e}")))?;
+    if !deleted {
+        return Err(ApiError::not_found(format!("drawing '{doc_id}' not found")));
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn put_drawing_thumbnail_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath(doc_id): AxumPath<String>,
+    req: Request,
+) -> Result<Json<DrawingThumbnailUploadDto>, ApiError> {
+    identity.check_doc_scope(&doc_id)?;
+    if !identity.can_write() {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let png_bytes: Vec<u8> =
+        if content_type.starts_with("multipart/form-data") {
+            let mut mp =
+                <axum::extract::Multipart as axum::extract::FromRequest<AppState>>::from_request(
+                    req, &state,
+                )
+                .await
+                .map_err(|e| {
+                    ApiError::bad_request(format!("invalid multipart thumbnail upload: {e}"))
+                })?;
+            let mut found: Option<Vec<u8>> = None;
+            while let Some(mut field) = mp
+                .next_field()
+                .await
+                .map_err(|e| ApiError::bad_request(format!("malformed multipart thumbnail: {e}")))?
+            {
+                let name = field.name().unwrap_or("");
+                if matches!(name, "file" | "thumbnail" | "image" | "") {
+                    let mut raw = Vec::new();
+                    while let Some(chunk) = field.chunk().await.map_err(|e| {
+                        ApiError::bad_request(format!("failed reading thumbnail: {e}"))
+                    })? {
+                        if raw.len().saturating_add(chunk.len()) > MAX_THUMBNAIL_BYTES {
+                            return Err(ApiError::payload_too_large(
+                                "thumbnail PNG exceeds 2 MiB limit",
+                            ));
+                        }
+                        raw.extend_from_slice(&chunk);
+                    }
+                    found = Some(raw);
+                    break;
+                }
+            }
+            found.ok_or_else(|| ApiError::bad_request("missing PNG thumbnail field"))?
+        } else {
+            let body = axum::body::to_bytes(req.into_body(), MAX_THUMBNAIL_BYTES + 1)
+                .await
+                .map_err(|_| ApiError::payload_too_large("thumbnail PNG exceeds 2 MiB limit"))?;
+            if body.len() > MAX_THUMBNAIL_BYTES {
+                return Err(ApiError::payload_too_large(
+                    "thumbnail PNG exceeds 2 MiB limit",
+                ));
+            }
+            body.to_vec()
+        };
+
+    if png_bytes.is_empty() {
+        return Err(ApiError::bad_request("thumbnail PNG payload is empty"));
+    }
+    if png_bytes.len() < 8 || &png_bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Err(ApiError::bad_request(
+            "drawing thumbnail must be a valid PNG image",
+        ));
+    }
+
+    let repo = Arc::clone(&state.repo);
+    let pack = Arc::clone(&state.pack);
+    let doc_c = doc_id.clone();
+
+    let dto =
+        tokio::task::spawn_blocking(move || -> Result<DrawingThumbnailUploadDto, ApiError> {
+            let mut reader = ImageReader::new(Cursor::new(&png_bytes))
+                .with_guessed_format()
+                .map_err(|e| ApiError::bad_request(format!("invalid thumbnail image: {e}")))?;
+            if reader.format() != Some(ImageFormat::Png) {
+                return Err(ApiError::bad_request(
+                    "drawing thumbnail must be a valid PNG image",
+                ));
+            }
+            let mut limits = Limits::default();
+            limits.max_image_width = Some(MAX_THUMBNAIL_DIM);
+            limits.max_image_height = Some(MAX_THUMBNAIL_DIM);
+            limits.max_alloc = Some(MAX_THUMBNAIL_ALLOC);
+            reader.limits(limits);
+            let decoded = reader.decode().map_err(|e| {
+                ApiError::bad_request(format!("failed decoding PNG thumbnail: {e}"))
+            })?;
+            let (width, height) = decoded.dimensions();
+            if width == 0 || height == 0 || width > MAX_THUMBNAIL_DIM || height > MAX_THUMBNAIL_DIM
+            {
+                return Err(ApiError::bad_request(
+                    "thumbnail PNG dimensions must be within 1..=2048",
+                ));
+            }
+
+            let Some(rec) = repo
+                .set_document_thumbnail(&pack, &doc_c, &png_bytes, width, height, now_epoch_ms())
+                .map_err(|e| {
+                    ApiError::internal(format!("failed persisting drawing thumbnail: {e}"))
+                })?
+            else {
+                return Err(ApiError::not_found(format!("drawing '{doc_c}' not found")));
+            };
+
+            let hash_hex = format_hash64_hex(rec.snapshot_hash64);
+            let thumbnail_url = format!("/api/v1/drawings/{doc_c}/thumbnail?v={hash_hex}");
+            Ok(DrawingThumbnailUploadDto {
+                doc_id: doc_c,
+                thumbnail_hash_hex: hash_hex,
+                thumbnail_url,
+            })
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("thumbnail worker task failed: {e}")))??;
+
+    Ok(Json(dto))
+}
+
+async fn get_drawing_thumbnail_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath(doc_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    identity.check_doc_scope(&doc_id)?;
+    let repo = Arc::clone(&state.repo);
+    let doc_c = doc_id.clone();
+    let rec = tokio::task::spawn_blocking(move || repo.get_document_thumbnail(&doc_c))
+        .await
+        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+        .map_err(|e| ApiError::internal(format!("failed fetching drawing thumbnail: {e}")))?;
+
+    let Some(snap) = rec else {
+        return Err(ApiError::not_found(format!(
+            "thumbnail not found for drawing '{doc_id}'"
+        )));
+    };
+
+    let strong_etag = format!("\"{}\"", format_hash64_hex(snap.snapshot_hash64));
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    if if_none_match_matches(if_none_match, &strong_etag) {
+        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+        let h = resp.headers_mut();
+        h.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=3600"),
+        );
+        h.insert(header::VARY, HeaderValue::from_static("Authorization"));
+        if let Ok(etag_val) = HeaderValue::from_str(&strong_etag) {
+            h.insert(header::ETAG, etag_val);
+        }
+        return Ok(resp);
+    }
+
+    let pack = Arc::clone(&state.pack);
+    let vol_seq = snap.vol_seq;
+    let offset = snap.offset;
+    let payload = tokio::task::spawn_blocking(move || {
+        pack.read_slice_decoded(VolumeKind::ReviewMedia, vol_seq, offset)
+            .map_err(|e| ApiError::internal(format!("failed reading thumbnail pack slice: {e}")))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("thumbnail pack reader failed: {e}")))??;
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "image/png")
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::VARY, "Authorization")
+        .header(header::ETAG, &strong_etag)
+        .body(Body::from(payload))
+        .map_err(|e| ApiError::internal(format!("failed building thumbnail response: {e}")))
 }
 
 async fn get_drawing_handler(
@@ -4330,7 +4575,14 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
             "/api/v1/drawings",
             get(list_drawings_handler).post(upload_drawing_handler),
         )
-        .route("/api/v1/drawings/{doc_id}", get(get_drawing_handler))
+        .route(
+            "/api/v1/drawings/{doc_id}",
+            get(get_drawing_handler).delete(delete_drawing_handler),
+        )
+        .route(
+            "/api/v1/drawings/{doc_id}/thumbnail",
+            get(get_drawing_thumbnail_handler).put(put_drawing_thumbnail_handler),
+        )
         .route(
             "/api/v1/drawings/{doc_id}/revisions",
             get(list_revisions_handler).post(upload_revision_handler),

@@ -3,10 +3,12 @@ import type {
   CompanionImageUpload,
   DrawingDetailDto,
   DrawingSummaryDto,
+  DrawingThumbnailUploadDto,
   HealthStatus,
   LayoutTilesManifestDto,
   RevisionSummaryDto,
   SnapshotUploadDto,
+  UploadDrawingOptions,
   XCadClientOptions,
 } from './types.js';
 import {
@@ -287,6 +289,7 @@ export {
  */
 export class XCadClient {
   private readonly baseUrl: string;
+  private readonly hasCustomFetch: boolean;
   private readonly fetchFn: typeof fetch;
   private authToken: string | undefined;
   private userSub: string | undefined;
@@ -296,6 +299,7 @@ export class XCadClient {
 
   constructor(options: XCadClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? 'http://127.0.0.1:8090').replace(/\/+$/, '');
+    this.hasCustomFetch = typeof options.fetchImpl === 'function';
     this.fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.authToken = options.authToken;
     this.userSub = options.userSub;
@@ -516,8 +520,12 @@ export class XCadClient {
   }
 
   /** Uploads a `.dwg` or `.dxf` file via multipart `POST /api/v1/drawings`. */
-  async uploadDrawing(file: Blob, filename?: string): Promise<DrawingDetailDto> {
-    return this.uploadDrawingWithAssets(file, filename);
+  async uploadDrawing(
+    file: Blob,
+    filename?: string,
+    options?: UploadDrawingOptions,
+  ): Promise<DrawingDetailDto> {
+    return this.uploadDrawingWithAssets(file, filename, undefined, options);
   }
 
   /**
@@ -528,27 +536,236 @@ export class XCadClient {
     cadFile: Blob,
     cadFilename?: string,
     companionImages?: readonly CompanionImageUpload[],
+    options?: UploadDrawingOptions,
   ): Promise<DrawingDetailDto> {
     this.assertActive();
+    const signal = options?.signal;
+    if (signal?.aborted) throw createAbortError();
+
     const form = new FormData();
     const resolvedName =
       cadFilename ?? (cadFile instanceof File && cadFile.name ? cadFile.name : 'drawing.dxf');
     form.append('file', cadFile, resolvedName);
+    let approxTotalBytes = cadFile.size;
     if (companionImages && companionImages.length > 0) {
       for (const img of companionImages) {
         form.append('images', img.file, img.filename);
+        approxTotalBytes += img.file.size;
       }
     }
 
-    const response = await this.fetchFn(this.resolveUrl('/api/v1/drawings'), {
-      method: 'POST',
-      headers: this.buildHeaders({ Accept: 'application/json' }),
-      body: form,
-    });
+    const onUploadProgress = options?.onUploadProgress;
+    const url = this.resolveUrl('/api/v1/drawings');
+    const headers = this.buildHeaders({ Accept: 'application/json' });
+
+    if (
+      !this.hasCustomFetch &&
+      typeof XMLHttpRequest !== 'undefined' &&
+      (typeof onUploadProgress === 'function' || signal !== undefined)
+    ) {
+      return new Promise<DrawingDetailDto>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        let settled = false;
+        let uploadBodySent = false;
+        const finish = (err: Error | null, detail?: DrawingDetailDto) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener('abort', onAbort);
+          if (err) reject(err);
+          else resolve(detail!);
+        };
+        const onAbort = () => {
+          if (uploadBodySent) {
+            // Request body already reached server; let 201 response arrive so callers can DELETE docId.
+            return;
+          }
+          xhr.abort();
+          finish(createAbortError());
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+
+        xhr.open('POST', url, true);
+        for (const [key, value] of Object.entries(headers)) {
+          xhr.setRequestHeader(key, value);
+        }
+        if (xhr.upload) {
+          xhr.upload.onprogress = (ev: ProgressEvent) => {
+            const total = ev.lengthComputable && ev.total > 0 ? ev.total : approxTotalBytes;
+            if (ev.lengthComputable && ev.total > 0 && ev.loaded >= ev.total) {
+              uploadBodySent = true;
+            }
+            onUploadProgress?.(ev.loaded, total);
+          };
+          xhr.upload.onload = () => {
+            uploadBodySent = true;
+          };
+        }
+        xhr.onabort = () => finish(createAbortError());
+        xhr.onerror = () =>
+          finish(
+            signal?.aborted
+              ? createAbortError()
+              : new Error('Failed to convert drawing (network error)'),
+          );
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try {
+              finish(null, JSON.parse(xhr.responseText) as DrawingDetailDto);
+            } catch {
+              finish(
+                signal?.aborted
+                  ? createAbortError()
+                  : new Error(`Invalid drawing response payload (HTTP ${xhr.status})`),
+              );
+            }
+            return;
+          }
+          if (signal?.aborted) {
+            finish(createAbortError());
+            return;
+          }
+          let msg = `Failed to convert drawing (HTTP ${xhr.status})`;
+          try {
+            const body = JSON.parse(xhr.responseText) as { message?: string };
+            if (typeof body.message === 'string' && body.message.trim().length > 0) {
+              msg = `${body.message} (HTTP ${xhr.status})`;
+            }
+          } catch {
+            // Fallback to status message above.
+          }
+          finish(new Error(msg));
+        };
+        xhr.send(form);
+      });
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: form,
+      });
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      throw err;
+    }
     if (!response.ok) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       throw new Error(await readApiErrorMessage(response, 'Failed to convert drawing'));
     }
-    return (await response.json()) as DrawingDetailDto;
+    let detail: DrawingDetailDto;
+    try {
+      detail = (await response.json()) as DrawingDetailDto;
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      throw err;
+    }
+    if (!signal?.aborted) {
+      onUploadProgress?.(approxTotalBytes, approxTotalBytes);
+    }
+    return detail;
+  }
+
+  /**
+   * Snapshots the current API base URL, transport, and authorization headers into an isolated
+   * `DELETE /api/v1/drawings/{doc_id}` rollback closure so unconfirmed staged drawings can still
+   * be deleted under the original tenant's credentials even if `setAuthToken()` switches tenants.
+   */
+  createDrawingRollbackDeleter(): (docId: string, signal?: AbortSignal) => Promise<void> {
+    this.assertActive();
+    const fetchFn = this.fetchFn;
+    const baseUrl = this.baseUrl;
+    const headers = this.buildHeaders({ Accept: 'application/json' });
+    return async (docId: string, signal?: AbortSignal): Promise<void> => {
+      if (signal?.aborted) throw createAbortError();
+      const path = `/api/v1/drawings/${encodeURIComponent(docId)}`;
+      const url = `${baseUrl}${path}`;
+      const response = await fetchFn(url, {
+        method: 'DELETE',
+        headers,
+        ...(signal ? { signal } : {}),
+      });
+      if (response.status === 204 || response.status === 200 || response.status === 404) {
+        return;
+      }
+      throw new Error(await readApiErrorMessage(response, 'Failed to delete drawing'));
+    };
+  }
+
+  /**
+   * Deletes a drawing via `DELETE /api/v1/drawings/{doc_id}`.
+   * Treats `204`, `200`, and `404` as idempotent clean removal; throws on `401`/`403`/`5xx`.
+   */
+  async deleteDrawing(docId: string, signal?: AbortSignal): Promise<void> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const response = await this.fetchFn(
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}`),
+      {
+        method: 'DELETE',
+        headers: this.buildHeaders({ Accept: 'application/json' }),
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (response.status === 204 || response.status === 200 || response.status === 404) {
+      return;
+    }
+    throw new Error(await readApiErrorMessage(response, 'Failed to delete drawing'));
+  }
+
+  /**
+   * Persists a PNG thumbnail for a drawing via `PUT /api/v1/drawings/{doc_id}/thumbnail`.
+   */
+  async uploadDrawingThumbnail(
+    docId: string,
+    pngBlob: Blob,
+    signal?: AbortSignal,
+  ): Promise<DrawingThumbnailUploadDto> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const response = await this.fetchFn(
+      this.resolveUrl(`/api/v1/drawings/${encodeURIComponent(docId)}/thumbnail`),
+      {
+        method: 'PUT',
+        headers: this.buildHeaders({
+          Accept: 'application/json',
+          'Content-Type': 'image/png',
+        }),
+        body: pngBlob,
+        ...(signal ? { signal } : {}),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to upload drawing thumbnail'));
+    }
+    return (await response.json()) as DrawingThumbnailUploadDto;
+  }
+
+  /**
+   * Downloads a persisted drawing thumbnail `Blob` via `GET`, attaching auth headers only
+   * when `thumbnailUrl` resolves to the same origin as the configured API base URL.
+   */
+  async fetchDrawingThumbnailBlob(thumbnailUrl: string, signal?: AbortSignal): Promise<Blob> {
+    this.assertActive();
+    if (signal?.aborted) throw createAbortError();
+    const resolved = this.resolveUrl(thumbnailUrl);
+    const sameOrigin = this.isSameApiOrigin(thumbnailUrl);
+    const response = await this.fetchFn(resolved, {
+      method: 'GET',
+      headers: this.buildHeaders({ Accept: 'image/*' }, sameOrigin),
+      ...(signal ? { signal } : {}),
+    });
+    if (!response.ok) {
+      throw new Error(await readApiErrorMessage(response, 'Failed to fetch drawing thumbnail'));
+    }
+    return response.blob();
   }
 
   /**

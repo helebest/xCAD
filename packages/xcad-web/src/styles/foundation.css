@@ -133,7 +133,10 @@
   --raw-warning-dark: #fbbf24;
   --raw-danger-light: #b91c1c;
   --raw-danger-dark: #f87171;
-  --raw-scrim: rgba(10, 12, 16, 0.48);
+  --raw-scrim-light: rgba(17, 19, 24, 0.52);
+  --raw-scrim-dark: rgba(17, 19, 24, 0.76);
+  --raw-scrim-gray: rgba(17, 19, 24, 0.68);
+  --raw-scrim: var(--raw-scrim-light);
 
   /* Canvas legend & multi-discipline overlay tokens (drawing data indicators) */
   --raw-diff-added-light: #15803d;
@@ -303,6 +306,7 @@
     --color-scrollbar-track: var(--raw-scrollbar-track-dark);
     --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
     --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
+    --backdrop-scrim: var(--raw-scrim-dark);
   }
 }
 
@@ -345,6 +349,7 @@
     --color-markup-contrast: light-dark(var(--raw-markup-contrast-light), var(--raw-markup-contrast-dark));
     --color-scrollbar-thumb: light-dark(var(--raw-scrollbar-thumb-light), var(--raw-scrollbar-thumb-dark));
     --color-scrollbar-track: light-dark(var(--raw-scrollbar-track-light), var(--raw-scrollbar-track-dark));
+    --backdrop-scrim: light-dark(var(--raw-scrim-light), var(--raw-scrim-dark));
   }
 }
 
@@ -391,6 +396,7 @@
   --color-scrollbar-track: var(--raw-scrollbar-track-dark);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.42);
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.56);
+  --backdrop-scrim: var(--raw-scrim-dark);
 }
 
 :root[data-theme='gray'] {
@@ -434,6 +440,7 @@
   --color-scrollbar-track: var(--raw-scrollbar-track-gray);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.34);
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.46);
+  --backdrop-scrim: var(--raw-scrim-gray);
 }
 
 :root:has(> head > meta[name='color-scheme'][content='light']):not([data-theme='gray']),
@@ -478,6 +485,7 @@
   --color-scrollbar-track: var(--raw-scrollbar-track-light);
   --shadow-capsule: 0 6px 20px -6px rgba(0, 0, 0, 0.18);
   --shadow-window: 0 12px 32px -10px rgba(0, 0, 0, 0.26);
+  --backdrop-scrim: var(--raw-scrim-light);
 }
 
 @layer base {
@@ -555,7 +563,7 @@
     overflow: hidden;
     overscroll-behavior: contain;
     background: var(--backdrop-scrim);
-    backdrop-filter: blur(2px);
+    backdrop-filter: blur(4px);
   }
 
   dialog[open] {
