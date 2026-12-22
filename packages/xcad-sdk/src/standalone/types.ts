@@ -1,4 +1,4 @@
-import type { MarkupKind, StampPresetId } from '../markup/types.js';
+import type { MarkupKind, MarkupTextBorderStyle, StampPresetId } from '../markup/types.js';
 import type { StandaloneXcfSource } from '../types.js';
 
 export type XCadSdkLanguage = 'zh' | 'zh-tw' | 'en';
@@ -145,6 +145,9 @@ export interface XCadAnnotationContent {
   lineWidthPx?: number;
   opacity?: number;
   fontSizePx?: number;
+  worldTextHeight?: number;
+  textColor?: string;
+  borderStyle?: MarkupTextBorderStyle;
   bordered?: boolean;
   stampPreset?: StampPresetId;
   stampTitle?: string;

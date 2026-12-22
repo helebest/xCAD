@@ -15,10 +15,10 @@ export interface Ent0EntityRecord {
 }
 
 interface Ent0SlotEntry {
-  bytes: Uint8Array;
-  view: DataView;
-  entityCount: number;
-  originF64: [number, number];
+  _bytes: Uint8Array;
+  _view: DataView;
+  _entityCount: number;
+  _originF64: [number, number];
 }
 
 /**
@@ -38,7 +38,7 @@ export function formatBigUint64Hex(value: bigint): string {
  * frames.
  */
 export class Ent0SlotTable {
-  private readonly slots = new Map<number, Ent0SlotEntry>();
+  private readonly _slots = new Map<number, Ent0SlotEntry>();
 
   /**
    * Concatenates all `ENT0` chunks in `indexed.chunksByTag.ENT0` into a standalone compact buffer
@@ -47,7 +47,7 @@ export class Ent0SlotTable {
   mountFromIndexed(slotId: number, indexed: XcfIndexedPayload): number {
     const slices = indexed.chunksByTag.ENT0;
     if (!slices || slices.length === 0) {
-      this.slots.delete(slotId);
+      this._slots.delete(slotId);
       return 0;
     }
     let totalBytes = 0;
@@ -56,7 +56,7 @@ export class Ent0SlotTable {
       totalBytes += alignedLen;
     }
     if (totalBytes === 0) {
-      this.slots.delete(slotId);
+      this._slots.delete(slotId);
       return 0;
     }
     const compact = new Uint8Array(totalBytes);
@@ -78,7 +78,7 @@ export class Ent0SlotTable {
   ): number {
     const entityCount = Math.floor(bytes.byteLength / XCF_ENT0_RECORD_BYTES);
     if (entityCount <= 0) {
-      this.slots.delete(slotId);
+      this._slots.delete(slotId);
       return 0;
     }
     const alignedBytes = entityCount * XCF_ENT0_RECORD_BYTES;
@@ -86,32 +86,32 @@ export class Ent0SlotTable {
       bytes.byteOffset === 0 && bytes.byteLength === alignedBytes
         ? bytes
         : bytes.slice(0, alignedBytes);
-    this.slots.set(slotId, {
-      bytes: standalone,
-      view: new DataView(standalone.buffer, standalone.byteOffset, standalone.byteLength),
-      entityCount,
-      originF64: [originF64[0], originF64[1]],
+    this._slots.set(slotId, {
+      _bytes: standalone,
+      _view: new DataView(standalone.buffer, standalone.byteOffset, standalone.byteLength),
+      _entityCount: entityCount,
+      _originF64: [originF64[0], originF64[1]],
     });
     return entityCount;
   }
 
   unmountSlot(slotId: number): void {
-    this.slots.delete(slotId);
+    this._slots.delete(slotId);
   }
 
   clear(): void {
-    this.slots.clear();
+    this._slots.clear();
   }
 
   slotCount(): number {
-    return this.slots.size;
+    return this._slots.size;
   }
 
   /** Returns total compact bytes retained across all mounted slots. */
   totalByteLength(): number {
     let total = 0;
-    for (const entry of this.slots.values()) {
-      total += entry.bytes.byteLength;
+    for (const entry of this._slots.values()) {
+      total += entry._bytes.byteLength;
     }
     return total;
   }
@@ -121,21 +121,21 @@ export class Ent0SlotTable {
    * Returns `null` when out of bounds or slot is not mounted.
    */
   lookup(slotId: number, entityIdx: number): Ent0EntityRecord | null {
-    const slot = this.slots.get(slotId);
-    if (!slot || entityIdx < 0 || entityIdx >= slot.entityCount) {
+    const slot = this._slots.get(slotId);
+    if (!slot || entityIdx < 0 || entityIdx >= slot._entityCount) {
       return null;
     }
     const off = entityIdx * XCF_ENT0_RECORD_BYTES;
-    const handleBigInt = slot.view.getBigUint64(off, true);
-    const minX = slot.view.getFloat32(off + 8, true);
-    const minY = slot.view.getFloat32(off + 12, true);
-    const maxX = slot.view.getFloat32(off + 16, true);
-    const maxY = slot.view.getFloat32(off + 20, true);
-    const geomHash32 = slot.view.getUint32(off + 24, true);
-    const layerId = slot.view.getUint16(off + 28, true);
-    const entityKind = slot.view.getUint8(off + 30);
-    const viewportId = slot.view.getUint8(off + 31);
-    const [ox, oy] = slot.originF64;
+    const handleBigInt = slot._view.getBigUint64(off, true);
+    const minX = slot._view.getFloat32(off + 8, true);
+    const minY = slot._view.getFloat32(off + 12, true);
+    const maxX = slot._view.getFloat32(off + 16, true);
+    const maxY = slot._view.getFloat32(off + 20, true);
+    const geomHash32 = slot._view.getUint32(off + 24, true);
+    const layerId = slot._view.getUint16(off + 28, true);
+    const entityKind = slot._view.getUint8(off + 30);
+    const viewportId = slot._view.getUint8(off + 31);
+    const [ox, oy] = slot._originF64;
 
     return {
       entityHandleHex: formatBigUint64Hex(handleBigInt),

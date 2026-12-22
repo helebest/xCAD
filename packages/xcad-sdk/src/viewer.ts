@@ -118,35 +118,35 @@ import {
 const COMPACT_UPGRADE_POLL_BACKOFF_MS = [250, 600, 1500] as const;
 
 interface ViewerSceneRecord {
-  sceneKey: string;
-  docId: string | null;
-  revId: string | null;
-  layoutId: string | null;
-  client: XCadClient | null;
-  summary: ViewerSceneSummary;
-  layers: ViewerLayerState[];
-  extents: [number, number, number, number];
-  camera: CadCamera;
-  tileStreamer: TileStreamer | null;
-  rasterAbort: AbortController | null;
-  inFlightImageHashes: Set<string>;
-  snapScene: WasmSnapScene | null;
-  snapPacks: Map<number, ArrayBuffer>;
-  ent0Table: Ent0SlotTable;
-  vpt0Bytes: Uint8Array;
-  vpc0Bytes: Uint8Array;
-  driftReloadAttempted: boolean;
-  encoderUpgradeTimer: ReturnType<typeof setTimeout> | null;
-  encoderVersion: number | null;
-  etag: string | null;
-  layoutGeneration: number | null;
-  xcfChecksumHex: string | null;
-  layerVisibleBitset: Uint32Array;
-  backgroundHydrationPromise: Promise<void> | null;
-  rasterLoadPromise: Promise<void> | null;
-  ensureSearchIndex: (() => Promise<void>) | null;
-  streamCleanup: (() => void) | null;
-  inlineRasters: XcfInlineRasterSlice[];
+  _sceneKey: string;
+  _docId: string | null;
+  _revId: string | null;
+  _layoutId: string | null;
+  _client: XCadClient | null;
+  _summary: ViewerSceneSummary;
+  _layers: ViewerLayerState[];
+  _extents: [number, number, number, number];
+  _camera: CadCamera;
+  _tileStreamer: TileStreamer | null;
+  _rasterAbort: AbortController | null;
+  _inFlightImageHashes: Set<string>;
+  _snapScene: WasmSnapScene | null;
+  _snapPacks: Map<number, ArrayBuffer>;
+  _ent0Table: Ent0SlotTable;
+  _vpt0Bytes: Uint8Array;
+  _vpc0Bytes: Uint8Array;
+  _driftReloadAttempted: boolean;
+  _encoderUpgradeTimer: ReturnType<typeof setTimeout> | null;
+  _encoderVersion: number | null;
+  _etag: string | null;
+  _layoutGeneration: number | null;
+  _xcfChecksumHex: string | null;
+  _layerVisibleBitset: Uint32Array;
+  _backgroundHydrationPromise: Promise<void> | null;
+  _rasterLoadPromise: Promise<void> | null;
+  _ensureSearchIndex: (() => Promise<void>) | null;
+  _streamCleanup: (() => void) | null;
+  _inlineRasters: XcfInlineRasterSlice[];
 }
 
 function readXcfHeaderChecksumHex(buffer: ArrayBuffer): string | null {
@@ -291,90 +291,90 @@ export interface CaptureViewerViewportOptions extends CaptureViewportOptions {
  * - `XCadWebGL2Renderer` (`DEPTH24_STENCIL8` 2-pass pipeline, `TEXTURE_2D_ARRAY` `GlyphAtlas`, `TileStreamer`, `IMG0` Stencil `0x01/0x02`)
  */
 export class XCadViewer {
-  private readonly canvas: HTMLCanvasElement;
-  private readonly gl: WebGL2RenderingContext;
-  private readonly sharedContext: SharedGpuContext;
-  private readonly ownsSharedContext: boolean;
-  private readonly resourcePool: GpuResourcePool;
-  private readonly ownsResourcePool: boolean;
-  private readonly renderer: XCadWebGL2Renderer;
-  private readonly workerBridge: SharedXcfWorkerBridge;
-  private readonly ownsWorkerBridge: boolean;
-  private readonly options: XCadViewerOptions;
-  private client: XCadClient | null;
+  private readonly _canvas: HTMLCanvasElement;
+  private readonly _gl: WebGL2RenderingContext;
+  private readonly _sharedContext: SharedGpuContext;
+  private readonly _ownsSharedContext: boolean;
+  private readonly _resourcePool: GpuResourcePool;
+  private readonly _ownsResourcePool: boolean;
+  private readonly _renderer: XCadWebGL2Renderer;
+  private readonly _workerBridge: SharedXcfWorkerBridge;
+  private readonly _ownsWorkerBridge: boolean;
+  private readonly _options: XCadViewerOptions;
+  private _client: XCadClient | null;
 
-  private camera: CadCamera;
-  private viewRotationRad = 0;
-  private disposed = false;
-  private tool: ViewerTool = 'pan';
-  private layers: ViewerLayerState[] = [];
-  private sceneSummary: ViewerSceneSummary | null = null;
-  private sceneExtents: [number, number, number, number] = [-100, -100, 100, 100];
-  private activeSceneKey: string;
-  private viewerLoadSeq = 0;
-  private readonly sceneRecords = new Map<string, ViewerSceneRecord>();
+  private _camera: CadCamera;
+  private _viewRotationRad = 0;
+  private _disposed = false;
+  private _tool: ViewerTool = 'pan';
+  private _layers: ViewerLayerState[] = [];
+  private _sceneSummary: ViewerSceneSummary | null = null;
+  private _sceneExtents: [number, number, number, number] = [-100, -100, 100, 100];
+  private _activeSceneKey: string;
+  private _viewerLoadSeq = 0;
+  private readonly _sceneRecords = new Map<string, ViewerSceneRecord>();
 
-  private zoomEnabled = true;
-  private zoomSpeed = 1;
-  private panEnabled = true;
-  private panSpeed = 1;
+  private _zoomEnabled = true;
+  private _zoomSpeed = 1;
+  private _panEnabled = true;
+  private _panSpeed = 1;
 
-  private dragging = false;
-  private dragMode: ViewerTool | null = null;
-  private dragStartX = 0;
-  private dragStartY = 0;
-  private lastPointerX = 0;
-  private lastPointerY = 0;
-  private activePointerId: number | null = null;
-  private rafId: number | null = null;
-  private flyRafId: number | null = null;
-  private flyResolve: (() => void) | null = null;
-  private resizeObserver: ResizeObserver | null = null;
+  private _dragging = false;
+  private _dragMode: ViewerTool | null = null;
+  private _dragStartX = 0;
+  private _dragStartY = 0;
+  private _lastPointerX = 0;
+  private _lastPointerY = 0;
+  private _activePointerId: number | null = null;
+  private _rafId: number | null = null;
+  private _flyRafId: number | null = null;
+  private _flyResolve: (() => void) | null = null;
+  private _resizeObserver: ResizeObserver | null = null;
 
-  private unsubscribeContextLost: (() => void) | null = null;
-  private unsubscribeContextRestored: (() => void) | null = null;
-  private unsubscribePoolEvicted: (() => void) | null = null;
+  private _unsubscribeContextLost: (() => void) | null = null;
+  private _unsubscribeContextRestored: (() => void) | null = null;
+  private _unsubscribePoolEvicted: (() => void) | null = null;
 
-  private snapEnabled = true;
-  private snapMask = SNAP_MASK_ALL;
-  private snapAperturePx = 12;
-  private readonly measurementStore = new MeasurementSessionStore();
+  private _snapEnabled = true;
+  private _snapMask = SNAP_MASK_ALL;
+  private _snapAperturePx = 12;
+  private readonly _measurementStore = new MeasurementSessionStore();
 
-  private compareMode: CompareOverlayMode = 'none';
-  private diffConfig: DiffCompareConfig | null = null;
-  private overlayConfig: MultiOverlayConfig | null = null;
-  private diffHotspots: DiffHotspot[] = [];
-  private compareVramAssessment: CompareVramBudgetAssessment | null = null;
-  private readonly comparePinnedKeys = new Set<string>();
-  private readonly multiTileScheduler: MultiSceneTileScheduler;
-  private hotspotPollRafId: number | null = null;
-  private hotspotRefreshRafId: number | null = null;
-  private readonly preCompareCameraSnapshots = new Map<
+  private _compareMode: CompareOverlayMode = 'none';
+  private _diffConfig: DiffCompareConfig | null = null;
+  private _overlayConfig: MultiOverlayConfig | null = null;
+  private _diffHotspots: DiffHotspot[] = [];
+  private _compareVramAssessment: CompareVramBudgetAssessment | null = null;
+  private readonly _comparePinnedKeys = new Set<string>();
+  private readonly _multiTileScheduler: MultiSceneTileScheduler;
+  private _hotspotPollRafId: number | null = null;
+  private _hotspotRefreshRafId: number | null = null;
+  private readonly _preCompareCameraSnapshots = new Map<
     string,
     { centerX: number; centerY: number; scale: number }
   >();
 
-  private watermarkConfig: WatermarkConfig = { ...DEFAULT_WATERMARK_CONFIG };
-  private watermarkEnforcedLock = false;
-  private readonly watermarkListeners = new Set<(config: WatermarkConfig) => void>();
+  private _watermarkConfig: WatermarkConfig = { ...DEFAULT_WATERMARK_CONFIG };
+  private _watermarkEnforcedLock = false;
+  private readonly _watermarkListeners = new Set<(config: WatermarkConfig) => void>();
 
-  private readonly onPointerDownBound: (ev: PointerEvent) => void;
-  private readonly onPointerMoveBound: (ev: PointerEvent) => void;
-  private readonly onPointerUpBound: (ev: PointerEvent) => void;
-  private readonly onPointerCancelBound: () => void;
-  private readonly onWheelBound: (ev: WheelEvent) => void;
-  private readonly onDblClickBound: (ev: MouseEvent) => void;
+  private readonly _onPointerDownBound: (ev: PointerEvent) => void;
+  private readonly _onPointerMoveBound: (ev: PointerEvent) => void;
+  private readonly _onPointerUpBound: (ev: PointerEvent) => void;
+  private readonly _onPointerCancelBound: () => void;
+  private readonly _onWheelBound: (ev: WheelEvent) => void;
+  private readonly _onDblClickBound: (ev: MouseEvent) => void;
 
   constructor(canvas: HTMLCanvasElement, options: XCadViewerOptions = {}) {
-    this.canvas = canvas;
-    this.options = options;
-    this.client = options.client ?? null;
+    this._canvas = canvas;
+    this._options = options;
+    this._client = options.client ?? null;
 
     if (options.sharedContext) {
-      this.sharedContext = options.sharedContext;
-      this.ownsSharedContext = false;
+      this._sharedContext = options.sharedContext;
+      this._ownsSharedContext = false;
     } else {
-      this.sharedContext = new SharedGpuContext(canvas, {
+      this._sharedContext = new SharedGpuContext(canvas, {
         ...(options.preserveDrawingBuffer !== undefined
           ? { preserveDrawingBuffer: options.preserveDrawingBuffer }
           : {}),
@@ -383,118 +383,118 @@ export class XCadViewer {
           : {}),
         ...(options.fontFamily !== undefined ? { fontFamily: options.fontFamily } : {}),
       });
-      this.ownsSharedContext = true;
+      this._ownsSharedContext = true;
     }
 
-    this.gl = this.sharedContext.gl;
+    this._gl = this._sharedContext.gl;
 
     if (options.resourcePool) {
-      this.resourcePool = options.resourcePool;
-      this.ownsResourcePool = false;
+      this._resourcePool = options.resourcePool;
+      this._ownsResourcePool = false;
     } else {
-      this.resourcePool = new GpuResourcePool();
-      this.ownsResourcePool = true;
+      this._resourcePool = new GpuResourcePool();
+      this._ownsResourcePool = true;
     }
 
-    this.camera = new CadCamera();
-    this.renderer = new XCadWebGL2Renderer(this.sharedContext, {
+    this._camera = new CadCamera();
+    this._renderer = new XCadWebGL2Renderer(this._sharedContext, {
       ...options,
-      sharedContext: this.sharedContext,
-      resourcePool: this.resourcePool,
+      sharedContext: this._sharedContext,
+      resourcePool: this._resourcePool,
     });
-    this.activeSceneKey = this.renderer.getDefaultSceneKey();
+    this._activeSceneKey = this._renderer.getDefaultSceneKey();
 
-    this.multiTileScheduler = new MultiSceneTileScheduler({
+    this._multiTileScheduler = new MultiSceneTileScheduler({
       maxGlobalConcurrency: MAX_GLOBAL_TILE_CONCURRENCY,
       onSyncStateChange: (syncing) => {
-        if (this.disposed) return;
-        this.emitCompareOverlayState();
-        if (!syncing && this.compareMode === 'diff' && this.diffConfig) {
+        if (this._disposed) return;
+        this._emitCompareOverlayState();
+        if (!syncing && this._compareMode === 'diff' && this._diffConfig) {
           this.refreshDiffHotspots();
         }
       },
     });
 
     if (options.sharedWorkerBridge) {
-      this.workerBridge = options.sharedWorkerBridge;
-      this.ownsWorkerBridge = false;
+      this._workerBridge = options.sharedWorkerBridge;
+      this._ownsWorkerBridge = false;
     } else {
-      this.workerBridge = new SharedXcfWorkerBridge({
+      this._workerBridge = new SharedXcfWorkerBridge({
         ...(options.disableWorker !== undefined ? { disableWorker: options.disableWorker } : {}),
       });
-      this.ownsWorkerBridge = true;
+      this._ownsWorkerBridge = true;
     }
 
     this.syncCanvasSize();
 
-    this.onPointerDownBound = (ev) => this.handlePointerDown(ev);
-    this.onPointerMoveBound = (ev) => this.handlePointerMove(ev);
-    this.onPointerUpBound = (ev) => this.handlePointerUp(ev);
-    this.onPointerCancelBound = () => this.handlePointerCancel();
-    this.onWheelBound = (ev) => this.handleWheel(ev);
-    this.onDblClickBound = (ev) => {
-      if (!ev.defaultPrevented && this.zoomEnabled) {
+    this._onPointerDownBound = (ev) => this._handlePointerDown(ev);
+    this._onPointerMoveBound = (ev) => this._handlePointerMove(ev);
+    this._onPointerUpBound = (ev) => this._handlePointerUp(ev);
+    this._onPointerCancelBound = () => this._handlePointerCancel();
+    this._onWheelBound = (ev) => this._handleWheel(ev);
+    this._onDblClickBound = (ev) => {
+      if (!ev.defaultPrevented && this._zoomEnabled) {
         this.fitExtents();
       }
     };
 
-    canvas.addEventListener('pointerdown', this.onPointerDownBound);
-    canvas.addEventListener('pointermove', this.onPointerMoveBound);
-    canvas.addEventListener('pointerup', this.onPointerUpBound);
-    canvas.addEventListener('pointercancel', this.onPointerCancelBound);
-    canvas.addEventListener('wheel', this.onWheelBound, { passive: false });
-    canvas.addEventListener('dblclick', this.onDblClickBound);
+    canvas.addEventListener('pointerdown', this._onPointerDownBound);
+    canvas.addEventListener('pointermove', this._onPointerMoveBound);
+    canvas.addEventListener('pointerup', this._onPointerUpBound);
+    canvas.addEventListener('pointercancel', this._onPointerCancelBound);
+    canvas.addEventListener('wheel', this._onWheelBound, { passive: false });
+    canvas.addEventListener('dblclick', this._onDblClickBound);
 
     if (typeof ResizeObserver !== 'undefined') {
-      this.resizeObserver = new ResizeObserver(() => {
+      this._resizeObserver = new ResizeObserver(() => {
         if (this.syncCanvasSize()) {
           this.scheduleRender();
-          this.updateActiveTileStreamer();
+          this._updateActiveTileStreamer();
         }
       });
-      this.resizeObserver.observe(canvas);
+      this._resizeObserver.observe(canvas);
     }
 
-    this.unsubscribeContextLost = this.sharedContext.onContextLost(() => {
-      this.options.onContextLost?.();
+    this._unsubscribeContextLost = this._sharedContext.onContextLost(() => {
+      this._options.onContextLost?.();
     });
-    this.unsubscribePoolEvicted = this.resourcePool.onSceneEvicted((evictedKey) => {
-      const rec = this.sceneRecords.get(evictedKey);
-      if (rec?.snapScene) {
-        rec.snapScene.free();
-        rec.snapScene = null;
+    this._unsubscribePoolEvicted = this._resourcePool.onSceneEvicted((evictedKey) => {
+      const rec = this._sceneRecords.get(evictedKey);
+      if (rec?._snapScene) {
+        rec._snapScene.free();
+        rec._snapScene = null;
       }
     });
-    this.unsubscribeContextRestored = this.sharedContext.onContextRestored(() => {
-      if (!this.disposed) {
-        const keysToRestore = new Set<string>([this.activeSceneKey, ...this.comparePinnedKeys]);
+    this._unsubscribeContextRestored = this._sharedContext.onContextRestored(() => {
+      if (!this._disposed) {
+        const keysToRestore = new Set<string>([this._activeSceneKey, ...this._comparePinnedKeys]);
         for (const key of keysToRestore) {
-          const rec = this.sceneRecords.get(key);
-          if (rec && rec.inlineRasters.length > 0) {
-            void this.decodeInlineRastersForRecord(rec, rec.inlineRasters);
+          const rec = this._sceneRecords.get(key);
+          if (rec && rec._inlineRasters.length > 0) {
+            void this._decodeInlineRastersForRecord(rec, rec._inlineRasters);
           }
-          const recClient = rec?.client ?? this.client;
-          if (rec && recClient && rec.docId) {
-            void this.loadMissingRasterTexturesForRecord(rec, recClient);
+          const recClient = rec?._client ?? this._client;
+          if (rec && recClient && rec._docId) {
+            void this._loadMissingRasterTexturesForRecord(rec, recClient);
           }
         }
-        this.options.onContextRestored?.();
+        this._options.onContextRestored?.();
         this.scheduleRender();
       }
     });
 
     // Auto-upgrade lazy CJK `unicode-range` `.woff2` glyphs as soon as `loadingdone` fires,
     // plus refresh once initial `document.fonts.ready` settles when TXT0 runs exist.
-    this.renderer.setOnGlyphAtlasInvalidated(() => {
-      if (!this.disposed && this.renderer.hasTextContent()) {
+    this._renderer.setOnGlyphAtlasInvalidated(() => {
+      if (!this._disposed && this._renderer.hasTextContent()) {
         this.scheduleRender();
       }
     });
     if (typeof document !== 'undefined' && document.fonts && 'ready' in document.fonts) {
       void document.fonts.ready.then(() => {
-        if (!this.disposed) {
-          this.renderer.resetGlyphAtlas();
-          if (this.renderer.hasTextContent()) {
+        if (!this._disposed) {
+          this._renderer.resetGlyphAtlas();
+          if (this._renderer.hasTextContent()) {
             this.scheduleRender();
           }
         }
@@ -504,197 +504,197 @@ export class XCadViewer {
     this.renderNow();
   }
 
-  private assertActive(): void {
-    if (this.disposed) {
+  private _assertActive(): void {
+    if (this._disposed) {
       throw new Error('XCadViewer has been disposed');
     }
   }
 
   setClient(client: XCadClient | null): void {
-    this.client = client;
+    this._client = client;
   }
 
   getCanvas(): HTMLCanvasElement {
-    return this.canvas;
+    return this._canvas;
   }
 
   getCamera(): CadCamera {
-    return this.camera;
+    return this._camera;
   }
 
   getRenderer(): XCadWebGL2Renderer {
-    return this.renderer;
+    return this._renderer;
   }
 
   getSharedGpuContext(): SharedGpuContext {
-    return this.sharedContext;
+    return this._sharedContext;
   }
 
   getResourcePool(): GpuResourcePool {
-    return this.resourcePool;
+    return this._resourcePool;
   }
 
   getWorkerBridge(): SharedXcfWorkerBridge {
-    return this.workerBridge;
+    return this._workerBridge;
   }
 
   getActiveSceneKey(): string {
-    return this.activeSceneKey;
+    return this._activeSceneKey;
   }
 
   getAllocatedResourceCount(): number {
     return (
-      this.renderer.getAllocatedResourceCount() +
-      (this.ownsSharedContext ? this.sharedContext.getAllocatedResourceCount() : 0)
+      this._renderer.getAllocatedResourceCount() +
+      (this._ownsSharedContext ? this._sharedContext.getAllocatedResourceCount() : 0)
     );
   }
 
   isDisposed(): boolean {
-    return this.disposed;
+    return this._disposed;
   }
 
   getSceneSummary(): ViewerSceneSummary | null {
-    return this.sceneSummary;
+    return this._sceneSummary;
   }
 
   getLayers(): readonly ViewerLayerState[] {
-    return this.layers;
+    return this._layers;
   }
 
   getTool(): ViewerTool {
-    return this.tool;
+    return this._tool;
   }
 
   setZoomEnabled(enabled: boolean, speed?: number): void {
-    this.zoomEnabled = Boolean(enabled);
+    this._zoomEnabled = Boolean(enabled);
     if (speed !== undefined && Number.isFinite(speed) && speed > 0) {
-      this.zoomSpeed = Math.min(10, Math.max(0.1, speed));
+      this._zoomSpeed = Math.min(10, Math.max(0.1, speed));
     }
-    if (!this.zoomEnabled) {
-      if (this.dragging && this.dragMode === 'zoom-window') {
-        this.handlePointerCancel();
+    if (!this._zoomEnabled) {
+      if (this._dragging && this._dragMode === 'zoom-window') {
+        this._handlePointerCancel();
       }
-      if (this.tool === 'zoom-window') {
-        this.tool = 'pan';
-        this.options.onToolChange?.('pan');
-        this.options.onWindowZoomChange?.(null);
+      if (this._tool === 'zoom-window') {
+        this._tool = 'pan';
+        this._options.onToolChange?.('pan');
+        this._options.onWindowZoomChange?.(null);
       }
     }
   }
 
   isZoomEnabled(): boolean {
-    return this.zoomEnabled;
+    return this._zoomEnabled;
   }
 
   setPanEnabled(enabled: boolean, speed?: number): void {
-    this.panEnabled = Boolean(enabled);
+    this._panEnabled = Boolean(enabled);
     if (speed !== undefined && Number.isFinite(speed) && speed > 0) {
-      this.panSpeed = Math.min(10, Math.max(0.1, speed));
+      this._panSpeed = Math.min(10, Math.max(0.1, speed));
     }
   }
 
   isPanEnabled(): boolean {
-    return this.panEnabled;
+    return this._panEnabled;
   }
 
   setTool(tool: ViewerTool): void {
-    if (tool === 'zoom-window' && !this.zoomEnabled) {
+    if (tool === 'zoom-window' && !this._zoomEnabled) {
       return;
     }
-    this.tool = tool;
-    this.options.onToolChange?.(tool);
+    this._tool = tool;
+    this._options.onToolChange?.(tool);
     if (tool !== 'zoom-window') {
-      this.options.onWindowZoomChange?.(null);
+      this._options.onWindowZoomChange?.(null);
     }
   }
 
   setTheme(theme: BackgroundTheme): void {
-    this.assertActive();
-    this.renderer.setTheme(theme);
+    this._assertActive();
+    this._renderer.setTheme(theme);
     this.renderNow();
   }
 
   getTheme(): BackgroundTheme {
-    return this.renderer.getTheme();
+    return this._renderer.getTheme();
   }
 
   setShowLineweight(show: boolean): void {
-    this.assertActive();
-    this.renderer.setShowLineweight(show);
+    this._assertActive();
+    this._renderer.setShowLineweight(show);
     this.renderNow();
   }
 
   /** Live slider drag update (`0.00 ms`, uniform-only — call `commitLineweightScale()` on slider release). */
   setLineweightScale(factor: number): void {
-    this.assertActive();
-    this.renderer.setLineweightScale(factor);
+    this._assertActive();
+    this._renderer.setLineweightScale(factor);
     this.scheduleRender();
   }
 
   getLineweightScale(): number {
-    return this.renderer.getLineweightScale();
+    return this._renderer.getLineweightScale();
   }
 
   /** Drag-release commit: re-buckets retained `LIN0` slices ONLY when crossing a populated hairline tier. */
   commitLineweightScale(): boolean {
-    this.assertActive();
-    const rebucketed = this.renderer.commitLineweightScale();
+    this._assertActive();
+    const rebucketed = this._renderer.commitLineweightScale();
     this.renderNow();
     return rebucketed;
   }
 
   /** Toggles both Pass-2 `TXT0` and SHX `LINE_FLAG_GLYPH_STROKE` (`u_showText`) in `0.00 ms`. */
   setShowText(visible: boolean): void {
-    this.assertActive();
-    this.renderer.setShowText(visible);
+    this._assertActive();
+    this._renderer.setShowText(visible);
     this.renderNow();
   }
 
   getShowText(): boolean {
-    return this.renderer.getShowText();
+    return this._renderer.getShowText();
   }
 
   getSnapSettings(): SnapSettings {
     return {
-      enabled: this.snapEnabled,
-      mask: this.snapMask,
-      aperturePx: this.snapAperturePx,
+      enabled: this._snapEnabled,
+      mask: this._snapMask,
+      aperturePx: this._snapAperturePx,
     };
   }
 
   setSnapEnabled(enabled: boolean): void {
-    this.snapEnabled = Boolean(enabled);
-    if (!this.snapEnabled) {
-      this.options.onSnapResult?.(null);
+    this._snapEnabled = Boolean(enabled);
+    if (!this._snapEnabled) {
+      this._options.onSnapResult?.(null);
     }
   }
 
   setSnapMask(mask: number): void {
-    this.snapMask = mask & SNAP_MASK_ALL;
+    this._snapMask = mask & SNAP_MASK_ALL;
   }
 
   setSnapAperturePx(aperturePx: number): void {
     if (!Number.isFinite(aperturePx)) return;
-    this.snapAperturePx = Math.min(24, Math.max(6, Math.round(aperturePx)));
+    this._snapAperturePx = Math.min(24, Math.max(6, Math.round(aperturePx)));
   }
 
   /** Returns the number of live mounted `WasmSnapScene` slots for `sceneKey` (`0` when evicted/unloaded). */
-  getActiveSnapSlotCount(sceneKey = this.activeSceneKey): number {
-    return this.sceneRecords.get(sceneKey)?.snapScene?.slot_count() ?? 0;
+  getActiveSnapSlotCount(sceneKey = this._activeSceneKey): number {
+    return this._sceneRecords.get(sceneKey)?._snapScene?.slot_count() ?? 0;
   }
 
   /** Returns the number of mounted compact `ENT0` slots for `sceneKey`. */
-  getActiveEnt0SlotCount(sceneKey = this.activeSceneKey): number {
-    return this.sceneRecords.get(sceneKey)?.ent0Table.slotCount() ?? 0;
+  getActiveEnt0SlotCount(sceneKey = this._activeSceneKey): number {
+    return this._sceneRecords.get(sceneKey)?._ent0Table.slotCount() ?? 0;
   }
 
   /** Looks up a 32-byte `ENT0` entity record in Layout World coordinates by `(slotId, entityIdx)`. */
   lookupEntityRecord(
     slotId: number,
     entityIdx: number,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Ent0EntityRecord | null {
-    return this.sceneRecords.get(sceneKey)?.ent0Table.lookup(slotId, entityIdx) ?? null;
+    return this._sceneRecords.get(sceneKey)?._ent0Table.lookup(slotId, entityIdx) ?? null;
   }
 
   /**
@@ -708,8 +708,8 @@ export class XCadViewer {
     worldY: number,
     options: { radiusWorld?: number; sceneKey?: string; lockedViewportId?: number | null } = {},
   ): MarkupAnchor {
-    const key = options.sceneKey ?? this.activeSceneKey;
-    const record = this.sceneRecords.get(key);
+    const key = options.sceneKey ?? this._activeSceneKey;
+    const record = this._sceneRecords.get(key);
     if (!record) {
       return {
         mode: 'manual_wcs',
@@ -720,7 +720,7 @@ export class XCadViewer {
         anchorWcs: [worldX, worldY],
       };
     }
-    const isPaper = this.isPaperRecord(record);
+    const isPaper = this._isPaperRecord(record);
     const normalizePaperAnchor = (anchor: MarkupAnchor): MarkupAnchor =>
       isPaper ? { ...anchor, viewportId: 0 } : anchor;
 
@@ -729,7 +729,7 @@ export class XCadViewer {
     if (options.lockedViewportId !== undefined) snapOpts.lockedViewportId = options.lockedViewportId;
     const snapHit = this.querySnapAtWorld(worldX, worldY, snapOpts);
     if (snapHit) {
-      const anchor = record.ent0Table.resolveAnchorFromHit(
+      const anchor = record._ent0Table.resolveAnchorFromHit(
         { slotId: snapHit.slotId, entityIdx: snapHit.entityIdx, viewportId: snapHit.viewportId },
         [snapHit.x, snapHit.y],
       );
@@ -743,18 +743,18 @@ export class XCadViewer {
     const pick = this.queryPickPrimitiveAtWorld(worldX, worldY, pickOpts);
     if (pick) {
       return normalizePaperAnchor(
-        record.ent0Table.resolveAnchorFromHit(
+        record._ent0Table.resolveAnchorFromHit(
           { slotId: pick.slotId, entityIdx: pick.entityIdx, viewportId: pick.viewportId },
           [worldX, worldY],
         ),
       );
     }
-    return normalizePaperAnchor(record.ent0Table.resolveAnchorFromHit(null, [worldX, worldY]));
+    return normalizePaperAnchor(record._ent0Table.resolveAnchorFromHit(null, [worldX, worldY]));
   }
 
   /** Returns the current camera's visible Layout World bounding box `[minX, minY, maxX, maxY]`. */
   getVisibleWorldBbox(): [number, number, number, number] {
-    return this.camera.getVisibleWorldBbox();
+    return this._camera.getVisibleWorldBbox();
   }
 
   /**
@@ -763,19 +763,19 @@ export class XCadViewer {
    */
   getViewportClipPolygonWcs(
     viewportId: number,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Array<[number, number]> | null {
     if (viewportId <= 0) return null;
-    const record = this.sceneRecords.get(sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
     if (!record) return null;
-    const vp = record.summary.viewports.find((v) => v.viewportId === viewportId);
+    const vp = record._summary.viewports.find((v) => v.viewportId === viewportId);
     if (!vp) return null;
-    const [ox, oy] = record.summary.head.originF64;
-    if (vp.clipVertCount >= 3 && record.vpc0Bytes.byteLength >= (vp.clipVertStart + vp.clipVertCount) * 8) {
+    const [ox, oy] = record._summary.head.originF64;
+    if (vp.clipVertCount >= 3 && record._vpc0Bytes.byteLength >= (vp.clipVertStart + vp.clipVertCount) * 8) {
       const dv = new DataView(
-        record.vpc0Bytes.buffer,
-        record.vpc0Bytes.byteOffset,
-        record.vpc0Bytes.byteLength,
+        record._vpc0Bytes.buffer,
+        record._vpc0Bytes.byteOffset,
+        record._vpc0Bytes.byteLength,
       );
       const poly: Array<[number, number]> = [];
       for (let i = 0; i < vp.clipVertCount; i += 1) {
@@ -797,35 +797,35 @@ export class XCadViewer {
     ];
   }
 
-  private ensureRecordSnapScene(record: ViewerSceneRecord): WasmSnapScene | null {
-    if (record.snapScene) return record.snapScene;
-    if (record.snapPacks.size === 0 && record.vpt0Bytes.byteLength === 0) return null;
+  private _ensureRecordSnapScene(record: ViewerSceneRecord): WasmSnapScene | null {
+    if (record._snapScene) return record._snapScene;
+    if (record._snapPacks.size === 0 && record._vpt0Bytes.byteLength === 0) return null;
     const snap = new WasmSnapScene();
-    if (record.vpt0Bytes.byteLength > 0 || record.vpc0Bytes.byteLength > 0) {
-      snap.set_viewports(record.vpt0Bytes, record.vpc0Bytes);
+    if (record._vpt0Bytes.byteLength > 0 || record._vpc0Bytes.byteLength > 0) {
+      snap.set_viewports(record._vpt0Bytes, record._vpc0Bytes);
     }
-    for (const [slotId, packBuf] of record.snapPacks.entries()) {
+    for (const [slotId, packBuf] of record._snapPacks.entries()) {
       snap.mount_slot(slotId, new Uint8Array(packBuf));
     }
-    record.snapScene = snap;
+    record._snapScene = snap;
     return snap;
   }
 
-  private clearRecordUpgradeTimer(record: ViewerSceneRecord): void {
-    if (record.encoderUpgradeTimer !== null) {
-      clearTimeout(record.encoderUpgradeTimer);
-      record.encoderUpgradeTimer = null;
+  private _clearRecordUpgradeTimer(record: ViewerSceneRecord): void {
+    if (record._encoderUpgradeTimer !== null) {
+      clearTimeout(record._encoderUpgradeTimer);
+      record._encoderUpgradeTimer = null;
     }
   }
 
-  private disposeRecordSnap(record: ViewerSceneRecord, clearPacks: boolean): void {
-    if (record.snapScene) {
-      record.snapScene.free();
-      record.snapScene = null;
+  private _disposeRecordSnap(record: ViewerSceneRecord, clearPacks: boolean): void {
+    if (record._snapScene) {
+      record._snapScene.free();
+      record._snapScene = null;
     }
     if (clearPacks) {
-      record.snapPacks.clear();
-      record.ent0Table.clear();
+      record._snapPacks.clear();
+      record._ent0Table.clear();
     }
   }
 
@@ -838,36 +838,36 @@ export class XCadViewer {
     worldY: number,
     options: SnapQueryOptions = {},
   ): SnapQueryResult | null {
-    this.assertActive();
-    if (!this.snapEnabled && !options.ignoreEnabledFlag) {
-      this.options.onSnapResult?.(null);
+    this._assertActive();
+    if (!this._snapEnabled && !options.ignoreEnabledFlag) {
+      this._options.onSnapResult?.(null);
       return null;
     }
-    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
+    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
     if (!record) {
-      this.options.onSnapResult?.(null);
+      this._options.onSnapResult?.(null);
       return null;
     }
-    const snap = this.ensureRecordSnapScene(record);
+    const snap = this._ensureRecordSnapScene(record);
     if (!snap) {
-      this.options.onSnapResult?.(null);
+      this._options.onSnapResult?.(null);
       return null;
     }
 
-    const ox = record.camera.originX;
-    const oy = record.camera.originY;
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
     const cursorRteX = worldX - ox;
     const cursorRteY = worldY - oy;
     const radiusRte =
       options.radiusWorld !== undefined
         ? options.radiusWorld
-        : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
-    const mask = (options.maskOverride ?? this.snapMask) & SNAP_MASK_ALL;
+        : this._snapAperturePx / Math.max(1e-9, record._camera.scale);
+    const mask = (options.maskOverride ?? this._snapMask) & SNAP_MASK_ALL;
     const hasBase = options.basePointWorld !== undefined && options.basePointWorld !== null;
     const baseRteX = hasBase ? options.basePointWorld!.x - ox : 0;
     const baseRteY = hasBase ? options.basePointWorld!.y - oy : 0;
     const layerBitset =
-      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
+      this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset;
     const lockedVpt =
       options.lockedViewportId !== undefined && options.lockedViewportId !== null
         ? options.lockedViewportId
@@ -885,7 +885,7 @@ export class XCadViewer {
       lockedVpt,
     );
     if (raw.length < 8) {
-      this.options.onSnapResult?.(null);
+      this._options.onSnapResult?.(null);
       return null;
     }
     const rteX = raw[0]!;
@@ -904,7 +904,7 @@ export class XCadViewer {
       viewportId: Math.round(raw[6]!),
       distRte: raw[7]!,
     };
-    this.options.onSnapResult?.(hit);
+    this._options.onSnapResult?.(hit);
     return hit;
   }
 
@@ -914,8 +914,8 @@ export class XCadViewer {
     screenY: number,
     options: SnapQueryOptions = {},
   ): SnapQueryResult | null {
-    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
-    const cam = record?.camera ?? this.camera;
+    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
+    const cam = record?._camera ?? this._camera;
     const world = cam.screenToWorld(screenX, screenY);
     return this.querySnapAtWorld(world.x, world.y, options);
   }
@@ -928,22 +928,22 @@ export class XCadViewer {
     worldY: number,
     options: PickPrimitiveOptions = {},
   ): PickPrimitiveResult | null {
-    this.assertActive();
-    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
     if (!record) return null;
-    const snap = this.ensureRecordSnapScene(record);
+    const snap = this._ensureRecordSnapScene(record);
     if (!snap) return null;
 
-    const ox = record.camera.originX;
-    const oy = record.camera.originY;
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
     const cursorRteX = worldX - ox;
     const cursorRteY = worldY - oy;
     const radiusRte =
       options.radiusWorld !== undefined
         ? options.radiusWorld
-        : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
+        : this._snapAperturePx / Math.max(1e-9, record._camera.scale);
     const layerBitset =
-      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
+      this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset;
     const lockedVpt =
       options.lockedViewportId !== undefined && options.lockedViewportId !== null
         ? options.lockedViewportId
@@ -1020,32 +1020,32 @@ export class XCadViewer {
     screenY: number,
     options: PickPrimitiveOptions = {},
   ): PickPrimitiveResult | null {
-    const record = this.sceneRecords.get(options.sceneKey ?? this.activeSceneKey);
-    const cam = record?.camera ?? this.camera;
+    const record = this._sceneRecords.get(options.sceneKey ?? this._activeSceneKey);
+    const cam = record?._camera ?? this._camera;
     const world = cam.screenToWorld(screenX, screenY);
     return this.queryPickPrimitiveAtWorld(world.x, world.y, options);
   }
 
   /** Returns the session-scoped measurement ledger & `M-07` calibration store. */
   getMeasurementStore(): MeasurementSessionStore {
-    return this.measurementStore;
+    return this._measurementStore;
   }
 
   /** Returns `$INSUNITS` and `HEAD.measurement` metadata for `sceneKey`. */
-  getActiveSceneUnitMeta(sceneKey = this.activeSceneKey): MeasureSceneUnitMeta {
-    const rec = this.sceneRecords.get(sceneKey);
+  getActiveSceneUnitMeta(sceneKey = this._activeSceneKey): MeasureSceneUnitMeta {
+    const rec = this._sceneRecords.get(sceneKey);
     if (!rec) return { insUnits: 4, measurement: 1 };
     return {
-      insUnits: rec.summary.head.insUnits,
-      measurement: rec.summary.head.measurement,
+      insUnits: rec._summary.head.insUnits,
+      measurement: rec._summary.head.measurement,
     };
   }
 
-  private isPaperRecord(record: ViewerSceneRecord): boolean {
-    return record.summary.head.layoutKind !== 0;
+  private _isPaperRecord(record: ViewerSceneRecord): boolean {
+    return record._summary.head.layoutKind !== 0;
   }
 
-  private buildSpaceDescriptorFromCode(
+  private _buildSpaceDescriptorFromCode(
     record: ViewerSceneRecord,
     spaceCode: number,
   ): MeasureSpaceDescriptor {
@@ -1069,9 +1069,9 @@ export class XCadViewer {
         isTilted3dProjection: false,
       };
     }
-    const snap = this.ensureRecordSnapScene(record);
-    const ox = record.camera.originX;
-    const oy = record.camera.originY;
+    const snap = this._ensureRecordSnapScene(record);
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
     let linearScale = 1.0;
     let isTilted = false;
     let vpScale = 1.0;
@@ -1097,15 +1097,15 @@ export class XCadViewer {
     };
   }
 
-  private unprojectRteWithRecord(
+  private _unprojectRteWithRecord(
     record: ViewerSceneRecord,
     space: MeasureSpaceDescriptor,
     rteX: number,
     rteY: number,
   ): { true2: [number, number]; wcs3: [number, number, number] } {
-    const ox = record.camera.originX;
-    const oy = record.camera.originY;
-    const snap = this.ensureRecordSnapScene(record);
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
+    const snap = this._ensureRecordSnapScene(record);
     if (snap && space.kind === 'viewport') {
       const raw = snap.measure_scene_op(
         MEASURE_SCENE_OP_UNPROJECT_RTE,
@@ -1134,11 +1134,11 @@ export class XCadViewer {
     worldX: number,
     worldY: number,
     pickedViewportId: number | null = null,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): MeasureSpaceDescriptor {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
-    if (!record || !this.isPaperRecord(record)) {
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
+    if (!record || !this._isPaperRecord(record)) {
       return {
         kind: 'model',
         spaceCode: -1,
@@ -1148,11 +1148,11 @@ export class XCadViewer {
         isTilted3dProjection: false,
       };
     }
-    const ox = record.camera.originX;
-    const oy = record.camera.originY;
-    const snap = this.ensureRecordSnapScene(record);
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
+    const snap = this._ensureRecordSnapScene(record);
     if (!snap) {
-      return this.buildSpaceDescriptorFromCode(record, pickedViewportId ?? 0);
+      return this._buildSpaceDescriptorFromCode(record, pickedViewportId ?? 0);
     }
     const raw = snap.measure_scene_op(
       MEASURE_SCENE_OP_RESOLVE_SPACE,
@@ -1168,8 +1168,8 @@ export class XCadViewer {
     );
     if (raw.length >= 4) {
       const code = Math.round(raw[0]!);
-      if (code < 0) return this.buildSpaceDescriptorFromCode(record, -1);
-      if (code === 0) return this.buildSpaceDescriptorFromCode(record, 0);
+      if (code < 0) return this._buildSpaceDescriptorFromCode(record, -1);
+      if (code === 0) return this._buildSpaceDescriptorFromCode(record, 0);
       return {
         kind: 'viewport',
         spaceCode: code,
@@ -1179,7 +1179,7 @@ export class XCadViewer {
         viewportScale: raw[3]!,
       };
     }
-    return this.buildSpaceDescriptorFromCode(record, 0);
+    return this._buildSpaceDescriptorFromCode(record, 0);
   }
 
   /** Checks whether `(worldX, worldY)` lies inside the clip boundary of `viewportId`. */
@@ -1187,27 +1187,27 @@ export class XCadViewer {
     worldX: number,
     worldY: number,
     viewportId: number,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): boolean {
-    this.assertActive();
+    this._assertActive();
     if (viewportId <= 0) return true;
-    const record = this.sceneRecords.get(sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
     if (!record) return false;
-    const snap = this.ensureRecordSnapScene(record);
+    const snap = this._ensureRecordSnapScene(record);
     if (!snap) return true;
     const res = snap.measure_scene_op(
       MEASURE_SCENE_OP_POINT_IN_VIEWPORT,
-      new Float64Array([viewportId, worldX - record.camera.originX, worldY - record.camera.originY]),
+      new Float64Array([viewportId, worldX - record._camera.originX, worldY - record._camera.originY]),
       new Uint32Array(0),
     );
     return (res[0] ?? 0) !== 0;
   }
 
   /** Lists all calibratable measurement spaces for a loaded scene (`Model` OR `[PaperSheet, ...VPT0]`). */
-  getAvailableMeasureSpaces(sceneKey = this.activeSceneKey): MeasureSpaceDescriptor[] {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
-    if (!record || !this.isPaperRecord(record)) {
+  getAvailableMeasureSpaces(sceneKey = this._activeSceneKey): MeasureSpaceDescriptor[] {
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
+    if (!record || !this._isPaperRecord(record)) {
       return [
         {
           kind: 'model',
@@ -1219,12 +1219,12 @@ export class XCadViewer {
         },
       ];
     }
-    const spaces: MeasureSpaceDescriptor[] = [this.buildSpaceDescriptorFromCode(record, 0)];
+    const spaces: MeasureSpaceDescriptor[] = [this._buildSpaceDescriptorFromCode(record, 0)];
     const seenIds = new Set<number>();
-    for (const vp of record.summary.viewports) {
+    for (const vp of record._summary.viewports) {
       if (vp.viewportId > 0 && !seenIds.has(vp.viewportId)) {
         seenIds.add(vp.viewportId);
-        spaces.push(this.buildSpaceDescriptorFromCode(record, vp.viewportId));
+        spaces.push(this._buildSpaceDescriptorFromCode(record, vp.viewportId));
       }
     }
     return spaces;
@@ -1236,23 +1236,23 @@ export class XCadViewer {
    */
   getViewportClipPolygonRte(
     viewportId: number,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): [number, number][] | null {
-    this.assertActive();
+    this._assertActive();
     if (viewportId <= 0) return null;
-    const record = this.sceneRecords.get(sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
     if (!record) return null;
-    const vp = record.summary.viewports.find((v) => v.viewportId === viewportId);
+    const vp = record._summary.viewports.find((v) => v.viewportId === viewportId);
     if (!vp) return null;
 
     if (
       vp.clipVertCount >= 3 &&
-      record.vpc0Bytes.byteLength >= (vp.clipVertStart + vp.clipVertCount) * 8
+      record._vpc0Bytes.byteLength >= (vp.clipVertStart + vp.clipVertCount) * 8
     ) {
       const dv = new DataView(
-        record.vpc0Bytes.buffer,
-        record.vpc0Bytes.byteOffset,
-        record.vpc0Bytes.byteLength,
+        record._vpc0Bytes.buffer,
+        record._vpc0Bytes.byteOffset,
+        record._vpc0Bytes.byteLength,
       );
       const poly: [number, number][] = [];
       for (let i = 0; i < vp.clipVertCount; i += 1) {
@@ -1279,10 +1279,10 @@ export class XCadViewer {
     worldX: number,
     worldY: number,
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<CoordinateMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(worldX, worldY, null, sceneKey);
     if (!record) {
       return {
@@ -1295,9 +1295,9 @@ export class XCadViewer {
         pointRte: [worldX, worldY],
       };
     }
-    const rteX = worldX - record.camera.originX;
-    const rteY = worldY - record.camera.originY;
-    const { wcs3 } = this.unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
+    const rteX = worldX - record._camera.originX;
+    const rteY = worldY - record._camera.originY;
+    const { wcs3 } = this._unprojectRteWithRecord(record, resolvedSpace, rteX, rteY);
     return {
       kind: 'coordinate',
       space: resolvedSpace,
@@ -1314,21 +1314,21 @@ export class XCadViewer {
     p0World: { x: number; y: number },
     p1World: { x: number; y: number },
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<LengthMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const resolvedSpace =
       space ?? this.resolveMeasureSpaceAtWorld(p0World.x, p0World.y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const p0Rte: [number, number] = [p0World.x - ox, p0World.y - oy];
     const p1Rte: [number, number] = [p1World.x - ox, p1World.y - oy];
     const p0True = record
-      ? this.unprojectRteWithRecord(record, resolvedSpace, p0Rte[0], p0Rte[1]).true2
+      ? this._unprojectRteWithRecord(record, resolvedSpace, p0Rte[0], p0Rte[1]).true2
       : ([p0World.x, p0World.y] as [number, number]);
     const p1True = record
-      ? this.unprojectRteWithRecord(record, resolvedSpace, p1Rte[0], p1Rte[1]).true2
+      ? this._unprojectRteWithRecord(record, resolvedSpace, p1Rte[0], p1Rte[1]).true2
       : ([p1World.x, p1World.y] as [number, number]);
     const dx = p1True[0] - p0True[0];
     const dy = p1True[1] - p0True[1];
@@ -1354,14 +1354,14 @@ export class XCadViewer {
   measurePolylineWorld(
     pointsWorld: ReadonlyArray<{ x: number; y: number }>,
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<PolylineMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const first = pointsWorld[0] ?? { x: 0, y: 0 };
     const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(first.x, first.y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const pointsRte: [number, number][] = [];
     const pointsTrue: [number, number][] = [];
     for (const p of pointsWorld) {
@@ -1370,7 +1370,7 @@ export class XCadViewer {
       pointsRte.push([rx, ry]);
       pointsTrue.push(
         record
-          ? this.unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
+          ? this._unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
           : [p.x, p.y],
       );
     }
@@ -1403,20 +1403,20 @@ export class XCadViewer {
     worldY: number,
     options: PickPrimitiveOptions = {},
   ): Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
-    this.assertActive();
-    const sceneKey = options.sceneKey ?? this.activeSceneKey;
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const sceneKey = options.sceneKey ?? this._activeSceneKey;
+    const record = this._sceneRecords.get(sceneKey);
     if (!record) return null;
-    const snap = this.ensureRecordSnapScene(record);
+    const snap = this._ensureRecordSnapScene(record);
     if (!snap) return null;
-    const ox = record.camera.originX;
-    const oy = record.camera.originY;
+    const ox = record._camera.originX;
+    const oy = record._camera.originY;
     const radiusRte =
       options.radiusWorld !== undefined
         ? options.radiusWorld
-        : this.snapAperturePx / Math.max(1e-9, record.camera.scale);
+        : this._snapAperturePx / Math.max(1e-9, record._camera.scale);
     const layerBitset =
-      this.renderer.getLayerVisibleBitset(record.sceneKey) ?? record.layerVisibleBitset;
+      this._renderer.getLayerVisibleBitset(record._sceneKey) ?? record._layerVisibleBitset;
     const lockedVpt =
       options.lockedViewportId !== undefined && options.lockedViewportId !== null
         ? options.lockedViewportId
@@ -1445,8 +1445,8 @@ export class XCadViewer {
       if (loop.length >= 3) ringLoopsRte.push(loop);
     }
 
-    const spaceCode = this.isPaperRecord(record) ? viewportId : -1;
-    const space = this.buildSpaceDescriptorFromCode(record, spaceCode);
+    const spaceCode = this._isPaperRecord(record) ? viewportId : -1;
+    const space = this._buildSpaceDescriptorFromCode(record, spaceCode);
     const s = space.linearScale;
     return {
       kind: 'area',
@@ -1469,15 +1469,15 @@ export class XCadViewer {
   measurePolygonAreaWorld(
     pointsWorld: ReadonlyArray<{ x: number; y: number }>,
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<AreaMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
-    this.assertActive();
+    this._assertActive();
     if (pointsWorld.length < 3 || pointsWorld.length > 256) return null;
-    const record = this.sceneRecords.get(sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
     const first = pointsWorld[0]!;
     const resolvedSpace = space ?? this.resolveMeasureSpaceAtWorld(first.x, first.y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const pointsRte: [number, number][] = [];
     const flatTrue = new Float64Array(pointsWorld.length * 2);
     let minX = Infinity;
@@ -1498,7 +1498,7 @@ export class XCadViewer {
       cx += rx / pointsWorld.length;
       cy += ry / pointsWorld.length;
       const t2 = record
-        ? this.unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
+        ? this._unprojectRteWithRecord(record, resolvedSpace, rx, ry).true2
         : ([p.x, p.y] as [number, number]);
       flatTrue[i * 2] = t2[0];
       flatTrue[i * 2 + 1] = t2[1];
@@ -1555,17 +1555,17 @@ export class XCadViewer {
     lineB: readonly [{ x: number; y: number }, { x: number; y: number }],
     cursorWorld: { x: number; y: number } | null = null,
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const resolvedSpace =
       space ?? this.resolveMeasureSpaceAtWorld(lineA[0].x, lineA[0].y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const unproj = (p: { x: number; y: number }): [number, number] =>
       record
-        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
         : [p.x, p.y];
     const a0 = unproj(lineA[0]);
     const a1 = unproj(lineA[1]);
@@ -1665,17 +1665,17 @@ export class XCadViewer {
     p1World: { x: number; y: number },
     p2World: { x: number; y: number },
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<AngleMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const resolvedSpace =
       space ?? this.resolveMeasureSpaceAtWorld(vertexWorld.x, vertexWorld.y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const unproj = (p: { x: number; y: number }): [number, number] =>
       record
-        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
         : [p.x, p.y];
     const v = unproj(vertexWorld);
     const a = unproj(p1World);
@@ -1716,14 +1716,14 @@ export class XCadViewer {
     worldY: number,
     options: PickPrimitiveOptions = {},
   ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
-    this.assertActive();
+    this._assertActive();
     const pick = this.queryPickPrimitiveAtWorld(worldX, worldY, options);
     if (!pick || pick.kind !== 'arc') return null;
-    const sceneKey = options.sceneKey ?? this.activeSceneKey;
-    const record = this.sceneRecords.get(sceneKey);
-    const spaceCode = record && this.isPaperRecord(record) ? pick.viewportId : -1;
+    const sceneKey = options.sceneKey ?? this._activeSceneKey;
+    const record = this._sceneRecords.get(sceneKey);
+    const spaceCode = record && this._isPaperRecord(record) ? pick.viewportId : -1;
     const space = record
-      ? this.buildSpaceDescriptorFromCode(record, spaceCode)
+      ? this._buildSpaceDescriptorFromCode(record, spaceCode)
       : ({
           kind: 'model',
           spaceCode: -1,
@@ -1767,17 +1767,17 @@ export class XCadViewer {
     pMidWorld: { x: number; y: number },
     p2World: { x: number; y: number },
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> | null {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const resolvedSpace =
       space ?? this.resolveMeasureSpaceAtWorld(p1World.x, p1World.y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const unproj = (p: { x: number; y: number }): [number, number] =>
       record
-        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
         : [p.x, p.y];
     const t1 = unproj(p1World);
     const tm = unproj(pMidWorld);
@@ -1821,17 +1821,17 @@ export class XCadViewer {
     pEndWorld: { x: number; y: number },
     pOnWorld: { x: number; y: number },
     space?: MeasureSpaceDescriptor,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Omit<ArcMeasurementRecord, 'id' | 'sessionKey' | 'calloutOffsetPx' | 'createdAtMs'> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
     const resolvedSpace =
       space ?? this.resolveMeasureSpaceAtWorld(pStartWorld.x, pStartWorld.y, null, sceneKey);
-    const ox = record?.camera.originX ?? 0;
-    const oy = record?.camera.originY ?? 0;
+    const ox = record?._camera.originX ?? 0;
+    const oy = record?._camera.originY ?? 0;
     const unproj = (p: { x: number; y: number }): [number, number] =>
       record
-        ? this.unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
+        ? this._unprojectRteWithRecord(record, resolvedSpace, p.x - ox, p.y - oy).true2
         : [p.x, p.y];
     const tStart = unproj(pStartWorld);
     const tEnd = unproj(pEndWorld);
@@ -1860,50 +1860,50 @@ export class XCadViewer {
   }
 
   setLayerVisibility(layerId: number, visible: boolean): void {
-    this.assertActive();
-    this.setSceneLayerVisibility(this.activeSceneKey, layerId, visible);
+    this._assertActive();
+    this.setSceneLayerVisibility(this._activeSceneKey, layerId, visible);
   }
 
   /** Sets layer visibility on any loaded scene (used by both active view and compare/overlay sheets). */
   setSceneLayerVisibility(sceneKey: string, layerId: number, visible: boolean): void {
-    this.assertActive();
-    this.renderer.setLayerVisibility(layerId, visible, sceneKey);
-    const rec = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    this._renderer.setLayerVisibility(layerId, visible, sceneKey);
+    const rec = this._sceneRecords.get(sceneKey);
     if (rec) {
       const id = layerId & 0xffff;
       const wordIdx = id >>> 5;
       const bitMask = (1 << (id & 31)) >>> 0;
-      const prev = rec.layerVisibleBitset[wordIdx] ?? 0;
-      rec.layerVisibleBitset[wordIdx] = visible ? (prev | bitMask) >>> 0 : (prev & ~bitMask) >>> 0;
-      for (const lyr of rec.layers) {
+      const prev = rec._layerVisibleBitset[wordIdx] ?? 0;
+      rec._layerVisibleBitset[wordIdx] = visible ? (prev | bitMask) >>> 0 : (prev & ~bitMask) >>> 0;
+      for (const lyr of rec._layers) {
         if (lyr.layerId === layerId) {
           lyr.runtimeVisible = visible;
         }
       }
     }
-    if (sceneKey === this.activeSceneKey) {
-      for (const lyr of this.layers) {
+    if (sceneKey === this._activeSceneKey) {
+      for (const lyr of this._layers) {
         if (lyr.layerId === layerId) {
           lyr.runtimeVisible = visible;
         }
       }
     }
     this.renderNow();
-    if (this.compareMode === 'diff' && this.isSceneParticipatingInCompare(sceneKey)) {
+    if (this._compareMode === 'diff' && this._isSceneParticipatingInCompare(sceneKey)) {
       this.refreshDiffHotspots();
     }
   }
 
   setAllLayersVisibility(visible: boolean): void {
-    this.assertActive();
-    this.renderer.setAllLayersVisibility(visible, this.activeSceneKey);
-    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
-    activeRecord?.layerVisibleBitset.fill(visible ? 0xffffffff : 0x00000000);
-    for (const lyr of this.layers) {
+    this._assertActive();
+    this._renderer.setAllLayersVisibility(visible, this._activeSceneKey);
+    const activeRecord = this._sceneRecords.get(this._activeSceneKey);
+    activeRecord?._layerVisibleBitset.fill(visible ? 0xffffffff : 0x00000000);
+    for (const lyr of this._layers) {
       lyr.runtimeVisible = visible;
     }
     this.renderNow();
-    if (this.compareMode === 'diff' && this.isSceneParticipatingInCompare(this.activeSceneKey)) {
+    if (this._compareMode === 'diff' && this._isSceneParticipatingInCompare(this._activeSceneKey)) {
       this.refreshDiffHotspots();
     }
   }
@@ -1912,24 +1912,24 @@ export class XCadViewer {
 
   getCompareOverlayState(): CompareOverlayState {
     return {
-      mode: this.compareMode,
-      diff: this.diffConfig
+      mode: this._compareMode,
+      diff: this._diffConfig
         ? {
-            ...this.diffConfig,
+            ...this._diffConfig,
             alignment: {
-              scale: this.diffConfig.alignment.scale,
-              rotationRad: this.diffConfig.alignment.rotationRad,
+              scale: this._diffConfig.alignment.scale,
+              rotationRad: this._diffConfig.alignment.rotationRad,
               translationWcs: [
-                this.diffConfig.alignment.translationWcs[0],
-                this.diffConfig.alignment.translationWcs[1],
+                this._diffConfig.alignment.translationWcs[0],
+                this._diffConfig.alignment.translationWcs[1],
               ],
             },
-            visibility: { ...this.diffConfig.visibility },
+            visibility: { ...this._diffConfig.visibility },
           }
         : null,
-      overlay: this.overlayConfig
+      overlay: this._overlayConfig
         ? {
-            sheets: this.overlayConfig.sheets.map((s) => ({
+            sheets: this._overlayConfig.sheets.map((s) => ({
               ...s,
               tintRgba: [s.tintRgba[0], s.tintRgba[1], s.tintRgba[2], s.tintRgba[3]],
               alignment: {
@@ -1940,72 +1940,72 @@ export class XCadViewer {
             })),
           }
         : null,
-      hotspots: this.diffHotspots.map((h) => ({
+      hotspots: this._diffHotspots.map((h) => ({
         ...h,
         bboxWcs: [h.bboxWcs[0], h.bboxWcs[1], h.bboxWcs[2], h.bboxWcs[3]],
         centerWcs: [h.centerWcs[0], h.centerWcs[1]],
       })),
-      tilesSyncing: this.multiTileScheduler.isTilesSyncing(),
-      vramAssessment: this.compareVramAssessment ? { ...this.compareVramAssessment } : null,
+      tilesSyncing: this._multiTileScheduler.isTilesSyncing(),
+      vramAssessment: this._compareVramAssessment ? { ...this._compareVramAssessment } : null,
     };
   }
 
   isCompareTilesSyncing(): boolean {
-    return this.multiTileScheduler.isTilesSyncing();
+    return this._multiTileScheduler.isTilesSyncing();
   }
 
   getDiffHotspots(): readonly DiffHotspot[] {
-    return this.diffHotspots;
+    return this._diffHotspots;
   }
 
-  private emitCompareOverlayState(): void {
-    this.options.onCompareOverlayStateChange?.(this.getCompareOverlayState());
+  private _emitCompareOverlayState(): void {
+    this._options.onCompareOverlayStateChange?.(this.getCompareOverlayState());
   }
 
-  private isSceneParticipatingInCompare(sceneKey: string): boolean {
-    if (this.compareMode === 'diff' && this.diffConfig) {
+  private _isSceneParticipatingInCompare(sceneKey: string): boolean {
+    if (this._compareMode === 'diff' && this._diffConfig) {
       return (
-        this.diffConfig.baseSceneKey === sceneKey ||
-        this.diffConfig.targetSceneKey === sceneKey
+        this._diffConfig.baseSceneKey === sceneKey ||
+        this._diffConfig.targetSceneKey === sceneKey
       );
     }
-    if (this.compareMode === 'overlay' && this.overlayConfig) {
-      return this.overlayConfig.sheets.some((s) => s.sceneKey === sceneKey);
+    if (this._compareMode === 'overlay' && this._overlayConfig) {
+      return this._overlayConfig.sheets.some((s) => s.sceneKey === sceneKey);
     }
     return false;
   }
 
-  private syncComparePinnedScenes(nextKeys: readonly string[]): void {
+  private _syncComparePinnedScenes(nextKeys: readonly string[]): void {
     const nextSet = new Set(nextKeys);
-    for (const prev of Array.from(this.comparePinnedKeys)) {
+    for (const prev of Array.from(this._comparePinnedKeys)) {
       if (!nextSet.has(prev)) {
-        this.comparePinnedKeys.delete(prev);
-        this.resourcePool.unpinScene(prev);
+        this._comparePinnedKeys.delete(prev);
+        this._resourcePool.unpinScene(prev);
       }
     }
     for (const key of nextSet) {
-      if (!this.comparePinnedKeys.has(key)) {
-        this.comparePinnedKeys.add(key);
-        this.resourcePool.pinScene(key);
+      if (!this._comparePinnedKeys.has(key)) {
+        this._comparePinnedKeys.add(key);
+        this._resourcePool.pinScene(key);
       }
-      const rec = this.sceneRecords.get(key);
+      const rec = this._sceneRecords.get(key);
       if (rec) {
-        this.ensureRecordSnapScene(rec);
-        const recClient = rec.client ?? this.client;
-        if (rec.summary.images && rec.summary.images.length > 0 && recClient && rec.docId) {
-          void this.loadMissingRasterTexturesForRecord(rec, recClient);
+        this._ensureRecordSnapScene(rec);
+        const recClient = rec._client ?? this._client;
+        if (rec._summary.images && rec._summary.images.length > 0 && recClient && rec._docId) {
+          void this._loadMissingRasterTexturesForRecord(rec, recClient);
         }
       }
     }
   }
 
-  private assessCompareVram(
+  private _assessCompareVram(
     sceneKeys: readonly string[],
     includeHotspotFbo: boolean,
     candidateAdditionalSceneKey?: string,
   ): CompareVramBudgetAssessment {
     const estimateSceneBytes = (key: string): number => {
-      const resident = this.resourcePool.getScene<SceneGpuResident>(key);
+      const resident = this._resourcePool.getScene<SceneGpuResident>(key);
       if (!resident) return 0;
       return typeof resident.getEstimatedGpuBytes === 'function'
         ? resident.getEstimatedGpuBytes()
@@ -2025,74 +2025,74 @@ export class XCadViewer {
         : 0;
 
     return evaluateCompareVramBudget({
-      cssWidth: this.camera.viewportWidth,
-      cssHeight: this.camera.viewportHeight,
-      dpr: this.camera.dpr,
-      mainFboBytes: this.sharedContext.getMainFboBytes(),
-      msaaSamples: this.sharedContext.getMaxSamples(),
-      glyphAtlasBytes: this.sharedContext.glyphAtlas.getAllocatedBytes(),
+      cssWidth: this._camera.viewportWidth,
+      cssHeight: this._camera.viewportHeight,
+      dpr: this._camera.dpr,
+      mainFboBytes: this._sharedContext.getMainFboBytes(),
+      msaaSamples: this._sharedContext.getMaxSamples(),
+      glyphAtlasBytes: this._sharedContext.glyphAtlas.getAllocatedBytes(),
       pinnedSceneBytes: pinnedBytes,
       candidateAdditionalSceneBytes: candidateBytes,
       includeHotspotFbo,
-      budgetBytes: this.resourcePool.getBudgetBytes(),
+      budgetBytes: this._resourcePool.getBudgetBytes(),
     });
   }
 
-  private syncMultiSceneTileScheduler(): void {
-    if (this.compareMode === 'none') {
-      this.multiTileScheduler.clear();
+  private _syncMultiSceneTileScheduler(): void {
+    if (this._compareMode === 'none') {
+      this._multiTileScheduler.clear();
       return;
     }
     const targets: MultiSceneSheetStreamTarget[] = [];
     const participating = new Set<string>();
 
-    if (this.compareMode === 'diff' && this.diffConfig) {
-      const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
-      const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
+    if (this._compareMode === 'diff' && this._diffConfig) {
+      const baseRec = this._sceneRecords.get(this._diffConfig.baseSceneKey);
+      const targetRec = this._sceneRecords.get(this._diffConfig.targetSceneKey);
       if (baseRec) {
-        participating.add(baseRec.sceneKey);
+        participating.add(baseRec._sceneKey);
         targets.push({
-          sceneKey: baseRec.sceneKey,
-          streamer: baseRec.tileStreamer,
-          originF64: baseRec.summary.head.originF64,
+          sceneKey: baseRec._sceneKey,
+          streamer: baseRec._tileStreamer,
+          originF64: baseRec._summary.head.originF64,
           alignment: createIdentityAlignment(),
           prefetchOffscreen: true,
         });
       }
       if (targetRec) {
-        participating.add(targetRec.sceneKey);
+        participating.add(targetRec._sceneKey);
         targets.push({
-          sceneKey: targetRec.sceneKey,
-          streamer: targetRec.tileStreamer,
-          originF64: targetRec.summary.head.originF64,
-          alignment: this.diffConfig.alignment,
+          sceneKey: targetRec._sceneKey,
+          streamer: targetRec._tileStreamer,
+          originF64: targetRec._summary.head.originF64,
+          alignment: this._diffConfig.alignment,
           prefetchOffscreen: true,
         });
       }
-    } else if (this.compareMode === 'overlay' && this.overlayConfig) {
-      for (let i = 0; i < this.overlayConfig.sheets.length; i += 1) {
-        const cfg = this.overlayConfig.sheets[i]!;
-        const rec = this.sceneRecords.get(cfg.sceneKey);
+    } else if (this._compareMode === 'overlay' && this._overlayConfig) {
+      for (let i = 0; i < this._overlayConfig.sheets.length; i += 1) {
+        const cfg = this._overlayConfig.sheets[i]!;
+        const rec = this._sceneRecords.get(cfg.sceneKey);
         if (!rec) continue;
-        participating.add(rec.sceneKey);
+        participating.add(rec._sceneKey);
         targets.push({
-          sceneKey: rec.sceneKey,
-          streamer: rec.tileStreamer,
-          originF64: rec.summary.head.originF64,
+          sceneKey: rec._sceneKey,
+          streamer: rec._tileStreamer,
+          originF64: rec._summary.head.originF64,
           alignment: i === 0 ? createIdentityAlignment() : cfg.alignment,
         });
       }
     }
 
     // Suspend only non-participating background tabs' streamers.
-    for (const [key, rec] of this.sceneRecords.entries()) {
+    for (const [key, rec] of this._sceneRecords.entries()) {
       if (!participating.has(key)) {
-        rec.tileStreamer?.suspend();
+        rec._tileStreamer?.suspend();
       }
     }
 
-    this.multiTileScheduler.setActiveSheets(targets);
-    this.multiTileScheduler.updateCamera(this.camera);
+    this._multiTileScheduler.setActiveSheets(targets);
+    this._multiTileScheduler.updateCamera(this._camera);
   }
 
   /** Computes Model-Space explicit `$INSUNITS` auto-alignment guard between two loaded scenes. */
@@ -2100,8 +2100,8 @@ export class XCadViewer {
     baseSceneKey: string,
     targetSceneKey: string,
   ): InitialAlignmentResult {
-    const baseRec = this.sceneRecords.get(baseSceneKey);
-    const targetRec = this.sceneRecords.get(targetSceneKey);
+    const baseRec = this._sceneRecords.get(baseSceneKey);
+    const targetRec = this._sceneRecords.get(targetSceneKey);
     if (!baseRec || !targetRec) {
       return {
         alignment: createIdentityAlignment(),
@@ -2110,7 +2110,7 @@ export class XCadViewer {
         reason: 'unitless-or-unknown',
       };
     }
-    return computeInitialSheetAlignment(baseRec.summary.head, targetRec.summary.head);
+    return computeInitialSheetAlignment(baseRec._summary.head, targetRec._summary.head);
   }
 
   /**
@@ -2125,25 +2125,25 @@ export class XCadViewer {
     b1Wcs: readonly [number, number],
     b2Wcs: readonly [number, number],
   ): SheetAlignmentTransform | null {
-    this.assertActive();
+    this._assertActive();
     const solved = solveSimilarity2PtAlignment(a1Wcs, a2Wcs, b1Wcs, b2Wcs);
     if (!solved) return null;
 
     if (
-      this.compareMode === 'diff' &&
-      this.diffConfig &&
-      this.diffConfig.baseSceneKey === baseSceneKey &&
-      this.diffConfig.targetSceneKey === targetSceneKey
+      this._compareMode === 'diff' &&
+      this._diffConfig &&
+      this._diffConfig.baseSceneKey === baseSceneKey &&
+      this._diffConfig.targetSceneKey === targetSceneKey
     ) {
       this.updateDiffCompare({ alignment: solved });
     } else if (
-      this.compareMode === 'overlay' &&
-      this.overlayConfig &&
-      this.overlayConfig.sheets[0]?.sceneKey === baseSceneKey
+      this._compareMode === 'overlay' &&
+      this._overlayConfig &&
+      this._overlayConfig.sheets[0]?.sceneKey === baseSceneKey
     ) {
-      const idx = this.overlayConfig.sheets.findIndex((s) => s.sceneKey === targetSceneKey);
+      const idx = this._overlayConfig.sheets.findIndex((s) => s.sceneKey === targetSceneKey);
       if (idx > 0) {
-        const nextSheets = this.overlayConfig.sheets.map((s, i) =>
+        const nextSheets = this._overlayConfig.sheets.map((s, i) =>
           i === idx ? { ...s, alignment: solved } : s,
         );
         this.updateMultiOverlay(nextSheets);
@@ -2165,11 +2165,11 @@ export class XCadViewer {
     alignment: SheetAlignmentTransform,
     options: SnapQueryOptions = {},
   ): CrossSheetSnapResult | null {
-    this.assertActive();
+    this._assertActive();
     const apertureA =
       options.radiusWorld !== undefined
         ? options.radiusWorld
-        : this.snapAperturePx / Math.max(1e-9, this.camera.scale);
+        : this._snapAperturePx / Math.max(1e-9, this._camera.scale);
     const inv = invertAlignmentWorld(alignment, [worldAX, worldAY], apertureA);
     if (!inv) return null;
 
@@ -2199,7 +2199,7 @@ export class XCadViewer {
     alignment: SheetAlignmentTransform,
     options: SnapQueryOptions = {},
   ): CrossSheetSnapResult | null {
-    const worldA = this.camera.screenToWorld(screenX, screenY);
+    const worldA = this._camera.screenToWorld(screenX, screenY);
     return this.queryCrossSheetSnapAtWorld(
       worldA.x,
       worldA.y,
@@ -2209,9 +2209,9 @@ export class XCadViewer {
     );
   }
 
-  private capturePreCompareCamera(sceneKey: string, cam: CadCamera): void {
-    if (!sceneKey || this.preCompareCameraSnapshots.has(sceneKey)) return;
-    this.preCompareCameraSnapshots.set(sceneKey, {
+  private _capturePreCompareCamera(sceneKey: string, cam: CadCamera): void {
+    if (!sceneKey || this._preCompareCameraSnapshots.has(sceneKey)) return;
+    this._preCompareCameraSnapshots.set(sceneKey, {
       centerX: cam.centerX,
       centerY: cam.centerY,
       scale: cam.scale,
@@ -2224,25 +2224,25 @@ export class XCadViewer {
     targetSceneKey: string,
     options: Partial<Omit<DiffCompareConfig, 'baseSceneKey' | 'targetSceneKey'>> = {},
   ): CompareOverlayState {
-    this.assertActive();
-    const assessment = this.assessCompareVram([baseSceneKey, targetSceneKey], true);
-    this.compareVramAssessment = assessment;
+    this._assertActive();
+    const assessment = this._assessCompareVram([baseSceneKey, targetSceneKey], true);
+    this._compareVramAssessment = assessment;
     if (!assessment.canAddSheet) {
-      this.emitCompareOverlayState();
+      this._emitCompareOverlayState();
       return this.getCompareOverlayState();
     }
 
-    if (this.compareMode === 'none') {
-      this.capturePreCompareCamera(this.activeSceneKey, this.camera);
+    if (this._compareMode === 'none') {
+      this._capturePreCompareCamera(this._activeSceneKey, this._camera);
     }
 
     const autoAlign = options.alignment
       ? options.alignment
       : this.computeAutoSheetAlignment(baseSceneKey, targetSceneKey).alignment;
 
-    this.compareMode = 'diff';
-    this.overlayConfig = null;
-    this.diffConfig = {
+    this._compareMode = 'diff';
+    this._overlayConfig = null;
+    this._diffConfig = {
       baseSceneKey,
       targetSceneKey,
       alignment: {
@@ -2260,11 +2260,11 @@ export class XCadViewer {
       curtainX: Math.min(1, Math.max(0, options.curtainX ?? 0.5)),
     };
 
-    this.syncComparePinnedScenes([baseSceneKey, targetSceneKey]);
-    this.syncMultiSceneTileScheduler();
+    this._syncComparePinnedScenes([baseSceneKey, targetSceneKey]);
+    this._syncMultiSceneTileScheduler();
     this.renderNow();
     this.refreshDiffHotspots();
-    this.emitCompareOverlayState();
+    this._emitCompareOverlayState();
     return this.getCompareOverlayState();
   }
 
@@ -2272,13 +2272,13 @@ export class XCadViewer {
   updateDiffCompare(
     patch: Partial<Omit<DiffCompareConfig, 'baseSceneKey' | 'targetSceneKey'>>,
   ): CompareOverlayState {
-    this.assertActive();
-    if (this.compareMode !== 'diff' || !this.diffConfig) {
+    this._assertActive();
+    if (this._compareMode !== 'diff' || !this._diffConfig) {
       return this.getCompareOverlayState();
     }
     const alignmentChanged = patch.alignment !== undefined;
-    this.diffConfig = {
-      ...this.diffConfig,
+    this._diffConfig = {
+      ...this._diffConfig,
       ...(patch.alignment
         ? {
             alignment: {
@@ -2291,35 +2291,35 @@ export class XCadViewer {
             },
           }
         : {}),
-      ...(patch.visibility ? { visibility: { ...this.diffConfig.visibility, ...patch.visibility } } : {}),
-      ...(patch.palette ? { palette: { ...this.diffConfig.palette, ...patch.palette } } : {}),
+      ...(patch.visibility ? { visibility: { ...this._diffConfig.visibility, ...patch.visibility } } : {}),
+      ...(patch.palette ? { palette: { ...this._diffConfig.palette, ...patch.palette } } : {}),
       ...(patch.curtainEnabled !== undefined ? { curtainEnabled: patch.curtainEnabled } : {}),
       ...(patch.curtainX !== undefined
         ? { curtainX: Math.min(1, Math.max(0, patch.curtainX)) }
         : {}),
     };
     if (alignmentChanged) {
-      this.syncMultiSceneTileScheduler();
+      this._syncMultiSceneTileScheduler();
       this.refreshDiffHotspots();
     }
     this.renderNow();
-    this.emitCompareOverlayState();
+    this._emitCompareOverlayState();
     return this.getCompareOverlayState();
   }
 
   /** Activates Mode 2 (`Multi-Overlay Mode`, up to 4 sheets) with upfront 4K VRAM guard & pinning. */
   enterMultiOverlay(sheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
-    this.assertActive();
-    return this.applyMultiOverlaySheets(sheets, true);
+    this._assertActive();
+    return this._applyMultiOverlaySheets(sheets, true);
   }
 
   /** Updates the active Multi-Overlay sheet stack (up to 4 sheets). */
   updateMultiOverlay(sheets: readonly OverlaySheetLayerConfig[]): CompareOverlayState {
-    this.assertActive();
-    return this.applyMultiOverlaySheets(sheets, false);
+    this._assertActive();
+    return this._applyMultiOverlaySheets(sheets, false);
   }
 
-  private applyMultiOverlaySheets(
+  private _applyMultiOverlaySheets(
     rawSheets: readonly OverlaySheetLayerConfig[],
     isFreshEntry = false,
     exitOnInsufficient = false,
@@ -2330,7 +2330,7 @@ export class XCadViewer {
 
     for (const sheet of capped) {
       const existingKeys = accepted.map((s) => s.sceneKey);
-      const assessment = this.assessCompareVram(existingKeys, false, sheet.sceneKey);
+      const assessment = this._assessCompareVram(existingKeys, false, sheet.sceneKey);
       latestAssessment = assessment;
       if (!assessment.canAddSheet) {
         break;
@@ -2354,28 +2354,28 @@ export class XCadViewer {
 
     if (accepted.length === 0 && capped.length > 0) {
       // VRAM budget rejected even the initial overlay sheet(s): keep prior mode intact and surface warning.
-      this.compareVramAssessment = latestAssessment;
-      this.emitCompareOverlayState();
+      this._compareVramAssessment = latestAssessment;
+      this._emitCompareOverlayState();
       return this.getCompareOverlayState();
     }
 
     if (isFreshEntry) {
-      if (this.compareMode === 'none') {
-        this.capturePreCompareCamera(this.activeSceneKey, this.camera);
+      if (this._compareMode === 'none') {
+        this._capturePreCompareCamera(this._activeSceneKey, this._camera);
       }
-      this.cancelHotspotPoll();
-      this.diffHotspots = [];
-      this.diffConfig = null;
+      this._cancelHotspotPoll();
+      this._diffHotspots = [];
+      this._diffConfig = null;
     }
 
-    this.compareMode = 'overlay';
-    this.overlayConfig = { sheets: accepted };
-    this.compareVramAssessment =
-      latestAssessment ?? this.assessCompareVram(accepted.map((s) => s.sceneKey), false);
-    this.syncComparePinnedScenes(accepted.map((s) => s.sceneKey));
-    this.syncMultiSceneTileScheduler();
+    this._compareMode = 'overlay';
+    this._overlayConfig = { sheets: accepted };
+    this._compareVramAssessment =
+      latestAssessment ?? this._assessCompareVram(accepted.map((s) => s.sceneKey), false);
+    this._syncComparePinnedScenes(accepted.map((s) => s.sceneKey));
+    this._syncMultiSceneTileScheduler();
     this.renderNow();
-    this.emitCompareOverlayState();
+    this._emitCompareOverlayState();
     return this.getCompareOverlayState();
   }
 
@@ -2383,64 +2383,64 @@ export class XCadViewer {
   exitCompareOverlay(
     preservedVramWarning: CompareVramBudgetAssessment | null = null,
   ): CompareOverlayState {
-    this.cancelHotspotPoll();
-    this.cancelFlyAnimation();
-    const prevMode = this.compareMode;
-    this.compareMode = 'none';
-    this.diffConfig = null;
-    this.overlayConfig = null;
-    this.diffHotspots = [];
-    this.compareVramAssessment = preservedVramWarning;
+    this._cancelHotspotPoll();
+    this._cancelFlyAnimation();
+    const prevMode = this._compareMode;
+    this._compareMode = 'none';
+    this._diffConfig = null;
+    this._overlayConfig = null;
+    this._diffHotspots = [];
+    this._compareVramAssessment = preservedVramWarning;
 
     // Suspend non-active background streamers BEFORE detaching the shared limiter!
-    for (const [key, rec] of this.sceneRecords.entries()) {
-      if (key !== this.activeSceneKey) {
-        rec.tileStreamer?.suspend();
+    for (const [key, rec] of this._sceneRecords.entries()) {
+      if (key !== this._activeSceneKey) {
+        rec._tileStreamer?.suspend();
       }
     }
-    this.multiTileScheduler.clear();
-    this.syncComparePinnedScenes([]);
+    this._multiTileScheduler.clear();
+    this._syncComparePinnedScenes([]);
 
     // Restore pre-compare camera snapshots across every snapshotted scene still open (using fresh originF64).
-    if (prevMode !== 'none' && this.preCompareCameraSnapshots.size > 0) {
-      for (const [key, snap] of this.preCompareCameraSnapshots.entries()) {
-        const rec = this.sceneRecords.get(key);
+    if (prevMode !== 'none' && this._preCompareCameraSnapshots.size > 0) {
+      for (const [key, snap] of this._preCompareCameraSnapshots.entries()) {
+        const rec = this._sceneRecords.get(key);
         if (rec) {
-          rec.camera.setOrigin(rec.summary.head.originF64);
-          rec.camera.centerX = snap.centerX;
-          rec.camera.centerY = snap.centerY;
-          rec.camera.scale = snap.scale;
+          rec._camera.setOrigin(rec._summary.head.originF64);
+          rec._camera.centerX = snap.centerX;
+          rec._camera.centerY = snap.centerY;
+          rec._camera.scale = snap.scale;
         }
       }
-      this.options.onCameraChange?.(this.camera.getZoomPercent());
+      this._options.onCameraChange?.(this._camera.getZoomPercent());
     }
-    this.preCompareCameraSnapshots.clear();
+    this._preCompareCameraSnapshots.clear();
 
-    if (!this.disposed) {
-      this.renderer.releaseCompareResources();
+    if (!this._disposed) {
+      this._renderer.releaseCompareResources();
       this.renderNow();
-      this.updateActiveTileStreamer();
-      this.emitCompareOverlayState();
+      this._updateActiveTileStreamer();
+      this._emitCompareOverlayState();
     }
     return this.getCompareOverlayState();
   }
 
   /** Runs full-extent `512×512 -> 64×64` Max-Reduction hotspot scan and polls async PBO readback. */
   refreshDiffHotspots(): DiffHotspot[] {
-    if (this.disposed || this.compareMode !== 'diff' || !this.diffConfig) {
-      return this.diffHotspots;
+    if (this._disposed || this._compareMode !== 'diff' || !this._diffConfig) {
+      return this._diffHotspots;
     }
-    const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
-    const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
-    if (!baseRec || !targetRec) return this.diffHotspots;
+    const baseRec = this._sceneRecords.get(this._diffConfig.baseSceneKey);
+    const targetRec = this._sceneRecords.get(this._diffConfig.targetSceneKey);
+    if (!baseRec || !targetRec) return this._diffHotspots;
 
     const isProgressive = (rec: ViewerSceneRecord): boolean => {
-      if (rec.summary.mode === XCF_MODE_PROGRESSIVE_LOD0) return true;
-      const prog = rec.tileStreamer?.getProgress();
+      if (rec._summary.mode === XCF_MODE_PROGRESSIVE_LOD0) return true;
+      const prog = rec._tileStreamer?.getProgress();
       return Boolean(prog && prog.totalTiles > 0);
     };
     const hasIncompleteTiles = (rec: ViewerSceneRecord): boolean => {
-      const prog = rec.tileStreamer?.getProgress();
+      const prog = rec._tileStreamer?.getProgress();
       return Boolean(prog && prog.totalTiles > 0 && prog.mountedTiles < prog.totalTiles);
     };
     const baseProg = isProgressive(baseRec);
@@ -2450,114 +2450,114 @@ export class XCadViewer {
     // Mixed Compact + Progressive with incomplete tiles: defer hotspot scan until tiles finish syncing
     // so Compact's full baseSlot isn't falsely diffed against Progressive's LOD0-only baseSlot.
     if (anyIncomplete && !(baseProg && targetProg)) {
-      this.cancelHotspotPoll();
-      this.diffHotspots = [];
-      this.emitCompareOverlayState();
-      return this.diffHotspots;
+      this._cancelHotspotPoll();
+      this._diffHotspots = [];
+      this._emitCompareOverlayState();
+      return this._diffHotspots;
     }
 
     // Both Progressive with incomplete tiles: render symmetric LOD0 (`baseSlotOnly`) preview.
     const baseSlotOnly = anyIncomplete && baseProg && targetProg;
 
     const unionExtents = computeUnionExtentsWcs(
-      baseRec.extents,
-      targetRec.extents,
-      this.diffConfig.alignment,
+      baseRec._extents,
+      targetRec._extents,
+      this._diffConfig.alignment,
     );
-    const started = this.renderer.beginHotspotScan(
-      this.diffConfig.baseSceneKey,
-      this.diffConfig.targetSceneKey,
-      this.diffConfig.alignment,
+    const started = this._renderer.beginHotspotScan(
+      this._diffConfig.baseSceneKey,
+      this._diffConfig.targetSceneKey,
+      this._diffConfig.alignment,
       unionExtents,
       baseSlotOnly,
     );
-    if (!started) return this.diffHotspots;
+    if (!started) return this._diffHotspots;
 
-    const immediate = this.renderer.pollHotspotScanResult();
+    const immediate = this._renderer.pollHotspotScanResult();
     if (immediate !== null) {
-      this.diffHotspots = immediate;
-      this.emitCompareOverlayState();
-      return this.diffHotspots;
+      this._diffHotspots = immediate;
+      this._emitCompareOverlayState();
+      return this._diffHotspots;
     }
 
-    this.scheduleHotspotPoll();
-    return this.diffHotspots;
+    this._scheduleHotspotPoll();
+    return this._diffHotspots;
   }
 
-  private scheduleHotspotRefresh(): void {
-    if (this.disposed || this.compareMode !== 'diff') return;
+  private _scheduleHotspotRefresh(): void {
+    if (this._disposed || this._compareMode !== 'diff') return;
     if (typeof requestAnimationFrame !== 'function') {
       this.refreshDiffHotspots();
       return;
     }
-    if (this.hotspotRefreshRafId !== null) return;
-    this.hotspotRefreshRafId = requestAnimationFrame(() => {
-      this.hotspotRefreshRafId = null;
-      if (!this.disposed && this.compareMode === 'diff') {
+    if (this._hotspotRefreshRafId !== null) return;
+    this._hotspotRefreshRafId = requestAnimationFrame(() => {
+      this._hotspotRefreshRafId = null;
+      if (!this._disposed && this._compareMode === 'diff') {
         this.refreshDiffHotspots();
       }
     });
   }
 
-  private scheduleHotspotPoll(): void {
-    this.cancelHotspotPoll();
+  private _scheduleHotspotPoll(): void {
+    this._cancelHotspotPoll();
     if (typeof requestAnimationFrame !== 'function') return;
     const tick = () => {
-      this.hotspotPollRafId = null;
-      if (this.disposed || this.compareMode !== 'diff') return;
-      const result = this.renderer.pollHotspotScanResult();
+      this._hotspotPollRafId = null;
+      if (this._disposed || this._compareMode !== 'diff') return;
+      const result = this._renderer.pollHotspotScanResult();
       if (result !== null) {
-        this.diffHotspots = result;
-        this.emitCompareOverlayState();
-      } else if (this.renderer.isHotspotScanInFlight()) {
-        this.hotspotPollRafId = requestAnimationFrame(tick);
+        this._diffHotspots = result;
+        this._emitCompareOverlayState();
+      } else if (this._renderer.isHotspotScanInFlight()) {
+        this._hotspotPollRafId = requestAnimationFrame(tick);
       }
     };
-    this.hotspotPollRafId = requestAnimationFrame(tick);
+    this._hotspotPollRafId = requestAnimationFrame(tick);
   }
 
-  private cancelHotspotPoll(): void {
-    if (this.hotspotPollRafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.hotspotPollRafId);
-      this.hotspotPollRafId = null;
+  private _cancelHotspotPoll(): void {
+    if (this._hotspotPollRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._hotspotPollRafId);
+      this._hotspotPollRafId = null;
     }
-    if (this.hotspotRefreshRafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.hotspotRefreshRafId);
-      this.hotspotRefreshRafId = null;
+    if (this._hotspotRefreshRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._hotspotRefreshRafId);
+      this._hotspotRefreshRafId = null;
     }
   }
 
   /** Flies the camera to the `index`-th detected diff hotspot (`0`-based, wrapping around). */
   async flyToDiffHotspot(index: number, options: FlyToBboxOptions = {}): Promise<void> {
-    this.assertActive();
-    if (this.diffHotspots.length === 0) return;
-    const len = this.diffHotspots.length;
+    this._assertActive();
+    if (this._diffHotspots.length === 0) return;
+    const len = this._diffHotspots.length;
     const safeIdx = ((Math.trunc(index) % len) + len) % len;
-    const target = this.diffHotspots[safeIdx]!;
+    const target = this._diffHotspots[safeIdx]!;
     await this.flyToBbox(target.bboxWcs, { padding: 2.2, ...options });
   }
 
   fitExtents(): void {
-    this.assertActive();
-    this.cancelFlyAnimation();
+    this._assertActive();
+    this._cancelFlyAnimation();
     this.syncCanvasSize();
-    this.camera.fitExtents(this.sceneExtents);
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this._camera.fitExtents(this._sceneExtents);
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
     this.renderNow();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
   zoomBy(factor: number): void {
-    this.assertActive();
-    this.cancelFlyAnimation();
-    this.camera.zoomAtScreenPoint(
+    this._assertActive();
+    this._cancelFlyAnimation();
+    this._camera.zoomAtScreenPoint(
       factor,
-      this.camera.viewportWidth * 0.5,
-      this.camera.viewportHeight * 0.5,
+      this._camera.viewportWidth * 0.5,
+      this._camera.viewportHeight * 0.5,
     );
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
     this.renderNow();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
   /**
@@ -2568,8 +2568,8 @@ export class XCadViewer {
     bbox: readonly [number, number, number, number],
     options: FlyToBboxOptions = {},
   ): Promise<void> {
-    this.assertActive();
-    this.cancelFlyAnimation();
+    this._assertActive();
+    this._cancelFlyAnimation();
     this.syncCanvasSize();
 
     const durationMs = Math.min(299, Math.max(0, options.durationMs ?? 180));
@@ -2584,47 +2584,47 @@ export class XCadViewer {
     const targetCy = (minY + maxY) * 0.5;
     const rawSpanX = Math.max(1e-3, (maxX - minX) * padding);
     const rawSpanY = Math.max(1e-3, (maxY - minY) * padding);
-    const absCos = Math.abs(Math.cos(this.camera.rotationRad));
-    const absSin = Math.abs(Math.sin(this.camera.rotationRad));
+    const absCos = Math.abs(Math.cos(this._camera.rotationRad));
+    const absSin = Math.abs(Math.sin(this._camera.rotationRad));
     const spanX = Math.max(1e-3, absCos * rawSpanX + absSin * rawSpanY);
     const spanY = Math.max(1e-3, absSin * rawSpanX + absCos * rawSpanY);
     const targetScale = Math.min(
       1e7,
-      Math.max(1e-7, Math.min(this.camera.viewportWidth / spanX, this.camera.viewportHeight / spanY)),
+      Math.max(1e-7, Math.min(this._camera.viewportWidth / spanX, this._camera.viewportHeight / spanY)),
     );
 
-    const startCx = this.camera.centerX;
-    const startCy = this.camera.centerY;
-    const startScale = this.camera.scale;
+    const startCx = this._camera.centerX;
+    const startCy = this._camera.centerY;
+    const startScale = this._camera.scale;
 
     const applyAt = (t: number) => {
       const eased = 1 - Math.pow(1 - t, 3);
-      this.camera.centerX = startCx + (targetCx - startCx) * eased;
-      this.camera.centerY = startCy + (targetCy - startCy) * eased;
+      this._camera.centerX = startCx + (targetCx - startCx) * eased;
+      this._camera.centerY = startCy + (targetCy - startCy) * eased;
       // Log-space scale interpolation yields visually uniform zoom velocity.
-      this.camera.scale = startScale * Math.pow(targetScale / Math.max(1e-9, startScale), eased);
-      this.options.onCameraChange?.(this.camera.getZoomPercent());
+      this._camera.scale = startScale * Math.pow(targetScale / Math.max(1e-9, startScale), eased);
+      this._options.onCameraChange?.(this._camera.getZoomPercent());
       this.renderNow();
     };
 
     if (durationMs <= 0 || typeof requestAnimationFrame !== 'function') {
       applyAt(1);
-      this.updateActiveTileStreamer();
+      this._updateActiveTileStreamer();
       return Promise.resolve();
     }
 
     return new Promise<void>((resolve) => {
-      this.flyResolve = resolve;
+      this._flyResolve = resolve;
       const startTime = typeof performance !== 'undefined' ? performance.now() : Date.now();
       const finish = () => {
-        this.flyRafId = null;
-        if (this.flyResolve === resolve) {
-          this.flyResolve = null;
+        this._flyRafId = null;
+        if (this._flyResolve === resolve) {
+          this._flyResolve = null;
         }
         resolve();
       };
       const step = () => {
-        if (this.disposed) {
+        if (this._disposed) {
           finish();
           return;
         }
@@ -2632,13 +2632,13 @@ export class XCadViewer {
         const rawT = Math.min(1, (now - startTime) / durationMs);
         applyAt(rawT);
         if (rawT < 1) {
-          this.flyRafId = requestAnimationFrame(step);
+          this._flyRafId = requestAnimationFrame(step);
         } else {
-          this.updateActiveTileStreamer();
+          this._updateActiveTileStreamer();
           finish();
         }
       };
-      this.flyRafId = requestAnimationFrame(step);
+      this._flyRafId = requestAnimationFrame(step);
     });
   }
 
@@ -2647,22 +2647,22 @@ export class XCadViewer {
     bboxRte: readonly [number, number, number, number],
     options: FlyToBboxOptions = {},
   ): Promise<void> {
-    const ox = this.camera.originX;
-    const oy = this.camera.originY;
+    const ox = this._camera.originX;
+    const oy = this._camera.originY;
     return this.flyToBbox(
       [bboxRte[0] + ox, bboxRte[1] + oy, bboxRte[2] + ox, bboxRte[3] + oy],
       options,
     );
   }
 
-  private cancelFlyAnimation(): void {
-    if (this.flyRafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.flyRafId);
-      this.flyRafId = null;
+  private _cancelFlyAnimation(): void {
+    if (this._flyRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._flyRafId);
+      this._flyRafId = null;
     }
-    if (this.flyResolve) {
-      const resolve = this.flyResolve;
-      this.flyResolve = null;
+    if (this._flyResolve) {
+      const resolve = this._flyResolve;
+      this._flyResolve = null;
       resolve();
     }
   }
@@ -2674,7 +2674,7 @@ export class XCadViewer {
     buffer: ArrayBuffer,
     options: LoadSceneOptions = {},
   ): Promise<ViewerSceneSummary> {
-    return this.loadSceneBuffer(this.renderer.getDefaultSceneKey(), buffer, options);
+    return this.loadSceneBuffer(this._renderer.getDefaultSceneKey(), buffer, options);
   }
 
   /**
@@ -2693,21 +2693,21 @@ export class XCadViewer {
     source: StandaloneXcfSource,
     options: LoadStandaloneXcfOptions = {},
   ): Promise<ViewerSceneSummary> {
-    this.assertActive();
-    const sceneKey = options.sceneKey ?? this.renderer.getDefaultSceneKey();
+    this._assertActive();
+    const sceneKey = options.sceneKey ?? this._renderer.getDefaultSceneKey();
     const preserveCamera = options.defaultViewport === false;
-    const mySeq = ++this.viewerLoadSeq;
-    this.cancelFlyAnimation();
+    const mySeq = ++this._viewerLoadSeq;
+    this._cancelFlyAnimation();
 
     const resolved = await resolveStandaloneXcfSource(source, options);
-    if (this.disposed || mySeq !== this.viewerLoadSeq) {
+    if (this._disposed || mySeq !== this._viewerLoadSeq) {
       if (resolved.kind === 'progressiveArchive') {
         resolved.cancel();
       }
-      if (this.disposed) {
+      if (this._disposed) {
         throw new Error('XCadViewer was disposed while loading standalone XCF');
       }
-      const existing = this.sceneRecords.get(sceneKey)?.summary ?? this.sceneSummary;
+      const existing = this._sceneRecords.get(sceneKey)?._summary ?? this._sceneSummary;
       if (existing) {
         return existing;
       }
@@ -2717,7 +2717,7 @@ export class XCadViewer {
     }
 
     if (resolved.kind === 'singleFrame') {
-      return this.loadSceneBufferInternal(sceneKey, resolved.buffer, {
+      return this._loadSceneBufferInternal(sceneKey, resolved.buffer, {
         preserveCamera,
         deferBackground: true,
         reservedLoadSeq: mySeq,
@@ -2729,7 +2729,7 @@ export class XCadViewer {
 
     // ProgressiveArchive: mount Lod0 sub-frame immediately, wire TileStreamer & lazy SearchIndex!
     try {
-      const summary = await this.loadSceneBufferInternal(sceneKey, resolved.lod0Buffer, {
+      const summary = await this._loadSceneBufferInternal(sceneKey, resolved.lod0Buffer, {
         preserveCamera,
         deferBackground: true,
         reservedLoadSeq: mySeq,
@@ -2757,10 +2757,10 @@ export class XCadViewer {
    * Awaits completion of Phase-B background hydration (`RAS0` bitmap texture decode, deferred
    * `WasmSnapPackBuilder`, and inline `CompiledSearchIndex`) for `sceneKey`.
    */
-  async waitForBackgroundHydration(sceneKey = this.activeSceneKey): Promise<void> {
-    const record = this.sceneRecords.get(sceneKey);
-    if (record?.backgroundHydrationPromise) {
-      await record.backgroundHydrationPromise;
+  async waitForBackgroundHydration(sceneKey = this._activeSceneKey): Promise<void> {
+    const record = this._sceneRecords.get(sceneKey);
+    if (record?._backgroundHydrationPromise) {
+      await record._backgroundHydrationPromise;
     }
   }
 
@@ -2770,10 +2770,10 @@ export class XCadViewer {
    * Rejects with `AbortError` if `signal` aborts or the scene/viewer closes before readiness.
    */
   async waitForSceneRasters(
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
     signal?: AbortSignal,
   ): Promise<void> {
-    this.assertActive();
+    this._assertActive();
     const makeAbortErr = () => {
       const err = new Error('Aborted while waiting for scene rasters');
       err.name = 'AbortError';
@@ -2782,9 +2782,9 @@ export class XCadViewer {
     if (signal?.aborted) {
       throw makeAbortErr();
     }
-    const record = this.sceneRecords.get(sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
     if (!record) return;
-    const pending = record.rasterLoadPromise;
+    const pending = record._rasterLoadPromise;
     if (pending) {
       if (!signal) {
         await pending;
@@ -2811,9 +2811,9 @@ export class XCadViewer {
     }
     if (
       signal?.aborted ||
-      this.disposed ||
-      this.sceneRecords.get(sceneKey) !== record ||
-      record.rasterAbort?.signal.aborted
+      this._disposed ||
+      this._sceneRecords.get(sceneKey) !== record ||
+      record._rasterAbort?.signal.aborted
     ) {
       throw makeAbortErr();
     }
@@ -2829,10 +2829,10 @@ export class XCadViewer {
     buffer: ArrayBuffer,
     options: LoadSceneOptions = {},
   ): Promise<ViewerSceneSummary> {
-    return this.loadSceneBufferInternal(sceneKey, buffer, options);
+    return this._loadSceneBufferInternal(sceneKey, buffer, options);
   }
 
-  private async loadSceneBufferInternal(
+  private async _loadSceneBufferInternal(
     sceneKey: string,
     buffer: ArrayBuffer,
     options: LoadSceneOptions & {
@@ -2845,39 +2845,39 @@ export class XCadViewer {
       onBackgroundHydrated?: () => void;
     } = {},
   ): Promise<ViewerSceneSummary> {
-    this.assertActive();
+    this._assertActive();
     const backgroundRefresh = Boolean(options.backgroundRefresh);
     const activate = options.activate ?? true;
     const deferBackground = Boolean(options.deferBackground);
-    const seqBefore = this.viewerLoadSeq;
+    const seqBefore = this._viewerLoadSeq;
     const mySeq =
       options.reservedLoadSeq !== undefined
         ? options.reservedLoadSeq
         : !backgroundRefresh && activate
-          ? ++this.viewerLoadSeq
+          ? ++this._viewerLoadSeq
           : seqBefore;
     if (options.reservedLoadSeq === undefined && !backgroundRefresh && activate) {
-      this.cancelFlyAnimation();
+      this._cancelFlyAnimation();
     }
 
-    const expectedPrevRecord = backgroundRefresh ? this.sceneRecords.get(sceneKey) : undefined;
+    const expectedPrevRecord = backgroundRefresh ? this._sceneRecords.get(sceneKey) : undefined;
     const xcfChecksumHex = readXcfHeaderChecksumHex(buffer);
 
     const [indexed] = await Promise.all([
-      this.workerBridge.mountScene(
+      this._workerBridge.mountScene(
         sceneKey,
         buffer,
         deferBackground ? { deferBackground: true } : undefined,
       ),
       ensureCoreInitialized(),
     ]);
-    if (this.disposed) {
+    if (this._disposed) {
       options.streamCleanup?.();
       throw new Error('XCadViewer was disposed while loading XCF payload');
     }
-    if (options.reservedLoadSeq !== undefined && options.reservedLoadSeq !== this.viewerLoadSeq) {
+    if (options.reservedLoadSeq !== undefined && options.reservedLoadSeq !== this._viewerLoadSeq) {
       options.streamCleanup?.();
-      const existing = this.sceneRecords.get(sceneKey)?.summary ?? this.sceneSummary;
+      const existing = this._sceneRecords.get(sceneKey)?._summary ?? this._sceneSummary;
       if (existing) {
         return existing;
       }
@@ -2886,39 +2886,39 @@ export class XCadViewer {
       throw abortErr;
     }
 
-    const prevRecord = this.sceneRecords.get(sceneKey);
+    const prevRecord = this._sceneRecords.get(sceneKey);
     if (backgroundRefresh && prevRecord !== expectedPrevRecord) {
-      return prevRecord?.summary ?? this.sceneSummary!;
+      return prevRecord?._summary ?? this._sceneSummary!;
     }
 
     const shouldActivate = backgroundRefresh
-      ? this.activeSceneKey === sceneKey && this.viewerLoadSeq === seqBefore
-      : activate && mySeq === this.viewerLoadSeq;
+      ? this._activeSceneKey === sceneKey && this._viewerLoadSeq === seqBefore
+      : activate && mySeq === this._viewerLoadSeq;
 
-    if (shouldActivate && this.activeSceneKey !== sceneKey) {
-      this.sceneRecords.get(this.activeSceneKey)?.tileStreamer?.suspend();
+    if (shouldActivate && this._activeSceneKey !== sceneKey) {
+      this._sceneRecords.get(this._activeSceneKey)?._tileStreamer?.suspend();
     }
 
     const preserveOverrides = Boolean((options.preserveCamera || backgroundRefresh) && prevRecord);
     const prevLayerOverrideMap = preserveOverrides
-      ? new Map(prevRecord!.layers.map((l) => [l.layerId, l.runtimeVisible]))
+      ? new Map(prevRecord!._layers.map((l) => [l.layerId, l.runtimeVisible]))
       : null;
     const prevLayerBitsetSnapshot = preserveOverrides
-      ? (this.renderer.getLayerVisibleBitset(sceneKey) ?? prevRecord!.layerVisibleBitset).slice()
+      ? (this._renderer.getLayerVisibleBitset(sceneKey) ?? prevRecord!._layerVisibleBitset).slice()
       : null;
 
     if (prevRecord) {
-      this.clearRecordUpgradeTimer(prevRecord);
-      this.disposeRecordSnap(prevRecord, true);
-      prevRecord.tileStreamer?.dispose();
-      prevRecord.rasterAbort?.abort();
-      prevRecord.streamCleanup?.();
-      prevRecord.streamCleanup = null;
+      this._clearRecordUpgradeTimer(prevRecord);
+      this._disposeRecordSnap(prevRecord, true);
+      prevRecord._tileStreamer?.dispose();
+      prevRecord._rasterAbort?.abort();
+      prevRecord._streamCleanup?.();
+      prevRecord._streamCleanup = null;
     }
 
-    this.renderer.uploadScene(indexed, sceneKey, shouldActivate);
+    this._renderer.uploadScene(indexed, sceneKey, shouldActivate);
     if (options.rasterBindings) {
-      this.renderer.updateRasterBindings(options.rasterBindings, sceneKey);
+      this._renderer.updateRasterBindings(options.rasterBindings, sceneKey);
     }
 
     const layers: ViewerLayerState[] = indexed.layers.map((lyr) => {
@@ -2931,9 +2931,9 @@ export class XCadViewer {
 
     const layerVisibleBitset = prevLayerBitsetSnapshot ?? buildDefaultLayerVisibleBitset(layers);
     if (prevLayerBitsetSnapshot) {
-      this.renderer.setLayerVisibleBitset(prevLayerBitsetSnapshot, sceneKey);
+      this._renderer.setLayerVisibleBitset(prevLayerBitsetSnapshot, sceneKey);
     } else {
-      const rendererMask = this.renderer.getLayerVisibleBitset(sceneKey);
+      const rendererMask = this._renderer.getLayerVisibleBitset(sceneKey);
       if (rendererMask) {
         layerVisibleBitset.set(rendererMask);
       }
@@ -2942,14 +2942,14 @@ export class XCadViewer {
     const extents = computeNormalizedSceneExtents(indexed);
 
     const cam =
-      options.preserveCamera && prevRecord ? prevRecord.camera : new CadCamera();
+      options.preserveCamera && prevRecord ? prevRecord._camera : new CadCamera();
     cam.setOrigin(indexed.head.originF64);
-    cam.setRotationRad(this.viewRotationRad);
-    const rect = this.canvas.getBoundingClientRect();
+    cam.setRotationRad(this._viewRotationRad);
+    const rect = this._canvas.getBoundingClientRect();
     const dpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
     cam.setViewport(
-      Math.max(1, Math.round(rect.width || this.canvas.clientWidth || this.canvas.width || 640)),
-      Math.max(1, Math.round(rect.height || this.canvas.clientHeight || this.canvas.height || 480)),
+      Math.max(1, Math.round(rect.width || this._canvas.clientWidth || this._canvas.width || 640)),
+      Math.max(1, Math.round(rect.height || this._canvas.clientHeight || this._canvas.height || 480)),
       dpr,
     );
     if (!options.preserveCamera || !prevRecord) {
@@ -2976,7 +2976,7 @@ export class XCadViewer {
     if (indexed.snapPackBuffer && indexed.snapPackBuffer.byteLength > 0) {
       snapPacks.set(0, indexed.snapPackBuffer);
       // Guard background LRU eviction: only allocate live WasmSnapScene if scene remains GPU-resident.
-      if (shouldActivate || this.resourcePool.isSceneResident(sceneKey)) {
+      if (shouldActivate || this._resourcePool.isSceneResident(sceneKey)) {
         snapScene = new WasmSnapScene();
         if (vpt0Bytes.byteLength > 0 || vpc0Bytes.byteLength > 0) {
           snapScene.set_viewports(vpt0Bytes, vpc0Bytes);
@@ -2985,7 +2985,7 @@ export class XCadViewer {
       }
     }
 
-    const activeClient = options.client ?? this.client;
+    const activeClient = options.client ?? this._client;
     const resolvedTileClient: TileFetchClientLike | null =
       options.tileFetchClient ?? activeClient;
 
@@ -3001,42 +3001,42 @@ export class XCadViewer {
     });
 
     const record: ViewerSceneRecord = {
-      sceneKey,
-      docId: options.docId ?? null,
-      revId: options.revId ?? prevRecord?.revId ?? null,
-      layoutId: options.layoutId ?? null,
-      client: activeClient,
-      summary,
-      layers,
-      extents,
-      camera: cam,
-      tileStreamer: null,
-      rasterAbort: null,
-      inFlightImageHashes: new Set(),
-      snapScene,
-      snapPacks,
-      ent0Table,
-      vpt0Bytes,
-      vpc0Bytes,
-      driftReloadAttempted: false,
-      encoderUpgradeTimer: null,
-      encoderVersion: options.encoderVersion ?? indexed.head.encoderVersion ?? null,
-      etag: options.etag ?? xcfChecksumHex,
-      layoutGeneration: options.layoutGeneration ?? null,
-      xcfChecksumHex,
-      layerVisibleBitset,
-      backgroundHydrationPromise: null,
-      rasterLoadPromise: null,
-      ensureSearchIndex: null,
-      streamCleanup: options.streamCleanup ?? null,
-      inlineRasters: retainedInlineRasters,
+      _sceneKey: sceneKey,
+      _docId: options.docId ?? null,
+      _revId: options.revId ?? prevRecord?._revId ?? null,
+      _layoutId: options.layoutId ?? null,
+      _client: activeClient,
+      _summary: summary,
+      _layers: layers,
+      _extents: extents,
+      _camera: cam,
+      _tileStreamer: null,
+      _rasterAbort: null,
+      _inFlightImageHashes: new Set(),
+      _snapScene: snapScene,
+      _snapPacks: snapPacks,
+      _ent0Table: ent0Table,
+      _vpt0Bytes: vpt0Bytes,
+      _vpc0Bytes: vpc0Bytes,
+      _driftReloadAttempted: false,
+      _encoderUpgradeTimer: null,
+      _encoderVersion: options.encoderVersion ?? indexed.head.encoderVersion ?? null,
+      _etag: options.etag ?? xcfChecksumHex,
+      _layoutGeneration: options.layoutGeneration ?? null,
+      _xcfChecksumHex: xcfChecksumHex,
+      _layerVisibleBitset: layerVisibleBitset,
+      _backgroundHydrationPromise: null,
+      _rasterLoadPromise: null,
+      _ensureSearchIndex: null,
+      _streamCleanup: options.streamCleanup ?? null,
+      _inlineRasters: retainedInlineRasters,
     };
 
     if (options.fetchSearchIndex) {
       const fetchSearch = options.fetchSearchIndex;
       let searchLoadPromise: Promise<void> | null = null;
-      record.ensureSearchIndex = () => {
-        if (this.workerBridge.hasSearchIndex(sceneKey)) {
+      record._ensureSearchIndex = () => {
+        if (this._workerBridge.hasSearchIndex(sceneKey)) {
           return Promise.resolve();
         }
         if (!searchLoadPromise) {
@@ -3044,8 +3044,8 @@ export class XCadViewer {
             const ac = new AbortController();
             try {
               const searchBuf = await fetchSearch(ac.signal);
-              if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
-              await this.workerBridge.mountSearchIndex(sceneKey, searchBuf);
+              if (this._disposed || this._sceneRecords.get(sceneKey) !== record) return;
+              await this._workerBridge.mountSearchIndex(sceneKey, searchBuf);
             } catch (err) {
               searchLoadPromise = null;
               throw err;
@@ -3078,88 +3078,88 @@ export class XCadViewer {
         sceneKey,
         tiles: descriptors,
         client: resolvedTileClient,
-        workerBridge: this.workerBridge,
+        workerBridge: this._workerBridge,
         onTileReady: (tileId, indexedTile) => {
-          if (this.disposed) return;
-          this.renderer.mountTile(tileId, indexedTile, sceneKey);
+          if (this._disposed) return;
+          this._renderer.mountTile(tileId, indexedTile, sceneKey);
           if (indexedTile.snapPackBuffer && indexedTile.snapPackBuffer.byteLength > 0) {
-            record.snapPacks.set(tileId + 1, indexedTile.snapPackBuffer);
-            record.snapScene?.mount_slot(tileId + 1, new Uint8Array(indexedTile.snapPackBuffer));
+            record._snapPacks.set(tileId + 1, indexedTile.snapPackBuffer);
+            record._snapScene?.mount_slot(tileId + 1, new Uint8Array(indexedTile.snapPackBuffer));
           }
-          record.ent0Table.mountFromIndexed(tileId + 1, indexedTile);
+          record._ent0Table.mountFromIndexed(tileId + 1, indexedTile);
           if (indexedTile.inlineRasters && indexedTile.inlineRasters.length > 0) {
-            void this.decodeInlineRastersForRecord(record, indexedTile.inlineRasters);
+            void this._decodeInlineRastersForRecord(record, indexedTile.inlineRasters);
           }
-          if (this.activeSceneKey === sceneKey || this.isSceneParticipatingInCompare(sceneKey)) {
+          if (this._activeSceneKey === sceneKey || this._isSceneParticipatingInCompare(sceneKey)) {
             this.scheduleRender();
           }
         },
         onTileError: (_tileId, err) => {
           if (
-            this.disposed ||
-            record.driftReloadAttempted ||
+            this._disposed ||
+            record._driftReloadAttempted ||
             !isDriftTileError(err) ||
-            !record.docId ||
-            !record.layoutId ||
+            !record._docId ||
+            !record._layoutId ||
             !activeClient
           ) {
             return;
           }
-          record.driftReloadAttempted = true;
-          record.tileStreamer?.suspend();
-          void this.reloadSceneForDrift(record, activeClient);
+          record._driftReloadAttempted = true;
+          record._tileStreamer?.suspend();
+          void this._reloadSceneForDrift(record, activeClient);
         },
         onProgress: (progress) => {
-          if (this.disposed) return;
-          if (this.compareMode !== 'none') {
-            this.multiTileScheduler.notifyStreamerProgress();
+          if (this._disposed) return;
+          if (this._compareMode !== 'none') {
+            this._multiTileScheduler.notifyStreamerProgress();
           }
-          if (this.activeSceneKey === sceneKey) {
-            this.options.onTileProgress?.(progress);
+          if (this._activeSceneKey === sceneKey) {
+            this._options.onTileProgress?.(progress);
           }
         },
       });
     }
 
-    record.tileStreamer = tileStreamer;
-    this.sceneRecords.set(sceneKey, record);
+    record._tileStreamer = tileStreamer;
+    this._sceneRecords.set(sceneKey, record);
 
     if (shouldActivate) {
-      if (this.compareMode !== 'none') {
-        this.capturePreCompareCamera(sceneKey, cam);
+      if (this._compareMode !== 'none') {
+        this._capturePreCompareCamera(sceneKey, cam);
       }
-      this.activeSceneKey = sceneKey;
-      this.camera = cam;
-      this.layers = layers;
-      this.sceneExtents = extents;
-      this.sceneSummary = summary;
+      this._activeSceneKey = sceneKey;
+      this._camera = cam;
+      this._layers = layers;
+      this._sceneExtents = extents;
+      this._sceneSummary = summary;
       this.syncCanvasSize();
-      this.options.onCameraChange?.(this.camera.getZoomPercent());
-      this.options.onSceneLoaded?.(summary);
+      this._options.onCameraChange?.(this._camera.getZoomPercent());
+      this._options.onSceneLoaded?.(summary);
       this.renderNow();
-      this.updateActiveTileStreamer();
+      this._updateActiveTileStreamer();
     }
 
     // Phase-B non-blocking background hydration:
     // 1. Decode inline RAS0 bitmaps (0 HTTP requests!)
     // 2. Build deferred WasmSnapPackBuilder + compile inline SRH0/CHR0 search index in Worker
     // 3. Eagerly index in-memory ProgressiveArchive SearchIndex in background
-    const inlineRasters = record.inlineRasters;
+    const inlineRasters = record._inlineRasters;
     const inlineHashes = new Set(inlineRasters.map((r) => r.assetHashHex));
     let inlineRasterPromise: Promise<void> | null = null;
     if (inlineRasters.length > 0) {
       inlineRasterPromise = Promise.resolve().then(async () => {
-        if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
-        await this.decodeInlineRastersForRecord(record, inlineRasters);
+        if (this._disposed || this._sceneRecords.get(sceneKey) !== record) return;
+        await this._decodeInlineRastersForRecord(record, inlineRasters);
       });
       void inlineRasterPromise.catch(() => {});
     }
     const needsBgHydration =
-      deferBackground || inlineRasterPromise !== null || Boolean(options.eagerIndexSearch && record.ensureSearchIndex);
+      deferBackground || inlineRasterPromise !== null || Boolean(options.eagerIndexSearch && record._ensureSearchIndex);
 
     if (needsBgHydration) {
       const hydrationPromise = Promise.resolve().then(async () => {
-        if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+        if (this._disposed || this._sceneRecords.get(sceneKey) !== record) return;
         const tasks: Promise<void>[] = [];
 
         if (inlineRasterPromise) {
@@ -3171,20 +3171,20 @@ export class XCadViewer {
             (async () => {
               let bg;
               try {
-                bg = await this.workerBridge.hydrateSceneBackground(sceneKey);
+                bg = await this._workerBridge.hydrateSceneBackground(sceneKey);
               } catch (err) {
-                if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+                if (this._disposed || this._sceneRecords.get(sceneKey) !== record) return;
                 throw err;
               }
-              if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+              if (this._disposed || this._sceneRecords.get(sceneKey) !== record) return;
               if (bg.snapPackBuffer && bg.snapPackBuffer.byteLength > 0) {
-                const hadSnapScene = record.snapScene !== null;
-                record.snapPacks.set(0, bg.snapPackBuffer);
+                const hadSnapScene = record._snapScene !== null;
+                record._snapPacks.set(0, bg.snapPackBuffer);
                 if (
-                  this.activeSceneKey === sceneKey ||
-                  this.resourcePool.isSceneResident(sceneKey)
+                  this._activeSceneKey === sceneKey ||
+                  this._resourcePool.isSceneResident(sceneKey)
                 ) {
-                  const snap = this.ensureRecordSnapScene(record);
+                  const snap = this._ensureRecordSnapScene(record);
                   if (hadSnapScene) {
                     snap?.mount_slot(0, new Uint8Array(bg.snapPackBuffer));
                   }
@@ -3194,32 +3194,32 @@ export class XCadViewer {
           );
         }
 
-        if (options.eagerIndexSearch && record.ensureSearchIndex) {
+        if (options.eagerIndexSearch && record._ensureSearchIndex) {
           tasks.push(
-            record.ensureSearchIndex().catch(() => {
+            record._ensureSearchIndex().catch(() => {
               // On-demand searchText() will retry if background pre-indexing failed.
             }),
           );
         }
 
         await Promise.all(tasks);
-        if (!this.disposed && this.sceneRecords.get(sceneKey) === record) {
+        if (!this._disposed && this._sceneRecords.get(sceneKey) === record) {
           options.onBackgroundHydrated?.();
         }
       });
       // Prevent UnhandledPromiseRejection if viewer is disposed or caller never awaits waitForBackgroundHydration().
       void hydrationPromise.catch(() => {});
-      record.backgroundHydrationPromise = hydrationPromise;
+      record._backgroundHydrationPromise = hydrationPromise;
     }
 
-    const residentForRasters = this.renderer.getOrCreateScene(sceneKey);
+    const residentForRasters = this._renderer.getOrCreateScene(sceneKey);
     const hasUnembeddedImages = indexed.images.some((img) => {
       const effHash = resolveEffectiveImageHash(img, residentForRasters.rasterBindings);
       return Boolean(effHash) && !inlineHashes.has(effHash);
     });
     let externalRasterPromise: Promise<void> | null = null;
-    if (hasUnembeddedImages && activeClient && record.docId) {
-      externalRasterPromise = this.loadMissingRasterTexturesForRecord(record, activeClient);
+    if (hasUnembeddedImages && activeClient && record._docId) {
+      externalRasterPromise = this._loadMissingRasterTexturesForRecord(record, activeClient);
       void externalRasterPromise.catch(() => {});
     }
     if (inlineRasterPromise || externalRasterPromise) {
@@ -3228,65 +3228,65 @@ export class XCadViewer {
         externalRasterPromise ?? Promise.resolve(),
       ]).then(() => {});
       void combinedRasters.catch(() => {});
-      record.rasterLoadPromise = combinedRasters;
+      record._rasterLoadPromise = combinedRasters;
     }
 
     if (
       indexed.mode === XCF_MODE_COMPACT &&
       options.encoderVersion !== undefined &&
       options.encoderVersion < 2 &&
-      record.docId &&
-      record.layoutId &&
+      record._docId &&
+      record._layoutId &&
       activeClient
     ) {
-      this.scheduleCompactEncoderUpgradePoll(record, activeClient, 0);
+      this._scheduleCompactEncoderUpgradePoll(record, activeClient, 0);
     }
 
     return summary;
   }
 
-  private async reloadSceneForDrift(
+  private async _reloadSceneForDrift(
     record: ViewerSceneRecord,
     client: XCadClient,
   ): Promise<void> {
-    if (this.disposed || !record.docId || !record.layoutId) return;
+    if (this._disposed || !record._docId || !record._layoutId) return;
     try {
-      const detail = await client.getDrawing(record.docId, record.revId ?? undefined);
-      if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
-      const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
+      const detail = await client.getDrawing(record._docId, record._revId ?? undefined);
+      if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
+      const layout = detail.layouts.find((l) => l.layoutId === record._layoutId);
       if (!layout) return;
 
       // Bound drift reloads: only reload when etag, layoutGeneration, or encoderVersion advanced.
-      const prevEtag = record.etag ?? record.xcfChecksumHex;
+      const prevEtag = record._etag ?? record._xcfChecksumHex;
       const etagChanged =
         Boolean(layout.etag) && (prevEtag === null || layout.etag !== prevEtag);
       const genChanged =
         layout.layoutGeneration !== undefined &&
-        (record.layoutGeneration === null || layout.layoutGeneration !== record.layoutGeneration);
+        (record._layoutGeneration === null || layout.layoutGeneration !== record._layoutGeneration);
       const encChanged =
         layout.encoderVersion !== undefined &&
-        (record.encoderVersion === null || layout.encoderVersion !== record.encoderVersion);
+        (record._encoderVersion === null || layout.encoderVersion !== record._encoderVersion);
       if (!etagChanged && !genChanged && !encChanged) {
         return;
       }
 
       const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
-      if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+      if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
       const freshChecksum = readXcfHeaderChecksumHex(freshBuf);
       if (
         freshChecksum !== null &&
-        record.xcfChecksumHex !== null &&
-        freshChecksum === record.xcfChecksumHex &&
+        record._xcfChecksumHex !== null &&
+        freshChecksum === record._xcfChecksumHex &&
         !genChanged &&
         !encChanged
       ) {
         return;
       }
 
-      await this.loadSceneBuffer(record.sceneKey, freshBuf, {
-        docId: record.docId,
-        ...(record.revId ? { revId: record.revId } : {}),
-        layoutId: record.layoutId,
+      await this.loadSceneBuffer(record._sceneKey, freshBuf, {
+        docId: record._docId,
+        ...(record._revId ? { revId: record._revId } : {}),
+        layoutId: record._layoutId,
         client,
         ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
         ...(layout.encoderVersion !== undefined ? { encoderVersion: layout.encoderVersion } : {}),
@@ -3297,56 +3297,56 @@ export class XCadViewer {
         preserveCamera: true,
         backgroundRefresh: true,
       });
-      if (!this.disposed) {
-        if (this.compareMode !== 'none') {
-          this.syncMultiSceneTileScheduler();
+      if (!this._disposed) {
+        if (this._compareMode !== 'none') {
+          this._syncMultiSceneTileScheduler();
         }
-        this.options.onLayoutMetadataRefreshed?.(detail, layout);
+        this._options.onLayoutMetadataRefreshed?.(detail, layout);
       }
     } catch {
       // Transient reload failures leave the current LOD0 frame intact.
     } finally {
       // If no metadata drift triggered a scene replacement, resume streaming so a single tile error cannot pause the streamer permanently.
-      if (!this.disposed && this.sceneRecords.get(record.sceneKey) === record) {
-        if (this.compareMode !== 'none') {
-          this.updateActiveTileStreamer();
-        } else if (this.activeSceneKey === record.sceneKey) {
-          record.tileStreamer?.updateViewport(record.camera);
+      if (!this._disposed && this._sceneRecords.get(record._sceneKey) === record) {
+        if (this._compareMode !== 'none') {
+          this._updateActiveTileStreamer();
+        } else if (this._activeSceneKey === record._sceneKey) {
+          record._tileStreamer?.updateViewport(record._camera);
         }
       }
     }
   }
 
-  private scheduleCompactEncoderUpgradePoll(
+  private _scheduleCompactEncoderUpgradePoll(
     record: ViewerSceneRecord,
     client: XCadClient,
     attemptIdx: number,
   ): void {
     if (
-      this.disposed ||
+      this._disposed ||
       attemptIdx >= COMPACT_UPGRADE_POLL_BACKOFF_MS.length ||
-      !record.docId ||
-      !record.layoutId
+      !record._docId ||
+      !record._layoutId
     ) {
       return;
     }
     const delayMs = COMPACT_UPGRADE_POLL_BACKOFF_MS[attemptIdx]!;
-    record.encoderUpgradeTimer = setTimeout(() => {
-      record.encoderUpgradeTimer = null;
-      if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
+    record._encoderUpgradeTimer = setTimeout(() => {
+      record._encoderUpgradeTimer = null;
+      if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
       void (async () => {
         try {
-          const detail = await client.getDrawing(record.docId!, record.revId ?? undefined);
-          if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
-          const layout = detail.layouts.find((l) => l.layoutId === record.layoutId);
+          const detail = await client.getDrawing(record._docId!, record._revId ?? undefined);
+          if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
+          const layout = detail.layouts.find((l) => l.layoutId === record._layoutId);
           if (!layout) return;
           if ((layout.encoderVersion ?? 1) >= 2) {
             const freshBuf = await client.fetchLayoutXcf(layout.xcfUrl);
-            if (this.disposed || this.sceneRecords.get(record.sceneKey) !== record) return;
-            await this.loadSceneBuffer(record.sceneKey, freshBuf, {
-              docId: record.docId!,
-              ...(record.revId ? { revId: record.revId } : {}),
-              layoutId: record.layoutId!,
+            if (this._disposed || this._sceneRecords.get(record._sceneKey) !== record) return;
+            await this.loadSceneBuffer(record._sceneKey, freshBuf, {
+              docId: record._docId!,
+              ...(record._revId ? { revId: record._revId } : {}),
+              layoutId: record._layoutId!,
               client,
               ...(detail.rasterBindings ? { rasterBindings: detail.rasterBindings } : {}),
               ...(layout.encoderVersion !== undefined
@@ -3359,17 +3359,17 @@ export class XCadViewer {
               preserveCamera: true,
               backgroundRefresh: true,
             });
-            if (!this.disposed) {
-              if (this.compareMode !== 'none') {
-                this.syncMultiSceneTileScheduler();
+            if (!this._disposed) {
+              if (this._compareMode !== 'none') {
+                this._syncMultiSceneTileScheduler();
               }
-              this.options.onLayoutMetadataRefreshed?.(detail, layout);
+              this._options.onLayoutMetadataRefreshed?.(detail, layout);
             }
           } else {
-            this.scheduleCompactEncoderUpgradePoll(record, client, attemptIdx + 1);
+            this._scheduleCompactEncoderUpgradePoll(record, client, attemptIdx + 1);
           }
         } catch {
-          this.scheduleCompactEncoderUpgradePoll(record, client, attemptIdx + 1);
+          this._scheduleCompactEncoderUpgradePoll(record, client, attemptIdx + 1);
         }
       })();
     }, delayMs);
@@ -3380,53 +3380,53 @@ export class XCadViewer {
    * or restores automatically in `< 150 ms` if background LRU-evicted.
    */
   switchScene(sceneKey: string): ViewerSceneSummary | null {
-    this.assertActive();
-    this.viewerLoadSeq += 1;
-    this.cancelFlyAnimation();
-    const record = this.sceneRecords.get(sceneKey);
+    this._assertActive();
+    this._viewerLoadSeq += 1;
+    this._cancelFlyAnimation();
+    const record = this._sceneRecords.get(sceneKey);
     if (!record) return null;
 
-    if (this.activeSceneKey !== sceneKey && !this.isSceneParticipatingInCompare(this.activeSceneKey)) {
-      this.sceneRecords.get(this.activeSceneKey)?.tileStreamer?.suspend();
+    if (this._activeSceneKey !== sceneKey && !this._isSceneParticipatingInCompare(this._activeSceneKey)) {
+      this._sceneRecords.get(this._activeSceneKey)?._tileStreamer?.suspend();
     }
 
-    if (this.compareMode !== 'none') {
-      this.capturePreCompareCamera(sceneKey, record.camera);
+    if (this._compareMode !== 'none') {
+      this._capturePreCompareCamera(sceneKey, record._camera);
     }
 
-    if (record.snapScene === null && record.snapPacks.size > 0) {
-      this.ensureRecordSnapScene(record);
+    if (record._snapScene === null && record._snapPacks.size > 0) {
+      this._ensureRecordSnapScene(record);
     }
 
-    this.renderer.setActiveScene(sceneKey);
-    this.activeSceneKey = sceneKey;
-    record.camera.setRotationRad(this.viewRotationRad);
-    this.camera = record.camera;
-    this.layers = record.layers;
-    this.sceneExtents = record.extents;
-    this.sceneSummary = record.summary;
+    this._renderer.setActiveScene(sceneKey);
+    this._activeSceneKey = sceneKey;
+    record._camera.setRotationRad(this._viewRotationRad);
+    this._camera = record._camera;
+    this._layers = record._layers;
+    this._sceneExtents = record._extents;
+    this._sceneSummary = record._summary;
     this.syncCanvasSize();
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
-    this.options.onSceneLoaded?.(record.summary);
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
+    this._options.onSceneLoaded?.(record._summary);
     this.renderNow();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
 
-    if (record.inlineRasters.length > 0) {
-      void this.decodeInlineRastersForRecord(record, record.inlineRasters);
+    if (record._inlineRasters.length > 0) {
+      void this._decodeInlineRastersForRecord(record, record._inlineRasters);
     }
-    const activeClient = record.client ?? this.client;
-    if (record.summary.images && record.summary.images.length > 0 && activeClient && record.docId) {
-      void this.loadMissingRasterTexturesForRecord(record, activeClient);
+    const activeClient = record._client ?? this._client;
+    if (record._summary.images && record._summary.images.length > 0 && activeClient && record._docId) {
+      void this._loadMissingRasterTexturesForRecord(record, activeClient);
     }
-    return record.summary;
+    return record._summary;
   }
 
   /** Closes a tab/layout scene, freeing GPU VBOs/textures, aborting tile fetches, and evicting worker cache. */
   closeScene(sceneKey: string): void {
-    if (this.isSceneParticipatingInCompare(sceneKey)) {
-      if (this.compareMode === 'overlay' && this.overlayConfig) {
-        const removedIdx = this.overlayConfig.sheets.findIndex((s) => s.sceneKey === sceneKey);
-        const remaining = this.overlayConfig.sheets.filter((s) => s.sceneKey !== sceneKey);
+    if (this._isSceneParticipatingInCompare(sceneKey)) {
+      if (this._compareMode === 'overlay' && this._overlayConfig) {
+        const removedIdx = this._overlayConfig.sheets.findIndex((s) => s.sceneKey === sceneKey);
+        const remaining = this._overlayConfig.sheets.filter((s) => s.sceneKey !== sceneKey);
         if (remaining.length >= 2) {
           let rebased: OverlaySheetLayerConfig[];
           if (removedIdx === 0) {
@@ -3450,7 +3450,7 @@ export class XCadViewer {
           } else {
             rebased = remaining;
           }
-          this.applyMultiOverlaySheets(rebased, false, true);
+          this._applyMultiOverlaySheets(rebased, false, true);
         } else {
           this.exitCompareOverlay();
         }
@@ -3458,33 +3458,33 @@ export class XCadViewer {
         this.exitCompareOverlay();
       }
     }
-    const record = this.sceneRecords.get(sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
     if (record) {
-      this.clearRecordUpgradeTimer(record);
-      this.disposeRecordSnap(record, true);
-      record.tileStreamer?.dispose();
-      record.rasterAbort?.abort();
-      record.streamCleanup?.();
-      record.streamCleanup = null;
-      record.inlineRasters = [];
-      this.sceneRecords.delete(sceneKey);
+      this._clearRecordUpgradeTimer(record);
+      this._disposeRecordSnap(record, true);
+      record._tileStreamer?.dispose();
+      record._rasterAbort?.abort();
+      record._streamCleanup?.();
+      record._streamCleanup = null;
+      record._inlineRasters = [];
+      this._sceneRecords.delete(sceneKey);
     }
-    this.renderer.removeScene(sceneKey);
-    this.workerBridge.evictScene(sceneKey);
-    this.measurementStore.disposeSession(sceneKey);
+    this._renderer.removeScene(sceneKey);
+    this._workerBridge.evictScene(sceneKey);
+    this._measurementStore.disposeSession(sceneKey);
 
-    if (this.activeSceneKey === sceneKey && !this.disposed) {
-      this.viewerLoadSeq += 1;
-      this.cancelFlyAnimation();
-      const emptyKey = this.renderer.getDefaultSceneKey();
-      this.activeSceneKey = emptyKey;
-      this.camera = new CadCamera();
-      this.camera.setRotationRad(this.viewRotationRad);
-      this.layers = [];
-      this.sceneSummary = null;
-      this.sceneExtents = [-100, -100, 100, 100];
+    if (this._activeSceneKey === sceneKey && !this._disposed) {
+      this._viewerLoadSeq += 1;
+      this._cancelFlyAnimation();
+      const emptyKey = this._renderer.getDefaultSceneKey();
+      this._activeSceneKey = emptyKey;
+      this._camera = new CadCamera();
+      this._camera.setRotationRad(this._viewRotationRad);
+      this._layers = [];
+      this._sceneSummary = null;
+      this._sceneExtents = [-100, -100, 100, 100];
       this.syncCanvasSize();
-      this.renderer.setActiveScene(emptyKey);
+      this._renderer.setActiveScene(emptyKey);
       this.renderNow();
     }
   }
@@ -3492,33 +3492,33 @@ export class XCadViewer {
   /** Hot-updates `rasterBindings` (after Stage-2 companion image upload) and loads newly bound textures immediately! */
   async updateRasterBindings(
     newBindings: Readonly<Record<string, string>>,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
     clientOverride?: XCadClient,
   ): Promise<void> {
-    this.assertActive();
-    this.renderer.updateRasterBindings(newBindings, sceneKey);
-    const record = this.sceneRecords.get(sceneKey);
-    const activeClient = clientOverride ?? record?.client ?? this.client;
-    if (record && activeClient && record.docId) {
-      await this.loadMissingRasterTexturesForRecord(record, activeClient);
+    this._assertActive();
+    this._renderer.updateRasterBindings(newBindings, sceneKey);
+    const record = this._sceneRecords.get(sceneKey);
+    const activeClient = clientOverride ?? record?._client ?? this._client;
+    if (record && activeClient && record._docId) {
+      await this._loadMissingRasterTexturesForRecord(record, activeClient);
     }
-    if (this.activeSceneKey === sceneKey) {
+    if (this._activeSceneKey === sceneKey) {
       this.renderNow();
     }
   }
 
-  private async decodeInlineRastersForRecord(
+  private async _decodeInlineRastersForRecord(
     record: ViewerSceneRecord,
     rasters: readonly XcfInlineRasterSlice[],
   ): Promise<void> {
-    if (this.disposed || rasters.length === 0) return;
-    const resident = this.renderer.getOrCreateScene(record.sceneKey);
-    const ac = record.rasterAbort ?? new AbortController();
-    record.rasterAbort = ac;
+    if (this._disposed || rasters.length === 0) return;
+    const resident = this._renderer.getOrCreateScene(record._sceneKey);
+    const ac = record._rasterAbort ?? new AbortController();
+    record._rasterAbort = ac;
 
     let uploadedAny = false;
     for (const slice of rasters) {
-      if (this.disposed || ac.signal.aborted || this.sceneRecords.get(record.sceneKey) !== record) {
+      if (this._disposed || ac.signal.aborted || this._sceneRecords.get(record._sceneKey) !== record) {
         return;
       }
       if (!slice.assetHashHex || resident.imageTextures.has(slice.assetHashHex)) {
@@ -3529,13 +3529,13 @@ export class XCadViewer {
         if (!decoded) continue;
         try {
           if (
-            this.disposed ||
+            this._disposed ||
             ac.signal.aborted ||
-            this.sceneRecords.get(record.sceneKey) !== record
+            this._sceneRecords.get(record._sceneKey) !== record
           ) {
             return;
           }
-          this.renderer.uploadImageTexture(slice.assetHashHex, decoded.source, record.sceneKey);
+          this._renderer.uploadImageTexture(slice.assetHashHex, decoded.source, record._sceneKey);
           uploadedAny = true;
         } finally {
           decoded.close();
@@ -3545,23 +3545,23 @@ export class XCadViewer {
       }
     }
 
-    if (uploadedAny && !this.disposed) {
-      const participating = this.isSceneParticipatingInCompare(record.sceneKey);
-      if (this.activeSceneKey === record.sceneKey || participating) {
+    if (uploadedAny && !this._disposed) {
+      const participating = this._isSceneParticipatingInCompare(record._sceneKey);
+      if (this._activeSceneKey === record._sceneKey || participating) {
         this.scheduleRender();
-        if (this.compareMode === 'diff' && participating) {
-          this.scheduleHotspotRefresh();
+        if (this._compareMode === 'diff' && participating) {
+          this._scheduleHotspotRefresh();
         }
       }
     }
   }
 
-  private async loadMissingRasterTexturesForRecord(
+  private async _loadMissingRasterTexturesForRecord(
     record: ViewerSceneRecord,
     client: XCadClient,
   ): Promise<void> {
-    if (!record.docId || this.disposed) return;
-    const resident = this.renderer.getOrCreateScene(record.sceneKey);
+    if (!record._docId || this._disposed) return;
+    const resident = this._renderer.getOrCreateScene(record._sceneKey);
     const hashesToLoad: string[] = [];
     const seen = new Set<string>();
     for (const img of resident.images) {
@@ -3570,7 +3570,7 @@ export class XCadViewer {
         effHash &&
         !seen.has(effHash) &&
         !resident.imageTextures.has(effHash) &&
-        !record.inFlightImageHashes.has(effHash)
+        !record._inFlightImageHashes.has(effHash)
       ) {
         seen.add(effHash);
         hashesToLoad.push(effHash);
@@ -3579,48 +3579,48 @@ export class XCadViewer {
     if (hashesToLoad.length === 0) return;
 
     const ac =
-      record.rasterAbort && !record.rasterAbort.signal.aborted
-        ? record.rasterAbort
+      record._rasterAbort && !record._rasterAbort.signal.aborted
+        ? record._rasterAbort
         : new AbortController();
-    record.rasterAbort = ac;
+    record._rasterAbort = ac;
 
     const MAX_IMAGE_CONCURRENCY = 4;
     let nextIdx = 0;
     const worker = async () => {
-      while (!this.disposed && !ac.signal.aborted) {
+      while (!this._disposed && !ac.signal.aborted) {
         const idx = nextIdx++;
         if (idx >= hashesToLoad.length) break;
         const hashHex = hashesToLoad[idx]!;
-        if (resident.imageTextures.has(hashHex) || record.inFlightImageHashes.has(hashHex)) {
+        if (resident.imageTextures.has(hashHex) || record._inFlightImageHashes.has(hashHex)) {
           continue;
         }
-        record.inFlightImageHashes.add(hashHex);
+        record._inFlightImageHashes.add(hashHex);
         try {
-          const blob = await client.fetchRasterImageBlob(record.docId!, hashHex, ac.signal);
-          if (this.disposed || ac.signal.aborted) return;
+          const blob = await client.fetchRasterImageBlob(record._docId!, hashHex, ac.signal);
+          if (this._disposed || ac.signal.aborted) return;
           if (typeof createImageBitmap === 'function') {
             const bitmap = await createImageBitmap(blob, {
               imageOrientation: 'flipY',
               premultiplyAlpha: 'none',
             });
-            if (this.disposed || ac.signal.aborted) {
+            if (this._disposed || ac.signal.aborted) {
               bitmap.close();
               return;
             }
-            this.renderer.uploadImageTexture(hashHex, bitmap, record.sceneKey);
+            this._renderer.uploadImageTexture(hashHex, bitmap, record._sceneKey);
             bitmap.close();
-            const participating = this.isSceneParticipatingInCompare(record.sceneKey);
-            if (this.activeSceneKey === record.sceneKey || participating) {
+            const participating = this._isSceneParticipatingInCompare(record._sceneKey);
+            if (this._activeSceneKey === record._sceneKey || participating) {
               this.scheduleRender();
-              if (this.compareMode === 'diff' && participating) {
-                this.scheduleHotspotRefresh();
+              if (this._compareMode === 'diff' && participating) {
+                this._scheduleHotspotRefresh();
               }
             }
           }
         } catch {
           // Transient raster load failures remain retryable on next switch/rebind.
         } finally {
-          record.inFlightImageHashes.delete(hashHex);
+          record._inFlightImageHashes.delete(hashHex);
         }
       }
     };
@@ -3638,88 +3638,88 @@ export class XCadViewer {
     searchUrlOrBuffer: string | ArrayBuffer,
     signal?: AbortSignal,
   ): Promise<SearchIndexSummary> {
-    this.assertActive();
+    this._assertActive();
     let buffer: ArrayBuffer;
     if (typeof searchUrlOrBuffer === 'string') {
-      if (!this.client) {
+      if (!this._client) {
         throw new Error('XCadClient is required to fetch search.xcf by URL');
       }
-      buffer = await this.client.fetchSearchXcf(searchUrlOrBuffer, signal);
+      buffer = await this._client.fetchSearchXcf(searchUrlOrBuffer, signal);
     } else {
       buffer = searchUrlOrBuffer;
     }
-    return this.workerBridge.mountSearchIndex(sceneKey, buffer);
+    return this._workerBridge.mountSearchIndex(sceneKey, buffer);
   }
 
   /** Executes 1:1 Unicode scalar case-folded full-text search in the shared Worker. */
   async searchText(
     query: string,
     options: TextSearchOptions = {},
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Promise<TextSearchMatch[]> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
-    if (record?.ensureSearchIndex && !this.workerBridge.hasSearchIndex(sceneKey)) {
-      await record.ensureSearchIndex();
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
+    if (record?._ensureSearchIndex && !this._workerBridge.hasSearchIndex(sceneKey)) {
+      await record._ensureSearchIndex();
     }
-    return this.workerBridge.searchText(sceneKey, query, options);
+    return this._workerBridge.searchText(sceneKey, query, options);
   }
 
-  getTileProgress(sceneKey = this.activeSceneKey): TileStreamProgress | null {
-    return this.sceneRecords.get(sceneKey)?.tileStreamer?.getProgress() ?? null;
+  getTileProgress(sceneKey = this._activeSceneKey): TileStreamProgress | null {
+    return this._sceneRecords.get(sceneKey)?._tileStreamer?.getProgress() ?? null;
   }
 
   /** Renders a thumbnail (`ImageBitmap`/`ImageData`) using the single shared `SharedGpuContext.fboThumb`. */
   async renderThumbnailToBitmap(
     width: number,
     height: number,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Promise<ThumbnailBitmapResult> {
-    this.assertActive();
-    const record = this.sceneRecords.get(sceneKey);
-    return this.renderer.renderThumbnailToBitmap(sceneKey, width, height, record?.extents);
+    this._assertActive();
+    const record = this._sceneRecords.get(sceneKey);
+    return this._renderer.renderThumbnailToBitmap(sceneKey, width, height, record?._extents);
   }
 
   /** Converts double-precision Layout-World WCS `(x, y)` to CSS screen pixels (`S-02`). */
   wcsToScreen(x: number, y: number): { x: number; y: number } {
-    const [sx, sy] = this.camera.worldToScreen(x, y);
+    const [sx, sy] = this._camera.worldToScreen(x, y);
     return { x: sx, y: sy };
   }
 
   /** Converts CSS screen pixels `(x, y)` to double-precision Layout-World WCS coordinates (`S-02`). */
   screenToWcs(x: number, y: number): { x: number; y: number } {
-    return this.camera.screenToWorld(x, y);
+    return this._camera.screenToWorld(x, y);
   }
 
   /** Returns the current zoom percentage relative to the fitted view (`100` = fit extents). */
   getZoomPercent(): number {
-    return this.camera.getZoomPercent();
+    return this._camera.getZoomPercent();
   }
 
   /** Sets the viewer zoom percentage relative to the fitted view (`S-02`). */
   setZoomPercent(percent: number): void {
-    this.assertActive();
+    this._assertActive();
     if (!Number.isFinite(percent) || percent <= 0) return;
-    this.cancelFlyAnimation();
-    this.camera.scale = Math.max(1e-7, this.camera.fitScale * (percent / 100));
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this._cancelFlyAnimation();
+    this._camera.scale = Math.max(1e-7, this._camera.fitScale * (percent / 100));
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
     this.renderNow();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
   /** Restores camera center & scale cleanly, firing `onCameraChange`, redrawing, and refreshing `TileStreamer`. */
   setCameraView(centerX: number, centerY: number, scale: number): void {
-    this.assertActive();
+    this._assertActive();
     if (!Number.isFinite(centerX) || !Number.isFinite(centerY) || !Number.isFinite(scale) || scale <= 0) {
       return;
     }
-    this.cancelFlyAnimation();
-    this.camera.centerX = centerX;
-    this.camera.centerY = centerY;
-    this.camera.scale = Math.min(1e7, Math.max(1e-7, scale));
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this._cancelFlyAnimation();
+    this._camera.centerX = centerX;
+    this._camera.centerY = centerY;
+    this._camera.scale = Math.min(1e7, Math.max(1e-7, scale));
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
     this.renderNow();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
   /**
@@ -3728,14 +3728,14 @@ export class XCadViewer {
    * can disable or bypass watermarking (`B-17`).
    */
   setWatermarkEnforced(enforced: boolean): WatermarkConfig {
-    this.assertActive();
-    this.watermarkEnforcedLock = Boolean(enforced);
-    this.watermarkConfig = resolveEffectiveWatermarkConfig(
-      { ...this.watermarkConfig, enforced: this.watermarkEnforcedLock },
-      this.watermarkEnforcedLock,
+    this._assertActive();
+    this._watermarkEnforcedLock = Boolean(enforced);
+    this._watermarkConfig = resolveEffectiveWatermarkConfig(
+      { ...this._watermarkConfig, enforced: this._watermarkEnforcedLock },
+      this._watermarkEnforcedLock,
     );
     const snapshot = this.getWatermark();
-    for (const cb of this.watermarkListeners) {
+    for (const cb of this._watermarkListeners) {
       cb(snapshot);
     }
     return snapshot;
@@ -3743,19 +3743,19 @@ export class XCadViewer {
 
   /** Returns whether dynamic watermarking is server/token-enforced and non-bypassable. */
   isWatermarkEnforced(): boolean {
-    return this.watermarkEnforcedLock;
+    return this._watermarkEnforcedLock;
   }
 
   /** Updates dynamic diagonal watermark parameters (honoring `watermarkEnforced` lock). */
   setWatermark(patch: Partial<WatermarkConfig>): WatermarkConfig {
-    this.assertActive();
+    this._assertActive();
     const { enforced: _ignoredClientEnforced, ...safePatch } = patch;
-    this.watermarkConfig = resolveEffectiveWatermarkConfig(
-      { ...this.watermarkConfig, ...safePatch, enforced: this.watermarkEnforcedLock },
-      this.watermarkEnforcedLock,
+    this._watermarkConfig = resolveEffectiveWatermarkConfig(
+      { ...this._watermarkConfig, ...safePatch, enforced: this._watermarkEnforcedLock },
+      this._watermarkEnforcedLock,
     );
     const snapshot = this.getWatermark();
-    for (const cb of this.watermarkListeners) {
+    for (const cb of this._watermarkListeners) {
       cb(snapshot);
     }
     return snapshot;
@@ -3764,23 +3764,23 @@ export class XCadViewer {
   /** Returns the effective normalized `B-17` watermark configuration. */
   getWatermark(): WatermarkConfig {
     return {
-      ...resolveEffectiveWatermarkConfig(this.watermarkConfig, this.watermarkEnforcedLock),
+      ...resolveEffectiveWatermarkConfig(this._watermarkConfig, this._watermarkEnforcedLock),
     };
   }
 
   /** Subscribes to watermark configuration updates. */
   onWatermarkChange(cb: (config: WatermarkConfig) => void): () => void {
-    this.watermarkListeners.add(cb);
-    return () => this.watermarkListeners.delete(cb);
+    this._watermarkListeners.add(cb);
+    return () => this._watermarkListeners.delete(cb);
   }
 
   /**
    * Strips client-supplied attribution/lock fields from caller watermark overrides whenever
    * `this.watermarkEnforcedLock` is active, preventing identity spoofing or bypass (`B-17`).
    */
-  private sanitizeWatermarkOverride(override: Partial<WatermarkConfig> | undefined): Partial<WatermarkConfig> {
+  private _sanitizeWatermarkOverride(override: Partial<WatermarkConfig> | undefined): Partial<WatermarkConfig> {
     if (!override) return {};
-    if (this.watermarkEnforcedLock) {
+    if (this._watermarkEnforcedLock) {
       const {
         enabled: _e,
         enforced: _ef,
@@ -3805,13 +3805,13 @@ export class XCadViewer {
   ): WatermarkRenderResult {
     const cssW = Math.max(
       1,
-      Math.round(overlayCanvas.clientWidth || this.camera.viewportWidth || overlayCanvas.width || 1),
+      Math.round(overlayCanvas.clientWidth || this._camera.viewportWidth || overlayCanvas.width || 1),
     );
     const cssH = Math.max(
       1,
-      Math.round(overlayCanvas.clientHeight || this.camera.viewportHeight || overlayCanvas.height || 1),
+      Math.round(overlayCanvas.clientHeight || this._camera.viewportHeight || overlayCanvas.height || 1),
     );
-    const dpr = Math.max(1, this.camera.dpr || 1);
+    const dpr = Math.max(1, this._camera.dpr || 1);
     const pxW = Math.max(1, Math.round(cssW * dpr));
     const pxH = Math.max(1, Math.round(cssH * dpr));
     if (overlayCanvas.width !== pxW) overlayCanvas.width = pxW;
@@ -3821,8 +3821,8 @@ export class XCadViewer {
     if (!ctx2d) {
       return {
         rendered: false,
-        effectiveEnabled: this.watermarkEnforcedLock || this.watermarkConfig.enabled,
-        enforced: this.watermarkEnforcedLock,
+        effectiveEnabled: this._watermarkEnforcedLock || this._watermarkConfig.enabled,
+        enforced: this._watermarkEnforcedLock,
         text: '',
         tileCount: 0,
         color: '',
@@ -3834,28 +3834,28 @@ export class XCadViewer {
     ctx2d.clearRect(0, 0, pxW, pxH);
     ctx2d.scale(dpr, dpr);
     try {
-      const safeOverride = this.sanitizeWatermarkOverride(override);
+      const safeOverride = this._sanitizeWatermarkOverride(override);
       return renderWatermarkGrid(
         ctx2d,
         cssW,
         cssH,
         {
-          ...this.watermarkConfig,
+          ...this._watermarkConfig,
           theme: this.getTheme(),
           ...safeOverride,
-          enforced: this.watermarkEnforcedLock,
+          enforced: this._watermarkEnforcedLock,
         },
-        this.watermarkEnforcedLock,
+        this._watermarkEnforcedLock,
       );
     } finally {
       ctx2d.restore();
     }
   }
 
-  private computeCaptureExtentsWcs(): [number, number, number, number] {
-    const activeRecord = this.sceneRecords.get(this.activeSceneKey);
+  private _computeCaptureExtentsWcs(): [number, number, number, number] {
+    const activeRecord = this._sceneRecords.get(this._activeSceneKey);
     const fallback: [number, number, number, number] = [
-      ...(activeRecord?.extents ?? this.sceneExtents),
+      ...(activeRecord?._extents ?? this._sceneExtents),
     ] as [number, number, number, number];
 
     const expandAlignedExtents = (
@@ -3886,21 +3886,21 @@ export class XCadViewer {
       return [minX, minY, maxX, maxY];
     };
 
-    if (this.compareMode === 'diff' && this.diffConfig) {
-      const baseRec = this.sceneRecords.get(this.diffConfig.baseSceneKey);
-      const targetRec = this.sceneRecords.get(this.diffConfig.targetSceneKey);
+    if (this._compareMode === 'diff' && this._diffConfig) {
+      const baseRec = this._sceneRecords.get(this._diffConfig.baseSceneKey);
+      const targetRec = this._sceneRecords.get(this._diffConfig.targetSceneKey);
       let acc: [number, number, number, number] | null = null;
-      if (baseRec) acc = expandAlignedExtents(acc, baseRec.extents, null);
-      if (targetRec) acc = expandAlignedExtents(acc, targetRec.extents, this.diffConfig.alignment);
+      if (baseRec) acc = expandAlignedExtents(acc, baseRec._extents, null);
+      if (targetRec) acc = expandAlignedExtents(acc, targetRec._extents, this._diffConfig.alignment);
       if (acc) return acc;
-    } else if (this.compareMode === 'overlay' && this.overlayConfig && this.overlayConfig.sheets.length > 0) {
+    } else if (this._compareMode === 'overlay' && this._overlayConfig && this._overlayConfig.sheets.length > 0) {
       let acc: [number, number, number, number] | null = null;
-      for (let i = 0; i < this.overlayConfig.sheets.length; i += 1) {
-        const sheet = this.overlayConfig.sheets[i]!;
+      for (let i = 0; i < this._overlayConfig.sheets.length; i += 1) {
+        const sheet = this._overlayConfig.sheets[i]!;
         if (!sheet.visible || sheet.opacity <= 0.001) continue;
-        const rec = this.sceneRecords.get(sheet.sceneKey);
+        const rec = this._sceneRecords.get(sheet.sceneKey);
         if (!rec) continue;
-        acc = expandAlignedExtents(acc, rec.extents, i === 0 ? null : sheet.alignment);
+        acc = expandAlignedExtents(acc, rec._extents, i === 0 ? null : sheet.alignment);
       }
       if (acc) return acc;
     }
@@ -3908,7 +3908,7 @@ export class XCadViewer {
     return fallback;
   }
 
-  private mapBboxWcsInverse(
+  private _mapBboxWcsInverse(
     bboxWcs: readonly [number, number, number, number],
     alignment: SheetAlignmentTransform,
   ): [number, number, number, number] {
@@ -3950,24 +3950,24 @@ export class XCadViewer {
   async captureViewport(
     options: CaptureViewerViewportOptions = {},
   ): Promise<CaptureViewportResult> {
-    this.assertActive();
-    const startSceneKey = this.activeSceneKey;
-    const startCompareMode = this.compareMode;
-    const startDiffCfg = this.diffConfig;
-    const startOverlayCfg = this.overlayConfig;
-    const logicalViewportWidth = this.camera.viewportWidth;
+    this._assertActive();
+    const startSceneKey = this._activeSceneKey;
+    const startCompareMode = this._compareMode;
+    const startDiffCfg = this._diffConfig;
+    const startOverlayCfg = this._overlayConfig;
+    const logicalViewportWidth = this._camera.viewportWidth;
 
     const scope = options.scope ?? 'current';
     const plotStyle = options.plotStyle ?? 'color';
     const paperThemeOverride: 'light' | undefined =
       options.paperThemeOverride ?? (plotStyle === 'monochrome' ? 'light' : undefined);
 
-    const maxCapDim = Math.min(4096, this.sharedContext.getMaxRenderbufferSize());
-    const baseW = Math.max(1, Math.round(logicalViewportWidth || this.canvas.width || 1280));
-    const baseH = Math.max(1, Math.round(this.camera.viewportHeight || this.canvas.height || 720));
+    const maxCapDim = Math.min(4096, this._sharedContext.getMaxRenderbufferSize());
+    const baseW = Math.max(1, Math.round(logicalViewportWidth || this._canvas.width || 1280));
+    const baseH = Math.max(1, Math.round(this._camera.viewportHeight || this._canvas.height || 720));
     let targetAspect = baseW / baseH;
 
-    const extentsWcs = scope === 'extents' ? this.computeCaptureExtentsWcs() : null;
+    const extentsWcs = scope === 'extents' ? this._computeCaptureExtentsWcs() : null;
     if (scope === 'window' && options.windowBboxWcs) {
       const [minX, minY, maxX, maxY] = options.windowBboxWcs;
       const spanX = Math.max(1e-6, Math.abs(maxX - minX));
@@ -4000,16 +4000,16 @@ export class XCadViewer {
       reqH = options.height;
       reqW = Math.max(1, Math.round(reqH * targetAspect));
     } else {
-      reqW = Math.max(baseW, Math.round(this.canvas.width || baseW));
+      reqW = Math.max(baseW, Math.round(this._canvas.width || baseW));
       reqH = Math.max(1, Math.round(reqW / targetAspect));
     }
 
-    const activeRecord = this.sceneRecords.get(startSceneKey);
+    const activeRecord = this._sceneRecords.get(startSceneKey);
     const capCam = new CadCamera();
-    capCam.originX = this.camera.originX;
-    capCam.originY = this.camera.originY;
-    capCam.centerX = this.camera.centerX;
-    capCam.centerY = this.camera.centerY;
+    capCam.originX = this._camera.originX;
+    capCam.originY = this._camera.originY;
+    capCam.centerX = this._camera.centerX;
+    capCam.centerY = this._camera.centerY;
 
     const clamped = resolveCaptureDimensions(reqW, reqH, maxCapDim);
     capCam.setViewport(clamped.width, clamped.height, 1);
@@ -4023,10 +4023,10 @@ export class XCadViewer {
       captureBboxWcs = options.windowBboxWcs;
     } else {
       const scaleX = clamped.width / Math.max(1, logicalViewportWidth);
-      const scaleY = clamped.height / Math.max(1, this.camera.viewportHeight);
-      capCam.scale = this.camera.scale * Math.min(scaleX, scaleY);
-      capCam.fitScale = this.camera.fitScale * Math.min(scaleX, scaleY);
-      capCam.rotationRad = this.camera.rotationRad;
+      const scaleY = clamped.height / Math.max(1, this._camera.viewportHeight);
+      capCam.scale = this._camera.scale * Math.min(scaleX, scaleY);
+      capCam.fitScale = this._camera.fitScale * Math.min(scaleX, scaleY);
+      capCam.rotationRad = this._camera.rotationRad;
       captureBboxWcs = capCam.getVisibleWorldBbox();
     }
 
@@ -4034,13 +4034,13 @@ export class XCadViewer {
     // For aligned/transformed secondary compare sheets, inverse-map captureBboxWcs into each sheet's native WCS.
     try {
       if (startCompareMode !== 'none') {
-        this.multiTileScheduler.updateCamera(capCam);
+        this._multiTileScheduler.updateCamera(capCam);
         const waitTargets: Array<{ sceneKey: string; bbox: readonly [number, number, number, number] }> = [];
         if (startCompareMode === 'diff' && startDiffCfg) {
           waitTargets.push({ sceneKey: startDiffCfg.baseSceneKey, bbox: captureBboxWcs });
           waitTargets.push({
             sceneKey: startDiffCfg.targetSceneKey,
-            bbox: this.mapBboxWcsInverse(captureBboxWcs, startDiffCfg.alignment),
+            bbox: this._mapBboxWcsInverse(captureBboxWcs, startDiffCfg.alignment),
           });
         } else if (startCompareMode === 'overlay' && startOverlayCfg) {
           for (let i = 0; i < startOverlayCfg.sheets.length; i += 1) {
@@ -4048,7 +4048,7 @@ export class XCadViewer {
             if (!sheet.visible || sheet.opacity <= 0.001) continue;
             waitTargets.push({
               sceneKey: sheet.sceneKey,
-              bbox: i === 0 ? captureBboxWcs : this.mapBboxWcsInverse(captureBboxWcs, sheet.alignment),
+              bbox: i === 0 ? captureBboxWcs : this._mapBboxWcsInverse(captureBboxWcs, sheet.alignment),
             });
           }
         }
@@ -4056,21 +4056,21 @@ export class XCadViewer {
           waitTargets.map((t) => this.waitForRegionTilesReady(t.bbox, 1500, t.sceneKey)),
         );
       } else {
-        activeRecord?.tileStreamer?.updateViewport(capCam);
+        activeRecord?._tileStreamer?.updateViewport(capCam);
         await this.waitForRegionTilesReady(captureBboxWcs, 1500, startSceneKey);
       }
     } finally {
-      if (!this.disposed) {
-        this.updateActiveTileStreamer();
+      if (!this._disposed) {
+        this._updateActiveTileStreamer();
       }
     }
 
     if (
-      this.disposed ||
-      this.activeSceneKey !== startSceneKey ||
-      this.compareMode !== startCompareMode ||
-      this.diffConfig !== startDiffCfg ||
-      this.overlayConfig !== startOverlayCfg
+      this._disposed ||
+      this._activeSceneKey !== startSceneKey ||
+      this._compareMode !== startCompareMode ||
+      this._diffConfig !== startDiffCfg ||
+      this._overlayConfig !== startOverlayCfg
     ) {
       throw new Error('Capture superseded by concurrent scene or compare state change');
     }
@@ -4089,7 +4089,7 @@ export class XCadViewer {
       }
     }
 
-    const rgba = this.renderer.captureToRgba(capCam, clamped.width, clamped.height, {
+    const rgba = this._renderer.captureToRgba(capCam, clamped.width, clamped.height, {
       sceneKey: startSceneKey,
       plotStyle,
       ...(paperThemeOverride ? { paperThemeOverride } : {}),
@@ -4136,18 +4136,18 @@ export class XCadViewer {
 
     let watermarkApplied = false;
     if (ctx2d) {
-      const safeWmOverride = this.sanitizeWatermarkOverride(options.watermark);
+      const safeWmOverride = this._sanitizeWatermarkOverride(options.watermark);
       const composed = composeCapturedImage(ctx2d, rgba, {
         includeMarkups: options.includeMarkups !== false,
         includeMeasurements: options.includeMeasurements !== false,
         includeWatermark:
-          this.watermarkEnforcedLock ||
-          Boolean(options.includeWatermark ?? this.watermarkConfig.enabled),
-        watermarkEnforced: this.watermarkEnforcedLock,
+          this._watermarkEnforcedLock ||
+          Boolean(options.includeWatermark ?? this._watermarkConfig.enabled),
+        watermarkEnforced: this._watermarkEnforcedLock,
         watermarkConfig: {
-          ...this.watermarkConfig,
+          ...this._watermarkConfig,
           ...safeWmOverride,
-          enforced: this.watermarkEnforcedLock,
+          enforced: this._watermarkEnforcedLock,
         },
         effectiveTheme,
         ...(options.drawMarkups
@@ -4174,29 +4174,29 @@ export class XCadViewer {
       watermarkApplied,
       options.mimeType ?? 'image/png',
       options.quality,
-      this.watermarkEnforcedLock,
+      this._watermarkEnforcedLock,
     );
   }
 
-  private updateActiveTileStreamer(): void {
-    if (this.compareMode !== 'none') {
-      this.multiTileScheduler.updateCamera(this.camera);
+  private _updateActiveTileStreamer(): void {
+    if (this._compareMode !== 'none') {
+      this._multiTileScheduler.updateCamera(this._camera);
       return;
     }
-    const record = this.sceneRecords.get(this.activeSceneKey);
-    record?.tileStreamer?.updateViewport(this.camera);
+    const record = this._sceneRecords.get(this._activeSceneKey);
+    record?._tileStreamer?.updateViewport(this._camera);
   }
 
   syncCanvasSize(): boolean {
     const rawDpr = typeof window !== 'undefined' ? Math.max(1, window.devicePixelRatio || 1) : 1;
-    const rect = this.canvas.getBoundingClientRect();
-    const cssW = Math.max(1, Math.round(rect.width || this.canvas.clientWidth || this.canvas.width || 640));
-    const cssH = Math.max(1, Math.round(rect.height || this.canvas.clientHeight || this.canvas.height || 480));
+    const rect = this._canvas.getBoundingClientRect();
+    const cssW = Math.max(1, Math.round(rect.width || this._canvas.clientWidth || this._canvas.width || 640));
+    const cssH = Math.max(1, Math.round(rect.height || this._canvas.clientHeight || this._canvas.height || 480));
 
     // Bound framebuffer DPR so native and compare mainFBO allocations never exceed resourcePool budget (e.g. 4K@2x + 4x MSAA).
-    const msaaMult = Math.max(1, this.sharedContext.getMaxSamples());
+    const msaaMult = Math.max(1, this._sharedContext.getMaxSamples());
     const bytesPerPx = 4 * (msaaMult * 2 + 1);
-    const maxFboBytes = Math.max(16 * 1024 * 1024, this.resourcePool.getBudgetBytes());
+    const maxFboBytes = Math.max(16 * 1024 * 1024, this._resourcePool.getBudgetBytes());
     const maxDprForBudget = Math.sqrt(maxFboBytes / Math.max(1, cssW * cssH * bytesPerPx));
     const dpr = Math.max(0.25, Math.min(rawDpr, maxDprForBudget));
 
@@ -4204,48 +4204,48 @@ export class XCadViewer {
     const pxH = Math.max(1, Math.round(cssH * dpr));
 
     const changed =
-      this.canvas.width !== pxW ||
-      this.canvas.height !== pxH ||
-      this.camera.viewportWidth !== cssW ||
-      this.camera.viewportHeight !== cssH ||
-      this.camera.dpr !== dpr;
+      this._canvas.width !== pxW ||
+      this._canvas.height !== pxH ||
+      this._camera.viewportWidth !== cssW ||
+      this._camera.viewportHeight !== cssH ||
+      this._camera.dpr !== dpr;
 
-    if (this.canvas.width !== pxW) this.canvas.width = pxW;
-    if (this.canvas.height !== pxH) this.canvas.height = pxH;
-    this.camera.setViewport(cssW, cssH, dpr);
+    if (this._canvas.width !== pxW) this._canvas.width = pxW;
+    if (this._canvas.height !== pxH) this._canvas.height = pxH;
+    this._camera.setViewport(cssW, cssH, dpr);
 
-    if (changed && this.compareMode !== 'none') {
-      const prevDpr = this.compareVramAssessment?.compareDprScale ?? null;
-      const prevWarn = this.compareVramAssessment?.warning ?? null;
-      if (this.compareMode === 'diff' && this.diffConfig) {
-        this.compareVramAssessment = this.assessCompareVram(
-          [this.diffConfig.baseSceneKey, this.diffConfig.targetSceneKey],
+    if (changed && this._compareMode !== 'none') {
+      const prevDpr = this._compareVramAssessment?.compareDprScale ?? null;
+      const prevWarn = this._compareVramAssessment?.warning ?? null;
+      if (this._compareMode === 'diff' && this._diffConfig) {
+        this._compareVramAssessment = this._assessCompareVram(
+          [this._diffConfig.baseSceneKey, this._diffConfig.targetSceneKey],
           true,
         );
-      } else if (this.compareMode === 'overlay' && this.overlayConfig) {
-        this.compareVramAssessment = this.assessCompareVram(
-          this.overlayConfig.sheets.map((s) => s.sceneKey),
+      } else if (this._compareMode === 'overlay' && this._overlayConfig) {
+        this._compareVramAssessment = this._assessCompareVram(
+          this._overlayConfig.sheets.map((s) => s.sceneKey),
           false,
         );
       }
-      if (this.compareVramAssessment && !this.compareVramAssessment.canAddSheet) {
-        this.exitCompareOverlay(this.compareVramAssessment);
+      if (this._compareVramAssessment && !this._compareVramAssessment.canAddSheet) {
+        this.exitCompareOverlay(this._compareVramAssessment);
       } else if (
-        this.compareVramAssessment &&
-        (this.compareVramAssessment.compareDprScale !== prevDpr ||
-          this.compareVramAssessment.warning !== prevWarn)
+        this._compareVramAssessment &&
+        (this._compareVramAssessment.compareDprScale !== prevDpr ||
+          this._compareVramAssessment.warning !== prevWarn)
       ) {
-        this.emitCompareOverlayState();
+        this._emitCompareOverlayState();
       }
     }
     return changed;
   }
 
   scheduleRender(): void {
-    if (this.disposed || this.rafId !== null) return;
+    if (this._disposed || this._rafId !== null) return;
     if (typeof requestAnimationFrame === 'function') {
-      this.rafId = requestAnimationFrame(() => {
-        this.rafId = null;
+      this._rafId = requestAnimationFrame(() => {
+        this._rafId = null;
         this.renderNow();
       });
     } else {
@@ -4254,151 +4254,151 @@ export class XCadViewer {
   }
 
   renderNow(): void {
-    if (this.disposed) return;
-    const dprScale = this.compareVramAssessment?.compareDprScale;
-    if (this.compareMode === 'diff' && this.diffConfig) {
-      this.renderer.renderDiffCompare(
-        this.camera,
-        this.canvas.width,
-        this.canvas.height,
-        this.diffConfig,
+    if (this._disposed) return;
+    const dprScale = this._compareVramAssessment?.compareDprScale;
+    if (this._compareMode === 'diff' && this._diffConfig) {
+      this._renderer.renderDiffCompare(
+        this._camera,
+        this._canvas.width,
+        this._canvas.height,
+        this._diffConfig,
         dprScale,
       );
       return;
     }
-    if (this.compareMode === 'overlay' && this.overlayConfig) {
-      this.renderer.renderMultiOverlay(
-        this.camera,
-        this.canvas.width,
-        this.canvas.height,
-        this.overlayConfig,
+    if (this._compareMode === 'overlay' && this._overlayConfig) {
+      this._renderer.renderMultiOverlay(
+        this._camera,
+        this._canvas.width,
+        this._canvas.height,
+        this._overlayConfig,
         dprScale,
       );
       return;
     }
-    this.renderer.render(this.camera, this.canvas.width, this.canvas.height);
+    this._renderer.render(this._camera, this._canvas.width, this._canvas.height);
   }
 
-  private getLocalPointer(ev: MouseEvent | PointerEvent): [number, number] {
-    const rect = this.canvas.getBoundingClientRect();
+  private _getLocalPointer(ev: MouseEvent | PointerEvent): [number, number] {
+    const rect = this._canvas.getBoundingClientRect();
     return [ev.clientX - rect.left, ev.clientY - rect.top];
   }
 
-  private handlePointerDown(ev: PointerEvent): void {
-    if (this.disposed) return;
+  private _handlePointerDown(ev: PointerEvent): void {
+    if (this._disposed) return;
     if (ev.button !== 0 && ev.button !== 1) return;
-    const requestedMode = ev.button === 1 ? 'pan' : this.tool;
-    if (requestedMode === 'pan' && !this.panEnabled) return;
-    if (requestedMode === 'zoom-window' && !this.zoomEnabled) return;
-    this.cancelFlyAnimation();
-    const [x, y] = this.getLocalPointer(ev);
-    this.dragging = true;
-    this.dragMode = requestedMode;
-    this.activePointerId = ev.pointerId;
-    this.dragStartX = x;
-    this.dragStartY = y;
-    this.lastPointerX = x;
-    this.lastPointerY = y;
+    const requestedMode = ev.button === 1 ? 'pan' : this._tool;
+    if (requestedMode === 'pan' && !this._panEnabled) return;
+    if (requestedMode === 'zoom-window' && !this._zoomEnabled) return;
+    this._cancelFlyAnimation();
+    const [x, y] = this._getLocalPointer(ev);
+    this._dragging = true;
+    this._dragMode = requestedMode;
+    this._activePointerId = ev.pointerId;
+    this._dragStartX = x;
+    this._dragStartY = y;
+    this._lastPointerX = x;
+    this._lastPointerY = y;
     try {
-      this.canvas.setPointerCapture(ev.pointerId);
+      this._canvas.setPointerCapture(ev.pointerId);
     } catch {
       // Ignore synthetic events without active pointer capture.
     }
   }
 
-  private handlePointerMove(ev: PointerEvent): void {
-    if (this.disposed) return;
-    const [x, y] = this.getLocalPointer(ev);
+  private _handlePointerMove(ev: PointerEvent): void {
+    if (this._disposed) return;
+    const [x, y] = this._getLocalPointer(ev);
 
-    if (!this.dragging) {
-      this.options.onPointerMove?.(this.camera.screenToWorld(x, y));
+    if (!this._dragging) {
+      this._options.onPointerMove?.(this._camera.screenToWorld(x, y));
       return;
     }
 
-    if (this.dragMode === 'zoom-window') {
-      this.options.onPointerMove?.(this.camera.screenToWorld(x, y));
+    if (this._dragMode === 'zoom-window') {
+      this._options.onPointerMove?.(this._camera.screenToWorld(x, y));
       const rect: ScreenRect = {
-        x: Math.min(this.dragStartX, x),
-        y: Math.min(this.dragStartY, y),
-        width: Math.abs(x - this.dragStartX),
-        height: Math.abs(y - this.dragStartY),
+        x: Math.min(this._dragStartX, x),
+        y: Math.min(this._dragStartY, y),
+        width: Math.abs(x - this._dragStartX),
+        height: Math.abs(y - this._dragStartY),
       };
-      this.options.onWindowZoomChange?.(rect);
+      this._options.onWindowZoomChange?.(rect);
       return;
     }
 
-    const dx = (x - this.lastPointerX) * this.panSpeed;
-    const dy = (y - this.lastPointerY) * this.panSpeed;
-    this.lastPointerX = x;
-    this.lastPointerY = y;
-    this.camera.panByScreenDelta(dx, dy);
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
-    this.options.onPointerMove?.(this.camera.screenToWorld(x, y));
+    const dx = (x - this._lastPointerX) * this._panSpeed;
+    const dy = (y - this._lastPointerY) * this._panSpeed;
+    this._lastPointerX = x;
+    this._lastPointerY = y;
+    this._camera.panByScreenDelta(dx, dy);
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
+    this._options.onPointerMove?.(this._camera.screenToWorld(x, y));
     this.scheduleRender();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
-  private releaseActivePointer(): void {
-    if (this.activePointerId !== null) {
+  private _releaseActivePointer(): void {
+    if (this._activePointerId !== null) {
       try {
-        this.canvas.releasePointerCapture(this.activePointerId);
+        this._canvas.releasePointerCapture(this._activePointerId);
       } catch {
         // Ignore if not captured.
       }
-      this.activePointerId = null;
+      this._activePointerId = null;
     }
   }
 
-  private handlePointerCancel(): void {
-    if (this.disposed || !this.dragging) return;
-    const mode = this.dragMode;
-    this.dragging = false;
-    this.dragMode = null;
-    this.releaseActivePointer();
+  private _handlePointerCancel(): void {
+    if (this._disposed || !this._dragging) return;
+    const mode = this._dragMode;
+    this._dragging = false;
+    this._dragMode = null;
+    this._releaseActivePointer();
     if (mode === 'zoom-window') {
-      this.options.onWindowZoomChange?.(null);
+      this._options.onWindowZoomChange?.(null);
     }
   }
 
-  private handlePointerUp(ev: PointerEvent): void {
-    if (this.disposed || !this.dragging) return;
-    const [x, y] = this.getLocalPointer(ev);
-    const mode = this.dragMode;
-    this.dragging = false;
-    this.dragMode = null;
-    this.releaseActivePointer();
+  private _handlePointerUp(ev: PointerEvent): void {
+    if (this._disposed || !this._dragging) return;
+    const [x, y] = this._getLocalPointer(ev);
+    const mode = this._dragMode;
+    this._dragging = false;
+    this._dragMode = null;
+    this._releaseActivePointer();
 
     if (mode === 'zoom-window') {
-      this.tool = 'pan';
-      this.options.onToolChange?.('pan');
-      this.options.onWindowZoomChange?.(null);
-      if (this.zoomEnabled && Math.abs(x - this.dragStartX) >= 6 && Math.abs(y - this.dragStartY) >= 6) {
-        this.camera.zoomToScreenWindow(this.dragStartX, this.dragStartY, x, y);
-        this.options.onCameraChange?.(this.camera.getZoomPercent());
+      this._tool = 'pan';
+      this._options.onToolChange?.('pan');
+      this._options.onWindowZoomChange?.(null);
+      if (this._zoomEnabled && Math.abs(x - this._dragStartX) >= 6 && Math.abs(y - this._dragStartY) >= 6) {
+        this._camera.zoomToScreenWindow(this._dragStartX, this._dragStartY, x, y);
+        this._options.onCameraChange?.(this._camera.getZoomPercent());
         this.renderNow();
-        this.updateActiveTileStreamer();
+        this._updateActiveTileStreamer();
       }
     }
   }
 
-  private handleWheel(ev: WheelEvent): void {
-    if (this.disposed) return;
-    if (!this.zoomEnabled) return;
+  private _handleWheel(ev: WheelEvent): void {
+    if (this._disposed) return;
+    if (!this._zoomEnabled) return;
     ev.preventDefault();
-    this.cancelFlyAnimation();
-    const [x, y] = this.getLocalPointer(ev);
-    const step = Math.pow(1.15, this.zoomSpeed);
+    this._cancelFlyAnimation();
+    const [x, y] = this._getLocalPointer(ev);
+    const step = Math.pow(1.15, this._zoomSpeed);
     const factor = ev.deltaY < 0 ? step : 1 / step;
-    this.camera.zoomAtScreenPoint(factor, x, y);
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
-    this.options.onPointerMove?.(this.camera.screenToWorld(x, y));
+    this._camera.zoomAtScreenPoint(factor, x, y);
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
+    this._options.onPointerMove?.(this._camera.screenToWorld(x, y));
     this.scheduleRender();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
   /** Returns the underlying WebGL2 canvas element (used by non-blocking problem snapshot cropping). */
   getCanvasElement(): HTMLCanvasElement {
-    return this.canvas;
+    return this._canvas;
   }
 
   /**
@@ -4409,14 +4409,14 @@ export class XCadViewer {
   async waitForRegionTilesReady(
     bboxWcs: readonly [number, number, number, number],
     maxWaitMs = 300,
-    sceneKey = this.activeSceneKey,
+    sceneKey = this._activeSceneKey,
   ): Promise<boolean> {
-    if (this.disposed) return false;
-    const record = this.sceneRecords.get(sceneKey);
+    if (this._disposed) return false;
+    const record = this._sceneRecords.get(sceneKey);
     if (
       !record ||
-      record.summary.mode !== XCF_MODE_PROGRESSIVE_LOD0 ||
-      !record.tileStreamer
+      record._summary.mode !== XCF_MODE_PROGRESSIVE_LOD0 ||
+      !record._tileStreamer
     ) {
       return true;
     }
@@ -4425,8 +4425,8 @@ export class XCadViewer {
     const spanY = Math.max(1e-6, Math.abs(bboxWcs[3] - bboxWcs[1]));
     const padX = spanX * 0.35;
     const padY = spanY * 0.35;
-    const ox = record.summary.head.originF64[0];
-    const oy = record.summary.head.originF64[1];
+    const ox = record._summary.head.originF64[0];
+    const oy = record._summary.head.originF64[1];
     const expandedRte: [number, number, number, number] = [
       Math.min(bboxWcs[0], bboxWcs[2]) - padX - ox,
       Math.min(bboxWcs[1], bboxWcs[3]) - padY - oy,
@@ -4434,16 +4434,16 @@ export class XCadViewer {
       Math.max(bboxWcs[1], bboxWcs[3]) + padY - oy,
     ];
 
-    if (!record.tileStreamer.hasPendingOrInFlightTilesIntersectingRte(expandedRte)) {
+    if (!record._tileStreamer.hasPendingOrInFlightTilesIntersectingRte(expandedRte)) {
       return true;
     }
 
     const deadline = Date.now() + Math.max(0, maxWaitMs);
-    while (!this.disposed && Date.now() < deadline) {
-      const current = this.sceneRecords.get(sceneKey);
+    while (!this._disposed && Date.now() < deadline) {
+      const current = this._sceneRecords.get(sceneKey);
       if (
-        !current?.tileStreamer ||
-        !current.tileStreamer.hasPendingOrInFlightTilesIntersectingRte(expandedRte)
+        !current?._tileStreamer ||
+        !current._tileStreamer.hasPendingOrInFlightTilesIntersectingRte(expandedRte)
       ) {
         return true;
       }
@@ -4451,98 +4451,98 @@ export class XCadViewer {
       await new Promise((resolve) => setTimeout(resolve, stepMs));
     }
 
-    const finalRecord = this.sceneRecords.get(sceneKey);
-    return !finalRecord?.tileStreamer?.hasPendingOrInFlightTilesIntersectingRte(expandedRte);
+    const finalRecord = this._sceneRecords.get(sceneKey);
+    return !finalRecord?._tileStreamer?.hasPendingOrInFlightTilesIntersectingRte(expandedRte);
   }
 
   /** Releases all WebGL2 handles, DOM listeners, ResizeObserver, rAF, TileStreamers, and owned Worker/Context. */
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this._disposed) return;
+    this._disposed = true;
 
-    this.cancelHotspotPoll();
-    this.syncComparePinnedScenes([]);
-    this.multiTileScheduler.dispose();
-    this.compareMode = 'none';
-    this.diffConfig = null;
-    this.overlayConfig = null;
-    this.diffHotspots = [];
-    this.compareVramAssessment = null;
+    this._cancelHotspotPoll();
+    this._syncComparePinnedScenes([]);
+    this._multiTileScheduler.dispose();
+    this._compareMode = 'none';
+    this._diffConfig = null;
+    this._overlayConfig = null;
+    this._diffHotspots = [];
+    this._compareVramAssessment = null;
 
-    this.cancelFlyAnimation();
-    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(this.rafId);
-      this.rafId = null;
+    this._cancelFlyAnimation();
+    if (this._rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
     }
 
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
+    this._resizeObserver?.disconnect();
+    this._resizeObserver = null;
 
-    this.unsubscribeContextLost?.();
-    this.unsubscribeContextLost = null;
-    this.unsubscribeContextRestored?.();
-    this.unsubscribeContextRestored = null;
-    this.unsubscribePoolEvicted?.();
-    this.unsubscribePoolEvicted = null;
+    this._unsubscribeContextLost?.();
+    this._unsubscribeContextLost = null;
+    this._unsubscribeContextRestored?.();
+    this._unsubscribeContextRestored = null;
+    this._unsubscribePoolEvicted?.();
+    this._unsubscribePoolEvicted = null;
 
-    this.canvas.removeEventListener('pointerdown', this.onPointerDownBound);
-    this.canvas.removeEventListener('pointermove', this.onPointerMoveBound);
-    this.canvas.removeEventListener('pointerup', this.onPointerUpBound);
-    this.canvas.removeEventListener('pointercancel', this.onPointerCancelBound);
-    this.canvas.removeEventListener('wheel', this.onWheelBound);
-    this.canvas.removeEventListener('dblclick', this.onDblClickBound);
+    this._canvas.removeEventListener('pointerdown', this._onPointerDownBound);
+    this._canvas.removeEventListener('pointermove', this._onPointerMoveBound);
+    this._canvas.removeEventListener('pointerup', this._onPointerUpBound);
+    this._canvas.removeEventListener('pointercancel', this._onPointerCancelBound);
+    this._canvas.removeEventListener('wheel', this._onWheelBound);
+    this._canvas.removeEventListener('dblclick', this._onDblClickBound);
 
-    for (const record of this.sceneRecords.values()) {
-      this.clearRecordUpgradeTimer(record);
-      this.disposeRecordSnap(record, true);
-      record.tileStreamer?.dispose();
-      record.rasterAbort?.abort();
-      record.streamCleanup?.();
-      record.streamCleanup = null;
-      record.inlineRasters = [];
+    for (const record of this._sceneRecords.values()) {
+      this._clearRecordUpgradeTimer(record);
+      this._disposeRecordSnap(record, true);
+      record._tileStreamer?.dispose();
+      record._rasterAbort?.abort();
+      record._streamCleanup?.();
+      record._streamCleanup = null;
+      record._inlineRasters = [];
     }
-    this.sceneRecords.clear();
-    this.watermarkListeners.clear();
+    this._sceneRecords.clear();
+    this._watermarkListeners.clear();
 
-    this.renderer.setOnGlyphAtlasInvalidated(null);
-    this.renderer.dispose();
-    if (this.ownsResourcePool) {
-      this.resourcePool.dispose();
+    this._renderer.setOnGlyphAtlasInvalidated(null);
+    this._renderer.dispose();
+    if (this._ownsResourcePool) {
+      this._resourcePool.dispose();
     }
-    if (this.ownsSharedContext) {
-      this.sharedContext.dispose();
+    if (this._ownsSharedContext) {
+      this._sharedContext.dispose();
     }
-    if (this.ownsWorkerBridge) {
-      this.workerBridge.dispose();
+    if (this._ownsWorkerBridge) {
+      this._workerBridge.dispose();
     }
-    void this.gl;
+    void this._gl;
     void makeSceneKey;
   }
 
   /** Registers a dynamic WebFont CSS family for a canonical CAD font family and requests a redraw. */
   registerWebFontFamily(canonicalName: string, cssFamily: string): void {
-    if (this.disposed) return;
-    this.renderer.registerWebFontFamily(canonicalName, cssFamily);
+    if (this._disposed) return;
+    this._renderer.registerWebFontFamily(canonicalName, cssFamily);
     this.scheduleRender();
   }
 
   /** Sets 2D view rotation angle in radians (CCW in CAD world space) and redraws immediately. */
   setViewRotationRad(rad: number): void {
-    if (this.disposed) return;
+    if (this._disposed) return;
     const next = Number.isFinite(rad) ? rad : 0;
-    this.viewRotationRad = next;
-    this.camera.setRotationRad(next);
-    for (const record of this.sceneRecords.values()) {
-      record.camera.setRotationRad(next);
+    this._viewRotationRad = next;
+    this._camera.setRotationRad(next);
+    for (const record of this._sceneRecords.values()) {
+      record._camera.setRotationRad(next);
     }
-    this.options.onCameraChange?.(this.camera.getZoomPercent());
+    this._options.onCameraChange?.(this._camera.getZoomPercent());
     this.scheduleRender();
-    this.updateActiveTileStreamer();
+    this._updateActiveTileStreamer();
   }
 
   /** Returns current 2D view rotation angle in radians. */
   getViewRotationRad(): number {
-    return this.viewRotationRad;
+    return this._viewRotationRad;
   }
 
   /** Alias for `dispose()`. */

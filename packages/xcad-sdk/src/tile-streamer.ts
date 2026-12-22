@@ -13,47 +13,47 @@ export const MAX_TILE_CONCURRENCY = 4;
 export const MAX_GLOBAL_TILE_CONCURRENCY = 6;
 
 export class GlobalTileConcurrencyLimiter {
-  private readonly maxConcurrency: number;
-  private activeCount = 0;
-  private readonly waiters = new Set<() => void>();
+  private readonly _maxConcurrency: number;
+  private _activeCount = 0;
+  private readonly _waiters = new Set<() => void>();
 
   constructor(maxConcurrency = MAX_GLOBAL_TILE_CONCURRENCY) {
-    this.maxConcurrency = Math.max(1, maxConcurrency);
+    this._maxConcurrency = Math.max(1, maxConcurrency);
   }
 
   getActiveCount(): number {
-    return this.activeCount;
+    return this._activeCount;
   }
 
   getMaxConcurrency(): number {
-    return this.maxConcurrency;
+    return this._maxConcurrency;
   }
 
   tryAcquire(onSlotAvailable: () => void): boolean {
-    if (this.activeCount < this.maxConcurrency) {
-      this.activeCount += 1;
+    if (this._activeCount < this._maxConcurrency) {
+      this._activeCount += 1;
       return true;
     }
-    this.waiters.add(onSlotAvailable);
+    this._waiters.add(onSlotAvailable);
     return false;
   }
 
   /** Accounts for already-in-flight fetches adopted when a streamer attaches to this limiter. */
   chargeInFlight(count = 1): void {
     const safe = Math.max(0, Math.floor(count));
-    this.activeCount += safe;
+    this._activeCount += safe;
   }
 
   release(): void {
-    if (this.activeCount > 0) {
-      this.activeCount -= 1;
+    if (this._activeCount > 0) {
+      this._activeCount -= 1;
     }
-    if (this.activeCount < this.maxConcurrency && this.waiters.size > 0) {
-      const nextWaiters = Array.from(this.waiters);
-      this.waiters.clear();
+    if (this._activeCount < this._maxConcurrency && this._waiters.size > 0) {
+      const nextWaiters = Array.from(this._waiters);
+      this._waiters.clear();
       for (const wake of nextWaiters) {
-        if (this.activeCount >= this.maxConcurrency) {
-          this.waiters.add(wake);
+        if (this._activeCount >= this._maxConcurrency) {
+          this._waiters.add(wake);
         } else {
           wake();
         }
@@ -62,7 +62,7 @@ export class GlobalTileConcurrencyLimiter {
   }
 
   removeWaiter(onSlotAvailable: () => void): void {
-    this.waiters.delete(onSlotAvailable);
+    this._waiters.delete(onSlotAvailable);
   }
 }
 
@@ -148,84 +148,84 @@ function distSqToTileCenter(
  * - Delegates `origin_f64` + `checksum_xxh3` verification to `SharedXcfWorkerBridge.mountTile`
  */
 export class TileStreamer {
-  private readonly sceneKey: string;
-  private readonly tilesById = new Map<number, TileStreamDescriptor>();
-  private readonly client: TileFetchClientLike;
-  private readonly workerBridge: Pick<SharedXcfWorkerBridge, 'mountTile'>;
-  private readonly concurrency: number;
-  private readonly onTileReady: (tileId: number, indexedTile: XcfIndexedPayload) => void;
-  private readonly onTileError: ((tileId: number, err: Error) => void) | null;
-  private readonly onProgress: ((progress: TileStreamProgress) => void) | null;
+  private readonly _sceneKey: string;
+  private readonly _tilesById = new Map<number, TileStreamDescriptor>();
+  private readonly _client: TileFetchClientLike;
+  private readonly _workerBridge: Pick<SharedXcfWorkerBridge, 'mountTile'>;
+  private readonly _concurrency: number;
+  private readonly _onTileReady: (tileId: number, indexedTile: XcfIndexedPayload) => void;
+  private readonly _onTileError: ((tileId: number, err: Error) => void) | null;
+  private readonly _onProgress: ((progress: TileStreamProgress) => void) | null;
 
-  private readonly mountedTileIds = new Set<number>();
-  private readonly inFlight = new Map<number, AbortController>();
-  private readonly inFlightLimiters = new Map<AbortController, GlobalTileConcurrencyLimiter | null>();
-  private pendingQueue: TileStreamDescriptor[] = [];
-  private globalLimiter: GlobalTileConcurrencyLimiter | null;
-  private readonly onGlobalSlotAvailableBound: () => void;
-  private disposed = false;
+  private readonly _mountedTileIds = new Set<number>();
+  private readonly _inFlight = new Map<number, AbortController>();
+  private readonly _inFlightLimiters = new Map<AbortController, GlobalTileConcurrencyLimiter | null>();
+  private _pendingQueue: TileStreamDescriptor[] = [];
+  private _globalLimiter: GlobalTileConcurrencyLimiter | null;
+  private readonly _onGlobalSlotAvailableBound: () => void;
+  private _disposed = false;
 
   constructor(options: TileStreamerOptions) {
-    this.sceneKey = options.sceneKey;
-    this.client = options.client;
-    this.workerBridge = options.workerBridge;
-    this.concurrency = Math.max(1, options.concurrency ?? MAX_TILE_CONCURRENCY);
-    this.globalLimiter = options.globalLimiter ?? null;
-    this.onTileReady = options.onTileReady;
-    this.onTileError = options.onTileError ?? null;
-    this.onProgress = options.onProgress ?? null;
-    this.onGlobalSlotAvailableBound = () => {
-      this.pumpQueue();
+    this._sceneKey = options.sceneKey;
+    this._client = options.client;
+    this._workerBridge = options.workerBridge;
+    this._concurrency = Math.max(1, options.concurrency ?? MAX_TILE_CONCURRENCY);
+    this._globalLimiter = options.globalLimiter ?? null;
+    this._onTileReady = options.onTileReady;
+    this._onTileError = options.onTileError ?? null;
+    this._onProgress = options.onProgress ?? null;
+    this._onGlobalSlotAvailableBound = () => {
+      this._pumpQueue();
     };
     for (const tile of options.tiles) {
-      this.tilesById.set(tile.tileId, tile);
+      this._tilesById.set(tile.tileId, tile);
     }
   }
 
   setGlobalLimiter(limiter: GlobalTileConcurrencyLimiter | null): void {
-    if (this.globalLimiter === limiter) return;
-    this.globalLimiter?.removeWaiter(this.onGlobalSlotAvailableBound);
-    this.globalLimiter = limiter;
-    if (this.inFlight.size > 0) {
-      for (const ac of this.inFlight.values()) {
-        const owner = this.inFlightLimiters.get(ac) ?? null;
+    if (this._globalLimiter === limiter) return;
+    this._globalLimiter?.removeWaiter(this._onGlobalSlotAvailableBound);
+    this._globalLimiter = limiter;
+    if (this._inFlight.size > 0) {
+      for (const ac of this._inFlight.values()) {
+        const owner = this._inFlightLimiters.get(ac) ?? null;
         if (owner !== limiter) {
           owner?.release();
           if (limiter) {
             limiter.chargeInFlight(1);
           }
-          this.inFlightLimiters.set(ac, limiter);
+          this._inFlightLimiters.set(ac, limiter);
         }
       }
     }
-    if (!this.disposed && this.pendingQueue.length > 0) {
-      this.pumpQueue();
+    if (!this._disposed && this._pendingQueue.length > 0) {
+      this._pumpQueue();
     }
   }
 
   isSyncing(): boolean {
-    return this.inFlight.size > 0 || this.pendingQueue.length > 0;
+    return this._inFlight.size > 0 || this._pendingQueue.length > 0;
   }
 
   getProgress(): TileStreamProgress {
     return {
-      totalTiles: this.tilesById.size,
-      mountedTiles: this.mountedTileIds.size,
-      inFlightTiles: this.inFlight.size,
-      pendingTiles: this.pendingQueue.length,
+      totalTiles: this._tilesById.size,
+      mountedTiles: this._mountedTileIds.size,
+      inFlightTiles: this._inFlight.size,
+      pendingTiles: this._pendingQueue.length,
     };
   }
 
   getMountedTileIds(): number[] {
-    return Array.from(this.mountedTileIds);
+    return Array.from(this._mountedTileIds);
   }
 
   getInFlightTileIds(): number[] {
-    return Array.from(this.inFlight.keys());
+    return Array.from(this._inFlight.keys());
   }
 
   markTileMounted(tileId: number): void {
-    this.mountedTileIds.add(tileId);
+    this._mountedTileIds.add(tileId);
   }
 
   /**
@@ -236,15 +236,15 @@ export class TileStreamer {
   hasPendingOrInFlightTilesIntersectingRte(
     bboxRte: readonly [number, number, number, number],
   ): boolean {
-    if (this.disposed || this.tilesById.size === 0) return false;
-    for (const tileId of this.inFlight.keys()) {
-      const desc = this.tilesById.get(tileId);
-      if (desc && !this.mountedTileIds.has(tileId) && rectsIntersect(desc.bboxRte, bboxRte)) {
+    if (this._disposed || this._tilesById.size === 0) return false;
+    for (const tileId of this._inFlight.keys()) {
+      const desc = this._tilesById.get(tileId);
+      if (desc && !this._mountedTileIds.has(tileId) && rectsIntersect(desc.bboxRte, bboxRte)) {
         return true;
       }
     }
-    for (const desc of this.pendingQueue) {
-      if (!this.mountedTileIds.has(desc.tileId) && rectsIntersect(desc.bboxRte, bboxRte)) {
+    for (const desc of this._pendingQueue) {
+      if (!this._mountedTileIds.has(desc.tileId) && rectsIntersect(desc.bboxRte, bboxRte)) {
         return true;
       }
     }
@@ -256,7 +256,7 @@ export class TileStreamer {
    * and enqueues visible unmounted tiles ordered by distance to camera center.
    */
   updateViewport(camera: CadCamera): void {
-    if (this.disposed || this.tilesById.size === 0) return;
+    if (this._disposed || this._tilesById.size === 0) return;
 
     const [minX, minY, maxX, maxY] = camera.getVisibleWorldBbox();
     const viewRte: [number, number, number, number] = [
@@ -278,7 +278,7 @@ export class TileStreamer {
     viewRte: readonly [number, number, number, number],
     options: { prefetchOffscreen?: boolean } = {},
   ): void {
-    if (this.disposed || this.tilesById.size === 0) return;
+    if (this._disposed || this._tilesById.size === 0) return;
 
     const prefetchOffscreen = Boolean(options.prefetchOffscreen);
     const cxRte = (viewRte[0] + viewRte[2]) * 0.5;
@@ -286,11 +286,11 @@ export class TileStreamer {
 
     // 1. Abort any in-flight tile whose bbox no longer intersects the visible viewport (unless prefetching full extent).
     if (!prefetchOffscreen) {
-      for (const [tileId, controller] of Array.from(this.inFlight.entries())) {
-        const desc = this.tilesById.get(tileId);
+      for (const [tileId, controller] of Array.from(this._inFlight.entries())) {
+        const desc = this._tilesById.get(tileId);
         if (!desc || !rectsIntersect(desc.bboxRte, viewRte)) {
           controller.abort();
-          this.inFlight.delete(tileId);
+          this._inFlight.delete(tileId);
         }
       }
     }
@@ -298,9 +298,9 @@ export class TileStreamer {
     // 2. Gather visible unmounted & non-in-flight tiles first, followed by optional lower-priority offscreen tiles.
     const visibleCandidates: Array<{ desc: TileStreamDescriptor; distSq: number }> = [];
     const offscreenCandidates: Array<{ desc: TileStreamDescriptor; distSq: number }> = [];
-    for (const desc of this.tilesById.values()) {
-      if (this.mountedTileIds.has(desc.tileId)) continue;
-      if (this.inFlight.has(desc.tileId)) continue;
+    for (const desc of this._tilesById.values()) {
+      if (this._mountedTileIds.has(desc.tileId)) continue;
+      if (this._inFlight.has(desc.tileId)) continue;
       const distSq = distSqToTileCenter(cxRte, cyRte, desc.bboxRte);
       if (rectsIntersect(desc.bboxRte, viewRte)) {
         visibleCandidates.push({ desc, distSq });
@@ -316,73 +316,73 @@ export class TileStreamer {
     visibleCandidates.sort(byDistThenHilbert);
     offscreenCandidates.sort(byDistThenHilbert);
 
-    this.pendingQueue = [
+    this._pendingQueue = [
       ...visibleCandidates.map((c) => c.desc),
       ...offscreenCandidates.map((c) => c.desc),
     ];
-    this.pumpQueue();
-    this.emitProgress();
+    this._pumpQueue();
+    this._emitProgress();
   }
 
-  private emitProgress(): void {
-    this.onProgress?.(this.getProgress());
+  private _emitProgress(): void {
+    this._onProgress?.(this.getProgress());
   }
 
-  private pumpQueue(): void {
-    if (this.disposed) return;
-    while (this.inFlight.size < this.concurrency && this.pendingQueue.length > 0) {
-      const next = this.pendingQueue[0]!;
-      if (this.mountedTileIds.has(next.tileId) || this.inFlight.has(next.tileId)) {
-        this.pendingQueue.shift();
+  private _pumpQueue(): void {
+    if (this._disposed) return;
+    while (this._inFlight.size < this._concurrency && this._pendingQueue.length > 0) {
+      const next = this._pendingQueue[0]!;
+      if (this._mountedTileIds.has(next.tileId) || this._inFlight.has(next.tileId)) {
+        this._pendingQueue.shift();
         continue;
       }
-      const limiter = this.globalLimiter;
-      if (limiter && !limiter.tryAcquire(this.onGlobalSlotAvailableBound)) {
+      const limiter = this._globalLimiter;
+      if (limiter && !limiter.tryAcquire(this._onGlobalSlotAvailableBound)) {
         break;
       }
-      this.pendingQueue.shift();
-      this.startTileFetch(next, limiter);
+      this._pendingQueue.shift();
+      this._startTileFetch(next, limiter);
     }
   }
 
-  private startTileFetch(
+  private _startTileFetch(
     desc: TileStreamDescriptor,
     acquiredLimiter: GlobalTileConcurrencyLimiter | null,
   ): void {
     const ac = new AbortController();
-    this.inFlight.set(desc.tileId, ac);
-    this.inFlightLimiters.set(ac, acquiredLimiter);
+    this._inFlight.set(desc.tileId, ac);
+    this._inFlightLimiters.set(ac, acquiredLimiter);
 
     void (async () => {
       try {
-        const rawBuf = await this.client.fetchTileXcf(desc.tileUrl, ac.signal);
-        if (this.disposed || ac.signal.aborted) return;
-        const indexed = await this.workerBridge.mountTile(
-          this.sceneKey,
+        const rawBuf = await this._client.fetchTileXcf(desc.tileUrl, ac.signal);
+        if (this._disposed || ac.signal.aborted) return;
+        const indexed = await this._workerBridge.mountTile(
+          this._sceneKey,
           desc.tileId,
           rawBuf,
           desc.etagXxh3Hex,
         );
-        if (this.disposed || ac.signal.aborted) return;
-        this.onTileReady(desc.tileId, indexed);
-        this.mountedTileIds.add(desc.tileId);
+        if (this._disposed || ac.signal.aborted) return;
+        this._onTileReady(desc.tileId, indexed);
+        this._mountedTileIds.add(desc.tileId);
       } catch (err) {
         const isAbort =
           ac.signal.aborted ||
           (err instanceof Error && err.name === 'AbortError');
-        if (!isAbort && !this.disposed) {
-          this.onTileError?.(desc.tileId, err instanceof Error ? err : new Error(String(err)));
+        if (!isAbort && !this._disposed) {
+          this._onTileError?.(desc.tileId, err instanceof Error ? err : new Error(String(err)));
         }
       } finally {
-        if (this.inFlight.get(desc.tileId) === ac) {
-          this.inFlight.delete(desc.tileId);
+        if (this._inFlight.get(desc.tileId) === ac) {
+          this._inFlight.delete(desc.tileId);
         }
-        const ownerLimiter = this.inFlightLimiters.get(ac) ?? null;
-        this.inFlightLimiters.delete(ac);
+        const ownerLimiter = this._inFlightLimiters.get(ac) ?? null;
+        this._inFlightLimiters.delete(ac);
         ownerLimiter?.release();
-        if (!this.disposed) {
-          this.pumpQueue();
-          this.emitProgress();
+        if (!this._disposed) {
+          this._pumpQueue();
+          this._emitProgress();
         }
       }
     })();
@@ -391,26 +391,26 @@ export class TileStreamer {
   /** Suspends active background streaming (aborts in-flight fetches & clears pending queue while keeping mounted tiles). */
   suspend(): void {
     this.cancelAll();
-    if (!this.disposed) {
-      this.emitProgress();
+    if (!this._disposed) {
+      this._emitProgress();
     }
   }
 
   cancelAll(): void {
-    this.globalLimiter?.removeWaiter(this.onGlobalSlotAvailableBound);
-    for (const ac of this.inFlight.values()) {
+    this._globalLimiter?.removeWaiter(this._onGlobalSlotAvailableBound);
+    for (const ac of this._inFlight.values()) {
       ac.abort();
     }
-    this.inFlight.clear();
-    this.pendingQueue = [];
+    this._inFlight.clear();
+    this._pendingQueue = [];
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this._disposed) return;
+    this._disposed = true;
     this.cancelAll();
-    this.globalLimiter = null;
-    this.mountedTileIds.clear();
+    this._globalLimiter = null;
+    this._mountedTileIds.clear();
   }
 }
 
@@ -434,39 +434,39 @@ export interface MultiSceneTileSchedulerOptions {
  * - Tracks aggregate `tilesSyncing` state and emits transitions for automatic hotspot refresh
  */
 export class MultiSceneTileScheduler {
-  private readonly limiter: GlobalTileConcurrencyLimiter;
-  private readonly onSyncStateChange: ((tilesSyncing: boolean) => void) | null;
-  private targets: MultiSceneSheetStreamTarget[] = [];
-  private tilesSyncing = false;
-  private disposed = false;
+  private readonly _limiter: GlobalTileConcurrencyLimiter;
+  private readonly _onSyncStateChange: ((tilesSyncing: boolean) => void) | null;
+  private _targets: MultiSceneSheetStreamTarget[] = [];
+  private _tilesSyncing = false;
+  private _disposed = false;
 
   constructor(options: MultiSceneTileSchedulerOptions = {}) {
-    this.limiter = new GlobalTileConcurrencyLimiter(
+    this._limiter = new GlobalTileConcurrencyLimiter(
       options.maxGlobalConcurrency ?? MAX_GLOBAL_TILE_CONCURRENCY,
     );
-    this.onSyncStateChange = options.onSyncStateChange ?? null;
+    this._onSyncStateChange = options.onSyncStateChange ?? null;
   }
 
   getActiveSceneKeys(): string[] {
-    return this.targets.map((t) => t.sceneKey);
+    return this._targets.map((t) => t.sceneKey);
   }
 
   isTilesSyncing(): boolean {
-    return this.tilesSyncing;
+    return this._tilesSyncing;
   }
 
   setActiveSheets(sheets: readonly MultiSceneSheetStreamTarget[]): void {
-    if (this.disposed) return;
+    if (this._disposed) return;
     const nextStreamers = new Set<TileStreamer>();
     for (const s of sheets) {
       if (s.streamer) nextStreamers.add(s.streamer);
     }
-    for (const prev of this.targets) {
+    for (const prev of this._targets) {
       if (prev.streamer && !nextStreamers.has(prev.streamer)) {
         prev.streamer.setGlobalLimiter(null);
       }
     }
-    this.targets = sheets.map((s) => ({
+    this._targets = sheets.map((s) => ({
       sceneKey: s.sceneKey,
       streamer: s.streamer,
       originF64: [s.originF64[0], s.originF64[1]],
@@ -477,15 +477,15 @@ export class MultiSceneTileScheduler {
       },
       ...(s.prefetchOffscreen ? { prefetchOffscreen: true } : {}),
     }));
-    for (const s of this.targets) {
-      s.streamer?.setGlobalLimiter(this.limiter);
+    for (const s of this._targets) {
+      s.streamer?.setGlobalLimiter(this._limiter);
     }
-    this.recomputeSyncState();
+    this._recomputeSyncState();
   }
 
   updateCamera(baseCamera: CadCamera): void {
-    if (this.disposed) return;
-    for (const target of this.targets) {
+    if (this._disposed) return;
+    for (const target of this._targets) {
       if (!target.streamer) continue;
       const rect = mapCameraViewportToSheetRteRect(
         baseCamera,
@@ -496,39 +496,39 @@ export class MultiSceneTileScheduler {
         ...(target.prefetchOffscreen ? { prefetchOffscreen: true } : {}),
       });
     }
-    this.recomputeSyncState();
+    this._recomputeSyncState();
   }
 
   notifyStreamerProgress(): void {
-    if (this.disposed) return;
-    this.recomputeSyncState();
+    if (this._disposed) return;
+    this._recomputeSyncState();
   }
 
-  private recomputeSyncState(): void {
+  private _recomputeSyncState(): void {
     let syncing = false;
-    for (const t of this.targets) {
+    for (const t of this._targets) {
       if (t.streamer?.isSyncing()) {
         syncing = true;
         break;
       }
     }
-    if (syncing !== this.tilesSyncing) {
-      this.tilesSyncing = syncing;
-      this.onSyncStateChange?.(syncing);
+    if (syncing !== this._tilesSyncing) {
+      this._tilesSyncing = syncing;
+      this._onSyncStateChange?.(syncing);
     }
   }
 
   clear(): void {
-    for (const prev of this.targets) {
+    for (const prev of this._targets) {
       prev.streamer?.setGlobalLimiter(null);
     }
-    this.targets = [];
-    this.recomputeSyncState();
+    this._targets = [];
+    this._recomputeSyncState();
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
+    if (this._disposed) return;
+    this._disposed = true;
     this.clear();
   }
 }

@@ -57,14 +57,17 @@ export interface GlyphFontStyle {
   italic?: boolean;
 }
 
+const SERIF_CJK_TAIL = `'Songti SC', 'STSong', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`;
+const SANS_CJK_TAIL = `'PingFang SC', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`;
+
 const CANONICAL_FONT_STACKS: ReadonlyMap<string, string> = new Map<string, string>([
-  ['simsun', `'SimSun', 'NSimSun', 'Songti SC', 'STSong', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
-  ['nsimsun', `'NSimSun', 'SimSun', 'Songti SC', 'STSong', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
-  ['simhei', `'SimHei', 'Heiti SC', 'STHeiti', 'PingFang SC', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
-  ['fangsong', `'FangSong', 'FangSong_GB2312', 'STFangsong', 'Songti SC', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
-  ['kaiti', `'KaiTi', 'KaiTi_GB2312', 'Kaiti SC', 'STKaiti', 'Noto Serif CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
+  ['simsun', `'SimSun', 'NSimSun', ${SERIF_CJK_TAIL}`],
+  ['nsimsun', `'NSimSun', 'SimSun', ${SERIF_CJK_TAIL}`],
+  ['simhei', `'SimHei', 'Heiti SC', 'STHeiti', ${SANS_CJK_TAIL}`],
+  ['fangsong', `'FangSong', 'FangSong_GB2312', 'STFangsong', ${SERIF_CJK_TAIL}`],
+  ['kaiti', `'KaiTi', 'KaiTi_GB2312', 'Kaiti SC', 'STKaiti', ${SERIF_CJK_TAIL}`],
   ['microsoft yahei', `'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
-  ['dengxian', `'DengXian', 'PingFang SC', 'Noto Sans CJK SC', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
+  ['dengxian', `'DengXian', ${SANS_CJK_TAIL}`],
   ['arial', `'Arial', 'Helvetica Neue', 'Liberation Sans', '${PRIMARY_CJK_FONT_FAMILY}', sans-serif`],
   ['times new roman', `'Times New Roman', 'Times', 'Liberation Serif', '${PRIMARY_CJK_FONT_FAMILY}', serif`],
   ['courier new', `'Courier New', 'Courier', 'Liberation Mono', '${PRIMARY_CJK_FONT_FAMILY}', monospace`],
@@ -162,26 +165,26 @@ export function resolveGlyphFontStack(
 }
 
 interface AtlasPageState {
-  shelfX: number;
-  shelfY: number;
-  shelfHeight: number;
-  lastUsedFrame: number;
-  keys: Set<string>;
+  _shelfX: number;
+  _shelfY: number;
+  _shelfHeight: number;
+  _lastUsedFrame: number;
+  _keys: Set<string>;
 }
 
 function createEmptyPage(frame: number): AtlasPageState {
   return {
-    shelfX: GLYPH_PADDING_PX,
-    shelfY: GLYPH_PADDING_PX,
-    shelfHeight: 0,
-    lastUsedFrame: frame,
-    keys: new Set<string>(),
+    _shelfX: GLYPH_PADDING_PX,
+    _shelfY: GLYPH_PADDING_PX,
+    _shelfHeight: 0,
+    _lastUsedFrame: frame,
+    _keys: new Set<string>(),
   };
 }
 
 interface ProvisionalFallbackEntry {
-  fontSpecs: string[];
-  char: string;
+  _fontSpecs: string[];
+  _char: string;
 }
 
 /**
@@ -195,25 +198,25 @@ interface ProvisionalFallbackEntry {
  *   glyphs and evicts them selectively per family on `document.fonts` `loadingdone`.
  */
 export class GlyphAtlas {
-  private readonly gl: WebGL2RenderingContext;
-  private texture: WebGLTexture | null;
-  private readonly fontFamily: string;
-  private readonly cache = new Map<string, GlyphMetrics>();
-  private readonly provisionalFallbackKeys = new Map<string, ProvisionalFallbackEntry>();
-  private readonly registeredWebFonts = new Map<string, string>();
-  private readonly pendingFontLoads = new Set<string>();
-  private readonly scratchCanvas: HTMLCanvasElement | null;
-  private readonly scratchCtx: CanvasRenderingContext2D | null;
-  private onProvisionalEvicted: (() => void) | null;
-  private readonly onBytesChanged: ((bytes: number) => void) | null;
-  private readonly onFontLoadingDoneBound: () => void;
-  private readonly useArrayTexture: boolean;
-  private readonly maxLayers: number;
-  private layerCount: number;
-  private pages: AtlasPageState[] = [];
-  private currentFrame = 1;
-  private generation = 0;
-  private disposed = false;
+  private readonly _gl: WebGL2RenderingContext;
+  private _texture: WebGLTexture | null;
+  private readonly _fontFamily: string;
+  private readonly _cache = new Map<string, GlyphMetrics>();
+  private readonly _provisionalFallbackKeys = new Map<string, ProvisionalFallbackEntry>();
+  private readonly _registeredWebFonts = new Map<string, string>();
+  private readonly _pendingFontLoads = new Set<string>();
+  private readonly _scratchCanvas: HTMLCanvasElement | null;
+  private readonly _scratchCtx: CanvasRenderingContext2D | null;
+  private _onProvisionalEvicted: (() => void) | null;
+  private readonly _onBytesChanged: ((bytes: number) => void) | null;
+  private readonly _onFontLoadingDoneBound: () => void;
+  private readonly _useArrayTexture: boolean;
+  private readonly _maxLayers: number;
+  private _layerCount: number;
+  private _pages: AtlasPageState[] = [];
+  private _currentFrame = 1;
+  private _generation = 0;
+  private _disposed = false;
 
   constructor(
     gl: WebGL2RenderingContext,
@@ -221,38 +224,38 @@ export class GlyphAtlas {
     onProvisionalEvicted?: () => void,
     onBytesChanged?: (bytes: number) => void,
   ) {
-    this.gl = gl;
-    this.fontFamily = fontFamily;
-    this.onProvisionalEvicted = onProvisionalEvicted ?? null;
-    this.onBytesChanged = onBytesChanged ?? null;
+    this._gl = gl;
+    this._fontFamily = fontFamily;
+    this._onProvisionalEvicted = onProvisionalEvicted ?? null;
+    this._onBytesChanged = onBytesChanged ?? null;
 
     const rawMaxArrayLayers = Number(
       gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS ?? 0x88ff) ?? 0,
     );
-    this.useArrayTexture = typeof gl.texImage3D === 'function';
+    this._useArrayTexture = typeof gl.texImage3D === 'function';
     const queriedMax =
       Number.isFinite(rawMaxArrayLayers) && rawMaxArrayLayers >= 1
         ? rawMaxArrayLayers
         : MAX_ATLAS_LAYERS;
-    this.maxLayers = Math.max(1, Math.min(MAX_ATLAS_LAYERS, queriedMax));
-    this.layerCount = Math.min(INITIAL_ATLAS_LAYERS, this.maxLayers);
+    this._maxLayers = Math.max(1, Math.min(MAX_ATLAS_LAYERS, queriedMax));
+    this._layerCount = Math.min(INITIAL_ATLAS_LAYERS, this._maxLayers);
 
-    this.texture = null;
-    this.allocateAtlasTexture(this.layerCount);
-    this.initPages(this.layerCount);
+    this._texture = null;
+    this._allocateAtlasTexture(this._layerCount);
+    this._initPages(this._layerCount);
 
     if (typeof document !== 'undefined') {
       const canvas = document.createElement('canvas');
       canvas.width = 256;
       canvas.height = 256;
-      this.scratchCanvas = canvas;
-      this.scratchCtx = canvas.getContext('2d', { willReadFrequently: true });
+      this._scratchCanvas = canvas;
+      this._scratchCtx = canvas.getContext('2d', { willReadFrequently: true });
     } else {
-      this.scratchCanvas = null;
-      this.scratchCtx = null;
+      this._scratchCanvas = null;
+      this._scratchCtx = null;
     }
 
-    this.onFontLoadingDoneBound = () => {
+    this._onFontLoadingDoneBound = () => {
       this.evictProvisionalFallbacks();
     };
     if (
@@ -260,35 +263,35 @@ export class GlyphAtlas {
       document.fonts &&
       typeof document.fonts.addEventListener === 'function'
     ) {
-      document.fonts.addEventListener('loadingdone', this.onFontLoadingDoneBound);
+      document.fonts.addEventListener('loadingdone', this._onFontLoadingDoneBound);
     }
   }
 
-  private getTextureTarget(): number {
-    return this.useArrayTexture
-      ? (this.gl.TEXTURE_2D_ARRAY ?? 0x8c1a)
-      : this.gl.TEXTURE_2D;
+  private _getTextureTarget(): number {
+    return this._useArrayTexture
+      ? (this._gl.TEXTURE_2D_ARRAY ?? 0x8c1a)
+      : this._gl.TEXTURE_2D;
   }
 
-  private allocateAtlasTexture(layers: number): void {
-    const gl = this.gl;
-    if (this.texture) {
-      gl.deleteTexture(this.texture);
-      this.texture = null;
+  private _allocateAtlasTexture(layers: number): void {
+    const gl = this._gl;
+    if (this._texture) {
+      gl.deleteTexture(this._texture);
+      this._texture = null;
     }
     const tex = gl.createTexture();
-    this.texture = tex;
-    this.layerCount = layers;
+    this._texture = tex;
+    this._layerCount = layers;
 
     if (tex) {
-      const target = this.getTextureTarget();
+      const target = this._getTextureTarget();
       gl.bindTexture(target, tex);
       gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
       gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (this.useArrayTexture) {
+      if (this._useArrayTexture) {
         gl.texImage3D(
           target,
           0,
@@ -317,57 +320,57 @@ export class GlyphAtlas {
       gl.bindTexture(target, null);
     }
 
-    this.onBytesChanged?.(this.getAllocatedBytes());
+    this._onBytesChanged?.(this.getAllocatedBytes());
   }
 
-  private initPages(layers: number): void {
-    this.pages = Array.from({ length: layers }, () => createEmptyPage(this.currentFrame));
+  private _initPages(layers: number): void {
+    this._pages = Array.from({ length: layers }, () => createEmptyPage(this._currentFrame));
   }
 
   setOnProvisionalEvicted(cb: (() => void) | null): void {
-    this.onProvisionalEvicted = cb;
+    this._onProvisionalEvicted = cb;
   }
 
   setCurrentFrame(frame: number): void {
-    this.currentFrame = frame;
+    this._currentFrame = frame;
   }
 
   getTexture(): WebGLTexture | null {
-    return this.texture;
+    return this._texture;
   }
 
   isArrayTexture(): boolean {
-    return this.useArrayTexture;
+    return this._useArrayTexture;
   }
 
   getLayerCount(): number {
-    return this.layerCount;
+    return this._layerCount;
   }
 
   getMaxLayers(): number {
-    return this.maxLayers;
+    return this._maxLayers;
   }
 
   getAllocatedBytes(): number {
-    if (!this.texture) return 0;
-    return ATLAS_SIZE * ATLAS_SIZE * this.layerCount;
+    if (!this._texture) return 0;
+    return ATLAS_SIZE * ATLAS_SIZE * this._layerCount;
   }
 
   getPageLastUsedFrame(pageIdx: number): number {
-    return this.pages[pageIdx]?.lastUsedFrame ?? 0;
+    return this._pages[pageIdx]?._lastUsedFrame ?? 0;
   }
 
   getGlyphCount(): number {
-    return this.cache.size;
+    return this._cache.size;
   }
 
   getProvisionalFallbackCount(): number {
-    return this.provisionalFallbackKeys.size;
+    return this._provisionalFallbackKeys.size;
   }
 
   /** Monotonic generation counter incremented whenever the atlas expands, evicts a page, or invalidates provisional keys. */
   getGeneration(): number {
-    return this.generation;
+    return this._generation;
   }
 
   /**
@@ -381,13 +384,13 @@ export class GlyphAtlas {
     const safeCss = sanitizeCssFamilyName(cssFamily);
     if (!canonical || !safeCss) return;
     const lower = canonical.toLowerCase();
-    const prev = this.registeredWebFonts.get(lower);
-    this.registeredWebFonts.set(lower, safeCss);
+    const prev = this._registeredWebFonts.get(lower);
+    this._registeredWebFonts.set(lower, safeCss);
 
-    if (this.disposed || prev === safeCss) return;
+    if (this._disposed || prev === safeCss) return;
     const lowerKey = lower.replace(/:/g, '_');
     const toEvict: string[] = [];
-    for (const key of this.cache.keys()) {
+    for (const key of this._cache.keys()) {
       const sep = key.indexOf(':');
       if (sep <= 0) continue;
       const fontKey = key.slice(0, sep);
@@ -398,15 +401,15 @@ export class GlyphAtlas {
     }
     if (toEvict.length > 0) {
       for (const key of toEvict) {
-        this.provisionalFallbackKeys.delete(key);
-        const existing = this.cache.get(key);
+        this._provisionalFallbackKeys.delete(key);
+        const existing = this._cache.get(key);
         if (existing) {
-          this.pages[existing.atlasPage]?.keys.delete(key);
+          this._pages[existing.atlasPage]?._keys.delete(key);
         }
-        this.cache.delete(key);
+        this._cache.delete(key);
       }
-      this.generation += 1;
-      this.onProvisionalEvicted?.();
+      this._generation += 1;
+      this._onProvisionalEvicted?.();
     }
   }
 
@@ -416,23 +419,23 @@ export class GlyphAtlas {
    * `generation`, and notifies listeners.
    */
   evictProvisionalFallbacks(): number {
-    if (this.disposed || this.provisionalFallbackKeys.size === 0) return 0;
+    if (this._disposed || this._provisionalFallbackKeys.size === 0) return 0;
     const canCheck =
       typeof document !== 'undefined' &&
       Boolean(document.fonts) &&
       typeof document.fonts.check === 'function';
 
     const readyKeys: string[] = [];
-    for (const [key, entry] of this.provisionalFallbackKeys) {
+    for (const [key, entry] of this._provisionalFallbackKeys) {
       if (!canCheck) {
         readyKeys.push(key);
         continue;
       }
       let anyLoaded = false;
-      for (const fontSpec of entry.fontSpecs) {
+      for (const fontSpec of entry._fontSpecs) {
         let loaded = true;
         try {
-          loaded = document.fonts.check(fontSpec, entry.char);
+          loaded = document.fonts.check(fontSpec, entry._char);
         } catch {
           loaded = true;
         }
@@ -448,38 +451,38 @@ export class GlyphAtlas {
 
     if (readyKeys.length === 0) return 0;
     for (const key of readyKeys) {
-      this.provisionalFallbackKeys.delete(key);
-      const existing = this.cache.get(key);
+      this._provisionalFallbackKeys.delete(key);
+      const existing = this._cache.get(key);
       if (existing) {
-        this.pages[existing.atlasPage]?.keys.delete(key);
+        this._pages[existing.atlasPage]?._keys.delete(key);
       }
-      this.cache.delete(key);
+      this._cache.delete(key);
     }
-    this.generation += 1;
-    this.onProvisionalEvicted?.();
+    this._generation += 1;
+    this._onProvisionalEvicted?.();
     return readyKeys.length;
   }
 
   /** Clears cached glyphs and resets all page shelf packers. */
   reset(): void {
-    if (this.disposed || !this.texture) return;
-    this.cache.clear();
-    this.provisionalFallbackKeys.clear();
-    this.pendingFontLoads.clear();
-    this.initPages(this.layerCount);
-    this.generation += 1;
-    const gl = this.gl;
-    const target = this.getTextureTarget();
-    gl.bindTexture(target, this.texture);
+    if (this._disposed || !this._texture) return;
+    this._cache.clear();
+    this._provisionalFallbackKeys.clear();
+    this._pendingFontLoads.clear();
+    this._initPages(this._layerCount);
+    this._generation += 1;
+    const gl = this._gl;
+    const target = this._getTextureTarget();
+    gl.bindTexture(target, this._texture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    if (this.useArrayTexture) {
+    if (this._useArrayTexture) {
       gl.texImage3D(
         target,
         0,
         gl.R8,
         ATLAS_SIZE,
         ATLAS_SIZE,
-        this.layerCount,
+        this._layerCount,
         0,
         gl.RED,
         gl.UNSIGNED_BYTE,
@@ -501,7 +504,7 @@ export class GlyphAtlas {
     gl.bindTexture(target, null);
   }
 
-  private checkLazyFontSlice(
+  private _checkLazyFontSlice(
     char: string,
     bucket: QuantizedFontBucket,
     key: string,
@@ -515,11 +518,11 @@ export class GlyphAtlas {
     }
     const canonical = normalizeCanonicalFontFamily(fontStyle?.fontFamily);
     const lower = canonical.toLowerCase();
-    const registeredCss = lower ? this.registeredWebFonts.get(lower) : undefined;
+    const registeredCss = lower ? this._registeredWebFonts.get(lower) : undefined;
     const resolvedStack = resolveGlyphFontStack(
       fontStyle?.fontFamily,
-      this.fontFamily,
-      this.registeredWebFonts,
+      this._fontFamily,
+      this._registeredWebFonts,
     );
 
     const cssStyle = fontStyle?.italic ? 'italic ' : '';
@@ -561,23 +564,23 @@ export class GlyphAtlas {
       if (!isLoaded) {
         unloadedSpecs.push(candidate.fontSpec);
         if (
-          !this.pendingFontLoads.has(candidate.loadKey) &&
+          !this._pendingFontLoads.has(candidate.loadKey) &&
           typeof document.fonts.load === 'function'
         ) {
-          this.pendingFontLoads.add(candidate.loadKey);
+          this._pendingFontLoads.add(candidate.loadKey);
           void Promise.resolve(document.fonts.load(candidate.fontSpec, char)).then(
             () => {
-              this.pendingFontLoads.delete(candidate.loadKey);
+              this._pendingFontLoads.delete(candidate.loadKey);
             },
             () => {
-              this.pendingFontLoads.delete(candidate.loadKey);
+              this._pendingFontLoads.delete(candidate.loadKey);
             },
           );
         }
       }
     }
     if (unloadedSpecs.length > 0) {
-      this.provisionalFallbackKeys.set(key, { fontSpecs: unloadedSpecs, char });
+      this._provisionalFallbackKeys.set(key, { _fontSpecs: unloadedSpecs, _char: char });
     }
   }
 
@@ -591,29 +594,29 @@ export class GlyphAtlas {
     bucket: QuantizedFontBucket,
     fontStyle?: GlyphFontStyle,
   ): GlyphLookupResult {
-    if (this.disposed || !this.texture) return { status: 'unavailable' };
+    if (this._disposed || !this._texture) return { status: 'unavailable' };
     const fontKey = makeGlyphFontKey(fontStyle);
     const key = `${fontKey}:${bucket}:${char}`;
-    const existing = this.cache.get(key);
+    const existing = this._cache.get(key);
     if (existing) {
-      const page = this.pages[existing.atlasPage];
+      const page = this._pages[existing.atlasPage];
       if (page) {
-        page.lastUsedFrame = this.currentFrame;
+        page._lastUsedFrame = this._currentFrame;
       }
       return { status: 'ok', metrics: existing };
     }
 
-    this.checkLazyFontSlice(char, bucket, key, fontStyle);
-    const result = this.rasterizeGlyph(char, bucket, key, fontStyle);
+    this._checkLazyFontSlice(char, bucket, key, fontStyle);
+    const result = this._rasterizeGlyph(char, bucket, key, fontStyle);
     if (result.status === 'ok') {
-      this.cache.set(key, result.metrics);
-      const page = this.pages[result.metrics.atlasPage];
+      this._cache.set(key, result.metrics);
+      const page = this._pages[result.metrics.atlasPage];
       if (page) {
-        page.keys.add(key);
-        page.lastUsedFrame = this.currentFrame;
+        page._keys.add(key);
+        page._lastUsedFrame = this._currentFrame;
       }
     } else {
-      this.provisionalFallbackKeys.delete(key);
+      this._provisionalFallbackKeys.delete(key);
     }
     return result;
   }
@@ -628,39 +631,39 @@ export class GlyphAtlas {
     return res.status === 'ok' ? res.metrics : null;
   }
 
-  private tryAllocateInPage(pageIdx: number, w: number, h: number): [number, number] | null {
-    const page = this.pages[pageIdx];
+  private _tryAllocateInPage(pageIdx: number, w: number, h: number): [number, number] | null {
+    const page = this._pages[pageIdx];
     if (!page) return null;
     const paddedW = w + GLYPH_PADDING_PX * 2;
     const paddedH = h + GLYPH_PADDING_PX * 2;
     if (paddedW > ATLAS_SIZE || paddedH > ATLAS_SIZE) return null;
 
-    if (page.shelfX + paddedW > ATLAS_SIZE) {
-      page.shelfX = GLYPH_PADDING_PX;
-      page.shelfY += page.shelfHeight + GLYPH_PADDING_PX;
-      page.shelfHeight = 0;
+    if (page._shelfX + paddedW > ATLAS_SIZE) {
+      page._shelfX = GLYPH_PADDING_PX;
+      page._shelfY += page._shelfHeight + GLYPH_PADDING_PX;
+      page._shelfHeight = 0;
     }
-    if (page.shelfY + paddedH > ATLAS_SIZE) {
+    if (page._shelfY + paddedH > ATLAS_SIZE) {
       return null;
     }
-    const x = page.shelfX;
-    const y = page.shelfY;
-    page.shelfX += paddedW;
-    if (paddedH > page.shelfHeight) {
-      page.shelfHeight = paddedH;
+    const x = page._shelfX;
+    const y = page._shelfY;
+    page._shelfX += paddedW;
+    if (paddedH > page._shelfHeight) {
+      page._shelfHeight = paddedH;
     }
-    page.lastUsedFrame = this.currentFrame;
+    page._lastUsedFrame = this._currentFrame;
     return [x, y];
   }
 
-  private allocateCellAcrossPages(w: number, h: number): { page: number; x: number; y: number } | null {
+  private _allocateCellAcrossPages(w: number, h: number): { page: number; x: number; y: number } | null {
     const paddedW = w + GLYPH_PADDING_PX * 2;
     const paddedH = h + GLYPH_PADDING_PX * 2;
     if (paddedW > ATLAS_SIZE || paddedH > ATLAS_SIZE) return null;
 
     // 1. Try existing pages in order.
-    for (let p = 0; p < this.pages.length; p += 1) {
-      const pos = this.tryAllocateInPage(p, w, h);
+    for (let p = 0; p < this._pages.length; p += 1) {
+      const pos = this._tryAllocateInPage(p, w, h);
       if (pos) {
         return { page: p, x: pos[0], y: pos[1] };
       }
@@ -668,13 +671,13 @@ export class GlyphAtlas {
 
     // 2. All current pages full: expand 4 -> 8 layers by allocating a new TEXTURE_2D_ARRAY,
     //    deleting the old texture, clearing cached entries, and incrementing generation.
-    if (this.useArrayTexture && this.layerCount < this.maxLayers) {
-      this.cache.clear();
-      this.provisionalFallbackKeys.clear();
-      this.allocateAtlasTexture(this.maxLayers);
-      this.initPages(this.maxLayers);
-      this.generation += 1;
-      const pos = this.tryAllocateInPage(0, w, h);
+    if (this._useArrayTexture && this._layerCount < this._maxLayers) {
+      this._cache.clear();
+      this._provisionalFallbackKeys.clear();
+      this._allocateAtlasTexture(this._maxLayers);
+      this._initPages(this._maxLayers);
+      this._generation += 1;
+      const pos = this._tryAllocateInPage(0, w, h);
       if (pos) {
         return { page: 0, x: pos[0], y: pos[1] };
       }
@@ -684,39 +687,39 @@ export class GlyphAtlas {
     // 3. All maxLayers (8) pages full: evict least-recently-used page by lastUsedFrame
     //    and increment generation so textCacheKey invalidates and rebuilds cleanly.
     let lruPage = 0;
-    let oldestFrame = this.pages[0]?.lastUsedFrame ?? Number.POSITIVE_INFINITY;
-    for (let p = 1; p < this.pages.length; p += 1) {
-      const f = this.pages[p]!.lastUsedFrame;
+    let oldestFrame = this._pages[0]?._lastUsedFrame ?? Number.POSITIVE_INFINITY;
+    for (let p = 1; p < this._pages.length; p += 1) {
+      const f = this._pages[p]!._lastUsedFrame;
       if (f < oldestFrame) {
         oldestFrame = f;
         lruPage = p;
       }
     }
 
-    const evicted = this.pages[lruPage]!;
-    for (const evictedKey of evicted.keys) {
-      this.cache.delete(evictedKey);
-      this.provisionalFallbackKeys.delete(evictedKey);
+    const evicted = this._pages[lruPage]!;
+    for (const evictedKey of evicted._keys) {
+      this._cache.delete(evictedKey);
+      this._provisionalFallbackKeys.delete(evictedKey);
     }
-    this.pages[lruPage] = createEmptyPage(this.currentFrame);
-    this.generation += 1;
+    this._pages[lruPage] = createEmptyPage(this._currentFrame);
+    this._generation += 1;
 
-    const pos = this.tryAllocateInPage(lruPage, w, h);
+    const pos = this._tryAllocateInPage(lruPage, w, h);
     if (pos) {
       return { page: lruPage, x: pos[0], y: pos[1] };
     }
     return null;
   }
 
-  private rasterizeGlyph(
+  private _rasterizeGlyph(
     char: string,
     bucket: QuantizedFontBucket,
     _key: string,
     fontStyle?: GlyphFontStyle,
   ): GlyphLookupResult {
-    const ctx = this.scratchCtx;
-    const canvas = this.scratchCanvas;
-    if (!ctx || !canvas || !this.texture) {
+    const ctx = this._scratchCtx;
+    const canvas = this._scratchCanvas;
+    if (!ctx || !canvas || !this._texture) {
       // Headless / mock WebGL2 fallback metrics (zero DOM dependency in unit tests).
       return {
         status: 'ok',
@@ -743,8 +746,8 @@ export class GlyphAtlas {
 
     const fontStack = resolveGlyphFontStack(
       fontStyle?.fontFamily,
-      this.fontFamily,
-      this.registeredWebFonts,
+      this._fontFamily,
+      this._registeredWebFonts,
     );
     const cssStyle = fontStyle?.italic ? 'italic ' : '';
     const cssWeight = fontStyle?.bold ? '700' : '400';
@@ -849,7 +852,7 @@ export class GlyphAtlas {
 
     const gw = maxX - minX + 1;
     const gh = maxY - minY + 1;
-    const slot = this.allocateCellAcrossPages(gw, gh);
+    const slot = this._allocateCellAcrossPages(gw, gh);
     if (!slot) return { status: 'atlas-full' };
     const { page: atlasPage, x: atlasX, y: atlasY } = slot;
 
@@ -864,11 +867,11 @@ export class GlyphAtlas {
       }
     }
 
-    const gl = this.gl;
-    const target = this.getTextureTarget();
-    gl.bindTexture(target, this.texture);
+    const gl = this._gl;
+    const target = this._getTextureTarget();
+    gl.bindTexture(target, this._texture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    if (this.useArrayTexture && typeof gl.texSubImage3D === 'function') {
+    if (this._useArrayTexture && typeof gl.texSubImage3D === 'function') {
       gl.texSubImage3D(
         target,
         0,
@@ -921,25 +924,25 @@ export class GlyphAtlas {
   }
 
   dispose(): void {
-    if (this.disposed) return;
-    this.disposed = true;
-    this.onProvisionalEvicted = null;
+    if (this._disposed) return;
+    this._disposed = true;
+    this._onProvisionalEvicted = null;
     if (
       typeof document !== 'undefined' &&
       document.fonts &&
       typeof document.fonts.removeEventListener === 'function'
     ) {
-      document.fonts.removeEventListener('loadingdone', this.onFontLoadingDoneBound);
+      document.fonts.removeEventListener('loadingdone', this._onFontLoadingDoneBound);
     }
-    this.cache.clear();
-    this.provisionalFallbackKeys.clear();
-    this.registeredWebFonts.clear();
-    this.pendingFontLoads.clear();
-    this.pages = [];
-    if (this.texture) {
-      this.gl.deleteTexture(this.texture);
-      this.texture = null;
+    this._cache.clear();
+    this._provisionalFallbackKeys.clear();
+    this._registeredWebFonts.clear();
+    this._pendingFontLoads.clear();
+    this._pages = [];
+    if (this._texture) {
+      this._gl.deleteTexture(this._texture);
+      this._texture = null;
     }
-    this.onBytesChanged?.(0);
+    this._onBytesChanged?.(0);
   }
 }

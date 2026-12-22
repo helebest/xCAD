@@ -6,7 +6,8 @@ let tipSeq = 0;
 /** Non-blocking `.xcad-sdk-stage`-scoped progress overlay and transient toast controller (`sdk.Tips`). */
 export class XCadSdkTips implements XCadTipsApi {
   private readonly _progressEl: HTMLDivElement;
-  private readonly _progressTextEl: HTMLDivElement;
+  private readonly _progressMsgEl: HTMLSpanElement;
+  private readonly _progressPctEl: HTMLSpanElement;
   private readonly _progressTrackEl: HTMLDivElement;
   private readonly _progressFillEl: HTMLDivElement;
   private readonly _toastEl: HTMLDivElement;
@@ -16,7 +17,9 @@ export class XCadSdkTips implements XCadTipsApi {
   constructor(stageEl: HTMLElement, defaultLoadingText: string) {
     const doc = stageEl.ownerDocument ?? document;
     const labelId = `xcad-sdk-pt-${++tipSeq}`;
-    const textEl = createDomEl(doc, 'div', 'xcad-sdk-progress-text', { id: labelId }, [defaultLoadingText]);
+    const msgEl = createDomEl(doc, 'span', 'xcad-sdk-progress-msg', undefined, [defaultLoadingText]);
+    const pctEl = createDomEl(doc, 'span', 'xcad-sdk-progress-pct');
+    const textEl = createDomEl(doc, 'div', 'xcad-sdk-progress-text', { id: labelId }, [msgEl, pctEl]);
     const fillEl = createDomEl(doc, 'div', 'xcad-sdk-progress-fill');
     fillEl.style.width = '38%';
     const trackEl = createDomEl(
@@ -41,7 +44,8 @@ export class XCadSdkTips implements XCadTipsApi {
     stageEl.appendChild(toastEl);
 
     this._progressEl = progressEl;
-    this._progressTextEl = textEl;
+    this._progressMsgEl = msgEl;
+    this._progressPctEl = pctEl;
     this._progressTrackEl = trackEl;
     this._progressFillEl = fillEl;
     this._toastEl = toastEl;
@@ -54,9 +58,9 @@ export class XCadSdkTips implements XCadTipsApi {
         ? Math.max(0, Math.min(100, Math.round(percent)))
         : null;
     if (message !== undefined) {
-      this._progressTextEl.textContent =
-        clampedPct !== null ? `${message} (${clampedPct}%)` : message;
+      this._progressMsgEl.textContent = message;
     }
+    this._progressPctEl.textContent = clampedPct !== null ? ` (${clampedPct}%)` : '';
     if (clampedPct !== null) {
       this._progressTrackEl.setAttribute('aria-valuenow', String(clampedPct));
       this._progressFillEl.style.width = `${clampedPct}%`;

@@ -4,7 +4,7 @@ import {
   MARKUP_KIND_CODE,
   MARKUP_SEMANTIC_COLORS,
   MARKUP_STROKE_WIDTHS,
-  STAMP_PRESETS,
+  STAMP_PRESET_CODE,
   type MarkupGripHandle,
   type MarkupGripKind,
   type MarkupKind,
@@ -16,12 +16,17 @@ import type { XCadViewer } from '../viewer.js';
 import {
   DEFAULT_SDK_STAMP_CATALOG,
   XCadAnnotationPopovers,
+  clampFontPx,
+  getMeasureScratchCtx,
+  makeMarkupFont,
+  measureMultilineTextPx,
   type InlineEditorLayout,
 } from './annotation-popovers.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type {
   XCadAnnotationAttachment,
   XCadAnnotationChangeEvent,
+  XCadAnnotationContent,
   XCadAnnotationEnvelope,
   XCadAnnotationsController,
   XCadBackgroundMode,
@@ -37,12 +42,17 @@ import type {
 export const SDK_ANNOTATION_COLORS = MARKUP_SEMANTIC_COLORS;
 export const SDK_ANNOTATION_LINE_WIDTHS = MARKUP_STROKE_WIDTHS;
 
-/** Single source of truth for the 8 semantic markup colors across Dark / Light / Eye-Care Gray. */
+/** Single source of truth for the 8 semantic markup colors + panel surface across Dark / Light / Eye-Care Gray. */
 const THEME_PALETTE: Readonly<Record<XCadBackgroundMode, readonly string[]>> = {
-  dark: ['#f87171', '#fbbf24', '#eab308', '#34d399', '#22d3ee', '#60a5fa', '#c084fc', '#f2f4f8'],
-  light: ['#dc2626', '#d97706', '#ca8a04', '#059669', '#0891b2', '#2563eb', '#7c3aed', '#14171f'],
-  gray: ['#fb7185', '#f5c249', '#facc15', '#4ade80', '#38bdf8', '#60a5fa', '#c084fc', '#eef1f5'],
+  dark: ['#f87171', '#fbbf24', '#eab308', '#34d399', '#22d3ee', '#60a5fa', '#c084fc', '#f2f4f8', 'rgba(30,34,43,0.88)'],
+  light: ['#dc2626', '#d97706', '#ca8a04', '#059669', '#0891b2', '#2563eb', '#7c3aed', '#14171f', 'rgba(255,255,255,0.92)'],
+  gray: ['#fb7185', '#f5c249', '#facc15', '#4ade80', '#38bdf8', '#60a5fa', '#c084fc', '#eef1f5', 'rgba(52,59,71,0.88)'],
 };
+
+const isFreehandKind = (k: MarkupKind | null): boolean => k === 'freehand' || k === 'highlighter';
+const isLeaderKind = (k: MarkupKind | null): boolean => k === 'leader-arrow' || k === 'leader-ortho';
+const isPolyKind = (k: MarkupKind | null): boolean =>
+  k === 'polyline' || k === 'polygon' || k === 'rev-cloud-poly';
 
 const FALLBACK_PNG =
   'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
@@ -76,11 +86,7 @@ export function markActiveSdkStage(stageEl: HTMLElement): void {
 }
 
 export function releaseSdkStageIfOutside(stageEl: HTMLElement, evTarget?: EventTarget | null): void {
-  if (!evTarget || isTargetInsideNode(stageEl, evTarget)) return;
-  const doc = getOwnerDoc(stageEl);
-  if (doc && activeStageByDoc.get(doc) === stageEl) {
-    activeStageByDoc.delete(doc);
-  }
+  if (evTarget && !isTargetInsideNode(stageEl, evTarget)) clearActiveSdkStage(stageEl);
 }
 
 export function hasSdkKeyboardOwnership(stageEl: HTMLElement, evTarget?: EventTarget | null): boolean {
@@ -88,26 +94,14 @@ export function hasSdkKeyboardOwnership(stageEl: HTMLElement, evTarget?: EventTa
   const doc = getOwnerDoc(stageEl);
   if (!doc || activeStageByDoc.get(doc) !== stageEl) return false;
   const isOther = (n: unknown) =>
-    Boolean(
-      n &&
-        n !== doc &&
-        n !== (doc as { body?: unknown }).body &&
-        n !== (doc as { documentElement?: unknown }).documentElement &&
-        !isTargetInsideNode(stageEl, n),
-    );
-  return !isOther((doc as { activeElement?: unknown }).activeElement) && !isOther(evTarget);
+    Boolean(n && n !== doc && n !== doc.body && n !== doc.documentElement && !isTargetInsideNode(stageEl, n));
+  return !isOther(doc.activeElement) && !isOther(evTarget);
 }
 
 export function isStageActiveForDoc(stageEl: HTMLElement, evTarget?: EventTarget | null): boolean {
-  if (
-    evTarget &&
-    typeof evTarget === 'object' &&
-    'closest' in evTarget &&
-    typeof (evTarget as Element).closest === 'function'
-  ) {
-    const targetStage = (evTarget as Element).closest('.xcad-sdk-stage');
-    if (targetStage && targetStage !== stageEl) return false;
-  }
+  const closest = (evTarget as Element | null)?.closest;
+  const targetStage = typeof closest === 'function' ? closest.call(evTarget, '.xcad-sdk-stage') : null;
+  if (targetStage && targetStage !== stageEl) return false;
   const doc = getOwnerDoc(stageEl);
   const activeStage = doc ? activeStageByDoc.get(doc) : undefined;
   return !activeStage || activeStage === stageEl;
@@ -118,40 +112,24 @@ export function clearActiveSdkStage(stageEl: HTMLElement): void {
   if (doc && activeStageByDoc.get(doc) === stageEl) activeStageByDoc.delete(doc);
 }
 
-/**
- * Proxy-safe deep clone for host envelopes (handles Vue reactive Proxies without DataCloneError).
- */
+/** Proxy-safe deep clone for host envelopes (handles Vue reactive Proxies without DataCloneError). */
 function safeCloneDeep<T>(value: T): T {
-  if (value === null || typeof value !== 'object') return value;
-  if (typeof structuredClone === 'function') {
-    try {
-      return structuredClone(value);
-    } catch {
-      // Fallback for Proxy / reactive objects or non-cloneable host wrappers.
-    }
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => safeCloneDeep(item)) as unknown as T;
-  }
+  if (!value || typeof value !== 'object') return value;
+  if (Array.isArray(value)) return value.map(safeCloneDeep) as unknown as T;
   const cloned: Record<string, unknown> = {};
-  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
-    cloned[key] = safeCloneDeep(entry);
-  }
+  for (const [k, v] of Object.entries(value)) cloned[k] = safeCloneDeep(v);
   return cloned as T;
 }
 
 export function isEditableTarget(target: EventTarget | null | undefined): boolean {
-  if (!target || typeof target !== 'object') return false;
-  const elem = target as { tagName?: string; type?: string; isContentEditable?: boolean };
-  const tag = (elem.tagName ?? '').toUpperCase();
-  return (
-    Boolean(elem.isContentEditable) ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    (tag === 'INPUT' &&
-      !['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
-        (elem.type ?? '').toLowerCase(),
-      ))
+  const el = target as { tagName?: string; type?: string; isContentEditable?: boolean } | null;
+  if (!el || typeof el !== 'object') return false;
+  const tag = (el.tagName ?? '').toUpperCase();
+  return Boolean(
+    el.isContentEditable ||
+      tag === 'TEXTAREA' ||
+      tag === 'SELECT' ||
+      (tag === 'INPUT' && !/^(checkbox|radio|range|button|submit|reset)$/i.test(el.type ?? '')),
   );
 }
 
@@ -163,11 +141,8 @@ function resolveColorHex(color: string | undefined, theme: XCadBackgroundMode = 
 
 /** Resolves a zero-based `STAMP_PRESET_CODE` back to its display label. */
 function resolveStampLabelFromCode(code: number): string {
-  const preset = STAMP_PRESETS.find((item) => item.code === Math.round(code));
-  if (preset) {
-    return DEFAULT_SDK_STAMP_CATALOG.find((item) => item.id === preset.id)?.label ?? preset.label;
-  }
-  return DEFAULT_SDK_STAMP_CATALOG[0]?.label ?? '合格';
+  const c = Math.round(code);
+  return DEFAULT_SDK_STAMP_CATALOG.find((item) => STAMP_PRESET_CODE[item.id] === c)?.label ?? '合格';
 }
 
 function resolveEnvelopeKind(env: XCadAnnotationEnvelope): MarkupKind {
@@ -185,26 +160,18 @@ function matchesActiveScene(
   activeLayout: XCadLayoutInfo | null,
   activeFileId: string | null,
 ): boolean {
-  const envFileId = typeof env.fileId === 'string' ? env.fileId.trim() : '';
-  if (envFileId && activeFileId && envFileId !== activeFileId) return false;
+  const fid = typeof env.fileId === 'string' ? env.fileId.trim() : '';
+  if (fid && activeFileId && fid !== activeFileId) return false;
   if (!activeLayout) return true;
-  const globalName = (env.layoutGlobalName ?? env.content?.layoutGlobalName ?? '').trim();
-  const handle = (env.layoutHandle ?? env.content?.layoutHandle ?? '').trim();
-  const name = (env.layoutName ?? env.content?.layoutName ?? '').trim();
-  if (!globalName && !handle && !name) return true;
-  if (globalName && globalName.toLowerCase() === activeLayout.globalName.toLowerCase()) return true;
-  if (
-    handle &&
-    activeLayout.handle &&
-    activeLayout.handle !== '0' &&
-    handle.toUpperCase() === activeLayout.handle.toUpperCase()
-  ) {
-    return true;
-  }
+  const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const g = (env.layoutGlobalName ?? env.content?.layoutGlobalName ?? '').trim();
+  const h = (env.layoutHandle ?? env.content?.layoutHandle ?? '').trim();
+  const n = (env.layoutName ?? env.content?.layoutName ?? '').trim();
+  if (!g && !h && !n) return true;
   return Boolean(
-    name &&
-      (name === activeLayout.nickName ||
-        name.toLowerCase() === activeLayout.globalName.toLowerCase()),
+    (g && eq(g, activeLayout.globalName)) ||
+      (h && activeLayout.handle && activeLayout.handle !== '0' && eq(h, activeLayout.handle)) ||
+      (n && (n === activeLayout.nickName || eq(n, activeLayout.globalName))),
   );
 }
 
@@ -227,50 +194,66 @@ function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number
     }
     return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : [0, 0, 0, 0];
   };
+  const len = params.length;
   if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
     const [x0, y0, x1, y1] = scan(4, 8);
-    const shapeCode = Math.round(params[2] ?? 1);
-    if ((shapeCode === 5 || shapeCode === 6) && params.length === 12) {
-      const cx = params[8]!;
-      const cy = params[9]!;
+    const sc = Math.round(params[2] ?? 1);
+    if ((sc === 5 || sc === 6) && len === 12) {
       const rx = Math.abs(params[10]!);
       const ry = Math.abs(params[11]!);
-      return [Math.min(x0, cx - rx), Math.min(y0, cy - ry), Math.max(x1, cx + rx), Math.max(y1, cy + ry)];
+      return [Math.min(x0, params[8]! - rx), Math.min(y0, params[9]! - ry), Math.max(x1, params[8]! + rx), Math.max(y1, params[9]! + ry)];
     }
-    return scan(8, params.length, x0, y0, x1, y1);
+    return scan(8, len, x0, y0, x1, y1);
   }
-  if (kind === 'rev-cloud-leader' && params.length >= 7 && params.length < 11) {
-    return scan(3, 7);
-  }
-  if ((kind === 'circle' || kind === 'photo-pin' || kind === 'stamp') && params.length >= 3) {
-    const r = Math.abs(params[2]!);
-    return [
-      params[0]! - r,
-      params[1]! - r,
-      params[0]! + r,
-      params[1]! + r * (kind === 'photo-pin' ? 2.55 : 1),
-    ];
-  }
-  if (kind === 'ellipse' && params.length >= 4) {
+  if (kind === 'rev-cloud-leader' && len >= 7 && len < 11) return scan(3, 7);
+  if ((kind === 'circle' || kind === 'photo-pin' || kind === 'stamp' || kind === 'ellipse') && len >= 3) {
     const rx = Math.abs(params[2]!);
-    const ry = Math.abs(params[3]!);
-    return [params[0]! - rx, params[1]! - ry, params[0]! + rx, params[1]! + ry];
+    const ry = kind === 'ellipse' && len >= 4 ? Math.abs(params[3]!) : rx;
+    return [params[0]! - rx, params[1]! - ry, params[0]! + rx, params[1]! + ry * (kind === 'photo-pin' ? 2.55 : 1)];
   }
   const skip =
-    kind === 'rev-cloud-rect' ||
-    kind === 'rev-cloud-poly' ||
-    kind === 'arrow' ||
-    kind === 'highlighter' ||
-    kind === 'freehand'
+    kind === 'rev-cloud-rect' || kind === 'rev-cloud-poly' || kind === 'arrow' || isFreehandKind(kind)
       ? 1
-      : kind === 'leader-arrow' || kind === 'leader-ortho'
+      : isLeaderKind(kind)
         ? 2
         : kind === 'rev-cloud-leader'
-          ? params.length >= 11
-            ? 5
-            : 3
+          ? len >= 11 ? 5 : 3
           : 0;
-  return scan(skip, kind === 'text' ? Math.min(params.length, 4) : params.length);
+  return scan(skip, kind === 'text' ? Math.min(len, 4) : len);
+}
+
+function screenBox(
+  viewer: XCadViewer,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+): [left: number, top: number, w: number, h: number] {
+  let l = Infinity;
+  let r = -Infinity;
+  let t = Infinity;
+  let b = -Infinity;
+  for (const [wx, wy] of [
+    [ax, ay],
+    [bx, ay],
+    [bx, by],
+    [ax, by],
+  ] as const) {
+    const p = viewer.wcsToScreen(wx, wy);
+    if (p.x < l) l = p.x;
+    if (p.x > r) r = p.x;
+    if (p.y < t) t = p.y;
+    if (p.y > b) b = p.y;
+  }
+  return [l, t, Math.max(2, r - l), Math.max(2, b - t)];
+}
+
+function clipRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number): void {
+  if (typeof ctx.rect === 'function' && typeof ctx.clip === 'function') {
+    ctx.beginPath();
+    ctx.rect(x, y, w, h);
+    ctx.clip();
+  }
 }
 
 function cropRegionPng(
@@ -280,26 +263,23 @@ function cropRegionPng(
   bbox: [number, number, number, number],
 ): string {
   try {
-    const topLeft = viewer.wcsToScreen(bbox[0], bbox[3]);
-    const botRight = viewer.wcsToScreen(bbox[2], bbox[1]);
-    const cssW = Math.max(1, canvasEl.clientWidth || canvasEl.width || 1);
-    const cssH = Math.max(1, canvasEl.clientHeight || canvasEl.height || 1);
-    const scaleX = (canvasEl.width || cssW) / cssW;
-    const scaleY = (canvasEl.height || cssH) / cssH;
-    const x0 = Math.max(0, Math.floor((Math.min(topLeft.x, botRight.x) - 16) * scaleX));
-    const y0 = Math.max(0, Math.floor((Math.min(topLeft.y, botRight.y) - 16) * scaleY));
-    const x1 = Math.min(canvasEl.width || cssW, Math.ceil((Math.max(topLeft.x, botRight.x) + 16) * scaleX));
-    const y1 = Math.min(canvasEl.height || cssH, Math.ceil((Math.max(topLeft.y, botRight.y) + 16) * scaleY));
-    const w = Math.max(1, x1 - x0);
-    const h = Math.max(1, y1 - y0);
-    const offscreen = (stageEl.ownerDocument ?? document).createElement('canvas');
-    offscreen.width = Math.min(640, w);
-    offscreen.height = Math.min(480, h);
-    const ctx = offscreen.getContext?.('2d');
-    if (!ctx || typeof offscreen.toDataURL !== 'function') return FALLBACK_PNG;
-    ctx.drawImage(canvasEl, x0, y0, w, h, 0, 0, offscreen.width, offscreen.height);
-    const dataUrl = offscreen.toDataURL('image/png');
-    return dataUrl.startsWith('data:image/png') ? dataUrl : FALLBACK_PNG;
+    const [bl, bt, bw, bh] = screenBox(viewer, bbox[0], bbox[1], bbox[2], bbox[3]);
+    const cw = canvasEl.width || canvasEl.clientWidth || 1;
+    const ch = canvasEl.height || canvasEl.clientHeight || 1;
+    const sx = cw / Math.max(1, canvasEl.clientWidth || cw);
+    const sy = ch / Math.max(1, canvasEl.clientHeight || ch);
+    const x0 = Math.max(0, Math.floor((bl - 16) * sx));
+    const y0 = Math.max(0, Math.floor((bt - 16) * sy));
+    const w = Math.max(1, Math.min(cw, Math.ceil((bl + bw + 16) * sx)) - x0);
+    const h = Math.max(1, Math.min(ch, Math.ceil((bt + bh + 16) * sy)) - y0);
+    const off = (stageEl.ownerDocument ?? document).createElement('canvas');
+    off.width = Math.min(640, w);
+    off.height = Math.min(480, h);
+    const ctx = off.getContext?.('2d');
+    if (!ctx || typeof off.toDataURL !== 'function') return FALLBACK_PNG;
+    ctx.drawImage(canvasEl, x0, y0, w, h, 0, 0, off.width, off.height);
+    const url = off.toDataURL('image/png');
+    return url.startsWith('data:image/png') ? url : FALLBACK_PNG;
   } catch {
     return FALLBACK_PNG;
   }
@@ -341,23 +321,128 @@ function strokeSegments(
   });
 }
 
+function resolveEffectiveFontPx(
+  cameraScale: number,
+  content?: XCadAnnotationContent,
+  boxHScreen?: number,
+  lineCount = 1,
+  padded = false,
+): number {
+  const wth = content?.worldTextHeight;
+  if (typeof wth === 'number' && Number.isFinite(wth) && wth > 0) return clampFontPx(wth * cameraScale);
+  if (boxHScreen && boxHScreen > 0) {
+    const inferred = (boxHScreen - (padded ? 12 : 4)) / (Math.max(1, lineCount) * 1.32);
+    if (Number.isFinite(inferred) && inferred >= 6) return clampFontPx(inferred);
+  }
+  return clampFontPx(content?.fontSizePx || 18);
+}
+
+function drawTextLines(
+  ctx: CanvasRenderingContext2D,
+  lines: readonly string[],
+  x: number,
+  startY: number,
+  step: number,
+  fontPx: number,
+  color: string,
+  align: CanvasTextAlign = 'left',
+  baseline?: CanvasTextBaseline,
+  maxW?: number,
+  minPx = 10,
+): void {
+  ctx.font = makeMarkupFont(fontPx, 500, minPx);
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  if (baseline) ctx.textBaseline = baseline;
+  lines.forEach((line, i) => ctx.fillText(line, x, startY + i * step, maxW));
+}
+
 function drawMultilineLabel(
   ctx: CanvasRenderingContext2D,
   color: string,
   text: string,
   x: number,
   y: number,
+  fontPx: number,
   align: CanvasTextAlign = 'left',
-  verticalCenter = true,
 ): void {
   const lines = text.split(/\r?\n/);
-  const startY = verticalCenter && lines.length > 1 ? y - (lines.length - 1) * 8.5 : y;
+  const step = Math.max(14, Math.round(fontPx * 1.32));
+  withSavedCtx(ctx, () =>
+    drawTextLines(ctx, lines, x, y - ((lines.length - 1) * step) * 0.5, step, fontPx, color, align),
+  );
+}
+
+function drawCalloutBoxAndText(
+  ctx: CanvasRenderingContext2D,
+  left: number,
+  top: number,
+  drawW: number,
+  drawH: number,
+  lines: readonly string[],
+  fontPx: number,
+  borderStyle: MarkupTextBorderStyle,
+  borderColor: string,
+  textColor: string,
+  surfaceColor: string,
+  lineWidth: number,
+  fitToBox: boolean,
+): void {
+  const nb = borderStyle === 'no-border';
+  let padX = nb ? 4 : 8;
+  let padY = nb ? 2 : 5;
+  let effPx = fontPx;
+  let m = measureMultilineTextPx(lines, effPx, ctx, fitToBox ? 5 : 10);
+
+  if (fitToBox) {
+    padX = Math.min(padX, drawW * 0.12);
+    padY = Math.min(padY, drawH * 0.14);
+    const ratio = Math.min(
+      1,
+      Math.max(1, drawW - padX * 2) / Math.max(1, m._w),
+      Math.max(1, drawH - padY * 2) / Math.max(1, m._h),
+    );
+    if (ratio < 0.999) {
+      effPx = Math.max(4, Math.floor(fontPx * ratio));
+      m = measureMultilineTextPx(lines, effPx, ctx, 5);
+      padX = Math.max(1, Math.min(padX, (drawW - m._w) * 0.5));
+      padY = Math.max(1, Math.min(padY, (drawH - m._h) * 0.5));
+    }
+  }
+
   withSavedCtx(ctx, () => {
-    ctx.font = '500 13px sans-serif';
-    ctx.fillStyle = color;
-    ctx.textAlign = align;
-    for (let i = 0; i < lines.length; i += 1) {
-      ctx.fillText(lines[i]!, x, startY + i * 17);
+    ctx.strokeStyle = borderColor;
+    if (borderStyle === 'all-border') {
+      ctx.fillStyle = surfaceColor;
+      ctx.fillRect(left, top, drawW, drawH);
+      ctx.lineWidth = Math.max(1, Math.min(4, lineWidth));
+      ctx.strokeRect(left, top, drawW, drawH);
+    } else if (borderStyle === 'bottom-border') {
+      ctx.lineWidth = Math.max(1.2, Math.min(4, lineWidth));
+      ctx.beginPath();
+      ctx.moveTo(left, top + drawH);
+      ctx.lineTo(left + drawW, top + drawH);
+      ctx.stroke();
+    }
+
+    if (!fitToBox || (effPx >= 4 && drawH >= 6 && drawW >= 8)) {
+      if (fitToBox) clipRect(ctx, left, top, drawW, drawH);
+      const step = fitToBox
+        ? Math.min(m._lh, Math.max(effPx * 1.15, (drawH - padY * 2) / Math.max(1, lines.length)))
+        : m._lh;
+      drawTextLines(
+        ctx,
+        lines,
+        left + padX,
+        top + drawH * 0.5 - ((lines.length - 1) * step) * 0.5,
+        step,
+        effPx,
+        textColor,
+        'left',
+        'middle',
+        fitToBox ? Math.max(1, drawW - padX * 2) : undefined,
+        fitToBox ? 4 : 10,
+      );
     }
   });
 }
@@ -375,15 +460,19 @@ function drawMarkupEntity(
   params: readonly number[],
   tess: TessellatedMarkup | null,
   color: string,
+  theme: XCadBackgroundMode,
   lineWidthPx: number,
-  text: string,
-  stampTitle: string | undefined,
+  content: XCadAnnotationContent | undefined,
   attachmentCount: number,
   isSelected: boolean,
   isDraft: boolean,
   suppressTextBox: boolean,
 ): void {
   const lw = Math.max(1, Math.min(10, lineWidthPx)) + (isSelected ? 0.8 : 0);
+  const text = content?.text ?? '';
+  const cameraScale = Math.max(1e-6, viewer.getCamera().scale);
+  const surfaceColor = (THEME_PALETTE[theme] ?? THEME_PALETTE.dark)[8]!;
+
   if (tess) {
     if (tess._fills.length >= 6) {
       withSavedCtx(ctx, () => {
@@ -409,124 +498,145 @@ function drawMarkupEntity(
   }
 
   if (kind === 'text' && params.length >= 4) {
-    const tl = viewer.wcsToScreen(Math.min(params[0]!, params[2]!), Math.max(params[1]!, params[3]!));
-    drawMultilineLabel(ctx, color, text || 'Text', tl.x + 4, tl.y + 14, 'left', false);
-  } else if ((kind === 'leader-arrow' || kind === 'leader-ortho') && params.length >= 6 && text) {
-    const landX = params[params.length - 2]!;
-    const landY = params[params.length - 1]!;
-    const tipX = params[2]!;
-    const dir = landX >= tipX ? 1 : -1;
-    const landScreen = viewer.wcsToScreen(landX, landY);
-    drawMultilineLabel(
-      ctx,
-      color,
-      text,
-      landScreen.x + dir * 6,
-      landScreen.y - 4,
-      dir >= 0 ? 'left' : 'right',
-    );
-  } else if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
-    const x0 = Math.min(params[4]!, params[6]!);
-    const x1 = Math.max(params[4]!, params[6]!);
-    const y0 = Math.min(params[5]!, params[7]!);
-    const y1 = Math.max(params[5]!, params[7]!);
-    const borderCode = Math.round(params[3] ?? 0);
-    const c00 = viewer.wcsToScreen(x0, y0);
-    const c10 = viewer.wcsToScreen(x1, y0);
-    const c11 = viewer.wcsToScreen(x1, y1);
-    const c01 = viewer.wcsToScreen(x0, y1);
-    if (!suppressTextBox && (borderCode === 0 || borderCode === 1)) {
-      withSavedCtx(ctx, () => {
-        ctx.strokeStyle = color;
-        ctx.lineWidth = lw;
-        ctx.lineJoin = 'round';
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(c00.x, c00.y);
-        ctx.lineTo(c10.x, c10.y);
-        if (borderCode === 0) {
-          ctx.lineTo(c11.x, c11.y);
-          ctx.lineTo(c01.x, c01.y);
-          ctx.closePath();
-        }
-        ctx.stroke();
-      });
-    }
-    if (text) {
-      drawMultilineLabel(
+    const [boxLeft, boxTop, rawW, rawH] = screenBox(viewer, params[0]!, params[1]!, params[2]!, params[3]!);
+    const boxW = Math.max(20, rawW);
+    const boxH = Math.max(16, rawH);
+    const label = text || 'Text';
+    const lines = label.split(/\r?\n/);
+    const fontPx = resolveEffectiveFontPx(cameraScale, content, boxH, lines.length, false);
+    const step = Math.max(14, Math.round(fontPx * 1.32));
+    withSavedCtx(ctx, () => {
+      if ((params[4] ?? 0) !== 0) {
+        clipRect(ctx, boxLeft, boxTop, boxW, boxH);
+        drawTextLines(
+          ctx,
+          [label],
+          boxLeft + 6,
+          boxTop + boxH * 0.5,
+          0,
+          Math.min(fontPx, Math.max(10, Math.floor(boxH * 0.68))),
+          color,
+          'left',
+          'middle',
+          Math.max(12, boxW - 12),
+        );
+      } else {
+        const startY = Math.max(
+          boxTop + 2 + step * 0.5,
+          boxTop + boxH * 0.5 - ((lines.length - 1) * step) * 0.5,
+        );
+        drawTextLines(ctx, lines, boxLeft + 4, startY, step, fontPx, color, 'left', 'middle');
+      }
+    });
+  } else if (isLeaderKind(kind) && params.length >= 6 && text) {
+    const n = params.length;
+    const landX = params[n - 2]!;
+    const dir = landX >= params[n - 4]! ? 1 : -1;
+    const land = viewer.wcsToScreen(landX, params[n - 1]!);
+    const fontPx = resolveEffectiveFontPx(cameraScale, content);
+    const lines = text.split(/\r?\n/);
+    const borderStyle: MarkupTextBorderStyle =
+      content?.borderStyle ?? (kind === 'leader-arrow' ? 'all-border' : 'no-border');
+    const textColor = content?.textColor
+      ? resolveColorHex(content.textColor, theme)
+      : kind === 'leader-arrow' && borderStyle !== 'no-border'
+        ? resolveColorHex('contrast', theme)
+        : color;
+    if (borderStyle === 'no-border') {
+      drawMultilineLabel(ctx, textColor, text, land.x + dir * 6, land.y - 4, fontPx, dir >= 0 ? 'left' : 'right');
+    } else {
+      const m = measureMultilineTextPx(lines, fontPx, ctx);
+      const bw = m._w + 16;
+      const bh = m._h + 10;
+      drawCalloutBoxAndText(
         ctx,
+        dir >= 0 ? land.x + 4 : land.x - 4 - bw,
+        land.y - bh * 0.5,
+        bw,
+        bh,
+        lines,
+        fontPx,
+        borderStyle,
         color,
-        text,
-        (c00.x + c10.x + c11.x + c01.x) * 0.25,
-        (c00.y + c10.y + c11.y + c01.y) * 0.25,
-        'center',
+        textColor,
+        surfaceColor,
+        lw,
+        false,
+      );
+    }
+  } else if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
+    const borderCode = Math.round(params[3] ?? 0);
+    const borderStyle: MarkupTextBorderStyle =
+      content?.borderStyle ??
+      (borderCode === 1 ? 'bottom-border' : borderCode === 2 ? 'no-border' : 'all-border');
+    if (!suppressTextBox && (text || borderStyle !== 'no-border')) {
+      const [boxLeft, boxTop, boxW, boxH] = screenBox(viewer, params[4]!, params[5]!, params[6]!, params[7]!);
+      const lines = text ? text.split(/\r?\n/) : [''];
+      drawCalloutBoxAndText(
+        ctx,
+        boxLeft,
+        boxTop,
+        boxW,
+        boxH,
+        lines,
+        resolveEffectiveFontPx(cameraScale, content, boxH, lines.length, borderStyle !== 'no-border'),
+        borderStyle,
+        color,
+        resolveColorHex(content?.textColor ?? 'contrast', theme),
+        surfaceColor,
+        lw,
+        true,
       );
     }
   } else if (kind === 'rev-cloud-leader' && params.length >= 9 && text) {
-    let centerX: number;
-    let landX: number;
-    let landY: number;
-    if (params.length >= 11) {
-      landX = params[3]!;
-      landY = params[4]!;
-      let sumX = 0;
-      let count = 0;
+    const isPoly = params.length >= 11;
+    const landX = isPoly ? params[3]! : params[7]!;
+    const landY = isPoly ? params[4]! : params[8]!;
+    let centerX = isPoly ? landX : 0.5 * (params[3]! + params[5]!);
+    if (isPoly) {
+      let sum = 0;
+      let cnt = 0;
       for (let i = 5; i + 1 < params.length; i += 2) {
-        sumX += params[i]!;
-        count += 1;
+        sum += params[i]!;
+        cnt += 1;
       }
-      centerX = count > 0 ? sumX / count : landX;
-    } else {
-      centerX = 0.5 * (params[3]! + params[5]!);
-      landX = params[7]!;
-      landY = params[8]!;
+      if (cnt > 0) centerX = sum / cnt;
     }
     const dir = landX >= centerX ? 1 : -1;
-    const landScreen = viewer.wcsToScreen(landX, landY);
+    const land = viewer.wcsToScreen(landX, landY);
     drawMultilineLabel(
       ctx,
       color,
       text,
-      landScreen.x + dir * 6,
-      landScreen.y - 4,
+      land.x + dir * 6,
+      land.y - 4,
+      resolveEffectiveFontPx(cameraScale, content),
       dir >= 0 ? 'left' : 'right',
     );
   } else if (kind === 'stamp' && params.length >= 5) {
-    const center = viewer.wcsToScreen(params[0]!, params[1]!);
-    withSavedCtx(ctx, () => {
-      ctx.fillStyle = color;
-      ctx.font = '600 14px sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(stampTitle || text || resolveStampLabelFromCode(params[4]!), center.x, center.y);
-    });
+    const c = viewer.wcsToScreen(params[0]!, params[1]!);
+    withSavedCtx(ctx, () =>
+      drawTextLines(ctx, [content?.stampTitle || text || resolveStampLabelFromCode(params[4]!)], c.x, c.y, 0, 14, color, 'center', 'middle'),
+    );
   } else if (kind === 'photo-pin' && params.length >= 3) {
     const r = Math.max(1e-4, Math.abs(params[2]!));
     const head = viewer.wcsToScreen(params[0]!, params[1]! + 1.55 * r);
-    const radiusPx = Math.max(10, Math.min(28, r * viewer.getCamera().scale));
+    const rPx = Math.max(10, Math.min(28, r * cameraScale));
     withSavedCtx(ctx, () => {
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.4;
-      const boxW = Math.max(8, radiusPx * 0.85);
-      ctx.strokeRect(head.x - boxW * 0.5, head.y - boxW * 0.34, boxW, boxW * 0.68);
+      const bw = Math.max(8, rPx * 0.85);
+      ctx.strokeRect(head.x - bw * 0.5, head.y - bw * 0.34, bw, bw * 0.68);
       if (attachmentCount > 0) {
-        const badgeX = head.x + radiusPx * 0.75;
-        const badgeY = head.y - radiusPx * 0.75;
+        const bx = head.x + rPx * 0.75;
+        const by = head.y - rPx * 0.75;
         ctx.beginPath();
-        ctx.arc(badgeX, badgeY, 8, 0, Math.PI * 2);
+        ctx.arc(bx, by, 8, 0, Math.PI * 2);
         ctx.fillStyle = color;
         ctx.fill();
-        ctx.fillStyle = '#fff';
-        ctx.font = '600 10px sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(String(attachmentCount), badgeX, badgeY + 0.5);
+        drawTextLines(ctx, [String(attachmentCount)], bx, by + 0.5, 0, 10, '#fff', 'center', 'middle');
       }
-      if (text) {
-        ctx.fillStyle = color;
-        ctx.font = '500 12px sans-serif';
-        ctx.fillText(text, head.x + radiusPx + 6, head.y + 4);
-      }
+      if (text) drawTextLines(ctx, [text], head.x + rPx + 6, head.y + 4, 0, 12, color);
     });
   }
 }
@@ -561,6 +671,7 @@ interface InlineDraftState {
   _shape?: MarkupReviewRegionShape;
   _border?: MarkupTextBorderStyle;
   _anchor: [number, number];
+  _wth?: number;
 }
 
 export class XCadAnnotationsEngine implements XCadAnnotationsController {
@@ -659,8 +770,20 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     doc[method]('keydown', this._handleKeyDown as EventListener);
   }
 
+  private _scale(): number {
+    return Math.max(1e-6, this._deps._viewer.getCamera().scale);
+  }
+
+  private _theme(): XCadBackgroundMode {
+    return this._deps._getThemeMode?.() ?? 'dark';
+  }
+
+  private _hex(c = this._activeColor): string {
+    return resolveColorHex(c, this._theme());
+  }
+
   private _currentWorldScale(): number {
-    return Math.max(1e-4, 12 / Math.max(1e-6, this._deps._viewer.getCamera().scale));
+    return Math.max(1e-4, 12 / this._scale());
   }
 
   private _buildParams(
@@ -669,6 +792,19 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     extra?: Omit<NonNullable<Parameters<typeof buildMarkupParams>[2]>, 'worldUnitScale'>,
   ): number[] {
     return buildMarkupParams(kind, points, { worldUnitScale: this._currentWorldScale(), ...extra });
+  }
+
+  private _reviewParams(
+    pts: ReadonlyArray<readonly [number, number]>,
+    textBoxWcs?: [number, number, number, number],
+    regionShape = this._reviewShape,
+    borderStyle = this._reviewBorder,
+  ): number[] {
+    return this._buildParams('rev-cloud-leader', pts, {
+      regionShape,
+      borderStyle,
+      ...(textBoxWcs ? { textBoxWcs } : {}),
+    });
   }
 
   private _redraw(): void {
@@ -710,26 +846,30 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     anchorWorld: [number, number],
     boxPx: { _w: number; _h: number },
   ): [number, number, number, number] {
-    const scale = Math.max(1e-6, this._deps._viewer.getCamera().scale);
-    const halfW = (boxPx._w * 0.5) / scale;
-    const halfH = (boxPx._h * 0.5) / scale;
-    return [
-      anchorWorld[0] - halfW,
-      anchorWorld[1] - halfH,
-      anchorWorld[0] + halfW,
-      anchorWorld[1] + halfH,
-    ];
+    const s = this._scale();
+    const hw = (boxPx._w * 0.5) / s;
+    const hh = (boxPx._h * 0.5) / s;
+    return [anchorWorld[0] - hw, anchorWorld[1] - hh, anchorWorld[0] + hw, anchorWorld[1] + hh];
   }
 
-  private _textBoxWcsTopLeft(
+  private _computeTightTextBoxWcs(
+    text: string,
     anchorWorld: [number, number],
-    boxPx: { _w: number; _h: number },
-  ): number[] {
-    const scale = Math.max(1e-6, this._deps._viewer.getCamera().scale);
-    const widthWcs = boxPx._w / scale;
-    const heightWcs = boxPx._h / scale;
-    // MarkupKind::Text requires >= 5 params ([x0, y0, x1, y1, borderFlag]; 0 = borderless).
-    return [anchorWorld[0], anchorWorld[1] - heightWcs, anchorWorld[0] + widthWcs, anchorWorld[1], 0];
+    worldTextHeight: number,
+    padded: boolean,
+    topLeft: boolean,
+  ): [number, number, number, number] {
+    const s = this._scale();
+    const m = measureMultilineTextPx(
+      (text.trim() || '审图意见').split(/\r?\n/),
+      clampFontPx(worldTextHeight * s),
+      getMeasureScratchCtx(this._deps._stageEl.ownerDocument),
+    );
+    const w = (m._w + (padded ? 20 : 8)) / s;
+    const h = (m._h + (padded ? 12 : 4)) / s;
+    return topLeft
+      ? [anchorWorld[0], anchorWorld[1] - h, anchorWorld[0] + w, anchorWorld[1]]
+      : [anchorWorld[0] - w * 0.5, anchorWorld[1] - h * 0.5, anchorWorld[0] + w * 0.5, anchorWorld[1] + h * 0.5];
   }
 
   private _ensureWasmEngine(): WasmMarkupEngine | null {
@@ -799,19 +939,21 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._redraw();
   }
 
+  private _removeAt(idx: number): XCadAnnotationEnvelope {
+    const removed = this._store.splice(idx, 1)[0]!;
+    this._byId.delete(removed.localId);
+    if (this._gripDrag?._id === removed.localId) this._gripDrag = null;
+    if (this._selectedId === removed.localId) this._clearSelection();
+    this._redraw();
+    return removed;
+  }
+
   deleteAnnotation(localId: string): boolean {
     const idx = this._store.findIndex(
       (item) => item.localId === localId || item['annotationId'] === localId,
     );
     if (idx < 0) return false;
-    const removed = this._store.splice(idx, 1)[0]!;
-    this._byId.delete(removed.localId);
-    if (this._gripDrag?._id === removed.localId) this._gripDrag = null;
-    if (this._selectedId === removed.localId) {
-      this._selectedId = null;
-      this._popovers._hideCapsule();
-    }
-    this._redraw();
+    this._removeAt(idx);
     return true;
   }
 
@@ -843,11 +985,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   setColor(color: string): void {
     if (typeof color === 'string' && color.trim()) {
       this._activeColor = color.trim();
-      if (this._inlineDraft) {
-        this._popovers._updateInlineEditorStyle({
-          _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
-        });
-      }
+      if (this._inlineDraft) this._popovers._updateInlineEditorStyle({ _color: this._hex() });
       this._redraw();
     }
   }
@@ -880,15 +1018,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   setReviewBorderStyle(style: MarkupTextBorderStyle): void {
     this._reviewBorder = style;
     this._reviewOptionsExplicit = true;
-    if (this._inlineDraft?._kind === 'rev-cloud-leader') {
-      this._inlineDraft._border = style;
+    const d = this._inlineDraft;
+    if (d?._kind === 'rev-cloud-leader') {
+      d._border = style;
       const box = this._popovers._updateInlineEditorStyle({ _border: style });
-      if (box && this._inlineDraft._pts) {
-        this._inlineDraft._params = this._buildParams('rev-cloud-leader', this._inlineDraft._pts, {
-          regionShape: this._inlineDraft._shape ?? this._reviewShape,
-          borderStyle: style,
-          textBoxWcs: this._textBoxWcsAround(this._inlineDraft._anchor, box),
-        });
+      if (box && d._pts) {
+        d._params = this._reviewParams(d._pts, this._textBoxWcsAround(d._anchor, box), d._shape ?? this._reviewShape, style);
       }
     }
     this._redraw();
@@ -952,20 +1087,23 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   }
 
   onThemeChanged(): void {
-    if (this._inlineDraft) {
+    const k = this._inlineDraft?._kind;
+    if (k) {
       this._popovers._updateInlineEditorStyle({
-        _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+        _color: this._hex(),
+        ...(k === 'rev-cloud-leader' || k === 'leader-arrow' ? { _textColor: this._hex('contrast') } : {}),
       });
     }
   }
 
   onCameraChanged(): void {
-    if (this._inlineDraft) {
-      const screen = this._deps._viewer.wcsToScreen(
-        this._inlineDraft._anchor[0],
-        this._inlineDraft._anchor[1],
-      );
-      this._popovers._updateInlineEditorStyle({ _anchor: [screen.x, screen.y] });
+    const d = this._inlineDraft;
+    if (d) {
+      const s = this._deps._viewer.wcsToScreen(d._anchor[0], d._anchor[1]);
+      this._popovers._updateInlineEditorStyle({
+        _anchor: [s.x, s.y],
+        ...(d._wth ? { _fontPx: d._wth * this._scale() } : {}),
+      });
     }
     if (!this._selectedId) return;
     const env = this._byId.get(this._selectedId);
@@ -1058,14 +1196,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (!env || this._isSelectionBlocked(env)) return false;
     const snapshot = safeCloneDeep(env);
     const idx = this._store.findIndex((item) => item.localId === id);
-    if (idx >= 0) this._store.splice(idx, 1);
-    this._byId.delete(id);
-    if (this._gripDrag?._id === id) this._gripDrag = null;
-    if (this._selectedId === id) {
-      this._selectedId = null;
-      this._popovers._hideCapsule();
-    }
-    this._redraw();
+    if (idx >= 0) this._removeAt(idx);
     this._deps._onAnnotationChange({ action: 'delete', data: snapshot });
     return true;
   }
@@ -1075,7 +1206,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     worldY: number,
   ): [id: string, isGrip: boolean, gripId: number] | null {
     if (!this._visible) return null;
-    const tol = Math.max(1e-4, 10 / Math.max(1e-6, this._deps._viewer.getCamera().scale));
+    const tol = Math.max(1e-4, 10 / this._scale());
     const runHitTest = (env: XCadAnnotationEnvelope): Float64Array | null => {
       const code = MARKUP_KIND_CODE[resolveEnvelopeKind(env)];
       if (!code) return null;
@@ -1144,7 +1275,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       ev,
       isReviewOrCloudDrag && !this._draftPoints.length && !isFreehandCloud,
     );
-    if (this._activeTool === 'freehand' || this._activeTool === 'highlighter') {
+    if (isFreehandKind(this._activeTool)) {
       stopEvent(ev);
       this._freehandPointerId = ev.pointerId;
       this._setPointerCapture(ev.pointerId, true);
@@ -1193,8 +1324,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       (this._cloudDrag !== null && !this._cloudDrag._free) ||
       this._gripPointerId !== null ||
       (this._activeTool !== null &&
-        this._activeTool !== 'freehand' &&
-        this._activeTool !== 'highlighter' &&
+        !isFreehandKind(this._activeTool) &&
         (this._draftPoints.length > 0 || Boolean(this._pendingCloudLoop)));
     const [world, screen] = this._eventToWorldAndScreen(ev, snapMove);
     if (this._cloudDrag && this._cloudDrag._pid === ev.pointerId) {
@@ -1300,8 +1430,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._draftCursor = null;
       this._draftPoints = [];
       this._suppressNextClick = true;
-      if ((kind === 'freehand' || kind === 'highlighter') && pts.length >= 2) {
-        this._createEnvelopeAndEmit(kind, this._buildParams(kind, pts));
+      if (isFreehandKind(kind) && pts.length >= 2) {
+        this._createEnvelopeAndEmit(kind!, this._buildParams(kind!, pts));
       } else {
         this._redraw();
       }
@@ -1332,26 +1462,25 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private _onPointerCancel(ev: PointerEvent): void {
     if (this._disposed) return;
-    if (
-      this._cloudDrag && this._cloudDrag._pid === ev.pointerId ||
-      this._freehandPointerId !== null && this._freehandPointerId === ev.pointerId ||
-      this._gripPointerId !== null && this._gripPointerId === ev.pointerId
-    ) {
-      stopEvent(ev);
-      this._setPointerCapture(ev.pointerId, false);
-      if (this._cloudDrag && this._cloudDrag._pid === ev.pointerId) {
-        this._cloudDrag = null;
-        this._draftCursor = null;
-      } else if (this._freehandPointerId !== null && this._freehandPointerId === ev.pointerId) {
-        this._freehandPointerId = null;
-        this._draftCursor = null;
-        this._draftPoints = [];
-      } else {
-        this._gripPointerId = null;
-        this._gripDrag = null;
-      }
-      this._redraw();
+    const pid = ev.pointerId;
+    const isCloud = this._cloudDrag?._pid === pid;
+    const isFree = this._freehandPointerId === pid;
+    const isGrip = this._gripPointerId === pid;
+    if (!isCloud && !isFree && !isGrip) return;
+    stopEvent(ev);
+    this._setPointerCapture(pid, false);
+    if (isCloud) {
+      this._cloudDrag = null;
+      this._draftCursor = null;
+    } else if (isFree) {
+      this._freehandPointerId = null;
+      this._draftCursor = null;
+      this._draftPoints = [];
+    } else {
+      this._gripPointerId = null;
+      this._gripDrag = null;
     }
+    this._redraw();
   }
 
   private _onClick(ev: MouseEvent): void {
@@ -1361,10 +1490,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
     const kind = this._activeTool;
-    const [world, screen] = this._eventToWorldAndScreen(
-      ev,
-      kind !== null && kind !== 'freehand' && kind !== 'highlighter',
-    );
+    const [world, screen] = this._eventToWorldAndScreen(ev, kind !== null && !isFreehandKind(kind));
     if (!kind) {
       const hit = this._hitTest(world[0], world[1]);
       if (!hit) {
@@ -1378,42 +1504,25 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this.select(null);
         return;
       }
-      const alreadySelected = this._selectedId === env.localId;
+      const already = this._selectedId === env.localId;
       this.select(env.localId);
-      if (alreadySelected && resolveEnvelopeKind(env) === 'photo-pin') {
-        this._inspectEnvelope(env);
-      }
+      if (already && resolveEnvelopeKind(env) === 'photo-pin') this._inspectEnvelope(env);
       return;
     }
-    if (kind === 'freehand' || kind === 'highlighter') return;
+    if (isFreehandKind(kind)) return;
     stopEvent(ev);
 
-    if (kind === 'text') {
-      this._runTextFlow('text', this._buildParams('text', [world]), world, screen);
-      return;
-    }
-    if (kind === 'stamp') {
-      this._runStampFlow(world, screen);
-      return;
-    }
-    if (kind === 'photo-pin') {
-      this._runPhotoPinFlow(world, screen);
-      return;
-    }
-
-    const useReviewV2 = () => this._useReviewV2();
+    if (kind === 'text') return this._runTextFlow('text', this._buildParams('text', [world]), world, screen);
+    if (kind === 'stamp') return this._runStampFlow(world, screen);
+    if (kind === 'photo-pin') return this._runPhotoPinFlow(world, screen);
 
     if (kind === 'rev-cloud-leader' && this._pendingCloudLoop) {
       const loop = this._pendingCloudLoop;
       this._pendingCloudLoop = null;
       this._draftCursor = null;
       this._redraw();
-      const params = useReviewV2()
-        ? this._buildParams(kind, loop, {
-            regionShape: 'freehand-cloud',
-            borderStyle: this._reviewBorder,
-            textBoxWcs: this._textBoxWcsAround(world, { _w: 148, _h: 32 }),
-          })
+      const params = this._useReviewV2()
+        ? this._reviewParams(loop, this._textBoxWcsAround(world, { _w: 148, _h: 32 }), 'freehand-cloud')
         : this._buildParams(kind, [...loop, world]);
       this._runReviewFlow(params, world, screen, {
         _regionPts: loop,
@@ -1426,16 +1535,13 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (!this._draftPoints.length) {
       this._draftPoints = [world];
       this._draftCursor = world;
-      if (kind === 'leader-arrow' || kind === 'leader-ortho') {
-        this._emitHint('leader-arrow:stage2');
-      } else if (kind === 'rev-cloud-poly') {
-        this._emitHint('rev-cloud-poly:draft');
-      }
+      if (isLeaderKind(kind)) this._emitHint('leader-arrow:stage2');
+      else if (kind === 'rev-cloud-poly') this._emitHint('rev-cloud-poly:draft');
       this._redraw();
       return;
     }
 
-    if (kind === 'polyline' || kind === 'polygon' || kind === 'rev-cloud-poly') {
+    if (isPolyKind(kind)) {
       if (ev.detail < 2) {
         this._draftPoints.push(world);
         this._draftCursor = world;
@@ -1456,12 +1562,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       const regionPts: Array<[number, number]> = [pts[0]!, pts[1]!];
       this._draftPoints = [];
       this._draftCursor = null;
-      const params = useReviewV2()
-        ? this._buildParams(kind, regionPts, {
-            regionShape: this._reviewShape,
-            borderStyle: this._reviewBorder,
-            textBoxWcs: this._textBoxWcsAround(world, { _w: 148, _h: 32 }),
-          })
+      const params = this._useReviewV2()
+        ? this._reviewParams(regionPts, this._textBoxWcsAround(world, { _w: 148, _h: 32 }))
         : this._buildParams(kind, pts);
       this._runReviewFlow(params, world, screen, {
         _regionPts: regionPts,
@@ -1474,10 +1576,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._draftPoints = [];
     this._draftCursor = null;
     const params = this._buildParams(kind, pts);
-    if (kind === 'leader-arrow' || kind === 'leader-ortho') {
-      this._runTextFlow(kind, params, world, screen, pts[0]);
-      return;
-    }
+    if (isLeaderKind(kind)) return this._runTextFlow(kind, params, world, screen, pts[0]);
     this._createEnvelopeAndEmit(kind, params);
   }
 
@@ -1485,8 +1584,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const kind = this._activeTool;
     if (
       this._disposed ||
-      !kind ||
-      (kind !== 'polyline' && kind !== 'polygon' && kind !== 'rev-cloud-poly') ||
+      !isPolyKind(kind) ||
       this._draftPoints.length < (kind === 'polyline' ? 2 : 3)
     ) {
       return;
@@ -1496,7 +1594,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const pts = [...this._draftPoints];
     this._draftPoints = [];
     this._draftCursor = null;
-    this._createEnvelopeAndEmit(kind, this._buildParams(kind, pts));
+    this._createEnvelopeAndEmit(kind!, this._buildParams(kind!, pts));
   }
 
   private _onKeyDown(ev: KeyboardEvent): void {
@@ -1555,7 +1653,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const localId = this._mintLocalId();
     const gen = ++this._flowGen;
     const hasHostHook = typeof this.textHooks.onInputText === 'function';
+    const worldTextHeight = 18 / this._scale();
     let curParams = [...params];
+    let inlineAnchor: [number, number] | null = null;
     let settled = false;
 
     const cleanup = () => {
@@ -1574,13 +1674,31 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._redraw();
         return;
       }
-      this._createEnvelopeAndEmit(kind, curParams, { text: trimmed }, localId);
+      if (kind === 'text') {
+        const tb = this._computeTightTextBoxWcs(trimmed, inlineAnchor ?? worldPos, worldTextHeight, false, true);
+        curParams = [tb[0], tb[1], tb[2], tb[3], 0];
+      }
+      this._createEnvelopeAndEmit(
+        kind,
+        curParams,
+        {
+          text: trimmed,
+          worldTextHeight,
+          fontSizePx: 18,
+          ...(kind === 'leader-arrow'
+            ? { borderStyle: 'all-border' as const, textColor: 'contrast' }
+            : kind === 'leader-ortho'
+              ? { borderStyle: 'no-border' as const }
+              : {}),
+        },
+        localId,
+      );
     };
     const cancel = () => {
       if (settled || this._isFlowStale(gen)) return;
       settled = true;
       cleanup();
-      if ((kind === 'leader-arrow' || kind === 'leader-ortho') && leaderStartWorld) {
+      if (isLeaderKind(kind) && leaderStartWorld) {
         this._draftPoints = [leaderStartWorld];
         this._draftCursor = worldPos;
         this._emitHint('leader-arrow:stage2');
@@ -1604,8 +1722,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
 
-    const isLeader = kind === 'leader-arrow' || kind === 'leader-ortho';
-    this._inlineDraft = { _kind: kind, _params: [...curParams], _anchor: worldPos };
+    const isLeader = isLeaderKind(kind);
+    this._inlineDraft = { _kind: kind, _params: [...curParams], _anchor: worldPos, _wth: worldTextHeight };
     this._emitHint(isLeader ? 'leader-arrow:stage3' : 'text:editing');
     this._popovers._openInlineTextEditor({
       _kind: isLeader ? 'leader' : 'text',
@@ -1618,13 +1736,15 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       _placeholder: isLeader
         ? this._deps._strings.annLeaderPlaceholder
         : this._deps._strings.annTextPlaceholder,
-      _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+      _color: this._hex(),
+      ...(kind === 'leader-arrow' ? { _textColor: this._hex('contrast') } : {}),
       _border: isLeader ? 'all-border' : 'no-border',
+      _fontPx: 18,
       _onChange: () => this._redraw(),
       _onConfirm: (value, box) => {
         if (kind === 'text') {
           const eff = this._deps._viewer.screenToWcs(box._l, box._t);
-          curParams = this._textBoxWcsTopLeft([eff.x, eff.y], box);
+          inlineAnchor = [eff.x, eff.y];
         }
         confirm(value);
       },
@@ -1645,6 +1765,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   ): void {
     const localId = this._mintLocalId();
     const gen = ++this._flowGen;
+    const worldTextHeight = 18 / this._scale();
     const bboxWcs = computeParamsBbox(params, 'rev-cloud-leader');
     const screenshotDataUrl = cropRegionPng(
       this._deps._viewer,
@@ -1673,7 +1794,15 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._createEnvelopeAndEmit(
         'rev-cloud-leader',
         curParams,
-        { text: trimmed, screenshotDataUrl },
+        {
+          text: trimmed,
+          screenshotDataUrl,
+          worldTextHeight,
+          fontSizePx: 18,
+          ...(isReviewLeaderV2Params(curParams)
+            ? { borderStyle: this._reviewBorder, textColor: 'contrast' }
+            : {}),
+        },
         localId,
       );
     };
@@ -1711,14 +1840,20 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
 
-    const rebuildReviewParams = (box: InlineEditorLayout) => {
+    const rebuildReviewParams = (box: InlineEditorLayout, finalText?: string) => {
       if (!meta) return;
       const effCenter = this._deps._viewer.screenToWcs(box._l, box._t);
-      curParams = this._buildParams('rev-cloud-leader', meta._regionPts, {
-        regionShape: meta._regionShape,
-        borderStyle: this._reviewBorder,
-        textBoxWcs: this._textBoxWcsAround([effCenter.x, effCenter.y], box),
-      });
+      const tb =
+        finalText !== undefined
+          ? this._computeTightTextBoxWcs(
+              finalText,
+              [effCenter.x, effCenter.y],
+              worldTextHeight,
+              this._reviewBorder !== 'no-border',
+              false,
+            )
+          : this._textBoxWcsAround([effCenter.x, effCenter.y], box);
+      curParams = this._reviewParams(meta._regionPts, tb, meta._regionShape);
       if (this._inlineDraft) this._inlineDraft._params = curParams;
     };
 
@@ -1728,6 +1863,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       ...(meta ? { _pts: meta._regionPts, _shape: meta._regionShape } : {}),
       _border: this._reviewBorder,
       _anchor: worldPos,
+      _wth: worldTextHeight,
     };
     this._emitHint('rev-cloud-leader:stage3');
     const initialBox = this._popovers._openInlineTextEditor({
@@ -1735,14 +1871,16 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       _anchor: screenPos,
       _align: 'center',
       _placeholder: this._deps._strings.annReviewPlaceholder,
-      _color: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
+      _color: this._hex(),
+      _textColor: this._hex('contrast'),
       _border: this._reviewBorder,
+      _fontPx: 18,
       _onChange: (_val, box) => {
         rebuildReviewParams(box);
         this._redraw();
       },
       _onConfirm: (val, box) => {
-        rebuildReviewParams(box);
+        rebuildReviewParams(box, val);
         confirm(val);
       },
       _onCancel: cancel,
@@ -1770,10 +1908,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       cleanup();
       this._selectedStamp = { ...data };
       const preset: StampPresetId = data.stampPreset ?? 'approved';
-      const defaultLabel =
-        DEFAULT_SDK_STAMP_CATALOG.find((item) => item.id === preset)?.label ??
-        STAMP_PRESETS.find((item) => item.id === preset)?.label ??
-        '合格';
+      const defaultLabel = DEFAULT_SDK_STAMP_CATALOG.find((item) => item.id === preset)?.label ?? '合格';
       this._createEnvelopeAndEmit(
         'stamp',
         this._buildParams('stamp', [worldPos], { stampPreset: preset }),
@@ -1890,8 +2025,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   renderOverlay(ctx: CanvasRenderingContext2D): void {
     if (this._disposed) return;
     const viewer = this._deps._viewer;
-    const theme = this._deps._getThemeMode?.() ?? 'dark';
-    const activeHex = resolveColorHex(this._activeColor, theme);
+    const theme = this._theme();
+    const activeHex = this._hex();
     let selectedGrips: MarkupGripHandle[] | null = null;
 
     if (this._visible) {
@@ -1908,9 +2043,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
           params,
           tess,
           resolveColorHex(env.content.color, theme),
+          theme,
           env.content.lineWidthPx ?? 2,
-          env.content.text ?? '',
-          env.content.stampTitle,
+          env.content,
           resolveEnvelopePhotos(env).length,
           isSelected,
           false,
@@ -1930,8 +2065,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         params,
         this._tessellate(kind, params),
         activeHex,
+        theme,
         this._activeLineWidth,
-        '',
         undefined,
         0,
         false,
@@ -1942,13 +2077,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (this._inlineDraft && this._inlineDraft._kind !== 'text') {
       drawDraft(this._inlineDraft._kind, this._inlineDraft._params, false, true);
     } else if (this._cloudDrag?._moved && !this._cloudDrag._free && this._draftCursor) {
-      drawDraft(
-        'rev-cloud-leader',
-        this._buildParams('rev-cloud-leader', [this._cloudDrag._pts[0]!, this._draftCursor], {
-          regionShape: this._reviewShape,
-          borderStyle: this._reviewBorder,
-        }),
-      );
+      drawDraft('rev-cloud-leader', this._reviewParams([this._cloudDrag._pts[0]!, this._draftCursor]));
     } else if (this._cloudDrag?._moved && this._cloudDrag._pts.length >= 2) {
       const pts = this._draftCursor
         ? [...this._cloudDrag._pts, this._draftCursor]
@@ -1983,13 +2112,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       if (pts.length >= 2) {
         const params =
           this._activeTool === 'rev-cloud-leader' && this._useReviewV2()
-            ? this._buildParams('rev-cloud-leader', pts.slice(0, 2), {
-                regionShape: this._reviewShape,
-                borderStyle: this._reviewBorder,
-                ...(pts[2]
-                  ? { textBoxWcs: this._textBoxWcsAround(pts[2], { _w: 120, _h: 28 }) }
-                  : {}),
-              })
+            ? this._reviewParams(
+                pts.slice(0, 2),
+                pts[2] ? this._textBoxWcsAround(pts[2], { _w: 120, _h: 28 }) : undefined,
+              )
             : this._buildParams(this._activeTool, pts, { stampPreset: 'approved' });
         drawDraft(this._activeTool, params);
       }

@@ -1593,7 +1593,7 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       env.sdk.annotations.renderOverlay(mockCtx);
       expect(fillTextYs).toHaveLength(5);
       expect(fillTextYs[0]).toBeCloseTo(tlScreen.y + 14, 2);
-      expect(fillTextYs[4]).toBeCloseTo(tlScreen.y + 14 + 4 * 17, 2);
+      expect(fillTextYs[4]).toBeCloseTo(tlScreen.y + 14 + 4 * 24, 2);
 
       // 3. Document-level Escape while Stage 3 review editor is open (even after focus moved outside textarea)
       // routes through the active flow's cancel callback -> steps back to Stage 2 preserving region!
@@ -1610,6 +1610,393 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       // Next single click immediately re-enters Stage 3 because Stage 1 region was preserved in Stage 2!
       env.canvas.dispatchEvent('click', { clientX: s2.x, clientY: s2.y });
       expect(env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')).not.toBeNull();
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('uses 18px inline editor with compact non-empty width and distinct text vs review/leader colors across themes', async () => {
+    const env = await setupSdk({ originX: 0, originY: 0 });
+    try {
+      const p1 = env.sdk.getViewer().wcsToScreen(20, 20);
+      const p2 = env.sdk.getViewer().wcsToScreen(50, 50);
+      const p3 = env.sdk.getViewer().wcsToScreen(75, 65);
+
+      // 1. Plain text inline editor: 18px font, brush color (red #f87171, NEVER white), compact width for 2 chars
+      env.sdk.annotations.setActiveTool('text');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      const textTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(textTa.style.fontSize).toBe('18px');
+      expect(textTa.style.color).toBe('#f87171');
+      expect(textTa.style.color).not.toBe('#f2f4f8');
+      expect(parseFloat(textTa.style.width)).toBeGreaterThanOrEqual(120);
+
+      textTa.value = '你好';
+      textTa.dispatchEvent('input');
+      expect(parseFloat(textTa.style.width)).toBeLessThan(85);
+      expect(parseFloat(textTa.style.width)).toBeGreaterThanOrEqual(40);
+
+      env.sdk.annotations.setColor('blue');
+      expect(textTa.style.color).toBe('#60a5fa');
+      textTa.dispatchEvent('keydown', { key: 'Escape', isComposing: false });
+      env.sdk.annotations.setColor('red');
+
+      // 2. Review callout inline editor: 18px font, red border/caret + high-contrast text, compact width for 2 chars
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      env.canvas.dispatchEvent('click', { clientX: p3.x, clientY: p3.y });
+      const revTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(revTa.style.fontSize).toBe('18px');
+      expect(revTa.style.borderColor).toBe('#f87171');
+      expect(revTa.style.caretColor).toBe('#f87171');
+      expect(revTa.style.color).toBe('#f2f4f8');
+      expect(parseFloat(revTa.style.width)).toBeGreaterThanOrEqual(120);
+
+      revTa.value = '好的';
+      revTa.dispatchEvent('input');
+      expect(parseFloat(revTa.style.width)).toBeLessThan(90);
+
+      // Switching brush color changes border/caret only; text stays theme contrast
+      env.sdk.annotations.setColor('emerald');
+      expect(revTa.style.borderColor).toBe('#34d399');
+      expect(revTa.style.caretColor).toBe('#34d399');
+      expect(revTa.style.color).toBe('#f2f4f8');
+
+      // Cycling background theme to light updates contrast text to #14171f and border to light emerald #059669
+      const bgBtn = env.stage.querySelector('button[data-xcad-entry="bgColor"]')!;
+      bgBtn.click();
+      expect(revTa.style.borderColor).toBe('#059669');
+      expect(revTa.style.color).toBe('#14171f');
+
+      // Cycling to gray updates contrast text to #eef1f5
+      bgBtn.click();
+      expect(revTa.style.color).toBe('#eef1f5');
+      revTa.dispatchEvent('keydown', { key: 'Escape', isComposing: false });
+
+      // 3. Leader-arrow inline editor: border in brush color, text in theme contrast
+      bgBtn.click(); // back to dark
+      env.sdk.annotations.setColor('red');
+      env.sdk.annotations.setActiveTool('leader-arrow');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      const ldrTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      expect(ldrTa.style.fontSize).toBe('18px');
+      expect(ldrTa.style.borderColor).toBe('#f87171');
+      expect(ldrTa.style.color).toBe('#f2f4f8');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('commits tight WCS text boxes and worldTextHeight=18/scale metadata for text, rev-cloud-leader, and leader-arrow', async () => {
+    const env = await setupSdk({ originX: 0, originY: 0 });
+    try {
+      const events: XCadAnnotationChangeEvent[] = [];
+      env.sdk.on('annotationChange', (ev) => events.push(ev));
+      const scale = env.sdk.getViewer().getCamera().scale;
+      const expectedWth = 18 / scale;
+      const p1 = env.sdk.getViewer().wcsToScreen(15, 15);
+      const p2 = env.sdk.getViewer().wcsToScreen(50, 45);
+      const p3 = env.sdk.getViewer().wcsToScreen(75, 65);
+
+      // 1. Plain text commit ("你好"): tight top-left WCS box (padX=4, padY=2), worldTextHeight, NO contrast override
+      env.sdk.annotations.setActiveTool('text');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      const textTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      textTa.value = '你好';
+      textTa.dispatchEvent('input');
+      textTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+
+      expect(events).toHaveLength(1);
+      const txtContent = events[0]!.data.content;
+      expect(txtContent.worldTextHeight).toBeCloseTo(expectedWth, 6);
+      expect(txtContent.fontSizePx).toBe(18);
+      expect(txtContent.textColor).toBeUndefined();
+      expect(txtContent.params[4]).toBe(0);
+      const txtWpx = Math.abs(txtContent.params[2]! - txtContent.params[0]!) * scale;
+      const txtHpx = Math.abs(txtContent.params[3]! - txtContent.params[1]!) * scale;
+      expect(txtWpx).toBeGreaterThan(36);
+      expect(txtWpx).toBeLessThan(65);
+      expect(txtHpx).toBeCloseTo(24 + 4, 1);
+
+      // 2. Review V2 commit ("你好", all-border): tight centered box (padX=10, padY=6), contrast textColor
+      env.sdk.annotations.setActiveTool('rev-cloud-leader');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      env.canvas.dispatchEvent('click', { clientX: p3.x, clientY: p3.y });
+      const revTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      revTa.value = '你好';
+      revTa.dispatchEvent('input');
+      revTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+
+      expect(events).toHaveLength(2);
+      const revContent = events[1]!.data.content;
+      expect(revContent.worldTextHeight).toBeCloseTo(expectedWth, 6);
+      expect(revContent.fontSizePx).toBe(18);
+      expect(revContent.borderStyle).toBe('all-border');
+      expect(revContent.textColor).toBe('contrast');
+      const revWpx = Math.abs(revContent.params[6]! - revContent.params[4]!) * scale;
+      const revHpx = Math.abs(revContent.params[7]! - revContent.params[5]!) * scale;
+      expect(revWpx).toBeGreaterThan(48);
+      expect(revWpx).toBeLessThan(75);
+      expect(revHpx).toBeCloseTo(24 + 12, 1);
+
+      // 3. Review V2 commit ("好的", no-border): even tighter box (padX=4, padY=2)
+      env.stage.querySelector('button[data-xcad-cmd="annotations"]')!.click();
+      env.stage.querySelector('button[data-xcad-review-border="no-border"]')!.click();
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      env.canvas.dispatchEvent('click', { clientX: p3.x, clientY: p3.y });
+      const revNoBorderTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      revNoBorderTa.value = '好的';
+      revNoBorderTa.dispatchEvent('input');
+      revNoBorderTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+
+      expect(events).toHaveLength(3);
+      const revNB = events[2]!.data.content;
+      expect(revNB.borderStyle).toBe('no-border');
+      expect(revNB.textColor).toBe('contrast');
+      const revNBWpx = Math.abs(revNB.params[6]! - revNB.params[4]!) * scale;
+      const revNBHpx = Math.abs(revNB.params[7]! - revNB.params[5]!) * scale;
+      expect(revNBWpx).toBeLessThan(revWpx);
+      expect(revNBHpx).toBeCloseTo(24 + 4, 1);
+
+      // 4. Leader-arrow commit: worldTextHeight, fontSizePx=18, borderStyle='all-border', textColor='contrast'
+      env.sdk.annotations.setActiveTool('leader-arrow');
+      env.canvas.dispatchEvent('click', { clientX: p1.x, clientY: p1.y });
+      env.canvas.dispatchEvent('click', { clientX: p2.x, clientY: p2.y });
+      const ldrTa = env.stage.querySelector('textarea[data-xcad-ann-text-input="1"]')!;
+      ldrTa.value = '引线说明';
+      ldrTa.dispatchEvent('input');
+      ldrTa.dispatchEvent('keydown', { key: 'Enter', shiftKey: false, isComposing: false });
+
+      expect(events).toHaveLength(4);
+      const ldrContent = events[3]!.data.content;
+      expect(ldrContent.worldTextHeight).toBeCloseTo(expectedWth, 6);
+      expect(ldrContent.fontSizePx).toBe(18);
+      expect(ldrContent.borderStyle).toBe('all-border');
+      expect(ldrContent.textColor).toBe('contrast');
+    } finally {
+      env.cleanup();
+    }
+  });
+
+  it('renders dynamic zoom-scaled sans-serif text, brush-colored plain text, theme-backed contrast review/leader callouts, bottom-border at visual bottom, and legacy box-height font inference', async () => {
+    const env = await setupSdk({ originX: 0, originY: 0 });
+    try {
+      const baseScale = env.sdk.getViewer().getCamera().scale;
+      const wth = 18 / baseScale;
+      const bgBtn = env.stage.querySelector('button[data-xcad-entry="bgColor"]')!;
+
+      type DrawOp =
+        | { op: 'fillRect'; x: number; y: number; w: number; h: number; fillStyle: string }
+        | { op: 'strokeRect'; x: number; y: number; w: number; h: number; strokeStyle: string }
+        | { op: 'fillText'; text: string; font: string; fillStyle: string; baseline: string }
+        | { op: 'line'; x0: number; y0: number; x1: number; y1: number; strokeStyle: string };
+
+      const captureRender = (): DrawOp[] => {
+        const ops: DrawOp[] = [];
+        let curPath: Array<[number, number]> = [];
+        const stack: Array<{ fillStyle: string; strokeStyle: string; font: string; textBaseline: string }> = [];
+        const ctx: Record<string, unknown> = {
+          fillStyle: '',
+          strokeStyle: '',
+          lineWidth: 1,
+          globalAlpha: 1,
+          font: '',
+          textAlign: 'left',
+          textBaseline: 'alphabetic',
+          save: () => {
+            stack.push({
+              fillStyle: String(ctx.fillStyle),
+              strokeStyle: String(ctx.strokeStyle),
+              font: String(ctx.font),
+              textBaseline: String(ctx.textBaseline),
+            });
+          },
+          restore: () => {
+            const p = stack.pop();
+            if (p) Object.assign(ctx, p);
+          },
+          beginPath: () => {
+            curPath = [];
+          },
+          moveTo: (x: number, y: number) => {
+            curPath.push([x, y]);
+          },
+          lineTo: (x: number, y: number) => {
+            curPath.push([x, y]);
+          },
+          closePath: () => {},
+          rect: () => {},
+          clip: () => {},
+          setLineDash: () => {},
+          fill: () => {},
+          stroke: () => {
+            if (curPath.length === 2) {
+              ops.push({
+                op: 'line',
+                x0: curPath[0]![0],
+                y0: curPath[0]![1],
+                x1: curPath[1]![0],
+                y1: curPath[1]![1],
+                strokeStyle: String(ctx.strokeStyle),
+              });
+            }
+          },
+          fillRect: (x: number, y: number, w: number, h: number) => {
+            ops.push({ op: 'fillRect', x, y, w, h, fillStyle: String(ctx.fillStyle) });
+          },
+          strokeRect: (x: number, y: number, w: number, h: number) => {
+            ops.push({ op: 'strokeRect', x, y, w, h, strokeStyle: String(ctx.strokeStyle) });
+          },
+          fillText: (text: string) => {
+            ops.push({
+              op: 'fillText',
+              text,
+              font: String(ctx.font),
+              fillStyle: String(ctx.fillStyle),
+              baseline: String(ctx.textBaseline),
+            });
+          },
+        };
+        env.sdk.annotations.renderOverlay(ctx as unknown as CanvasRenderingContext2D);
+        return ops;
+      };
+
+      const boxH = 36 / baseScale;
+      const boxW = 96 / baseScale;
+      // Load plain text, all-border review V2, bottom-border review V2, leader-arrow, and legacy V2 without worldTextHeight
+      env.sdk.annotations.show([
+        {
+          localId: 't1',
+          content: {
+            kind: 'text',
+            params: [10, 80 - 28 / baseScale, 10 + 45 / baseScale, 80, 0],
+            color: 'red',
+            text: '红色文字',
+            worldTextHeight: wth,
+            fontSizePx: 18,
+          },
+        },
+        {
+          localId: 'r-all',
+          content: {
+            kind: 'rev-cloud-leader',
+            params: [10, 5, 1, 0, 60, 60, 60 + boxW, 60 + boxH, 10, 10, 30, 30],
+            color: 'red',
+            text: '审图全框',
+            worldTextHeight: wth,
+            fontSizePx: 18,
+            borderStyle: 'all-border',
+            textColor: 'contrast',
+          },
+        },
+        {
+          localId: 'r-bot',
+          content: {
+            kind: 'rev-cloud-leader',
+            params: [10, 5, 1, 1, 60, 20, 60 + boxW, 20 + boxH, 10, 10, 30, 30],
+            color: 'blue',
+            text: '审图底线',
+            worldTextHeight: wth,
+            fontSizePx: 18,
+            borderStyle: 'bottom-border',
+            textColor: 'contrast',
+          },
+        },
+        {
+          localId: 'ldr-1',
+          content: {
+            kind: 'leader-arrow',
+            params: [5, 10, 20, 20, 40, 40],
+            color: 'red',
+            text: '引线框',
+            worldTextHeight: wth,
+            fontSizePx: 18,
+            borderStyle: 'all-border',
+            textColor: 'contrast',
+          },
+        },
+        {
+          localId: 'r-legacy',
+          content: {
+            kind: 'rev-cloud-leader',
+            params: [10, 5, 1, 0, 20, 40, 20 + 140 / baseScale, 40 + 48 / baseScale, 10, 10, 30, 30],
+            color: 'amber',
+            text: '存量审图',
+          },
+        },
+      ]);
+
+      // 1. Dark theme checks
+      const darkOps = captureRender();
+      const plainTextOp = darkOps.find((o) => o.op === 'fillText' && o.text === '红色文字') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(plainTextOp).toBeTruthy();
+      expect(plainTextOp.fillStyle).toBe('#f87171'); // Brush color, NEVER white!
+      expect(plainTextOp.fillStyle).not.toBe('#f2f4f8');
+      expect(plainTextOp.font).toContain('500 18px "Inter","Noto Sans SC"');
+      expect(plainTextOp.font).not.toContain('13px sans-serif');
+
+      const revAllTextOp = darkOps.find((o) => o.op === 'fillText' && o.text === '审图全框') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(revAllTextOp.fillStyle).toBe('#f2f4f8'); // High-contrast dark foreground
+      expect(revAllTextOp.font).toContain('500 18px "Inter","Noto Sans SC"');
+      expect(revAllTextOp.baseline).toBe('middle');
+      expect(darkOps.some((o) => o.op === 'fillRect' && o.fillStyle === 'rgba(30,34,43,0.88)')).toBe(true);
+      expect(darkOps.some((o) => o.op === 'strokeRect' && o.strokeStyle === '#f87171')).toBe(true);
+
+      // Bottom-border line MUST be drawn at visual bottom (Math.max(c00.y, c11.y)) in screen Y-down coords
+      const botC00 = env.sdk.getViewer().wcsToScreen(60, 20);
+      const botC11 = env.sdk.getViewer().wcsToScreen(60 + boxW, 20 + boxH);
+      const expectedBottomY = Math.max(botC00.y, botC11.y);
+      const bottomLineOp = darkOps.find(
+        (o) =>
+          o.op === 'line' &&
+          o.strokeStyle === '#60a5fa' &&
+          Math.abs(o.y0 - expectedBottomY) < 1 &&
+          Math.abs(o.y1 - expectedBottomY) < 1,
+      );
+      expect(bottomLineOp).toBeTruthy();
+
+      // Leader-arrow renders contrast text with surface backing & brush border
+      const ldrTextOp = darkOps.find((o) => o.op === 'fillText' && o.text === '引线框') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(ldrTextOp.fillStyle).toBe('#f2f4f8');
+      expect(ldrTextOp.font).toContain('500 18px "Inter","Noto Sans SC"');
+
+      // Legacy review without worldTextHeight infers font size from screen box height ((48-12)/1.32 ≈ 27px, NOT 13px)
+      const legacyOp = darkOps.find((o) => o.op === 'fillText' && o.text === '存量审图') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(legacyOp.fillStyle).toBe('#f2f4f8');
+      const legacyPx = Number.parseInt(legacyOp.font.match(/(\d+)px/)?.[1] ?? '0', 10);
+      expect(legacyPx).toBeGreaterThanOrEqual(24);
+      expect(legacyPx).toBeLessThanOrEqual(30);
+
+      // 2. Light & Gray theme surface backing + contrast text + brush-colored plain text
+      bgBtn.click(); // light
+      const lightOps = captureRender();
+      expect(lightOps.some((o) => o.op === 'fillRect' && o.fillStyle === 'rgba(255,255,255,0.92)')).toBe(true);
+      expect((lightOps.find((o) => o.op === 'fillText' && o.text === '审图全框') as Extract<DrawOp, { op: 'fillText' }>).fillStyle).toBe('#14171f');
+      expect((lightOps.find((o) => o.op === 'fillText' && o.text === '红色文字') as Extract<DrawOp, { op: 'fillText' }>).fillStyle).toBe('#dc2626');
+
+      bgBtn.click(); // gray
+      const grayOps = captureRender();
+      expect(grayOps.some((o) => o.op === 'fillRect' && o.fillStyle === 'rgba(52,59,71,0.88)')).toBe(true);
+      expect((grayOps.find((o) => o.op === 'fillText' && o.text === '审图全框') as Extract<DrawOp, { op: 'fillText' }>).fillStyle).toBe('#eef1f5');
+
+      // 3. Dynamic zoom scaling: zooming 2x scales 18px -> 36px; tiny zoom 0.25x shrinks review text via fitToBox
+      const cam = env.sdk.getViewer().getCamera();
+      cam.scale = baseScale * 2;
+      const zoomedInOps = captureRender();
+      const zoomedInTxt = zoomedInOps.find((o) => o.op === 'fillText' && o.text === '红色文字') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(zoomedInTxt.font).toContain('500 36px "Inter","Noto Sans SC"');
+
+      cam.scale = baseScale * 0.25;
+      const zoomedOutOps = captureRender();
+      const zoomedOutTxt = zoomedOutOps.find((o) => o.op === 'fillText' && o.text === '红色文字') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(zoomedOutTxt.font).toContain('500 10px "Inter","Noto Sans SC"'); // clamped at 10px for plain text
+      const zoomedOutRev = zoomedOutOps.find((o) => o.op === 'fillText' && o.text === '审图全框') as Extract<DrawOp, { op: 'fillText' }>;
+      const revTinyPx = Number.parseInt(zoomedOutRev.font.match(/(\d+)px/)?.[1] ?? '99', 10);
+      expect(revTinyPx).toBeLessThan(10); // fitToBox shrinks below 10px to fit tiny box without overflow
     } finally {
       env.cleanup();
     }
