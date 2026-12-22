@@ -13,6 +13,7 @@ import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-s
 import MeasureCalibrationDialog from './components/MeasureCalibrationDialog.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
+import MeasureSelectionCapsule from './components/MeasureSelectionCapsule.vue';
 import MeasureToolSubPanel from './components/MeasureToolSubPanel.vue';
 import {
   computeMeasurementAnchorRte,
@@ -216,6 +217,13 @@ describe('M3c MeasureOverlay & MeasureCanvasOverlay (TDD Cycle 1)', () => {
     const angleId = items[2]!.record.id;
 
     expect(wrapper.get(`[data-testid="measure-callout-${firstId}"]`).text()).toContain('100.00 mm');
+    const primaryReadout = wrapper
+      .get(`[data-testid="measure-callout-${firstId}"]`)
+      .get('[data-testid="measure-callout-primary"]');
+    expect(primaryReadout.classes()).toContain('font-sans');
+    expect(primaryReadout.classes()).toContain('tabular-nums');
+    expect(primaryReadout.classes()).not.toContain('font-mono');
+    expect(wrapper.get(`[data-testid="measure-callout-${firstId}"]`).find('.font-mono').exists()).toBe(false);
     expect(wrapper.get(`[data-testid="measure-callout-${areaId}"]`).text()).toContain(
       '三维斜视口（投影尺寸）',
     );
@@ -234,16 +242,36 @@ describe('M3c MeasureOverlay & MeasureCanvasOverlay (TDD Cycle 1)', () => {
     expect(lastOffset[0]).toBe(firstId);
     expect(lastOffset[1]).toEqual([32, -18]);
   });
+
+  it('renders MeasureSelectionCapsule with type label and danger delete trigger', async () => {
+    const items = makeSampleEvaluations();
+    const wrapper = mount(MeasureSelectionCapsule, {
+      props: {
+        open: true,
+        item: items[0]!,
+        leftPx: 320,
+        topPx: 180,
+      },
+    });
+    const capsule = wrapper.get('[data-testid="measure-selection-capsule"]');
+    expect(capsule.classes()).toContain('bg-surface-elevated');
+    expect(capsule.classes()).toContain('shadow-capsule');
+    expect(capsule.text()).toContain('长度');
+    const delBtn = wrapper.get('[data-testid="btn-measure-capsule-delete"]');
+    expect(delBtn.classes()).toContain('text-status-danger');
+    await delBtn.trigger('click');
+    expect(wrapper.emitted('delete')?.[0]).toEqual([items[0]!.record.id]);
+    wrapper.unmount();
+  });
 });
 
 describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () => {
-  it('switches Stitch 2x3 measurement modes, angle sub-modes (area uses polygon only), scale drawer, close button, and ledger switch', async () => {
+  it('switches Stitch 2x3 measurement modes without length/angle sub-mode toggles, scale drawer, close button, and ledger switch', async () => {
     const wrapper = mount(MeasureToolSubPanel, {
       props: {
         open: true,
         activeMode: 'length',
         scaleDrawerOpen: false,
-        angleMode: 'three-point',
         calibrationFactor: 1,
         ledgerOpen: false,
         itemCount: 3,
@@ -253,6 +281,13 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
     for (const mode of ['length', 'area', 'coordinate', 'arc', 'angle', 'scale'] as const) {
       expect(wrapper.find(`[data-testid="measure-mode-${mode}"]`).exists()).toBe(true);
     }
+
+    // Length sub-mode toggle (单段 | 连续) is removed; default single-segment hint is fixed
+    expect(wrapper.find('[data-testid="measure-length-mode-single"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-mode-polyline"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toBe(
+      '点击图纸两点，测量直线段净距',
+    );
 
     await wrapper.get('[data-testid="measure-mode-area"]').trigger('click');
     expect(wrapper.emitted('update:activeMode')?.[0]).toEqual(['area']);
@@ -264,9 +299,13 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
       '依次拾取多边形顶点，双击或右键闭合计算面积',
     );
 
+    // Angle sub-mode toggle (三点 | 两线) is removed; defaults to three-point hint
     await wrapper.setProps({ activeMode: 'angle' });
-    await wrapper.get('[data-testid="measure-angle-mode-two-line"]').trigger('click');
-    expect(wrapper.emitted('update:angleMode')?.[0]).toEqual(['two-line']);
+    expect(wrapper.find('[data-testid="measure-angle-mode-three-point"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-angle-mode-two-line"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toBe(
+      '依次拾取角顶点与两条边方向点，测量夹角',
+    );
 
     await wrapper.get('[data-testid="measure-mode-scale"]').trigger('click');
     expect(wrapper.emitted('update:scaleDrawerOpen')?.[0]).toEqual([true]);
@@ -328,7 +367,20 @@ describe('M3c MeasureToolSubPanel & MeasureCalibrationDialog (TDD Cycle 2)', () 
 });
 
 describe('M3c MeasureLedgerPanel (TDD Cycle 3)', () => {
-  it('renders session measurement items with badges and handles focus, 1-click copy, delete, clear, and CSV export', async () => {
+  it('renders session measurement items with sans tabular-nums typography, omits CSV export, updates empty state copy, and handles focus, 1-click copy, delete, and clear', async () => {
+    const emptyWrapper = mount(MeasureLedgerPanel, {
+      props: {
+        open: true,
+        items: [],
+        selectedId: null,
+      },
+    });
+    expect(emptyWrapper.get('[data-testid="measure-ledger-empty"]').text().trim()).toBe(
+      '暂无测量记录，请在画布拾取测量点',
+    );
+    expect(emptyWrapper.find('[data-testid="btn-measure-export-csv"]').exists()).toBe(false);
+    emptyWrapper.unmount();
+
     const items = makeSampleEvaluations();
     const wrapper = mount(MeasureLedgerPanel, {
       props: {
@@ -341,6 +393,18 @@ describe('M3c MeasureLedgerPanel (TDD Cycle 3)', () => {
     const firstId = items[0]!.record.id;
     const areaId = items[1]!.record.id;
     const angleId = items[2]!.record.id;
+
+    expect(wrapper.find('[data-testid="btn-measure-export-csv"]').exists()).toBe(false);
+    expect(wrapper.find('.font-mono').exists()).toBe(false);
+
+    const countEl = wrapper.get('[data-testid="measure-ledger-count"]');
+    expect(countEl.text().trim()).toBe('3');
+    expect(countEl.classes()).toContain('font-sans');
+    expect(countEl.classes()).toContain('text-control');
+    expect(countEl.classes()).toContain('leading-none');
+    expect(countEl.classes()).toContain('text-text-secondary');
+    expect(countEl.classes()).toContain('tabular-nums');
+    expect(countEl.classes()).not.toContain('font-mono');
 
     expect(wrapper.get(`[data-testid="measure-ledger-item-${firstId}"]`).text()).toContain(
       '100.00 mm',
@@ -363,9 +427,6 @@ describe('M3c MeasureLedgerPanel (TDD Cycle 3)', () => {
 
     await wrapper.get(`[data-testid="btn-measure-delete-${firstId}"]`).trigger('click');
     expect(wrapper.emitted('remove')?.[0]).toEqual([firstId]);
-
-    await wrapper.get('[data-testid="btn-measure-export-csv"]').trigger('click');
-    expect(wrapper.emitted('exportCsv')).toBeTruthy();
 
     await wrapper.get('[data-testid="btn-measure-clear-all"]').trigger('click');
     expect(wrapper.emitted('clear')).toBeTruthy();

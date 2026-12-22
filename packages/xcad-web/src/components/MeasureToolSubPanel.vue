@@ -15,7 +15,6 @@ import type { MeasureToolKind } from '@xcad/sdk';
 import { computed, ref, watch, type Component } from 'vue';
 import { Button, IconButton } from './ui/button';
 import { Switch } from './ui/switch';
-import { ToggleGroup, ToggleGroupItem } from './ui/toggle-group';
 
 type SubPanelGridItemId = 'length' | 'area' | 'coordinate' | 'arc' | 'angle' | 'scale';
 
@@ -39,7 +38,6 @@ const props = withDefaults(
     open: boolean;
     activeMode: MeasureToolKind;
     scaleDrawerOpen: boolean;
-    angleMode: 'two-line' | 'three-point';
     calibrationFactor: number;
     activeSpaceBadge?: string | null;
     ledgerOpen: boolean;
@@ -58,7 +56,6 @@ const emit = defineEmits<{
   collapse: [];
   'update:activeMode': [mode: MeasureToolKind];
   'update:scaleDrawerOpen': [open: boolean];
-  'update:angleMode': [mode: 'two-line' | 'three-point'];
   'update:calibrationFactor': [factor: number];
   'update:ledgerOpen': [open: boolean];
   startTwoPointPick: [];
@@ -119,9 +116,7 @@ const effectiveHint = computed<string>(() => {
     case 'arc':
       return '单击圆弧图元，或依次拾取起点、端点、弧上一点';
     case 'angle':
-      return props.angleMode === 'three-point'
-        ? '依次拾取角顶点与两条边方向点，测量夹角'
-        : '依次选择两条相交直线，测量夹角';
+      return '依次拾取角顶点与两条边方向点，测量夹角';
     default:
       return '点击图纸两点，测量直线段净距';
   }
@@ -177,18 +172,6 @@ function handleScaleKeydown(ev: KeyboardEvent): void {
     }
   }
 }
-
-function handleLengthModeChange(val: string): void {
-  if (val === 'length' || val === 'polyline') {
-    emit('update:activeMode', val);
-  }
-}
-
-function handleAngleModeChange(val: string): void {
-  if (val === 'two-line' || val === 'three-point') {
-    emit('update:angleMode', val);
-  }
-}
 </script>
 
 <template>
@@ -236,61 +219,6 @@ function handleAngleModeChange(val: string): void {
         </button>
       </div>
 
-      <!-- Compact sub-mode toggle for Length / Angle when active -->
-      <div
-        v-if="!scaleDrawerOpen && !twoPointCalActive && (activeMode === 'length' || activeMode === 'polyline')"
-        class="flex items-center justify-between gap-1.5"
-      >
-        <span class="text-meta text-text-secondary shrink-0">方式</span>
-        <ToggleGroup
-          :model-value="activeMode"
-          label="长度测量模式"
-          @update:model-value="handleLengthModeChange"
-        >
-          <ToggleGroupItem
-            value="length"
-            class="whitespace-nowrap"
-            data-testid="measure-length-mode-single"
-          >
-            单段
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="polyline"
-            class="whitespace-nowrap"
-            data-testid="measure-mode-polyline"
-          >
-            连续
-          </ToggleGroupItem>
-        </ToggleGroup>
-      </div>
-
-      <div
-        v-else-if="!scaleDrawerOpen && !twoPointCalActive && activeMode === 'angle'"
-        class="flex items-center justify-between gap-1.5"
-      >
-        <span class="text-meta text-text-secondary shrink-0">拾取</span>
-        <ToggleGroup
-          :model-value="angleMode"
-          label="角度拾取模式"
-          @update:model-value="handleAngleModeChange"
-        >
-          <ToggleGroupItem
-            value="three-point"
-            class="whitespace-nowrap"
-            data-testid="measure-angle-mode-three-point"
-          >
-            三点
-          </ToggleGroupItem>
-          <ToggleGroupItem
-            value="two-line"
-            class="whitespace-nowrap"
-            data-testid="measure-angle-mode-two-line"
-          >
-            两线
-          </ToggleGroupItem>
-        </ToggleGroup>
-      </div>
-
       <!-- 2. Dynamic Operation Hint Bar -->
       <div class="flex items-start gap-1.5 rounded-sm bg-surface-dim px-2 py-1.5">
         <RiInformationLine
@@ -313,35 +241,40 @@ function handleAngleModeChange(val: string): void {
       >
         <div
           v-if="activeSpaceBadge"
-          class="flex items-center justify-between gap-1 text-meta text-text-secondary"
+          class="flex items-center justify-between gap-2 min-w-0"
           data-testid="measure-scale-space-badge"
         >
-          <span class="shrink-0">空间</span>
-          <span class="font-mono text-foreground truncate">{{ activeSpaceBadge }}</span>
+          <span class="font-sans text-meta leading-none text-text-secondary shrink-0">空间</span>
+          <span class="font-sans text-meta leading-none font-medium text-foreground truncate">
+            {{ activeSpaceBadge }}
+          </span>
         </div>
 
-        <label
-          for="measure-scale-input"
-          class="flex min-w-0 cursor-text items-center justify-center gap-1.5 rounded-sm border border-border bg-surface-container px-2.5 py-1.5 focus-within:border-focus-accent-border"
-        >
-          <span class="shrink-0 whitespace-nowrap font-mono text-control text-text-secondary tabular-nums select-none">
-            1 :
-          </span>
-          <input
-            id="measure-scale-input"
-            :value="scaleInputText"
-            type="number"
-            min="0.0001"
-            step="any"
-            placeholder="1"
-            aria-label="图纸比例分母"
-            class="w-16 bg-transparent text-left font-mono text-control text-foreground tabular-nums focus:outline-none border-0 p-0"
-            data-testid="measure-scale-input"
-            @input="handleScaleInput"
-            @blur="handleScaleBlur"
-            @keydown="handleScaleKeydown"
-          />
-        </label>
+        <div class="flex items-center justify-between gap-2 min-w-0">
+          <span class="font-sans text-meta leading-none text-text-secondary shrink-0">比例</span>
+          <label
+            for="measure-scale-input"
+            class="flex flex-1 min-w-0 h-7 cursor-text items-center gap-1 rounded-sm border border-border bg-surface-container px-2 focus-within:border-focus-accent-border"
+          >
+            <span class="shrink-0 whitespace-nowrap font-sans text-control leading-none text-text-secondary tabular-nums select-none">
+              1 :
+            </span>
+            <input
+              id="measure-scale-input"
+              :value="scaleInputText"
+              type="number"
+              min="0.0001"
+              step="any"
+              placeholder="1"
+              aria-label="图纸测量比例分母"
+              class="w-full min-w-0 flex-1 bg-transparent text-left font-sans text-control leading-none text-foreground tabular-nums focus:outline-none border-0 p-0"
+              data-testid="measure-scale-input"
+              @input="handleScaleInput"
+              @blur="handleScaleBlur"
+              @keydown="handleScaleKeydown"
+            />
+          </label>
+        </div>
 
         <Button
           variant="outline"

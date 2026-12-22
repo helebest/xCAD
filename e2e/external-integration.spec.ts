@@ -887,6 +887,85 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         bgBtn.click();
         const themeAfter3 = stage.getAttribute('data-xcad-theme');
 
+        // Verify integrated measurement card drag, hover cursor, floating delete capsule & Delete key removal
+        const measureCanvas = stage.querySelector('canvas.xcad-sdk-canvas') as HTMLCanvasElement;
+        const mRect = measureCanvas.getBoundingClientRect();
+        sdk.getViewer().setSnapEnabled(false);
+        (stage.querySelector('button[data-xcad-cmd="measures"]') as HTMLButtonElement).click();
+        const mx = Math.round(mRect.width * 0.48);
+        const my = Math.round(mRect.height * 0.45);
+        measureCanvas.dispatchEvent(
+          new MouseEvent('click', { clientX: mRect.left + mx - 60, clientY: mRect.top + my, detail: 1 }),
+        );
+        measureCanvas.dispatchEvent(
+          new MouseEvent('click', { clientX: mRect.left + mx + 60, clientY: mRect.top + my, detail: 1 }),
+        );
+        (stage.querySelector('button[data-xcad-measure-tool="area"]') as HTMLButtonElement).click();
+        const ax0 = Math.round(mRect.width * 0.62);
+        const ax1 = Math.round(mRect.width * 0.74);
+        const ay0 = Math.round(mRect.height * 0.55);
+        const ay1 = Math.round(mRect.height * 0.7);
+        measureCanvas.dispatchEvent(
+          new MouseEvent('click', { clientX: mRect.left + ax0, clientY: mRect.top + ay0, detail: 1 }),
+        );
+        measureCanvas.dispatchEvent(
+          new MouseEvent('click', { clientX: mRect.left + ax1, clientY: mRect.top + ay0, detail: 1 }),
+        );
+        measureCanvas.dispatchEvent(
+          new MouseEvent('click', { clientX: mRect.left + ax1, clientY: mRect.top + ay1, detail: 1 }),
+        );
+        measureCanvas.dispatchEvent(
+          new MouseEvent('dblclick', { clientX: mRect.left + ax1, clientY: mRect.top + ay1, cancelable: true }),
+        );
+        sdk.getViewer().setSnapEnabled(true);
+        const measureCapsuleAfterCreate = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+
+        // Exit measures to Pan mode, hover length card -> cursor='move', drag (+70, +45) -> capsule moves & deletes only length
+        (stage.querySelector('[data-xcad-popover="measures"] [data-xcad-popover-close="1"]') as HTMLButtonElement).click();
+        const lenCardX = mRect.left + mx;
+        const lenCardY = mRect.top + my - 30;
+        measureCanvas.dispatchEvent(new PointerEvent('pointermove', { clientX: lenCardX, clientY: lenCardY }));
+        const measureHoverCursor = measureCanvas.style.cursor;
+        measureCanvas.dispatchEvent(
+          new PointerEvent('pointerdown', { clientX: lenCardX, clientY: lenCardY, button: 0, pointerId: 41 }),
+        );
+        const capBefore = stage.querySelector('[data-xcad-measure-capsule="1"]') as HTMLElement | null;
+        const capLeftBefore = Number.parseInt(capBefore?.style.left || '0', 10);
+        const capTopBefore = Number.parseInt(capBefore?.style.top || '0', 10);
+        window.dispatchEvent(
+          new PointerEvent('pointermove', { clientX: lenCardX + 70, clientY: lenCardY + 45, pointerId: 41 }),
+        );
+        window.dispatchEvent(
+          new PointerEvent('pointerup', { clientX: lenCardX + 70, clientY: lenCardY + 45, pointerId: 41 }),
+        );
+        const capAfter = stage.querySelector('[data-xcad-measure-capsule="1"]') as HTMLElement | null;
+        const measureDragDx = Number.parseInt(capAfter?.style.left || '0', 10) - capLeftBefore;
+        const measureDragDy = Number.parseInt(capAfter?.style.top || '0', 10) - capTopBefore;
+        (stage.querySelector('button[data-xcad-measure-action="delete"]') as HTMLButtonElement | null)?.click();
+        const measureCapsuleAfterBtnDel = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+        // Re-clicking moved length card spot must not find a card anymore
+        measureCanvas.dispatchEvent(
+          new PointerEvent('pointerdown', { clientX: lenCardX + 70, clientY: lenCardY + 45, button: 0, pointerId: 42 }),
+        );
+        window.dispatchEvent(
+          new PointerEvent('pointerup', { clientX: lenCardX + 70, clientY: lenCardY + 45, pointerId: 42 }),
+        );
+        const measureDeletedCardStillHit = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+
+        // Select remaining area card -> press Delete key -> deletes area card & hides capsule
+        const areaCardX = mRect.left + Math.round((ax0 + ax1 + ax1) / 3);
+        const areaCardY = mRect.top + Math.round((ay0 + ay0 + ay1) / 3) - 30;
+        measureCanvas.dispatchEvent(
+          new PointerEvent('pointerdown', { clientX: areaCardX, clientY: areaCardY, button: 0, pointerId: 43 }),
+        );
+        window.dispatchEvent(
+          new PointerEvent('pointerup', { clientX: areaCardX, clientY: areaCardY, pointerId: 43 }),
+        );
+        const areaCapsuleSelected = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+        document.body.focus();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Delete', bubbles: true }));
+        const areaCapsuleAfterKeyDel = Boolean(stage.querySelector('[data-xcad-measure-capsule="1"]'));
+
         // EI-04 + EI-05 + EI-06: silent show() with geodetic [512000, 3450000] & custom host keys
         host.clearEventLog();
         const gx = 512000.12345678;
@@ -1048,6 +1127,14 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
           measureCloseAriaLabel,
           measureCloseReturnsPan,
           themeCycle: [themeAfter1, themeAfter2, themeAfter3],
+          measureCapsuleAfterCreate,
+          measureHoverCursor,
+          measureDragDx,
+          measureDragDy,
+          measureCapsuleAfterBtnDel,
+          measureDeletedCardStillHit,
+          areaCapsuleSelected,
+          areaCapsuleAfterKeyDel,
           silentEventsAfterShow,
           geoErr,
           roundTripBizId: roundTrip.bizAnnotationId,
@@ -1084,6 +1171,14 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       expect(result.measureCloseAriaLabel).toBe('关闭');
       expect(result.measureCloseReturnsPan).toBe(true);
       expect(result.themeCycle).toEqual(['light', 'gray', 'dark']);
+      expect(result.measureCapsuleAfterCreate).toBe(false);
+      expect(result.measureHoverCursor).toBe('move');
+      expect(result.measureDragDx).toBeGreaterThanOrEqual(65);
+      expect(result.measureDragDy).toBeGreaterThanOrEqual(40);
+      expect(result.measureCapsuleAfterBtnDel).toBe(false);
+      expect(result.measureDeletedCardStillHit).toBe(false);
+      expect(result.areaCapsuleSelected).toBe(true);
+      expect(result.areaCapsuleAfterKeyDel).toBe(false);
       expect(result.silentEventsAfterShow).toBe(0);
       expect(result.geoErr).toBeLessThan(1e-6);
       expect(result.roundTripBizId).toBe('BIZ-GEO-1');

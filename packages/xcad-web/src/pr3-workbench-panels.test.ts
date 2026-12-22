@@ -279,7 +279,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           open: true,
           activeMode: 'length',
           scaleDrawerOpen: false,
-          angleMode: 'three-point',
           calibrationFactor: 1,
           ledgerOpen: true,
           itemCount: 1,

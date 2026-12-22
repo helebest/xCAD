@@ -87,25 +87,15 @@ export function hasSdkKeyboardOwnership(stageEl: HTMLElement, evTarget?: EventTa
   if (evTarget && isTargetInsideNode(stageEl, evTarget)) return true;
   const doc = getOwnerDoc(stageEl);
   if (!doc || activeStageByDoc.get(doc) !== stageEl) return false;
-  const activeEl = (doc as { activeElement?: unknown }).activeElement;
-  if (
-    activeEl &&
-    activeEl !== (doc as { body?: unknown }).body &&
-    activeEl !== (doc as { documentElement?: unknown }).documentElement &&
-    !isTargetInsideNode(stageEl, activeEl)
-  ) {
-    return false;
-  }
-  if (
-    evTarget &&
-    evTarget !== doc &&
-    evTarget !== (doc as { body?: unknown }).body &&
-    evTarget !== (doc as { documentElement?: unknown }).documentElement &&
-    !isTargetInsideNode(stageEl, evTarget)
-  ) {
-    return false;
-  }
-  return true;
+  const isOther = (n: unknown) =>
+    Boolean(
+      n &&
+        n !== doc &&
+        n !== (doc as { body?: unknown }).body &&
+        n !== (doc as { documentElement?: unknown }).documentElement &&
+        !isTargetInsideNode(stageEl, n),
+    );
+  return !isOther((doc as { activeElement?: unknown }).activeElement) && !isOther(evTarget);
 }
 
 export function isStageActiveForDoc(stageEl: HTMLElement, evTarget?: EventTarget | null): boolean {
@@ -150,11 +140,19 @@ function safeCloneDeep<T>(value: T): T {
   return cloned as T;
 }
 
-function isEditableTarget(target: EventTarget | null): boolean {
+export function isEditableTarget(target: EventTarget | null | undefined): boolean {
   if (!target || typeof target !== 'object') return false;
-  const elem = target as { tagName?: string; isContentEditable?: boolean };
+  const elem = target as { tagName?: string; type?: string; isContentEditable?: boolean };
   const tag = (elem.tagName ?? '').toUpperCase();
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(elem.isContentEditable);
+  return (
+    Boolean(elem.isContentEditable) ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    (tag === 'INPUT' &&
+      !['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
+        (elem.type ?? '').toLowerCase(),
+      ))
+  );
 }
 
 function resolveColorHex(color: string | undefined, theme: XCadBackgroundMode = 'dark'): string {
@@ -211,34 +209,38 @@ function matchesActiveScene(
 }
 
 function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number, number, number, number] {
+  const scan = (
+    start: number,
+    end: number,
+    minX = Infinity,
+    minY = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+  ): [number, number, number, number] => {
+    for (let i = start; i + 1 < end; i += 2) {
+      const x = params[i]!;
+      const y = params[i + 1]!;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : [0, 0, 0, 0];
+  };
   if (kind === 'rev-cloud-leader' && isReviewLeaderV2Params(params)) {
-    let minX = Math.min(params[4]!, params[6]!);
-    let minY = Math.min(params[5]!, params[7]!);
-    let maxX = Math.max(params[4]!, params[6]!);
-    let maxY = Math.max(params[5]!, params[7]!);
+    const [x0, y0, x1, y1] = scan(4, 8);
     const shapeCode = Math.round(params[2] ?? 1);
     if ((shapeCode === 5 || shapeCode === 6) && params.length === 12) {
       const cx = params[8]!;
       const cy = params[9]!;
       const rx = Math.abs(params[10]!);
       const ry = Math.abs(params[11]!);
-      return [Math.min(minX, cx - rx), Math.min(minY, cy - ry), Math.max(maxX, cx + rx), Math.max(maxY, cy + ry)];
+      return [Math.min(x0, cx - rx), Math.min(y0, cy - ry), Math.max(x1, cx + rx), Math.max(y1, cy + ry)];
     }
-    for (let i = 8; i + 1 < params.length; i += 2) {
-      minX = Math.min(minX, params[i]!);
-      maxX = Math.max(maxX, params[i]!);
-      minY = Math.min(minY, params[i + 1]!);
-      maxY = Math.max(maxY, params[i + 1]!);
-    }
-    return [minX, minY, maxX, maxY];
+    return scan(8, params.length, x0, y0, x1, y1);
   }
   if (kind === 'rev-cloud-leader' && params.length >= 7 && params.length < 11) {
-    return [
-      Math.min(params[3]!, params[5]!),
-      Math.min(params[4]!, params[6]!),
-      Math.max(params[3]!, params[5]!),
-      Math.max(params[4]!, params[6]!),
-    ];
+    return scan(3, 7);
   }
   if ((kind === 'circle' || kind === 'photo-pin' || kind === 'stamp') && params.length >= 3) {
     const r = Math.abs(params[2]!);
@@ -268,20 +270,7 @@ function computeParamsBbox(params: readonly number[], kind: MarkupKind): [number
             ? 5
             : 3
           : 0;
-  let minX = Number.POSITIVE_INFINITY;
-  let minY = Number.POSITIVE_INFINITY;
-  let maxX = Number.NEGATIVE_INFINITY;
-  let maxY = Number.NEGATIVE_INFINITY;
-  const end = kind === 'text' ? Math.min(params.length, 4) : params.length;
-  for (let i = skip; i + 1 < end; i += 2) {
-    const x = params[i]!;
-    const y = params[i + 1]!;
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-    if (y < minY) minY = y;
-    if (y > maxY) maxY = y;
-  }
-  return Number.isFinite(minX) ? [minX, minY, maxX, maxY] : [0, 0, 0, 0];
+  return scan(skip, kind === 'text' ? Math.min(params.length, 4) : params.length);
 }
 
 function cropRegionPng(
@@ -374,9 +363,9 @@ function drawMultilineLabel(
 }
 
 interface TessellatedMarkup {
-  lines: Float64Array;
-  fills: Float64Array;
-  grips: MarkupGripHandle[];
+  _lines: Float64Array;
+  _fills: Float64Array;
+  _grips: MarkupGripHandle[];
 }
 
 function drawMarkupEntity(
@@ -396,16 +385,16 @@ function drawMarkupEntity(
 ): void {
   const lw = Math.max(1, Math.min(10, lineWidthPx)) + (isSelected ? 0.8 : 0);
   if (tess) {
-    if (tess.fills.length >= 6) {
+    if (tess._fills.length >= 6) {
       withSavedCtx(ctx, () => {
         ctx.fillStyle = color;
         ctx.globalAlpha =
           kind === 'highlighter' ? 0.28 : kind === 'text' ? 0.14 : isDraft ? 0.65 : 0.92;
         ctx.beginPath();
-        for (let i = 0; i + 5 < tess.fills.length; i += 6) {
-          const a = viewer.wcsToScreen(tess.fills[i]!, tess.fills[i + 1]!);
-          const b = viewer.wcsToScreen(tess.fills[i + 2]!, tess.fills[i + 3]!);
-          const c = viewer.wcsToScreen(tess.fills[i + 4]!, tess.fills[i + 5]!);
+        for (let i = 0; i + 5 < tess._fills.length; i += 6) {
+          const a = viewer.wcsToScreen(tess._fills[i]!, tess._fills[i + 1]!);
+          const b = viewer.wcsToScreen(tess._fills[i + 2]!, tess._fills[i + 3]!);
+          const c = viewer.wcsToScreen(tess._fills[i + 4]!, tess._fills[i + 5]!);
           ctx.moveTo(a.x, a.y);
           ctx.lineTo(b.x, b.y);
           ctx.lineTo(c.x, c.y);
@@ -414,8 +403,8 @@ function drawMarkupEntity(
         ctx.fill();
       });
     }
-    if (tess.lines.length >= 4 && kind !== 'highlighter') {
-      strokeSegments(viewer, ctx, tess.lines, color, lw, isDraft);
+    if (tess._lines.length >= 4 && kind !== 'highlighter') {
+      strokeSegments(viewer, ctx, tess._lines, color, lw, isDraft);
     }
   }
 
@@ -559,19 +548,19 @@ export interface AnnotationsEngineDeps {
 }
 
 interface GripDragState {
-  id: string;
-  gripId: number;
-  origParams: number[];
-  previewParams: number[];
+  _id: string;
+  _grip: number;
+  _orig: number[];
+  _prev: number[];
 }
 
 interface InlineDraftState {
-  kind: MarkupKind;
-  params: number[];
-  regionPts?: Array<[number, number]>;
-  regionShape?: MarkupReviewRegionShape;
-  borderStyle?: MarkupTextBorderStyle;
-  anchorWorld: [number, number];
+  _kind: MarkupKind;
+  _params: number[];
+  _pts?: Array<[number, number]>;
+  _shape?: MarkupReviewRegionShape;
+  _border?: MarkupTextBorderStyle;
+  _anchor: [number, number];
 }
 
 export class XCadAnnotationsEngine implements XCadAnnotationsController {
@@ -598,12 +587,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _draftCursor: [number, number] | null = null;
   private _freehandPointerId: number | null = null;
   private _cloudDrag: {
-    pointerId: number;
-    startX: number;
-    startY: number;
-    moved: boolean;
-    isFreehand: boolean;
-    points: Array<[number, number]>;
+    _pid: number;
+    _sx: number;
+    _sy: number;
+    _moved: boolean;
+    _free: boolean;
+    _pts: Array<[number, number]>;
   } | null = null;
   private _pendingCloudLoop: Array<[number, number]> | null = null;
   private _inlineDraft: InlineDraftState | null = null;
@@ -693,7 +682,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _clearSelection(): void {
     this._selectedId = null;
     this._gripDrag = null;
-    this._popovers.hideCapsule();
+    this._popovers._hideCapsule();
   }
 
   private _clearDraft(): void {
@@ -713,7 +702,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._pendingStampConfirm = null;
     this._pendingStampAwaitsHostHook = false;
     this._inlineDraft = null;
-    this._popovers.closeCard();
+    this._popovers._closeCard();
     this._emitHint(null);
   }
 
@@ -771,7 +760,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         kind: Math.round(rawGrips[i + 3]!) as MarkupGripKind,
       });
     }
-    return { lines, fills, grips };
+    return { _lines: lines, _fills: fills, _grips: grips };
   }
 
   get data(): XCadAnnotationEnvelope[] {
@@ -817,10 +806,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (idx < 0) return false;
     const removed = this._store.splice(idx, 1)[0]!;
     this._byId.delete(removed.localId);
-    if (this._gripDrag?.id === removed.localId) this._gripDrag = null;
+    if (this._gripDrag?._id === removed.localId) this._gripDrag = null;
     if (this._selectedId === removed.localId) {
       this._selectedId = null;
-      this._popovers.hideCapsule();
+      this._popovers._hideCapsule();
     }
     this._redraw();
     return true;
@@ -855,7 +844,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (typeof color === 'string' && color.trim()) {
       this._activeColor = color.trim();
       if (this._inlineDraft) {
-        this._popovers.updateInlineEditorStyle({
+        this._popovers._updateInlineEditorStyle({
           colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
         });
       }
@@ -891,14 +880,14 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   setReviewBorderStyle(style: MarkupTextBorderStyle): void {
     this._reviewBorder = style;
     this._reviewOptionsExplicit = true;
-    if (this._inlineDraft?.kind === 'rev-cloud-leader') {
-      this._inlineDraft.borderStyle = style;
-      const box = this._popovers.updateInlineEditorStyle({ borderStyle: style });
-      if (box && this._inlineDraft.regionPts) {
-        this._inlineDraft.params = this._buildParams('rev-cloud-leader', this._inlineDraft.regionPts, {
-          regionShape: this._inlineDraft.regionShape ?? this._reviewShape,
+    if (this._inlineDraft?._kind === 'rev-cloud-leader') {
+      this._inlineDraft._border = style;
+      const box = this._popovers._updateInlineEditorStyle({ borderStyle: style });
+      if (box && this._inlineDraft._pts) {
+        this._inlineDraft._params = this._buildParams('rev-cloud-leader', this._inlineDraft._pts, {
+          regionShape: this._inlineDraft._shape ?? this._reviewShape,
           borderStyle: style,
-          textBoxWcs: this._textBoxWcsAround(this._inlineDraft.anchorWorld, box),
+          textBoxWcs: this._textBoxWcsAround(this._inlineDraft._anchor, box),
         });
       }
     }
@@ -964,7 +953,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   onThemeChanged(): void {
     if (this._inlineDraft) {
-      this._popovers.updateInlineEditorStyle({
+      this._popovers._updateInlineEditorStyle({
         colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
       });
     }
@@ -973,15 +962,15 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   onCameraChanged(): void {
     if (this._inlineDraft) {
       const screen = this._deps._viewer.wcsToScreen(
-        this._inlineDraft.anchorWorld[0],
-        this._inlineDraft.anchorWorld[1],
+        this._inlineDraft._anchor[0],
+        this._inlineDraft._anchor[1],
       );
-      this._popovers.updateInlineEditorStyle({ anchorPx: [screen.x, screen.y] });
+      this._popovers._updateInlineEditorStyle({ anchorPx: [screen.x, screen.y] });
     }
     if (!this._selectedId) return;
     const env = this._byId.get(this._selectedId);
     if (env && this._isInActiveScene(env)) this._positionSelectionCapsule(env);
-    else this._popovers.hideCapsule();
+    else this._popovers._hideCapsule();
   }
 
   private _mintLocalId(): string {
@@ -1009,12 +998,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   }
 
   private _eventToWorldAndScreen(
-    ev: {
-      clientX: number;
-      clientY: number;
-    },
+    ev: { clientX: number; clientY: number },
     allowSnap = false,
-  ): { world: [number, number]; screen: [number, number] } {
+  ): [[number, number], [number, number]] {
     const rect = this._deps._canvasEl.getBoundingClientRect();
     const sx = ev.clientX - rect.left;
     const sy = ev.clientY - rect.top;
@@ -1026,9 +1012,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         raw.y,
         ref ? { basePointWorld: ref } : undefined,
       );
-      if (snap) return { world: [snap.x, snap.y], screen: [sx, sy] };
+      if (snap) return [[snap.x, snap.y], [sx, sy]];
     }
-    return { world: [raw.x, raw.y], screen: [sx, sy] };
+    return [[raw.x, raw.y], [sx, sy]];
   }
 
   private _createEnvelopeAndEmit(
@@ -1074,10 +1060,10 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const idx = this._store.findIndex((item) => item.localId === id);
     if (idx >= 0) this._store.splice(idx, 1);
     this._byId.delete(id);
-    if (this._gripDrag?.id === id) this._gripDrag = null;
+    if (this._gripDrag?._id === id) this._gripDrag = null;
     if (this._selectedId === id) {
       this._selectedId = null;
-      this._popovers.hideCapsule();
+      this._popovers._hideCapsule();
     }
     this._redraw();
     this._deps._onAnnotationChange({ action: 'delete', data: snapshot });
@@ -1087,7 +1073,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _hitTest(
     worldX: number,
     worldY: number,
-  ): { id: string; target: 'grip' | 'body'; gripId: number } | null {
+  ): [id: string, isGrip: boolean, gripId: number] | null {
     if (!this._visible) return null;
     const tol = Math.max(1e-4, 10 / Math.max(1e-6, this._deps._viewer.getCamera().scale));
     const runHitTest = (env: XCadAnnotationEnvelope): Float64Array | null => {
@@ -1104,40 +1090,31 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       if (selected && this._isInActiveScene(selected)) {
         const res = runHitTest(selected);
         if (res && res.length >= 3 && res[0] === 1) {
-          return { id: selected.localId, target: 'grip', gripId: Math.round(res[1]!) };
+          return [selected.localId, true, Math.round(res[1]!)];
         }
       }
     }
-    let best: { id: string; target: 'grip' | 'body'; gripId: number; dist: number } | null = null;
+    let best: [id: string, isGrip: boolean, gripId: number, dist: number] | null = null;
     for (let i = this._store.length - 1; i >= 0; i -= 1) {
       const env = this._store[i]!;
       if (!this._isInActiveScene(env)) continue;
       const res = runHitTest(env);
       if (res !== null) {
         if (res.length >= 3) {
-          const target = res[0] === 1 ? 'grip' : 'body';
+          const isGrip = res[0] === 1;
           const dist = res[2]!;
-          if (
-            !best ||
-            (target === 'grip' && best.target !== 'grip') ||
-            (target === best.target && dist < best.dist)
-          ) {
-            best = {
-              id: env.localId,
-              target,
-              gripId: target === 'grip' ? Math.round(res[1]!) : -1,
-              dist,
-            };
+          if (!best || (isGrip && !best[1]) || (isGrip === best[1] && dist < best[3])) {
+            best = [env.localId, isGrip, isGrip ? Math.round(res[1]!) : -1, dist];
           }
         }
         continue;
       }
       const [x0, y0, x1, y1] = computeParamsBbox(env.content.params, resolveEnvelopeKind(env));
       if (!best && worldX >= x0 - tol && worldX <= x1 + tol && worldY >= y0 - tol && worldY <= y1 + tol) {
-        best = { id: env.localId, target: 'body', gripId: -1, dist: tol };
+        best = [env.localId, false, -1, tol];
       }
     }
-    return best ? { id: best.id, target: best.target, gripId: best.gripId } : null;
+    return best ? [best[0], best[1], best[2]] : null;
   }
 
   private _setPointerCapture(pointerId: number, capture: boolean): void {
@@ -1163,7 +1140,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       this._activeTool === 'rev-cloud-poly' ||
       this._reviewShape === 'freehand-cloud' ||
       !this._useReviewV2();
-    const { world, screen } = this._eventToWorldAndScreen(
+    const [world, screen] = this._eventToWorldAndScreen(
       ev,
       isReviewOrCloudDrag && !this._draftPoints.length && !isFreehandCloud,
     );
@@ -1180,26 +1157,26 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       stopEvent(ev);
       this._setPointerCapture(ev.pointerId, true);
       this._cloudDrag = {
-        pointerId: ev.pointerId,
-        startX: screen[0],
-        startY: screen[1],
-        moved: false,
-        isFreehand: isFreehandCloud,
-        points: [world],
+        _pid: ev.pointerId,
+        _sx: screen[0],
+        _sy: screen[1],
+        _moved: false,
+        _free: isFreehandCloud,
+        _pts: [world],
       };
       return;
     }
     if (this._deps._allowAnnotationModify && this._selectedId && !this._activeTool) {
       const hit = this._hitTest(world[0], world[1]);
-      if (hit?.id === this._selectedId && hit.target === 'grip') {
-        const env = this._byId.get(hit.id);
+      if (hit && hit[0] === this._selectedId && hit[1]) {
+        const env = this._byId.get(hit[0]);
         if (env && !this._isSelectionBlocked(env)) {
           stopEvent(ev);
           this._gripDrag = {
-            id: env.localId,
-            gripId: hit.gripId,
-            origParams: [...env.content.params],
-            previewParams: [...env.content.params],
+            _id: env.localId,
+            _grip: hit[2],
+            _orig: [...env.content.params],
+            _prev: [...env.content.params],
           };
           this._gripPointerId = ev.pointerId;
           this._setPointerCapture(ev.pointerId, true);
@@ -1213,24 +1190,24 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _onPointerMove(ev: PointerEvent): void {
     if (this._disposed) return;
     const snapMove =
-      (this._cloudDrag !== null && !this._cloudDrag.isFreehand) ||
+      (this._cloudDrag !== null && !this._cloudDrag._free) ||
       this._gripPointerId !== null ||
       (this._activeTool !== null &&
         this._activeTool !== 'freehand' &&
         this._activeTool !== 'highlighter' &&
         (this._draftPoints.length > 0 || Boolean(this._pendingCloudLoop)));
-    const { world, screen } = this._eventToWorldAndScreen(ev, snapMove);
-    if (this._cloudDrag && this._cloudDrag.pointerId === ev.pointerId) {
+    const [world, screen] = this._eventToWorldAndScreen(ev, snapMove);
+    if (this._cloudDrag && this._cloudDrag._pid === ev.pointerId) {
       stopEvent(ev);
       const drag = this._cloudDrag;
-      if (!drag.moved && dist2d(screen, [drag.startX, drag.startY]) >= 5) {
-        drag.moved = true;
+      if (!drag._moved && dist2d(screen, [drag._sx, drag._sy]) >= 5) {
+        drag._moved = true;
       }
-      if (drag.moved) {
-        if (drag.isFreehand) {
-          const last = drag.points[drag.points.length - 1];
+      if (drag._moved) {
+        if (drag._free) {
+          const last = drag._pts[drag._pts.length - 1];
           if (!last || dist2d(world, last) >= this._currentWorldScale() * 0.25) {
-            drag.points.push(world);
+            drag._pts.push(world);
           }
         }
         this._draftCursor = world;
@@ -1250,14 +1227,14 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     }
     if (this._gripPointerId !== null && this._gripPointerId === ev.pointerId && this._gripDrag) {
       stopEvent(ev);
-      const env = this._byId.get(this._gripDrag.id);
+      const env = this._byId.get(this._gripDrag._id);
       const engine = this._ensureWasmEngine();
       if (env && engine) {
-        this._gripDrag.previewParams = Array.from(
+        this._gripDrag._prev = Array.from(
           engine.apply_grip_drag(
             MARKUP_KIND_CODE[resolveEnvelopeKind(env)],
-            new Float64Array(this._gripDrag.origParams),
-            this._gripDrag.gripId,
+            new Float64Array(this._gripDrag._orig),
+            this._gripDrag._grip,
             world[0],
             world[1],
           ),
@@ -1274,16 +1251,16 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   private _onPointerUp(ev: PointerEvent): void {
     if (this._disposed) return;
-    if (this._cloudDrag && this._cloudDrag.pointerId === ev.pointerId) {
+    if (this._cloudDrag && this._cloudDrag._pid === ev.pointerId) {
       stopEvent(ev);
       this._setPointerCapture(ev.pointerId, false);
       const drag = this._cloudDrag;
       this._cloudDrag = null;
-      if (!drag.moved) return;
+      if (!drag._moved) return;
       this._suppressNextClick = true;
-      const { world } = this._eventToWorldAndScreen(ev, !drag.isFreehand);
-      if (!drag.isFreehand && this._activeTool === 'rev-cloud-leader') {
-        const startPt = drag.points[0]!;
+      const [world] = this._eventToWorldAndScreen(ev, !drag._free);
+      if (!drag._free && this._activeTool === 'rev-cloud-leader') {
+        const startPt = drag._pts[0]!;
         if (dist2d(startPt, world) > 1e-6) {
           this._draftPoints = [startPt, world];
           this._draftCursor = world;
@@ -1294,16 +1271,16 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._redraw();
         return;
       }
-      const last = drag.points[drag.points.length - 1];
-      if (!last || dist2d(world, last) > 1e-6) drag.points.push(world);
-      if (drag.points.length >= 3) {
+      const last = drag._pts[drag._pts.length - 1];
+      if (!last || dist2d(world, last) > 1e-6) drag._pts.push(world);
+      if (drag._pts.length >= 3) {
         if (this._activeTool === 'rev-cloud-poly') {
           this._draftCursor = null;
-          this._createEnvelopeAndEmit('rev-cloud-poly', this._buildParams('rev-cloud-poly', drag.points));
+          this._createEnvelopeAndEmit('rev-cloud-poly', this._buildParams('rev-cloud-poly', drag._pts));
           return;
         }
         if (this._activeTool === 'rev-cloud-leader') {
-          this._pendingCloudLoop = drag.points;
+          this._pendingCloudLoop = drag._pts;
           this._draftCursor = world;
           this._emitHint('rev-cloud-leader:stage2');
           this._redraw();
@@ -1337,12 +1314,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       const drag = this._gripDrag;
       this._gripDrag = null;
       if (drag && this._deps._allowAnnotationModify) {
-        const env = this._byId.get(drag.id);
+        const env = this._byId.get(drag._id);
         const changed =
-          drag.origParams.length !== drag.previewParams.length ||
-          drag.origParams.some((v, idx) => Math.abs(v - (drag.previewParams[idx] ?? 0)) > 1e-9);
+          drag._orig.length !== drag._prev.length ||
+          drag._orig.some((v, idx) => Math.abs(v - (drag._prev[idx] ?? 0)) > 1e-9);
         if (env && changed) {
-          env.content.params = [...drag.previewParams];
+          env.content.params = [...drag._prev];
           this._positionSelectionCapsule(env);
           this._redraw();
           this._deps._onAnnotationChange({ action: 'modify', data: safeCloneDeep(env) });
@@ -1356,13 +1333,13 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _onPointerCancel(ev: PointerEvent): void {
     if (this._disposed) return;
     if (
-      this._cloudDrag && this._cloudDrag.pointerId === ev.pointerId ||
+      this._cloudDrag && this._cloudDrag._pid === ev.pointerId ||
       this._freehandPointerId !== null && this._freehandPointerId === ev.pointerId ||
       this._gripPointerId !== null && this._gripPointerId === ev.pointerId
     ) {
       stopEvent(ev);
       this._setPointerCapture(ev.pointerId, false);
-      if (this._cloudDrag && this._cloudDrag.pointerId === ev.pointerId) {
+      if (this._cloudDrag && this._cloudDrag._pid === ev.pointerId) {
         this._cloudDrag = null;
         this._draftCursor = null;
       } else if (this._freehandPointerId !== null && this._freehandPointerId === ev.pointerId) {
@@ -1384,7 +1361,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       return;
     }
     const kind = this._activeTool;
-    const { world, screen } = this._eventToWorldAndScreen(
+    const [world, screen] = this._eventToWorldAndScreen(
       ev,
       kind !== null && kind !== 'freehand' && kind !== 'highlighter',
     );
@@ -1395,7 +1372,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         return;
       }
       stopEvent(ev);
-      const env = this._byId.get(hit.id);
+      const env = this._byId.get(hit[0]);
       if (!env) return;
       if (this._isSelectionBlocked(env)) {
         this.select(null);
@@ -1525,12 +1502,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _onKeyDown(ev: KeyboardEvent): void {
     if (this._disposed || !isStageActiveForDoc(this._deps._stageEl, ev.target)) return;
     if (ev.key === 'Escape') {
-      if (this._popovers.hasOpenLightbox()) {
-        this._popovers.closeLightbox();
+      if (this._popovers._hasOpenLightbox()) {
+        this._popovers._closeLightbox();
         return;
       }
-      if (this._popovers.hasOpenCard()) {
-        if (!this._popovers.cancelOpenCard()) {
+      if (this._popovers._hasOpenCard()) {
+        if (!this._popovers._cancelOpenCard()) {
           this._cancelPendingFlows();
           this._redraw();
         }
@@ -1538,8 +1515,8 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       }
       if (this._draftPoints.length > 0 || this._pendingCloudLoop || this._cloudDrag) {
         if (this._cloudDrag) {
-          this._setPointerCapture(this._cloudDrag.pointerId, false);
-          if (this._cloudDrag.moved) this._suppressNextClick = true;
+          this._setPointerCapture(this._cloudDrag._pid, false);
+          if (this._cloudDrag._moved) this._suppressNextClick = true;
         }
         this._clearDraft();
         this._redraw();
@@ -1584,7 +1561,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const cleanup = () => {
       if (this._pendingTextConfirm === confirm) this._pendingTextConfirm = null;
       this._inlineDraft = null;
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     const confirm = (text: string) => {
       if (settled || this._isFlowStale(gen)) return;
@@ -1628,9 +1605,9 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     }
 
     const isLeader = kind === 'leader-arrow' || kind === 'leader-ortho';
-    this._inlineDraft = { kind, params: [...curParams], anchorWorld: worldPos };
+    this._inlineDraft = { _kind: kind, _params: [...curParams], _anchor: worldPos };
     this._emitHint(isLeader ? 'leader-arrow:stage3' : 'text:editing');
-    this._popovers.openInlineTextEditor({
+    this._popovers._openInlineTextEditor({
       kind: isLeader ? 'leader' : 'text',
       anchorPx: screenPos,
       align: isLeader
@@ -1681,7 +1658,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const cleanup = () => {
       if (this._pendingReviewConfirm === confirm) this._pendingReviewConfirm = null;
       this._inlineDraft = null;
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     const confirm = (text: string) => {
       if (settled || this._isFlowStale(gen)) return;
@@ -1742,18 +1719,18 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         borderStyle: this._reviewBorder,
         textBoxWcs: this._textBoxWcsAround([effCenter.x, effCenter.y], box),
       });
-      if (this._inlineDraft) this._inlineDraft.params = curParams;
+      if (this._inlineDraft) this._inlineDraft._params = curParams;
     };
 
     this._inlineDraft = {
-      kind: 'rev-cloud-leader',
-      params: curParams,
-      ...(meta ? { regionPts: meta.regionPts, regionShape: meta.regionShape } : {}),
-      borderStyle: this._reviewBorder,
-      anchorWorld: worldPos,
+      _kind: 'rev-cloud-leader',
+      _params: curParams,
+      ...(meta ? { _pts: meta.regionPts, _shape: meta.regionShape } : {}),
+      _border: this._reviewBorder,
+      _anchor: worldPos,
     };
     this._emitHint('rev-cloud-leader:stage3');
-    const initialBox = this._popovers.openInlineTextEditor({
+    const initialBox = this._popovers._openInlineTextEditor({
       kind: 'review',
       anchorPx: screenPos,
       align: 'center',
@@ -1785,7 +1762,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._pendingStampConfirm = null;
         this._pendingStampAwaitsHostHook = false;
       }
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     const confirm = (data: XCadStampData) => {
       if (settled || this._isFlowStale(gen)) return;
@@ -1832,7 +1809,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       confirm(this._selectedStamp);
       return;
     }
-    this._popovers.openStampPicker({
+    this._popovers._openStampPicker({
       anchorPx: screenPos,
       catalog: this.stampHooks.catalog ?? DEFAULT_SDK_STAMP_CATALOG,
       onPick: confirm,
@@ -1860,7 +1837,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const cancel = () => {
       if (settled || this._isFlowStale(gen)) return;
       settled = true;
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     if (typeof this.photoPinHooks.onSelectPhotos === 'function') {
       this.photoPinHooks.onSelectPhotos({
@@ -1872,7 +1849,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       });
       return;
     }
-    this._popovers.openPhotoPinPicker({
+    this._popovers._openPhotoPinPicker({
       anchorPx: screenPos,
       onConfirm: confirm,
       onCancel: cancel,
@@ -1888,7 +1865,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       }
       const attachments = resolveEnvelopePhotos(env);
       if (attachments.length > 0) {
-        this._popovers.openPhotoLightbox(attachments, 0, env.content.text ?? '');
+        this._popovers._openPhotoLightbox(attachments, 0, env.content.text ?? '');
         return;
       }
     }
@@ -1901,7 +1878,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const kind = resolveEnvelopeKind(env);
     const [x0, , x1, y1] = computeParamsBbox(env.content.params, kind);
     const topCenter = this._deps._viewer.wcsToScreen((x0 + x1) * 0.5, y1);
-    this._popovers.showSelectionCapsule({
+    this._popovers._showSelectionCapsule({
       anchorPx: [topCenter.x, topCenter.y],
       showInspect:
         kind === 'photo-pin' || Boolean(env.content.text) || Boolean(env.content.stampTitle),
@@ -1922,7 +1899,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         if (!this._isInActiveScene(env)) continue;
         const kind = resolveEnvelopeKind(env);
         const isSelected = env.localId === this._selectedId;
-        const params = this._gripDrag?.id === env.localId ? this._gripDrag.previewParams : env.content.params;
+        const params = this._gripDrag?._id === env.localId ? this._gripDrag._prev : env.content.params;
         const tess = this._tessellate(kind, params);
         drawMarkupEntity(
           viewer,
@@ -1940,59 +1917,45 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
           false,
         );
         if (isSelected && tess && this._deps._allowAnnotationModify) {
-          selectedGrips = tess.grips;
+          selectedGrips = tess._grips;
         }
       }
     }
 
-    if (this._inlineDraft && this._inlineDraft.kind !== 'text') {
+    const drawDraft = (kind: MarkupKind, params: number[], isDraft = true, suppress = false) =>
       drawMarkupEntity(
         viewer,
         ctx,
-        this._inlineDraft.kind,
-        this._inlineDraft.params,
-        this._tessellate(this._inlineDraft.kind, this._inlineDraft.params),
-        activeHex,
-        this._activeLineWidth,
-        '',
-        undefined,
-        0,
-        false,
-        false,
-        true,
-      );
-    } else if (this._cloudDrag?.moved && !this._cloudDrag.isFreehand && this._draftCursor) {
-      const params = this._buildParams('rev-cloud-leader', [this._cloudDrag.points[0]!, this._draftCursor], {
-        regionShape: this._reviewShape,
-        borderStyle: this._reviewBorder,
-      });
-      drawMarkupEntity(
-        viewer,
-        ctx,
-        'rev-cloud-leader',
+        kind,
         params,
-        this._tessellate('rev-cloud-leader', params),
+        this._tessellate(kind, params),
         activeHex,
         this._activeLineWidth,
         '',
         undefined,
         0,
         false,
-        true,
-        false,
+        isDraft,
+        suppress,
       );
-    } else if (this._cloudDrag?.moved && this._cloudDrag.points.length >= 2) {
+
+    if (this._inlineDraft && this._inlineDraft._kind !== 'text') {
+      drawDraft(this._inlineDraft._kind, this._inlineDraft._params, false, true);
+    } else if (this._cloudDrag?._moved && !this._cloudDrag._free && this._draftCursor) {
+      drawDraft(
+        'rev-cloud-leader',
+        this._buildParams('rev-cloud-leader', [this._cloudDrag._pts[0]!, this._draftCursor], {
+          regionShape: this._reviewShape,
+          borderStyle: this._reviewBorder,
+        }),
+      );
+    } else if (this._cloudDrag?._moved && this._cloudDrag._pts.length >= 2) {
       const pts = this._draftCursor
-        ? [...this._cloudDrag.points, this._draftCursor]
-        : this._cloudDrag.points;
-      const flat = new Float64Array(pts.length * 2);
-      for (let i = 0; i < pts.length; i += 1) {
-        flat[i * 2] = pts[i]![0];
-        flat[i * 2 + 1] = pts[i]![1];
-      }
+        ? [...this._cloudDrag._pts, this._draftCursor]
+        : this._cloudDrag._pts;
       const lines = this._ensureWasmEngine()?.tessellate_rev_cloud_draft(
         this._currentWorldScale() * 1.4,
-        flat,
+        Float64Array.from(pts.flat()),
         false,
       );
       if (lines && lines.length >= 4) {
@@ -2008,24 +1971,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       }
     } else if (this._activeTool === 'rev-cloud-leader' && this._pendingCloudLoop) {
       const kind: MarkupKind = this._draftCursor ? 'rev-cloud-leader' : 'rev-cloud-poly';
-      const params = this._buildParams(
+      drawDraft(
         kind,
-        this._draftCursor ? [...this._pendingCloudLoop, this._draftCursor] : this._pendingCloudLoop,
-      );
-      drawMarkupEntity(
-        viewer,
-        ctx,
-        kind,
-        params,
-        this._tessellate(kind, params),
-        activeHex,
-        this._activeLineWidth,
-        '',
-        undefined,
-        0,
-        false,
-        true,
-        false,
+        this._buildParams(
+          kind,
+          this._draftCursor ? [...this._pendingCloudLoop, this._draftCursor] : this._pendingCloudLoop,
+        ),
       );
     } else if (this._activeTool && this._draftPoints.length > 0) {
       const pts = this._draftCursor ? [...this._draftPoints, this._draftCursor] : [...this._draftPoints];
@@ -2040,21 +1991,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
                   : {}),
               })
             : this._buildParams(this._activeTool, pts, { stampPreset: 'approved' });
-        drawMarkupEntity(
-          viewer,
-          ctx,
-          this._activeTool,
-          params,
-          this._tessellate(this._activeTool, params),
-          activeHex,
-          this._activeLineWidth,
-          '',
-          undefined,
-          0,
-          false,
-          true,
-          false,
-        );
+        drawDraft(this._activeTool, params);
       }
     }
 

@@ -1,4 +1,5 @@
 import type { MarkupTextBorderStyle, StampPresetId } from '../markup/types.js';
+import { createDomEl } from './hud.js';
 import { createRemixIconSvg } from './icons.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type { XCadAnnotationAttachment, XCadStampCatalogItem, XCadStampData } from './types.js';
@@ -14,23 +15,14 @@ export const DEFAULT_SDK_STAMP_CATALOG: readonly XCadStampCatalogItem[] = [
   { id: 'urgent', label: '核定', color: '#a855f7' },
 ] as const;
 
-function createEl<K extends keyof HTMLElementTagNameMap>(
+const createEl = <K extends keyof HTMLElementTagNameMap>(
   doc: Document,
   tag: K,
   className?: string,
   text?: string,
   attrs?: Record<string, string>,
-): HTMLElementTagNameMap[K] {
-  const node = doc.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  if (attrs) {
-    for (const [key, val] of Object.entries(attrs)) {
-      node.setAttribute(key, val);
-    }
-  }
-  return node;
-}
+): HTMLElementTagNameMap[K] =>
+  createDomEl(doc, tag, className, attrs, text !== undefined ? [text] : undefined);
 
 function createButton(
   doc: Document,
@@ -47,21 +39,6 @@ function createButton(
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(Math.max(min, value), Math.max(min, max));
-
-function clampPosition(
-  stageEl: HTMLElement,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-): [number, number] {
-  const stageW = Math.max(width + 16, stageEl.clientWidth || 640);
-  const stageH = Math.max(height + 16, stageEl.clientHeight || 480);
-  return [
-    Math.round(clamp(x, 10, stageW - width - 10)),
-    Math.round(clamp(y, 10, stageH - height - 10)),
-  ];
-}
 
 function measureInlineTextMetrics(
   text: string,
@@ -258,13 +235,9 @@ function layoutInlineEditor(
   wrapEl.style.left = `${roundedLeft}px`;
   wrapEl.style.top = `${roundedTop}px`;
   wrapEl.style.transform =
-    align === 'center'
-      ? 'translate(-50%,-50%)'
-      : align === 'left'
-        ? 'translate(0,-50%)'
-        : align === 'right'
-          ? 'translate(-100%,-50%)'
-          : 'none';
+    align === 'top-left'
+      ? 'none'
+      : `translate(${align === 'center' ? '-50%' : align === 'right' ? '-100%' : '0'},-50%)`;
   return {
     widthPx: metrics.widthPx,
     heightPx: effHeightPx,
@@ -292,19 +265,19 @@ export class XCadAnnotationPopovers {
     this._strings = strings;
   }
 
-  hasOpenCard(): boolean {
+  _hasOpenCard(): boolean {
     return this._cardEl !== null || this._inlineWrapEl !== null;
   }
 
-  hasOpenInlineEditor(): boolean {
+  _hasOpenInlineEditor(): boolean {
     return this._inlineWrapEl !== null;
   }
 
-  hasOpenLightbox(): boolean {
+  _hasOpenLightbox(): boolean {
     return this._lightboxEl !== null;
   }
 
-  closeCard(): void {
+  _closeCard(): void {
     this._cardEl?.remove();
     this._inlineWrapEl?.remove();
     this._cardEl = null;
@@ -314,32 +287,33 @@ export class XCadAnnotationPopovers {
     this._activeCancel = null;
   }
 
-  cancelOpenCard(): boolean {
+  _cancelOpenCard(): boolean {
     const cancelFn = this._activeCancel;
     if (!cancelFn) return false;
-    this.closeCard();
+    this._closeCard();
     cancelFn();
     return true;
   }
 
-  hideCapsule(): void {
+  _hideCapsule(): void {
     this._capsuleEl?.remove();
     this._capsuleEl = null;
   }
 
-  closeLightbox(): void {
+  _closeLightbox(): void {
     this._lightboxEl?.remove();
     this._lightboxEl = null;
   }
 
   private _positionEl(node: HTMLElement, x: number, y: number, w: number, h: number): void {
-    const [left, top] = clampPosition(this._stageEl, x, y, w, h);
-    node.style.left = `${left}px`;
-    node.style.top = `${top}px`;
+    const stageW = Math.max(w + 16, this._stageEl.clientWidth || 640);
+    const stageH = Math.max(h + 16, this._stageEl.clientHeight || 480);
+    node.style.left = `${Math.round(clamp(x, 10, stageW - w - 10))}px`;
+    node.style.top = `${Math.round(clamp(y, 10, stageH - h - 10))}px`;
   }
 
   private _openCard(kind: string, anchor: [number, number], height: number, title: string): HTMLDivElement {
-    this.closeCard();
+    this._closeCard();
     const card = createEl(this._doc, 'div', 'xcad-sdk-ann-card', undefined, {
       'data-xcad-ann-popover': kind,
     });
@@ -350,13 +324,13 @@ export class XCadAnnotationPopovers {
     return card;
   }
 
-  showSelectionCapsule(opts: {
+  _showSelectionCapsule(opts: {
     anchorPx: [number, number];
     showInspect: boolean;
     onInspect: () => void;
     onDelete: () => void;
   }): void {
-    this.hideCapsule();
+    this._hideCapsule();
     const capsule = createEl(this._doc, 'div', 'xcad-sdk-ann-capsule', undefined, {
       'data-xcad-ann-capsule': '1',
     });
@@ -391,8 +365,8 @@ export class XCadAnnotationPopovers {
     this._capsuleEl = capsule;
   }
 
-  openInlineTextEditor(opts: InlineTextEditorOptions): InlineEditorLayout {
-    this.closeCard();
+  _openInlineTextEditor(opts: InlineTextEditorOptions): InlineEditorLayout {
+    this._closeCard();
     const wrap = createEl(this._doc, 'div', 'xcad-sdk-inline-editor', undefined, {
       'data-xcad-inline-editor': opts.kind,
       'data-border-style': opts.borderStyle,
@@ -418,12 +392,12 @@ export class XCadAnnotationPopovers {
         ev.stopPropagation();
         const box = syncLayout();
         const textValue = textarea.value;
-        this.closeCard();
+        this._closeCard();
         opts.onConfirm(textValue, box);
       } else if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
-        this.closeCard();
+        this._closeCard();
         opts.onCancel();
       }
     });
@@ -439,7 +413,7 @@ export class XCadAnnotationPopovers {
     return initialBox;
   }
 
-  updateInlineEditorStyle(update: {
+  _updateInlineEditorStyle(update: {
     anchorPx?: [number, number];
     colorHex?: string;
     borderStyle?: MarkupTextBorderStyle;
@@ -451,7 +425,7 @@ export class XCadAnnotationPopovers {
     return layoutInlineEditor(this._stageEl, this._inlineWrapEl, this._inlineTextareaEl, this._inlineOpts);
   }
 
-  openStampPicker(opts: {
+  _openStampPicker(opts: {
     anchorPx: [number, number];
     collinearTopPx?: number;
     selectedId?: StampPresetId | null;
@@ -461,7 +435,7 @@ export class XCadAnnotationPopovers {
   }): void {
     const doc = this._doc;
     const s = this._strings;
-    this.closeCard();
+    this._closeCard();
     const isCollinear = typeof opts.collinearTopPx === 'number';
     const card = createEl(
       doc,
@@ -488,7 +462,7 @@ export class XCadAnnotationPopovers {
       '',
       { 'aria-label': s.close, 'data-xcad-ann-cancel': '1' },
       () => {
-        this.closeCard();
+        this._closeCard();
         opts.onCancel();
       },
     );
@@ -498,7 +472,7 @@ export class XCadAnnotationPopovers {
     card.appendChild(header);
     card.appendChild(
       buildStampGrid(doc, opts.catalog, opts.selectedId, (data) => {
-        this.closeCard();
+        this._closeCard();
         opts.onPick(data);
       }),
     );
@@ -507,7 +481,7 @@ export class XCadAnnotationPopovers {
     this._activeCancel = opts.onCancel;
   }
 
-  openPhotoPinPicker(opts: {
+  _openPhotoPinPicker(opts: {
     anchorPx: [number, number];
     onConfirm: (attachments: XCadAnnotationAttachment[], caption: string) => void;
     onCancel: () => void;
@@ -534,7 +508,7 @@ export class XCadAnnotationPopovers {
       () => {
         if (pendingReads > 0) return;
         const result = picked.map((item) => ({ ...item }));
-        this.closeCard();
+        this._closeCard();
         opts.onConfirm(result, captionInput.value.trim());
       },
     );
@@ -570,7 +544,7 @@ export class XCadAnnotationPopovers {
     const actions = createEl(doc, 'div', 'xcad-sdk-ann-actions');
     actions.appendChild(
       createButton(doc, 'xcad-sdk-btn', s.annCancel, { 'data-xcad-ann-cancel': '1' }, () => {
-        this.closeCard();
+        this._closeCard();
         opts.onCancel();
       }),
     );
@@ -580,7 +554,7 @@ export class XCadAnnotationPopovers {
     }
   }
 
-  openPhotoLightbox(
+  _openPhotoLightbox(
     attachments: readonly XCadAnnotationAttachment[],
     startIndex = 0,
     fallbackTitle = '',
@@ -588,14 +562,14 @@ export class XCadAnnotationPopovers {
     if (!attachments.length) return;
     const doc = this._doc;
     const s = this._strings;
-    this.closeLightbox();
+    this._closeLightbox();
     let currentIdx = clamp(startIndex, 0, attachments.length - 1);
 
     const backdrop = createEl(doc, 'div', 'xcad-sdk-lightbox', undefined, {
       'data-xcad-ann-lightbox': '1',
     });
     backdrop.addEventListener('click', (ev) => {
-      if (ev.target === backdrop) this.closeLightbox();
+      if (ev.target === backdrop) this._closeLightbox();
     });
     const card = createEl(doc, 'div', 'xcad-sdk-lightbox-card');
     const headerRow = createEl(doc, 'div', 'xcad-sdk-row');
@@ -604,7 +578,7 @@ export class XCadAnnotationPopovers {
     headerRow.appendChild(titleEl);
     headerRow.appendChild(
       createButton(doc, 'xcad-sdk-btn', '×', { 'data-xcad-lightbox-close': '1' }, () =>
-        this.closeLightbox(),
+        this._closeLightbox(),
       ),
     );
     card.appendChild(headerRow);
@@ -623,18 +597,17 @@ export class XCadAnnotationPopovers {
 
     if (attachments.length > 1) {
       const navRow = createEl(doc, 'div', 'xcad-sdk-ann-actions');
-      navRow.appendChild(
-        createButton(doc, 'xcad-sdk-btn', '‹', { 'data-xcad-lightbox-prev': '1' }, () => {
-          currentIdx = (currentIdx - 1 + attachments.length) % attachments.length;
-          renderCurrent();
-        }),
-      );
-      navRow.appendChild(
-        createButton(doc, 'xcad-sdk-btn', '›', { 'data-xcad-lightbox-next': '1' }, () => {
-          currentIdx = (currentIdx + 1) % attachments.length;
-          renderCurrent();
-        }),
-      );
+      for (const [sym, attr, delta] of [
+        ['‹', 'data-xcad-lightbox-prev', -1],
+        ['›', 'data-xcad-lightbox-next', 1],
+      ] as const) {
+        navRow.appendChild(
+          createButton(doc, 'xcad-sdk-btn', sym, { [attr]: '1' }, () => {
+            currentIdx = (currentIdx + delta + attachments.length) % attachments.length;
+            renderCurrent();
+          }),
+        );
+      }
       card.appendChild(navRow);
     }
 
@@ -645,8 +618,8 @@ export class XCadAnnotationPopovers {
   }
 
   dispose(): void {
-    this.closeCard();
-    this.hideCapsule();
-    this.closeLightbox();
+    this._closeCard();
+    this._hideCapsule();
+    this._closeLightbox();
   }
 }

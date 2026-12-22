@@ -11,8 +11,10 @@ import {
   XCadAnnotationsEngine,
   applyMarkupThemeVars,
   hasSdkKeyboardOwnership,
+  isEditableTarget,
+  markActiveSdkStage,
 } from './annotations-engine.js';
-import { XCadSdkHud } from './hud.js';
+import { XCadSdkHud, createDomEl } from './hud.js';
 import { getSdkStrings, type XCadSdkStrings } from './i18n.js';
 import { ensureSdkStylesInjected } from './styles.js';
 import { XCadSdkTips } from './tips.js';
@@ -97,17 +99,9 @@ function sampleLayoutArcCurve(
   p2: { x: number; y: number },
 ): Array<{ x: number; y: number }> {
   const sol = solveThreePointDirectedArc([p0.x, p0.y], [p1.x, p1.y], [p2.x, p2.y]);
-  if (sol.isCollinear) return [p0, p1];
-  const steps = Math.max(24, Math.min(96, Math.ceil(Math.abs(sol.sweepAngleRad) / (Math.PI / 36))));
-  const out: Array<{ x: number; y: number }> = [];
-  for (let i = 0; i <= steps; i += 1) {
-    const angle = sol.startAngleRad + (sol.sweepAngleRad * i) / steps;
-    out.push({
-      x: sol.center[0] + Math.cos(angle) * sol.radius,
-      y: sol.center[1] + Math.sin(angle) * sol.radius,
-    });
-  }
-  return out;
+  return sol.isCollinear
+    ? [p0, p1]
+    : sampleAnalyticArcWorld(0, 0, sol.center, sol.radius, sol.startAngleRad, sol.sweepAngleRad);
 }
 
 function sampleAnalyticArcWorld(
@@ -129,8 +123,22 @@ function sampleAnalyticArcWorld(
   return out;
 }
 
-// endpoint(1) | midpoint(2) | center(4) | intersection(16) | perpendicular(32) = 55
+const clamp = (v: number, lo: number, hi: number): number => Math.max(lo, Math.min(Math.max(lo, hi), v));
+const stopAll = (ev: Event): void => {
+  ev.stopImmediatePropagation?.();
+  ev.stopPropagation?.();
+  ev.preventDefault?.();
+};
 const DEFAULT_SNAP_MASK = 1 | 2 | 4 | 16 | 32;
+const SANS_FONT = '"Inter","Noto Sans SC",system-ui,sans-serif';
+// [primary, area, warn, halo, pillBg, border, fg, sec] aligned with foundation.css
+const MEASURE_THEME: Readonly<
+  Record<XCadBackgroundMode, readonly [string, string, string, string, string, string, string, string]>
+> = {
+  dark: ['#38bdf8', '#2dd4bf', '#fbbf24', '#111318', 'rgba(30,34,43,.96)', '#2d3340', '#f2f4f8', '#9aa3b2'],
+  gray: ['#56ccf2', '#4fd1c5', '#fbbf24', '#252a32', 'rgba(52,59,71,.96)', '#464f5e', '#eef1f5', '#a9b2c1'],
+  light: ['#0369a1', '#0f766e', '#b45309', '#f8f9fa', 'rgba(255,255,255,.97)', '#d8dde6', '#14171f', '#5c6474'],
+};
 
 function traceSdkSnapReticle(
   ctx: CanvasRenderingContext2D,
@@ -161,11 +169,15 @@ function traceSdkSnapReticle(
 }
 
 interface MeasureOverlayShape {
-  points: Array<{ x: number; y: number }>;
-  label: string;
-  subLabel?: string;
-  closed?: boolean;
-  arcCurve?: Array<{ x: number; y: number }>;
+  id: string;
+  _pts: Array<{ x: number; y: number }>;
+  _lbl: string;
+  _sub?: string;
+  _closed?: boolean;
+  _curve?: Array<{ x: number; y: number }>;
+  offsetX: number;
+  offsetY: number;
+  _rect?: [number, number, number, number];
 }
 
 /** Single-file zero-dependency standalone XCadSDK for external ERP/PDM/OA host embedding. */
@@ -201,18 +213,29 @@ export class XCadSDK {
   private _measurePoints: Array<{ x: number; y: number }> = [];
   private _measureCursor: { x: number; y: number } | null = null;
   private _measureShapes: MeasureOverlayShape[] = [];
+  private _measureSeq = 0;
+  private _selectedMeasureId: string | null = null;
+  private _measureCapsuleEl: HTMLDivElement | null = null;
+  private _measureDrag: {
+    _id: string;
+    _pid: number;
+    _sx: number;
+    _sy: number;
+    _bx: number;
+    _by: number;
+    _moved: boolean;
+    _tgt: EventTarget;
+  } | null = null;
+  private _suppressMeasureClick = false;
   private _hoverSnap: SnapQueryResult | null = null;
   private readonly _strings: XCadSdkStrings;
   private _bookmarkSeq = 0;
   private _resizeObserver: ResizeObserver | null = null;
   private _disposed = false;
 
-  private readonly _handleMeasureClick: (ev: MouseEvent) => void;
-  private readonly _handleMeasureDblClick: (ev: MouseEvent) => void;
-  private readonly _handleMeasurePointerMove: (ev: PointerEvent) => void;
-  private readonly _handleCanvasPointerDown: (ev: PointerEvent) => void;
-  private readonly _handleCanvasPointerEnd: () => void;
-  private readonly _handleCanvasPointerLeave: () => void;
+  private readonly _canvasEvs: ReadonlyArray<readonly [string, EventListener, boolean?]>;
+  private readonly _handleMeasureDragMove: (ev: PointerEvent) => void;
+  private readonly _handleMeasureDragEnd: (ev: PointerEvent) => void;
   private readonly _handleKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(options: XCadSdkOptions) {
@@ -223,17 +246,13 @@ export class XCadSDK {
     const strings = getSdkStrings(options.language);
     this._strings = strings;
 
-    const makeEl = <K extends keyof HTMLElementTagNameMap>(tag: K, suffix: string) => {
-      const node = doc.createElement(tag);
-      node.className = `xcad-sdk-${suffix}`;
-      return node;
-    };
-    const stageEl = makeEl('div', 'stage');
-    stageEl.setAttribute('data-xcad-sdk-version', this.version);
-    stageEl.setAttribute('data-xcad-theme', this._bgMode);
+    const stageEl = createDomEl(doc, 'div', 'xcad-sdk-stage', {
+      'data-xcad-sdk-version': this.version,
+      'data-xcad-theme': this._bgMode,
+    });
     applyMarkupThemeVars(stageEl, this._bgMode);
-    const canvasEl = makeEl('canvas', 'canvas');
-    const overlayEl = makeEl('canvas', 'overlay');
+    const canvasEl = createDomEl(doc, 'canvas', 'xcad-sdk-canvas');
+    const overlayEl = createDomEl(doc, 'canvas', 'xcad-sdk-overlay');
     stageEl.appendChild(canvasEl);
     stageEl.appendChild(overlayEl);
     container.appendChild(stageEl);
@@ -242,6 +261,13 @@ export class XCadSDK {
     this._stageEl = stageEl;
     this._canvasEl = canvasEl;
     this._overlayEl = overlayEl;
+    this._handleMeasureDragMove = (ev) => this._onMeasureDragMove(ev);
+    this._handleMeasureDragEnd = (ev) => this._onMeasureDragEnd(ev);
+    const cardEvs: ReadonlyArray<readonly [string, EventListener, boolean?]> = [
+      ['pointerdown', (ev) => this._onMeasureCardDown(ev as PointerEvent), true],
+      ['click', (ev) => this._onMeasureCardClick(ev as MouseEvent), true],
+    ];
+    for (const [t, f, c] of cardEvs) canvasEl.addEventListener(t, f, c ? { capture: true } : undefined);
     this._tips = new XCadSdkTips(stageEl, strings.loading);
     this.Tips = this._tips;
 
@@ -275,7 +301,7 @@ export class XCadSDK {
         this.emit('zoom', { zoom });
       },
       onToolChange: (tool) => {
-        if (!this._disposed) this._hud?.setWindowZoomActive(tool === 'zoom-window');
+        if (!this._disposed) this._hud?._setWindowZoomActive(tool === 'zoom-window');
       },
     });
     this._viewer = viewer;
@@ -301,9 +327,9 @@ export class XCadSDK {
           this._measurePoints = [];
           this._measureCursor = null;
         }
-        this._hud?.syncAnnotationTool(kind);
+        this._hud?._syncAnnotationTool(kind);
       },
-      _onStageHintChange: (hintKey) => this._hud?.setAnnotationStageHint(hintKey),
+      _onStageHintChange: (hintKey) => this._hud?._setAnnotationStageHint(hintKey),
     });
     this._annEngine = annEngine;
     this.annotations = annEngine;
@@ -321,6 +347,7 @@ export class XCadSDK {
           this._measureTool = null;
           this._measurePoints = [];
           this._measureCursor = null;
+          this._suppressMeasureClick = false;
           annEngine.setActiveTool(null);
           this._redrawOverlay();
         },
@@ -339,6 +366,7 @@ export class XCadSDK {
           this._measureTool = tool;
           this._measurePoints = [];
           this._measureCursor = null;
+          this._suppressMeasureClick = false;
           if (tool !== null && viewer.getTool() === 'zoom-window') viewer.setTool('pan');
           this._redrawOverlay();
         },
@@ -386,13 +414,13 @@ export class XCadSDK {
             ...(found ? { name: found.name } : {}),
             status: visible,
           });
-          this._hud.setSceneData(this.layers, this._layouts);
+          this._hud._setSceneData(this.layers, this._layouts);
         },
         _onToggleAllLayers: (visible) => {
           if (this._disposed) return;
           viewer.setAllLayersVisibility(visible);
           this.emit('switchLayer', { all: true, status: visible });
-          this._hud.setSceneData(this.layers, this._layouts);
+          this._hud._setSceneData(this.layers, this._layouts);
         },
         _onSelectLayout: (layout) => {
           if (!this._disposed) {
@@ -414,64 +442,77 @@ export class XCadSDK {
       },
     });
 
-    this._handleMeasureClick = (ev) => this._onMeasureClick(ev);
-    this._handleMeasureDblClick = (ev) => this._onMeasureDblClick(ev);
-    this._handleMeasurePointerMove = (ev) => this._onMeasurePointerMove(ev);
-    this._handleCanvasPointerDown = (ev) => {
-      if (!this._disposed && ev.button === 0 && stageEl.getAttribute('data-xcad-cursor') !== 'crosshair') {
-        stageEl.setAttribute('data-xcad-panning', '1');
-      }
-    };
-    this._handleCanvasPointerEnd = () => stageEl.removeAttribute?.('data-xcad-panning');
-    this._handleCanvasPointerLeave = () => {
-      stageEl.removeAttribute?.('data-xcad-panning');
-      if (this._hoverSnap) {
-        this._setHoverSnap(null);
-        this._redrawOverlay();
-      }
-    };
+    const endPan = () => stageEl.removeAttribute?.('data-xcad-panning');
+    const tailEvs: ReadonlyArray<readonly [string, EventListener, boolean?]> = [
+      ['click', (ev) => this._onMeasureClick(ev as MouseEvent)],
+      ['dblclick', (ev) => this._onMeasureDblClick(ev as MouseEvent), true],
+      ['pointermove', (ev) => this._onMeasurePointerMove(ev as PointerEvent)],
+      [
+        'pointerdown',
+        (ev) => {
+          if (
+            !this._disposed &&
+            (ev as PointerEvent).button === 0 &&
+            stageEl.getAttribute('data-xcad-cursor') !== 'crosshair'
+          ) {
+            stageEl.setAttribute('data-xcad-panning', '1');
+          }
+        },
+      ],
+      ['pointerup', endPan],
+      ['pointercancel', endPan],
+      [
+        'pointerleave',
+        () => {
+          endPan();
+          if (!this._measureDrag && canvasEl.style.cursor) canvasEl.style.cursor = '';
+          if (this._hoverSnap) {
+            this._setHoverSnap(null);
+            this._redrawOverlay();
+          }
+        },
+      ],
+    ];
+    for (const [t, f, c] of tailEvs) canvasEl.addEventListener(t, f, c ? { capture: true } : undefined);
+    this._canvasEvs = [...cardEvs, ...tailEvs];
     this._handleKeyDown = (ev) => {
       if (
         this._disposed ||
-        ev.key !== 'F3' ||
+        ev.defaultPrevented ||
         ev.repeat ||
         !hasSdkKeyboardOwnership(stageEl, ev.target)
       ) {
         return;
       }
-      const target = ev.target as { tagName?: string; type?: string; isContentEditable?: boolean } | null;
-      const tag = (target?.tagName ?? '').toUpperCase();
-      if (
-        target?.isContentEditable ||
-        tag === 'TEXTAREA' ||
-        (tag === 'INPUT' &&
-          !['checkbox', 'radio', 'range', 'button', 'submit', 'reset'].includes(
-            (target?.type ?? '').toLowerCase(),
-          ))
-      ) {
+      if (isEditableTarget(ev.target) || isEditableTarget((doc as { activeElement?: EventTarget | null }).activeElement)) {
         return;
       }
-      ev.preventDefault?.();
-      const next = !viewer.getSnapSettings().enabled;
-      viewer.setSnapEnabled(next);
-      stageEl.setAttribute('data-xcad-snap', next ? '1' : '0');
-      if (!next) this._setHoverSnap(null);
-      this._redrawOverlay();
-      this._tips.showToast(next ? strings.snapOn : strings.snapOff, 1500);
+      if (ev.key === 'F3') {
+        ev.preventDefault?.();
+        const next = !viewer.getSnapSettings().enabled;
+        viewer.setSnapEnabled(next);
+        stageEl.setAttribute('data-xcad-snap', next ? '1' : '0');
+        if (!next) this._setHoverSnap(null);
+        this._redrawOverlay();
+        this._tips.showToast(next ? strings.snapOn : strings.snapOff, 1500);
+      } else if (
+        (ev.key === 'Delete' || ev.key === 'Backspace') &&
+        this._selectedMeasureId &&
+        !this._measurePoints.length
+      ) {
+        ev.preventDefault?.();
+        this._deleteSelectedMeasure();
+      } else if (ev.key === 'Escape' && this._selectedMeasureId && !this._measurePoints.length) {
+        ev.preventDefault?.();
+        this._clearMeasureSelection();
+      }
     };
-    canvasEl.addEventListener('click', this._handleMeasureClick);
-    canvasEl.addEventListener('dblclick', this._handleMeasureDblClick, { capture: true });
-    canvasEl.addEventListener('pointermove', this._handleMeasurePointerMove);
-    canvasEl.addEventListener('pointerdown', this._handleCanvasPointerDown);
-    canvasEl.addEventListener('pointerup', this._handleCanvasPointerEnd);
-    canvasEl.addEventListener('pointercancel', this._handleCanvasPointerEnd);
-    canvasEl.addEventListener('pointerleave', this._handleCanvasPointerLeave);
     doc.addEventListener('keydown', this._handleKeyDown);
 
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => {
         if (!this._disposed) {
-          this._hud.updateRailAlignment();
+          this._hud._updateRailAlignment();
           this._redrawOverlay();
         }
       });
@@ -551,9 +592,11 @@ export class XCadSDK {
     this._measurePoints = [];
     this._measureCursor = null;
     this._measureShapes = [];
+    this._stopMeasureDrag();
+    this._clearMeasureSelection(false);
     this._annEngine.setActiveTool(null);
     if (switchedFile) this._annEngine.clear();
-    this._hud.resetSceneState();
+    this._hud._resetSceneState();
 
     let resolvedSource: XCadRenderSource = source;
     let headers: Record<string, string> | undefined;
@@ -577,7 +620,7 @@ export class XCadSDK {
     const { layouts, activeLayout } = buildLayouts(summary);
     this._layouts = layouts;
     this._activeLayout = activeLayout;
-    this._hud.setSceneData(this.layers, layouts);
+    this._hud._setSceneData(this.layers, layouts);
     this._annEngine.onLayoutChanged();
     this._redrawOverlay();
   }
@@ -677,20 +720,6 @@ export class XCadSDK {
     this.emit('measureResult', ev);
   }
 
-  private _measureTitles() {
-    const s = this._strings;
-    return {
-      len: s.mTitleLen,
-      area: s.mTitleArea,
-      perim: s.mTitlePerim,
-      coord: s.mTitleCoord,
-      ang: s.mTitleAngle,
-      supp: s.mTitleSupp,
-      arc: s.measureArcLength,
-      chord: s.measureArcChord,
-    };
-  }
-
   private _setHoverSnap(hit: SnapQueryResult | null): void {
     this._hoverSnap = hit;
     if (hit) this._stageEl.setAttribute('data-xcad-snap-hit', hit.kind);
@@ -710,46 +739,56 @@ export class XCadSDK {
     return snap ? { x: snap.x, y: snap.y } : raw;
   }
 
+  private _fmtArcSub(r: number, chord: number, deg: number, collinear = false): string {
+    const f = (v: number) => v.toFixed(this._measureAccuracy);
+    const tail = `${this._strings.measureArcChord} ${f(chord)} · ${f(deg)}°`;
+    return collinear ? tail : `R ${f(r)} · ${tail}`;
+  }
+
+  private _recordMeasure(
+    kind: XCadMeasureResultEvent['kind'],
+    value: number,
+    formatted: string,
+    detail: Record<string, number>,
+    _lbl: string,
+    _sub?: string,
+    _pts: Array<{ x: number; y: number }> = [...this._measurePoints],
+    unit = '',
+    _curve?: Array<{ x: number; y: number }>,
+    _closed?: boolean,
+  ): void {
+    this._measureShapes.push({
+      id: `m-${++this._measureSeq}`,
+      _pts,
+      _lbl,
+      offsetX: 0,
+      offsetY: 0,
+      ...(_sub ? { _sub } : {}),
+      ...(_curve ? { _curve } : {}),
+      ...(_closed ? { _closed } : {}),
+    });
+    this._redrawOverlay();
+    this._emitMeasureResult({ kind, value, formatted, unit, detail });
+  }
+
   private _onMeasureClick(ev: MouseEvent): void {
     if (this._disposed || !this._measureTool || this._measureTool === 'setProportion') return;
     const pt = this._pickSnappedWorld(ev);
     const scale = this._measureProportion;
     const precision = this._measureAccuracy;
     const fmt = (v: number) => v.toFixed(precision);
-
-    const t = this._measureTitles();
-
-    const recordMeasure = (
-      kind: XCadMeasureResultEvent['kind'],
-      value: number,
-      formatted: string,
-      detail: Record<string, number>,
-      label: string,
-      subLabel?: string,
-      points = [...this._measurePoints],
-      unit = '',
-      arcCurve?: Array<{ x: number; y: number }>,
-    ) => {
-      this._measureShapes.push({
-        points,
-        label,
-        ...(subLabel ? { subLabel } : {}),
-        ...(arcCurve ? { arcCurve } : {}),
-      });
-      this._redrawOverlay();
-      this._emitMeasureResult({ kind, value, formatted, unit, detail });
-    };
+    const s = this._strings;
 
     if (this._measureTool === 'coordinate') {
       const coord = this._viewer.measureCoordinateAtWorld(pt.x, pt.y);
       const x = coord.rawX * scale;
       const y = coord.rawY * scale;
-      recordMeasure(
+      this._recordMeasure(
         'coordinate',
         Math.hypot(x, y),
         `X=${fmt(x)}, Y=${fmt(y)}`,
         { x, y },
-        `${t.coord} X ${fmt(x)}, Y ${fmt(y)}`,
+        `${s.mTitleCoord} X ${fmt(x)}, Y ${fmt(y)}`,
         undefined,
         [pt],
       );
@@ -787,8 +826,8 @@ export class XCadSDK {
                   { x: cam.originX + p1Rte[0], y: cam.originY + p1Rte[1] },
                 ]
               : [pt];
-          this._hud.setMeasureArcStep(0);
-          recordMeasure(
+          this._hud._setMeasureArcStep(0);
+          this._recordMeasure(
             'arc',
             arcLen,
             `L=${fmt(arcLen)} R=${fmt(radius)}`,
@@ -798,8 +837,8 @@ export class XCadSDK {
               chordLength: chord,
               totalAngleDeg: analytic.centralAngleDeg,
             },
-            `${t.arc} ${fmt(arcLen)}`,
-            `R ${fmt(radius)} · ${t.chord} ${fmt(chord)} · ${fmt(analytic.centralAngleDeg)}°`,
+            `${s.measureArcLength} ${fmt(arcLen)}`,
+            this._fmtArcSub(radius, chord, analytic.centralAngleDeg),
             pts,
             '',
             arcCurve,
@@ -809,7 +848,7 @@ export class XCadSDK {
       }
       this._measurePoints.push(pt);
       if (this._measurePoints.length < 3) {
-        this._hud.setMeasureArcStep(this._measurePoints.length);
+        this._hud._setMeasureArcStep(this._measurePoints.length);
         this._redrawOverlay();
       } else {
         const completedPts = [...this._measurePoints] as [
@@ -819,7 +858,7 @@ export class XCadSDK {
         ];
         this._measurePoints = [];
         this._measureCursor = null;
-        this._hud.setMeasureArcStep(0);
+        this._hud._setMeasureArcStep(0);
         const [p0, p1, p2] = completedPts;
         // Measure via viewer.measureDirectedArcFrom3PointsWorld so scaled paper viewports report true lengths.
         const measured = this._viewer.measureDirectedArcFrom3PointsWorld(p0, p1, p2);
@@ -827,7 +866,7 @@ export class XCadSDK {
         const radius = measured.rawRadius * scale;
         const chord = measured.rawChordLength * scale;
         const isCollinear = !Number.isFinite(radius) || radius === 0;
-        recordMeasure(
+        this._recordMeasure(
           'arc',
           arcLen,
           isCollinear ? `L=${fmt(arcLen)}` : `L=${fmt(arcLen)} R=${fmt(radius)}`,
@@ -837,10 +876,8 @@ export class XCadSDK {
             chordLength: chord,
             totalAngleDeg: measured.centralAngleDeg,
           },
-          `${t.arc} ${fmt(arcLen)}`,
-          isCollinear
-            ? `${t.chord} ${fmt(chord)} · ${fmt(measured.centralAngleDeg)}°`
-            : `R ${fmt(radius)} · ${t.chord} ${fmt(chord)} · ${fmt(measured.centralAngleDeg)}°`,
+          `${s.measureArcLength} ${fmt(arcLen)}`,
+          this._fmtArcSub(radius, chord, measured.centralAngleDeg, isCollinear),
           completedPts,
           '',
           sampleLayoutArcCurve(p0, p1, p2),
@@ -862,12 +899,12 @@ export class XCadSDK {
         const val = res.rawLength * scale;
         const dx = res.rawDx * scale;
         const dy = res.rawDy * scale;
-        recordMeasure(
+        this._recordMeasure(
           'length',
           val,
           fmt(val),
           { dx, dy, angleDeg: res.angleDeg },
-          `${t.len} ${fmt(val)}`,
+          `${s.mTitleLen} ${fmt(val)}`,
           `ΔX ${fmt(dx)} · ΔY ${fmt(dy)} · ${fmt(res.angleDeg)}°`,
           completedPts,
         );
@@ -892,13 +929,13 @@ export class XCadSDK {
           completedPts[1],
           completedPts[2],
         );
-        recordMeasure(
+        this._recordMeasure(
           'angle',
           res.angleDeg,
           `${fmt(res.angleDeg)}°`,
           { supplementaryDeg: res.supplementaryDeg },
-          `${t.ang} ${fmt(res.angleDeg)}°`,
-          `${t.supp} ${fmt(res.supplementaryDeg)}°`,
+          `${s.mTitleAngle} ${fmt(res.angleDeg)}°`,
+          `${s.mTitleSupp} ${fmt(res.supplementaryDeg)}°`,
           completedPts,
           '°',
         );
@@ -923,33 +960,174 @@ export class XCadSDK {
     this._measureCursor = null;
     const res = this._viewer.measurePolygonAreaWorld(completedPts);
     if (res) {
-      const t = this._measureTitles();
+      const s = this._strings;
       const scale = this._measureProportion;
       const fmt = (v: number) => v.toFixed(this._measureAccuracy);
       const areaVal = res.rawArea * scale * scale;
       const perimVal = res.rawPerimeter * scale;
-      const formatted = `A=${fmt(areaVal)}`;
-      this._measureShapes.push({
-        points: completedPts,
-        label: `${t.area} ${fmt(areaVal)}`,
-        subLabel: `${t.perim} ${fmt(perimVal)}`,
-        closed: true,
-      });
-      this._redrawOverlay();
-      this._emitMeasureResult({
-        kind: 'area',
-        value: areaVal,
-        formatted,
-        unit: '',
-        detail: { perimeter: perimVal },
-      });
+      this._recordMeasure(
+        'area',
+        areaVal,
+        `A=${fmt(areaVal)}`,
+        { perimeter: perimVal },
+        `${s.mTitleArea} ${fmt(areaVal)}`,
+        `${s.mTitlePerim} ${fmt(perimVal)}`,
+        completedPts,
+        '',
+        undefined,
+        true,
+      );
       return;
     }
     this._redrawOverlay();
   }
 
+  private _hitMeasureCard(x: number, y: number): MeasureOverlayShape | null {
+    for (let i = this._measureShapes.length - 1; i >= 0; i -= 1) {
+      const r = this._measureShapes[i]!._rect;
+      if (r && x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3]) {
+        return this._measureShapes[i]!;
+      }
+    }
+    return null;
+  }
+
+  private _bindMeasureDrag(tgt: EventTarget, on: boolean): void {
+    const m = on ? 'addEventListener' : 'removeEventListener';
+    tgt[m]('pointermove', this._handleMeasureDragMove as EventListener);
+    tgt[m]('pointerup', this._handleMeasureDragEnd as EventListener);
+    tgt[m]('pointercancel', this._handleMeasureDragEnd as EventListener);
+  }
+
+  private _stopMeasureDrag(): void {
+    const drag = this._measureDrag;
+    if (!drag) return;
+    this._measureDrag = null;
+    this._bindMeasureDrag(drag._tgt, false);
+  }
+
+  private _clearMeasureSelection(redraw = true): void {
+    this._stopMeasureDrag();
+    this._selectedMeasureId = null;
+    this._measureCapsuleEl?.remove();
+    this._measureCapsuleEl = null;
+    if (this._canvasEl.style.cursor) this._canvasEl.style.cursor = '';
+    if (redraw && !this._disposed) this._redrawOverlay();
+  }
+
+  private _deleteSelectedMeasure(): void {
+    if (!this._selectedMeasureId) return;
+    const idx = this._measureShapes.findIndex((s) => s.id === this._selectedMeasureId);
+    if (idx >= 0) this._measureShapes.splice(idx, 1);
+    this._clearMeasureSelection();
+  }
+
+  private _onMeasureCardDown(ev: PointerEvent): void {
+    if (this._disposed || ev.button !== 0) return;
+    this._suppressMeasureClick = false;
+    const rect = this._canvasEl.getBoundingClientRect();
+    const hit = this._hitMeasureCard(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (!hit) {
+      if (this._selectedMeasureId !== null) this._clearMeasureSelection();
+      return;
+    }
+    stopAll(ev);
+    this._suppressMeasureClick = true;
+    markActiveSdkStage(this._stageEl);
+    this._annEngine?.select(null);
+    this._stopMeasureDrag();
+    this._selectedMeasureId = hit.id;
+    const doc = this._stageEl.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
+    const win = (doc?.defaultView ?? (typeof window !== 'undefined' ? window : doc)) as EventTarget | null;
+    if (win) {
+      this._measureDrag = {
+        _id: hit.id,
+        _pid: ev.pointerId,
+        _sx: ev.clientX,
+        _sy: ev.clientY,
+        _bx: hit.offsetX,
+        _by: hit.offsetY,
+        _moved: false,
+        _tgt: win,
+      };
+      this._bindMeasureDrag(win, true);
+    }
+    this._canvasEl.style.cursor = 'move';
+    this._redrawOverlay();
+  }
+
+  private _onMeasureCardClick(ev: MouseEvent): void {
+    if (!this._suppressMeasureClick) return;
+    this._suppressMeasureClick = false;
+    stopAll(ev);
+  }
+
+  private _onMeasureDragMove(ev: PointerEvent): void {
+    const drag = this._measureDrag;
+    if (!drag || this._disposed) return;
+    if (ev.pointerId !== undefined && drag._pid !== undefined && ev.pointerId !== drag._pid) return;
+    const dx = ev.clientX - drag._sx;
+    const dy = ev.clientY - drag._sy;
+    if (!drag._moved && Math.hypot(dx, dy) > 3) drag._moved = true;
+    if (!drag._moved) return;
+    const shape = this._measureShapes.find((s) => s.id === drag._id);
+    if (!shape) return;
+    shape.offsetX = Math.round(drag._bx + dx);
+    shape.offsetY = Math.round(drag._by + dy);
+    this._redrawOverlay();
+  }
+
+  private _onMeasureDragEnd(ev: PointerEvent): void {
+    const drag = this._measureDrag;
+    if (!drag) return;
+    if (ev.pointerId !== undefined && drag._pid !== undefined && ev.pointerId !== drag._pid) return;
+    this._stopMeasureDrag();
+    if (!this._disposed) this._redrawOverlay();
+  }
+
+  private _syncMeasureCapsule(width: number, height: number): void {
+    const sel = this._selectedMeasureId
+      ? this._measureShapes.find((s) => s.id === this._selectedMeasureId)
+      : null;
+    if (!sel?._rect) {
+      this._measureCapsuleEl?.remove();
+      this._measureCapsuleEl = null;
+      if (!sel) this._selectedMeasureId = null;
+      return;
+    }
+    let cap = this._measureCapsuleEl;
+    if (!cap) {
+      const doc = this._stageEl.ownerDocument ?? document;
+      const btn = createDomEl(
+        doc,
+        'button',
+        'xcad-sdk-btn xcad-sdk-btn-danger',
+        { 'data-xcad-measure-action': 'delete' },
+        [this._strings.annDelete],
+      );
+      btn.type = 'button';
+      btn.addEventListener('pointerdown', (ev) => ev.stopPropagation?.());
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation?.();
+        this._deleteSelectedMeasure();
+      });
+      cap = createDomEl(doc, 'div', 'xcad-sdk-ann-capsule', { 'data-xcad-measure-capsule': '1' }, [btn]);
+      this._stageEl.appendChild(cap);
+      this._measureCapsuleEl = cap;
+    }
+    const [rx, ry, pillW, pillH] = sel._rect;
+    const capW = Math.max(56, cap.offsetWidth || 64);
+    cap.style.left = `${Math.round(clamp(rx + (pillW - capW) * 0.5, 6, width - capW - 6))}px`;
+    cap.style.top = `${Math.round(ry >= 44 ? ry - 36 : clamp(ry + pillH + 6, 6, height - 36))}px`;
+  }
+
   private _onMeasurePointerMove(ev: PointerEvent): void {
     if (this._disposed) return;
+    if (!this._measureDrag && this._measureShapes.length) {
+      const rect = this._canvasEl.getBoundingClientRect();
+      const cur = this._hitMeasureCard(ev.clientX - rect.left, ev.clientY - rect.top) ? 'move' : '';
+      if (this._canvasEl.style.cursor !== cur) this._canvasEl.style.cursor = cur;
+    }
     let dirty = false;
     const snapActive =
       this._viewer.getSnapSettings().enabled && (this._hud._isSnapPickingActive() || ev.altKey);
@@ -990,6 +1168,9 @@ export class XCadSDK {
 
   private _redrawOverlay(): void {
     if (this._disposed) return;
+    if (this._selectedMeasureId && this._annEngine?.getSelectedId()) {
+      this._clearMeasureSelection(false);
+    }
     const ctx = this._overlayEl.getContext?.('2d');
     if (!ctx) return;
     const width = Math.max(1, Math.round(this._canvasEl.clientWidth || this._canvasEl.width || 1));
@@ -999,13 +1180,8 @@ export class XCadSDK {
     ctx.clearRect(0, 0, width, height);
 
     const isLight = this._bgMode === 'light';
-    const strokeCol = isLight ? '#15803d' : '#34d399';
-    const fillCol = isLight ? 'rgba(21,128,61,.12)' : 'rgba(52,211,153,.12)';
-    const pillBg = isLight ? '#fff' : this._bgMode === 'gray' ? '#2d333d' : '#181b22';
-    const cardBorder = isLight ? '#d8dde6' : this._bgMode === 'gray' ? '#464f5e' : '#2d3340';
-    const draftBorder = isLight ? '#d97706' : '#f59e0b';
-    const primaryFg = isLight ? '#111827' : '#f3f4f6';
-    const secondaryFg = isLight ? '#4b5563' : '#9ca3af';
+    const [primaryCol, areaCol, warnCol, haloCol, pillBg, cardBorder, primaryFg, secondaryFg] =
+      MEASURE_THEME[this._bgMode] ?? MEASURE_THEME.dark;
     const viewer = this._viewer;
 
     const drawShape = (
@@ -1016,28 +1192,42 @@ export class XCadSDK {
       dashed = false,
       curve?: ReadonlyArray<{ x: number; y: number }>,
       isDraft = false,
+      shape?: MeasureOverlayShape,
     ) => {
       if (!points.length) return;
+      const isSelected = Boolean(shape && shape.id === this._selectedMeasureId);
+      const shapeColor = isSelected || isDraft ? warnCol : closed ? areaCol : primaryCol;
+      const lw = isSelected ? 2.4 : 1.75;
       ctx.save();
-      ctx.strokeStyle = strokeCol;
-      ctx.fillStyle = strokeCol;
-      ctx.lineWidth = 1.75;
-      if (dashed) ctx.setLineDash?.([5, 4]);
+      ctx.lineJoin = 'round';
+      ctx.lineCap = 'round';
       const trace = curve && curve.length >= 2 ? curve : points;
-      ctx.beginPath();
-      trace.forEach((pt, idx) => {
-        const s = viewer.wcsToScreen(pt.x, pt.y);
-        if (idx === 0) ctx.moveTo(s.x, s.y);
-        else ctx.lineTo(s.x, s.y);
-      });
-      if (closed && trace.length >= 3) {
-        ctx.closePath();
-        ctx.fillStyle = fillCol;
-        ctx.fill();
+      if (trace.length >= 2) {
+        ctx.beginPath();
+        trace.forEach((pt, idx) => {
+          const s = viewer.wcsToScreen(pt.x, pt.y);
+          if (idx === 0) ctx.moveTo(s.x, s.y);
+          else ctx.lineTo(s.x, s.y);
+        });
+        if (closed && trace.length >= 3) {
+          ctx.closePath();
+          ctx.fillStyle = isDraft ? areaCol : shapeColor;
+          ctx.globalAlpha = isSelected ? 0.24 : 0.16;
+          ctx.fill();
+        }
+        if (dashed) ctx.setLineDash?.([5, 4]);
+        ctx.strokeStyle = haloCol;
+        ctx.lineWidth = lw + 2;
+        ctx.globalAlpha = 0.78;
+        ctx.stroke();
+        ctx.strokeStyle = shapeColor;
+        ctx.lineWidth = lw;
+        ctx.globalAlpha = 0.96;
+        ctx.stroke();
+        if (dashed) ctx.setLineDash?.([]);
       }
-      ctx.stroke();
-      if (dashed) ctx.setLineDash?.([]);
-      ctx.fillStyle = strokeCol;
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = shapeColor;
       for (const pt of points) {
         const s = viewer.wcsToScreen(pt.x, pt.y);
         ctx.beginPath();
@@ -1045,51 +1235,70 @@ export class XCadSDK {
         ctx.fill();
       }
       if (label) {
-        let anchor: { x: number; y: number };
-        if (curve && curve.length >= 2) {
-          anchor = curve[curve.length >> 1]!;
-        } else if (closed && points.length >= 3) {
-          let sx = 0;
-          let sy = 0;
-          for (const p of points) {
-            sx += p.x;
-            sy += p.y;
-          }
-          anchor = { x: sx / points.length, y: sy / points.length };
-        } else if (points.length === 2) {
-          anchor = {
-            x: (points[0]!.x + points[1]!.x) * 0.5,
-            y: (points[0]!.y + points[1]!.y) * 0.5,
-          };
-        } else if (points.length === 3) {
-          anchor = points[0]!;
-        } else {
-          anchor = points[points.length - 1]!;
-        }
+        const anchor =
+          curve && curve.length >= 2
+            ? curve[curve.length >> 1]!
+            : closed && points.length >= 3
+              ? {
+                  x: points.reduce((a, p) => a + p.x, 0) / points.length,
+                  y: points.reduce((a, p) => a + p.y, 0) / points.length,
+                }
+              : points.length === 2
+                ? { x: (points[0]!.x + points[1]!.x) * 0.5, y: (points[0]!.y + points[1]!.y) * 0.5 }
+                : points[points.length === 3 ? 0 : points.length - 1]!;
         const s = viewer.wcsToScreen(anchor.x, anchor.y);
-        ctx.font = '500 12px ui-monospace,Consolas,monospace';
-        const w1 = ctx.measureText ? ctx.measureText(label).width : label.length * 7.5;
-        let w2 = 0;
-        if (subLabel) {
-          ctx.font = '400 11px ui-monospace,Consolas,monospace';
-          w2 = ctx.measureText ? ctx.measureText(subLabel).width : subLabel.length * 7;
-        }
+        const sp = label.indexOf(' ');
+        const kindTxt = sp > 0 ? label.slice(0, sp) : '';
+        const valTxt = sp > 0 ? label.slice(sp + 1) : label;
+        const fontSec = `400 11px ${SANS_FONT}`;
+        const fontPri = `500 12px ${SANS_FONT}`;
+        const measureW = (txt: string, font: string, fallback: number) => {
+          ctx.font = font;
+          return ctx.measureText ? ctx.measureText(txt).width : txt.length * fallback;
+        };
+        const kw = kindTxt ? measureW(kindTxt, fontSec, 7) : 0;
+        const w1 = (kindTxt ? kw + 6 : 0) + measureW(valTxt, fontPri, 7.5);
+        const w2 = subLabel ? measureW(subLabel, fontSec, 7) : 0;
         const pillW = Math.ceil(Math.max(w1, w2)) + 16;
         const pillH = subLabel ? 40 : 24;
-        const rx = Math.max(8, Math.min(width - pillW - 8, Math.round(s.x - pillW * 0.5)));
-        const ry = Math.max(8, Math.min(height - pillH - 8, Math.round(s.y - pillH - 10)));
+        const ox = shape?.offsetX ?? 0;
+        const oy = shape?.offsetY ?? 0;
+        const rx = clamp(Math.round(s.x - pillW * 0.5 + ox), 6, width - pillW - 6);
+        const ry = clamp(Math.round(s.y - pillH - 10 + oy), 6, height - pillH - 6);
+        if (shape) shape._rect = [rx, ry, pillW, pillH];
+        if (Math.hypot(ox, oy) >= 8) {
+          ctx.setLineDash?.([3, 3]);
+          ctx.strokeStyle = shapeColor;
+          ctx.lineWidth = 1;
+          ctx.globalAlpha = 0.72;
+          ctx.beginPath();
+          ctx.moveTo(s.x, s.y);
+          ctx.lineTo(rx + pillW * 0.5, ry + pillH * 0.5);
+          ctx.stroke();
+          ctx.setLineDash?.([]);
+        }
+        ctx.globalAlpha = 1;
         ctx.fillStyle = pillBg;
-        ctx.strokeStyle = isDraft ? draftBorder : cardBorder;
-        ctx.lineWidth = 1;
-        ctx.fillRect(rx, ry, pillW, pillH);
-        ctx.strokeRect(rx + 0.5, ry + 0.5, pillW - 1, pillH - 1);
+        ctx.strokeStyle = isSelected || isDraft ? warnCol : cardBorder;
+        ctx.lineWidth = isSelected || isDraft ? 1.25 : 1;
+        ctx.beginPath();
+        if (typeof ctx.roundRect === 'function') ctx.roundRect(rx, ry, pillW, pillH, 4);
+        else ctx.rect(rx, ry, pillW, pillH);
+        ctx.fill();
+        ctx.stroke();
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.font = '500 12px ui-monospace,Consolas,monospace';
+        const y1 = subLabel ? ry + 12.5 : ry + 12;
+        if (kindTxt) {
+          ctx.font = fontSec;
+          ctx.fillStyle = secondaryFg;
+          ctx.fillText(kindTxt, rx + 8, y1);
+        }
+        ctx.font = fontPri;
         ctx.fillStyle = primaryFg;
-        ctx.fillText(label, rx + 8, subLabel ? ry + 12.5 : ry + 12);
+        ctx.fillText(valTxt, rx + 8 + (kindTxt ? kw + 6 : 0), y1);
         if (subLabel) {
-          ctx.font = '400 11px ui-monospace,Consolas,monospace';
+          ctx.font = fontSec;
           ctx.fillStyle = secondaryFg;
           ctx.fillText(subLabel, rx + 8, ry + 28.5);
         }
@@ -1098,18 +1307,27 @@ export class XCadSDK {
     };
 
     for (const shape of this._measureShapes) {
-      drawShape(shape.points, Boolean(shape.closed), shape.label, shape.subLabel, false, shape.arcCurve);
+      drawShape(shape._pts, Boolean(shape._closed), shape._lbl, shape._sub, false, shape._curve, false, shape);
     }
+    this._syncMeasureCapsule(width, height);
     if (this._measurePoints.length > 0) {
       const cur = this._measureCursor;
-      const t = this._measureTitles();
+      const s = this._strings;
       const scale = this._measureProportion;
       const fmt = (v: number) => v.toFixed(this._measureAccuracy);
+      const drawDraft = (
+        pts: ReadonlyArray<{ x: number; y: number }>,
+        closed = false,
+        lbl?: string,
+        sub?: string,
+        dashed = true,
+        curve?: ReadonlyArray<{ x: number; y: number }>,
+      ) => drawShape(pts, closed, lbl, sub, dashed, curve, true);
       if (this._measureTool === 'arc' && cur) {
         if (this._measurePoints.length === 1) {
           const p0 = this._measurePoints[0]!;
           const chord = viewer.measureLengthBetweenWorld(p0, cur).rawLength * scale;
-          drawShape([p0, cur], false, `${t.chord} ${fmt(chord)}`, undefined, true, undefined, true);
+          drawDraft([p0, cur], false, `${s.measureArcChord} ${fmt(chord)}`);
         } else if (this._measurePoints.length === 2) {
           const [p0, p1] = this._measurePoints as [{ x: number; y: number }, { x: number; y: number }];
           const measured = viewer.measureDirectedArcFrom3PointsWorld(p0, p1, cur);
@@ -1117,30 +1335,24 @@ export class XCadSDK {
           const radius = measured.rawRadius * scale;
           const chord = measured.rawChordLength * scale;
           const isCollinear = !Number.isFinite(radius) || radius === 0;
-          drawShape([p0, p1], false, undefined, undefined, true, undefined, true);
-          drawShape(
+          drawDraft([p0, p1]);
+          drawDraft(
             [p0, p1, cur],
             false,
-            `${t.arc} ${fmt(arcLen)}`,
-            isCollinear
-              ? `${t.chord} ${fmt(chord)} · ${fmt(measured.centralAngleDeg)}°`
-              : `R ${fmt(radius)} · ${t.chord} ${fmt(chord)} · ${fmt(measured.centralAngleDeg)}°`,
+            `${s.measureArcLength} ${fmt(arcLen)}`,
+            this._fmtArcSub(radius, chord, measured.centralAngleDeg, isCollinear),
             false,
             sampleLayoutArcCurve(p0, p1, cur),
-            true,
           );
         }
       } else if (this._measureTool === 'length' && this._measurePoints.length === 1 && cur) {
         const res = viewer.measureLengthBetweenWorld(this._measurePoints[0]!, cur);
         const val = res.rawLength * scale;
-        drawShape(
+        drawDraft(
           [this._measurePoints[0]!, cur],
           false,
-          `${t.len} ${fmt(val)}`,
+          `${s.mTitleLen} ${fmt(val)}`,
           `ΔX ${fmt(res.rawDx * scale)} · ΔY ${fmt(res.rawDy * scale)} · ${fmt(res.angleDeg)}°`,
-          true,
-          undefined,
-          true,
         );
       } else if (this._measureTool === 'angle' && this._measurePoints.length === 2 && cur) {
         const res = viewer.measureAngleFromPointsWorld(
@@ -1148,37 +1360,23 @@ export class XCadSDK {
           this._measurePoints[1]!,
           cur,
         );
-        drawShape(
+        drawDraft(
           [this._measurePoints[0]!, this._measurePoints[1]!, cur],
           false,
-          `${t.ang} ${fmt(res.angleDeg)}°`,
-          `${t.supp} ${fmt(res.supplementaryDeg)}°`,
-          true,
-          undefined,
-          true,
+          `${s.mTitleAngle} ${fmt(res.angleDeg)}°`,
+          `${s.mTitleSupp} ${fmt(res.supplementaryDeg)}°`,
         );
       } else if (this._measureTool === 'area' && this._measurePoints.length >= 2 && cur) {
         const pts = [...this._measurePoints, cur];
         const res = viewer.measurePolygonAreaWorld(pts);
-        drawShape(
+        drawDraft(
           pts,
           true,
-          res ? `${t.area} ${fmt(res.rawArea * scale * scale)}` : undefined,
-          res ? `${t.perim} ${fmt(res.rawPerimeter * scale)}` : undefined,
-          true,
-          undefined,
-          true,
+          res ? `${s.mTitleArea} ${fmt(res.rawArea * scale * scale)}` : undefined,
+          res ? `${s.mTitlePerim} ${fmt(res.rawPerimeter * scale)}` : undefined,
         );
       } else {
-        drawShape(
-          cur ? [...this._measurePoints, cur] : this._measurePoints,
-          false,
-          undefined,
-          undefined,
-          cur !== null,
-          undefined,
-          true,
-        );
+        drawDraft(cur ? [...this._measurePoints, cur] : this._measurePoints, false, undefined, undefined, cur !== null);
       }
     }
     this._annEngine?.renderOverlay(ctx);
@@ -1188,12 +1386,11 @@ export class XCadSDK {
       const sx = Math.round(s.x) + 0.5;
       const sy = Math.round(s.y) + 0.5;
       const amber = isLight ? '#d97706' : '#f59e0b';
-      const halo = isLight ? '#f8f9fa' : this._bgMode === 'gray' ? '#252a32' : '#111318';
       ctx.save();
       ctx.lineJoin = 'miter';
       ctx.lineCap = 'square';
       traceSdkSnapReticle(ctx, this._hoverSnap.kind, sx, sy);
-      ctx.strokeStyle = halo;
+      ctx.strokeStyle = haloCol;
       ctx.lineWidth = 3.5;
       ctx.stroke();
       traceSdkSnapReticle(ctx, this._hoverSnap.kind, sx, sy);
@@ -1202,7 +1399,7 @@ export class XCadSDK {
       ctx.stroke();
       const snapLabel = this._strings.snapKinds[this._hoverSnap.kind];
       if (snapLabel) {
-        ctx.font = '500 11px "Inter","Noto Sans SC",system-ui,sans-serif';
+        ctx.font = `500 11px ${SANS_FONT}`;
         const boxW = Math.ceil((ctx.measureText ? ctx.measureText(snapLabel).width : snapLabel.length * 11) + 12);
         const boxH = 20;
         let bx = Math.round(sx + 12);
@@ -1210,11 +1407,11 @@ export class XCadSDK {
         if (bx + boxW > width - 8) bx = Math.round(sx - 12 - boxW);
         if (by < 8) by = Math.round(sy + 12);
         ctx.fillStyle = pillBg;
-        ctx.strokeStyle = isLight ? '#d8dde6' : this._bgMode === 'gray' ? '#464f5e' : '#2d3340';
+        ctx.strokeStyle = cardBorder;
         ctx.lineWidth = 1;
         ctx.fillRect(bx, by, boxW, boxH);
         ctx.strokeRect(bx + 0.5, by + 0.5, boxW - 1, boxH - 1);
-        ctx.fillStyle = isLight ? '#14171f' : '#f2f4f8';
+        ctx.fillStyle = primaryFg;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
         ctx.fillText(snapLabel, bx + boxW * 0.5, by + boxH * 0.5 + 0.5);
@@ -1226,15 +1423,13 @@ export class XCadSDK {
   destroy(): void {
     if (this._disposed) return;
     this._disposed = true;
+    this._stopMeasureDrag();
+    this._clearMeasureSelection(false);
     this._resizeObserver?.disconnect();
     this._resizeObserver = null;
-    this._canvasEl.removeEventListener('click', this._handleMeasureClick);
-    this._canvasEl.removeEventListener('dblclick', this._handleMeasureDblClick, { capture: true });
-    this._canvasEl.removeEventListener('pointermove', this._handleMeasurePointerMove);
-    this._canvasEl.removeEventListener('pointerdown', this._handleCanvasPointerDown);
-    this._canvasEl.removeEventListener('pointerup', this._handleCanvasPointerEnd);
-    this._canvasEl.removeEventListener('pointercancel', this._handleCanvasPointerEnd);
-    this._canvasEl.removeEventListener('pointerleave', this._handleCanvasPointerLeave);
+    for (const [t, f, c] of this._canvasEvs) {
+      this._canvasEl.removeEventListener(t, f, c ? { capture: true } : undefined);
+    }
     (this._stageEl.ownerDocument ?? document).removeEventListener('keydown', this._handleKeyDown);
     this._hud.dispose();
     this._annEngine.dispose();

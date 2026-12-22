@@ -11,18 +11,21 @@ import App from './App.vue';
 import MeasureArcBottomBar from './components/MeasureArcBottomBar.vue';
 import MeasureCanvasOverlay from './components/MeasureCanvasOverlay.vue';
 import MeasureLedgerPanel from './components/MeasureLedgerPanel.vue';
+import MeasureSelectionCapsule from './components/MeasureSelectionCapsule.vue';
 import MeasureToolSubPanel from './components/MeasureToolSubPanel.vue';
-import { drawMeasurementOverlay } from './measure-overlay';
+import {
+  computeMeasureSelectionCapsulePosition,
+  drawMeasurementOverlay,
+} from './measure-overlay';
 import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
 
 describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
-  it('renders 208px 2x3 radiogroup, dynamic hint, collapsible 1:N + 2-point scale drawer, collapse button, and ledger switch', async () => {
+  it('renders 208px 2x3 radiogroup without length/angle sub-toggles, impeccable typeset scale drawer, close button, and ledger switch', async () => {
     const wrapper = mount(MeasureToolSubPanel, {
       props: {
         open: true,
         activeMode: 'length',
         scaleDrawerOpen: false,
-        angleMode: 'three-point',
         calibrationFactor: 1,
         ledgerOpen: false,
         itemCount: 2,
@@ -56,10 +59,18 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
       '点击图纸两点，测量直线段净距',
     );
 
-    // Length sub-mode toggle exposes 单段 | 连续 (polyline)
-    expect(wrapper.find('[data-testid="measure-length-mode-single"]').exists()).toBe(true);
-    await wrapper.get('[data-testid="measure-mode-polyline"]').trigger('click');
-    expect(wrapper.emitted('update:activeMode')?.[0]).toEqual(['polyline']);
+    // Length sub-mode toggle (单段 | 连续) is completely removed; fixed single-segment length mode
+    expect(wrapper.find('[data-testid="measure-length-mode-single"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-mode-polyline"]').exists()).toBe(false);
+
+    // Angle sub-mode toggle (三点 | 两线) is completely removed; defaults to three-point hint
+    await wrapper.setProps({ activeMode: 'angle', hintText: null });
+    expect(wrapper.find('[data-testid="measure-angle-mode-three-point"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-angle-mode-two-line"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toBe(
+      '依次拾取角顶点与两条边方向点，测量夹角',
+    );
+    await wrapper.setProps({ activeMode: 'length', hintText: '点击图纸两点，测量直线段净距' });
 
     // Scale drawer hidden by default
     expect(wrapper.find('[data-testid="measure-scale-drawer"]').exists()).toBe(false);
@@ -73,20 +84,35 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
       calibrationFactor: 1 / 3,
       activeSpaceBadge: '图纸空间 1:1',
     });
-    expect(wrapper.find('[data-testid="measure-scale-drawer"]').exists()).toBe(true);
-    expect(wrapper.get('[data-testid="measure-scale-space-badge"]').text()).toContain(
-      '图纸空间 1:1',
-    );
+    const scaleDrawer = wrapper.get('[data-testid="measure-scale-drawer"]');
+    expect(scaleDrawer.find('.font-mono').exists()).toBe(false);
+    const spaceBadgeRow = wrapper.get('[data-testid="measure-scale-space-badge"]');
+    expect(spaceBadgeRow.text()).toContain('图纸空间 1:1');
+    const spaceSpans = spaceBadgeRow.findAll('span');
+    expect(spaceSpans[0]?.classes()).toContain('font-sans');
+    expect(spaceSpans[0]?.classes()).toContain('text-meta');
+    expect(spaceSpans[0]?.classes()).toContain('leading-none');
+    expect(spaceSpans[1]?.classes()).toContain('font-sans');
+    expect(spaceSpans[1]?.classes()).toContain('text-meta');
+    expect(spaceSpans[1]?.classes()).toContain('leading-none');
+    expect(spaceSpans[1]?.classes()).toContain('font-medium');
+    expect(spaceSpans[1]?.classes()).not.toContain('font-mono');
     expect(wrapper.get('[data-testid="measure-mode-scale"]').attributes('aria-checked')).toBe(
       'true',
     );
 
     // Blurring unchanged scale input MUST NOT re-emit rounded 0.333333 calibration factor
     const scaleInput = wrapper.get('[data-testid="measure-scale-input"]');
+    expect(scaleInput.attributes('aria-label')).toBe('图纸测量比例分母');
+    expect(scaleInput.classes()).toContain('font-sans');
+    expect(scaleInput.classes()).toContain('text-control');
+    expect(scaleInput.classes()).toContain('leading-none');
+    expect(scaleInput.classes()).toContain('tabular-nums');
+    expect(scaleInput.classes()).not.toContain('font-mono');
     await scaleInput.trigger('blur');
     expect(wrapper.emitted('update:calibrationFactor')).toBeUndefined();
 
-    // Typing 100 in centered 1 : [N] input emits calibrationFactor = 100 immediately
+    // Typing 100 in 1 : [N] input emits calibrationFactor = 100 immediately
     await scaleInput.setValue('100');
     expect(wrapper.emitted('update:calibrationFactor')?.[0]).toEqual([100]);
 
@@ -97,7 +123,7 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
     // Switching to 测量面积 closes scale drawer, updates activeMode, hides 拾取 toggle, and uses polygon hint
     await wrapper.get('[data-testid="measure-mode-area"]').trigger('click');
     expect(wrapper.emitted('update:scaleDrawerOpen')?.[1]).toEqual([false]);
-    expect(wrapper.emitted('update:activeMode')?.[1]).toEqual(['area']);
+    expect(wrapper.emitted('update:activeMode')?.[0]).toEqual(['area']);
     await wrapper.setProps({ activeMode: 'area', scaleDrawerOpen: false, hintText: null });
     expect(wrapper.find('[data-testid="measure-area-mode-polygon"]').exists()).toBe(false);
     expect(wrapper.find('[data-testid="measure-area-mode-ring"]').exists()).toBe(false);
@@ -352,6 +378,9 @@ describe('MeasureCanvasOverlay & measure-overlay.ts 3-point arc + TwoPointScaleP
     });
 
     const draftBox = wrapper.get('[data-testid="measure-draft-readout"]');
+    expect(draftBox.classes()).toContain('font-sans');
+    expect(draftBox.classes()).toContain('tabular-nums');
+    expect(draftBox.classes()).not.toContain('font-mono');
     expect(draftBox.classes()).toContain('max-w-[calc(100vw-24px)]');
     expect(draftBox.classes()).toContain('whitespace-normal');
     const leftMatch = (draftBox.attributes('style') ?? '').match(/left:\s*(\d+)px/);
@@ -401,11 +430,32 @@ describe('MeasureLedgerPanel.vue independent right drawer (PR 1 Stitch UX)', () 
       },
     });
 
-    expect(wrapper.get('[data-testid="measure-ledger-scale-badge"]').text()).toContain('1:100');
+    expect(wrapper.find('[data-testid="btn-measure-export-csv"]').exists()).toBe(false);
+    expect(wrapper.find('.font-mono').exists()).toBe(false);
+    const ledgerCount = wrapper.get('[data-testid="measure-ledger-count"]');
+    expect(ledgerCount.classes()).toContain('font-sans');
+    expect(ledgerCount.classes()).toContain('text-control');
+    expect(ledgerCount.classes()).toContain('leading-none');
+    expect(ledgerCount.classes()).toContain('tabular-nums');
+
+    const unitSelect = wrapper.get('[data-testid="measure-unit-select"]');
+    const precisionSelect = wrapper.get('[data-testid="measure-precision-select"]');
+    const scaleBadge = wrapper.get('[data-testid="measure-ledger-scale-badge"]');
+    expect(unitSelect.classes()).toContain('font-sans');
+    expect(unitSelect.classes()).toContain('text-control');
+    expect(unitSelect.classes()).toContain('leading-none');
+    expect(precisionSelect.classes()).toContain('font-sans');
+    expect(precisionSelect.classes()).toContain('text-control');
+    expect(precisionSelect.classes()).toContain('leading-none');
+    expect(scaleBadge.classes()).toContain('font-sans');
+    expect(scaleBadge.classes()).toContain('text-control');
+    expect(scaleBadge.classes()).toContain('leading-none');
+    expect(scaleBadge.text()).toContain('1:100');
+
     expect(wrapper.get('[data-testid="measure-unit-equivalents"]').text()).toContain('100.00');
-    await wrapper.get('[data-testid="measure-unit-select"]').setValue('m');
+    await unitSelect.setValue('m');
     expect(wrapper.emitted('update:displayUnit')?.[0]).toEqual(['m']);
-    await wrapper.get('[data-testid="measure-precision-select"]').setValue('4');
+    await precisionSelect.setValue('4');
     expect(wrapper.emitted('update:precision')?.[0]).toEqual([4]);
 
     const row = wrapper.get(`[data-testid="measure-ledger-item-${items[0]!.record.id}"]`);
@@ -757,7 +807,6 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
         open: true,
         activeMode: 'length',
         scaleDrawerOpen: true,
-        angleMode: 'three-point',
         calibrationFactor: 1e-7,
         ledgerOpen: false,
         itemCount: 0,
@@ -777,5 +826,107 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
     await nextTick();
     expect(Number(input.value)).toBeCloseTo(1.9e-6, 12);
     wrapper.unmount();
+  });
+
+  it('positions MeasureSelectionCapsule above callout card, flips below near topbar, and follows drag offsets smoothly', () => {
+    const store = new MeasurementSessionStore();
+    const space: MeasureSpaceDescriptor = {
+      kind: 'model',
+      spaceCode: -1,
+      viewportId: null,
+      viewportScale: 1,
+      linearScale: 1,
+      isTilted3dProjection: false,
+    };
+    const rec = store.addItem('doc:m', {
+      kind: 'length',
+      space,
+      spaceKey: 'model',
+      rawLength: 100,
+      rawDx: 100,
+      rawDy: 0,
+      angleDeg: 0,
+      p0Rte: [0, 50],
+      p1Rte: [100, 50],
+      p0True: [0, 50],
+      p1True: [100, 50],
+    });
+    const cam = new CadCamera();
+    cam.setViewport(1000, 700, 1);
+    cam.fitExtents([0, 0, 100, 100]);
+
+    const item = store.evaluateAll('doc:m', { insUnits: 4, measurement: 1 })[0]!;
+    const centeredPos = computeMeasureSelectionCapsulePosition({
+      camera: cam,
+      canvasRect: { left: 0, top: 0, width: 1000, height: 700 },
+      item,
+      viewportWidth: 1000,
+      viewportHeight: 700,
+      topbarOffsetPx: 60,
+      measuredCardHeightPx: 44,
+    });
+    expect(centeredPos.placement).toBe('above');
+    expect(centeredPos.topPx).toBeGreaterThanOrEqual(68);
+    expect(centeredPos.topPx).toBeLessThan(350);
+
+    // Drag callout by (+45, -20) -> capsule smoothly follows offset
+    store.setCalloutOffset('doc:m', rec.id, [45, -20]);
+    const draggedItem = store.evaluateAll('doc:m', { insUnits: 4, measurement: 1 })[0]!;
+    const draggedPos = computeMeasureSelectionCapsulePosition({
+      camera: cam,
+      canvasRect: { left: 0, top: 0, width: 1000, height: 700 },
+      item: draggedItem,
+      viewportWidth: 1000,
+      viewportHeight: 700,
+      topbarOffsetPx: 60,
+      measuredCardHeightPx: 44,
+    });
+    expect(draggedPos.leftPx).toBe(centeredPos.leftPx + 45);
+    expect(draggedPos.topPx).toBe(centeredPos.topPx - 20);
+
+    // Near-top callout (callout center clamped near y=60) -> automatically flips BELOW card
+    store.setCalloutOffset('doc:m', rec.id, [0, -320]);
+    const topEdgeItem = store.evaluateAll('doc:m', { insUnits: 4, measurement: 1 })[0]!;
+    const flippedPos = computeMeasureSelectionCapsulePosition({
+      camera: cam,
+      canvasRect: { left: 0, top: 0, width: 1000, height: 700 },
+      item: topEdgeItem,
+      viewportWidth: 1000,
+      viewportHeight: 700,
+      topbarOffsetPx: 60,
+      measuredCardHeightPx: 44,
+    });
+    expect(flippedPos.placement).toBe('below');
+    expect(flippedPos.topPx).toBeGreaterThanOrEqual(60 + 22 + 8);
+
+    // Short 1000x240 viewport: centered callout (y=120, card 98..142) flips below to >=150 without clamping back over card
+    store.setCalloutOffset('doc:m', rec.id, [0, 0]);
+    const shortCam = new CadCamera();
+    shortCam.setViewport(1000, 240, 1);
+    shortCam.fitExtents([0, 0, 100, 100]);
+    const shortViewportItem = store.evaluateAll('doc:m', { insUnits: 4, measurement: 1 })[0]!;
+    const shortPos = computeMeasureSelectionCapsulePosition({
+      camera: shortCam,
+      canvasRect: { left: 0, top: 0, width: 1000, height: 240 },
+      item: shortViewportItem,
+      viewportWidth: 1000,
+      viewportHeight: 240,
+      topbarOffsetPx: 60,
+      measuredCardHeightPx: 44,
+    });
+    expect(shortPos.placement).toBe('below');
+    expect(shortPos.topPx).toBeGreaterThanOrEqual(150);
+
+    const capsuleWrap = mount(MeasureSelectionCapsule, {
+      props: {
+        open: true,
+        item: draggedItem,
+        leftPx: draggedPos.leftPx,
+        topPx: draggedPos.topPx,
+      },
+    });
+    expect(capsuleWrap.get('[data-testid="measure-selection-capsule"]').text()).toContain('长度');
+    expect(capsuleWrap.get('[data-testid="btn-measure-capsule-delete"]').text()).toContain('删除');
+    capsuleWrap.unmount();
   });
 });

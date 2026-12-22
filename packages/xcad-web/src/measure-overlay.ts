@@ -124,6 +124,75 @@ export function rteToScreen(
   return camera.worldToScreen(camera.originX + pt[0], camera.originY + pt[1]);
 }
 
+export interface MeasureSelectionCapsulePositionInput {
+  camera: CadCamera;
+  canvasRect: { left: number; top: number; width: number; height: number };
+  item: EvaluatedMeasurement;
+  viewportWidth: number;
+  viewportHeight: number;
+  topbarOffsetPx: number;
+  measuredCardHeightPx?: number | null;
+}
+
+export interface MeasureSelectionCapsulePosition {
+  leftPx: number;
+  topPx: number;
+  placement: 'above' | 'below';
+}
+
+export function computeMeasureSelectionCapsulePosition(
+  input: MeasureSelectionCapsulePositionInput,
+): MeasureSelectionCapsulePosition {
+  const { camera, canvasRect, item, viewportWidth, viewportHeight, topbarOffsetPx } = input;
+  const maxW = Math.max(80, camera.viewportWidth);
+  const maxH = Math.max(80, camera.viewportHeight);
+  const anchor = rteToScreen(camera, computeMeasurementAnchorRte(item.record));
+  const [dx, dy] = item.record.calloutOffsetPx;
+  const calloutCenterX = canvasRect.left + Math.min(Math.max(16, anchor[0] + dx), maxW - 16);
+  const calloutCenterY = canvasRect.top + Math.min(Math.max(60, anchor[1] + dy), maxH - 60);
+
+  const hasSecondary = Boolean(formatEvaluatedSecondary(item));
+  const hasBadges =
+    item.isTilted3dProjection ||
+    (item.record.kind === 'area' && item.record.isSelfIntersecting);
+  const estimatedCardH = hasBadges ? 68 : hasSecondary ? 48 : 30;
+  const cardH =
+    input.measuredCardHeightPx && input.measuredCardHeightPx > 0
+      ? input.measuredCardHeightPx
+      : estimatedCardH;
+  const halfCardH = cardH * 0.5;
+
+  const vw = Math.max(320, viewportWidth || canvasRect.width);
+  const vh = Math.max(240, viewportHeight || canvasRect.height);
+  const halfW = 64;
+  const leftPx = Math.max(halfW + 12, Math.min(vw - halfW - 12, Math.round(calloutCenterX)));
+
+  const capsuleH = 34;
+  const gapPx = 8;
+  const minTop = Math.round(topbarOffsetPx) + 8;
+  const safeBottomMaxTop = Math.max(minTop, vh - 112);
+  const viewportMaxTop = Math.max(minTop, vh - capsuleH - 8);
+  const aboveTop = Math.round(calloutCenterY - halfCardH - capsuleH - gapPx);
+  const belowTop = Math.round(calloutCenterY + halfCardH + gapPx);
+
+  let placement: 'above' | 'below' = 'above';
+  let topPx = aboveTop;
+  if (aboveTop >= minTop) {
+    const maxNonOverlappingAbove = Math.max(
+      minTop,
+      Math.min(safeBottomMaxTop, Math.round(calloutCenterY - halfCardH - capsuleH - 4)),
+    );
+    topPx = Math.min(aboveTop, maxNonOverlappingAbove);
+  } else if (belowTop <= viewportMaxTop) {
+    placement = 'below';
+    topPx = belowTop;
+  } else {
+    placement = 'below';
+    topPx = viewportMaxTop;
+  }
+  return { leftPx, topPx, placement };
+}
+
 function getArcRadiusRte(record: Extract<MeasurementRecord, { kind: 'arc' }>): number {
   const p0 = record.pointsRte[0];
   if (p0) {

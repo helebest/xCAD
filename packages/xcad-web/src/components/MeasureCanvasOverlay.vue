@@ -369,15 +369,16 @@ defineExpose({ redraw });
         :data-measure-kind="callout.item.record.kind"
         :data-offset-x="callout.item.record.calloutOffsetPx[0]"
         :data-offset-y="callout.item.record.calloutOffsetPx[1]"
-        title="拖动调整标注位置，点击高亮定位"
+        title="拖动调整标注位置，点击选中或删除"
         @pointerdown="handleCalloutPointerDown($event, callout.item)"
+        @click.stop
       >
         <div class="flex items-center gap-1.5">
-          <span class="text-meta text-text-secondary shrink-0">
+          <span class="font-sans text-meta leading-none text-text-secondary shrink-0">
             {{ MEASURE_TOOL_LABELS[callout.item.record.kind] }}
           </span>
           <span
-            class="font-mono text-control font-medium text-foreground tabular-nums whitespace-nowrap"
+            class="font-sans text-control font-medium leading-snug text-foreground tabular-nums whitespace-nowrap"
             data-testid="measure-callout-primary"
           >
             {{ callout.primaryText }}
@@ -385,7 +386,7 @@ defineExpose({ redraw });
         </div>
         <div
           v-if="callout.secondaryText"
-          class="font-mono text-meta text-text-secondary tabular-nums truncate"
+          class="font-sans text-meta leading-snug text-text-secondary tabular-nums truncate"
         >
           {{ callout.secondaryText }}
         </div>
@@ -414,17 +415,17 @@ defineExpose({ redraw });
       <div
         v-if="draftReadoutPosition"
         ref="draftReadoutRef"
-        class="pointer-events-none absolute flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-mono tabular-nums max-w-[calc(100vw-24px)] whitespace-normal break-words"
+        class="pointer-events-none absolute flex flex-col gap-0.5 px-2 py-1 rounded-sm bg-surface-elevated border border-status-warning shadow-capsule font-sans tabular-nums max-w-[calc(100vw-24px)] whitespace-normal break-words"
         :style="{
           left: `${draftReadoutPosition.leftPx}px`,
           top: `${draftReadoutPosition.topPx}px`,
         }"
         data-testid="measure-draft-readout"
       >
-        <span class="text-control font-medium text-foreground">{{ draftReadoutPosition.text }}</span>
+        <span class="font-sans text-control font-medium leading-snug text-foreground tabular-nums">{{ draftReadoutPosition.text }}</span>
         <span
           v-if="draftReadoutPosition.secondaryText"
-          class="text-meta text-text-secondary"
+          class="font-sans text-meta leading-snug text-text-secondary tabular-nums"
           data-testid="measure-draft-secondary"
         >
           {{ draftReadoutPosition.secondaryText }}
@@ -448,7 +449,7 @@ defineExpose({ redraw });
     >
       <div class="flex flex-col gap-0.5">
         <span class="text-control font-medium text-foreground">输入两点实际长度</span>
-        <span class="font-mono text-meta text-text-secondary tabular-nums">
+        <span class="font-sans text-meta leading-normal text-text-secondary tabular-nums">
           当前图面距离 {{ twoPointPopover.currentDisplayLengthText }}（{{ twoPointPopover.spaceBadge }}）
         </span>
       </div>
@@ -462,14 +463,14 @@ defineExpose({ redraw });
           min="0.0001"
           placeholder="输入实际长度"
           aria-label="两点实际长度"
-          class="flex-1 min-w-0 h-8 px-2 rounded-sm border border-border bg-surface-container font-mono text-control text-foreground tabular-nums focus:outline-none focus:border-focus-accent-border"
+          class="flex-1 min-w-0 h-8 px-2 rounded-sm border border-border bg-surface-container font-sans text-control leading-none text-foreground tabular-nums focus:outline-none focus:border-focus-accent-border"
           data-testid="two-point-scale-input"
           @keydown="handleTwoPointKeydown"
         />
         <select
           :value="twoPointUnit"
           aria-label="实际长度单位"
-          class="h-8 px-1.5 rounded-sm border border-border bg-surface font-mono text-control text-foreground tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
+          class="h-8 px-1.5 rounded-sm border border-border bg-surface font-sans text-control leading-none text-foreground tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
           data-testid="two-point-scale-unit"
           @change="handleTwoPointUnitChange"
           @keydown="handleTwoPointKeydown"

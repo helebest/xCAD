@@ -2,7 +2,6 @@
 import {
   RiCheckLine,
   RiDeleteBinLine,
-  RiDownload2Line,
   RiEqualizerLine,
   RiFileCopyLine,
   RiFocus3Line,
@@ -59,7 +58,6 @@ const emit = defineEmits<{
   copy: [item: EvaluatedMeasurement];
   remove: [id: string];
   clear: [];
-  exportCsv: [];
   'update:displayUnit': [unit: MeasureDisplayUnit];
   'update:precision': [precision: number];
   openCalibration: [];
@@ -160,24 +158,13 @@ onUnmounted(() => {
     </template>
 
     <template #title-meta>
-      <Badge mono data-testid="measure-ledger-count">
-        {{ items.length }}
-      </Badge>
+      <span
+        class="font-sans text-control leading-none text-text-secondary tabular-nums"
+        data-testid="measure-ledger-count"
+      >{{ items.length }}</span>
     </template>
 
     <template #actions>
-      <Button
-        variant="subtle"
-        size="sm"
-        class="px-1.5 min-w-0 min-h-6 gap-1"
-        :disabled="items.length === 0"
-        aria-label="导出测量台账 CSV"
-        data-testid="btn-measure-export-csv"
-        @click="emit('exportCsv')"
-      >
-        <RiDownload2Line class="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-        <span>CSV</span>
-      </Button>
       <Button
         variant="subtle"
         size="sm"
@@ -198,7 +185,7 @@ onUnmounted(() => {
       <select
         :value="displayUnit"
         aria-label="测量显示单位"
-        class="min-w-0 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
+        class="min-w-0 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-sans text-control leading-none tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
         data-testid="measure-unit-select"
         @change="handleUnitChange"
       >
@@ -208,7 +195,7 @@ onUnmounted(() => {
       <select
         :value="precision"
         aria-label="测量小数精度"
-        class="min-w-0 flex-1 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-mono text-meta tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
+        class="min-w-0 flex-1 h-7 px-1.5 rounded-sm border border-border bg-surface text-foreground font-sans text-control leading-none tabular-nums cursor-pointer focus:outline-none focus:border-focus-accent-border"
         data-testid="measure-precision-select"
         @change="handlePrecisionChange"
       >
@@ -226,7 +213,10 @@ onUnmounted(() => {
         @click="emit('openCalibration')"
       >
         <RiEqualizerLine class="w-[13px] h-[13px] shrink-0" aria-hidden="true" />
-        <span class="font-mono text-meta tabular-nums" data-testid="measure-ledger-scale-badge">
+        <span
+          class="font-sans text-control leading-none tabular-nums"
+          data-testid="measure-ledger-scale-badge"
+        >
           {{ scaleBadgeText }}
         </span>
       </Button>
@@ -235,7 +225,7 @@ onUnmounted(() => {
     <!-- Compact Live Multi-Unit Equivalent Strip (flat hairline, zero nested bordered cards) -->
     <div
       v-if="liveEquivalents.length > 0"
-      class="grid grid-cols-2 gap-x-3 gap-y-0.5 px-3 py-1.5 border-b border-border bg-surface-dim text-meta shrink-0"
+      class="grid grid-cols-2 gap-x-3 gap-y-1 px-3 py-1.5 border-b border-border bg-surface-dim shrink-0"
       data-testid="measure-unit-equivalents"
     >
       <div
@@ -247,7 +237,7 @@ onUnmounted(() => {
           activeMeasurement?.record.kind === 'coordinate' && 'col-span-2',
         ]"
       >
-        <span class="text-text-secondary shrink-0">
+        <span class="font-sans text-meta leading-none text-text-secondary shrink-0">
           {{
             activeMeasurement &&
             (activeMeasurement.record.kind === 'coordinate' ||
@@ -256,7 +246,10 @@ onUnmounted(() => {
               : eq.unit
           }}
         </span>
-        <span class="font-mono font-medium tabular-nums truncate" :title="eq.formatted">
+        <span
+          class="font-sans text-meta font-medium leading-none tabular-nums truncate"
+          :title="eq.formatted"
+        >
           {{ eq.formatted }}
         </span>
       </div>
@@ -264,10 +257,10 @@ onUnmounted(() => {
 
     <div
       v-if="items.length === 0"
-      class="px-3 py-6 text-center text-body text-text-secondary"
+      class="px-3 py-6 text-center font-sans text-body text-text-secondary"
       data-testid="measure-ledger-empty"
     >
-      暂无测量记录，请在画布拾取特征点或闭合区域
+      暂无测量记录，请在画布拾取测量点
     </div>
 
     <ScrollArea v-else class="flex-1">
@@ -282,11 +275,11 @@ onUnmounted(() => {
         >
           <div class="flex items-center justify-between gap-1.5">
             <div class="flex items-center gap-1.5 min-w-0">
-              <span class="font-mono text-meta text-focus-accent tabular-nums shrink-0">
+              <span class="font-sans text-meta font-medium leading-none text-focus-accent tabular-nums shrink-0">
                 M{{ index + 1 }}
               </span>
-              <Badge>{{ MEASURE_TOOL_LABELS[item.record.kind] }}</Badge>
-              <span class="text-meta text-text-secondary truncate">
+              <Badge class="leading-none">{{ MEASURE_TOOL_LABELS[item.record.kind] }}</Badge>
+              <span class="font-sans text-meta leading-none text-text-secondary truncate">
                 {{ formatMeasureSpaceBadge(item.record.space) }}
               </span>
             </div>
@@ -331,13 +324,13 @@ onUnmounted(() => {
             </div>
           </div>
 
-          <div class="font-mono text-body font-medium text-foreground tabular-nums break-all">
+          <div class="font-sans text-body font-medium leading-snug text-foreground tabular-nums break-all">
             {{ formatEvaluatedPrimary(item) }}
           </div>
 
           <div
             v-if="formatEvaluatedSecondary(item)"
-            class="font-mono text-meta text-text-secondary tabular-nums break-all"
+            class="font-sans text-meta leading-normal text-text-secondary tabular-nums break-all"
           >
             {{ formatEvaluatedSecondary(item) }}
           </div>

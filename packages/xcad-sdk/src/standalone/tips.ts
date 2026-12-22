@@ -1,3 +1,4 @@
+import { createDomEl } from './hud.js';
 import type { XCadTipsApi } from './types.js';
 
 /** Non-blocking `.xcad-sdk-stage`-scoped progress overlay and transient toast controller (`sdk.Tips`). */
@@ -10,24 +11,18 @@ export class XCadSdkTips implements XCadTipsApi {
 
   constructor(stageEl: HTMLElement, defaultLoadingText: string) {
     const doc = stageEl.ownerDocument ?? document;
-
-    const progressEl = doc.createElement('div');
-    progressEl.className = 'xcad-sdk-progress';
-    progressEl.setAttribute('data-xcad-tips', 'progress');
-    progressEl.setAttribute('data-xcad-progress', '1');
-
-    const card = doc.createElement('div');
-    card.className = 'xcad-sdk-progress-card';
-    const textEl = doc.createElement('div');
-    textEl.textContent = defaultLoadingText;
-    card.appendChild(textEl);
-    progressEl.appendChild(card);
-
-    const toastEl = doc.createElement('div');
-    toastEl.className = 'xcad-sdk-toast';
-    toastEl.setAttribute('data-xcad-tips', 'toast');
-    toastEl.setAttribute('data-xcad-toast', '1');
-
+    const textEl = createDomEl(doc, 'div', undefined, undefined, [defaultLoadingText]);
+    const progressEl = createDomEl(
+      doc,
+      'div',
+      'xcad-sdk-progress',
+      { 'data-xcad-tips': 'progress', 'data-xcad-progress': '1' },
+      [createDomEl(doc, 'div', 'xcad-sdk-progress-card', undefined, [textEl])],
+    );
+    const toastEl = createDomEl(doc, 'div', 'xcad-sdk-toast', {
+      'data-xcad-tips': 'toast',
+      'data-xcad-toast': '1',
+    });
     stageEl.appendChild(progressEl);
     stageEl.appendChild(toastEl);
 

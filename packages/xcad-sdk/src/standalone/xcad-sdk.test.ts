@@ -388,6 +388,7 @@ class MiniEl {
   readonly listeners = new Map<string, Array<{ fn: (ev: unknown) => void; capture: boolean }>>();
   readonly ownerDocument: MiniDoc;
   readonly drawnTexts: string[] = [];
+  readonly drawOps: Array<Record<string, unknown>> = [];
   private _ctx2d: Record<string, unknown> | null = null;
   readonly classList: {
     add: (...c: string[]) => void;
@@ -476,6 +477,7 @@ class MiniEl {
     const ordered = [...list.filter((e) => e.capture), ...list.filter((e) => !e.capture)];
     let immediateStopped = false;
     const origStop = ev.stopImmediatePropagation as (() => void) | undefined;
+    const origStopProp = ev.stopPropagation as (() => void) | undefined;
     const origPrevent = ev.preventDefault as (() => void) | undefined;
     const wrappedEv = {
       ...ev,
@@ -483,8 +485,13 @@ class MiniEl {
         wrappedEv.defaultPrevented = true;
         origPrevent?.();
       },
+      stopPropagation: () => {
+        wrappedEv.propagationStopped = true;
+        origStopProp?.();
+      },
       stopImmediatePropagation: () => {
         immediateStopped = true;
+        wrappedEv.propagationStopped = true;
         origStop?.();
       },
     };
@@ -507,34 +514,136 @@ class MiniEl {
     if (id === '2d') {
       if (!this._ctx2d) {
         const nop = () => {};
-        this._ctx2d = {
-          save: nop,
-          restore: nop,
+        const stateStack: Array<{
+          strokeStyle: string;
+          fillStyle: string;
+          lineWidth: number;
+          globalAlpha: number;
+          font: string;
+          dash: number[];
+        }> = [];
+        let dash: number[] = [];
+        let lastTextY = Number.NaN;
+        let lastTextX = Number.NEGATIVE_INFINITY;
+        const ctx: Record<string, unknown> = {
+          strokeStyle: '#000',
+          fillStyle: '#000',
+          lineWidth: 1,
+          globalAlpha: 1,
+          font: '',
+          textAlign: 'left',
+          textBaseline: 'alphabetic',
+          save: () => {
+            stateStack.push({
+              strokeStyle: String(ctx.strokeStyle),
+              fillStyle: String(ctx.fillStyle),
+              lineWidth: Number(ctx.lineWidth),
+              globalAlpha: Number(ctx.globalAlpha),
+              font: String(ctx.font),
+              dash: [...dash],
+            });
+          },
+          restore: () => {
+            const prev = stateStack.pop();
+            if (prev) {
+              ctx.strokeStyle = prev.strokeStyle;
+              ctx.fillStyle = prev.fillStyle;
+              ctx.lineWidth = prev.lineWidth;
+              ctx.globalAlpha = prev.globalAlpha;
+              ctx.font = prev.font;
+              dash = prev.dash;
+            }
+          },
           beginPath: nop,
           closePath: nop,
           moveTo: nop,
           lineTo: nop,
           arc: nop,
           ellipse: nop,
-          rect: nop,
-          roundRect: nop,
-          stroke: nop,
-          fill: nop,
-          fillRect: nop,
-          strokeRect: nop,
-          setLineDash: nop,
+          rect: (x: number, y: number, w: number, h: number) => {
+            this.drawOps.push({ op: 'rect', x, y, w, h });
+          },
+          roundRect: (x: number, y: number, w: number, h: number, r: number) => {
+            this.drawOps.push({ op: 'roundRect', x, y, w, h, r });
+          },
+          stroke: () => {
+            this.drawOps.push({
+              op: 'stroke',
+              strokeStyle: ctx.strokeStyle,
+              lineWidth: ctx.lineWidth,
+              globalAlpha: ctx.globalAlpha,
+              dash: [...dash],
+            });
+          },
+          fill: () => {
+            this.drawOps.push({
+              op: 'fill',
+              fillStyle: ctx.fillStyle,
+              globalAlpha: ctx.globalAlpha,
+            });
+          },
+          fillRect: (x: number, y: number, w: number, h: number) => {
+            this.drawOps.push({
+              op: 'fillRect',
+              x,
+              y,
+              w,
+              h,
+              fillStyle: ctx.fillStyle,
+              globalAlpha: ctx.globalAlpha,
+            });
+          },
+          strokeRect: (x: number, y: number, w: number, h: number) => {
+            this.drawOps.push({
+              op: 'strokeRect',
+              x,
+              y,
+              w,
+              h,
+              strokeStyle: ctx.strokeStyle,
+              lineWidth: ctx.lineWidth,
+            });
+          },
+          setLineDash: (d: number[]) => {
+            dash = [...d];
+          },
           translate: nop,
           rotate: nop,
           scale: nop,
           clearRect: () => {
             this.drawnTexts.length = 0;
+            this.drawOps.length = 0;
+            lastTextY = Number.NaN;
+            lastTextX = Number.NEGATIVE_INFINITY;
           },
           measureText: (txt: string) => ({ width: txt.length * 7 }),
-          fillText: (txt: string) => {
-            this.drawnTexts.push(txt);
+          fillText: (txt: string, x?: number, y?: number) => {
+            this.drawOps.push({
+              op: 'fillText',
+              text: txt,
+              x,
+              y,
+              font: ctx.font,
+              fillStyle: ctx.fillStyle,
+              globalAlpha: ctx.globalAlpha,
+            });
+            if (
+              typeof y === 'number' &&
+              Math.abs(y - lastTextY) < 0.01 &&
+              typeof x === 'number' &&
+              x > lastTextX &&
+              this.drawnTexts.length > 0
+            ) {
+              this.drawnTexts[this.drawnTexts.length - 1] += ` ${txt}`;
+            } else {
+              this.drawnTexts.push(txt);
+            }
+            lastTextY = typeof y === 'number' ? y : Number.NaN;
+            lastTextX = typeof x === 'number' ? x : Number.NEGATIVE_INFINITY;
           },
           strokeText: nop,
         };
+        this._ctx2d = ctx;
       }
       return this._ctx2d;
     }
@@ -573,6 +682,13 @@ class MiniDoc {
   readonly body: MiniEl;
   readonly documentElement: MiniEl;
   readonly listeners = new Map<string, Set<(ev: unknown) => void>>();
+  readonly defaultView: {
+    readonly listeners: Map<string, Set<(ev: unknown) => void>>;
+    addEventListener: (type: string, fn: (ev: unknown) => void) => void;
+    removeEventListener: (type: string, fn: (ev: unknown) => void) => void;
+    dispatch: (type: string, ev?: Record<string, unknown>) => void;
+  };
+  activeElement: MiniEl | null = null;
   private readonly glFactory: () => WebGL2RenderingContext;
 
   constructor(glFactory: () => WebGL2RenderingContext) {
@@ -582,6 +698,26 @@ class MiniDoc {
     this.body = new MiniEl('body', this);
     this.documentElement.appendChild(this.head);
     this.documentElement.appendChild(this.body);
+    const winListeners = new Map<string, Set<(ev: unknown) => void>>();
+    this.defaultView = {
+      listeners: winListeners,
+      addEventListener: (type, fn) => {
+        let set = winListeners.get(type);
+        if (!set) {
+          set = new Set();
+          winListeners.set(type, set);
+        }
+        set.add(fn);
+      },
+      removeEventListener: (type, fn) => {
+        winListeners.get(type)?.delete(fn);
+      },
+      dispatch: (type, ev = {}) => {
+        const set = winListeners.get(type);
+        if (!set) return;
+        for (const fn of [...set]) fn(ev);
+      },
+    };
   }
 
   createElement(tag: string): MiniEl {
@@ -867,6 +1003,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -945,6 +1082,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1087,6 +1225,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1238,6 +1377,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1339,5 +1479,370 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
 
     sdk.destroy();
+  });
+
+  it('aligns embedded measurement stroke, halo, area fill, rounded card and typography across dark/light/gray themes with standalone mode', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+      allowAnnotationModify: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
+    const bgBtn = stage.queryAll((el) => el.getAttribute('data-xcad-entry') === 'bgColor')[0]!;
+
+    // 1. Create committed length measurement + committed area measurement + active length draft
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 100, clientY: 160, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 240, clientY: 160, detail: 1 });
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'area')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 320, clientY: 180, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 460, clientY: 180, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 460, clientY: 300, detail: 1 });
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'length')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 120, clientY: 360, detail: 1 });
+    canvasEl.dispatch('pointermove', { clientX: 260, clientY: 360 });
+
+    const expectedThemes = [
+      {
+        mode: 'dark',
+        primary: '#38bdf8',
+        area: '#2dd4bf',
+        warn: '#fbbf24',
+        halo: '#111318',
+        pillBg: 'rgba(30,34,43,.96)',
+        border: '#2d3340',
+        fg: '#f2f4f8',
+        sec: '#9aa3b2',
+      },
+      {
+        mode: 'light',
+        primary: '#0369a1',
+        area: '#0f766e',
+        warn: '#b45309',
+        halo: '#f8f9fa',
+        pillBg: 'rgba(255,255,255,.97)',
+        border: '#d8dde6',
+        fg: '#14171f',
+        sec: '#5c6474',
+      },
+      {
+        mode: 'gray',
+        primary: '#56ccf2',
+        area: '#4fd1c5',
+        warn: '#fbbf24',
+        halo: '#252a32',
+        pillBg: 'rgba(52,59,71,.96)',
+        border: '#464f5e',
+        fg: '#eef1f5',
+        sec: '#a9b2c1',
+      },
+    ] as const;
+
+    for (let i = 0; i < expectedThemes.length; i += 1) {
+      if (i > 0) bgBtn.click();
+      const exp = expectedThemes[i]!;
+      expect(stage.getAttribute('data-xcad-theme')).toBe(exp.mode);
+
+      const ops = overlayEl.drawOps;
+      const strokes = ops.filter((o) => o.op === 'stroke');
+      const fills = ops.filter((o) => o.op === 'fill');
+      const roundRects = ops.filter((o) => o.op === 'roundRect');
+      const texts = ops.filter((o) => o.op === 'fillText');
+
+      // Zero legacy green colors
+      expect(strokes.some((o) => o.strokeStyle === '#34d399' || o.strokeStyle === '#15803d')).toBe(false);
+      expect(fills.some((o) => o.fillStyle === '#34d399' || o.fillStyle === '#15803d')).toBe(false);
+
+      // Contrast halo (lineWidth = 1.75 + 2 = 3.75, alpha 0.78) + committed primary + area + draft warning strokes
+      expect(
+        strokes.some((o) => o.strokeStyle === exp.halo && o.lineWidth === 3.75 && o.globalAlpha === 0.78),
+      ).toBe(true);
+      expect(strokes.some((o) => o.strokeStyle === exp.primary && o.lineWidth === 1.75)).toBe(true);
+      expect(strokes.some((o) => o.strokeStyle === exp.area && o.lineWidth === 1.75)).toBe(true);
+      expect(strokes.some((o) => o.strokeStyle === exp.warn && o.lineWidth === 1.75)).toBe(true);
+
+      // Area polygon translucent fill (0.16 unselected)
+      expect(fills.some((o) => o.fillStyle === exp.area && o.globalAlpha === 0.16)).toBe(true);
+
+      // 4px rounded cards, elevated surface bg, border (1px committed, 1.25px draft)
+      expect(roundRects.length).toBeGreaterThanOrEqual(3);
+      expect(roundRects.every((r) => r.r === 4)).toBe(true);
+      expect(fills.some((o) => o.fillStyle === exp.pillBg)).toBe(true);
+      expect(strokes.some((o) => o.strokeStyle === exp.border && o.lineWidth === 1)).toBe(true);
+      expect(strokes.some((o) => o.strokeStyle === exp.warn && o.lineWidth === 1.25)).toBe(true);
+
+      // Typography: kind prefix in secondary 400 11px sans, value in foreground 500 12px sans, subLabel in secondary 400 11px sans
+      const kindOp = texts.find((o) => o.text === '长度');
+      expect(kindOp).toBeTruthy();
+      expect(kindOp!.fillStyle).toBe(exp.sec);
+      expect(kindOp!.font).toBe('400 11px "Inter","Noto Sans SC",system-ui,sans-serif');
+
+      const valOp = texts.find(
+        (o) => typeof o.text === 'string' && /^\d+\.\d{2}$/.test(o.text) && o.y === kindOp!.y,
+      );
+      expect(valOp).toBeTruthy();
+      expect(valOp!.fillStyle).toBe(exp.fg);
+      expect(valOp!.font).toBe('500 12px "Inter","Noto Sans SC",system-ui,sans-serif');
+
+      const subOp = texts.find((o) => typeof o.text === 'string' && o.text.startsWith('ΔX '));
+      expect(subOp).toBeTruthy();
+      expect(subOp!.fillStyle).toBe(exp.sec);
+      expect(subOp!.font).toBe('400 11px "Inter","Noto Sans SC",system-ui,sans-serif');
+    }
+
+    sdk.destroy();
+  });
+
+  it('supports measure card hover cursor, dragging with [3,3] leader line, click selection with floating delete capsule, capsule delete, Delete/Backspace delete, and Escape deselect', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+      allowAnnotationModify: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    const overlayEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-overlay'))[0]!;
+    const measureEvents: unknown[] = [];
+    sdk.on('measureResult', (ev) => measureEvents.push(ev));
+
+    // Create 1 length measurement + 1 area measurement
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 120, clientY: 220, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 280, clientY: 220, detail: 1 });
+
+    stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'area')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 420, clientY: 220, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 580, clientY: 220, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 580, clientY: 360, detail: 1 });
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+
+    expect(measureEvents).toHaveLength(2);
+    // Newly created measurements must NOT auto-select or pop up delete capsule
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
+
+    const getCardRects = () =>
+      overlayEl.drawOps.filter((o) => o.op === 'roundRect') as Array<{
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+      }>;
+    const initialCards = getCardRects();
+    expect(initialCards).toHaveLength(2);
+    const lenCard = initialCards[0]!;
+    const areaCard = initialCards[1]!;
+
+    // Hovering card sets cursor='move' even while in measure tool; moving away clears it
+    canvasEl.dispatch('pointermove', { clientX: lenCard.x + 10, clientY: lenCard.y + 10 });
+    expect(canvasEl.style.cursor).toBe('move');
+    canvasEl.dispatch('pointermove', { clientX: 5, clientY: 5 });
+    expect(canvasEl.style.cursor).toBe('');
+
+    // Clicking/dragging a card in measure mode intercepts pointerdown + trailing click (no accidental point added)
+    let downPrevented = false;
+    let downStopped = false;
+    canvasEl.dispatch('pointerdown', {
+      button: 0,
+      pointerId: 11,
+      clientX: areaCard.x + 12,
+      clientY: areaCard.y + 12,
+      preventDefault: () => {
+        downPrevented = true;
+      },
+      stopPropagation: () => {
+        downStopped = true;
+      },
+    });
+    expect(downPrevented).toBe(true);
+    expect(downStopped).toBe(true);
+
+    // Selected area card highlights stroke (#fbbf24, lineWidth 2.4) & fill (alpha 0.24) + shows delete capsule
+    expect(
+      overlayEl.drawOps.some((o) => o.op === 'stroke' && o.strokeStyle === '#fbbf24' && o.lineWidth === 2.4),
+    ).toBe(true);
+    expect(
+      overlayEl.drawOps.some((o) => o.op === 'fill' && o.fillStyle === '#fbbf24' && o.globalAlpha === 0.24),
+    ).toBe(true);
+    const capsule1 = stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')[0]!;
+    expect(capsule1).toBeTruthy();
+    const delBtn1 = capsule1.queryAll((el) => el.getAttribute('data-xcad-measure-action') === 'delete')[0]!;
+    expect(delBtn1).toBeTruthy();
+    expect(delBtn1.textContent).toBe('删除');
+
+    // Drag card by (+50, -30) via window pointermove -> offsets card & draws [3,3] dashed leader line
+    const capTopBeforeDrag = capsule1.style.top;
+    const capLeftBeforeDrag = capsule1.style.left;
+    doc.defaultView.dispatch('pointermove', {
+      pointerId: 11,
+      clientX: areaCard.x + 12 + 50,
+      clientY: areaCard.y + 12 - 30,
+    });
+    doc.defaultView.dispatch('pointerup', {
+      pointerId: 11,
+      clientX: areaCard.x + 12 + 50,
+      clientY: areaCard.y + 12 - 30,
+    });
+    // Trailing click from pointerdown+pointerup must be swallowed
+    canvasEl.dispatch('click', { clientX: areaCard.x + 12 + 50, clientY: areaCard.y + 12 - 30, detail: 1 });
+    expect(measureEvents).toHaveLength(2);
+
+    const movedCards = getCardRects();
+    const movedAreaCard = movedCards[1]!;
+    expect(movedAreaCard.x).toBe(areaCard.x + 50);
+    expect(movedAreaCard.y).toBe(areaCard.y - 30);
+    expect(
+      overlayEl.drawOps.some(
+        (o) =>
+          o.op === 'stroke' &&
+          o.strokeStyle === '#fbbf24' &&
+          o.lineWidth === 1 &&
+          o.globalAlpha === 0.72 &&
+          Array.isArray(o.dash) &&
+          o.dash[0] === 3 &&
+          o.dash[1] === 3,
+      ),
+    ).toBe(true);
+    expect(capsule1.style.left).not.toBe(capLeftBeforeDrag);
+    expect(capsule1.style.top).not.toBe(capTopBeforeDrag);
+
+    // Switch to Pan mode: selection & offset persist; Escape deselects & hides capsule
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.click();
+    doc.dispatch('keydown', { key: 'Escape', repeat: false, target: stage, preventDefault: () => {} });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
+
+    // Click moved area card again in Pan mode -> selects & shows delete capsule; clicking Delete removes ONLY area
+    canvasEl.dispatch('pointerdown', {
+      button: 0,
+      pointerId: 12,
+      clientX: movedAreaCard.x + 12,
+      clientY: movedAreaCard.y + 12,
+    });
+    doc.defaultView.dispatch('pointerup', { pointerId: 12 });
+    const delBtn2 = stage.queryAll((el) => el.getAttribute('data-xcad-measure-action') === 'delete')[0]!;
+    expect(delBtn2).toBeTruthy();
+    delBtn2.click();
+
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
+    expect(getCardRects()).toHaveLength(1);
+    expect(overlayEl.drawnTexts.some((t) => t.startsWith('长度 '))).toBe(true);
+    expect(overlayEl.drawnTexts.some((t) => t.startsWith('面积 '))).toBe(false);
+
+    // Select remaining length card -> Delete inside <input> is ignored; Delete on stage removes it
+    const remainingCard = getCardRects()[0]!;
+    canvasEl.dispatch('pointerdown', {
+      button: 0,
+      pointerId: 13,
+      clientX: remainingCard.x + 10,
+      clientY: remainingCard.y + 10,
+    });
+    doc.defaultView.dispatch('pointerup', { pointerId: 13 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(1);
+
+    const inputEl = doc.createElement('input');
+    inputEl.type = 'text';
+    stage.appendChild(inputEl);
+    doc.activeElement = inputEl;
+    doc.dispatch('keydown', { key: 'Delete', repeat: false, target: inputEl, preventDefault: () => {} });
+    expect(getCardRects()).toHaveLength(1);
+
+    doc.activeElement = null;
+    inputEl.remove();
+    doc.dispatch('keydown', { key: 'Backspace', repeat: false, target: stage, preventDefault: () => {} });
+    expect(getCardRects()).toHaveLength(0);
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
+
+    // Escape mid-drag stops active drag listeners & keeps trailing click suppressed; Delete mid-gesture with coordinate tool active also suppresses trailing click
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
+    canvasEl.dispatch('click', { clientX: 120, clientY: 220, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 280, clientY: 220, detail: 1 });
+    expect(getCardRects()).toHaveLength(1);
+    const coordTile = stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'coordinate')[0]!;
+    coordTile.click();
+    const cMid = getCardRects()[0]!;
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 21, clientX: cMid.x + 8, clientY: cMid.y + 8 });
+    expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(1);
+    doc.dispatch('keydown', { key: 'Escape', repeat: false, target: stage, preventDefault: () => {} });
+    expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(0);
+    doc.defaultView.dispatch('pointermove', { pointerId: 21, clientX: cMid.x + 80, clientY: cMid.y + 40 });
+    expect(getCardRects()[0]!.x).toBe(cMid.x);
+    doc.defaultView.dispatch('pointerup', { pointerId: 21 });
+    canvasEl.dispatch('click', { clientX: cMid.x + 8, clientY: cMid.y + 8, detail: 1 });
+    expect(getCardRects()).toHaveLength(1);
+
+    // Delete mid-gesture while coordinate tool active suppresses trailing click so no stray coordinate is added
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 22, clientX: cMid.x + 8, clientY: cMid.y + 8 });
+    doc.dispatch('keydown', { key: 'Delete', repeat: false, target: stage, preventDefault: () => {} });
+    expect(getCardRects()).toHaveLength(0);
+    doc.defaultView.dispatch('pointerup', { pointerId: 22 });
+    canvasEl.dispatch('click', { clientX: cMid.x + 8, clientY: cMid.y + 8, detail: 1 });
+    expect(getCardRects()).toHaveLength(0);
+
+    // Programmatic sdk.annotations.select(id) clears measurement selection so Delete removes ONLY the annotation
+    const lenTileAgain = stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'length')[0]!;
+    lenTileAgain.click();
+    canvasEl.dispatch('click', { clientX: 120, clientY: 220, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 280, clientY: 220, detail: 1 });
+    expect(getCardRects()).toHaveLength(1);
+    const cardBeforeAnn = getCardRects()[0]!;
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 23, clientX: cardBeforeAnn.x + 8, clientY: cardBeforeAnn.y + 8 });
+    doc.defaultView.dispatch('pointerup', { pointerId: 23 });
+    canvasEl.dispatch('click', { clientX: cardBeforeAnn.x + 8, clientY: cardBeforeAnn.y + 8, detail: 1 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(1);
+
+    sdk.annotations.show([
+      {
+        localId: 'ann-1',
+        kind: 'line',
+        params: [100, 100, 200, 200],
+        colorHex: '#ef4444',
+        strokeWidthPx: 2,
+      },
+    ]);
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.click();
+    sdk.annotations.select('ann-1');
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
+    let prevented = false;
+    doc.dispatch('keydown', {
+      key: 'Delete',
+      repeat: false,
+      target: stage,
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    expect(sdk.annotations.data).toHaveLength(0);
+    expect(getCardRects()).toHaveLength(1);
+
+    const c3 = getCardRects()[0]!;
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 14, clientX: c3.x + 8, clientY: c3.y + 8 });
+    expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(1);
+    sdk.destroy();
+    expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(0);
+    expect(doc.defaultView.listeners.get('pointerup')?.size ?? 0).toBe(0);
+    expect(doc.defaultView.listeners.get('pointercancel')?.size ?? 0).toBe(0);
   });
 });

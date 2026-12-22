@@ -1,4 +1,3 @@
-import fs from 'node:fs/promises';
 import { expect, test, type Page } from '@playwright/test';
 
 /**
@@ -232,7 +231,7 @@ async function calibrateWorldToScreen(
 }
 
 test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', () => {
-  test('1. Verifies M-01..M-06 tools, hole-aware ring & self-intersecting area, parallel guard, lossless unit switching, callout drag, and CSV export', async ({
+  test('1. Verifies streamlined M-01..M-06 tools (single-segment length, 3-point angle, polygon area), lossless unit switching, callout drag, and canvas selection capsule + Delete key removal', async ({
     page,
   }) => {
     const pageErrors: string[] = [];
@@ -267,22 +266,19 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       await page.mouse.click(sx, sy);
     };
 
-    // M-01: Length (0,0) -> (120,0) = 120.00 mm
+    // Length sub-mode toggle (单段 | 连续) is removed; default single-segment length hint is fixed
+    await expect(page.getByTestId('measure-length-mode-single')).toHaveCount(0);
+    await expect(page.getByTestId('measure-mode-polyline')).toHaveCount(0);
+    await expect(page.getByTestId('measure-hint-text')).toContainText(
+      '点击图纸两点，测量直线段净距',
+    );
+
+    // M-01: Single-segment Length (0,0) -> (120,0) = 120.00 mm (must NOT auto-open selection capsule on commit)
     await clickWorld(0, 0);
     await clickWorld(120, 0);
     await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(1);
     await expect(page.locator('[data-measure-kind="length"]').first()).toContainText('120.00 mm');
-
-    // M-02: Continuous Polyline via 长度 -> 连续 sub-toggle with Backspace undo + Enter finish: (0,0) -> (120,0) -> (120,60) = 180.00 mm
-    await page.getByTestId('measure-mode-polyline').click();
-    await clickWorld(0, 0);
-    await clickWorld(120, 0);
-    await clickWorld(80, 30); // deliberate wrong vertex (clear of left sub-panel)
-    await page.keyboard.press('Backspace'); // undo wrong vertex
-    await clickWorld(120, 60);
-    await page.keyboard.press('Enter');
-    await expect(page.locator('[data-measure-kind="polyline"]')).toHaveCount(1);
-    await expect(page.locator('[data-measure-kind="polyline"]').first()).toContainText('180.00 mm');
+    await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
 
     // M-03 Mode A: Polygon vertex picking only (no 拾取 mode toggle) -> 60 x 50 rectangle (140,10)-(200,60) = 3000.00 mm²
     await page.getByTestId('measure-mode-area').click();
@@ -310,21 +306,24 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.locator('[data-measure-kind="area"]')).toHaveCount(2);
     await expect(page.locator('[data-measure-kind="area"]').nth(1)).toContainText('自交净面积');
 
-    // M-04: Two-line 45° angle + Parallel guard 0.00°（平行）
+    // Re-enable OSnap for exact M-04 3-point angle, M-06 arc, and M-05 coordinate picking
+    await page.keyboard.press('F3');
+
+    // M-04: Default three-point 90° angle on unobstructed corner (140,10) -> (200,10) & (140,60) (拾取 三点 | 两线 toggle removed)
     await page.getByTestId('measure-mode-angle').click();
-    await page.getByTestId('measure-angle-mode-two-line').click();
-    await clickWorld(65, 90);
-    await clickWorld(50, 140); // unambiguously on 45-deg line (0,90)-(60,150), clear of left sub-panel
+    await expect(page.getByTestId('measure-angle-mode-three-point')).toHaveCount(0);
+    await expect(page.getByTestId('measure-angle-mode-two-line')).toHaveCount(0);
+    await expect(page.getByTestId('measure-hint-text')).toContainText(
+      '依次拾取角顶点与两条边方向点，测量夹角',
+    );
+    await clickWorld(140, 10);
+    await clickWorld(200, 10);
+    await clickWorld(140, 60);
     await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(1);
     await expect(
       page.locator('[data-measure-kind="angle"]').first().getByTestId('measure-callout-primary'),
-    ).toHaveText('45.00°');
-
-    // Parallel lines: (0,90)-(80,90) and (0,120)-(80,120)
-    await clickWorld(65, 90);
-    await clickWorld(65, 120);
-    await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(2);
-    await expect(page.locator('[data-measure-kind="angle"]').nth(1)).toContainText('0.00°（平行）');
+    ).toHaveText('90.00°');
+    await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
 
     // M-06: Arc tool -> no bottom arc bar; step prompts live in MeasureToolSubPanel and live/committed metrics in on-canvas callout box
     await page.getByTestId('measure-mode-arc').click();
@@ -357,8 +356,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     expect(Number(angleMatch![1])).toBeGreaterThan(265);
     expect(Number(angleMatch![1])).toBeLessThan(275);
 
-    // Re-enable OSnap for M-05 exact endpoint coordinate callout at (120, 60)
-    await page.keyboard.press('F3');
+    // M-05 exact endpoint coordinate callout at (120, 60)
     await page.getByTestId('measure-mode-coordinate').click();
     await clickWorld(120, 60);
     await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(1);
@@ -366,10 +364,11 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
       'X 120.00, Y 60.00 mm',
     );
 
-    // Open right-hand Measurement Ledger panel via sub-panel switch and verify all 9 committed records
+    // Open right-hand Measurement Ledger panel via sub-panel switch and verify all 7 committed records (CSV export removed)
     await page.getByTestId('toggle-measure-ledger').check();
     await expect(page.getByTestId('measure-ledger-panel')).toBeVisible();
-    await expect(page.getByTestId('measure-ledger-count')).toHaveText('9');
+    await expect(page.getByTestId('measure-ledger-count')).toHaveText('7');
+    await expect(page.getByTestId('btn-measure-export-csv')).toHaveCount(0);
 
     // Drag first callout pill by (+40, -25) px and confirm offset updates without occluding
     const firstCallout = page.locator('[data-measure-kind="length"]').first();
@@ -403,20 +402,40 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await page.getByTestId('measure-unit-select').selectOption('mm');
     await expect(firstCallout).toContainText('120.00 mm');
 
-    // Export RFC 4180 CSV from Ledger Panel and inspect downloaded content
-    const [download] = await Promise.all([
-      page.waitForEvent('download'),
-      page.getByTestId('btn-measure-export-csv').click(),
-    ]);
-    expect(download.suggestedFilename()).toMatch(/xcad-measurements.*\.csv$/);
-    const dlPath = await download.path();
-    expect(dlPath).toBeTruthy();
-    const csvText = await fs.readFile(dlPath!, 'utf8');
-    expect(csvText).toContain('ID,Type,Label,Space,PrimaryValue,Unit');
-    expect(csvText).toContain('m-1,length,,Model,120.00,mm');
-    expect(csvText).toContain('m-2,polyline,,Model,180.00,mm');
-    expect(csvText).toContain('m-3,area,,Model,3000.00,mm²');
-    expect(csvText).toContain('m-7,arc,,Model,47.12,mm');
+    // Close right ledger so canvas-only direct deletion is verified without opening ledger
+    await page.getByTestId('measure-ledger-close').click();
+    await expect(page.getByTestId('measure-ledger-panel')).toHaveCount(0);
+
+    // Click committed length callout card in Measure mode -> floating delete capsule opens & deletes single item
+    await firstCallout.click();
+    await expect(page.getByTestId('measure-selection-capsule')).toBeVisible();
+    await expect(page.getByTestId('measure-capsule-label')).toHaveText('长度');
+    await page.getByTestId('btn-measure-capsule-delete').click();
+    await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
+    await expect(page.locator('[data-measure-kind="length"]')).toHaveCount(0);
+    await expect(page.getByTestId('measure-subpanel-ledger-count')).toHaveText('6');
+
+    // Single Escape in Measure mode (no draft) exits back to Pan mode
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+
+    // In Pan mode, click committed angle callout card -> capsule opens -> Delete key removes record
+    const angleCallout = page.locator('[data-measure-kind="angle"]').first();
+    await angleCallout.click();
+    await expect(page.getByTestId('measure-selection-capsule')).toBeVisible();
+    await expect(page.getByTestId('measure-capsule-label')).toHaveText('角度');
+    await page.keyboard.press('Delete');
+    await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
+    await expect(page.locator('[data-measure-kind="angle"]')).toHaveCount(0);
+
+    // In Pan mode, click committed coordinate callout card -> Escape clears selection capsule without deleting
+    const coordCallout = page.locator('[data-measure-kind="coordinate"]').first();
+    await coordCallout.click();
+    await expect(page.getByTestId('measure-selection-capsule')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByTestId('measure-selection-capsule')).toHaveCount(0);
+    await expect(page.locator('[data-measure-kind="coordinate"]')).toHaveCount(1);
 
     expect(pageErrors).toEqual([]);
   });
