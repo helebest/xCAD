@@ -22,7 +22,6 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
         open: true,
         activeMode: 'length',
         scaleDrawerOpen: false,
-        areaMode: 'polygon',
         angleMode: 'three-point',
         calibrationFactor: 1,
         ledgerOpen: false,
@@ -95,17 +94,33 @@ describe('MeasureToolSubPanel.vue (PR 1 Stitch UX)', () => {
     await wrapper.get('[data-testid="btn-measure-two-point-cal"]').trigger('click');
     expect(wrapper.emitted('startTwoPointPick')).toHaveLength(1);
 
-    // Switching to 测量面积 closes scale drawer and updates activeMode
+    // Switching to 测量面积 closes scale drawer, updates activeMode, hides 拾取 toggle, and uses polygon hint
     await wrapper.get('[data-testid="measure-mode-area"]').trigger('click');
     expect(wrapper.emitted('update:scaleDrawerOpen')?.[1]).toEqual([false]);
     expect(wrapper.emitted('update:activeMode')?.[1]).toEqual(['area']);
+    await wrapper.setProps({ activeMode: 'area', scaleDrawerOpen: false, hintText: null });
+    expect(wrapper.find('[data-testid="measure-area-mode-polygon"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-area-mode-ring"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toBe(
+      '依次拾取多边形顶点，双击或右键闭合计算面积',
+    );
 
-    // Collapse button emits collapse (only hides sub-panel, does not exit measurement mode)
-    await wrapper.get('[data-testid="btn-measure-subpanel-collapse"]').trigger('click');
+    // Header close button uses × icon & "关闭测量面板" label and emits collapse (wired to exitMeasureMode in App.vue)
+    const closeBtn = wrapper.get('[data-testid="btn-measure-subpanel-collapse"]');
+    expect(closeBtn.attributes('aria-label')).toBe('关闭测量面板');
+    await closeBtn.trigger('click');
     expect(wrapper.emitted('collapse')).toHaveLength(1);
 
-    // Bottom 测量台账 switch starts unchecked (false) and emits update:ledgerOpen
-    expect(wrapper.get('[data-testid="measure-subpanel-ledger-count"]').text()).toBe('2');
+    // Bottom 测量台账 switch shows harmonious sans tabular-nums count (no mono Badge) and emits update:ledgerOpen
+    const countEl = wrapper.get('[data-testid="measure-subpanel-ledger-count"]');
+    expect(countEl.text()).toBe('2');
+    expect(countEl.classes()).toContain('font-sans');
+    expect(countEl.classes()).toContain('text-control');
+    expect(countEl.classes()).toContain('leading-none');
+    expect(countEl.classes()).toContain('text-text-secondary');
+    expect(countEl.classes()).toContain('tabular-nums');
+    expect(countEl.classes()).not.toContain('font-mono');
+    expect(countEl.classes()).not.toContain('text-meta');
     const ledgerSwitch = wrapper.get('[data-testid="toggle-measure-ledger"]');
     expect(ledgerSwitch.attributes('role')).toBe('switch');
     expect(ledgerSwitch.attributes('aria-checked')).toBe('false');
@@ -436,17 +451,40 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
 
-    // 2. Collapse sub-panel via X -> hides sub-panel ONLY, measurement mode remains active
+    // 2. Clicking header × close button (关闭测量面板) exits measurement mode completely back to 平移
+    const closeMeasureBtn = wrapper.get('[data-testid="btn-measure-subpanel-collapse"]').element as HTMLButtonElement;
+    closeMeasureBtn.focus();
     await wrapper.get('[data-testid="btn-measure-subpanel-collapse"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
-    expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.find('[data-testid="measure-ledger-panel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-pan"]').attributes('aria-pressed')).toBe('true');
+    expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('false');
+    expect(document.activeElement).not.toBe(closeMeasureBtn);
 
-    // Clicking active 测量 rail button when collapsed re-expands sub-panel
+    // Re-enter measurement mode via 测量 rail button -> clicking active 测量 rail button folds/unfolds sub-panel without exiting
     await wrapper.get('[data-testid="tool-measure"]').trigger('click');
     await nextTick();
     expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
     expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="tool-measure"]').attributes('aria-pressed')).toBe('true');
+    await wrapper.get('[data-testid="tool-measure"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="measure-tool-subpanel"]').exists()).toBe(true);
+
+    // Area mode uses polygon vertex picking only (no 拾取 toggle, fixed polygon hint)
+    await wrapper.get('[data-testid="measure-mode-area"]').trigger('click');
+    await nextTick();
+    expect(wrapper.find('[data-testid="measure-area-mode-polygon"]').exists()).toBe(false);
+    expect(wrapper.find('[data-testid="measure-area-mode-ring"]').exists()).toBe(false);
+    expect(wrapper.get('[data-testid="measure-hint-text"]').text()).toBe(
+      '依次拾取多边形顶点，双击或右键闭合计算面积',
+    );
+    await wrapper.get('[data-testid="measure-mode-length"]').trigger('click');
+    await nextTick();
 
     // 3. Toggle 测量台账 ON -> opens right MeasureLedgerPanel, mutually exclusive with LayerPanel
     await wrapper.get('[data-testid="toggle-measure-ledger"]').setValue(true);
@@ -719,7 +757,6 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
         open: true,
         activeMode: 'length',
         scaleDrawerOpen: true,
-        areaMode: 'polygon',
         angleMode: 'three-point',
         calibrationFactor: 1e-7,
         ledgerOpen: false,

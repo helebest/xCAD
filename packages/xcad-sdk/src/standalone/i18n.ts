@@ -36,7 +36,6 @@ export interface XCadSdkStrings {
   annotationsToggle: string;
   annHide: string;
   annShow: string;
-  annDone: string;
   annConfirm: string;
   annCancel: string;
   annDelete: string;
@@ -121,7 +120,6 @@ const FLAT_STRINGS: Readonly<Record<string, BilingualPair>> = {
   annotationsToggle: ['Show markups', '显隐批注'],
   annHide: ['Hide', '隐藏'],
   annShow: ['Show', '显示'],
-  annDone: ['Done', '完成批注'],
   annConfirm: ['Save', '确定'],
   annCancel: ['Cancel', '取消'],
   annDelete: ['Delete', '删除'],

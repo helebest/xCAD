@@ -848,6 +848,35 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         const hudWidthValues = Array.from(stage.querySelectorAll('button[data-xcad-ann-width]')).map((b) =>
           b.getAttribute('data-xcad-ann-width'),
         );
+        const hasAnnDoneBtn = Boolean(stage.querySelector('button[data-xcad-ann-done="1"]'));
+        const annCloseBtn = stage.querySelector(
+          '[data-xcad-popover="annotations"] [data-xcad-popover-close="1"]',
+        ) as HTMLButtonElement | null;
+        const annCloseAriaLabel = annCloseBtn?.getAttribute('aria-label') ?? null;
+        annCloseBtn?.click();
+        const annCloseReturnsPan =
+          !stage.querySelector('[data-xcad-popover="annotations"]') &&
+          Boolean(stage.querySelector('button[data-xcad-cmd="pan"]')?.classList.contains('is-active')) &&
+          !stage.querySelector('button[data-xcad-cmd="annotations"]')?.classList.contains('is-active') &&
+          stage.getAttribute('data-xcad-cursor') === 'grab';
+
+        // Verify measures sub-panel header × closes to Pan and area has no 拾取/闭合区 mode switch row
+        (stage.querySelector('button[data-xcad-cmd="measures"]') as HTMLButtonElement).click();
+        (stage.querySelector('button[data-xcad-measure-tool="area"]') as HTMLButtonElement).click();
+        const measurePopoverText =
+          stage.querySelector('[data-xcad-popover="measures"]')?.textContent ?? '';
+        const hasAreaPickModeToggle =
+          measurePopoverText.includes('拾取') || measurePopoverText.includes('闭合区');
+        const measureCloseBtn = stage.querySelector(
+          '[data-xcad-popover="measures"] [data-xcad-popover-close="1"]',
+        ) as HTMLButtonElement | null;
+        const measureCloseAriaLabel = measureCloseBtn?.getAttribute('aria-label') ?? null;
+        measureCloseBtn?.click();
+        const measureCloseReturnsPan =
+          !stage.querySelector('[data-xcad-popover="measures"]') &&
+          Boolean(stage.querySelector('button[data-xcad-cmd="pan"]')?.classList.contains('is-active')) &&
+          !stage.querySelector('button[data-xcad-cmd="measures"]')?.classList.contains('is-active') &&
+          stage.getAttribute('data-xcad-cursor') === 'grab';
 
         // Verify 1-click 外观 theme cycling (dark -> light -> gray -> dark)
         const bgBtn = stage.querySelector('button[data-xcad-entry="bgColor"]') as HTMLButtonElement;
@@ -1012,6 +1041,12 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
           hasToggleVisBtn,
           hudColorCount,
           hudWidthValues,
+          hasAnnDoneBtn,
+          annCloseAriaLabel,
+          annCloseReturnsPan,
+          hasAreaPickModeToggle,
+          measureCloseAriaLabel,
+          measureCloseReturnsPan,
           themeCycle: [themeAfter1, themeAfter2, themeAfter3],
           silentEventsAfterShow,
           geoErr,
@@ -1042,6 +1077,12 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       expect(result.hasToggleVisBtn).toBe(true);
       expect(result.hudColorCount).toBe(8);
       expect(result.hudWidthValues).toEqual(['1', '2', '3', '5']);
+      expect(result.hasAnnDoneBtn).toBe(false);
+      expect(result.annCloseAriaLabel).toBe('关闭');
+      expect(result.annCloseReturnsPan).toBe(true);
+      expect(result.hasAreaPickModeToggle).toBe(false);
+      expect(result.measureCloseAriaLabel).toBe('关闭');
+      expect(result.measureCloseReturnsPan).toBe(true);
       expect(result.themeCycle).toEqual(['light', 'gray', 'dark']);
       expect(result.silentEventsAfterShow).toBe(0);
       expect(result.geoErr).toBeLessThan(1e-6);

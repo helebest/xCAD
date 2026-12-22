@@ -39,6 +39,15 @@ function buildM3cModelDxf(): Buffer {
     '10', '120.0', '20', '0.0',
     '10', '120.0', '20', '60.0',
     '10', '0.0', '20', '60.0',
+    // Unobstructed closed LWPOLYLINE 60 x 50 at (140,10)-(200,60) -> exact 3000.00 mm^2 polygon area via endpoint OSnap
+    '0', 'LWPOLYLINE',
+    '8', 'FRAME',
+    '90', '4',
+    '70', '1',
+    '10', '140.0', '20', '10.0',
+    '10', '200.0', '20', '10.0',
+    '10', '200.0', '20', '60.0',
+    '10', '140.0', '20', '60.0',
     // HATCH with outer rectangle (150,0)-(230,60) [80x60=4800] and hole (175,15)-(205,45) [30x30=900] -> 3900 mm^2
     '0', 'HATCH',
     '8', 'FRAME',
@@ -243,12 +252,14 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.getByTestId('measure-ledger-panel')).toHaveCount(0);
     await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'true');
 
-    // Collapse sub-panel via X keeps measurement mode active; re-clicking 测量 rail button re-expands
+    // Close sub-panel via × exits measurement mode back to 平移; clicking 测量 rail button re-enters
     await page.getByTestId('btn-measure-subpanel-collapse').click();
     await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
-    await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'false');
     await page.getByTestId('tool-measure').click();
     await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await expect(page.getByTestId('tool-measure')).toHaveAttribute('aria-pressed', 'true');
 
     const clickWorld = async (wx: number, wy: number) => {
       const { sx, sy } = toScreen(wx, wy);
@@ -273,17 +284,24 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     await expect(page.locator('[data-measure-kind="polyline"]')).toHaveCount(1);
     await expect(page.locator('[data-measure-kind="polyline"]').first()).toContainText('180.00 mm');
 
-    // M-03 Mode A: 1-click closed ring area with hole inside HATCH (160, 30) -> 3900.00 mm²
+    // M-03 Mode A: Polygon vertex picking only (no 拾取 mode toggle) -> 60 x 50 rectangle (140,10)-(200,60) = 3000.00 mm²
     await page.getByTestId('measure-mode-area').click();
-    await page.getByTestId('measure-area-mode-ring').click();
-    // Pause OSnap briefly so raw interior click hits HATCH ring cleanly
-    await page.keyboard.press('F3');
-    await clickWorld(160, 30);
+    await expect(page.getByTestId('measure-area-mode-polygon')).toHaveCount(0);
+    await expect(page.getByTestId('measure-area-mode-ring')).toHaveCount(0);
+    await expect(page.getByTestId('measure-hint-text')).toContainText(
+      '依次拾取多边形顶点，双击或右键闭合计算面积',
+    );
+    await clickWorld(140, 10);
+    await clickWorld(200, 10);
+    await clickWorld(200, 60);
+    await clickWorld(140, 60);
+    await page.keyboard.press('Enter');
     await expect(page.locator('[data-measure-kind="area"]')).toHaveCount(1);
-    await expect(page.locator('[data-measure-kind="area"]').first()).toContainText('3900.00 mm²');
+    await expect(page.locator('[data-measure-kind="area"]').first()).toContainText('3000.00 mm²');
 
     // M-03 Mode B: Manual self-intersecting bowtie polygon -> net area + 自交净面积 badge
-    await page.getByTestId('measure-area-mode-polygon').click();
+    // Pause OSnap briefly so arbitrary interior vertices are picked cleanly (re-enabled before M-05)
+    await page.keyboard.press('F3');
     await clickWorld(45, 10);
     await clickWorld(105, 50);
     await clickWorld(105, 10);
@@ -397,7 +415,7 @@ test.describe('xCAD M3c Precision Measurements & True-Scale Calibration E2E', ()
     expect(csvText).toContain('ID,Type,Label,Space,PrimaryValue,Unit');
     expect(csvText).toContain('m-1,length,,Model,120.00,mm');
     expect(csvText).toContain('m-2,polyline,,Model,180.00,mm');
-    expect(csvText).toContain('m-3,area,,Model,3900.00,mm²');
+    expect(csvText).toContain('m-3,area,,Model,3000.00,mm²');
     expect(csvText).toContain('m-7,arc,,Model,47.12,mm');
 
     expect(pageErrors).toEqual([]);

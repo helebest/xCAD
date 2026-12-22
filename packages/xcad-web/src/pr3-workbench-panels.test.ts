@@ -279,7 +279,6 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
           open: true,
           activeMode: 'length',
           scaleDrawerOpen: false,
-          areaMode: 'polygon',
           angleMode: 'three-point',
           calibrationFactor: 1,
           ledgerOpen: true,
@@ -751,7 +750,10 @@ describe('PR 3 — 6 Non-Blocking Workbench Panels & Mutual-Exclusion Orchestrat
       expect(subWrapper.get('[data-testid="stamp-picker-popover"]').classes().join(' ')).toContain(
         'max-w-full',
       );
-      await subWrapper.get('[data-testid="btn-markup-subpanel-collapse"]').trigger('click');
+      expect(subWrapper.find('[data-testid="btn-markup-done"]').exists()).toBe(false);
+      const closeBtn = subWrapper.get('[data-testid="btn-markup-subpanel-collapse"]');
+      expect(closeBtn.attributes('aria-label')).toBe('关闭批注面板');
+      await closeBtn.trigger('click');
       expect(subWrapper.emitted('collapse')).toHaveLength(1);
       await subWrapper.setProps({ open: false, stampPickerOpen: true });
       expect(subWrapper.emitted('update:stampPickerOpen')?.at(-1)).toEqual([false]);

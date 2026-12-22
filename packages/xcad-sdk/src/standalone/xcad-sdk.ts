@@ -354,7 +354,6 @@ export class XCadSDK {
         _onSelectReviewShape: (shape) => annEngine.setReviewShape(shape),
         _onSelectReviewBorder: (style) => annEngine.setReviewBorderStyle(style),
         _onSelectStampPreset: (data) => annEngine.setSelectedStamp(data),
-        _onCompleteAnnotations: () => annEngine.setActiveTool(null),
         _getStampCatalog: () => annEngine.stampHooks.catalog ?? [],
         _onScreenshot: () => void this._exportScreenshot(strings.savedScreenshot),
         _onPrint: () => {

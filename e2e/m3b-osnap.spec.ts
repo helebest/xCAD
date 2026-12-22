@@ -197,8 +197,15 @@ test.describe('xCAD M3b 7-Level WASM OSnap & Analytic XCF E2E', () => {
     await page.keyboard.press('m');
     await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
-    // Collapse left sub-panel (keeps Measure mode + OSnap picking active while clearing left-side axes)
+    // Closing left sub-panel via × exits Measure mode back to 平移 & pauses OSnap picking
     await page.getByTestId('btn-measure-subpanel-collapse').click();
+    await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
+    await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'false');
+    // Re-enter Measure mode (`M`) and click active 测量 rail button to fold sub-panel while keeping OSnap picking active
+    await page.keyboard.press('m');
+    await expect(page.getByTestId('measure-tool-subpanel')).toBeVisible();
+    await page.getByTestId('tool-measure').click();
     await expect(page.getByTestId('measure-tool-subpanel')).toHaveCount(0);
     await expect(snapCanvas).toHaveAttribute('data-snap-picking-active', 'true');
 

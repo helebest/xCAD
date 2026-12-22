@@ -635,10 +635,14 @@ test.describe('Phase 1-M4b: 16 Markups, Blue Grips, Stamps, Bookmarks & Persiste
     await page.getByTestId('btn-close-bookmarks').click();
     await expect(page.getByTestId('markup-tool-subpanel')).toBeVisible();
 
-    // 8. Issue 3: Clicking or keyboard-focusing tool-markup then pressing Escape returns to 平移
+    // 8. Issue 3: Closing MarkupToolSubPanel via × (no 完成批注 button) returns to 平移;
+    // clicking or keyboard-focusing tool-markup then pressing Escape returns to 平移
     // with ZERO lingering :focus-visible outline ring on the left rail button.
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByTestId('btn-markup-done').click();
+    await expect(page.getByTestId('btn-markup-done')).toHaveCount(0);
+    await page.getByTestId('btn-markup-subpanel-collapse').click();
+    await expect(page.getByTestId('markup-tool-subpanel')).toHaveCount(0);
+    await expect(page.getByTestId('markup-list-panel')).toHaveCount(0);
     await expect(page.getByTestId('tool-pan')).toHaveAttribute('aria-pressed', 'true');
     const markupBtn = page.getByTestId('tool-markup');
     await markupBtn.click();

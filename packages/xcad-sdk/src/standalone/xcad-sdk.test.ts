@@ -13,6 +13,7 @@ import {
   computeXcfRawChecksumParts,
 } from 'xcad-wasm-worker';
 import { getSdkStrings } from './i18n.js';
+import { REMIX_ICON_PATHS } from './icons.js';
 import {
   SharedGpuContext,
   XCAD_SDK_SCOPED_CSS,
@@ -652,6 +653,8 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(XCAD_SDK_SCOPED_CSS).not.toContain('xcad-sdk-monochrome');
     expect(XCAD_SDK_SCOPED_CSS).not.toContain('rgba(59,130,246');
     expect(XCAD_SDK_SCOPED_CSS).not.toContain('background:#2563eb');
+    expect(XCAD_SDK_SCOPED_CSS).not.toContain('xcad-sdk-popover-footer');
+    expect(XCAD_SDK_SCOPED_CSS).not.toContain('xcad-sdk-done-btn');
   });
 
   it('enforces toolbarHideItems empty-array whole-group hiding and exact 6+2 DOM truth table (EI-03)', () => {
@@ -1221,6 +1224,119 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.click();
     expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
     expect(stage.getAttribute('data-xcad-snap-hit')).toBeNull();
+
+    sdk.destroy();
+  });
+
+  it('uses × close icon returning focus to Pan for measures & annotations sub-panels, omits 完成批注 button, and keeps area measurement polygon-only', async () => {
+    const modelBuf = await buildMultiLayoutCompactXcf(0);
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    await sdk.render(modelBuf.slice(0));
+
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const canvasEl = stage.queryAll((el) => el.classList.contains('xcad-sdk-canvas'))[0]!;
+    const panBtn = stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!;
+    const measureBtn = stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!;
+    const annBtn = stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'annotations')[0]!;
+
+    // 1. Measures sub-panel: header renders × (not collapseLeft) with aria-label="关闭", area has no 拾取/闭合区 toggle row
+    measureBtn.click();
+    const measurePopover = stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')[0]!;
+    expect(measurePopover).toBeTruthy();
+    expect(measureBtn.classList.contains('is-active')).toBe(true);
+    expect(panBtn.classList.contains('is-active')).toBe(false);
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
+
+    const measureCloseBtn = measurePopover.queryAll(
+      (el) => el.getAttribute('data-xcad-popover-close') === '1',
+    )[0]!;
+    expect(measureCloseBtn).toBeTruthy();
+    expect(measureCloseBtn.getAttribute('aria-label')).toBe('关闭');
+    const measureClosePath = measureCloseBtn.queryAll((el) => el.tagName === 'PATH')[0]!;
+    expect(measureClosePath.getAttribute('d')).toBe(REMIX_ICON_PATHS.close);
+    expect(measureClosePath.getAttribute('d')).not.toBe(REMIX_ICON_PATHS.collapseLeft);
+
+    // Select 测量面积 -> assert polygon-only (no 拾取 / 闭合区 mode switch row) and polygon measurement works
+    const measureEvents: Array<{ kind: string; value: number; detail: Record<string, number> }> = [];
+    sdk.on('measureResult', (ev) => measureEvents.push(ev));
+    measurePopover.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'area')[0]!.click();
+    const areaPopover = stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')[0]!;
+    expect(
+      areaPopover.queryAll(
+        (el) =>
+          el.textContent.includes('拾取') ||
+          el.textContent.includes('闭合区') ||
+          el.textContent.includes('多边形'),
+      ),
+    ).toHaveLength(0);
+    expect(
+      areaPopover.queryAll((el) => el.getAttribute('data-xcad-measure-hint-text') === '1')[0]!
+        .textContent,
+    ).toBe('依次点选顶点，双击闭合');
+
+    canvasEl.dispatch('click', { clientX: 100, clientY: 100, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 100, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 200, clientY: 200, detail: 1 });
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+    expect(measureEvents).toHaveLength(1);
+    expect(measureEvents[0]!.kind).toBe('area');
+    expect(measureEvents[0]!.value).toBeGreaterThan(0);
+    expect(measureEvents[0]!.detail.perimeter).toBeGreaterThan(0);
+
+    // Start a draft vertex + open scale drawer, then click × -> clears draft/tool/scale drawer and returns focus to Pan
+    canvasEl.dispatch('click', { clientX: 120, clientY: 120, detail: 1 });
+    areaPopover.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'setProportion')[0]!.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-scale-drawer') === '1')).toHaveLength(
+      1,
+    );
+    const activeMeasureCloseBtn = stage.queryAll(
+      (el) => el.getAttribute('data-xcad-popover-close') === '1',
+    )[0]!;
+    activeMeasureCloseBtn.click();
+
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'measures')).toHaveLength(0);
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    expect(measureBtn.classList.contains('is-active')).toBe(false);
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
+    // Subsequent canvas clicks do not trigger area or length measurements
+    canvasEl.dispatch('click', { clientX: 150, clientY: 150, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 250, clientY: 150, detail: 1 });
+    canvasEl.dispatch('dblclick', { defaultPrevented: false });
+    expect(measureEvents).toHaveLength(1);
+
+    // 2. Annotations sub-panel: header renders × with aria-label="关闭", no 完成批注 button, clicking × returns focus to Pan
+    annBtn.click();
+    const annPopover = stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')[0]!;
+    expect(annPopover).toBeTruthy();
+    expect(annBtn.classList.contains('is-active')).toBe(true);
+    expect(panBtn.classList.contains('is-active')).toBe(false);
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('crosshair');
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-ann-done') === '1')).toHaveLength(0);
+    expect(annPopover.queryAll((el) => el.textContent.includes('完成批注'))).toHaveLength(0);
+
+    const annCloseBtn = annPopover.queryAll(
+      (el) => el.getAttribute('data-xcad-popover-close') === '1',
+    )[0]!;
+    expect(annCloseBtn.getAttribute('aria-label')).toBe('关闭');
+    const annClosePath = annCloseBtn.queryAll((el) => el.tagName === 'PATH')[0]!;
+    expect(annClosePath.getAttribute('d')).toBe(REMIX_ICON_PATHS.close);
+    expect(annClosePath.getAttribute('d')).not.toBe(REMIX_ICON_PATHS.collapseLeft);
+
+    annPopover.queryAll((el) => el.getAttribute('data-xcad-ann-tool') === 'line')[0]!.click();
+    stage.queryAll((el) => el.getAttribute('data-xcad-popover-close') === '1')[0]!.click();
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-popover') === 'annotations')).toHaveLength(0);
+    expect(sdk.annotations.getActiveTool()).toBeNull();
+    expect(panBtn.classList.contains('is-active')).toBe(true);
+    expect(annBtn.classList.contains('is-active')).toBe(false);
+    expect(stage.getAttribute('data-xcad-cursor')).toBe('grab');
 
     sdk.destroy();
   });

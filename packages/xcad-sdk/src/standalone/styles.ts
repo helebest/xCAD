@@ -7,9 +7,9 @@ const S = '.xcad-sdk-stage';
 const P = `${S} .xcad-sdk-`;
 
 export const XCAD_SDK_SCOPED_CSS = [
-  `${S} { --b:#111318; --s:rgba(24,27,34,.92); --se:rgba(30,34,43,.96); --sd:#14171d; --sc:#222732; --sh:#252a35; --fg:#f2f4f8; --ts:#9aa3b2; --tm:#8694a8; --bd:#2d3340; --bs:#222732; --ol:#788296; --ac:#f2f4f8; --oa:#111318; --fc:#f59e0b; --fs:rgba(245,158,11,.14); --fb:#f59e0b; --ok:#34d399; --er:#f87171; --wc:0 6px 20px -6px rgba(0,0,0,.42); --ww:0 12px 32px -10px rgba(0,0,0,.56); --fm:"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace; position:relative; width:100%; height:100%; min-height:240px; overflow:hidden; background:var(--b); color:var(--fg); font-family:"Inter","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif; font-size:12px; font-weight:400; line-height:1.4; box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-font-smoothing:antialiased }`,
-  `${S}[data-xcad-theme="light"] { --b:#f8f9fa; --s:rgba(255,255,255,.94); --se:rgba(255,255,255,.97); --sd:#f1f3f6; --sc:#eceff3; --sh:#eceff3; --fg:#14171f; --ts:#5c6474; --tm:#596375; --bd:#d8dde6; --bs:#e4e8ef; --ol:#697386; --ac:#14171f; --oa:#fff; --fc:#92400e; --fs:#fef3c7; --fb:#d97706; --ok:#15803d; --er:#b91c1c; --wc:0 6px 20px -6px rgba(0,0,0,.18); --ww:0 12px 32px -10px rgba(0,0,0,.26) }`,
-  `${S}[data-xcad-theme="gray"] { --b:#252a32; --s:rgba(45,51,61,.92); --se:rgba(52,59,71,.96); --sd:#292f38; --sc:#3c4452; --sh:#3c4452; --fg:#eef1f5; --ts:#a9b2c1; --tm:#adb7c7; --bd:#464f5e; --bs:#3a4250; --ol:#94a0b4; --ac:#eef1f5; --oa:#1f242c; --fc:#fbbf24; --fs:rgba(245,158,11,.12); --fb:#f59e0b; --ok:#34d399; --er:#f87171; --wc:0 6px 20px -6px rgba(0,0,0,.34); --ww:0 12px 32px -10px rgba(0,0,0,.46) }`,
+  `${S} { --b:#111318; --s:rgba(24,27,34,.92); --se:rgba(30,34,43,.96); --sd:#14171d; --sc:#222732; --sh:#252a35; --fg:#f2f4f8; --ts:#9aa3b2; --tm:#8694a8; --bd:#2d3340; --bs:#222732; --ol:#788296; --ac:#f2f4f8; --oa:#111318; --fc:#f59e0b; --fs:rgba(245,158,11,.14); --fb:#f59e0b; --er:#f87171; --wc:0 6px 20px -6px rgba(0,0,0,.42); --ww:0 12px 32px -10px rgba(0,0,0,.56); --fm:"JetBrains Mono","SFMono-Regular",ui-monospace,Consolas,monospace; position:relative; width:100%; height:100%; min-height:240px; overflow:hidden; background:var(--b); color:var(--fg); font-family:"Inter","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif; font-size:12px; font-weight:400; line-height:1.4; box-sizing:border-box; user-select:none; -webkit-user-select:none; -webkit-font-smoothing:antialiased }`,
+  `${S}[data-xcad-theme="light"] { --b:#f8f9fa; --s:rgba(255,255,255,.94); --se:rgba(255,255,255,.97); --sd:#f1f3f6; --sc:#eceff3; --sh:#eceff3; --fg:#14171f; --ts:#5c6474; --tm:#596375; --bd:#d8dde6; --bs:#e4e8ef; --ol:#697386; --ac:#14171f; --oa:#fff; --fc:#92400e; --fs:#fef3c7; --fb:#d97706; --er:#b91c1c; --wc:0 6px 20px -6px rgba(0,0,0,.18); --ww:0 12px 32px -10px rgba(0,0,0,.26) }`,
+  `${S}[data-xcad-theme="gray"] { --b:#252a32; --s:rgba(45,51,61,.92); --se:rgba(52,59,71,.96); --sd:#292f38; --sc:#3c4452; --sh:#3c4452; --fg:#eef1f5; --ts:#a9b2c1; --tm:#adb7c7; --bd:#464f5e; --bs:#3a4250; --ol:#94a0b4; --ac:#eef1f5; --oa:#1f242c; --fc:#fbbf24; --fs:rgba(245,158,11,.12); --fb:#f59e0b; --er:#f87171; --wc:0 6px 20px -6px rgba(0,0,0,.34); --ww:0 12px 32px -10px rgba(0,0,0,.46) }`,
   `${S} *,${S} *::before,${S} *::after { box-sizing:border-box }`,
   `${S} button,${S} input,${S} textarea { font-family:inherit; font-weight:400 }`,
   `${P}sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0 }`,
@@ -52,7 +52,6 @@ export const XCAD_SDK_SCOPED_CSS = [
   `${P}popover-title { font-size:13px; font-weight:500; color:var(--fg); margin:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }`,
   `${P}popover-header-actions { display:flex; align-items:center; gap:4px; flex-shrink:0 }`,
   `${P}popover-body { display:flex; flex-direction:column; gap:8px; padding:10px; overflow-y:auto; min-height:0; flex:1 }`,
-  `${P}popover-footer { display:flex; flex-direction:column; gap:6px; padding:8px 10px; border-top:1px solid var(--bd); flex-shrink:0 }`,
   `${P}list { display:flex; flex-direction:column; gap:6px; padding:10px; overflow-y:auto; min-height:0; flex:1 }`,
   `${P}layout-row,${P}layer-row { display:flex; align-items:center; justify-content:space-between; gap:8px; width:100%; padding:7px 10px; border-radius:6px; border:1px solid var(--bs); background:var(--sd); font-size:12px; text-align:left; cursor:pointer; transition:background-color 140ms ease-out,border-color 140ms ease-out,color 140ms ease-out }`,
   `${P}layout-row { color:var(--ts) }`,
@@ -92,9 +91,6 @@ export const XCAD_SDK_SCOPED_CSS = [
   `${P}scale-prefix,${P}scale-input { font-family:var(--fm); font-variant-numeric:tabular-nums }`,
   `${P}scale-prefix { font-size:12px; color:var(--ts); white-space:nowrap }`,
   `${P}scale-input { width:100%; min-width:0; border:0; background:transparent; color:var(--fg); font-size:12px; outline:none; padding:0 }`,
-  `${P}done-btn { display:inline-flex; align-items:center; justify-content:center; gap:5px; width:100%; height:30px; padding:0 10px; border-radius:6px; border:1px solid var(--bd); background:var(--sd); color:var(--ok); font-size:12px; font-weight:500; cursor:pointer }`,
-  `${P}done-btn:hover { background:var(--sh); border-color:var(--ol) }`,
-  `${P}done-btn svg { width:14px; height:14px; fill:currentColor }`,
   `${P}stamp-popover { left:min(322px,max(12px,calc(100% - 272px))); z-index:29; width:260px; max-width:calc(100% - 24px) }`,
   `${P}stamp-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px; padding:10px }`,
   `${P}stamp-card { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:4px; padding:8px 4px; font-size:11px }`,

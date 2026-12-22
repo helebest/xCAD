@@ -39,7 +39,6 @@ export interface HudCallbacks {
   _onSelectReviewShape?(shape: MarkupReviewRegionShape): void;
   _onSelectReviewBorder?(style: MarkupTextBorderStyle): void;
   _onSelectStampPreset?(data: XCadStampData): void;
-  _onCompleteAnnotations?(): void;
   _getStampCatalog?(): readonly XCadStampCatalogItem[];
   _onScreenshot(): void;
   _onPrint(): void;
@@ -838,7 +837,7 @@ export class XCadSdkHud {
 
     if (kind === 'measures') {
       popover.appendChild(
-        this._buildPopoverHeader(s.measures, 'measures', 'collapseLeft', close),
+        this._buildPopoverHeader(s.measures, 'measures', 'close', () => this._enterPanMode()),
       );
       const body = this._el('div', 'xcad-sdk-popover-body');
       const grid = this._el('div', 'xcad-sdk-grid-2', radioGroup(s.measures));
@@ -932,7 +931,9 @@ export class XCadSdkHud {
       }
       popover.appendChild(body);
     } else if (kind === 'annotations') {
-      popover.appendChild(this._buildPopoverHeader(s.annotations, 'freehand', 'collapseLeft', close));
+      popover.appendChild(
+        this._buildPopoverHeader(s.annotations, 'freehand', 'close', () => this._enterPanMode()),
+      );
       const body = this._el('div', 'xcad-sdk-popover-body');
       const grid = this._el('div', 'xcad-sdk-grid-3', radioGroup(s.annotations));
       for (const [toolId, iconName, iconClass] of CORE_MARKUP_TOOLS) {
@@ -1077,19 +1078,6 @@ export class XCadSdkHud {
         ]),
       );
       popover.appendChild(body);
-      popover.appendChild(
-        this._el('div', 'xcad-sdk-popover-footer', [
-          this._btn(
-            'xcad-sdk-done-btn',
-            { 'data-xcad-ann-done': '1' },
-            [this._icon('check'), s.annDone],
-            () => {
-              cb._onCompleteAnnotations?.();
-              this._enterPanMode();
-            },
-          ),
-        ]),
-      );
     } else if (kind === 'save') {
       popover.appendChild(this._buildPopoverHeader(s.save, 'save', 'collapseLeft', close));
       const grid = this._el('div', 'xcad-sdk-grid-2');
