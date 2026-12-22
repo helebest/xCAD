@@ -631,4 +631,330 @@ describe('Add Drawing Modal Stitch v2 (Dialog.vue + UploadDrawingDialog.vue)', (
 
     wrapper.unmount();
   });
+
+  it('PR #66 review regression: schedules companion rasters added while CAD is still uploading and blocks confirm until attached', async () => {
+    let resolveCadUpload!: (detail: DrawingDetailDto) => void;
+    const uploadFile = vi.fn(
+      () =>
+        new Promise<DrawingDetailDto>((res) => {
+          resolveCadUpload = res;
+        }),
+    );
+    const uploadCompanionImages = vi.fn(async (docId: string, files: File[]) => ({
+      detail: {
+        ...makeDetail(61, 'in-flight.dxf'),
+        docId,
+        rasterBindings: Object.fromEntries(
+          files.map((f) => [f.name.toLowerCase(), '0123456789abcdef']),
+        ),
+      },
+    }));
+    const generateThumbnail = vi.fn(async () => 'data:image/png;base64,THUMB');
+
+    const wrapper = mount(UploadDrawingDialog, {
+      props: {
+        open: true,
+        uploadFile,
+        uploadCompanionImages,
+        generateThumbnail,
+      },
+    });
+
+    const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+    const cadFile = new File(['0\nEOF\n'], 'in-flight.dxf', { type: 'application/dxf' });
+    Object.defineProperty(fileInput.element, 'files', { value: [cadFile], configurable: true });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(uploadFile).toHaveBeenCalledTimes(1);
+    });
+
+    // Drop companion PNG WHILE the CAD upload is still in-flight (`doneCadEntries` is empty)
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const pngFile = new File([pngHeader], 'site-map.png', {
+      type: 'image/png',
+    });
+    Object.defineProperty(fileInput.element, 'files', { value: [pngFile], configurable: true });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('site-map.png');
+    });
+
+    // Resolve the CAD upload -> MUST automatically schedule uploadCompanionImages for site-map.png!
+    resolveCadUpload(makeDetail(61, 'in-flight.dxf'));
+
+    await vi.waitFor(() => {
+      expect(uploadCompanionImages).toHaveBeenCalledTimes(1);
+      expect(uploadCompanionImages.mock.calls[0]?.[0]).toBe('doc-stitch-61');
+      expect((uploadCompanionImages.mock.calls[0]?.[1] as File[])[0]?.name).toBe('site-map.png');
+      // Thumbnail generated initially + refreshed after companion attachment
+      expect(generateThumbnail).toHaveBeenCalledTimes(2);
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    wrapper.unmount();
+  });
+
+  it('PR #66 review regression: removing one raster from an in-flight shared attachment reschedules and settles surviving rasters', async () => {
+    const uploadFile = vi.fn(async (file: File) => makeDetail(62, file.name));
+    const companionCalls: Array<{ files: string[]; signal?: AbortSignal }> = [];
+    let firstBatchResolve!: (val: { detail: DrawingDetailDto }) => void;
+
+    const uploadCompanionImages = vi.fn(
+      (docId: string, files: File[], _revId?: string, signal?: AbortSignal) => {
+        companionCalls.push({ files: files.map((f) => f.name), ...(signal ? { signal } : {}) });
+        if (companionCalls.length === 1) {
+          return new Promise<{ detail: DrawingDetailDto }>((res, rej) => {
+            firstBatchResolve = res;
+            signal?.addEventListener(
+              'abort',
+              () => {
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                rej(err);
+              },
+              { once: true },
+            );
+          });
+        }
+        return Promise.resolve({
+          detail: {
+            ...makeDetail(62, 'base.dxf'),
+            docId,
+            rasterBindings: Object.fromEntries(
+              files.map((f) => [f.name.toLowerCase(), 'fedcba9876543210']),
+            ),
+          },
+        });
+      },
+    );
+
+    const wrapper = mount(UploadDrawingDialog, {
+      props: {
+        open: true,
+        uploadFile,
+        uploadCompanionImages,
+      },
+    });
+    void firstBatchResolve;
+
+    const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+    const cadFile = new File(['0\nEOF\n'], 'base.dxf', { type: 'application/dxf' });
+    Object.defineProperty(fileInput.element, 'files', { value: [cadFile], configurable: true });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    // Add two companion rasters P and Q together -> shared attachment starts
+    const pngHeader = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0]);
+    const rasterP = new File([pngHeader], 'raster-p.png', { type: 'image/png' });
+    const rasterQ = new File([pngHeader], 'raster-q.png', { type: 'image/png' });
+    Object.defineProperty(fileInput.element, 'files', {
+      value: [rasterP, rasterQ],
+      configurable: true,
+    });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(companionCalls.length).toBe(1);
+      expect(companionCalls[0]?.files).toEqual(['raster-p.png', 'raster-q.png']);
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+
+    // Click remove (×) on raster P (row index 1; row 0 is base.dxf)
+    const removeBtns = wrapper.findAll('[data-testid^="upload-remove-"]');
+    expect(removeBtns.length).toBe(3);
+    await removeBtns[1]!.trigger('click');
+
+    // Surviving raster Q MUST be rescheduled and settle to done, re-enabling Confirm!
+    await vi.waitFor(() => {
+      expect(companionCalls.length).toBe(2);
+      expect(companionCalls[1]?.files).toEqual(['raster-q.png']);
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+    expect(wrapper.get('[data-testid="upload-file-queue"]').text()).not.toContain('raster-p.png');
+    expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('raster-q.png');
+
+    wrapper.unmount();
+  });
+
+  it('PR #66 review regression: retains rollback ownership when initial DELETE fails and retries on dialog cancel', async () => {
+    const uploadFile = vi.fn(async (file: File) => makeDetail(63, file.name));
+    let attempt = 0;
+    const discardStagedDrawing = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('HTTP 503 temporary server failure');
+      }
+    });
+
+    const wrapper = mount(UploadDrawingDialog, {
+      props: {
+        open: true,
+        uploadFile,
+        discardStagedDrawing,
+      },
+    });
+
+    const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+    const cadFile = new File(['0\nEOF\n'], 'retry-delete.dxf', { type: 'application/dxf' });
+    Object.defineProperty(fileInput.element, 'files', { value: [cadFile], configurable: true });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    // First single-item remove fails DELETE with 503
+    await wrapper.get('[data-testid^="upload-remove-"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(discardStagedDrawing).toHaveBeenCalledTimes(1);
+    });
+
+    // Cancelling the dialog MUST retry DELETE for doc-stitch-63 because the first attempt failed!
+    await wrapper.get('[data-testid="btn-cancel-upload"]').trigger('click');
+    await vi.waitFor(() => {
+      expect(discardStagedDrawing).toHaveBeenCalledTimes(2);
+      expect(discardStagedDrawing).toHaveBeenLastCalledWith('doc-stitch-63');
+    });
+
+    wrapper.unmount();
+  });
+
+  it('PR #66 review regression: rolls back both staged and late in-flight drawings across embed tenant switch using original tenant credentials', async () => {
+    let postSeq = 0;
+    let resolveSecondPost!: (res: Response) => void;
+    const deletedDocs: Array<{ docId: string; authHeader: string }> = [];
+
+    const client = new XCadClient({
+      baseUrl: 'http://127.0.0.1:8090',
+      authToken: 'token-tenant-a',
+      fetchImpl: async (input, init) => {
+        const url = String(input);
+        const headers = new Headers(init?.headers);
+        const auth = headers.get('Authorization') ?? '';
+
+        if (url.endsWith('/api/v1/health')) {
+          return new Response(
+            JSON.stringify({ status: 'ok', engine: 'xcad', xcfVersion: 1 }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/session')) {
+          const isB = auth.includes('token-tenant-b');
+          return new Response(
+            JSON.stringify({
+              authMode: 'jwt',
+              userSub: isB ? 'sub-tenant-b' : 'sub-tenant-a',
+              userName: isB ? 'Tenant B' : 'Tenant A',
+              userRole: 'reviewer',
+              docScope: isB ? 'scope-b' : 'scope-a',
+              embedAllowedOrigins: [window.location.origin],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/drawings') && init?.method === 'POST') {
+          postSeq += 1;
+          if (postSeq === 1) {
+            return new Response(JSON.stringify(makeDetail(701, 'tenant-a-staged.dxf')), {
+              status: 201,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Promise<Response>((res) => {
+            resolveSecondPost = res;
+          });
+        }
+        if (init?.method === 'DELETE' && url.includes('/api/v1/drawings/')) {
+          const docId = decodeURIComponent(url.split('/api/v1/drawings/')[1] ?? '');
+          deletedDocs.push({ docId, authHeader: auth });
+          return new Response(null, { status: 204 });
+        }
+        if (url.endsWith('/api/v1/drawings')) {
+          return new Response(JSON.stringify([]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/xcf')) {
+          return new Response(new Uint8Array(64), { status: 200 });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    });
+
+    const wrapper = mount(App, { props: { client }, attachTo: document.body });
+    try {
+      await wrapper.get('[data-testid="btn-add-drawing"]').trigger('click');
+      const uploadInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+      const cad1 = new File(['0\nEOF\n'], 'tenant-a-staged.dxf', { type: 'application/dxf' });
+      const cad2 = new File(['0\nEOF\n'], 'tenant-a-inflight.dxf', { type: 'application/dxf' });
+      Object.defineProperty(uploadInput.element, 'files', {
+        value: [cad1, cad2],
+        configurable: true,
+      });
+      await uploadInput.trigger('change');
+
+      // Wait until cad1 finishes staging (`doc-stitch-701`) and cad2 (`postSeq === 2`) is in-flight
+      await vi.waitFor(() => {
+        expect(postSeq).toBe(2);
+        expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('解析完成');
+      });
+
+      // Switch embed session to Tenant B (`token-tenant-b`)
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          origin: window.location.origin,
+          source: window,
+          data: {
+            type: 'xcad:init',
+            requestId: 'embed-switch-pr66',
+            payload: { bearerToken: 'token-tenant-b' },
+          },
+        }),
+      );
+
+      // Staged doc-stitch-701 MUST be rolled back using Tenant A's credentials!
+      await vi.waitFor(() => {
+        expect(deletedDocs).toContainEqual({
+          docId: 'doc-stitch-701',
+          authHeader: 'Bearer token-tenant-a',
+        });
+      });
+
+      // Resolve Tenant A's late in-flight POST -> doc-stitch-702 MUST also be rolled back using Tenant A's credentials!
+      resolveSecondPost(
+        new Response(JSON.stringify(makeDetail(702, 'tenant-a-inflight.dxf')), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+
+      await vi.waitFor(() => {
+        expect(deletedDocs).toContainEqual({
+          docId: 'doc-stitch-702',
+          authHeader: 'Bearer token-tenant-a',
+        });
+      });
+      // Never used Tenant B's token for Tenant A's rollback
+      expect(deletedDocs.some((d) => d.authHeader.includes('token-tenant-b'))).toBe(false);
+    } finally {
+      wrapper.unmount();
+      client.dispose();
+    }
+  });
 });

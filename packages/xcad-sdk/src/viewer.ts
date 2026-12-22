@@ -143,6 +143,7 @@ interface ViewerSceneRecord {
   xcfChecksumHex: string | null;
   layerVisibleBitset: Uint32Array;
   backgroundHydrationPromise: Promise<void> | null;
+  rasterLoadPromise: Promise<void> | null;
   ensureSearchIndex: (() => Promise<void>) | null;
   streamCleanup: (() => void) | null;
   inlineRasters: XcfInlineRasterSlice[];
@@ -2764,6 +2765,61 @@ export class XCadViewer {
   }
 
   /**
+   * Awaits completion of pending inline (`RAS0`) and companion (`IMG0`) raster texture uploads
+   * for `sceneKey` before capturing offscreen thumbnails or snapshots.
+   * Rejects with `AbortError` if `signal` aborts or the scene/viewer closes before readiness.
+   */
+  async waitForSceneRasters(
+    sceneKey = this.activeSceneKey,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    this.assertActive();
+    const makeAbortErr = () => {
+      const err = new Error('Aborted while waiting for scene rasters');
+      err.name = 'AbortError';
+      return err;
+    };
+    if (signal?.aborted) {
+      throw makeAbortErr();
+    }
+    const record = this.sceneRecords.get(sceneKey);
+    if (!record) return;
+    const pending = record.rasterLoadPromise;
+    if (pending) {
+      if (!signal) {
+        await pending;
+      } else {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(makeAbortErr());
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener('abort', onAbort, { once: true });
+          pending.then(
+            () => {
+              signal.removeEventListener('abort', onAbort);
+              resolve();
+            },
+            (err) => {
+              signal.removeEventListener('abort', onAbort);
+              reject(err);
+            },
+          );
+        });
+      }
+    }
+    if (
+      signal?.aborted ||
+      this.disposed ||
+      this.sceneRecords.get(sceneKey) !== record ||
+      record.rasterAbort?.signal.aborted
+    ) {
+      throw makeAbortErr();
+    }
+  }
+
+  /**
    * Multi-tab / multi-layout scene loader sharing the single `SharedGpuContext` and
    * `SharedXcfWorkerBridge`, automatically wiring `TileStreamer` for `ProgressiveLod0(1)`
    * and authorized `IMG0` texture loading!
@@ -2970,6 +3026,7 @@ export class XCadViewer {
       xcfChecksumHex,
       layerVisibleBitset,
       backgroundHydrationPromise: null,
+      rasterLoadPromise: null,
       ensureSearchIndex: null,
       streamCleanup: options.streamCleanup ?? null,
       inlineRasters: retainedInlineRasters,
@@ -3089,16 +3146,24 @@ export class XCadViewer {
     // 3. Eagerly index in-memory ProgressiveArchive SearchIndex in background
     const inlineRasters = record.inlineRasters;
     const inlineHashes = new Set(inlineRasters.map((r) => r.assetHashHex));
+    let inlineRasterPromise: Promise<void> | null = null;
+    if (inlineRasters.length > 0) {
+      inlineRasterPromise = Promise.resolve().then(async () => {
+        if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
+        await this.decodeInlineRastersForRecord(record, inlineRasters);
+      });
+      void inlineRasterPromise.catch(() => {});
+    }
     const needsBgHydration =
-      deferBackground || inlineRasters.length > 0 || Boolean(options.eagerIndexSearch && record.ensureSearchIndex);
+      deferBackground || inlineRasterPromise !== null || Boolean(options.eagerIndexSearch && record.ensureSearchIndex);
 
     if (needsBgHydration) {
       const hydrationPromise = Promise.resolve().then(async () => {
         if (this.disposed || this.sceneRecords.get(sceneKey) !== record) return;
         const tasks: Promise<void>[] = [];
 
-        if (inlineRasters.length > 0) {
-          tasks.push(this.decodeInlineRastersForRecord(record, inlineRasters));
+        if (inlineRasterPromise) {
+          tasks.push(inlineRasterPromise);
         }
 
         if (deferBackground) {
@@ -3152,8 +3217,18 @@ export class XCadViewer {
       const effHash = resolveEffectiveImageHash(img, residentForRasters.rasterBindings);
       return Boolean(effHash) && !inlineHashes.has(effHash);
     });
+    let externalRasterPromise: Promise<void> | null = null;
     if (hasUnembeddedImages && activeClient && record.docId) {
-      void this.loadMissingRasterTexturesForRecord(record, activeClient);
+      externalRasterPromise = this.loadMissingRasterTexturesForRecord(record, activeClient);
+      void externalRasterPromise.catch(() => {});
+    }
+    if (inlineRasterPromise || externalRasterPromise) {
+      const combinedRasters = Promise.all([
+        inlineRasterPromise ?? Promise.resolve(),
+        externalRasterPromise ?? Promise.resolve(),
+      ]).then(() => {});
+      void combinedRasters.catch(() => {});
+      record.rasterLoadPromise = combinedRasters;
     }
 
     if (
@@ -3503,10 +3578,11 @@ export class XCadViewer {
     }
     if (hashesToLoad.length === 0) return;
 
-    const ac = new AbortController();
-    const prevAbort = record.rasterAbort;
+    const ac =
+      record.rasterAbort && !record.rasterAbort.signal.aborted
+        ? record.rasterAbort
+        : new AbortController();
     record.rasterAbort = ac;
-    void prevAbort;
 
     const MAX_IMAGE_CONCURRENCY = 4;
     let nextIdx = 0;

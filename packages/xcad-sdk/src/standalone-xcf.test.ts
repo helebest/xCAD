@@ -27,7 +27,7 @@ import {
   XCF_TIL0_RECORD_BYTES,
   computeXcfRawChecksumParts,
 } from 'xcad-wasm-worker';
-import { XCadViewer, decodeInlineRasterSlice } from './index.js';
+import { XCadClient, XCadViewer, decodeInlineRasterSlice } from './index.js';
 
 function align8(n: number): number {
   return (n + 7) & ~7;
@@ -1200,6 +1200,98 @@ describe('XCadViewer.loadStandaloneXcf (Compact / ProgressiveArchive / Range 206
       expect(unhandled).toEqual([]);
     } finally {
       process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('waitForSceneRasters waits for external companion IMG0 textures before resolving and rejects with AbortError on cancellation', async () => {
+    const enc = new TextEncoder();
+    const imgNameBytes = enc.encode('companion-site.png');
+    const strPool = new Uint8Array(align8(imgNameBytes.byteLength));
+    strPool.set(imgNameBytes, 0);
+
+    const img0 = new Uint8Array(XCF_IMG0_RECORD_BYTES);
+    const imgDv = new DataView(img0.buffer);
+    imgDv.setFloat32(0, 0, true);
+    imgDv.setFloat32(4, 0, true);
+    imgDv.setFloat32(8, 100, true);
+    imgDv.setFloat32(20, 80, true);
+    imgDv.setUint32(24, 0x89abcdef, true);
+    imgDv.setUint32(28, 0x01234567, true);
+    imgDv.setUint32(40, 1 & XCF_MAX_DRAW_ORDER, true);
+    imgDv.setUint32(48, 0, true);
+    imgDv.setUint32(52, imgNameBytes.byteLength, true);
+    imgDv.setUint16(56, 64, true);
+    imgDv.setUint16(58, 64, true);
+    img0[63] = 255;
+
+    const chunks: Uint8Array[] = [];
+    pushChunk(chunks, 'HEAD', makeHeadChunk([0, 0]));
+    pushChunk(chunks, 'STR0', strPool);
+    pushChunk(chunks, 'LIN0', makeLineChunk([0, 0], [100, 80], 1));
+    pushChunk(chunks, 'IMG0', img0);
+    const xcf = await finalizeFrame(XCF_MODE_COMPACT, chunks, 'none');
+
+    const origCreateImageBitmap = globalThis.createImageBitmap;
+    (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap = vi.fn(
+      async () => ({
+        width: 64,
+        height: 64,
+        close: () => {},
+      }),
+    );
+
+    let resolveRasterFetch!: (res: Response) => void;
+    const client = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      fetchImpl: async () =>
+        new Promise<Response>((res) => {
+          resolveRasterFetch = res;
+        }),
+    });
+
+    const { canvas } = createMockCanvasAndGl();
+    const viewer = new XCadViewer(canvas, { disableWorker: true });
+    try {
+      await viewer.loadSceneBuffer('__thumb_test_1__', xcf.buffer, {
+        docId: 'doc-raster-thumb',
+        layoutId: 'lay-0',
+        client,
+        activate: false,
+      });
+
+      const resident = viewer.getRenderer().getOrCreateScene('__thumb_test_1__');
+      expect(resident.imageTextures.has('0123456789abcdef')).toBe(false);
+
+      // 1. Aborted caller signal rejects immediately with AbortError without marking ready
+      const acCancel = new AbortController();
+      const canceledWait = viewer.waitForSceneRasters('__thumb_test_1__', acCancel.signal);
+      acCancel.abort();
+      await expect(canceledWait).rejects.toMatchObject({ name: 'AbortError' });
+      expect(resident.imageTextures.has('0123456789abcdef')).toBe(false);
+
+      // 2. Non-aborted wait resolves only AFTER companion image texture finishes uploading to GPU
+      let settled = false;
+      const readyWait = viewer.waitForSceneRasters('__thumb_test_1__').then(() => {
+        settled = true;
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      expect(settled).toBe(false);
+
+      resolveRasterFetch(
+        new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        }),
+      );
+      await readyWait;
+      expect(settled).toBe(true);
+      expect(resident.imageTextures.has('0123456789abcdef')).toBe(true);
+    } finally {
+      (globalThis as unknown as { createImageBitmap: unknown }).createImageBitmap =
+        origCreateImageBitmap;
+      viewer.closeScene('__thumb_test_1__');
+      viewer.dispose();
+      client.dispose();
     }
   });
 });

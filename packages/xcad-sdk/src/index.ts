@@ -561,7 +561,7 @@ export class XCadClient {
     if (
       !this.hasCustomFetch &&
       typeof XMLHttpRequest !== 'undefined' &&
-      typeof onUploadProgress === 'function'
+      (typeof onUploadProgress === 'function' || signal !== undefined)
     ) {
       return new Promise<DrawingDetailDto>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
@@ -594,7 +594,7 @@ export class XCadClient {
             if (ev.lengthComputable && ev.total > 0 && ev.loaded >= ev.total) {
               uploadBodySent = true;
             }
-            onUploadProgress(ev.loaded, total);
+            onUploadProgress?.(ev.loaded, total);
           };
           xhr.upload.onload = () => {
             uploadBodySent = true;
@@ -639,17 +639,64 @@ export class XCadClient {
       });
     }
 
-    const response = await this.fetchFn(url, {
-      method: 'POST',
-      headers,
-      body: form,
-      ...(signal ? { signal } : {}),
-    });
+    let response: Response;
+    try {
+      response = await this.fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: form,
+      });
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      throw err;
+    }
     if (!response.ok) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
       throw new Error(await readApiErrorMessage(response, 'Failed to convert drawing'));
     }
-    onUploadProgress?.(approxTotalBytes, approxTotalBytes);
-    return (await response.json()) as DrawingDetailDto;
+    let detail: DrawingDetailDto;
+    try {
+      detail = (await response.json()) as DrawingDetailDto;
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError();
+      }
+      throw err;
+    }
+    if (!signal?.aborted) {
+      onUploadProgress?.(approxTotalBytes, approxTotalBytes);
+    }
+    return detail;
+  }
+
+  /**
+   * Snapshots the current API base URL, transport, and authorization headers into an isolated
+   * `DELETE /api/v1/drawings/{doc_id}` rollback closure so unconfirmed staged drawings can still
+   * be deleted under the original tenant's credentials even if `setAuthToken()` switches tenants.
+   */
+  createDrawingRollbackDeleter(): (docId: string, signal?: AbortSignal) => Promise<void> {
+    this.assertActive();
+    const fetchFn = this.fetchFn;
+    const baseUrl = this.baseUrl;
+    const headers = this.buildHeaders({ Accept: 'application/json' });
+    return async (docId: string, signal?: AbortSignal): Promise<void> => {
+      if (signal?.aborted) throw createAbortError();
+      const path = `/api/v1/drawings/${encodeURIComponent(docId)}`;
+      const url = `${baseUrl}${path}`;
+      const response = await fetchFn(url, {
+        method: 'DELETE',
+        headers,
+        ...(signal ? { signal } : {}),
+      });
+      if (response.status === 204 || response.status === 200 || response.status === 404) {
+        return;
+      }
+      throw new Error(await readApiErrorMessage(response, 'Failed to delete drawing'));
+    };
   }
 
   /**

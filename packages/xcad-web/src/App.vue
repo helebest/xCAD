@@ -384,6 +384,8 @@ let libraryFetchSeq = 0;
 let embedSessionEpoch = 0;
 let embedAuthTransitionPromise: Promise<void> | null = null;
 let uploadDialogSessionEpoch = 0;
+let activeUploadSessionDeleter: ((docId: string) => Promise<void>) | null = null;
+const stagedDocDeleterByDocId = new Map<string, (docId: string) => Promise<void>>();
 const embedSessionKey = ref<number>(0);
 let viewNavSeq = 0;
 type ActiveWorkbenchPanel =
@@ -7429,6 +7431,9 @@ async function generateAndPersistDrawingThumbnail(
         client,
         activate: false,
       });
+      if (typeof viewer.waitForSceneRasters === 'function') {
+        await viewer.waitForSceneRasters(tempSceneKey, signal);
+      }
       if (
         signal.aborted ||
         componentUnmounted ||
@@ -7450,6 +7455,11 @@ async function generateAndPersistDrawingThumbnail(
         return null;
       }
       return await thumbnailResultToPng(bitmapResult);
+    } catch (err) {
+      if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+        return null;
+      }
+      throw err;
     } finally {
       if (viewer && !viewer.isDisposed()) {
         viewer.closeScene(tempSceneKey);
@@ -8495,6 +8505,29 @@ async function refreshLibraryDrawings(): Promise<void> {
   }
 }
 
+function captureUploadRollbackDeleter(): (docId: string) => Promise<void> {
+  if (
+    !client.isDisposed() &&
+    typeof (client as { createDrawingRollbackDeleter?: unknown }).createDrawingRollbackDeleter ===
+      'function'
+  ) {
+    return client.createDrawingRollbackDeleter();
+  }
+  const capturedToken =
+    typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
+  return async (docId: string): Promise<void> => {
+    if (client.isDisposed() || typeof client.deleteDrawing !== 'function') {
+      throw new Error('XCadClient unavailable for staged drawing rollback');
+    }
+    const currentToken =
+      typeof client.getAuthToken === 'function' ? client.getAuthToken() : undefined;
+    if (capturedToken !== currentToken) {
+      throw new Error('Refusing cross-tenant rollback without isolated credentials');
+    }
+    await client.deleteDrawing(docId);
+  };
+}
+
 async function handleUploadSingleFromDialog(
   file: File,
   companionRasters: File[],
@@ -8506,6 +8539,10 @@ async function handleUploadSingleFromDialog(
     abortErr.name = 'AbortError';
     throw abortErr;
   }
+  const rollbackDeleter =
+    sessionEpoch === embedSessionEpoch && activeUploadSessionDeleter
+      ? activeUploadSessionDeleter
+      : captureUploadRollbackDeleter();
   const imageChunks = chunkCompanionImageUploads(companionRasters, undefined, {
     maxBatchBytes: MAX_MULTIPART_BODY_BUDGET_BYTES,
     firstBatchReservedBytes: file.size,
@@ -8523,7 +8560,18 @@ async function handleUploadSingleFromDialog(
         }
       : undefined,
   );
+  if (detail.docId) {
+    stagedDocDeleterByDocId.set(detail.docId, rollbackDeleter);
+  }
   if (sessionEpoch !== embedSessionEpoch || componentUnmounted || client.isDisposed()) {
+    if (detail.docId) {
+      stagedUploadedThumbUrlByDocId.delete(detail.docId);
+      void rollbackDeleter(detail.docId)
+        .then(() => {
+          stagedDocDeleterByDocId.delete(detail.docId);
+        })
+        .catch(() => {});
+    }
     const abortErr = new Error('会话已切换，上传结果已取消');
     abortErr.name = 'AbortError';
     throw abortErr;
@@ -8623,20 +8671,30 @@ async function handleUploadCompanionFromDialog(
 
 async function handleDiscardStagedDrawing(docId: string): Promise<void> {
   stagedUploadedThumbUrlByDocId.delete(docId);
+  if (!docId) return;
+  const scopedDeleter = stagedDocDeleterByDocId.get(docId);
+  if (scopedDeleter) {
+    await scopedDeleter(docId);
+    stagedDocDeleterByDocId.delete(docId);
+    return;
+  }
   if (
-    !docId ||
+    uploadDialogSessionEpoch === embedSessionEpoch &&
+    activeUploadSessionDeleter &&
+    !componentUnmounted
+  ) {
+    await activeUploadSessionDeleter(docId);
+    return;
+  }
+  if (
     uploadDialogSessionEpoch !== embedSessionEpoch ||
     componentUnmounted ||
     client.isDisposed() ||
     typeof client.deleteDrawing !== 'function'
   ) {
-    return;
+    throw new Error('Staged drawing rollback session unavailable');
   }
-  try {
-    await client.deleteDrawing(docId);
-  } catch {
-    // Best-effort server rollback for unconfirmed staged drawing
-  }
+  await client.deleteDrawing(docId);
 }
 
 function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): void {
@@ -8645,6 +8703,7 @@ function handleConfirmUploadedDrawings(outcomes: ConfirmedUploadedDrawing[]): vo
   }
   for (const outcome of outcomes) {
     const docId = outcome.detail.docId;
+    stagedDocDeleterByDocId.delete(docId);
     const serverThumbUrl =
       stagedUploadedThumbUrlByDocId.get(docId) ?? outcome.detail.thumbnailUrl ?? null;
     stagedUploadedThumbUrlByDocId.delete(docId);
@@ -8676,6 +8735,7 @@ function handleOpenUploadDialog(): void {
   pendingCompareFileOpen = false;
   cancelPendingLibraryColdOpen();
   uploadDialogSessionEpoch = embedSessionEpoch;
+  activeUploadSessionDeleter = captureUploadRollbackDeleter();
   uploadDialogOpen.value = true;
 }
 
@@ -9946,6 +10006,7 @@ async function handleSerializedEmbedInit(
           libraryOpeningReqId = null;
           libraryOpeningDocId.value = null;
           uploadDialogOpen.value = false;
+          activeUploadSessionDeleter = null;
           pendingCompareFileOpen = false;
           compareUploadIntentSeq += 1;
           resetMarkupFilters();

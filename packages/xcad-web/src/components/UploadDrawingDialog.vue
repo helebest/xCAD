@@ -110,17 +110,29 @@ let batchSeq = 0;
 let dialogSessionGen = 0;
 let sessionClosedHandled = false;
 let activeUploadWorkers = 0;
+let isPumpingCompanionAttachments = false;
 
 const fileInputRef = ref<HTMLInputElement | null>(null);
 const queue = ref<UploadQueueEntry[]>([]);
 const isDragging = ref<boolean>(false);
 const pendingInspectCount = ref<number>(0);
+const pendingAttachmentVersion = ref<number>(0);
 
 const entryControllers = new Map<string, AbortController>();
 const stagedDocIds = new Set<string>();
+const pendingRollbackDocIds = new Set<string>();
 const discardedDocIds = new Set<string>();
+const retryDiscardRequestedDocIds = new Set<string>();
+const inFlightDiscardByDocId = new Map<string, Promise<void>>();
 const batchTrackers = new Map<number, CadBatchTracker>();
 const pendingCadWorkIds: string[] = [];
+const pendingTargetCadIdsByRasterId = new Map<string, Set<string>>();
+const rasterAttachedCadCountById = new Map<string, number>();
+const rasterExplicitBindingById = new Map<
+  string,
+  { allExplicit: boolean; boundBasenames: Set<string> }
+>();
+const rasterFailedReasonById = new Map<string, string>();
 
 const cadQueueCount = computed(() => queue.value.filter((item) => item.kind === 'cad').length);
 
@@ -128,21 +140,22 @@ const doneCadEntries = computed(() =>
   queue.value.filter((item) => item.kind === 'cad' && item.status === 'done' && item.detail !== null),
 );
 
-const inFlightCount = computed(
-  () =>
-    queue.value.filter(
-      (item) =>
-        (item.kind === 'cad' &&
-          (item.status === 'queued' ||
-            item.status === 'uploading' ||
-            item.status === 'parsing' ||
-            item.status === 'thumbnail')) ||
-        (item.kind === 'raster' &&
-          (item.status === 'uploading' ||
-            item.status === 'parsing' ||
-            item.status === 'thumbnail')),
-    ).length,
-);
+const inFlightCount = computed(() => {
+  void pendingAttachmentVersion.value;
+  return queue.value.filter(
+    (item) =>
+      (item.kind === 'cad' &&
+        (item.status === 'queued' ||
+          item.status === 'uploading' ||
+          item.status === 'parsing' ||
+          item.status === 'thumbnail')) ||
+      (item.kind === 'raster' &&
+        (item.status === 'uploading' ||
+          item.status === 'parsing' ||
+          item.status === 'thumbnail' ||
+          pendingTargetCadIdsByRasterId.has(item.id))),
+  ).length;
+});
 
 const canConfirm = computed(
   () =>
@@ -195,15 +208,122 @@ function findEntry(id: string): UploadQueueEntry | undefined {
   return queue.value.find((item) => item.id === id);
 }
 
-function discardStagedDocId(docId: string): void {
-  if (!docId) return;
-  stagedDocIds.delete(docId);
-  if (discardedDocIds.has(docId)) return;
-  discardedDocIds.add(docId);
-  if (props.discardStagedDrawing) {
-    void Promise.resolve(props.discardStagedDrawing(docId)).catch(() => {
-      // Best-effort rollback cleanup; never crash dialog dismissal
-    });
+function bumpPendingAttachmentVersion(): void {
+  pendingAttachmentVersion.value += 1;
+}
+
+function clearPendingCompanionAttachmentState(): void {
+  pendingTargetCadIdsByRasterId.clear();
+  rasterAttachedCadCountById.clear();
+  rasterExplicitBindingById.clear();
+  rasterFailedReasonById.clear();
+  bumpPendingAttachmentVersion();
+}
+
+function finalizePendingRasterEntry(rasterEntry: UploadQueueEntry): void {
+  const rasterId = rasterEntry.id;
+  const failReason = rasterFailedReasonById.get(rasterId);
+  const attachedCount = rasterAttachedCadCountById.get(rasterId) ?? 0;
+  const bindingState = rasterExplicitBindingById.get(rasterId);
+
+  pendingTargetCadIdsByRasterId.delete(rasterId);
+  rasterAttachedCadCountById.delete(rasterId);
+  rasterExplicitBindingById.delete(rasterId);
+  rasterFailedReasonById.delete(rasterId);
+  bumpPendingAttachmentVersion();
+
+  if (failReason) {
+    rasterEntry.status = 'error';
+    rasterEntry.progress = 0;
+    rasterEntry.errorText = failReason;
+  } else if (attachedCount > 0) {
+    const normName = normalizeRasterBasename(rasterEntry.file.name);
+    rasterEntry.status = 'done';
+    rasterEntry.progress = 100;
+    rasterEntry.errorText =
+      bindingState?.allExplicit && !bindingState.boundBasenames.has(normName)
+        ? '未被当前图纸引用（服务端已忽略）'
+        : null;
+  } else {
+    rasterEntry.status = 'queued';
+    rasterEntry.progress = 0;
+    rasterEntry.errorText = null;
+  }
+}
+
+function dropCadFromPendingRasters(cadId: string): void {
+  let mutated = false;
+  for (const [rasterId, targetCads] of [...pendingTargetCadIdsByRasterId.entries()]) {
+    if (!targetCads.delete(cadId)) continue;
+    mutated = true;
+    if (targetCads.size === 0) {
+      const liveR = findEntry(rasterId);
+      if (liveR) {
+        finalizePendingRasterEntry(liveR);
+      } else {
+        pendingTargetCadIdsByRasterId.delete(rasterId);
+        rasterAttachedCadCountById.delete(rasterId);
+        rasterExplicitBindingById.delete(rasterId);
+        rasterFailedReasonById.delete(rasterId);
+      }
+    }
+  }
+  if (mutated) {
+    bumpPendingAttachmentVersion();
+  }
+}
+
+function discardStagedDocId(docId: string): Promise<void> {
+  if (!docId || discardedDocIds.has(docId)) {
+    return Promise.resolve();
+  }
+  const existing = inFlightDiscardByDocId.get(docId);
+  if (existing) {
+    retryDiscardRequestedDocIds.add(docId);
+    return existing;
+  }
+  pendingRollbackDocIds.add(docId);
+  if (!props.discardStagedDrawing) {
+    stagedDocIds.delete(docId);
+    pendingRollbackDocIds.delete(docId);
+    discardedDocIds.add(docId);
+    return Promise.resolve();
+  }
+  let rawPromise: Promise<void>;
+  try {
+    rawPromise = Promise.resolve(props.discardStagedDrawing(docId));
+  } catch (syncErr) {
+    rawPromise = Promise.reject(syncErr);
+  }
+  const task: Promise<void> = rawPromise.then(
+    () => {
+      if (inFlightDiscardByDocId.get(docId) === task) {
+        inFlightDiscardByDocId.delete(docId);
+      }
+      retryDiscardRequestedDocIds.delete(docId);
+      stagedDocIds.delete(docId);
+      pendingRollbackDocIds.delete(docId);
+      discardedDocIds.add(docId);
+    },
+    () => {
+      if (inFlightDiscardByDocId.get(docId) === task) {
+        inFlightDiscardByDocId.delete(docId);
+      }
+      // Keep docId in pendingRollbackDocIds (and out of discardedDocIds) so subsequent
+      // cancel / session close retries DELETE instead of dropping rollback ownership.
+      if (retryDiscardRequestedDocIds.delete(docId)) {
+        return discardStagedDocId(docId);
+      }
+      return undefined;
+    },
+  );
+  inFlightDiscardByDocId.set(docId, task);
+  return task;
+}
+
+function retryPendingRollbacks(): void {
+  for (const docId of [...pendingRollbackDocIds]) {
+    void discardStagedDocId(docId);
   }
 }
 
@@ -215,17 +335,17 @@ function abortAndRollbackSession(): void {
   }
   entryControllers.clear();
 
-  const docsToDiscard = new Set<string>(stagedDocIds);
+  const docsToDiscard = new Set<string>([...stagedDocIds, ...pendingRollbackDocIds]);
   for (const entry of queue.value) {
     if (entry.detail?.docId) {
       docsToDiscard.add(entry.detail.docId);
     }
   }
   for (const docId of docsToDiscard) {
-    discardStagedDocId(docId);
+    void discardStagedDocId(docId);
   }
-  stagedDocIds.clear();
   batchTrackers.clear();
+  clearPendingCompanionAttachmentState();
   queue.value = [];
   isDragging.value = false;
   pendingInspectCount.value = 0;
@@ -240,6 +360,7 @@ watch(
     if (isOpen) {
       sessionClosedHandled = false;
       discardedDocIds.clear();
+      retryPendingRollbacks();
       return;
     }
     if (!sessionClosedHandled) {
@@ -252,8 +373,9 @@ watch(
         controller.abort();
       }
       entryControllers.clear();
-      stagedDocIds.clear();
+      retryPendingRollbacks();
       batchTrackers.clear();
+      clearPendingCompanionAttachmentState();
       queue.value = [];
       isDragging.value = false;
       pendingInspectCount.value = 0;
@@ -448,6 +570,7 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
     live.status = 'error';
     live.progress = 0;
     live.errorText = err instanceof Error ? err.message : String(err);
+    dropCadFromPendingRasters(entryId);
   } finally {
     if (entryControllers.get(entryId) === controller) {
       entryControllers.delete(entryId);
@@ -455,6 +578,9 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
     if (tracker) {
       tracker.settledCadIds.add(entryId);
       finalizeBatchIfReady(tracker.batchId, gen);
+    }
+    if (gen === dialogSessionGen && props.open) {
+      void pumpCompanionAttachments(gen);
     }
   }
 }
@@ -473,111 +599,182 @@ function pumpUploadQueue(gen: number): void {
   }
 }
 
-async function attachCompanionRastersToStagedCads(
-  rasterEntries: UploadQueueEntry[],
-  gen: number,
-): Promise<void> {
-  if (!props.uploadCompanionImages || rasterEntries.length === 0) return;
-  const targetCads = doneCadEntries.value.slice();
-  if (targetCads.length === 0) return;
-
-  const controller = new AbortController();
-  for (const r of rasterEntries) {
-    entryControllers.set(r.id, controller);
-    r.status = 'uploading';
-    r.progress = 35;
-    r.errorText = null;
+async function pumpCompanionAttachments(gen: number): Promise<void> {
+  if (isPumpingCompanionAttachments || !props.uploadCompanionImages || gen !== dialogSessionGen || !props.open) {
+    return;
   }
-
-  const files = rasterEntries.map((r) => r.file);
-  const failedReasons = new Map<File, string>();
-  const updatedDetails: DrawingDetailDto[] = [];
-
+  isPumpingCompanionAttachments = true;
   try {
-    for (const cadEntry of targetCads) {
-      if (controller.signal.aborted || gen !== dialogSessionGen || !cadEntry.detail) break;
+    while (gen === dialogSessionGen && props.open && props.uploadCompanionImages) {
+      let nextCad: UploadQueueEntry | undefined;
+      let activeRasters: UploadQueueEntry[] = [];
+      for (const cad of doneCadEntries.value) {
+        const waiting = queue.value.filter(
+          (item) =>
+            item.kind === 'raster' &&
+            pendingTargetCadIdsByRasterId.get(item.id)?.has(cad.id) === true,
+        );
+        if (waiting.length > 0) {
+          nextCad = cad;
+          activeRasters = waiting;
+          break;
+        }
+      }
+      if (!nextCad || !nextCad.detail || activeRasters.length === 0) {
+        break;
+      }
+
+      const groupController = new AbortController();
+      const itemControllers = new Map<string, AbortController>();
+      for (const r of activeRasters) {
+        const itemController = new AbortController();
+        itemController.signal.addEventListener(
+          'abort',
+          () => {
+            groupController.abort();
+          },
+          { once: true },
+        );
+        itemControllers.set(r.id, itemController);
+        entryControllers.set(r.id, itemController);
+        r.status = 'uploading';
+        r.progress = 35;
+        r.errorText = null;
+      }
+
+      const files = activeRasters.map((r) => r.file);
+      let updatedDetail: DrawingDetailDto | null = null;
+      const failedReasonsByFile = new Map<File, string>();
+      let abortedGroup = false;
+
       try {
         const raw = await props.uploadCompanionImages(
-          cadEntry.detail.docId,
+          nextCad.detail.docId,
           files,
-          cadEntry.detail.revId ?? undefined,
-          controller.signal,
+          nextCad.detail.revId ?? undefined,
+          groupController.signal,
         );
-        if (controller.signal.aborted || gen !== dialogSessionGen) break;
-        const outcome: UploadFileOutcome = 'detail' in raw ? raw : { detail: raw };
-        cadEntry.detail = outcome.detail;
-        updatedDetails.push(outcome.detail);
-        if (outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
-          const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
-          for (const f of outcome.failedCompanionFiles) {
-            failedReasons.set(f, reason);
-          }
-        }
-        // Refresh staged CAD thumbnail so newly attached rasters appear in preview
-        if (props.generateThumbnail) {
-          for (const r of rasterEntries) {
-            const liveR = findEntry(r.id);
-            if (liveR) {
-              liveR.status = 'thumbnail';
-              liveR.progress = 85;
+        if (groupController.signal.aborted || gen !== dialogSessionGen) {
+          abortedGroup = true;
+        } else {
+          const outcome: UploadFileOutcome = 'detail' in raw ? raw : { detail: raw };
+          nextCad.detail = outcome.detail;
+          updatedDetail = outcome.detail;
+          if (outcome.failedCompanionFiles && outcome.failedCompanionFiles.length > 0) {
+            const reason = outcome.companionWarning ?? '关联配图上传失败，请稍后补传';
+            for (const f of outcome.failedCompanionFiles) {
+              failedReasonsByFile.set(f, reason);
             }
           }
-          try {
-            const nextThumb = await props.generateThumbnail(outcome.detail, controller.signal);
-            if (!controller.signal.aborted && gen === dialogSessionGen && nextThumb) {
-              cadEntry.thumbnailDataUrl = nextThumb;
+          if (props.generateThumbnail) {
+            for (const r of activeRasters) {
+              const liveR = findEntry(r.id);
+              if (liveR) {
+                liveR.status = 'thumbnail';
+                liveR.progress = 85;
+              }
             }
-          } catch {
-            // Keep prior thumbnail on failure
+            try {
+              const nextThumb = await props.generateThumbnail(outcome.detail, groupController.signal);
+              if (!groupController.signal.aborted && gen === dialogSessionGen && nextThumb) {
+                nextCad.thumbnailDataUrl = nextThumb;
+              }
+            } catch {
+              // Keep prior thumbnail on failure
+            }
+            if (groupController.signal.aborted || gen !== dialogSessionGen) {
+              abortedGroup = true;
+            }
           }
         }
       } catch (err) {
-        if (controller.signal.aborted || gen !== dialogSessionGen || isAbortError(err)) break;
-        const reason = err instanceof Error ? err.message : String(err);
-        for (const f of files) {
-          failedReasons.set(f, reason);
+        if (groupController.signal.aborted || gen !== dialogSessionGen || isAbortError(err)) {
+          abortedGroup = true;
+        } else {
+          const reason = err instanceof Error ? err.message : String(err);
+          for (const f of files) {
+            failedReasonsByFile.set(f, reason);
+          }
+        }
+      } finally {
+        for (const [rId, itemController] of itemControllers.entries()) {
+          if (entryControllers.get(rId) === itemController) {
+            entryControllers.delete(rId);
+          }
         }
       }
-    }
 
-    if (controller.signal.aborted || gen !== dialogSessionGen) return;
+      if (gen !== dialogSessionGen || !props.open) {
+        break;
+      }
 
-    const hasExplicitBindings =
-      updatedDetails.length > 0 &&
-      updatedDetails.every((detail) => detail.rasterBindings !== undefined);
-    const boundNames = new Set<string>();
-    if (hasExplicitBindings) {
-      for (const detail of updatedDetails) {
-        for (const key of Object.keys(detail.rasterBindings ?? {})) {
-          boundNames.add(key.normalize('NFC').trim().toLowerCase());
+      if (abortedGroup) {
+        // An individual raster row (or target CAD) was removed mid-flight: reset surviving rows
+        // back to queued/uploading so the next loop iteration immediately reschedules them!
+        for (const r of activeRasters) {
+          const liveR = findEntry(r.id);
+          if (!liveR) continue;
+          const remainingTargets = pendingTargetCadIdsByRasterId.get(liveR.id);
+          if (!remainingTargets || remainingTargets.size === 0) {
+            finalizePendingRasterEntry(liveR);
+          } else {
+            liveR.status = 'queued';
+            liveR.progress = 0;
+            liveR.errorText = null;
+          }
+        }
+        bumpPendingAttachmentVersion();
+        continue;
+      }
+
+      const detailHasExplicitBindings =
+        updatedDetail !== null && updatedDetail.rasterBindings !== undefined;
+      const detailBoundNames = new Set<string>();
+      if (detailHasExplicitBindings && updatedDetail) {
+        for (const key of Object.keys(updatedDetail.rasterBindings ?? {})) {
+          detailBoundNames.add(key.normalize('NFC').trim().toLowerCase());
         }
       }
-    }
 
-    for (const r of rasterEntries) {
-      const liveR = findEntry(r.id);
-      if (!liveR) continue;
-      const failReason = failedReasons.get(liveR.file);
-      if (failReason) {
-        liveR.status = 'error';
-        liveR.progress = 0;
-        liveR.errorText = failReason;
-      } else {
-        const normName = normalizeRasterBasename(liveR.file.name);
-        liveR.status = 'done';
-        liveR.progress = 100;
-        liveR.errorText =
-          hasExplicitBindings && !boundNames.has(normName)
-            ? '未被当前图纸引用（服务端已忽略）'
-            : null;
+      for (const r of activeRasters) {
+        const liveR = findEntry(r.id);
+        if (!liveR) {
+          pendingTargetCadIdsByRasterId.delete(r.id);
+          continue;
+        }
+        const failReason = failedReasonsByFile.get(liveR.file);
+        if (failReason) {
+          rasterFailedReasonById.set(liveR.id, failReason);
+        } else if (updatedDetail) {
+          rasterAttachedCadCountById.set(
+            liveR.id,
+            (rasterAttachedCadCountById.get(liveR.id) ?? 0) + 1,
+          );
+          const prevBinding = rasterExplicitBindingById.get(liveR.id) ?? {
+            allExplicit: true,
+            boundBasenames: new Set<string>(),
+          };
+          prevBinding.allExplicit = prevBinding.allExplicit && detailHasExplicitBindings;
+          for (const bn of detailBoundNames) {
+            prevBinding.boundBasenames.add(bn);
+          }
+          rasterExplicitBindingById.set(liveR.id, prevBinding);
+        }
+
+        const targets = pendingTargetCadIdsByRasterId.get(liveR.id);
+        targets?.delete(nextCad.id);
+        if (!targets || targets.size === 0) {
+          finalizePendingRasterEntry(liveR);
+        } else {
+          // Still waiting on another in-flight CAD in the queue
+          liveR.status = 'queued';
+          liveR.progress = 0;
+          bumpPendingAttachmentVersion();
+        }
       }
     }
   } finally {
-    for (const r of rasterEntries) {
-      if (entryControllers.get(r.id) === controller) {
-        entryControllers.delete(r.id);
-      }
-    }
+    isPumpingCompanionAttachments = false;
   }
 }
 
@@ -699,7 +896,19 @@ async function appendFiles(files: File[]): Promise<void> {
     // Snapshot any previously queued (unconsumed) rasters BEFORE appending if we have new valid CADs
     const priorQueuedRasters =
       newValidCadEntries.length > 0
-        ? queue.value.filter((item) => item.kind === 'raster' && item.status === 'queued')
+        ? queue.value.filter(
+            (item) =>
+              item.kind === 'raster' &&
+              item.status === 'queued' &&
+              !pendingTargetCadIdsByRasterId.has(item.id),
+          )
+        : [];
+
+    const existingActiveOrDoneCads =
+      newValidCadEntries.length === 0
+        ? queue.value.filter(
+            (item) => item.kind === 'cad' && item.status !== 'invalid' && item.status !== 'error',
+          )
         : [];
 
     queue.value = [...queue.value, ...nextEntries];
@@ -727,10 +936,15 @@ async function appendFiles(files: File[]): Promise<void> {
       pumpUploadQueue(gen);
     } else if (
       newValidRasterEntries.length > 0 &&
-      doneCadEntries.value.length > 0 &&
+      existingActiveOrDoneCads.length > 0 &&
       props.uploadCompanionImages
     ) {
-      void attachCompanionRastersToStagedCads(newValidRasterEntries, gen);
+      const targetCadIds = existingActiveOrDoneCads.map((c) => c.id);
+      for (const r of newValidRasterEntries) {
+        pendingTargetCadIdsByRasterId.set(r.id, new Set(targetCadIds));
+      }
+      bumpPendingAttachmentVersion();
+      void pumpCompanionAttachments(gen);
     }
   } finally {
     if (gen === dialogSessionGen) {
@@ -793,6 +1007,13 @@ function removeEntry(id: string): void {
   }
 
   const remaining = queue.value.filter((item) => item.id !== id);
+  if (removed.kind === 'raster') {
+    pendingTargetCadIdsByRasterId.delete(id);
+    rasterAttachedCadCountById.delete(id);
+    rasterExplicitBindingById.delete(id);
+    rasterFailedReasonById.delete(id);
+    bumpPendingAttachmentVersion();
+  }
   if (removed.kind === 'raster' && removed.status === 'queued') {
     const removedNorm = normalizeRasterBasename(removed.file.name);
     const nextCandidate = remaining.find(
@@ -809,6 +1030,10 @@ function removeEntry(id: string): void {
     }
   }
   queue.value = remaining;
+
+  if (removed.kind === 'cad') {
+    dropCadFromPendingRasters(id);
+  }
 
   const tracker = batchTrackers.get(removed.batchId);
   if (tracker) {
@@ -835,7 +1060,10 @@ function handleConfirmUpload(): void {
     detail: entry.detail as DrawingDetailDto,
     thumbnailDataUrl: entry.thumbnailDataUrl,
   }));
-  stagedDocIds.clear();
+  for (const outcome of outcomes) {
+    stagedDocIds.delete(outcome.detail.docId);
+  }
+  retryPendingRollbacks();
   dialogSessionGen += 1;
   pendingCadWorkIds.length = 0;
   for (const controller of entryControllers.values()) {
@@ -843,6 +1071,7 @@ function handleConfirmUpload(): void {
   }
   entryControllers.clear();
   batchTrackers.clear();
+  clearPendingCompanionAttachmentState();
   queue.value = [];
   isDragging.value = false;
   pendingInspectCount.value = 0;

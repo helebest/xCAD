@@ -314,4 +314,63 @@ describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
 
     client.dispose();
   });
+
+  it('preserves created docId on mid-flight fetch cancellation and isolates rollback deleter credentials across setAuthToken', async () => {
+    let resolveServerPost!: (res: Response) => void;
+    const deleteHeaders: Array<string | undefined> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (init?.method === 'DELETE' && url.includes('/api/v1/drawings/')) {
+        const hdrs = (init.headers ?? {}) as Record<string, string>;
+        deleteHeaders.push(hdrs['Authorization']);
+        return new Response(null, { status: 204 });
+      }
+      return new Promise<Response>((res) => {
+        resolveServerPost = res;
+      });
+    };
+
+    const client = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'tenant-a-token',
+      fetchImpl,
+    });
+    const rollbackTenantA = client.createDrawingRollbackDeleter();
+
+    // 1. Mid-flight abort on fetch path still returns 201 DrawingDetailDto so caller can DELETE docId
+    const ac201 = new AbortController();
+    const pending201 = client.uploadDrawingWithAssets(new Blob(['0\nEOF\n']), 'late-fetch.dxf', [], {
+      signal: ac201.signal,
+    });
+    ac201.abort();
+    resolveServerPost(
+      new Response(JSON.stringify(makeDetail('doc-fetch-late-201')), {
+        status: 201,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    const lateDetail = await pending201;
+    expect(lateDetail.docId).toBe('doc-fetch-late-201');
+
+    // Switch client credentials to Tenant B -> rollback deleter MUST still use Tenant A's token!
+    client.setAuthToken('tenant-b-token');
+    await rollbackTenantA(lateDetail.docId);
+    expect(deleteHeaders).toEqual(['Bearer tenant-a-token']);
+
+    // 2. Mid-flight abort on fetch path when server returns 400 (nothing persisted) rejects AbortError
+    const ac400 = new AbortController();
+    const pending400 = client.uploadDrawingWithAssets(new Blob(['bad']), 'bad.dxf', [], {
+      signal: ac400.signal,
+    });
+    ac400.abort();
+    resolveServerPost(
+      new Response(JSON.stringify({ message: 'invalid dxf' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+    await expect(pending400).rejects.toMatchObject({ name: 'AbortError' });
+
+    client.dispose();
+  });
 });
