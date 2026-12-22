@@ -899,6 +899,24 @@ describe('App.vue PR 1 Stitch Measurement Integration & 4 Exit Paths', () => {
     expect(flippedPos.placement).toBe('below');
     expect(flippedPos.topPx).toBeGreaterThanOrEqual(60 + 22 + 8);
 
+    // Short 1000x240 viewport: centered callout (y=120, card 98..142) flips below to >=150 without clamping back over card
+    store.setCalloutOffset('doc:m', rec.id, [0, 0]);
+    const shortCam = new CadCamera();
+    shortCam.setViewport(1000, 240, 1);
+    shortCam.fitExtents([0, 0, 100, 100]);
+    const shortViewportItem = store.evaluateAll('doc:m', { insUnits: 4, measurement: 1 })[0]!;
+    const shortPos = computeMeasureSelectionCapsulePosition({
+      camera: shortCam,
+      canvasRect: { left: 0, top: 0, width: 1000, height: 240 },
+      item: shortViewportItem,
+      viewportWidth: 1000,
+      viewportHeight: 240,
+      topbarOffsetPx: 60,
+      measuredCardHeightPx: 44,
+    });
+    expect(shortPos.placement).toBe('below');
+    expect(shortPos.topPx).toBeGreaterThanOrEqual(150);
+
     const capsuleWrap = mount(MeasureSelectionCapsule, {
       props: {
         open: true,

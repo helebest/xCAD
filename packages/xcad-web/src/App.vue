@@ -1992,6 +1992,7 @@ const measureSelectionCapsule = computed<{
     activeView.value !== 'workbench' ||
     !hasActiveDrawing.value ||
     !measureSelectionCapsuleActive.value ||
+    selectedMarkupId.value !== null ||
     !item ||
     twoPointCalActive.value ||
     twoPointPopoverAnchorWorld.value !== null ||
@@ -2720,6 +2721,7 @@ function handleSelectionCapsuleDetail(item: AnnotationItem): void {
       assignee: matchesAssignee ? f.assignee : '',
     };
   }
+  measureSelectionCapsuleActive.value = false;
   selectedMarkupId.value = item.annotationId;
   markupManager.select(item.annotationId);
   markupLedgerPreferredOpen.value = true;
@@ -3858,6 +3860,7 @@ async function handleFocusAnnotation(item: AnnotationItem): Promise<void> {
       return;
     }
   }
+  measureSelectionCapsuleActive.value = false;
   selectedMarkupId.value = item.annotationId;
   markupManager.select(item.annotationId);
   markupVersion.value += 1;
@@ -9653,16 +9656,16 @@ function handleWindowKeyDown(ev: KeyboardEvent): void {
       exitMarkupMode();
       return;
     }
-    if (selectedMeasureId.value || measureSelectionCapsuleActive.value) {
-      selectedMeasureId.value = null;
-      measureSelectionCapsuleActive.value = false;
-      return;
-    }
     if (activeTool.value === 'zoom-window') {
       activeTool.value = 'pan';
       windowZoomRect.value = null;
       viewer?.setTool('pan');
       blurExitedRailFocus('zoom-window');
+      return;
+    }
+    if (measureSelectionCapsuleActive.value) {
+      selectedMeasureId.value = null;
+      measureSelectionCapsuleActive.value = false;
       return;
     }
     if (markupListOpen.value) {

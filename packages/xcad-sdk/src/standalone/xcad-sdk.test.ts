@@ -1003,6 +1003,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1081,6 +1082,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1223,6 +1225,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1374,6 +1377,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1487,6 +1491,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1611,6 +1616,7 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     const sdk = new XCadSDK({
       container: container as unknown as HTMLElement,
       disableWorker: true,
+      allowAnnotationModify: true,
     });
     await sdk.render(modelBuf.slice(0));
 
@@ -1766,10 +1772,71 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     expect(getCardRects()).toHaveLength(0);
     expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
 
-    // Clicking empty canvas clears selection; destroy() mid-drag removes window listeners cleanly
+    // Escape mid-drag stops active drag listeners & keeps trailing click suppressed; Delete mid-gesture with coordinate tool active also suppresses trailing click
     stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'measures')[0]!.click();
     canvasEl.dispatch('click', { clientX: 120, clientY: 220, detail: 1 });
     canvasEl.dispatch('click', { clientX: 280, clientY: 220, detail: 1 });
+    expect(getCardRects()).toHaveLength(1);
+    const coordTile = stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'coordinate')[0]!;
+    coordTile.click();
+    const cMid = getCardRects()[0]!;
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 21, clientX: cMid.x + 8, clientY: cMid.y + 8 });
+    expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(1);
+    doc.dispatch('keydown', { key: 'Escape', repeat: false, target: stage, preventDefault: () => {} });
+    expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(0);
+    doc.defaultView.dispatch('pointermove', { pointerId: 21, clientX: cMid.x + 80, clientY: cMid.y + 40 });
+    expect(getCardRects()[0]!.x).toBe(cMid.x);
+    doc.defaultView.dispatch('pointerup', { pointerId: 21 });
+    canvasEl.dispatch('click', { clientX: cMid.x + 8, clientY: cMid.y + 8, detail: 1 });
+    expect(getCardRects()).toHaveLength(1);
+
+    // Delete mid-gesture while coordinate tool active suppresses trailing click so no stray coordinate is added
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 22, clientX: cMid.x + 8, clientY: cMid.y + 8 });
+    doc.dispatch('keydown', { key: 'Delete', repeat: false, target: stage, preventDefault: () => {} });
+    expect(getCardRects()).toHaveLength(0);
+    doc.defaultView.dispatch('pointerup', { pointerId: 22 });
+    canvasEl.dispatch('click', { clientX: cMid.x + 8, clientY: cMid.y + 8, detail: 1 });
+    expect(getCardRects()).toHaveLength(0);
+
+    // Programmatic sdk.annotations.select(id) clears measurement selection so Delete removes ONLY the annotation
+    const lenTileAgain = stage.queryAll((el) => el.getAttribute('data-xcad-measure-tool') === 'length')[0]!;
+    lenTileAgain.click();
+    canvasEl.dispatch('click', { clientX: 120, clientY: 220, detail: 1 });
+    canvasEl.dispatch('click', { clientX: 280, clientY: 220, detail: 1 });
+    expect(getCardRects()).toHaveLength(1);
+    const cardBeforeAnn = getCardRects()[0]!;
+    canvasEl.dispatch('pointerdown', { button: 0, pointerId: 23, clientX: cardBeforeAnn.x + 8, clientY: cardBeforeAnn.y + 8 });
+    doc.defaultView.dispatch('pointerup', { pointerId: 23 });
+    canvasEl.dispatch('click', { clientX: cardBeforeAnn.x + 8, clientY: cardBeforeAnn.y + 8, detail: 1 });
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(1);
+
+    sdk.annotations.show([
+      {
+        localId: 'ann-1',
+        kind: 'line',
+        params: [100, 100, 200, 200],
+        colorHex: '#ef4444',
+        strokeWidthPx: 2,
+      },
+    ]);
+    stage.queryAll((el) => el.getAttribute('data-xcad-cmd') === 'pan')[0]!.click();
+    sdk.annotations.select('ann-1');
+    expect(stage.queryAll((el) => el.getAttribute('data-xcad-measure-capsule') === '1')).toHaveLength(0);
+    let prevented = false;
+    doc.dispatch('keydown', {
+      key: 'Delete',
+      repeat: false,
+      target: stage,
+      get defaultPrevented() {
+        return prevented;
+      },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    expect(sdk.annotations.data).toHaveLength(0);
+    expect(getCardRects()).toHaveLength(1);
+
     const c3 = getCardRects()[0]!;
     canvasEl.dispatch('pointerdown', { button: 0, pointerId: 14, clientX: c3.x + 8, clientY: c3.y + 8 });
     expect(doc.defaultView.listeners.get('pointermove')?.size ?? 0).toBe(1);

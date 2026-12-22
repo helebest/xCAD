@@ -476,7 +476,14 @@ export class XCadSDK {
     for (const [t, f, c] of tailEvs) canvasEl.addEventListener(t, f, c ? { capture: true } : undefined);
     this._canvasEvs = [...cardEvs, ...tailEvs];
     this._handleKeyDown = (ev) => {
-      if (this._disposed || ev.repeat || !hasSdkKeyboardOwnership(stageEl, ev.target)) return;
+      if (
+        this._disposed ||
+        ev.defaultPrevented ||
+        ev.repeat ||
+        !hasSdkKeyboardOwnership(stageEl, ev.target)
+      ) {
+        return;
+      }
       if (isEditableTarget(ev.target) || isEditableTarget((doc as { activeElement?: EventTarget | null }).activeElement)) {
         return;
       }
@@ -1000,11 +1007,11 @@ export class XCadSDK {
   }
 
   private _clearMeasureSelection(redraw = true): void {
+    this._stopMeasureDrag();
     this._selectedMeasureId = null;
-    this._suppressMeasureClick = false;
     this._measureCapsuleEl?.remove();
     this._measureCapsuleEl = null;
-    if (!this._measureDrag && this._canvasEl.style.cursor) this._canvasEl.style.cursor = '';
+    if (this._canvasEl.style.cursor) this._canvasEl.style.cursor = '';
     if (redraw && !this._disposed) this._redrawOverlay();
   }
 
@@ -1012,7 +1019,6 @@ export class XCadSDK {
     if (!this._selectedMeasureId) return;
     const idx = this._measureShapes.findIndex((s) => s.id === this._selectedMeasureId);
     if (idx >= 0) this._measureShapes.splice(idx, 1);
-    this._stopMeasureDrag();
     this._clearMeasureSelection();
   }
 
@@ -1162,6 +1168,9 @@ export class XCadSDK {
 
   private _redrawOverlay(): void {
     if (this._disposed) return;
+    if (this._selectedMeasureId && this._annEngine?.getSelectedId()) {
+      this._clearMeasureSelection(false);
+    }
     const ctx = this._overlayEl.getContext?.('2d');
     if (!ctx) return;
     const width = Math.max(1, Math.round(this._canvasEl.clientWidth || this._canvasEl.width || 1));

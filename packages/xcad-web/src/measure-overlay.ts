@@ -170,15 +170,26 @@ export function computeMeasureSelectionCapsulePosition(
   const capsuleH = 34;
   const gapPx = 8;
   const minTop = Math.round(topbarOffsetPx) + 8;
-  const maxTop = Math.max(minTop, vh - 112);
+  const safeBottomMaxTop = Math.max(minTop, vh - 112);
+  const viewportMaxTop = Math.max(minTop, vh - capsuleH - 8);
+  const aboveTop = Math.round(calloutCenterY - halfCardH - capsuleH - gapPx);
+  const belowTop = Math.round(calloutCenterY + halfCardH + gapPx);
 
   let placement: 'above' | 'below' = 'above';
-  let topPx = Math.round(calloutCenterY - halfCardH - capsuleH - gapPx);
-  if (topPx < minTop) {
+  let topPx = aboveTop;
+  if (aboveTop >= minTop) {
+    const maxNonOverlappingAbove = Math.max(
+      minTop,
+      Math.min(safeBottomMaxTop, Math.round(calloutCenterY - halfCardH - capsuleH - 4)),
+    );
+    topPx = Math.min(aboveTop, maxNonOverlappingAbove);
+  } else if (belowTop <= viewportMaxTop) {
     placement = 'below';
-    topPx = Math.round(calloutCenterY + halfCardH + gapPx);
+    topPx = belowTop;
+  } else {
+    placement = 'below';
+    topPx = viewportMaxTop;
   }
-  topPx = Math.max(minTop, Math.min(maxTop, topPx));
   return { leftPx, topPx, placement };
 }
 
