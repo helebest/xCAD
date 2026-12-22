@@ -221,13 +221,13 @@ export class XCadSdkHud {
     this._onKeyDown = (ev) => {
       if (ev.key !== 'Escape' || !isStageActiveForDoc(this._stageEl, ev.target)) return;
       if (this._activeMeasureTool !== null) {
-        this.setActiveMeasureTool(null);
+        this._setActiveMeasureTool(null);
       } else if (this._windowZoomActive) {
         this._windowZoomActive = false;
         this._config._callbacks._onPan();
         this._syncActiveStates();
       } else if (this._activePopover !== null) {
-        this.closePopover();
+        this._closePopover();
       }
     };
     this._doc.addEventListener('keydown', this._onKeyDown);
@@ -383,10 +383,10 @@ export class XCadSdkHud {
     );
     pushIfVisible(viewportBtns, 'viewport', 'fit', 'fit', s.fit, () => cb._onFit());
     pushIfVisible(viewportBtns, 'viewport', 'zoomWindow', 'zoomWindow', s.zoomWindow, () => {
-      if (this._activeMeasureTool !== null) this.setActiveMeasureTool(null);
-      if (this._activeAnnotationTool !== null) this.setActiveAnnotationTool(null);
+      if (this._activeMeasureTool !== null) this._setActiveMeasureTool(null);
+      if (this._activeAnnotationTool !== null) this._setActiveAnnotationTool(null);
       if (this._activePopover === 'measures' || this._activePopover === 'annotations') {
-        this.closePopover();
+        this._closePopover();
       }
       this._windowZoomActive = cb._onToggleWindowZoom();
       this._syncActiveStates();
@@ -525,7 +525,7 @@ export class XCadSdkHud {
     this._clearMeasureState(true);
     this._clearAnnTool();
     if (this._activePopover === 'measures' || this._activePopover === 'annotations') {
-      this.closePopover();
+      this._closePopover();
     }
     this._config._callbacks._onPan();
     this._syncActiveStates();
@@ -533,7 +533,7 @@ export class XCadSdkHud {
 
   private _toggleLeftToolPopover(target: 'measures' | 'annotations'): void {
     if (this._activePopover === target) {
-      this.closePopover();
+      this._closePopover();
       return;
     }
     if (this._windowZoomActive) {
@@ -556,7 +556,7 @@ export class XCadSdkHud {
   }
 
   /** Aligns left companion popovers and 3rd-column stamp picker top-edge collinearly with left rail. */
-  updateRailAlignment(): void {
+  _updateRailAlignment(): void {
     let topPx = 16;
     if (this._railEl) {
       const stageRect = this._stageEl.getBoundingClientRect?.();
@@ -583,7 +583,7 @@ export class XCadSdkHud {
     }
   }
 
-  setAnnotationStageHint(hintKey: string | null): void {
+  _setAnnotationStageHint(hintKey: string | null): void {
     if (this._annotationHintKey === hintKey) return;
     this._annotationHintKey = hintKey;
     if (this._activePopover === 'annotations') {
@@ -631,7 +631,7 @@ export class XCadSdkHud {
     );
     this._stageEl.appendChild(popover);
     this._stampPopoverEl = popover;
-    this.updateRailAlignment();
+    this._updateRailAlignment();
   }
 
   private _refreshIfOpen(kind: Exclude<PopoverKind, null>): void {
@@ -639,7 +639,7 @@ export class XCadSdkHud {
     else this._syncActiveStates();
   }
 
-  setSceneData(layers: XCadLayerInfo[], layouts: XCadLayoutInfo[]): void {
+  _setSceneData(layers: XCadLayerInfo[], layouts: XCadLayoutInfo[]): void {
     this._layers = layers;
     this._layouts = layouts;
     if (this._activePopover === 'layer' || this._activePopover === 'layout') {
@@ -647,7 +647,7 @@ export class XCadSdkHud {
     }
   }
 
-  resetSceneState(): void {
+  _resetSceneState(): void {
     this._sceneGen += 1;
     this._searchQuery = '';
     this._layerFilterQuery = '';
@@ -670,12 +670,12 @@ export class XCadSdkHud {
     }
   }
 
-  setWindowZoomActive(active: boolean): void {
+  _setWindowZoomActive(active: boolean): void {
     this._windowZoomActive = active;
     this._syncActiveStates();
   }
 
-  syncAnnotationTool(kind: MarkupKind | null): void {
+  _syncAnnotationTool(kind: MarkupKind | null): void {
     if (this._activeAnnotationTool === kind) return;
     this._activeAnnotationTool = kind;
     if (kind !== 'stamp') this._selectedStampId = null;
@@ -690,7 +690,7 @@ export class XCadSdkHud {
     }
   }
 
-  setActiveAnnotationTool(kind: MarkupKind | null): void {
+  _setActiveAnnotationTool(kind: MarkupKind | null): void {
     this._activeAnnotationTool = kind;
     if (kind !== 'stamp') this._selectedStampId = null;
     if (kind !== null) {
@@ -701,7 +701,7 @@ export class XCadSdkHud {
     this._refreshIfOpen('annotations');
   }
 
-  setActiveMeasureTool(tool: XCadMeasureToolKind | null): void {
+  _setActiveMeasureTool(tool: XCadMeasureToolKind | null): void {
     this._activeMeasureTool = tool;
     this._measureArcStep = 0;
     if (tool !== 'setProportion') this._scaleDrawerOpen = false;
@@ -713,7 +713,7 @@ export class XCadSdkHud {
     this._refreshIfOpen('measures');
   }
 
-  setMeasureArcStep(pickedCount: number): void {
+  _setMeasureArcStep(pickedCount: number): void {
     const next = Math.max(0, Math.min(2, Math.round(pickedCount)));
     if (this._measureArcStep === next) return;
     this._measureArcStep = next;
@@ -735,14 +735,14 @@ export class XCadSdkHud {
 
   private _togglePopover(target: Exclude<PopoverKind, null>): void {
     if (this._activePopover === target) {
-      this.closePopover();
+      this._closePopover();
       return;
     }
     this._activePopover = target;
     this._renderPopover(target);
   }
 
-  closePopover(): void {
+  _closePopover(): void {
     this._activePopover = null;
     this._popoverEl?.remove();
     this._popoverEl = null;
@@ -823,7 +823,7 @@ export class XCadSdkHud {
       `xcad-sdk-popover ${POPOVER_MODIFIER_CLASS[kind]}`,
       { 'data-xcad-popover': kind },
     );
-    const close = () => this.closePopover();
+    const close = () => this._closePopover();
     const radioGroup = (label?: string) => ({
       role: 'radiogroup',
       ...(label ? { 'aria-label': label } : {}),
@@ -862,7 +862,7 @@ export class XCadSdkHud {
                 this._renderPopover('measures');
               } else {
                 this._scaleDrawerOpen = false;
-                this.setActiveMeasureTool(this._activeMeasureTool === toolId ? null : toolId);
+                this._setActiveMeasureTool(this._activeMeasureTool === toolId ? null : toolId);
               }
             },
           ),
@@ -947,11 +947,11 @@ export class XCadSdkHud {
                   else this._closeStampPopover();
                 } else {
                   this._stampPickerOpen = true;
-                  this.setActiveAnnotationTool('stamp');
+                  this._setActiveAnnotationTool('stamp');
                 }
               } else {
                 this._closeStampPopover();
-                this.setActiveAnnotationTool(this._activeAnnotationTool === toolId ? null : toolId);
+                this._setActiveAnnotationTool(this._activeAnnotationTool === toolId ? null : toolId);
               }
             },
           ),
@@ -1271,7 +1271,7 @@ export class XCadSdkHud {
 
     this._stageEl.appendChild(popover);
     this._popoverEl = popover;
-    if (!isRightPanel) this.updateRailAlignment();
+    if (!isRightPanel) this._updateRailAlignment();
     if (kind === 'annotations' && this._activeAnnotationTool === 'stamp' && this._stampPickerOpen) {
       this._renderStampPopover();
     } else {
@@ -1284,7 +1284,7 @@ export class XCadSdkHud {
     if (this._disposed) return;
     this._disposed = true;
     this._doc.removeEventListener('keydown', this._onKeyDown);
-    this.closePopover();
+    this._closePopover();
     this._railEl?.remove();
     this._topRightEl?.remove();
     this._railEl = null;

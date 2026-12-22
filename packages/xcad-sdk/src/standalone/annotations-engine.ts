@@ -682,7 +682,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _clearSelection(): void {
     this._selectedId = null;
     this._gripDrag = null;
-    this._popovers.hideCapsule();
+    this._popovers._hideCapsule();
   }
 
   private _clearDraft(): void {
@@ -702,7 +702,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._pendingStampConfirm = null;
     this._pendingStampAwaitsHostHook = false;
     this._inlineDraft = null;
-    this._popovers.closeCard();
+    this._popovers._closeCard();
     this._emitHint(null);
   }
 
@@ -809,7 +809,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (this._gripDrag?._id === removed.localId) this._gripDrag = null;
     if (this._selectedId === removed.localId) {
       this._selectedId = null;
-      this._popovers.hideCapsule();
+      this._popovers._hideCapsule();
     }
     this._redraw();
     return true;
@@ -844,7 +844,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (typeof color === 'string' && color.trim()) {
       this._activeColor = color.trim();
       if (this._inlineDraft) {
-        this._popovers.updateInlineEditorStyle({
+        this._popovers._updateInlineEditorStyle({
           colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
         });
       }
@@ -882,7 +882,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     this._reviewOptionsExplicit = true;
     if (this._inlineDraft?._kind === 'rev-cloud-leader') {
       this._inlineDraft._border = style;
-      const box = this._popovers.updateInlineEditorStyle({ borderStyle: style });
+      const box = this._popovers._updateInlineEditorStyle({ borderStyle: style });
       if (box && this._inlineDraft._pts) {
         this._inlineDraft._params = this._buildParams('rev-cloud-leader', this._inlineDraft._pts, {
           regionShape: this._inlineDraft._shape ?? this._reviewShape,
@@ -953,7 +953,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
 
   onThemeChanged(): void {
     if (this._inlineDraft) {
-      this._popovers.updateInlineEditorStyle({
+      this._popovers._updateInlineEditorStyle({
         colorHex: resolveColorHex(this._activeColor, this._deps._getThemeMode?.()),
       });
     }
@@ -965,12 +965,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._inlineDraft._anchor[0],
         this._inlineDraft._anchor[1],
       );
-      this._popovers.updateInlineEditorStyle({ anchorPx: [screen.x, screen.y] });
+      this._popovers._updateInlineEditorStyle({ anchorPx: [screen.x, screen.y] });
     }
     if (!this._selectedId) return;
     const env = this._byId.get(this._selectedId);
     if (env && this._isInActiveScene(env)) this._positionSelectionCapsule(env);
-    else this._popovers.hideCapsule();
+    else this._popovers._hideCapsule();
   }
 
   private _mintLocalId(): string {
@@ -1063,7 +1063,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     if (this._gripDrag?._id === id) this._gripDrag = null;
     if (this._selectedId === id) {
       this._selectedId = null;
-      this._popovers.hideCapsule();
+      this._popovers._hideCapsule();
     }
     this._redraw();
     this._deps._onAnnotationChange({ action: 'delete', data: snapshot });
@@ -1502,12 +1502,12 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
   private _onKeyDown(ev: KeyboardEvent): void {
     if (this._disposed || !isStageActiveForDoc(this._deps._stageEl, ev.target)) return;
     if (ev.key === 'Escape') {
-      if (this._popovers.hasOpenLightbox()) {
-        this._popovers.closeLightbox();
+      if (this._popovers._hasOpenLightbox()) {
+        this._popovers._closeLightbox();
         return;
       }
-      if (this._popovers.hasOpenCard()) {
-        if (!this._popovers.cancelOpenCard()) {
+      if (this._popovers._hasOpenCard()) {
+        if (!this._popovers._cancelOpenCard()) {
           this._cancelPendingFlows();
           this._redraw();
         }
@@ -1561,7 +1561,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const cleanup = () => {
       if (this._pendingTextConfirm === confirm) this._pendingTextConfirm = null;
       this._inlineDraft = null;
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     const confirm = (text: string) => {
       if (settled || this._isFlowStale(gen)) return;
@@ -1607,7 +1607,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const isLeader = kind === 'leader-arrow' || kind === 'leader-ortho';
     this._inlineDraft = { _kind: kind, _params: [...curParams], _anchor: worldPos };
     this._emitHint(isLeader ? 'leader-arrow:stage3' : 'text:editing');
-    this._popovers.openInlineTextEditor({
+    this._popovers._openInlineTextEditor({
       kind: isLeader ? 'leader' : 'text',
       anchorPx: screenPos,
       align: isLeader
@@ -1658,7 +1658,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const cleanup = () => {
       if (this._pendingReviewConfirm === confirm) this._pendingReviewConfirm = null;
       this._inlineDraft = null;
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     const confirm = (text: string) => {
       if (settled || this._isFlowStale(gen)) return;
@@ -1730,7 +1730,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       _anchor: worldPos,
     };
     this._emitHint('rev-cloud-leader:stage3');
-    const initialBox = this._popovers.openInlineTextEditor({
+    const initialBox = this._popovers._openInlineTextEditor({
       kind: 'review',
       anchorPx: screenPos,
       align: 'center',
@@ -1762,7 +1762,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
         this._pendingStampConfirm = null;
         this._pendingStampAwaitsHostHook = false;
       }
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     const confirm = (data: XCadStampData) => {
       if (settled || this._isFlowStale(gen)) return;
@@ -1809,7 +1809,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       confirm(this._selectedStamp);
       return;
     }
-    this._popovers.openStampPicker({
+    this._popovers._openStampPicker({
       anchorPx: screenPos,
       catalog: this.stampHooks.catalog ?? DEFAULT_SDK_STAMP_CATALOG,
       onPick: confirm,
@@ -1837,7 +1837,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const cancel = () => {
       if (settled || this._isFlowStale(gen)) return;
       settled = true;
-      this._popovers.closeCard();
+      this._popovers._closeCard();
     };
     if (typeof this.photoPinHooks.onSelectPhotos === 'function') {
       this.photoPinHooks.onSelectPhotos({
@@ -1849,7 +1849,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       });
       return;
     }
-    this._popovers.openPhotoPinPicker({
+    this._popovers._openPhotoPinPicker({
       anchorPx: screenPos,
       onConfirm: confirm,
       onCancel: cancel,
@@ -1865,7 +1865,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
       }
       const attachments = resolveEnvelopePhotos(env);
       if (attachments.length > 0) {
-        this._popovers.openPhotoLightbox(attachments, 0, env.content.text ?? '');
+        this._popovers._openPhotoLightbox(attachments, 0, env.content.text ?? '');
         return;
       }
     }
@@ -1878,7 +1878,7 @@ export class XCadAnnotationsEngine implements XCadAnnotationsController {
     const kind = resolveEnvelopeKind(env);
     const [x0, , x1, y1] = computeParamsBbox(env.content.params, kind);
     const topCenter = this._deps._viewer.wcsToScreen((x0 + x1) * 0.5, y1);
-    this._popovers.showSelectionCapsule({
+    this._popovers._showSelectionCapsule({
       anchorPx: [topCenter.x, topCenter.y],
       showInspect:
         kind === 'photo-pin' || Boolean(env.content.text) || Boolean(env.content.stampTitle),

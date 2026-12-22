@@ -301,7 +301,7 @@ export class XCadSDK {
         this.emit('zoom', { zoom });
       },
       onToolChange: (tool) => {
-        if (!this._disposed) this._hud?.setWindowZoomActive(tool === 'zoom-window');
+        if (!this._disposed) this._hud?._setWindowZoomActive(tool === 'zoom-window');
       },
     });
     this._viewer = viewer;
@@ -327,9 +327,9 @@ export class XCadSDK {
           this._measurePoints = [];
           this._measureCursor = null;
         }
-        this._hud?.syncAnnotationTool(kind);
+        this._hud?._syncAnnotationTool(kind);
       },
-      _onStageHintChange: (hintKey) => this._hud?.setAnnotationStageHint(hintKey),
+      _onStageHintChange: (hintKey) => this._hud?._setAnnotationStageHint(hintKey),
     });
     this._annEngine = annEngine;
     this.annotations = annEngine;
@@ -414,13 +414,13 @@ export class XCadSDK {
             ...(found ? { name: found.name } : {}),
             status: visible,
           });
-          this._hud.setSceneData(this.layers, this._layouts);
+          this._hud._setSceneData(this.layers, this._layouts);
         },
         _onToggleAllLayers: (visible) => {
           if (this._disposed) return;
           viewer.setAllLayersVisibility(visible);
           this.emit('switchLayer', { all: true, status: visible });
-          this._hud.setSceneData(this.layers, this._layouts);
+          this._hud._setSceneData(this.layers, this._layouts);
         },
         _onSelectLayout: (layout) => {
           if (!this._disposed) {
@@ -512,7 +512,7 @@ export class XCadSDK {
     if (typeof ResizeObserver !== 'undefined') {
       this._resizeObserver = new ResizeObserver(() => {
         if (!this._disposed) {
-          this._hud.updateRailAlignment();
+          this._hud._updateRailAlignment();
           this._redrawOverlay();
         }
       });
@@ -596,7 +596,7 @@ export class XCadSDK {
     this._clearMeasureSelection(false);
     this._annEngine.setActiveTool(null);
     if (switchedFile) this._annEngine.clear();
-    this._hud.resetSceneState();
+    this._hud._resetSceneState();
 
     let resolvedSource: XCadRenderSource = source;
     let headers: Record<string, string> | undefined;
@@ -620,7 +620,7 @@ export class XCadSDK {
     const { layouts, activeLayout } = buildLayouts(summary);
     this._layouts = layouts;
     this._activeLayout = activeLayout;
-    this._hud.setSceneData(this.layers, layouts);
+    this._hud._setSceneData(this.layers, layouts);
     this._annEngine.onLayoutChanged();
     this._redrawOverlay();
   }
@@ -826,7 +826,7 @@ export class XCadSDK {
                   { x: cam.originX + p1Rte[0], y: cam.originY + p1Rte[1] },
                 ]
               : [pt];
-          this._hud.setMeasureArcStep(0);
+          this._hud._setMeasureArcStep(0);
           this._recordMeasure(
             'arc',
             arcLen,
@@ -848,7 +848,7 @@ export class XCadSDK {
       }
       this._measurePoints.push(pt);
       if (this._measurePoints.length < 3) {
-        this._hud.setMeasureArcStep(this._measurePoints.length);
+        this._hud._setMeasureArcStep(this._measurePoints.length);
         this._redrawOverlay();
       } else {
         const completedPts = [...this._measurePoints] as [
@@ -858,7 +858,7 @@ export class XCadSDK {
         ];
         this._measurePoints = [];
         this._measureCursor = null;
-        this._hud.setMeasureArcStep(0);
+        this._hud._setMeasureArcStep(0);
         const [p0, p1, p2] = completedPts;
         // Measure via viewer.measureDirectedArcFrom3PointsWorld so scaled paper viewports report true lengths.
         const measured = this._viewer.measureDirectedArcFrom3PointsWorld(p0, p1, p2);
