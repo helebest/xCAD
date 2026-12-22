@@ -468,7 +468,7 @@ function pumpUploadQueue(gen: number): void {
     activeUploadWorkers += 1;
     void processSingleCadEntry(nextId, gen).finally(() => {
       activeUploadWorkers = Math.max(0, activeUploadWorkers - 1);
-      pumpUploadQueue(gen);
+      pumpUploadQueue(dialogSessionGen);
     });
   }
 }
@@ -864,7 +864,7 @@ function handleConfirmUpload(): void {
     :close-disabled="false"
     closed-by="any"
     header-class="px-5 py-4"
-    class="w-[min(576px,calc(100vw-24px))] overflow-hidden"
+    class="w-[min(576px,calc(100vw-24px))] max-h-[calc(100dvh-28px)] overflow-hidden"
     data-testid="upload-drawing-dialog"
     @close="handleCancelDialog"
   >
@@ -872,7 +872,10 @@ function handleConfirmUpload(): void {
       <RiAddLine class="w-5 h-5 text-foreground shrink-0" aria-hidden="true" />
     </template>
 
-    <div class="p-5 flex flex-col gap-4">
+    <div
+      class="p-5 flex flex-col gap-4 overflow-y-auto min-h-0 flex-1 xcad-scroller"
+      data-testid="upload-dialog-body"
+    >
       <!-- Hidden file picker (matches server-supported CAD + companion raster formats) -->
       <input
         ref="fileInputRef"
@@ -1015,7 +1018,10 @@ function handleConfirmUpload(): void {
     </div>
 
     <!-- Modal footer -->
-    <div class="flex items-center justify-end gap-2.5 border-t border-border bg-surface-dim px-5 py-3.5">
+    <div
+      class="flex items-center justify-end gap-2.5 border-t border-border bg-surface-dim px-5 py-3.5 shrink-0"
+      data-testid="upload-dialog-footer"
+    >
       <Button
         variant="outline"
         size="md"

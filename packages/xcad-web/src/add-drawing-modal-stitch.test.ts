@@ -534,4 +534,101 @@ describe('Add Drawing Modal Stitch v2 (Dialog.vue + UploadDrawingDialog.vue)', (
       client.dispose();
     }
   });
+
+  it('P1 #2 regression: pumps new session queue to 100% after cancel during non-abortable thumbnail work and immediate reopen', async () => {
+    const pendingThumbResolvers: Array<(val: string | null) => void> = [];
+    const uploadFile = vi.fn(async (file: File) => makeDetail(pendingThumbResolvers.length + 40, file.name));
+    const generateThumbnail = vi.fn(
+      (_detail: DrawingDetailDto, _signal: AbortSignal) =>
+        new Promise<string | null>((res) => {
+          pendingThumbResolvers.push(res);
+        }),
+    );
+    const discardStagedDrawing = vi.fn(async () => {});
+
+    const wrapper = mount(UploadDrawingDialog, {
+      props: {
+        open: true,
+        uploadFile,
+        generateThumbnail,
+        discardStagedDrawing,
+      },
+    });
+
+    // Saturate MAX_CONCURRENT_UPLOADS (2) with 2 files stuck inside non-abortable thumbnail work
+    const f1 = new File(['0\nEOF\n'], 'old-1.dxf', { type: 'application/dxf' });
+    const f2 = new File(['0\nEOF\n'], 'old-2.dxf', { type: 'application/dxf' });
+    const fileInput = wrapper.get('[data-testid="upload-dialog-file-input"]');
+    Object.defineProperty(fileInput.element, 'files', { value: [f1, f2], configurable: true });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(generateThumbnail).toHaveBeenCalledTimes(2);
+    });
+
+    // Cancel and immediately reopen while both old workers are still occupying activeUploadWorkers
+    await wrapper.get('[data-testid="btn-cancel-upload"]').trigger('click');
+    await wrapper.setProps({ open: false });
+    await wrapper.setProps({ open: true });
+
+    // Drop a new file in the reopened session
+    const f3 = new File(['0\nEOF\n'], 'reopened-sheet.dxf', { type: 'application/dxf' });
+    Object.defineProperty(fileInput.element, 'files', { value: [f3], configurable: true });
+    await fileInput.trigger('change');
+
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('reopened-sheet.dxf');
+    });
+
+    // Release the 2 old workers -> MUST pump the new session's f3 instead of freezing at 0%!
+    pendingThumbResolvers[0]?.('data:image/png;base64,OLD1');
+    pendingThumbResolvers[1]?.('data:image/png;base64,OLD2');
+
+    await vi.waitFor(() => {
+      expect(uploadFile).toHaveBeenCalledTimes(3);
+      expect(generateThumbnail).toHaveBeenCalledTimes(3);
+    });
+    pendingThumbResolvers[2]?.('data:image/png;base64,NEW3');
+
+    await vi.waitFor(() => {
+      expect(wrapper.get('[data-testid="upload-file-queue"]').text()).toContain('解析完成');
+      expect(
+        (wrapper.get('[data-testid="btn-confirm-upload"]').element as HTMLButtonElement).disabled,
+      ).toBe(false);
+    });
+
+    wrapper.unmount();
+  });
+
+  it('P1 #3 regression: constrains modal height with scrollable body and shrink-0 header/footer without making closed dialog flex', async () => {
+    const uploadFile = vi.fn(async (file: File) => makeDetail(50, file.name));
+    const wrapper = mount(UploadDrawingDialog, {
+      props: {
+        open: false,
+        uploadFile,
+      },
+    });
+
+    const dialogEl = wrapper.get('[data-testid="upload-drawing-dialog"]');
+    // Closed dialog must NOT have open attribute or unconditional display:flex class
+    expect(dialogEl.attributes('open')).toBeUndefined();
+    expect(dialogEl.classes()).not.toContain('flex');
+    expect(dialogEl.classes()).toContain('max-h-[calc(100dvh-28px)]');
+
+    await wrapper.setProps({ open: true });
+    expect(dialogEl.attributes('open')).toBeDefined();
+
+    const headerEl = wrapper.get('#upload-drawing-dialog-title').element.parentElement?.parentElement;
+    expect(headerEl?.className).toContain('shrink-0');
+
+    const bodyEl = wrapper.get('[data-testid="upload-dialog-body"]');
+    expect(bodyEl.classes()).toContain('overflow-y-auto');
+    expect(bodyEl.classes()).toContain('min-h-0');
+    expect(bodyEl.classes()).toContain('flex-1');
+
+    const footerEl = wrapper.get('[data-testid="upload-dialog-footer"]');
+    expect(footerEl.classes()).toContain('shrink-0');
+
+    wrapper.unmount();
+  });
 });

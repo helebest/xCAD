@@ -151,7 +151,7 @@ onUnmounted(() => {
     @cancel="handleNativeCancel"
     @close="handleNativeClose"
   >
-    <div :class="cn('flex items-center justify-between px-4 py-3 border-b border-border', props.headerClass)">
+    <div :class="cn('flex items-center justify-between px-4 py-3 border-b border-border shrink-0', props.headerClass)">
       <div class="flex items-center gap-2 min-w-0">
         <slot name="title-icon" />
         <h1 :id="titleId" class="m-0 text-title font-medium text-foreground truncate">
@@ -172,7 +172,7 @@ onUnmounted(() => {
       </form>
     </div>
 
-    <div class="flex flex-col">
+    <div class="flex flex-col min-h-0 flex-1">
       <slot />
     </div>
   </dialog>
