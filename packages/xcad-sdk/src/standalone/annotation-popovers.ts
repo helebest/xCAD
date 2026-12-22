@@ -1,4 +1,5 @@
 import type { MarkupTextBorderStyle, StampPresetId } from '../markup/types.js';
+import { createDomEl } from './hud.js';
 import { createRemixIconSvg } from './icons.js';
 import type { XCadSdkStrings } from './i18n.js';
 import type { XCadAnnotationAttachment, XCadStampCatalogItem, XCadStampData } from './types.js';
@@ -14,23 +15,14 @@ export const DEFAULT_SDK_STAMP_CATALOG: readonly XCadStampCatalogItem[] = [
   { id: 'urgent', label: '核定', color: '#a855f7' },
 ] as const;
 
-function createEl<K extends keyof HTMLElementTagNameMap>(
+const createEl = <K extends keyof HTMLElementTagNameMap>(
   doc: Document,
   tag: K,
   className?: string,
   text?: string,
   attrs?: Record<string, string>,
-): HTMLElementTagNameMap[K] {
-  const node = doc.createElement(tag);
-  if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
-  if (attrs) {
-    for (const [key, val] of Object.entries(attrs)) {
-      node.setAttribute(key, val);
-    }
-  }
-  return node;
-}
+): HTMLElementTagNameMap[K] =>
+  createDomEl(doc, tag, className, attrs, text !== undefined ? [text] : undefined);
 
 function createButton(
   doc: Document,
@@ -47,21 +39,6 @@ function createButton(
 
 const clamp = (value: number, min: number, max: number): number =>
   Math.min(Math.max(min, value), Math.max(min, max));
-
-function clampPosition(
-  stageEl: HTMLElement,
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-): [number, number] {
-  const stageW = Math.max(width + 16, stageEl.clientWidth || 640);
-  const stageH = Math.max(height + 16, stageEl.clientHeight || 480);
-  return [
-    Math.round(clamp(x, 10, stageW - width - 10)),
-    Math.round(clamp(y, 10, stageH - height - 10)),
-  ];
-}
 
 function measureInlineTextMetrics(
   text: string,
@@ -258,13 +235,9 @@ function layoutInlineEditor(
   wrapEl.style.left = `${roundedLeft}px`;
   wrapEl.style.top = `${roundedTop}px`;
   wrapEl.style.transform =
-    align === 'center'
-      ? 'translate(-50%,-50%)'
-      : align === 'left'
-        ? 'translate(0,-50%)'
-        : align === 'right'
-          ? 'translate(-100%,-50%)'
-          : 'none';
+    align === 'top-left'
+      ? 'none'
+      : `translate(${align === 'center' ? '-50%' : align === 'right' ? '-100%' : '0'},-50%)`;
   return {
     widthPx: metrics.widthPx,
     heightPx: effHeightPx,
@@ -333,9 +306,10 @@ export class XCadAnnotationPopovers {
   }
 
   private _positionEl(node: HTMLElement, x: number, y: number, w: number, h: number): void {
-    const [left, top] = clampPosition(this._stageEl, x, y, w, h);
-    node.style.left = `${left}px`;
-    node.style.top = `${top}px`;
+    const stageW = Math.max(w + 16, this._stageEl.clientWidth || 640);
+    const stageH = Math.max(h + 16, this._stageEl.clientHeight || 480);
+    node.style.left = `${Math.round(clamp(x, 10, stageW - w - 10))}px`;
+    node.style.top = `${Math.round(clamp(y, 10, stageH - h - 10))}px`;
   }
 
   private _openCard(kind: string, anchor: [number, number], height: number, title: string): HTMLDivElement {
@@ -623,18 +597,17 @@ export class XCadAnnotationPopovers {
 
     if (attachments.length > 1) {
       const navRow = createEl(doc, 'div', 'xcad-sdk-ann-actions');
-      navRow.appendChild(
-        createButton(doc, 'xcad-sdk-btn', '‹', { 'data-xcad-lightbox-prev': '1' }, () => {
-          currentIdx = (currentIdx - 1 + attachments.length) % attachments.length;
-          renderCurrent();
-        }),
-      );
-      navRow.appendChild(
-        createButton(doc, 'xcad-sdk-btn', '›', { 'data-xcad-lightbox-next': '1' }, () => {
-          currentIdx = (currentIdx + 1) % attachments.length;
-          renderCurrent();
-        }),
-      );
+      for (const [sym, attr, delta] of [
+        ['‹', 'data-xcad-lightbox-prev', -1],
+        ['›', 'data-xcad-lightbox-next', 1],
+      ] as const) {
+        navRow.appendChild(
+          createButton(doc, 'xcad-sdk-btn', sym, { [attr]: '1' }, () => {
+            currentIdx = (currentIdx + delta + attachments.length) % attachments.length;
+            renderCurrent();
+          }),
+        );
+      }
       card.appendChild(navRow);
     }
 

@@ -62,9 +62,9 @@ export interface HudConfig {
   _callbacks: HudCallbacks;
 }
 
-type DomChild = Node | string | null | undefined;
+export type DomChild = Node | string | null | undefined;
 
-function createDomEl<K extends keyof HTMLElementTagNameMap>(
+export function createDomEl<K extends keyof HTMLElementTagNameMap>(
   doc: Document,
   tag: K,
   className?: string,
@@ -511,15 +511,19 @@ export class XCadSdkHud {
     }
   }
 
-  private _enterPanMode(): void {
-    this._windowZoomActive = false;
-    this._scaleDrawerOpen = false;
-    this._clearMeasureState(true);
+  private _clearAnnTool(): void {
     if (this._activeAnnotationTool !== null) {
       this._activeAnnotationTool = null;
       this._selectedStampId = null;
       this._config._callbacks._onSelectAnnotationTool(null);
     }
+  }
+
+  private _enterPanMode(): void {
+    this._windowZoomActive = false;
+    this._scaleDrawerOpen = false;
+    this._clearMeasureState(true);
+    this._clearAnnTool();
     if (this._activePopover === 'measures' || this._activePopover === 'annotations') {
       this.closePopover();
     }
@@ -536,14 +540,8 @@ export class XCadSdkHud {
       this._windowZoomActive = false;
       this._config._callbacks._onPan();
     }
-    if (target === 'measures' && this._activeAnnotationTool !== null) {
-      this._activeAnnotationTool = null;
-      this._selectedStampId = null;
-      this._config._callbacks._onSelectAnnotationTool(null);
-    }
-    if (target === 'annotations') {
-      this._clearMeasureState(true);
-    }
+    if (target === 'measures') this._clearAnnTool();
+    else this._clearMeasureState(true);
     this._activePopover = target;
     if (
       target === 'measures' &&
@@ -709,11 +707,7 @@ export class XCadSdkHud {
     if (tool !== 'setProportion') this._scaleDrawerOpen = false;
     if (tool !== null) {
       this._windowZoomActive = false;
-      if (this._activeAnnotationTool !== null) {
-        this._activeAnnotationTool = null;
-        this._selectedStampId = null;
-        this._config._callbacks._onSelectAnnotationTool(null);
-      }
+      this._clearAnnTool();
     }
     this._config._callbacks._onSelectMeasureTool(tool);
     this._refreshIfOpen('measures');
@@ -1171,10 +1165,11 @@ export class XCadSdkHud {
       });
       allCheckbox.type = 'checkbox';
       allCheckbox.checked = this._layers.length > 0 && this._layers.every((l) => l.status);
-      allCheckbox.addEventListener('change', () => {
-        cb._onToggleAllLayers(allCheckbox.checked);
+      const toggleAll = (v: boolean) => {
+        cb._onToggleAllLayers(v);
         this._renderPopover('layer');
-      });
+      };
+      allCheckbox.addEventListener('change', () => toggleAll(allCheckbox.checked));
       const filterInput = this._el('input', 'xcad-sdk-input', {
         'aria-label': s.layerFilterPlaceholder,
         'data-xcad-layer-filter': '1',
@@ -1186,14 +1181,12 @@ export class XCadSdkHud {
         this._el('div', 'xcad-sdk-layer-toolbar', [
           allCheckbox,
           this._el('div', 'xcad-sdk-layer-filter-wrap', [filterInput]),
-          this._btn('xcad-sdk-btn', { 'data-xcad-layer-show-all': '1' }, [s.layerShowAll], () => {
-            cb._onToggleAllLayers(true);
-            this._renderPopover('layer');
-          }),
-          this._btn('xcad-sdk-btn', { 'data-xcad-layer-hide-all': '1' }, [s.layerHideAll], () => {
-            cb._onToggleAllLayers(false);
-            this._renderPopover('layer');
-          }),
+          this._btn('xcad-sdk-btn', { 'data-xcad-layer-show-all': '1' }, [s.layerShowAll], () =>
+            toggleAll(true),
+          ),
+          this._btn('xcad-sdk-btn', { 'data-xcad-layer-hide-all': '1' }, [s.layerHideAll], () =>
+            toggleAll(false),
+          ),
         ]),
       );
       const listEl = this._el('div', 'xcad-sdk-list');
