@@ -117,7 +117,14 @@ function safeCloneDeep<T>(value: T): T {
   if (!value || typeof value !== 'object') return value;
   if (Array.isArray(value)) return value.map(safeCloneDeep) as unknown as T;
   const cloned: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(value)) cloned[k] = safeCloneDeep(v);
+  for (const [k, v] of Object.entries(value)) {
+    Object.defineProperty(cloned, k, {
+      value: safeCloneDeep(v),
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
   return cloned as T;
 }
 
@@ -503,22 +510,26 @@ function drawMarkupEntity(
     const boxH = Math.max(16, rawH);
     const label = text || 'Text';
     const lines = label.split(/\r?\n/);
-    const fontPx = resolveEffectiveFontPx(cameraScale, content, boxH, lines.length, false);
+    const bordered = (params[4] ?? 0) !== 0;
+    const fontPx = resolveEffectiveFontPx(cameraScale, content, boxH, lines.length, bordered);
     const step = Math.max(14, Math.round(fontPx * 1.32));
     withSavedCtx(ctx, () => {
-      if ((params[4] ?? 0) !== 0) {
+      if (bordered) {
         clipRect(ctx, boxLeft, boxTop, boxW, boxH);
+        const fitPx = Math.min(fontPx, Math.max(6, Math.floor((boxH - 4) / (lines.length * 1.15))));
+        const fitStep = lines.length > 1 ? Math.max(fitPx, Math.min(step, (boxH - 4) / lines.length)) : 0;
         drawTextLines(
           ctx,
-          [label],
+          lines,
           boxLeft + 6,
-          boxTop + boxH * 0.5,
-          0,
-          Math.min(fontPx, Math.max(10, Math.floor(boxH * 0.68))),
+          boxTop + boxH * 0.5 - ((lines.length - 1) * fitStep) * 0.5,
+          fitStep,
+          fitPx,
           color,
           'left',
           'middle',
           Math.max(12, boxW - 12),
+          6,
         );
       } else {
         const startY = Math.max(

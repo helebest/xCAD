@@ -1792,7 +1792,7 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       type DrawOp =
         | { op: 'fillRect'; x: number; y: number; w: number; h: number; fillStyle: string }
         | { op: 'strokeRect'; x: number; y: number; w: number; h: number; strokeStyle: string }
-        | { op: 'fillText'; text: string; font: string; fillStyle: string; baseline: string }
+        | { op: 'fillText'; text: string; x: number; y: number; font: string; fillStyle: string; baseline: string }
         | { op: 'line'; x0: number; y0: number; x1: number; y1: number; strokeStyle: string };
 
       const captureRender = (): DrawOp[] => {
@@ -1851,10 +1851,12 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
           strokeRect: (x: number, y: number, w: number, h: number) => {
             ops.push({ op: 'strokeRect', x, y, w, h, strokeStyle: String(ctx.strokeStyle) });
           },
-          fillText: (text: string) => {
+          fillText: (text: string, x: number, y: number) => {
             ops.push({
               op: 'fillText',
               text,
+              x,
+              y,
               font: String(ctx.font),
               fillStyle: String(ctx.fillStyle),
               baseline: String(ctx.textBaseline),
@@ -1997,6 +1999,35 @@ describe('XCadSDK stateless sdk.annotations engine (EI-04..EI-08)', () => {
       const zoomedOutRev = zoomedOutOps.find((o) => o.op === 'fillText' && o.text === '审图全框') as Extract<DrawOp, { op: 'fillText' }>;
       const revTinyPx = Number.parseInt(zoomedOutRev.font.match(/(\d+)px/)?.[1] ?? '99', 10);
       expect(revTinyPx).toBeLessThan(10); // fitToBox shrinks below 10px to fit tiny box without overflow
+
+      // 4. Historical bordered multiline text (params[4]=1) splits lines vertically & JSON own "__proto__" stays proto-safe
+      cam.scale = baseScale;
+      const parsedWithOwnProto = JSON.parse(
+        JSON.stringify({
+          localId: 't-hist-multi',
+          content: {
+            kind: 'text',
+            params: [10, 10, 10 + 96 / baseScale, 10 + 48 / baseScale, 1],
+            color: 'red',
+            text: 'First\nSecond',
+            worldTextHeight: wth,
+            fontSizePx: 18,
+          },
+        }).replace('"fontSizePx":18', '"fontSizePx":18,"__proto__":{"customExt":"kept"}'),
+      ) as XCadAnnotationEnvelope;
+      env.sdk.annotations.show([parsedWithOwnProto]);
+      const clonedContent = env.sdk.annotations.data[0]!.content as unknown as Record<string, unknown>;
+      expect(Object.getPrototypeOf(clonedContent)).toBe(Object.prototype);
+      expect((clonedContent as { customExt?: string }).customExt).toBeUndefined();
+      expect(Object.prototype.hasOwnProperty.call(clonedContent, '__proto__')).toBe(true);
+      expect(clonedContent['__proto__']).toEqual({ customExt: 'kept' });
+
+      const histMultiOps = captureRender();
+      const firstLineOp = histMultiOps.find((o) => o.op === 'fillText' && o.text === 'First') as Extract<DrawOp, { op: 'fillText' }>;
+      const secondLineOp = histMultiOps.find((o) => o.op === 'fillText' && o.text === 'Second') as Extract<DrawOp, { op: 'fillText' }>;
+      expect(firstLineOp).toBeTruthy();
+      expect(secondLineOp).toBeTruthy();
+      expect(secondLineOp.y).toBeGreaterThan(firstLineOp.y + 10);
     } finally {
       env.cleanup();
     }

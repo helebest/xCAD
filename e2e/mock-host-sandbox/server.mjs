@@ -64,6 +64,7 @@ export function createMockHostSandbox(options = {}) {
   const drawings = new Map();
   const xcfBlobs = new Map();
   const xcfUpstreams = new Map();
+  const sourceBlobs = new Map();
   const annotations = new Map();
   const webhookEvents = [];
   let failNextSave = false;
@@ -114,6 +115,7 @@ export function createMockHostSandbox(options = {}) {
           drawings.clear();
           xcfBlobs.clear();
           xcfUpstreams.clear();
+          sourceBlobs.clear();
           annotations.clear();
           webhookEvents.length = 0;
           failNextSave = false;
@@ -224,6 +226,37 @@ export function createMockHostSandbox(options = {}) {
         });
 
         sendJson(res, 200, { ok: true, fileId: jobId, layoutCount: layoutsOut.length });
+        return;
+      }
+
+      // Retain uploaded CAD source bytes on the business host so secondary Paper layouts can be converted on demand even after page reloads
+      if (method === 'POST' && pathname === '/biz-api/sources') {
+        const fileId = reqUrl.searchParams.get('fileId') || '';
+        if (!fileId) {
+          sendJson(res, 400, { error: 'missing_file_id' });
+          return;
+        }
+        const fileName = reqUrl.searchParams.get('fileName') || `${fileId}.dwg`;
+        const bytes = await readBodyBuffer(req, 128 * 1024 * 1024);
+        sourceBlobs.set(fileId, { bytes, fileName });
+        sendJson(res, 201, { ok: true, fileId, byteLen: bytes.byteLength });
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/biz-api/sources/')) {
+        const fileId = decodeURIComponent(pathname.slice('/biz-api/sources/'.length));
+        const entry = sourceBlobs.get(fileId);
+        if (!entry) {
+          sendJson(res, 404, { error: 'not_found', message: `CAD source "${fileId}" not found` });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': 'application/octet-stream',
+          'Content-Length': entry.bytes.byteLength,
+          'X-Source-Filename': encodeURIComponent(entry.fileName),
+          'Cache-Control': 'no-store',
+        });
+        res.end(entry.bytes);
         return;
       }
 

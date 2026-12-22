@@ -91,6 +91,7 @@
       var drawingsList = [];
       var webhookEventsList = [];
       var uploadedSourceFiles = Object.create(null);
+      var uploadedSourcePromises = Object.create(null);
       var eventLog = [];
       var uploadInProgress = false;
       var layoutSwitchInProgress = false;
@@ -189,6 +190,32 @@
         sdk.annotations.show(Array.isArray(json.items) ? json.items : []);
       }
 
+      async function resolveSourceFileForDrawing(drawing) {
+        if (!drawing || !drawing.fileId) return null;
+        if (uploadedSourceFiles[drawing.fileId]) {
+          return uploadedSourceFiles[drawing.fileId];
+        }
+        if (uploadedSourcePromises[drawing.fileId]) {
+          await uploadedSourcePromises[drawing.fileId];
+        }
+        try {
+          var res = await fetch('/biz-api/sources/' + encodeURIComponent(drawing.fileId), {
+            cache: 'no-store',
+          });
+          if (!res.ok) return null;
+          var blob = await res.blob();
+          var restored = new File(
+            [blob],
+            drawing.fileName || drawing.fileId + '.dwg',
+            { type: blob.type || 'application/octet-stream' },
+          );
+          uploadedSourceFiles[drawing.fileId] = restored;
+          return restored;
+        } catch (_err) {
+          return null;
+        }
+      }
+
       function initSdk(opts) {
         activeProgressOwner = ++progressOwnerSeq;
         if (sdk && !sdk.isDisposed()) {
@@ -264,9 +291,14 @@
             }
             return;
           }
-          var sourceFile = uploadedSourceFiles[drawing.fileId];
+          var sourceFile = await resolveSourceFileForDrawing(drawing);
           if (sourceFile) {
             await convertAndRenderLayoutOnDemand(drawing.fileId, sourceFile, ev);
+          } else {
+            setStatus('layout-source-missing:' + (targetNick || targetGlobal));
+            if (sdk && !sdk.isDisposed()) {
+              sdk.Tips.showToast('未找到原始图纸源文件，无法按需转换该布局');
+            }
           }
         });
         sdk.on('switchLayer', function (ev) {
@@ -574,6 +606,18 @@
             return;
           }
 
+          uploadedSourceFiles[jobId] = file;
+          var persistSourcePromise = fetch(
+            '/biz-api/sources?fileId=' +
+              encodeURIComponent(jobId) +
+              '&fileName=' +
+              encodeURIComponent(file.name),
+            { method: 'POST', body: file },
+          ).catch(function () {
+            return null;
+          });
+          uploadedSourcePromises[jobId] = persistSourcePromise;
+
           setStatus('converting:' + file.name);
           var convPct = 48;
           if (sdk && !sdk.isDisposed()) {
@@ -593,6 +637,7 @@
               return;
             }
             if (ready && ready.layouts && ready.layouts.length > 0) {
+              await persistSourcePromise;
               uploadedSourceFiles[ready.fileId] = file;
               selDrawing.value = ready.fileId;
               var defLay = pickDefaultLayout(ready);

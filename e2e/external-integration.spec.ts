@@ -1698,8 +1698,26 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         expect(allPercents[i]!.pct).toBeGreaterThanOrEqual(allPercents[i - 1]!.pct);
       }
 
-      // On-demand secondary layout conversion: click top-right 布局 capsule -> Paper layout
+      // Reload page to wipe in-memory uploadedSourceFiles, re-select drawing, and verify on-demand secondary Paper layout conversion recovers retained source
       await page.unroute('**/biz-api/drawings');
+      await page.reload();
+      await page.waitForFunction(
+        (expectedId: string) => {
+          const hasHost = Boolean((window as unknown as { __MOCK_HOST__?: unknown }).__MOCK_HOST__);
+          const sel = document.getElementById('sel-drawing') as HTMLSelectElement | null;
+          return (
+            hasHost &&
+            Boolean(sel && Array.from(sel.options).some((opt) => opt.value === expectedId))
+          );
+        },
+        uploadedFileId,
+      );
+      await page.selectOption('#sel-drawing', uploadedFileId);
+      await page.waitForFunction(() => {
+        const status = document.getElementById('host-status')?.textContent ?? '';
+        return status.startsWith('rendered:');
+      });
+
       const layoutSwitchResult = await page.evaluate(async () => {
         const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
         const stage = host.getSdk().getStageElement() as HTMLElement;
@@ -1715,13 +1733,14 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         const paperGlobal = host.getSdk().layoutInfo?.globalName ?? '';
         const paperIsModel = Boolean(host.getSdk().layoutInfo?.isModel);
 
-        // Switch back to Model, then back to Paper to verify cached layout switch avoids duplicate conversion
+        // Switch back to Model, verify intermediate *Model_Space state, then switch back to Paper to verify cached layout switch avoids duplicate conversion
         (stage.querySelector('[data-xcad-capsule="layout"]') as HTMLButtonElement).click();
         (stage.querySelector('[data-xcad-layout-global="*Model_Space"]') as HTMLElement | null)?.click();
         const modelDeadline = Date.now() + 8000;
         while (Date.now() < modelDeadline && host.getSdk().layoutInfo?.globalName !== '*Model_Space') {
           await new Promise((r) => setTimeout(r, 50));
         }
+        const modelGlobal = host.getSdk().layoutInfo?.globalName ?? '';
         (stage.querySelector('[data-xcad-capsule="layout"]') as HTMLButtonElement).click();
         (
           stage.querySelector(
@@ -1735,6 +1754,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         return {
           paperGlobal,
           paperIsModel,
+          modelGlobal,
           cachedPaperGlobal: host.getSdk().layoutInfo?.globalName ?? '',
         };
       });
@@ -1743,6 +1763,7 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       expect(layoutSwitchResult.paperGlobal).not.toBe('*Model_Space');
       expect(layoutSwitchResult.paperGlobal.length).toBeGreaterThan(0);
       expect(layoutSwitchResult.paperIsModel).toBe(false);
+      expect(layoutSwitchResult.modelGlobal).toBe('*Model_Space');
       expect(layoutSwitchResult.cachedPaperGlobal).toBe(layoutSwitchResult.paperGlobal);
       expect(conversionSubmissions.length).toBe(2);
       expect(conversionSubmissions[1]!.scope).toBe('single');
