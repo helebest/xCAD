@@ -23,6 +23,7 @@ import {
   drawMarkupOverlay,
   readCanvasSansFont,
   resolveMarkupColor,
+  shouldConsumePostCloudCloseClick,
 } from './markup-overlay';
 import { SnapshotBlobLruCache } from './snapshot-blob-cache';
 import { handleStubDrawingFetch, openStubDrawingInApp } from './test-workbench-stub';
@@ -976,5 +977,19 @@ describe('PR 2 — Stitch Markup UX Renovation (Sub-Panel, 2-Stage Review, Selec
       wrapper.unmount();
       client.dispose();
     }
+  });
+
+  it('PR #67 review regression: consumes trailing click after closing a rev-cloud-poly draft near its start vertex while permitting normal subsequent clouds', () => {
+    const closeState = { atMs: 1000, screenX: 200, screenY: 200 };
+    // Real browser 2nd click of double-click (detail >= 2) is always consumed
+    expect(shouldConsumePostCloudCloseClick(closeState, 210, 200, 1080, 2)).toBe(true);
+    // Synthetic rapid 2nd click (detail = 0 or 1 within 400ms and <= 14px) is consumed
+    expect(shouldConsumePostCloudCloseClick(closeState, 212, 200, 1150, 0)).toBe(true);
+    // Single click > 14px away starts a new cloud immediately even < 400ms later
+    expect(shouldConsumePostCloudCloseClick(closeState, 250, 200, 1150, 1)).toBe(false);
+    // Single click at the exact same spot > 400ms later starts a new cloud cleanly
+    expect(shouldConsumePostCloudCloseClick(closeState, 200, 200, 1450, 1)).toBe(false);
+    // Null state never blocks
+    expect(shouldConsumePostCloudCloseClick(null, 200, 200, 1000, 2)).toBe(false);
   });
 });

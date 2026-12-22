@@ -239,6 +239,8 @@ import {
   computeMarkupTextBoxWcs,
   drawMarkupOverlay,
   pickPeerColorKey,
+  shouldConsumePostCloudCloseClick,
+  type CloudClickCloseState,
   type MarkupDraftOverlay,
   type RemoteCursorState,
   type RemoteGripGhostState,
@@ -2451,6 +2453,7 @@ async function handleOpenPhotoLightbox(payload: { item: AnnotationItem; index: n
 }
 
 function exitMarkupMode(): void {
+  lastCloudClickCloseState = null;
   const wasMarkupActive = markupActive.value || markupSubPanelOpen.value || markupListOpen.value;
   clearMarkupDraft();
   cancelInlineMarkupEditor(true);
@@ -2538,6 +2541,7 @@ function handleCloseMarkupLedger(): void {
 }
 
 function handleSetMarkupKind(kind: MarkupKind): void {
+  lastCloudClickCloseState = null;
   clearMarkupDraft();
   cancelInlineMarkupEditor();
   markupKind.value = STITCH_MARKUP_UI_KINDS.has(kind) ? kind : 'rev-cloud-poly';
@@ -6460,12 +6464,28 @@ function handleCanvasPointerCancel(ev: PointerEvent): void {
   }
 }
 
+let lastCloudClickCloseState: CloudClickCloseState | null = null;
+
 function handleMarkupPickAtClick(ev: MouseEvent): void {
   if (!viewer || viewer.isDisposed() || !canvasRef.value) return;
   const rect = canvasRef.value.getBoundingClientRect();
   const cam = viewer.getCamera();
   const rawW = cam.screenToWorld(ev.clientX - rect.left, ev.clientY - rect.top);
   const pt = resolveWorldPointForMarkup(ev) ?? [rawW.x, rawW.y];
+  if (markupDraftPointsWcs.value.length === 0 && lastCloudClickCloseState !== null) {
+    const [curSx, curSy] = cam.worldToScreen(pt[0], pt[1]);
+    const isTrailingDblClick = shouldConsumePostCloudCloseClick(
+      lastCloudClickCloseState,
+      curSx,
+      curSy,
+      performance.now(),
+      ev.detail,
+    );
+    lastCloudClickCloseState = null;
+    if (isTrailingDblClick) {
+      return;
+    }
+  }
   if (inlineMarkupEditor.value) {
     const activeEd = inlineMarkupEditor.value;
     if (activeEd.value.trim().length > 0) {
@@ -6582,6 +6602,11 @@ function handleMarkupPickAtClick(ev: MouseEvent): void {
       const [cSx, cSy] = cam.worldToScreen(pt[0], pt[1]);
       if (Math.hypot(cSx - fSx, cSy - fSy) <= 14) {
         commitMultiVertexMarkupDraft();
+        lastCloudClickCloseState = {
+          atMs: performance.now(),
+          screenX: cSx,
+          screenY: cSy,
+        };
         return;
       }
     }
@@ -6785,6 +6810,7 @@ function handleCanvasClick(ev: MouseEvent): void {
 }
 
 function handleCanvasDoubleClick(ev: MouseEvent): void {
+  lastCloudClickCloseState = null;
   if (ev.altKey && snapEnabled.value && !twoPointCalActive.value) {
     ev.preventDefault();
     return;
