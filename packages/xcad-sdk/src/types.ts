@@ -46,6 +46,7 @@ export interface DrawingSummaryDto {
   latestRevId: string | null;
   createdAtMs: number;
   updatedAtMs: number;
+  fileSizeBytes?: number | null;
   thumbnailUrl?: string | null;
 }
 
@@ -61,6 +62,7 @@ export interface DrawingDetailDto {
   layouts: LayoutDto[];
   missingImages?: string[];
   rasterBindings?: Record<string, string>;
+  fileSizeBytes?: number | null;
   thumbnailUrl?: string | null;
 }
 
@@ -72,6 +74,7 @@ export interface RevisionSummaryDto {
   sourceFormat: string;
   status: string;
   createdAtMs: number;
+  fileSizeBytes?: number | null;
 }
 
 export interface SnapshotUploadDto {

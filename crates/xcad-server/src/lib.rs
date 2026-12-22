@@ -47,9 +47,9 @@ use uuid::Uuid;
 use xcad_core::{XcfMode, XCF_PROTOCOL_VERSION};
 use xcad_dwg_sandbox::CadDocument;
 use xcad_storage::{
-    IncompleteLayoutRecord, LayoutRecord, Log2Histogram, NewDocumentInput, NewLayoutTileInput,
-    NewLayoutV3Input, NewRevisionInput, OutdatedRevisionRecord, PackStore, RasterAssetRecord,
-    StorageError, StorageRepo, TileReadySliceInput, VolumeKind, XcpkCodec,
+    DeleteRevisionOutcome, IncompleteLayoutRecord, LayoutRecord, Log2Histogram, NewDocumentInput,
+    NewLayoutTileInput, NewLayoutV3Input, NewRevisionInput, OutdatedRevisionRecord, PackStore,
+    RasterAssetRecord, StorageError, StorageRepo, TileReadySliceInput, VolumeKind, XcpkCodec,
     CURRENT_XCF_ENCODER_VERSION,
 };
 use xcad_vectorizer::{collect_referenced_rasters, VectorizeOptions};
@@ -308,6 +308,7 @@ impl AppState {
         let pack_dir = config.data_dir.join("packs");
         let repo = Arc::new(StorageRepo::open(db_path)?);
         let pack = Arc::new(PackStore::open(pack_dir)?);
+        let _ = repo.backfill_missing_source_raw_len(&pack);
         let scheduler = Arc::new(ConversionScheduler::new(config.max_concurrent_conversions));
         let collab = Arc::new(CollabHub::new());
         let embed_allowed_origins =
@@ -913,6 +914,8 @@ pub struct DrawingSummaryDto {
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
 }
 
@@ -926,6 +929,8 @@ pub struct RevisionSummaryDto {
     pub source_format: String,
     pub status: String,
     pub created_at_ms: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -948,6 +953,8 @@ pub struct DrawingDetailDto {
     pub layouts: Vec<LayoutDto>,
     pub missing_images: Vec<String>,
     pub raster_bindings: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thumbnail_url: Option<String>,
 }
@@ -1055,6 +1062,14 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             code: "not_found",
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict",
             message: message.into(),
         }
     }
@@ -1185,6 +1200,10 @@ fn build_drawing_detail_dto(
         .map(|l| layout_record_to_dto(&detail.document.doc_id, l))
         .collect();
 
+    let file_size_bytes = match detail.revision.as_ref() {
+        Some(rev) => rev.file_size_bytes,
+        None => detail.document.file_size_bytes,
+    };
     let thumbnail_url =
         format_thumbnail_url(&detail.document.doc_id, detail.document.thumbnail_hash64);
     Ok(DrawingDetailDto {
@@ -1199,6 +1218,7 @@ fn build_drawing_detail_dto(
         layouts,
         missing_images,
         raster_bindings,
+        file_size_bytes,
         thumbnail_url,
     })
 }
@@ -2196,7 +2216,7 @@ async fn ingest_drawing_multipart(
         uploaded_file = Some((filename, tmp, sha256_hex, total_bytes));
     }
 
-    let Some((filename, tmp_file, source_sha256, _total_bytes)) = uploaded_file else {
+    let Some((filename, tmp_file, source_sha256, total_bytes)) = uploaded_file else {
         return Err(ApiError::bad_request(
             "multipart request must include a non-empty 'file' field",
         ));
@@ -2378,6 +2398,7 @@ async fn ingest_drawing_multipart(
                                 source_vol_seq: src_slice.vol_seq,
                                 source_offset: src_slice.offset,
                                 source_stored_len: src_slice.stored_len,
+                                source_raw_len: Some(total_bytes),
                                 status: "ready".to_string(),
                                 created_at_ms: now_ms,
                             };
@@ -2442,6 +2463,7 @@ async fn ingest_drawing_multipart(
                                     layouts: layout_dtos,
                                     missing_images,
                                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
+                                    file_size_bytes: Some(total_bytes),
                                     thumbnail_url,
                                 },
                                 bg_tiles,
@@ -2791,6 +2813,7 @@ async fn ingest_drawing_multipart(
                                 source_vol_seq: src_slice.vol_seq,
                                 source_offset: src_slice.offset,
                                 source_stored_len: src_slice.stored_len,
+                                source_raw_len: Some(total_bytes),
                                 status: "ready".to_string(),
                                 created_at_ms: now_ms,
                             };
@@ -2856,6 +2879,7 @@ async fn ingest_drawing_multipart(
                     layouts: layout_dtos,
                     missing_images,
                     raster_bindings: format_raster_bindings(&raster_bindings_u64),
+                    file_size_bytes: Some(total_bytes),
                     thumbnail_url,
                 };
 
@@ -3710,6 +3734,7 @@ async fn list_drawings_handler(
                 latest_rev_id: d.latest_rev_id,
                 created_at_ms: d.created_at_ms,
                 updated_at_ms: d.updated_at_ms,
+                file_size_bytes: d.file_size_bytes,
                 thumbnail_url,
             }
         })
@@ -3986,6 +4011,7 @@ async fn list_revisions_handler(
             source_format: r.source_format,
             status: r.status,
             created_at_ms: r.created_at_ms,
+            file_size_bytes: r.file_size_bytes,
         })
         .collect();
     Ok(Json(dtos))
@@ -4013,6 +4039,37 @@ async fn get_revision_detail_handler(
         )));
     };
     Ok(Json(detail))
+}
+
+async fn delete_revision_handler(
+    State(state): State<AppState>,
+    Extension(identity): Extension<SessionIdentity>,
+    AxumPath((doc_id, rev_id)): AxumPath<(String, String)>,
+) -> Result<Response, ApiError> {
+    identity.check_doc_scope(&doc_id)?;
+    if !identity.can_write() {
+        return Err(AuthError::ForbiddenRole.into());
+    }
+    let repo = Arc::clone(&state.repo);
+    let doc_c = doc_id.clone();
+    let rev_c = rev_id.clone();
+    let outcome = tokio::task::spawn_blocking(move || repo.delete_revision(&doc_c, &rev_c))
+        .await
+        .map_err(|e| ApiError::internal(format!("storage task join error: {e}")))?
+        .map_err(|e| ApiError::internal(format!("failed deleting revision: {e}")))?;
+
+    match outcome {
+        DeleteRevisionOutcome::Deleted => Ok(StatusCode::NO_CONTENT.into_response()),
+        DeleteRevisionOutcome::NotFound => Err(ApiError::not_found(format!(
+            "revision '{rev_id}' for drawing '{doc_id}' not found"
+        ))),
+        DeleteRevisionOutcome::LastRevision => Err(ApiError::conflict(format!(
+            "cannot delete the only remaining revision '{rev_id}' of drawing '{doc_id}'"
+        ))),
+        DeleteRevisionOutcome::ReferencedByAnnotations => Err(ApiError::conflict(format!(
+            "cannot delete revision '{rev_id}' because it is referenced by annotations"
+        ))),
+    }
 }
 
 fn resolve_search_state(
@@ -4589,7 +4646,7 @@ pub fn build_app_router_with_state(state: AppState) -> Router {
         )
         .route(
             "/api/v1/drawings/{doc_id}/revisions/{rev_id}",
-            get(get_revision_detail_handler),
+            get(get_revision_detail_handler).delete(delete_revision_handler),
         )
         .route(
             "/api/v1/drawings/{doc_id}/bookmarks",

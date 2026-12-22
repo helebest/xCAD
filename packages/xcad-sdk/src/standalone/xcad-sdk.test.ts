@@ -1215,6 +1215,83 @@ describe('Iteration 2: XCadSDK standalone lifecycle, WEBGL_lose_context, CSS iso
     sdk.destroy();
   });
 
+  it('renders Stitch frosted-glass progress card with track/fill width clamping, ARIA attributes, and scoped CSS tokens', () => {
+    const tracker = createMockGlTracker();
+    const doc = new MiniDoc(() => tracker.gl);
+    const container = doc.createElement('div');
+    doc.body.appendChild(container);
+
+    const sdk = new XCadSDK({
+      container: container as unknown as HTMLElement,
+      disableWorker: true,
+    });
+    const stage = sdk.getStageElement() as unknown as MiniEl;
+    const progressEl = stage.queryAll((el) => el.getAttribute('data-xcad-tips') === 'progress')[0]!;
+    const cardEl = progressEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-card'))[0]!;
+    const textEl = cardEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-text'))[0]!;
+    const trackEl = cardEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-track'))[0]!;
+    const fillEl = trackEl.queryAll((el) => el.classList.contains('xcad-sdk-progress-fill'))[0]!;
+
+    expect(cardEl).toBeTruthy();
+    expect(textEl).toBeTruthy();
+    expect(trackEl).toBeTruthy();
+    expect(fillEl).toBeTruthy();
+    expect(trackEl.getAttribute('role')).toBe('progressbar');
+    expect(trackEl.getAttribute('aria-valuemin')).toBe('0');
+    expect(trackEl.getAttribute('aria-valuemax')).toBe('100');
+
+    // Indeterminate progress (no percent): soft 38% indicator and no aria-valuenow
+    sdk.Tips.showProgress('正在准备图纸');
+    expect(progressEl.classList.contains('is-open')).toBe(true);
+    expect(textEl.textContent).toBe('正在准备图纸');
+    expect(trackEl.getAttribute('aria-valuenow')).toBeNull();
+    expect(fillEl.style.width).toBe('38%');
+
+    // Determinate fractional percent rounds cleanly and keeps exact text contract
+    sdk.Tips.showProgress('正在上传 demo.dwg', 42.6);
+    expect(textEl.textContent).toBe('正在上传 demo.dwg (43%)');
+    expect(trackEl.getAttribute('aria-valuenow')).toBe('43');
+    expect(fillEl.style.width).toBe('43%');
+
+    // Clamp below 0 and above 100
+    sdk.Tips.showProgress('下界', -15);
+    expect(textEl.textContent).toBe('下界 (0%)');
+    expect(trackEl.getAttribute('aria-valuenow')).toBe('0');
+    expect(fillEl.style.width).toBe('0%');
+
+    sdk.Tips.showProgress('超界', 180);
+    expect(textEl.textContent).toBe('超界 (100%)');
+    expect(trackEl.getAttribute('aria-valuenow')).toBe('100');
+    expect(fillEl.style.width).toBe('100%');
+
+    // Non-finite percent falls back to indeterminate 38% indicator
+    sdk.Tips.showProgress('解析中', Number.NaN);
+    expect(textEl.textContent).toBe('解析中');
+    expect(trackEl.getAttribute('aria-valuenow')).toBeNull();
+    expect(fillEl.style.width).toBe('38%');
+
+    sdk.Tips.closeProgress();
+    expect(progressEl.classList.contains('is-open')).toBe(false);
+
+    // Scoped CSS tokens & Stitch frosted-glass progress rules
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('backdrop-filter:blur(2px)');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-card {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('width:min(304px,calc(100% - 32px))');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('backdrop-filter:blur(12px)');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-text {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('font-variant-numeric:tabular-nums');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-track {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('background:var(--sc)');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('.xcad-sdk-stage .xcad-sdk-progress-fill {');
+    expect(XCAD_SDK_SCOPED_CSS).toContain('background:var(--fb)');
+
+    // Post-dispose calls must remain no-ops
+    sdk.destroy();
+    sdk.Tips.showProgress('已销毁', 80);
+    expect(progressEl.classList.contains('is-open')).toBe(false);
+  });
+
   it('aligns embedded cursor states (grab/grabbing/crosshair) with standalone mode, enables 5-mode OSnap by default with hover reticle, and toggles OSnap via F3', async () => {
     const modelBuf = await buildMultiLayoutCompactXcf(0);
     const tracker = createMockGlTracker();

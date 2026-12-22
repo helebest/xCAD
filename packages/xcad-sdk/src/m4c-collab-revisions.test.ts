@@ -286,6 +286,7 @@ describe('M4c XCadClient revisions, replies, reanchor, snapshots & 409 conflicts
               sourceFormat: 'dxf',
               status: 'ready',
               createdAtMs: 200,
+              fileSizeBytes: 2048,
             },
             {
               revId: 'rev-1',
@@ -295,6 +296,7 @@ describe('M4c XCadClient revisions, replies, reanchor, snapshots & 409 conflicts
               sourceFormat: 'dxf',
               status: 'ready',
               createdAtMs: 100,
+              fileSizeBytes: 1024,
             },
           ]),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -311,6 +313,7 @@ describe('M4c XCadClient revisions, replies, reanchor, snapshots & 409 conflicts
             sourceFormat: 'dxf',
             status: 'ready',
             createdAtMs: 200,
+            fileSizeBytes: 2048,
             layouts: [],
           }),
           { status: 201, headers: { 'Content-Type': 'application/json' } },
@@ -331,6 +334,9 @@ describe('M4c XCadClient revisions, replies, reanchor, snapshots & 409 conflicts
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (url.endsWith('/api/v1/drawings/doc-1/revisions/rev-2') && method === 'DELETE') {
+        return new Response(null, { status: 204 });
       }
       if (url.endsWith('/api/v1/drawings/doc-1/snapshots') && method === 'POST') {
         return new Response(
@@ -365,13 +371,27 @@ describe('M4c XCadClient revisions, replies, reanchor, snapshots & 409 conflicts
 
     const revs = await client.listRevisions('doc-1');
     expect(revs.map((r) => r.revNo)).toEqual([2, 1]);
+    expect(revs.map((r) => r.fileSizeBytes)).toEqual([2048, 1024]);
 
+    const revProgress: Array<[number, number]> = [];
     const uploaded = await client.uploadRevision(
       'doc-1',
       new Blob(['0\nEOF\n'], { type: 'application/dxf' }),
       'plan_v2.dxf',
+      undefined,
+      {
+        onUploadProgress: (loaded, total) => revProgress.push([loaded, total]),
+      },
     );
     expect(uploaded.revNo).toBe(2);
+    expect(uploaded.fileSizeBytes).toBe(2048);
+    expect(revProgress).toEqual([[6, 6]]);
+
+    await expect(client.deleteRevision('doc-1', 'rev-2')).resolves.toBeUndefined();
+    const delRevCall = calls.find(
+      (c) => c.url.endsWith('/api/v1/drawings/doc-1/revisions/rev-2') && c.method === 'DELETE',
+    );
+    expect(delRevCall?.headers['Authorization']).toBe('Bearer signed-bearer-token');
 
     const snap = await client.uploadSnapshot('doc-1', new Blob([new Uint8Array([0x89, 0x50])], { type: 'image/png' }));
     expect(snap.snapshotHashHex).toBe('0123456789abcdef');

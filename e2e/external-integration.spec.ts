@@ -1486,6 +1486,206 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
     }
   });
 
+  test('EI-15: Integrated mode staged upload -> conversion -> render progress card visibility, monotonic fill bar, auto-close, and HTTP 500 error recovery', async ({
+    page,
+  }) => {
+    const sandbox = createMockHostSandbox({ xcadOrigin: API_ORIGIN });
+    const { origin: mockOrigin } = await sandbox.start(0);
+    const pageErrors: string[] = [];
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+
+    try {
+      await page.goto(mockOrigin);
+      await page.waitForFunction(() => {
+        const hasHost = Boolean((window as unknown as { __MOCK_HOST__?: unknown }).__MOCK_HOST__);
+        const sel = document.getElementById('sel-drawing') as HTMLSelectElement | null;
+        return hasHost && Boolean(sel && sel.options.length >= 1);
+      });
+
+      // Record every progress DOM transition (open state, label, ARIA value, fill width, upload button lock)
+      await page.evaluate(() => {
+        const progressEl = document.querySelector('[data-xcad-tips="progress"]') as HTMLElement;
+        const textEl = progressEl.querySelector('.xcad-sdk-progress-text') as HTMLElement;
+        const trackEl = progressEl.querySelector('.xcad-sdk-progress-track') as HTMLElement;
+        const fillEl = progressEl.querySelector('.xcad-sdk-progress-fill') as HTMLElement;
+        const uploadBtn = document.getElementById('btn-upload-cad') as HTMLButtonElement;
+        const trace: Array<{
+          isOpen: boolean;
+          text: string;
+          ariaValuenow: string | null;
+          fillWidth: string;
+          btnDisabled: boolean;
+        }> = [];
+        const record = () => {
+          trace.push({
+            isOpen: progressEl.classList.contains('is-open'),
+            text: textEl.textContent ?? '',
+            ariaValuenow: trackEl.getAttribute('aria-valuenow'),
+            fillWidth: fillEl.style.width,
+            btnDisabled: uploadBtn.disabled,
+          });
+        };
+        const mo = new MutationObserver(record);
+        mo.observe(progressEl, {
+          attributes: true,
+          subtree: true,
+          characterData: true,
+          childList: true,
+        });
+        (window as unknown as { __PROGRESS_TRACE__: typeof trace }).__PROGRESS_TRACE__ = trace;
+      });
+
+      // Bridge ephemeral mockOrigin CORS preflight/response to real xcad-server conversion & webhook pipeline
+      let forceConversionErrorStatus = 0;
+      await page.route(`${API_ORIGIN}/openapi/v1/conversions`, async (route) => {
+        const req = route.request();
+        const corsHeaders = {
+          'Access-Control-Allow-Origin': mockOrigin,
+          'Access-Control-Allow-Methods': 'POST, OPTIONS',
+          'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+        };
+        if (req.method() === 'OPTIONS') {
+          await route.fulfill({ status: 204, headers: corsHeaders });
+          return;
+        }
+        if (forceConversionErrorStatus > 0) {
+          await route.fulfill({
+            status: forceConversionErrorStatus,
+            contentType: 'application/json',
+            headers: corsHeaders,
+            body: JSON.stringify({ error: 'simulated_conversion_failure' }),
+          });
+          return;
+        }
+        const postBuf = req.postDataBuffer();
+        const ct = req.headers()['content-type'];
+        const upstream = await fetch(`${API_ORIGIN}/openapi/v1/conversions`, {
+          method: 'POST',
+          headers: ct ? { 'Content-Type': ct } : {},
+          body: postBuf ? new Uint8Array(postBuf) : null,
+        });
+        const bodyText = await upstream.text();
+        await route.fulfill({
+          status: upstream.status,
+          contentType: upstream.headers.get('content-type') ?? 'application/json',
+          headers: corsHeaders,
+          body: bodyText,
+        });
+      });
+
+      // Deterministic poll gate: hold the first /biz-api/drawings poll while Playwright verifies live visibility
+      let releasePollGate!: () => void;
+      const pollGate = new Promise<void>((resolve) => {
+        releasePollGate = resolve;
+      });
+      let pausedFirstPoll = false;
+      await page.route('**/biz-api/drawings', async (route) => {
+        if (!pausedFirstPoll) {
+          pausedFirstPoll = true;
+          await pollGate;
+        }
+        await route.continue();
+      });
+
+      try {
+        await page.setInputFiles('#inp-upload-cad', {
+          name: 'progress-upload-e2e.dxf',
+          mimeType: 'application/dxf',
+          buffer: Buffer.from(buildMultiLayoutDxfWithTextAndImage()),
+        });
+
+        // Live Stitch progress card and fill bar must be visible while upload/conversion runs
+        const progressOverlay = page.locator('[data-xcad-tips="progress"].is-open');
+        await expect(progressOverlay).toBeVisible({ timeout: 10_000 });
+        await expect(
+          progressOverlay.locator('.xcad-sdk-progress-track[role="progressbar"]'),
+        ).toBeVisible();
+        await expect(progressOverlay.locator('.xcad-sdk-progress-fill')).toBeVisible();
+        await expect(page.locator('#btn-upload-cad')).toBeDisabled();
+      } finally {
+        releasePollGate();
+      }
+
+      // Wait for full pipeline completion (upload -> conversion -> render)
+      await page.waitForFunction(() => {
+        const status = document.getElementById('host-status')?.textContent ?? '';
+        return status.startsWith('rendered:');
+      });
+
+      // Progress overlay must auto-close and upload button must re-enable after render completes
+      await expect(page.locator('[data-xcad-tips="progress"].is-open')).toHaveCount(0);
+      await expect(page.locator('#btn-upload-cad')).toBeEnabled();
+
+      const uploadSummary = await page.evaluate(() => {
+        const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;
+        const trace = (
+          window as unknown as {
+            __PROGRESS_TRACE__: Array<{
+              isOpen: boolean;
+              text: string;
+              ariaValuenow: string | null;
+              fillWidth: string;
+              btnDisabled: boolean;
+            }>;
+          }
+        ).__PROGRESS_TRACE__;
+        return {
+          trace,
+          globalName: host.getSdk().layoutInfo?.globalName ?? '',
+        };
+      });
+
+      expect(uploadSummary.globalName).toBe('*Model_Space');
+      const openEntries = uploadSummary.trace.filter((e) => e.isOpen);
+      expect(openEntries.length).toBeGreaterThanOrEqual(3);
+      expect(openEntries.some((e) => e.text.includes('正在上传 progress-upload-e2e.dxf'))).toBe(true);
+      expect(openEntries.some((e) => e.text.includes('正在解析转换 progress-upload-e2e.dxf'))).toBe(true);
+      expect(openEntries.some((e) => e.text.includes('正在加载图纸视图 progress-upload-e2e.dxf'))).toBe(true);
+      expect(openEntries.some((e) => e.btnDisabled)).toBe(true);
+
+      const allPercents = uploadSummary.trace
+        .map((e) => ({
+          isOpen: e.isOpen,
+          pct: e.ariaValuenow !== null ? Number(e.ariaValuenow) : Number.NaN,
+          fillWidth: e.fillWidth,
+        }))
+        .filter((x) => Number.isFinite(x.pct));
+      expect(allPercents.length).toBeGreaterThanOrEqual(4);
+      for (const item of allPercents) {
+        expect(item.fillWidth).toBe(`${item.pct}%`);
+      }
+      expect(allPercents[0]!.pct).toBeLessThan(allPercents[allPercents.length - 1]!.pct);
+      expect(allPercents[allPercents.length - 1]!.pct).toBe(100);
+      expect(allPercents[allPercents.length - 1]!.isOpen).toBe(false);
+      for (let i = 1; i < allPercents.length; i += 1) {
+        expect(allPercents[i]!.pct).toBeGreaterThanOrEqual(allPercents[i - 1]!.pct);
+      }
+
+      // Error fallback: HTTP 500 on /openapi/v1/conversions must dismiss overlay, re-enable button & show toast
+      await page.unroute('**/biz-api/drawings');
+      forceConversionErrorStatus = 500;
+
+      await page.setInputFiles('#inp-upload-cad', {
+        name: 'broken-upload.dxf',
+        mimeType: 'application/dxf',
+        buffer: Buffer.from(buildMultiLayoutDxfWithTextAndImage()),
+      });
+
+      await page.waitForFunction(() => {
+        const status = document.getElementById('host-status')?.textContent ?? '';
+        return status === 'upload-failed:500';
+      });
+      await expect(page.locator('[data-xcad-tips="progress"].is-open')).toHaveCount(0);
+      await expect(page.locator('#btn-upload-cad')).toBeEnabled();
+      const toast = page.locator('[data-xcad-tips="toast"].is-open');
+      await expect(toast).toBeVisible();
+      await expect(toast).toContainText('上传失败 (HTTP 500)');
+      expect(pageErrors).toEqual([]);
+    } finally {
+      await sandbox.stop();
+    }
+  });
+
   test('EI-05 (Standalone @xcad/web) + EI-13: 17th photo-pin upload -> thumbnail -> high-res lightbox & embed config non-regression', async ({
     page,
   }) => {

@@ -550,6 +550,27 @@ impl PackStore {
         })
     }
 
+    /// Reads and validates only the 32-byte `XcpkSliceHeader` at `(kind, vol_seq, offset)`
+    /// in `O(1)` I/O without reading or verifying the slice payload.
+    pub fn read_slice_header_at(
+        &self,
+        kind: VolumeKind,
+        vol_seq: u32,
+        offset: u64,
+    ) -> Result<XcpkSliceHeader, StorageError> {
+        let vol_path = self.volume_path(kind, vol_seq);
+        let handle = self
+            .readers
+            .checkout((kind.volume_id(), vol_seq), &vol_path)?;
+        let file = handle.file()?;
+
+        let mut hdr_bytes = [0u8; 32];
+        read_exact_at(file, offset, &mut hdr_bytes)?;
+        let header: XcpkSliceHeader = bytemuck::pod_read_unaligned(&hdr_bytes);
+        let _codec = header.validate(kind)?;
+        Ok(header)
+    }
+
     /// Reads and verifies the stored (on-disk) payload bytes and header at `(kind, vol_seq, offset)`.
     pub fn read_slice_at(
         &self,
@@ -797,6 +818,38 @@ mod tests {
                 .unwrap(),
             vec![3u8; 100]
         );
+    }
+
+    #[test]
+    fn read_slice_header_at_returns_validated_raw_len_for_raw_and_zstd_slices() {
+        let dir = TempDir::new().unwrap();
+        let store = PackStore::open(dir.path()).unwrap();
+
+        let raw_payload = vec![0x42u8; 1_234];
+        let s_raw = store.append_raw(VolumeKind::Source, &raw_payload).unwrap();
+        let h_raw = store
+            .read_slice_header_at(VolumeKind::Source, s_raw.vol_seq, s_raw.offset)
+            .unwrap();
+        assert_eq!(h_raw.raw_len, 1_234);
+        assert_eq!(h_raw.stored_len, 1_234);
+
+        let zstd_payload = vec![0x55u8; 8_192];
+        let s_zstd = store
+            .append_zstd(VolumeKind::Source, &zstd_payload, 3)
+            .unwrap();
+        let h_zstd = store
+            .read_slice_header_at(VolumeKind::Source, s_zstd.vol_seq, s_zstd.offset)
+            .unwrap();
+        assert_eq!(h_zstd.raw_len, 8_192);
+        assert!(h_zstd.stored_len < h_zstd.raw_len);
+
+        // Wrong volume kind or missing volume returns Err cleanly.
+        assert!(store
+            .read_slice_header_at(VolumeKind::Xcf2d, s_raw.vol_seq, s_raw.offset)
+            .is_err());
+        assert!(store
+            .read_slice_header_at(VolumeKind::Source, 99, 0)
+            .is_err());
     }
 
     #[test]

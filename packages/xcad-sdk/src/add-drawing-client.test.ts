@@ -373,4 +373,151 @@ describe('XCadClient add-drawing progress, delete, and thumbnail APIs', () => {
 
     client.dispose();
   });
+
+  it('uploadRevision supports XHR progress & AbortSignal and deleteRevision handles 204/200/404 idempotently', async () => {
+    const sentHeaders: Record<string, string> = {};
+    let capturedMethod = '';
+    let capturedUrl = '';
+    let activeXhr: FakeRevXhr | null = null;
+
+    class FakeRevXhr {
+      status = 0;
+      responseText = '';
+      aborted = false;
+      upload: {
+        onprogress: ((ev: ProgressEvent) => void) | null;
+        onload: (() => void) | null;
+      } = { onprogress: null, onload: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open(method: string, url: string) {
+        capturedMethod = method;
+        capturedUrl = url;
+        activeXhr = this;
+      }
+      setRequestHeader(k: string, v: string) {
+        sentHeaders[k] = v;
+      }
+      send() {
+        queueMicrotask(() => {
+          if (this.aborted) return;
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 64,
+            total: 128,
+          } as ProgressEvent);
+          this.upload.onprogress?.({
+            lengthComputable: true,
+            loaded: 128,
+            total: 128,
+          } as ProgressEvent);
+          this.upload.onload?.();
+          this.status = 201;
+          this.responseText = JSON.stringify({
+            ...makeDetail('doc-rev'),
+            revId: 'rev-2',
+            revNo: 2,
+            fileSizeBytes: 128,
+          });
+          this.onload?.();
+        });
+      }
+      abort() {
+        this.aborted = true;
+        this.onabort?.();
+      }
+    }
+
+    vi.stubGlobal('XMLHttpRequest', FakeRevXhr);
+    const xhrClient = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'tok-rev',
+    });
+
+    const events: Array<[number, number]> = [];
+    const uploaded = await xhrClient.uploadRevision(
+      'doc-rev',
+      new Blob(['0\nEOF\n']),
+      'plan-v2.dxf',
+      [],
+      {
+        onUploadProgress: (loaded, total) => events.push([loaded, total]),
+      },
+    );
+    expect(capturedMethod).toBe('POST');
+    expect(capturedUrl).toBe('https://cad.example.com/api/v1/drawings/doc-rev/revisions');
+    expect(sentHeaders['Authorization']).toBe('Bearer tok-rev');
+    expect(events).toEqual([
+      [64, 128],
+      [128, 128],
+    ]);
+    expect(uploaded.revId).toBe('rev-2');
+    expect(uploaded.fileSizeBytes).toBe(128);
+
+    // Pre-aborted signal rejects AbortError without sending XHR
+    const preAbort = new AbortController();
+    preAbort.abort();
+    activeXhr = null;
+    await expect(
+      xhrClient.uploadRevision('doc-rev', new Blob(['x']), 'x.dxf', undefined, {
+        signal: preAbort.signal,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(activeXhr).toBeNull();
+    xhrClient.dispose();
+
+    // deleteRevision: 204/200/404 -> resolve, 409/403/500 -> throw readable error
+    const statuses = [204, 200, 404, 409, 403, 500];
+    let idx = 0;
+    const calls: Array<{ url: string; method: string }> = [];
+    const fetchImpl: typeof fetch = async (input, init) => {
+      calls.push({ url: String(input), method: init?.method ?? 'GET' });
+      const status = statuses[idx++]!;
+      if (status === 204) {
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify({ message: `rev-status-${status}` }), {
+        status,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    const delClient = new XCadClient({ baseUrl: 'https://cad.example.com', fetchImpl });
+    await expect(delClient.deleteRevision('doc-rev', 'rev-2')).resolves.toBeUndefined();
+    await expect(delClient.deleteRevision('doc-rev', 'rev-2')).resolves.toBeUndefined();
+    await expect(delClient.deleteRevision('doc-rev', 'rev-missing')).resolves.toBeUndefined();
+    await expect(delClient.deleteRevision('doc-rev', 'rev-1')).rejects.toThrow(
+      'rev-status-409 (HTTP 409)',
+    );
+    await expect(delClient.deleteRevision('doc-rev', 'rev-3')).rejects.toThrow(
+      'rev-status-403 (HTTP 403)',
+    );
+    await expect(delClient.deleteRevision('doc-rev', 'rev-4')).rejects.toThrow(
+      'rev-status-500 (HTTP 500)',
+    );
+    expect(calls[0]).toEqual({
+      url: 'https://cad.example.com/api/v1/drawings/doc-rev/revisions/rev-2',
+      method: 'DELETE',
+    });
+    delClient.dispose();
+
+    // createRevisionRollbackDeleter snapshots tenant auth headers across setAuthToken() + dispose()
+    const capturedAuthHeaders: string[] = [];
+    const tenantClient = new XCadClient({
+      baseUrl: 'https://cad.example.com',
+      authToken: 'tenant-a-token',
+      fetchImpl: async (_input, init) => {
+        const hdrs = new Headers(init?.headers);
+        capturedAuthHeaders.push(hdrs.get('Authorization') ?? '');
+        return new Response(null, { status: 204 });
+      },
+    });
+    const rollbackRev = tenantClient.createRevisionRollbackDeleter();
+    tenantClient.setAuthToken('tenant-b-token');
+    tenantClient.dispose();
+    await expect(rollbackRev('doc-rev', 'rev-staged')).resolves.toBeUndefined();
+    expect(capturedAuthHeaders).toEqual(['Bearer tenant-a-token']);
+  });
 });

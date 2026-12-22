@@ -66,6 +66,8 @@ fn opens_committed_v1_fixture_in_isolated_tempdir_without_mutating_repo() {
         .read_slice_at(VolumeKind::Source, rev.source_vol_seq, rev.source_offset)
         .unwrap();
     assert_eq!(src_hdr.stored_len, rev.source_stored_len);
+    assert_eq!(docs[0].file_size_bytes, Some(src_hdr.raw_len));
+    assert_eq!(rev.file_size_bytes, Some(src_hdr.raw_len));
     assert_eq!(XcpkCodec::from_u8(src_hdr.codec).unwrap(), XcpkCodec::Raw);
     assert!(std::str::from_utf8(&src_bytes).unwrap().contains("SECTION"));
     let expected_sha256 = hex::encode(Sha256::digest(&src_bytes));

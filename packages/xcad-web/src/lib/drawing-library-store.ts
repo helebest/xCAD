@@ -1,5 +1,13 @@
 import type { DrawingDetailDto, DrawingSummaryDto, LayoutDto } from '@xcad/sdk';
 
+export type DrawingSummaryWithSize = DrawingSummaryDto & {
+  fileSizeBytes?: number | null;
+};
+
+export type DrawingDetailWithSize = DrawingDetailDto & {
+  fileSizeBytes?: number | null;
+};
+
 export type LibraryViewMode = 'grid' | 'list';
 
 export const LIBRARY_STORAGE_VIEW_KEY = 'xcad-library-view';
@@ -18,6 +26,7 @@ export interface LibraryDrawingItem {
   revNo: number | null;
   createdAtMs: number;
   updatedAtMs: number;
+  fileSizeBytes: number | null;
   layoutCount: number | null;
   thumbnailDataUrl: string | null;
   annotationCount: number | null;
@@ -27,11 +36,12 @@ export interface LibraryDrawingItem {
 }
 
 export interface MergeLibraryDrawingsInput {
-  serverSummaries: readonly DrawingSummaryDto[];
-  sessionDrawings: readonly DrawingDetailDto[];
+  serverSummaries: readonly DrawingSummaryWithSize[];
+  sessionDrawings: readonly DrawingDetailWithSize[];
   activeDocId: string | null;
-  getThumbnail?: (docId: string, sessionDoc: DrawingDetailDto | null) => string | null;
+  getThumbnail?: (docId: string, sessionDoc: DrawingDetailWithSize | null) => string | null;
   getAnnotationCount?: (docId: string) => number | null;
+  getFileSizeBytes?: (docId: string, sessionDoc: DrawingDetailWithSize | null) => number | null;
 }
 
 export interface PaginatedLibraryResult {
@@ -91,8 +101,34 @@ export function saveLibraryPageSize(pageSize: LibraryPageSize): void {
   }
 }
 
+function normalizeFileSizeBytes(value: number | null | undefined): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    return null;
+  }
+  return Math.floor(value);
+}
+
+export function formatDrawingFileSize(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) {
+    return '—';
+  }
+  if (bytes < 1024) {
+    return `${Math.round(bytes)} B`;
+  }
+  const kb = bytes / 1024;
+  if (bytes < 1024 * 1024) {
+    return `${bytes < 10 * 1024 ? kb.toFixed(1) : Math.round(kb)} KB`;
+  }
+  const mb = bytes / (1024 * 1024);
+  if (bytes < 1024 ** 3) {
+    return `${bytes < 10 * 1024 * 1024 ? mb.toFixed(2) : mb.toFixed(1)} MB`;
+  }
+  const gb = bytes / 1024 ** 3;
+  return `${gb.toFixed(2)} GB`;
+}
+
 export function mergeLibraryDrawings(input: MergeLibraryDrawingsInput): LibraryDrawingItem[] {
-  const sessionById = new Map<string, DrawingDetailDto>();
+  const sessionById = new Map<string, DrawingDetailWithSize>();
   for (const doc of input.sessionDrawings) {
     sessionById.set(doc.docId, doc);
   }
@@ -106,6 +142,16 @@ export function mergeLibraryDrawings(input: MergeLibraryDrawingsInput): LibraryD
     const missingImages = sessionDoc?.missingImages ? [...sessionDoc.missingImages] : [];
     const createdAtMs = sessionDoc?.createdAtMs ?? summary.createdAtMs;
     const updatedAtMs = Math.max(summary.updatedAtMs, sessionDoc?.createdAtMs ?? 0);
+    const matchesSummaryRev =
+      !sessionDoc ||
+      !sessionDoc.revId ||
+      !summary.latestRevId ||
+      sessionDoc.revId === summary.latestRevId;
+    const fileSizeBytes = matchesSummaryRev
+      ? (normalizeFileSizeBytes(sessionDoc?.fileSizeBytes) ??
+          normalizeFileSizeBytes(summary.fileSizeBytes) ??
+          normalizeFileSizeBytes(input.getFileSizeBytes?.(summary.docId, sessionDoc)))
+      : (normalizeFileSizeBytes(sessionDoc.fileSizeBytes) ?? null);
 
     mergedById.set(summary.docId, {
       docId: summary.docId,
@@ -114,6 +160,7 @@ export function mergeLibraryDrawings(input: MergeLibraryDrawingsInput): LibraryD
       revNo,
       createdAtMs,
       updatedAtMs,
+      fileSizeBytes,
       layoutCount,
       thumbnailDataUrl: input.getThumbnail?.(summary.docId, sessionDoc) ?? null,
       annotationCount: input.getAnnotationCount?.(summary.docId) ?? null,
@@ -126,6 +173,9 @@ export function mergeLibraryDrawings(input: MergeLibraryDrawingsInput): LibraryD
   // Include any in-session drawings not yet present in serverSummaries (e.g. offline/mock API or fresh upload)
   for (const sessionDoc of input.sessionDrawings) {
     if (mergedById.has(sessionDoc.docId)) continue;
+    const fileSizeBytes =
+      normalizeFileSizeBytes(sessionDoc.fileSizeBytes) ??
+      normalizeFileSizeBytes(input.getFileSizeBytes?.(sessionDoc.docId, sessionDoc));
     mergedById.set(sessionDoc.docId, {
       docId: sessionDoc.docId,
       title: sessionDoc.title,
@@ -133,6 +183,7 @@ export function mergeLibraryDrawings(input: MergeLibraryDrawingsInput): LibraryD
       revNo: sessionDoc.revNo ?? 1,
       createdAtMs: sessionDoc.createdAtMs,
       updatedAtMs: sessionDoc.createdAtMs,
+      fileSizeBytes,
       layoutCount: sessionDoc.layouts.length,
       thumbnailDataUrl: input.getThumbnail?.(sessionDoc.docId, sessionDoc) ?? null,
       annotationCount: input.getAnnotationCount?.(sessionDoc.docId) ?? null,

@@ -89,12 +89,12 @@ function handleWatermarkToggle(val: boolean): void {
   >
     <div class="flex flex-wrap items-center justify-between gap-3 px-4 py-3 border-b border-border">
       <div class="flex flex-col gap-0.5">
-        <div class="text-body font-medium text-foreground">画布与界面主题</div>
+        <div class="text-body font-medium text-foreground">画布与外观主题</div>
         <div class="text-meta text-text-secondary">切换深浅底色时自动触发 ACI 7 黑白反色</div>
       </div>
       <ToggleGroup
         :model-value="props.themePreference"
-        label="主题选择"
+        label="外观主题"
         @update:model-value="handleThemeChange"
       >
         <ToggleGroupItem value="dark" data-testid="theme-option-dark">

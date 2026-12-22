@@ -15,6 +15,7 @@ import {
   isSupportedCadExtension,
   partitionUploadFilesWithSniff,
 } from '../file-grouping';
+import { Badge } from './ui/badge';
 import { Button } from './ui/button';
 import { Dialog } from './ui/dialog';
 
@@ -38,6 +39,7 @@ interface UploadQueueEntry {
   detail: DrawingDetailDto | null;
   thumbnailDataUrl: string | null;
   batchId: number;
+  isRevisionUpdate?: boolean;
 }
 
 interface CadBatchTracker {
@@ -69,6 +71,12 @@ export interface ConfirmedUploadedDrawing {
   thumbnailDataUrl: string | null;
 }
 
+export interface UpdateVersionTargetDrawing {
+  docId: string;
+  title: string;
+  revNo: number | null;
+}
+
 const props = withDefaults(
   defineProps<{
     open: boolean;
@@ -89,10 +97,13 @@ const props = withDefaults(
       onProgress?: (percent: number) => void,
     ) => Promise<string | null>;
     discardStagedDrawing?: (docId: string) => Promise<void>;
+    discardStagedRevision?: (docId: string, revId: string) => Promise<void>;
+    targetDrawing?: UpdateVersionTargetDrawing | null;
     initialFiles?: readonly File[];
     sourceView?: 'library' | 'workbench';
   }>(),
   {
+    targetDrawing: null,
     sourceView: 'library',
   },
 );
@@ -104,6 +115,7 @@ const emit = defineEmits<{
 }>();
 
 const MAX_CONCURRENT_UPLOADS = 2;
+const MAX_UPDATE_COMPANION_RASTERS = 64;
 
 let entrySeq = 0;
 let batchSeq = 0;
@@ -124,6 +136,11 @@ const pendingRollbackDocIds = new Set<string>();
 const discardedDocIds = new Set<string>();
 const retryDiscardRequestedDocIds = new Set<string>();
 const inFlightDiscardByDocId = new Map<string, Promise<void>>();
+const stagedRevisions = new Map<string, { docId: string; revId: string }>();
+const pendingRollbackRevisions = new Map<string, { docId: string; revId: string }>();
+const discardedRevisionKeys = new Set<string>();
+const retryDiscardRequestedRevKeys = new Set<string>();
+const inFlightDiscardByRevKey = new Map<string, Promise<void>>();
 const batchTrackers = new Map<number, CadBatchTracker>();
 const pendingCadWorkIds: string[] = [];
 const pendingTargetCadIdsByRasterId = new Map<string, Set<string>>();
@@ -134,7 +151,24 @@ const rasterExplicitBindingById = new Map<
 >();
 const rasterFailedReasonById = new Map<string, string>();
 
+const isUpdateMode = computed(() => Boolean(props.targetDrawing));
+const dialogTitle = computed(() => (isUpdateMode.value ? '更新图纸版本' : '添加图纸'));
+const dialogCloseLabel = computed(() =>
+  isUpdateMode.value ? '关闭更新图纸版本对话框' : '关闭添加图纸对话框',
+);
+const confirmButtonLabel = computed(() => (isUpdateMode.value ? '确认更新' : '确认'));
+const dropzoneTitleText = computed(() =>
+  isUpdateMode.value ? '拖拽新版本图纸到此处，或点击上传' : '拖拽图纸到此处，或点击上传',
+);
+const dropzoneSubtitleText = computed(() =>
+  isUpdateMode.value
+    ? '支持 DWG / DXF，最大 100 MB，单次更新 1 份主图纸（可附带配图）'
+    : '支持 DWG / DXF，最大 100 MB',
+);
 const cadQueueCount = computed(() => queue.value.filter((item) => item.kind === 'cad').length);
+const queueHeadingText = computed(() =>
+  isUpdateMode.value ? `待更新版本：${cadQueueCount.value}` : `待添加图纸：${cadQueueCount.value}`,
+);
 
 const doneCadEntries = computed(() =>
   queue.value.filter((item) => item.kind === 'cad' && item.status === 'done' && item.detail !== null),
@@ -321,9 +355,66 @@ function discardStagedDocId(docId: string): Promise<void> {
   return task;
 }
 
+function makeStagedRevisionKey(docId: string, revId: string): string {
+  return `${docId}\u0000${revId}`;
+}
+
+function discardStagedRev(docId: string, revId: string): Promise<void> {
+  if (!docId || !revId) {
+    return Promise.resolve();
+  }
+  const key = makeStagedRevisionKey(docId, revId);
+  if (discardedRevisionKeys.has(key)) {
+    return Promise.resolve();
+  }
+  const existing = inFlightDiscardByRevKey.get(key);
+  if (existing) {
+    retryDiscardRequestedRevKeys.add(key);
+    return existing;
+  }
+  pendingRollbackRevisions.set(key, { docId, revId });
+  if (!props.discardStagedRevision) {
+    stagedRevisions.delete(key);
+    pendingRollbackRevisions.delete(key);
+    discardedRevisionKeys.add(key);
+    return Promise.resolve();
+  }
+  let rawPromise: Promise<void>;
+  try {
+    rawPromise = Promise.resolve(props.discardStagedRevision(docId, revId));
+  } catch (syncErr) {
+    rawPromise = Promise.reject(syncErr);
+  }
+  const task: Promise<void> = rawPromise.then(
+    () => {
+      if (inFlightDiscardByRevKey.get(key) === task) {
+        inFlightDiscardByRevKey.delete(key);
+      }
+      retryDiscardRequestedRevKeys.delete(key);
+      stagedRevisions.delete(key);
+      pendingRollbackRevisions.delete(key);
+      discardedRevisionKeys.add(key);
+    },
+    () => {
+      if (inFlightDiscardByRevKey.get(key) === task) {
+        inFlightDiscardByRevKey.delete(key);
+      }
+      if (retryDiscardRequestedRevKeys.delete(key)) {
+        return discardStagedRev(docId, revId);
+      }
+      return undefined;
+    },
+  );
+  inFlightDiscardByRevKey.set(key, task);
+  return task;
+}
+
 function retryPendingRollbacks(): void {
   for (const docId of [...pendingRollbackDocIds]) {
     void discardStagedDocId(docId);
+  }
+  for (const { docId, revId } of [...pendingRollbackRevisions.values()]) {
+    void discardStagedRev(docId, revId);
   }
 }
 
@@ -336,13 +427,28 @@ function abortAndRollbackSession(): void {
   entryControllers.clear();
 
   const docsToDiscard = new Set<string>([...stagedDocIds, ...pendingRollbackDocIds]);
+  const revsToDiscard = new Map<string, { docId: string; revId: string }>([
+    ...stagedRevisions.entries(),
+    ...pendingRollbackRevisions.entries(),
+  ]);
   for (const entry of queue.value) {
-    if (entry.detail?.docId) {
+    if (!entry.detail?.docId) continue;
+    if (entry.isRevisionUpdate) {
+      if (entry.detail.revId) {
+        revsToDiscard.set(makeStagedRevisionKey(entry.detail.docId, entry.detail.revId), {
+          docId: entry.detail.docId,
+          revId: entry.detail.revId,
+        });
+      }
+    } else {
       docsToDiscard.add(entry.detail.docId);
     }
   }
   for (const docId of docsToDiscard) {
     void discardStagedDocId(docId);
+  }
+  for (const { docId, revId } of revsToDiscard.values()) {
+    void discardStagedRev(docId, revId);
   }
   batchTrackers.clear();
   clearPendingCompanionAttachmentState();
@@ -360,6 +466,7 @@ watch(
     if (isOpen) {
       sessionClosedHandled = false;
       discardedDocIds.clear();
+      discardedRevisionKeys.clear();
       retryPendingRollbacks();
       return;
     }
@@ -472,7 +579,18 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
   entry.progress = 5;
   entry.errorText = null;
 
+  const isRevUpdate = entry.isRevisionUpdate === true;
   let committedDocId: string | null = null;
+  let committedRevId: string | null = null;
+  const discardCommitted = (): void => {
+    if (isRevUpdate) {
+      if (committedDocId && committedRevId) {
+        void discardStagedRev(committedDocId, committedRevId);
+      }
+    } else if (committedDocId) {
+      void discardStagedDocId(committedDocId);
+    }
+  };
 
   try {
     const rawResult = await props.uploadFile(entry.file, companions, {
@@ -498,15 +616,25 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
     const outcome: UploadFileOutcome =
       'detail' in rawResult ? rawResult : { detail: rawResult };
     committedDocId = outcome.detail.docId;
+    committedRevId = outcome.detail.revId ?? null;
 
     const liveAfterUpload = findEntry(entryId);
     if (controller.signal.aborted || gen !== dialogSessionGen || !liveAfterUpload) {
-      // Guard abort race: server already created this staged doc -> roll it back immediately!
-      discardStagedDocId(committedDocId);
+      // Guard abort race: server already created this staged doc/rev -> roll it back immediately!
+      discardCommitted();
       return;
     }
 
-    stagedDocIds.add(committedDocId);
+    if (isRevUpdate) {
+      if (committedDocId && committedRevId) {
+        stagedRevisions.set(makeStagedRevisionKey(committedDocId, committedRevId), {
+          docId: committedDocId,
+          revId: committedRevId,
+        });
+      }
+    } else {
+      stagedDocIds.add(committedDocId);
+    }
     liveAfterUpload.detail = outcome.detail;
     liveAfterUpload.errorText = outcome.companionWarning ?? null;
 
@@ -537,7 +665,7 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
         );
       } catch (thumbErr) {
         if (controller.signal.aborted || gen !== dialogSessionGen || isAbortError(thumbErr)) {
-          discardStagedDocId(committedDocId);
+          discardCommitted();
           return;
         }
         // Degrade gracefully without failing the upload when WebGL/bitmap encoding is unavailable
@@ -547,7 +675,7 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
 
     const liveAfterThumb = findEntry(entryId);
     if (controller.signal.aborted || gen !== dialogSessionGen || !liveAfterThumb) {
-      discardStagedDocId(committedDocId);
+      discardCommitted();
       return;
     }
 
@@ -557,7 +685,7 @@ async function processSingleCadEntry(entryId: string, gen: number): Promise<void
     tracker?.completedDetails.push(outcome.detail);
   } catch (err) {
     if (committedDocId && (controller.signal.aborted || gen !== dialogSessionGen || !findEntry(entryId))) {
-      discardStagedDocId(committedDocId);
+      discardCommitted();
     }
     if (controller.signal.aborted || gen !== dialogSessionGen || isAbortError(err)) {
       return;
@@ -786,6 +914,7 @@ async function appendFiles(files: File[]): Promise<void> {
     const { cadFiles, rasterFiles } = await partitionUploadFilesWithSniff(files);
     if (gen !== dialogSessionGen || !props.open) return;
 
+    const isRevUpdate = Boolean(props.targetDrawing);
     const currentBatchId = ++batchSeq;
     const nextEntries: UploadQueueEntry[] = [];
     const newValidCadEntries: UploadQueueEntry[] = [];
@@ -815,6 +944,7 @@ async function appendFiles(files: File[]): Promise<void> {
           detail: null,
           thumbnailDataUrl: null,
           batchId: currentBatchId,
+          isRevisionUpdate: isRevUpdate,
         });
         continue;
       }
@@ -831,6 +961,7 @@ async function appendFiles(files: File[]): Promise<void> {
         detail: null,
         thumbnailDataUrl: null,
         batchId: currentBatchId,
+        isRevisionUpdate: isRevUpdate,
       };
       nextEntries.push(entry);
       if (!oversized) {
@@ -838,6 +969,32 @@ async function appendFiles(files: File[]): Promise<void> {
       }
     }
 
+    if (isRevUpdate && newValidCadEntries.length > 1) {
+      for (const extraEntry of newValidCadEntries.slice(1)) {
+        extraEntry.status = 'invalid';
+        extraEntry.invalidReason = 'format';
+        extraEntry.errorText = '单次更新仅支持 1 份主 CAD 图纸';
+      }
+      newValidCadEntries.splice(1);
+    }
+
+    if (isRevUpdate && newValidCadEntries.length > 0) {
+      // Single-CAD update mode: remove and rollback any previously staged or in-flight main CAD file first
+      const priorCadIds = queue.value.filter((item) => item.kind === 'cad').map((item) => item.id);
+      for (const priorId of priorCadIds) {
+        removeEntry(priorId);
+      }
+      const priorConsumedRasterIds = queue.value
+        .filter((item) => item.kind === 'raster' && item.status !== 'queued')
+        .map((item) => item.id);
+      for (const rasterId of priorConsumedRasterIds) {
+        removeEntry(rasterId);
+      }
+    }
+
+    const existingValidRasterCount = queue.value.filter(
+      (item) => item.kind === 'raster' && item.status !== 'invalid',
+    ).length;
     const existingQueuedBasenames = new Set(
       queue.value
         .filter((item) => item.kind === 'raster' && item.status === 'queued')
@@ -854,6 +1011,21 @@ async function appendFiles(files: File[]): Promise<void> {
           progress: 0,
           invalidReason: 'size',
           errorText: '超过 32 MB 配图大小限制',
+          detail: null,
+          thumbnailDataUrl: null,
+          batchId: currentBatchId,
+        });
+        continue;
+      }
+      if (isRevUpdate && existingValidRasterCount + newValidRasterEntries.length >= MAX_UPDATE_COMPANION_RASTERS) {
+        nextEntries.push({
+          id: `upload-${++entrySeq}`,
+          file,
+          kind: 'raster',
+          status: 'invalid',
+          progress: 0,
+          invalidReason: 'size',
+          errorText: `单次最多附带 ${MAX_UPDATE_COMPANION_RASTERS} 张配图`,
           detail: null,
           thumbnailDataUrl: null,
           batchId: currentBatchId,
@@ -1003,7 +1175,13 @@ function removeEntry(id: string): void {
   }
 
   if (removed.detail?.docId) {
-    discardStagedDocId(removed.detail.docId);
+    if (removed.isRevisionUpdate) {
+      if (removed.detail.revId) {
+        void discardStagedRev(removed.detail.docId, removed.detail.revId);
+      }
+    } else {
+      void discardStagedDocId(removed.detail.docId);
+    }
   }
 
   const remaining = queue.value.filter((item) => item.id !== id);
@@ -1056,12 +1234,20 @@ function handleCancelDialog(): void {
 function handleConfirmUpload(): void {
   if (!canConfirm.value) return;
   sessionClosedHandled = true;
-  const outcomes: ConfirmedUploadedDrawing[] = doneCadEntries.value.map((entry) => ({
+  const confirmedEntries = doneCadEntries.value;
+  const outcomes: ConfirmedUploadedDrawing[] = confirmedEntries.map((entry) => ({
     detail: entry.detail as DrawingDetailDto,
     thumbnailDataUrl: entry.thumbnailDataUrl,
   }));
-  for (const outcome of outcomes) {
-    stagedDocIds.delete(outcome.detail.docId);
+  for (const entry of confirmedEntries) {
+    if (!entry.detail?.docId) continue;
+    if (entry.isRevisionUpdate) {
+      if (entry.detail.revId) {
+        stagedRevisions.delete(makeStagedRevisionKey(entry.detail.docId, entry.detail.revId));
+      }
+    } else {
+      stagedDocIds.delete(entry.detail.docId);
+    }
   }
   retryPendingRollbacks();
   dialogSessionGen += 1;
@@ -1086,9 +1272,9 @@ function handleConfirmUpload(): void {
 <template>
   <Dialog
     :open="open"
-    title="添加图纸"
+    :title="dialogTitle"
     title-id="upload-drawing-dialog-title"
-    close-label="关闭添加图纸对话框"
+    :close-label="dialogCloseLabel"
     close-test-id="btn-close-upload-dialog"
     :close-disabled="false"
     closed-by="any"
@@ -1098,13 +1284,35 @@ function handleConfirmUpload(): void {
     @close="handleCancelDialog"
   >
     <template #title-icon>
-      <RiAddLine class="w-5 h-5 text-foreground shrink-0" aria-hidden="true" />
+      <RiUploadCloud2Line
+        v-if="isUpdateMode"
+        class="w-5 h-5 text-foreground shrink-0"
+        aria-hidden="true"
+      />
+      <RiAddLine v-else class="w-5 h-5 text-foreground shrink-0" aria-hidden="true" />
     </template>
 
     <div
       class="p-5 flex flex-col gap-4 overflow-y-auto min-h-0 flex-1 xcad-scroller"
       data-testid="upload-dialog-body"
     >
+      <!-- Target drawing context banner (update-version mode) -->
+      <div
+        v-if="targetDrawing"
+        class="flex items-center justify-between gap-2 rounded-md border border-border bg-surface-dim px-3 py-2"
+        data-testid="upload-target-drawing-info"
+      >
+        <div class="flex items-center gap-1.5 min-w-0 flex-1 text-control">
+          <span class="text-text-secondary shrink-0">目标图纸：</span>
+          <span class="font-medium text-foreground truncate" :title="targetDrawing.title">
+            {{ targetDrawing.title }}
+          </span>
+        </div>
+        <Badge v-if="targetDrawing.revNo !== null" mono class="shrink-0">
+          当前 V{{ targetDrawing.revNo }}
+        </Badge>
+      </div>
+
       <!-- Hidden file picker (matches server-supported CAD + companion raster formats) -->
       <input
         ref="fileInputRef"
@@ -1126,7 +1334,7 @@ function handleConfirmUpload(): void {
         "
         role="button"
         tabindex="0"
-        aria-label="拖拽图纸到此处，或点击上传"
+        :aria-label="dropzoneTitleText"
         data-testid="upload-dropzone"
         @click="handleBrowseClick"
         @keydown.enter.prevent="handleBrowseClick"
@@ -1140,8 +1348,8 @@ function handleConfirmUpload(): void {
         >
           <RiUploadCloud2Line class="w-6 h-6" aria-hidden="true" />
         </div>
-        <p class="m-0 text-body font-medium text-foreground">拖拽图纸到此处，或点击上传</p>
-        <p class="m-0 text-control text-text-secondary">支持 DWG / DXF，最大 100 MB</p>
+        <p class="m-0 text-body font-medium text-foreground">{{ dropzoneTitleText }}</p>
+        <p class="m-0 text-control text-text-secondary">{{ dropzoneSubtitleText }}</p>
       </div>
 
       <!-- Auto-upload & segmented progress queue -->
@@ -1154,7 +1362,7 @@ function handleConfirmUpload(): void {
           class="text-control font-medium text-text-secondary tabular-nums"
           data-testid="upload-queue-heading"
         >
-          待添加图纸：{{ cadQueueCount }}
+          {{ queueHeadingText }}
         </span>
 
         <div class="flex flex-col gap-2.5 max-h-[240px] overflow-y-auto xcad-scroller">
@@ -1268,7 +1476,7 @@ function handleConfirmUpload(): void {
         data-testid="btn-confirm-upload"
         @click="handleConfirmUpload"
       >
-        确认
+        {{ confirmButtonLabel }}
       </Button>
     </div>
   </Dialog>

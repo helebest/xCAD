@@ -100,10 +100,10 @@ function handleWatermarkToggle(val: boolean): void {
       <div class="flex flex-col divide-y divide-border-subtle">
         <!-- Theme Selection -->
         <div class="flex flex-col gap-2 px-3.5 py-3">
-          <div class="text-body font-medium text-foreground">界面主题</div>
+          <div class="text-body font-medium text-foreground">外观主题</div>
           <ToggleGroup
             :model-value="props.themePreference"
-            label="主题选择"
+            label="外观主题"
             class="w-full justify-between"
             @update:model-value="handleThemeChange"
           >

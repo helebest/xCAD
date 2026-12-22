@@ -30,6 +30,7 @@ fn idempotent_encoder_version_column_and_generation_guarded_writes() {
         source_vol_seq: 1,
         source_offset: 0,
         source_stored_len: 128,
+        source_raw_len: Some(128),
         status: "ready".into(),
         created_at_ms: 1_700_000_000_000,
     };

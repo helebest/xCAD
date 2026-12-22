@@ -489,14 +489,29 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     expect(canvasCount.libImages).toBeGreaterThanOrEqual(1);
     expect(canvasCount.totalCanvases).toBe(1);
 
-    // Exercise Grid <-> List toggle & search filter in DrawingLibraryView
+    // Exercise Grid <-> List toggle (7 honest columns including 图纸大小) & search filter in DrawingLibraryView
     await page.getByTestId('library-view-list').click();
     await expect(page.getByTestId('library-list-view')).toBeVisible();
+    await expect(page.locator('[data-testid="library-list-view"] thead th')).toHaveText([
+      '图纸名称',
+      '图纸大小',
+      '版本',
+      '布局数',
+      '批注数',
+      '更新时间',
+      '操作',
+    ]);
     await page.getByTestId('library-search-input').fill('batch_draw_order.dxf');
     await expect(libraryRows.filter({ hasText: 'batch_draw_order.dxf' }).first()).toBeVisible();
     await page.getByTestId('library-search-clear').click();
     await page.getByTestId('library-view-grid').click();
     await expect(page.getByTestId('library-grid-view')).toBeVisible();
+
+    // Verify topbar 设置 uses unified 外观主题 label
+    await page.getByTestId('btn-display-settings').click();
+    await expect(page.getByTestId('display-settings-panel')).toContainText('外观主题');
+    await expect(page.getByTestId('display-settings-panel')).not.toContainText('界面主题');
+    await page.keyboard.press('Escape');
 
     // Exercise custom Stitch upward Page-Size Listbox on FIRST open via keyboard (12 -> ArrowDown+Enter -> 20) and mouse (-> 50)
     await page.getByTestId('library-page-size-trigger').click();
@@ -554,16 +569,45 @@ test.describe('xCAD M2d Complete Pure-Viewing Workbench E2E', () => {
     await expect(sessionMoreBtns).toHaveCount(1);
     await expect(page.getByTestId('drawing-library-view')).toBeVisible();
 
-    // Cleared cloud record still renders uniform ⋯ button, opening subtle empty-options placeholder
+    // Cleared cloud record still renders uniform ⋯ button, offering 更新版本 and 删除图纸 (zero 暂无可执行操作)
     await libraryRows
       .filter({ hasText: 'batch_draw_order.dxf' })
       .first()
       .locator('[data-testid^="library-more-"]')
       .click();
-    await expect(page.locator('[data-testid^="library-more-empty-"]').first()).toContainText(
-      '暂无可执行操作',
-    );
-    await page.keyboard.press('Escape');
+    await expect(
+      page.locator('button[role="menuitem"][data-testid^="library-update-version-"]').first(),
+    ).toContainText('更新版本');
+    await expect(
+      page.locator('button[role="menuitem"][data-testid^="library-delete-drawing-"]').first(),
+    ).toContainText('删除图纸');
+    await expect(page.locator('[data-testid^="library-more-empty-"]')).toHaveCount(0);
+
+    // Clicking 更新版本 opens UploadDrawingDialog in 更新图纸版本 mode, closing cleanly on Escape
+    await page
+      .locator('button[role="menuitem"][data-testid^="library-update-version-"]')
+      .first()
+      .click();
+    await expect(page.getByTestId('upload-drawing-dialog')).toBeVisible();
+    await expect(page.locator('#upload-drawing-dialog-title')).toHaveText('更新图纸版本');
+    await expect(page.getByTestId('btn-confirm-upload')).toContainText('确认更新');
+    await page.getByTestId('btn-cancel-upload').click();
+    await expect(page.getByTestId('upload-drawing-dialog')).not.toBeVisible();
+
+    // Clicking 删除图纸 opens confirmation dialog and permanently deletes the cleared cloud drawing
+    await libraryRows
+      .filter({ hasText: 'batch_draw_order.dxf' })
+      .first()
+      .locator('[data-testid^="library-more-"]')
+      .click();
+    await page
+      .locator('button[role="menuitem"][data-testid^="library-delete-drawing-"]')
+      .first()
+      .click();
+    await expect(page.getByTestId('library-delete-drawing-confirm-dialog')).toBeVisible();
+    await page.getByTestId('library-delete-drawing-confirm-btn').click();
+    await expect(page.getByTestId('library-delete-drawing-confirm-dialog')).not.toBeVisible();
+    await expect(libraryRows.filter({ hasText: 'batch_draw_order.dxf' })).toHaveCount(0);
 
     expect(pageErrors).toEqual([]);
   });
