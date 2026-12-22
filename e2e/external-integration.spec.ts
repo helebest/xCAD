@@ -1628,11 +1628,15 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
         releasePollGate();
       }
 
-      // Wait for full pipeline completion (upload -> conversion -> render)
+      // Wait for full pipeline completion (upload -> conversion -> render) or fail fast on error status
       await page.waitForFunction(() => {
         const status = document.getElementById('host-status')?.textContent ?? '';
-        return status.startsWith('rendered:');
+        return (
+          status.startsWith('rendered:') ||
+          /failed|error|timeout|missing|no-job-id/.test(status)
+        );
       });
+      await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
 
       // Progress overlay must auto-close and upload button must re-enable after render completes
       await expect(page.locator('[data-xcad-tips="progress"].is-open')).toHaveCount(0);
@@ -1715,8 +1719,12 @@ test.describe('Iteration 3 External Integration (EI-04..EI-14, Mock Host Sandbox
       await page.selectOption('#sel-drawing', uploadedFileId);
       await page.waitForFunction(() => {
         const status = document.getElementById('host-status')?.textContent ?? '';
-        return status.startsWith('rendered:');
+        return (
+          status.startsWith('rendered:') ||
+          /failed|error|timeout|missing|no-job-id/.test(status)
+        );
       });
+      await expect(page.locator('#host-status')).toHaveText(/^rendered:/);
 
       const layoutSwitchResult = await page.evaluate(async () => {
         const host = (window as unknown as { __MOCK_HOST__: any }).__MOCK_HOST__;

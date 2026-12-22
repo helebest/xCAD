@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -345,29 +346,24 @@ export function createMockHostSandbox(options = {}) {
           if (noRange) {
             respHeaders['x-xcad-stream-mode'] = '200-no-range';
           }
+          if (res.destroyed) {
+            if (upstreamRes.body) {
+              await upstreamRes.body.cancel().catch(() => {});
+            }
+            return;
+          }
           res.writeHead(upstreamRes.status, respHeaders);
           if (!upstreamRes.body) {
             res.end();
             return;
           }
-          const nodeStream = Readable.fromWeb(upstreamRes.body);
-          req.on('close', () => {
-            if (!res.writableEnded) {
-              nodeStream.destroy();
+          try {
+            await pipeline(Readable.fromWeb(upstreamRes.body), res);
+          } catch (pipeErr) {
+            if (!pipeErr || pipeErr.code !== 'ERR_STREAM_PREMATURE_CLOSE') {
+              throw pipeErr;
             }
-          });
-          await new Promise((resolve, reject) => {
-            nodeStream.on('error', (streamErr) => {
-              if (!res.writableEnded) {
-                res.destroy(streamErr);
-              }
-              resolve();
-            });
-            res.on('finish', resolve);
-            res.on('close', resolve);
-            res.on('error', reject);
-            nodeStream.pipe(res);
-          });
+          }
           return;
         }
         const chunkDelayMs = Math.max(0, Math.min(200, Number(reqUrl.searchParams.get('chunkDelayMs') || 0)));

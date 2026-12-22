@@ -203,11 +203,11 @@
             cache: 'no-store',
           });
           if (!res.ok) return null;
-          var blob = await res.blob();
+          var buf = await res.arrayBuffer();
           var restored = new File(
-            [blob],
+            [buf],
             drawing.fileName || drawing.fileId + '.dwg',
-            { type: blob.type || 'application/octet-stream' },
+            { type: res.headers.get('content-type') || 'application/octet-stream' },
           );
           uploadedSourceFiles[drawing.fileId] = restored;
           return restored;
